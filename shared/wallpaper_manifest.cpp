@@ -430,23 +430,40 @@ std::expected<std::string, int> readToEnd(int fd, std::size_t maxBytes) {
     return bytes;
 }
 
-std::expected<UniqueFd, std::string> FolderContents::open(const std::string& name, std::string missing,
-                                                          struct stat& st) {
+std::expected<UniqueFd, OpenRefusal> openRegularBeneath(int dirfd, const char* name, struct stat& st) {
+    using enum OpenRefusal::Kind;
     // O_NONBLOCK: a FIFO under the name is refused below instead of blocking the open.
-    UniqueFd fd(openBeneath(m_dir, name.c_str(), O_RDONLY | O_NONBLOCK | O_NOCTTY));
+    UniqueFd fd(openBeneath(dirfd, name, O_RDONLY | O_NONBLOCK | O_NOCTTY));
     if (!fd) {
         switch (const int error = errno) {
         case ENOENT:
         case ENOTDIR:
-            return std::unexpected(std::move(missing));
+            return std::unexpected(OpenRefusal{Missing});
         case EXDEV:
-            return std::unexpected(name + " leads outside the wallpaper's folder.");
+            return std::unexpected(OpenRefusal{Outside});
         default:
-            return std::unexpected(name + " cannot be opened: " + systemError(error) + ".");
+            return std::unexpected(OpenRefusal{Unopenable, error});
         }
     }
-    if (::fstat(fd.get(), &st) != 0 || !S_ISREG(st.st_mode)) return std::unexpected(name + " is not a regular file.");
+    if (::fstat(fd.get(), &st) != 0 || !S_ISREG(st.st_mode)) return std::unexpected(OpenRefusal{NotRegular});
     return fd;
+}
+
+std::expected<UniqueFd, std::string> FolderContents::open(const std::string& name, std::string missing,
+                                                          struct stat& st) {
+    auto fd = openRegularBeneath(m_dir, name.c_str(), st);
+    if (fd) return std::move(*fd);
+    switch (fd.error().kind) {
+    case OpenRefusal::Kind::Missing:
+        return std::unexpected(std::move(missing));
+    case OpenRefusal::Kind::Outside:
+        return std::unexpected(name + " leads outside the wallpaper's folder.");
+    case OpenRefusal::Kind::NotRegular:
+        return std::unexpected(name + " is not a regular file.");
+    case OpenRefusal::Kind::Unopenable:
+        break;
+    }
+    return std::unexpected(name + " cannot be opened: " + systemError(fd.error().error) + ".");
 }
 
 std::expected<FileRead, std::string> FolderContents::read(const std::string& name, std::size_t maxBytes) {

@@ -6049,8 +6049,19 @@ void checkStoppableOnAnyConfigFile(NameWatcher& names, const std::string& valida
              return !ec;
          },
          "is not a regular file"},
+        // GOAL: a config one byte over ConfigStore::kMaxBytes is refused for its size.
+        // WHY-THIS-SHAPE: sized from the constant, not a literal: a literal 2 MiB became "at the
+        //       cap, accepted" when the cap was raised to 2 MiB. Exactly one byte over, so a cap
+        //       test off by one in the lenient direction cannot pass it.
+        // CONTROL: both size comparisons in load() (backend/daemon/config_store.cpp) made
+        //       `> kMaxBytes + 1` -> "FAIL: with a regular file over the size cap at config.json,
+        //       the daemon says why it refused the file", detail "is not valid JSON", no other line
+        //       red, both backends (control_run.sh 2026-11-12, restored green).
         {"a regular file over the size cap",
-         [](const std::filesystem::path& file) { return writeTextFile(file, std::string(2u * 1024u * 1024u, 'x')); },
+         [](const std::filesystem::path& file) {
+             const auto cap = static_cast<std::size_t>(wallpaperx::ConfigStore::kMaxBytes);
+             return writeTextFile(file, std::string(cap + 1u, 'x'));
+         },
          "over the"},
         // The other arm of the guard: a path the open itself refuses. ELOOP is the one an
         // unprivileged test can produce; a hung mount is the case that matters and the KNOWN
@@ -6137,12 +6148,58 @@ void checkStoppableOnAnyConfigFile(NameWatcher& names, const std::string& valida
     }
     check(exercised + unstageable == static_cast<int>(cases.size()),
           "every unreadable-config-file case was either exercised or reported unstageable");
+
+    // GOAL: a valid config of exactly ConfigStore::kMaxBytes is read, not refused for its size.
+    // WHY-THIS-SHAPE: asserts persistence status "ok" as well as the absence of "over the": a
+    //       detail-only check would also pass if the file were refused for any other reason. The
+    //       padding is trailing whitespace after a valid document, which the parser accepts.
+    // CONTROL: the fstat size comparison in load() (backend/daemon/config_store.cpp) made
+    //       `size >= kMaxBytes` -> "FAIL: with a valid config of exactly the size cap at
+    //       config.json, the daemon reads it rather than refusing it for size" ("is 2097152 bytes,
+    //       over the 2097152 byte limit"), the only red line, both backends (control_run.sh
+    //       2026-11-12, restored green).
+    ScratchDir atCapHome("stoppable");
+    if (!atCapHome.ok()) {
+        throw ScratchDirectoryLost("the scratch XDG_CONFIG_HOME for the at-the-cap case could not be created");
+    }
+    std::string atCap = "{\"version\":1,\"monitors\":[]}";
+    atCap.resize(static_cast<std::size_t>(wallpaperx::ConfigStore::kMaxBytes), ' ');
+    std::error_code atCapEc;
+    std::filesystem::create_directories(atCapHome.configFile().parent_path(), atCapEc);
+    if (atCapEc || !writeTextFile(atCapHome.configFile(), atCap)) {
+        notVerified("a config exactly at the size cap is accepted", "the at-the-cap config could not be written");
+        return;
+    }
+    SpawnedDaemon daemon({validationEnv, atCapHome.env()});
+    const bool cameUp = names.waitFor(true);
+    if (!cameUp && reportedStartupFault(daemon, kGoals)) return;
+    check(cameUp, "with a valid config of exactly the size cap at config.json, the daemon reaches the bus");
+    if (cameUp) {
+        auto proxy = sdbus::createProxy(sdbus::ServiceName{DbusService::kBusName},
+                                        sdbus::ObjectPath{DbusService::kObjectPath});
+        const StatusReply status = getStatus(*proxy);
+        std::string state = "(no reply)";
+        std::string detail;
+        if (status.ok() && status.json().contains("persistence") && status.json()["persistence"].is_object()) {
+            state = status.json()["persistence"].value("status", std::string("(absent)"));
+            detail = status.json()["persistence"].value("detail", std::string());
+        } else if (!status.ok()) {
+            state += ": " + status.error();
+        }
+        const bool read = state == "ok" && detail.find("over the") == std::string::npos;
+        check(read, "with a valid config of exactly the size cap at config.json, the daemon reads it rather than "
+                    "refusing it for size");
+        if (!read) std::fprintf(stderr, "  at the cap: persistence '%s', detail '%s'\n", state.c_str(), detail.c_str());
+    }
+    daemon.shutdown(SIGTERM);
+    awaitNameRelease(names, "the phase after the unreadable-config-file cases");
 }
 
-// A config that parses and every entry of which the daemon rejects, grown to just under the
-// store's 1 MiB cap. Its only purpose is to lengthen the work the daemon does *after* it owns
-// the bus name: rejected entries make preserveUnreadableConfig() copy the whole file aside,
-// and that call sits between requestName() and the event loop. A monitor id the JSON gives as
+// A config that parses and every entry of which the daemon rejects, grown to targetBytes, which
+// callers keep under ConfigStore::kMaxBytes so it is read, not refused for size. Its only purpose
+// is to lengthen the work the daemon does *after* it owns the bus name: rejected entries make
+// preserveUnreadableConfig() copy the whole file aside, and that call sits between requestName()
+// and the event loop. A monitor id the JSON gives as
 // a string is what the store refuses, so nothing is restored and no render is ever queued.
 std::string rejectedEntriesNearCap(std::size_t targetBytes) {
     static constexpr char kEntry[] = "{\"monitor_id\":\"x\",\"type\":\"slideshow\",\"path\":\"/not/rendered/here.png\"}";
@@ -6155,10 +6212,10 @@ std::string rejectedEntriesNearCap(std::size_t targetBytes) {
     return text;
 }
 
-// A config that parses and every entry of which the daemon CAN apply, grown to just under the
-// store's 1 MiB cap. The mirror of rejectedEntriesNearCap above, and it exists for the mirror
-// reason: the read, the parse and restoreSaved() all run BEFORE requestName(), so this is what
-// lengthens the window in which a signal can arrive with no name yet claimed.
+// A config that parses and every entry of which the daemon CAN apply, grown to targetBytes (kept
+// under ConfigStore::kMaxBytes by its callers). The mirror of rejectedEntriesNearCap above, and
+// it exists for the mirror reason: the read, the parse and restoreSaved() all run BEFORE
+// requestName(), so this is what lengthens the window in which a signal can arrive with no name yet claimed.
 std::string validEntriesNearCap(std::size_t targetBytes) {
     std::string text = "{\"version\":1,\"monitors\":[";
     int id = 0;
@@ -6201,6 +6258,7 @@ void checkStopBeforeClaiming(NameWatcher& names, const std::string& validationEn
     constexpr const char* kGoal = "S8.20's log clause (a start stopped before the bus name was requested says so, "
                                   "rather than announcing a name it never held)";
     constexpr std::size_t kConfigBytes = 1000000;
+    static_assert(kConfigBytes < wallpaperx::ConfigStore::kMaxBytes, "a config over the cap is refused unread");
     // Milliseconds between the spawn and the signal. Short enough to be inside the config read
     // on this host, and spread so a slower or faster one still lands somewhere useful.
     constexpr int kDelays[] = {4, 10, 20, 40, 80, 150};
@@ -6337,6 +6395,7 @@ void checkShutdownDuringStartup(NameWatcher& names, const std::string& validatio
         "S8.20 (a shutdown signal that arrives before the event loop starts still stops the daemon)";
     constexpr int kAttempts = 12;
     constexpr std::size_t kConfigBytes = 1000000;
+    static_assert(kConfigBytes < wallpaperx::ConfigStore::kMaxBytes, "a config over the cap is refused unread");
     // Printed and flushed after the startup steps that follow the claim, and before the loop gate.
     const std::string servingLine = std::string("serving ") + DbusService::kBusName + " at";
     // A port of this phase's own, so its daemon never reaches for the default one.

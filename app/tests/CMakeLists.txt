@@ -49,6 +49,7 @@ set(WALLPAPERX_APP_LIBRARY_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/../../shared/steam_libraries.h
     ${CMAKE_CURRENT_SOURCE_DIR}/../../shared/we_project.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../../shared/we_project.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../shared/we_numbers.h
     ${CMAKE_CURRENT_SOURCE_DIR}/../library/wallpaper_engine.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../library/wallpaper_engine.h
     ${CMAKE_CURRENT_SOURCE_DIR}/../library/folder_watcher.cpp

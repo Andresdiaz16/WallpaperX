@@ -125,6 +125,18 @@ bool isValidUtf8(std::string_view text);
 // inside it.
 int openBeneath(int dirfd, const char* name, int flags);
 
+// Why openRegularBeneath() opened nothing.
+struct OpenRefusal {
+    enum class Kind { Missing, Outside, NotRegular, Unopenable };
+    Kind kind = Kind::Unopenable;
+    // The errno, for Unopenable.
+    int error = 0;
+};
+
+// `name` below the folder `dirfd`, open for reading and its stat in `st`: only a regular file that,
+// links followed, is inside the folder. A FIFO is refused, not waited on.
+std::expected<UniqueFd, OpenRefusal> openRegularBeneath(int dirfd, const char* name, struct stat& st);
+
 // What `fd` holds from its offset to the end: EFBIG when that is more than `maxBytes`, else the errno
 // of a failed read.
 std::expected<std::string, int> readToEnd(int fd, std::size_t maxBytes);

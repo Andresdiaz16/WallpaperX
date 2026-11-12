@@ -17,9 +17,9 @@
 namespace wallpaperx {
 
 // Bounds on what a client can make the daemon store and write into every save: 32 monitors at
-// these limits stay far under the config file's 1 MiB read cap, past which the whole file is
-// refused at the next start.
-inline constexpr std::size_t kMaxProperties = 65;
+// these limits stay under the config file's read cap (ConfigStore::kMaxBytes), past which the whole
+// file is refused at the next start.
+inline constexpr std::size_t kMaxProperties = 256;
 inline constexpr std::size_t kMaxPropertyKeyBytes = 64;
 
 // 1 to kMaxPropertyKeyBytes of ASCII letters, digits, '_', '-' and '.': safe to log and publish

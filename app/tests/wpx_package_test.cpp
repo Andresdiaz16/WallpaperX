@@ -432,9 +432,9 @@ void deepBeforeSiblings() {
     // WHY-THIS-SHAPE: the deep value is followed by more keys at each level, so growing the
     //       ordered_json object (a vector of pairs with a const key, copied rather than moved when it
     //       reallocates) copies the deep value recursively inside Json::parse.
-    // CONTROL: shared/json_document.cpp, 2026-11-11, control_batch, reverted (re-run there after the move): parseJsonDocument()'s
-    //       `if (!nestsWithin(json, kMaxJsonDepth))`, which parse() calls, made `if (false)` -> red, "S15.659:
-    //       a schema_version nested 100000 deep, with keys after it crashed (signal 11)".
+    // CONTROL: shared/json_document.cpp, re-run 2026-11-12 (T28b) on the comment-aware count, control_batch,
+    //       reverted: parseJsonDocument()'s `if (!nestsWithin(json, kMaxJsonDepth, comments))` made `if (false)` -> red,
+    //       "S15.659: a schema_version nested 100000 deep, with keys after it crashed (signal 11)".
     const int graded = gradeUnquotable("S15.659", cases, std::size(cases));
     expect(graded == int(std::size(cases)), QStringLiteral("S15.659: %1 manifests were graded, not %2").arg(graded).arg(std::size(cases)));
 }
@@ -478,9 +478,9 @@ void manifestDepthLimit() {
     //       after an escaped quote too, are not levels, and an escaped backslash does not leave a string open.
     // WHY-THIS-SHAPE: the levels alternate arrays and objects, so a scan counting only one kind passes 65 as
     //       ~33; the escaped-backslash case is refused only if the string is seen to close before the deep value.
-    // CONTROL: 2026-11-11, control_batch, each alone, reverted: shared/json_document.h kMaxJsonDepth 65 ->
-    //       red, "S15.675: a document nested 65 deep was accepted"; shared/json_document.cpp (re-run there after
-    //       the move) nestsWithin()'s
+    // CONTROL: 2026-11-11, control_batch, reverted: shared/json_document.h kMaxJsonDepth 65 -> red, "S15.675: a
+    //       document nested 65 deep was accepted". Re-run 2026-11-12 (T28b) on the comment-aware count, control_batch,
+    //       --phase '^manifestDepthLimit$', each alone, reverted: shared/json_document.cpp nestsWithin()'s
     //       `escaped = true` made `false` -> red, "100 brackets after an escaped quote inside a string was
     //       refused"; `++depth > limit` made `>=` -> red, "a document nested 64 deep ..."; `'{'` no longer a
     //       level -> red, "a document nested 65 deep was accepted"; the `escaped = false` reset deleted -> red,
@@ -601,15 +601,15 @@ void daemonPropertyRules() {
     // GOAL: S15.221 -- a property key outside [A-Za-z0-9_.-]{1,64} lists the wallpaper broken with
     //       that reason; a key of 64 allowed characters, and keys using every allowed character, are
     //       usable.
-    // GOAL: S15.720 -- at most 60 properties of a wallpaper's own: 60 are usable, 61 list it broken
-    //       saying so, so the four position keys and "paused" sent beside them stay within the daemon's 65.
+    // GOAL: S15.720 -- at most 251 properties of a wallpaper's own: 251 are usable, 252 list it broken
+    //       saying so, so the four position keys and "paused" sent beside them stay within the daemon's 256.
     // GOAL: S15.223 -- "speed" is refused, naming its declared range, exactly when no playback speed
     //       (0.5, 1 or 2) lies inside that range; a range holding at least one is usable, however far
     //       it reaches past them; "Speed" is another key and is not restricted.
     // GOAL: S15.224 -- a "speed" that is not a float lists broken. ("mute" and "volume" are judged where
     //       the folder is read, knowing whether they are kept: soundPropertyRules.)
     // WHY-THIS-SHAPE: each refusal is paired with the usable case on the other side of its boundary
-    //       (64/65 characters, 60/61 properties; a range ending at 0.5 or starting at 2, inclusive, beside
+    //       (64/65 characters, 251/252 properties; a range ending at 0.5 or starting at 2, inclusive, beside
     //       ones just short of them, 0.4999 and 2.0001), so neither a
     //       validator that refuses too much nor one that refuses too little passes; each refusal's
     //       sentence is matched, so a refusal for some other reason is red.
@@ -637,8 +637,8 @@ void daemonPropertyRules() {
         {"S15.221", "a non-ASCII key", one("\xc3\xa9", flag), badKey},
         {"S15.221", "letters as a key", one("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", flag), nullptr},
         {"S15.221", "digits and _.- as a key", one("0123456789_.-", flag), nullptr},
-        {"S15.720", "60 properties", many(60), nullptr},
-        {"S15.720", "61 properties", many(61), "wallpaper.json has 61 properties; WallpaperX takes at most 60."},
+        {"S15.720", "251 properties", many(251), nullptr},
+        {"S15.720", "252 properties", many(252), "wallpaper.json has 252 properties; WallpaperX takes at most 251."},
         {"S15.223", "speed from 0.1 to 2", one("speed", spec(R"({"type": "float", "default": 1, "min": 0.1, "max": 2})")), nullptr},
         {"S15.223", "speed from -1 to 3", one("speed", spec(R"({"type": "float", "default": 1, "min": -1, "max": 3})")), nullptr},
         {"S15.223", "speed from 0.1 to 0.5", one("speed", spec(R"({"type": "float", "default": 0.5, "min": 0.1, "max": 0.5})")), nullptr},
@@ -677,11 +677,15 @@ void daemonPropertyRules() {
     // CONTROL: control_batch 2026-11-10, each alone, reverted. shared/property_rules.h isPropertyKey's `+ 1` no longer
     //       turns S15.225 red (only S15.221's row above): since S17-D the daemon judges keys by the same function, so a
     //       key rule changed there changes both sides at once and only the literal rows above can catch it.
-    //       shared/property_rules.h kMaxProperties made 64 -> red, "S15.720: 60 properties was refused".
-    //       shared/wallpaper_manifest.h's kMaxWallpaperProperties without its `- 1` for "paused" -> red, "S15.720: 61
-    //       properties was accepted"; Property::choices()'s `push_back(speed)` made `push_back(speed == 2.0 ? 1.5 :
-    //       speed)` -> red, "S15.225: speed from 0.1 to 2: the app lists it usable, the daemon would refuse it" (these two
-    //       not re-run since S17-D).
+    //       At the 256 limit, re-run 2026-11-12 (T28b), control_batch, --phase '^daemonPropertyRules$', each alone,
+    //       reverted: shared/property_rules.h kMaxProperties made 255 -> red, "S15.720: 251 properties was refused";
+    //       shared/wallpaper_manifest.h's kMaxWallpaperProperties without its `- 1` for "paused" -> red, "S15.720: 252
+    //       properties was accepted" and "S15.225: 252 properties: the app lists it usable, the daemon would refuse
+    //       it"; shared/wallpaper_manifest.cpp's `properties->size() > kMaxWallpaperProperties` made `>=` -> red,
+    //       "S15.720: 251 properties was refused" and "S15.225: 251 properties: the app lists it broken, the daemon
+    //       would accept it". Property::choices()'s `push_back(speed)` made
+    //       `push_back(speed == 2.0 ? 1.5 : speed)` -> red, "S15.225: speed from 0.1 to 2: the app lists it usable, the
+    //       daemon would refuse it" (not re-run since S17-D).
     //       Both sides read kPlaybackSpeeds from shared/playback_speed.h.
     // COVERAGE-ASSERT: the row count, the 30 printable ASCII characters outside the rule among them.
     int checked = 0;
@@ -1879,7 +1883,7 @@ void soundProperties(const QString& root) {
     still["file"] = "assets/video.mp4";
     OrderedJson full = planManifest();
     full["properties"] = OrderedJson::object();
-    for (int i = 0; i < 60; ++i) {
+    for (int i = 0; i < 251; ++i) {
         full["properties"]["k" + std::to_string(i)] = OrderedJson::parse(R"({"type": "bool", "default": true})");
     }
     if (!write("added", jsonBytes(undeclared), soundVideo()) || !write("declared", jsonBytes(declared), soundVideo()) ||
@@ -1898,7 +1902,7 @@ void soundProperties(const QString& root) {
     //       `volume` (float 0 to 1, default 1) after its declared properties when wallpaper.json declares
     //       neither; declared ones keep their own default, range and label, and nothing is added twice.
     //       A silent video, and a still, list neither, a declared one included, and keep every other
-    //       property. With wallpaper.json at the 60-property cap (S15.720) nothing is added.
+    //       property. With wallpaper.json at the 251-property cap (S15.720) nothing is added.
     // WHY-THIS-SHAPE: the same declared manifest read over a video with sound, a silent video and as a
     //       still, so only the probe and the type decide; the cap case has no sound key of its own.
     // CONTROL: control_batch 2026-11-10, each alone, reverted:app/library/wpx_package.cpp readFolderAt's audioOf
@@ -1906,9 +1910,9 @@ void soundProperties(const QString& root) {
     //       shared/wallpaper_manifest.cpp: settleSound's `audio == AudioStreams::Absent` strip made `false` -> "... a
     //       silent video reads speed,mute,tint,volume ..."; settleSoundFor()'s `type == "video"` test made `true`, so
     //       a still is probed (re-run there 2026-11-10) -> "FAIL: S15.473: declaring both, a silent video reads
-    //       speed,tint and a still speed,mute,tint,volume"; the cap term
-    //       dropped from `declared` -> "... at the property cap reads 62 properties". "mute added whether declared or
-    //       not" was not re-run at the new site.
+    //       speed,tint and a still speed,mute,tint,volume". At the 251 cap, re-run 2026-11-12 (T28b), control_batch,
+    //       --phase '^soundProperties$', reverted: the cap term dropped from settleSound's `declared` -> "... at the
+    //       property cap reads 253 properties". "mute added whether declared or not" was not re-run at the new site.
     const Wallpaper added = at("added");
     const WallpaperProperty* mute = find(added, "mute");
     const WallpaperProperty* volume = find(added, "volume");
@@ -1930,7 +1934,7 @@ void soundProperties(const QString& root) {
                keysOf(stillRead.properties) == u"speed,tint",
            QStringLiteral("S15.473: declaring both, a silent video reads %1 and a still %2").arg(keysOf(silent.properties), keysOf(stillRead.properties)));
     const Wallpaper fullRead = at("full");
-    expect(fullRead.usable() && fullRead.properties.size() == 60 && find(fullRead, "mute") == nullptr,
+    expect(fullRead.usable() && fullRead.properties.size() == 251 && find(fullRead, "mute") == nullptr,
            QStringLiteral("S15.473: a video with sound at the property cap reads %1 properties (usable %2)")
                .arg(fullRead.properties.size()).arg(fullRead.usable()));
 }

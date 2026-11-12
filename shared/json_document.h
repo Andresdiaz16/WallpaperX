@@ -2,7 +2,7 @@
 
 #pragma once
 
-// For the readers in shared/ only: it brings in nlohmann, which their public headers do not.
+// For implementation files only: it brings in nlohmann, which the readers' public headers do not.
 
 #include <nlohmann/json.hpp>
 
@@ -16,7 +16,12 @@ namespace wallpaperx {
 // copying a value recurses once per level, so a deeper document is refused before it is parsed.
 inline constexpr int kMaxJsonDepth = 64;
 
-// `json` parsed, any value at its top. The error is a sentence starting with `fileName`.
-std::expected<nlohmann::ordered_json, std::string> parseJsonDocument(std::string_view json, std::string_view fileName);
+enum class JsonComments { Refused, Allowed };
+
+// `json` parsed, any value at its top. The error is a sentence starting with `fileName`. Allowed
+// comments are `/* */` and `//` up to a newline, carriage return or NUL, as nlohmann ends them; Wallpaper
+// Engine's built-in files carry them.
+std::expected<nlohmann::ordered_json, std::string> parseJsonDocument(std::string_view json, std::string_view fileName,
+                                                                     JsonComments comments = JsonComments::Refused);
 
 } // namespace wallpaperx

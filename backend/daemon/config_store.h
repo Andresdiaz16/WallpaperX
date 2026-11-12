@@ -172,8 +172,9 @@ public:
     static constexpr int kSchemaVersion = 1;
 
     // The largest config this daemon will read. Public so anything reasoning about a config
-    // file's bytes shares the bound rather than keeping a second copy that can drift.
-    static constexpr std::uintmax_t kMaxBytes = 1u << 20;
+    // file's bytes shares the bound rather than keeping a second copy that can drift. Above what
+    // 32 monitors save with every row at its limits (PLAN.md, Stage 2b bounds).
+    static constexpr std::uintmax_t kMaxBytes = 2u << 20;
 
     // An empty path disables persistence, silently. Callers opt in explicitly so a test
     // that says nothing about config cannot touch the developer's own.

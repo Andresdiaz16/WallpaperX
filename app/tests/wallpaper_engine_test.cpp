@@ -224,7 +224,12 @@ void projectFile() {
         {R"({"type":"video","file":"a.mp4","general":5})", "\"general\" that is not an object"},
         {R"({"type":"video","file":"a.mp4","general":{"properties":[]}})", "settings that are not an object"},
         {R"({"type":"video","file":"a.mp4","general":{"properties":{"c":{"type":"color","value":"1 2"}}}})", "three numbers"},
-        {R"({"type":"video","file":"a.mp4","general":{"properties":{"c":{"type":"color","value":"1  2 3"}}}})", "three numbers"},
+        {R"({"type":"video","file":"a.mp4","general":{"properties":{"c":{"type":"color","value":"1 2 3 4"}}}})", "three numbers"},
+        {R"({"type":"video","file":"a.mp4","general":{"properties":{"c":{"type":"color","value":""}}}})", "three numbers"},
+        {R"({"type":"video","file":"a.mp4","general":{"properties":{"c":{"type":"color","value":" \t "}}}})", "three numbers"},
+        {R"({"type":"video","file":"a.mp4","general":{"properties":{"c":{"type":"color","value":"1-2-3"}}}})", "three numbers"},
+        {R"({"type":"video","file":"a.mp4","general":{"properties":{"c":{"type":"color","value":"1 x 3"}}}})", "three numbers"},
+        {R"({"type":"video","file":"a.mp4","general":{"properties":{"c":{"type":"color","value":"1 inf 3"}}}})", "three numbers"},
         {R"({"type":"video","file":"a.mp4","general":{"properties":{"s":{"type":"slider","value":1,"min":0}}}})", "numeric value, min and max"},
         {R"({"type":"video","file":"a.mp4","general":{"properties":{"m":{"type":"combo","value":"1","options":[{"label":"a","value":1}]}}}})", "an option that is not"},
         {R"({"type":"video","file":"a.mp4","general":{"properties":{"b":{"type":"bool","value":1}}}})", "true or false"},
@@ -255,6 +260,35 @@ void projectFile() {
                                           .arg(read->settings.size())
                                           .arg(QString::fromStdString(read->settingProblems.empty() ? std::string() : read->settingProblems[0]))));
     }
+
+    // GOAL: P4.82, P4.86 (project.json colours) -- any run of spaces or tabs between a colour's numbers or at
+    //       either end reads as the same three numbers; two or four numbers, empty or blank text, a non-number,
+    //       an infinity and numbers with no blank between them ("1-2-3") are left out (the `dropped` rows above).
+    // WHY-THIS-SHAPE: all three values are compared, so a reader that loses a tab-led number or splits a run
+    //       wrongly is red, not only one that refuses; "1 2" and "1 2 3 4" are both rows so N-1 and N+1 are
+    //       judged by the same sentence. "1-2-3" is three finite numbers if a sign may end a token.
+    // CONTROL: shared/we_numbers.h, control_batch 2026-11-12 (T28b), each alone, reverted: numberList()'s blank
+    //       made `' '` only -> red, "P4.82: the colour " 1\t 2  3 " was not read as 1 2 3"; numberArray()
+    //       asking numberList for N + 1 and taking `size() < N` as short -> red, "... "1 2 3 4" ... was not left out";
+    //       numberArray()'s `!= N` made `+ 1 < N`, copying what there is -> red, "... "1 2" ... was not left out";
+    //       the no-blank-after-a-number test deleted -> red, "... "1-2-3" ... was not left out"; the isfinite() test
+    //       deleted -> red, "... "1 inf 3" ... was not left out".
+    // COVERAGE-ASSERT: the number of colours read is asserted.
+    const std::pair<const char*, we::Setting::Rgb> lenient[] = {
+        {R"( 1\t 2  3 )", {1, 2, 3}},
+        {R"(1  2 3)", {1, 2, 3}},
+        {R"(\t0.5\t0.25\t1\t)", {0.5, 0.25, 1}},
+    };
+    int colours = 0;
+    for (const auto& [text, want] : lenient) {
+        const auto read = we::parseProject(std::string(R"({"type":"video","file":"a.mp4","general":{"properties":{"c":{"type":"color","value":")") + text +
+                                           R"("}}}})");
+        const auto* rgb = read && read->settings.size() == 1 ? std::get_if<we::Setting::Rgb>(&read->settings[0].value) : nullptr;
+        expect(rgb && *rgb == want, QStringLiteral("P4.82: the colour \"%1\" was not read as %2 %3 %4")
+                                        .arg(QString::fromLatin1(text)).arg(want[0]).arg(want[1]).arg(want[2]));
+        ++colours;
+    }
+    expect(colours == int(std::size(lenient)), QStringLiteral("P4.82: %1 colours were read, not %2").arg(colours).arg(std::size(lenient)));
 
     // GOAL: P4.21 -- an empty or null preview is no preview, not a refusal.
     // CONTROL: shared/we_project.cpp, 2026-11-11, control_batch, each alone, reverted: parseProject()'s

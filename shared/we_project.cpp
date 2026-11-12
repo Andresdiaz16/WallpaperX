@@ -5,9 +5,9 @@
 #include "ascii_case.h"
 #include "json_document.h"
 #include "wallpaper_manifest.h"
+#include "we_numbers.h"
 
 #include <algorithm>
-#include <charconv>
 #include <cmath>
 #include <format>
 #include <limits>
@@ -37,20 +37,9 @@ long long wholeNumber(const Json& number) {
     return number.get<long long>();
 }
 
-// "r g b", each a finite number, separated by single spaces.
+// "r g b".
 std::optional<Setting::Rgb> parseRgb(std::string_view text) {
-    Setting::Rgb rgb{};
-    std::size_t at = 0;
-    for (std::size_t i = 0; i < rgb.size(); ++i) {
-        if (i > 0) {
-            if (at >= text.size() || text[at] != ' ') return std::nullopt;
-            ++at;
-        }
-        const auto [end, error] = std::from_chars(text.data() + at, text.data() + text.size(), rgb[i]);
-        if (error != std::errc() || !std::isfinite(rgb[i])) return std::nullopt;
-        at = std::size_t(end - text.data());
-    }
-    return at == text.size() ? std::optional(rgb) : std::nullopt;
+    return numberArray<std::tuple_size_v<Setting::Rgb>>(text);
 }
 
 std::unexpected<std::string> refuse(std::string_view what) {

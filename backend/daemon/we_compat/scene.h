@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#pragma once
+
+// A Wallpaper Engine scene as a description to draw from (docs/phase4/spec_scene_json.md): its
+// scene.json, and the model and material files its image layers name, read through SceneFiles.
+// Nothing is resolved here: a value bound to a setting or keyframe-animated stays so, scripts are
+// kept as text, and textures and shaders as the names the files give. The files are untrusted:
+// every count and size is bounded, and a malformed file refuses the scene with a reason.
+
+#include "scene_files.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <map>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <variant>
+#include <vector>
+
+namespace wallpaperx::we {
+
+// Far above any real scene (the bases are in PLAN.md).
+inline constexpr std::size_t kMaxSceneFileBytes = 8u << 20;
+// One model or material file.
+inline constexpr std::size_t kMaxScenePartBytes = 1u << 20;
+// Every file one scene reads, together.
+inline constexpr std::size_t kMaxSceneReadBytes = 32u << 20;
+inline constexpr std::size_t kMaxSceneObjects = 4096;
+inline constexpr std::size_t kMaxLayerEffects = 256;
+// Files one sound object lists; the most any real one lists is 2.
+inline constexpr std::size_t kMaxSoundFiles = 256;
+inline constexpr std::size_t kMaxMaterialPasses = 16;
+inline constexpr std::size_t kMaxPassTextures = 16;
+// Combos, and shader constants, of one pass.
+inline constexpr std::size_t kMaxPassValues = 256;
+// Per animation channel.
+inline constexpr std::size_t kMaxKeyframes = 4096;
+
+using Vec2 = std::array<double, 2>;
+using Vec3 = std::array<double, 3>;
+// A shader constant: one to four numbers, as many as the shader's uniform takes.
+using Constant = std::vector<double>;
+
+struct Binding {
+    // A project.json setting by name. It may name none the item has; the field's value then stands.
+    std::string setting;
+    // A combo's: the field is true exactly when the setting's value is this text, else false.
+    std::optional<std::string> condition;
+};
+
+struct Keyframe {
+    // A Bezier-style tangent: x in frames, y in the value's units.
+    struct Handle {
+        bool enabled = false;
+        double x = 0;
+        double y = 0;
+    };
+    double frame = 0;
+    double value = 0;
+    Handle front;
+    Handle back;
+};
+
+struct Animation {
+    enum class Mode { Loop, Single };
+    // One per component, c0 first. Each is in rising frame order, equal frames allowed (a falling one
+    // refuses the scene). Frames may lie outside [0, length], as in a real item, so a reader clamps.
+    std::vector<std::vector<Keyframe>> channels;
+    double fps = 0;
+    // In frames.
+    double length = 0;
+    Mode mode = Mode::Loop;
+    bool wrapLoop = false;
+    bool startPaused = false;
+    // The keyframes add to the field's value rather than replace it.
+    bool relative = false;
+    std::string name;
+};
+
+struct Fixed {};
+// Both written on one value; which wins is the drawing's rule, not decided here.
+struct BoundAndAnimated {
+    Binding binding;
+    Animation animation;
+};
+using Source = std::variant<Fixed, Binding, Animation, BoundAndAnimated>;
+
+// A field written in another's place as its value.
+struct FieldLayer {
+    Source source;
+    std::string script;
+};
+
+// A value the format lets be fixed, bound to a setting, keyframe-animated or both, and in any of those
+// cases recomputed by a script.
+template <class T> struct Field {
+    // As written: the value when fixed, what a bound one takes without its setting, an animated one's
+    // value at rest. With layers `within`, the innermost one's.
+    T value{};
+    Source source;
+    // SceneScript (JavaScript) source; empty for none. Not run before stage 5.
+    std::string script;
+    // The fields written as this one's value, each inside the one before; empty for a plain value.
+    std::vector<FieldLayer> within;
+};
+
+enum class Alignment { Center, Left, Right, Top, Bottom, TopLeft, TopRight, BottomLeft, BottomRight };
+enum class Blending { Normal, Translucent, Additive };
+
+// Per sampler slot, g_Texture0 first: a texture name (textureFile()), or nothing for the shader's own
+// default.
+using TextureSlots = std::vector<std::optional<std::string>>;
+
+// A picture the user or the system supplies for a slot: a "scenetexture" setting by name, or a system
+// one such as "$mediaThumbnail".
+struct SettingTexture {
+    std::string setting;
+};
+struct SystemTexture {
+    std::string name;
+};
+using UserTexture = std::variant<std::monostate, SettingTexture, SystemTexture>;
+
+struct MaterialPass {
+    std::string shader;
+    Blending blending = Blending::Normal;
+    TextureSlots textures;
+    std::vector<UserTexture> userTextures;
+    // Compile switches as written; the shaders test the upper-case names.
+    std::map<std::string, std::int64_t> combos;
+    // Shader parameters by the material name in the uniform's annotation.
+    std::map<std::string, Field<Constant>> constants;
+};
+
+struct Material {
+    std::vector<MaterialPass> passes;
+};
+
+struct Model {
+    // Its key in Scene::materials.
+    std::string material;
+    bool autosize = false;
+    bool noPadding = false;
+    // The built-in helper layers' kinds (spec_assets.md 4.6).
+    bool passthrough = false;
+    bool fullscreen = false;
+    bool projectLayer = false;
+    bool solidLayer = false;
+    std::optional<Vec2> cropOffset;
+    // Width and height, where the file gives them.
+    std::optional<Vec2> size;
+    // A .mdl mesh replacing the plain quad; empty for none. Not drawn before stage 5.
+    std::string puppet;
+};
+
+// A layer's own overrides of its material's combos and textures.
+struct Instance {
+    std::map<std::string, std::int64_t> combos;
+    TextureSlots textures;
+};
+
+struct ImageObject {
+    // Its key in Scene::models.
+    std::string model;
+    // Nothing: sized by its model or its picture.
+    std::optional<Field<Vec2>> size;
+    Field<double> alpha{1.0};
+    Field<Vec3> color{{1.0, 1.0, 1.0}};
+    Field<double> brightness{1.0};
+    // colorBlendMode: the shaders' BLENDMODE.
+    std::int64_t blendMode = 0;
+    bool copyBackground = false;
+    Alignment alignment = Alignment::Center;
+    bool perspective = false;
+    std::optional<Instance> instance;
+    // Effect files in order. Not drawn before stage 3.
+    std::vector<std::string> effects;
+};
+
+// The kinds below are recognised and kept, with the file each names, but not drawn in stage 2.
+struct ParticleObject {
+    std::string file;
+};
+struct TextObject {
+    std::string font;
+};
+struct SoundObject {
+    std::vector<std::string> files;
+};
+// A 3D model object; none of the user's scenes has one.
+struct MeshObject {
+    std::string file;
+};
+// No content of its own: a parent for the transforms of others.
+struct GroupObject {};
+// No content key, but a member no group carries, so of a kind this reader does not know. Its
+// transform is still read, as it may be a parent.
+struct UnknownObject {
+    // The first such member's name, sanitised for a log (sanitizeForLog, unquoted, 256 bytes).
+    std::string member;
+};
+
+struct SceneObject {
+    std::int64_t id = 0;
+    std::string name;
+    // Another object's id, whose transform this one's composes with; never a cycle.
+    std::optional<std::int64_t> parent;
+    // Canvas units, x right and y up from the bottom left.
+    Field<Vec3> origin;
+    Field<Vec3> scale{{1.0, 1.0, 1.0}};
+    // Radians about x, y and z.
+    Field<Vec3> angles;
+    Field<bool> visible{true};
+    Vec2 parallaxDepth{1.0, 1.0};
+    std::variant<ImageObject, ParticleObject, TextObject, SoundObject, MeshObject, GroupObject, UnknownObject> content;
+};
+
+// "image", "particle", "text", "sound", "model", "group" or "unknown".
+std::string_view kindName(const SceneObject& object);
+
+struct Scene {
+    struct Canvas {
+        std::int64_t width = 0;
+        std::int64_t height = 0;
+    };
+    struct Camera {
+        Vec3 center{};
+        Vec3 eye{0.0, 0.0, 1.0};
+        Vec3 up{0.0, 1.0, 0.0};
+    };
+
+    // Nothing for a scene sized by its picture (orthogonalprojection {auto: true}).
+    std::optional<Canvas> canvas;
+    Camera camera;
+    Field<Vec3> clearColor;
+    bool clearEnabled = true;
+    // Back to front.
+    std::vector<SceneObject> objects;
+    // By file name: every model an image layer names, and every material a model names.
+    std::map<std::string, Model> models;
+    std::map<std::string, Material> materials;
+};
+
+// `sceneFile` is project.json's "file"; it must be in the package. Errors are sentences naming the
+// file at fault.
+std::expected<Scene, std::string> readScene(const SceneFiles& files, std::string_view sceneFile);
+
+// What the description holds that stage 2 does not draw, derived from it.
+struct NotDrawn {
+    enum class Kind { Particles, Text, Sound, Mesh, Effect, Script, Puppet, Unknown };
+    Kind kind = Kind::Particles;
+    // The object's id; nothing for the scene's own settings.
+    std::optional<std::int64_t> object;
+    // The file; for a script the field it drives; for an unknown kind its UnknownObject::member.
+    std::string what;
+};
+std::vector<NotDrawn> notDrawn(const Scene& scene);
+std::string_view kindName(NotDrawn::Kind kind);
+
+} // namespace wallpaperx::we

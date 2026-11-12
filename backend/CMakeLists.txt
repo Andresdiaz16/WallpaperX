@@ -146,14 +146,22 @@ target_include_directories(wallpaperx-daemon-lib PUBLIC
     ${HTTPLIB_INCLUDE_DIR}
 )
 
-# Wallpaper Engine scene packages and textures (docs/phase4): bytes in, CPU-side descriptions out.
-# Its own library with no Vulkan and no bus, so its tests run anywhere.
+# Wallpaper Engine scene packages, textures and scene descriptions (docs/phase4): bytes in, CPU-side
+# descriptions out. Its own library with no Vulkan and no bus, so its tests run anywhere. shared/'s
+# JSON reader and folder-confined opener come with it.
 pkg_check_modules(LZ4 REQUIRED IMPORTED_TARGET liblz4)
-add_library(wallpaperx-we-compat STATIC daemon/we_compat/package.cpp daemon/we_compat/texture.cpp)
+add_library(wallpaperx-we-compat STATIC
+    daemon/we_compat/package.cpp
+    daemon/we_compat/scene.cpp
+    daemon/we_compat/scene_files.cpp
+    daemon/we_compat/texture.cpp
+    ../shared/json_document.cpp
+    ../shared/wallpaper_manifest.cpp
+)
 target_include_directories(wallpaperx-we-compat
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../shared
     PRIVATE ${STB_INCLUDE_DIR})
-target_link_libraries(wallpaperx-we-compat PRIVATE PkgConfig::LZ4)
+target_link_libraries(wallpaperx-we-compat PRIVATE PkgConfig::LZ4 nlohmann_json::nlohmann_json)
 
 # Threads::Threads for the render worker. Current glibc folds pthread into libc so this
 # links either way here, but relying on that makes the build silently platform-specific.
@@ -1491,6 +1499,17 @@ wallpaperx_add_test(NAME we_compat COMMAND $<TARGET_FILE:wallpaperx-we-compat-te
 set_tests_properties(we_compat PROPERTIES LABELS "novulkan")
 wallpaperx_add_test(NAME we_compat_real_items COMMAND $<TARGET_FILE:wallpaperx-we-compat-test> real-items)
 set_tests_properties(we_compat_real_items PROPERTIES LABELS "novulkan" SKIP_RETURN_CODE 77
+                     ENVIRONMENT "WALLPAPERX_TEST_STEAMAPPS=${WALLPAPERX_TEST_STEAMAPPS}")
+# The scene file lookup and scene reader, the same way: synthetic packages and assets folders, then the
+# user's items under WALLPAPERX_TEST_STEAMAPPS in an entry of its own that skips without them.
+add_executable(wallpaperx-we-scene-test tests/we_scene_test.cpp)
+target_link_libraries(wallpaperx-we-scene-test PRIVATE wallpaperx-we-compat nlohmann_json::nlohmann_json)
+target_include_directories(wallpaperx-we-scene-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+set_target_properties(wallpaperx-we-scene-test PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+wallpaperx_add_test(NAME we_scene COMMAND $<TARGET_FILE:wallpaperx-we-scene-test>)
+set_tests_properties(we_scene PROPERTIES LABELS "novulkan")
+wallpaperx_add_test(NAME we_scene_real_items COMMAND $<TARGET_FILE:wallpaperx-we-scene-test> real-items)
+set_tests_properties(we_scene_real_items PROPERTIES LABELS "novulkan" SKIP_RETURN_CODE 77
                      ENVIRONMENT "WALLPAPERX_TEST_STEAMAPPS=${WALLPAPERX_TEST_STEAMAPPS}")
 
 wallpaperx_add_test(NAME processor_check COMMAND $<TARGET_FILE:wallpaperx-processor-check-test>)

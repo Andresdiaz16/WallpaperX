@@ -10176,28 +10176,66 @@ void runCompactSaveChecks() {
     //       whole, though indented it would be over the limit a start refuses.
     // WHY-THIS-SHAPE: the indented size is asserted over the limit, so this cannot pass on a config
     //       small enough that the writer's layout never mattered.
-    // CONTROL: backend/daemon/config_store.cpp, control_batch, re-run 2026-10-17: serialise()'s `root.dump()`
-    //       made `root.dump(2)` -> red, "FAIL: a config of 1800 rows is saved and read back whole".
-    const PersistedConfig fits = propertyRows(1800);
+    // CONTROL: backend/daemon/config_store.cpp, control_batch, re-run 2026-11-12 (T28b) at the 2 MiB cap: serialise()'s
+    //       `root.dump()` made `root.dump(2)` -> red, "FAIL: a config of 3600 rows is saved and read back whole".
+    const PersistedConfig fits = propertyRows(3600);
     const SaveResult saved = store.save(fits);
     const LoadResult loaded = store.load();
     const std::string text = readFile(file);
     const bool whole = saved.error.empty() && loaded.error.empty() && loaded.entries.size() == fits.monitors.size() &&
                        !loaded.entries.empty() && loaded.entries.back().propertiesJson == fits.monitors.back().propertiesJson;
-    check(whole, "a config of 1800 rows is saved and read back whole");
+    check(whole, "a config of 3600 rows is saved and read back whole");
     if (!whole) std::fprintf(stderr, "  save '%s', load '%s', %zu bytes, %zu rows\n", saved.error.c_str(), loaded.error.c_str(), text.size(), loaded.entries.size());
     const nlohmann::json parsed = nlohmann::json::parse(text, nullptr, false);
     check(!parsed.is_discarded() && parsed.dump(2).size() > ConfigStore::kMaxBytes && text.size() <= ConfigStore::kMaxBytes,
-          "the 1800-row config is under the limit only because it is written compactly");
+          "the 3600-row config is under the limit only because it is written compactly");
 
     // GOAL: S15.650 -- a save whose compact text is still over the limit is refused with a reason,
     //       and the file on disk is left as it was.
-    // CONTROL: backend/daemon/config_store.cpp, control_batch, re-run 2026-10-17: save()'s `if (text.size() >
-    //       kMaxBytes)` made `if (false)` -> red, "FAIL: a save over the limit is refused and the file kept".
-    const SaveResult over = store.save(propertyRows(2400));
+    // CONTROL: backend/daemon/config_store.cpp, control_batch, re-run 2026-11-12 (T28b) at the 2 MiB cap: save()'s
+    //       `if (text.size() > kMaxBytes)` made `if (false)` -> red, "FAIL: a save over the limit is refused and the file kept".
+    const SaveResult over = store.save(propertyRows(4800));
     const bool refused = !over.error.empty() && readFile(file) == text;
     check(refused, "a save over the limit is refused and the file kept");
     if (!refused) std::fprintf(stderr, "  save error '%s', file now %zu bytes\n", over.error.c_str(), readFile(file).size());
+
+    // GOAL: P4.76 -- 32 monitors with every row at its limits (a 4,095-byte path of control bytes, each
+    //       written as six, a 256-byte name of them, 256 properties of 64-byte keys and 24-character
+    //       numbers) save and load whole under the config cap.
+    // WHY-THIS-SHAPE: the file is asserted over 1 MiB, so this is graded against the raised cap and cannot
+    //       pass on rows too small to need it; control bytes are the longest a path or name can be written.
+    // CONTROL: backend/daemon/config_store.h kMaxBytes `2u << 20` made `1u << 20`, control_batch 2026-11-12
+    //       (T28b), reverted -> red, "FAIL: 32 monitors at every limit save and load whole under the cap" (beside
+    //       the two 3600-row lines, which are sized for 2 MiB too).
+    {
+        std::string properties = "{";
+        for (std::size_t k = 0; k < wallpaperx::kMaxProperties; ++k) {
+            std::string key = "k" + std::to_string(k);
+            key.resize(wallpaperx::kMaxPropertyKeyBytes, 'x');
+            properties += (k == 0 ? "\"" : ",\"") + key + "\":-1.2345678901234567e-300";
+        }
+        properties += "}";
+        PersistedConfig limits;
+        for (int i = 0; i < 32; ++i) {
+            PersistedWallpaper row{i, "video", "/" + std::string(4094, '\x01')};
+            row.output = std::string(wallpaperx::kMaxOutputNameBytes, '\x01');
+            row.propertiesJson = properties;
+            limits.monitors.push_back(std::move(row));
+        }
+        const SaveResult limitSave = store.save(limits);
+        const LoadResult limitLoad = store.load();
+        const std::string limitText = readFile(file);
+        const bool atLimits = limitSave.error.empty() && limitLoad.error.empty() && limitLoad.entries.size() == 32 &&
+                              limitLoad.entries.back().path == limits.monitors.back().path &&
+                              limitLoad.entries.back().output == limits.monitors.back().output &&
+                              nlohmann::json::parse(limitLoad.entries.back().propertiesJson, nullptr, false).size() == 256 &&
+                              limitText.size() > (1u << 20) && limitText.size() <= ConfigStore::kMaxBytes;
+        check(atLimits, "32 monitors at every limit save and load whole under the cap");
+        if (!atLimits) {
+            std::fprintf(stderr, "  save '%s', load '%s', %zu bytes, %zu rows\n", limitSave.error.c_str(),
+                         limitLoad.error.c_str(), limitText.size(), limitLoad.entries.size());
+        }
+    }
 
     // A file of `rows` rows, each carrying 60 numbers written as "1e9", which a save writes back as
     // "1000000000.0": four bytes on disk, thirteen saved.
@@ -10217,12 +10255,11 @@ void runCompactSaveChecks() {
     // WHY-THIS-SHAPE: both sizes are asserted first -- on disk under, saved over -- so the refusal cannot
     //       be the on-disk gate's; a file that grows but stays under is then loaded and saved, so the
     //       refusal is about growth past the limit and not about short number forms.
-    // CONTROL: backend/daemon/config_store.cpp, control_batch 2026-10-17: load()'s `if (saved > kMaxBytes)`
-    //       made `if (false)` -> red, "FAIL: a file whose saved form is over the limit is refused at load
-    //       and marked safe to copy aside". The second check is red under serialise()'s `root.dump(2)`
-    //       (S15.650's control below). Reverted.
+    // CONTROL: backend/daemon/config_store.cpp, control_batch, re-run 2026-11-12 (T28b) at the 2 MiB cap: load()'s
+    //       `if (saved > kMaxBytes)` made `if (false)` -> red, "FAIL: a file whose saved form is over the limit is
+    //       refused at load and marked safe to copy aside". Reverted.
     {
-        const std::string grows = shortNumbers(2600);
+        const std::string grows = shortNumbers(5200);
         const nlohmann::json parsed = nlohmann::json::parse(grows, nullptr, false);
         const bool staged = !parsed.is_discarded() && grows.size() <= ConfigStore::kMaxBytes &&
                             parsed.dump().size() > ConfigStore::kMaxBytes && writeFile(file, grows);
@@ -10321,15 +10358,17 @@ void runCoalescedSaveChecks() {
 }
 
 void runAppliedKeysFirstChecks() {
-    // GOAL: S15.653 -- under the 64-property cap, speed, mute and volume are kept whatever the other
+    // GOAL: S15.653 -- under the 256-property cap, speed, mute and volume are kept whatever the other
     //       keys are called, and the cap drops other keys instead.
-    // WHY-THIS-SHAPE: the hundred other keys all sort before "mute", so a cap applied in key order
+    // WHY-THIS-SHAPE: the three hundred other keys all sort before "mute", so a cap applied in key order
     //       fills up before reaching any of the three.
-    // CONTROL: backend/daemon/wallpaper_properties.cpp, control_batch: usableProperties()' first loop
-    //       over kAppliedKeys deleted and the second's `if` made unconditional -> red, "FAIL: under the
-    //       property cap, speed, mute and volume are kept".
+    // CONTROL: backend/daemon/wallpaper_properties.cpp, control_batch, re-run 2026-11-12 (T28b) with 300 keys
+    //       against 256: usableProperties()' first loop over kAppliedKeys deleted and the second's `if` made
+    //       unconditional (the cap applied in key order) -> red, "FAIL: under the
+    //       property cap, speed, mute and volume are kept"; its `usable.size() < kMaxProperties` made
+    //       `<=` -> red, the same line.
     wallpaperx::WallpaperProperties properties;
-    for (int i = 0; i < 100; ++i) properties["a" + std::to_string(100 + i)] = true;
+    for (int i = 0; i < 300; ++i) properties["a" + std::to_string(100 + i)] = true;
     properties["speed"] = 2.0;
     properties["mute"] = true;
     properties["volume"] = 0.5;
@@ -10338,7 +10377,7 @@ void runAppliedKeysFirstChecks() {
     int snapped = 0;
     const wallpaperx::WallpaperProperties usable = wallpaperx::usableProperties(properties, dropped, clamped, snapped);
     const bool kept = usable.size() == wallpaperx::kMaxProperties && usable.count("speed") == 1 && usable.count("mute") == 1 &&
-                      usable.count("volume") == 1 && dropped == 103 - static_cast<int>(wallpaperx::kMaxProperties);
+                      usable.count("volume") == 1 && dropped == 303 - static_cast<int>(wallpaperx::kMaxProperties);
     check(kept, "under the property cap, speed, mute and volume are kept");
     if (!kept) std::fprintf(stderr, "  %zu kept, %d dropped, speed %zu mute %zu volume %zu\n", usable.size(), dropped,
                             usable.count("speed"), usable.count("mute"), usable.count("volume"));

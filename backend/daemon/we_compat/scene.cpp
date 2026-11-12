@@ -1,0 +1,770 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include "scene.h"
+
+#include "json_document.h"
+#include "we_numbers.h"
+#include "daemon/log_escape.h"
+
+#include <algorithm>
+#include <cmath>
+#include <format>
+#include <limits>
+#include <tuple>
+#include <unordered_map>
+#include <utility>
+
+namespace wallpaperx::we {
+
+namespace {
+
+using Json = nlohmann::ordered_json;
+
+// A value reader says what is wrong as a predicate ("is not a number"); each caller puts in front of
+// it what was being read ("alpha", "object 12: "), and readScene() the file and the full stop. A
+// refusal that is already a sentence -- a file not found, or not JSON -- travels as Sentence.
+struct Sentence {
+    std::string text;
+};
+template <class T> using Read = std::expected<T, std::string>;
+template <class T> using FileRead = std::expected<T, Sentence>;
+
+std::unexpected<std::string> fail(std::string what) { return std::unexpected(std::move(what)); }
+
+std::string shown(std::string_view text) { return sanitizeForLog(text, 256); }
+
+std::unexpected<Sentence> sentence(std::string_view file, std::string_view what)
+{
+    return std::unexpected(Sentence{std::format("{}: {}.", shown(file), what)});
+}
+
+std::optional<double> number(const Json& value)
+{
+    if (!value.is_number()) return std::nullopt;
+    const double out = value.get<double>();
+    return std::isfinite(out) ? std::optional(out) : std::nullopt;
+}
+
+std::optional<bool> boolean(const Json& value)
+{
+    return value.is_boolean() ? std::optional(value.get<bool>()) : std::nullopt;
+}
+
+template <std::size_t N> std::optional<std::array<double, N>> numbers(const Json& value)
+{
+    if (!value.is_string()) return std::nullopt;
+    return numberArray<N>(value.get_ref<const std::string&>());
+}
+
+std::optional<Constant> constant(const Json& value)
+{
+    if (const auto one = number(value)) return Constant{*one};
+    if (!value.is_string()) return std::nullopt;
+    auto read = numberList(value.get_ref<const std::string&>(), 4);
+    if (!read) return std::nullopt;
+    return std::move(*read);
+}
+
+std::optional<std::int64_t> whole(const Json& value)
+{
+    if (value.is_number_unsigned()) {
+        const auto out = value.get<std::uint64_t>();
+        if (out > std::uint64_t(std::numeric_limits<std::int64_t>::max())) return std::nullopt;
+        return std::int64_t(out);
+    }
+    return value.is_number_integer() ? std::optional(value.get<std::int64_t>()) : std::nullopt;
+}
+
+// The member `key` of `object`, or null when there is none.
+const Json& member(const Json& object, const char* key)
+{
+    static const Json kNull;
+    const auto it = object.find(key);
+    return it == object.end() ? kNull : *it;
+}
+
+// Value readers, each refusing with a predicate.
+
+// A name the scene's files give another file, a setting, a shader or a switch.
+Read<std::string> name(const Json& value)
+{
+    if (!value.is_string()) return fail("is not text");
+    const auto& text = value.get_ref<const std::string&>();
+    if (text.empty()) return fail("is empty");
+    if (text.size() > kMaxPackageNameBytes) return fail(std::format("is longer than {} bytes", kMaxPackageNameBytes));
+    return text;
+}
+
+Read<bool> flag(const Json& value)
+{
+    const auto read = boolean(value);
+    return read ? Read<bool>(*read) : fail("is not true or false");
+}
+
+Read<Vec2> vec2(const Json& value)
+{
+    const auto read = numbers<2>(value);
+    return read ? Read<Vec2>(*read) : fail("is not two numbers");
+}
+
+Read<Vec3> vec3(const Json& value)
+{
+    const auto read = numbers<3>(value);
+    return read ? Read<Vec3>(*read) : fail("is not three numbers");
+}
+
+// Reads `object`'s `key` into `into` when it is there and not null; else leaves `into` as it was.
+template <class T, class Reader> std::optional<std::string> readMember(const Json& object, const char* key, T& into, Reader reader)
+{
+    const Json& value = member(object, key);
+    if (value.is_null()) return std::nullopt;
+    auto read = reader(value);
+    if (!read) return std::format("{} {}", key, read.error());
+    into = std::move(*read);
+    return std::nullopt;
+}
+
+Read<Binding> readBinding(const Json& user)
+{
+    Binding binding;
+    auto setting = name(user.is_object() ? member(user, "name") : user);
+    if (!setting) return fail("names a setting that " + setting.error());
+    binding.setting = std::move(*setting);
+    if (!user.is_object()) return binding;
+    if (const Json& condition = member(user, "condition"); !condition.is_null()) {
+        if (!condition.is_string() || condition.get_ref<const std::string&>().size() > kMaxPackageNameBytes) {
+            return fail("has a setting condition that is not short text");
+        }
+        binding.condition = condition.get<std::string>();
+    }
+    return binding;
+}
+
+Read<Keyframe::Handle> handle(const Json& value)
+{
+    if (!value.is_object()) return fail("is not an object");
+    Keyframe::Handle out;
+    if (auto why = readMember(value, "enabled", out.enabled, flag)) return fail(std::move(*why));
+    const auto coordinate = [](const Json& v) {
+        const auto read = number(v);
+        return read ? Read<double>(*read) : fail("is not a number");
+    };
+    if (auto why = readMember(value, "x", out.x, coordinate)) return fail(std::move(*why));
+    if (auto why = readMember(value, "y", out.y, coordinate)) return fail(std::move(*why));
+    return out;
+}
+
+Read<Animation> readAnimation(const Json& animation)
+{
+    if (!animation.is_object()) return fail("has an animation that is not an object");
+    Animation out;
+    static constexpr const char* kChannels[] = {"c0", "c1", "c2", "c3"};
+    for (const char* key : kChannels) {
+        const Json& channel = member(animation, key);
+        if (channel.is_null()) break;
+        if (!channel.is_array()) return fail(std::format("has an animation channel {} that is not a list", key));
+        if (channel.size() > kMaxKeyframes) {
+            return fail(std::format("has an animation channel of {} keyframes, more than {}", channel.size(), kMaxKeyframes));
+        }
+        std::vector<Keyframe>& frames = out.channels.emplace_back();
+        for (const Json& written : channel) {
+            const auto at = written.is_object() ? number(member(written, "frame")) : std::nullopt;
+            const auto value = written.is_object() ? number(member(written, "value")) : std::nullopt;
+            if (!at || !value) return fail(std::format("has a keyframe in {} without a numeric frame and value", key));
+            if (!frames.empty() && *at < frames.back().frame) {
+                return fail(std::format("has keyframes in {} that are not in rising frame order", key));
+            }
+            Keyframe frame{*at, *value};
+            if (auto why = readMember(written, "front", frame.front, handle)) {
+                return fail(std::format("has a keyframe in {} whose {}", key, *why));
+            }
+            if (auto why = readMember(written, "back", frame.back, handle)) {
+                return fail(std::format("has a keyframe in {} whose {}", key, *why));
+            }
+            frames.push_back(frame);
+        }
+    }
+    if (out.channels.empty()) return fail("is animated without a channel c0");
+    for (std::size_t i = out.channels.size(); i < std::size(kChannels); ++i) {
+        if (!member(animation, kChannels[i]).is_null()) return fail("has animation channels with a gap between them");
+    }
+
+    const Json& options = member(animation, "options");
+    if (!options.is_object()) return fail("has an animation without options");
+    const auto fps = number(member(options, "fps"));
+    const auto length = number(member(options, "length"));
+    if (!fps || *fps <= 0) return fail("has an animation whose fps is not a positive number");
+    if (!length || *length < 0) return fail("has an animation whose length is not a number of frames");
+    out.fps = *fps;
+    out.length = *length;
+    const Json& mode = member(options, "mode");
+    if (mode == "loop") {
+        out.mode = Animation::Mode::Loop;
+    } else if (mode == "single") {
+        out.mode = Animation::Mode::Single;
+    } else {
+        return fail("has an animation whose mode is neither loop nor single");
+    }
+    for (const auto& [object, key, into] : {std::tuple{&options, "wraploop", &out.wrapLoop},
+                                            std::tuple{&options, "startpaused", &out.startPaused},
+                                            std::tuple{&animation, "relative", &out.relative}}) {
+        if (auto why = readMember(*object, key, *into, flag)) return fail("has an animation whose " + *why);
+    }
+    if (const Json& label = member(options, "name"); !label.is_null()) {
+        if (!label.is_string()) return fail("has an animation whose name is not text");
+        out.name = label.get<std::string>();
+    }
+    return out;
+}
+
+// The source and script of a field written as an object.
+Read<FieldLayer> readLayer(const Json& value)
+{
+    FieldLayer layer;
+    std::optional<Binding> binding;
+    if (const Json& user = member(value, "user"); !user.is_null()) {
+        auto read = readBinding(user);
+        if (!read) return fail(std::move(read.error()));
+        binding = std::move(*read);
+    }
+    if (const Json& animation = member(value, "animation"); !animation.is_null()) {
+        auto read = readAnimation(animation);
+        if (!read) return fail(std::move(read.error()));
+        if (binding) {
+            layer.source = BoundAndAnimated{std::move(*binding), std::move(*read)};
+        } else {
+            layer.source = std::move(*read);
+        }
+    } else if (binding) {
+        layer.source = std::move(*binding);
+    }
+    if (const Json& script = member(value, "script"); !script.is_null()) {
+        if (!script.is_string()) return fail("has a script that is not text");
+        layer.script = script.get<std::string>();
+    }
+    return layer;
+}
+
+// `value` as a field whose plain form `plain` reads, `type` saying what that form is. A field written
+// as another's value is read without recursing; the JSON depth limit bounds how many there are.
+template <class T, class Plain> Read<Field<T>> readField(const Json& value, Plain plain, std::string_view type)
+{
+    Field<T> field;
+    const Json* written = &value;
+    for (; written->is_object(); written = &member(*written, "value")) {
+        auto layer = readLayer(*written);
+        if (!layer) return fail(std::move(layer.error()));
+        if (written == &value) {
+            field.source = std::move(layer->source);
+            field.script = std::move(layer->script);
+        } else {
+            field.within.push_back(std::move(*layer));
+        }
+    }
+    auto read = plain(*written);
+    if (!read) {
+        return fail(written == &value ? std::format("is not {}", type) : std::format("has a value that is not {}", type));
+    }
+    field.value = std::move(*read);
+    return field;
+}
+
+Read<Field<double>> numberField(const Json& value) { return readField<double>(value, number, "a number"); }
+Read<Field<bool>> boolField(const Json& value) { return readField<bool>(value, boolean, "true or false"); }
+Read<Field<Vec2>> vec2Field(const Json& value) { return readField<Vec2>(value, numbers<2>, "two numbers"); }
+Read<Field<Vec3>> vec3Field(const Json& value) { return readField<Vec3>(value, numbers<3>, "three numbers"); }
+Read<Field<Constant>> constantField(const Json& value)
+{
+    return readField<Constant>(value, constant, "one to four numbers");
+}
+
+Read<std::map<std::string, std::int64_t>> readCombos(const Json& combos)
+{
+    if (!combos.is_object()) return fail("is not an object");
+    if (combos.size() > kMaxPassValues) return fail(std::format("holds {}, more than {}", combos.size(), kMaxPassValues));
+    std::map<std::string, std::int64_t> out;
+    for (const auto& [key, value] : combos.items()) {
+        const auto read = whole(value);
+        if (key.empty() || key.size() > kMaxPackageNameBytes || !read) {
+            return fail("holds one that is not a short name with a whole number");
+        }
+        out.insert_or_assign(key, *read);
+    }
+    return out;
+}
+
+Read<TextureSlots> readTextures(const Json& textures)
+{
+    if (!textures.is_array()) return fail("is not a list");
+    if (textures.size() > kMaxPassTextures) {
+        return fail(std::format("lists {} slots, more than {}", textures.size(), kMaxPassTextures));
+    }
+    TextureSlots out;
+    for (const Json& texture : textures) {
+        if (texture.is_null()) {
+            out.emplace_back();
+            continue;
+        }
+        auto read = name(texture);
+        if (!read) return fail("lists a texture that " + read.error());
+        out.emplace_back(std::move(*read));
+    }
+    return out;
+}
+
+Read<std::vector<UserTexture>> readUserTextures(const Json& textures)
+{
+    if (!textures.is_array()) return fail("is not a list");
+    if (textures.size() > kMaxPassTextures) {
+        return fail(std::format("lists {} slots, more than {}", textures.size(), kMaxPassTextures));
+    }
+    std::vector<UserTexture> out;
+    for (const Json& texture : textures) {
+        if (texture.is_null()) {
+            out.emplace_back();
+        } else if (texture.is_object()) {
+            auto system = name(member(texture, "name"));
+            if (!system) return fail("lists a system texture whose name " + system.error());
+            out.emplace_back(SystemTexture{std::move(*system)});
+        } else {
+            auto setting = name(texture);
+            if (!setting) return fail("lists a setting that " + setting.error());
+            out.emplace_back(SettingTexture{std::move(*setting)});
+        }
+    }
+    return out;
+}
+
+Read<Blending> blending(const Json& value)
+{
+    if (value == "normal") return Blending::Normal;
+    if (value == "translucent") return Blending::Translucent;
+    if (value == "additive") return Blending::Additive;
+    return fail("is not normal, translucent or additive");
+}
+
+Read<std::map<std::string, Field<Constant>>> readConstants(const Json& constants)
+{
+    if (!constants.is_object()) return fail("is not an object");
+    if (constants.size() > kMaxPassValues) {
+        return fail(std::format("holds {}, more than {}", constants.size(), kMaxPassValues));
+    }
+    std::map<std::string, Field<Constant>> out;
+    for (const auto& [key, value] : constants.items()) {
+        if (key.empty() || key.size() > kMaxPackageNameBytes) return fail("holds one without a short name");
+        auto field = constantField(value);
+        if (!field) return fail(std::format("holds {}, which {}", shown(key), field.error()));
+        out.insert_or_assign(key, std::move(*field));
+    }
+    return out;
+}
+
+Read<MaterialPass> readPass(const Json& pass)
+{
+    if (!pass.is_object()) return fail("is not an object");
+    MaterialPass out;
+    if (auto why = readMember(pass, "shader", out.shader, name)) return fail(std::move(*why));
+    if (out.shader.empty()) return fail("names no shader");
+    if (auto why = readMember(pass, "blending", out.blending, blending)) return fail(std::move(*why));
+    if (auto why = readMember(pass, "textures", out.textures, readTextures)) return fail(std::move(*why));
+    if (auto why = readMember(pass, "usertextures", out.userTextures, readUserTextures)) return fail(std::move(*why));
+    if (auto why = readMember(pass, "combos", out.combos, readCombos)) return fail(std::move(*why));
+    if (auto why = readMember(pass, "constantshadervalues", out.constants, readConstants)) return fail(std::move(*why));
+    return out;
+}
+
+Read<Alignment> alignment(const Json& value)
+{
+    static constexpr std::pair<std::string_view, Alignment> kNames[] = {
+        {"center", Alignment::Center},         {"left", Alignment::Left},
+        {"right", Alignment::Right},           {"top", Alignment::Top},
+        {"bottom", Alignment::Bottom},         {"topleft", Alignment::TopLeft},
+        {"topright", Alignment::TopRight},     {"bottomleft", Alignment::BottomLeft},
+        {"bottomright", Alignment::BottomRight},
+    };
+    if (value.is_string()) {
+        const std::string_view text = value.get_ref<const std::string&>();
+        for (const auto& [written, read] : kNames) {
+            if (written == text) return read;
+        }
+    }
+    return fail("is not one of center, left, right, top, bottom, topleft, topright, bottomleft or bottomright");
+}
+
+Read<std::int64_t> blendMode(const Json& value)
+{
+    const auto read = whole(value);
+    if (!read || *read < 0 || *read > std::numeric_limits<std::int32_t>::max()) {
+        return fail(std::format("is not a whole number from 0 to {}", std::numeric_limits<std::int32_t>::max()));
+    }
+    return *read;
+}
+
+Read<std::vector<std::string>> effectFiles(const Json& effects)
+{
+    if (!effects.is_array()) return fail("is not a list");
+    if (effects.size() > kMaxLayerEffects) return fail(std::format("lists {}, more than {}", effects.size(), kMaxLayerEffects));
+    std::vector<std::string> out;
+    for (const Json& effect : effects) {
+        if (!effect.is_object()) return fail("lists an effect that is not an object");
+        auto file = name(member(effect, "file"));
+        if (!file) return fail("lists an effect whose file " + file.error());
+        out.push_back(std::move(*file));
+    }
+    return out;
+}
+
+Read<std::vector<std::string>> soundFiles(const Json& sounds)
+{
+    if (!sounds.is_array()) return fail("is not a list");
+    if (sounds.size() > kMaxSoundFiles) return fail(std::format("lists {} files, more than {}", sounds.size(), kMaxSoundFiles));
+    std::vector<std::string> out;
+    for (const Json& file : sounds) {
+        auto read = name(file);
+        if (!read) return fail("lists a file that " + read.error());
+        out.push_back(std::move(*read));
+    }
+    return out;
+}
+
+// The fields of an image layer besides its model.
+Read<ImageObject> imageFields(const Json& object)
+{
+    ImageObject image;
+    if (const Json& size = member(object, "size"); !size.is_null()) {
+        auto read = vec2Field(size);
+        if (!read) return fail("size " + read.error());
+        image.size = std::move(*read);
+    }
+    for (const auto& [key, into] : {std::pair{"alpha", &image.alpha}, std::pair{"brightness", &image.brightness}}) {
+        if (auto why = readMember(object, key, *into, numberField)) return fail(std::move(*why));
+    }
+    if (auto why = readMember(object, "color", image.color, vec3Field)) return fail(std::move(*why));
+    if (auto why = readMember(object, "colorBlendMode", image.blendMode, blendMode)) return fail(std::move(*why));
+    if (auto why = readMember(object, "copybackground", image.copyBackground, flag)) return fail(std::move(*why));
+    if (auto why = readMember(object, "alignment", image.alignment, alignment)) return fail(std::move(*why));
+    if (auto why = readMember(object, "perspective", image.perspective, flag)) return fail(std::move(*why));
+    if (const Json& instance = member(object, "instance"); !instance.is_null()) {
+        if (!instance.is_object()) return fail("instance is not an object");
+        Instance out;
+        if (auto why = readMember(instance, "combos", out.combos, readCombos)) return fail("instance " + *why);
+        if (auto why = readMember(instance, "textures", out.textures, readTextures)) return fail("instance " + *why);
+        image.instance = std::move(out);
+    }
+    if (auto why = readMember(object, "effects", image.effects, effectFiles)) return fail(std::move(*why));
+    return image;
+}
+
+// The keys that decide an object's kind: at most one is there and not null; with none it is a group,
+// unless it carries a member not in kGroupMembers.
+constexpr const char* kContentKeys[] = {"image", "particle", "text", "sound", "model"};
+// What the user's real groups carry: the members objectFields() reads, and three it does not.
+constexpr std::string_view kGroupMembers[] = {
+    "id", "name", "parent", "origin", "scale", "angles", "visible", "parallaxDepth",
+    "disablepropagation", "locktransforms", "solid",
+};
+
+// An object's fields, its content apart.
+Read<SceneObject> objectFields(const Json& object)
+{
+    SceneObject out;
+    if (const Json& label = member(object, "name"); !label.is_null()) {
+        if (!label.is_string()) return fail("name is not text");
+        out.name = label.get<std::string>();
+    }
+    if (const Json& parent = member(object, "parent"); !parent.is_null()) {
+        const auto read = whole(parent);
+        if (!read) return fail("parent is not a whole-number id");
+        out.parent = *read;
+    }
+    for (const auto& [key, into] : {std::pair{"origin", &out.origin}, std::pair{"scale", &out.scale},
+                                    std::pair{"angles", &out.angles}}) {
+        if (auto why = readMember(object, key, *into, vec3Field)) return fail(std::move(*why));
+    }
+    if (auto why = readMember(object, "visible", out.visible, boolField)) return fail(std::move(*why));
+    if (auto why = readMember(object, "parallaxDepth", out.parallaxDepth, vec2)) return fail(std::move(*why));
+    return out;
+}
+
+class Reader {
+public:
+    Reader(const SceneFiles& files, std::string sceneFile) : m_files(files), m_sceneFile(std::move(sceneFile)) {}
+
+    FileRead<Scene> scene()
+    {
+        auto json = parse(m_sceneFile, kMaxSceneFileBytes, true);
+        if (!json) return std::unexpected(std::move(json.error()));
+        const auto refuse = [this](std::string_view what) { return sentence(m_sceneFile, what); };
+
+        Scene scene;
+        const Json& general = member(*json, "general");
+        if (!general.is_object()) return refuse("it has no general settings");
+        const Json& projection = member(general, "orthogonalprojection");
+        if (!projection.is_object()) return refuse("it has no orthographic canvas, and perspective scenes are not read");
+        if (member(projection, "auto") != true) {
+            const auto width = whole(member(projection, "width"));
+            const auto height = whole(member(projection, "height"));
+            constexpr std::int64_t kMaxSide = 1 << 20;
+            if (!width || !height || *width < 1 || *height < 1 || *width > kMaxSide || *height > kMaxSide) {
+                return refuse(std::format("its canvas's width and height are not whole numbers from 1 to {}", kMaxSide));
+            }
+            scene.canvas = Scene::Canvas{*width, *height};
+        }
+        if (auto why = readMember(general, "clearcolor", scene.clearColor, vec3Field)) return refuse(*why);
+        if (auto why = readMember(general, "clearenabled", scene.clearEnabled, flag)) return refuse(*why);
+        if (const Json& camera = member(*json, "camera"); !camera.is_null()) {
+            if (!camera.is_object()) return refuse("its camera is not an object");
+            for (const auto& [key, into] : {std::pair{"center", &scene.camera.center},
+                                            std::pair{"eye", &scene.camera.eye}, std::pair{"up", &scene.camera.up}}) {
+                if (auto why = readMember(camera, key, *into, vec3)) return refuse("camera " + *why);
+            }
+        }
+
+        const Json& objects = member(*json, "objects");
+        if (!objects.is_array()) return refuse("it has no list of objects");
+        if (objects.size() > kMaxSceneObjects) {
+            return refuse(std::format("it has {} objects, more than {}", objects.size(), kMaxSceneObjects));
+        }
+        scene.objects.reserve(objects.size());
+        for (const Json& object : objects) {
+            auto read = this->object(object, scene);
+            if (!read) return std::unexpected(std::move(read.error()));
+            scene.objects.push_back(std::move(*read));
+        }
+        if (auto why = parentsProblem(scene.objects)) return refuse(*why);
+        return scene;
+    }
+
+private:
+    // `file` parsed; `fromPackage` refuses one found only in the assets.
+    FileRead<Json> parse(const std::string& file, std::size_t limit, bool fromPackage = false)
+    {
+        auto read = m_files.read(file, limit);
+        if (!read) return std::unexpected(Sentence{std::move(read.error().reason)});
+        if (fromPackage && read->origin != SceneFiles::Origin::Package) return sentence(file, "it is not in the package");
+        m_read += read->bytes.size();
+        if (m_read > kMaxSceneReadBytes) {
+            return sentence(file, std::format("with it the scene's files come to more than {} MiB", kMaxSceneReadBytes >> 20));
+        }
+        // Wallpaper Engine's own files carry comments; packages were never seen to.
+        const JsonComments comments =
+            read->origin == SceneFiles::Origin::Assets ? JsonComments::Allowed : JsonComments::Refused;
+        auto json = parseJsonDocument(read->bytes, shown(file), comments);
+        if (!json) return std::unexpected(Sentence{std::move(json.error())});
+        if (!json->is_object()) return sentence(file, "it is not a JSON object");
+        return std::move(*json);
+    }
+
+    FileRead<SceneObject> object(const Json& object, Scene& scene)
+    {
+        const std::size_t position = scene.objects.size();
+        if (!object.is_object()) return sentence(m_sceneFile, std::format("object {} in the list is not an object", position));
+        const auto id = whole(member(object, "id"));
+        if (!id) return sentence(m_sceneFile, std::format("object {} in the list has no whole-number id", position));
+        const auto refuse = [&](std::string_view what) { return sentence(m_sceneFile, std::format("object {}: {}", *id, what)); };
+
+        auto out = objectFields(object);
+        if (!out) return refuse(out.error());
+        out->id = *id;
+        const char* kind = nullptr;
+        for (const char* key : kContentKeys) {
+            if (member(object, key).is_null()) continue;
+            if (kind != nullptr) return refuse(std::format("it is both {} and {}", kind, key));
+            kind = key;
+        }
+        const std::string_view key = kind != nullptr ? kind : "";
+        if (key.empty()) {
+            out->content = GroupObject{};
+            for (const auto& [written, value] : object.items()) {
+                if (!value.is_null() && !std::ranges::contains(kGroupMembers, std::string_view(written))) {
+                    out->content = UnknownObject{sanitizeForLog(written, 256, LogFraming::Bare)};
+                    break;
+                }
+            }
+        } else if (key == "sound") {
+            SoundObject sound;
+            if (auto why = readMember(object, "sound", sound.files, soundFiles)) return refuse(*why);
+            out->content = std::move(sound);
+        } else if (key == "text") {
+            TextObject text;
+            if (auto why = readMember(object, "font", text.font, name)) return refuse(*why);
+            out->content = std::move(text);
+        } else {
+            std::string file;
+            if (auto why = readMember(object, kind, file, name)) return refuse(*why);
+            if (key == "particle") {
+                out->content = ParticleObject{std::move(file)};
+            } else if (key == "model") {
+                out->content = MeshObject{std::move(file)};
+            } else {
+                auto image = imageFields(object);
+                if (!image) return refuse(image.error());
+                if (auto missing = model(file, scene)) return std::unexpected(std::move(*missing));
+                image->model = std::move(file);
+                out->content = std::move(*image);
+            }
+        }
+        return std::move(*out);
+    }
+
+    // Reads `file`, and the material it names, into the scene unless already there.
+    std::optional<Sentence> model(const std::string& file, Scene& scene)
+    {
+        if (scene.models.contains(file)) return std::nullopt;
+        auto json = parse(file, kMaxScenePartBytes);
+        if (!json) return std::move(json.error());
+        const auto refuse = [&file](std::string_view what) { return sentence(file, what).error(); };
+
+        Model out;
+        if (auto why = readMember(*json, "material", out.material, name)) return refuse(*why);
+        if (out.material.empty()) return refuse("it names no material");
+        for (const auto& [key, into] :
+             {std::pair{"autosize", &out.autosize}, std::pair{"nopadding", &out.noPadding},
+              std::pair{"passthrough", &out.passthrough}, std::pair{"fullscreen", &out.fullscreen},
+              std::pair{"projectlayer", &out.projectLayer}, std::pair{"solidlayer", &out.solidLayer}}) {
+            if (auto why = readMember(*json, key, *into, flag)) return refuse(*why);
+        }
+        if (auto why = readMember(*json, "cropoffset", out.cropOffset, vec2)) return refuse(*why);
+        const Json& width = member(*json, "width");
+        const Json& height = member(*json, "height");
+        if (!width.is_null() || !height.is_null()) {
+            const auto w = number(width);
+            const auto h = number(height);
+            if (!w || !h || *w <= 0 || *h <= 0) return refuse("its width and height are not both positive numbers");
+            out.size = Vec2{*w, *h};
+        }
+        if (auto why = readMember(*json, "puppet", out.puppet, name)) return refuse(*why);
+        if (auto missing = material(out.material, scene)) return missing;
+        scene.models.emplace(file, std::move(out));
+        return std::nullopt;
+    }
+
+    std::optional<Sentence> material(const std::string& file, Scene& scene)
+    {
+        if (scene.materials.contains(file)) return std::nullopt;
+        auto json = parse(file, kMaxScenePartBytes);
+        if (!json) return std::move(json.error());
+        const Json& passes = member(*json, "passes");
+        if (!passes.is_array() || passes.empty()) return sentence(file, "it has no list of passes").error();
+        if (passes.size() > kMaxMaterialPasses) {
+            return sentence(file, std::format("it has {} passes, more than {}", passes.size(), kMaxMaterialPasses)).error();
+        }
+        Material out;
+        for (const Json& pass : passes) {
+            auto read = readPass(pass);
+            if (!read) return sentence(file, std::format("pass {}: {}", out.passes.size(), read.error())).error();
+            out.passes.push_back(std::move(*read));
+        }
+        scene.materials.emplace(file, std::move(out));
+        return std::nullopt;
+    }
+
+    // Every parent is another object of the scene, and following parents never comes back round.
+    static std::optional<std::string> parentsProblem(const std::vector<SceneObject>& objects)
+    {
+        std::unordered_map<std::int64_t, const SceneObject*> byId;
+        for (const SceneObject& object : objects) {
+            if (!byId.emplace(object.id, &object).second) return std::format("two objects have id {}", object.id);
+        }
+        for (const SceneObject& object : objects) {
+            const SceneObject* at = &object;
+            for (std::size_t steps = 0; at->parent; ++steps) {
+                const auto parent = byId.find(*at->parent);
+                if (parent == byId.end()) return std::format("object {}'s parent {} is not in the scene", at->id, *at->parent);
+                // After as many steps as there are objects, the walk is inside the loop.
+                if (steps == objects.size()) return std::format("object {} is among parents that form a loop", at->id);
+                at = parent->second;
+            }
+        }
+        return std::nullopt;
+    }
+
+    const SceneFiles& m_files;
+    const std::string m_sceneFile;
+    std::size_t m_read = 0;
+};
+
+} // namespace
+
+std::string_view kindName(const SceneObject& object)
+{
+    static constexpr std::string_view kNames[] = {"image", "particle", "text", "sound", "model", "group", "unknown"};
+    static_assert(std::size(kNames) == std::variant_size_v<decltype(SceneObject::content)>);
+    return kNames[object.content.index()];
+}
+
+std::expected<Scene, std::string> readScene(const SceneFiles& files, std::string_view sceneFile)
+{
+    auto scene = Reader(files, std::string(sceneFile)).scene();
+    if (!scene) return std::unexpected(std::move(scene.error().text));
+    return std::move(*scene);
+}
+
+std::string_view kindName(NotDrawn::Kind kind)
+{
+    switch (kind) {
+    case NotDrawn::Kind::Particles:
+        return "particles";
+    case NotDrawn::Kind::Text:
+        return "text";
+    case NotDrawn::Kind::Sound:
+        return "sound";
+    case NotDrawn::Kind::Mesh:
+        return "3D model";
+    case NotDrawn::Kind::Effect:
+        return "effect";
+    case NotDrawn::Kind::Script:
+        return "script";
+    case NotDrawn::Kind::Puppet:
+        return "puppet";
+    case NotDrawn::Kind::Unknown:
+        return "unknown";
+    }
+    return {};
+}
+
+std::vector<NotDrawn> notDrawn(const Scene& scene)
+{
+    std::vector<NotDrawn> out;
+    const auto scripted = [&out](const auto& field, std::optional<std::int64_t> object, std::string what) {
+        const auto inner = [](const FieldLayer& layer) { return !layer.script.empty(); };
+        if (!field.script.empty() || std::ranges::any_of(field.within, inner)) {
+            out.push_back({NotDrawn::Kind::Script, object, std::move(what)});
+        }
+    };
+    scripted(scene.clearColor, std::nullopt, "clearcolor");
+    for (const SceneObject& object : scene.objects) {
+        const std::int64_t id = object.id;
+        scripted(object.origin, id, "origin");
+        scripted(object.scale, id, "scale");
+        scripted(object.angles, id, "angles");
+        scripted(object.visible, id, "visible");
+        if (const auto* image = std::get_if<ImageObject>(&object.content)) {
+            if (image->size) scripted(*image->size, id, "size");
+            scripted(image->alpha, id, "alpha");
+            scripted(image->color, id, "color");
+            scripted(image->brightness, id, "brightness");
+            for (const std::string& effect : image->effects) out.push_back({NotDrawn::Kind::Effect, id, effect});
+            const Model& model = scene.models.at(image->model);
+            if (!model.puppet.empty()) out.push_back({NotDrawn::Kind::Puppet, id, model.puppet});
+            for (const MaterialPass& pass : scene.materials.at(model.material).passes) {
+                for (const auto& [name, constant] : pass.constants) scripted(constant, id, "constant " + name);
+            }
+        } else if (const auto* particles = std::get_if<ParticleObject>(&object.content)) {
+            out.push_back({NotDrawn::Kind::Particles, id, particles->file});
+        } else if (const auto* text = std::get_if<TextObject>(&object.content)) {
+            out.push_back({NotDrawn::Kind::Text, id, text->font});
+        } else if (const auto* sound = std::get_if<SoundObject>(&object.content)) {
+            std::string files;
+            for (const std::string& file : sound->files) files += (files.empty() ? "" : ", ") + file;
+            out.push_back({NotDrawn::Kind::Sound, id, std::move(files)});
+        } else if (const auto* mesh = std::get_if<MeshObject>(&object.content)) {
+            out.push_back({NotDrawn::Kind::Mesh, id, mesh->file});
+        } else if (const auto* unknown = std::get_if<UnknownObject>(&object.content)) {
+            out.push_back({NotDrawn::Kind::Unknown, id, unknown->member});
+        }
+    }
+    return out;
+}
+
+} // namespace wallpaperx::we

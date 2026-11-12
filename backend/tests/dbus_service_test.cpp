@@ -1745,17 +1745,16 @@ void runPropertiesWireChecksOn(wallpaperx::WallpaperManager& manager, const std:
         check(asRepeat == 4, "a repeated key whose second value is malformed is refused as a repeat by both methods");
     }
 
-    // GOAL: S15.97's limits (S15.997: 65 entries since the app reserves one for "paused") -- 65 entries
+    // GOAL: S15.97's limits (S15.997: 256 entries since the app reserves one for "paused") -- 256 entries
     //       whose keys are 64 characters are accepted and kept whole, so every refusal below is of its bad entry.
     // WHY-THIS-SHAPE: the counts are literals, not kMaxProperties, so lowering the daemon's constant is red
     //       here instead of moving the test with it.
-    // CONTROL: shared/property_rules.h isPropertyKey(), `key.size() <= kMaxPropertyKeyBytes` made `<`
-    //       (control_batch, --phase '^propertiesWire$', 2026-11-10) -> "FAIL: a call with 65 entries whose
-    //       keys are 64 characters is accepted and kept whole". kMaxProperties (now in
-    //       shared/property_rules.h) back to 64 was not re-run at its new site.
+    // CONTROL: shared/property_rules.h, control_batch, --phase '^propertiesWire$', 2026-11-12 (T28b), each alone,
+    //       reverted: isPropertyKey()'s `key.size() <= kMaxPropertyKeyBytes` made `<` -> "FAIL: a call with 256
+    //       entries whose keys are 64 characters is accepted and kept whole"; kMaxProperties 256 made 255 -> the same.
     {
         WireProperties atLimits;
-        for (int i = 0; i < 65; ++i) {
+        for (int i = 0; i < 256; ++i) {
             std::string key = "k" + std::to_string(i);
             key.resize(64, 'x');
             atLimits.emplace(key, Variant(static_cast<double>(i)));
@@ -1763,8 +1762,8 @@ void runPropertiesWireChecksOn(wallpaperx::WallpaperManager& manager, const std:
         const std::string limitsError = withProperties(kMonitorPropsLimits, atLimits);
         const nlohmann::json entry = entryOf(kMonitorPropsLimits);
         const bool kept = limitsError.empty() && entry.is_object() && entry.contains("properties") &&
-                          entry["properties"].size() == 65;
-        check(kept, "a call with 65 entries whose keys are 64 characters is accepted and kept whole");
+                          entry["properties"].size() == 256;
+        check(kept, "a call with 256 entries whose keys are 64 characters is accepted and kept whole");
         if (!kept) std::fprintf(stderr, "  it answered '%s'; entry: %s\n", limitsError.c_str(), entry.dump().c_str());
     }
 
@@ -1783,12 +1782,14 @@ void runPropertiesWireChecksOn(wallpaperx::WallpaperManager& manager, const std:
     //       the mute rule deleted. The key rule is shared/property_rules.h isPropertyKey() since S17-D,
     //       re-run there 2026-11-10 (control_batch, --phase '^propertiesWire$'): ' ' accepted -> "FAIL:
     //       SetWallpaperWithProperties with a key with a space is refused as InvalidArgs"; `!key.empty()
-    //       &&` dropped -> the same for "an empty key"; kMaxProperties made 66 -> "... with 66 entries
-    //       ...". Bytes past 0x7f and the 65-character test were not re-run at the new site. The count bound deleted
-    //       from both fromWire and propertiesError -> the "66 entries" lines, with the replace, held-set
-    //       and config-file lines (re-run 2026-10-28) (fromWire's alone stays
-    //       green: the wire bound has no check of its own). For S15.997, S15.998: kMaxProperties
-    //       (shared/property_rules.h since S17-D, re-run as above) made 66 -> the "66 entries" lines; the paused rule in
+    //       &&` dropped -> the same for "an empty key". Bytes past 0x7f and the 65-character test were not re-run at
+    //       the new site. At the 256 limit, re-run 2026-11-12 (T28b), control_batch, --phase '^propertiesWire$', each
+    //       alone, reverted: kMaxProperties made 257 -> "FAIL: SetWallpaperWithProperties with 257 entries is refused
+    //       as InvalidArgs", the SetWallpaperProperties line and "no refused call wrote the config file"; the count
+    //       bound deleted from both fromWire (backend/daemon/dbus_service.cpp) and propertiesError
+    //       (backend/daemon/wallpaper_properties.cpp) -> the same three lines (fromWire's alone stays green, re-run
+    //       the same day: the wire bound has no check of its own).
+    //       For S15.997, S15.998: the paused rule in
     //       propertyError deleted -> the "paused as a number" and "paused as a colour" lines. propertiesError() deleted from
     //       WallpaperManager::requestWallpaper -> its 16 lines, the error-text check, "creates no monitor",
     //       the file, held-set and replace checks; from WallpaperManager::setWallpaperProperties -> its 16
@@ -1803,12 +1804,12 @@ void runPropertiesWireChecksOn(wallpaperx::WallpaperManager& manager, const std:
     const double inf = std::numeric_limits<double>::infinity();
     const Variant good(2.0);
     WireProperties tooMany{{"speed", good}};
-    for (int i = 0; i < 65; ++i) tooMany.emplace("k" + std::to_string(i), Variant(1.0));
+    for (int i = 0; i < 256; ++i) tooMany.emplace("k" + std::to_string(i), Variant(1.0));
     const std::vector<std::pair<const char*, WireProperties>> refusals{
         {"a value of D-Bus type i", {{"level", Variant(int32_t{3})}, {"speed", good}}},
         {"a value of D-Bus type as", {{"list", Variant(std::vector<std::string>{"a"})}, {"speed", good}}},
         {"a string that is not #rrggbb", {{"tint", Variant(std::string("#12345g"))}, {"speed", good}}},
-        {"66 entries", tooMany},
+        {"257 entries", tooMany},
         {"paused as a number", {{"paused", Variant(1.0)}, {"speed", good}}},
         {"paused as a colour", {{"paused", Variant(std::string("#000000"))}, {"speed", good}}},
         {"an empty key", {{"", Variant(1.0)}, {"speed", good}}},
