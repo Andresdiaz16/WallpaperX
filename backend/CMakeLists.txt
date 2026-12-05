@@ -154,6 +154,10 @@ add_library(wallpaperx-we-compat STATIC
     daemon/we_compat/package.cpp
     daemon/we_compat/scene.cpp
     daemon/we_compat/scene_files.cpp
+    daemon/we_compat/sha256.cpp
+    daemon/we_compat/shader_cache.cpp
+    daemon/we_compat/shader_compiler.cpp
+    daemon/we_compat/shader_program.cpp
     daemon/we_compat/texture.cpp
     ../shared/json_document.cpp
     ../shared/wallpaper_manifest.cpp
@@ -162,6 +166,22 @@ target_include_directories(wallpaperx-we-compat
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../shared
     PRIVATE ${STB_INCLUDE_DIR})
 target_link_libraries(wallpaperx-we-compat PRIVATE PkgConfig::LZ4 nlohmann_json::nlohmann_json)
+
+# Shader translation runs shaderc on untrusted text, so it lives in a process of its own,
+# wallpaperx-shader-compiler, which the daemon starts per compile (shader_compiler.h); nothing above
+# calls shaderc. Linked shared: the cache key covers the executable and every library it loads
+# (ShaderCompiler::create()), so a system update to shaderc, glslang or SPIRV-Tools retires old answers.
+pkg_check_modules(WX_SHADERC REQUIRED IMPORTED_TARGET shaderc)
+add_library(wallpaperx-we-shader-translate STATIC daemon/we_compat/shader_translate.cpp)
+target_link_libraries(wallpaperx-we-shader-translate
+    PUBLIC wallpaperx-we-compat
+    PRIVATE PkgConfig::WX_SHADERC Threads::Threads nlohmann_json::nlohmann_json)
+add_executable(wallpaperx-shader-compiler daemon/we_compat/shader_compiler_main.cpp)
+target_link_libraries(wallpaperx-shader-compiler PRIVATE wallpaperx-we-shader-translate)
+set_target_properties(wallpaperx-we-shader-translate wallpaperx-shader-compiler PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+# The program decoder checks its enums by exhaustive switches; this makes a missed enumerator a build error.
+target_compile_options(wallpaperx-we-compat PRIVATE -Werror=switch)
+target_compile_options(wallpaperx-we-shader-translate PRIVATE -Werror=switch)
 
 # Threads::Threads for the render worker. Current glibc folds pthread into libc so this
 # links either way here, but relying on that makes the build silently platform-specific.
@@ -1510,6 +1530,20 @@ wallpaperx_add_test(NAME we_scene COMMAND $<TARGET_FILE:wallpaperx-we-scene-test
 set_tests_properties(we_scene PROPERTIES LABELS "novulkan")
 wallpaperx_add_test(NAME we_scene_real_items COMMAND $<TARGET_FILE:wallpaperx-we-scene-test> real-items)
 set_tests_properties(we_scene_real_items PROPERTIES LABELS "novulkan" SKIP_RETURN_CODE 77
+                     ENVIRONMENT "WALLPAPERX_TEST_STEAMAPPS=${WALLPAPERX_TEST_STEAMAPPS}")
+# Shader translation in process on shaders written for the test, then through the compiler process
+# and its cache; and every real image-layer pass, in an entry that skips without the items. No device.
+add_executable(wallpaperx-we-shader-test tests/we_shader_test.cpp)
+target_link_libraries(wallpaperx-we-shader-test PRIVATE wallpaperx-we-shader-translate)
+target_include_directories(wallpaperx-we-shader-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(wallpaperx-we-shader-test PRIVATE
+    WALLPAPERX_SHADER_COMPILER_PATH="$<TARGET_FILE:wallpaperx-shader-compiler>")
+add_dependencies(wallpaperx-we-shader-test wallpaperx-shader-compiler)
+set_target_properties(wallpaperx-we-shader-test PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+wallpaperx_add_test(NAME we_shader COMMAND $<TARGET_FILE:wallpaperx-we-shader-test>)
+set_tests_properties(we_shader PROPERTIES LABELS "novulkan")
+wallpaperx_add_test(NAME we_shader_real_items COMMAND $<TARGET_FILE:wallpaperx-we-shader-test> real-items)
+set_tests_properties(we_shader_real_items PROPERTIES LABELS "novulkan" SKIP_RETURN_CODE 77
                      ENVIRONMENT "WALLPAPERX_TEST_STEAMAPPS=${WALLPAPERX_TEST_STEAMAPPS}")
 
 wallpaperx_add_test(NAME processor_check COMMAND $<TARGET_FILE:wallpaperx-processor-check-test>)

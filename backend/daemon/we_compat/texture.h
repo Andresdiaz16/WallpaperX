@@ -42,6 +42,10 @@ enum class TextureFormat {
     Bc3, // 16 bytes per 4x4 block, interpolated alpha
 };
 
+// The number a .tex file gives the format (spec_tex.md), which shaders also compare against.
+// `format` must be an enumerator: every one has a number, checked at build time.
+std::uint32_t textureFormatNumber(TextureFormat format);
+
 struct TextureLevel {
     std::uint32_t width = 0;
     std::uint32_t height = 0;

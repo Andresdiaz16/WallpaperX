@@ -596,14 +596,20 @@ void refusals()
 }
 
 // GOAL: a number list in a scene vector or a shader constant reads through any run of spaces and
-//       tabs between its numbers and at either end; a constant of more than four numbers, of blanks
-//       only, or with numbers not separated by a blank is refused.
+//       tabs between its numbers and at either end, or one comma with blanks around it ("0.0, 1.0",
+//       "0,1", "0 ,1", "0\t,\t1", "1, 2 3"); a constant of more than four numbers, of blanks only, with
+//       numbers not separated ("1-2"), with "+1", or with a missing number ("1,,2", "1, ,2", ",1",
+//       "1,", "1 , ") is refused.
 // WHY-THIS-SHAPE: tabs, doubled spaces and blanks at both ends in one value, so a reader skipping one
 //       blank, or only spaces, cannot pass; the constant is graded apart from the vector, since
 //       constant() reaches the list parser by its own route.
 // CONTROL: shared/we_numbers.h numberList's `while` over blanks made `if` (one_blank) -> "FAIL: a vector
 //       with runs of blanks is read"; backend/daemon/we_compat/scene.cpp constant() refusing a tab
 //       (constant_tab) -> "FAIL: a shader constant with runs of blanks is read". Each restored.
+//       Commas: shared/we_numbers.h numberList's comma branch removed (scene_comma_off) -> "FAIL: a vector
+//       with commas is read" and "FAIL: a shader constant "0.0, 1.0" is read"; its empty-after-comma
+//       test removed (scene_comma_end) -> "FAIL: a shader constant "1," is refused"; the second comma
+//       accepted as a blank (scene_comma_double) -> "FAIL: a shader constant "1,,2" is refused". Restored.
 void numberLists()
 {
     Json scene = baseScene();
@@ -626,13 +632,37 @@ void numberLists()
               material->second.passes[0].constants.at("single").value == Constant{2},
           "a shader constant with runs of blanks is read");
 
-    for (const char* bad : {"1 2 3 4 5", " \t ", "1,2", ""}) {
-        Json pass = {{"shader", "s"}, {"constantshadervalues", {{"k", bad}}}};
-        Json withBad = baseScene();
-        withBad["objects"][0]["image"] = "models/n.json";
-        refusedFor(readFrom(withBad, {{"models/n.json", R"({"material": "materials/n.json"})"},
-                                      {"materials/n.json", Json{{"passes", Json::array({pass})}}.dump()}}),
-                   "holds \"k\", which is not one to four numbers",
+    Json commas = baseScene();
+    commas["objects"][0]["origin"] = "1, 2 ,3";
+    commas["objects"][0]["size"] = "1920\t,\t1080";
+    commas["objects"][0]["image"] = "models/n.json";
+    const auto commaRead = readFrom(commas, parts);
+    check(commaRead && commaRead->objects[0].origin.value == Vec3{1, 2, 3} && std::get_if<ImageObject>(&commaRead->objects[0].content) &&
+              std::get_if<ImageObject>(&commaRead->objects[0].content)->size &&
+              std::get_if<ImageObject>(&commaRead->objects[0].content)->size->value == Vec2{1920, 1080},
+          "a vector with commas is read");
+    if (!commaRead) std::fprintf(stderr, "  refused: %s\n", commaRead.error().c_str());
+
+    const auto withConstant = [](const char* text) {
+        Json pass = {{"shader", "s"}, {"constantshadervalues", {{"k", text}}}};
+        Json scene = baseScene();
+        scene["objects"][0]["image"] = "models/n.json";
+        return readFrom(scene, {{"models/n.json", R"({"material": "materials/n.json"})"},
+                                {"materials/n.json", Json{{"passes", Json::array({pass})}}.dump()}});
+    };
+    const std::vector<std::pair<const char*, Constant>> good = {
+        {"0.0, 1.0", Constant{0, 1}}, {"0,1", Constant{0, 1}}, {"0 ,1", Constant{0, 1}}, {"0\t,\t1", Constant{0, 1}},
+        {"1, 2 3", Constant{1, 2, 3}}};
+    for (const auto& [text, value] : good) {
+        const auto read = withConstant(text);
+        const auto m = read ? read->materials.find("materials/n.json") : decltype(read->materials.end()){};
+        const bool ok = read && m != read->materials.end() && m->second.passes.size() == 1 &&
+                        m->second.passes[0].constants.contains("k") && m->second.passes[0].constants.at("k").value == value;
+        check(ok, (std::string("a shader constant \"") + text + "\" is read").c_str());
+        if (!read) std::fprintf(stderr, "  refused: %s\n", read.error().c_str());
+    }
+    for (const char* bad : {"1 2 3 4 5", " \t ", "", "1-2", "+1", "1,,2", "1, ,2", ",1", "1,", "1 , "}) {
+        refusedFor(withConstant(bad), "holds \"k\", which is not one to four numbers",
                    std::string("a shader constant \"") + bad + "\" is refused");
     }
 }

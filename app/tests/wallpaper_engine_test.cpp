@@ -230,6 +230,10 @@ void projectFile() {
         {R"({"type":"video","file":"a.mp4","general":{"properties":{"c":{"type":"color","value":"1-2-3"}}}})", "three numbers"},
         {R"({"type":"video","file":"a.mp4","general":{"properties":{"c":{"type":"color","value":"1 x 3"}}}})", "three numbers"},
         {R"({"type":"video","file":"a.mp4","general":{"properties":{"c":{"type":"color","value":"1 inf 3"}}}})", "three numbers"},
+        {R"({"type":"video","file":"a.mp4","general":{"properties":{"c":{"type":"color","value":"1,,2,3"}}}})", "three numbers"},
+        {R"({"type":"video","file":"a.mp4","general":{"properties":{"c":{"type":"color","value":"1, ,2,3"}}}})", "three numbers"},
+        {R"({"type":"video","file":"a.mp4","general":{"properties":{"c":{"type":"color","value":",1,2,3"}}}})", "three numbers"},
+        {R"({"type":"video","file":"a.mp4","general":{"properties":{"c":{"type":"color","value":"1,2,3,"}}}})", "three numbers"},
         {R"({"type":"video","file":"a.mp4","general":{"properties":{"s":{"type":"slider","value":1,"min":0}}}})", "numeric value, min and max"},
         {R"({"type":"video","file":"a.mp4","general":{"properties":{"m":{"type":"combo","value":"1","options":[{"label":"a","value":1}]}}}})", "an option that is not"},
         {R"({"type":"video","file":"a.mp4","general":{"properties":{"b":{"type":"bool","value":1}}}})", "true or false"},
@@ -273,11 +277,21 @@ void projectFile() {
     //       numberArray()'s `!= N` made `+ 1 < N`, copying what there is -> red, "... "1 2" ... was not left out";
     //       the no-blank-after-a-number test deleted -> red, "... "1-2-3" ... was not left out"; the isfinite() test
     //       deleted -> red, "... "1 inf 3" ... was not left out".
+    //       P4.114 (the comma rule, colour half): one comma between numbers, with or without blanks, reads
+    //       ("0.0, 1.0, 0.5", "1,2,3", "1 ,2\t,\t3", "1, 2 3"); "1,,2,3", "1, ,2,3", ",1,2,3", "1,2,3," are
+    //       left out (rows above). CONTROL: shared/we_numbers.h numberList(), control_batch 2026-12-05 (T29b),
+    //       each alone, reverted: the comma branch made `if (false)` (colour_comma_off) -> red, "P4.82: the
+    //       colour "0.0, 1.0, 0.5" was not read as 0 1 0.5"; a run of commas and blanks skipped as one
+    //       separator (colour_comma_run) -> red, "project.json {..."1,,2,3"...} was not left out".
     // COVERAGE-ASSERT: the number of colours read is asserted.
     const std::pair<const char*, we::Setting::Rgb> lenient[] = {
         {R"( 1\t 2  3 )", {1, 2, 3}},
         {R"(1  2 3)", {1, 2, 3}},
         {R"(\t0.5\t0.25\t1\t)", {0.5, 0.25, 1}},
+        {R"(0.0, 1.0, 0.5)", {0, 1, 0.5}},
+        {R"(1,2,3)", {1, 2, 3}},
+        {R"(1 ,2\t,\t3)", {1, 2, 3}},
+        {R"(1, 2 3)", {1, 2, 3}},
     };
     int colours = 0;
     for (const auto& [text, want] : lenient) {

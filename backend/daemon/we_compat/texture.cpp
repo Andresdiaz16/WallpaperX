@@ -158,23 +158,46 @@ std::optional<unsigned> versionTag(ByteCursor& in, std::string_view tag)
 }
 
 struct Raw {
+    // As the file numbers it.
+    std::uint32_t number;
     TextureFormat format;
     // Per block of 4x4 pixels for a block format, else per pixel.
     std::uint32_t bytes;
     bool blocks;
 };
 
-std::optional<Raw> rawFormat(std::uint32_t value)
+constexpr Raw kRawFormats[] = {
+    {0, TextureFormat::Rgba8, 4, false}, {4, TextureFormat::Bc3, 16, true}, {6, TextureFormat::Bc2, 16, true},
+    {7, TextureFormat::Bc1, 8, true},    {8, TextureFormat::Rg8, 2, false}, {9, TextureFormat::R8, 1, false},
+};
+
+// The enumerators are numbered from 0, so the first value no case takes is past the last. A new one
+// fails -Werror=switch until it has a case here, and the static_assert until it has a row.
+constexpr bool everyFormatHasRow()
 {
-    switch (value) {
-    case 0: return Raw{TextureFormat::Rgba8, 4, false};
-    case 4: return Raw{TextureFormat::Bc3, 16, true};
-    case 6: return Raw{TextureFormat::Bc2, 16, true};
-    case 7: return Raw{TextureFormat::Bc1, 8, true};
-    case 8: return Raw{TextureFormat::Rg8, 2, false};
-    case 9: return Raw{TextureFormat::R8, 1, false};
-    default: return std::nullopt;
+    for (int i = 0;; ++i) {
+        const auto format = TextureFormat(i);
+        switch (format) {
+        case TextureFormat::Rgba8:
+        case TextureFormat::Rg8:
+        case TextureFormat::R8:
+        case TextureFormat::Bc1:
+        case TextureFormat::Bc2:
+        case TextureFormat::Bc3:
+            if (std::ranges::none_of(kRawFormats, [&](const Raw& raw) { return raw.format == format; })) return false;
+            continue;
+        }
+        return true;
     }
+}
+static_assert(everyFormatHasRow(), "every TextureFormat has its file number in kRawFormats");
+
+std::optional<Raw> rawFormat(std::uint32_t number)
+{
+    for (const Raw& raw : kRawFormats) {
+        if (raw.number == number) return raw;
+    }
+    return std::nullopt;
 }
 
 std::uint64_t rawBytes(const Raw& raw, std::uint32_t w, std::uint32_t h, std::uint32_t d)
@@ -258,6 +281,14 @@ std::expected<TextureFrames, std::string> readFrames(ByteCursor& in, const Textu
 }
 
 } // namespace
+
+std::uint32_t textureFormatNumber(TextureFormat format)
+{
+    for (const Raw& raw : kRawFormats) {
+        if (raw.format == format) return raw.number;
+    }
+    std::abort();
+}
 
 std::expected<TextureFile, std::string> TextureFile::parse(std::string bytes)
 {
