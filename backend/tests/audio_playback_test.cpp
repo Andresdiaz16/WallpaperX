@@ -4301,25 +4301,49 @@ void runEngineJoinHalfChecks() {
           fmt("%.0f low windows, the lowest %.3f of %.3f", double(lv.low), lv.lowest, lv.level));
 }
 
+// The seek preroll the first sound stream of `file` declares, in nanoseconds (0 when it declares none);
+// empty when FFmpeg cannot read the file.
+std::optional<int64_t> declaredSeekPrerollNs(const std::string& file) {
+    AVFormatContext* raw = nullptr;
+    if (avformat_open_input(&raw, file.c_str(), nullptr, nullptr) < 0) return std::nullopt;
+    std::unique_ptr<AVFormatContext, void (*)(AVFormatContext*)> in(raw, [](AVFormatContext* c) { avformat_close_input(&c); });
+    if (avformat_find_stream_info(in.get(), nullptr) < 0) return std::nullopt;
+    const int a = av_find_best_stream(in.get(), AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
+    if (a < 0) return std::nullopt;
+    const AVCodecParameters& p = *in->streams[a]->codecpar;
+    if (p.seek_preroll <= 0 || p.sample_rate <= 0) return 0;
+    return av_rescale(p.seek_preroll, 1'000'000'000, p.sample_rate);
+}
+
 // GOAL: a joining play whose `from` is not where the decoder went on after the last pass still plays the new pass
 //       from `from`, by a fresh seek (S15.1002). The first play names 0 as its next pass, and the join asks for
 //       250 ms -- a file whose pictures start 250 ms after its sound, at its first loop: the next pass's beeps (the
-//       file's 0.5, 1 and 1.5 s) are heard 250, 750 and 1250 ms after the join, and the decoder seeks to 250 ms
-//       after the join is asked. False if the pass decoded on from 0 plays.
+//       file's 0.5, 1 and 1.5 s) are heard 250, 750 and 1250 ms after the join. The decoder seeks, after the join is
+//       asked, to `from` - 100 ms - the stream's declared seek preroll, within 1 ms (M.1). False if the pass decoded
+//       on from 0 plays, or if the decoder ignores a preroll the stream states.
 // WHY-THIS-SHAPE: on AudioOutput, so `from` is exact; the daemon's half (that it sends the pictures' start) is
-//       not graded here. Beeps 500 ms apart make a 250 ms misplacement land midway between, so it cannot pass.
-// CONTROL: control_batch.sh 2026-10-28, reverted: in AudioDecoder::seek(), `&& m_passes[*next].at == at`
+//       not graded here. Beeps 500 ms apart make a 250 ms misplacement land midway between, so it cannot pass. The
+//       preroll is read from the file by FFmpeg, not written in: FFmpeg 9.0 declared none for this file and 9.1
+//       declares 1024 samples, and a fixed window either fails on one or is wide enough to pass a decoder ignoring it.
+// CONTROL: control_batch.sh 2026-12-05, reverted: in AudioDecoder::seek(), `&& m_passes[*next].at == at`
 //       deleted (renderer/audio/audio_decoder.cpp), so any waiting pass is taken -> "FAIL: join elsewhere rule: a
-//       join from elsewhere seeks the decoder to its `from`" and "... every expected beep is heard within 100 ms of
-//       its time" (pass 1's three beeps); green: a seek to 150 ms (250 less the 100 ms lead-in), beeps +0.05 ms.
+//       join from elsewhere seeks the decoder to its `from`" (no seek after the join); and in
+//       AudioDecoder::seekStream() the `seek_preroll > 0` branch disabled (renderer/audio/audio_decoder.cpp) -> the
+//       same FAIL line (a seek to 150.0 ms, 128.7 wanted). Green: a seek to 128.7 ms with FFmpeg 9.1.
 void runEngineJoinElsewhereChecks() {
     const char* kGoals = "S15.1002 (a join from elsewhere seeks)";
     SoundServer sound(kGoals);
     if (!sound.ready) return;
+    const std::string file = asset("wallpaper_beeps.mp4");
+    const std::optional<int64_t> preroll = declaredSeekPrerollNs(file);
+    if (!preroll) {
+        harnessFailure(std::string("FFmpeg cannot read the sound stream of ") + file + " for " + kGoals);
+        return;
+    }
     resetCapture();
     Engine engine(kGoals);
     if (!engine.output) return;
-    std::unique_ptr<AudioTrack> track = engine.output->track(asset("wallpaper_beeps.mp4"), "engine");
+    std::unique_ptr<AudioTrack> track = engine.output->track(file, "engine");
     const int64_t t0 = probe::nowNs() + 500 * kMs, p1 = t0 + 2000 * kMs;
     AudioTrack::Anchor first = anchorAt(0, t0);
     first.next = std::chrono::nanoseconds(0);
@@ -4334,14 +4358,17 @@ void runEngineJoinElsewhereChecks() {
     std::this_thread::sleep_for(200ms);
     const Capture cap = takeCapture();
     const std::vector<probe::SoundSeek> seeks = soundSeeksSince(askedAt);
-    // The decoder seeks 100 ms before its target, to lead its stretch in.
-    const bool sought = std::any_of(seeks.begin(), seeks.end(), [](const probe::SoundSeek& s) {
-        return s.targetNs >= 149 * kMs && s.targetNs <= 250 * kMs;
+    // The decoder seeks 100 ms plus the stream's stated preroll before its target, to lead its stretch in. 1 ms
+    // covers rounding the target to the stream's time base.
+    const int64_t wanted = 250 * kMs - 100 * kMs - *preroll;
+    const bool sought = std::any_of(seeks.begin(), seeks.end(), [wanted](const probe::SoundSeek& s) {
+        return std::llabs(s.targetNs - wanted) <= kMs;
     });
-    std::printf("audio_playback_test: join elsewhere rule: %zu sound seeks after the join was asked\n", seeks.size());
+    std::printf("audio_playback_test: join elsewhere rule: %zu sound seeks after the join was asked; stated preroll "
+                "%.1f ms, so a seek to %.1f ms wanted\n", seeks.size(), *preroll / 1e6, wanted / 1e6);
     for (const probe::SoundSeek& s : seeks) std::printf("  a seek to %.1f ms of the file\n", s.targetNs / 1e6);
     check(sought, "join elsewhere rule: a join from elsewhere seeks the decoder to its `from`",
-          fmt("%.0f seeks, none to 250 ms", static_cast<double>(seeks.size())));
+          fmt("%.0f seeks, none to %.1f ms", static_cast<double>(seeks.size()), wanted / 1e6));
     std::vector<std::pair<std::string, int64_t>> expected = beepsOf(0, t0, 2.0);
     for (int k = 1; k <= 3; ++k) expected.push_back({"pass 1 beep " + std::to_string(k), p1 + (k * 500 - 250) * kMs});
     const int graded = gradeBeepTimes("join elsewhere rule", cap, expected, -2.0, 3.0);

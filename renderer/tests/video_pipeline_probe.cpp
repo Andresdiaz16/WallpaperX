@@ -246,9 +246,10 @@ int g_dtsCleared = 0;
 bool g_refuseAllPackets = false;
 int g_packetsRefused = 0;
 
-// Vulkan creations and waits made through this executable's symbols while g_countVulkan is set.
-// ffmpeg's own calls go through dispatch pointers and are not seen, which is right: the claim is
-// about the pipeline's work, not ffmpeg's.
+// Vulkan creations and waits made through this executable's symbols while g_countVulkan is set. Most of
+// ffmpeg's own calls go through dispatch pointers and are not seen, but its vkAllocateMemory calls reach
+// these symbols through VideoDecoder's out-of-memory wrapper; those made inside an ffmpeg decode call
+// are also counted apart, in g_ffmpegVulkanCalls.
 #define WALLPAPERX_VULKAN_CALLS(X)                                                                          \
     X(vkCreateImage) X(vkCreateImageView) X(vkCreateBuffer) X(vkAllocateMemory) X(vkCreateFence)             \
     X(vkCreateSemaphore) X(vkAllocateCommandBuffers) X(vkCreateCommandPool) X(vkCreateSampler)                \
@@ -268,27 +269,44 @@ constexpr int kFirstWait = k_vkWaitForFences;
 // inside the call.
 thread_local bool g_countVulkan = false;
 std::array<int, kVulkanCallCount> g_vulkanCalls{};
+// Set on a thread while it is inside avcodec_send_packet or avcodec_receive_frame: a Vulkan call made
+// then is ffmpeg's, the subset of g_vulkanCalls also counted in g_ffmpegVulkanCalls.
+thread_local int g_inFfmpegDecode = 0;
+std::array<int, kVulkanCallCount> g_ffmpegVulkanCalls{};
+void countVulkanCall(VulkanCall call) {
+    if (!g_countVulkan) return;
+    ++g_vulkanCalls[call];
+    if (g_inFfmpegDecode > 0) ++g_ffmpegVulkanCalls[call];
+}
+struct FfmpegDecodeCall {
+    FfmpegDecodeCall() { ++g_inFfmpegDecode; }
+    ~FfmpegDecodeCall() { --g_inFfmpegDecode; }
+    FfmpegDecodeCall(const FfmpegDecodeCall&) = delete;
+    FfmpegDecodeCall& operator=(const FfmpegDecodeCall&) = delete;
+};
 // The images that plane views (a view of one plane of a multi-planar image) were made of while g_countVulkan
 // was set: what the renderer makes the first time it shows a decoded pool image.
 thread_local std::vector<VkImage> g_planeViewImages;
 
 struct VulkanTally {
     std::array<int, kVulkanCallCount> calls{};
-    int creations() const {
+    std::array<int, kVulkanCallCount> ffmpeg{};  // the part of `calls` made inside an ffmpeg decode call
+    static int sum(const std::array<int, kVulkanCallCount>& a, int from, int to) {
         int total = 0;
-        for (int i = 0; i < kFirstWait; ++i) total += calls[i];
+        for (int i = from; i < to; ++i) total += a[i];
         return total;
     }
-    int waits() const {
-        int total = 0;
-        for (int i = kFirstWait; i < kVulkanCallCount; ++i) total += calls[i];
-        return total;
-    }
+    int creations() const { return sum(calls, 0, kFirstWait); }
+    int waits() const { return sum(calls, kFirstWait, kVulkanCallCount); }
+    int ffmpegCreations() const { return sum(ffmpeg, 0, kFirstWait); }
+    int ownCreations() const { return creations() - ffmpegCreations(); }
+    int ownWaits() const { return waits() - sum(ffmpeg, kFirstWait, kVulkanCallCount); }
     std::string describe() const {
         std::string text;
         for (int i = 0; i < kVulkanCallCount; ++i) {
             if (calls[i] == 0) continue;
             text += std::string(text.empty() ? "" : ", ") + kVulkanCallNames[i] + " x" + std::to_string(calls[i]);
+            if (ffmpeg[i] != 0) text += " (" + std::to_string(ffmpeg[i]) + " inside ffmpeg)";
         }
         return text.empty() ? "none" : text;
     }
@@ -5650,6 +5668,10 @@ void runSteadyChecks(Device& device, const std::string& label, bool onDevice) {
 
 constexpr int kNotRead = -2;
 constexpr size_t kPasses = 3;
+// runLoopChecks' passes: enough boundaries (nine) to tell ffmpeg's pool settling from growth at each.
+constexpr size_t kGrowthPasses = 10;
+// ffmpeg's compressed-data pool was seen to grow twice per open video, then stop (2026-12-05, FFmpeg 9.1).
+constexpr int kFfmpegGrowthBound = 4;
 // A landing is decided at one boundary; the second pass is read back whole.
 constexpr size_t kLandingPasses = 2;
 
@@ -5721,6 +5743,7 @@ LoopRun runLoop(Device& device, const std::string& file, const LoopPlan& plan) {
             if (!plan.drainBefore || plan.drainBefore(index)) device.waitForSubmissions();
             g_tally = CallTally{};
             g_vulkanCalls.fill(0);
+            g_ffmpegVulkanCalls.fill(0);
             if (plan.beforeCall) plan.beforeCall(index);
             const bool failing = static_cast<int>(index) == plan.failAt;
             if (failing) g_receiveExternalRemaining = 1;
@@ -5734,6 +5757,7 @@ LoopRun runLoop(Device& device, const std::string& file, const LoopPlan& plan) {
             clearLoopConditions();
             call.tally = g_tally;
             call.vulkan.calls = g_vulkanCalls;
+            call.vulkan.ffmpeg = g_ffmpegVulkanCalls;
             run.calls.push_back(std::move(call));
             if (!run.calls.back().returned) {
                 if (!run.endedAt) run.endedAt = index;
@@ -5930,12 +5954,12 @@ const LoopFixture kLoopFixtures[] = {
 void runLoopChecks(Device& device, const std::string& label, bool onDevice) {
     if (onDevice ? !hardwareDecoderPresent(device, label) : !videoExtensionsHidden(device, label)) return;
 
-    // GOAL: S13.69 -- a looping pipeline shows every picture once per pass, in order, over three passes,
+    // GOAL: S13.69 -- a looping pipeline shows every picture once per pass, in order, over ten passes,
     //       with no black or repeated call at a boundary. S13.71 -- no boundary opens the container or
     //       the decoder again, the Matroska file whose packet 1 has no decode timestamp included.
     //       S13.79 -- a boundary on the same stage creates no Vulkan object and waits on nothing.
     //       S13.85 -- on the device, the stream that changes size loops too, and its image pools stay
-    //       bounded across the changes of three passes.
+    //       bounded across the changes of ten passes.
     // WHY-THIS-SHAPE: every call read back and compared with picture (call mod N) of an independent
     //       decode; comparing the boundary call alone would miss a pass that starts right and repeats
     //       a picture two calls later. Opens and Vulkan work are counted in the boundary call alone,
@@ -5983,18 +6007,18 @@ void runLoopChecks(Device& device, const std::string& label, bool onDevice) {
         }
         const size_t pictures = reference->ids.size();
         LoopPlan plan;
-        plan.calls = kPasses * pictures;
+        plan.calls = kGrowthPasses * pictures;
         const bool poolsGraded = onDevice && fixture.changesSize;
         resetPools();
         g_trackPools = poolsGraded;
         const LoopRun run = runLoop(device, asset(fixture.file), plan);
         g_trackPools = false;
-        const std::string what = std::string(fixture.file) + " (" + fixture.what + "), three passes";
+        const std::string what = std::string(fixture.file) + " (" + fixture.what + "), ten passes";
         if (!loopOnPath(label, what, run, onDevice)) continue;
         bool good = gradeLoop(label, what, run, *reference, plan.calls, plan.calls);
         // Each pass makes a pool per size, the boundary's return to the first size included.
         if (poolsGraded && run.threw.empty()) {
-            good = gradePools(label, what, run.calls.size(), kPasses * reference->widths.size()) && good;
+            good = gradePools(label, what, run.calls.size(), kGrowthPasses * reference->widths.size()) && good;
         }
         if (!run.calls.empty() && run.calls[0].vulkan.creations() == 0) {
             std::fprintf(stderr, "FAIL: %s: %s: the first call was seen making %s\n", label.c_str(), what.c_str(),
@@ -6003,7 +6027,7 @@ void runLoopChecks(Device& device, const std::string& label, bool onDevice) {
                  "nothing");
             good = false;
         }
-        for (size_t pass = 1; pass < kPasses && pass * pictures < run.calls.size(); ++pass) {
+        for (size_t pass = 1; pass < kGrowthPasses && pass * pictures < run.calls.size(); ++pass) {
             const LoopCall& boundary = run.calls[pass * pictures];
             if (!boundary.returned) break;
             if (boundary.tally.containerOpens != 0 || boundary.tally.decoderOpens != 0) {
@@ -6012,7 +6036,15 @@ void runLoopChecks(Device& device, const std::string& label, bool onDevice) {
                 fail("a loop boundary opened the container or the decoder again");
                 good = false;
             }
-            if (!fixture.changesSize && (boundary.vulkan.creations() != 0 || boundary.vulkan.waits() != 0)) {
+            // GOAL: M.2(a) -- no boundary makes a Vulkan creation or wait of the pipeline's own, over ten passes.
+            // WHY-THIS-SHAPE: graded on the calls made outside avcodec_send_packet / avcodec_receive_frame. The
+            //       whole count, graded before, also holds ffmpeg's compressed-data buffer pool growing lazily
+            //       through VideoDecoder's allocation wrapper (renderer/video/video_decoder.cpp), which is ffmpeg's
+            //       to size and is graded as bounded below, not as zero.
+            // CONTROL: control_batch.sh 2026-12-05, reverted: renderer/video/video_pipeline.cpp hold() resetting
+            //       m_renderer at a pass's first picture -> "boundary 1 made vkCreateImageView x3, vkAllocateMemory x1
+            //       (1 inside ffmpeg), vkCreateSampler x1, ..." on every fixture; green restored.
+            if (!fixture.changesSize && (boundary.vulkan.ownCreations() != 0 || boundary.vulkan.ownWaits() != 0)) {
                 std::fprintf(stderr, "FAIL: %s: %s: boundary %zu made %s\n", label.c_str(), what.c_str(), pass,
                              boundary.vulkan.describe().c_str());
                 fail("a loop boundary created a Vulkan object or waited");
@@ -6020,6 +6052,46 @@ void runLoopChecks(Device& device, const std::string& label, bool onDevice) {
             }
             std::printf("%s: %s: boundary %zu %s; Vulkan %s\n", label.c_str(), what.c_str(), pass,
                         describeCall(boundary).c_str(), boundary.vulkan.describe().c_str());
+        }
+        // GOAL: M.2(b) -- ffmpeg's own Vulkan creations stop growing: over passes 1-9 they total at most
+        //       kFfmpegGrowthBound, fewer than the nine boundaries, so growth at every boundary or every pass fails.
+        // WHY-THIS-SHAPE: a total, not "none after pass N": when the pool reaches its size depends on when the GPU
+        //       hands buffers back, which is the scheduler's; its size is not. The resize fixture is exempt, as from
+        //       the count above: each change of size makes ffmpeg a new session.
+        // CONTROL: test-side, by hand, 2026-12-05, reverted -- ffmpeg growing is ffmpeg's, so no production break
+        //       makes it: avcodec_send_packet's interposer creating (and leaking) a fence on ffmpeg's device per
+        //       packet -> "counter_short.mp4 ...: ffmpeg made 180 Vulkan creations after the first pass (44 20 20 ...),
+        //       more than 4" on all six fixtures, and no boundary line: the pipeline's count kept them out.
+        // COVERAGE-ASSERT: on the device, some creation is seen inside ffmpeg (its picture pool, 23-25 in pass 0).
+        //       Red, by hand, with FfmpegDecodeCall removed from both interposers: "no Vulkan creation was seen
+        //       inside ffmpeg in 200 calls", and the boundary check back to "boundary 1 made vkAllocateMemory x1".
+        if (onDevice && !fixture.changesSize && run.threw.empty()) {
+            int grown = 0, seen = 0;
+            std::string perPass;
+            for (size_t pass = 0; pass * pictures < run.calls.size(); ++pass) {
+                int inPass = 0;
+                for (size_t i = pass * pictures; i < std::min(run.calls.size(), (pass + 1) * pictures); ++i) {
+                    inPass += run.calls[i].vulkan.ffmpegCreations();
+                }
+                seen += inPass;
+                if (pass > 0) grown += inPass;
+                perPass += (perPass.empty() ? "" : " ") + std::to_string(inPass);
+            }
+            std::printf("%s: %s: ffmpeg's own Vulkan creations per pass: %s\n", label.c_str(), what.c_str(),
+                        perPass.c_str());
+            if (seen == 0) {
+                std::fprintf(stderr, "FAIL: %s: %s: no Vulkan creation was seen inside ffmpeg in %zu calls\n",
+                             label.c_str(), what.c_str(), run.calls.size());
+                fail("ffmpeg's Vulkan calls were not told apart from the pipeline's, so neither count above means "
+                     "anything");
+                good = false;
+            }
+            if (grown > kFfmpegGrowthBound) {
+                std::fprintf(stderr, "FAIL: %s: %s: ffmpeg made %d Vulkan creations after the first pass (%s), "
+                             "more than %d\n", label.c_str(), what.c_str(), grown, perPass.c_str(), kFfmpegGrowthBound);
+                fail("ffmpeg's own Vulkan allocations kept growing across loop passes");
+                good = false;
+            }
         }
         if (good) {
             std::printf("%s: %s: every picture once per pass, in order (%zu calls)\n", label.c_str(), what.c_str(),
@@ -8551,7 +8623,7 @@ extern "C" VkResult vkEnumerateDeviceExtensionProperties(VkPhysicalDevice physic
 #define WALLPAPERX_COUNTED(name, params, args)                   \
     extern "C" VkResult name params {                            \
         static const auto real = realSymbol<VkResult(*) params>(#name); \
-        if (g_countVulkan) ++g_vulkanCalls[k_##name];            \
+        countVulkanCall(k_##name);                               \
         return real args;                                        \
     }
 WALLPAPERX_COUNTED(vkCreateImage, (VkDevice d, const VkImageCreateInfo* i, const VkAllocationCallbacks* a, VkImage* o),
@@ -8561,8 +8633,8 @@ extern "C" VkResult vkCreateImageView(VkDevice d, const VkImageViewCreateInfo* i
     static const auto real =
         realSymbol<VkResult (*)(VkDevice, const VkImageViewCreateInfo*, const VkAllocationCallbacks*, VkImageView*)>(
             "vkCreateImageView");
+    countVulkanCall(k_vkCreateImageView);
     if (g_countVulkan) {
-        ++g_vulkanCalls[k_vkCreateImageView];
         constexpr VkImageAspectFlags kPlanes =
             VK_IMAGE_ASPECT_PLANE_0_BIT | VK_IMAGE_ASPECT_PLANE_1_BIT | VK_IMAGE_ASPECT_PLANE_2_BIT;
         if (i != nullptr && (i->subresourceRange.aspectMask & kPlanes) != 0) g_planeViewImages.push_back(i->image);
@@ -8618,7 +8690,7 @@ extern "C" VkResult vkAllocateMemory(VkDevice d, const VkMemoryAllocateInfo* i, 
     static const auto real =
         realSymbol<VkResult (*)(VkDevice, const VkMemoryAllocateInfo*, const VkAllocationCallbacks*, VkDeviceMemory*)>(
             "vkAllocateMemory");
-    if (g_countVulkan) ++g_vulkanCalls[k_vkAllocateMemory];
+    countVulkanCall(k_vkAllocateMemory);
     if (g_allocationArmed.exchange(false)) {
         g_injectedInPicture = g_inGetBuffer.load() > 0;
         g_injectedSize = i->allocationSize;
@@ -8635,7 +8707,7 @@ bool isHeld(VkFence fence) { return std::find(g_heldFences.begin(), g_heldFences
 extern "C" VkResult vkWaitForFences(VkDevice d, uint32_t n, const VkFence* f, VkBool32 all, uint64_t t) {
     static const auto real = realSymbol<VkResult (*)(VkDevice, uint32_t, const VkFence*, VkBool32, uint64_t)>(
         "vkWaitForFences");
-    if (g_countVulkan) ++g_vulkanCalls[k_vkWaitForFences];
+    countVulkanCall(k_vkWaitForFences);
     for (uint32_t i = 0; i < n; ++i) {
         if (!isHeld(f[i])) continue;
         if (g_stallHeld) {
@@ -8761,6 +8833,7 @@ extern "C" int av_hwframe_ctx_init(AVBufferRef* ref) {
 
 extern "C" int avcodec_receive_frame(AVCodecContext* context, AVFrame* frame) {
     static const auto real = realSymbol<int (*)(AVCodecContext*, AVFrame*)>("avcodec_receive_frame");
+    const FfmpegDecodeCall inFfmpeg;
     const bool decoders = isDecodersContext(context);
     if (decoders && g_holdInFfmpeg.load() && gettid() == g_decodeTid.load()) {
         std::unique_lock<std::mutex> lock(g_threadMutex);
@@ -8913,6 +8986,7 @@ extern "C" int av_read_frame(AVFormatContext* format, AVPacket* packet) {
 
 extern "C" int avcodec_send_packet(AVCodecContext* context, const AVPacket* packet) {
     static const auto real = realSymbol<int (*)(AVCodecContext*, const AVPacket*)>("avcodec_send_packet");
+    const FfmpegDecodeCall inFfmpeg;
     if (g_refuseAllPackets && packet != nullptr && isDecodersContext(context)) {
         ++g_packetsRefused;
         return AVERROR_INVALIDDATA;

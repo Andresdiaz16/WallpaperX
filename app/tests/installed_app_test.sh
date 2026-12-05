@@ -117,24 +117,32 @@ outer_bus="${DBUS_SESSION_BUS_ADDRESS:-}" \
     exec env -u outer_bus -u WAYLAND_DISPLAY -u DISPLAY -u QML_IMPORT_PATH -u QML2_IMPORT_PATH \
         XDG_CONFIG_HOME="$2/config" XDG_CACHE_HOME="$2/cache" XDG_DATA_HOME="$2/data" \
         XDG_STATE_HOME="$2/state" QT_QPA_PLATFORM=offscreen QT_FORCE_STDERR_LOGGING=1 \
-        QT_LOGGING_RULES="qt.qml.import.debug=true;qt.quick.window.debug=true" "$3"
+        QT_MESSAGE_PATTERN="%{category}: %{message}" \
+        QT_LOGGING_RULES="qt.qml.import.debug=true;qt.scenegraph.time.renderloop.debug=true" "$3"
 ' sh "$pidfile" "$prefix/xdg" "$app" "$busfile" > "$log" 2>&1 &
 drs_pid=$! launched=1
 
 # GOAL: the installed app resolves Main from the module compiled into it, shows Main.qml's
-#   window, and is still running 2 s later.
+#   window and renders it at least once within 30 s (M.3), and is still running 2 s later.
 # WHY-THIS-SHAPE: "still alive after N s" alone passes for an app stuck before loading anything,
 #   and "Component completed" is logged even when creation then fails on an unset required
-#   property, so the pass needs: Main resolved to the embedded qrc:/qt/qml path, the WallpaperX
-#   window exposed, and the process alive after that. Every wait ends in a FAIL, never a pass.
+#   property, so the pass needs: Main resolved to the embedded qrc:/qt/qml path, a frame rendered,
+#   and the process alive after that. Every wait ends in a FAIL, never a pass. A frame is any line
+#   in the render loop's timing category, which the scene graph emits only for a frame it rendered,
+#   and so only for an exposed window; the category name is printed by our QT_MESSAGE_PATTERN, so
+#   the match depends on no message's wording. qt.quick.window's "exposed" line, matched before,
+#   is no longer printed by Qt 6.12.1.
 # CONTROL: app/CMakeLists.txt `qt_standard_project_setup(REQUIRES 6.8)` -> `qt_standard_project_setup()`
 #   (control_run.sh; cmake --build reconfigures): "FAIL: S15.15: the app exited with status 1
 #   before showing Main.qml's window", stderr `Module "WallpaperX" contains no type named "Main"`.
 #   app/main.cpp's `load` helper without `engine.setInitialProperties(properties)`: the same FAIL
 #   line (2026-11-05).
 #   app/main.cpp with a queued `QCoreApplication::exit(0)` before exec(): see the check below.
+#   app/qml/Main.qml `visible: true` -> `visible: false` (control_batch.sh, 2026-12-05):
+#   "FAIL: S15.15: Main.qml's window was not shown within 30 s (resolved to the embedded module: 1,
+#   frames rendered: 0)". Restored: pass.
 resolved='resolveType: +"Main" +=> +"" +QUrl\("qrc:/qt/qml/WallpaperX/qml/Main\.qml"\)'
-shown='Main_QMLTYPE_[0-9]+\(0x[0-9a-f]+ (active )?exposed, visibility=QWindow::Windowed.*title="WallpaperX"'
+shown='^qt\.scenegraph\.time\.renderloop: '
 seen() { grep -qE "$resolved" "$log" && grep -qE "$shown" "$log"; }
 loaded=0
 for _ in $(seq 1 300); do
@@ -143,7 +151,7 @@ for _ in $(seq 1 300); do
     sleep 0.1
 done
 if [ "$loaded" = 0 ]; then
-    counts="resolved to the embedded module: $(grep -cE "$resolved" "$log"), window shown: $(grep -cE "$shown" "$log")"
+    counts="resolved to the embedded module: $(grep -cE "$resolved" "$log"), frames rendered: $(grep -cE "$shown" "$log")"
     kill -0 "$drs_pid" 2>/dev/null && fail "Main.qml's window was not shown within 30 s ($counts)"
     wait "$drs_pid"; status=$?; drs_pid=""
     [ "$status" = 98 ] && harness "the private bus daemon's pid could not be recorded"
