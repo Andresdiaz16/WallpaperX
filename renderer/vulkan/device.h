@@ -133,6 +133,8 @@ public:
     // Read off the feature chain rather than remembered beside it.
     bool timelineSemaphore() const { return m_features.vulkan12.timelineSemaphore == VK_TRUE; }
     bool samplerYcbcrConversion() const { return m_features.vulkan11.samplerYcbcrConversion == VK_TRUE; }
+    // Whether the BC1-BC7 block formats can be sampled: every one of them, filtered, when true.
+    bool textureCompressionBC() const { return m_features.features2.features.textureCompressionBC == VK_TRUE; }
 
     // Whether a validator was actually listening. Needed alongside the count below,
     // because 0 warnings is equally true of a clean run and an unwatched one.

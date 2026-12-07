@@ -45,11 +45,23 @@ struct ProgramSymbols {
     bool operator==(const ProgramSymbols&) const = default;
 };
 
+// The symbol a combo name defines: its ASCII upper case, which the shaders test.
+std::string comboSymbol(std::string_view name);
+// `written` into `combos` by symbol, replacing what `combos` holds under it. Within `written`, a name
+// already upper case wins over another spelling of it, as translateProgram() takes a request's.
+// `spellings`, if given, is kept as ProgramRequest::spellings describes for `combos`.
+void addCombos(std::map<std::string, std::int64_t>& combos, const std::map<std::string, std::int64_t>& written,
+               std::map<std::string, std::string>* spellings = nullptr);
+
 struct ProgramRequest {
     // The material pass's shader: shaders/<shader>.vert and .frag.
     std::string shader;
     // As the pass (with the layer's instance overrides) writes them; names are upper-cased.
     std::map<std::string, std::int64_t> combos;
+    // A combo's name as the item wrote it, under its key in `combos`, where the two differ. Only for
+    // naming a combo the translator refuses: it must never change the program, since it is left out
+    // of every cache identity, and a cached refusal may quote another request's spelling.
+    std::map<std::string, std::string> spellings;
     // Slots the pass binds a texture to, which turns on a sampler annotation's "combo".
     std::array<bool, shader_layout::kTextureSlots> boundTextures{};
     ProgramSymbols symbols;
@@ -124,8 +136,8 @@ struct Program {
     const Parameter* parameterFor(std::string_view material) const;
 };
 
-// What the compiler process is given: the request and every file it may read. A pure function of
-// these bytes (and the compiler binary) is the program, which is what makes them the cache key.
+// What the compiler process is given: the request and every file it may read. The program is a pure
+// function of these (and the compiler binary), which is what makes inputIdentity() the cache key.
 struct ProgramInput {
     struct File {
         // As named: "shaders/x.vert" for a stage, the #include's own text for an include.
@@ -144,6 +156,10 @@ struct ProgramInput {
 
 std::string encodeInput(const ProgramInput& input);
 std::expected<ProgramInput, std::string> decodeInput(std::string_view bytes);
+// encodeInput()'s bytes with the spellings left out, and its request part alone: what decides the
+// program, unambiguously, for the disk cache and for a compile cache in memory.
+std::string inputIdentity(const ProgramInput& input);
+std::string requestIdentity(const ProgramRequest& request);
 std::string encodeProgram(const Program& program);
 // Checks everything a drawing relies on: SPIR-V words with the magic number, slots, offsets and
 // locations in range, finite defaults, sizes within the bounds above. Every text is at most

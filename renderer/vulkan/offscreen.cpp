@@ -81,7 +81,8 @@ OffscreenTargetManager::~OffscreenTargetManager() {
     vkDestroyRenderPass(m_device.device(), m_renderPass, nullptr);
 }
 
-VkRenderPass createOffscreenRenderPass(VkDevice device, VkAttachmentLoadOp load, const char* who) {
+VkRenderPass createOffscreenRenderPass(VkDevice device, VkAttachmentLoadOp load, VkImageLayout initialLayout,
+                                       VkImageLayout finalLayout, const char* who) {
     VkAttachmentDescription colorAttachment{};
     colorAttachment.format = OffscreenTargetManager::kFormat;
     colorAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -89,8 +90,8 @@ VkRenderPass createOffscreenRenderPass(VkDevice device, VkAttachmentLoadOp load,
     colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     colorAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     colorAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    colorAttachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    colorAttachment.finalLayout = kRenderedLayout;
+    colorAttachment.initialLayout = initialLayout;
+    colorAttachment.finalLayout = finalLayout;
 
     VkAttachmentReference colorRef{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
 
@@ -135,7 +136,8 @@ VkRenderPass createOffscreenRenderPass(VkDevice device, VkAttachmentLoadOp load,
 }
 
 void OffscreenTargetManager::createRenderPass() {
-    m_renderPass = createOffscreenRenderPass(m_device.device(), VK_ATTACHMENT_LOAD_OP_CLEAR, "OffscreenTargetManager");
+    m_renderPass = createOffscreenRenderPass(m_device.device(), VK_ATTACHMENT_LOAD_OP_CLEAR, VK_IMAGE_LAYOUT_UNDEFINED,
+                                             kRenderedLayout, "OffscreenTargetManager");
 }
 
 void OffscreenTargetManager::render(IRenderer& renderer, const OffscreenTarget& target) {

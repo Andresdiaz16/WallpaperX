@@ -31,15 +31,19 @@ std::vector<uint32_t> readSpirv(const std::string& path, const char* context) {
     return buffer;
 }
 
-ShaderModule::ShaderModule(VkDevice device, const std::string& path, const char* context) : m_device(device) {
-    const std::vector<uint32_t> spirv = readSpirv(path, context);
+ShaderModule::ShaderModule(VkDevice device, const std::vector<uint32_t>& words, const char* context) : m_device(device) {
+    // A zero-size module is invalid usage, not a driver error.
+    if (words.empty()) throw std::runtime_error(std::string(context) + ": an empty SPIR-V module");
     VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-    info.codeSize = spirv.size() * sizeof(uint32_t);
-    info.pCode = spirv.data();
+    info.codeSize = words.size() * sizeof(uint32_t);
+    info.pCode = words.data();
     if (const VkResult r = vkCreateShaderModule(m_device, &info, nullptr, &m_module); r != VK_SUCCESS) {
-        throw std::runtime_error(std::string(context) + ": vkCreateShaderModule failed with " + vkResultName(r));
+        throwVkRejection(std::string(context) + ": vkCreateShaderModule", r);
     }
 }
+
+ShaderModule::ShaderModule(VkDevice device, const std::string& path, const char* context)
+    : ShaderModule(device, readSpirv(path, context), context) {}
 
 ShaderModule::~ShaderModule() {
     if (m_module != VK_NULL_HANDLE) vkDestroyShaderModule(m_device, m_module, nullptr);

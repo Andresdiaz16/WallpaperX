@@ -174,7 +174,7 @@ std::expected<Program, CompileFailure> ShaderCompiler::compile(const ProgramInpu
     }
     Sha256 hash;
     hash.update(std::string_view(reinterpret_cast<const char*>(m_identity.data()), m_identity.size()));
-    hash.update(request);
+    hash.update(inputIdentity(input));
     const Sha256Digest key = hash.finish();
     // Only an answer the request alone decides is cached: a program, or the shader refused. A crash,
     // a time-out or the process's own allocation failing may be the machine's, and comes with no answer.

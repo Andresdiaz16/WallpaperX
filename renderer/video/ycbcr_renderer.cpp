@@ -235,7 +235,8 @@ void YcbcrRenderer::createPipeline(const std::string& shaderDir, const Constants
 
     // The targets' own pass with the load discarded: the draw and, where it leaves part of the
     // target bare, a clear cover every pixel.
-    m_renderPass = createOffscreenRenderPass(vk, VK_ATTACHMENT_LOAD_OP_DONT_CARE, kComponent);
+    m_renderPass = createOffscreenRenderPass(vk, VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_IMAGE_LAYOUT_UNDEFINED, kRenderedLayout,
+                                             kComponent);
 
     const ShaderModule vertModule(vk, shaderDir + "/ycbcr_convert.vert.spv", kComponent);
     const ShaderModule fragModule(vk, shaderDir + "/ycbcr_draw.frag.spv", kComponent);

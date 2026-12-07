@@ -512,6 +512,10 @@ public:
         }
         if (auto why = readMember(general, "clearcolor", scene.clearColor, vec3Field)) return refuse(*why);
         if (auto why = readMember(general, "clearenabled", scene.clearEnabled, flag)) return refuse(*why);
+        // Neither is drawn, so one unreadable costs no more than being listed as not drawn: taken as on.
+        for (const auto& [key, field] : {std::pair{"bloom", &scene.bloom}, std::pair{"hdr", &scene.hdr}}) {
+            if (readMember(general, key, *field, boolField)) *field = Field<bool>{.value = true};
+        }
         if (const Json& camera = member(*json, "camera"); !camera.is_null()) {
             if (!camera.is_object()) return refuse("its camera is not an object");
             for (const auto& [key, into] : {std::pair{"center", &scene.camera.center},
@@ -719,8 +723,75 @@ std::string_view kindName(NotDrawn::Kind kind)
         return "puppet";
     case NotDrawn::Kind::Unknown:
         return "unknown";
+    case NotDrawn::Kind::Layer:
+        return "layer";
+    case NotDrawn::Kind::Bloom:
+        return "bloom";
+    case NotDrawn::Kind::Hdr:
+        return "hdr";
     }
     return {};
+}
+
+namespace {
+
+// What partlySupported() calls a kind, one and many; a scene-wide kind has no plural and no count.
+struct Noun {
+    std::string_view one;
+    std::string_view many;
+};
+
+Noun noun(NotDrawn::Kind kind)
+{
+    switch (kind) {
+    case NotDrawn::Kind::Particles:
+        return {"particle system", "particle systems"};
+    case NotDrawn::Kind::Text:
+        return {"text layer", "text layers"};
+    case NotDrawn::Kind::Sound:
+        return {"sound", "sounds"};
+    case NotDrawn::Kind::Mesh:
+        return {"3D model", "3D models"};
+    case NotDrawn::Kind::Effect:
+        return {"effect", "effects"};
+    case NotDrawn::Kind::Script:
+        return {"script", "scripts"};
+    case NotDrawn::Kind::Puppet:
+        return {"puppet animation", "puppet animations"};
+    case NotDrawn::Kind::Unknown:
+        return {"object of an unknown kind", "objects of an unknown kind"};
+    case NotDrawn::Kind::Layer:
+        return {"image layer", "image layers"};
+    case NotDrawn::Kind::Bloom:
+        return {"bloom", {}};
+    case NotDrawn::Kind::Hdr:
+        return {"HDR", {}};
+    }
+    return {};
+}
+
+} // namespace
+
+std::string partlySupported(const std::vector<NotDrawn>& items)
+{
+    std::map<NotDrawn::Kind, std::size_t> counts;
+    for (const NotDrawn& item : items) ++counts[item.kind];
+    std::vector<std::string> parts;
+    for (const auto& [kind, count] : counts) {
+        const Noun name = noun(kind);
+        if (name.many.empty()) {
+            parts.emplace_back(name.one);
+        } else {
+            parts.push_back(std::format("{} {}", count, count == 1 ? name.one : name.many));
+        }
+    }
+    if (parts.empty()) return {};
+    std::string text = "partly supported: ";
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        if (i > 0) text += i + 1 == parts.size() ? " and " : ", ";
+        text += parts[i];
+    }
+    return text + " not drawn yet";
 }
 
 std::vector<NotDrawn> notDrawn(const Scene& scene)
@@ -733,6 +804,14 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
         }
     };
     scripted(scene.clearColor, std::nullopt, "clearcolor");
+    const auto sceneWide = [&](const Field<bool>& field, NotDrawn::Kind kind, std::string member) {
+        scripted(field, std::nullopt, member);
+        const bool plainlyOff =
+            !field.value && std::holds_alternative<Fixed>(field.source) && field.within.empty() && field.script.empty();
+        if (!plainlyOff) out.push_back({kind, std::nullopt, std::move(member)});
+    };
+    sceneWide(scene.bloom, NotDrawn::Kind::Bloom, "bloom");
+    sceneWide(scene.hdr, NotDrawn::Kind::Hdr, "hdr");
     for (const SceneObject& object : scene.objects) {
         const std::int64_t id = object.id;
         scripted(object.origin, id, "origin");

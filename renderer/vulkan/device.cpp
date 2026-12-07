@@ -556,6 +556,8 @@ void Device::createLogicalDevice() {
     vkGetPhysicalDeviceFeatures2(m_physicalDevice, &supported);
 
     m_features.vulkan11.samplerYcbcrConversion = supported11.samplerYcbcrConversion;
+    // Wallpaper Engine textures are stored in these block formats; without it they are decoded first.
+    m_features.features2.features.textureCompressionBC = supported.features.textureCompressionBC;
     m_features.vulkan12.bufferDeviceAddress = (useHeap || useBuffer) ? VK_TRUE : VK_FALSE;
     // The heap-tier fragment shader (fullscreen_heap.frag) indexes the descriptor
     // heap arrays with nonuniformEXT, which requires this feature to be enabled.

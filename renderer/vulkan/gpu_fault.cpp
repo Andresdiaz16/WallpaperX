@@ -59,4 +59,9 @@ void throwVkFailure(const std::string& context, VkResult result) {
     throw GpuFailure(message);
 }
 
+void throwVkRejection(const std::string& context, VkResult result) {
+    if (isResourceExhaustion(result)) throwVkFailure(context, result);
+    throw std::runtime_error(context + " failed with " + vkResultName(result));
+}
+
 }  // namespace wallpaperx

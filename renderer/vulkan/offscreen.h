@@ -211,10 +211,13 @@ private:
     std::unordered_map<int, Ring> m_targets;
 };
 
-// The pass every target's framebuffer is made with, differing only in its load op: the manager's
-// clears, and a renderer that writes every pixel itself may discard instead. Its dependencies are
-// what render()'s barriers rely on, so this is their one definition. The caller owns the pass. A
-// failure throws as throwVkFailure() does, naming `who`.
-VkRenderPass createOffscreenRenderPass(VkDevice device, VkAttachmentLoadOp load, const char* who);
+// The pass every target's framebuffer is made with, differing only in its load op and the layouts
+// the target enters and leaves it in: the manager's clears from UNDEFINED to kRenderedLayout, a
+// renderer that writes every pixel itself may discard instead, and one that splits its drawing into
+// several passes leaves and resumes the target in COLOR_ATTACHMENT_OPTIMAL between them. Its
+// dependencies are what render()'s barriers rely on, so this is their one definition. The caller
+// owns the pass. A failure throws as throwVkFailure() does, naming `who`.
+VkRenderPass createOffscreenRenderPass(VkDevice device, VkAttachmentLoadOp load, VkImageLayout initialLayout,
+                                       VkImageLayout finalLayout, const char* who);
 
 }

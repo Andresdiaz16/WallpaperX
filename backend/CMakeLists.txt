@@ -154,11 +154,13 @@ add_library(wallpaperx-we-compat STATIC
     daemon/we_compat/package.cpp
     daemon/we_compat/scene.cpp
     daemon/we_compat/scene_files.cpp
+    daemon/we_compat/scene_values.cpp
     daemon/we_compat/sha256.cpp
     daemon/we_compat/shader_cache.cpp
     daemon/we_compat/shader_compiler.cpp
     daemon/we_compat/shader_program.cpp
     daemon/we_compat/texture.cpp
+    daemon/we_compat/texture_plan.cpp
     ../shared/json_document.cpp
     ../shared/wallpaper_manifest.cpp
 )
@@ -179,9 +181,14 @@ target_link_libraries(wallpaperx-we-shader-translate
 add_executable(wallpaperx-shader-compiler daemon/we_compat/shader_compiler_main.cpp)
 target_link_libraries(wallpaperx-shader-compiler PRIVATE wallpaperx-we-shader-translate)
 set_target_properties(wallpaperx-we-shader-translate wallpaperx-shader-compiler PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
-# The program decoder checks its enums by exhaustive switches; this makes a missed enumerator a build error.
+# Drawing a scene: the one part of the Wallpaper Engine support that needs a device.
+add_library(wallpaperx-we-render STATIC daemon/we_render/scene_renderer.cpp)
+target_link_libraries(wallpaperx-we-render PUBLIC wallpaperx-we-compat wallpaperx-renderer)
+set_target_properties(wallpaperx-we-render PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+# The Wallpaper Engine targets check their enums by exhaustive switches; this makes a missed enumerator a build error.
 target_compile_options(wallpaperx-we-compat PRIVATE -Werror=switch)
 target_compile_options(wallpaperx-we-shader-translate PRIVATE -Werror=switch)
+target_compile_options(wallpaperx-we-render PRIVATE -Werror=switch)
 
 # Threads::Threads for the render worker. Current glibc folds pthread into libc so this
 # links either way here, but relying on that makes the build silently platform-specific.
@@ -1544,6 +1551,32 @@ wallpaperx_add_test(NAME we_shader COMMAND $<TARGET_FILE:wallpaperx-we-shader-te
 set_tests_properties(we_shader PROPERTIES LABELS "novulkan")
 wallpaperx_add_test(NAME we_shader_real_items COMMAND $<TARGET_FILE:wallpaperx-we-shader-test> real-items)
 set_tests_properties(we_shader_real_items PROPERTIES LABELS "novulkan" SKIP_RETURN_CODE 77
+                     ENVIRONMENT "WALLPAPERX_TEST_STEAMAPPS=${WALLPAPERX_TEST_STEAMAPPS}")
+
+# Scene drawing: synthetic scenes drawn on the device and read back, on the default device and on
+# lavapipe; the budget, block decoder and still values, which need no device; and every real scene,
+# in an entry that skips without the items.
+add_executable(wallpaperx-we-render-test tests/we_render_test.cpp)
+target_link_libraries(wallpaperx-we-render-test PRIVATE wallpaperx-we-render)
+target_include_directories(wallpaperx-we-render-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+                           ${CMAKE_CURRENT_SOURCE_DIR}/../renderer/tests)
+target_compile_definitions(wallpaperx-we-render-test PRIVATE
+    WALLPAPERX_SHADER_COMPILER_PATH="$<TARGET_FILE:wallpaperx-shader-compiler>")
+add_dependencies(wallpaperx-we-render-test wallpaperx-shader-compiler)
+set_target_properties(wallpaperx-we-render-test PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+wallpaperx_add_test(NAME we_render COMMAND $<TARGET_FILE:wallpaperx-we-render-test>)
+set_tests_properties(we_render PROPERTIES SKIP_RETURN_CODE 77)
+if(WALLPAPERX_LAVAPIPE_ICD)
+    wallpaperx_add_test(NAME we_render_lavapipe COMMAND $<TARGET_FILE:wallpaperx-we-render-test>)
+    set_tests_properties(we_render_lavapipe PROPERTIES
+        ENVIRONMENT "VK_ICD_FILENAMES=${WALLPAPERX_LAVAPIPE_ICD}"
+        LABELS "lavapipe"
+        SKIP_RETURN_CODE 77)
+endif()
+wallpaperx_add_test(NAME we_render_cpu COMMAND $<TARGET_FILE:wallpaperx-we-render-test> cpu)
+set_tests_properties(we_render_cpu PROPERTIES LABELS "novulkan")
+wallpaperx_add_test(NAME we_render_real_items COMMAND $<TARGET_FILE:wallpaperx-we-render-test> real-items)
+set_tests_properties(we_render_real_items PROPERTIES SKIP_RETURN_CODE 77
                      ENVIRONMENT "WALLPAPERX_TEST_STEAMAPPS=${WALLPAPERX_TEST_STEAMAPPS}")
 
 wallpaperx_add_test(NAME processor_check COMMAND $<TARGET_FILE:wallpaperx-processor-check-test>)

@@ -55,4 +55,9 @@ bool isResourceExhaustion(VkResult result);
 // `context` should name the entry point, which is otherwise absent from the message.
 [[noreturn]] void throwVkFailure(const std::string& context, VkResult result);
 
+// For a call the driver can fail because of what it was given -- a shader or pipeline it rejects --
+// which says nothing about the GPU: a resource limit is ResourceExhausted as above, anything else a
+// plain runtime_error.
+[[noreturn]] void throwVkRejection(const std::string& context, VkResult result);
+
 }  // namespace wallpaperx

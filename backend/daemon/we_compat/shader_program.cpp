@@ -207,6 +207,32 @@ ProgramInput::File readFile(Reader& r)
 
 } // namespace
 
+std::string comboSymbol(std::string_view name)
+{
+    std::string out(name);
+    for (char& c : out) {
+        if (c >= 'a' && c <= 'z') c = char(c - 'a' + 'A');
+    }
+    return out;
+}
+
+void addCombos(std::map<std::string, std::int64_t>& combos, const std::map<std::string, std::int64_t>& written,
+               std::map<std::string, std::string>* spellings)
+{
+    for (bool exact : {false, true}) {
+        for (const auto& [name, value] : written) {
+            std::string symbol = comboSymbol(name);
+            if ((symbol == name) != exact) continue;
+            if (spellings && exact) {
+                spellings->erase(symbol);
+            } else if (spellings) {
+                (*spellings)[symbol] = name;
+            }
+            combos[std::move(symbol)] = value;
+        }
+    }
+}
+
 std::uint32_t parameterBytes(const Parameter& parameter)
 {
     if (parameter.arraySize > 0) return parameter.arraySize * parameter.arrayStride;
@@ -224,18 +250,32 @@ const Parameter* Program::parameterFor(std::string_view material) const
     return nullptr;
 }
 
-std::string encodeInput(const ProgramInput& input)
+namespace {
+
+// Without spellings it writes none, so a request that has none has one encoding either way.
+void writeRequest(Writer& w, const ProgramRequest& request, bool withSpellings)
 {
-    Writer w;
-    w.raw(kInputMagic);
-    const ProgramRequest& request = input.request;
     w.text(request.shader);
     writeDefines(w, request.combos);
+    w.u32(withSpellings ? std::uint32_t(request.spellings.size()) : 0);
+    if (withSpellings) {
+        for (const auto& [key, spelling] : request.spellings) {
+            w.text(key);
+            w.text(spelling);
+        }
+    }
     for (bool bound : request.boundTextures) w.u8(bound ? 1 : 0);
     w.u64(std::uint64_t(request.symbols.blendMode));
     for (const auto& format : request.symbols.textureFormats) w.u8(format ? std::uint8_t(1 + int(*format)) : 0);
     w.u8(request.symbols.hdr ? 1 : 0);
     w.u8(request.symbols.spriteSheet ? 1 : 0);
+}
+
+std::string writeInput(const ProgramInput& input, bool withSpellings)
+{
+    Writer w;
+    w.raw(kInputMagic);
+    writeRequest(w, input.request, withSpellings);
     writeFile(w, input.vertex);
     writeFile(w, input.fragment);
     w.u32(std::uint32_t(input.includes.size()));
@@ -248,6 +288,19 @@ std::string encodeInput(const ProgramInput& input)
     return w.take();
 }
 
+} // namespace
+
+std::string encodeInput(const ProgramInput& input) { return writeInput(input, true); }
+
+std::string inputIdentity(const ProgramInput& input) { return writeInput(input, false); }
+
+std::string requestIdentity(const ProgramRequest& request)
+{
+    Writer w;
+    writeRequest(w, request, false);
+    return w.take();
+}
+
 std::expected<ProgramInput, std::string> decodeInput(std::string_view bytes)
 {
     try {
@@ -257,6 +310,15 @@ std::expected<ProgramInput, std::string> decodeInput(std::string_view bytes)
         ProgramRequest& request = input.request;
         request.shader = r.text(kMaxPackageNameBytes);
         request.combos = readDefines(r);
+        const std::uint32_t spellings = r.count(kMaxListed, "combo spellings");
+        for (std::uint32_t i = 0; i < spellings; ++i) {
+            std::string key = r.text(kMaxPackageNameBytes);
+            std::string spelling = r.text(kMaxPackageNameBytes);
+            if (!request.combos.contains(key) || comboSymbol(spelling) != key || spelling == key) {
+                throw Malformed{"spells a combo it does not hold"};
+            }
+            if (!request.spellings.emplace(std::move(key), std::move(spelling)).second) throw Malformed{"spells a combo twice"};
+        }
         for (bool& bound : request.boundTextures) bound = r.u8() != 0;
         request.symbols.blendMode = std::int64_t(r.u64());
         for (auto& format : request.symbols.textureFormats) {

@@ -45,6 +45,10 @@ enum class TextureFormat {
 // The number a .tex file gives the format (spec_tex.md), which shaders also compare against.
 // `format` must be an enumerator: every one has a number, checked at build time.
 std::uint32_t textureFormatNumber(TextureFormat format);
+// Held in 4x4 blocks rather than per pixel.
+bool isBlockFormat(TextureFormat format);
+// The bytes a level of `format` takes at this size, partial blocks counted whole.
+std::uint64_t textureLevelBytes(TextureFormat format, std::uint32_t width, std::uint32_t height, std::uint32_t depth = 1);
 
 struct TextureLevel {
     std::uint32_t width = 0;

@@ -34,15 +34,6 @@ bool isIdentifier(std::string_view s)
     return !s.empty() && identifierStart(s[0]) && std::all_of(s.begin(), s.end(), identifierPart);
 }
 
-std::string upper(std::string_view s)
-{
-    std::string out(s);
-    for (char& c : out) {
-        if (c >= 'a' && c <= 'z') c = char(c - 'a' + 'A');
-    }
-    return out;
-}
-
 std::string_view trimLeft(std::string_view s)
 {
     while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
@@ -129,7 +120,7 @@ void scanAnnotations(std::string_view text, Annotations& out)
                 if (!rest.starts_with(tag)) continue;
                 const auto json = annotation(rest.substr(tag.size()));
                 if (!json || !json->contains("combo") || !(*json)["combo"].is_string()) return;
-                const std::string name = upper((*json)["combo"].get<std::string>());
+                const std::string name = comboSymbol((*json)["combo"].get<std::string>());
                 const bool known = std::any_of(out.combos.begin(), out.combos.end(),
                                                [&](const auto& combo) { return combo.first == name; });
                 if (!known) out.combos.emplace_back(name, json->contains("default") ? integerOf((*json)["default"]) : 0);
@@ -670,20 +661,18 @@ std::map<std::string, std::int64_t> defines(const ProgramInput& input, const Ann
         const auto slot = textureSlot(name);
         if (!slot || !json.contains("combo") || !json["combo"].is_string()) continue;
         if (!request.boundTextures[*slot]) continue;
-        const std::string combo = upper(json["combo"].get<std::string>());
+        const std::string combo = comboSymbol(json["combo"].get<std::string>());
         ours("declares", combo, combo);
         if (definable(combo)) out[combo] = 1;
     }
-    // A name written in upper case wins over the same name written otherwise.
-    for (bool exact : {false, true}) {
-        for (const auto& [name, value] : request.combos) {
-            const std::string symbol = upper(name);
-            if ((symbol == name) != exact) continue;
-            ours("is given", symbol, name);
-            if (!definable(symbol)) throw Refusal{std::format("is given the combo \"{}\", which is not a name", name)};
-            out[symbol] = value;
-        }
+    for (const auto& [name, value] : request.combos) {
+        const std::string symbol = comboSymbol(name);
+        const auto spelled = request.spellings.find(name);
+        const std::string_view shown = spelled != request.spellings.end() ? spelled->second : name;
+        ours("is given", symbol, shown);
+        if (!definable(symbol)) throw Refusal{std::format("is given the combo \"{}\", which is not a name", shown)};
     }
+    addCombos(out, request.combos);
     const ProgramSymbols& symbols = request.symbols;
     out["GLSL"] = 1;
     out["BLENDMODE"] = symbols.blendMode;
@@ -949,6 +938,20 @@ std::expected<Program, std::string> translateProgram(const ProgramInput& input)
                 // Its line breaks stay, so shaderc's errors name the lines the shader's author sees.
                 const std::string_view moved = std::string_view(stage.text).substr(d.begin, d.end - d.begin);
                 edits.push_back({d.begin, d.end, std::string(std::size_t(std::ranges::count(moved, '\n')), '\n')});
+            }
+            // Vulkan wants an output for every fragment input; a fragment shader may declare one its
+            // vertex shader writes only under a combo that is off (flat's v_Color). It stays unwritten.
+            if (vertex) {
+                for (const auto& [name, d] : varyings) {
+                    const bool declared = std::ranges::any_of(stage.declarations, [&](const Declaration& own) {
+                        return own.kind == Declaration::Kind::Varying && own.name == name;
+                    });
+                    if (declared) continue;
+                    const std::uint32_t location = varyingLocation.at(name);
+                    prologue += std::format("layout(location = {}) {}out {} wpx_unwritten{}{};\n", location,
+                                            d->type.value->base != GlslType::Base::Float ? "flat " : "", d->typeName,
+                                            location, arraySuffix(d->arraySize));
+                }
             }
             if (!members.empty()) {
                 std::string block;

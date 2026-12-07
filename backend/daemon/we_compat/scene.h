@@ -238,6 +238,9 @@ struct Scene {
     Camera camera;
     Field<Vec3> clearColor;
     bool clearEnabled = true;
+    // general.bloom and general.hdr; neither is drawn yet.
+    Field<bool> bloom;
+    Field<bool> hdr;
     // Back to front.
     std::vector<SceneObject> objects;
     // By file name: every model an image layer names, and every material a model names.
@@ -251,14 +254,20 @@ std::expected<Scene, std::string> readScene(const SceneFiles& files, std::string
 
 // What the description holds that stage 2 does not draw, derived from it.
 struct NotDrawn {
-    enum class Kind { Particles, Text, Sound, Mesh, Effect, Script, Puppet, Unknown };
+    // Layer: an image layer the drawing refused, which notDrawn() never lists; only a renderer does.
+    // Bloom, Hdr: the scene's own, listed unless written plainly off, as a setting may turn them on.
+    enum class Kind { Particles, Text, Sound, Mesh, Effect, Script, Puppet, Unknown, Layer, Bloom, Hdr };
     Kind kind = Kind::Particles;
     // The object's id; nothing for the scene's own settings.
     std::optional<std::int64_t> object;
-    // The file; for a script the field it drives; for an unknown kind its UnknownObject::member.
+    // The file; for a script the field it drives; for an unknown kind its UnknownObject::member; for a
+    // refused layer the reason, a sentence; for bloom and HDR the member of general.
     std::string what;
 };
 std::vector<NotDrawn> notDrawn(const Scene& scene);
 std::string_view kindName(NotDrawn::Kind kind);
+// For a person: "partly supported: 3 effects, 2 particle systems and bloom not drawn yet", counted by
+// kind in Kind's order, the scene-wide kinds named without a count; empty when the list is.
+std::string partlySupported(const std::vector<NotDrawn>& items);
 
 } // namespace wallpaperx::we

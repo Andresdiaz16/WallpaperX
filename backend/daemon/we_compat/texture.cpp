@@ -200,6 +200,15 @@ std::optional<Raw> rawFormat(std::uint32_t number)
     return std::nullopt;
 }
 
+// `format` must be an enumerator; everyFormatHasRow() guarantees its row.
+const Raw& rowOf(TextureFormat format)
+{
+    for (const Raw& raw : kRawFormats) {
+        if (raw.format == format) return raw;
+    }
+    std::abort();
+}
+
 std::uint64_t rawBytes(const Raw& raw, std::uint32_t w, std::uint32_t h, std::uint32_t d)
 {
     if (raw.blocks) return std::uint64_t((w + 3) / 4) * ((h + 3) / 4) * d * raw.bytes;
@@ -282,12 +291,13 @@ std::expected<TextureFrames, std::string> readFrames(ByteCursor& in, const Textu
 
 } // namespace
 
-std::uint32_t textureFormatNumber(TextureFormat format)
+std::uint32_t textureFormatNumber(TextureFormat format) { return rowOf(format).number; }
+
+bool isBlockFormat(TextureFormat format) { return rowOf(format).blocks; }
+
+std::uint64_t textureLevelBytes(TextureFormat format, std::uint32_t width, std::uint32_t height, std::uint32_t depth)
 {
-    for (const Raw& raw : kRawFormats) {
-        if (raw.format == format) return raw.number;
-    }
-    std::abort();
+    return rawBytes(rowOf(format), width, height, depth);
 }
 
 std::expected<TextureFile, std::string> TextureFile::parse(std::string bytes)
