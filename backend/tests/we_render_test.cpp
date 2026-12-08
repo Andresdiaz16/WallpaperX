@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // The Wallpaper Engine scene drawing (backend/daemon/we_render/) on scenes, shaders and textures
-// written here, drawn offscreen and read back pixel by pixel; the still values, texture budget and
-// block decoder it relies on (backend/daemon/we_compat/scene_values.*, texture_plan.*); and, with
-// "real-items", every scene under WALLPAPERX_TEST_STEAMAPPS.
+// written here, drawn offscreen and read back pixel by pixel, still, over time and as settings
+// change; the field values, texture budget and block decoder it relies on
+// (backend/daemon/we_compat/scene_values.*, texture_plan.*); and, with "real-items", every scene
+// under WALLPAPERX_TEST_STEAMAPPS.
 
 #include "daemon/we_render/scene_renderer.h"
 #include "daemon/we_compat/scene_values.h"
@@ -58,6 +59,47 @@ using wallpaperx::testing::phaseSelected;
 
 namespace {
 
+// The value checks below build plain fields; these read one as the renderer does, resolved against a
+// copy of the settings first, so that a check stays one line. stillValue() is the value at second 0.
+template <class T> auto valueAt(const Field<T>& field, const Moment& at)
+{
+    SettingValues settings = at.settings;
+    const Resolved<T> resolved(field, settings);
+    return wallpaperx::we::valueAt(resolved, Moment{settings, at.seconds, at.timing});
+}
+
+template <class T> std::optional<Change> changeAfter(const Field<T>& field, const Moment& at)
+{
+    SettingValues settings = at.settings;
+    const Resolved<T> resolved(field, settings);
+    return wallpaperx::we::nextChange(resolved, Moment{settings, at.seconds, at.timing});
+}
+
+template <class T> std::optional<double> nextChange(const Field<T>& field, const Moment& at)
+{
+    const auto change = changeAfter(field, at);
+    return change ? std::optional(change->seconds) : std::nullopt;
+}
+
+template <class T> std::optional<double> pace(const Field<T>& field, const Moment& at)
+{
+    const auto change = changeAfter(field, at);
+    return change ? std::optional(change->fps) : std::nullopt;
+}
+
+template <class T> auto stillValue(const Field<T>& field, std::span<const Setting> settings)
+{
+    const SettingValues values(settings);
+    return valueAt(field, {values, 0});
+}
+
+Constant stillValue(const Field<Constant>& field, std::span<const Setting> settings)
+{
+    const SettingValues values(settings);
+    const Numbers out = valueAt(field, {values, 0});
+    return {out.values.begin(), out.values.begin() + out.count};
+}
+
 fs::path scratchDir()
 {
     static const fs::path dir = [] {
@@ -106,13 +148,15 @@ struct Rgba {
     std::uint8_t r, g, b, a;
 };
 
-// A one-level RGBA8 .tex of `w` x `h` pixels, rows top to bottom; flags 3: nearest filter, clamped.
-std::string texture(std::uint32_t w, std::uint32_t h, const std::vector<Rgba>& pixels)
+// A one-level RGBA8 .tex stored `w` x `h` pixels, rows top to bottom, whose picture is its top-left
+// `pictureW` x `pictureH`. `flags` is the file's word: 3 nearest filter and clamped, 4 animated.
+std::string pictureIn(std::uint32_t flags, std::uint32_t w, std::uint32_t h, std::uint32_t pictureW, std::uint32_t pictureH,
+                      const std::vector<Rgba>& pixels)
 {
     std::string out;
     tag(out, "TEXV0005");
     tag(out, "TEXI0001");
-    for (std::uint32_t v : {0u, 3u, w, h, w, h, 0xff000000u}) u32(out, v);
+    for (std::uint32_t v : {0u, flags, w, h, pictureW, pictureH, 0xff000000u}) u32(out, v);
     tag(out, "TEXB0003");
     u32(out, 1);
     u32(out, std::uint32_t(-1));
@@ -121,6 +165,12 @@ std::string texture(std::uint32_t w, std::uint32_t h, const std::vector<Rgba>& p
     for (const Rgba& p : pixels) data += {char(p.r), char(p.g), char(p.b), char(p.a)};
     for (std::uint32_t v : {w, h, 0u, std::uint32_t(data.size()), std::uint32_t(data.size())}) u32(out, v);
     return out + data;
+}
+
+// A one-level RGBA8 .tex of `w` x `h` pixels, all of it the picture; nearest filter, clamped.
+std::string texture(std::uint32_t w, std::uint32_t h, const std::vector<Rgba>& pixels)
+{
+    return pictureIn(3, w, h, w, h, pixels);
 }
 
 // The vertex stage every shader here shares: the layer's quad through the player's matrix, and the
@@ -222,7 +272,8 @@ std::string sceneJson(const std::string& objects)
 
 // The scene's package, with `extra` files beside the common ones. A package the test could not write
 // is the harness's fault; one the package reader then refuses is the reader's.
-std::optional<SceneFiles> sceneFiles(const std::string& scene, const Files& extra = {})
+// `assets` are written to a folder that stands for the Wallpaper Engine install.
+std::optional<SceneFiles> sceneFiles(const std::string& scene, const Files& extra = {}, const Files& assets = {})
 {
     static int made = 0;
     const fs::path root = scratchDir() / ("case" + std::to_string(made++));
@@ -252,7 +303,27 @@ std::optional<SceneFiles> sceneFiles(const std::string& scene, const Files& extr
         std::fprintf(stderr, "  %s\n", package.error().c_str());
         return std::nullopt;
     }
-    return SceneFiles(std::move(*package), UniqueFd());
+    UniqueFd install;
+    if (!assets.empty()) {
+        const fs::path dir = root / "assets";
+        for (const auto& [name, bytes] : assets) {
+            fs::create_directories((dir / name).parent_path(), ec);
+            std::ofstream file(dir / name, std::ios::binary);
+            file << bytes;
+            file.close();
+            if (ec || !file) {
+                harnessFailure("could not write the fixture install file " + (dir / name).string());
+                return std::nullopt;
+            }
+        }
+        const int raw = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (raw < 0) {
+            harnessFailure("could not open the fixture install folder " + dir.string() + ": " + std::strerror(errno));
+            return std::nullopt;
+        }
+        install = UniqueFd(raw);
+    }
+    return SceneFiles(std::move(*package), std::move(install));
 }
 
 struct Gpu {
@@ -367,14 +438,23 @@ std::optional<Scene> readFixture(const SceneFiles& files)
     return std::move(*read);
 }
 
+// The scene's package into `files` -- the caller's, since a renderer reads from it for as long as it
+// lives -- and the scene read from it.
+std::optional<Scene> fixtureScene(std::optional<SceneFiles>& files, const std::string& scene, const Files& extra,
+                                  const Files& assets = {})
+{
+    files = sceneFiles(scene, extra, assets);
+    if (!files) return std::nullopt;
+    return readFixture(*files);
+}
+
 // Builds the scene and draws one frame of `width` x `height`.
 std::optional<Drawn> draw(const std::string& scene, std::uint32_t width, std::uint32_t height, const Options& options = {})
 {
     Gpu* g = gpu();
     if (g == nullptr) return std::nullopt;
-    auto files = sceneFiles(scene, options.extra);
-    if (!files) return std::nullopt;
-    const auto read = readFixture(*files);
+    std::optional<SceneFiles> files;
+    const auto read = fixtureScene(files, scene, options.extra);
     if (!read) return std::nullopt;
     SceneRenderer renderer(g->device, *read, *files, options.compiler ? *options.compiler : *g->compiler, {});
     renderer.place(options.placement);
@@ -556,7 +636,7 @@ void alignments()
 }
 
 // The four quarters of the rectangle (x0, y0)..(x1, y1): its corners and the four pixels where they meet.
-void checkQuarters(const Drawn& drawn, int x0, int y0, int x1, int y1, const std::array<Rgba, 4>& want, const std::string& what)
+void checkQuarters(const Frame& frame, int x0, int y0, int x1, int y1, const std::array<Rgba, 4>& want, const std::string& what)
 {
     const int midX = (x0 + x1) / 2, midY = (y0 + y1) / 2;
     const int xs[2][2] = {{x0, midX - 1}, {midX, x1 - 1}};
@@ -564,10 +644,15 @@ void checkQuarters(const Drawn& drawn, int x0, int y0, int x1, int y1, const std
     static const char* const names[] = {"top-left", "top-right", "bottom-left", "bottom-right"};
     for (int q = 0; q < 4; ++q) {
         for (int corner = 0; corner < 2; ++corner) {
-            checkPixel(drawn, xs[q % 2][corner], ys[q / 2][corner], want[q],
+            checkPixel(frame, std::uint32_t(xs[q % 2][corner]), std::uint32_t(ys[q / 2][corner]), want[q],
                        what + ": the " + names[q] + " quarter, point " + std::to_string(corner + 1));
         }
     }
+}
+
+void checkQuarters(const Drawn& drawn, int x0, int y0, int x1, int y1, const std::array<Rgba, 4>& want, const std::string& what)
+{
+    checkQuarters(drawn.frame, x0, y0, x1, y1, want, what);
 }
 
 // GOAL: two layers in a row that each read the frame drawn so far both see it at their own screen
@@ -577,8 +662,8 @@ void checkQuarters(const Drawn& drawn, int x0, int y0, int x1, int y1, const std
 //       target's corner instead of the canvas's band gives under Fit. Two multiplies by half give a
 //       quarter, so a second layer reading a stale copy (a half) shows.
 // CONTROL: backend/daemon/we_render/scene_renderer.cpp, record(): copy.srcOffset = {0, 0, 0} -> the
-//       "fit 100x100" lines red; the split skipped for the second reading layer
-//       (splits.push_back only when splits is empty) -> "two readers in a row" red.
+//       "fit 100x100" lines red; the frame copied for the first reading layer only -> all three
+//       "two readers in a row" groups red.
 void frameReads()
 {
     const std::string scene = sceneJson(R"(
@@ -792,6 +877,7 @@ void resize()
 VkResult g_failShaderModule = VK_SUCCESS;
 VkResult g_failPipelines = VK_SUCCESS;
 int g_shaderModuleCalls = 0;
+int g_pipelineCalls = 0;
 int g_failuresInjected = 0;
 
 // GOAL: a ShaderModule made from an empty word list throws a plain std::runtime_error saying so, and
@@ -1094,6 +1180,11 @@ void blocks()
 
 // GOAL: a still frame takes a bound value from the item's setting, else the value written, and an
 //       animated one from its first keyframe.
+// CONTROL (control_run.sh, we_render_cpu --phase values, backend/daemon/we_compat/scene_values.cpp):
+//       bound() giving nothing for a binding without a condition -> "FAIL: a bound value takes its
+//       setting"; bound() giving 0 for a setting with no value -> "FAIL: a value bound to a setting
+//       the item lacks keeps its own"; between() answering the second keyframe at the first's frame
+//       -> "FAIL: an animated value starts at its first keyframe".
 void values()
 {
     Setting slider;
@@ -1600,22 +1691,23 @@ Setting setting(const char* name, Setting::Type type, Setting::Value value)
 //       rule would be one value among many inside a shader, and a wrong one could still draw the
 //       expected pixel. Every expected value differs from both the written one and the other source's,
 //       so "took the wrong source" cannot pass.
-// CONTROL (control_batch.sh, we_render_cpu --phase stillValues,
-//       backend/daemon/we_compat/scene_values.cpp): still()'s last
-//       `return written` made zeros -> "FAIL: a fixed value is the value written"; bound() always
-//       nothing -> "FAIL: a bound value takes its setting"; fitted()'s one-fills-all line removed ->
-//       "FAIL: a slider bound to a constant written as three numbers fills all three"; `anyCount &&`
-//       made false -> "FAIL: a constant written as one number takes the three a colour gives";
-//       still() returning the written value when a binding's numbers do not suit -> "FAIL: an outer
-//       binding with the wrong number count passes to the inner binding"; the checkbox test made
-//       `*on` -> "FAIL: a checkbox condition holds exactly when the checkbox matches"; the combo test
-//       made `!=` -> "FAIL: a combo condition holds exactly on its value"; a text setting's numbers
-//       not read -> "FAIL: a text setting \"1, 0, 0\" binds a three-number field"; still() returning
-//       the written value when a binding gives nothing -> "FAIL: a text setting \"1,,0\" is refused
-//       and passes inward"; front() made back() -> "FAIL: an animated value starts at its first
-//       keyframe"; the relative sum dropped -> "FAIL: a relative animation adds its first keyframe";
-//       BoundAndAnimated resolved through its binding -> "FAIL: a bound and animated value takes
-//       the animation".
+// CONTROL (control_run.sh, we_render_cpu --phase stillValues,
+//       backend/daemon/we_compat/scene_values.cpp, re-run on the valueAt() code): value()'s
+//       `value_or(chain.written)` made an empty Numbers -> "FAIL: a fixed value is the value written";
+//       bound() giving nothing for a binding without a condition -> "FAIL: a bound value takes its
+//       setting"; fitted()'s one-fills-all test made false -> "FAIL: a slider bound to a constant
+//       written as three numbers fills all three"; `anyCount &&` made false -> "FAIL: a constant
+//       written as one number takes the three a colour gives"; ruling() stopping at a binding whose
+//       numbers do not suit -> "FAIL: an outer binding with the wrong number count passes to the
+//       inner binding"; conditionHolds()'s checkbox test made `*on` -> "FAIL: a checkbox condition
+//       holds exactly when the checkbox matches"; its combo test made `!=` -> "FAIL: a combo
+//       condition holds exactly on its value"; settingNumbers() not reading a text's numbers ->
+//       "FAIL: a text setting \"1, 0, 0\" binds a three-number field"; ruling() stopping at a binding
+//       that gives nothing -> "FAIL: a text setting \"1,,0\" is refused and passes inward";
+//       between() answering the second keyframe at the first's frame -> "FAIL: an animated value
+//       starts at its first keyframe"; animated()'s relative sum dropped -> "FAIL: a relative
+//       animation adds its first keyframe"; ruling() not following a BoundAndAnimated's animation
+//       -> "FAIL: a bound and animated value takes the animation".
 void stillValues()
 {
     const Setting settings[] = {
@@ -1662,6 +1754,29 @@ void stillValues()
     check(stillValue(Field<double>{1.0, relative}, settings) == 4.0, "a relative animation adds its first keyframe");
     check(stillValue(Field<double>{1.0, BoundAndAnimated{bind("strength"), animation}}, settings) == 3.0,
           "a bound and animated value takes the animation");
+
+    // GOAL (P4.150): a field finds its setting once, and that place stays good: a setting given only
+    //       after the field was resolved is read from then on, and giving others does not move it.
+    // WHY-THIS-SHAPE: read through a Resolved kept across set() calls, which the helpers above never
+    //       do (they resolve afresh at each read and would pass with an index that goes stale).
+    // CONTROL (control_run.sh, we_render_cpu --phase stillValues,
+    //       backend/daemon/we_compat/scene_values.cpp): SettingValues::index() answering 0 for a name
+    //       not held yet -> "FAIL: a field bound to a setting given only later keeps its own value
+    //       until then and takes the setting after"; index() adding a new name at the front -> "FAIL:
+    //       a setting keeps its index as more are given"; set()'s unchanged case answering true ->
+    //       "FAIL: set() reports a change exactly when the value differs".
+    SettingValues given(settings);
+    const Resolved<double> late(Field<double>{0.75, bind("late")}, given);
+    const std::size_t where = given.index("late");
+    const bool before = wallpaperx::we::valueAt(late, {given, 0}) == 0.75;
+    for (const char* name : {"a", "b", "c", "d"}) given.set(setting(name, Setting::Type::Slider, 1.0));
+    const bool changed = given.set(setting("late", Setting::Type::Slider, 0.4));
+    const bool again = given.set(setting("late", Setting::Type::Slider, 0.4));
+    check(before && wallpaperx::we::valueAt(late, {given, 0}) == 0.4,
+          "a field bound to a setting given only later keeps its own value until then and takes the setting after");
+    check(given.index("late") == where && given.at(where).name == "late" && given.index("strength") == 0,
+          "a setting keeps its index as more are given");
+    check(changed && !again, "set() reports a change exactly when the value differs");
 }
 
 // What notDrawn() lists for a scene with no objects whose "general" also holds `members`; nothing if
@@ -1693,9 +1808,10 @@ bool lists(const std::optional<std::vector<NotDrawn>>& items, NotDrawn::Kind kin
 //       joining word in the wrong place is exactly what could be wrong. That a kind WITHOUT a noun
 //       cannot ship is a build check, not one made here: noun()'s switch has no default and the
 //       library builds with -Werror=switch; seen once, by removing a case (the build failed).
-// CONTROL (control_batch.sh, we_render_cpu --phase notDrawnText,
-//       backend/daemon/we_compat/scene.cpp): "3D models" made "3D
-//       model" -> "FAIL: two of kind 3 are counted with their plural noun"; the " and "/", " choice
+// CONTROL (control_run.sh, we_render_cpu --phase notDrawnText,
+//       backend/daemon/we_compat/scene.cpp; the first five re-run on the code that knows the
+//       Animation kind, the reader's three stand from before, their lines unchanged): "3D models" made
+//       "3D model" -> "FAIL: two of kind 3 are counted with their plural noun"; the " and "/", " choice
 //       swapped -> "FAIL: mixed kinds are joined with commas and a final and"; bloom given a plural
 //       -> "FAIL: bloom and HDR are named without a count"; notDrawn()'s `if (!plainlyOff)` made
 //       always -> "FAIL: bloom and HDR written plainly off are not listed"; its Fixed test removed
@@ -1736,6 +1852,31 @@ void notDrawnText()
     const std::string wide = partlySupported({item(Kind::Hdr), item(Kind::Bloom), item(Kind::Bloom), item(Kind::Sound)});
     check(wide == "partly supported: 1 sound, bloom and HDR not drawn yet", "bloom and HDR are named without a count");
     if (wide != "partly supported: 1 sound, bloom and HDR not drawn yet") std::fprintf(stderr, "  got: %s\n", wide.c_str());
+
+    // GOAL (P4.149): ignored animations are a clause of their own, "N animation(s) ignored", after
+    //       ", and" when anything else is listed, and never among what is "not drawn yet".
+    // WHY-THIS-SHAPE: kept out of the noun table above, whose sentence ("1 {} not drawn yet") this
+    //       kind never makes; compared whole, since the joining words are what could be wrong.
+    // CONTROL (control_run.sh, we_render_cpu --phase notDrawnText,
+    //       backend/daemon/we_compat/scene.cpp): noun()'s "animations" made "animation" -> "FAIL: two
+    //       ignored animations are counted with their plural noun"; partlySupported() not taking the
+    //       kind out of the counted ones -> "FAIL: one ignored animation alone makes the sentence";
+    //       its ", and " made " and " -> "FAIL: ignored animations follow the rest as their own clause".
+    const auto sentence = [&](std::initializer_list<Kind> kinds, const char* want, const char* what) {
+        std::vector<NotDrawn> items;
+        for (const Kind kind : kinds) items.push_back(item(kind));
+        const std::string got = partlySupported(items);
+        check(got == want, what);
+        if (got != want) std::fprintf(stderr, "  got: %s\n", got.c_str());
+    };
+    sentence({Kind::Animation}, "partly supported: 1 animation ignored", "one ignored animation alone makes the sentence");
+    sentence({Kind::Animation, Kind::Animation}, "partly supported: 2 animations ignored",
+             "two ignored animations are counted with their plural noun");
+    sentence({Kind::Animation, Kind::Script, Kind::Animation, Kind::Effect, Kind::Animation, Kind::Animation, Kind::Animation},
+             "partly supported: 1 effect and 1 script not drawn yet, and 5 animations ignored",
+             "ignored animations follow the rest as their own clause");
+    sentence({Kind::Animation, Kind::Hdr, Kind::Bloom}, "partly supported: bloom and HDR not drawn yet, and 1 animation ignored",
+             "an ignored animation follows bloom and HDR as its own clause");
 
     const auto off = listedFor(R"(, "bloom": false, "hdr": false)");
     check(off.has_value(), "a scene with bloom and HDR written off loads");
@@ -1840,9 +1981,1293 @@ void volumeTexture()
     checkPixel(*drawn, 150, 50, kYellow, "the layer after it is drawn");
 }
 
+// One renderer over a scene written here, drawn again and again onto one 200 x 100 target as its time
+// and settings change.
+struct Live {
+    // The one target slot every Live draws on, so one is alive at a time.
+    static constexpr int kSlot = 0;
+    std::optional<SceneFiles> files;
+    std::optional<SceneRenderer> renderer;
+    const OffscreenTarget* target = nullptr;
+
+    ~Live()
+    {
+        renderer.reset();
+        if (target != nullptr) gpu()->targets.destroy(kSlot);
+    }
+    Frame at(double seconds)
+    {
+        renderer->setTime(seconds);
+        return again();
+    }
+    Frame again()
+    {
+        Gpu* g = gpu();
+        g->targets.render(*renderer, *target);
+        return {target->width, target->height, wallpaperx::testing::reclaimAndReadback(g->device, g->targets, *target)};
+    }
+};
+
+// CONTROL (test side, by hand): a second live() made in shaderTime while the first was alive ->
+//       "FAIL (harness): live(): target slot 0 is still in use by another scene of this test".
+std::unique_ptr<Live> live(const std::string& scene, const Files& extra = {}, std::span<const Setting> settings = {},
+                           const Files& assets = {})
+{
+    Gpu* g = gpu();
+    if (g == nullptr) return nullptr;
+    if (g->targets.has(Live::kSlot)) {
+        harnessFailure("live(): target slot 0 is still in use by another scene of this test");
+        return nullptr;
+    }
+    auto made = std::make_unique<Live>();
+    const auto read = fixtureScene(made->files, scene, extra, assets);
+    if (!read) return nullptr;
+    made->renderer.emplace(g->device, *read, *made->files, *g->compiler, settings);
+    made->target = &g->targets.create(Live::kSlot, 200, 100);
+    return made;
+}
+
+bool about(double got, double want) { return std::abs(got - want) < 1e-9; }
+
+void checkAbout(double got, double want, const std::string& what)
+{
+    const bool ok = about(got, want);
+    check(ok, what.c_str());
+    if (!ok) std::fprintf(stderr, "  got %.12g, wanted %.12g\n", got, want);
+}
+
+template <class Got, class Want> void checkCount(Got got, Want want, const std::string& what)
+{
+    const auto g = static_cast<long long>(got), w = static_cast<long long>(want);
+    check(g == w, what.c_str());
+    if (g != w) std::fprintf(stderr, "  got %lld, wanted %lld\n", g, w);
+}
+
+// Nothing due is checked as that, the time that was due printed.
+void checkNotDue(const std::optional<double>& next, const std::string& what)
+{
+    check(!next, what.c_str());
+    if (next) std::fprintf(stderr, "  due at %.12g\n", *next);
+}
+
+// What is written to stderr while `run` runs, passed on afterwards: for a log line that is itself the
+// behaviour graded.
+template <class Run> std::optional<std::string> stderrOf(Run&& run)
+{
+    const fs::path path = scratchDir() / "stderr.txt";
+    std::fflush(stderr);
+    const int saved = ::dup(STDERR_FILENO);
+    const int file = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (saved < 0 || file < 0 || ::dup2(file, STDERR_FILENO) < 0) {
+        if (saved >= 0) ::close(saved);
+        if (file >= 0) ::close(file);
+        harnessFailure("could not turn stderr into a file to read a log line from");
+        return std::nullopt;
+    }
+    ::close(file);
+    {
+        struct Back {
+            int saved;
+            ~Back()
+            {
+                std::fflush(stderr);
+                ::dup2(saved, STDERR_FILENO);
+                ::close(saved);
+            }
+        } back{saved};
+        run();
+    }
+    std::ifstream in(path, std::ios::binary);
+    std::stringstream text;
+    text << in.rdbuf();
+    std::fputs(text.str().c_str(), stderr);
+    return text.str();
+}
+
+// A keyframe list's insides: "frame value" pairs, every handle disabled, so straight lines between.
+std::string keys(std::initializer_list<std::pair<double, double>> list)
+{
+    std::string out;
+    for (const auto& [frame, value] : list) {
+        out += std::format(R"({}{{"frame": {}, "value": {}, "front": {{"enabled": false, "x": 0, "y": 0}},
+                                 "back": {{"enabled": false, "x": 0, "y": 0}}}})",
+                           out.empty() ? "" : ", ", frame, value);
+    }
+    return out;
+}
+
+const Rgba kHalfWhite{140, 153, 166, 255};
+
+// GOAL: a layer whose origin and alpha are keyframe-animated is drawn where and as its curves put it
+//       at the time given: an animation that plays once stops at its end, one that loops with
+//       wraploop runs from its last keyframe back to its first, and nextChange() names the next frame
+//       of the animation while one plays and nothing once none does.
+// WHY-THIS-SHAPE: read back from drawn frames, since the curve maths has its own phase
+//       (keyframeValues) and what this adds is that the renderer feeds the time into every frame's
+//       uniforms. Handles are disabled so each expected place is plain arithmetic. Each number asked
+//       of nextChange() and motion() is its own check, printing what came back.
+// CONTROL (control_batch.sh, we_render --phase keyframes; backend/daemon/we_render/scene_renderer.cpp):
+//       pose() reading the origin half a second late -> the two "at the start" lines; pose() reading
+//       it at second 0 -> "half way the layer is half way", "...has left its first place", "at its
+//       length...", "long after...", "a single animation does not start over"; fillUniforms() reading
+//       the alpha at second 0 -> "between its two keyframes...", "at its last keyframe...", "past its
+//       last keyframe...", "a loop starts over..."; a quarter second late -> "a looping alpha starts
+//       at its first keyframe"; nextChange() adding a second to a field's change -> "...is due its
+//       next frame on the animation's fps" and "a loop is always due its next frame"; nextChange()
+//       answering a second on when nothing is due -> "...is due nothing when it ends"; motion() not
+//       counting a field -> "...is counted as keyframed"; motion() doubling the fps -> "...carries
+//       the animation's fps"; motion() counting fields that do not change -> "...leaves the scene
+//       still when it ends".
+void keyframes()
+{
+    const std::string moving = std::format(R"(
+        {{"id": 1, "image": "models/white.json", "size": "10 10",
+          "origin": {{"animation": {{"c0": [{}], "options": {{"fps": 10, "length": 10, "mode": "single"}}}}, "value": "20 25 0"}}}})",
+                                           keys({{0, 20}, {10, 80}}));
+    if (auto scene = live(sceneJson(moving))) {
+        checkAbout(scene->renderer->nextChange().value_or(-1), 0.1,
+                   "a scene with a playing animation is due its next frame on the animation's fps");
+        checkCount(scene->renderer->motion().keyframed, 1, "a layer with a playing animation is counted as keyframed");
+        checkAbout(scene->renderer->motion().keyframeFps, 10, "the keyframed count carries the animation's fps");
+        const Frame start = scene->at(0);
+        checkPixel(start, 40, 50, kWhite, "at the start the layer is at its first keyframe");
+        checkPixel(start, 100, 50, kClear, "at the start nothing is at the middle");
+        const Frame middle = scene->at(0.5);
+        checkPixel(middle, 100, 50, kWhite, "half way the layer is half way");
+        checkPixel(middle, 40, 50, kClear, "half way the layer has left its first place");
+        const Frame end = scene->at(1.0);
+        checkPixel(end, 160, 50, kWhite, "at its length the layer is at its last keyframe");
+        checkNotDue(scene->renderer->nextChange(), "an animation that plays once is due nothing when it ends");
+        check(scene->renderer->motion().still(), "an animation that plays once leaves the scene still when it ends");
+        const Frame after = scene->at(5.0);
+        checkPixel(after, 160, 50, kWhite, "long after a single animation's end the layer stays at its last keyframe");
+        checkPixel(after, 40, 50, kClear, "a single animation does not start over");
+    }
+
+    const std::string fading = std::format(R"(
+        {{"id": 1, "image": "models/white.json", "origin": "50 25 0", "size": "20 20",
+          "alpha": {{"animation": {{"c0": [{}], "options": {{"fps": 20, "length": 20, "mode": "loop", "wraploop": true}}}}, "value": 1}}}})",
+                                           keys({{0, 1}, {10, 0}}));
+    // Every time read below is a whole frame of the animation's 20 a second, so the stepped value
+    // (the default) is the curve's own there; 0.27 is between frames 5 and 6.
+    if (auto scene = live(sceneJson(fading))) {
+        checkPixel(scene->at(0), 100, 50, kWhite, "a looping alpha starts at its first keyframe");
+        checkPixel(scene->at(0.25), 100, 50, kHalfWhite, "between its two keyframes the alpha is between their values");
+        // GOAL: between two frames of its animation a drawn value holds (P4.141, drawn).
+        // WHY-THIS-SHAPE: 0.27 s is frame 5.4; a renderer following the time itself draws alpha 0.46,
+        //       9 levels darker than the 0.5 held since frame 5, outside checkPixel's 3.
+        // CONTROL (control_run.sh, we_render_lavapipe --phase keyframes):
+        //       backend/daemon/we_compat/scene_values.cpp playhead() taking `seconds * fps` whatever the
+        //       timing -> "FAIL: between two frames of its animation the picture holds".
+        checkPixel(scene->at(0.27), 100, 50, kHalfWhite, "between two frames of its animation the picture holds");
+        checkPixel(scene->at(0.5), 100, 50, kClear, "at its last keyframe the alpha is that keyframe's");
+        checkPixel(scene->at(0.75), 100, 50, kHalfWhite, "past its last keyframe a wrapping loop heads back to its first");
+        checkPixel(scene->at(1.25), 100, 50, kHalfWhite, "a loop starts over after its length");
+        checkAbout(scene->renderer->nextChange().value_or(-1), 1.3, "a loop is always due its next frame");
+    }
+
+    // GOAL (P4.162): a scene whose only animation is a stepped loop that can never leave its first
+    //       frame (length 1) counts no keyframed layer and is due no frame.
+    // WHY-THIS-SHAPE: asked of the renderer, since the value rule has its own check (P4.148) and what
+    //       is added is that the renderer's count and its due time follow it; the keyframes differ, so
+    //       a count taken from "has keyframes that differ" would be 1.
+    // CONTROL (we_render --phase keyframes): backend/daemon/we_compat/scene_values.cpp, playhead():
+    //       `held` made false -> both lines below.
+    const std::string heldLoop = std::format(R"(
+        {{"id": 1, "image": "models/white.json", "origin": "50 25 0", "size": "20 20",
+          "alpha": {{"animation": {{"c0": [{}], "options": {{"fps": 20, "length": 1, "mode": "loop"}}}}, "value": 1}}}})",
+                                             keys({{0, 1}, {1, 0}}));
+    if (auto scene = live(sceneJson(heldLoop))) {
+        checkCount(scene->renderer->motion().keyframed, 0, "a stepped loop that never leaves its first frame is not counted as keyframed");
+        checkNotDue(scene->renderer->nextChange(), "a stepped loop that never leaves its first frame makes no frame due");
+    }
+}
+
+// A one-level RGBA8 .tex of a `w` x `h` atlas with a TEXS0003 frame table of `frameW` x `frameH` frames,
+// each {image, seconds, x, y, ux, uy, vx, vy}; nearest filter, clamped.
+std::string sheetTexture(std::uint32_t w, std::uint32_t h, const std::vector<Rgba>& pixels, std::uint32_t frameW,
+                         std::uint32_t frameH, const std::vector<std::array<float, 8>>& frames)
+{
+    std::string out = pictureIn(7, w, h, w, h, pixels);
+    tag(out, "TEXS0003");
+    u32(out, std::uint32_t(frames.size()));
+    u32(out, frameW);
+    u32(out, frameH);
+    for (const auto& frame : frames) {
+        u32(out, std::uint32_t(frame[0]));
+        for (std::size_t i = 1; i < 8; ++i) {
+            std::uint32_t bits = 0;
+            std::memcpy(&bits, &frame[i], 4);
+            u32(out, bits);
+        }
+    }
+    return out;
+}
+
+// The sprite-sheet placement the built-in image shaders make: the frame's corner and its two edges.
+constexpr const char* kSheetVertex = R"(
+uniform mat4 g_ModelViewProjectionMatrix;
+uniform vec4 g_Texture0Rotation;
+uniform vec2 g_Texture0Translation;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec2 v_TexCoord;
+void main() {
+    gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+    v_TexCoord = g_Texture0Translation + a_TexCoord.x * g_Texture0Rotation.xy + a_TexCoord.y * g_Texture0Rotation.zw;
+}
+)";
+
+// GOAL: a layer whose texture is a timed sprite sheet shows, at each time, the frame its table's
+//       times give, starting over after the last; a frame stored a quarter turn round is read along
+//       its turned edges; of a frame reaching past its picture only the part inside is drawn, the rest of the
+//       layer left as it was; and nextChange() names the moment the frame shown gives way.
+// WHY-THIS-SHAPE: one 4 x 2 atlas holds all four cases, every frame 2 x 2 texels with four different
+//       colours, so a wrong frame, a wrong turn and an unclipped edge each put a different colour on
+//       a quadrant that is checked. An untimed sheet is drawn too and read in every frame: read only
+//       where the timed one is on its first frame, it would pass while stepping in time with it.
+//       GOAL (P4.170): the same timed sheet on a program that cannot place a frame (no
+//       g_Texture0Rotation) is drawn as its whole first image, still, and is not counted as moving.
+// CONTROL (control_batch.sh, we_render --phase spriteFrames; backend/daemon/we_render/scene_renderer.cpp):
+//       pose() leaving every sheet on frame 0 -> the "second", "quarter turn" and "inside its picture"
+//       lines; Uploaded::frameAt() answering the frame after -> "at the start the first frame is
+//       shown" and "after the last frame..."; pose() giving every sheet the first sheet's frame ->
+//       the three "a sheet with no frame times is still on its first frame while..." lines;
+//       uploadTexture() timing an untimed table -> "only the timed sheet on a program that places a
+//       frame counts as moving" and "at the start a sheet with no frame times..."; fillUniforms()
+//       dropping the frame's uy and vx -> "a frame stored a quarter turn round..."; geometry() never
+//       cutting a quad -> "only the part of a frame inside its picture is drawn"; geometry() taking
+//       any frame table for a sheet -> "only the timed sheet on a program..." (2) and "...draws its
+//       whole first image while the timed sheet shows its clipped frame" (at the two earlier times
+//       that break still draws the whole image; those lines went red only with every program
+//       refused); Uploaded::nextFrame() answering a second on -> both "gives way" lines;
+//       motion() doubling the rate -> "the moving sheet's rate..."; motion() counting a sheet as a
+//       g_Time shader and as keyframed -> those two lines; Builder::unsupported() refusing every
+//       program -> "the three sprite-sheet layers are drawn".
+void spriteFrames()
+{
+    // Left half: red green / blue white. Right half: yellow grey / grey yellow.
+    const std::vector<Rgba> atlas = {kRed, kGreen, kYellow, kGrey, kBlue, kWhite, kGrey, kYellow};
+    const std::vector<std::array<float, 8>> table = {
+        {0, 0.5f, 0, 0, 2, 0, 0, 2},  // the left half
+        {0, 0.25f, 2, 0, 2, 0, 0, 2}, // the right half
+        {0, 0.25f, 0, 2, 0, -2, 2, 0}, // the left half, stored a quarter turn round
+        {0, 0.25f, 3, 0, 2, 0, 0, 2}, // its left column is the atlas's last; its right is past the edge
+    };
+    std::vector<std::array<float, 8>> untimed = table;
+    for (auto& frame : untimed) frame[1] = 0;
+    Files extra = {{"shaders/sheet.vert", kSheetVertex},
+                   {"shaders/sheet.frag", kPlain},
+                   {"materials/sheet.tex", sheetTexture(4, 2, atlas, 2, 2, table)},
+                   {"materials/untimed.tex", sheetTexture(4, 2, atlas, 2, 2, untimed)}};
+    addLayerKind(extra, "sheet", R"("shader": "sheet", "blending": "translucent", "textures": ["sheet"])");
+    addLayerKind(extra, "untimed", R"("shader": "sheet", "blending": "translucent", "textures": ["untimed"])");
+    addLayerKind(extra, "flat", R"("shader": "plain", "blending": "translucent", "textures": ["sheet"])");
+    auto scene = live(sceneJson(R"(
+        {"id": 1, "image": "models/sheet.json", "origin": "25 25 0", "size": "20 20"},
+        {"id": 2, "image": "models/untimed.json", "origin": "75 25 0", "size": "20 20"},
+        {"id": 3, "image": "models/flat.json", "origin": "50 25 0", "size": "20 10"})"),
+                      extra);
+    if (!scene) return;
+    check(scene->renderer->notDrawn().empty(), "the three sprite-sheet layers are drawn");
+    for (const NotDrawn& item : scene->renderer->notDrawn()) std::fprintf(stderr, "  %s\n", item.what.c_str());
+    const SceneRenderer::Motion motion = scene->renderer->motion();
+    checkCount(motion.spriteSheets, 1, "only the timed sheet on a program that places a frame counts as moving");
+    checkAbout(motion.spriteFps, 4 / 1.25, "the moving sheet's rate is its frames over its length");
+    checkCount(motion.keyframed, 0, "a sprite sheet is not counted as keyframed");
+    checkCount(motion.timeShaders, 0, "a sprite sheet is not counted as a g_Time shader");
+    checkAbout(scene->renderer->nextChange().value_or(-1), 0.5, "the first frame gives way when its time is up");
+
+    // Layer 1 covers pixels 30..70 by 30..70, layer 2 130..170 by 30..70, layer 3 80..120 by 40..60:
+    // there the atlas's eight texels are 10 pixels a side.
+    const std::array<Rgba, 4> first = {kRed, kGreen, kBlue, kWhite};
+    const char* const still = "a sheet with no frame times is still on its first frame while the timed one shows its ";
+    const auto whole = [&](const Frame& frame, const std::string& when) {
+        for (std::uint32_t texel = 0; texel < 8; ++texel) {
+            checkPixel(frame, 85 + texel % 4 * 10, 45 + texel / 4 * 10, atlas[texel],
+                       std::format("a frame table on a program that cannot place a frame draws its whole first image {} (texel {})", when, texel));
+        }
+    };
+    const Frame start = scene->at(0.1);
+    checkQuarters(start, 30, 30, 70, 70, first, "at the start the first frame is shown");
+    checkQuarters(start, 130, 30, 170, 70, first, "at the start a sheet with no frame times shows its first frame");
+    whole(start, "at the start");
+    const Frame second = scene->at(0.6);
+    checkQuarters(second, 30, 30, 70, 70, {kYellow, kGrey, kGrey, kYellow}, "after the first frame's time the second is shown");
+    checkQuarters(second, 130, 30, 170, 70, first, std::string(still) + "second");
+    whole(second, "while the timed sheet shows its second frame");
+    checkAbout(scene->renderer->nextChange().value_or(-1), 0.75, "the second frame gives way after its own, shorter time");
+    const Frame turned = scene->at(0.85);
+    checkQuarters(turned, 30, 30, 70, 70, {kBlue, kRed, kWhite, kGreen}, "a frame stored a quarter turn round is read along its turned edges");
+    checkQuarters(turned, 130, 30, 170, 70, first, std::string(still) + "turned frame");
+    const Frame clipped = scene->at(1.1);
+    checkQuarters(clipped, 30, 30, 70, 70, {kGrey, kClear, kYellow, kClear}, "only the part of a frame inside its picture is drawn");
+    checkQuarters(clipped, 130, 30, 170, 70, first, std::string(still) + "clipped frame");
+    // Read here too: taken for a sheet, this layer would be cut as the timed one's clipped frame is.
+    whole(clipped, "while the timed sheet shows its clipped frame");
+    const Frame again = scene->at(1.35);
+    checkQuarters(again, 30, 30, 70, 70, first, "after the last frame the first is shown again");
+    checkQuarters(again, 130, 30, 170, 70, first, "a sheet with no frame times stays on its first frame");
+}
+
+// Declares g_Texture0Rotation and leaves the texture coordinates alone, as the built-in image shaders
+// do when they are not compiled for a sprite sheet.
+constexpr const char* kUnusedRotation = R"(
+uniform mat4 g_ModelViewProjectionMatrix;
+uniform vec4 g_Texture0Rotation;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec2 v_TexCoord;
+void main() {
+    gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+    v_TexCoord = a_TexCoord + g_Texture0Rotation.xy * 0.0;
+}
+)";
+
+// GOAL (P4.171..P4.173): a picture that fills only part of its stored texture is drawn alone, no
+//       padding texel sampled, by each kind of program: a plain one; one that has g_Texture0Rotation
+//       and is not compiled for a sprite sheet (the built-in shaders' case); one compiled for a
+//       sprite sheet with the parameter, on a picture with no frame table; and one compiled for a
+//       sprite sheet without the parameter.
+// WHY-THIS-SHAPE: the stored texture is 4 x 2 with the picture its left 2 x 2, so a layer that
+//       samples the padding shows the picture squeezed into its left half and yellow and grey on its
+//       right: both points of the top-left quarter tell. "Compiled for a sprite sheet" is the
+//       material's SPRITESHEET combo: the reader refuses an animated texture with no frame table, so
+//       the texture's own flag cannot give this case. One scene, four layers, so one program's
+//       fix cannot be checked on another's layer.
+// CONTROL (control_batch.sh, we_render --phase paddedPictures;
+//       backend/daemon/we_render/scene_renderer.cpp): compile() setting placesPicture from the
+//       parameter alone -> the "has g_Texture0Rotation but is not a sprite sheet's" lines; from the
+//       sprite-sheet define alone -> the "sprite-sheet program without g_Texture0Rotation" lines;
+//       fillUniforms() giving a plain picture the whole texture as g_Texture0Rotation -> the
+//       "sprite-sheet program with g_Texture0Rotation" lines; geometry() never scaling a quad to the
+//       picture -> the "a plain program" lines.
+void paddedPictures()
+{
+    const std::vector<Rgba> stored = {kRed, kGreen, kYellow, kGrey, kBlue, kWhite, kGrey, kYellow};
+    Files extra = {{"shaders/unused.vert", kUnusedRotation},
+                   {"shaders/unused.frag", kPlain},
+                   {"shaders/sheet.vert", kSheetVertex},
+                   {"shaders/sheet.frag", kPlain},
+                   {"materials/padded.tex", pictureIn(3, 4, 2, 2, 2, stored)}};
+    addLayerKind(extra, "pplain", R"("shader": "plain", "blending": "translucent", "textures": ["padded"])");
+    addLayerKind(extra, "punused", R"("shader": "unused", "blending": "translucent", "textures": ["padded"])");
+    addLayerKind(extra, "psheet", R"("shader": "sheet", "blending": "translucent", "textures": ["padded"], "combos": {"SPRITESHEET": 1})");
+    addLayerKind(extra, "pbare", R"("shader": "plain", "blending": "translucent", "textures": ["padded"], "combos": {"SPRITESHEET": 1})");
+    const auto drawn = draw(sceneJson(R"(
+        {"id": 1, "image": "models/pplain.json", "origin": "13 25 0", "size": "20 20"},
+        {"id": 2, "image": "models/punused.json", "origin": "38 25 0", "size": "20 20"},
+        {"id": 3, "image": "models/psheet.json", "origin": "63 25 0", "size": "20 20"},
+        {"id": 4, "image": "models/pbare.json", "origin": "88 25 0", "size": "20 20"})"),
+                            200, 100, {.extra = extra});
+    if (!drawn) return;
+    for (const NotDrawn& item : drawn->notDrawn) std::fprintf(stderr, "  not drawn: %s\n", item.what.c_str());
+    const std::array<Rgba, 4> picture = {kRed, kGreen, kBlue, kWhite};
+    checkQuarters(*drawn, 6, 30, 46, 70, picture, "a plain program draws a padded picture alone");
+    checkQuarters(*drawn, 56, 30, 96, 70, picture,
+                  "a program that has g_Texture0Rotation but is not a sprite sheet's draws a padded picture alone");
+    checkQuarters(*drawn, 106, 30, 146, 70, picture,
+                  "a sprite-sheet program with g_Texture0Rotation draws a padded picture with no frame table alone");
+    checkQuarters(*drawn, 156, 30, 196, 70, picture, "a sprite-sheet program without g_Texture0Rotation draws a padded picture alone");
+}
+
+// Moves with g_Time, one shade of red per second in tenths.
+constexpr const char* kClock = R"(
+uniform float g_Time;
+void main() {
+    gl_FragColor = vec4(g_Time * 0.1, 0.0, 0.0, 1.0);
+}
+)";
+
+// GOAL: a shader that reads g_Time is given the scene's time in seconds, and its layer makes every
+//       frame differ: nextChange() answers the time itself.
+// WHY-THIS-SHAPE: the shader turns the seconds into a shade of red, so the value it was given is read
+//       from a pixel; two times, since 0 is also what an unfilled uniform holds.
+// CONTROL (control_batch.sh, we_render --phase shaderTime; backend/daemon/we_render/scene_renderer.cpp):
+//       fillUniforms() giving g_Time five seconds more -> both pixel lines; nextChange() answering a
+//       second on for a g_Time shader -> "...is due a frame at once, always"; motion() not counting
+//       one -> "...is counted as a g_Time shader".
+void shaderTime()
+{
+    Files extra = {{"shaders/clock.vert", kVertex}, {"shaders/clock.frag", kClock}};
+    addLayerKind(extra, "clock", R"("shader": "clock", "blending": "normal")");
+    auto scene = live(sceneJson(R"({"id": 1, "image": "models/clock.json", "origin": "50 25 0", "size": "20 20"})"), extra);
+    if (!scene) return;
+    checkPixel(scene->at(0), 100, 50, {0, 0, 0, 255}, "g_Time is 0 at the scene's start");
+    checkPixel(scene->at(5), 100, 50, {128, 0, 0, 255}, "g_Time is the seconds given");
+    checkAbout(scene->renderer->nextChange().value_or(-1), 5.0, "a layer whose shader reads g_Time is due a frame at once, always");
+    checkCount(scene->renderer->motion().timeShaders, 1, "a layer whose shader reads g_Time is counted as a g_Time shader");
+}
+
+// Tints its texture by a constant the material sets. The default is green: the written value is blue
+// and the setting white, so the first frame tells the three apart.
+constexpr const char* kTinted = R"(
+uniform sampler2D g_Texture0;
+uniform vec3 g_Tint; // {"material":"tint","default":"0 1 0"}
+varying vec2 v_TexCoord;
+void main() {
+    gl_FragColor = vec4(texSample2D(g_Texture0, v_TexCoord).rgb * g_Tint, 1.0);
+}
+)";
+
+// GOAL: after apply(), the next frame drawn takes the new values of bound fields -- an alpha, a shader
+//       constant, a layer shown by a checkbox and one shown by a combo's option, including a layer
+//       hidden when the renderer was made -- with no shader module made for it; apply() says whether
+//       anything changed, and a scene with nothing animated stays not due a frame.
+//       GOAL (P4.163, P4.164): a layer hidden only by a setting is built when the renderer is made;
+//       one written plainly hidden is not.
+// WHY-THIS-SHAPE: one renderer kept across the changes, since a renderer made anew with the new
+//       settings would pass with apply() doing nothing. vkCreateShaderModule and
+//       vkCreateGraphicsPipelines are counted because "no rebuild" has no pixel to show for it; the
+//       layer hidden at the start and the one written hidden each have a shader no other layer uses,
+//       or their modules would be made for a shown layer anyway. The count at construction is exact
+//       (three programs, one blend each: 6 modules, 3 pipelines), so building the hidden layer late
+//       and building the plainly hidden one both show. Stillness is asked again after each apply().
+// CONTROL (control_batch.sh, we_render --phase liveSettings; backend/daemon/we_render/scene_renderer.cpp):
+//       the constructor taking no settings -> the four "before" pixel lines; apply() setting nothing
+//       and answering true -> the four "next frame" lines and "apply() of the same values..."; apply()
+//       answering false -> "apply() reports that values changed" and "apply() of one setting...";
+//       apply() ignoring a list of one -> "a combo set back hides the layer again"; apply() of one
+//       setting also putting opacity back to 1 -> "a setting apply() did not name keeps its value";
+//       apply() making a pipeline -> "a setting change makes no shader module" and "...no pipeline";
+//       canShow() also leaving out a layer a setting hides -> "making the renderer makes the shader
+//       modules..." (4) and "...the pipelines..."; canShow() true for every layer -> the same two
+//       (8, 4); nextChange() answering a second on when nothing is due -> the three "is due no frame"
+//       lines; motion() counting fields that do not change -> the three "counts nothing as moving".
+void liveSettings()
+{
+    Files extra = {{"shaders/tinted.vert", kVertex},
+                   {"shaders/tinted.frag", kTinted},
+                   {"shaders/late.vert", kVertex},
+                   {"shaders/late.frag", kPlain},
+                   {"shaders/never.vert", kVertex},
+                   {"shaders/never.frag", kPlain}};
+    addLayerKind(extra, "tinted",
+                 R"("shader": "tinted", "textures": ["white"], "constantshadervalues": {"tint": {"user": "tint", "value": "0 0 1"}})");
+    addLayerKind(extra, "late", R"("shader": "late", "blending": "translucent", "textures": ["yellow"])");
+    addLayerKind(extra, "never", R"("shader": "never", "blending": "translucent", "textures": ["yellow"])");
+    const int modulesBefore = g_shaderModuleCalls;
+    const int pipelinesBefore = g_pipelineCalls;
+    const Setting settings[] = {
+        setting("opacity", Setting::Type::Slider, 1.0),
+        setting("tint", Setting::Type::Color, Setting::Rgb{1, 1, 1}),
+        setting("show", Setting::Type::Bool, true),
+        setting("mode", Setting::Type::Combo, std::string("a")),
+    };
+    auto scene = live(sceneJson(R"(
+        {"id": 1, "image": "models/white.json", "origin": "20 25 0", "size": "10 10", "alpha": {"user": "opacity", "value": 0.25}},
+        {"id": 2, "image": "models/tinted.json", "origin": "40 25 0", "size": "10 10"},
+        {"id": 3, "image": "models/yellow.json", "origin": "60 25 0", "size": "10 10", "visible": {"user": "show", "value": false}},
+        {"id": 4, "image": "models/late.json", "origin": "80 25 0", "size": "10 10",
+         "visible": {"user": {"name": "mode", "condition": "b"}, "value": true}},
+        {"id": 5, "image": "models/never.json", "origin": "92 25 0", "size": "6 6", "visible": false})"),
+                      extra, settings);
+    if (!scene) return;
+    checkCount(g_shaderModuleCalls - modulesBefore, 6,
+               "making the renderer makes the shader modules of every layer a setting can show, and of no layer written hidden");
+    checkCount(g_pipelineCalls - pipelinesBefore, 3,
+               "making the renderer makes the pipelines of every layer a setting can show, and of no layer written hidden");
+    const Frame before = scene->at(0);
+    checkPixel(before, 40, 50, kWhite, "a bound alpha starts at its setting's value, not the written one");
+    checkPixel(before, 80, 50, kWhite, "a bound constant starts at its setting's value, not the written one or the shader's default");
+    checkPixel(before, 120, 50, kYellow, "a layer bound to a checkbox that is on is shown, whatever is written");
+    checkPixel(before, 160, 50, kClear, "a layer bound to another option of a combo is hidden, whatever is written");
+    checkNotDue(scene->renderer->nextChange(), "a scene of bound values alone is due no frame");
+    check(scene->renderer->motion().still(), "a scene of bound values alone counts nothing as moving");
+
+    const int modules = g_shaderModuleCalls;
+    const int pipelines = g_pipelineCalls;
+    const Setting changed[] = {
+        setting("opacity", Setting::Type::Slider, 0.5),
+        setting("tint", Setting::Type::Color, Setting::Rgb{1, 0, 0}),
+        setting("show", Setting::Type::Bool, false),
+        setting("mode", Setting::Type::Combo, std::string("b")),
+    };
+    check(scene->renderer->apply(changed), "apply() reports that values changed");
+    check(!scene->renderer->apply(changed), "apply() of the same values reports no change");
+    const Frame after = scene->again();
+    checkPixel(after, 40, 50, kHalfWhite, "a changed slider changes the bound alpha in the next frame");
+    checkPixel(after, 80, 50, kRed, "a changed colour changes the bound constant in the next frame");
+    checkPixel(after, 120, 50, kClear, "a checkbox turned off hides its layer in the next frame");
+    checkPixel(after, 160, 50, kYellow, "a combo set to a layer's option shows a layer hidden until then");
+    checkCount(g_shaderModuleCalls - modules, 0, "a setting change makes no shader module");
+    checkCount(g_pipelineCalls - pipelines, 0, "a setting change makes no pipeline");
+    checkNotDue(scene->renderer->nextChange(), "a scene of bound values alone is due no frame after a setting shows another layer");
+    check(scene->renderer->motion().still(), "a scene of bound values alone counts nothing as moving after a setting shows another layer");
+
+    const Setting back[] = {setting("mode", Setting::Type::Combo, std::string("a"))};
+    check(scene->renderer->apply(back), "apply() of one setting reports the change");
+    const Frame last = scene->again();
+    checkPixel(last, 160, 50, kClear, "a combo set back hides the layer again");
+    checkPixel(last, 40, 50, kHalfWhite, "a setting apply() did not name keeps its value");
+    checkNotDue(scene->renderer->nextChange(), "a scene of bound values alone is due no frame after a setting is put back");
+    check(scene->renderer->motion().still(), "a scene of bound values alone counts nothing as moving after a setting is put back");
+    scene.reset();
+
+    // GOAL (P4.165): the animation of a layer a setting hides makes no frame due and is not counted;
+    //       once apply() shows the layer it does and is, before any frame is drawn.
+    // WHY-THIS-SHAPE: a frame is drawn while the layer is hidden and none between apply() and the
+    //       questions, so an answer taken from what the last frame showed stays "hidden". The first
+    //       two are asked before any frame for the same reason, the other way round.
+    // CONTROL (we_render --phase liveSettings; backend/daemon/we_render/scene_renderer.cpp):
+    //       eachSource() visiting a hidden layer's values -> the four "a layer a setting hides" lines;
+    //       eachSource() not calling showNodes() -> "once a setting shows the layer its animation
+    //       makes the next frame due" and "...it is counted as keyframed"; fillUniforms() reading the
+    //       alpha at second 0 -> "a layer a setting has shown is drawn at its animation's value"; the
+    //       constructor taking no settings -> "a layer a setting hides is not drawn"; apply()
+    //       answering false -> "apply() showing a layer reports the change".
+    const Setting off[] = {setting("show", Setting::Type::Bool, false)};
+    auto hidden = live(sceneJson(std::format(R"(
+        {{"id": 1, "image": "models/white.json", "origin": "50 25 0", "size": "20 20", "visible": {{"user": "show", "value": true}},
+          "alpha": {{"animation": {{"c0": [{}], "options": {{"fps": 20, "length": 20, "mode": "loop", "wraploop": true}}}}, "value": 1}}}})",
+                                             keys({{0, 1}, {10, 0}}))),
+                       {}, off);
+    if (!hidden) return;
+    checkNotDue(hidden->renderer->nextChange(), "a layer a setting hides makes no frame due by its animation, before any frame");
+    checkCount(hidden->renderer->motion().keyframed, 0, "a layer a setting hides is not counted as keyframed, before any frame");
+    checkPixel(hidden->at(0), 100, 50, kClear, "a layer a setting hides is not drawn");
+    checkNotDue(hidden->renderer->nextChange(), "a layer a setting hides makes no frame due by its animation");
+    checkCount(hidden->renderer->motion().keyframed, 0, "a layer a setting hides is not counted as keyframed");
+    const Setting on[] = {setting("show", Setting::Type::Bool, true)};
+    check(hidden->renderer->apply(on), "apply() showing a layer reports the change");
+    checkAbout(hidden->renderer->nextChange().value_or(-1), 0.05, "once a setting shows the layer its animation makes the next frame due");
+    checkCount(hidden->renderer->motion().keyframed, 1, "once a setting shows the layer it is counted as keyframed");
+    checkPixel(hidden->at(0.25), 100, 50, kHalfWhite, "a layer a setting has shown is drawn at its animation's value");
+}
+
+// GOAL (P4.166): a second record() inside one submit() throws std::logic_error.
+// WHY-THIS-SHAPE: a renderer of the test's own passes the target manager's one record() on twice, the
+//       second for a target of another size, since production code never records twice and the
+//       refusal has no other way to be reached. That the refusal comes before anything of the first
+//       recording is released is NOT graded: the break that shows it frees what the batch still uses.
+// CONTROL (control_batch.sh, we_render --phase recordOnce): backend/daemon/we_render/scene_renderer.cpp,
+//       record(): the "recorded once in each submit()" throw removed -> "FAIL: a second record() in
+//       one submit() throws".
+void recordOnce()
+{
+    Gpu* g = gpu();
+    if (g == nullptr) return;
+    std::optional<SceneFiles> files;
+    const auto read = fixtureScene(files, sceneJson(R"({"id": 1, "image": "models/yellow.json", "origin": "50 25 0", "size": "20 20"})"), {});
+    if (!read) return;
+    SceneRenderer renderer(g->device, *read, *files, *g->compiler, {});
+    struct Twice : wallpaperx::IRenderer {
+        Twice(SceneRenderer& inner, const OffscreenTarget& other) : inner(inner), other(other) {}
+        VkImageLayout record(VkCommandBuffer cmd, const OffscreenTarget& target) override
+        {
+            const VkImageLayout layout = inner.record(cmd, target);
+            try {
+                (void)inner.record(cmd, other);
+            } catch (const std::logic_error& e) {
+                threw = true;
+                std::printf("we_render_test: recordOnce: the second record() said: %s\n", e.what());
+            }
+            return layout;
+        }
+        void submit(Device& device, const std::function<void(VkCommandBuffer)>& recordBatch) override
+        {
+            inner.submit(device, recordBatch);
+        }
+        SceneRenderer& inner;
+        const OffscreenTarget& other;
+        bool threw = false;
+    };
+    const OffscreenTarget& large = g->targets.create(0, 200, 100);
+    const OffscreenTarget& other = g->targets.create(1, 100, 50);
+    Twice twice(renderer, other);
+    g->targets.render(twice, large);
+    g->targets.reclaim(large);
+    g->device.waitForSubmissions();
+    check(twice.threw, "a second record() in one submit() throws");
+    g->targets.destroy(0);
+    g->targets.destroy(1);
+}
+
+// GOAL (P4.167): building a scene with ignored animations writes exactly one log line for them,
+//       naming the first (its object, field and reason) and counting the rest; a scene with none
+//       writes no such line.
+// WHY-THIS-SHAPE: the line is the behaviour, so stderr is read while the renderer is made and the
+//       line compared whole. The scene with none has a refused layer (a volume texture), so a line
+//       written for any entry of the not-drawn list, not only an animation's, would show.
+// CONTROL (control_batch.sh, we_render --phase ignoredLog; backend/daemon/we_render/scene_renderer.cpp,
+//       Builder::report()): the count of the others not less the first -> both "names the first"
+//       lines; the line written twice -> both "writes one line" lines; every entry taken for an
+//       ignored animation -> "a scene with no ignored animation writes no such line".
+void ignoredLog()
+{
+    const auto layer = [](int id, int x, double fps) {
+        return std::format(R"({{"id": {}, "image": "models/white.json", "origin": "{} 25 0", "size": "10 10",
+          "alpha": {{"animation": {{"c0": [{}], "options": {{"fps": {}, "length": 10, "mode": "loop"}}}}, "value": 1}}}})",
+                           id, x, keys({{0, 1}, {10, 0}}), fps);
+    };
+    const auto lines = [](const std::string& objects, const Files& extra) -> std::optional<std::vector<std::string>> {
+        bool made = false;
+        const auto text = stderrOf([&] { made = live(sceneJson(objects), extra) != nullptr; });
+        if (!text || !made) return std::nullopt;
+        std::vector<std::string> found;
+        std::istringstream in(*text);
+        for (std::string line; std::getline(in, line);) {
+            if (line.find("an animation is ignored") != std::string::npos) found.push_back(line);
+        }
+        return found;
+    };
+    const auto graded = [&](const std::string& objects, const std::string& want, const std::string& what) {
+        const auto found = lines(objects, {});
+        if (!found) return;
+        checkCount(found->size(), 1, "a scene with " + what + " writes one line for them");
+        const bool same = found->size() == 1 && found->front() == want;
+        check(same, ("the line for " + what + " names the first and counts the rest").c_str());
+        if (!same) {
+            std::fprintf(stderr, "  wanted: %s\n", want.c_str());
+            for (const std::string& line : *found) std::fprintf(stderr, "  got:    %s\n", line.c_str());
+        }
+    };
+    const std::string head = "SceneRenderer: an animation is ignored and its value stays as written: object 1, "
+                             "\"alpha: fps is outside 0.001 to 1000\"";
+    graded(layer(1, 20, 5000) + "," + layer(2, 50, 5000) + "," + layer(3, 80, 5000), head + ", and 2 more", "three ignored animations");
+    graded(layer(1, 20, 5000), head, "one ignored animation");
+
+    Files extra = {{"materials/vol.tex", rawTexture(0, 0x43, 2, 2, 2, std::vector<std::uint8_t>(32, 255))}};
+    addLayerKind(extra, "vol", R"("shader": "plain", "blending": "translucent", "textures": ["vol"])");
+    const auto none = lines(layer(1, 20, 20) + R"(, {"id": 2, "image": "models/vol.json", "origin": "75 25 0", "size": "20 20"})", extra);
+    if (none) checkCount(none->size(), 0, "a scene with no ignored animation writes no such line");
+}
+
+// The scroll shader as the install holds it for this test: it moves with g_Time only as far as its
+// scroll speeds are not 0. It reads one include.
+constexpr const char* kScroll = R"(#include "scrollpart.h"
+uniform sampler2D g_Texture0;
+uniform float g_Time;
+uniform float g_ScrollX; // {"material":"scrollx","default":0}
+uniform float g_ScrollY; // {"material":"scrolly","default":0}
+varying vec2 v_TexCoord;
+void main() {
+    gl_FragColor = texSample2D(g_Texture0, v_TexCoord + vec2(g_ScrollX, g_ScrollY) * g_Time);
+}
+)";
+
+// GOAL (P4.168): a layer on the installed `genericimage` shader with every scroll speed 0 is still;
+//       with a speed set it is due a frame at once; and a `genericimage` the package ships itself, or
+//       the installed one reading an include the package ships, is due a frame at once whatever its
+//       speeds.
+// WHY-THIS-SHAPE: the same shader text in all four cases, from a folder standing for the install, so
+//       only where a file came from and the one constant differ. Asked at second 3, where "at once"
+//       (3) and "never" cannot be taken for the scene's start.
+// CONTROL (control_batch.sh, we_render --phase scrollShader; backend/daemon/we_render/scene_renderer.cpp):
+//       compile() never keeping the scroll parameters -> the two "no scroll set ... due no frame" and
+//       "does not count" lines of the installed one; Draw::movesWithTime() answering false for a
+//       program with scroll parameters -> the installed one "with a scroll set" lines; compile() not
+//       asking where the two stage files came from -> the "package's own genericimage" lines; not
+//       asking where the includes came from -> the "package's own include" lines; Builder::
+//       unsupported() refusing every program -> the four "is drawn" lines.
+void scrollShader()
+{
+    const Files install = {{"shaders/genericimage.vert", kVertex},
+                           {"shaders/genericimage.frag", kScroll},
+                           {"shaders/scrollpart.h", "// the install's\n"}};
+    struct Case {
+        std::string name;
+        const char* pass;
+        Files shipped;
+        bool moves;
+    };
+    const char* const unset = R"("shader": "genericimage", "textures": ["white"])";
+    const char* const set = R"("shader": "genericimage", "textures": ["white"], "constantshadervalues": {"scrollx": 0.5})";
+    const Case cases[] = {
+        {"the installed genericimage with no scroll set", unset, {}, false},
+        {"the installed genericimage with a scroll set", set, {}, true},
+        {"a package's own genericimage with no scroll set", unset, {{"shaders/genericimage.vert", kVertex}, {"shaders/genericimage.frag", kScroll}}, true},
+        {"the installed genericimage reading a package's own include, no scroll set", unset, {{"shaders/scrollpart.h", "// the package's\n"}}, true},
+    };
+    for (const Case& c : cases) {
+        Files extra = c.shipped;
+        addLayerKind(extra, "scroll", c.pass);
+        auto scene = live(sceneJson(R"({"id": 1, "image": "models/scroll.json", "origin": "50 25 0", "size": "20 20"})"), extra, {}, install);
+        if (!scene) continue;
+        const bool drawn = scene->renderer->notDrawn().empty();
+        check(drawn, (c.name + " is drawn").c_str());
+        for (const NotDrawn& item : scene->renderer->notDrawn()) std::fprintf(stderr, "  %s\n", item.what.c_str());
+        if (!drawn) continue;
+        scene->renderer->setTime(3);
+        if (c.moves) {
+            checkAbout(scene->renderer->nextChange().value_or(-1), 3.0, c.name + " is due a frame at once");
+            checkCount(scene->renderer->motion().timeShaders, 1, c.name + " counts as moving with g_Time");
+        } else {
+            checkNotDue(scene->renderer->nextChange(), c.name + " is due no frame");
+            checkCount(scene->renderer->motion().timeShaders, 0, c.name + " does not count as moving with g_Time");
+        }
+    }
+}
+
+// GOAL: the curve rules of valueAt() (backend/daemon/we_compat/scene_values.cpp), one line each; see
+//       the messages. The handle rule is the cubic Bezier through each keyframe's handle.
+// WHY-THIS-SHAPE: fields built here and given to valueAt() directly, as stillValues does. The handle
+//       case puts the handles a third of the way along, where the curve's frame runs evenly with
+//       its parameter and the value has a closed form (7.25); a straight line would give 5.
+//       Every curve's shape is read under Continuous timing (`smooth`), where a time between frames
+//       reads the curve there; under Stepped (`at`, the default) the same time reads the frame
+//       before, which is graded apart, so neither model can pass for the other.
+// CONTROL (control_run.sh, we_render_cpu --phase keyframeValues,
+//       backend/daemon/we_compat/scene_values.cpp, unless another file is named): see each block.
+void keyframeValues()
+{
+    using enum KeyframeTiming;
+    const SettingValues none;
+    const auto at = [&](const Animation& animation, double seconds, double written = 100) {
+        return valueAt(Field<double>{written, animation}, {none, seconds, Stepped});
+    };
+    const auto smooth = [&](const Animation& animation, double seconds, double written = 100) {
+        return valueAt(Field<double>{written, animation}, {none, seconds, Continuous});
+    };
+    Animation line;
+    line.channels = {{Keyframe{0, 0.0}, Keyframe{10, 10.0}}};
+    line.fps = 10;
+    line.length = 20;
+    line.mode = Animation::Mode::Single;
+
+    // GOAL (P4.141): unless told otherwise a moment steps: the value holds between whole frames.
+    // CONTROL: backend/daemon/we_compat/scene_values.h kKeyframeTiming made Continuous -> "FAIL: a
+    //       moment not told otherwise reads keyframes by whole frames".
+    check(Moment{none, 0}.timing == Stepped && valueAt(Field<double>{100, line}, {none, 0.25}) == 2 && at(line, 0.29) == 2 &&
+              at(line, 0.3) == 3,
+          "a moment not told otherwise reads keyframes by whole frames");
+    // CONTROL: playhead() stepping whatever the timing -> "FAIL: with no handles the value runs
+    //       straight between keyframes", "FAIL: level handles ease the value in and out, evenly about
+    //       the middle", "FAIL: a loop starts over after its length" and "FAIL: before its first
+    //       keyframe a wrapping loop is on its way there from the last".
+    //       channelAt() answering the first keyframe past the last -> "FAIL: past the last keyframe the
+    //       last value stands"; reach() taking a disabled handle -> "FAIL: a disabled handle bends
+    //       nothing"; playhead() ending a play-once animation at twice its length -> "FAIL: a keyframe
+    //       past the length is never reached: the value stops at the length"; animated() reading
+    //       channel 0 for every component -> "FAIL: each channel drives its own component, and one
+    //       without a channel keeps the written value".
+    check(about(smooth(line, 0.25), 2.5) && about(smooth(line, 1.0), 10), "with no handles the value runs straight between keyframes");
+    check(about(at(line, 1.5), 10) && about(at(line, 99), 10), "past the last keyframe the last value stands");
+
+    // CONTROL: cubic()'s second term weighted 2 -> "FAIL: enabled handles bend the value along the
+    //       cubic Bezier curve through them".
+    Animation curved = line;
+    curved.channels[0][0].front = {true, 10.0 / 3, 6};
+    curved.channels[0][1].back = {true, -10.0 / 3, 0};
+    check(about(smooth(curved, 0.5), 7.25) && about(at(curved, 0.5), 7.25),
+          "enabled handles bend the value along the cubic Bezier curve through them");
+    Animation off = curved;
+    off.channels[0][0].front.enabled = false;
+    off.channels[0][1].back.enabled = false;
+    check(about(smooth(off, 0.5), 5), "a disabled handle bends nothing");
+    Animation eased = line;
+    eased.channels[0][0].front = {true, 5, 0};
+    eased.channels[0][1].back = {true, -5, 0};
+    check(about(smooth(eased, 0.5), 5) && smooth(eased, 0.25) < 2.4 && about(smooth(eased, 0.25) + smooth(eased, 0.75), 10),
+          "level handles ease the value in and out, evenly about the middle");
+    Animation wide = line;
+    wide.channels[0][0].front = {true, 500, 0};
+    wide.channels[0][1].back = {true, -500, 0};
+    double last = smooth(wide, 0);
+    bool rising = true;
+    for (int i = 1; i <= 100; ++i) {
+        const double value = smooth(wide, i / 100.0);
+        rising = rising && value >= last && value >= 0 && value <= 10;
+        last = value;
+    }
+    check(rising && about(last, 10), "a handle longer than the gap between its keyframes still gives one rising value per frame");
+
+    // GOAL (P4.146): a handle longer than the gap keeps its slope: it reads as the same handle cut
+    //       short at the other keyframe.
+    // WHY-THIS-SHAPE: compared with the cut handle written out (a third of x and of y), not with a
+    //       number: both go through the same curve, so only the shortening is graded. `bends` keeps a
+    //       reader that drops long handles altogether (a straight line for both) from passing.
+    // CONTROL: reach() shortening x only, y kept -> "FAIL: a handle three times the gap reads as the
+    //       same handle cut short at the other keyframe".
+    Animation tall = line;
+    tall.channels[0][0].front = {true, 30, 18};
+    Animation cut = line;
+    cut.channels[0][0].front = {true, 10, 6};
+    bool sameCurve = true;
+    bool bends = false;
+    for (int i = 1; i < 10; ++i) {
+        sameCurve = sameCurve && about(smooth(tall, i / 10.0 - 0.03), smooth(cut, i / 10.0 - 0.03));
+        bends = bends || std::abs(smooth(tall, i / 10.0 - 0.03) - (i - 0.3)) > 0.5;
+    }
+    check(sameCurve && bends, "a handle three times the gap reads as the same handle cut short at the other keyframe");
+
+    // GOAL (P4.147): handles lying on the straight line between two keyframes give exactly the line.
+    // WHY-THIS-SHAPE: `==`, not about(): the search for the curve's parameter is good to about 1e-14
+    //       and would pass a tolerance; exactly the line is the contract. Nine times, as one alone
+    //       could match by luck.
+    // CONTROL: between()'s on-the-line test removed -> "FAIL: handles on the straight line between
+    //       two keyframes give exactly the line".
+    Animation onLine = line;
+    onLine.channels[0][0].front = {true, 2, 2};
+    onLine.channels[0][1].back = {true, -3, -3};
+    bool exact = true;
+    for (int i = 1; i < 10; ++i) {
+        const double seconds = i * 0.097;
+        exact = exact && smooth(onLine, seconds) == seconds * 10.0;
+    }
+    check(exact, "handles on the straight line between two keyframes give exactly the line");
+
+    // GOAL (P4.143): a value read on a keyframe's frame is that keyframe's exactly, handles or not, so
+    //       a true/false value animated from 0 is false at the start.
+    // WHY-THIS-SHAPE: `==` again; every keyframe here has an enabled handle with a slope, so the
+    //       curve search, if it ran at the keyframe, would land a few 1e-14 off.
+    // CONTROL: between()'s `if (!(x > 0)) return a.value` removed -> "FAIL: a value read on a
+    //       keyframe is that keyframe's exactly, with handles enabled" and "FAIL: a true/false value
+    //       animated from 0 is false at the start".
+    Animation bent = line;
+    bent.channels = {{Keyframe{0, 0.0, {true, 3, 6}, {}}, Keyframe{5, 7.3, {true, 2, -4}, {true, -2, 1}},
+                      Keyframe{10, 10.0, {}, {true, -3, 2}}}};
+    check(at(bent, 0) == 0 && at(bent, 0.5) == 7.3 && smooth(bent, 0.5) == 7.3 && at(bent, 1.0) == 10,
+          "a value read on a keyframe is that keyframe's exactly, with handles enabled");
+    Animation rise = line;
+    rise.channels = {{Keyframe{0, 0.0, {true, 3, 0.5}, {}}, Keyframe{10, 1.0}}};
+    check(!valueAt(Field<bool>{true, rise}, {none, 0}) && valueAt(Field<bool>{false, rise}, {none, 1.0}),
+          "a true/false value animated from 0 is false at the start");
+
+    Animation past = line;
+    past.channels = {{Keyframe{0, 0.0}, Keyframe{8, 8.0}, Keyframe{12, 12.0}}};
+    past.length = 10;
+    check(about(at(past, 1.0), 10) && about(at(past, 50), 10), "a keyframe past the length is never reached: the value stops at the length");
+
+    // CONTROL: playhead() not taking a loop's frame modulo its length -> "FAIL: a loop starts over
+    //       after its length"; channelAt()'s `wraps` made false -> "FAIL: a loop with wraploop runs
+    //       from its last keyframe to its first, one length later".
+    Animation loop = line;
+    loop.mode = Animation::Mode::Loop;
+    loop.length = 20;
+    check(about(smooth(loop, 2.25), 2.5) && at(loop, 2.25) == 2 && at(loop, 2.0) == 0, "a loop starts over after its length");
+    check(about(at(loop, 1.5), 10), "a loop without wraploop holds its last keyframe until it starts over");
+    loop.wrapLoop = true;
+    check(about(at(loop, 1.5), 5), "a loop with wraploop runs from its last keyframe to its first, one length later");
+    Animation late = loop;
+    late.channels = {{Keyframe{5, 0.0}, Keyframe{15, 10.0}}};
+    check(about(smooth(late, 0.25), 2.5), "before its first keyframe a wrapping loop is on its way there from the last");
+
+    // GOAL (P4.145): a wrapping loop with a keyframe outside 0..length meets it one length earlier or
+    //       later, and its value does not jump where the loop starts over.
+    // WHY-THIS-SHAPE: the no-jump half reads a millionth of a second either side of the loop point
+    //       under Continuous: Stepped has no "just before". 1e-3 is a hundred times the curve's own
+    //       movement in that time, and far under the jump a wrong wrap makes (15 or 5).
+    // CONTROL: `wraps` made false -> "FAIL: a wrapping loop meets a keyframe past its length one
+    //       length earlier, without a jump where it starts over"; the wrap taken from frame 0, not
+    //       from the first keyframe -> "FAIL: a wrapping loop meets a keyframe before frame 0 one
+    //       length later, without a jump where it starts over".
+    Animation beyond = loop;
+    beyond.channels = {{Keyframe{5, 0.0}, Keyframe{22, 17.0}}};
+    check(at(beyond, 0.2) == 17 && about(at(beyond, 0.3), 17 - 17.0 / 3) && about(smooth(beyond, 2.0), 15) &&
+              std::abs(smooth(beyond, 2.0 - 1e-6) - smooth(beyond, 2.0)) < 1e-3,
+          "a wrapping loop meets a keyframe past its length one length earlier, without a jump where it starts over");
+    Animation early = loop;
+    early.channels = {{Keyframe{-5, 0.0}, Keyframe{10, 15.0}}};
+    check(at(early, 1.5) == 0 && at(early, 1.6) == 1 && about(at(early, 1.2), 9) && about(smooth(early, 2.0), 5) &&
+              std::abs(smooth(early, 2.0 - 1e-6) - smooth(early, 2.0)) < 1e-3,
+          "a wrapping loop meets a keyframe before frame 0 one length later, without a jump where it starts over");
+
+    // CONTROL: animated()'s relative sum dropped -> "FAIL: a relative animation adds to the written
+    //       value"; playhead()'s startPaused test removed -> "FAIL: an animation that starts paused
+    //       stays on its first frame".
+    Animation relative = line;
+    relative.relative = true;
+    check(about(at(relative, 0.5, 100), 105), "a relative animation adds to the written value");
+    Animation paused = line;
+    paused.startPaused = true;
+    check(about(at(paused, 0.5), 0), "an animation that starts paused stays on its first frame");
+
+    // GOAL (P4.144): keyframes sharing a frame are a step: the earlier one's value before the frame,
+    //       the last one's at it and after, and at frame 0 the last one's from the start.
+    // CONTROL: channelAt() finding the first keyframe on the frame (lower_bound) -> "FAIL: two
+    //       keyframes on one frame are a step, taken at that frame" and "FAIL: keyframes sharing frame
+    //       0 are a step too, the last one's value from the start".
+    Animation step = line;
+    step.channels = {{Keyframe{0, 1.0}, Keyframe{5, 1.0}, Keyframe{5, 9.0}, Keyframe{10, 9.0}}};
+    check(at(step, 0.49) == 1 && at(step, 0.5) == 9 && smooth(step, 0.4999) == 1 && smooth(step, 0.5) == 9 && at(step, 0.6) == 9,
+          "two keyframes on one frame are a step, taken at that frame");
+    Animation zero = line;
+    zero.channels = {{Keyframe{0, 1.0}, Keyframe{0, 9.0}, Keyframe{10, 9.0}}};
+    check(at(zero, 0) == 9 && smooth(zero, 0) == 9, "keyframes sharing frame 0 are a step too, the last one's value from the start");
+
+    // GOAL (P4.141): at an fps that does not divide evenly the value is the same from one named change
+    //       up to the last moment before the next, and at the named moment it is the next frame's.
+    // WHY-THIS-SHAPE: each next moment is the one nextChange() gives, not n / fps worked out here: the
+    //       contract is that the two agree, and 1/49 * 49 is under 1 in doubles. A ramp of slope 1, so
+    //       frame n reads exactly n.
+    // CONTROL: framesPassed()'s `(n + 1) / fps <= seconds` line removed -> "FAIL: at the moment
+    //       nextChange() names, a stepped value is the next frame's (fps 24, 30, 49)"; playhead()
+    //       following the time whatever the timing -> "FAIL: between two frames of its animation a
+    //       stepped value holds (fps 24, 30, 49)".
+    // COVERAGE-ASSERT: the frames compared are counted, 60 at each fps; a walk that stops early fails.
+    Animation ramp = line;
+    ramp.channels = {{Keyframe{0, 0.0}, Keyframe{100, 100.0}}};
+    ramp.length = 100;
+    int compared = 0;
+    bool holds = true;
+    bool named = true;
+    for (const double fps : {24.0, 30.0, 49.0}) {
+        ramp.fps = fps;
+        const Field<double> field{0.0, ramp};
+        double now = 0;
+        for (int n = 0; n < 60; ++n) {
+            const auto next = nextChange(field, {none, now, Stepped});
+            if (!next || !(*next > now)) break;
+            for (const double seconds : {now, (now + *next) / 2, std::nextafter(*next, 0.0)}) {
+                holds = holds && valueAt(field, {none, seconds, Stepped}) == n;
+            }
+            named = named && valueAt(field, {none, *next, Stepped}) == n + 1;
+            now = *next;
+            ++compared;
+        }
+    }
+    check(holds, "between two frames of its animation a stepped value holds (fps 24, 30, 49)");
+    check(named, "at the moment nextChange() names, a stepped value is the next frame's (fps 24, 30, 49)");
+    check(compared == 180, "the stepping was compared over 60 frames at each of three fps");
+    if (compared != 180) std::fprintf(stderr, "  %d compared\n", compared);
+
+    // GOAL (P4.142): an animation that plays once ends exactly at length / fps, on its last frame's
+    //       value, and is due nothing from then on -- also when that moment is not a whole frame.
+    // CONTROL: playhead()'s `seconds >= lastSecond` made `>` -> "FAIL: an animation that plays once
+    //       ends exactly at length / fps, on its last frame (fps 49, length 1)"; change() not capping
+    //       the next moment at the end -> "FAIL: an animation whose length is not a whole frame ends at
+    //       length / fps".
+    Animation brief = line;
+    brief.fps = 49;
+    brief.length = 1;
+    brief.channels = {{Keyframe{0, 1.0}, Keyframe{1, 1.0}, Keyframe{1, 9.0}}};
+    const Field<double> once{0.0, brief};
+    const double end = 1.0 / 49;
+    check(at(brief, 0) == 1 && at(brief, std::nextafter(end, 0.0)) == 1 && nextChange(once, {none, 0}) == std::optional<double>(end) &&
+              at(brief, end) == 9 && !nextChange(once, {none, end}),
+          "an animation that plays once ends exactly at length / fps, on its last frame (fps 49, length 1)");
+    Animation odd = line;
+    odd.length = 15.5;
+    const Field<double> oddField{0.0, odd};
+    check(nextChange(oddField, {none, 1.5}) == std::optional<double>(15.5 / 10) && !nextChange(oddField, {none, 15.5 / 10}),
+          "an animation whose length is not a whole frame ends at length / fps");
+
+    // GOAL (P4.148): a stepped loop whose length one frame is a whole multiple of (1, 0.5, 0.25) never
+    //       leaves its first frame and is due nothing; other lengths, and every length under
+    //       Continuous, still move.
+    // CONTROL: playhead()'s `held` made false -> "FAIL: a stepped loop whose length divides one frame
+    //       (1, 0.5, 0.25) stays on its first frame and is due nothing"; made true for every stepped
+    //       loop -> "FAIL: a stepped loop of length 2 or 0.3 still moves"; its Stepped test removed ->
+    //       "FAIL: under Continuous a loop of any length is due at once".
+    bool heldStill = true;
+    bool othersMove = true;
+    bool smoothMoves = true;
+    for (const auto& [length, divides] : {std::pair{1.0, true}, std::pair{0.5, true}, std::pair{0.25, true}, std::pair{2.0, false}, std::pair{0.3, false}}) {
+        Animation tiny = line;
+        tiny.mode = Animation::Mode::Loop;
+        tiny.length = length;
+        tiny.channels = {{Keyframe{0, 2.0}, Keyframe{length * 0.8, 7.0}}};
+        const Field<double> field{0.0, tiny};
+        const bool due = nextChange(field, {none, 0, Stepped}).has_value();
+        if (divides) {
+            for (const double seconds : {0.0, 0.05, 0.1, 0.35, 7.7}) heldStill = heldStill && at(tiny, seconds) == 2;
+            heldStill = heldStill && !due;
+        } else {
+            othersMove = othersMove && due && at(tiny, 0.1) != 2;
+        }
+        smoothMoves = smoothMoves && nextChange(field, {none, 0.05, Continuous}) == std::optional<double>(0.05);
+    }
+    check(heldStill, "a stepped loop whose length divides one frame (1, 0.5, 0.25) stays on its first frame and is due nothing");
+    check(othersMove, "a stepped loop of length 2 or 0.3 still moves");
+    check(smoothMoves, "under Continuous a loop of any length is due at once");
+
+    Animation two = line;
+    two.channels.push_back({Keyframe{0, 50.0}, Keyframe{10, 60.0}});
+    const Vec3 vector = valueAt(Field<Vec3>{{1, 2, 3}, two}, {none, 0.5});
+    check(about(vector[0], 5) && about(vector[1], 55) && vector[2] == 3,
+          "each channel drives its own component, and one without a channel keeps the written value");
+
+    const Setting settings[] = {setting("strength", Setting::Type::Slider, 0.25)};
+    const SettingValues held(settings);
+    const Field<double> both{1.0, BoundAndAnimated{Binding{"strength", {}}, line}};
+    check(about(valueAt(both, {held, 0.5}), 5) && boundAndAnimated(both), "a bound and animated value follows its animation over time");
+
+    // CONTROL: change() naming the frame after the next -> "FAIL: a playing animation's next change
+    //       is its next frame, on its own fps"; playhead() never stopping a play-once animation ->
+    //       "FAIL: an animation that plays once changes last at its length"; change() not answering
+    //       the moment itself under Continuous -> "FAIL: under Continuous a playing animation is due at
+    //       once, and nothing once it has played"; varies() always true -> "FAIL: a value whose
+    //       keyframes are all alike, whose animation starts paused, or that has none never changes".
+    const Field<double> field{0.0, line};
+    check(about(nextChange(field, {none, 0}).value_or(-1), 0.1) && about(nextChange(field, {none, 0.25}).value_or(-1), 0.3) &&
+              pace(field, {none, 0}) == std::optional<double>(10.0),
+          "a playing animation's next change is its next frame, on its own fps");
+    check(about(nextChange(field, {none, 1.95}).value_or(-1), 2.0) && !nextChange(field, {none, 2.0}) && !pace(field, {none, 2.0}),
+          "an animation that plays once changes last at its length");
+    check(nextChange(field, {none, 0.25, Continuous}) == std::optional<double>(0.25) &&
+              pace(field, {none, 0.25, Continuous}) == std::optional<double>(10.0) && !nextChange(field, {none, 2.0, Continuous}),
+          "under Continuous a playing animation is due at once, and nothing once it has played");
+    check(nextChange(Field<double>{0.0, loop}, {none, 1e6}).has_value(), "a loop never stops changing");
+    Animation flat = line;
+    flat.channels = {{Keyframe{0, 3.0}, Keyframe{10, 3.0}}};
+    check(!nextChange(Field<double>{0.0, flat}, {none, 0}) && !nextChange(Field<double>{0.0, paused}, {none, 0}) &&
+              !nextChange(Field<double>{0.0, Fixed{}}, {none, 0}) && !nextChange(Field<double>{0.0, Binding{"strength", {}}}, {held, 0}),
+          "a value whose keyframes are all alike, whose animation starts paused, or that has none never changes");
+}
+
+// A one-channel animation's JSON from 0.2 at frame 0 to 0.8 at `last`; `options` is the inside of its
+// options object.
+std::string animationJson(const std::string& options, std::initializer_list<std::pair<double, double>> frames = {{0, 0.2}, {10, 0.8}})
+{
+    return std::format(R"({{"c0": [{}], "options": {{{}}}}})", keys(frames), options);
+}
+
+// The scene with `general`'s members (a JSON object's insides, not empty) and `objects`; nothing, and
+// the reader's reason in `why`, when it is refused.
+std::optional<Scene> sceneOf(const std::string& general, const std::string& objects, std::string* why = nullptr, const Files& extra = {})
+{
+    const auto files = sceneFiles(R"({"camera": {"center": "0 0 -1", "eye": "0 0 0", "up": "0 1 0"},
+        "general": {"orthogonalprojection": {"width": 100, "height": 50}, )" +
+                                  general + R"(}, "objects": [)" + objects + "]}",
+                                  extra);
+    if (!files) return std::nullopt;
+    auto scene = readScene(*files, "scene.json");
+    if (!scene) {
+        if (why) *why = scene.error();
+        return std::nullopt;
+    }
+    return std::move(*scene);
+}
+
+constexpr const char* kPlainGeneral = R"("clearcolor": "0.1 0.2 0.3")";
+
+// One white layer, id 1, whose alpha is written as `alpha`.
+std::string alphaLayer(const std::string& alpha)
+{
+    return R"({"id": 1, "image": "models/white.json", "origin": "50 25 0", "size": "20 20", "alpha": )" + alpha + "}";
+}
+
+const Field<double>* alphaOf(const std::optional<Scene>& scene)
+{
+    if (!scene || scene->objects.empty()) return nullptr;
+    const auto* image = std::get_if<ImageObject>(&scene->objects.front().content);
+    return image ? &image->alpha : nullptr;
+}
+
+// Whether the field reads `want` with the setting "glow" at 0.1 and at 0.9, at the start and later;
+// `follows` instead: whether it reads the setting's own value each time.
+bool readsAlways(const Field<double>* field, double want, bool follows = false)
+{
+    if (field == nullptr) return false;
+    bool all = true;
+    for (const double glow : {0.1, 0.9}) {
+        const Setting settings[] = {setting("glow", Setting::Type::Slider, glow)};
+        const SettingValues values(settings);
+        for (const double seconds : {0.0, 0.35, 7.0}) all = all && valueAt(*field, {values, seconds}) == (follows ? glow : want);
+    }
+    return all;
+}
+
+std::string listText(const std::vector<NotDrawn>& items, bool animations = true)
+{
+    std::string out;
+    for (const NotDrawn& item : items) {
+        if (!animations && item.kind == NotDrawn::Kind::Animation) continue;
+        out += std::format("{} {} {}\n", kindName(item.kind), item.object ? std::to_string(*item.object) : "-", item.what);
+    }
+    return out;
+}
+
+// GOAL (P4.151-P4.159): an animation outside the reader's limits (fps 0.001 to 1000, length and
+//       keyframes within 1e9 frames) is ignored, not refused: the field reads its written value at
+//       every time and setting, the binding written beside it and whatever is written inside it do
+//       not apply, a binding written outside it does; the limits themselves are kept; a malformed
+//       binding or animation still refuses; and notDrawn() lists each such field once, as "field:
+//       reason", a shared material's constant once.
+// WHY-THIS-SHAPE: read through readScene() from scene.json text, since the rule is the reader's; the
+//       written value (0.5) differs from the animation's first keyframe (0.2) and from both setting
+//       values (0.1, 0.9), so each wrong source reads a different number. Lists are compared whole,
+//       as text, because an entry in the wrong place or twice is what could be wrong.
+// CONTROL (control_run.sh, we_render_cpu --phase ignoredAnimations,
+//       backend/daemon/we_compat/scene.cpp): see each block.
+void ignoredAnimations()
+{
+    using Kind = NotDrawn::Kind;
+    const char* const kFpsReason = "fps is outside 0.001 to 1000";
+    const char* const kLengthReason = "length is more than 1000000000 frames";
+    const char* const kFrameReason = "keyframe in c0 is further than 1000000000 frames from the start";
+    const std::string good = animationJson(R"("fps": 10, "length": 10, "mode": "loop")");
+    const std::string bad = animationJson(R"("fps": 1000.5, "length": 10, "mode": "loop")");
+    const std::string badLength = animationJson(R"("fps": 10, "length": 1000000001, "mode": "loop")");
+    const std::string badFrame = animationJson(R"("fps": 10, "length": 10, "mode": "loop")", {{0, 0.2}, {1000000001, 0.8}});
+    const auto bound = [](const std::string& animation) { return R"({"user": "glow", "animation": )" + animation + R"(, "value": 0.5})"; };
+
+    // CONTROL: readLayer() refusing an animation out of range -> "FAIL: an animation with <each of the
+    //       four> does not refuse the scene"; readAnimation()'s three limit tests removed (one break,
+    //       each line red by its own limit) -> "FAIL: a bound field whose animation has
+    //       <each of the four> reads its written value whatever the setting and the time"; readLayer()
+    //       keeping the binding beside an ignored animation -> the same four lines; the three reason
+    //       texts reworded (the frame limit printed with {} as 1e+09) -> "FAIL: an animation with <each>
+    //       is ignored for its own reason"; each limit test made to take the limit itself (`>=`, `<=`)
+    //       -> "FAIL: an animation with <each of the four limits> is kept".
+    struct Case {
+        const char* name;
+        std::string animation;
+        const char* reason;
+    };
+    const Case outside[] = {{"fps 1000.5", bad, kFpsReason},
+                            {"fps 0.0009", animationJson(R"("fps": 0.0009, "length": 10, "mode": "loop")"), kFpsReason},
+                            {"a length of 1000000001 frames", badLength, kLengthReason},
+                            {"a keyframe at frame 1000000001", badFrame, kFrameReason}};
+    for (const Case& given : outside) {
+        std::string why;
+        const auto scene = sceneOf(kPlainGeneral, alphaLayer(bound(given.animation)), &why);
+        const Field<double>* alpha = alphaOf(scene);
+        check(alpha != nullptr, std::format("an animation with {} does not refuse the scene", given.name).c_str());
+        if (alpha == nullptr) {
+            std::fprintf(stderr, "  %s\n", why.c_str());
+            continue;
+        }
+        check(readsAlways(alpha, 0.5) && fixed(*alpha),
+              std::format("a bound field whose animation has {} reads its written value whatever the setting and the time", given.name).c_str());
+        check(alpha->ignoredAnimation == given.reason, std::format("an animation with {} is ignored for its own reason", given.name).c_str());
+        if (alpha->ignoredAnimation != given.reason) std::fprintf(stderr, "  got: %s\n", alpha->ignoredAnimation.c_str());
+    }
+    const Case inside[] = {{"fps 1000", animationJson(R"("fps": 1000, "length": 10, "mode": "loop")"), ""},
+                           {"fps 0.001", animationJson(R"("fps": 0.001, "length": 10, "mode": "loop")"), ""},
+                           {"a length of 1000000000 frames", animationJson(R"("fps": 10, "length": 1000000000, "mode": "loop")"), ""},
+                           {"a keyframe at frame 1000000000",
+                            animationJson(R"("fps": 10, "length": 10, "mode": "loop")", {{0, 0.2}, {1000000000, 0.8}}), ""}};
+    for (const Case& given : inside) {
+        const Field<double>* alpha = nullptr;
+        const auto scene = sceneOf(kPlainGeneral, alphaLayer(bound(given.animation)));
+        alpha = alphaOf(scene);
+        check(alpha != nullptr && std::holds_alternative<BoundAndAnimated>(alpha->source) && alpha->ignoredAnimation.empty(),
+              std::format("an animation with {} is kept", given.name).c_str());
+    }
+
+    // CONTROL: readField() not making what is written inside an ignored animation Fixed -> "FAIL:
+    //       <each of the three> written inside an ignored animation does not apply"; readField()
+    //       making the field's own source Fixed when a layer inside it has an ignored animation ->
+    //       "FAIL: a binding written outside an ignored animation still applies".
+    const std::pair<const char*, std::string> inner[] = {
+        {"a binding", R"({"user": "glow", "value": 0.5})"},
+        {"an animation", R"({"animation": )" + good + R"(, "value": 0.5})"},
+        {"a binding and an animation", bound(good)}};
+    for (const auto& [name, value] : inner) {
+        const auto scene = sceneOf(kPlainGeneral, alphaLayer(R"({"animation": )" + bad + R"(, "value": )" + value + "}"));
+        const Field<double>* alpha = alphaOf(scene);
+        check(readsAlways(alpha, 0.5) && fixed(*alpha), std::format("{} written inside an ignored animation does not apply", name).c_str());
+    }
+    {
+        const auto scene = sceneOf(kPlainGeneral, alphaLayer(R"({"user": "glow", "value": {"animation": )" + bad + R"(, "value": 0.5}})"));
+        check(readsAlways(alphaOf(scene), 0, true), "a binding written outside an ignored animation still applies");
+    }
+
+    // CONTROL: readLayer() taking a malformed binding as none -> "FAIL: a malformed binding beside an
+    //       ignored animation still refuses the scene" and "... inside an ignored animation ...";
+    //       readLayer() taking a malformed animation as an ignored one -> "FAIL: a malformed animation
+    //       inside an ignored one still refuses the scene"; readAnimation() answering at the first limit
+    //       passed, before the rest is read -> "FAIL: an animation out of range and with <each of the
+    //       three> still refuses the scene"; its `fps <= 0` refusal removed -> "FAIL: an animation with
+    //       fps 0 or under still refuses the scene".
+    const auto refused = [](const std::string& alpha, const std::string& what) {
+        std::string why;
+        const auto scene = sceneOf(kPlainGeneral, alphaLayer(alpha), &why);
+        // Refused by the reader, about this field: not a fixture that could not be written.
+        const bool is = !scene && why.find("alpha") != std::string::npos;
+        check(is, what.c_str());
+        if (!is) std::fprintf(stderr, "  %s\n", scene ? "the scene loaded" : why.c_str());
+    };
+    refused(R"({"user": 5, "animation": )" + bad + R"(, "value": 0.5})", "a malformed binding beside an ignored animation still refuses the scene");
+    refused(R"({"animation": )" + bad + R"(, "value": {"user": 5, "value": 0.5}})",
+            "a malformed binding inside an ignored animation still refuses the scene");
+    refused(R"({"animation": )" + bad + R"(, "value": {"animation": )" + animationJson(R"("fps": 10, "length": 10, "mode": "bogus")") +
+                R"(, "value": 0.5}})",
+            "a malformed animation inside an ignored one still refuses the scene");
+    const std::pair<const char*, std::string> both[] = {
+        {"an unknown mode", animationJson(R"("fps": 1000.5, "length": 10, "mode": "bogus")")},
+        {"an fps that is not a number", animationJson(R"("fps": "fast", "length": 10, "mode": "loop")", {{2000000000, 0.2}, {2000000001, 0.8}})},
+        {"keyframes in falling order", animationJson(R"("fps": 10, "length": 10, "mode": "loop")", {{2000000000, 0.2}, {0, 0.8}})}};
+    for (const auto& [name, animation] : both) {
+        refused(bound(animation), std::format("an animation out of range and with {} still refuses the scene", name));
+    }
+    for (const char* fps : {"0", "-1"}) {
+        refused(bound(animationJson(std::format(R"("fps": {}, "length": 10, "mode": "loop")", fps))),
+                "an animation with fps 0 or under still refuses the scene");
+    }
+
+    // CONTROL: notDrawn() putting an animation entry at the front of the list, and taking the
+    //       innermost reason -> each "FAIL: notDrawn() lists one animation entry per field whose
+    //       animation is ignored, as field: reason, after the field's script"; its `listed` made false
+    //       -> "FAIL: a material constant's ignored animation is listed once, under the first layer,
+    //       though three layers over two models share the material"; readLayer() keeping the binding
+    //       beside an ignored animation -> "FAIL: bloom written off, bound, with an ignored animation
+    //       is not listed as bloom"; a field with an ignored animation not listing its script ->
+    //       "FAIL: ignored animations leave every other entry of notDrawn() in its place".
+    const auto animated = [](const std::string& animation, const char* value) {
+        return R"({"animation": )" + animation + R"(, "value": )" + value + "}";
+    };
+    Files extra;
+    addLayerKind(extra, "ticking",
+                 R"("shader": "plain", "blending": "translucent", "textures": ["white"], "constantshadervalues": {"speed": )" +
+                     animated(bad, "2") + "}");
+    extra.emplace_back("models/ticking2.json", model("ticking"));
+    const std::string objects =
+        R"({"id": 7, "image": "models/ticking.json", "origin": )" + animated(bad, R"("50 25 0")") + R"(, "scale": )" +
+        animated(bad, R"("1 1 1")") + R"(, "angles": )" + animated(bad, R"("0 0 0")") + R"(, "visible": )" + animated(bad, "true") +
+        R"(, "size": )" + animated(bad, R"("20 20")") + R"(, "alpha": {"script": "s", "animation": )" + badFrame +
+        R"(, "value": 0.5}, "color": )" + animated(bad, animated(badLength, R"("1 1 1")").c_str()) +
+        R"(, "brightness": {"script": "s", "value": )" + animated(bad, "1") + R"(}},
+           {"id": 8, "image": "models/ticking.json", "origin": "50 25 0"},
+           {"id": 9, "image": "models/ticking2.json", "origin": "50 25 0"})";
+    const std::string general = R"("clearcolor": )" + animated(bad, R"("0.1 0.2 0.3")") + R"(, "bloom": )" +
+                                R"({"user": "glow", "animation": )" + bad + R"(, "value": false}, "hdr": )" + animated(badLength, "false");
+    std::string why;
+    const auto scene = sceneOf(general, objects, &why, extra);
+    check(scene.has_value(), "a scene with an ignored animation on every kind of field loads");
+    if (!scene) {
+        std::fprintf(stderr, "  %s\n", why.c_str());
+    } else {
+        const std::vector<NotDrawn> list = notDrawn(*scene);
+        const std::string want = std::format("animation - clearcolor: {0}\nanimation - bloom: {0}\nanimation - hdr: {1}\n"
+                                             "animation 7 origin: {0}\nanimation 7 scale: {0}\nanimation 7 angles: {0}\n"
+                                             "animation 7 visible: {0}\nanimation 7 size: {0}\nscript 7 alpha\nanimation 7 alpha: {2}\n"
+                                             "animation 7 color: {0}\nscript 7 brightness\nanimation 7 brightness: {0}\n"
+                                             "animation 7 constant speed: {0}\n",
+                                             kFpsReason, kLengthReason, kFrameReason);
+        check(listText(list) == want,
+              "notDrawn() lists one animation entry per field whose animation is ignored, as field: reason, after the field's script");
+        if (listText(list) != want) std::fprintf(stderr, "  got:\n%s", listText(list).c_str());
+        const auto constants = std::ranges::count_if(list, [](const NotDrawn& item) { return item.what.starts_with("constant "); });
+        const auto first = std::ranges::find_if(list, [](const NotDrawn& item) { return item.what.starts_with("constant "); });
+        check(scene->objects.size() == 3 && constants == 1 && first->object == std::optional<std::int64_t>(7),
+              "a material constant's ignored animation is listed once, under the first layer, though three layers over two models share the material");
+        check(!lists(list, Kind::Bloom) && !lists(list, Kind::Hdr) && listText(list).find("animation - bloom: ") != std::string::npos,
+              "bloom written off, bound, with an ignored animation is not listed as bloom");
+        const std::string sentence = partlySupported(list);
+        check(sentence == "partly supported: 2 scripts not drawn yet, and 12 animations ignored",
+              "the sentence for a real list counts its ignored animations apart");
+        if (sentence != "partly supported: 2 scripts not drawn yet, and 12 animations ignored") std::fprintf(stderr, "  got: %s\n", sentence.c_str());
+    }
+
+    const auto others = [&](bool withAnimations) {
+        const auto maybe = [&](const char* value) { return withAnimations ? animated(bad, value) : std::string(value); };
+        return sceneOf(R"("bloom": true, "clearcolor": )" + maybe(R"("0.1 0.2 0.3")"),
+                       R"({"id": 7, "image": "models/white.json", "origin": "50 25 0", "alpha": {"script": "s", )" +
+                           (withAnimations ? R"("animation": )" + bad + ", " : std::string()) +
+                           R"("value": 0.5}, "brightness": {"script": "s", "value": 1}},
+                          {"id": 8, "image": "models/white.json", "visible": {"script": "s", "value": true}, "color": )" +
+                           maybe(R"("1 1 1")") + "}");
+    };
+    const auto plain = others(false);
+    const auto with = others(true);
+    check(plain && with, "the same scene with and without ignored animations loads");
+    if (plain && with) {
+        const std::string base = listText(notDrawn(*plain));
+        check(base == "bloom - bloom\nscript 7 alpha\nscript 7 brightness\nscript 8 visible\n" && listText(notDrawn(*with), false) == base &&
+                  std::ranges::count(notDrawn(*with), Kind::Animation, &NotDrawn::kind) == 3,
+              "ignored animations leave every other entry of notDrawn() in its place");
+        if (listText(notDrawn(*with), false) != base) std::fprintf(stderr, "  without:\n%s  with:\n%s", base.c_str(), listText(notDrawn(*with)).c_str());
+    }
+}
+
 // CONTROL (test side): set to 71 with 70 scenes present -> "FAIL: at least the 70 scenes this library
 //       held are found"; set back.
 constexpr int kRealSceneFloor = 70;
+// Not a whole number of any likely frame or loop time.
+constexpr double kRealLaterSeconds = 2.37;
 
 // GOAL: every one of the user's scenes (at least the 70 the library held) is read, built and drawn to
 //       a picture, with no scene and no image layer refused.
@@ -1871,6 +3296,9 @@ void realItems()
     int refused = 0;
     int refusedLayers = 0;
     int flat = 0;
+    // Scenes due another frame at their start, and those of them whose later picture differs.
+    int moving = 0;
+    int movedOn = 0;
     // Its own error code: a walk that ends early must not look like a walk that finished.
     std::error_code walkEc;
     for (fs::directory_iterator it(workshop, walkEc), end; !walkEc && it != end; it.increment(walkEc)) {
@@ -1911,6 +3339,13 @@ void realItems()
                 SceneRenderer renderer(g->device, *scene, files, *g->compiler, {});
                 const auto pixels = wallpaperx::testing::renderReference(g->device, g->targets, renderer, 0, 640, 360);
                 g->targets.destroy(0);
+                // Drawn again later in its own time; a throw there counts the scene as refused.
+                const bool due = renderer.nextChange().has_value();
+                renderer.setTime(kRealLaterSeconds);
+                const auto later = wallpaperx::testing::renderReference(g->device, g->targets, renderer, 0, 640, 360);
+                g->targets.destroy(0);
+                moving += due;
+                movedOn += due && later != pixels;
                 bool oneColour = pixels.size() >= 4;
                 for (std::size_t at = 4; oneColour && at + 4 <= pixels.size(); at += 4) {
                     oneColour = std::equal(pixels.begin(), pixels.begin() + 4, pixels.begin() + std::ptrdiff_t(at));
@@ -1957,6 +3392,20 @@ void realItems()
     // The floor: this library held 70 scenes when the drawing was accepted, all drawn. Fewer found
     // means the walk or the readers lost some, which the counts above cannot show.
     check(scenes >= kRealSceneFloor, "at least the 70 scenes this library held are found");
+    // GOAL (P4.169): every real scene is also drawn at a later time of its own clock, and the time
+    //       reaches the picture: of the scenes that say a frame is due, at least one draws a different
+    //       picture later.
+    // WHY-THIS-SHAPE: "at least one", not "each": a scene may rightly look the same 2.37 s on (a long
+    //       first frame, a change off the canvas). This library held 8 such scenes; with none found
+    //       the line fails rather than passing on nothing compared. A later frame that throws is
+    //       counted by "every real scene draws". Each scene is built WITHOUT its project.json
+    //       settings: the reader of that file is not linked into this test.
+    // CONTROL (control_batch.sh, we_render_real_items; backend/daemon/we_render/scene_renderer.cpp):
+    //       setTime() keeping second 0 -> "FAIL: a real scene that is due a frame draws a different
+    //       picture later"; pose() throwing after second 0 -> "FAIL: every real scene draws".
+    std::printf("we_render_test: real items: %d scenes due a frame at their start, %d of them differ %.2f s on\n", moving, movedOn,
+                kRealLaterSeconds);
+    check(movedOn >= 1, "a real scene that is due a frame draws a different picture later");
 }
 
 } // namespace
@@ -1994,6 +3443,7 @@ extern "C" VkResult vkCreateGraphicsPipelines(VkDevice device, VkPipelineCache c
     using Fn = VkResult (*)(VkDevice, VkPipelineCache, uint32_t, const VkGraphicsPipelineCreateInfo*,
                             const VkAllocationCallbacks*, VkPipeline*);
     static const Fn real = realSymbol<Fn>("vkCreateGraphicsPipelines");
+    ++g_pipelineCalls;
     if (real == nullptr) return VK_ERROR_INITIALIZATION_FAILED;
     if (g_failPipelines != VK_SUCCESS) {
         ++g_failuresInjected;
@@ -2014,10 +3464,14 @@ int main(int argc, char** argv)
         {"frameReads", frameReads},   {"slots", slots},               {"refusals", refusals},     {"replacedSize", replacedSize},
         {"transforms", transforms},   {"resize", resize},             {"shaderModule", shaderModule},
         {"exhaustion", exhaustion},   {"identity", identity},         {"comboKeys", comboKeys},
-        {"blockTexture", blockTexture}, {"volumeTexture", volumeTexture}};
+        {"blockTexture", blockTexture}, {"volumeTexture", volumeTexture}, {"keyframes", keyframes},
+        {"spriteFrames", spriteFrames}, {"paddedPictures", paddedPictures}, {"shaderTime", shaderTime},
+        {"liveSettings", liveSettings}, {"recordOnce", recordOnce},     {"ignoredLog", ignoredLog},
+        {"scrollShader", scrollShader}};
     const std::vector<Phase> cpuPhases = {{"budget", budget},           {"blocks", blocks},           {"values", values},
                                           {"planner", planner},         {"halving", halving},         {"blockDecode", blockDecode},
-                                          {"stillValues", stillValues}, {"notDrawnText", notDrawnText}};
+                                          {"stillValues", stillValues}, {"notDrawnText", notDrawnText},
+                                          {"keyframeValues", keyframeValues}, {"ignoredAnimations", ignoredAnimations}};
     const std::vector<Phase> real = {{"realItems", realItems}};
     const std::string_view mode = argc > 1 ? argv[1] : "";
     // CONTROL (test side): run with the argument "real_items" -> "FAIL (harness): unknown mode", exit 1

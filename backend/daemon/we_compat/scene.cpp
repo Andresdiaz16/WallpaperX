@@ -10,6 +10,7 @@
 #include <cmath>
 #include <format>
 #include <limits>
+#include <set>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -154,10 +155,20 @@ Read<Keyframe::Handle> handle(const Json& value)
     return out;
 }
 
-Read<Animation> readAnimation(const Json& animation)
+// A well-formed animation outside the limits scene.h sets: which one.
+struct OutOfRange {
+    std::string what;
+};
+
+// Every refusal comes before OutOfRange, so a malformed animation refuses whatever its numbers.
+Read<std::variant<Animation, OutOfRange>> readAnimation(const Json& animation)
 {
     if (!animation.is_object()) return fail("has an animation that is not an object");
     Animation out;
+    std::optional<OutOfRange> outside;
+    const auto limit = [&outside](std::string what) {
+        if (!outside) outside = OutOfRange{std::move(what)};
+    };
     static constexpr const char* kChannels[] = {"c0", "c1", "c2", "c3"};
     for (const char* key : kChannels) {
         const Json& channel = member(animation, key);
@@ -171,6 +182,9 @@ Read<Animation> readAnimation(const Json& animation)
             const auto at = written.is_object() ? number(member(written, "frame")) : std::nullopt;
             const auto value = written.is_object() ? number(member(written, "value")) : std::nullopt;
             if (!at || !value) return fail(std::format("has a keyframe in {} without a numeric frame and value", key));
+            if (std::abs(*at) > kMaxAnimationFrames) {
+                limit(std::format("keyframe in {} is further than {:.0f} frames from the start", key, kMaxAnimationFrames));
+            }
             if (!frames.empty() && *at < frames.back().frame) {
                 return fail(std::format("has keyframes in {} that are not in rising frame order", key));
             }
@@ -194,7 +208,11 @@ Read<Animation> readAnimation(const Json& animation)
     const auto fps = number(member(options, "fps"));
     const auto length = number(member(options, "length"));
     if (!fps || *fps <= 0) return fail("has an animation whose fps is not a positive number");
+    if (*fps < kMinAnimationFps || *fps > kMaxAnimationFps) {
+        limit(std::format("fps is outside {} to {}", kMinAnimationFps, kMaxAnimationFps));
+    }
     if (!length || *length < 0) return fail("has an animation whose length is not a number of frames");
+    if (*length > kMaxAnimationFrames) limit(std::format("length is more than {:.0f} frames", kMaxAnimationFrames));
     out.fps = *fps;
     out.length = *length;
     const Json& mode = member(options, "mode");
@@ -214,6 +232,7 @@ Read<Animation> readAnimation(const Json& animation)
         if (!label.is_string()) return fail("has an animation whose name is not text");
         out.name = label.get<std::string>();
     }
+    if (outside) return std::move(*outside);
     return out;
 }
 
@@ -227,15 +246,22 @@ Read<FieldLayer> readLayer(const Json& value)
         if (!read) return fail(std::move(read.error()));
         binding = std::move(*read);
     }
+    std::optional<Animation> played;
     if (const Json& animation = member(value, "animation"); !animation.is_null()) {
         auto read = readAnimation(animation);
         if (!read) return fail(std::move(read.error()));
-        if (binding) {
-            layer.source = BoundAndAnimated{std::move(*binding), std::move(*read)};
+        if (auto* outside = std::get_if<OutOfRange>(&*read)) {
+            layer.ignoredAnimation = std::move(outside->what);
         } else {
-            layer.source = std::move(*read);
+            played = std::get<Animation>(std::move(*read));
         }
-    } else if (binding) {
+    }
+    if (binding && played) {
+        layer.source = BoundAndAnimated{std::move(*binding), std::move(*played)};
+    } else if (played) {
+        layer.source = std::move(*played);
+    } else if (binding && layer.ignoredAnimation.empty()) {
+        // An ignored animation still outranks the binding it was written with.
         layer.source = std::move(*binding);
     }
     if (const Json& script = member(value, "script"); !script.is_null()) {
@@ -251,12 +277,18 @@ template <class T, class Plain> Read<Field<T>> readField(const Json& value, Plai
 {
     Field<T> field;
     const Json* written = &value;
+    // An animation was ignored further out: it outranked everything written inside it, so none of
+    // that decides the value either.
+    bool overruled = false;
     for (; written->is_object(); written = &member(*written, "value")) {
         auto layer = readLayer(*written);
         if (!layer) return fail(std::move(layer.error()));
+        if (overruled) layer->source = Fixed{};
+        overruled = overruled || !layer->ignoredAnimation.empty();
         if (written == &value) {
             field.source = std::move(layer->source);
             field.script = std::move(layer->script);
+            field.ignoredAnimation = std::move(layer->ignoredAnimation);
         } else {
             field.within.push_back(std::move(*layer));
         }
@@ -729,6 +761,8 @@ std::string_view kindName(NotDrawn::Kind kind)
         return "bloom";
     case NotDrawn::Kind::Hdr:
         return "hdr";
+    case NotDrawn::Kind::Animation:
+        return "animation";
     }
     return {};
 }
@@ -766,6 +800,8 @@ Noun noun(NotDrawn::Kind kind)
         return {"bloom", {}};
     case NotDrawn::Kind::Hdr:
         return {"HDR", {}};
+    case NotDrawn::Kind::Animation:
+        return {"animation", "animations"};
     }
     return {};
 }
@@ -776,33 +812,44 @@ std::string partlySupported(const std::vector<NotDrawn>& items)
 {
     std::map<NotDrawn::Kind, std::size_t> counts;
     for (const NotDrawn& item : items) ++counts[item.kind];
+    const auto counted = [](NotDrawn::Kind kind, std::size_t count) {
+        const Noun name = noun(kind);
+        return std::format("{} {}", count, count == 1 ? name.one : name.many);
+    };
+    // Ignored for good, so not among what is "not drawn yet".
+    const auto animations = counts.extract(NotDrawn::Kind::Animation);
     std::vector<std::string> parts;
     for (const auto& [kind, count] : counts) {
-        const Noun name = noun(kind);
-        if (name.many.empty()) {
-            parts.emplace_back(name.one);
-        } else {
-            parts.push_back(std::format("{} {}", count, count == 1 ? name.one : name.many));
-        }
+        parts.push_back(noun(kind).many.empty() ? std::string(noun(kind).one) : counted(kind, count));
     }
-    if (parts.empty()) return {};
-    std::string text = "partly supported: ";
+    std::string text;
     for (std::size_t i = 0; i < parts.size(); ++i) {
         if (i > 0) text += i + 1 == parts.size() ? " and " : ", ";
         text += parts[i];
     }
-    return text + " not drawn yet";
+    if (!parts.empty()) text += " not drawn yet";
+    if (animations) text += (text.empty() ? "" : ", and ") + counted(animations.key(), animations.mapped()) + " ignored";
+    return text.empty() ? text : "partly supported: " + text;
 }
 
 std::vector<NotDrawn> notDrawn(const Scene& scene)
 {
     std::vector<NotDrawn> out;
-    const auto scripted = [&out](const auto& field, std::optional<std::int64_t> object, std::string what) {
+    // A field's script, then, unless `listed` elsewhere, its ignored animation: the outermost one's.
+    const auto scripted = [&out](const auto& field, std::optional<std::int64_t> object, std::string what, bool listed = false) {
         const auto inner = [](const FieldLayer& layer) { return !layer.script.empty(); };
         if (!field.script.empty() || std::ranges::any_of(field.within, inner)) {
-            out.push_back({NotDrawn::Kind::Script, object, std::move(what)});
+            out.push_back({NotDrawn::Kind::Script, object, what});
         }
+        const std::string* why = &field.ignoredAnimation;
+        for (const FieldLayer& layer : field.within) {
+            if (why->empty()) why = &layer.ignoredAnimation;
+        }
+        if (!listed && !why->empty()) out.push_back({NotDrawn::Kind::Animation, object, std::move(what) + ": " + *why});
     };
+    // The materials whose constants' animations are listed: each is one animation in the files, however
+    // many layers use it.
+    std::set<const Material*> seen;
     scripted(scene.clearColor, std::nullopt, "clearcolor");
     const auto sceneWide = [&](const Field<bool>& field, NotDrawn::Kind kind, std::string member) {
         scripted(field, std::nullopt, member);
@@ -826,8 +873,10 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
             for (const std::string& effect : image->effects) out.push_back({NotDrawn::Kind::Effect, id, effect});
             const Model& model = scene.models.at(image->model);
             if (!model.puppet.empty()) out.push_back({NotDrawn::Kind::Puppet, id, model.puppet});
-            for (const MaterialPass& pass : scene.materials.at(model.material).passes) {
-                for (const auto& [name, constant] : pass.constants) scripted(constant, id, "constant " + name);
+            const Material& material = scene.materials.at(model.material);
+            const bool listed = !seen.insert(&material).second;
+            for (const MaterialPass& pass : material.passes) {
+                for (const auto& [name, constant] : pass.constants) scripted(constant, id, "constant " + name, listed);
             }
         } else if (const auto* particles = std::get_if<ParticleObject>(&object.content)) {
             out.push_back({NotDrawn::Kind::Particles, id, particles->file});

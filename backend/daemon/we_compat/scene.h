@@ -39,6 +39,13 @@ inline constexpr std::size_t kMaxPassTextures = 16;
 inline constexpr std::size_t kMaxPassValues = 256;
 // Per animation channel.
 inline constexpr std::size_t kMaxKeyframes = 4096;
+// An animation's fps, and its length and its keyframes' frames either side of 0: within these every
+// time worked out from them is finite and exact to the frame. An animation outside them is not kept,
+// and its field says so (ignoredAnimation) and keeps its written value: the animation outranked the
+// binding written with it and everything written inside it, so those sources are not kept either.
+inline constexpr double kMinAnimationFps = 0.001;
+inline constexpr double kMaxAnimationFps = 1000;
+inline constexpr double kMaxAnimationFrames = 1e9;
 
 using Vec2 = std::array<double, 2>;
 using Vec3 = std::array<double, 3>;
@@ -68,10 +75,12 @@ struct Keyframe {
 struct Animation {
     enum class Mode { Loop, Single };
     // One per component, c0 first. Each is in rising frame order, equal frames allowed (a falling one
-    // refuses the scene). Frames may lie outside [0, length], as in a real item, so a reader clamps.
+    // refuses the scene). Frames may lie outside [0, length], as in a real item, within
+    // kMaxAnimationFrames of 0.
     std::vector<std::vector<Keyframe>> channels;
+    // kMinAnimationFps to kMaxAnimationFps.
     double fps = 0;
-    // In frames.
+    // In frames, 0 to kMaxAnimationFrames.
     double length = 0;
     Mode mode = Mode::Loop;
     bool wrapLoop = false;
@@ -93,6 +102,10 @@ using Source = std::variant<Fixed, Binding, Animation, BoundAndAnimated>;
 struct FieldLayer {
     Source source;
     std::string script;
+    // Which limit an animation written here is outside, a phrase to follow the field's name and a
+    // colon: "fps is outside 0.001 to 1000". `source` is then Fixed, whatever binding was written
+    // beside it, and so is that of every layer inside this one. Empty when none was left out.
+    std::string ignoredAnimation;
 };
 
 // A value the format lets be fixed, bound to a setting, keyframe-animated or both, and in any of those
@@ -106,6 +119,8 @@ template <class T> struct Field {
     std::string script;
     // The fields written as this one's value, each inside the one before; empty for a plain value.
     std::vector<FieldLayer> within;
+    // As FieldLayer's, for the animation written on the field itself.
+    std::string ignoredAnimation;
 };
 
 enum class Alignment { Center, Left, Right, Top, Bottom, TopLeft, TopRight, BottomLeft, BottomRight };
@@ -256,18 +271,22 @@ std::expected<Scene, std::string> readScene(const SceneFiles& files, std::string
 struct NotDrawn {
     // Layer: an image layer the drawing refused, which notDrawn() never lists; only a renderer does.
     // Bloom, Hdr: the scene's own, listed unless written plainly off, as a setting may turn them on.
-    enum class Kind { Particles, Text, Sound, Mesh, Effect, Script, Puppet, Unknown, Layer, Bloom, Hdr };
+    // Animation: one left out (ignoredAnimation), once a field, after the field's script if it has
+    // one. A material constant's is listed once, under the first layer using the material.
+    enum class Kind { Particles, Text, Sound, Mesh, Effect, Script, Puppet, Unknown, Layer, Bloom, Hdr, Animation };
     Kind kind = Kind::Particles;
     // The object's id; nothing for the scene's own settings.
     std::optional<std::int64_t> object;
     // The file; for a script the field it drives; for an unknown kind its UnknownObject::member; for a
-    // refused layer the reason, a sentence; for bloom and HDR the member of general.
+    // refused layer the reason, a sentence; for bloom and HDR the member of general; for an animation
+    // the field and the outermost ignoredAnimation, "alpha: fps is outside 0.001 to 1000".
     std::string what;
 };
 std::vector<NotDrawn> notDrawn(const Scene& scene);
 std::string_view kindName(NotDrawn::Kind kind);
-// For a person: "partly supported: 3 effects, 2 particle systems and bloom not drawn yet", counted by
-// kind in Kind's order, the scene-wide kinds named without a count; empty when the list is.
+// For a person: "partly supported: 3 effects, 2 particle systems and bloom not drawn yet, and 1
+// animation ignored", counted by kind in Kind's order, the scene-wide kinds named without a count
+// and either half left out when it has nothing; empty when the list is.
 std::string partlySupported(const std::vector<NotDrawn>& items);
 
 } // namespace wallpaperx::we

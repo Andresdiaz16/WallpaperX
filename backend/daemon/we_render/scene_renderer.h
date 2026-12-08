@@ -2,17 +2,23 @@
 
 #pragma once
 
-// Draws a Wallpaper Engine scene as a still frame onto offscreen targets (docs/phase4/spec_*.md):
-// its image layers back to front, each material pass with its own compiled program, the scene's
-// canvas laid onto the target as place() says, every setting at its project.json value and nothing
-// moving. What stage 2 does not draw -- effects, particles, text, sound, scripts, puppet warps -- is
-// skipped and listed by notDrawn(), and so is a layer this renderer refuses; neither fails the scene.
+// Draws a Wallpaper Engine scene onto offscreen targets (docs/phase4/spec_*.md): its image layers
+// back to front, each material pass with its own compiled program, the scene's canvas laid onto the
+// target as place() says, as the scene stands at the time setTime() gave and with the settings
+// apply() gave: keyframe animations, sprite sheets and the shaders' g_Time move with the time, bound
+// values with the settings. What stage 2 does not draw -- effects, particles, text, sound, scripts,
+// puppet warps -- is skipped and listed by notDrawn(), and so is a layer this renderer refuses;
+// neither fails the scene.
+//
+// It draws only when asked: nextChange() says when the picture next differs, so a scene with
+// nothing moving is drawn once.
 //
 // Descriptor sets of its own on every descriptor tier, with the binding layout shader_layout.h gives.
 // GPU thread only, destruction included; must be destroyed before the Device.
 
 #include "daemon/we_compat/scene.h"
 #include "daemon/we_compat/scene_files.h"
+#include "daemon/we_compat/scene_values.h"
 #include "daemon/we_compat/shader_compiler.h"
 #include "daemon/we_compat/shader_program.h"
 #include "daemon/we_compat/texture_plan.h"
@@ -51,16 +57,55 @@ public:
         std::vector<Shrunk> shrunk;
     };
 
-    // Reads, compiles and uploads everything the frame draws, blocking on the shader compiler and the
-    // uploads. Throws WallpaperContentError for a scene it cannot draw at all -- no canvas size, or
-    // textures past kSceneTextureBudgetBytes however far they are halved -- and what the Device and
-    // memory throw. `settings` are the item's project.json settings, which bound values take.
+    // What moves in the scene as it stands, for a log or a tally.
+    struct Motion {
+        // Values following a keyframe animation that is still playing, and the highest fps among
+        // those animations: the rate they need frames at only while kKeyframeTiming is Stepped.
+        std::size_t keyframed = 0;
+        double keyframeFps = 0;
+        // Layers showing a timed sprite sheet of more than one frame, and the most frames per second
+        // any of them averages.
+        std::size_t spriteSheets = 0;
+        double spriteFps = 0;
+        // Layers whose shader moves with g_Time: continuously, so at whatever rate frames are drawn.
+        std::size_t timeShaders = 0;
+
+        bool still() const { return keyframed == 0 && spriteSheets == 0 && timeShaders == 0; }
+    };
+
+    // Reads, compiles and uploads everything a frame can draw, blocking on the shader compiler and the
+    // uploads: every layer but one hidden by a value no setting changes, so that a setting shows a
+    // layer without building anything. Throws WallpaperContentError for a scene it cannot draw at
+    // all -- no canvas size, or textures past kSceneTextureBudgetBytes however far they are halved --
+    // and what the Device and memory throw. `settings` are the item's settings at their current
+    // values, which bound values take; the scene starts at time 0. `scene` is not kept.
     SceneRenderer(Device& device, const Scene& scene, const SceneFiles& files, const ShaderCompiler& compiler,
                   std::span<const Setting> settings);
     ~SceneRenderer() override;
 
     SceneRenderer(const SceneRenderer&) = delete;
     SceneRenderer& operator=(const SceneRenderer&) = delete;
+
+    // Gives each setting named the value given (adding one the renderer was not told of), for every
+    // later record(). True when a value changed, so the picture may have and a frame is due now.
+    // Nothing is rebuilt: no setting changes a compiled program or a texture, the scene reader
+    // refusing a scene whose compile switch is bound to one. A layer's size is the exception to
+    // "live": one bound to a setting stays as constructed (logged then).
+    bool apply(std::span<const Setting> settings);
+
+    // The scene's own clock for every later record(), in seconds since it started; the caller keeps
+    // it, so stopping it pauses the scene. Negative or not finite reads as 0.
+    void setTime(double seconds);
+    double time() const { return m_seconds; }
+
+    // When the picture next differs from one drawn at time(), with the settings as they stand; ask
+    // again after apply(). Nothing: never, so no frame is due until a setting, the placement or the
+    // target changes. A time after time(): a keyframe animation's next whole frame on its own fps,
+    // until which its values hold, or a sprite sheet's next frame. time() itself: a shader moves with
+    // g_Time (or kKeyframeTiming is Continuous and an animation plays), so every frame the caller's
+    // frame-rate cap allows differs.
+    std::optional<double> nextChange() const;
+    Motion motion() const;
 
     // How every later record() lays the canvas on its target; Cover until called. Throws
     // std::invalid_argument for Tile, and for a placement placementAllowed() refuses.
@@ -69,9 +114,15 @@ public:
     // Only inside submit(), which is what OffscreenTargetManager::render() calls it from. A renderer
     // serves one target size at a time: what it builds for a size and placement (uniforms, descriptor
     // sets, the frame copy) is kept for the latest one only, so alternating two sizes rebuilds it on
-    // every record().
+    // every record(). Drawing the same size again allocates nothing. Once in each submit(); a second
+    // throws std::logic_error and changes nothing. Does not wait for the GPU, unless it is still
+    // drawing the frame kUniformSlots frames back on this size and placement; then as Device::wait().
     [[nodiscard]] VkImageLayout record(VkCommandBuffer cmd, const OffscreenTarget& target) override;
     void submit(Device& device, const std::function<void(VkCommandBuffer)>& recordBatch) override;
+
+    // Frames whose values the GPU may be reading at once: each frame's uniforms are written to the
+    // next of this many places in turn.
+    static constexpr std::uint32_t kUniformSlots = 3;
 
     // notDrawn(scene), then the layers refused here.
     const std::vector<NotDrawn>& notDrawn() const { return m_notDrawn; }
@@ -86,6 +137,7 @@ public:
 private:
     struct Uploaded;
     struct Compiled;
+    struct Node;
     struct Draw;
     struct Framing;
     class Builder;
@@ -97,7 +149,11 @@ private:
     VkPipeline pipelineFor(Compiled& compiled, Blend blend);
     VkRenderPass renderPass(bool first, bool last);
     Framing& framingFor(const OffscreenTarget& target);
-    void fillUniforms(Framing& framing) const;
+    Moment now() const { return {m_settings, m_seconds}; }
+    void showNodes() const;
+    void pose();
+    template <class OnField, class OnSheet, class OnTime> void eachSource(OnField&& field, OnSheet&& sheet, OnTime&& time) const;
+    void fillUniforms(Framing& framing, std::uint8_t* blocks) const;
     void releaseFraming(Framing& framing) noexcept;
     void releaseObjects() noexcept;
 
@@ -106,14 +162,22 @@ private:
     TextureMemory m_textureMemory;
     std::uint32_t m_canvasWidth = 0;
     std::uint32_t m_canvasHeight = 0;
-    std::array<float, 3> m_clearColor{};
+    // Nothing: the scene does not clear, which draws as black.
+    std::optional<Resolved<Vec3>> m_clearColor;
     Placement m_placement;
+    SettingValues m_settings;
+    double m_seconds = 0;
 
     // The first is a 1x1 white placeholder, for a slot nothing else fills.
     std::vector<std::unique_ptr<Uploaded>> m_textures;
     std::vector<std::unique_ptr<Compiled>> m_programs;
+    // The objects the draws hang from, each after its parent.
+    std::vector<Node> m_nodes;
     std::vector<Draw> m_draws;
     bool m_readsFrame = false;
+    // One frame's uniforms, every draw's block in turn.
+    VkDeviceSize m_frameUniformBytes = 0;
+    std::uint32_t m_descriptorSets = 0;
 
     // Indexed by nearest filter * 2 + clamp.
     std::array<VkSampler, 4> m_samplers{};

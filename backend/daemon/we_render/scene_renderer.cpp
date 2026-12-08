@@ -130,19 +130,141 @@ Transform scaling(double x, double y, double z)
 // About axis 0 (x), 1 (y) or 2 (z), counter-clockwise looking down the axis.
 Transform rotation(int axis, double radians) { return {rotationMatrix(axis, radians), rotationMatrix(axis, -radians)}; }
 
-std::vector<double> columns(const Mat4& m) { return {m.begin(), m.end()}; }
-std::vector<double> inverseColumns(const Transform& t) { return t.inverse ? columns(*t.inverse) : std::vector<double>(16, 0.0); }
+// What one uniform is given: at most a mat4's numbers, held in place.
+struct Values {
+    std::array<double, 16> numbers{};
+    std::size_t count = 0;
+
+    Values() = default;
+    Values(std::initializer_list<double> from) : Values(std::span<const double>(from.begin(), from.size())) {}
+    Values(std::span<const double> from) : count(std::min(from.size(), numbers.size()))
+    {
+        std::copy_n(from.begin(), count, numbers.begin());
+    }
+    // A view into this object, so of a named one only.
+    std::span<const double> span() const& { return {numbers.data(), count}; }
+    std::span<const double> span() const&& = delete;
+};
+
+Values inverseColumns(const Transform& t) { return t.inverse ? Values(*t.inverse) : Values(Mat4{}); }
 
 // The inverse transpose of the upper 3x3, column-major. The matrix is affine, so its inverse's upper
 // 3x3 is the upper 3x3's inverse.
-std::vector<double> normalMatrix(const Transform& t)
+Values normalMatrix(const Transform& t)
 {
-    std::vector<double> out(9, 0.0);
+    Values out;
+    out.count = 9;
     if (!t.inverse) return out;
     for (int c = 0; c < 3; ++c) {
-        for (int r = 0; r < 3; ++r) out[c * 3 + r] = (*t.inverse)[r * 4 + c];
+        for (int r = 0; r < 3; ++r) out.numbers[c * 3 + r] = (*t.inverse)[r * 4 + c];
     }
     return out;
+}
+
+// What the player gives a program's parameter, decided once from its name.
+enum class Role : std::uint8_t {
+    // The pass's constant for it, else the shader's default.
+    Material,
+    Mvp,
+    MvpInverse,
+    Model,
+    ModelInverse,
+    ViewProjection,
+    ViewProjectionInverse,
+    Identity,
+    NormalModel,
+    FrameRotation,
+    FrameTranslation,
+    Resolution,
+    TexelSize,
+    Screen,
+    Pointer,
+    Time,
+    Color4,
+    Color,
+    Alpha,
+    Brightness,
+};
+
+// "g_Texture3Resolution" is slot 3's.
+std::optional<std::uint32_t> resolutionSlot(std::string_view name)
+{
+    constexpr std::string_view prefix = "g_Texture";
+    constexpr std::string_view suffix = "Resolution";
+    if (!name.starts_with(prefix) || !name.ends_with(suffix) || name.size() <= prefix.size() + suffix.size()) return std::nullopt;
+    const std::string_view digits = name.substr(prefix.size(), name.size() - prefix.size() - suffix.size());
+    std::uint32_t slot = 0;
+    for (char c : digits) {
+        if (c < '0' || c > '9') return std::nullopt;
+        slot = slot * 10 + std::uint32_t(c - '0');
+        if (slot >= kSlots) return std::nullopt;
+    }
+    return slot;
+}
+
+Role roleOf(std::string_view name)
+{
+    if (name == "g_ModelViewProjectionMatrix" || name == "g_EffectModelViewProjectionMatrix") return Role::Mvp;
+    if (name == "g_ModelViewProjectionMatrixInverse" || name == "g_EffectModelViewProjectionMatrixInverse") return Role::MvpInverse;
+    if (name == "g_ModelMatrix" || name == "g_AltModelMatrix") return Role::Model;
+    if (name == "g_ModelMatrixInverse") return Role::ModelInverse;
+    if (name == "g_ViewProjectionMatrix" || name == "g_AltViewProjectionMatrix") return Role::ViewProjection;
+    if (name == "g_ViewProjectionMatrixInverse") return Role::ViewProjectionInverse;
+    if (name == "g_EffectTextureProjectionMatrix" || name == "g_EffectTextureProjectionMatrixInverse") return Role::Identity;
+    if (name == "g_NormalModelMatrix" || name == "g_AltNormalModelMatrix") return Role::NormalModel;
+    if (name == "g_Texture0Rotation") return Role::FrameRotation;
+    if (name == "g_Texture0Translation") return Role::FrameTranslation;
+    if (resolutionSlot(name)) return Role::Resolution;
+    if (name == "g_TexelSize") return Role::TexelSize;
+    if (name == "g_Screen") return Role::Screen;
+    if (name == "g_PointerPosition" || name == "g_ParallaxPosition") return Role::Pointer;
+    if (name == "g_Time") return Role::Time;
+    if (name == "g_Color4") return Role::Color4;
+    if (name == "g_Color") return Role::Color;
+    if (name == "g_UserAlpha" || name == "g_Alpha") return Role::Alpha;
+    if (name == "g_Brightness") return Role::Brightness;
+    return Role::Material;
+}
+
+// The built-in shader whose only use of g_Time is to scroll its texture by these parameters, so that
+// with all of them 0 its picture does not move. Only a program read wholly from the install is taken
+// for it, and only one that has some of them; any other that declares g_Time is taken to move.
+constexpr std::string_view kScrollShader = "genericimage";
+constexpr std::string_view kScrollParameters[] = {"g_ScrollX", "g_ScrollY", "g_Scroll2X", "g_Scroll2Y"};
+
+// The part of a sprite-sheet frame, as fractions of its width and of its height, that lies inside its
+// picture; nothing when none does. A frame turned other than by quarter turns is not cut.
+struct FramePart {
+    double u0 = 0, v0 = 0, u1 = 1, v1 = 1;
+    bool whole() const { return u0 == 0 && v0 == 0 && u1 == 1 && v1 == 1; }
+};
+
+// The s in 0..1 with base + s * step within 0..limit.
+std::optional<std::pair<double, double>> within(double base, double step, double limit)
+{
+    if (step == 0) return base >= 0 && base <= limit ? std::optional(std::pair{0.0, 1.0}) : std::nullopt;
+    const double a = (0 - base) / step;
+    const double b = (limit - base) / step;
+    const double low = std::max(0.0, std::min(a, b));
+    const double high = std::min(1.0, std::max(a, b));
+    if (!(low < high)) return std::nullopt;
+    return std::pair{low, high};
+}
+
+std::optional<FramePart> framePart(const TextureFrame& frame, const HeldLevel& picture)
+{
+    std::optional<std::pair<double, double>> u, v;
+    if (frame.uy == 0 && frame.vx == 0) {
+        u = within(frame.x, frame.ux, picture.width);
+        v = within(frame.y, frame.vy, picture.height);
+    } else if (frame.ux == 0 && frame.vy == 0) {
+        v = within(frame.x, frame.vx, picture.width);
+        u = within(frame.y, frame.uy, picture.height);
+    } else {
+        return FramePart{};
+    }
+    if (!u || !v) return std::nullopt;
+    return FramePart{u->first, v->first, u->second, v->second};
 }
 
 VkFormat vkFormat(TextureFormat format)
@@ -243,35 +365,111 @@ struct SceneRenderer::Uploaded {
     std::uint32_t pictureWidth = 1;
     std::uint32_t pictureHeight = 1;
     std::optional<TextureFrames> frames;
+    // When each frame of a timed table of several frames ends, from the table's start; empty for any
+    // other texture, which shows its first frame throughout.
+    std::vector<double> frameEnds;
+
+    // The frame shown at `seconds`, and how long it still is.
+    struct Showing {
+        std::size_t frame = 0;
+        double left = 0;
+    };
+    // Only with frameEnds.
+    Showing showing(double seconds) const
+    {
+        const double inLoop = std::fmod(seconds, frameEnds.back());
+        const auto next = std::ranges::upper_bound(frameEnds, inLoop);
+        const std::size_t frame = std::min(std::size_t(next - frameEnds.begin()), frameEnds.size() - 1);
+        return {frame, frameEnds[frame] - inLoop};
+    }
+    std::size_t frameAt(double seconds) const { return frameEnds.empty() ? 0 : showing(seconds).frame; }
+    // When the frame shown at `seconds` gives way to the next.
+    std::optional<double> nextFrame(double seconds) const
+    {
+        if (frameEnds.empty()) return std::nullopt;
+        return seconds + std::max(showing(seconds).left, 1e-6);
+    }
 };
 
 struct SceneRenderer::Compiled {
     we::Program program;
-    bool spriteSheet = false;
+    // Per parameter of the program.
+    std::vector<Role> roles;
+    bool readsTime = false;
+    // It scales texture coordinates to slot 0's picture within its texture itself: it is a sprite-sheet
+    // program with g_Texture0Rotation. The built-in shaders declare that always and apply it only
+    // as sprite sheets, so having it is not enough.
+    bool placesPicture = false;
+    // The parameters whose all being 0 leaves g_Time without effect; nothing when it always has one.
+    std::optional<std::vector<std::uint32_t>> timeFactors;
     std::vector<std::pair<Blend, VkPipeline>> pipelines;
+};
+
+// A scene object a drawn layer is, or descends from.
+struct SceneRenderer::Node {
+    Resolved<Vec3> origin;
+    Resolved<Vec3> scale;
+    Resolved<Vec3> angles;
+    Resolved<bool> visible;
+    // An earlier node.
+    std::optional<std::size_t> parent;
+    // As pose() left it: its transform with its ancestors'.
+    Transform world;
+    // As showNodes() left it: whether it and its ancestors are all visible.
+    mutable bool shown = true;
 };
 
 struct SceneRenderer::Draw {
     struct Slot {
         // Nothing: the frame drawn so far.
         std::optional<std::size_t> texture;
-        std::uint32_t image = 0;
     };
     Compiled* compiled = nullptr;
     VkPipeline pipeline = VK_NULL_HANDLE;
+    std::size_t node = 0;
+    // Its quad; a sprite sheet with a frame reaching past its picture has one per frame instead, each
+    // cut to the part inside.
     std::uint32_t firstVertex = 0;
+    bool quadPerFrame = false;
     bool readsFrame = false;
     std::array<Slot, kSlots> slots{};
-    Transform model;
-    // By material name; each a constant the pass sets.
-    std::map<std::string, Constant> constants;
-    double alpha = 1;
-    double brightness = 1;
-    Vec3 color{1, 1, 1};
-    // The sprite-sheet frame shown, as g_Texture0Rotation and g_Texture0Translation take it.
-    std::array<double, 4> frameRotation{1, 0, 0, 1};
-    std::array<double, 2> frameTranslation{0, 0};
+    // The sprite sheet in slot 0, whose frame the shader is given; nothing for a plain picture.
+    const Uploaded* sheet = nullptr;
+    Resolved<double> alpha;
+    Resolved<double> brightness;
+    Resolved<Vec3> color;
+    // Per parameter of the program: which of `constants` the pass sets it by, or -1.
+    std::vector<std::int32_t> constantOf;
+    std::vector<Resolved<Constant>> constants;
+    // Its block within one frame's uniforms, and its first descriptor set: a sprite sheet has one per
+    // image of the sheet, in order.
     VkDeviceSize uniformOffset = 0;
+    std::uint32_t firstSet = 0;
+    // The sheet's frame, as pose() left it.
+    std::size_t frame = 0;
+
+    VkDeviceSize uniformBytes() const { return std::max<VkDeviceSize>(compiled->program.uniformBytes, 16); }
+    std::uint32_t sets() const { return sheet ? std::uint32_t(sheet->views.size()) : 1; }
+    // The image of slot 0's texture being shown.
+    std::uint32_t image() const { return sheet ? sheet->frames->frames[frame].image : 0; }
+    // The parameter's value from the pass or the shader's default; `at` for a bound or animated one.
+    Values written(std::size_t parameter, const Moment& at) const
+    {
+        if (constantOf[parameter] >= 0) {
+            const Numbers set = valueAt(constants[std::size_t(constantOf[parameter])], at);
+            return set.span();
+        }
+        return std::span<const double>(compiled->program.parameters[parameter].defaultValue);
+    }
+    bool movesWithTime(const Moment& at) const
+    {
+        if (!compiled->readsTime) return false;
+        if (!compiled->timeFactors) return true;
+        return std::ranges::any_of(*compiled->timeFactors, [&](std::uint32_t parameter) {
+            const Values factor = written(parameter, at);
+            return std::ranges::any_of(factor.span(), [](double value) { return value != 0; });
+        });
+    }
 };
 
 struct SceneRenderer::Framing {
@@ -279,20 +477,24 @@ struct SceneRenderer::Framing {
     std::uint32_t height = 0;
     Placement placement;
     std::optional<Region> region;
+    // kUniformSlots frames' worth, each frame written to the place after the one before's.
     AllocatedBuffer uniforms;
+    // The place the latest frame was written to, and the batch that last read each place.
+    std::uint32_t slot = 0;
+    std::array<Device::SubmitTicket, kUniformSlots> slotUse{};
     AllocatedImage frameCopy;
     VkImageView frameCopyView = VK_NULL_HANDLE;
     VkDescriptorPool pool = VK_NULL_HANDLE;
     std::vector<VkDescriptorSet> sets;
-    Device::SubmitTicket lastUse;
+
+    std::uint32_t nextSlot() const { return (slot + 1) % kUniformSlots; }
 };
 
 // The constructor's work: what to draw, read, compiled, budgeted and uploaded.
 class SceneRenderer::Builder {
 public:
-    Builder(SceneRenderer& r, const Scene& scene, const SceneFiles& files, const ShaderCompiler& compiler,
-            std::span<const Setting> settings)
-        : r(r), m_scene(scene), m_files(files), m_compiler(compiler), m_settings(settings)
+    Builder(SceneRenderer& r, const Scene& scene, const SceneFiles& files, const ShaderCompiler& compiler)
+        : r(r), m_scene(scene), m_files(files), m_compiler(compiler)
     {
         VkPhysicalDeviceProperties properties{};
         vkGetPhysicalDeviceProperties(r.m_device.physicalDevice(), &properties);
@@ -306,6 +508,7 @@ public:
         for (const SceneObject& object : m_scene.objects) layer(object);
         upload();
         geometry();
+        report();
     }
 
 private:
@@ -336,23 +539,25 @@ private:
         for (const SceneObject& object : m_scene.objects) m_byId.emplace(object.id, &object);
     }
 
+    // The settings as constructed, at the scene's start: for what is decided once.
+    Moment start() const { return {r.m_settings, 0}; }
+
     // Parents first; the scene reader refuses loops.
-    const Transform& world(const SceneObject& object)
+    std::size_t node(const SceneObject& object)
     {
-        if (const auto known = m_world.find(object.id); known != m_world.end()) return known->second;
-        const Vec3 origin = stillValue(object.origin, m_settings);
-        const Vec3 scale = stillValue(object.scale, m_settings);
-        const Vec3 angles = stillValue(object.angles, m_settings);
-        Transform local = translation(origin[0], origin[1], origin[2]) * rotation(2, angles[2]) * rotation(1, angles[1]) *
-                          rotation(0, angles[0]) * scaling(scale[0], scale[1], scale[2]);
-        if (object.parent) local = world(*m_byId.at(*object.parent)) * local;
-        return m_world.emplace(object.id, local).first->second;
+        if (const auto known = m_node.find(object.id); known != m_node.end()) return known->second;
+        std::optional<std::size_t> parent;
+        if (object.parent) parent = node(*m_byId.at(*object.parent));
+        r.m_nodes.push_back({{object.origin, r.m_settings}, {object.scale, r.m_settings}, {object.angles, r.m_settings},
+                             {object.visible, r.m_settings}, parent, {}, true});
+        return m_node.emplace(object.id, r.m_nodes.size() - 1).first->second;
     }
 
-    bool visible(const SceneObject& object)
+    // Whether any setting or moment shows the object: it and its ancestors are not plainly hidden.
+    bool canShow(const SceneObject& object)
     {
         for (const SceneObject* at = &object; at != nullptr; at = at->parent ? m_byId.at(*at->parent) : nullptr) {
-            if (!stillValue(at->visible, m_settings)) return false;
+            if (fixed(at->visible) && !at->visible.value) return false;
         }
         return true;
     }
@@ -411,14 +616,13 @@ private:
                     "SceneRenderer: the scene takes its size from its picture, and its first image layer has none");
             }
         }
-        const Vec3 clear = m_scene.clearEnabled ? stillValue(m_scene.clearColor, m_settings) : Vec3{0, 0, 0};
-        for (int i = 0; i < 3; ++i) r.m_clearColor[i] = float(std::clamp(clear[i], 0.0, 1.0));
+        if (m_scene.clearEnabled) r.m_clearColor.emplace(m_scene.clearColor, r.m_settings);
     }
 
     // The layer's own size, its model's, or that of the picture its first pass draws in slot 0.
     std::optional<Vec2> layerSize(const ImageObject& image)
     {
-        if (image.size) return stillValue(*image.size, m_settings);
+        if (image.size) return valueAt(Resolved<Vec2>(*image.size, r.m_settings), start());
         const Model* model = modelOf(image);
         if (model == nullptr) return std::nullopt;
         if (model->size) return model->size;
@@ -433,7 +637,7 @@ private:
     void layer(const SceneObject& object)
     {
         const auto* image = std::get_if<ImageObject>(&object.content);
-        if (image == nullptr || !visible(object)) return;
+        if (image == nullptr || !canShow(object)) return;
         const Model* model = modelOf(*image);
         if (model == nullptr) return;
         // A helper layer that passes on what is behind it, which only its effects change.
@@ -543,7 +747,9 @@ private:
         std::string key = we::requestIdentity(request);
         if (const auto known = m_compiled.find(key); known != m_compiled.end()) return known->second;
 
-        auto program = m_compiler.compile(m_files, request);
+        // Gathered here, not by the compiler, for the files the program was read from.
+        const auto input = we::gatherProgramInput(m_files, request);
+        auto program = input ? m_compiler.compile(*input) : std::expected<we::Program, CompileFailure>(std::unexpected(input.error()));
         std::expected<Compiled*, std::string> result;
         if (!program) {
             result = std::unexpected(
@@ -551,8 +757,23 @@ private:
         } else {
             auto compiled = std::make_unique<Compiled>();
             const auto sheet = program->defines.find("SPRITESHEET");
-            compiled->spriteSheet = sheet != program->defines.end() && sheet->second != 0;
+            const bool spriteSheet = sheet != program->defines.end() && sheet->second != 0;
             compiled->program = std::move(*program);
+            const auto& parameters = compiled->program.parameters;
+            for (const Parameter& parameter : parameters) compiled->roles.push_back(roleOf(parameter.name));
+            compiled->readsTime = std::ranges::find(compiled->roles, Role::Time) != compiled->roles.end();
+            compiled->placesPicture =
+                spriteSheet && std::ranges::find(compiled->roles, Role::FrameRotation) != compiled->roles.end();
+            const auto installed = [&](const std::string& file) { return m_files.locate(file) == SceneFiles::Origin::Assets; };
+            const bool builtIn =
+                request.shader == kScrollShader && installed(input->vertex.name) && installed(input->fragment.name) &&
+                std::ranges::all_of(input->includes, [&](const ProgramInput::File& include) { return installed(includeFile(include.name)); });
+            std::vector<std::uint32_t> scrolls;
+            for (std::uint32_t i = 0; builtIn && i < parameters.size(); ++i) {
+                if (std::ranges::find(kScrollParameters, parameters[i].name) != std::end(kScrollParameters)) scrolls.push_back(i);
+            }
+            // With none of them it is not the shader this rule was read from, so g_Time is taken to move it.
+            if (!scrolls.empty()) compiled->timeFactors = std::move(scrolls);
             r.m_programs.push_back(std::move(compiled));
             result = r.m_programs.back().get();
         }
@@ -769,6 +990,12 @@ private:
         held.pictureWidth = texture.pictureWidth;
         held.pictureHeight = texture.pictureHeight;
         held.frames = texture.frames;
+        // An untimed table is a particle sheet's, which particles step through themselves; an image
+        // layer has nothing to time it by.
+        if (texture.frames && texture.frames->timed() && texture.frames->frames.size() > 1) {
+            double end = 0;
+            for (const TextureFrame& frame : texture.frames->frames) held.frameEnds.push_back(end += frame.seconds);
+        }
         held.sampler = r.m_samplers[(texture.nearestFilter() ? 2 : 0) + (texture.clampToEdge() ? 1 : 0)];
         for (const TextureImage& image : texture.images) held.stored.push_back({image.levels.front().width, image.levels.front().height});
         for (std::size_t i = 0; i < texture.images.size(); ++i) {
@@ -786,7 +1013,8 @@ private:
         }
     }
 
-    // Each pass's quad and the values its uniforms take besides the framing.
+    // Each pass's quads, the fields its uniforms are filled from each frame, and its place among the
+    // uniforms and descriptor sets.
     void geometry()
     {
         std::vector<Vertex> vertices;
@@ -795,43 +1023,61 @@ private:
             Draw& draw = r.m_draws[i];
             const Uploaded* picture = draw.slots[0].texture ? r.m_textures[*draw.slots[0].texture].get() : nullptr;
             const bool hasPicture = picture != nullptr && *draw.slots[0].texture != 0;
+            if (pending.image->size && !fixed(*pending.image->size)) ++m_movingSizes;
             const auto size = layerSize(*pending.image).value_or(Vec2{double(r.m_canvasWidth), double(r.m_canvasHeight)});
             const Corners at = corners(pending.image->alignment, size[0], size[1]);
+            // A frame table on a program that cannot place a frame is no sheet: the program samples the
+            // layer's 0..1 over the whole first image, so that is drawn, still, as any plain picture.
+            if (hasPicture && pending.compiled->placesPicture && picture->frames) draw.sheet = picture;
 
-            // Texture coordinates reach the picture's corner within a padded texture; a sprite sheet's run
-            // over the frame, which g_Texture0Rotation and g_Texture0Translation place in the atlas.
-            double u1 = 1;
-            double v1 = 1;
-            if (hasPicture && !pending.compiled->spriteSheet) {
-                u1 = std::min(1.0, double(picture->pictureWidth) / picture->stored.front().width);
-                v1 = std::min(1.0, double(picture->pictureHeight) / picture->stored.front().height);
-            }
-            if (hasPicture && pending.compiled->spriteSheet && picture->frames) {
-                const TextureFrame& frame = picture->frames->frames.front();
-                const HeldLevel& atlas = picture->stored.at(frame.image);
-                draw.slots[0].image = frame.image;
-                draw.frameRotation = {frame.ux / atlas.width, frame.uy / atlas.height, frame.vx / atlas.width,
-                                      frame.vy / atlas.height};
-                draw.frameTranslation = {frame.x / atlas.width, frame.y / atlas.height};
-            } else if (hasPicture) {
-                draw.frameRotation = {double(picture->pictureWidth) / picture->stored.front().width, 0, 0,
-                                      double(picture->pictureHeight) / picture->stored.front().height};
-            }
-
-            draw.firstVertex = std::uint32_t(vertices.size());
-            const auto vertex = [&](double x, double y, double u, double v) {
-                vertices.push_back({{float(x), float(y), 0.0f}, {float(u), float(v)}, {1.0f, 1.0f, 1.0f, 1.0f}});
+            // The part `part` of the layer, its texture coordinates running to (u1, v1) over the whole.
+            const auto quad = [&](const FramePart& part, double u1, double v1) {
+                const auto vertex = [&](double u, double v) {
+                    vertices.push_back({{float(at.x0 + u * (at.x1 - at.x0)), float(at.y1 - v * (at.y1 - at.y0)), 0.0f},
+                                        {float(u * u1), float(v * v1)},
+                                        {1.0f, 1.0f, 1.0f, 1.0f}});
+                };
+                vertex(part.u0, part.v0);
+                vertex(part.u0, part.v1);
+                vertex(part.u1, part.v0);
+                vertex(part.u1, part.v1);
             };
-            vertex(at.x0, at.y1, 0, 0);
-            vertex(at.x0, at.y0, 0, v1);
-            vertex(at.x1, at.y1, u1, 0);
-            vertex(at.x1, at.y0, u1, v1);
+            draw.firstVertex = std::uint32_t(vertices.size());
+            if (draw.sheet) {
+                // Texture coordinates run over the frame, which g_Texture0Rotation and
+                // g_Texture0Translation place in its image.
+                const auto part = [&](const TextureFrame& frame) { return framePart(frame, picture->stored.at(frame.image)); };
+                const auto& frames = picture->frames->frames;
+                draw.quadPerFrame = std::ranges::any_of(frames, [&](const TextureFrame& frame) {
+                    const auto inside = part(frame);
+                    return !inside || !inside->whole();
+                });
+                if (!draw.quadPerFrame) quad({}, 1, 1);
+                // A frame wholly outside its picture gets a quad of no area.
+                for (std::size_t f = 0; draw.quadPerFrame && f < frames.size(); ++f) quad(part(frames[f]).value_or(FramePart{0, 0, 0, 0}), 1, 1);
+            } else if (hasPicture && !pending.compiled->placesPicture) {
+                // To the picture's corner within a padded texture; a program that places its picture
+                // is given that share in g_Texture0Rotation instead.
+                quad({}, std::min(1.0, double(picture->pictureWidth) / picture->stored.front().width),
+                     std::min(1.0, double(picture->pictureHeight) / picture->stored.front().height));
+            } else {
+                quad({}, 1, 1);
+            }
 
-            draw.model = world(*pending.object);
-            draw.alpha = stillValue(pending.image->alpha, m_settings);
-            draw.brightness = stillValue(pending.image->brightness, m_settings);
-            draw.color = stillValue(pending.image->color, m_settings);
-            for (const auto& [name, constant] : pending.pass->constants) draw.constants.emplace(name, stillValue(constant, m_settings));
+            draw.node = node(*pending.object);
+            draw.alpha = {pending.image->alpha, r.m_settings};
+            draw.brightness = {pending.image->brightness, r.m_settings};
+            draw.color = {pending.image->color, r.m_settings};
+            for (const Parameter& parameter : pending.compiled->program.parameters) {
+                const auto set = parameter.material.empty() ? pending.pass->constants.end() : pending.pass->constants.find(parameter.material);
+                draw.constantOf.push_back(set == pending.pass->constants.end() ? -1 : std::int32_t(draw.constants.size()));
+                if (set != pending.pass->constants.end()) draw.constants.emplace_back(set->second, r.m_settings);
+            }
+
+            draw.uniformOffset = r.m_frameUniformBytes;
+            r.m_frameUniformBytes += (draw.uniformBytes() + r.m_uniformAlignment - 1) / r.m_uniformAlignment * r.m_uniformAlignment;
+            draw.firstSet = r.m_descriptorSets;
+            r.m_descriptorSets += draw.sets();
         }
         if (vertices.empty()) return;
         const VkDeviceSize bytes = vertices.size() * sizeof(Vertex);
@@ -840,14 +1086,44 @@ private:
         r.m_device.memory().flushForHostWrite(r.m_vertices);
     }
 
+    // What a reader of the log would otherwise take for a fault in the drawing.
+    void report() const
+    {
+        const auto both = [](const auto& resolved) -> std::size_t { return boundAndAnimated(resolved.field()); };
+        std::size_t count = r.m_clearColor ? both(*r.m_clearColor) : 0;
+        for (const Node& node : r.m_nodes) count += both(node.origin) + both(node.scale) + both(node.angles) + both(node.visible);
+        for (const Draw& draw : r.m_draws) {
+            count += both(draw.alpha) + both(draw.brightness) + both(draw.color);
+            for (const Resolved<Constant>& constant : draw.constants) count += both(constant);
+        }
+        if (count > 0) {
+            std::fprintf(stderr, "SceneRenderer: %zu value%s both bound to a setting and keyframe-animated; the animation runs "
+                                 "and the setting is ignored\n",
+                         count, count == 1 ? " is" : "s are");
+        }
+        if (m_movingSizes > 0) {
+            std::fprintf(stderr, "SceneRenderer: %zu layer pass%s a size bound to a setting or animated; it stays as first drawn\n",
+                         m_movingSizes, m_movingSizes == 1 ? " has" : "es have");
+        }
+        const auto ignored = [](const NotDrawn& item) { return item.kind == NotDrawn::Kind::Animation; };
+        if (const auto first = std::ranges::find_if(r.m_notDrawn, ignored); first != r.m_notDrawn.end()) {
+            const std::string owner = first->object ? std::format("object {}", *first->object) : std::string("the scene");
+            const auto others = std::ranges::count_if(r.m_notDrawn, ignored) - 1;
+            const std::string more = others == 0 ? "" : std::format(", and {} more", others);
+            std::fprintf(stderr, "SceneRenderer: an animation is ignored and its value stays as written: %s, %s%s\n", owner.c_str(),
+                         shown(first->what).c_str(), more.c_str());
+        }
+    }
+
     SceneRenderer& r;
     const Scene& m_scene;
     const SceneFiles& m_files;
     const ShaderCompiler& m_compiler;
-    std::span<const Setting> m_settings;
     VkPhysicalDeviceLimits m_limits{};
     std::unordered_map<std::int64_t, const SceneObject*> m_byId;
-    std::unordered_map<std::int64_t, Transform> m_world;
+    // Each object's place in the renderer's nodes.
+    std::unordered_map<std::int64_t, std::size_t> m_node;
+    std::size_t m_movingSizes = 0;
     std::vector<Parsed> m_parsed;
     // The file each was read from, by index.
     std::vector<std::string> m_parsedName;
@@ -858,7 +1134,7 @@ private:
 
 SceneRenderer::SceneRenderer(Device& device, const Scene& scene, const SceneFiles& files, const ShaderCompiler& compiler,
                              std::span<const Setting> settings)
-    : m_device(device), m_notDrawn(we::notDrawn(scene))
+    : m_device(device), m_notDrawn(we::notDrawn(scene)), m_settings(settings)
 {
     m_device.assertGpuThread("SceneRenderer::SceneRenderer");
     VkPhysicalDeviceProperties properties{};
@@ -866,7 +1142,7 @@ SceneRenderer::SceneRenderer(Device& device, const Scene& scene, const SceneFile
     m_uniformAlignment = std::max<VkDeviceSize>(properties.limits.minUniformBufferOffsetAlignment, 16);
     try {
         createLayouts();
-        Builder(*this, scene, files, compiler, settings).build();
+        Builder(*this, scene, files, compiler).build();
     } catch (...) {
         // Only uploads were submitted, and each was waited for.
         if (m_device.safeToFree("a scene's textures, pipelines and layouts, built part way")) releaseObjects();
@@ -896,6 +1172,7 @@ void SceneRenderer::releaseObjects() noexcept
     }
     m_programs.clear();
     m_draws.clear();
+    m_nodes.clear();
     m_device.memory().destroyBuffer(m_vertices);
     for (VkRenderPass& pass : m_renderPasses) {
         if (pass) vkDestroyRenderPass(vk, pass, nullptr);
@@ -943,7 +1220,8 @@ void SceneRenderer::createLayouts()
     }
 
     std::array<VkDescriptorSetLayoutBinding, 1 + kSlots> bindings{};
-    bindings[0] = {shader_layout::kUniformBinding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, kStages, nullptr};
+    // Dynamic: a set is written once, and each frame's draw names where in the buffer its block is.
+    bindings[0] = {shader_layout::kUniformBinding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, kStages, nullptr};
     for (std::uint32_t slot = 0; slot < kSlots; ++slot) {
         bindings[1 + slot] = {shader_layout::textureBinding(slot), VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, kStages, nullptr};
     }
@@ -1085,7 +1363,8 @@ SceneRenderer::Framing& SceneRenderer::framingFor(const OffscreenTarget& target)
     }
     // Any other the GPU has finished with goes; one a pending batch still reads stays until it has.
     std::erase_if(m_framings, [&](std::unique_ptr<Framing>& framing) {
-        if (!m_device.hasCompleted(framing->lastUse)) return false;
+        const auto done = [&](Device::SubmitTicket use) { return m_device.hasCompleted(use); };
+        if (!std::ranges::all_of(framing->slotUse, done)) return false;
         releaseFraming(*framing);
         return true;
     });
@@ -1106,15 +1385,10 @@ SceneRenderer::Framing& SceneRenderer::framingFor(const OffscreenTarget& target)
 
     const VkDevice vk = m_device.device();
     if (!m_draws.empty()) {
-        VkDeviceSize offset = 0;
-        for (Draw& draw : m_draws) {
-            draw.uniformOffset = offset;
-            const VkDeviceSize bytes = std::max<VkDeviceSize>(draw.compiled->program.uniformBytes, 16);
-            offset += (bytes + m_uniformAlignment - 1) / m_uniformAlignment * m_uniformAlignment;
-        }
+        const VkDeviceSize bytes = m_frameUniformBytes * kUniformSlots;
         framing->uniforms =
-            m_device.memory().createBuffer(offset, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, HostAccess::Write, "scene-uniforms");
-        std::memset(framing->uniforms.mapped, 0, offset);
+            m_device.memory().createBuffer(bytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, HostAccess::Write, "scene-uniforms");
+        std::memset(framing->uniforms.mapped, 0, bytes);
     }
     if (m_readsFrame && framing->region) {
         const Crop& to = framing->region->target;
@@ -1140,17 +1414,17 @@ SceneRenderer::Framing& SceneRenderer::framingFor(const OffscreenTarget& target)
     }
     if (!m_draws.empty()) {
         const std::array<VkDescriptorPoolSize, 2> sizes{
-            VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, std::uint32_t(m_draws.size())},
-            VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, std::uint32_t(m_draws.size() * kSlots)}};
+            VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, m_descriptorSets},
+            VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, m_descriptorSets * kSlots}};
         VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        pool.maxSets = std::uint32_t(m_draws.size());
+        pool.maxSets = m_descriptorSets;
         pool.poolSizeCount = std::uint32_t(sizes.size());
         pool.pPoolSizes = sizes.data();
         if (const VkResult r = vkCreateDescriptorPool(vk, &pool, nullptr, &framing->pool); r != VK_SUCCESS) {
             throwVkFailure("SceneRenderer: vkCreateDescriptorPool", r);
         }
-        const std::vector<VkDescriptorSetLayout> layouts(m_draws.size(), m_setLayout);
-        framing->sets.resize(m_draws.size());
+        const std::vector<VkDescriptorSetLayout> layouts(m_descriptorSets, m_setLayout);
+        framing->sets.resize(m_descriptorSets);
         VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         allocate.descriptorPool = framing->pool;
         allocate.descriptorSetCount = std::uint32_t(layouts.size());
@@ -1158,30 +1432,30 @@ SceneRenderer::Framing& SceneRenderer::framingFor(const OffscreenTarget& target)
         if (const VkResult r = vkAllocateDescriptorSets(vk, &allocate, framing->sets.data()); r != VK_SUCCESS) {
             throwVkFailure("SceneRenderer: vkAllocateDescriptorSets", r);
         }
-        for (std::size_t i = 0; i < m_draws.size(); ++i) {
-            const Draw& draw = m_draws[i];
-            const VkDescriptorBufferInfo buffer{framing->uniforms.buffer, draw.uniformOffset,
-                                                std::max<VkDeviceSize>(draw.compiled->program.uniformBytes, 16)};
-            std::array<VkDescriptorImageInfo, kSlots> images{};
-            std::array<VkWriteDescriptorSet, 1 + kSlots> writes{};
-            writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, framing->sets[i], shader_layout::kUniformBinding, 0, 1,
-                         VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &buffer, nullptr};
-            for (std::uint32_t slot = 0; slot < kSlots; ++slot) {
-                const Draw::Slot& source = draw.slots[slot];
-                if (!source.texture && framing->frameCopyView) {
-                    images[slot] = {m_samplers[1], framing->frameCopyView, kSampled};
-                } else {
-                    const Uploaded& texture = *m_textures[source.texture.value_or(0)];
-                    images[slot] = {texture.sampler, texture.views.at(source.image), kSampled};
+        // Written once and never again, so no set the GPU is reading is ever changed: what differs
+        // from frame to frame is which set a draw binds and where in the buffer its block is.
+        for (const Draw& draw : m_draws) {
+            for (std::uint32_t image = 0; image < draw.sets(); ++image) {
+                const VkDescriptorSet set = framing->sets[draw.firstSet + image];
+                const VkDescriptorBufferInfo buffer{framing->uniforms.buffer, 0, draw.uniformBytes()};
+                std::array<VkDescriptorImageInfo, kSlots> images{};
+                std::array<VkWriteDescriptorSet, 1 + kSlots> writes{};
+                writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, shader_layout::kUniformBinding, 0, 1,
+                             VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, nullptr, &buffer, nullptr};
+                for (std::uint32_t slot = 0; slot < kSlots; ++slot) {
+                    const Draw::Slot& source = draw.slots[slot];
+                    if (!source.texture && framing->frameCopyView) {
+                        images[slot] = {m_samplers[1], framing->frameCopyView, kSampled};
+                    } else {
+                        const Uploaded& texture = *m_textures[source.texture.value_or(0)];
+                        images[slot] = {texture.sampler, texture.views.at(slot == 0 ? image : 0), kSampled};
+                    }
+                    writes[1 + slot] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, shader_layout::textureBinding(slot), 0,
+                                        1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &images[slot], nullptr, nullptr};
                 }
-                writes[1 + slot] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, framing->sets[i],
-                                    shader_layout::textureBinding(slot), 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                                    &images[slot], nullptr, nullptr};
+                vkUpdateDescriptorSets(vk, std::uint32_t(writes.size()), writes.data(), 0, nullptr);
             }
-            vkUpdateDescriptorSets(vk, std::uint32_t(writes.size()), writes.data(), 0, nullptr);
         }
-        fillUniforms(*framing);
-        m_device.memory().flushForHostWrite(framing->uniforms);
     }
     m_framings.push_back(std::move(framing));
     return *m_framings.back();
@@ -1189,7 +1463,7 @@ SceneRenderer::Framing& SceneRenderer::framingFor(const OffscreenTarget& target)
 
 namespace {
 
-void writeParameter(std::uint8_t* block, const Parameter& parameter, const std::vector<double>& values)
+void writeParameter(std::uint8_t* block, const Parameter& parameter, std::span<const double> values)
 {
     const GlslType& type = parameter.type;
     for (std::uint32_t c = 0; c < type.columns; ++c) {
@@ -1224,26 +1498,111 @@ void writeParameter(std::uint8_t* block, const Parameter& parameter, const std::
     }
 }
 
-// "g_Texture3Resolution" is slot 3's.
-std::optional<std::uint32_t> resolutionSlot(std::string_view name)
-{
-    constexpr std::string_view prefix = "g_Texture";
-    constexpr std::string_view suffix = "Resolution";
-    if (!name.starts_with(prefix) || !name.ends_with(suffix) || name.size() <= prefix.size() + suffix.size()) return std::nullopt;
-    const std::string_view digits = name.substr(prefix.size(), name.size() - prefix.size() - suffix.size());
-    std::uint32_t slot = 0;
-    for (char c : digits) {
-        if (c < '0' || c > '9') return std::nullopt;
-        slot = slot * 10 + std::uint32_t(c - '0');
-        if (slot >= kSlots) return std::nullopt;
-    }
-    return slot;
-}
-
 } // namespace
 
-void SceneRenderer::fillUniforms(Framing& framing) const
+bool SceneRenderer::apply(std::span<const Setting> settings)
 {
+    bool changed = false;
+    for (const Setting& setting : settings) changed = m_settings.set(setting) || changed;
+    return changed;
+}
+
+void SceneRenderer::setTime(double seconds) { m_seconds = std::isfinite(seconds) && seconds > 0 ? seconds : 0; }
+
+// Every node's `shown` at the time and settings held: the one place that rule is, each node coming
+// after its parent.
+void SceneRenderer::showNodes() const
+{
+    const Moment at = now();
+    for (const Node& node : m_nodes) node.shown = valueAt(node.visible, at) && (!node.parent || m_nodes[*node.parent].shown);
+}
+
+// Calls `field` for every value the picture is made from as the scene stands, `sheet` for every
+// sprite sheet shown and `time` for every layer shown whose shader moves with g_Time. A hidden
+// layer's own values are left out; what could show it is not.
+template <class OnField, class OnSheet, class OnTime>
+void SceneRenderer::eachSource(OnField&& field, OnSheet&& sheet, OnTime&& time) const
+{
+    const Moment at = now();
+    showNodes();
+    if (m_clearColor) field(*m_clearColor);
+    for (const Node& node : m_nodes) {
+        if (node.parent && !m_nodes[*node.parent].shown) continue;
+        field(node.visible);
+        if (!node.shown) continue;
+        field(node.origin);
+        field(node.scale);
+        field(node.angles);
+    }
+    for (const Draw& draw : m_draws) {
+        if (!m_nodes[draw.node].shown) continue;
+        field(draw.alpha);
+        field(draw.brightness);
+        field(draw.color);
+        for (const Resolved<Constant>& constant : draw.constants) field(constant);
+        if (draw.sheet) sheet(*draw.sheet);
+        if (draw.movesWithTime(at)) time();
+    }
+}
+
+std::optional<double> SceneRenderer::nextChange() const
+{
+    const Moment at = now();
+    std::optional<double> next;
+    const auto take = [&](double change) {
+        if (!next || change < *next) next = change;
+    };
+    eachSource(
+        [&](const auto& field) {
+            if (const auto change = we::nextChange(field, at)) take(change->seconds);
+        },
+        [&](const Uploaded& sheet) {
+            if (const auto frame = sheet.nextFrame(m_seconds)) take(*frame);
+        },
+        [&] { take(m_seconds); });
+    return next;
+}
+
+SceneRenderer::Motion SceneRenderer::motion() const
+{
+    const Moment at = now();
+    Motion motion;
+    eachSource(
+        [&](const auto& field) {
+            const auto change = we::nextChange(field, at);
+            if (!change) return;
+            ++motion.keyframed;
+            motion.keyframeFps = std::max(motion.keyframeFps, change->fps);
+        },
+        [&](const Uploaded& sheet) {
+            if (sheet.frameEnds.empty()) return;
+            ++motion.spriteSheets;
+            motion.spriteFps = std::max(motion.spriteFps, double(sheet.frameEnds.size()) / sheet.frameEnds.back());
+        },
+        [&] { ++motion.timeShaders; });
+    return motion;
+}
+
+// Every node's transform and visibility, and every sprite sheet's frame, at the time and settings held.
+void SceneRenderer::pose()
+{
+    const Moment at = now();
+    showNodes();
+    for (Node& node : m_nodes) {
+        const Vec3 origin = valueAt(node.origin, at);
+        const Vec3 scale = valueAt(node.scale, at);
+        const Vec3 angles = valueAt(node.angles, at);
+        node.world = translation(origin[0], origin[1], origin[2]) * rotation(2, angles[2]) * rotation(1, angles[1]) *
+                     rotation(0, angles[0]) * scaling(scale[0], scale[1], scale[2]);
+        if (node.parent) node.world = m_nodes[*node.parent].world * node.world;
+    }
+    for (Draw& draw : m_draws) draw.frame = draw.sheet ? draw.sheet->frameAt(m_seconds) : 0;
+}
+
+// One frame's uniforms into `blocks`, for the draws pose() left shown.
+void SceneRenderer::fillUniforms(Framing& framing, std::uint8_t* blocks) const
+{
+    const Moment at = now();
     // The canvas, y up from its bottom, onto the region's pixels: the viewport, so x -1..1 is the
     // region's left to right and y -1..1 its top to bottom, as Vulkan's clip space runs.
     // Depth is flattened to 0.5, so the projection has no inverse.
@@ -1260,67 +1619,111 @@ void SceneRenderer::fillUniforms(Framing& framing) const
     const double screenWidth = framing.region ? framing.region->target.x1 - framing.region->target.x0 : framing.width;
     const double screenHeight = framing.region ? framing.region->target.y1 - framing.region->target.y0 : framing.height;
 
-    auto* block0 = static_cast<std::uint8_t*>(framing.uniforms.mapped);
     for (const Draw& draw : m_draws) {
-        std::uint8_t* block = block0 + draw.uniformOffset;
-        const Transform mvp = projection * draw.model;
-        const auto resolution = [&](std::uint32_t slot) -> std::vector<double> {
+        const Node& node = m_nodes[draw.node];
+        if (!node.shown) continue;
+        std::uint8_t* block = blocks + draw.uniformOffset;
+        const Transform mvp = projection * node.world;
+        const double alpha = valueAt(draw.alpha, at);
+        const double brightness = valueAt(draw.brightness, at);
+        const Vec3 color = valueAt(draw.color, at);
+        const std::uint32_t image = draw.image();
+        const auto resolution = [&](std::uint32_t slot) -> Values {
             const Draw::Slot& source = draw.slots[slot];
             if (!source.texture) return {screenWidth, screenHeight, screenWidth, screenHeight};
             const Uploaded& texture = *m_textures[*source.texture];
-            const HeldLevel& held = texture.shape.images.at(source.image).levels.front();
-            const HeldLevel& stored = texture.stored.at(source.image);
+            const HeldLevel& held = texture.shape.images.at(slot == 0 ? image : 0).levels.front();
+            const HeldLevel& stored = texture.stored.at(slot == 0 ? image : 0);
             return {double(held.width), double(held.height), double(texture.pictureWidth) * held.width / stored.width,
                     double(texture.pictureHeight) * held.height / stored.height};
         };
-        for (const Parameter& parameter : draw.compiled->program.parameters) {
-            std::vector<double> values = parameter.defaultValue;
-            if (!parameter.material.empty()) {
-                if (const auto set = draw.constants.find(parameter.material); set != draw.constants.end()) values = set->second;
-            }
-            const std::string& name = parameter.name;
-            if (name == "g_ModelViewProjectionMatrix" || name == "g_EffectModelViewProjectionMatrix") {
-                values = columns(mvp.matrix);
-            } else if (name == "g_ModelViewProjectionMatrixInverse" || name == "g_EffectModelViewProjectionMatrixInverse") {
+        // Slot 0's picture within its texture, or the sprite-sheet frame within its image, as
+        // g_Texture0Rotation and g_Texture0Translation take it.
+        Values frameRotation{1, 0, 0, 1};
+        Values frameTranslation{0, 0};
+        if (draw.sheet) {
+            const TextureFrame& frame = draw.sheet->frames->frames[draw.frame];
+            const HeldLevel& stored = draw.sheet->stored.at(frame.image);
+            frameRotation = {frame.ux / stored.width, frame.uy / stored.height, frame.vx / stored.width, frame.vy / stored.height};
+            frameTranslation = {frame.x / stored.width, frame.y / stored.height};
+        } else if (draw.slots[0].texture.value_or(0) != 0) {
+            const Uploaded& picture = *m_textures[*draw.slots[0].texture];
+            frameRotation = {double(picture.pictureWidth) / picture.stored.front().width, 0, 0,
+                             double(picture.pictureHeight) / picture.stored.front().height};
+        }
+        const auto& parameters = draw.compiled->program.parameters;
+        for (std::size_t i = 0; i < parameters.size(); ++i) {
+            const Parameter& parameter = parameters[i];
+            Values values;
+            switch (draw.compiled->roles[i]) {
+            case Role::Material:
+                values = draw.written(i, at);
+                break;
+            case Role::Mvp:
+                values = Values(mvp.matrix);
+                break;
+            case Role::MvpInverse:
                 values = inverseColumns(mvp);
-            } else if (name == "g_ModelMatrix" || name == "g_AltModelMatrix") {
-                values = columns(draw.model.matrix);
-            } else if (name == "g_ModelMatrixInverse") {
-                values = inverseColumns(draw.model);
-            } else if (name == "g_ViewProjectionMatrix" || name == "g_AltViewProjectionMatrix") {
-                values = columns(projection.matrix);
-            } else if (name == "g_ViewProjectionMatrixInverse") {
+                break;
+            case Role::Model:
+                values = Values(node.world.matrix);
+                break;
+            case Role::ModelInverse:
+                values = inverseColumns(node.world);
+                break;
+            case Role::ViewProjection:
+                values = Values(projection.matrix);
+                break;
+            case Role::ViewProjectionInverse:
                 values = inverseColumns(projection);
-            } else if (name == "g_EffectTextureProjectionMatrix" || name == "g_EffectTextureProjectionMatrixInverse") {
-                values = columns(identity());
-            } else if (name == "g_NormalModelMatrix" || name == "g_AltNormalModelMatrix") {
-                values = normalMatrix(draw.model);
-            } else if (name == "g_Texture0Rotation") {
-                values = {draw.frameRotation.begin(), draw.frameRotation.end()};
-            } else if (name == "g_Texture0Translation") {
-                values = {draw.frameTranslation.begin(), draw.frameTranslation.end()};
-            } else if (const auto slot = resolutionSlot(name)) {
-                values = resolution(*slot);
-            } else if (name == "g_TexelSize") {
-                const auto size = resolution(0);
-                values = {1 / size[0], 1 / size[1]};
-            } else if (name == "g_Screen") {
-                values = {screenWidth, screenHeight, screenWidth / screenHeight};
-            } else if (name == "g_PointerPosition" || name == "g_ParallaxPosition") {
-                values = {0.5, 0.5};
-            } else if (name == "g_Time") {
-                values = {0.0};
-            } else if (name == "g_Color4") {
-                values = {draw.color[0] * draw.brightness, draw.color[1] * draw.brightness, draw.color[2] * draw.brightness,
-                          draw.alpha};
-            } else if (name == "g_Color") {
-                values = {draw.color[0], draw.color[1], draw.color[2]};
-            } else if (name == "g_UserAlpha" || name == "g_Alpha") {
-                values = {(values.empty() ? 1.0 : values[0]) * draw.alpha};
-            } else if (name == "g_Brightness") {
-                values = {(values.empty() ? 1.0 : values[0]) * draw.brightness};
+                break;
+            case Role::Identity:
+                values = Values(identity());
+                break;
+            case Role::NormalModel:
+                values = normalMatrix(node.world);
+                break;
+            case Role::FrameRotation:
+                values = frameRotation;
+                break;
+            case Role::FrameTranslation:
+                values = frameTranslation;
+                break;
+            case Role::Resolution:
+                values = resolution(resolutionSlot(parameter.name).value_or(0));
+                break;
+            case Role::TexelSize: {
+                const Values size = resolution(0);
+                values = {1 / size.numbers[0], 1 / size.numbers[1]};
+                break;
             }
-            writeParameter(block, parameter, values);
+            case Role::Screen:
+                values = {screenWidth, screenHeight, screenWidth / screenHeight};
+                break;
+            case Role::Pointer:
+                values = {0.5, 0.5};
+                break;
+            case Role::Time:
+                values = {m_seconds};
+                break;
+            case Role::Color4:
+                values = {color[0] * brightness, color[1] * brightness, color[2] * brightness, alpha};
+                break;
+            case Role::Color:
+                values = {color[0], color[1], color[2]};
+                break;
+            case Role::Alpha: {
+                const Values set = draw.written(i, at);
+                values = {(set.count == 0 ? 1.0 : set.numbers[0]) * alpha};
+                break;
+            }
+            case Role::Brightness: {
+                const Values set = draw.written(i, at);
+                values = {(set.count == 0 ? 1.0 : set.numbers[0]) * brightness};
+                break;
+            }
+            }
+            writeParameter(block, parameter, values.span());
         }
     }
 }
@@ -1334,21 +1737,33 @@ void SceneRenderer::submit(Device& device, const std::function<void(VkCommandBuf
         ~Done() { inSubmit = false; }
     } done{m_inSubmit};
     const Device::SubmitTicket ticket = device.submit(recordBatch);
-    if (m_recording != nullptr) m_recording->lastUse = ticket;
+    if (m_recording != nullptr) m_recording->slotUse[m_recording->slot] = ticket;
 }
 
 VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& target)
 {
     if (!m_inSubmit) throw std::logic_error("SceneRenderer: a scene is recorded only through submit()");
+    // Before anything is released or built: the first recording's framing has no ticket yet to keep it.
+    if (m_recording != nullptr) throw std::logic_error("SceneRenderer: a scene is recorded once in each submit()");
     Framing& framing = framingFor(target);
+    // Its place written longest ago is written next. The GPU has all but always finished with it; one
+    // that far behind is waited for rather than given a frame over values it is still reading.
+    if (const Device::SubmitTicket oldest = framing.slotUse[framing.nextSlot()]; !m_device.hasCompleted(oldest)) {
+        m_device.wait(oldest);
+    }
     m_recording = &framing;
+    framing.slot = framing.nextSlot();
+    pose();
+    const VkDeviceSize frameOffset = framing.slot * m_frameUniformBytes;
+    if (!m_draws.empty()) {
+        fillUniforms(framing, static_cast<std::uint8_t*>(framing.uniforms.mapped) + frameOffset);
+        m_device.memory().flushForHostWrite(framing.uniforms);
+    }
 
-    // Each pass but the last ends where a layer reads the frame drawn so far.
-    std::vector<std::size_t> splits;
+    // Each pass but the last ends where a layer that is shown reads the frame drawn so far.
+    std::size_t splitsLeft = 0;
     if (framing.region) {
-        for (std::size_t i = 0; i < m_draws.size(); ++i) {
-            if (m_draws[i].readsFrame) splits.push_back(i);
-        }
+        for (const Draw& draw : m_draws) splitsLeft += draw.readsFrame && m_nodes[draw.node].shown;
     }
     const VkClearValue black{{{0.0f, 0.0f, 0.0f, 1.0f}}};
     const auto begin = [&](bool first, bool last) {
@@ -1367,22 +1782,23 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
         vkCmdSetScissor(cmd, 0, 1, &scissor);
     };
 
-    std::size_t nextSplit = 0;
-    begin(true, splits.empty());
+    begin(true, splitsLeft == 0);
     if (framing.region) {
         // The canvas in its clear colour; outside it, black, as every position mode leaves it.
         const Crop& to = framing.region->target;
+        const Vec3 color = m_clearColor ? valueAt(*m_clearColor, now()) : Vec3{0, 0, 0};
         VkClearAttachment clear{};
         clear.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        clear.clearValue.color = {{m_clearColor[0], m_clearColor[1], m_clearColor[2], 1.0f}};
+        clear.clearValue.color = {{float(std::clamp(color[0], 0.0, 1.0)), float(std::clamp(color[1], 0.0, 1.0)),
+                                   float(std::clamp(color[2], 0.0, 1.0)), 1.0f}};
         const VkClearRect rect{{{to.x0, to.y0}, {std::uint32_t(to.x1 - to.x0), std::uint32_t(to.y1 - to.y0)}}, 0, 1};
         vkCmdClearAttachments(cmd, 1, &clear, 1, &rect);
 
         VkDeviceSize zero = 0;
-        for (std::size_t i = 0; i < m_draws.size(); ++i) {
-            const Draw& draw = m_draws[i];
-            if (nextSplit < splits.size() && splits[nextSplit] == i) {
-                ++nextSplit;
+        for (const Draw& draw : m_draws) {
+            if (!m_nodes[draw.node].shown) continue;
+            if (draw.readsFrame) {
+                --splitsLeft;
                 vkCmdEndRenderPass(cmd);
                 const Crop& from = framing.region->target;
                 const std::array<VkImageMemoryBarrier, 2> before{
@@ -1413,12 +1829,14 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
                                      VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
                                          VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                                      0, 0, nullptr, 0, nullptr, std::uint32_t(after.size()), after.data());
-                begin(false, nextSplit == splits.size());
+                begin(false, splitsLeft == 0);
             }
+            const auto uniforms = std::uint32_t(frameOffset + draw.uniformOffset);
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw.pipeline);
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipelineLayout, 0, 1, &framing.sets[i], 0, nullptr);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipelineLayout, 0, 1,
+                                    &framing.sets[draw.firstSet + draw.image()], 1, &uniforms);
             vkCmdBindVertexBuffers(cmd, 0, 1, &m_vertices.buffer, &zero);
-            vkCmdDraw(cmd, kQuadVertices, 1, draw.firstVertex, 0);
+            vkCmdDraw(cmd, kQuadVertices, 1, draw.firstVertex + (draw.quadPerFrame ? std::uint32_t(draw.frame) * kQuadVertices : 0), 0);
         }
     }
     vkCmdEndRenderPass(cmd);

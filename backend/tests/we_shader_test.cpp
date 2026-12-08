@@ -688,9 +688,10 @@ void textHandling()
 //       ",1", "1,", "1 , ". (P4-4D refused "0.0, 1.0"; P4-4E's comma rule replaced that.)
 // WHY-THIS-SHAPE: the read values are compared, not only that it compiled; refusals are matched by
 //       the parameter's name so a refusal for another reason cannot pass.
-// CONTROL: shared/we_numbers.h numberList: the comma branch removed (comma_off) -> "FAIL: the default
-//       "0.0, 1.0" is read"; the empty-after-comma test removed (comma_end) -> "FAIL: the default "1,"
-//       is refused"; the `most` test removed (most) -> "FAIL: the default of 17 numbers is refused".
+// CONTROL: shared/we_numbers.h readNumbers(), where the rules live now (control_run.sh, --phase
+//       defaults): the comma branch made never taken -> "FAIL: the default "0.0, 1.0" is read"; the end
+//       after a comma answering the count -> "FAIL: the default "1," is refused"; a full `out`
+//       answering the count instead of refusing -> "FAIL: the default of 17 numbers is refused".
 //       backend/daemon/we_compat/shader_translate.cpp defaultOf's refusal made a silent {} (default_silent)
 //       -> "FAIL: the default "+1" is refused". Each restored.
 void defaults()

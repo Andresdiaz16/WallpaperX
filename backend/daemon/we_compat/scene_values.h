@@ -2,27 +2,167 @@
 
 #pragma once
 
-// The values a scene's fields take in a still frame: nothing moves, no script runs, and every
-// setting stands at the value project.json gives it.
+// The values a scene's fields take at a moment of its run: every setting at the value last given, its
+// keyframe animations that far along, and no script run.
 
 #include "scene.h"
 #include "we_project.h"
 
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
 #include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 namespace wallpaperx::we {
 
-// Outermost first: a binding to a setting the item has, whose value suits the field, gives that value;
-// one to a setting it lacks, or whose value does not suit the field, passes to the field written
-// inside it. A keyframe animation, bound or not, gives its first keyframes (added to the written value
-// when relative), component by component, the written value standing for a component without a
-// channel. Otherwise the written value. A colour setting gives three numbers, a slider one and a
-// checkbox 1 or 0, a combo or text the numbers its text holds (we_numbers.h); one number fills every
-// component of a vector field and of a constant written with several.
-double stillValue(const Field<double>& field, std::span<const Setting> settings);
-bool stillValue(const Field<bool>& field, std::span<const Setting> settings);
-Vec2 stillValue(const Field<Vec2>& field, std::span<const Setting> settings);
-Vec3 stillValue(const Field<Vec3>& field, std::span<const Setting> settings);
-Constant stillValue(const Field<Constant>& field, std::span<const Setting> settings);
+// One to four numbers, held in place: a shader constant's, or what a setting gives a field.
+struct Numbers {
+    std::array<double, 4> values{};
+    std::uint8_t count = 0;
+
+    // A view into this object, so of a named one only.
+    std::span<const double> span() const& { return {values.data(), count}; }
+    std::span<const double> span() const&& = delete;
+};
+
+// A wallpaper's settings as fields read them. A text or combo value's numbers are parsed when it is
+// set, and a field finds its settings once (Resolved), so reading a bound field neither allocates nor
+// searches.
+class SettingValues {
+public:
+    SettingValues() = default;
+    explicit SettingValues(std::span<const Setting> settings);
+
+    // Gives the setting of this name the value, adding it if there is none. Whether its value changed.
+    bool set(const Setting& setting);
+
+    struct Held {
+        std::string name;
+        Setting::Value value;
+        // A colour's three, a slider's one, a checkbox's 1 or 0, the numbers a text holds
+        // (we_numbers.h); nothing for a text that is not a number list, or a setting with no value.
+        std::optional<Numbers> numbers;
+    };
+    // Where the setting of this name is held, for at(). One not given yet is held from now on with no
+    // value, which reads as a setting there is not; so an index never changes and never stops being
+    // valid, whatever set() does later.
+    std::size_t index(std::string_view name);
+    const Held& at(std::size_t index) const { return m_held[index]; }
+
+private:
+    std::vector<Held> m_held;
+};
+
+// How a keyframe animation's playhead moves with the time. Stepped: by whole frames, the value
+// holding between them, so a value changes only on its animation's own fps. Continuous: with the time
+// itself, so a playing animation's value differs at every moment and is redrawn as often as the
+// caller draws.
+enum class KeyframeTiming { Stepped, Continuous };
+// The one switch between them: what a Moment takes unless told otherwise, which the renderer never is.
+inline constexpr KeyframeTiming kKeyframeTiming = KeyframeTiming::Stepped;
+
+struct Moment {
+    const SettingValues& settings;
+    // Since the scene started; a negative one reads as 0.
+    double seconds = 0;
+    KeyframeTiming timing = kKeyframeTiming;
+};
+
+// The setting each source of a field is bound to, the field's own first and then each written within
+// it, as SettingValues::index() gives it; 0, unread, for a source that is not a binding.
+std::vector<std::size_t> settingIndices(const Source& source, const std::vector<FieldLayer>& within, SettingValues& settings);
+
+// A field with the settings it is bound to found once. Read it only with the SettingValues it was
+// made with, or a copy of them.
+template <class T> class Resolved {
+public:
+    Resolved() = default;
+    Resolved(Field<T> field, SettingValues& values)
+        : m_field(std::move(field)), m_settings(settingIndices(m_field.source, m_field.within, values))
+    {
+    }
+
+    const Field<T>& field() const { return m_field; }
+    std::span<const std::size_t> settings() const { return m_settings; }
+
+private:
+    Field<T> m_field;
+    std::vector<std::size_t> m_settings;
+};
+
+// Outermost first: a binding to a setting there is, whose value suits the field, gives that value; one
+// to a setting there is not, or whose value does not suit the field, passes to the field written
+// inside it. A keyframe animation gives its curves' values, bound or not (a value both bound and
+// animated follows its animation; the setting is ignored), added to the written value when relative,
+// component by component, the written value standing for a component without a channel. Otherwise
+// the written value. One number fills every component of a vector field and of a constant written
+// with several. None of these allocates.
+//
+// An animation's playhead, in frames, is the whole frames passed after `seconds` at its fps (Stepped)
+// or `seconds` times its fps (Continuous): left at 0 when it starts paused (only a script starts one);
+// when the mode is single, held at its length from `length / fps` seconds on, which it reaches
+// exactly; when it loops, taken modulo its length after stepping, so a loop starts over on a frame,
+// and a Stepped loop whose length one frame is a whole multiple of (1, 0.5, 0.25) never leaves frame 0.
+//
+// Between two keyframes the value follows the cubic Bezier curve from the first, through the first's
+// front handle and the second's back handle (each an offset from its keyframe, x in frames and y in
+// the value's units; a disabled handle is no offset), to the second, read at the playhead's frame. On
+// a keyframe's frame the value is that keyframe's exactly. A handle reaching past the other keyframe
+// is shortened along its own direction to end at it, and one pointing away from it is stood upright,
+// so the curve has one value per frame. Keyframes sharing a frame are a step: before the frame the
+// earlier one's curve, at it and after it the last one's value and curve, at frame 0 as anywhere.
+//
+// Outside the keyframes the nearest one's value stands, so a keyframe past the length shapes the
+// curve before it and is never reached -- unless the animation loops with wraploop and its keyframes
+// span less than its length: then the last keyframe leads on to the first one length later, and a
+// keyframe outside 0..length is met one length earlier or later, where the playhead comes round to it.
+double valueAt(const Resolved<double>& field, const Moment& at);
+bool valueAt(const Resolved<bool>& field, const Moment& at);
+Vec2 valueAt(const Resolved<Vec2>& field, const Moment& at);
+Vec3 valueAt(const Resolved<Vec3>& field, const Moment& at);
+Numbers valueAt(const Resolved<Constant>& field, const Moment& at);
+
+// How a field goes on changing after `at`, by the keyframe animation it follows.
+struct Change {
+    // The next moment its value may differ from its value at `at`. Stepped: the animation's next whole
+    // frame, and no later than the end of one that plays once; valueAt() holds until then, and reads
+    // the new frame at it. Continuous: `at` itself.
+    double seconds = 0;
+    // The animation's own.
+    double fps = 0;
+};
+// Nothing when the value never changes again while the settings stand: no animation rules it, the
+// animation starts paused, has run out, is a loop that never leaves frame 0, or has no channel whose
+// keyframes differ.
+std::optional<Change> nextChange(const Resolved<double>& field, const Moment& at);
+std::optional<Change> nextChange(const Resolved<bool>& field, const Moment& at);
+std::optional<Change> nextChange(const Resolved<Vec2>& field, const Moment& at);
+std::optional<Change> nextChange(const Resolved<Vec3>& field, const Moment& at);
+std::optional<Change> nextChange(const Resolved<Constant>& field, const Moment& at);
+
+// Whether no setting and no passing of time changes the field: it is written plainly.
+template <class T> bool fixed(const Field<T>& field)
+{
+    if (!std::holds_alternative<Fixed>(field.source)) return false;
+    for (const FieldLayer& layer : field.within) {
+        if (!std::holds_alternative<Fixed>(layer.source)) return false;
+    }
+    return true;
+}
+
+// Whether the field, or one written inside it, is both bound to a setting and animated.
+template <class T> bool boundAndAnimated(const Field<T>& field)
+{
+    if (std::holds_alternative<BoundAndAnimated>(field.source)) return true;
+    for (const FieldLayer& layer : field.within) {
+        if (std::holds_alternative<BoundAndAnimated>(layer.source)) return true;
+    }
+    return false;
+}
 
 } // namespace wallpaperx::we

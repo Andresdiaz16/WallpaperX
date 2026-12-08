@@ -603,13 +603,15 @@ void refusals()
 // WHY-THIS-SHAPE: tabs, doubled spaces and blanks at both ends in one value, so a reader skipping one
 //       blank, or only spaces, cannot pass; the constant is graded apart from the vector, since
 //       constant() reaches the list parser by its own route.
-// CONTROL: shared/we_numbers.h numberList's `while` over blanks made `if` (one_blank) -> "FAIL: a vector
-//       with runs of blanks is read"; backend/daemon/we_compat/scene.cpp constant() refusing a tab
-//       (constant_tab) -> "FAIL: a shader constant with runs of blanks is read". Each restored.
-//       Commas: shared/we_numbers.h numberList's comma branch removed (scene_comma_off) -> "FAIL: a vector
-//       with commas is read" and "FAIL: a shader constant "0.0, 1.0" is read"; its empty-after-comma
-//       test removed (scene_comma_end) -> "FAIL: a shader constant "1," is refused"; the second comma
-//       accepted as a blank (scene_comma_double) -> "FAIL: a shader constant "1,,2" is refused". Restored.
+// CONTROL: shared/we_numbers.h readNumbers(), where the rules live now (control_run.sh, --phase
+//       numberLists): its `while` over blanks made `if` -> "FAIL: a vector with runs of blanks is read"
+//       and "FAIL: a shader constant with runs of blanks is read"; its comma branch made never taken ->
+//       "FAIL: a vector with commas is read" and "FAIL: a shader constant "0.0, 1.0" is read"; the end
+//       after a comma answering the count -> "FAIL: a shader constant "1," is refused"; a run of commas
+//       and blanks skipped as one separator -> "FAIL: a shader constant "1,,2" is refused". REMOVING the
+//       end-after-comma test is no control any more (run: not red): the number read that follows
+//       refuses an empty rest by itself. backend/daemon/we_compat/scene.cpp constant() refusing a tab ->
+//       "FAIL: a shader constant with runs of blanks is read" stands from before, its lines unchanged.
 void numberLists()
 {
     Json scene = baseScene();
