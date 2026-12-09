@@ -155,6 +155,18 @@ public:
         });
     }
 
+    // Whether a FrameReady for this monitor past `generation` is recorded within `patience`: for a
+    // consumer collecting pictures as they come, which grades nothing on the answer.
+    bool waitPast(int32_t monitorId, uint64_t generation, std::chrono::milliseconds patience) {
+        std::unique_lock<std::mutex> lock(m_mutex);
+        return m_arrived.wait_for(lock, patience, [&] {
+            for (const auto& [id, gen] : m_events) {
+                if (id == monitorId && gen > generation) return true;
+            }
+            return false;
+        });
+    }
+
     size_t countFor(int32_t monitorId) const {
         std::lock_guard<std::mutex> lock(m_mutex);
         size_t n = 0;

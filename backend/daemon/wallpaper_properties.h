@@ -18,13 +18,21 @@
 
 namespace wallpaperx {
 
-// wallpaper.json's three property types -- float, bool, color -- and the one string the daemon
-// itself gives a meaning, "position"'s mode.
-using PropertyValue = std::variant<double, bool, Colour, PositionMode>;
+// wallpaper.json's three property types -- float, bool, color -- the one string the daemon itself
+// gives a meaning, "position"'s mode, and the text a scene's own choice or text setting holds.
+using PropertyValue = std::variant<double, bool, Colour, PositionMode, std::string>;
 
 // A string value as a client or the config file gives it: "#rrggbb" in either case, or a position
 // mode's name. Nothing for any other text.
 std::optional<PropertyValue> propertyFromText(std::string_view text);
+
+// The same for the value of `key`, except under a scene's own setting (kSceneSettingPrefix), where
+// every string is text as written -- a colour's or a mode's included, since only the item says what
+// kind the setting is. Whether the value may be stored under that key is propertiesError()'s to say.
+std::optional<PropertyValue> propertyFromText(std::string_view key, std::string_view text);
+
+// Whether `key` names a scene's own setting.
+bool isSceneSettingKey(std::string_view key);
 
 // A wallpaper's edited property values by key, as a client set them. The daemon does not read
 // wallpaper.json, so a value is checked for what it is and not against the range its wallpaper
@@ -35,7 +43,9 @@ using WallpaperProperties = std::map<std::string, PropertyValue>;
 // isPropertyKey() (property_rules.h); numbers
 // are finite; "speed" is one of kPlaybackSpeeds, "mute" and "paused" bools, "volume" a number from 0 to 1,
 // "position" a mode, "position.zoom" and "position.x"/"position.y" numbers within Free mode's bounds,
-// the keys the daemon gives a meaning. A mode under any other key is refused.
+// the keys the daemon gives a meaning. A mode under any other key is refused. Text is taken only
+// under a scene's own setting, within kMaxPropertyTextBytes and kMaxPropertyTextTotalBytes, and only
+// text safe to show and log as it is: valid UTF-8 with no control or direction-changing character.
 //
 // Not whether the mode suits the wallpaper's type: see positionError().
 std::string propertiesError(const WallpaperProperties& properties);
@@ -72,8 +82,8 @@ bool wallpaperPaused(const WallpaperProperties& properties);
 // What "volume" says the sound plays at, 0 to 1: 1 without one.
 float wallpaperVolume(const WallpaperProperties& properties);
 
-// An object of numbers, booleans, "#rrggbb" strings and mode names: the form both the config file
-// and GetStatus carry.
+// An object of numbers, booleans, "#rrggbb" strings, mode names and a scene setting's text: the form
+// both the config file and GetStatus carry.
 nlohmann::json toJson(const WallpaperProperties& properties);
 
 // toJson() as text, the form a config row carries; empty when there are no properties.

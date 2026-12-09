@@ -470,9 +470,9 @@ void runHostChecks(sdbus::IProxy& proxy, const std::string& imagePath, const Che
     check(json.contains("gpu") && !json["gpu"].contains("name") && !json["gpu"].contains("descriptor_tier"),
           "no GPU name or descriptor tier is reported before the device exists");
 
-    // CONTROL: backend/daemon/wallpaper_manager.cpp:1139 `if (!isKnownType(type))` made `if (type.empty())`,
-    //       control_batch 2026-10-15, dbus_service_lavapipe '^host$' -> "FAIL: an unknown wallpaper type is
-    //       rejected as InvalidArgs", alone; restored, green.
+    // CONTROL: backend/daemon/wallpaper_manager.cpp, requestWallpaper()'s `if (!isKnownType(type))` made
+    //       `if (type.empty())`, control_batch, phase '^host$', re-run 2026-12-09 (T32g) on the NVIDIA entry ->
+    //       "FAIL: an unknown wallpaper type is rejected as InvalidArgs", alone; restored, green.
     check(errorNameFrom([&] { setWallpaper(proxy, "banana", imagePath, kMonitorUnrenderable); }) ==
               "org.freedesktop.DBus.Error.InvalidArgs",
           "an unknown wallpaper type is rejected as InvalidArgs");
@@ -6802,14 +6802,14 @@ void runOutputSizeWireChecks(const wallpaperx::WallpaperManager::Config& config,
     // WHY-THIS-SHAPE: read after a barrier render, when the failed pass has certainly finished -- polling
     //       for last_error could also catch the pass between recording the error and releasing the
     //       images, which the barrier phase below grades on its own.
-    // CONTROL: it takes two mutations, both in WallpaperManager::renderPassLocked
-    //       (backend/daemon/wallpaper_manager.cpp), because two things clear the frame: the
-    //       `it->second.hasFrame = false;` in the commit block's error arm AND `releaseTarget(monitorId);`
-    //       in the error tail. Either alone leaves this green, measured 2026-09-15. Both together -> "FAIL:
-    //       and clears the frame rather than keep the old one" and "FAIL: and GetFrame answers
-    //       RenderFailed", serving the old 64x48 frame, with the barrier phase's creation-failure pair and
-    //       never-both pair red the same way. Reverted. Whether a failed monitor's images are released
-    //       at all is not graded here, since the frame is withdrawn without it.
+    // CONTROL: it takes two mutations in backend/daemon/wallpaper_manager.cpp, because two things clear
+    //       the frame: `state.hasFrame = false;` in recordFailureLocked(), which renderPassLocked()'s commit
+    //       block calls for a failure, AND renderPassLocked()'s `releaseTarget(monitorId);` in the error
+    //       tail. Either alone leaves this green, measured 2026-09-15. Both together, re-run 2026-12-09
+    //       (T32g), NVIDIA, --phase '^outputSizeWire$' -> "FAIL: and clears the frame rather than keep the
+    //       old one" and "FAIL: and GetFrame answers RenderFailed", "served 64x48". Reverted. Whether a
+    //       failed monitor's images are released at all is not graded here, since the frame is withdrawn
+    //       without it.
     const std::string lostPath = testAssetDir() + "/dbus_test_size_lost.png";
     {
         std::error_code ec;
@@ -7161,7 +7161,7 @@ void runResizeBarrierChecks(const wallpaperx::WallpaperManager::Config& config, 
     //       span at all.
     // CONTROL: in WallpaperManager::renderPassLocked (backend/daemon/wallpaper_manager.cpp), the still's
     //       build given the pass's own record instead of the attempt's -- inside the
-    //       retryOnShortageLocked(Relief::KeptStillsThenIdleVideo, ...) lambda, `const ApplyingRecord
+    //       retryOnShortageLocked(Relief::KeptStillsThenIdleSession, ...) lambda, `const ApplyingRecord
     //       building(...)` replaced by `applying.emplace(m_config.stateDir, monitorId, type, path);`, so the
     //       record spans ensureTargets() -> exactly "FAIL: no crash record naming the wallpaper is on disk
     //       while its images are created at the new size". Re-run via control_batch.sh 2026-10-18, phase

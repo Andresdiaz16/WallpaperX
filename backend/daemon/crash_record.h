@@ -87,12 +87,17 @@ std::filesystem::path playingRecordPath(const std::filesystem::path& stateDir);
 // count that run cleared, as PlayingRecord::clear() recorded, carries none.
 std::optional<PlayingHistory> readPlayingRecord(const std::filesystem::path& stateDir);
 
-// The reason a client reads for a video refused after `deaths` deaths caught while playing it.
-// `signal` names the last of them, and only when that death was this video's.
-std::string describePlaybackDeaths(int deaths, std::optional<int> signal);
+// What the playing record counts deaths for: a video, or a scene the clock draws as it does one.
+// PlayingVideo and VideoOnMonitor name either.
+enum class Played { Video, Scene };
 
-// The line the fatal-signal handler writes into the playing record to name a video. Formatted in
-// advance because the handler can format nothing; empty when the path cannot be recorded.
+// The reason a client reads for a video or scene refused after `deaths` deaths caught while playing
+// it. `signal` names the last of them, and only when that death was this wallpaper's.
+std::string describePlaybackDeaths(int deaths, std::optional<int> signal, Played what = Played::Video);
+
+// The line the fatal-signal handler writes into the playing record to name a video or a scene's
+// folder. Formatted in advance because the handler can format nothing; empty when the path cannot
+// be recorded.
 std::string playingBlameLine(int monitorId, const std::string& path);
 
 // This run's playing record: on disk and held open from start() to end(), so the fatal-signal

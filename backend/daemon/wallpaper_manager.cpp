@@ -10,6 +10,7 @@
 #include "renderers/static_renderer.h"
 #include "resume_record.h"
 #include "scan_record.h"
+#include "scene_sessions.h"
 #include "video/video_pipeline.h"
 #include "vulkan/device.h"
 #include "wallpaper_file.h"
@@ -48,10 +49,10 @@ namespace wallpaperx {
 
 namespace {
 
-// The three types the DBus contract enumerates. Anything else is a client bug, and
+// The types the DBus contract enumerates. Anything else is a client bug, and
 // silently recording it would surface much later as "my wallpaper never appears".
 bool isKnownType(const std::string& type) {
-    return type == "static" || type == "video" || type == "shader";
+    return type == "static" || type == "video" || type == "scene" || type == "shader";
 }
 
 // Long enough that a slow disk is not cut off -- a healthy read measures in microseconds --
@@ -290,6 +291,7 @@ WallpaperManager::WallpaperManager(Config config)
           },
           // A parked session's lifetime rests on its sound being there, which only a round reads.
           [this] { wakeClock(); })),
+      m_scenes(std::make_unique<SceneState>()),
       m_processorCheck([this](int monitorId, uint64_t wallpaperSeq, ProcessorCheck::Found found) {
           recordScan(monitorId, wallpaperSeq, std::move(found));
       }) {
@@ -797,10 +799,15 @@ void WallpaperManager::redrawIfResizedLocked(int monitorId, OutputSize before, s
 
 std::vector<uint64_t> WallpaperManager::flattenHolds(const std::vector<BufferHold>& holds) {
     std::vector<uint64_t> held;
-    for (const BufferHold& hold : holds) {
-        for (const HeldBuffer& buffer : hold.buffers) held.push_back(buffer.id);
-    }
+    flattenHolds(holds, held);
     return held;
+}
+
+void WallpaperManager::flattenHolds(const std::vector<BufferHold>& holds, std::vector<uint64_t>& out) {
+    out.clear();
+    for (const BufferHold& hold : holds) {
+        for (const HeldBuffer& buffer : hold.buffers) out.push_back(buffer.id);
+    }
 }
 
 std::vector<uint64_t> WallpaperManager::heldBuffersLocked(int monitorId) const {
@@ -1332,7 +1339,7 @@ uint64_t WallpaperManager::requestWallpaper(const std::string& type, const std::
         // No quotes of our own around the sanitized text -- sanitizeForLog supplies them,
         // and a second pair would be a frame the client's payload could imitate.
         throw InvalidRequest("unknown wallpaper type " + sanitizeForLog(type) +
-                             " (expected static, video or shader)");
+                             " (expected static, video, scene or shader)");
     }
     requireValidMonitorId(monitorId);
     if (const std::string why = propertiesError(properties); !why.empty()) throw InvalidRequest(why);
@@ -1352,13 +1359,16 @@ uint64_t WallpaperManager::requestWallpaper(const std::string& type, const std::
     constexpr const char* kComponent = "WallpaperManager";
     std::optional<std::string> refusal;
     try {
-        const WallpaperOpen opened = openWallpaper(path, kComponent);
+        // A scene's path is its item's folder, and what must be there is the item's project.json.
+        const bool item = drawableType(type) == Drawable::Scene;
+        const WallpaperOpen opened = openWallpaper(item ? sceneProjectFile(path) : path, kComponent);
         if (const auto* file = std::get_if<WallpaperOpen::Opened>(&opened.result)) {
             ::close(file->fd);
         } else if (const auto* refused = std::get_if<WallpaperOpen::Refused>(&opened.result)) {
             refusal = refused->reason;
         } else {
-            refusal = "the wallpaper is not a readable file";
+            refusal = item ? "the wallpaper is not a folder holding a readable project.json"
+                           : "the wallpaper is not a readable file";
         }
     } catch (const ResourceExhausted&) {
     }
@@ -1473,6 +1483,9 @@ bool WallpaperManager::setWallpaperProperties(int monitorId, const WallpaperProp
         return false;
     }
     const bool relaid = placement(state.properties) != placement(properties);
+    // A scene's own settings: its renderer is given the new values by a pass, which draws them.
+    const bool resettled =
+        drawableType(state.type) == Drawable::Scene && sceneSettingsDiffer(state.properties, properties);
     WallpaperProperties next = properties;
     state.properties.swap(next);
     try {
@@ -1491,7 +1504,7 @@ bool WallpaperManager::setWallpaperProperties(int monitorId, const WallpaperProp
     // names other bytes than the failed pass found: an unchanged broken file is not decoded on every
     // change, and one edited since, or read half-written, is shown. Never after the daemon's or the
     // device's own failure, which no file change answers.
-    if (!relaid || !isRenderableType(state.type) || state.quarantined) return false;
+    if ((!relaid && !resettled) || !isRenderableType(state.type) || state.quarantined) return false;
     if (!state.lastError.empty() &&
         (failedStill.empty() || state.path != failedStill || drawableType(state.type) != Drawable::Still ||
          state.lastErrorFault != Fault::File || stillFile == state.failedStillFile)) {
@@ -1499,6 +1512,12 @@ bool WallpaperManager::setWallpaperProperties(int monitorId, const WallpaperProp
     }
     if (drawableType(state.type) == Drawable::Clip && motionLocked(monitorId, state.wallpaperSeq) == Motion::Playing) {
         return false;
+    }
+    // Not a layout change alone: a pass already under way holds the old values, and must not be
+    // taken as having drawn these.
+    if (resettled) {
+        ++state.requestSeq;
+        return true;
     }
     if (state.relaid.to != state.requestSeq) state.relaid.from = state.requestSeq;
     state.relaid.to = ++state.requestSeq;
@@ -2359,8 +2378,10 @@ std::vector<int> WallpaperManager::restoreSaved() {
     // wallpaper again, or its playing cleanly for Config::cleanPlayAfter, zeroes its count; one set
     // from outside is matched on path and starts afresh.
     // Only monitors still holding the video are carried, so the record never outgrows the monitors.
+    // A scene is counted as a video is: the clock draws it, and a death there names its folder.
     for (auto& [monitorId, state] : m_monitors) {
-        if (!played || drawableType(state.type) != Drawable::Clip) continue;
+        const std::optional<Drawable> kind = drawableType(state.type);
+        if (!played || (kind != Drawable::Clip && kind != Drawable::Scene)) continue;
         int deaths = 0;
         for (const PlayingVideo& video : played->videos) {
             if (video.monitorId == monitorId && video.path == state.path) deaths = std::min(video.deaths, kPlaybackDeaths);
@@ -2368,7 +2389,9 @@ std::vector<int> WallpaperManager::restoreSaved() {
         const bool diedHere = played->died && played->died->monitorId == monitorId && played->died->path == state.path;
         if (diedHere) ++deaths;
         if (deaths >= kPlaybackDeaths && !state.quarantined) {
-            refuse(monitorId, state, describePlaybackDeaths(deaths, diedHere ? played->signal : std::nullopt));
+            refuse(monitorId, state,
+                   describePlaybackDeaths(deaths, diedHere ? played->signal : std::nullopt,
+                                          kind == Drawable::Scene ? Played::Scene : Played::Video));
         }
         if (deaths > 0) {
             m_startingVideos.push_back(PlayingVideo{monitorId, state.path, std::min(deaths, kPlaybackDeaths)});
@@ -2500,7 +2523,7 @@ WallpaperManager::VideoSessionRef WallpaperManager::videoSessionOfLocked(int mon
 }
 
 void WallpaperManager::closeVideoSessionLocked(uint64_t sessionId) {
-    m_videoSessions.erase(sessionId);
+    m_givenBack += m_videoSessions.erase(sessionId);
 }
 
 void WallpaperManager::releaseVideoSessionLocked(uint64_t sessionId) {
@@ -2530,6 +2553,7 @@ std::vector<WallpaperManager::VideoSessionMember> WallpaperManager::closeFailedV
 
     VideoSession session = std::move(it->second);
     m_videoSessions.erase(it);
+    ++m_givenBack;
     {
         const std::shared_ptr<const std::string> line = session.blame->line.load();
         std::optional<PlayingBlame> freeing;
@@ -2735,8 +2759,10 @@ void WallpaperManager::endPlayIfPausedLocked(int monitorId) {
 }
 
 bool WallpaperManager::resumeCreditStands(const MonitorState& state) {
-    return state.resumeCredit.at && state.resumeCredit.generation == state.generation && state.hasFrame &&
-           drawableType(state.type) == Drawable::Clip && state.parkedWallpaperSeq != state.wallpaperSeq;
+    if (!state.resumeCredit.at || state.resumeCredit.generation != state.generation || !state.hasFrame) return false;
+    const std::optional<Drawable> kind = drawableType(state.type);
+    return (kind == Drawable::Clip && state.parkedWallpaperSeq != state.wallpaperSeq) ||
+           (kind == Drawable::Scene && state.sceneBuilt.forSeq == state.wallpaperSeq && state.sceneBuilt.status.moving());
 }
 
 bool WallpaperManager::watchedLocked(int monitorId, const MonitorState& state) const {
@@ -2796,7 +2822,10 @@ bool WallpaperManager::recordDeliveredLocked(int monitorId, const std::string& c
         it->second.uncollectedSince.reset();
         // Recorded per consumer rather than derived from the holds: a consumer that gives its image
         // back before asking for the next one holds none at this moment and is reading all the same.
-        if (videoSessionOfLocked(monitorId).session == nullptr) return false;
+        // Only where pictures follow one another, many a second: any other hand-over is one worth a line.
+        if (videoSessionOfLocked(monitorId).session == nullptr && sceneSessionOfLocked(monitorId).session == nullptr) {
+            return false;
+        }
         return !reportConsumer(it->second.served, client, Repeat::Once, std::chrono::steady_clock::now(),
                                m_config.refusalLogInterval);
     } catch (...) {
@@ -2842,22 +2871,31 @@ bool WallpaperManager::evictIdleVideoSessionLocked() {
     return true;
 }
 
-template <typename Attempt>
-void WallpaperManager::retryOnShortageLocked(Relief relief, Attempt&& attempt) {
+SteadyTime WallpaperManager::idleReleaseAt(std::optional<SteadyTime>& idleSince, SteadyTime now, bool paused) const {
+    if (!idleSince) idleSince = now;
+    return *idleSince + (paused ? m_config.pausedSessionRelease : m_config.idleSessionRelease);
+}
+
+void WallpaperManager::retryOnShortageLocked(Relief relief, void (*attempt)(void*), void* context) {
     // Cheapest first: a kept still costs only a decode to bring back. Each step is tried once, and
     // one that frees nothing is passed over rather than spending a retry.
-    enum class Next { KeptStills, IdleVideo, Nothing };
+    enum class Next { KeptStills, IdleScene, IdleVideo, Nothing };
     Next next = Next::KeptStills;
     for (;;) {
         try {
-            attempt();
+            attempt(context);
             return;
         } catch (const std::exception&) {
             if (!classifyFailure().exhausted) throw;
             bool freed = false;
             if (next == Next::KeptStills) {
                 freed = dropKeptStillsLocked();
-                next = relief == Relief::KeptStillsThenIdleVideo ? Next::IdleVideo : Next::Nothing;
+                next = relief == Relief::KeptStillsThenIdleSession ? Next::IdleScene : Next::Nothing;
+            }
+            // Two steps: they give back different things, so one freed does not stand in for the other.
+            if (!freed && next == Next::IdleScene) {
+                freed = releaseIdleSceneSessionLocked(SceneGivenBack::Shortage);
+                next = Next::IdleVideo;
             }
             if (!freed && next == Next::IdleVideo) {
                 freed = evictIdleVideoSessionLocked();
@@ -2871,6 +2909,7 @@ void WallpaperManager::retryOnShortageLocked(Relief relief, Attempt&& attempt) {
 bool WallpaperManager::dropKeptStillsLocked() {
     const bool dropped = !m_keptStills.empty();
     m_keptStills.clear();
+    if (dropped) ++m_givenBack;
     return dropped;
 }
 
@@ -2879,12 +2918,14 @@ void WallpaperManager::dropStaleKeptStillLocked(int monitorId, std::optional<Dra
     if (it == m_keptStills.end()) return;
     if (kind == Drawable::Still && it->second.wallpaperSeq == wallpaperSeq) return;
     m_keptStills.erase(it);
+    ++m_givenBack;
 }
 
 void WallpaperManager::releaseExpiredStillsLocked(SteadyTime now, ClockRound& round) {
     for (auto it = m_keptStills.begin(); it != m_keptStills.end();) {
         if (it->second.until <= now) {
             it = m_keptStills.erase(it);
+            ++m_givenBack;
             continue;
         }
         if (!round.nextDue || it->second.until < *round.nextDue) round.nextDue = it->second.until;
@@ -2969,7 +3010,7 @@ WallpaperManager::VideoSession& WallpaperManager::videoSessionLocked(int monitor
     // Per attempt, and declared first so a pipeline that fails is freed under it and the record is
     // withdrawn before an eviction frees another file's decoder.
     const auto open = [&] {
-        retryOnShortageLocked(Relief::KeptStillsThenIdleVideo, [&] {
+        retryOnShortageLocked(Relief::KeptStillsThenIdleSession, [&] {
             const std::shared_ptr<const std::string> line = blame->line.load();
             std::optional<ApplyingRecord> applying;
             std::optional<PlayingBlame> resuming;
@@ -3490,6 +3531,8 @@ void WallpaperManager::recordFailureLocked(MonitorState& state, const std::strin
     state.lastErrorFault = fault;
     state.failedStillFile = stillFile;
     state.cleanPlay.lastShown.reset();
+    // It spoke of the picture this takes.
+    state.sceneBuilt.status.settingsNotApplied.clear();
     // Before the target is freed, which happens after this lock is dropped: a reader in between
     // would otherwise see a frame beside the error that says there is none.
     state.hasFrame = false;
@@ -3535,7 +3578,9 @@ ClockRound WallpaperManager::advanceVideo(SteadyTime now) {
         if (due && (!round.nextDue || *due < *round.nextDue)) round.nextDue = due;
     }
     reopenVideosLocked(now, m_videoSessions.size() < sessionsBefore, round);
+    // Before the scenes, which ask in this round for what m_givenBack having moved lets be tried.
     releaseExpiredStillsLocked(now, round);
+    advanceScenesLocked(round);
     return round;
 }
 
@@ -3768,9 +3813,7 @@ std::optional<SteadyTime> WallpaperManager::advanceSessionLocked(uint64_t sessio
         // bus handler would wait behind it. A session whose file held one picture waits the same
         // interval as any other: it draws no picture again, but a resize still redraws that picture
         // from it rather than reopening the file.
-        if (!session.idleSince) session.idleSince = now;
-        const SteadyTime releaseAt =
-            *session.idleSince + (paused ? m_config.pausedSessionRelease : m_config.idleSessionRelease);
+        const SteadyTime releaseAt = idleReleaseAt(session.idleSince, now, paused);
         if (now < releaseAt) return soundPlays && unwatchedAt ? std::min(releaseAt, *unwatchedAt) : releaseAt;
         releaseVideoSessionLocked(sessionId);
         return std::nullopt;
@@ -3989,8 +4032,7 @@ std::optional<SteadyTime> WallpaperManager::advanceSessionLocked(uint64_t sessio
         if (std::holds_alternative<Session::Undrawn>(session.clock) && session.openedAtPosition) {
             delivered = healthCheck(HealthStatus::Ok, m_gpuStatus.name + " (" + m_gpuStatus.descriptorTier + ")");
         }
-        std::vector<int> playedClean;
-        playedClean.reserve(screens.size());
+        CleanPlayCredits playedClean(m_playing);
         bool anyTarget = false;
         bool drew = false;
         bool firstPicture = false;
@@ -4032,7 +4074,7 @@ std::optional<SteadyTime> WallpaperManager::advanceSessionLocked(uint64_t sessio
             // A picture shown is playback working, so the reopens start again from here: what the
             // budget bounds is failures with nothing shown between them.
             playbackBudgetLocked(it->second) = {it->second.wallpaperSeq};
-            if (creditCleanPlayLocked(it->second, now, onTime)) playedClean.push_back(screen.monitorId);
+            if (creditCleanPlayLocked(it->second, now, onTime)) playedClean.add(screen.monitorId);
             for (Session::Member& member : session.members) {
                 if (member.monitorId == screen.monitorId) member.shown = session.pipeline->shownPosition();
             }
@@ -4048,7 +4090,7 @@ std::optional<SteadyTime> WallpaperManager::advanceSessionLocked(uint64_t sessio
         if (!anyTarget) return now + intervalAtSpeed(timing, speed);
         if (!drew) return now;
         // Outside the state lock: it writes to the state directory.
-        for (const int monitorId : playedClean) m_playing.clear(monitorId);
+        playedClean.save();
         if (pace.playAtDraw && pace.playAtDraw->restart) {
             session.clock = Session::OnScreen{now, now};
         } else {
@@ -4189,6 +4231,7 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
 
     const std::optional<Drawable> kind = drawableType(type);
     dropStaleVideoSessionLocked(monitorId, kind, wallpaperSeq);
+    dropStaleSceneSessionLocked(monitorId, kind, wallpaperSeq);
     dropStaleKeptStillLocked(monitorId, kind, wallpaperSeq);
     // Before the read, so a write landing during it -- cp truncates, then writes -- leaves the path
     // naming other bytes than a failure recorded.
@@ -4239,6 +4282,13 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
     // The clip's pipeline threw, so the session is unusable for every screen in it; any other
     // failure of this pass costs this screen its place in the session and no more.
     bool clipBroken = false;
+    // A scene's session outlives the pass as a video's does. `sceneBroken`: its draw threw, so it
+    // is unusable for every screen in it.
+    SceneSession* scene = nullptr;
+    bool sceneBroken = false;
+    MonitorState::SceneBuilt sceneBuilt;
+    // The layout this pass has built the scene's view of its target for.
+    std::optional<Placement> sceneViewFor;
     // The clip is catching up to the picture this monitor already shows, in images this pass keeps:
     // there is nothing to draw, and the clock shows the picture once it is reached.
     bool keepsFrame = false;
@@ -4276,7 +4326,7 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
                 // The record is the attempt's own, so it is off disk while the images are made, for
                 // ensureGpu()'s reason: their size is the screen's, and a driver dying on it is not
                 // this picture's doing.
-                retryOnShortageLocked(Relief::KeptStillsThenIdleVideo, [&] {
+                retryOnShortageLocked(Relief::KeptStillsThenIdleSession, [&] {
                     const ApplyingRecord building(m_config.stateDir, monitorId, type, path);
                     image = StillImage::load(*m_device, path, std::move(image));
                     still.emplace(*m_device, m_targets->renderPass(), image, m_resolvedShaderDir);
@@ -4288,6 +4338,14 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
                                              std::chrono::steady_clock::now() + m_config.stillKeptFor});
                 } catch (const std::bad_alloc&) {
                 }
+            } else if (*kind == Drawable::Scene) {
+                // Building one carries its own record and its own relief of a shortage, as a video's
+                // open does.
+                std::string notApplied;
+                scene = &sceneSessionLocked(monitorId, path, wallpaperSeq, notApplied);
+                // Copied here, so recording it at the commit cannot throw.
+                sceneBuilt = MonitorState::SceneBuilt{wallpaperSeq, scene->status};
+                sceneBuilt.status.settingsNotApplied = std::move(notApplied);
             } else {
                 bool playsOn = false;
                 {
@@ -4349,9 +4407,13 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
 
                 // Nothing can claim an image between here and the submit: a hand-over needs
                 // m_gpuMutex, which this pass holds, and a release only ever frees one.
+                Placement laid;
                 {
                     std::lock_guard<std::mutex> stateLock(m_stateMutex);
                     target = m_targets->nextUnheld(monitorId, heldBuffersLocked(monitorId));
+                    if (const auto it = m_monitors.find(monitorId); scene != nullptr && it != m_monitors.end()) {
+                        laid = placement(it->second.properties);
+                    }
                 }
                 deferred = target == nullptr;
                 if (!deferred) {
@@ -4369,12 +4431,20 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
                             throw;
                         }
                     }
+                    // What the scene's renderer keeps for this screen's size, built here so that a
+                    // shortage can be relieved and costs this screen alone, and so that the commit,
+                    // which holds the state lock and lays out afresh, finds it there.
+                    if (scene != nullptr) {
+                        retryOnShortageLocked(Relief::KeptStills, [&] { prepareSceneViewLocked(*scene, *target, laid); });
+                        sceneViewFor = laid;
+                    }
                 }
             }
         }
     } catch (const std::exception&) {
         failure = classifyFailure();
         clipBroken = clipBroken || failure->gpuFault;
+        sceneBroken = sceneBroken || failure->gpuFault;
         if (failure->gpuFault) recordHealth(&DaemonHealth::gpu, HealthStatus::Fail, failure->error);
     }
 
@@ -4391,11 +4461,23 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
     // Under this pass's record only when the file is what failed, for closeFailedVideoSessionLocked()'s
     // reason. The kept image goes first, so it is freed with the renderer. Runs before the commit for
     // a failure found there, and again after it, where only a draw's failure leaves anything to do.
+    // The same for a scene: this screen leaves, and a renderer whose draw threw goes for every screen,
+    // the others keeping their pictures unless the device is what failed.
+    const auto dropFailedScene = [&] {
+        if (sceneBroken) {
+            std::bitset<kMaxMonitors> self;
+            self.set(static_cast<size_t>(monitorId));
+            closeFailedSceneSessionLocked(sceneSessionOfLocked(monitorId).id, *failure, self);
+        } else {
+            leaveSceneSessionLocked(monitorId, SceneGivenBack::Failed);
+        }
+    };
     const auto tearDownFailed = [&] {
         if (failure->fault() != Fault::File) applying.reset();
         m_keptStills.erase(monitorId);
         still.reset();
         dropFailedClip();
+        dropFailedScene();
     };
 
     if (deferred) {
@@ -4431,6 +4513,7 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
 
     bool committed = false;
     bool firstPicture = false;
+    bool sceneNoteChanged = false;
     uint64_t generation = 0;
     {
         // Held across the submit deliberately: the submit is what makes this image the
@@ -4464,6 +4547,16 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
                 if (*kind == Drawable::Still) {
                     still->place(drawnWith);
                     m_targets->render(*still, *target);
+                } else if (*kind == Drawable::Scene) {
+                    // Built above unless the layout has changed since; a failure here is still this
+                    // screen's alone.
+                    if (sceneViewFor != drawnWith) prepareSceneViewLocked(*scene, *target, drawnWith);
+                    sceneBroken = true;
+                    const SteadyTime drawnAt = std::chrono::steady_clock::now();
+                    drawSceneLocked(*scene, monitorId, *target, drawnWith, drawnAt, drawnAt);
+                    sceneBroken = false;
+                    // What it holds is wanted again from here, whatever the clock had found.
+                    scene->idleSince.reset();
                 } else {
                     clipBroken = true;
                     clip->pipeline->draw(*m_targets, *target, drawnWith);
@@ -4480,6 +4573,7 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
                 // m_stateMutex is held here, so the locked recorder: the same sorting, one lock in.
                 failure = classifyFailure();
                 clipBroken = clipBroken || failure->gpuFault;
+                sceneBroken = sceneBroken || failure->gpuFault;
                 if (failure->gpuFault) recordHealthLocked(&DaemonHealth::gpu, HealthStatus::Fail, failure->error);
             }
         }
@@ -4495,6 +4589,13 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
             committed = true;
             generation = commitFrameLocked(it->second, *target, drawnWith);
             if (*kind == Drawable::Clip) firstPicture = noteFirstPictureLocked(it->second, *clip->pipeline);
+            if (*kind == Drawable::Scene) {
+                const MonitorState::SceneBuilt& was = it->second.sceneBuilt;
+                sceneNoteChanged = sceneBuilt.status.settingsNotApplied !=
+                                   (was.forSeq == wallpaperSeq ? std::string_view(was.status.settingsNotApplied) : std::string_view());
+                it->second.sceneBuilt = std::move(sceneBuilt);
+                it->second.sceneLeftAt.reset();
+            }
             // A render asked for and delivered is the GPU working, so it clears a failure an
             // earlier one recorded, with the detail ensureGpu() records. Here and not in the
             // commit helper: a video's pictures commit many times a second, unasked, which would
@@ -4508,8 +4609,12 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
     // leaves its pipeline unusable.
     if (failure) tearDownFailed();
     still.reset();
+    // Outside the state lock: freeing what a size or placement no longer used had built may wait
+    // for the GPU.
+    if (!failure && scene != nullptr && committed) keepSceneViewsLocked(*scene);
     applying.reset();
     if (firstPicture) m_processorNotice();
+    if (sceneNoteChanged) m_sceneNoteNotice();
 
     if (failure) {
         // Outside the state lock: destroying a target waits for device idle, which has
@@ -4782,6 +4887,9 @@ WallpaperManager::Snapshot WallpaperManager::snapshot() const {
             entry.processorDecoding = processorDecoding(
                 state.processorUse,
                 m_gpuStatus.initialized ? std::optional(m_gpuStatus.videoInlineParameters) : std::nullopt);
+        }
+        if (drawableType(state.type) == Drawable::Scene && state.sceneBuilt.forSeq == state.wallpaperSeq) {
+            entry.scene = state.sceneBuilt.status;
         }
         out.monitors.emplace(monitorId, std::move(entry));
     }

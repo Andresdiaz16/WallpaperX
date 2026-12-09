@@ -135,7 +135,9 @@ add_library(wallpaperx-daemon-lib STATIC
     daemon/render_worker.cpp
     daemon/resume_record.cpp
     daemon/scan_record.cpp
+    daemon/scene_wallpaper.cpp
     daemon/wallpaper_manager.cpp
+    daemon/wallpaper_manager_scenes.cpp
     daemon/wallpaper_properties.cpp
 )
 
@@ -163,6 +165,7 @@ add_library(wallpaperx-we-compat STATIC
     daemon/we_compat/texture_plan.cpp
     ../shared/json_document.cpp
     ../shared/wallpaper_manifest.cpp
+    ../shared/we_project.cpp
 )
 target_include_directories(wallpaperx-we-compat
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../shared
@@ -189,6 +192,8 @@ set_target_properties(wallpaperx-we-render PROPERTIES AUTOMOC OFF AUTOUIC OFF AU
 target_compile_options(wallpaperx-we-compat PRIVATE -Werror=switch)
 target_compile_options(wallpaperx-we-shader-translate PRIVATE -Werror=switch)
 target_compile_options(wallpaperx-we-render PRIVATE -Werror=switch)
+# The one daemon source that switches over their enums.
+set_source_files_properties(daemon/scene_wallpaper.cpp PROPERTIES COMPILE_OPTIONS -Werror=switch)
 
 # Threads::Threads for the render worker. Current glibc folds pthread into libc so this
 # links either way here, but relying on that makes the build silently platform-specific.
@@ -313,6 +318,7 @@ target_link_libraries(wallpaperx-daemon-lib PUBLIC
     wallpaperx-renderer
     wallpaperx-log-escape
     wallpaperx-we-compat
+    wallpaperx-we-render
     SDBusCpp::sdbus-c++
     nlohmann_json::nlohmann_json
     Threads::Threads
@@ -349,6 +355,9 @@ target_compile_definitions(wallpaperx-daemon-lib PRIVATE
 # The .spv files are produced by a custom target, so nothing links them in -- without
 # this the daemon builds fine and then fails at the first SetWallpaper.
 add_dependencies(wallpaperx-daemon-lib wallpaperx-shaders)
+# Started by the daemon to compile a scene's shaders (shader_compiler.h) and looked for beside
+# whatever executable holds the daemon library, so it is built wherever that library is.
+add_dependencies(wallpaperx-daemon-lib wallpaperx-shader-compiler)
 
 # The daemon talks DBus through sdbus-c++ (via wallpaperx-daemon-lib), not Qt --
 # Qt is reserved for the separate WallpaperX KDE plugin .so below.
@@ -471,7 +480,8 @@ install(CODE [[
     file(CHMOD "${_wx_staged_unit}" PERMISSIONS OWNER_READ OWNER_WRITE GROUP_READ WORLD_READ)
     list(APPEND CMAKE_INSTALL_MANIFEST_FILES "${_wx_unit}")
 ]] COMPONENT daemon)
-install(TARGETS wallpaperx-daemon RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT daemon)
+install(TARGETS wallpaperx-daemon wallpaperx-shader-compiler RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+        COMPONENT daemon)
 install(DIRECTORY ${WALLPAPERX_SHADER_OUTPUT_DIR}/ DESTINATION ${WALLPAPERX_INSTALL_SHADER_DIR}
         COMPONENT daemon FILES_MATCHING PATTERN "*.spv")
 
@@ -482,13 +492,14 @@ set(WALLPAPERX_BUNDLE_DIR ${CMAKE_CURRENT_BINARY_DIR}/bundle)
 add_custom_command(OUTPUT ${WALLPAPERX_BUNDLE_DIR}/daemon.stamp
     COMMAND ${CMAKE_COMMAND}
         -DDAEMON_FILE=$<TARGET_FILE:wallpaperx-daemon>
+        -DCOMPILER_FILE=$<TARGET_FILE:wallpaperx-shader-compiler>
         -DSHADER_DIR=${WALLPAPERX_SHADER_OUTPUT_DIR}
         -DSHADER_DIR_FROM_BINDIR=${WALLPAPERX_SHADER_DIR_FROM_BINDIR}
         -DOUT_DIR=${WALLPAPERX_BUNDLE_DIR}/daemon
         -P ${CMAKE_CURRENT_SOURCE_DIR}/packaging/assemble_daemon.cmake
     COMMAND ${CMAKE_COMMAND} -E touch ${WALLPAPERX_BUNDLE_DIR}/daemon.stamp
     # The target orders the shaders' build; only the files make a changed shader re-run this.
-    DEPENDS wallpaperx-daemon wallpaperx-shaders ${WALLPAPERX_SHADER_SPV_FILES}
+    DEPENDS wallpaperx-daemon wallpaperx-shader-compiler wallpaperx-shaders ${WALLPAPERX_SHADER_SPV_FILES}
             ${CMAKE_CURRENT_SOURCE_DIR}/packaging/assemble_daemon.cmake
             ${CMAKE_CURRENT_SOURCE_DIR}/packaging/content_id.cmake
     VERBATIM)
@@ -1239,6 +1250,10 @@ target_include_directories(wallpaperx-video-wallpaper-test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../renderer/tests)
 target_compile_definitions(wallpaperx-video-wallpaper-test PRIVATE
     WALLPAPERX_VIDEO_ASSET_DIR="${WALLPAPERX_BACKEND_VIDEO_ASSET_DIR}")
+# The scene phases build Wallpaper Engine scenes in this process, which runs the shader compiler.
+target_compile_definitions(wallpaperx-video-wallpaper-test PRIVATE
+    WALLPAPERX_SHADER_COMPILER_PATH="$<TARGET_FILE:wallpaperx-shader-compiler>")
+add_dependencies(wallpaperx-video-wallpaper-test wallpaperx-shader-compiler)
 if(WALLPAPERX_FFMPEG_EXECUTABLE)
     add_dependencies(wallpaperx-video-wallpaper-test wallpaperx-backend-video-fixtures)
 endif()
@@ -1813,6 +1828,34 @@ if(WALLPAPERX_DBUS_RUN_SESSION)
             LABELS "lavapipe"
             SKIP_RETURN_CODE 77)
     endif()
+
+    # A Wallpaper Engine scene as a wallpaper type: the spawned daemon given item folders in a
+    # synthetic Steam library, and the user's own items in an entry that skips without them. Private
+    # bus, which the binary insists on.
+    add_executable(wallpaperx-scene-wallpaper-test tests/scene_wallpaper_test.cpp)
+    target_link_libraries(wallpaperx-scene-wallpaper-test PRIVATE wallpaperx-daemon-lib)
+    target_include_directories(wallpaperx-scene-wallpaper-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../renderer/tests)
+    target_compile_definitions(wallpaperx-scene-wallpaper-test PRIVATE
+        WALLPAPERX_DAEMON_BINARY="$<TARGET_FILE:wallpaperx-daemon>")
+    add_dependencies(wallpaperx-scene-wallpaper-test wallpaperx-daemon)
+    set_target_properties(wallpaperx-scene-wallpaper-test PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+    if(WALLPAPERX_HAVE_FRAME_IMPORT)
+        target_link_libraries(wallpaperx-scene-wallpaper-test PRIVATE wallpaperx-frame-import)
+        target_compile_definitions(wallpaperx-scene-wallpaper-test PRIVATE WALLPAPERX_HAVE_FRAME_IMPORT=1)
+    endif()
+    wallpaperx_add_test(NAME scene_wallpaper COMMAND $<TARGET_FILE:wallpaperx-scene-wallpaper-test>)
+    set_tests_properties(scene_wallpaper PROPERTIES SKIP_RETURN_CODE 77)
+    if(WALLPAPERX_LAVAPIPE_ICD)
+        wallpaperx_add_test(NAME scene_wallpaper_lavapipe
+                 COMMAND ${_wx_asan_preload} $<TARGET_FILE:wallpaperx-scene-wallpaper-test>)
+        set_tests_properties(scene_wallpaper_lavapipe PROPERTIES
+            ENVIRONMENT "VK_ICD_FILENAMES=${WALLPAPERX_LAVAPIPE_ICD}"
+            LABELS "lavapipe"
+            SKIP_RETURN_CODE 77)
+    endif()
+    wallpaperx_add_test(NAME scene_wallpaper_real_items COMMAND $<TARGET_FILE:wallpaperx-scene-wallpaper-test> real-items)
+    set_tests_properties(scene_wallpaper_real_items PROPERTIES SKIP_RETURN_CODE 77
+                         ENVIRONMENT "WALLPAPERX_TEST_STEAMAPPS=${WALLPAPERX_TEST_STEAMAPPS}")
 
     # Device loss, exit 75, and the restart that brings the wallpapers back. Private bus, which the
     # binary insists on: it refuses any other.
@@ -2508,8 +2551,8 @@ else()
         "tests are unregistered: dbus_service, "
         "dbus_service_classic, dbus_service_lavapipe, dbus_service_classic_lavapipe, http_config, "
         "http_config_lavapipe, daemon_system, "
-        "daemon_system_lavapipe, item_import_failure, item_import_release, item_frame_shown, "
-        "cross_process_import. That "
+        "daemon_system_lavapipe, scene_wallpaper, scene_wallpaper_lavapipe, item_import_failure, "
+        "item_import_release, item_frame_shown, cross_process_import. That "
         "removes the only coverage of the DBus wire contract, the DMA_BUF metadata, the HTTP config "
         "server, the Classic "
         "descriptor tier through the daemon, the release of GL objects imported from a daemon "
@@ -2654,7 +2697,7 @@ elseif(WALLPAPERX_SANITIZE STREQUAL "thread")
     # signal and the test can only report a harness fault. handle_segv=0 leaves the fault to the
     # daemon's handler, as in the shipped build; race detection is unaffected.
     set(_tsan_segv_entries crash_quarantine_lavapipe video_wallpaper_lavapipe.resumeBlame
-        video_wallpaper_lavapipe.playbackBlame daemon_system_lavapipe)
+        video_wallpaper_lavapipe.playbackBlame video_wallpaper_lavapipe.sceneBlame daemon_system_lavapipe)
     foreach(_phase Named Quarantine Outside Closing RoutineClose)
         list(APPEND _tsan_segv_entries audio_playback_lavapipe.soundFault${_phase})
     endforeach()

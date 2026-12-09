@@ -766,7 +766,7 @@ void checkRefusedByDeviceAfterOpen(const ScratchDir& scratch) {
 //       available -- the case that distinguishes "refuse every FUSE" from "refuse unknown FUSE".
 // CONTROL: in renderer/wallpaper_file.cpp, (a) refusedMagic()'s `case FUSE_SUPER_MAGIC:` removed ->
 //       exactly "FAIL: with the mount table unreadable, a file on any fuse mount is refused by its
-//       filesystem type (opened)"; (b) the `if (isShortage(err))` in readMountTable() made
+//       filesystem type (opened)"; (b) the `if (isResourceShortage(err))` in readMountTable() made
 //       `if (false)` -> "FAIL: with the mount table unreadable (EMFILE), the answer is the daemon's
 //       shortage, not the file's (opened)", and the same for ENFILE and ENOMEM. Observed
 //       2026-09-21; reverted.
@@ -826,7 +826,7 @@ void checkUnreadableMountTable(const ScratchDir& scratch) {
 //       what is graded is the open's own classification and not the table's (that is the check
 //       above). EACCES is the contrast: without it, a function that called every failure a
 //       shortage would pass.
-// CONTROL: in renderer/wallpaper_file.cpp, the `if (isShortage(failed)) throwShortage(...)` after
+// CONTROL: in renderer/wallpaper_file.cpp, the `if (isResourceShortage(failed)) throwShortage(...)` after
 //       the open in openWallpaper() deleted -> six FAILs, "a wallpaper open that fails (EMFILE) is
 //       the daemon's shortage, naming the file (failed: Too many open files)" and "openWallpaperFile()
 //       throws the shortage too (EMFILE)", and the same pair for ENFILE and ENOMEM. Observed

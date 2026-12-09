@@ -289,6 +289,8 @@ void HttpServer::registerRoutes() {
             out["path"] = sanitizeForLog(it->second.path, 4096, LogFraming::Bare);
             const std::optional<std::string> literal = literalPath(it->second.path);
             out["path_literal"] = literal ? nlohmann::json(*literal) : nlohmann::json(nullptr);
+            // As GetStatus carries it, and only for a scene that has been built.
+            if (it->second.scene) out["scene"] = toJson(*it->second.scene);
         }
 
         sendJson(res, out);

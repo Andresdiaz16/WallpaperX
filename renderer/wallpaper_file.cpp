@@ -120,14 +120,12 @@ std::optional<Mount> parseMountLine(std::string_view line) {
     return mount;
 }
 
-bool isShortage(int err) { return err == EMFILE || err == ENFILE || err == ENOMEM; }
-
 // Procfs, so reading it asks no filesystem anything: a mount whose server is gone is listed like any
 // other. Nothing when it cannot be read -- a sandbox may hide it -- and ResourceExhausted when that
 // is the daemon's shortage, since a descriptor is then also what the wallpaper's own open lacks.
 std::optional<std::vector<Mount>> readMountTable(const char* component) {
     const auto unreadable = [component](int err) -> std::nullopt_t {
-        if (isShortage(err)) {
+        if (isResourceShortage(err)) {
             throw ResourceExhausted(std::string(component) + ": cannot tell what filesystem the wallpaper is on, "
                                     "the mount table is unreadable (" + std::strerror(err) + ")");
         }
@@ -212,9 +210,7 @@ void prependComponents(std::deque<std::string>& pending, std::string_view path) 
 constexpr int kMaxSymlinks = 40;  // the kernel's own limit on one lookup
 
 [[noreturn]] void throwShortage(const char* component, int err, const std::string& file) {
-    const char* what = err == ENOMEM ? "kernel memory" : "file descriptors";
-    throw ResourceExhausted(describeRejection(
-        component, std::string("the daemon has run out of ") + what + " (" + std::strerror(err) + ")", file));
+    throw ResourceExhausted(describeRejection(component, resourceShortageReason(err), file));
 }
 
 // The refused type a filesystem's magic number shows, for when the mount table cannot be read. Every
@@ -324,7 +320,7 @@ WallpaperOpen openWallpaper(const std::string& file, const char* component) {
     const int fd = ::open(file.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) {
         const int failed = errno;
-        if (isShortage(failed)) throwShortage(component, failed, file);
+        if (isResourceShortage(failed)) throwShortage(component, failed, file);
         return WallpaperOpen::Failed{failed};
     }
 
@@ -332,7 +328,7 @@ WallpaperOpen openWallpaper(const std::string& file, const char* component) {
     if (::fstat(fd, &info) != 0) {
         const int failed = errno;
         ::close(fd);
-        if (isShortage(failed)) throwShortage(component, failed, file);
+        if (isResourceShortage(failed)) throwShortage(component, failed, file);
         return WallpaperOpen::Failed{failed};
     }
     if (!S_ISREG(info.st_mode)) {

@@ -94,7 +94,9 @@
 #include "tests/manager_output.h"
 #include "tests/served_pixels.h"
 #include "tests/self_exec.h"
+#include "tests/stream_capture.h"
 #include "tests/test_phase.h"
+#include "tests/we_item_fixture.h"
 #include "tests/test_report.h"
 
 #if WALLPAPERX_HAVE_FRAME_IMPORT
@@ -125,6 +127,7 @@
 #include <optional>
 #include <random>
 #include <set>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -640,7 +643,10 @@ std::string fileOfContext(const AVCodecContext* context) {
 // death there would be graded as the staged one. Seek: a seek in that file -- armed after its session
 // was released, the resume's seek back. CatchUp: any packet sent for that file -- armed the same way,
 // the first is the resume's catch-up, before the picture it resumes on.
-enum class CrashOn { Nothing, Decode, Free, Seek, CatchUp };
+// SceneDraw: the render thread's next queue submission -- armed once a scene's clock is drawing it and
+// nothing else submits. SceneOpen: the render thread's open of the armed path, a scene's package --
+// inside the build.
+enum class CrashOn { Nothing, Decode, Free, Seek, CatchUp, SceneDraw, SceneOpen };
 std::atomic<CrashOn> g_crashOn{CrashOn::Nothing};
 std::atomic<pid_t> g_crashThread{0};
 std::mutex g_crashPathMutex;
@@ -758,6 +764,7 @@ extern "C" VkResult vkQueueSubmit(VkQueue queue, uint32_t count, const VkSubmitI
     using Fn = VkResult (*)(VkQueue, uint32_t, const VkSubmitInfo*, VkFence);
     static const Fn real = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "vkQueueSubmit"));
     if (real == nullptr) return VK_ERROR_INITIALIZATION_FAILED;
+    if (g_crashOn.load() == CrashOn::SceneDraw && ::gettid() == g_crashThread.load()) faultNow();
     if (g_submitFailGate.enter()) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     for (int armed = g_submitDeviceLost.load(); armed > 0;) {
         if (g_submitDeviceLost.compare_exchange_weak(armed, armed - 1)) return VK_ERROR_DEVICE_LOST;
@@ -861,6 +868,14 @@ extern "C" int open(const char* path, int flags, ...) {
         va_end(args);
     }
     if (calledFromSanitizer(__builtin_return_address(0))) return real(path, flags, mode);
+    if (g_crashOn.load() == CrashOn::SceneOpen && path != nullptr && ::gettid() == g_crashThread.load()) {
+        bool due = false;
+        {
+            std::lock_guard<std::mutex> lock(g_crashPathMutex);
+            due = g_crashPath == path;
+        }
+        if (due) faultNow();
+    }
     if (const int error = t_scanThread ? 0 : g_openFailure.failureFor(path); error != 0) {
         errno = error;
         return -1;
@@ -1924,11 +1939,12 @@ void runCrashRecordSpanChecks(const WallpaperManager::Config& base, const std::s
     //       is that drop, since it runs before the new session is opened. The count of frees is
     //       printed so a run where that stopped being true is visible.
     // CONTROL: in backend/daemon/wallpaper_manager.cpp, closeVideoSessionLocked() given back the
-    //       Stage E3 record -- `std::optional<ApplyingRecord> applying; try {
-    //       applying.emplace(m_config.stateDir, monitorId, "video", session.path); } catch (const
-    //       std::exception&) {}` before `session.pipeline.reset();` -> "FAIL: no crash record is on
-    //       disk while a replaced session's decoder is torn down", printing "the record on disk:
-    //       video <the clip>". Observed 2026-09-20. Reverted.
+    //       Stage E3 record -- an `std::optional<ApplyingRecord>` emplaced for the session's `blamed`
+    //       monitor and `path` before its `m_videoSessions.erase(sessionId)`, so the decoder is freed
+    //       under it -> "FAIL: no crash record is on disk while a replaced session's decoder is torn
+    //       down", printing "the record on disk: video <the clip>". Re-run 2026-12-09 (T32g) via
+    //       control_batch.sh, NVIDIA, --phase '^crashRecordSpan$'. Keyed on the first member instead, it
+    //       stays green: leaveVideoSessionLocked() empties `members` before it closes. Reverted.
     // The clock round that parks this phase's one-picture session runs after the job that drew it,
     // and it decodes; the gate below must not be armed while that round is still to come, or the
     // teardown it catches could be the decoder's rather than the replaced session's.
@@ -2588,10 +2604,10 @@ void runFailedPassChecks(const WallpaperManager::Config& base, const std::vector
     // runs -- the file's content being shown -- a record naming it is on disk. Without it, a build
     // whose records had stopped being written at all would pass every "no record" check here.
     // CONTROL: in backend/daemon/wallpaper_manager.cpp, renderPassLocked()'s
-    //       `if (!deferred) applying.emplace(m_config.stateDir, monitorId, type, path);` deleted ->
-    //       "FAIL: a record naming the video is on disk while its draw is submitted", printing "none",
-    //       and "FAIL: a start from the state copied while that record is on disk refuses the video".
-    //       Observed 2026-09-21 on the NVIDIA entry. Reverted.
+    //       `applying.emplace(m_config.stateDir, monitorId, type, path);` (first in its `if (!deferred)`
+    //       block) deleted -> "FAIL: a record naming the video is on disk while its draw is submitted",
+    //       printing "none", and "FAIL: a start from the state copied while that record is on disk refuses
+    //       the video". Re-run 2026-12-09 (T32g) via control_batch.sh, NVIDIA. Reverted.
     g_submitFailGate.arm(CallGate::Mode::Hold);
     repostWithoutRebuild();
     const bool drawing = g_submitFailGate.waitFired(kGateLimit);
@@ -2685,7 +2701,7 @@ void runFailedPassChecks(const WallpaperManager::Config& base, const std::vector
     // CONTROL: closeVideoSessionLocked() in backend/daemon/wallpaper_manager.cpp given back the
     //       Stage E3 record (see the same control in runCrashRecordSpanChecks) -> "FAIL: no record
     //       is on disk while a replaced video's session is torn down for a still", printing the
-    //       video's own path. Observed 2026-09-20. Reverted.
+    //       video's own path. Re-run 2026-12-09 (T32g), NVIDIA, --phase '^failedPass$'. Reverted.
     if (!show(kMonitorReplaced, clips[3])) {
         check(false, "the monitor whose video is replaced is drawn first");
         return;
@@ -2768,8 +2784,8 @@ void runEvictionRecordCheck(const WallpaperManager::Config& base, const std::vec
     //       mean something: a build that had stopped writing records anywhere passes the first and
     //       fails the second.
     // CONTROL: (a) closeVideoSessionLocked() in backend/daemon/wallpaper_manager.cpp given back the
-    //       Stage E3 record -> "FAIL: nothing names the evicted monitor while its session is torn
-    //       down", printing the evicted clip. (b) in videoSessionLocked(), an `ApplyingRecord` naming
+    //       Stage E3 record (as in runCrashRecordSpanChecks; re-run 2026-12-09, T32g, NVIDIA) -> "FAIL:
+    //       nothing names the evicted monitor while its session is torn down", printing the evicted clip. (b) in videoSessionLocked(), an `ApplyingRecord` naming
     //       the new file declared above the ceiling's eviction loop -> "FAIL: and nothing names the
     //       monitor being opened either, whose own record is taken after the eviction", printing
     //       video_parked_8.mp4 -- declared below that loop instead, it reddens only the shortage-path
@@ -2866,10 +2882,12 @@ void runShutdownChecks(const WallpaperManager::Config& base, const std::string& 
         // WHY-THIS-SHAPE: the destruction runs on a thread of this test's and is held as the file
         //       closes; the disk is read and a start is built from it at that instant.
         // CONTROL: ~WallpaperManager in backend/daemon/wallpaper_manager.cpp given a body that
-        //       closes every session through closeVideoSessionLocked() under m_gpuMutex ->
-        //       "FAIL: no crash record is on disk while shutdown tears a video session down", printing
-        //       the record naming video_session_0.mp4, and "FAIL: a start after a shutdown abandoned in
-        //       that teardown applies the video". Observed 2026-09-16 on both driver entries. Reverted.
+        //       closes every session through closeVideoSessionLocked() under m_gpuMutex, with that
+        //       function given back the Stage E3 record (it no longer writes one; see
+        //       runCrashRecordSpanChecks) -> "FAIL: no crash record is on disk while shutdown tears a
+        //       video session down", printing the record naming video_parked_0.mp4, and "FAIL: a start
+        //       after a shutdown abandoned in that teardown applies the video". Re-run 2026-12-09 (T32g),
+        //       NVIDIA, --phase '^shutdown$'. Reverted.
         g_closeFileGate.arm(CallGate::Mode::Hold, clip);
         std::jthread teardown([&manager] { manager.reset(); });
         struct ReleaseFirst {
@@ -3506,6 +3524,8 @@ void runOnePictureChecks(const WallpaperManager::Config& config, const std::stri
     //       printing wallpaper_one_picture.mp4 still open after the wait. Re-run via control_batch.sh,
     //       --phase '^onePicture$', 2026-10-18, NVIDIA, as the stopped branch's
     //       releaseVideoSessionLocked() call made a no-op. Reverted.
+    //       Re-run 2026-12-09 (T32g), NVIDIA, the same deletion (the delay is now idleReleaseAt()'s):
+    //       this line red, green restored.
     //       NOT graded here: whether the park branch SCHEDULES that release. Making it return
     //       nothing leaves this check green, because the resize above posts a job and the round
     //       that follows any job starts the countdown anyway. runParkedReleaseChecks below is the
@@ -3650,12 +3670,11 @@ void runOffSwitchChecks(const WallpaperManager::Config& config, const std::strin
     //       releaseVideoSessionLocked() -- so nothing is ever freed -> "FAIL: a video stopped for a few
     //       seconds has its file and decoder released", printing wallpaper_bands.mp4 still open, and the
     //       reopen line below ("0 open(s) of the clip since the hand-over"). Making it release
-    //       immediately (`const SteadyTime releaseAt = *session.idleSince;`) reddens "the stopped video
-    //       still holds its file open just after stopping", printing "open files: none" -- and a dozen
-    //       other checks in this file with it, since a session freed the moment it stops breaks every
-    //       reuse and resize property Stage E2 established. Both re-run via control_batch.sh, --phase
-    //       '^offSwitch$', 2026-09-30; the first again 2026-10-18, NVIDIA, as the stopped branch's
-    //       releaseVideoSessionLocked() call made a no-op, with the same two lines red. Reverted.
+    //       immediately (then `releaseAt = *session.idleSince`, now idleReleaseAt()'s sum) reddens "the
+    //       stopped video still holds its file open just after stopping", printing "open files: none" --
+    //       and a dozen other checks in this file with it. Both run via control_batch.sh, --phase
+    //       '^offSwitch$', 2026-09-30; the first re-run 2026-12-09 (T32g), NVIDIA, as the stopped branch's
+    //       releaseVideoSessionLocked() call deleted -> this line red, green restored. Reverted.
     {
         const std::multiset<std::string> openNow = g_files.live();
         reportUnless(openNow.count(clip) == 1, "the stopped video still holds its file open just after stopping",
@@ -3678,11 +3697,12 @@ void runOffSwitchChecks(const WallpaperManager::Config& config, const std::strin
     //       after that, so the close is due at their sum. The lower bound is the sum less a margin
     //       for the poll; the upper bound allows a second and a half of late waking. Both bounds read
     //       the phase's own config.
-    // CONTROL: backend/daemon/wallpaper_manager.cpp, the unwatched arm of the release delay in
-    //       advanceSessionLocked() computed from kIdleSessionRelease instead of
-    //       m_config.idleSessionRelease, via control_batch.sh, --phase '^offSwitch$', 2026-09-30 ->
-    //       "FAIL: the stopped video is released after the configured idle interval, not sooner or
-    //       later", released 5.811 s after its first picture where 2.750 s was due. Reverted.
+    // CONTROL: backend/daemon/wallpaper_manager.cpp, the unwatched arm of the release delay --
+    //       idleReleaseAt(), which advanceSessionLocked() calls -- computed from kIdleSessionRelease
+    //       instead of m_config.idleSessionRelease, via control_batch.sh, --phase '^offSwitch$',
+    //       re-run 2026-12-09 (T32g), NVIDIA -> "FAIL: the stopped video is released after the configured
+    //       idle interval, not sooner or later", "5.807677 s after its first picture, where 2.750000 s is
+    //       due". Reverted.
     if (releasedSession) {
         const std::vector<PictureLog::Event> shown = pictures.forMonitor(kMonitorWatch);
         if (shown.empty()) {
@@ -5414,9 +5434,10 @@ void runResumeCreditChecks(const WallpaperManager::Config& config, const std::st
     //       monitor that was never in the state the credit could change. And it is read twice, the
     //       second time past the credit's interval, because the defect is "for ever".
     // CONTROL: backend/daemon/wallpaper_manager.cpp, resumeCreditStands(), in separate runs, each
-    //       reverted. Its `drawableType(state.type) == Drawable::Clip` term deleted -> red on the
-    //       still only, "watched true at once, true an interval later". Its `parkedWallpaperSeq !=
+    //       reverted. Its `kind == Drawable::Clip &&` term deleted -> red on the still only, "a still
+    //       wallpaper: watched true at once, true an interval later". Its `parkedWallpaperSeq !=
     //       wallpaperSeq` term deleted -> red on the one-picture video only, "watched true at once".
+    //       Both re-run via control_batch.sh 2026-12-08 (T32d), phase resumeCredit, NVIDIA.
     // Half an interval past the phase's unwatchedAfter, so the uncollected picture is provably stale.
     const auto pastInterval = config.unwatchedAfter + config.unwatchedAfter / 2;
     std::this_thread::sleep_for(pastInterval);
@@ -7402,9 +7423,10 @@ void runMemoryRetryChecks(const WallpaperManager::Config& config, const std::vec
     // WHY-THIS-SHAPE: two shortages, a kept still and one idle session; three opens of the new file is the
     //       attempt and its two retries, and which session closed is asserted by name.
     // CONTROL: control_batch.sh 2026-10-18, phase memoryRetry, reverted: in retryOnShortageLocked()
-    //       (backend/daemon/wallpaper_manager.cpp) the still step's `next = relief == ... ? Next::IdleVideo :
+    //       (backend/daemon/wallpaper_manager.cpp) the still step's `next = relief == ... ? Next::IdleScene :
     //       Next::Nothing;` made `next = Next::Nothing;` -> this line, and S13.139's lines above (no still kept there).
-    //       Re-run on this injection 2026-10-25 (T20a), NVIDIA: the same lines red, green restored.
+    //       Re-run 2026-12-08 (T32d), NVIDIA, with the idle-scene step now between the two: this line red,
+    //       green restored.
     // COVERAGE-ASSERT: both shortages are asserted spent.
     manager.requestWallpaper("video", clips[6], kLadder);
     g_failVideoSources.store(2);
@@ -7509,10 +7531,11 @@ void runKeptStillChecks(const WallpaperManager::Config& base, const std::vector<
 
     // GOAL: S15.743 -- a layout change on a still is owed one render and draws it from the kept image: one new
     //       frame, no decode, nothing owed after.
-    // CONTROL: control_batch.sh 2026-10-18, phase keptStill, each alone, reverted: in renderPassLocked
-    //       (backend/daemon/wallpaper_manager.cpp) the m_keptStills lookup made `find(-1)` -> this line, the
-    //       free-mode and resize lines (re-run 2026-10-18, NVIDIA); in setWallpaperProperties `++state.requestSeq;
-    //       return true;` made `return false;` -> this line and every later line that redraws after a change.
+    // CONTROL: control_batch.sh, phase keptStill, each alone, reverted, both re-run 2026-12-09 (T32g), NVIDIA:
+    //       in renderPassLocked (backend/daemon/wallpaper_manager.cpp) the m_keptStills lookup made `find(-1)`
+    //       -> this line, the free-mode and resize lines; in setWallpaperProperties the layout branch's final
+    //       `return true;` (after `state.relaid.to = ++state.requestSeq;`) made `return false;` -> this line
+    //       and every later line that redraws after a change.
     const bool fitOwed = manager.setWallpaperProperties(kA, {{"position", PositionMode::Fit}});
     const StillPass fit = drawCounted(manager, kA);
     reportUnless(fitOwed && fit.rendered && fit.generation == first.generation + 1 && fit.decodes == 0 && !owesRender(manager, kA),
@@ -7811,8 +7834,9 @@ void runPositionVideoChecks(const WallpaperManager::Config& base, const std::str
 
     // GOAL: S15.751 -- a video that is not playing (a one-picture file, parked on its picture) is redrawn once
     //       for a layout change, in the new layout.
-    // CONTROL: control_batch.sh 2026-10-18, phase positionVideo, reverted: setWallpaperProperties's
-    //       `++state.requestSeq; return true;` made `return false;` (backend/daemon/wallpaper_manager.cpp) -> this line.
+    // CONTROL: control_batch.sh, phase positionVideo, re-run 2026-12-09 (T32g), NVIDIA, reverted:
+    //       setWallpaperProperties's layout branch's final `return true;` (after `state.relaid.to =
+    //       ++state.requestSeq;`) made `return false;` (backend/daemon/wallpaper_manager.cpp) -> this line.
     //       control_run.sh 2026-10-29 (T8), both entries, reverted: setWallpaperProperties's clip test made
     //       `motionLocked(...) != Motion::Stopped` (a parked session taken as playing) -> this line, "not owed,
     //       generation 1 -> 1, left edge not black", the suite run's failure; green restored.
@@ -8440,6 +8464,23 @@ constexpr const char* kBlameChildFlag = "--blame-child";
 constexpr uint64_t kBlameResumeAfterPictures = 40;
 constexpr int kBlameChildNeverDied = 3;
 constexpr int kBlameChildSetupFailed = 4;
+constexpr std::chrono::milliseconds kSceneCleanPlayAfter{500};
+
+// Whether this process's core limit is one byte, soft and hard: what keeps a staged crash from the
+// host's collector. The line read is left in `note` for the parent to print.
+bool coreLimitIsOneByte(const std::filesystem::path& note) {
+    std::ifstream limits("/proc/self/limits");
+    const std::string name = "Max core file size";
+    for (std::string line; std::getline(limits, line);) {
+        if (line.rfind(name, 0) != 0) continue;
+        std::ofstream(note, std::ios::trunc) << line << "\n";
+        std::istringstream fields(line.substr(name.size()));
+        std::string soft, hard;
+        fields >> soft >> hard;
+        return soft == "1" && hard == "1";
+    }
+    return false;
+}
 
 [[noreturn]] void runBlameChild(int argc, char** argv) {
     wallpaperx::testing::suppressCoreDump();
@@ -8465,6 +8506,18 @@ constexpr int kBlameChildSetupFailed = 4;
     }
     if (resume) config.idleSessionRelease = std::chrono::milliseconds(300);
     if (scenario == "shared-catch-up") config.pausedSessionRelease = std::chrono::milliseconds(300);
+    const bool scene = scenario.rfind("scene-", 0) == 0;
+    if (scene) {
+        const std::filesystem::path dir = std::filesystem::path(argv[3]).parent_path();
+        config.shaderCompiler = WALLPAPERX_SHADER_COMPILER_PATH;
+        config.shaderCacheDir = dir / "shader-cache";
+        std::error_code ec;
+        std::filesystem::create_directories(config.shaderCacheDir, ec);
+        if (scenario == "scene-clean") config.cleanPlayAfter = kSceneCleanPlayAfter;
+        if (scenario == "scene-rebuild") config.idleSessionRelease = std::chrono::milliseconds(300);
+        // Before anything can die: a core limit other than one byte hands the crash to the host's collector.
+        if (!coreLimitIsOneByte(dir / "core-limit")) std::_Exit(kBlameChildSetupFailed);
+    }
     g_files.watch(path);
     if (!extra.empty()) g_files.watch(extra);
     if (scenario == "decode") g_deathNotePath = (std::filesystem::path(argv[3]).parent_path() / "death-thread").string();
@@ -8518,6 +8571,49 @@ constexpr int kBlameChildSetupFailed = 4;
             manager.setOutputSize("DP-SECOND", kResizedWidth, kResizedHeight, owed);
             armCrash(CrashOn::CatchUp, path);
             manager.renderPending(extraMonitor);
+            std::_Exit(kBlameChildNeverDied);
+        }
+        if (scene) {
+            // scene-build   in the render thread's open of <path>'s package: the scene's first build
+            // scene-draw    in the clock's draw of <path>, after three frames of it were shown
+            // scene-clean   the same, after it played for well over kSceneCleanPlayAfter
+            // scene-leave   <path> on <monitor> and <extra monitor>; <monitor> is given the still <extra>,
+            //               and the death is in the clock's draw for the screen that remains
+            // scene-rebuild the same open, in the build after its session was given back while hidden
+            if (scenario == "scene-build") armCrash(CrashOn::SceneOpen, path + "/scene.pkg");
+            if (scenario == "scene-rebuild") wallpaperx::testing::nameScreen(manager, monitorId, "DP-BLAME");
+            for (const int id : restored) worker.post(id);
+            if (scenario == "scene-rebuild") {
+                if (!signals.waitAtLeast(monitorId, 3)) std::_Exit(kBlameChildSetupFailed);
+                manager.setOutputVisible("DP-BLAME", false, "test");
+                worker.post(monitorId);
+                // Five times the idle release this scenario runs with. A session still held then is
+                // not built again, nothing opens the package, and the child ends as never having died.
+                std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+                armCrash(CrashOn::SceneOpen, path + "/scene.pkg");
+                manager.setOutputVisible("DP-BLAME", true, "test");
+                worker.post(monitorId);
+            } else if (scenario != "scene-build") {
+                const auto generation = [&manager](int id) {
+                    const std::optional<wallpaperx::MonitorStatus> status = monitorStatus(manager, id);
+                    return status ? status->generation : 0;
+                };
+                if (!signals.waitAtLeast(monitorId, 3)) std::_Exit(kBlameChildSetupFailed);
+                if (scenario == "scene-clean") std::this_thread::sleep_for(4 * kSceneCleanPlayAfter);
+                if (scenario == "scene-leave") {
+                    if (!signals.waitAtLeast(extraMonitor, 3)) std::_Exit(kBlameChildSetupFailed);
+                    const uint64_t left = generation(monitorId);
+                    manager.requestWallpaper("static", extra, monitorId);
+                    worker.post(monitorId);
+                    if (!signals.waitAtLeast(monitorId, left + 1)) std::_Exit(kBlameChildSetupFailed);
+                    // Two more frames for the remaining screen: clock rounds since the other left.
+                    if (!signals.waitAtLeast(extraMonitor, generation(extraMonitor) + 2)) std::_Exit(kBlameChildSetupFailed);
+                } else if (scenario != "scene-draw" && scenario != "scene-clean") {
+                    std::_Exit(kBlameChildSetupFailed);
+                }
+                armCrash(CrashOn::SceneDraw, path);
+            }
+            std::this_thread::sleep_for(std::chrono::seconds(30));
             std::_Exit(kBlameChildNeverDied);
         }
         for (const int id : restored) worker.post(id);
@@ -8780,13 +8876,12 @@ void runPlaybackBlameChecks(const WallpaperManager::Config& base, const std::vec
     //       FILE failed: a death freeing it after its own picture failed to decode names it, and a
     //       death freeing it after the device was lost at its draw names nothing (the S13.129
     //       restatement, for the clock's path).
-    // CONTROL: in backend/daemon/wallpaper_manager.cpp, closeFailedVideoSessionLocked(): (a)
-    //       `const PlayingBlame freeing(*session.blame);` deleted -> "FAIL: a death freeing a video's
-    //       decoder after its own picture failed names that video", printing "the record names no
-    //       video"; (b) the condition of `if (failure.fault() == Fault::File) freeing.emplace(...)` dropped, so the
-    //       guard is taken for every failure -> "FAIL: a death freeing a video's decoder after the device was
-    //       lost names nothing". Each alone; (a) observed 2026-09-21, (b) re-run 2026-10-18 (T2) via
-    //       control_batch.sh, NVIDIA. Reverted.
+    // CONTROL: in backend/daemon/wallpaper_manager.cpp, closeFailedVideoSessionLocked(): (a) the whole
+    //       `if (failure.fault() == Fault::File) freeing.emplace(...);` line deleted -> "FAIL: a death freeing
+    //       a video's decoder after its own picture failed names that video"; (b) its condition dropped, so
+    //       the guard is taken for every failure -> "FAIL: a death freeing a video's decoder after the device
+    //       was lost names nothing". Each alone, both re-run 2026-12-09 (T32g) via control_batch.sh, NVIDIA,
+    //       --phase '^playbackBlame$'. Reverted.
     {
         const std::filesystem::path dir = scratch.path() / "file-failure";
         writeConfig(dir / "config.json", {{kMonitorBlamed, "video", blamed}});
@@ -8933,10 +9028,12 @@ void runCleanPlayHideChecks(const WallpaperManager::Config& base, const std::str
     // WHY-THIS-SHAPE: read through readPlayingRecord(), which is what the next start reads, with a
     //       bound of cleanPlayAfter plus the longest picture interval and a margin, reported rather
     //       than waited out.
-    // CONTROL: in backend/daemon/wallpaper_manager.cpp, `if (playedClean) m_playing.clear(monitorId);`
-    //       deleted from advanceSessionLocked() -> "FAIL: a video that plays normally for cleanPlayAfter
-    //       has its count cleared", printing "the count is still 1, 138 collected, 0 refused", alone.
-    //       Via control_batch.sh, --phase cleanPlayHide6s, 2026-09-29, NVIDIA. Reverted.
+    // CONTROL: in backend/daemon/wallpaper_manager.cpp, advanceSessionLocked()'s `if
+    //       (creditCleanPlayLocked(...)) playedClean.add(screen.monitorId);` made a bare call, so no
+    //       screen is ever added to the round's clean-play write -> "FAIL: a video that plays normally
+    //       for cleanPlayAfter has its count cleared", printing "the count is still 1, 138 collected, 0
+    //       refused". Via control_batch.sh, phase cleanPlayHide6s, 2026-12-08 (T32d), NVIDIA; restored.
+    //       Deleting the `playedClean.save();` after the draws instead stays green: the destructor saves.
     const bool cleared = settlesWithin(std::chrono::seconds(12), [&] { return countNow() == 0; });
     reportUnless(cleared, "a video that plays normally for cleanPlayAfter has its count cleared",
                  "the count is still " + std::to_string(countNow()) + ", " + collector.describe());
@@ -9431,7 +9528,7 @@ void runShortageChecks(const WallpaperManager::Config& base, const std::vector<s
 
     // GOAL: S13.193's render clause -- a render whose open runs out of descriptors records a failure
     //       that is the DAEMON's (not the file's), saying so, with no frame.
-    // CONTROL: in renderer/wallpaper_file.cpp, openWallpaper()'s `if (isShortage(failed))
+    // CONTROL: in renderer/wallpaper_file.cpp, openWallpaper()'s `if (isResourceShortage(failed))
     //       throwShortage(...)` after the open deleted, so EMFILE is the open's own answer -> "FAIL: a
     //       render whose open runs out of descriptors is the daemon's failure, not the file's",
     //       printing "VideoDecoder: cannot open the wallpaper (Too many open files) ... (the file's)",
@@ -10499,13 +10596,12 @@ void runResumeChecks(const WallpaperManager::Config& base, const std::string& co
     //       picture are asserted, since a daemon that released and resumed exactly would show the same
     //       picture again rather than its successor. The two pictures are identified by generation as
     //       well as by frame number, so a consumer the host delayed past one is a skip, not a verdict.
-    // CONTROL: via control_batch.sh, --phase '^resume$', re-run 2026-10-16 on NVIDIA at half speed, advanceSessionLocked()
-    //       (backend/daemon/wallpaper_manager.cpp) releasing a paused session at once -- `paused ?
-    //       std::chrono::steady_clock::duration::zero() : m_config.idleSessionRelease` -> "FAIL: a pause
+    // CONTROL: via control_batch.sh, --phase '^resume$', re-run 2026-12-09 (T32g) on NVIDIA, idleReleaseAt()
+    //       (backend/daemon/wallpaper_manager.cpp, which advanceSessionLocked() calls) releasing a paused
+    //       session at once -- `paused ? std::chrono::steady_clock::duration::zero() : ...` -> "FAIL: a pause
     //       ended inside its delay does not open the file again" and "FAIL: a pause ended inside its delay
     //       carries on from the open decoder, with the next picture", printing "stopped on 11 (generation
-    //       12), then showed 11 and 12" -- the same picture again -- beside S15.152's line (0.603 s).
-    //       Reverted.
+    //       12), then showed 11 and 12" -- the same picture again -- beside S15.152's line. Reverted.
     {
         const std::optional<ReadPicture> frozen = stopOn([&] { setMonitorPause(proxy, kMonitorResume, "always_paused"); });
         if (unanswerable()) return;
@@ -10529,11 +10625,12 @@ void runResumeChecks(const WallpaperManager::Config& base, const std::string& co
     // WHY-THIS-SHAPE: measured from the SetMonitorPause call to the file's close, with a deadline and a
     //       failure branch; the consumer keeps collecting, so the monitor stays watched and only the pause
     //       stops it. The lower bound is the delay less a margin, so a release at the 2 s idle delay fails.
-    // CONTROL: via control_batch.sh, --phase '^resume$', re-run 2026-10-16 on NVIDIA at half speed, each alone, reverted, in
-    //       advanceSessionLocked() (backend/daemon/wallpaper_manager.cpp): the paused delay replaced by
-    //       m_config.idleSessionRelease -> "FAIL: a paused session is released after pausedSessionRelease,
-    //       not sooner or later", released 2.013 s after the pause; a paused round returning
-    //       `session.idleSince.reset(); return std::nullopt;` -> the same line, "not released after 20 s".
+    // CONTROL: via control_batch.sh, --phase '^resume$', each alone, reverted, in backend/daemon/
+    //       wallpaper_manager.cpp: the paused delay in idleReleaseAt() replaced by m_config.idleSessionRelease
+    //       (re-run 2026-12-09, T32g, NVIDIA) -> "FAIL: a paused session is released after
+    //       pausedSessionRelease, not sooner or later" (2.013 s after the pause when first run); a paused
+    //       round in advanceSessionLocked() returning `session.idleSince.reset(); return std::nullopt;`
+    //       (2026-10-16, not re-run) -> the same line, "not released after 20 s".
     // GOAL: S15.151's pause half -- after that release the resume shows the picture that was on screen
     //       when the video stopped, then its successor.
     // CONTROL: via control_batch.sh, --phase '^resume$', re-run 2026-10-16 on NVIDIA at half speed, each alone, reverted, in
@@ -13338,6 +13435,739 @@ void runSharedGpuFaultChecks(const WallpaperManager::Config& base, const std::st
           "S15.876: the injected device loss was spent and recorded on the other screen too (the premise)");
 }
 
+// --------------------------------------------------------------------------- //
+// Wallpaper Engine scenes in this process's manager: a synthetic item library, a scratch shader cache,
+// and the failures the hooks above stage. Manager-level with no worker, except where a child dies.
+// --------------------------------------------------------------------------- //
+namespace we_item = wallpaperx::testing::we_item;
+
+struct SceneLibrary {
+    static constexpr int kItems = 5;
+    wallpaperx::testing::ScratchDir scratch{"videoscene"};
+    bool ok = false;
+
+    SceneLibrary() {
+        if (!scratch.ok()) return;
+        const we_item::Library library(scratch.path() / "library");
+        // One file of the install's own, so its assets folder is there to open.
+        ok = library.addAsset("shaders/unused.vert", we_item::kVertex);
+        for (int i = 0; i < kItems; ++i) ok = ok && we_item::addClockItem(library, std::to_string(4000 + i));
+        std::error_code ec;
+        std::filesystem::create_directories(scratch.path() / "shader-cache", ec);
+        ok = ok && !ec;
+    }
+    // Moving scenes, alike but for their folder.
+    std::string item(int i) const {
+        return we_item::Library(scratch.path() / "library").item(std::to_string(4000 + i)).string();
+    }
+    WallpaperManager::Config config(const WallpaperManager::Config& base) const {
+        WallpaperManager::Config config = playsUnwatched(base);
+        config.shaderCompiler = WALLPAPERX_SHADER_COMPILER_PATH;
+        config.shaderCacheDir = scratch.path() / "shader-cache";
+        config.idleSessionRelease = std::chrono::seconds(60);
+        return config;
+    }
+};
+
+// The red of the middle pixel of the monitor's served frame: a clock item's red follows its scene's time.
+std::optional<int> servedRed(WallpaperManager& manager, int monitorId, std::string& reason) {
+    wallpaperx::FrameExport exported = exportDelivered(manager, monitorId);
+    if (!exported.handle) {
+        reason = "no frame was served";
+        return std::nullopt;
+    }
+    const FrameLayout layout = layoutOf(*exported.handle);
+    const std::vector<unsigned char> image = readServedBgra(layout, reason);
+    if (exported.handle->frame.fd >= 0) close(exported.handle->frame.fd);
+    if (exported.handle->acquireFd >= 0) close(exported.handle->acquireFd);
+    if (image.size() < size_t{layout.width} * layout.height * 4) return std::nullopt;
+    return image[(size_t{layout.height / 2} * layout.width + layout.width / 2) * 4 + 2];
+}
+
+std::string describeScreen(const std::optional<wallpaperx::MonitorStatus>& s) {
+    if (!s) return "no status";
+    return std::string(s->hasFrame ? "has a frame" : "no frame") + ", generation " + std::to_string(s->generation) +
+           (s->renderOutstanding ? ", a render owed" : ", no render owed") +
+           (s->lastError.empty() ? ", no error" : ", last_error (" + std::string(s->lastErrorIsDaemonFault ? "the daemon's" : "the item's") +
+                                                      "): " + s->lastError.substr(0, 200));
+}
+
+// Monitors 0 and 1 given one scene item and drawn, so they share a session.
+bool shareScene(WallpaperManager& manager, const std::string& item) {
+    for (const int id : {0, 1}) {
+        manager.requestWallpaper("scene", item, id);
+        if (!manager.renderPending(id).rendered) return false;
+    }
+    return true;
+}
+
+// Runs clock rounds until one draws nothing and names when the next frame is due. Nothing after 5 s.
+std::optional<Clock::time_point> sceneFrameDue(WallpaperManager& manager) {
+    for (const Clock::time_point deadline = Clock::now() + std::chrono::seconds(5); Clock::now() < deadline;) {
+        const Clock::time_point now = Clock::now();
+        const wallpaperx::ClockRound round = manager.advanceVideo(now);
+        if (round.shown.empty() && round.nextDue && *round.nextDue > now) return round.nextDue;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return std::nullopt;
+}
+
+void runSceneDrawChecks(const WallpaperManager::Config& base) {
+    const char* kGoals = "P4.200 (a scene set on this process's manager is drawn and its clock advances)";
+    const SceneLibrary library;
+    if (!library.ok) {
+        notVerified(kGoals, "the synthetic item library could not be written");
+        return;
+    }
+    PhaseGrade grade("the scene draw phase");
+    WallpaperManager manager(library.config(base));
+    CaptureGradeOnExit captureGrade{grade, manager};
+
+    // GOAL: P4.200 -- a scene item given to a manager in this process, with the build's shader compiler and a
+    //       scratch cache, is drawn by the pass and reported as a moving scene. False if this file's set-up
+    //       (library, compiler path, cache) does not give the manager a scene it can build.
+    // CONTROL: backend/daemon/wallpaper_manager_scenes.cpp, control_batch.sh, --phase '^sceneDraw$', 2026-12-08
+    //       (T32e), NVIDIA, restored: statusOf() made to report no time shaders -> this line.
+    manager.requestWallpaper("scene", library.item(0), 0);
+    const bool drawn = manager.renderPending(0).rendered;
+    const std::optional<wallpaperx::MonitorStatus> status = monitorStatus(manager, 0);
+    reportUnless(drawn && status && status->hasFrame && status->lastError.empty() && status->scene && status->scene->moving(),
+                 "a scene set on this process's manager is drawn, as a moving scene", describeScreen(status));
+    if (!drawn) {
+        grade.expectNoDevice();
+        return;
+    }
+
+    // GOAL: P4.200 -- the scene's clock advances while it plays: the clock rounds draw new frames and the
+    //       picture's red, which the item's shader takes from the scene's time, rises. False for a clock
+    //       that stands still while frames are still drawn.
+    // WHY-THIS-SHAPE: counting frames alone passes with a stopped clock, since a scene with a time shader
+    //       is redrawn whatever its time; the pixel is what the time reaches.
+    // CONTROL: backend/daemon/wallpaper_manager_scenes.cpp, control_batch.sh, --phase '^sceneDraw$', 2026-12-08
+    //       (T32e), NVIDIA, restored: advanceScenesLocked()'s `session.run(now)` made `session.stop(now)` -> this line.
+    std::string reason;
+    const std::optional<int> first = servedRed(manager, 0, reason);
+    int shown = 0;
+    for (const Clock::time_point until = Clock::now() + std::chrono::milliseconds(1500); Clock::now() < until;) {
+        for (const auto& s : manager.advanceVideo(Clock::now()).shown) shown += s.monitorId == 0;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    const std::optional<int> later = servedRed(manager, 0, reason);
+    if (!first || !later) {
+        notVerified(kGoals, "the served frame could not be read: " + reason);
+        return;
+    }
+    reportUnless(shown >= 3 && *later >= *first + 10,
+                 "the scene's clock advances: the clock draws new frames and the picture's red rises with its time",
+                 std::to_string(shown) + " frame(s) in 1.5 s, red " + std::to_string(*first) + " then " + std::to_string(*later));
+}
+
+// Prints the core limit a scene child read for itself before it could die.
+void printChildCoreLimit(const std::filesystem::path& dir) {
+    std::ifstream note(dir / "core-limit");
+    std::string line;
+    std::getline(note, line);
+    std::printf("video_wallpaper_test: the scene child's own /proc/self/limits before its staged death: %s\n",
+                line.empty() ? "(no note left)" : line.c_str());
+    std::fflush(stdout);
+}
+
+void runSceneBlameChecks(const WallpaperManager::Config& base, const std::string& still) {
+    const char* kGoals = "P4.201-P4.204 (which death a scene answers for)";
+    const SceneLibrary library;
+    if (!library.ok) {
+        notVerified(kGoals, "the synthetic item library could not be written");
+        return;
+    }
+    const std::string blamed = library.item(0);
+    const std::string other = library.item(1);
+    const auto names = [&blamed](const StagedDeath& death, int monitorId) {
+        return death.playing && death.playing->died && death.playing->died->monitorId == monitorId &&
+               death.playing->died->path == blamed && death.playing->signal == SIGSEGV;
+    };
+    // What a start on the state two children left makes of monitor 0.
+    bool refusedAtTwo = false;
+
+    // GOAL: P4.201 -- a process that dies while the clock draws a scene leaves a playing record naming that
+    //       scene's monitor and item; after a second such death the next start refuses the scene with the
+    //       scene sentence, and a different item given to that monitor is drawn.
+    // WHY-THIS-SHAPE: a child of this binary that starts as the daemon does and dies of a real memory fault
+    //       in the render thread's queue submission, armed only after three frames were shown: the first is
+    //       the pass's, so by then the only thing submitting is the clock's draw. Killing a daemon from
+    //       outside runs no handler and names nothing.
+    // CONTROL: backend/daemon/wallpaper_manager_scenes.cpp, control_batch.sh, --phase '^sceneBlame$', 2026-12-08
+    //       (T32e), NVIDIA, restored: advanceScenesLocked()'s `const PlayingBlame working(session.blame);`
+    //       deleted -> "a death while the clock draws a scene names that scene".
+    {
+        const std::filesystem::path dir = library.scratch.path() / "draw";
+        writeConfig(dir / "config.json", {{kMonitorBlamed, "scene", blamed}});
+        const StagedDeath first = stageDeath("P4.201", dir / "config.json", dir / "state", {"scene-draw", "0", blamed});
+        printChildCoreLimit(dir);
+        if (!first.died) return;
+        reportUnless(names(first, kMonitorBlamed), "a death while the clock draws a scene names that scene", describeDeath(first));
+        const StagedDeath second = stageDeath("P4.201", dir / "config.json", dir / "state", {"scene-draw", "0", blamed});
+        if (!second.died) return;
+
+        WallpaperManager::Config config = library.config(base);
+        config.configFile = dir / "config.json";
+        config.stateDir = dir / "state";
+        PhaseGrade grade("the scene start after two deaths");
+        WallpaperManager manager(config);
+        CaptureGradeOnExit captureGrade{grade, manager};
+        manager.restoreSaved();
+        const std::optional<wallpaperx::MonitorStatus> refused = monitorStatus(manager, kMonitorBlamed);
+        refusedAtTwo = refused && !refused->renderOutstanding &&
+                       refused->lastError.find("while drawing this scene, the 2nd time") != std::string::npos;
+        // CONTROL: backend/daemon/crash_record.cpp, control_batch.sh, --phase '^sceneBlame$', 2026-12-08 (T32e),
+        //       NVIDIA, restored: describePlaybackDeaths() made to write the video's words for a scene -> this line.
+        reportUnless(refusedAtTwo, "after two deaths while drawing it, the next start refuses the scene with the scene sentence",
+                     describeScreen(refused));
+        manager.requestWallpaper("scene", other, kMonitorBlamed);
+        const bool applied = manager.renderPending(kMonitorBlamed).rendered;
+        const std::optional<wallpaperx::MonitorStatus> after = monitorStatus(manager, kMonitorBlamed);
+        // No control: nothing short of refusing every scene makes this false, and that fails the lines above.
+        check(applied && after && after->hasFrame && after->lastError.empty(),
+              "and a different scene item given to that monitor is drawn");
+        if (!applied) grade.expectNoDevice();
+    }
+
+    // GOAL: P4.202 -- a scene that played cleanly for the configured time no longer carries the death before
+    //       it: one death, then a run that plays 2 s against a 500 ms setting and dies, leaves a count of one
+    //       and the next start does not refuse it.
+    // WHY-THIS-SHAPE: the same two deaths as above, differing only in the clean play before the second, so the
+    //       refusal seen above is what this one's absence is read against; where that refusal was not seen
+    //       this is reported not verified rather than passed.
+    // CONTROL: backend/daemon/wallpaper_manager_scenes.cpp, control_batch.sh, --phase '^sceneBlame$', 2026-12-08
+    //       (T32e), NVIDIA, restored: advanceScenesLocked()'s `playedClean.add(member.monitorId)` deleted -> this line.
+    {
+        const std::filesystem::path dir = library.scratch.path() / "clean";
+        writeConfig(dir / "config.json", {{kMonitorBlamed, "scene", blamed}});
+        const StagedDeath first = stageDeath("P4.202", dir / "config.json", dir / "state", {"scene-draw", "0", blamed});
+        const StagedDeath second = first.died ? stageDeath("P4.202", dir / "config.json", dir / "state", {"scene-clean", "0", blamed})
+                                              : StagedDeath{};
+        if (!first.died || !second.died) return;
+        if (!refusedAtTwo || !names(second, kMonitorBlamed)) {
+            notVerified("P4.202", "two deaths without clean play were not seen refused above, or the second death here "
+                                  "did not name the scene, so a start that does not refuse says nothing");
+        } else {
+            WallpaperManager::Config config = library.config(base);
+            config.configFile = dir / "config.json";
+            config.stateDir = dir / "state";
+            WallpaperManager manager(config);
+            manager.restoreSaved();
+            const std::optional<wallpaperx::MonitorStatus> status = monitorStatus(manager, kMonitorBlamed);
+            reportUnless(status && status->lastError.empty(),
+                         "a scene that played cleanly for the configured time before dying is not refused for the death before it",
+                         describeScreen(status));
+        }
+    }
+
+    // GOAL: P4.203 -- a death in a scene's first build on a screen is the apply's: it leaves the apply-time
+    //       crash record naming the scene and no playing record naming it.
+    // WHY-THIS-SHAPE: the fault is in the render thread's open of the item's package, which only the build
+    //       makes there; the request's own read of the item is on the child's main thread.
+    // CONTROL: backend/daemon/wallpaper_manager_scenes.cpp, control_batch.sh, --phase '^sceneBlame$', 2026-12-08
+    //       (T32e), NVIDIA, restored: findOrBuildSceneSessionLocked()'s `if (shownHere)` made `if (true)` -> this line.
+    {
+        const std::filesystem::path dir = library.scratch.path() / "build";
+        writeConfig(dir / "config.json", {{kMonitorBlamed, "scene", blamed}});
+        const StagedDeath death = stageDeath("P4.203", dir / "config.json", dir / "state", {"scene-build", "0", blamed});
+        if (!death.died) return;
+        const std::optional<wallpaperx::CrashRecord> record = wallpaperx::readCrashRecord(dir / "state", kMonitorBlamed);
+        reportUnless(record && record->type == "scene" && record->path == blamed && !(death.playing && death.playing->died),
+                     "a death in a scene's first build leaves the apply-time crash record naming it, and no playing record does",
+                     "crash record " + describeRecord(record) + "; " + describeDeath(death));
+    }
+
+    // GOAL: P4.203 -- once a pass has shown the scene on a screen, a death in building it again (its session
+    //       was given back while the screen was hidden) counts as a death while playing: the playing record
+    //       names the scene and no apply-time crash record is left.
+    // WHY-THIS-SHAPE: the same fault in the package's open, armed only after the screen was hidden for five
+    //       times the idle release, so the open that meets it is the rebuild's. A session not given back by
+    //       then is not rebuilt and the child reports that it never died: not verified, never a pass.
+    // CONTROL: backend/daemon/wallpaper_manager_scenes.cpp, control_batch.sh, --phase '^sceneBlame$', 2026-12-08
+    //       (T32e), NVIDIA, restored: findOrBuildSceneSessionLocked()'s `if (shownHere)` made `if (false)` -> this line.
+    {
+        const std::filesystem::path dir = library.scratch.path() / "rebuild";
+        writeConfig(dir / "config.json", {{kMonitorBlamed, "scene", blamed}});
+        const StagedDeath death = stageDeath("P4.203", dir / "config.json", dir / "state", {"scene-rebuild", "0", blamed});
+        if (!death.died) return;
+        const std::optional<wallpaperx::CrashRecord> record = wallpaperx::readCrashRecord(dir / "state", kMonitorBlamed);
+        reportUnless(names(death, kMonitorBlamed) && !record,
+                     "a death in the rebuild of a scene already shown counts as a death while playing, with no apply-time record",
+                     "crash record " + describeRecord(record) + "; " + describeDeath(death));
+    }
+
+    // GOAL: P4.202 -- the clean-play credit a screen earned in a clock round is saved although another
+    //       screen's frame fails later in that round: the death counted for it is gone from the playing record.
+    // WHY-THIS-SHAPE: one death is staged for monitor 0, then this process starts on that state with two
+    //       screens sharing the scene and a clean-play time of one nanosecond, so the second clock frame of
+    //       monitor 0 earns the credit. The first clock round is let through (and the count must still stand
+    //       after it); the second has its second submission failed, which is monitor 1's draw. A round that
+    //       ran late, or a count already gone, is reported not verified: the credit depends on the frame
+    //       being on time, which is the machine's to decide.
+    // CONTROL: backend/daemon/wallpaper_manager_scenes.cpp, control_batch.sh, --phase '^sceneBlame$', 2026-12-08
+    //       (T32e), NVIDIA, restored: advanceScenesLocked() made to hand its credits to `playedClean` only after
+    //       the try block, so a throw drops them -> this line.
+    {
+        const std::filesystem::path dir = library.scratch.path() / "throw";
+        writeConfig(dir / "config.json", {{kMonitorBlamed, "scene", blamed}});
+        const StagedDeath first = stageDeath("P4.202", dir / "config.json", dir / "state", {"scene-draw", "0", blamed});
+        if (!first.died) return;
+        writeConfig(dir / "config.json", {{kMonitorBlamed, "scene", blamed}, {kMonitorBystander, "scene", blamed}});
+        WallpaperManager::Config config = library.config(base);
+        config.configFile = dir / "config.json";
+        config.stateDir = dir / "state";
+        config.cleanPlayAfter = std::chrono::nanoseconds(1);
+        PhaseGrade grade("the scene clean-play-through-a-failure phase");
+        WallpaperManager manager(config);
+        CaptureGradeOnExit captureGrade{grade, manager};
+        struct Disarm {
+            ~Disarm() { g_submitFailAfter.store(-1); }
+        } disarm;
+        manager.restoreSaved();
+        manager.recordStartingVideos();
+        const auto counted = [&] {
+            const std::optional<wallpaperx::PlayingHistory> record = wallpaperx::readPlayingRecord(dir / "state");
+            if (!record) return -1;
+            for (const wallpaperx::PlayingVideo& v : record->videos) {
+                if (v.monitorId == kMonitorBlamed && v.path == blamed) return v.deaths;
+            }
+            return 0;
+        };
+        const bool drawn = manager.renderPending(kMonitorBlamed).rendered && manager.renderPending(kMonitorBystander).rendered;
+        const int atStart = counted();
+        const auto has = [](const wallpaperx::ClockRound& round, int id) {
+            return std::any_of(round.shown.begin(), round.shown.end(), [id](const auto& s) { return s.monitorId == id; });
+        };
+        const std::chrono::milliseconds kBothDue{4};
+        std::string premise;
+        const std::optional<Clock::time_point> due = drawn ? sceneFrameDue(manager) : std::nullopt;
+        wallpaperx::ClockRound failing;
+        if (!drawn || atStart < 1 || !due) {
+            premise = "the start did not carry one death for the scene and draw both screens (count " + std::to_string(atStart) + ")";
+        } else {
+            std::this_thread::sleep_until(*due + kBothDue);
+            const wallpaperx::ClockRound firstRound = manager.advanceVideo(Clock::now());
+            if (!has(firstRound, 0) || !has(firstRound, 1) || !firstRound.nextDue || counted() != atStart) {
+                premise = "the first clock round did not draw both screens and leave the count standing";
+            } else {
+                const Clock::time_point at = *firstRound.nextDue + kBothDue;
+                std::this_thread::sleep_until(at);
+                g_submitFailAfter.store(1);
+                failing = manager.advanceVideo(Clock::now());
+                const bool fired = g_submitFailAfter.exchange(-1) == -1;
+                const std::optional<wallpaperx::MonitorStatus> second = monitorStatus(manager, kMonitorBystander);
+                if (!fired || !has(failing, 0) || !second || second->lastError.empty()) {
+                    premise = "the second clock round did not draw monitor 0 and fail monitor 1's frame";
+                } else if (Clock::now() - at > std::chrono::milliseconds(8)) {
+                    premise = "the failing round ran late, so its frame may not have counted as clean play";
+                }
+            }
+        }
+        if (!premise.empty()) {
+            notVerified("P4.202 (the credit saved on a throw)", premise);
+        } else {
+            reportUnless(counted() == 0,
+                         "a screen's clean-play credit is saved although another screen's frame fails in the same round",
+                         "the playing record still counts " + std::to_string(counted()) + " death(s) for it");
+        }
+    }
+
+    // GOAL: P4.204 -- when the screen a shared scene's blame names leaves the session, a death in the clock's
+    //       draw names the screen that remains, not the one that left.
+    // WHY-THIS-SHAPE: two screens restored with one item; the first is given a still, the other is shown two
+    //       more frames, then the fault is staged. Which screen built the session is the worker's order, so
+    //       the control is what shows the leaving screen was the blamed one.
+    // CONTROL: backend/daemon/wallpaper_manager_scenes.cpp, control_batch.sh, --phase '^sceneBlame$', 2026-12-08
+    //       (T32e), NVIDIA, restored: blameFirstMember() made to return at once -> this line, the record naming monitor 0.
+    {
+        const std::filesystem::path dir = library.scratch.path() / "leave";
+        writeConfig(dir / "config.json", {{kMonitorBlamed, "scene", blamed}, {kMonitorBystander, "scene", blamed}});
+        const StagedDeath death =
+            stageDeath("P4.204", dir / "config.json", dir / "state", {"scene-leave", "0", blamed, still, "1"});
+        if (!death.died) return;
+        reportUnless(names(death, kMonitorBystander),
+                     "when the blamed screen leaves a shared scene, a death in the clock's draw names the screen that remains",
+                     describeDeath(death));
+    }
+}
+
+void runSceneFrameFailureChecks(const WallpaperManager::Config& base) {
+    const char* kGoals = "P4.205-P4.207 (what a failing scene frame costs, and whom)";
+    const SceneLibrary library;
+    if (!library.ok) {
+        notVerified(kGoals, "the synthetic item library could not be written");
+        return;
+    }
+    struct Disarm {
+        ~Disarm() {
+            g_submitFailAfter.store(-1);
+            g_submitDeviceLost.store(0);
+        }
+    } disarm;
+    const auto in = [](const std::vector<int>& ids, int id) { return std::find(ids.begin(), ids.end(), id) != ids.end(); };
+
+    // GOAL: P4.205 -- a clock frame that fails for a reason that is not a GPU fault costs the screen being
+    //       drawn only: the other screen sharing the scene keeps its picture, has_frame and no error; the failed
+    //       screen is left owing a render the round hands to the worker, and that pass draws the scene again.
+    //       P4.207 -- the session is logged as given back with the reason `failed`, for both its screens.
+    // WHY-THIS-SHAPE: monitor 1 is paused, so the clock draws monitor 0 only and the screen that fails is known
+    //       beforehand; left to the clock's order, "the other screen" could only be told by which one recorded
+    //       an error, which is the thing graded. Rounds are run by hand until one draws nothing and names the
+    //       next frame's time; the round run at that time has its first queue submission failed.
+    // CONTROL: control_batch.sh, --phase '^sceneFrameFailure$', 2026-12-08 (T32e), NVIDIA, each restored, all in
+    //       backend/daemon/wallpaper_manager_scenes.cpp: closeFailedSceneSessionLocked()'s `if (failure.gpuFault)`
+    //       made `if (true)` -> "...leaves the other screen its picture..."; failSceneScreenLocked()'s
+    //       `if (playbackBudgetLocked(...).spend(...))` made never true -> "...is left owing a render..." and
+    //       "and the pass it owes draws the scene again...";
+    //       closeFailedSceneSessionLocked() passing SceneGivenBack::Idle -> "...logged as given back, reason 'failed'...".
+    {
+        PhaseGrade grade("the scene frame-failure phase");
+        WallpaperManager manager(library.config(base));
+        CaptureGradeOnExit captureGrade{grade, manager};
+        if (!shareScene(manager, library.item(0))) {
+            notVerified(kGoals, "two screens could not be drawn the scene: " + describeScreen(monitorStatus(manager, 0)));
+            grade.expectNoDevice();
+            return;
+        }
+        manager.setMonitorPause(1, "always_paused");
+        manager.renderPending(1);
+        const std::optional<Clock::time_point> due = sceneFrameDue(manager);
+        const std::optional<wallpaperx::MonitorStatus> before[2] = {monitorStatus(manager, 0), monitorStatus(manager, 1)};
+        wallpaperx::ClockRound round;
+        std::string logged;
+        if (due) {
+            std::this_thread::sleep_until(*due);
+            wallpaperx::testing::StreamCapture out(STDOUT_FILENO);
+            g_submitFailAfter.store(0);
+            round = manager.advanceVideo(Clock::now());
+            logged = out.text();
+        }
+        const bool fired = g_submitFailAfter.exchange(-1) == -1;
+        const std::optional<wallpaperx::MonitorStatus> after[2] = {monitorStatus(manager, 0), monitorStatus(manager, 1)};
+        if (!due || !fired || !before[0] || !before[1] || !after[0] || !after[1] || after[0]->lastError.empty()) {
+            check(false, ("P4.205: one clock round fails the playing screen's scene frame (the premise) -- " +
+                          std::string(due ? "" : "no waiting round within 5 s; ") + (fired ? "" : "the failure never fired; ") +
+                          "monitor 0: " + describeScreen(after[0]) + "; monitor 1: " + describeScreen(after[1])).c_str());
+        } else {
+            const int failed = 0;
+            const int kept = 1;
+            reportUnless(after[kept]->hasFrame && after[kept]->lastError.empty() &&
+                             after[kept]->generation == before[kept]->generation,
+                         "a scene frame that fails for one screen leaves the other screen its picture, has_frame and no error",
+                         describeScreen(after[kept]));
+            reportUnless(after[failed]->renderOutstanding && in(round.retry, failed),
+                         "the screen whose scene frame failed is left owing a render, which the round hands to the worker",
+                         describeScreen(after[failed]) + (in(round.retry, failed) ? "" : "; not among the round's retries"));
+            reportUnless(logged.find("monitor 0,1 scene given back: failed, ") != std::string::npos &&
+                             logged.find(" s after its last draw, item ") != std::string::npos,
+                         "the scene whose frame failed is logged as given back, reason 'failed', for both its screens",
+                         "the round wrote: " + logged);
+            const bool redrawn = manager.renderPending(failed).rendered;
+            const std::optional<wallpaperx::MonitorStatus> again = monitorStatus(manager, failed);
+            // Red under the control that deletes the owed render, with the line above.
+            reportUnless(redrawn && again && again->hasFrame && again->lastError.empty(),
+                         "and the pass it owes draws the scene again without the user acting", describeScreen(again));
+        }
+    }
+
+    // GOAL: P4.206 -- a lost device in a scene's clock draw fails EVERY screen sharing the scene: each records
+    //       the failure, loses its frame and is owed no render, in that round or the ones after.
+    // WHY-THIS-SHAPE: VK_ERROR_DEVICE_LOST returned from the clock draw's own submission, in this process, where
+    //       the manager outlives it; the spawned daemon exits 75 on a lost device, which is why T32b saw nothing.
+    // CONTROL: backend/daemon/wallpaper_manager_scenes.cpp, control_batch.sh, --phase '^sceneFrameFailure$',
+    //       2026-12-08 (T32e), NVIDIA, restored: closeFailedSceneSessionLocked()'s `if (failure.gpuFault)` made
+    //       `if (false)` -> this line.
+    {
+        PhaseGrade grade("the scene GPU-fault phase");
+        WallpaperManager manager(library.config(base));
+        CaptureGradeOnExit captureGrade{grade, manager};
+        if (!shareScene(manager, library.item(1))) {
+            notVerified("P4.206", "two screens could not be drawn the scene");
+            grade.expectNoDevice();
+            return;
+        }
+        const std::optional<Clock::time_point> due = sceneFrameDue(manager);
+        std::vector<int> retries;
+        if (due) {
+            std::this_thread::sleep_until(*due);
+            g_submitDeviceLost.store(1);
+            retries = manager.advanceVideo(Clock::now()).retry;
+        }
+        const bool spent = due && g_submitDeviceLost.exchange(0) == 0;
+        for (const Clock::time_point until = Clock::now() + std::chrono::milliseconds(300); spent && Clock::now() < until;) {
+            for (const int id : manager.advanceVideo(Clock::now()).retry) retries.push_back(id);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        const std::optional<wallpaperx::MonitorStatus> after[2] = {monitorStatus(manager, 0), monitorStatus(manager, 1)};
+        if (!spent) {
+            check(false, "P4.206: the clock's draw lost the device (the premise)");
+        } else {
+            const auto lost = [](const std::optional<wallpaperx::MonitorStatus>& s) {
+                return s && !s->lastError.empty() && !s->hasFrame && !s->renderOutstanding;
+            };
+            reportUnless(lost(after[0]) && lost(after[1]) && retries.empty(),
+                         "a lost device in a scene's clock draw fails every screen sharing it, with no render owed then or after",
+                         "monitor 0: " + describeScreen(after[0]) + "; monitor 1: " + describeScreen(after[1]) + "; " +
+                             std::to_string(retries.size()) + " retry(ies)");
+        }
+    }
+}
+
+void runSceneShortageChecks(const WallpaperManager::Config& base) {
+    const char* kGoals = "P4.208-P4.210 (a scene's build running short)";
+    const SceneLibrary library;
+    if (!library.ok) {
+        notVerified(kGoals, "the synthetic item library could not be written");
+        return;
+    }
+    PhaseGrade grade("the scene shortage phase");
+    WallpaperManager manager(library.config(base));
+    CaptureGradeOnExit captureGrade{grade, manager};
+    struct Disarm {
+        ~Disarm() { g_openFailure.disarm(); }
+    } disarm;
+
+    // An idle scene session: a moving scene on a hidden screen, found idle by a clock round.
+    wallpaperx::testing::nameScreen(manager, 0, "DP-SCENE0");
+    manager.requestWallpaper("scene", library.item(0), 0);
+    if (!manager.renderPending(0).rendered) {
+        notVerified(kGoals, "the scene could not be drawn: " + describeScreen(monitorStatus(manager, 0)));
+        grade.expectNoDevice();
+        return;
+    }
+    manager.setOutputVisible("DP-SCENE0", false, "test");
+    manager.renderPending(0);
+    for (int i = 0; i < 3; ++i) manager.advanceVideo(Clock::now());
+
+    // GOAL: P4.208 -- a scene whose item cannot be read because the daemon ran out of file descriptors is
+    //       applied all the same once ONE idle scene session is given back, and that session is logged as given
+    //       back with the reason `memory shortage`, for its own screen, once.
+    // WHY-THIS-SHAPE: one EMFILE on the open of the new item's package, armed after the request so it is the
+    //       build's open that meets it. With no kept still and no video, the idle scene is the only thing the
+    //       relief can free, so "applied" is the retry after that release and nothing else.
+    // CONTROL: control_batch.sh, --phase '^sceneShortage$', 2026-12-08 (T32e), NVIDIA, each restored:
+    //       backend/daemon/wallpaper_manager.cpp, retryOnShortageLocked()'s idle-scene step made to free nothing
+    //       -> "...is applied once an idle scene is given back"; the same step passing SceneGivenBack::Idle ->
+    //       "...logged once, reason 'memory shortage'...".
+    manager.requestWallpaper("scene", library.item(1), 1);
+    std::string logged;
+    bool applied = false;
+    {
+        wallpaperx::testing::StreamCapture out(STDOUT_FILENO);
+        g_openFailure.arm(library.item(1) + "/scene.pkg", EMFILE, 1);
+        applied = manager.renderPending(1).rendered;
+        logged = out.text();
+    }
+    if (g_openFailure.left() != 0) {
+        check(false, "P4.208: the injected shortage was spent on the open of the scene's package (the premise)");
+        return;
+    }
+    {
+        const std::optional<wallpaperx::MonitorStatus> status = monitorStatus(manager, 1);
+        reportUnless(applied && status && status->hasFrame && status->lastError.empty(),
+                     "a scene whose item ran short of descriptors is applied once an idle scene is given back",
+                     describeScreen(status));
+        size_t lines = 0;
+        for (size_t at = logged.find("scene given back: "); at != std::string::npos; at = logged.find("scene given back: ", at + 1)) ++lines;
+        reportUnless(lines == 1 && logged.find("monitor 0 scene given back: memory shortage, ") != std::string::npos,
+                     "the idle scene freed for a shortage is logged once, reason 'memory shortage', for its own screen",
+                     "the pass wrote: " + logged);
+    }
+
+    // GOAL: P4.209 -- with nothing left to free, the same shortage is reported as the daemon's, not counted
+    //       against the item: no frame, last_error naming the descriptors, and the daemon-fault flag set.
+    // WHY-THIS-SHAPE: the only other session is the visible moving scene's on monitor 1, which this request
+    //       replaces; monitor 0's was given back above. One EMFILE is enough, since no relief step frees anything.
+    // CONTROL: renderer/wallpaper_file.cpp, control_batch.sh, --phase '^sceneShortage$', 2026-12-08 (T32e),
+    //       NVIDIA, restored: throwShortage() made to throw WallpaperContentError -> this line, "(the item's)",
+    //       and the two lines above with it, since nothing is then retried.
+    manager.requestWallpaper("scene", library.item(2), 1);
+    g_openFailure.arm(library.item(2) + "/scene.pkg", EMFILE, 1);
+    const bool appliedShort = manager.renderPending(1).rendered;
+    if (g_openFailure.left() != 0) {
+        check(false, "P4.209: the injected shortage was spent on the open of the scene's package (the premise)");
+        return;
+    }
+    const std::optional<wallpaperx::MonitorStatus> shortOf = monitorStatus(manager, 1);
+    reportUnless(!appliedShort && shortOf && !shortOf->hasFrame && shortOf->lastErrorIsDaemonFault &&
+                     shortOf->lastError.find("file descriptors") != std::string::npos,
+                 "a scene that runs short with nothing to free reports a shortage that is the daemon's, not the item's",
+                 describeScreen(shortOf));
+}
+
+void runSceneRetryBudgetChecks(const WallpaperManager::Config& base) {
+    const char* kGoals = "P4.205 (a scene's failing frame is redrawn within the retry budget)";
+    const SceneLibrary library;
+    if (!library.ok) {
+        notVerified(kGoals, "the synthetic item library could not be written");
+        return;
+    }
+    struct Disarm {
+        ~Disarm() { g_submitFailAfter.store(-1); }
+    } disarm;
+    PhaseGrade grade("the scene retry-budget phase");
+    WallpaperManager manager(library.config(base));
+    CaptureGradeOnExit captureGrade{grade, manager};
+    manager.requestWallpaper("scene", library.item(0), 0);
+    if (!manager.renderPending(0).rendered) {
+        notVerified(kGoals, "the scene could not be drawn: " + describeScreen(monitorStatus(manager, 0)));
+        grade.expectNoDevice();
+        return;
+    }
+
+    // GOAL: P4.205's budget -- a scene whose clock frame fails every time, for a shortage, is handed back to
+    //       the worker and drawn again kShortageRetries times and no more; then it is left failed, with no
+    //       render owed. False for a screen redrawn for ever, or given up on at the first failure.
+    // WHY-THIS-SHAPE: the failure is armed before any round runs after each pass, so the first clock draw after
+    //       the pass is the one that fails and no clock frame is shown in between -- a frame shown starts the
+    //       budget again. Each wait for the failure to fire is bounded and ends the loop as a failed premise.
+    // CONTROL: backend/daemon/wallpaper_manager.cpp, control_batch.sh, --phase '^sceneRetryBudget$', 2026-12-08
+    //       (T32e), NVIDIA, restored: ReopenBudget::spend()'s `kShortageRetries` made `kPlaybackRetries` -> this
+    //       line, "3 time(s)".
+    int redrawn = 0;
+    std::string premise;
+    const int limit = 2 * static_cast<int>(WallpaperManager::kShortageRetries) + 5;
+    for (int i = 0; i < limit && premise.empty(); ++i) {
+        g_submitFailAfter.store(0);
+        bool fired = false;
+        bool owed = false;
+        for (const Clock::time_point deadline = Clock::now() + std::chrono::seconds(3); !fired && Clock::now() < deadline;) {
+            const wallpaperx::ClockRound round = manager.advanceVideo(Clock::now());
+            fired = g_submitFailAfter.load() == -1;
+            if (fired) {
+                owed = std::find(round.retry.begin(), round.retry.end(), 0) != round.retry.end();
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+        }
+        g_submitFailAfter.store(-1);
+        if (!fired) {
+            premise = "no clock draw met the injected failure within 3 s";
+        } else if (!owed) {
+            break;
+        } else if (++redrawn; !manager.renderPending(0).rendered) {
+            premise = "the pass the round asked for did not draw the scene";
+        }
+    }
+    const std::optional<wallpaperx::MonitorStatus> status = monitorStatus(manager, 0);
+    if (!premise.empty()) {
+        check(false, ("P4.205: every clock draw fails and every owed pass draws (the premise) -- " + premise + ", after " +
+                      std::to_string(redrawn) + " redraw(s)").c_str());
+    } else {
+        reportUnless(redrawn == static_cast<int>(WallpaperManager::kShortageRetries) && status && !status->renderOutstanding &&
+                         !status->hasFrame && !status->lastError.empty(),
+                     "a scene whose clock frame keeps running short is drawn again kShortageRetries times, then left failed",
+                     "redrawn " + std::to_string(redrawn) + " time(s); " + describeScreen(status));
+    }
+}
+
+void runSceneReliefChecks(const WallpaperManager::Config& base, const std::string& clip, const std::string& still) {
+    const char* kGoals = "P4.210-P4.211 (what a scene's shortage frees, in which order, and what it never frees)";
+    const SceneLibrary library;
+    if (!library.ok) {
+        notVerified(kGoals, "the synthetic item library could not be written");
+        return;
+    }
+    PhaseGrade grade("the scene relief phase");
+    WallpaperManager manager(library.config(base));
+    CaptureGradeOnExit captureGrade{grade, manager};
+    struct Disarm {
+        ~Disarm() { g_openFailure.disarm(); }
+    } disarm;
+
+    // Everything a shortage may free: a kept still (monitor 3), two idle scene sessions on hidden screens
+    // (monitors 0 and 4) and an idle video session on a hidden screen (monitor 2).
+    const auto screenName = [](int id) { return "DP-SCENE" + std::to_string(id); };
+    const auto hidden = [&](int id, const char* type, const std::string& path) {
+        wallpaperx::testing::nameScreen(manager, id, screenName(id));
+        manager.requestWallpaper(type, path, id);
+        if (!manager.renderPending(id).rendered) return false;
+        manager.setOutputVisible(screenName(id), false, "test");
+        manager.renderPending(id);
+        return true;
+    };
+    const std::string video = watchedCopy(clip, "scene_relief.mp4");
+    manager.requestWallpaper("static", still, 3);
+    if (!manager.renderPending(3).rendered || !hidden(0, "scene", library.item(0)) || !hidden(4, "scene", library.item(3)) ||
+        !hidden(2, "video", video)) {
+        notVerified(kGoals, "the still, the two hidden scenes and the hidden video could not all be drawn");
+        grade.expectNoDevice();
+        return;
+    }
+    for (int i = 0; i < 3; ++i) manager.advanceVideo(Clock::now());
+    g_files.resetCounts();
+
+    // Monitor 1 asked for a scene whose package's open runs out of descriptors `shortages` times.
+    struct Short {
+        bool applied = false;
+        bool spent = false;
+        int scenesFreed = 0;
+        std::string logged;
+    };
+    const auto applyShort = [&](int item, int shortages) {
+        manager.requestWallpaper("scene", library.item(item), 1);
+        Short result;
+        wallpaperx::testing::StreamCapture out(STDOUT_FILENO);
+        g_openFailure.arm(library.item(item) + "/scene.pkg", EMFILE, shortages);
+        result.applied = manager.renderPending(1).rendered;
+        result.spent = g_openFailure.left() == 0;
+        g_openFailure.disarm();
+        result.logged = out.text();
+        result.scenesFreed = out.count("scene given back: memory shortage");
+        return result;
+    };
+    const auto describeShort = [&](const Short& s) {
+        return std::string(s.applied ? "applied" : "not applied") + ", " + std::to_string(s.scenesFreed) +
+               " scene(s) given back for the shortage, the video closed " + std::to_string(g_files.closes(video)) +
+               " time(s)" + (s.spent ? "" : ", the injected shortages not all met");
+    };
+
+    // GOAL: P4.210 -- a scene's shortage is met by the kept stills first and alone: with a kept still, two idle
+    //       scenes and an idle video present, one shortage ends with the scene applied, no scene given back
+    //       and the video's file still open.
+    // WHY-THIS-SHAPE: the still's release writes nothing, so it is read from what was NOT freed while the
+    //       retry succeeded: with no still kept, one of the two idle scenes would have gone, and be logged.
+    // CONTROL: backend/daemon/wallpaper_manager.cpp, control_batch.sh, --phase '^sceneRelief$', 2026-12-08 (T32e),
+    //       NVIDIA, restored: retryOnShortageLocked() made to start at the idle-scene step -> this line.
+    const Short first = applyShort(1, 1);
+    reportUnless(first.spent && first.applied && first.scenesFreed == 0 && g_files.closes(video) == 0,
+                 "a scene's first shortage is met by the kept stills alone: no scene and no video session is given back",
+                 describeShort(first));
+
+    // GOAL: P4.210 -- with the stills gone, a shortage that outlasts one release gives back ONE idle scene
+    //       session (of the two), then ONE idle video session, each once, and ends with the scene applied.
+    // WHY-THIS-SHAPE: two shortages, so the scene's release does not cure it and only the video's does; two
+    //       idle scenes, so a second scene given back in place of the video shows as a count of two.
+    // CONTROL: backend/daemon/wallpaper_manager.cpp, control_batch.sh, --phase '^sceneRelief$', 2026-12-08 (T32e),
+    //       NVIDIA, each restored: retryOnShortageLocked()'s idle-video step made to free nothing -> this line,
+    //       "not applied"; its `next = Next::IdleVideo;` deleted -> this line, "2 scene(s) given back".
+    const Short second = applyShort(2, 2);
+    reportUnless(second.spent && second.applied && second.scenesFreed == 1 && g_files.closes(video) == 1,
+                 "a shortage one scene's release does not cure gives back one idle scene, then one idle video, and is applied",
+                 describeShort(second));
+
+    // GOAL: P4.211 -- an idle scene session whose screen is owed a render is never given back for a shortage:
+    //       with it the only thing left to free, the shortage is reported and nothing is given back.
+    // WHY-THIS-SHAPE: the remaining hidden scene's screen is resized, which owes it a render no pass has
+    //       served; no clock round runs in between, so the session is still the one the rounds found idle.
+    // CONTROL: backend/daemon/wallpaper_manager_scenes.cpp, control_batch.sh, --phase '^sceneRelief$', 2026-12-08
+    //       (T32e), NVIDIA, restored: releaseIdleSceneSessionLocked()'s `if (owed) continue;` deleted -> this line.
+    const int remaining = second.logged.find("monitor 0 scene given back: memory shortage") != std::string::npos ? 4 : 0;
+    std::vector<int> redraw;
+    manager.setOutputSize(screenName(remaining), kResizedWidth, kResizedHeight, redraw);
+    if (second.scenesFreed != 1 || !owesRender(manager, remaining)) {
+        check(false, "P4.211: one hidden scene is left, and resizing its screen owes it a render (the premise)");
+        return;
+    }
+    const Short third = applyShort(4, 1);
+    const std::optional<wallpaperx::MonitorStatus> status = monitorStatus(manager, 1);
+    reportUnless(third.spent && !third.applied && third.scenesFreed == 0 && status && status->lastErrorIsDaemonFault,
+                 "an idle scene whose screen is owed a render is not given back for a shortage, which is reported",
+                 describeShort(third) + "; " + describeScreen(status));
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::strcmp(argv[1], kBlameChildFlag) == 0) runBlameChild(argc, argv);
     wallpaperx::testing::g_testName = "video_wallpaper_test";
@@ -13676,6 +14506,13 @@ int main(int argc, char** argv) {
         phase("sharedFailure", [&] { runSharedFailureChecks(config, still); });
         phase("sharedSpeed", [&] { runSharedSpeedChecks(config); });
         phase("sharedGpuFault", [&] { runSharedGpuFaultChecks(config, onePicture); });
+        // Wallpaper Engine scenes drawn by this process's manager, and their failures.
+        phase("sceneDraw", [&] { runSceneDrawChecks(config); });
+        phase("sceneBlame", [&] { runSceneBlameChecks(config, still); });
+        phase("sceneFrameFailure", [&] { runSceneFrameFailureChecks(config); });
+        phase("sceneShortage", [&] { runSceneShortageChecks(config); });
+        phase("sceneRetryBudget", [&] { runSceneRetryBudgetChecks(config); });
+        phase("sceneRelief", [&] { runSceneReliefChecks(config, clip, still); });
     } catch (const std::exception& e) {
         // Without this an escaping sdbus::Error -- what a host with no session bus produces --
         // would abort the process, so ctest would report an opaque SIGABRT instead of the named

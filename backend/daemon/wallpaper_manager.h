@@ -132,6 +132,26 @@ struct DescriptorLimitReached : std::runtime_error {
     bool firstRefusal;
 };
 
+// What a built scene is, for a client to show: what of it this build does not draw yet, and what in
+// it moves as its settings stand.
+struct SceneStatus {
+    // we::partlySupported()'s sentence; empty when everything in the scene is drawn.
+    std::string partlySupported;
+    // Values following a keyframe animation still playing, layers showing a timed sprite sheet, and
+    // layers whose shader moves with the time. All zero: the scene is drawn once and stays.
+    uint64_t keyframed = 0;
+    uint64_t spriteSheets = 0;
+    uint64_t timeShaders = 0;
+    // A screen's own, and empty in a session's: why the picture does not show this screen's setting
+    // values, in the daemon's words and escaped as lastError is. Set while the screen is drawn by a
+    // session other screens are in because one holding its own values could not be built; empty
+    // when its values are the ones drawn. Not a failure: the screen has its frame and no error.
+    std::string settingsNotApplied;
+
+    bool moving() const { return keyframed != 0 || spriteSheets != 0 || timeShaders != 0; }
+    bool operator==(const SceneStatus&) const = default;
+};
+
 // What a monitor was last asked to display, and what came of it. `generation` is monotonic
 // per monitor and never resets, so a consumer can tell a fresh frame from a repeat; `hasFrame`
 // is separate because a failed render clears the flag without rewinding the counter.
@@ -185,7 +205,14 @@ struct MonitorStatus {
 
     // For a video: whether parts of it are decoded by the processor on this machine.
     std::optional<ProcessorDecodingStatus> processorDecoding;
+
+    // For a scene, once it has been built for this monitor.
+    std::optional<SceneStatus> scene;
 };
+
+// The object GetStatus and /config carry as a wallpaper's "scene": "partly_supported", "moving", the
+// three counts, and "settings_not_applied" only while there is something to say.
+nlohmann::json toJson(const SceneStatus& scene);
 
 // A monitor's pause setting and what it comes to now. Apart from MonitorStatus because a screen can
 // be set to pause before any wallpaper is chosen for it.
@@ -300,11 +327,13 @@ struct FrameHandle {
 // What a type is drawn with. The single answer to "can this build draw this type" too: a
 // renderable type is exactly one that names a drawer, so the render dispatch, the GetFrame
 // reason and the GetStatus field cannot drift apart.
-enum class Drawable { Still, Clip };
+enum class Drawable { Still, Clip, Scene };
 
 inline std::optional<Drawable> drawableType(const std::string& type) {
     if (type == "static") return Drawable::Still;
     if (type == "video") return Drawable::Clip;
+    // A Wallpaper Engine scene item's folder (scene_wallpaper.h).
+    if (type == "scene") return Drawable::Scene;
     return std::nullopt;
 }
 
@@ -470,6 +499,13 @@ public:
     // and with nothing free to close the new wallpaper is refused and says so.
     static constexpr size_t kMaxVideoSessions = 8;
 
+    // Scenes built at once: a ceiling on the texture memory they hold, each up to
+    // we::kSceneTextureBudgetBytes. Screens showing one item with the same setting values share one,
+    // so this counts different pictures, not screens. Room for another is made by freeing one
+    // nothing wants, which keeps its picture; with none, the new scene is refused and says so. A
+    // count, not a shortage: nothing else is freed for it.
+    static constexpr size_t kMaxSceneSessions = 8;
+
     // How long a published picture may sit uncollected before the monitor stops counting as
     // watched. Measured from the announcement, never from wall time: a consumer can only collect
     // what has been announced, so "time since the last hand-over" would be the file's own frame
@@ -565,6 +601,15 @@ public:
         // Where the compiled SPIR-V lives. Empty means "resolve at first use" --
         // $WALLPAPERX_SHADER_DIR if set, else the build-time default.
         std::string shaderDir;
+
+        // The wallpaperx-shader-compiler a scene's shaders are compiled by; empty means the one beside
+        // this executable (defaultShaderCompilerPath()).
+        std::filesystem::path shaderCompiler;
+
+        // Where compiled scene shaders are kept between runs; empty keeps none, so every scene built
+        // compiles again. Empty is the default for configFile's reason: production opts in via
+        // we::defaultShaderCacheFolder().
+        std::filesystem::path shaderCacheDir;
 
         // Where wallpaper choices are persisted; empty disables persistence. Empty is the
         // default and production opts in via defaultConfigPath(), so a test that says nothing
@@ -814,6 +859,11 @@ public:
     // processor_decoding may have changed; never with m_stateMutex held. Empty stops it: see ChangeNotice.
     void onProcessorDecodingChanged(std::function<void()> changed) { m_processorNotice.set(std::move(changed)); }
 
+    // Called on the render thread with m_gpuMutex held, never m_stateMutex, when a pass has given a
+    // scene's settingsNotApplied another value: once per change, not per pass. A failure taking the
+    // frame clears it unannounced, as the error itself is. Empty stops it: see ChangeNotice.
+    void onSceneNoteChanged(std::function<void()> changed) { m_sceneNoteNotice.set(std::move(changed)); }
+
     // Renders the monitor's current request, on the render worker's thread and never the DBus
     // one. rendered=true only when the frame is still the one that was asked for: a request
     // arriving mid-render supersedes this one, and committing anyway would flag the monitor as
@@ -888,8 +938,8 @@ public:
                                    std::vector<FrameAvailable>* announce = nullptr);
 
     // The hand-over exportCurrentFrame() made to `client` reached it, which is what counts as this
-    // monitor's picture being collected. True when this monitor's playing video has served this
-    // consumer before: one of many a second, not worth a log line. Call on the render worker,
+    // monitor's picture being collected. True when this monitor's video or scene session has served
+    // this consumer before: one of many a second, not worth a log line. Call on the render worker,
     // before it runs another export.
     bool handoverDelivered(int monitorId, const std::string& client) noexcept;
 
@@ -1153,7 +1203,7 @@ private:
         // the report is about.
         std::vector<ConsumerReport> refusalsReported;
 
-        // The consumers this monitor's current video session has handed a picture to, so the log
+        // The consumers this monitor's current video or scene session has handed a picture to, so the log
         // records a consumer starting to read rather than every picture it takes; a single name
         // would not do, since two readers would each find the other there. About the session, and
         // emptied when this monitor joins one. Kept here and not on the session so a consumer leaving
@@ -1183,7 +1233,7 @@ private:
         // a GPU that has just failed or on a decode session slot may take longer than any deadline
         // to publish one -- after which no further report would come, the screen already being
         // drawn. What bounds it instead is resumeCreditStands(): it counts only while this monitor
-        // holds a video that can still publish that picture.
+        // holds a video or scene that can still publish that picture.
         struct ResumeCredit {
             // When it comes due. Never earlier than the report that granted it, and later than that
             // when the report landed inside the interval since the last one.
@@ -1251,6 +1301,25 @@ private:
 
         // What decides the video's processor_decoding. Set afresh for every video wallpaper given.
         ProcessorUse processorUse;
+
+        // What the scene `forSeq` names was found to be when a pass last drew it here.
+        struct SceneBuilt {
+            uint64_t forSeq = 0;
+            SceneStatus status;
+        };
+        SceneBuilt sceneBuilt;
+
+        // Where the clock of the scene `forSeq` names stood when this monitor's session was freed or
+        // closed, or when it left one, so the session built for it next carries on from there. Only
+        // for a monitor a pass has shown that scene on (sceneBuilt). `moves`: the picture was due to
+        // change, so a session is built again as soon as this monitor plays; a scene with nothing
+        // due keeps its picture with none.
+        struct SceneLeftAt {
+            uint64_t forSeq = 0;
+            double seconds = 0;
+            bool moves = false;
+        };
+        std::optional<SceneLeftAt> sceneLeftAt;
     };
 
     // Creates the Device and target manager on first use, so a machine with no working Vulkan
@@ -1325,6 +1394,32 @@ private:
     // `now` -- nothing when that one was not `onTime`. True exactly once per wallpaper, when that play
     // first reaches Config::cleanPlayAfter. Caller must hold m_stateMutex.
     bool creditCleanPlayLocked(MonitorState& state, std::chrono::steady_clock::time_point now, bool onTime) const;
+
+    // The screens creditCleanPlayLocked() has just answered true for, whose death counts save()
+    // clears in the playing record. Saved on destruction too, so a throw between the credit and the
+    // save cannot leave one marked as given and never written. save() blocks on the state
+    // directory: declare this, and call that, outside m_stateMutex.
+    class CleanPlayCredits {
+    public:
+        explicit CleanPlayCredits(PlayingRecord& record) : m_record(record) {}
+        CleanPlayCredits(const CleanPlayCredits&) = delete;
+        CleanPlayCredits& operator=(const CleanPlayCredits&) = delete;
+        ~CleanPlayCredits() { save(); }
+
+        // At most once per monitor between saves, which a round's one frame per screen keeps to.
+        void add(int monitorId) noexcept {
+            if (m_count < m_monitors.size()) m_monitors[m_count++] = monitorId;
+        }
+        void save() noexcept {
+            for (std::size_t i = 0; i < m_count; ++i) m_record.clear(m_monitors[i]);
+            m_count = 0;
+        }
+
+    private:
+        PlayingRecord& m_record;
+        std::array<int, kMaxMonitors> m_monitors{};
+        std::size_t m_count = 0;
+    };
 
     // advanceVideo() for one session: when it next needs a round, or nothing while none of its
     // screens is playing. Each picture is drawn into every screen playing it. Screens that no longer
@@ -1445,9 +1540,9 @@ private:
     std::optional<std::chrono::steady_clock::time_point> unwatchedAtLocked(const MonitorState& state) const;
 
     // Whether this monitor's resume credit is unspent and could still be spent: it holds a frame of
-    // a video that has more than one picture. Anything else -- a still, a one-picture file, a
-    // failed render -- will never publish the picture that spends it, and would read as watched
-    // for ever. Caller must hold m_stateMutex.
+    // a video that has more than one picture, or of a scene something moves in. Anything else -- a
+    // still, a one-picture file, a scene nothing changes in, a failed render -- will never publish
+    // the picture that spends it, and would read as watched for ever. Caller must hold m_stateMutex.
     static bool resumeCreditStands(const MonitorState& state);
 
     // Whether the screen bound to this monitor is being drawn, which is true of one that has never
@@ -1475,16 +1570,30 @@ private:
     // resolve. Caller must hold m_gpuMutex and not m_stateMutex.
     bool evictIdleVideoSessionLocked();
 
-    // What a shortage may be relieved with. Kept stills give back only video memory; an idle video
-    // session also gives back a decoder and the file descriptor its video holds. An attempt holding a
-    // session pointer must not close one, since the session it closes may be that one.
-    enum class Relief { KeptStills, KeptStillsThenIdleVideo };
+    // When a video or scene session that stopped being wanted at `idleSince` -- set to `now` when
+    // it only just did -- gives back what it holds: the paused wait while one of its screens is
+    // paused, else the idle one. Caller must hold m_gpuMutex.
+    std::chrono::steady_clock::time_point idleReleaseAt(std::optional<std::chrono::steady_clock::time_point>& idleSince,
+                                                        std::chrono::steady_clock::time_point now, bool paused) const;
+
+    // What a shortage may be relieved with. Kept stills give back only video memory; an idle session
+    // gives back a scene's textures, or a video's decoder and the file descriptor it holds. An
+    // attempt holding a session pointer must not close one, since the session it closes may be that
+    // one.
+    enum class Relief { KeptStills, KeptStillsThenIdleSession };
 
     // Runs `attempt`, and each time it fails for want of a resource, frees the next of what `relief`
-    // allows -- every kept still, then an idle session -- and runs it again. What the last attempt
-    // throws propagates. Caller must hold m_gpuMutex and not m_stateMutex.
+    // allows -- every kept still, then one idle scene session, then one idle video session, each
+    // step once; the scene first since its picture stays and it is rebuilt from cached shaders --
+    // and runs it again. A scene freed does not spare the video: they give back different things.
+    // What the last attempt throws propagates. Caller must hold m_gpuMutex and not m_stateMutex.
     template <typename Attempt>
-    void retryOnShortageLocked(Relief relief, Attempt&& attempt);
+    void retryOnShortageLocked(Relief relief, Attempt&& attempt) {
+        retryOnShortageLocked(
+            relief, [](void* held) { (*static_cast<std::remove_reference_t<Attempt>*>(held))(); }, &attempt);
+    }
+    // The same, for a caller in either source file: `attempt(context)` is the attempt.
+    void retryOnShortageLocked(Relief relief, void (*attempt)(void*), void* context);
 
     // The three ends of a kept still image, all with m_gpuMutex held: every one, for memory, answering
     // whether there was any; one for anything but this still wallpaper, called beside
@@ -1574,6 +1683,8 @@ private:
     // Every id in `holds`, which nextUnheld() takes as its membership test. Duplicates are left
     // in: two consumers may hold the same image, and both claims are real.
     static std::vector<uint64_t> flattenHolds(const std::vector<BufferHold>& holds);
+    // The same into `out`, replacing what it held: no allocation once it has grown to fit.
+    static void flattenHolds(const std::vector<BufferHold>& holds, std::vector<uint64_t>& out);
 
     // What an image coming free on `monitorId` is worth: a render if one is owed, an announcement
     // if a readable frame exists. Caller must hold m_stateMutex.
@@ -1903,6 +2014,130 @@ private:
     };
     std::map<int, KeptStill> m_keptStills;
 
+    // Wallpaper Engine scenes (scene_sessions.h): screens showing one item with the same setting
+    // values share one session, as screens showing one video do. Guarded by m_gpuMutex, and after the
+    // Device for VideoSession's reason.
+    struct SceneSession;
+    struct SceneState;
+    std::unique_ptr<SceneState> m_scenes;
+
+    // Counts what the daemon gave back that a build may have failed for want of: a scene session
+    // freed, closed or losing a screen (but see leaveSceneSessionLocked()), a video session closed,
+    // a kept still dropped. Only compared for having moved. Guarded by m_gpuMutex.
+    uint64_t m_givenBack = 0;
+
+    struct SceneSessionRef {
+        uint64_t id = 0;
+        SceneSession* session = nullptr;
+    };
+    SceneSessionRef sceneSessionOfLocked(int monitorId);
+
+    // The session to draw this monitor's scene with, its renderer holding the setting values the
+    // monitor's properties give: the one it is in when that already does; else another showing the
+    // same item with those values, which it joins; else its own given them, when no other screen is
+    // in it -- nothing is rebuilt; else one built for it, which carries on from the time of the one
+    // it shared or last had. It leaves the session it is in only for another. Building reads the
+    // item, compiles and uploads: under the crash record until a pass has shown the scene on this
+    // screen, and counted as a death while playing after that. Reading and building are each tried
+    // again after a shortage, as retryOnShortageLocked() does; kMaxSceneSessions is not one. Throws
+    // what openSceneItem() and SceneRenderer's constructor throw, ResourceExhausted at that limit,
+    // and std::runtime_error when the shader compiler cannot be started. `own` is told what was
+    // wanted of a session of the screen's own, and when none was attempted (SceneOwnBuild).
+    // Preconditions as below.
+    struct SceneOwnBuild;
+    SceneSession& findOrBuildSceneSessionLocked(int monitorId, const std::string& path, uint64_t wallpaperSeq,
+                                                SceneOwnBuild& own);
+    // The same, for a pass to draw with. Where that throws for a screen still in a session other
+    // screens are in, and the device has not failed, this logs why (once per reason) and answers
+    // that session: the screen goes on being drawn with the others' setting values, in step with
+    // them, and reports a frame and no error, though its properties hold values the picture does
+    // not show. `notApplied` is then given what SceneStatus::settingsNotApplied is to say, and is
+    // left alone otherwise.
+    //
+    // The failed build is remembered (SceneSession::Member::kept) and not attempted again by later
+    // passes, which draw with that session at once, until the screen's setting values change, its
+    // wallpaper is set again, m_givenBack moves, or it is left alone in that session -- and for
+    // the last two advanceScenesLocked() asks for the pass itself. A shortage that ends outside the
+    // daemon moves nothing here: the screen then stays as it is until one of those, since nothing
+    // polls for it. Nor is an item changed on disk seen before one of them has it opened again.
+    //
+    // ensureGpu() and this pass's dropStaleSceneSessionLocked() must have run. Caller must hold
+    // m_gpuMutex and not m_stateMutex, and no pointer to a scene session.
+    SceneSession& sceneSessionLocked(int monitorId, const std::string& path, uint64_t wallpaperSeq,
+                                     std::string& notApplied);
+
+    // Why a session's renderer was given back, as logSceneGivenBack() words it.
+    enum class SceneGivenBack {
+        Idle,            // "idle": nothing wanted it for idleReleaseAt()'s wait
+        StillKept,       // "still kept": nothing changes in it, on a watched screen, for Config::stillKeptFor
+        SceneLimit,      // "scene limit": to build another at kMaxSceneSessions
+        Shortage,        // "memory shortage": retryOnShortageLocked()'s relief
+        LastScreenLeft,  // "last screen left"
+        Failed,          // "failed": its draw, its device, or the last screen in it failing
+    };
+    // The one line saying a session's renderer is given back: the screens whose scene it was, why,
+    // how long after its last draw, and the item. Every path that frees a session writes it, once.
+    // Never under m_stateMutex. A line lost to a failed allocation is not written.
+    static void logSceneGivenBack(const SceneSession& session, const std::bitset<kMaxMonitors>& screens, SceneGivenBack why,
+                                  std::chrono::steady_clock::time_point now) noexcept;
+
+    // Takes `monitorId` out of its session, freeing the session when no screen is left in it, which
+    // is logged as given back for `ifLast`. The scene's time is recorded as its sceneLeftAt
+    // (SceneSession::Member::rememberTimeLocked()), so whatever builds a session for it next carries
+    // on. Takes m_stateMutex.
+    void leaveSceneSessionLocked(int monitorId, SceneGivenBack ifLast);
+    // What a screen new to a session starts afresh: who has been served its pictures, and its clean
+    // play. Takes m_stateMutex.
+    void joinedSceneSessionLocked(int monitorId);
+    // Keeps this monitor in its session only if a pass for this wallpaper would draw with it.
+    void dropStaleSceneSessionLocked(int monitorId, std::optional<Drawable> kind, uint64_t wallpaperSeq);
+    // Frees a session only to have its memory back: each screen keeps its picture, and the scene's
+    // time as its sceneLeftAt. Takes m_stateMutex.
+    void releaseSceneSessionLocked(uint64_t sessionId, SceneGivenBack why);
+    // The same for the one longest idle (SceneSession::idleSince) that no pass is owed for; false
+    // when there is none. Caller must hold m_gpuMutex, not m_stateMutex, and no pointer to a scene
+    // session it could be.
+    bool releaseIdleSceneSessionLocked(SceneGivenBack why);
+    // Frees a session whose renderer threw mid-draw or whose device failed, under the session's
+    // blame only when the failure was the item's. The members in `failing` are the caller's to
+    // report. Every other member still holding its wallpaper keeps its picture and the scene's time
+    // as its sceneLeftAt, as after a release -- advanceScenesLocked() posts those that move. After a
+    // GPU fault they lose their frames too, with nothing posted; those are returned. Takes
+    // m_stateMutex.
+    std::bitset<kMaxMonitors> closeFailedSceneSessionLocked(uint64_t sessionId, const RenderFailure& failure,
+                                                            const std::bitset<kMaxMonitors>& failing);
+    // Records `failure` for a screen whose frame the clock could not draw, if it still holds
+    // `wallpaperSeq`, and leaves it owing a render while its retry budget lasts. False when it
+    // holds another wallpaper by now. Caller must hold m_gpuMutex and not m_stateMutex.
+    bool failSceneScreenLocked(int monitorId, uint64_t wallpaperSeq, const RenderFailure& failure, ClockRound& round);
+    // Points the session's blame at its first member, as the video one does.
+    static void blameFirstMember(SceneSession& session) noexcept;
+
+    // Builds what drawSceneLocked() needs for `target` laid out as `drawnWith`, unless the session's
+    // renderer holds it already. A throw is this screen's alone: the renderer draws the others as
+    // before. Caller must hold m_gpuMutex.
+    void prepareSceneViewLocked(SceneSession& session, const OffscreenTarget& target, const Placement& drawnWith);
+    // Draws the scene as it stands at `now` into `target`, for the screen `monitorId`, which must be
+    // in `session`, laid out as `drawnWith`. Does not wait for the GPU. `slot` is what the screen's
+    // frame-rate cap spaces its next frame from. A throw past prepareSceneViewLocked() leaves the
+    // renderer unusable. Caller must hold m_gpuMutex.
+    void drawSceneLocked(SceneSession& session, int monitorId, const OffscreenTarget& target, const Placement& drawnWith,
+                         std::chrono::steady_clock::time_point now, std::chrono::steady_clock::time_point slot);
+    // Tells the session's renderer which views its screens are drawn at, so it keeps what it built
+    // for those and frees the rest. Waits for the GPU when a freed one is still read, so never under
+    // m_stateMutex. A failure is logged and leaves the rest held until the next call.
+    void keepSceneViewsLocked(SceneSession& session) noexcept;
+
+    // advanceVideo() for scenes: runs each session's clock while one of its screens moves, draws each
+    // moving screen whose next frame is due -- when the picture next differs, never sooner than its
+    // frame-rate cap allows after its last -- and frees a session nothing wants once it has been so
+    // for the wait its state calls for. A scene nothing changes in asks for no round at all. A frame
+    // that fails costs its own screen its picture and leaves a render owed, as a video's does.
+    // Appends to `round` what it showed, the monitors owed a session again or, kept in a shared one,
+    // another try at their own (sceneSessionLocked()), and when it next has work. Allocates nothing
+    // while drawing. Caller must hold m_gpuMutex and not m_stateMutex.
+    void advanceScenesLocked(ClockRound& round);
+
     // What a session's monitor lets it do, the reasons its pictures stand still told apart where its
     // sound treats them differently: a render owed redraws the same video and leaves the sound be,
     // and a file whose one picture is on screen plays its sound alone. Stopped is everything else:
@@ -2086,6 +2321,8 @@ private:
 
     // onProcessorDecodingChanged()'s callback.
     ChangeNotice m_processorNotice;
+    // onSceneNoteChanged()'s callback.
+    ChangeNotice m_sceneNoteNotice;
 
     // Starts `path`'s scan for the wallpaper `wallpaperSeq` names on `monitorId`; a scan that cannot be started
     // is recorded as failed. Never under m_stateMutex, which recordScan() takes.

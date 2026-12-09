@@ -11,6 +11,7 @@
 #include <string>
 #include <type_traits>
 
+#include <sys/stat.h>
 #include <sys/types.h>
 
 namespace wallpaperx {
@@ -38,6 +39,8 @@ struct FileIdentity {
 
 // What `path` names now; nothing when it cannot be asked.
 std::optional<FileIdentity> fileIdentityOf(const std::string& path);
+// The same of a file already asked about, for a caller that must ask its open descriptor.
+FileIdentity fileIdentityFrom(const struct stat& st);
 
 // `object[key]` when it is a number T holds exactly: nlohmann's get<T>() would narrow anything else unchecked.
 template <typename T>

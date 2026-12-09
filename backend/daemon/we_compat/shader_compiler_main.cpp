@@ -17,6 +17,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -28,9 +29,14 @@ namespace {
 
 using namespace wallpaperx::we;
 
+// Holds `resource` to `value` at most. A hard limit already below it stays: it cannot be raised, and
+// asking would fail under a daemon started with, say, core dumps forbidden.
 bool limit(int resource, rlim_t value)
 {
-    const rlimit both{value, value};
+    rlimit held{};
+    if (::getrlimit(resource, &held) != 0) return false;
+    const rlim_t most = std::min(held.rlim_max, value);
+    const rlimit both{most, most};
     return ::setrlimit(resource, &both) == 0;
 }
 

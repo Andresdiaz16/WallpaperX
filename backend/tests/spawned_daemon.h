@@ -883,7 +883,7 @@ private:
 // crash to the host's core collector. nullopt, with `why` set, when this run cannot tell: the daemon
 // did not die of SIGSEGV, or core_pattern could not be read. On a host whose core_pattern is a file
 // there is no collector program to reach, so the answer is false, said once on stdout: the core
-// bit would not tell anyway, since the inherited RLIMIT_CORE of 0 alone clears it there.
+// bit would not tell anyway, since the inherited RLIMIT_CORE of 1 byte alone clears it there.
 inline std::optional<bool> stagedCrashReachedCollector(const SpawnedDaemon& daemon, std::string& why) {
     if (daemon.timedOut() || daemon.exitedNormally() || daemon.termSignal() != SIGSEGV) {
         why = "the daemon did not die of the staged SIGSEGV (signal " + std::to_string(daemon.termSignal()) + ")";

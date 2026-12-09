@@ -936,19 +936,35 @@ std::vector<std::string> linesFrom(const std::string& out, size_t from) {
 
 // What marker call `seq` writes, as "<seq> out" and "<seq> err", when the line is whole: its full
 // padding and the tail the daemon ends that line with. Anything else is "partial" or "".
+// GOAL: a marker line cut short or spliced is "partial", so the stall checks grade whole lines.
+// WHY-THIS-SHAPE: the refusal's ending lists the known types and grows with each one added, so
+//       matching its last words (as `endsWith("video or shader)")` did) broke on every new type.
+//       Instead: the stable "unknown wallpaper type "<marker>" (expected " and then, to the end,
+//       only a non-empty list of lowercase words, commas and spaces closed by ")". A bare
+//       endsWith(")") is rejected: a stderr head spliced to a stdout tail ("monitor=0)") would pass.
+// CONTROL: via control_batch.sh 2026-12-09 on NVIDIA, each reverted, each -> "stalled pipe,
+//       serving: once the reader resumes ..." red: backend/daemon/wallpaper_manager.cpp's refusal
+//       ending ")" made ")." ; its "unknown wallpaper type " reworded; its "(expected " reworded;
+//       backend/daemon/log_pump.cpp kMaxLine 1925, cutting the stderr line inside "(expected ...)".
 std::string markerLine(const std::string& line, size_t padding) {
     const size_t at = line.find("logmark-");
     if (at == std::string::npos) return "";
     const size_t seq = std::strtoul(line.c_str() + at + 8, nullptr, 10);
-    const bool whole = line.find(markerType(seq, padding)) != std::string::npos;
+    const std::string marker = markerType(seq, padding);
+    const bool whole = line.find(marker) != std::string::npos;
     const auto endsWith = [&line](const std::string& tail) {
         return line.size() >= tail.size() && line.compare(line.size() - tail.size(), tail.size(), tail) == 0;
     };
     if (whole && line.find("SetWallpaper(type=") != std::string::npos && endsWith("monitor=0)")) {
         return std::to_string(seq) + " out";
     }
-    if (whole && line.find("SetWallpaper rejected") != std::string::npos && endsWith("video or shader)")) {
-        return std::to_string(seq) + " err";
+    const std::string refusal = "unknown wallpaper type \"" + marker + "\" (expected ";
+    if (const size_t found = line.find(refusal);
+        found != std::string::npos && line.find("SetWallpaper rejected") != std::string::npos) {
+        const size_t list = found + refusal.size();
+        const bool closed = line.size() > list + 1 && line.back() == ')' &&
+                            line.find_first_not_of("abcdefghijklmnopqrstuvwxyz, ", list) == line.size() - 1;
+        if (closed) return std::to_string(seq) + " err";
     }
     return "partial";
 }
@@ -2162,14 +2178,18 @@ struct CrashingDaemon {
 
     // GOAL: X.27 -- the staged SIGSEGV is not handed to the host's crash collector: the reaped
     //       daemon's wait status carries no core bit. Graded on every crash this file stages.
-    // WHY-THIS-SHAPE: as daemon_system_test's: on a piped core_pattern only the dumpable flag the
-    //       shim clears keeps the crash from the collector, the inherited core limit does not; on a
-    //       file pattern there is no collector program, so it counts as not reached, said on stdout.
-    //       Called after the sanitizer gate and the "ended" check, before the phase's own timing
-    //       can give up.
-    // CONTROL: via control_batch 2026-10-04, reverted: the suppressCoreDump() call deleted from
-    //       backend/tests/wedge_shim.cpp's fault -> "FAIL: crash, pipe stalled throughout: X.27: ..."
-    //       and "FAIL: crash, pipe resumed during the flush: X.27: ...", one coredumpctl entry each.
+    // WHY-THIS-SHAPE: as daemon_system_test's: the core bit is what the kernel reports of this very
+    //       crash, behind the 1-byte core limit the daemon inherits (H.1) and the dumpable flag the
+    //       shim clears, either of which keeps a piped core_pattern from being run; on a file pattern
+    //       there is no collector program, so it counts as not reached, said on stdout. Called after
+    //       the sanitizer gate and the "ended" check, before the phase's own timing can give up.
+    // CONTROL: NOT re-run since the harness limit became 1 byte (2026-12-08), and not runnable: the
+    //       bit is set only with BOTH the suppressCoreDump() call deleted from backend/tests/
+    //       wedge_shim.cpp's fault and renderer/tests/support/forked_child.h setting a limit other
+    //       than 1, and that run hands real crashes to the host's collector and the user's desktop.
+    //       Last seen red 2026-10-04 with the first break alone, when the limit was 0: "FAIL: crash,
+    //       pipe stalled throughout: X.27: ..." and "FAIL: crash, pipe resumed during the flush:
+    //       X.27: ...", one coredumpctl entry each.
     void checkNotCollected(const std::string& phase) const {
         std::string why;
         const std::optional<bool> collected = wallpaperx::testing::stagedCrashReachedCollector(*daemon, why);

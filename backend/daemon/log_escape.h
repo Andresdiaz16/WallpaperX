@@ -92,6 +92,9 @@ inline bool isDisplayControl(std::uint32_t code) {
     return false;
 }
 
+// Every code point sanitizeForLog() escapes for what it does rather than for the framing.
+inline bool isControl(std::uint32_t code) { return code < 0x20 || code == 0x7F || isDisplayControl(code); }
+
 }  // namespace detail
 
 // Whether the whole input decodes as UTF-8. nlohmann::json::dump() throws on anything else,
@@ -101,6 +104,17 @@ inline bool isValidUtf8(std::string_view text) {
     for (std::size_t i = 0; i < text.size();) {
         const detail::Utf8Scalar scalar = detail::decodeUtf8(text, i);
         if (!scalar.valid) return false;
+        i += scalar.length;
+    }
+    return true;
+}
+
+// Whether sanitizeForLog() would escape nothing in `text` but a quote or a backslash, which JSON
+// carries: text a reply may hold as it was written.
+inline bool showsAsWritten(std::string_view text) {
+    for (std::size_t i = 0; i < text.size();) {
+        const detail::Utf8Scalar scalar = detail::decodeUtf8(text, i);
+        if (!scalar.valid || detail::isControl(scalar.code)) return false;
         i += scalar.length;
     }
     return true;
@@ -150,7 +164,7 @@ inline std::string sanitizeForLog(std::string_view text, std::size_t maxBytes = 
                 case '\r': out += "\\r"; break;
                 case '\t': out += "\\t"; break;
                 default:
-                    if (scalar.code < 0x20 || scalar.code == 0x7F) {
+                    if (detail::isControl(scalar.code)) {
                         // Two hex digits, always -- \x7 and \x07 would otherwise be the
                         // same escape for different bytes.
                         escapeByte(static_cast<unsigned char>(raw));
@@ -162,7 +176,7 @@ inline std::string sanitizeForLog(std::string_view text, std::size_t maxBytes = 
             i += 1;
             continue;
         }
-        if (detail::isDisplayControl(scalar.code)) {
+        if (detail::isControl(scalar.code)) {
             for (std::size_t j = 0; j < scalar.length; ++j) {
                 escapeByte(static_cast<unsigned char>(head[i + j]));
             }

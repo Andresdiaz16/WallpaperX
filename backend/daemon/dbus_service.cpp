@@ -45,7 +45,8 @@ std::string requestRefusal(const std::string& client) {
            " requests waiting to be answered; wait for their replies, then ask again";
 }
 
-// Each value by its D-Bus type -- d, b, or s holding "#rrggbb" or a position mode -- and nothing
+// Each value by its D-Bus type -- d, b, or s holding "#rrggbb", a position mode or, for a scene's own
+// setting, any text -- and nothing
 // converted: an i for a float property is a client that does not know what it is sending. A key given twice is
 // refused, since keeping either would accept a value never checked. Which keys and values are
 // acceptable is the manager's rule.
@@ -65,7 +66,7 @@ WallpaperProperties fromWire(const std::vector<sdbus::DictEntry<std::string, sdb
         } else if (value.containsValueOfType<bool>()) {
             properties.emplace(key, value.get<bool>());
         } else if (value.containsValueOfType<std::string>()) {
-            std::optional<PropertyValue> text = propertyFromText(value.get<std::string>());
+            std::optional<PropertyValue> text = propertyFromText(key, value.get<std::string>());
             if (!text) {
                 throw InvalidRequest("property " + sanitizeForLog(key, 128) +
                                      " is a string but neither a colour \"#rrggbb\" nor a position mode (" +
@@ -106,6 +107,7 @@ DbusService::DbusService(sdbus::IConnection& connection, WallpaperManager& manag
     // Last, so a constructor that throws leaves the writer no pointer to this object.
     m_manager.onConfigWritten([this] { announcePersistenceChanged(); });
     m_manager.onProcessorDecodingChanged([this] { announceProcessorDecodingChanged(); });
+    m_manager.onSceneNoteChanged([this] { announceConfigChanged(); });
 }
 
 void DbusService::watchClientExits() {
@@ -208,6 +210,7 @@ DbusService::~DbusService() {
     // firing before anything else is torn down.
     m_manager.onConfigWritten({});
     m_manager.onProcessorDecodingChanged({});
+    m_manager.onSceneNoteChanged({});
     m_busWatch.reset();
     m_worker.stop();
 }
@@ -354,8 +357,8 @@ void DbusService::registerVTable() {
             // schedule would have to poll. This says "the answer may have changed", once.
             sdbus::registerSignal("ImportModifiersChanged"),
             // No parameters, for the same reason: a consumer reads /config again, and that answer
-            // is the whole of what changed. Sent for a wallpaper set, a screen named and a pause, sound
-            // or frame-rate setting changed.
+            // is the whole of what changed. Sent for a wallpaper set, a screen named, a pause, sound
+            // or frame-rate setting changed, and a scene's settings_not_applied set, reworded or gone.
             sdbus::registerSignal("ConfigChanged"),
             // No parameters: GetStatus's `persistence` may have changed, because a config write
             // returned. Apart from ConfigChanged, which has every consumer read /config again and
@@ -390,13 +393,14 @@ void DbusService::applyImportModifierUpdate(const ImportModifierUpdate& update) 
     }
 }
 
-void DbusService::announceConfigChanged() {
+void DbusService::announceConfigChanged() noexcept {
     try {
         m_object->emitSignal("ConfigChanged").onInterface(kInterface);
     } catch (const std::exception& e) {
         // Not the call's failure: what it changed is recorded. A consumer shows the old answer
         // until the next change or daemon restart.
         std::fprintf(stderr, "wallpaperx-daemon: failed to emit ConfigChanged: %s\n", e.what());
+    } catch (...) {
     }
 }
 
@@ -1013,7 +1017,7 @@ std::string DbusService::getStatus() {
         // Sanitized on the way out, not in storage: the recorded path is what gets opened and
         // must stay byte-exact. JSON escaping is no substitute -- nlohmann escapes below 0x20
         // but not U+202E, the isolates or DEL, so `busctl` could show an admin a path other
-        // than the one on disk. `type` needs none; requestWallpaper allows three literals.
+        // than the one on disk. `type` needs none; requestWallpaper allows four literals.
         //
         // path_literal is the field to act on: the bytes as stored, handed straight back to
         // SetWallpaper. Null rather than absent when they are not valid UTF-8, since an absent
@@ -1081,6 +1085,11 @@ std::string DbusService::getStatus() {
             entry["processor_decoding"] = {{"state", toString(monitor.processorDecoding->state)},
                                            {"reasons", monitor.processorDecoding->reasons}};
         }
+        // A scene's only, once built: what of it is not drawn yet, a sentence of the daemon's own
+        // words and counts, and what in it moves. And settings_not_applied, present only while this
+        // screen's setting values are not the ones its picture shows: why, escaped like last_error,
+        // and beside a frame, which last_error never is.
+        if (monitor.scene) entry["scene"] = toJson(*monitor.scene);
         wallpapers[std::to_string(monitorId)] = std::move(entry);
     }
     status["wallpapers"] = wallpapers;

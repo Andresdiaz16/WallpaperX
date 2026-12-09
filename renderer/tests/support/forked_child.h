@@ -19,6 +19,7 @@
 #include <optional>
 #include <string>
 
+#include <fcntl.h>
 #include <signal.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -63,34 +64,51 @@ inline bool armAgainstParentDeath(pid_t parentBeforeFork) {
     return getppid() == parentBeforeFork;
 }
 
-// Stops a deliberate abort in this child from reaching the host's core collector.
+// Stops a crash in this child from reaching the host's core collector, which on a desktop
+// starts a crash reporter in the user's session.
+//
+// A core limit of exactly 1 byte, never 0: with a piped /proc/sys/kernel/core_pattern the
+// kernel runs the collector at every limit except 1, 0 included, and gives up the dump only
+// at 1 ("RLIMIT_CORE is set to 1, aborting core"). With a file pattern 1 byte stores nothing
+// either. Hard as well as soft, so nothing started from here can raise it.
 //
 // Both mechanisms, because each covers a child the other cannot. execve RESETS
 // PR_SET_DUMPABLE and does NOT reset RLIMIT_CORE, so a child that goes on to exec is
-// covered by the rlimit alone. And the rlimit alone is not enough for a child that aborts
-// where it stands: measured on a host whose /proc/sys/kernel/core_pattern pipes to
-// systemd-coredump, it stores no core but the kernel still invokes the pipe handler, so
-// every abort lands in the journal and raises a desktop crash notification (818 -> 823
-// entries for one run), where dumpable 0 leaves it at 813 -> 813.
+// covered by the limit alone; a child that crashes where it stands is covered by either.
 //
-// It suppresses the dump only: the child still raises SIGABRT, waitpid still reports
-// WIFSIGNALED with WTERMSIG == SIGABRT, and a stderr redirected before this call still
-// reaches the parent's pipe.
+// False when the limit could not be made 1, which is the case of an inherited hard limit
+// of 0: it cannot be raised. The process is non-dumpable all the same, so a caller that
+// crashes where it stands may ignore the answer; one that execs may not (execChildOrDie).
+//
+// It suppresses the dump only: the child still raises its signal, waitpid still reports
+// WIFSIGNALED with it, and a stderr redirected before this call still reaches the parent.
 //
 // Every test process that crashes on purpose calls this first, not only forked children: the
 // daemon the wedge shim faults (backend/tests/wedge_shim.cpp) and the app's namespace children
-// (app/tests/wpx_fixtures.h) were exec'd, so only a call made after their exec counts.
-// Async-signal-safe: two system calls.
-inline void suppressCoreDump() {
-    const rlimit noCore{0, 0};
-    setrlimit(RLIMIT_CORE, &noCore);
+// (app/tests/wpx_fixtures.h) were exec'd, so only a call made after their exec makes them
+// non-dumpable. Async-signal-safe: two system calls.
+inline bool suppressCoreDump() {
+    const rlimit oneByte{1, 1};
+    const bool limited = setrlimit(RLIMIT_CORE, &oneByte) == 0;
     prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+    return limited;
+}
+
+// coreGoesToAProgram() for the window between fork() and exec(): system calls only. True when
+// the pattern cannot be read, so that not knowing counts as a collector being there.
+inline bool coreMayGoToAProgram() {
+    const int fd = open("/proc/sys/kernel/core_pattern", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return true;
+    char first = '|';
+    const ssize_t got = read(fd, &first, 1);
+    close(fd);
+    return got != 1 || first == '|';
 }
 
 // Whether this host's kernel hands a core to a program (core_pattern starts with '|') rather than
 // writing a file; nullopt when /proc/sys/kernel/core_pattern cannot be read. Only on a pipe does
-// WCOREDUMP tell a non-dumpable crash from a dumpable one: with a file pattern, an inherited
-// RLIMIT_CORE of 0 alone already stops the dump, so the bit is clear either way.
+// WCOREDUMP say whether a crash was handed over: with a file pattern, the inherited RLIMIT_CORE
+// of 1 byte alone already stops the dump, so the bit is clear either way.
 inline std::optional<bool> coreGoesToAProgram() {
     std::ifstream pattern("/proc/sys/kernel/core_pattern");
     std::string text;
@@ -113,6 +131,7 @@ inline std::optional<bool> coreGoesToAProgram() {
 // 123, not 124: renderer/tests/device_affinity_probe.cpp already spends 124 on a meaning of
 // its own, and one number with two meanings across the two harnesses is how a grading site
 // comes to name the wrong cause. 122 sits below it for the same reason.
+constexpr int kChildCoreLimitFailedExit = 121;
 constexpr int kChildRlimitFailedExit = 122;
 constexpr int kChildChdirFailedExit = 123;
 constexpr int kChildArmFailedExit = 125;
@@ -125,6 +144,10 @@ constexpr int kChildExecFailedExit = 127;
 // that know nothing of a daemon or a bus, and a sentence naming either could not live here.
 inline const char* forkPreambleFault(int exitCode) {
     switch (exitCode) {
+        case kChildCoreLimitFailedExit:
+            return "the forked child could not set its core limit to 1 byte (the inherited hard limit is 0) on a host "
+                   "whose core_pattern runs a program, so it ran nothing: a crash in it would reach the host's crash "
+                   "collector";
         case kChildRlimitFailedExit:
             return "the forked child could not apply the resource limit it was given (setrlimit failed)";
         case kChildChdirFailedExit:
@@ -144,13 +167,16 @@ inline const char* forkPreambleFault(int exitCode) {
 // Arms the child and execs `binary`, or exits with a code no real outcome uses.
 //
 // The suppression is here rather than at each fork site, so no site can forget it: every
-// process this harness execs is one it kills, or breaks on purpose in a control run, and
-// those cores are the host's journal noise rather than evidence. Only the rlimit half
-// survives into the exec'd program, which is why suppressCoreDump() sets both.
+// process this harness execs is one it kills, or breaks on purpose in a control run, and a
+// crash handed to the host's collector reaches the user's desktop. Only the limit survives
+// into the exec'd program, so where it could not be set to 1 and a collector program may be
+// there, nothing is exec'd: the run reports a harness fault instead of starting a process
+// whose crash it cannot contain. With a file pattern the inherited 0 stores nothing and
+// runs nothing, so the exec goes ahead.
 [[noreturn]] inline void execChildOrDie(pid_t parentBeforeFork, const char* binary, char* const argv[],
                                         char* const envp[]) {
     if (!armAgainstParentDeath(parentBeforeFork)) _exit(kChildArmFailedExit);
-    suppressCoreDump();
+    if (!suppressCoreDump() && coreMayGoToAProgram()) _exit(kChildCoreLimitFailedExit);
     if (envp != nullptr) {
         execve(binary, argv, envp);
     } else {

@@ -4,6 +4,7 @@
 
 #include "daemon/log_escape.h"
 #include "plain_path.h"
+#include "resource_shortage.h"
 #include "system_error.h"
 #include "wallpaper_manifest.h"
 
@@ -32,6 +33,13 @@ std::unexpected<Failure> refused(std::string_view name, std::string_view why)
     return std::unexpected(Failure{Failure::Kind::Refused, std::format("{} {}", shown(name), why)});
 }
 
+// Thrown, not returned: a Failure is the item's to answer for, and is kept as one by every reader.
+[[noreturn]] void throwShortage(std::string_view name, std::string_view done, int error)
+{
+    throw ResourceExhausted(
+        std::format("{} cannot be {} in the built-in assets: {}.", shown(name), done, resourceShortageReason(error)));
+}
+
 } // namespace
 
 std::expected<UniqueFd, Failure> SceneFiles::openAsset(const std::string& name) const
@@ -49,6 +57,7 @@ std::expected<UniqueFd, Failure> SceneFiles::openAsset(const std::string& name) 
     case manifest::OpenRefusal::Kind::Unopenable:
         break;
     }
+    if (isResourceShortage(fd.error().error)) throwShortage(name, "opened", fd.error().error);
     return refused(name, std::format("cannot be opened in the built-in assets ({}).", manifest::systemError(fd.error().error)));
 }
 
@@ -75,6 +84,7 @@ std::expected<SceneFiles::File, Failure> SceneFiles::read(std::string_view name,
     if (!fd) return std::unexpected(std::move(fd.error()));
     auto bytes = manifest::readToEnd(fd->get(), limit);
     if (!bytes) {
+        if (isResourceShortage(bytes.error())) throwShortage(name, "read", bytes.error());
         return refused(name, bytes.error() == EFBIG
                                  ? std::format("is larger than the {} bytes allowed for it.", limit)
                                  : std::format("cannot be read in the built-in assets ({}).",

@@ -4,6 +4,7 @@
 
 #include "byte_cursor.h"
 #include "plain_path.h"
+#include "resource_shortage.h"
 #include "system_error.h"
 
 #include <sys/stat.h>
@@ -37,6 +38,9 @@ std::expected<std::string, std::string> readAt(int fd, std::uint64_t offset, std
         if (got < 0) {
             const int error = errno;
             if (error == EINTR) continue;
+            if (isResourceShortage(error)) {
+                throw ResourceExhausted(std::format("The package could not be read: {}.", resourceShortageReason(error)));
+            }
             return refuse(std::format("could not be read ({}).", manifest::systemError(error)));
         }
         if (got == 0) return refuse("ended early: the file is shorter than when it was opened.");

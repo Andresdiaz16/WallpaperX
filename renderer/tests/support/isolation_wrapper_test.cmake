@@ -344,9 +344,10 @@ endif()
 #       the host's crash collector.
 # WHY-THIS-SHAPE: the probe reads the kernel's flag back after the call and prints it; 139 above is
 #       the same whether or not a core was taken, and no shell or cmake call here exposes the core bit.
-# CONTROL: via control_batch 2026-10-04, reverted: wrapper_probe.cpp's suppressCoreDump() replaced
-#       by RLIMIT_CORE 1 (dumpable, but the kernel skips a piped collector at exactly 1, so the
-#       control itself added no entry) -> "FAIL: the crashing probe was still dumpable as it raised SIGSEGV".
+# CONTROL: test-side, by hand 2026-12-08, put back: the prctl(PR_SET_DUMPABLE, 0) line removed from
+#       suppressCoreDump() in renderer/tests/support/forked_child.h, which leaves the probe dumpable
+#       under its 1-byte core limit (the kernel skips a piped collector at exactly 1, so the control
+#       itself added no entry) -> "FAIL: the crashing probe was still dumpable as it raised SIGSEGV".
 if(NOT o MATCHES "probe dumpable 0")
     fail("the crashing probe was still dumpable as it raised SIGSEGV, so the run reaches the crash collector (said: ${o})")
 endif()

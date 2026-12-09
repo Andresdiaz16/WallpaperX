@@ -69,6 +69,10 @@ std::string replaceRecordFile(const std::filesystem::path& file, const std::stri
 std::optional<FileIdentity> fileIdentityOf(const std::string& path) {
     struct stat st {};
     if (::stat(path.c_str(), &st) != 0) return std::nullopt;
+    return fileIdentityFrom(st);
+}
+
+FileIdentity fileIdentityFrom(const struct stat& st) {
     return FileIdentity{static_cast<uint64_t>(st.st_dev), static_cast<uint64_t>(st.st_ino),
                         static_cast<int64_t>(st.st_size),
                         static_cast<int64_t>(st.st_mtim.tv_sec) * 1'000'000'000 + st.st_mtim.tv_nsec};

@@ -43,6 +43,9 @@ public:
     const Package& package() const { return m_package; }
     bool hasAssets() const { return bool(m_assets); }
 
+    // Both throw ResourceExhausted (resource_shortage.h) when the process or the system is out of
+    // descriptors or memory: that says nothing about the file, so it is never a Failure.
+    //
     // Where `name` would be read from, without reading it.
     std::expected<Origin, Failure> locate(std::string_view name) const;
     // `name`'s bytes, refused past `limit`. Safe to call from several threads at once.

@@ -21,6 +21,14 @@ constexpr const char* kPaused = "paused";
 constexpr std::string_view kAppliedKeys[] = {kSpeed, kMute, kVolume, kPaused, kPositionKey, kPositionZoomKey,
                                              kPositionXKey, kPositionYKey};
 
+std::size_t textBytes(const WallpaperProperties& properties) {
+    std::size_t bytes = 0;
+    for (const auto& [key, value] : properties) {
+        if (const auto* text = std::get_if<std::string>(&value)) bytes += text->size();
+    }
+    return bytes;
+}
+
 std::string propertyError(const std::string& key, const PropertyValue& value) {
     if (!isPropertyKey(key)) {
         return "property name " + sanitizeForLog(key, 128) + " must be 1 to " + std::to_string(kMaxPropertyKeyBytes) +
@@ -32,7 +40,19 @@ std::string propertyError(const std::string& key, const PropertyValue& value) {
     if (key == kPositionKey) {
         return mode ? std::string() : "property position must be " + positionModesText("or");
     }
-    if (mode) return "property " + key + " is a string but not a colour \"#rrggbb\"";
+    const auto* text = std::get_if<std::string>(&value);
+    if (mode || (text != nullptr && !isSceneSettingKey(key))) {
+        return "property " + key + " is a string but not a colour \"#rrggbb\"";
+    }
+    if (text != nullptr) {
+        if (text->size() > kMaxPropertyTextBytes) {
+            return "property " + key + " is text longer than " + std::to_string(kMaxPropertyTextBytes) + " bytes";
+        }
+        if (!showsAsWritten(*text)) {
+            return "property " + key + " is text that is not valid UTF-8 or holds a control character";
+        }
+        return {};
+    }
     if (key == kPositionZoomKey && (number == nullptr || !positionZoomAllowed(*number))) {
         return "property position.zoom must be a number from " + std::format("{} to {}", kMinPositionZoom, kMaxPositionZoom);
     }
@@ -54,6 +74,7 @@ std::string propertyError(const std::string& key, const PropertyValue& value) {
 nlohmann::json toJson(const PropertyValue& value) {
     if (const auto* colour = std::get_if<Colour>(&value)) return toString(*colour);
     if (const auto* mode = std::get_if<PositionMode>(&value)) return toString(*mode);
+    if (const auto* text = std::get_if<std::string>(&value)) return *text;
     if (const auto* flag = std::get_if<bool>(&value)) return *flag;
     return std::get<double>(value);
 }
@@ -66,6 +87,15 @@ std::optional<PropertyValue> propertyFromText(std::string_view text) {
     return std::nullopt;
 }
 
+bool isSceneSettingKey(std::string_view key) {
+    return key.size() > kSceneSettingPrefix.size() && key.starts_with(kSceneSettingPrefix);
+}
+
+std::optional<PropertyValue> propertyFromText(std::string_view key, std::string_view text) {
+    if (!isSceneSettingKey(key)) return propertyFromText(text);
+    return std::string(text);
+}
+
 std::string propertiesError(const WallpaperProperties& properties) {
     if (properties.size() > kMaxProperties) {
         return "at most " + std::to_string(kMaxProperties) + " properties, got " + std::to_string(properties.size());
@@ -73,12 +103,16 @@ std::string propertiesError(const WallpaperProperties& properties) {
     for (const auto& [key, value] : properties) {
         if (std::string why = propertyError(key, value); !why.empty()) return why;
     }
+    if (textBytes(properties) > kMaxPropertyTextTotalBytes) {
+        return "at most " + std::to_string(kMaxPropertyTextTotalBytes) + " bytes of text across a wallpaper's properties";
+    }
     return {};
 }
 
 WallpaperProperties usableProperties(const WallpaperProperties& properties, int& dropped, int& clampedVolumes,
                                      int& snappedSpeeds) {
     WallpaperProperties usable;
+    std::size_t textKept = 0;
     const auto consider = [&](const std::string& key, const PropertyValue& read) {
         PropertyValue value = read;
         double* volume = key == kVolume ? std::get_if<double>(&value) : nullptr;
@@ -88,7 +122,10 @@ WallpaperProperties usableProperties(const WallpaperProperties& properties, int&
         const bool snapped = speed != nullptr && std::isfinite(*speed) && *speed > 0 &&
                              !std::ranges::contains(kPlaybackSpeeds, *speed);
         if (snapped) *speed = nearestPlaybackSpeed(*speed);
-        if (usable.size() < kMaxProperties && propertyError(key, value).empty()) {
+        const std::string* text = std::get_if<std::string>(&value);
+        const bool textFits = text == nullptr || textKept + text->size() <= kMaxPropertyTextTotalBytes;
+        if (usable.size() < kMaxProperties && textFits && propertyError(key, value).empty()) {
+            if (text != nullptr) textKept += text->size();
             usable.emplace(key, std::move(value));
             if (clamped) ++clampedVolumes;
             if (snapped) ++snappedSpeeds;
@@ -212,7 +249,7 @@ WallpaperProperties propertiesFromJson(const std::string& text, int& dropped) {
             properties.emplace(key, value.get<double>());
         } else if (value.is_boolean()) {
             properties.emplace(key, value.get<bool>());
-        } else if (const auto text = value.is_string() ? propertyFromText(value.get<std::string>()) : std::nullopt) {
+        } else if (const auto text = value.is_string() ? propertyFromText(key, value.get<std::string>()) : std::nullopt) {
             properties.emplace(key, *text);
         } else {
             ++dropped;

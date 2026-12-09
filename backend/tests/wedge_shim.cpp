@@ -211,8 +211,9 @@ extern "C" int avcodec_send_packet(AVCodecContext* context, const AVPacket* pack
         // A store to a page mapped PROT_NONE, not raise(): a fault the thread took, which is the
         // case the daemon's handler is written for.
         void* page = ::mmap(nullptr, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        // Here, not in the harness: execve made the daemon dumpable again, and a dumpable crash
-        // reaches a piped core collector even at RLIMIT_CORE 0 (X.27).
+        // Here as well as in the harness: execve made the daemon dumpable again, so only the
+        // 1-byte core limit it inherited stands between this fault and a piped core collector
+        // (X.27). This makes it non-dumpable too.
         wallpaperx::testing::suppressCoreDump();
         if (page != MAP_FAILED) *static_cast<volatile char*>(page) = 1;
     }

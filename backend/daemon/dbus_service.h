@@ -54,8 +54,8 @@ private:
 
     // Emits ConfigChanged: what the config server answers, or a setting GetStatus reports, may have
     // changed, so consumers read it again. Not at startup: the config server answers before the name is claimed, so the name's
-    // arrival is that notice.
-    void announceConfigChanged();
+    // arrival is that notice. Also on the render thread, for a scene's settings_not_applied.
+    void announceConfigChanged() noexcept;
 
     // Emits PersistenceChanged. On the config writer's thread; emitting is thread-safe in sdbus-c++.
     void announcePersistenceChanged() noexcept;

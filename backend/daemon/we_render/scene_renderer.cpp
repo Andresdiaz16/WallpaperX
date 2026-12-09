@@ -473,10 +473,7 @@ struct SceneRenderer::Draw {
 };
 
 struct SceneRenderer::Framing {
-    std::uint32_t width = 0;
-    std::uint32_t height = 0;
-    Placement placement;
-    std::optional<Region> region;
+    View view;
     // kUniformSlots frames' worth, each frame written to the place after the one before's.
     AllocatedBuffer uniforms;
     // The place the latest frame was written to, and the batch that last read each place.
@@ -1346,34 +1343,66 @@ void SceneRenderer::place(const Placement& placement)
     m_placement = placement;
 }
 
-std::uint64_t SceneRenderer::frameCopyBytes(std::uint32_t width, std::uint32_t height) const
+SceneRenderer::View SceneRenderer::viewFor(std::uint32_t width, std::uint32_t height, const Placement& placement) const
 {
-    if (!m_readsFrame) return 0;
-    const auto region = placedRegion(m_placement, m_canvasWidth, m_canvasHeight, width, height);
-    if (!region) return 0;
-    return std::uint64_t(region->target.x1 - region->target.x0) * std::uint64_t(region->target.y1 - region->target.y0) * 4;
+    View view{width, height};
+    if (!m_readsFrame) return view;
+    if (const auto region = placedRegion(placement, m_canvasWidth, m_canvasHeight, width, height)) {
+        view.copyWidth = std::uint32_t(region->target.x1 - region->target.x0);
+        view.copyHeight = std::uint32_t(region->target.y1 - region->target.y0);
+    }
+    return view;
 }
 
-SceneRenderer::Framing& SceneRenderer::framingFor(const OffscreenTarget& target)
+std::uint64_t SceneRenderer::frameCopyBytes(std::uint32_t width, std::uint32_t height) const
 {
-    for (auto& framing : m_framings) {
-        if (framing->width == target.width && framing->height == target.height && framing->placement == m_placement) {
-            return *framing;
+    const View view = viewFor(width, height, m_placement);
+    return std::uint64_t(view.copyWidth) * view.copyHeight * 4;
+}
+
+bool SceneRenderer::kept(const Framing& framing) const { return std::ranges::contains(m_kept, framing.view); }
+
+void SceneRenderer::prepare(std::uint32_t width, std::uint32_t height)
+{
+    m_device.assertGpuThread("SceneRenderer::prepare");
+    framingFor(viewFor(width, height, m_placement));
+}
+
+void SceneRenderer::keep(std::span<const View> views)
+{
+    m_device.assertGpuThread("SceneRenderer::keep");
+    if (views.size() > kMaxViews) throw std::invalid_argument("SceneRenderer: more views than it keeps at once");
+    m_kept.assign(views.begin(), views.end());
+    // Waited for first, so a failed wait frees nothing the GPU may still read.
+    for (const auto& framing : m_framings) {
+        if (kept(*framing)) continue;
+        for (const Device::SubmitTicket use : framing->slotUse) {
+            if (!m_device.hasCompleted(use)) m_device.wait(use);
         }
     }
-    // Any other the GPU has finished with goes; one a pending batch still reads stays until it has.
+    std::erase_if(m_framings, [&](std::unique_ptr<Framing>& framing) {
+        if (kept(*framing)) return false;
+        releaseFraming(*framing);
+        return true;
+    });
+}
+
+SceneRenderer::Framing& SceneRenderer::framingFor(const View& view)
+{
+    for (auto& framing : m_framings) {
+        if (framing->view == view) return *framing;
+    }
+    // Any other not kept that the GPU has finished with goes; one a pending batch still reads stays
+    // until it has.
     std::erase_if(m_framings, [&](std::unique_ptr<Framing>& framing) {
         const auto done = [&](Device::SubmitTicket use) { return m_device.hasCompleted(use); };
-        if (!std::ranges::all_of(framing->slotUse, done)) return false;
+        if (kept(*framing) || !std::ranges::all_of(framing->slotUse, done)) return false;
         releaseFraming(*framing);
         return true;
     });
 
     auto framing = std::make_unique<Framing>();
-    framing->width = target.width;
-    framing->height = target.height;
-    framing->placement = m_placement;
-    framing->region = placedRegion(m_placement, m_canvasWidth, m_canvasHeight, target.width, target.height);
+    framing->view = view;
     struct Partial {
         SceneRenderer& r;
         std::unique_ptr<Framing>& framing;
@@ -1390,12 +1419,11 @@ SceneRenderer::Framing& SceneRenderer::framingFor(const OffscreenTarget& target)
             m_device.memory().createBuffer(bytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, HostAccess::Write, "scene-uniforms");
         std::memset(framing->uniforms.mapped, 0, bytes);
     }
-    if (m_readsFrame && framing->region) {
-        const Crop& to = framing->region->target;
+    if (view.copyWidth != 0 && view.copyHeight != 0) {
         VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         info.imageType = VK_IMAGE_TYPE_2D;
         info.format = OffscreenTargetManager::kFormat;
-        info.extent = {std::uint32_t(to.x1 - to.x0), std::uint32_t(to.y1 - to.y0), 1};
+        info.extent = {view.copyWidth, view.copyHeight, 1};
         info.mipLevels = 1;
         info.arrayLayers = 1;
         info.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -1600,15 +1628,15 @@ void SceneRenderer::pose()
 }
 
 // One frame's uniforms into `blocks`, for the draws pose() left shown.
-void SceneRenderer::fillUniforms(Framing& framing, std::uint8_t* blocks) const
+void SceneRenderer::fillUniforms(const Region* region, const OffscreenTarget& target, std::uint8_t* blocks) const
 {
     const Moment at = now();
     // The canvas, y up from its bottom, onto the region's pixels: the viewport, so x -1..1 is the
     // region's left to right and y -1..1 its top to bottom, as Vulkan's clip space runs.
     // Depth is flattened to 0.5, so the projection has no inverse.
     Transform projection;
-    if (framing.region) {
-        const Area& exact = framing.region->exact;
+    if (region != nullptr) {
+        const Area& exact = region->exact;
         const double left = exact.x0;
         const double right = exact.x1;
         const double top = m_canvasHeight - exact.y0;
@@ -1616,8 +1644,8 @@ void SceneRenderer::fillUniforms(Framing& framing, std::uint8_t* blocks) const
         projection = translation(-(right + left) / (right - left), (top + bottom) / (top - bottom), 0.5) *
                      scaling(2 / (right - left), -2 / (top - bottom), 0);
     }
-    const double screenWidth = framing.region ? framing.region->target.x1 - framing.region->target.x0 : framing.width;
-    const double screenHeight = framing.region ? framing.region->target.y1 - framing.region->target.y0 : framing.height;
+    const double screenWidth = region != nullptr ? region->target.x1 - region->target.x0 : target.width;
+    const double screenHeight = region != nullptr ? region->target.y1 - region->target.y0 : target.height;
 
     for (const Draw& draw : m_draws) {
         const Node& node = m_nodes[draw.node];
@@ -1745,7 +1773,9 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
     if (!m_inSubmit) throw std::logic_error("SceneRenderer: a scene is recorded only through submit()");
     // Before anything is released or built: the first recording's framing has no ticket yet to keep it.
     if (m_recording != nullptr) throw std::logic_error("SceneRenderer: a scene is recorded once in each submit()");
-    Framing& framing = framingFor(target);
+    // Where the canvas lies is this frame's own; what the framing holds does not depend on it.
+    const std::optional<Region> region = placedRegion(m_placement, m_canvasWidth, m_canvasHeight, target.width, target.height);
+    Framing& framing = framingFor(viewFor(target.width, target.height, m_placement));
     // Its place written longest ago is written next. The GPU has all but always finished with it; one
     // that far behind is waited for rather than given a frame over values it is still reading.
     if (const Device::SubmitTicket oldest = framing.slotUse[framing.nextSlot()]; !m_device.hasCompleted(oldest)) {
@@ -1756,13 +1786,13 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
     pose();
     const VkDeviceSize frameOffset = framing.slot * m_frameUniformBytes;
     if (!m_draws.empty()) {
-        fillUniforms(framing, static_cast<std::uint8_t*>(framing.uniforms.mapped) + frameOffset);
+        fillUniforms(region ? &*region : nullptr, target, static_cast<std::uint8_t*>(framing.uniforms.mapped) + frameOffset);
         m_device.memory().flushForHostWrite(framing.uniforms);
     }
 
     // Each pass but the last ends where a layer that is shown reads the frame drawn so far.
     std::size_t splitsLeft = 0;
-    if (framing.region) {
+    if (region) {
         for (const Draw& draw : m_draws) splitsLeft += draw.readsFrame && m_nodes[draw.node].shown;
     }
     const VkClearValue black{{{0.0f, 0.0f, 0.0f, 1.0f}}};
@@ -1774,8 +1804,8 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
         info.clearValueCount = first ? 1 : 0;
         info.pClearValues = &black;
         vkCmdBeginRenderPass(cmd, &info, VK_SUBPASS_CONTENTS_INLINE);
-        if (!framing.region) return;
-        const Crop& to = framing.region->target;
+        if (!region) return;
+        const Crop& to = region->target;
         const VkViewport viewport{float(to.x0), float(to.y0), float(to.x1 - to.x0), float(to.y1 - to.y0), 0.0f, 1.0f};
         const VkRect2D scissor{{to.x0, to.y0}, {std::uint32_t(to.x1 - to.x0), std::uint32_t(to.y1 - to.y0)}};
         vkCmdSetViewport(cmd, 0, 1, &viewport);
@@ -1783,9 +1813,9 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
     };
 
     begin(true, splitsLeft == 0);
-    if (framing.region) {
+    if (region) {
         // The canvas in its clear colour; outside it, black, as every position mode leaves it.
-        const Crop& to = framing.region->target;
+        const Crop& to = region->target;
         const Vec3 color = m_clearColor ? valueAt(*m_clearColor, now()) : Vec3{0, 0, 0};
         VkClearAttachment clear{};
         clear.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -1800,7 +1830,7 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
             if (draw.readsFrame) {
                 --splitsLeft;
                 vkCmdEndRenderPass(cmd);
-                const Crop& from = framing.region->target;
+                const Crop& from = region->target;
                 const std::array<VkImageMemoryBarrier, 2> before{
                     imageLayoutBarrier(target.image.image, kAttachment, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT),

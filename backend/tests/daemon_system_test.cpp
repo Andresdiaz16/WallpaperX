@@ -288,18 +288,18 @@ bool reportedStartupFault(const SpawnedDaemon& daemon, const char* phase) {
     return true;
 }
 
-// The soft RLIMIT_CORE a running process has, as /proc spells it ("0", "unlimited"), or
-// empty when the file could not be read.
-std::string softCoreLimit(pid_t pid) {
+// The RLIMIT_CORE a running process has, soft then hard as /proc spells them ("1 1",
+// "0 unlimited"), or empty when the file could not be read.
+std::string coreLimits(pid_t pid) {
     std::ifstream limits("/proc/" + std::to_string(static_cast<int>(pid)) + "/limits");
     constexpr const char* kRow = "Max core file size";
     std::string line;
     while (std::getline(limits, line)) {
         if (line.rfind(kRow, 0) != 0) continue;
         std::istringstream rest(line.substr(std::strlen(kRow)));
-        std::string soft;
-        rest >> soft;
-        return soft;
+        std::string soft, hard;
+        rest >> soft >> hard;
+        return soft + " " + hard;
     }
     return "";
 }
@@ -658,6 +658,67 @@ wallpaperx::testing::SelfExecResult runPixelReader(const wallpaperx::testing::Fr
     }
     for (const int copy : lent) ::close(copy);
     return result;
+}
+
+// GOAL: H.2 -- where the core limit cannot be made 1 byte (an inherited hard limit of 0) on a host
+//       whose core_pattern runs a program, this harness execs nothing and says why, rather than
+//       starting a process whose crash would reach the host's collector.
+// WHY-THIS-SHAPE: a forked child lowers its own hard limit to 0 and its child goes through
+//       execChildOrDie() to /bin/true, which crashes nothing and exits 0 if it is ever run; the exit
+//       status says which happened. Lowering this process's limit instead could not be undone for
+//       the phases after it. On a host whose core_pattern writes a file the exec is meant to go
+//       ahead; that branch is printed and not asserted, since no host here can show it red.
+// CONTROL: test-side, by hand 2026-12-08, put back: execChildOrDie()'s refusal in
+//       renderer/tests/support/forked_child.h made `suppressCoreDump(); if (false) _exit(...)` ->
+//       "FAIL: a child whose core limit cannot be made 1 byte is not exec'd on a host with a crash
+//       collector, and the harness names the core limit as the reason", "H.2: the child exited 0";
+//       121 and green with it back.
+void checkCoreLimitRefusal(const Check& check) {
+    const pid_t outer = fork();
+    if (outer < 0) {
+        notVerified("H.2 (no exec at a core limit of 0)", "fork failed");
+        return;
+    }
+    if (outer == 0) {
+        // System calls only: this process has other threads.
+        const rlimit none{0, 0};
+        if (setrlimit(RLIMIT_CORE, &none) != 0) _exit(90);
+        const pid_t parent = getpid();
+        const pid_t inner = fork();
+        if (inner < 0) _exit(91);
+        if (inner == 0) {
+            char name[] = "true";
+            char* argv[] = {name, nullptr};
+            wallpaperx::testing::execChildOrDie(parent, "/bin/true", argv, nullptr);
+        }
+        int status = 0;
+        while (waitpid(inner, &status, 0) < 0 && errno == EINTR) {
+        }
+        _exit(WIFEXITED(status) ? WEXITSTATUS(status) : 92);
+    }
+    int status = 0;
+    while (waitpid(outer, &status, 0) < 0 && errno == EINTR) {
+    }
+    const int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    const std::optional<bool> piped = wallpaperx::testing::coreGoesToAProgram();
+    if (code == 90 || code == 91 || code == 92 || code == -1 || !piped) {
+        notVerified("H.2 (no exec at a core limit of 0)",
+                    !piped ? std::string("/proc/sys/kernel/core_pattern could not be read")
+                           : "the staging child could not lower its limit, fork, or wait (status " +
+                                 std::to_string(code) + ")");
+        return;
+    }
+    if (!*piped) {
+        std::printf("H.2: this host's core_pattern writes a file, so the exec goes ahead at a limit of 0 (the child "
+                    "exited %d); not graded\n", code);
+        return;
+    }
+    const char* fault = wallpaperx::testing::forkPreambleFault(code);
+    check(code == wallpaperx::testing::kChildCoreLimitFailedExit && fault != nullptr &&
+              std::string(fault).find("core limit") != std::string::npos,
+          "a child whose core limit cannot be made 1 byte is not exec'd on a host with a crash collector, and the "
+          "harness names the core limit as the reason");
+    std::fprintf(stderr, "  H.2: the child exited %d\n", code);
 }
 
 // ---------------------------------------------------------------------------- //
@@ -3144,14 +3205,18 @@ void checkTheRestoredVideoIsPostedAfterTheRecordOpens(const std::string& validat
     }
     // GOAL: X.27 -- the staged SIGSEGV is not handed to the host's crash collector (which on a
     //       desktop also raises a crash dialog): the daemon dies with the wait status's core bit clear.
-    // WHY-THIS-SHAPE: the core bit, not the core limit: a piped core_pattern calls the collector even
-    //       at RLIMIT_CORE 0. A file pattern has no collector, so that branch answers "not reached"
-    //       on stdout and cannot go red by design.
-    // CONTROL: via control_batch 2026-10-04, reverted: suppressCoreDump() deleted from
-    //       backend/tests/wedge_shim.cpp's fault -> "FAIL: X.27: the daemon's staged SIGSEGV is not
-    //       handed to the core collector", one new coredumpctl entry. Test-side: coreGoesToAProgram()
-    //       (renderer/tests/support/forked_child.h) returning false -> the stdout line "X.27: this
-    //       host's core_pattern writes a file ..." and Passed (seen in crash_log_flush, same helper).
+    // WHY-THIS-SHAPE: the core bit is what the kernel reports of this very crash. It is a second line
+    //       behind H.1's limit check (primaryDaemon), not a replacement for it: the daemon inherits a
+    //       1-byte core limit, at which a piped core_pattern is not run, and the shim also makes it
+    //       non-dumpable. A file pattern has no collector, so that branch answers "not reached" on
+    //       stdout and cannot go red by design.
+    // CONTROL: NOT re-run since the harness limit became 1 byte (2026-12-08), and not runnable: the
+    //       bit is set only when BOTH suppressCoreDump() is deleted from backend/tests/wedge_shim.cpp's
+    //       fault AND renderer/tests/support/forked_child.h sets a limit other than 1, and that run
+    //       hands a real crash to the host's collector and the user's desktop. Last seen red
+    //       2026-10-04 with the first break alone, when the limit was 0 (one new coredumpctl entry).
+    //       Test-side: coreGoesToAProgram() returning false -> the stdout line "X.27: this host's
+    //       core_pattern writes a file ..." and Passed (seen in crash_log_flush, same helper).
     {
         std::string why;
         const std::optional<bool> collected = wallpaperx::testing::stagedCrashReachedCollector(daemon, why);
@@ -7122,31 +7187,32 @@ int main(int argc, char** argv) {
         }
 
         if (cameUp) {
-            // GOAL: a process this harness execs inherits RLIMIT_CORE=0, so a daemon that
-            //       dies on SIGABRT -- which is what a control run makes it do, repeatedly
-            //       -- writes no core and does not feed the host's core collector.
+            // GOAL: H.1 -- a process this harness execs cannot hand a crash to the host's
+            //       collector: its core limit is exactly 1 byte, soft and hard. At 0 a piped
+            //       core_pattern still runs the collector, and with it the desktop's crash
+            //       reporter; a soft 1 under a higher hard limit could be raised again.
             // WHY-THIS-SHAPE: read out of the DAEMON's /proc, not asserted in this process.
-            //       The property is inheritance across execve, and the two mechanisms
-            //       suppressCoreDump() sets behave oppositely there: execve resets
-            //       PR_SET_DUMPABLE and leaves RLIMIT_CORE alone. A check on the forking
-            //       process's own limit -- the obvious cheaper version -- would stay green
-            //       with the only half that survives the exec removed.
-            // CONTROL: two, reverted. The setrlimit deleted from suppressCoreDump() -> one
-            //       FAIL, "the daemon inherits a core limit of 0 from the harness that
-            //       spawned it", printing "its /proc reports 'unlimited'". And the pid
-            //       replaced by -1, so no /proc entry exists -> the NOT VERIFIED row below
-            //       and ctest Skipped, rather than a FAIL blaming the daemon.
-            const std::string coreLimit = softCoreLimit(daemon->pid());
+            //       The property is inheritance across execve, which resets PR_SET_DUMPABLE
+            //       and leaves RLIMIT_CORE alone; a check on the forking process's own limit
+            //       -- the cheaper version -- would not see what the exec'd program got.
+            //       Nothing is crashed: counting collector entries would need a crash that
+            //       reaches the user's desktop each time the check goes red.
+            // CONTROL: test-side, renderer/tests/support/forked_child.h suppressCoreDump()
+            //       given `rlimit oneByte{0, 0}` (what it set before), by hand 2026-12-08,
+            //       phase primaryDaemon -> "FAIL: the daemon this harness spawned has a core
+            //       limit of exactly 1 byte, soft and hard", "its /proc reports '0 0'".
+            //       Put back, green.
+            const std::string coreLimit = coreLimits(daemon->pid());
             if (coreLimit.empty()) {
                 // X.3: an unreadable /proc is this host's answer, not the daemon's, and a
                 // daemon that died before it could be read is already graded above.
-                notVerified("the inherited core limit",
+                notVerified("H.1 (the spawned daemon's core limit)",
                             "the daemon's /proc/<pid>/limits could not be read for a 'Max core file size' row");
             } else {
-                check(coreLimit == "0", "the daemon inherits a core limit of 0 from the harness that spawned it");
-                if (coreLimit != "0") {
-                    std::fprintf(stderr, "  its /proc reports '%s'\n", coreLimit.c_str());
-                }
+                check(coreLimit == "1 1",
+                      "the daemon this harness spawned has a core limit of exactly 1 byte, soft and hard");
+                std::fprintf(stderr, "  %s /proc reports '%s' for the daemon's core limit (soft hard)\n",
+                             coreLimit == "1 1" ? "H.1:" : "its", coreLimit.c_str());
             }
 
             // A second instance must lose. createSessionBusConnection() requests the name
@@ -7341,6 +7407,8 @@ int main(int argc, char** argv) {
         // The other signal in the same sigset. Cheap -- it never renders -- and without
         // it a typo that dropped SIGINT from the mask would be invisible, since SIGTERM
         // alone exercises one sigaddset call out of two.
+        if (phaseSelected("coreLimitRefusal")) hostGuarded("the core-limit refusal check (H.2)", [&] { checkCoreLimitRefusal(check); });
+
         if (phaseSelected("sigintShutdown")) hostGuarded("the SIGINT shutdown checks", [&] {
             SpawnedDaemon interrupted;
             const bool interruptedCameUp = names.waitFor(true);

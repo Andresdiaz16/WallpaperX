@@ -21,6 +21,14 @@ namespace wallpaperx {
 // file is refused at the next start.
 inline constexpr std::size_t kMaxProperties = 256;
 inline constexpr std::size_t kMaxPropertyKeyBytes = 64;
+// A text value, which only a Wallpaper Engine scene's own settings take: each, and all of one
+// wallpaper's together.
+inline constexpr std::size_t kMaxPropertyTextBytes = 64;
+inline constexpr std::size_t kMaxPropertyTextTotalBytes = 2048;
+
+// What a scene's own setting is keyed by: this, then its name in project.json. Apart from the keys
+// the daemon gives a meaning, since an item may name a setting "speed" or "volume".
+inline constexpr std::string_view kSceneSettingPrefix = "scene.";
 
 // 1 to kMaxPropertyKeyBytes of ASCII letters, digits, '_', '-' and '.': safe to log and publish
 // unescaped.

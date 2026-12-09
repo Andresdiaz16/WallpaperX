@@ -38,6 +38,10 @@
 #include <string>
 #include <vector>
 
+namespace wallpaperx {
+struct Region;
+}
+
 namespace wallpaperx::we {
 
 class SceneRenderer final : public IRenderer {
@@ -111,12 +115,39 @@ public:
     // std::invalid_argument for Tile, and for a placement placementAllowed() refuses.
     void place(const Placement& placement);
 
-    // Only inside submit(), which is what OffscreenTargetManager::render() calls it from. A renderer
-    // serves one target size at a time: what it builds for a size and placement (uniforms, descriptor
-    // sets, the frame copy) is kept for the latest one only, so alternating two sizes rebuilds it on
-    // every record(). Drawing the same size again allocates nothing. Once in each submit(); a second
-    // throws std::logic_error and changes nothing. Does not wait for the GPU, unless it is still
-    // drawing the frame kUniformSlots frames back on this size and placement; then as Device::wait().
+    // What is built for a screen showing the scene and outlives its frames (uniforms, descriptor
+    // sets, the frame copy), named by all it depends on: the target's size and, when a layer reads
+    // the frame drawn so far, the size of the copy it reads -- the part of the target the placed
+    // canvas covers, 0 by 0 otherwise. Not the placement: where the canvas lies is each frame's own,
+    // so moving it, or zooming it while it still covers the target, builds nothing.
+    struct View {
+        std::uint32_t width = 0;
+        std::uint32_t height = 0;
+        std::uint32_t copyWidth = 0;
+        std::uint32_t copyHeight = 0;
+        bool operator==(const View&) const = default;
+    };
+    View viewFor(std::uint32_t width, std::uint32_t height, const Placement& placement) const;
+    // The most views kept at once.
+    static constexpr std::size_t kMaxViews = 32;
+
+    // The views later record()s alternate between, each of which keeps what was built for it. What
+    // was built for any other is freed here, after the GPU has finished with it, which this waits
+    // for as Device::wait(). None until called. Throws std::invalid_argument past kMaxViews.
+    void keep(std::span<const View> views);
+
+    // Builds what a record() onto a target of this size would, with the placement as place() left
+    // it, unless it is there already. A throw leaves the renderer drawing every other view as
+    // before: what failed was this view's alone. Does not wait for the GPU.
+    void prepare(std::uint32_t width, std::uint32_t height);
+
+    // Only inside submit(), which is what OffscreenTargetManager::render() calls it from. What it
+    // builds for a view stays while keep() names that view, so drawing a kept view again allocates
+    // nothing. A view not kept is built when drawn and frees what the GPU has finished with of
+    // every other view not kept, so alternating two of those rebuilds on every record(). Once in
+    // each submit(); a second throws std::logic_error and changes nothing. Does not wait for the
+    // GPU, unless it is still drawing the frame kUniformSlots frames back on this view; then as
+    // Device::wait().
     [[nodiscard]] VkImageLayout record(VkCommandBuffer cmd, const OffscreenTarget& target) override;
     void submit(Device& device, const std::function<void(VkCommandBuffer)>& recordBatch) override;
 
@@ -127,8 +158,8 @@ public:
     // notDrawn(scene), then the layers refused here.
     const std::vector<NotDrawn>& notDrawn() const { return m_notDrawn; }
     const TextureMemory& textureMemory() const { return m_textureMemory; }
-    // The copy of the frame drawn so far that blend modes read, for a target of this size: 0 when no
-    // layer reads one. Besides the target itself.
+    // The copy of the frame drawn so far that blend modes read, for a target of this size with the
+    // placement as place() left it: 0 when no layer reads one. Besides the target itself.
     std::uint64_t frameCopyBytes(std::uint32_t width, std::uint32_t height) const;
     // In canvas units.
     std::uint32_t canvasWidth() const { return m_canvasWidth; }
@@ -148,12 +179,12 @@ private:
     void createLayouts();
     VkPipeline pipelineFor(Compiled& compiled, Blend blend);
     VkRenderPass renderPass(bool first, bool last);
-    Framing& framingFor(const OffscreenTarget& target);
+    Framing& framingFor(const View& view);
     Moment now() const { return {m_settings, m_seconds}; }
     void showNodes() const;
     void pose();
     template <class OnField, class OnSheet, class OnTime> void eachSource(OnField&& field, OnSheet&& sheet, OnTime&& time) const;
-    void fillUniforms(Framing& framing, std::uint8_t* blocks) const;
+    void fillUniforms(const Region* region, const OffscreenTarget& target, std::uint8_t* blocks) const;
     void releaseFraming(Framing& framing) noexcept;
     void releaseObjects() noexcept;
 
@@ -190,6 +221,8 @@ private:
     VkDeviceSize m_uniformAlignment = 256;
 
     std::vector<std::unique_ptr<Framing>> m_framings;
+    std::vector<View> m_kept;
+    bool kept(const Framing& framing) const;
     // The framing record() drew with, while submit() runs.
     Framing* m_recording = nullptr;
     bool m_inSubmit = false;

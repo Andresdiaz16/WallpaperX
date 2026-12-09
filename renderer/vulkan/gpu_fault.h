@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include "resource_shortage.h"
+
 #include <vulkan/vulkan.h>
 
 #include <stdexcept>
@@ -21,15 +23,6 @@ struct GpuFailure : std::runtime_error {
 // named rather than inferred because the alternative default -- treat anything unrecognised
 // as the wallpaper's fault -- reports a healthy daemon showing nothing.
 struct WallpaperContentError : std::runtime_error {
-    using std::runtime_error::runtime_error;
-};
-
-// A host or device resource that ran out, which isResourceExhaustion() below names. Its own type
-// because a caller may be able to free something and ask again -- the daemon frees an idle video
-// decode session and retries the open -- and because matching that on message text is what the
-// two types above exist to avoid. Deliberately not a GpuFailure: a shortage is not evidence
-// about the driver.
-struct ResourceExhausted : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 

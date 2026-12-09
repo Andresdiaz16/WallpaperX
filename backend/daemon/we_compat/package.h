@@ -36,7 +36,8 @@ public:
 
     // `fd` must be open for reading; the package keeps it until destroyed. Refuses anything but a
     // regular file. Which file, and whether it may be outside its item's folder, is the opener's
-    // call. Errors are sentences that do not name the file; the caller adds it.
+    // call. Errors are sentences that do not name the file; the caller adds it. This and read()
+    // throw ResourceExhausted when a read fails for want of memory, which is not the file's doing.
     static std::expected<Package, std::string> open(UniqueFd fd);
 
     // "PKGV" and four digits.

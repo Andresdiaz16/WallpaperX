@@ -312,9 +312,11 @@ std::optional<PlayingHistory> readPlayingRecord(const std::filesystem::path& sta
     return history;
 }
 
-std::string describePlaybackDeaths(int deaths, std::optional<int> signal) {
+std::string describePlaybackDeaths(int deaths, std::optional<int> signal, Played what) {
     const std::string how = signal ? "crashed with " + signalName(*signal) : "crashed";
-    return "not applied: the daemon " + how + " while playing this video, the " + std::to_string(deaths) +
+    return "not applied: the daemon " + how +
+           (what == Played::Scene ? " while drawing this scene, the " : " while playing this video, the ") +
+           std::to_string(deaths) +
            (deaths == 2 ? "nd" : deaths == 3 ? "rd" : "th") +
            " time since it was set; set it again to retry";
 }

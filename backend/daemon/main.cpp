@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "crash_record.h"
+#include "daemon/we_compat/shader_cache.h"
 #include "dbus_service.h"
 #include "ffmpeg_log.h"
 #include "http_server.h"
@@ -336,6 +337,14 @@ int serve(int argc, char** argv) {
         if (config.stateDir.empty()) {
             std::fprintf(stderr, "wallpaperx-daemon: no usable XDG_STATE_HOME or HOME; "
                                  "a wallpaper that crashes the daemon will be applied again on restart\n");
+        }
+        // Opted into here for the config file's reason. Without one every scene compiles its
+        // shaders again each time it is built, which is slower and nothing worse.
+        config.shaderCacheDir = wallpaperx::we::defaultShaderCacheFolder();
+        // As WALLPAPERX_SHADER_DIR is for the shaders: for an install that keeps the compiler
+        // somewhere other than beside the daemon.
+        if (const char* compiler = std::getenv("WALLPAPERX_SHADER_COMPILER"); compiler != nullptr && *compiler != '\0') {
+            config.shaderCompiler = compiler;
         }
         // One too long to fit is one the record could not have been written at either.
         if (const std::string record = wallpaperx::resumeRecordPath(config.stateDir).string();

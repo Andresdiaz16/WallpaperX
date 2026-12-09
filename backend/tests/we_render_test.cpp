@@ -560,7 +560,9 @@ void slots()
 //       wrong size, and offsets taken from production's corners() would agree with any mistake in it.
 // CONTROL: backend/daemon/we_render/scene_renderer.cpp, corners(): Alignment::TopRight moved from the
 //       x0 = -w group to the centred one -> "FAIL: a topright layer lands on its exact pixels under
-//       cover 200x100"; placedRegion's use in fillUniforms shifted by a canvas unit -> every mode red.
+//       cover 200x100"; fillUniforms()'s `left = exact.x0` (the region record() now hands it) shifted by
+//       one canvas unit, re-run 2026-12-09 (T32g), --phase '^(placement|alignments)$' -> red under every
+//       mode: cover, fit, centre, stretch and both free cases, 49 lines.
 // COVERAGE-ASSERT: pixels compared are counted per mode: 72 where the whole canvas shows, at least 24
 //       where Cover crops it.
 void alignments()
