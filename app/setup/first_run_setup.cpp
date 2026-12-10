@@ -45,6 +45,8 @@ constexpr const char* kUnitInterface = "org.freedesktop.systemd1.Unit";
 constexpr const char* kServiceInterface = "org.freedesktop.systemd1.Service";
 constexpr const char* kPackageId = "com.wallpaperx.wallpaper";
 constexpr const char* kDaemonExecutable = "bin/wallpaperx-daemon";
+// Started by the daemon from beside itself for every scene's shaders; without it every scene fails.
+constexpr const char* kShaderCompilerExecutable = "bin/wallpaperx-shader-compiler";
 constexpr const char* kUnitTemplate = ":/wallpaperx/setup/wallpaperx-daemon.service.in";
 // The daemon takes its bus name once its GPU and settings are up, a few seconds on a slow first start.
 constexpr int kDaemonStartMs = 30000;
@@ -120,9 +122,11 @@ std::optional<QString> buildIdIn(const fs::path& dir) {
 bool isCompleteCopy(const fs::path& copy) { return buildIdIn(copy) && isExecutableFile(copy / kDaemonExecutable); }
 
 // A runtime copy of the bundle's daemon as it is now: a folder name alone says nothing of a damaged copy.
+// The compiler is asked of this copy only: a build older than scenes, which a failed run may go back
+// to, never had one.
 bool isIntactCopy(const fs::path& copy, const fs::path& bundleDaemon) {
     const std::optional<QString> bundled = buildIdIn(bundleDaemon);
-    return bundled && buildIdIn(copy) == bundled && isCompleteCopy(copy);
+    return bundled && buildIdIn(copy) == bundled && isCompleteCopy(copy) && isExecutableFile(copy / kShaderCompilerExecutable);
 }
 
 QString incomplete(const fs::path& missing) {
@@ -138,7 +142,9 @@ QString noBuildId(const fs::path& dir) {
 // Both halves, checked before anything is changed: a half that is missing would otherwise be found
 // only after the daemon had been switched and restarted.
 std::expected<void, QString> checkBundle(const Layout& layout) {
-    if (!isExecutableFile(layout.bundleDaemon / kDaemonExecutable)) return std::unexpected(incomplete(layout.bundleDaemon / kDaemonExecutable));
+    for (const char* executable : {kDaemonExecutable, kShaderCompilerExecutable}) {
+        if (!isExecutableFile(layout.bundleDaemon / executable)) return std::unexpected(incomplete(layout.bundleDaemon / executable));
+    }
     // Without them the next start could not tell what is installed, and would install it again.
     if (!buildIdIn(layout.bundleDaemon)) return std::unexpected(noBuildId(layout.bundleDaemon));
     std::error_code ec;

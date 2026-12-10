@@ -14,8 +14,8 @@
 
 namespace wallpaperx::apptest {
 
-// A property value as SetWallpaperWithProperties carries it: double, bool, or "#rrggbb" or a
-// position mode's name.
+// A property value as SetWallpaperWithProperties carries it: double, bool, or "#rrggbb", a position
+// mode's name, or text under a scene's key.
 using DaemonValue = std::variant<double, bool, std::string>;
 
 // backend/daemon/wallpaper_properties.cpp's propertiesError(): empty when the daemon would store

@@ -421,8 +421,8 @@ void screen(Rig& rig, int monitor, const std::string& name, uint32_t width, uint
 //       colour setting changed ..."; its single-member branch made `if (false)` -> "... build the
 //       scene once"; drawSceneLocked() recording `at` as the next change -> "a scene nothing moves in
 //       is not drawn again"; toJson(SceneStatus) without "keyframed" -> "GetStatus carries ...";
-//       backend/daemon/scene_wallpaper.cpp valueFor()'s Bool case returning nothing -> "a checkbox
-//       setting ..."; backend/daemon/wallpaper_properties.cpp: the 64 and 2048 comparisons moved one
+//       shared/we_project.cpp settingValue()'s Bool case returning nothing (re-run 2026-12-09, T33b,
+//       NVIDIA) -> "a checkbox setting ..."; backend/daemon/wallpaper_properties.cpp: the 64 and 2048 comparisons moved one
 //       up and one down -> the four limit lines, `key.ends_with(kSpeed)` -> "an item setting named
 //       like a daemon key is accepted"; text allowed under any key there AND in
 //       backend/daemon/dbus_service.cpp's reading of the call (either alone refuses it, and that
@@ -500,8 +500,8 @@ void settings(NameWatcher& names, const we_item::Library& library) {
     // WHY-THIS-SHAPE: the call before set the checkbox, so a red centre also shows the call replaced
     //       the set rather than being dropped whole.
     // CONTROL: seen red through control_batch.sh, phase settings, and green restored:
-    //       backend/daemon/scene_wallpaper.cpp valueFor()'s Color case taking any other kind as
-    //       black -> this line.
+    //       shared/we_project.cpp settingValue()'s Color case taking any other kind as black
+    //       (re-run 2026-12-09, T33b, NVIDIA) -> this line.
     at = rig.generation(0);
     wallpaperx::testing::setWallpaperProperties(rig.proxy(), 0, {{"scene.tint", sdbus::Variant(true)}});
     check(rig.awaitFrame(0, at), "a property set of another kind is still drawn");
@@ -514,9 +514,9 @@ void settings(NameWatcher& names, const we_item::Library& library) {
     //       elsewhere (speed 7, other captions) leave both layers hidden, so no earlier check reads
     //       them. Storing the value alone is checked above and would pass with the apply path cut.
     // CONTROL: each seen red through control_batch.sh, phase settings, and green restored, both in
-    //       backend/daemon/scene_wallpaper.cpp valueFor(): the Slider case answering nothing -> "a
-    //       slider setting's value ..."; the TextInput case answering nothing -> "a text setting's
-    //       value ...".
+    //       shared/we_project.cpp settingValue() (re-run 2026-12-09, T33b, NVIDIA): the Slider case
+    //       answering nothing -> "a slider setting's value ..."; the TextInput case answering nothing ->
+    //       "a text setting's value ...".
     at = rig.generation(0);
     wallpaperx::testing::setWallpaperProperties(rig.proxy(), 0, {{"scene.speed", sdbus::Variant(3.0)}});
     check(rig.awaitFrame(0, at), "changing a scene's slider draws a new frame");
@@ -532,7 +532,7 @@ void settings(NameWatcher& names, const we_item::Library& library) {
     //       read at. The choice's value is colour-shaped on purpose: read as a colour it would no
     //       longer equal the option's text.
     // CONTROL: each seen red through control_batch.sh, phase settings, and green restored, both in
-    //       backend/daemon/scene_wallpaper.cpp valueFor(): the Color case answering nothing for text
+    //       what is now shared/we_project.cpp settingValue() (not re-run since that move): the Color case answering nothing for text
     //       with a letter A-F -> "a colour setting given upper-case hex is applied"; the Combo case
     //       the same -> "a choice value in upper-case hex is applied". The status half: seen red the
     //       same way with backend/daemon/wallpaper_properties.cpp propertyFromText(key, text) reading
@@ -1055,8 +1055,9 @@ void scenesInUse(NameWatcher& names, const we_item::Library& library) {
 //       `false &&` -> "a kept screen left alone in its scene has its values applied in place ...";
 //       the fallback also recording DaemonHealth::shaders as failed -> "/health is unchanged ..."
 //       (recording DaemonHealth::gpu as failed was NOT red: the next frame drawn sets it right).
-//       In backend/daemon/wallpaper_manager.cpp: `sceneNoteChanged` true at every scene frame ->
-//       "no ConfigChanged for passes that leave the note unchanged". In
+//       In backend/daemon/wallpaper_manager.cpp: renderPending()'s scene commit setting
+//       `m_pictureReportOwed = true` at every pass (re-run 2026-12-09, T33b, NVIDIA) -> "no ConfigChanged
+//       for passes that leave the note unchanged". In
 //       backend/daemon/dbus_service.cpp: the hand-over line written whatever handoverDelivered()
 //       says -> "one hand-over line per consumer ..." (271 lines); the scene-note callback
 //       announcing nothing -> "exactly one ConfigChanged for the note appearing".
@@ -1064,8 +1065,8 @@ void scenesInUse(NameWatcher& names, const we_item::Library& library) {
 //       note begins with the daemon's fixed opening ..."; backend/daemon/http_server.cpp /config
 //       leaving settings_not_applied out -> "/config carries the kept screen's note ..."; the frame
 //       commit in wallpaper_manager.cpp announcing only a note that appears -> "exactly one
-//       ConfigChanged for the note going" (and "the other screen's SetWallpaper and the note going
-//       ..." with it); the "keeps its scene" line written once per process ->
+//       ConfigChanged for the note going" (and "the other screen's SetWallpaper, its new scene status
+//       ..." with it; that count was +2 then, before a first build was announced too); the "keeps its scene" line written once per process ->
 //       "a screen kept a second time is logged a second time". Not controlled: the other screen
 //       having no note (a break giving every member the note was NOT red: the other screen is not
 //       drawn by a pass of its own while kept), the pictures, and the remaining later counts.
@@ -1284,7 +1285,9 @@ void keptScreen(NameWatcher& names, const we_item::Library& library) {
         return;
     }
     check(configNoteOf(1).empty() && noteOf(0).empty() && shows(1, true), "the screen then shows its own values and neither screen has a note");
-    check(settledNotices() == heard + 2, "the other screen's SetWallpaper and the note going are one ConfigChanged each");
+    // The other screen's call, its scene status appearing for its new wallpaper, and the note going.
+    check(settledNotices() == heard + 3,
+          "the other screen's SetWallpaper, its new scene status and the note going are one ConfigChanged each");
     const uint64_t frames = rig.generation(0);
 
     // Kept a fourth time, then left alone in the shared scene by the other screen taking another

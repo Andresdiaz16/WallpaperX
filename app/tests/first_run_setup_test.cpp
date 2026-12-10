@@ -392,7 +392,10 @@ bool makeBundle(const QString& bundle, const QString& daemonFrom = {}) {
         QDir().mkpath(QFileInfo(exe).path());
         ok = QFile::copy(daemonFrom, exe);
     }
+    const QString compiler = bundle + QStringLiteral("/daemon/bin/wallpaperx-shader-compiler");
     ok = ok && QFile::setPermissions(exe, QFile::permissions(exe) | QFile::ExeOwner) &&
+         writeFile(compiler, "#!/bin/sh\nexit 0\n") &&
+         QFile::setPermissions(compiler, QFile::permissions(compiler) | QFile::ExeOwner) &&
          writeFile(bundle + QStringLiteral("/daemon/lib/libstandin.so.1.2"), "lib") &&
          writeFile(bundle + QStringLiteral("/daemon/share/wallpaperx/shaders/a.spv"), "spv") &&
          writeFile(bundle + QStringLiteral("/daemon/build-id"), "0011223344556677\n") &&
@@ -853,21 +856,25 @@ void version() {
     expect(systemd.calls.isEmpty(), QStringLiteral("a run with no version asked systemd nothing: %1").arg(systemd.calls.join(u';')));
 }
 
-// S16.7, S16.17: a bundle with one of its four required pieces missing.
+// S16.7, S16.17: a bundle with one of its five required pieces missing.
 void halfBundle() {
-    // GOAL: S16.17 -- a bundle missing the daemon executable, the daemon's build id, the package's
-    //   metadata.json or the package's build id fails the run naming that file, before anything
-    //   changes: runtime/, the unit, the package and the stamp as they were, and systemd asked nothing.
+    // GOAL: S16.17, P4.241 -- a bundle missing the daemon executable, the shader compiler, the daemon's
+    //   build id, the package's metadata.json or the package's build id fails the run naming that file,
+    //   before anything changes: runtime/, the unit, the package and the stamp as they were, and systemd
+    //   asked nothing.
     // WHY-THIS-SHAPE: an install at an older version, so a run that went ahead would have a copy to
     //   make and a package to swap; on an up-to-date install a late check would change nothing either.
     // CONTROL: 2026-11-05, app/setup/first_run_setup.cpp checkBundle() not called: red, "FAIL: a bundle
     //   without the daemon executable changed nothing under runtime/"; each of checkBundle()'s four
     //   tests dropped in turn: red, "FAIL: a bundle without <that piece> fails the run naming ...: state 2".
+    //   2026-12-09, --phase '^half_bundle$', checkBundle() asking only for the daemon executable: red, "FAIL: a
+    //   bundle without the shader compiler fails the run naming .../wallpaperx-shader-compiler: state 2 ...".
     // COVERAGE-ASSERT: the number of pieces tried is asserted.
     const struct {
         const char* what;
         const char* file; // under the bundle
     } pieces[] = {{"the daemon executable", "daemon/bin/wallpaperx-daemon"},
+                  {"the shader compiler", "daemon/bin/wallpaperx-shader-compiler"},
                   {"the daemon's build id", "daemon/build-id"},
                   {"the package's metadata.json", "plasma/wallpapers/com.wallpaperx.wallpaper/metadata.json"},
                   {"the package's build id", "plasma/wallpapers/com.wallpaperx.wallpaper/build-id"}};
@@ -902,7 +909,7 @@ void halfBundle() {
         expect(systemd.calls.isEmpty(), QStringLiteral("a bundle without %1 asked systemd nothing: %2").arg(what, systemd.calls.join(u';')));
         ++tried;
     }
-    expect(tried == 4, QStringLiteral("four missing pieces were tried, not %1").arg(tried));
+    expect(tried == 5, QStringLiteral("five missing pieces were tried, not %1").arg(tried));
 }
 
 // S16.4, S16.8: the daemon already runs this version's copy; only the package changed.
@@ -1201,9 +1208,9 @@ void switchBackFails() {
 // is restarted.
 void damagedCopy() {
     const QString version = QString::fromLatin1(kVersion);
-    // GOAL: S16.16 -- a copy whose build id is edited or missing, or whose executable is missing, makes
-    //   need() say Update even with `current` naming it; the run rebuilds it whole (an extra file goes)
-    //   and leaves no hidden .partial or .old folder under runtime/.
+    // GOAL: S16.16, P4.241 -- a copy whose build id is edited or missing, or whose executable or shader
+    //   compiler is missing, makes need() say Update even with `current` naming it; the run rebuilds it
+    //   whole (an extra file goes) and leaves no hidden .partial or .old folder under runtime/.
     // WHY-THIS-SHAPE: the rebuilt copy is compared file by file with the bundle's daemon folder, so a
     //   run that patched the one bad file in place, leaving the extra one, fails.
     // CONTROL: 2026-11-06, app/setup/first_run_setup.cpp isIntactCopy() without the build-id comparison:
@@ -1211,6 +1218,8 @@ void damagedCopy() {
     //   isCompleteCopy() without its executable test: red, "FAIL: need() is Update with the copy's
     //   executable removed: 0". 2026-11-05, copyDaemon() rebuilding only a copy with no executable: red,
     //   "FAIL: with the copy's build-id edited, with an extra file the copy was rebuilt whole, ...".
+    //   2026-12-09, --phase '^damaged_copy$', isIntactCopy() without its compiler test: red, "FAIL: need() is
+    //   Update with the copy's shader compiler removed: 0".
     // COVERAGE-ASSERT: the number of damaged cases run is asserted.
     const struct {
         const char* what;
@@ -1218,7 +1227,8 @@ void damagedCopy() {
         const char* idBytes; // written as the copy's build-id, or nothing
     } cases[] = {{"the copy's build-id edited, with an extra file", nullptr, "ffffffffffffffff\n"},
                  {"the copy's build-id removed", "build-id", nullptr},
-                 {"the copy's executable removed", "bin/wallpaperx-daemon", nullptr}};
+                 {"the copy's executable removed", "bin/wallpaperx-daemon", nullptr},
+                 {"the copy's shader compiler removed", "bin/wallpaperx-shader-compiler", nullptr}};
     int ran = 0;
     for (const auto& c : cases) {
         const auto install = freshInstall(QStringLiteral("damaged-%1").arg(ran));
@@ -1246,7 +1256,7 @@ void damagedCopy() {
         expect(setup.need() == FirstRunSetup::Need::UpToDate, QStringLiteral("after rebuilding %1 need() is UpToDate").arg(what));
         ++ran;
     }
-    expect(ran == 3, QStringLiteral("three damaged copies were tried, not %1").arg(ran));
+    expect(ran == 4, QStringLiteral("four damaged copies were tried, not %1").arg(ran));
 
     if (dbusTestTool().isEmpty()) {
         notVerified(kGoals, "dbus-test-tool is not installed, so no daemon can run from a damaged copy");
@@ -1842,7 +1852,14 @@ void previousCopyCases() {
     });
     failedRestart(QStringLiteral("previous-incomplete"), QStringLiteral("no daemon and current on a 0.0.1 with no executable"), false,
                   [](const Install& install, StandInSystemd&) { return QFile::remove(install.runtime() + QStringLiteral("/0.0.1/bin/wallpaperx-daemon")); });
-    expect(tried == 5, QStringLiteral("five previous-copy cases were run, not %1").arg(tried));
+    // GOAL: P4.241 -- a copy from before scenes, with no shader compiler, is still one a failed update
+    //   goes back to: isCompleteCopy() does not ask for the compiler (only isIntactCopy() does).
+    // CONTROL: app/setup/first_run_setup.cpp, 2026-12-09, control_batch --phase '^previous_copy_cases$', reverted:
+    //   isCompleteCopy() also asking for the compiler -> red, "FAIL: with no daemon and current on a 0.0.1 with no
+    //   shader compiler a failed restart goes back to the copy current named: state 4 ...".
+    failedRestart(QStringLiteral("previous-no-compiler"), QStringLiteral("no daemon and current on a 0.0.1 with no shader compiler"), true,
+                  [](const Install& install, StandInSystemd&) { return QFile::remove(install.runtime() + QStringLiteral("/0.0.1/bin/wallpaperx-shader-compiler")); });
+    expect(tried == 6, QStringLiteral("six previous-copy cases were run, not %1").arg(tried));
 }
 
 // S16.28: the daemon runs the new copy by the time setup decides on the restart, and then never takes

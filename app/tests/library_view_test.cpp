@@ -321,7 +321,7 @@ void detail(QQmlEngine& engine, QQuickWindow& window, LibraryManager& library, A
     // GOAL: S15.482 -- a video's own sound settings are labelled "Sound" and "Volume" whatever
     //       wallpaper.json calls them, and the volume shows as a whole percentage: 100 % at 1, 25 % at
     //       0.25; the speed row shows its label and its three choices, and no number; any other float
-    //       (zoom) shows two decimals: 1.25 at its default, 0.50 at 0.5.
+    //       (zoom) shows its value as held, without trailing zeros: 1.25 at its default, 0.5 at 0.5.
     // CONTROL: via control_batch.sh, 2026-10-11, each alone, reverted, in app/qml/WallpaperDetail.qml: the
     //       volume's percentage made `Number(row.current).toFixed(2)` -> "FAIL: S15.482: ... the volume row
     //       [Volume, 1.00] at 1 and [Volume, 0.25] at 0.25 ..."; the label made `row.modelData.label` ->
@@ -344,12 +344,28 @@ void detail(QQmlEngine& engine, QQuickWindow& window, LibraryManager& library, A
                    speedTexts == QStringList{QStringLiteral("Speed"), QStringLiteral("0.5×"), QStringLiteral("1×"), QStringLiteral("2×")},
                QStringLiteral("S15.482: the mute row reads [%1], the volume row [%2] at 1 and [%3] at 0.25, the speed row [%4] (edits taken %5)")
                    .arg(muteTexts.join(u", "), atOne.join(u", "), atQuarter.join(u", "), speedTexts.join(u", ")).arg(edited));
-        // CONTROL: app/qml/WallpaperDetail.qml, control_batch 2026-10-15: the value label's
-        //       `Number(row.current).toFixed(2)` made `toFixed(1)` -> red, "S15.482: the zoom row reads
-        //       [Zoom, 1.3] at 1.25 and [Zoom, 0.5] at 0.5"; restored.
+        // GOAL: P4.241 -- a slider's number shows the decimals of the value held, not of its step: 0.004
+        //       as "0.004", 0.1 + 0.2 (binary noise) as "0.3", 2.5 as "2.5" with its whole-number digit.
+        // WHY-THIS-SHAPE: read off the shown Label, since the label is computed in QML; the three values
+        //       each fail a different simpler label (fixed decimals, precision digits, raw String()).
+        // CONTROL: app/qml/WallpaperDetail.qml, 2026-12-09, control_batch, each alone, reverted: `decimals` made 2
+        //       -> red, "S15.482: the zoom row reads [Zoom, 1.25] at 1.25, [Zoom, 0.5] at 0.5, 0 at 0.004, ...";
+        //       the label made `String(Number(row.current))` -> red, "..., 0.30000000000000004 at 0.1+0.2, ...";
+        //       made `toPrecision(1)` -> red, "[Zoom, 1] at 1.25, ..., 3 at 2.5".
+        const auto zoomAt = [&](double v) {
+            const bool taken = library.setPropertyValue(QStringLiteral("zoom"), v);
+            settleEvents(window);
+            return taken ? textsOf(zoomRow).value(1) : QStringLiteral("(refused)");
+        };
+        const QString small = zoomAt(0.004);
+        const QString noisy = zoomAt(0.1 + 0.2);
+        const QString whole = zoomAt(2.5);
+        library.resetPropertyValues();
+        settleEvents(window);
         expect(zoomDefault == QStringList{QStringLiteral("Zoom"), QStringLiteral("1.25")} &&
-                   zoomHalf == QStringList{QStringLiteral("Zoom"), QStringLiteral("0.50")},
-               QStringLiteral("S15.482: the zoom row reads [%1] at 1.25 and [%2] at 0.5").arg(zoomDefault.join(u", "), zoomHalf.join(u", ")));
+                   zoomHalf == QStringList{QStringLiteral("Zoom"), QStringLiteral("0.5")} && small == u"0.004" && noisy == u"0.3" && whole == u"2.5",
+               QStringLiteral("S15.482: the zoom row reads [%1] at 1.25, [%2] at 0.5, %3 at 0.004, %4 at 0.1+0.2, %5 at 2.5")
+                   .arg(zoomDefault.join(u", "), zoomHalf.join(u", "), small, noisy, whole));
     }
     const auto speed = [&] { return library.propertyValues().value(QStringLiteral("speed")).toDouble(); };
     QList<QQuickItem*> choices;
@@ -497,11 +513,11 @@ void busyGrid(QQmlEngine& engine, QQuickWindow& window, const QString& root) {
                               {QStringLiteral("assets/video.mp4"), QByteArrayLiteral("not really a video")}};
         built = writeFolder(dir + QStringLiteral("/tile%1").arg(i, 2, 10, QLatin1Char('0')), entries).isEmpty();
     }
-    // A broken row that has a title: a Wallpaper Engine scene, which WallpaperX lists but cannot show.
+    // A broken row that has a title: a Wallpaper Engine web item, which WallpaperX lists but cannot show.
     const QString steam = root + QStringLiteral("/busy-steam");
-    const QString sceneTitle = QStringLiteral("Scene %2 %1");
-    const QString scenePath = steamItemFolder(steam) + QStringLiteral("/2002");
-    built = built && writeSteamRoot(steam, {steam}).isEmpty() && writeItem(steam, QStringLiteral("2002"), sceneItem(sceneTitle)).isEmpty();
+    const QString webTitle = QStringLiteral("Web %2 %1");
+    const QString webPath = steamItemFolder(steam) + QStringLiteral("/2002");
+    built = built && writeSteamRoot(steam, {steam}).isEmpty() && writeItem(steam, QStringLiteral("2002"), webItem(webTitle)).isEmpty();
     if (!built) {
         harnessFailure("S15.52: the library of forty wallpapers could not be built");
         return;
@@ -538,7 +554,7 @@ void busyGrid(QQmlEngine& engine, QQuickWindow& window, const QString& root) {
         if (tile->property("modelData").value<Wallpaper>().fileName == badName) {
             broken = tile;
         }
-        if (pathOf(tile) == scenePath) {
+        if (pathOf(tile) == webPath) {
             titled = tile;
         }
     }
@@ -564,7 +580,8 @@ void busyGrid(QQmlEngine& engine, QQuickWindow& window, const QString& root) {
     // CONTROL: app/qml/LibraryView.qml, 2026-11-11, control_batch, each alone, reverted: the one-pass
     //       `.replace(/%[12]/g, ...)` made `.arg(tile.modelData.displayTitle).arg(tile.modelData.problem)` -> red,
     //       "S15.55: the broken tile's accessible name is "bad %2 wallpaper.json is not valid JSON ..."; its
-    //       `displayTitle` made `fileName` -> red, "S15.55: the titled broken tile's accessible name is "2002, ...".
+    //       `displayTitle` made `fileName` (re-run 2026-12-09 with the web-item fixture) -> red, "S15.55: the titled
+    //       broken tile's accessible name is "2002, cannot be used: Wallpaper Engine web wallpapers are not supported."".
     //       shared/wallpaper_manifest.cpp, parse()'s invalid-JSON reason "wallpaper.json is not valid JSON (at
     //       byte {})." made "... is not valid (at byte {})." (control_batch 2026-11-10, reverted) -> red, "S15.55:
     //       ... the row's reason is "wallpaper.json is not valid (at byte 1)."".
@@ -574,8 +591,8 @@ void busyGrid(QQmlEngine& engine, QQuickWindow& window, const QString& root) {
         QQmlExpression name(qmlContext(titled), titled, QStringLiteral("Accessible.name"));
         const QString got = name.evaluate().toString();
         const QString problem = titled->property("modelData").value<Wallpaper>().problem;
-        const QString want = sceneTitle + QStringLiteral(", cannot be used: ") + problem;
-        expect(!name.hasError() && got == want && problem == u"Wallpaper Engine scenes are not supported yet.",
+        const QString want = webTitle + QStringLiteral(", cannot be used: ") + problem;
+        expect(!name.hasError() && got == want && problem == u"Wallpaper Engine web wallpapers are not supported.",
                QStringLiteral("S15.55: the titled broken tile's accessible name is \"%1\"%2, not \"%3\"")
                    .arg(got, name.hasError() ? QStringLiteral(" (") + name.error().toString() + u')' : QString(), want));
     }

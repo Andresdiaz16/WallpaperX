@@ -6,6 +6,8 @@
 // colour's form. One definition for the daemon and for what reads wallpaper.json (the app and wpxctl),
 // so a wallpaper the daemon would refuse is refused when it is read rather than when it is set.
 
+#include "display_text.h"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -29,6 +31,11 @@ inline constexpr std::size_t kMaxPropertyTextTotalBytes = 2048;
 // What a scene's own setting is keyed by: this, then its name in project.json. Apart from the keys
 // the daemon gives a meaning, since an item may name a setting "speed" or "volume".
 inline constexpr std::string_view kSceneSettingPrefix = "scene.";
+
+// A text value the daemon stores under a scene's key: at most kMaxPropertyTextBytes, shown as written.
+inline bool isPropertyText(std::string_view text) {
+    return text.size() <= kMaxPropertyTextBytes && showsAsWritten(text);
+}
 
 // 1 to kMaxPropertyKeyBytes of ASCII letters, digits, '_', '-' and '.': safe to log and publish
 // unescaped.

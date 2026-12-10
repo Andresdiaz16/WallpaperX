@@ -9,6 +9,7 @@
 #include "playback_speed.h"
 #include "wallpaper_manifest.h"
 #include "wallpaper_position.h"
+#include "we_project.h"
 
 #include <QMimeDatabase>
 #include <QString>
@@ -45,6 +46,7 @@ namespace {
 
 namespace fs = std::filesystem;
 namespace manifest = wallpaperx::manifest;
+namespace we = wallpaperx::we;
 using nlohmann::json;
 using manifest::Value;
 
@@ -67,7 +69,7 @@ Controls the WallpaperX daemon over the session bus.
 Commands:
   status [--json]                  what every screen shows and how it is set
   monitors                         the screens the daemon knows, by connector and monitor number
-  set <screen> <file|folder>       show an image, a video or a library wallpaper folder
+  set <screen> <file|folder>       show an image, a video, a library wallpaper folder or a scene
   props <screen> key=value...      change the properties of the wallpaper a screen shows
   pause <screen> <mode>            when a screen's video pauses
   sound on|off [<screen>]          sound for every screen, or for one
@@ -94,8 +96,9 @@ const std::map<std::string_view, std::string> kCommandHelp = {
     {"status", R"(Usage: wpxctl status [--json]
 
 Prints, for every screen the daemon knows: its connector, the wallpaper and its properties, whether
-the screen is shown, its pause mode, sound and frame-rate settings, and the last error. --json prints
-the daemon's own status document instead, for scripts.
+the screen is shown, its pause mode, sound and frame-rate settings, and the last error. For a Wallpaper
+Engine scene, whether it moves, what of it is not drawn yet, and why the screen's own settings are not
+the ones drawn when they are not. --json prints the daemon's own status document instead, for scripts.
 )"},
     {"monitors", R"(Usage: wpxctl monitors
 
@@ -105,14 +108,15 @@ Lists the screens the daemon knows: each monitor number and the connector name i
 
 Shows a file or a library wallpaper on a screen. A file is shown as an image or a video by what it
 holds. A folder is a library wallpaper: its wallpaper.json gives the type, the file and the defaults
-of its properties, which the options below override. A value outside what the wallpaper declares is
-refused before anything is sent.
+of its properties, which the options below override. A Wallpaper Engine scene's item folder (with a
+project.json and no wallpaper.json) is shown as a scene, its settings as properties named
+scene.<setting>. A value outside what the wallpaper declares is refused before anything is sent.
 
 Options:
   --speed 0.5|1|2        a video's playback speed
   --volume 0-100         a video's volume, in percent
   --mute                 a video without sound
-  --paused               a video held on its first picture
+  --paused               a video or scene held on its first picture
   --position MODE        cover, fit, center, tile (images only), stretch or free
   --wait                 return once the first picture is drawn, not when the daemon accepts
   --timeout SECONDS      how long --wait waits (10)
@@ -122,7 +126,9 @@ Options:
 Changes properties of the wallpaper a screen shows; a playing video carries on. Every other property
 keeps its value, and "key=" with nothing after it removes one. A value is a number, true or false, a
 #rrggbb colour, or a position mode. volume is in percent, as on set. A library wallpaper's values are
-held to what its wallpaper.json declares.
+held to what its wallpaper.json declares, a scene's to what its project.json does; a scene's choice or
+text setting takes the text as written. A scene setting the app does not offer, but whose value the
+scene is drawn with, is sent for the daemon to judge.
 )"},
     {"pause", pauseHelp()},
     {"sound", R"(Usage: wpxctl sound on|off [<screen>]
@@ -408,6 +414,14 @@ int runStatus(std::span<char*> args) {
                                                   entry.value("height", 0), entry.value("generation", 0))
                                     : std::string("not yet");
             std::printf("  drawn: %s\n", drawn.c_str());
+            if (const json& scene = objectAt(entry, "scene"); !scene.empty()) {
+                const std::string partly = scene.value("partly_supported", std::string());
+                std::printf("  scene: %s, %s\n", scene.value("moving", false) ? "moving" : "still",
+                            partly.empty() ? "everything in it drawn" : partly.c_str());
+                if (const std::string note = scene.value("settings_not_applied", std::string()); !note.empty()) {
+                    std::printf("  scene settings: %s\n", note.c_str());
+                }
+            }
             std::printf("  screen shown: %s\n", entry.value("screen_visible", true) ? "yes" : "no, hidden");
             if (entry.value("unsupported", false)) std::printf("  error: this daemon cannot draw this type\n");
             if (entry.contains("last_error")) {
@@ -479,6 +493,16 @@ struct Library {
     manifest::Manifest wallpaper;
     // The file the daemon opens: the folder's path, then the name wallpaper.json gives.
     std::string asset;
+    // A scene's settings with a value. The daemon applies a value sent for any of them, so one the app
+    // does not offer, and `wallpaper` lacks, is still sent.
+    std::vector<we::Setting> sceneSettings;
+
+    const we::Setting* sceneSetting(std::string_view key) const {
+        if (!key.starts_with(wallpaperx::kSceneSettingPrefix)) return nullptr;
+        key.remove_prefix(wallpaperx::kSceneSettingPrefix.size());
+        const auto found = std::ranges::find(sceneSettings, key, &we::Setting::name);
+        return found == sceneSettings.end() ? nullptr : &*found;
+    }
 };
 
 // wpxctl does not ask a video whether it has sound, which needs the app's FFmpeg probe: every video is
@@ -505,13 +529,44 @@ std::expected<Library, std::string> readLibrary(const fs::path& folder) {
     if (!dir) return std::unexpected(dir.error());
     auto read = manifest::readFolder(dir->get(), ".", folder.string(), takenToHaveSound);
     if (!read) return std::unexpected(std::move(read.error().text));
-    return Library{std::move(read->read.manifest), std::move(read->assetPath)};
+    return Library{std::move(read->read.manifest), std::move(read->assetPath), {}};
+}
+
+// Whether readScene() asks that the scene's package be in the folder: to set it, not to judge the
+// values of one already set, which the daemon holds built.
+enum class ScenePackage { Needed, NotAsked };
+
+// A Wallpaper Engine scene's item folder, read by the app's rules (we::sceneWallpaper()): set by its
+// folder, its project.json's settings its properties.
+std::expected<Library, std::string> readScene(const fs::path& folder, ScenePackage package) {
+    if (!wallpaperx::isValidUtf8(folder.string())) {
+        return std::unexpected("Its path is not valid UTF-8, so it cannot be set as a wallpaper.");
+    }
+    const auto dir = openFolder(folder);
+    if (!dir) return std::unexpected(dir.error());
+    manifest::FolderContents contents(dir->get(), we::kProjectName);
+    const auto file = contents.read(we::kProjectName, we::kMaxProjectBytes);
+    if (!file) return std::unexpected(file.error());
+    auto project = we::parseProject(file->bytes);
+    if (!project) return std::unexpected(project.error());
+    if (project->kind != we::Project::Kind::Scene) {
+        return std::unexpected("It is a Wallpaper Engine item but not a scene; a video item is set by its video file.");
+    }
+    auto offered = we::sceneWallpaper(*project);
+    if (!offered) return std::unexpected(offered.error());
+    if (package == ScenePackage::Needed) {
+        if (const auto found = contents.find(offered->wallpaper.assetName); !found) return std::unexpected(found.error());
+    }
+    Library scene{std::move(offered->wallpaper), folder.string(), {}};
+    std::erase_if(project->settings, [](const we::Setting& setting) { return !we::holdsValue(setting.type); });
+    scene.sceneSettings = std::move(project->settings);
+    return scene;
 }
 
 // The library wallpaper `asset` is the file of: the nearest folder above it holding a wallpaper.json,
 // when that names it; nothing for a plain file. Only wallpaper.json is read, since the wallpaper is
 // already set and its rules are all that is asked. One that names `asset` but breaks the rules ends the
-// run, as values sent unchecked against it would not be the wallpaper's; one that cannot be read, or
+// run, as values sent unchecked against it would not be the wallpaper's; one that cannot be looked at or read, or
 // names no such file, leaves `asset` a plain file, and says so on stderr.
 std::optional<Library> libraryOfAsset(const std::string& asset) {
     const fs::path file(asset);
@@ -519,7 +574,9 @@ std::optional<Library> libraryOfAsset(const std::string& asset) {
     std::error_code error;
     for (fs::path folder = file.parent_path();; folder = folder.parent_path()) {
         const fs::path found = folder / manifest::kManifestName;
-        if (fs::exists(found, error)) {
+        // One that cannot be looked at is taken as there, so the reading below says why it is not used; a
+        // link to nothing is not there, and the folder above is asked.
+        if (fs::status(found, error).type() != fs::file_type::not_found) {
             const auto plain = [&found](const std::string& why) -> std::optional<Library> {
                 std::fprintf(stderr, "wpxctl: %s is not taken as this wallpaper's: %s The values are checked as for "
                                      "a plain file.\n", found.c_str(), why.c_str());
@@ -543,7 +600,7 @@ std::optional<Library> libraryOfAsset(const std::string& asset) {
             if (const auto audio = manifest::settleSoundFor(*parsed, [] { return kVideoAudio; }); !audio) {
                 refuse(audio.error());
             }
-            return Library{std::move(*parsed), asset};
+            return Library{std::move(*parsed), asset, {}};
         }
         if (folder == folder.root_path()) return std::nullopt;
     }
@@ -583,8 +640,9 @@ std::string refusal(std::string_view type, const manifest::Manifest* library, co
                            wallpaperx::kMaxPositionOffset);
     }
     if (key == manifest::kPausedKey) {
-        return video ? std::string("paused must be true or false.")
-                     : "Only a video can be paused, and this wallpaper is " + std::string(type) + ".";
+        return manifest::takesPause(type) ? std::string("paused must be true or false.")
+                                          : "Only a video or a scene can be paused, and this wallpaper is " +
+                                                std::string(type) + ".";
     }
     const manifest::Property* declared = library ? library->find(key) : nullptr;
     if (!declared && soundOrSpeed(key) && !video) {
@@ -604,6 +662,16 @@ std::string refusal(std::string_view type, const manifest::Manifest* library, co
                                    declared->maximum);
             case manifest::Property::Type::Bool: return key + " must be true or false.";
             case manifest::Property::Type::Color: return key + " must be a colour written #rrggbb.";
+            case manifest::Property::Type::Choice: {
+                std::string values;
+                for (const manifest::Property::Option& option : declared->options) {
+                    values += (values.empty() ? "" : ", ") + option.value + " (" + option.label + ")";
+                }
+                return key + " must be one of " + values + ".";
+            }
+            case manifest::Property::Type::Text:
+                return std::format("{} must be text of at most {} bytes with no control characters.", key,
+                                   declared->maxBytes);
         }
     }
     if (library) {
@@ -632,14 +700,40 @@ std::optional<Value> plainVideoValue(const std::string& key, const Value& value)
     return audible ? std::optional(value) : std::nullopt;
 }
 
+// Why the daemon would not draw `setting` with a value given for it.
+std::string sceneRefusal(const we::Setting& setting, const std::string& key) {
+    using enum we::Setting::Type;
+    switch (setting.type) {
+    case Slider: return key + " must be a number.";
+    case Bool: return key + " must be true or false.";
+    case Color: return key + " must be a colour written #rrggbb.";
+    case Combo: {
+        std::string values;
+        for (const we::Setting::Option& option : setting.options) values += (values.empty() ? "" : ", ") + option.value;
+        return key + " must be one of " + values + ".";
+    }
+    case TextInput: return key + " must be text.";
+    case Text:
+    case Group:
+    case SceneTexture:
+    case Label:
+    case Unknown: break;
+    }
+    return key + " takes no value.";
+}
+
 // `value` as it is sent for `key`, or the run ends with the reason. A library wallpaper's values are
 // held to the app's rules for it; a plain file's to the daemon's, as is the speed of a library video
-// that declares none.
+// that declares none and a scene setting the app does not offer.
 Value allowedValue(std::string_view type, const Library* library, const std::string& key, const Value& value) {
     const manifest::Manifest* rules = library ? &library->wallpaper : nullptr;
     if (rules && key == manifest::kSpeedKey && type == "video" && !rules->find(key)) rules = nullptr;
     std::optional<Value> kept;
-    if (rules) {
+    if (const we::Setting* setting = rules && !rules->find(key) ? library->sceneSetting(key) : nullptr) {
+        // Sent as given: the daemon converts it by the same rule.
+        if (!we::settingValue(*setting, value)) fail(kUsage, sceneRefusal(*setting, key) + " Nothing was sent.");
+        kept = value;
+    } else if (rules) {
         kept = manifest::acceptValue(type, rules->find(key), key, value);
     } else if (key == manifest::kPausedKey || manifest::isPositionKey(key)) {
         kept = manifest::acceptValue(type, nullptr, key, value);
@@ -739,17 +833,26 @@ int runSet(std::span<char*> args) {
     std::string asset;
     std::map<std::string, Value> values;
     if (fs::is_directory(where, error)) {
-        auto read = readLibrary(where);
+        // A folder with a project.json and certainly no wallpaper.json is a Wallpaper Engine item; one whose
+        // wallpaper.json cannot be looked at is read as a library wallpaper, which says why.
+        const auto present = [&where](const char* name) {
+            std::error_code missing;
+            return fs::status(where / name, missing).type() != fs::file_type::not_found;
+        };
+        const bool item = !present(manifest::kManifestName) && present(we::kProjectName);
+        auto read = item ? readScene(where, ScenePackage::Needed) : readLibrary(where);
         if (!read) fail(kUsage, given.string() + " cannot be set: " + read.error());
         library = std::move(*read);
         type = library->wallpaper.type;
         asset = library->asset;
-        for (const manifest::Property& property : library->wallpaper.properties) values[property.key] = property.fallback;
+        if (manifest::sendsFallbacks(type)) {
+            for (const manifest::Property& property : library->wallpaper.properties) values[property.key] = property.fallback;
+        }
     } else if (fs::is_regular_file(where, error)) {
         type = fileType(where);
         asset = where.string();
         // The daemon takes the path as a D-Bus string.
-        if (!manifest::isValidUtf8(asset)) {
+        if (!wallpaperx::isValidUtf8(asset)) {
             fail(kUsage, given.string() + " cannot be set as a wallpaper: its path is not valid UTF-8. Rename the file.");
         }
     } else {
@@ -819,8 +922,16 @@ int runProps(std::span<char*> args) {
     const std::string type = entry.value("type", std::string());
 
     std::optional<Library> library;
+    // Why a scene's settings cannot be read: then nothing says what type a value under their keys is.
+    std::string sceneUnread;
     if (const auto path = entry.find("path_literal"); path != entry.end() && path->is_string()) {
-        library = libraryOfAsset(path->get<std::string>());
+        if (type != "scene") {
+            library = libraryOfAsset(path->get<std::string>());
+        } else if (auto scene = readScene(path->get<std::string>(), ScenePackage::NotAsked)) {
+            library = std::move(*scene);
+        } else {
+            sceneUnread = std::move(scene.error());
+        }
     }
 
     std::map<std::string, Value> values;
@@ -837,7 +948,18 @@ int runProps(std::span<char*> args) {
             values.erase(key);
             continue;
         }
-        std::optional<Value> value = parseValue(text);
+        if (!sceneUnread.empty() && key.starts_with(wallpaperx::kSceneSettingPrefix)) {
+            fail(kUsage, "The scene's settings cannot be read, so the value of " + key + " cannot be given its type: " +
+                             sceneUnread + " Nothing was sent.");
+        }
+        // A scene's choice or text takes the text as written, "1" and "true" included.
+        const manifest::Property* declared = library ? library->wallpaper.find(key) : nullptr;
+        const we::Setting* setting = library && !declared ? library->sceneSetting(key) : nullptr;
+        const bool asText = declared ? declared->type == manifest::Property::Type::Choice ||
+                                           declared->type == manifest::Property::Type::Text
+                                     : setting && (setting->type == we::Setting::Type::Combo ||
+                                                   setting->type == we::Setting::Type::TextInput);
+        std::optional<Value> value = asText ? std::optional<Value>(Value(text)) : parseValue(text);
         if (!value) {
             fail(kUsage, "The value of " + key + ", \"" + text +
                              "\", is not a number, true or false, a #rrggbb colour or a position mode.");

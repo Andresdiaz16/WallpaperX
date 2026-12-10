@@ -3359,6 +3359,7 @@ uint64_t WallpaperManager::commitFrameLocked(MonitorState& state, const Offscree
     // Cleared here rather than relying on requestWallpaper having cleared it: a monitor must not
     // report has_frame beside a stale last_error, or a client branching on it calls a working
     // wallpaper broken.
+    if (!state.lastError.empty()) m_pictureReportOwed = true;
     state.lastError.clear();
     state.lastErrorFault = Fault::File;
     // Refusals since the last frame, so it says how far behind this monitor is now.
@@ -3527,7 +3528,13 @@ void WallpaperManager::recordFailureLocked(MonitorState& state, const std::strin
     // Sanitized where client text enters daemon state, so every consumer inherits it: the message
     // embeds the client's path. 1024 because the field is polled, and safe only because
     // describeRejection() puts the diagnosis before the path -- truncation keeps the head.
-    state.lastError = sanitizeForLog(error, 1024, LogFraming::Bare);
+    std::string why = sanitizeForLog(error, 1024, LogFraming::Bare);
+    // The note is reported only for the wallpaper it was built for.
+    if (why != state.lastError ||
+        (state.sceneBuilt.forSeq == state.wallpaperSeq && !state.sceneBuilt.status.settingsNotApplied.empty())) {
+        m_pictureReportOwed = true;
+    }
+    state.lastError = std::move(why);
     state.lastErrorFault = fault;
     state.failedStillFile = stillFile;
     state.cleanPlay.lastShown.reset();
@@ -3536,6 +3543,15 @@ void WallpaperManager::recordFailureLocked(MonitorState& state, const std::strin
     // Before the target is freed, which happens after this lock is dropped: a reader in between
     // would otherwise see a frame beside the error that says there is none.
     state.hasFrame = false;
+}
+
+void WallpaperManager::announcePictureReport() noexcept {
+    bool owed = false;
+    {
+        std::lock_guard<std::mutex> stateLock(m_stateMutex);
+        owed = std::exchange(m_pictureReportOwed, false);
+    }
+    if (owed) m_pictureReportNotice();
 }
 
 void WallpaperManager::setClockWake(std::function<void()> wake) {
@@ -3551,6 +3567,7 @@ void WallpaperManager::wakeClock() {
 
 ClockRound WallpaperManager::advanceVideo(SteadyTime now) {
     std::lock_guard<std::mutex> gpuLock(m_gpuMutex);
+    const PictureReportAtExit report{*this};
     ClockRound round;
     // Reserved before anything is shown, so no allocation can fail between a commit and its
     // announcement, or between a failure and the render it leaves owed.
@@ -4181,6 +4198,7 @@ RenderOutcome WallpaperManager::renderPending(int monitorId) {
     constexpr int kAttemptsAfterRebuild = 3;
 
     std::lock_guard<std::mutex> gpuLock(m_gpuMutex);
+    const PictureReportAtExit report{*this};
     bool rebuilt = false;
     for (int attempt = 0;; ++attempt) {
         const RenderPass pass = renderPassLocked(monitorId, rebuilt);
@@ -4513,7 +4531,6 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
 
     bool committed = false;
     bool firstPicture = false;
-    bool sceneNoteChanged = false;
     uint64_t generation = 0;
     {
         // Held across the submit deliberately: the submit is what makes this image the
@@ -4590,9 +4607,9 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
             generation = commitFrameLocked(it->second, *target, drawnWith);
             if (*kind == Drawable::Clip) firstPicture = noteFirstPictureLocked(it->second, *clip->pipeline);
             if (*kind == Drawable::Scene) {
+                // What GetStatus reports as "scene": nothing until this wallpaper's first build.
                 const MonitorState::SceneBuilt& was = it->second.sceneBuilt;
-                sceneNoteChanged = sceneBuilt.status.settingsNotApplied !=
-                                   (was.forSeq == wallpaperSeq ? std::string_view(was.status.settingsNotApplied) : std::string_view());
+                if (was.forSeq != wallpaperSeq || was.status != sceneBuilt.status) m_pictureReportOwed = true;
                 it->second.sceneBuilt = std::move(sceneBuilt);
                 it->second.sceneLeftAt.reset();
             }
@@ -4614,7 +4631,6 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
     if (!failure && scene != nullptr && committed) keepSceneViewsLocked(*scene);
     applying.reset();
     if (firstPicture) m_processorNotice();
-    if (sceneNoteChanged) m_sceneNoteNotice();
 
     if (failure) {
         // Outside the state lock: destroying a target waits for device idle, which has

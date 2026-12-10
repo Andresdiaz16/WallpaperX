@@ -3779,6 +3779,95 @@ void checkConfigChangedAtStartup(NameWatcher& names, const std::string& validati
     awaitNameRelease(names, "the startup-announcement phase");
 }
 
+// GOAL: S15.398 / P4.243 -- a restored wallpaper whose file is missing is announced with exactly one
+//       ConfigChanged after its failed restored draw, so a plugin shows the error without a click. False for
+//       a daemon that never announces it (the plugin waits for an unrelated change) or announces it twice.
+// WHY-THIS-SHAPE: the listener is up before the daemon starts and matches any sender, as in
+//       configChangedAtStartup. last_error is polled first with a deadline that FAILS the check; then the
+//       notice is waited for with a deadline that fails it too. "Exactly one" is read after a barrier
+//       SetMonitorOutput's own ConfigChanged, which leaves the same connection after it, plus 1 s.
+// CONTROL: backend/daemon/wallpaper_manager.cpp, control_batch.sh, --phase '^configChangedAtRestoredDraw$',
+//       2026-12-09 (T33b), NVIDIA, each restored: recordFailureLocked()'s `m_pictureReportOwed = true;` deleted
+//       -> "...is announced after its failed draw"; announcePictureReport() calling the notice twice ->
+//       "...exactly once".
+void checkConfigChangedAtRestoredDraw(NameWatcher& names, const std::string& validationEnv, const Check& check) {
+    constexpr const char* kGoal = "P4.243 (a restored wallpaper's failed draw is announced once)";
+    constexpr int32_t kMonitor = 7;
+    ScratchDir configHome("restoreddraw");
+    if (!configHome.ok()) {
+        notVerified(kGoal, "a scratch XDG_CONFIG_HOME could not be created");
+        return;
+    }
+    const std::string missing = (configHome.path() / "gone" / "wallpaper.png").string();
+    const nlohmann::json doc{{"version", 1},
+                             {"monitors", nlohmann::json::array({{{"monitor_id", kMonitor}, {"type", "static"}, {"path", missing}}})}};
+    if (!writeTextFile(configHome.configFile(), doc.dump())) {
+        notVerified(kGoal, "the config file could not be written");
+        return;
+    }
+    struct Seen {
+        std::mutex mutex;
+        std::condition_variable arrived;
+        int count = 0;
+    } seen;
+    auto listener = sdbus::createSessionBusConnection();
+    listener->addMatch(std::string("type='signal',path='") + DbusService::kObjectPath + "',interface='" +
+                           DbusService::kInterface + "',member='ConfigChanged'",
+                       [&seen](sdbus::Message) {
+                           {
+                               std::lock_guard<std::mutex> lock(seen.mutex);
+                               ++seen.count;
+                           }
+                           seen.arrived.notify_all();
+                       });
+    listener->enterEventLoopAsync();
+    const auto waitForCount = [&seen](int atLeast, std::chrono::seconds patience) {
+        std::unique_lock<std::mutex> lock(seen.mutex);
+        return seen.arrived.wait_for(lock, patience, [&] { return seen.count >= atLeast; });
+    };
+    const auto count = [&seen] {
+        std::lock_guard<std::mutex> lock(seen.mutex);
+        return seen.count;
+    };
+
+    SpawnedDaemon daemon({validationEnv, configHome.env()});
+    if (!names.waitFor(true)) {
+        if (!reportedStartupFault(daemon, kGoal)) notVerified(kGoal, "the daemon never acquired the bus name");
+        return;
+    }
+    auto proxy =
+        sdbus::createProxy(sdbus::ServiceName{DbusService::kBusName}, sdbus::ObjectPath{DbusService::kObjectPath});
+    std::string lastError;
+    for (const auto deadline = Clock::now() + std::chrono::seconds(20); Clock::now() < deadline && lastError.empty();) {
+        const StatusReply status = getStatus(*proxy);
+        if (!status.ok()) break;
+        if (const nlohmann::json* entry = wallpaperStatus(status, std::to_string(kMonitor))) {
+            lastError = entry->value("last_error", std::string());
+        }
+        if (lastError.empty()) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    if (lastError.empty()) {
+        check(false, "P4.243: the restored wallpaper whose file is missing reports last_error within 20 s (the premise)");
+    } else {
+        check(waitForCount(1, std::chrono::seconds(5)),
+              "a restored wallpaper whose file is missing is announced after its failed draw");
+        // Taken before the call: the barrier's signal can arrive before its reply does.
+        const int withBarrier = count() + 1;
+        const std::string named =
+            wallpaperx::testing::errorNameFrom([&] { wallpaperx::testing::setMonitorOutput(*proxy, 0, "DP-RESTORED"); });
+        if (!named.empty() || !waitForCount(withBarrier, std::chrono::seconds(5))) {
+            notVerified("P4.243's exactly-once clause", "the barrier SetMonitorOutput answered '" + named +
+                                                            "' or was not announced within 5 s");
+        } else {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            check(count() == 2, "a restored wallpaper's failed draw is announced exactly once");
+        }
+        std::fprintf(stderr, "  ConfigChanged seen %d time(s), the barrier's included\n", count());
+    }
+    daemon.shutdown(SIGTERM);
+    awaitNameRelease(names, "the restored-draw announcement phase");
+}
+
 void checkHttpLifecycle(NameWatcher& names, const std::string& bluePath, const std::string& validationEnv,
                         const Check& check) {
     using wallpaperx::testing::ConnectResult;
@@ -7465,6 +7554,7 @@ int main(int argc, char** argv) {
         phase("chosenConfigPort", [&] { checkChosenConfigPort(names, validationEnv, check); });
         phase("httpLifecycle", [&] { checkHttpLifecycle(names, bluePath, validationEnv, check); });
         phase("configChangedAtStartup", [&] { checkConfigChangedAtStartup(names, validationEnv, check); });
+        phase("configChangedAtRestoredDraw", [&] { checkConfigChangedAtRestoredDraw(names, validationEnv, check); });
         phase("configServerOwnsPort", [&] { checkConfigServerOwnsPort(names, validationEnv, check); });
         // The run's whole FrameReady history so far is the proof this host renders, which lets this
         // phase grade a missing frame rather than skip on it.

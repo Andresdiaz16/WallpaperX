@@ -222,6 +222,11 @@ QVariantMap LibraryManager::propertyValues() const
     return values;
 }
 
+QVariantMap LibraryManager::sentValues() const
+{
+    return selectedWallpaper().sentValues(propertyValues());
+}
+
 void LibraryManager::rescan()
 {
     // Queued, never restarted: a scan restarted by every change would publish nothing while

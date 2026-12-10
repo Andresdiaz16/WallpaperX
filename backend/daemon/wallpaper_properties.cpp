@@ -45,13 +45,10 @@ std::string propertyError(const std::string& key, const PropertyValue& value) {
         return "property " + key + " is a string but not a colour \"#rrggbb\"";
     }
     if (text != nullptr) {
-        if (text->size() > kMaxPropertyTextBytes) {
-            return "property " + key + " is text longer than " + std::to_string(kMaxPropertyTextBytes) + " bytes";
-        }
-        if (!showsAsWritten(*text)) {
-            return "property " + key + " is text that is not valid UTF-8 or holds a control character";
-        }
-        return {};
+        if (isPropertyText(*text)) return {};
+        return text->size() > kMaxPropertyTextBytes
+                   ? "property " + key + " is text longer than " + std::to_string(kMaxPropertyTextBytes) + " bytes"
+                   : "property " + key + " is text that is not valid UTF-8 or holds a control character";
     }
     if (key == kPositionZoomKey && (number == nullptr || !positionZoomAllowed(*number))) {
         return "property position.zoom must be a number from " + std::format("{} to {}", kMinPositionZoom, kMaxPositionZoom);

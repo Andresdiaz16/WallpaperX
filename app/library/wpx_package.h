@@ -24,6 +24,7 @@
 #include <iterator>
 #include <optional>
 #include <string_view>
+#include <vector>
 
 struct stat;
 
@@ -40,28 +41,40 @@ struct WallpaperProperty {
     Q_PROPERTY(double minimum MEMBER minimum CONSTANT)
     Q_PROPERTY(double maximum MEMBER maximum CONSTANT)
     Q_PROPERTY(QList<double> choices READ choices CONSTANT)
+    Q_PROPERTY(double step MEMBER step CONSTANT)
+    // A choice's options, each a map of "label" and "value".
+    Q_PROPERTY(QVariantList options READ optionList CONSTANT)
 
 public:
     using Type = manifest::Property::Type;
+    using Option = manifest::Property::Option;
 
     QString key;
     QString label;
     Type type = Type::Float;
-    // A double, a bool, or a lower-case "#rrggbb" string, by `type`.
+    // A double, a bool, a lower-case "#rrggbb" string or text, by `type`.
     QVariant defaultValue;
     // Float only; minimum < maximum.
     double minimum = 0.0;
     double maximum = 0.0;
+    // Float only: what a control moves it by, 0 for any value.
+    double step = 0.0;
+    // Choice only.
+    std::vector<Option> options;
+    // Text only.
+    std::size_t maxBytes = kMaxPropertyTextBytes;
 
-    // The format's own name for `type`: "float", "bool" or "color".
+    // The format's own name for `type`: "float", "bool", "color", "choice" or "text".
     QString typeName() const;
+    QVariantList optionList() const;
     // The only values a float may take, when it has a fixed few: for "speed", the playback speeds
     // inside its declared range. Empty for any other property.
     QList<double> choices() const;
-    // `value` as this property stores it, or nothing when it cannot hold it: one of choices() for a
-    // float that has them, else a finite number in range for a float, a bool for a bool, "#rrggbb"
-    // for a color. A valid QColor is taken with its alpha dropped, since the format has none.
+    // `value` as this property stores it, or nothing when it cannot hold it: manifest::Property::accept().
+    // A valid QColor is taken with its alpha dropped, since the format has none.
     std::optional<QVariant> accept(const QVariant& value) const;
+    // For a text: why accept() refuses `text`, in plain words for the user; empty when it takes it.
+    Q_INVOKABLE QString textRefusal(const QString& text) const;
 
     friend bool operator==(const WallpaperProperty&, const WallpaperProperty&) = default;
 };
@@ -79,7 +92,7 @@ struct FileStamp {
 // One wallpaper: a folder in the library, a Wallpaper Engine item read in place, or a .wpx archive
 // being checked before it is unpacked. Either usable, with every manifest field read and checked
 // against the files beside it, or not: `problem` says why. A broken one has only the file fields set;
-// a Wallpaper Engine item of a kind WallpaperX cannot show also has its title, tags and preview.
+// a Wallpaper Engine item whose project.json was read also has its title, tags and preview.
 struct Wallpaper {
     Q_GADGET
     QML_VALUE_TYPE(wallpaper)
@@ -112,7 +125,7 @@ public:
     FileStamp stamp;
     QString problem;
 
-    // "static", "video" or "shader": the values SetWallpaper takes.
+    // "static", "video", "shader", or "scene" for a Wallpaper Engine scene: the values SetWallpaper takes.
     QString type;
     QString title;
     QString author;
@@ -121,8 +134,9 @@ public:
     // Engine item may have no preview.
     QString assetName;
     QString previewName;
-    // The file the daemon is to open: `assetName` inside a usable folder, checked to resolve
-    // inside it. Empty for an archive, which has nothing on disk to open.
+    // What the daemon is to open: `assetName` inside a usable folder, checked to resolve inside it;
+    // for a scene, the item folder itself, `assetName` being its package. Empty for an archive, which
+    // has nothing on disk to open.
     QString assetPath;
     // The files as they were read; for an archive, the archive's own.
     FileStamp previewStamp;
@@ -150,9 +164,13 @@ public:
     QVariantMap defaultValues() const;
     // `value` as `key` keeps it, or nothing when `key` is not in defaultValues() or cannot hold it:
     // WallpaperProperty::accept() for a declared key; for a position key, a name positionModes()
-    // lists, or a finite number within the key's bounds, kept as a double. Besides those, a video
-    // takes kPausedKey as a bool.
+    // lists, or a finite number within the key's bounds, kept as a double. Besides those, a video or a
+    // scene takes kPausedKey as a bool.
     std::optional<QVariant> accept(const QString& key, const QVariant& value) const;
+    // `values` as the daemon is sent them: for a type that is not sent its fallbacks
+    // (manifest::sendsFallbacks()), a property at its default left out, so the daemon draws the item's
+    // own value there.
+    QVariantMap sentValues(QVariantMap values) const;
 
     friend bool operator==(const Wallpaper&, const Wallpaper&) = default;
 };

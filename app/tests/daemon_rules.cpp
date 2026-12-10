@@ -16,7 +16,8 @@ WallpaperProperties toDaemon(const std::vector<std::pair<std::string, DaemonValu
     WallpaperProperties converted;
     for (const auto& [key, value] : properties) {
         if (const auto* text = std::get_if<std::string>(&value)) {
-            const auto parsed = propertyFromText(*text);
+            // As the daemon reads a string off the bus: kept as text under a scene's key.
+            const auto parsed = propertyFromText(key, *text);
             if (!parsed) {
                 why = "property " + key + " is neither a colour nor a position mode";
                 return converted;

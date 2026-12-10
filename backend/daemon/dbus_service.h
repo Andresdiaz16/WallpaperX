@@ -53,8 +53,10 @@ private:
     void registerVTable();
 
     // Emits ConfigChanged: what the config server answers, or a setting GetStatus reports, may have
-    // changed, so consumers read it again. Not at startup: the config server answers before the name is claimed, so the name's
-    // arrival is that notice. Also on the render thread, for a scene's settings_not_applied.
+    // changed, so consumers read it again. Not for claiming the name: the config server answers before
+    // it is claimed, so the name's arrival is that notice. The restored wallpapers are drawn after the
+    // claim, and a draw of one that builds a scene, or records or clears a last_error, is announced like
+    // any other. Also on the render thread, for a screen's `scene` status and last_error.
     void announceConfigChanged() noexcept;
 
     // Emits PersistenceChanged. On the config writer's thread; emitting is thread-safe in sdbus-c++.

@@ -50,9 +50,9 @@ QString describe(const QDBusError& error, const QString& method)
     case QDBusError::UnknownInterface:
         return QStringLiteral("Something other than the WallpaperX service holds its name on the bus.");
     case QDBusError::InvalidArgs:
-        return QStringLiteral("The WallpaperX service refused it: %1").arg(clamped(error.message()));
+        return QStringLiteral("The WallpaperX service refused it: %1").arg(clamped(readableFromDaemon(error.message())));
     default:
-        return QStringLiteral("The WallpaperX service could not do it: %1").arg(clamped(error.message()));
+        return QStringLiteral("The WallpaperX service could not do it: %1").arg(clamped(readableFromDaemon(error.message())));
     }
 }
 
@@ -100,6 +100,26 @@ std::expected<DaemonStatus, QString> statusOf(const QDBusMessage& reply)
 }
 
 } // namespace
+
+QString readableFromDaemon(const QString& escaped)
+{
+    QString text;
+    text.reserve(escaped.size());
+    for (qsizetype i = 0; i < escaped.size(); ++i) {
+        const QChar next = i + 1 < escaped.size() ? escaped.at(i + 1) : QChar();
+        // Each escape read whole, so an escaped backslash before "x41" is not taken for "\x41".
+        if (escaped.at(i) == u'\\' && (next == u'\\' || next == u'"')) {
+            text.append(next);
+            ++i;
+        } else if (escaped.at(i) == u'\\' && (next == u'n' || next == u'r' || next == u't')) {
+            text.append(u' ');
+            ++i;
+        } else {
+            text.append(escaped.at(i));
+        }
+    }
+    return text;
+}
 
 bool isPauseMode(const QString& mode)
 {
@@ -152,8 +172,14 @@ std::expected<DaemonStatus, QString> parseDaemonStatus(const QByteArray& json)
                 const QJsonObject wallpaper = it.value().toObject();
                 const QJsonValue path = wallpaper.value(QStringLiteral("path_literal"));
                 const QVariantMap properties = wallpaper.value(QStringLiteral("properties")).toObject().toVariantMap();
-                status.wallpapers.insert(
-                    *id, DaemonStatus::Shown{wallpaper.value(QStringLiteral("type")).toString(), path.toString(), properties});
+                const QJsonObject scene = wallpaper.value(QStringLiteral("scene")).toObject();
+                const auto text = [](const QJsonObject& in, const char* key) {
+                    return readableFromDaemon(in.value(QLatin1StringView(key)).toString());
+                };
+                status.wallpapers.insert(*id, DaemonStatus::Shown{wallpaper.value(QStringLiteral("type")).toString(),
+                                                                  path.toString(), properties, text(wallpaper, "last_error"),
+                                                                  text(scene, "partly_supported"),
+                                                                  text(scene, "settings_not_applied")});
                 const QString decoding =
                     wallpaper.value(QStringLiteral("processor_decoding")).toObject().value(QStringLiteral("state")).toString();
                 // Any other state, a later daemon's included, shows nothing.
@@ -229,7 +255,7 @@ std::expected<DaemonStatus, QString> parseDaemonStatus(const QByteArray& json)
 
     const QJsonObject persistence = root.value(QStringLiteral("persistence")).toObject();
     status.persistenceStatus = persistence.value(QStringLiteral("status")).toString();
-    status.persistenceDetail = persistence.value(QStringLiteral("detail")).toString();
+    status.persistenceDetail = readableFromDaemon(persistence.value(QStringLiteral("detail")).toString());
     return status;
 }
 
@@ -270,6 +296,10 @@ DaemonClient::DaemonClient(QDBusConnection bus, QString service, DaemonTimeouts 
     // How a wallpaper's scan, which ends after its SetWallpaper is answered, is heard of.
     m_bus.connect(m_service, QString::fromLatin1(kObjectPath), QString::fromLatin1(kInterface),
                   QStringLiteral("ProcessorDecodingChanged"), this, SLOT(refresh()));
+    // How a change is heard of, this app's own included (sendCall), a scene's status once it is built,
+    // and a render that failed after its SetWallpaper was answered.
+    m_bus.connect(m_service, QString::fromLatin1(kObjectPath), QString::fromLatin1(kInterface),
+                  QStringLiteral("ConfigChanged"), this, SLOT(refresh()));
 }
 
 QVariantMap DaemonClient::pauseModes() const
@@ -350,18 +380,6 @@ void DaemonClient::send(QObject* context, const QDBusMessage& message, int timeo
                      }
                      onReply(std::unexpected(describe(error, message.member())));
                  });
-}
-
-void DaemonClient::sendAndRefresh(QObject* context, const QDBusMessage& message, Done done)
-{
-    send(context, message, m_timeouts.callMs, [this, done = std::move(done)](std::expected<QDBusMessage, QString> reply) {
-        if (!reply) {
-            done(std::unexpected(std::move(reply.error())));
-            return;
-        }
-        refresh();
-        done({});
-    });
 }
 
 void DaemonClient::refresh()
@@ -456,13 +474,18 @@ void DaemonClient::setWallpaper(QObject* context, const QString& type, const QSt
 {
     QDBusMessage message = method("SetWallpaperWithProperties");
     message.setArguments({type, path, monitorId, properties});
-    sendAndRefresh(context, message, std::move(done));
+    sendCall(context, message, std::move(done));
 }
 
 void DaemonClient::setProperties(QObject* context, int monitorId, const QVariantMap& properties, Done done)
 {
     QDBusMessage message = method("SetWallpaperProperties");
     message.setArguments({monitorId, properties});
+    sendCall(context, message, std::move(done));
+}
+
+void DaemonClient::sendCall(QObject* context, const QDBusMessage& message, Done done)
+{
     send(context, message, m_timeouts.callMs, [done = std::move(done)](std::expected<QDBusMessage, QString> reply) {
         done(reply ? std::expected<void, QString>() : std::unexpected(std::move(reply.error())));
     });
@@ -529,6 +552,13 @@ void DaemonClient::setOutputRefreshRate(QObject* context, const QString& connect
 {
     QDBusMessage message = method("SetOutputRefreshRate");
     message.setArguments({connector, rate});
+    // The one setting the daemon announces no ConfigChanged for.
+    Done reread = [this, done = std::move(done)](std::expected<void, QString> set) {
+        if (set) {
+            refresh();
+        }
+        done(std::move(set));
+    };
     sendSetting(context, message, [this, connector, rate] {
         const auto id = m_status.outputs.constFind(connector);
         if (id == m_status.outputs.cend()) {
@@ -540,7 +570,7 @@ void DaemonClient::setOutputRefreshRate(QObject* context, const QString& connect
         } else {
             rates.refreshRates.insert(*id, rate);
         }
-    }, std::move(done));
+    }, std::move(reread));
 }
 
 void DaemonClient::sendSetting(QObject* context, const QDBusMessage& message, std::function<void()> record, Done done)
@@ -551,12 +581,15 @@ void DaemonClient::sendSetting(QObject* context, const QDBusMessage& message, st
                  done(std::unexpected(std::move(reply.error())));
                  return;
              }
-             // The reply is the daemon saying so, and the screen shows it before the re-read lands.
+             // The reply is the daemon saying so, and the screen shows it before the re-read lands. With no
+             // status to write it into, read one: the daemon announces only a change, and a status read
+             // before the call was answered may not hold it.
              if (m_state == State::Ready) {
                  record();
                  emit statusChanged();
+             } else {
+                 refresh();
              }
-             refresh();
              done({});
          });
 }

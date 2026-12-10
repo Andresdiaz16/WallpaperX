@@ -610,7 +610,7 @@ void soundSwitches(Window& w, QQuickItem* root, Services& s) {
     //       status read that follows comes back.
     // WHY-THIS-SHAPE: the setters are held first, so DP-1's bind is over before GetStatus is held; the
     //       switch can then only be showing what the reply recorded.
-    // CONTROL: via control_batch.sh, 2026-10-11, `record();` deleted from DaemonClient::sendSetting
+    // CONTROL: via control_batch.sh, re-run 2026-12-09, `record();` deleted from DaemonClient::sendSetting's Ready branch
     //       (app/daemon/daemon_client.cpp) -> "FAIL: S15.485: with the status read held (1), the switches show
     //       every screen 0 and DP-1 1 once the daemon answered (done 1)". Reverted.
     {

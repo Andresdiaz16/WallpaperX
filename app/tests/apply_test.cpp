@@ -120,9 +120,10 @@ struct Rig {
     std::unique_ptr<PlasmaController> plasma;
     std::unique_ptr<ApplyController> applier;
     QString ocean, river, glow;
-    // Set before build(): a fake Steam folder beside the library, with one Wallpaper Engine video item.
+    // Set before build(): a fake Steam folder beside the library, with a Wallpaper Engine video item and
+    // a scene item with one slider setting.
     bool workshop = false;
-    QString workshopItem;
+    QString workshopItem, workshopScene;
 
     ~Rig() {
         applier.reset();
@@ -171,7 +172,10 @@ struct Rig {
         if (workshop) {
             const QString steam = scratch->path() + QStringLiteral("/steam");
             workshopItem = steamItemFolder(steam) + QStringLiteral("/1001");
-            for (const QString& why : {writeSteamRoot(steam, {steam}), writeItem(steam, QStringLiteral("1001"), videoItem(QStringLiteral("Rain")))}) {
+            workshopScene = steamItemFolder(steam) + QStringLiteral("/1002");
+            const Entries scene = sceneItemWith(QStringLiteral("Dusk"), R"({"glow":{"order":1,"text":"Glow","type":"slider","value":0.5,"min":0,"max":1}})");
+            for (const QString& why : {writeSteamRoot(steam, {steam}), writeItem(steam, QStringLiteral("1001"), videoItem(QStringLiteral("Rain"))),
+                                       writeItem(steam, QStringLiteral("1002"), scene)}) {
                 if (!why.isEmpty()) {
                     return QStringLiteral("the fake Steam folder could not be written: ") + why;
                 }
@@ -188,7 +192,7 @@ struct Rig {
         client->refresh();
         if (!waitUntil([&] {
                 return kscreen->state() == KScreenClient::State::Ready && library->state() == LibraryManager::State::Ready &&
-                       library->wallpapers().size() == (workshop ? 4 : 3) && client->state() == DaemonClient::State::Ready;
+                       library->wallpapers().size() == (workshop ? 5 : 3) && client->state() == DaemonClient::State::Ready;
             }, kWaitMs)) {
             return QStringLiteral("KScreen, the library (%1 listed) and the daemon client never all became ready")
                 .arg(library->wallpapers().size());
@@ -537,6 +541,140 @@ void wallpaperEngineVideo() {
                .arg(set.isEmpty() ? QStringLiteral("(nothing)") : set[0].args.value(0).toString(),
                     set.isEmpty() ? QString() : set[0].args.value(1).toString(), describeMap(values))
                .arg(int(rig.applier->applyState())).arg(rig.applier->applyMessage()));
+
+    // GOAL: P4.241 -- a scene applies as ("scene", <item folder>) and its settings' defaults are not sent:
+    //       untouched, no scene.* key; a changed setting is sent; one moved back to its default is not, while
+    //       the page still holds the item's own value; after Reset, none.
+    // WHY-THIS-SHAPE: four Applies on one rig, each read from its own SetWallpaperWithProperties, so a send
+    //       of the default at any one step fails by name; the video above is the case whose defaults are sent.
+    // CONTROL: 2026-12-09, control_batch --phase '^wallpaperEngineVideo$', each alone, reverted: app/library/wpx_package.cpp
+    //       sentValues() dropping nothing -> red, "P4.241: the untouched scene was applied as scene <item> with scene
+    //       keys [scene.glow=0.5]" (and the moved-back and Reset lines); dropping every set key -> red, "P4.241: the
+    //       changed scene sent scene keys []"; app/daemon/apply_controller.cpp Apply sending propertyValues() -> red,
+    //       the untouched line again; shared/wallpaper_manifest.cpp sendsFallbacks() false for every type -> red,
+    //       the video line above, "the Wallpaper Engine video applied as video ... {position...}".
+    if (!rig.library->select(rig.workshopScene)) {
+        expect(false, QStringLiteral("P4.241: the Wallpaper Engine scene could not be opened"));
+        return;
+    }
+    const auto sceneSend = [&](const char* step) {
+        const qsizetype before = rig.sent("SetWallpaperWithProperties").size();
+        const bool done = rig.apply();
+        const auto all = rig.sent("SetWallpaperWithProperties");
+        if (!done || all.size() != before + 1) {
+            expect(false, QStringLiteral("P4.241: %1: Apply ended %2 (%3) with %4 new call(s)")
+                              .arg(QString::fromLatin1(step)).arg(int(rig.applier->applyState())).arg(rig.applier->applyMessage()).arg(all.size() - before));
+            return std::optional<FakeCall>();
+        }
+        return std::optional<FakeCall>(all.last());
+    };
+    const auto sceneKeys = [](const FakeCall& c) {
+        QStringList keys;
+        const QVariantMap v = c.args.value(3).toMap();
+        for (auto it = v.cbegin(); it != v.cend(); ++it) {
+            if (it.key().startsWith(u"scene.")) keys.append(it.key() + u'=' + it.value().toString());
+        }
+        return keys.join(u',');
+    };
+    const QString glow = QStringLiteral("scene.glow");
+    if (const auto untouched = sceneSend("untouched")) {
+        expect(untouched->args.value(0).toString() == u"scene" && untouched->args.value(1).toString() == rig.workshopScene &&
+                   sceneKeys(*untouched).isEmpty(),
+               QStringLiteral("P4.241: the untouched scene was applied as %1 %2 with scene keys [%3]")
+                   .arg(untouched->args.value(0).toString(), untouched->args.value(1).toString(), sceneKeys(*untouched)));
+    }
+    rig.library->setPropertyValue(glow, 0.75);
+    if (const auto changed = sceneSend("changed")) {
+        expect(sceneKeys(*changed) == u"scene.glow=0.75", QStringLiteral("P4.241: the changed scene sent scene keys [%1]").arg(sceneKeys(*changed)));
+    }
+    rig.library->setPropertyValue(glow, 0.5);
+    if (const auto back = sceneSend("moved back")) {
+        expect(sceneKeys(*back).isEmpty() && rig.library->propertyValues().value(glow) == QVariant(0.5),
+               QStringLiteral("P4.241: moved back to its default, the scene sent [%1] and the page holds %2")
+                   .arg(sceneKeys(*back), rig.library->propertyValues().value(glow).toString()));
+    }
+    rig.library->setPropertyValue(glow, 0.25);
+    rig.library->resetPropertyValues();
+    if (const auto reset = sceneSend("reset")) {
+        expect(sceneKeys(*reset).isEmpty(), QStringLiteral("P4.241: after Reset the scene sent [%1]").arg(sceneKeys(*reset)));
+    }
+}
+
+// P4.241: what the daemon says of a scene on the detail page, read again on ConfigChanged.
+void sceneNotes() {
+    Rig rig;
+    rig.workshop = true;
+    if (!build(rig, "scene notes", QStringLiteral("notes"))) {
+        return;
+    }
+    if (!rig.library->select(rig.workshopScene) || !rig.apply() || !rig.kscreen->select(QStringLiteral("HDMI-A-1")) || !rig.apply() ||
+        rig.applier->applyState() != Progress::Done) {
+        harnessFailure("sceneNotes: the scene could not be applied to both screens");
+        return;
+    }
+    const int dp1 = rig.daemonFake->outputs.value(QStringLiteral("DP-1"), -1);
+    const int hdmi = rig.daemonFake->outputs.value(QStringLiteral("HDMI-A-1"), -1);
+    if (dp1 < 0 || hdmi < 0) {
+        harnessFailure("sceneNotes: a screen was not bound");
+        return;
+    }
+    // As the daemon writes them: log escapes in every sentence.
+    rig.daemonFake->wallpaperExtras[dp1] = QJsonObject{
+        {QStringLiteral("last_error"), QStringLiteral(R"(it said \"no\"\tand \\x41 \x41)")},
+        {QStringLiteral("scene"), QJsonObject{{QStringLiteral("partly_supported"), QStringLiteral(R"(partly supported: 2 \"glow\" effects)")},
+                                              {QStringLiteral("settings_not_applied"), QStringLiteral(R"(1 setting\nkept)")}}}};
+    rig.daemonFake->wallpaperExtras[hdmi] =
+        QJsonObject{{QStringLiteral("scene"), QJsonObject{{QStringLiteral("partly_supported"), QStringLiteral("partly supported: 1 layer")}}}};
+
+    // GOAL: P4.241 -- a ConfigChanged alone makes the app read the status again, so what the daemon
+    //       reports after its reply reaches the page without a click.
+    // WHY-THIS-SHAPE: the stand-in changes its status and sends only the signal; no app call is made,
+    //       so the read can come from nothing else. The wait has a failure branch and grades nothing else.
+    // CONTROL: app/daemon/daemon_client.cpp, 2026-12-09, control_batch --phase '^sceneNotes$', reverted: the
+    //       ConfigChanged connection made to a signal named "ConfigChangedNot" -> red, "P4.241: after ConfigChanged
+    //       the app never showed the scene's note".
+    const bool heard = rig.daemonFake->announceConfigChanged() && waitUntil([&] { return !rig.applier->partlySupportedNotice().isEmpty(); }, kWaitMs);
+    if (!heard) {
+        expect(false, QStringLiteral("P4.241: after ConfigChanged the app never showed the scene's note"));
+        return;
+    }
+    // GOAL: P4.241 -- "Partly supported" names the selected screen's sentence first (HDMI-A-1's, though
+    //       DP-1 holds one too); settings_not_applied is the selected screen's only (none on HDMI-A-1).
+    // CONTROL: app/daemon/apply_controller.cpp, 2026-12-09, --phase '^sceneNotes$', each alone, reverted:
+    //       partlySupportedNotice()'s selected-screen lookup made `id && false` -> red, "P4.241: on HDMI-A-1 the
+    //       notes read [Partly supported: 2 "glow" effects.] [] []"; settingsNotAppliedNotice() reading DP-1's
+    //       entry instead of the selected screen's -> red, "... [Partly supported: 1 layer.] [This screen shows ...]".
+    const QString hdmiPartly = rig.applier->partlySupportedNotice();
+    const QString hdmiSettings = rig.applier->settingsNotAppliedNotice();
+    expect(hdmiPartly == u"Partly supported: 1 layer." && hdmiSettings.isEmpty() && rig.applier->failedNotice().isEmpty(),
+           QStringLiteral("P4.241: on HDMI-A-1 the notes read [%1] [%2] [%3]").arg(hdmiPartly, hdmiSettings, rig.applier->failedNotice()));
+
+    // GOAL: P4.241 -- on DP-1 the three notes carry its sentences without log escapes: \\ and \" undone,
+    //       \n \r \t a space, \xNN left as written.
+    // CONTROL: app/daemon/daemon_client.cpp readableFromDaemon(), 2026-12-09, control_batch --phase '^sceneNotes$',
+    //       each alone, reverted: the `\\` case dropped -> red, "... service says: it said "no" and \\x41 \x41]"; `t`
+    //       dropped -> red, "... it said "no"\tand ..."; `n` dropped -> red, "... says: 1 setting\nkept ...".
+    rig.kscreen->select(QStringLiteral("DP-1"));
+    const QString partly = rig.applier->partlySupportedNotice();
+    const QString settings = rig.applier->settingsNotAppliedNotice();
+    const QString failed = rig.applier->failedNotice();
+    expect(partly == u"Partly supported: 2 \"glow\" effects." &&
+               settings == u"This screen shows the scene with the settings of the other screens showing it, not with its own. "
+                           u"The WallpaperX service says: 1 setting kept" &&
+               failed == u"WallpaperX could not show Dusk on this screen. The WallpaperX service says: it said \"no\" and \\x41 \\x41",
+           QStringLiteral("P4.241: on DP-1 the notes read [%1] [%2] [%3]").arg(partly, settings, failed));
+
+    // GOAL: P4.241 -- an error reply's message is shown without log escapes too.
+    // CONTROL: app/daemon/daemon_client.cpp, 2026-12-09, control_batch --phase '^sceneNotes$', reverted: the two
+    //       error sentences given `error.message()` unread -> red, "P4.241: a refusal with escapes reads [Dusk was not
+    //       applied to DP-1. The WallpaperX service refused it: scene.\"x\"\tis bad]".
+    rig.daemonFake->refuse.insert(QStringLiteral("SetWallpaperWithProperties"),
+                                  {QStringLiteral("org.freedesktop.DBus.Error.InvalidArgs"), QStringLiteral(R"(scene.\"x\"\tis bad)")});
+    const bool refusedDone = rig.apply();
+    rig.daemonFake->refuse.clear();
+    expect(refusedDone && rig.applier->applyState() == Progress::Failed && rig.applier->applyMessage().contains(u"scene.\"x\" is bad") &&
+               !rig.applier->applyMessage().contains(u'\\'),
+           QStringLiteral("P4.241: a refusal with escapes reads [%1]").arg(rig.applier->applyMessage()));
 }
 
 void applyOrder() {
@@ -807,9 +945,9 @@ void soundSetters() {
     // WHY-THIS-SHAPE: the two setters are held first, so the screen's bind, which may read the status,
     //       is over before GetStatus is held too; then they are answered. The value read can only come
     //       from the replies, which are known handled once the controller is Done.
-    // CONTROL: via control_batch.sh, --phase '^soundSetters$', 2026-10-11, `record();` deleted from
-    //       DaemonClient::sendSetting (app/daemon/daemon_client.cpp) -> "FAIL: S15.479: with the status read
-    //       held (1), the client read sound 0 and DP-1 false once the daemon answered", alone. Reverted.
+    // CONTROL: via control_batch.sh, --phase '^soundSetters$', re-run 2026-12-09, `record();` deleted from
+    //       DaemonClient::sendSetting's Ready branch (app/daemon/daemon_client.cpp) -> "FAIL: S15.479: with the
+    //       status read held (1), the client read sound 0 and DP-1 false once the daemon answered", alone. Reverted.
     rig.daemonFake->hold = {QStringLiteral("SetSound"), QStringLiteral("SetMonitorSound")};
     rig.applier->setSound(false);
     rig.applier->setScreenSound(true);
@@ -4351,6 +4489,7 @@ int main(int argc, char* argv[]) {
     runPhase("plasmaShell", plasmaShell);
     runPhase("applyOrder", applyOrder);
     runPhase("wallpaperEngineVideo", wallpaperEngineVideo);
+    runPhase("sceneNotes", sceneNotes);
     runPhase("freeIds", freeIds);
     runPhase("bindQueue", bindQueue);
     runPhase("liveEdits", liveEdits);

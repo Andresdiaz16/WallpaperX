@@ -81,6 +81,15 @@ class ApplyController : public QObject {
     // While the selected screen shows the wallpaper open in the library and the daemon decodes parts or all of it on
     // the processor, a sentence saying so; else empty.
     Q_PROPERTY(QString processorNotice READ processorNotice NOTIFY processorNoticeChanged)
+    // While the wallpaper open in the library is a scene the daemon has built on some screen and does not
+    // draw all of, a sentence saying what it leaves out; else empty. The selected screen's answer first.
+    Q_PROPERTY(QString partlySupportedNotice READ partlySupportedNotice NOTIFY shownNoticeChanged)
+    // While the selected screen shows the open scene drawn with other screens' settings than its own, a
+    // sentence saying so and why; else empty.
+    Q_PROPERTY(QString settingsNotAppliedNotice READ settingsNotAppliedNotice NOTIFY shownNoticeChanged)
+    // While the selected screen holds the open wallpaper and the daemon could not draw it there, a sentence
+    // saying so with the daemon's reason; else empty.
+    Q_PROPERTY(QString failedNotice READ failedNotice NOTIFY shownNoticeChanged)
 
 public:
     // Idle: nothing asked yet. Working: a request is running; another is not accepted. Done and
@@ -117,6 +126,9 @@ public:
     bool frameRateAboveScreens() const { return screensAboveRefresh().has_value(); }
     QString frameRateNotice() const;
     QString processorNotice() const;
+    QString partlySupportedNotice() const;
+    QString settingsNotAppliedNotice() const;
+    QString failedNotice() const;
 
     // Does nothing while blockedReason() is not empty or an Apply is running.
     Q_INVOKABLE void apply();
@@ -150,6 +162,7 @@ signals:
     void keepHigherChanged();
     void frameRateNoticeChanged();
     void processorNoticeChanged();
+    void shownNoticeChanged();
 
 private:
     // A setting change, one at a time per setting: how the last one went, the connector it was for

@@ -24,7 +24,6 @@ namespace wallpaperx {
 namespace {
 
 constexpr const char* kComponent = "SceneWallpaper";
-constexpr std::string_view kSceneSuffix = ".json";
 constexpr const char* kCompilerName = "wallpaperx-shader-compiler";
 
 [[noreturn]] void refuse(const std::string& reason, const std::string& file) {
@@ -107,60 +106,13 @@ UniqueFd openAssets(const std::filesystem::path& package, const std::string& fol
            assets.string());
 }
 
-// The setting types that carry a value. valueFor() has a case for each type too, and a type
-// missing from either switch does not compile (-Werror=switch on this file).
-bool holdsValue(we::Setting::Type type) {
-    using enum we::Setting::Type;
-    switch (type) {
-    case Color:
-    case Bool:
-    case Slider:
-    case Combo:
-    case TextInput:
-        return true;
-    case Text:
-    case Group:
-    case SceneTexture:
-    case Label:
-    case Unknown:
-        return false;
-    }
-    return false;
-}
-
-// The value `given` is for `setting`, or nothing when it is not one of its kind.
+// we::settingValue() of `given`. A colour is passed as its "#rrggbb" text; a position mode is no
+// setting's value.
 std::optional<we::Setting::Value> valueFor(const we::Setting& setting, const PropertyValue& given) {
-    using enum we::Setting::Type;
-    const std::string* text = std::get_if<std::string>(&given);
-    switch (setting.type) {
-    case Slider:
-        if (const double* number = std::get_if<double>(&given)) {
-            return setting.minimum <= setting.maximum ? std::clamp(*number, setting.minimum, setting.maximum) : *number;
-        }
-        return std::nullopt;
-    case Bool:
-        if (const bool* flag = std::get_if<bool>(&given)) return *flag;
-        return std::nullopt;
-    case Color: {
-        // Text under a scene's key is kept as written, so this is where "#rrggbb" becomes a colour.
-        std::optional<Colour> colour = text != nullptr ? parseColour(*text) : std::nullopt;
-        if (const auto* held = std::get_if<Colour>(&given)) colour = *held;
-        if (!colour) return std::nullopt;
-        return we::Setting::Rgb{colour->red / 255.0, colour->green / 255.0, colour->blue / 255.0};
-    }
-    case Combo:
-        if (text != nullptr && std::ranges::contains(setting.options, *text, &we::Setting::Option::value)) return *text;
-        return std::nullopt;
-    case TextInput:
-        if (text != nullptr) return *text;
-        return std::nullopt;
-    case Text:
-    case Group:
-    case SceneTexture:
-    case Label:
-    case Unknown:
-        return std::nullopt;
-    }
+    if (const auto* colour = std::get_if<Colour>(&given)) return we::settingValue(setting, toString(*colour));
+    if (const auto* number = std::get_if<double>(&given)) return we::settingValue(setting, *number);
+    if (const auto* flag = std::get_if<bool>(&given)) return we::settingValue(setting, *flag);
+    if (const auto* text = std::get_if<std::string>(&given)) return we::settingValue(setting, *text);
     return std::nullopt;
 }
 
@@ -184,11 +136,9 @@ SceneItem openSceneItem(const std::string& folder) {
     if (project->kind != we::Project::Kind::Scene) refuse("the item is not a scene", projectFile);
     // "scene.json" in scene.pkg, "gifscene.json" in gifscene.pkg: the package is named after the file.
     const std::string& sceneFile = project->file;
-    if (sceneFile.size() <= kSceneSuffix.size() || !sceneFile.ends_with(kSceneSuffix) ||
-        sceneFile.find('/') != std::string::npos) {
-        refuse("project.json does not name the scene's file as a .json file in its package", projectFile);
-    }
-    const std::string packageFile = inFolder(folder, sceneFile.substr(0, sceneFile.size() - kSceneSuffix.size()) + ".pkg");
+    const std::optional<std::string> packageName = we::scenePackageName(sceneFile);
+    if (!packageName) refuse("project.json does not name the scene's file as a .json file in its package", projectFile);
+    const std::string packageFile = inFolder(folder, *packageName);
     UniqueFd packageFd = openItemFile(packageFile);
     const FileIdentity packageIdentity = identityOf(packageFd.get(), packageFile);
     const std::filesystem::path realPackage = realPathOf(packageFd.get(), packageFile);
@@ -198,7 +148,7 @@ SceneItem openSceneItem(const std::string& folder) {
 
     SceneItem item{{projectIdentity, packageIdentity}, {}, sceneFile, we::SceneFiles(std::move(*package), std::move(assets))};
     for (we::Setting& setting : project->settings) {
-        if (holdsValue(setting.type)) item.declared.push_back(std::move(setting));
+        if (we::holdsValue(setting.type)) item.declared.push_back(std::move(setting));
     }
     return item;
 }

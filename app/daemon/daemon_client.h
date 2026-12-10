@@ -57,11 +57,17 @@ struct DaemonStatus {
     // Ids holding a wallpaper, a pause setting or a sound setting, named or not.
     QSet<int> occupied;
     // Ids holding a wallpaper, with what GetStatus says it is: its type, the file it opens (empty when
-    // that is not valid UTF-8), and the properties it was last given.
+    // that is not valid UTF-8), and the properties it was last given. Why its last render failed. For a
+    // scene the daemon has built: its sentence saying what of it is not drawn yet, and why this screen's
+    // own settings are not the ones drawn. Each text in the daemon's words, as readableFromDaemon()
+    // gives them; empty when there is nothing to say.
     struct Shown {
         QString type;
         QString path;
         QVariantMap properties;
+        QString lastError;
+        QString partlySupported;
+        QString settingsNotApplied;
         bool operator==(const Shown&) const = default;
     };
     QHash<int, Shown> wallpapers;
@@ -83,10 +89,16 @@ struct DaemonStatus {
     // nullopt from a daemon older than frame-rate settings, which knows no refresh rates either.
     std::optional<FrameRates> frameRates;
     QString persistenceStatus;
+    // readableFromDaemon().
     QString persistenceDetail;
 
     friend bool operator==(const DaemonStatus&, const DaemonStatus&) = default;
 };
+
+// Text the daemon escaped for its logs (last_error, an error reply's message) as a person reads it:
+// \\ and \" undone, \n, \r and \t made a space. A \xNN stays as written: each stands for a byte or a
+// control or direction-changing character, never to be drawn.
+QString readableFromDaemon(const QString& escaped);
 
 // The error is a sentence for the user.
 std::expected<DaemonStatus, QString> parseDaemonStatus(const QByteArray& json);
@@ -159,7 +171,7 @@ public:
 
 public slots:
     // Reads GetStatus again; a reply to an earlier read is then discarded. Also run on the daemon's
-    // PersistenceChanged and ProcessorDecodingChanged.
+    // PersistenceChanged, ProcessorDecodingChanged and ConfigChanged.
     void refresh();
 
 public:
@@ -201,8 +213,11 @@ private:
     // refusal is passed on: what it asked for stands, and only its save is late.
     void send(QObject* context, const QDBusMessage& message, int timeoutMs,
               std::function<void(std::expected<QDBusMessage, QString>)> onReply, int attempt = 1);
-    void sendAndRefresh(QObject* context, const QDBusMessage& message, Done done);
-    // Sends a setting change; on success `record` writes it into the status shown, then it is read again.
+    // A change is read back on the daemon's ConfigChanged, which it sends after recording any change a
+    // call makes, and its save, and before replying; so none of these reads the status again itself.
+    // SetWallpaperProperties announces nothing, and its caller reads again when it needs to.
+    void sendCall(QObject* context, const QDBusMessage& message, Done done);
+    // Sends a setting change; on success `record` writes it into the status shown.
     void sendSetting(QObject* context, const QDBusMessage& message, std::function<void()> record, Done done);
     void bindNext();
     void finishBind(std::expected<int, QString> result);

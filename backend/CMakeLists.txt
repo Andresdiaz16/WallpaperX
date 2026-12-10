@@ -2834,8 +2834,11 @@ if(WALLPAPERX_BUILD_KDE_PLUGIN)
         ../shared/json_document.h
         ../shared/wallpaper_manifest.cpp
         ../shared/wallpaper_manifest.h
+        ../shared/we_project.cpp
+        ../shared/we_project.h
     )
-    # The daemon's header-only bus names and setting tables, and shared/: the wallpaper.json rules the app uses.
+    # The daemon's header-only bus names and setting tables, and shared/: the wallpaper.json and
+    # project.json rules the app uses.
     target_include_directories(wpxctl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../shared)
     # Qt Core for its MIME database only: what a plain file holds, image or video.
     target_link_libraries(wpxctl PRIVATE

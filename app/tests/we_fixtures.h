@@ -81,4 +81,21 @@ inline Entries sceneItem(const QString& title) {
             {QStringLiteral("scene.pkg"), QByteArray("PKGV0001")}};
 }
 
+// A scene item whose project.json declares `properties` (general.properties, as JSON text) beside
+// its accent colour.
+inline Entries sceneItemWith(const QString& title, const char* properties) {
+    OrderedJson json = OrderedJson::parse(projectBytes("scene", title, QStringLiteral("scene.json")).toStdString());
+    for (const auto& [name, spec] : OrderedJson::parse(properties).items()) json["general"]["properties"][name] = spec;
+    return {{QStringLiteral("project.json"), QByteArray::fromStdString(json.dump(1, '\t'))},
+            {QStringLiteral("preview.jpg"), pngBytes(16, 9)},
+            {QStringLiteral("scene.pkg"), QByteArray("PKGV0001")}};
+}
+
+// A web item: project.json, its preview and its page.
+inline Entries webItem(const QString& title) {
+    return {{QStringLiteral("project.json"), projectBytes("web", title, QStringLiteral("index.html"))},
+            {QStringLiteral("preview.jpg"), pngBytes(16, 9)},
+            {QStringLiteral("index.html"), QByteArray("<html></html>")}};
+}
+
 } // namespace wallpaperx::apptest

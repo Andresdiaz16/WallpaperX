@@ -9,6 +9,8 @@
 #include "daemon/we_render/scene_renderer.h"
 #include "daemon/we_compat/scene_values.h"
 #include "tests/test_phase.h"
+#include "wallpaper_manifest.h"
+#include "we_project.h"
 #include "tests/test_report.h"
 
 #include "support/gpu_readback.h"
@@ -29,6 +31,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <expected>
 #include <format>
 #include <functional>
 #include <stdexcept>
@@ -3271,8 +3274,24 @@ constexpr int kRealSceneFloor = 70;
 // Not a whole number of any likely frame or loop time.
 constexpr double kRealLaterSeconds = 2.37;
 
-// GOAL: every one of the user's scenes (at least the 70 the library held) is read, built and drawn to
-//       a picture, with no scene and no image layer refused.
+// `item`'s project.json read as the daemon reads it, or nothing when it has none; one that does not open
+// for another reason is a harness fault.
+std::optional<std::expected<Project, std::string>> projectOf(const fs::path& item)
+{
+    const fs::path file = item / kProjectName;
+    const int raw = ::open(file.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (raw < 0) {
+        if (errno != ENOENT && errno != ENOTDIR) harnessFailure(file.string() + " could not be opened by the test: " + std::strerror(errno));
+        return std::nullopt;
+    }
+    const UniqueFd fd(raw);
+    auto bytes = wallpaperx::manifest::readToEnd(fd.get(), kMaxProjectBytes);
+    if (!bytes) return std::unexpected(std::string("it is not read: ") + std::strerror(bytes.error()));
+    return parseProject(*bytes);
+}
+
+// GOAL: every one of the user's scenes (at least the 70 the library held) is read, built with its
+//       project.json settings and drawn to a picture, with no scene and no image layer refused.
 void realItems()
 {
     const char* root = std::getenv("WALLPAPERX_TEST_STEAMAPPS");
@@ -3304,69 +3323,110 @@ void realItems()
     // Its own error code: a walk that ends early must not look like a walk that finished.
     std::error_code walkEc;
     for (fs::directory_iterator it(workshop, walkEc), end; !walkEc && it != end; it.increment(walkEc)) {
-        for (const char* stem : {"scene", "gifscene"}) {
-            const fs::path pkg = it->path() / (std::string(stem) + ".pkg");
-            std::error_code statEc;
-            if (!fs::is_regular_file(pkg, statEc)) {
-                if (statEc && statEc != std::errc::no_such_file_or_directory && statEc != std::errc::not_a_directory) {
-                    harnessFailure(pkg.string() + " could not be examined: " + statEc.message());
-                }
-                continue;
+        // The item as the daemon opens it (backend/daemon/scene_wallpaper.cpp openSceneItem()): its
+        // project.json names the scene's file, and the package is found by the shared rule.
+        // GOAL: P4.248 -- an item holding a scene package whose project.json is missing or does not parse is
+        //       counted as a refused scene: the daemon would refuse to set it.
+        // WHY-THIS-SHAPE: skipping it, as an item that is no scene, would let a stricter project.json rule
+        //       shrink the denominator instead of failing the "no scene refused" line.
+        // CONTROL (test side): a scratch steamapps holding scene.pkg beside a project.json of "{", scene.pkg
+        //       alone, and a third item below, run by hand 2026-12-09 (T33b) -> "real items: 3 scenes, 2
+        //       refused" and "FAIL: every real scene draws".
+        const auto project = projectOf(it->path());
+        if (!project || !*project) {
+            std::error_code pkgEc;
+            if (fs::exists(it->path() / "scene.pkg", pkgEc) || fs::exists(it->path() / "gifscene.pkg", pkgEc)) {
+                ++scenes;
+                ++refused;
+                std::fprintf(stderr, "  %s refused: it holds a scene package but its project.json is %s\n", it->path().c_str(),
+                             project ? ("not read: " + project->error()).c_str() : "missing");
+            } else if (project) {
+                std::fprintf(stderr, "  %s: its project.json is not read, so it is not taken as a scene: %s\n",
+                             it->path().c_str(), project->error().c_str());
             }
-            const int raw = ::open(pkg.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-            const int assetsCopy = raw < 0 ? -1 : ::fcntl(assetsFd.get(), F_DUPFD_CLOEXEC, 0);
-            if (raw < 0 || assetsCopy < 0) {
+            continue;
+        }
+        if ((*project)->kind != Project::Kind::Scene) continue;
+        // From here on the item is the user's scene and every refusal is production's: reading the
+        // scene is part of drawing it.
+        ++scenes;
+        const auto offered = sceneWallpaper(**project);
+        if (!offered) {
+            ++refused;
+            std::fprintf(stderr, "  %s refused: %s\n", it->path().c_str(), offered.error().c_str());
+            continue;
+        }
+        // What a client offers of the settings, for the log: a setting left out keeps its own value.
+        for (const std::string& why : offered->leftOut) std::fprintf(stderr, "  %s: %s\n", it->path().c_str(), why.c_str());
+        const fs::path pkg = it->path() / offered->wallpaper.assetName;
+        const int raw = ::open(pkg.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        // GOAL: P4.248 -- only a package that is not there is the scene's refusal; any other open failure
+        //       (descriptors run out, permission) is the test's, reported as a harness fault.
+        // CONTROL (test side): an item whose scene.pkg is mode 000, run by hand 2026-12-09 (T33b) ->
+        //       "FAIL (harness): .../scene.pkg could not be opened by the test: Permission denied".
+        if (raw < 0) {
+            if (errno != ENOENT && errno != ENOTDIR) {
                 harnessFailure(pkg.string() + " could not be opened by the test: " + std::strerror(errno));
-                if (raw >= 0) ::close(raw);
                 continue;
             }
-            // From here on the package is the user's and every refusal is production's: reading the
-            // scene is part of drawing it.
-            ++scenes;
-            auto package = Package::open(UniqueFd(raw));
-            if (!package) {
-                ++refused;
-                ::close(assetsCopy);
-                std::fprintf(stderr, "  %s refused: the package does not open: %s\n", pkg.c_str(), package.error().c_str());
-                continue;
+            ++refused;
+            std::fprintf(stderr, "  %s refused: the package does not open: %s\n", pkg.c_str(), std::strerror(errno));
+            continue;
+        }
+        const int assetsCopy = ::fcntl(assetsFd.get(), F_DUPFD_CLOEXEC, 0);
+        if (assetsCopy < 0) {
+            harnessFailure(assets.string() + " could not be opened again by the test: " + std::strerror(errno));
+            ::close(raw);
+            continue;
+        }
+        auto package = Package::open(UniqueFd(raw));
+        if (!package) {
+            ++refused;
+            ::close(assetsCopy);
+            std::fprintf(stderr, "  %s refused: the package does not open: %s\n", pkg.c_str(), package.error().c_str());
+            continue;
+        }
+        const SceneFiles files(std::move(*package), UniqueFd(assetsCopy));
+        const auto scene = readScene(files, (*project)->file);
+        if (!scene) {
+            ++refused;
+            std::fprintf(stderr, "  %s refused: the scene is not read: %s\n", pkg.c_str(), scene.error().c_str());
+            continue;
+        }
+        // At their own values: what the daemon builds a scene with when no screen has set any.
+        std::vector<Setting> settings;
+        for (const Setting& setting : (*project)->settings) {
+            if (holdsValue(setting.type)) settings.push_back(setting);
+        }
+        try {
+            SceneRenderer renderer(g->device, *scene, files, *g->compiler, settings);
+            const auto pixels = wallpaperx::testing::renderReference(g->device, g->targets, renderer, 0, 640, 360);
+            g->targets.destroy(0);
+            // Drawn again later in its own time; a throw there counts the scene as refused.
+            const bool due = renderer.nextChange().has_value();
+            renderer.setTime(kRealLaterSeconds);
+            const auto later = wallpaperx::testing::renderReference(g->device, g->targets, renderer, 0, 640, 360);
+            g->targets.destroy(0);
+            moving += due;
+            movedOn += due && later != pixels;
+            bool oneColour = pixels.size() >= 4;
+            for (std::size_t at = 4; oneColour && at + 4 <= pixels.size(); at += 4) {
+                oneColour = std::equal(pixels.begin(), pixels.begin() + 4, pixels.begin() + std::ptrdiff_t(at));
             }
-            const SceneFiles files(std::move(*package), UniqueFd(assetsCopy));
-            const auto scene = readScene(files, std::string(stem) + ".json");
-            if (!scene) {
-                ++refused;
-                std::fprintf(stderr, "  %s refused: the scene is not read: %s\n", pkg.c_str(), scene.error().c_str());
-                continue;
+            if (oneColour || pixels.size() != 640u * 360u * 4u) {
+                ++flat;
+                std::fprintf(stderr, "  %s: the frame is one flat colour or the wrong size (%zu bytes)\n", pkg.c_str(), pixels.size());
             }
-            try {
-                SceneRenderer renderer(g->device, *scene, files, *g->compiler, {});
-                const auto pixels = wallpaperx::testing::renderReference(g->device, g->targets, renderer, 0, 640, 360);
-                g->targets.destroy(0);
-                // Drawn again later in its own time; a throw there counts the scene as refused.
-                const bool due = renderer.nextChange().has_value();
-                renderer.setTime(kRealLaterSeconds);
-                const auto later = wallpaperx::testing::renderReference(g->device, g->targets, renderer, 0, 640, 360);
-                g->targets.destroy(0);
-                moving += due;
-                movedOn += due && later != pixels;
-                bool oneColour = pixels.size() >= 4;
-                for (std::size_t at = 4; oneColour && at + 4 <= pixels.size(); at += 4) {
-                    oneColour = std::equal(pixels.begin(), pixels.begin() + 4, pixels.begin() + std::ptrdiff_t(at));
-                }
-                if (oneColour || pixels.size() != 640u * 360u * 4u) {
-                    ++flat;
-                    std::fprintf(stderr, "  %s: the frame is one flat colour or the wrong size (%zu bytes)\n", pkg.c_str(), pixels.size());
-                }
-                for (const NotDrawn& item : renderer.notDrawn()) {
-                    if (item.kind != NotDrawn::Kind::Layer) continue;
-                    ++refusedLayers;
-                    std::fprintf(stderr, "  %s: layer %lld refused: %s\n", pkg.c_str(), (long long)item.object.value_or(-1),
-                                 item.what.c_str());
-                }
-            } catch (const std::exception& e) {
-                ++refused;
-                std::fprintf(stderr, "  %s refused: %s\n", pkg.c_str(), e.what());
-                if (g->targets.has(0)) g->targets.destroy(0);
+            for (const NotDrawn& item : renderer.notDrawn()) {
+                if (item.kind != NotDrawn::Kind::Layer) continue;
+                ++refusedLayers;
+                std::fprintf(stderr, "  %s: layer %lld refused: %s\n", pkg.c_str(), (long long)item.object.value_or(-1),
+                             item.what.c_str());
             }
+        } catch (const std::exception& e) {
+            ++refused;
+            std::fprintf(stderr, "  %s refused: %s\n", pkg.c_str(), e.what());
+            if (g->targets.has(0)) g->targets.destroy(0);
         }
     }
     std::printf("we_render_test: real items: %d scenes, %d refused, %d layers refused, %d drawn as one flat colour\n", scenes,
@@ -3400,8 +3460,8 @@ void realItems()
     // WHY-THIS-SHAPE: "at least one", not "each": a scene may rightly look the same 2.37 s on (a long
     //       first frame, a change off the canvas). This library held 8 such scenes; with none found
     //       the line fails rather than passing on nothing compared. A later frame that throws is
-    //       counted by "every real scene draws". Each scene is built WITHOUT its project.json
-    //       settings: the reader of that file is not linked into this test.
+    //       counted by "every real scene draws". Each scene is built with its project.json settings
+    //       at their own values, as the daemon builds one no screen has set values for.
     // CONTROL (control_batch.sh, we_render_real_items; backend/daemon/we_render/scene_renderer.cpp):
     //       setTime() keeping second 0 -> "FAIL: a real scene that is due a frame draws a different
     //       picture later"; pose() throwing after second 0 -> "FAIL: every real scene draws".

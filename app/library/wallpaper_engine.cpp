@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <iterator>
 
 #include <fcntl.h>
 
@@ -30,10 +31,9 @@ Wallpaper brokenItem(const QString& path, QString problem, std::optional<FileSta
 QString whyNotShown(const we::Project& project)
 {
     switch (project.kind) {
-    case we::Project::Kind::Scene:
-        return QStringLiteral("Wallpaper Engine scenes are not supported yet.");
     case we::Project::Kind::Web:
         return QStringLiteral("Wallpaper Engine web wallpapers are not supported.");
+    case we::Project::Kind::Scene:
     case we::Project::Kind::Video:
         return {};
     case we::Project::Kind::Other:
@@ -139,7 +139,7 @@ Wallpaper readWorkshopItem(int parent, const QByteArray& name, const QString& pa
                            std::optional<FileStamp> lastRead)
 {
     // The daemon takes the path as a D-Bus string.
-    if (!manifest::isValidUtf8(encodeFileName(path).toStdString())) {
+    if (!isValidUtf8(encodeFileName(path).toStdString())) {
         return brokenItem(path, QStringLiteral("Its path is not valid UTF-8, so it cannot be set as a wallpaper."));
     }
     const UniqueFd dir(::openat(parent, name.constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
@@ -170,8 +170,9 @@ Wallpaper readWorkshopItem(int parent, const QByteArray& name, const QString& pa
         }
     }
 
-    if (const QString problem = whyNotShown(*project); !problem.isEmpty()) {
-        Wallpaper item = brokenItem(path, problem, stamp);
+    // Listed with its title, tags and preview, so the user can tell which item it is.
+    const auto broken = [&](QString problem) {
+        Wallpaper item = brokenItem(path, std::move(problem), stamp);
         item.title = QString::fromStdString(project->title);
         for (const std::string& tag : project->tags) {
             item.tags.append(QString::fromStdString(tag));
@@ -181,25 +182,46 @@ Wallpaper readWorkshopItem(int parent, const QByteArray& name, const QString& pa
             item.previewStamp = stampFrom(read.previewStat);
         }
         return item;
+    };
+    if (const QString problem = whyNotShown(*project); !problem.isEmpty()) {
+        return broken(problem);
     }
 
-    auto asset = contents.find(project->file);
-    if (!asset) {
-        return brokenItem(path, QString::fromStdString(asset.error()), stamp);
-    }
+    const bool scene = project->kind == we::Project::Kind::Scene;
+    std::vector<std::string> problems = project->settingProblems;
+    // A scene is set by its folder; the file checked here is its package, which holds the scene's file.
     read.manifest.assetName = project->file;
+    if (scene) {
+        auto offered = we::sceneWallpaper(*project);
+        if (!offered) {
+            return broken(QString::fromStdString(offered.error()));
+        }
+        offered->wallpaper.previewName = std::move(read.manifest.previewName);
+        read.manifest = std::move(offered->wallpaper);
+        std::ranges::move(offered->leftOut, std::back_inserter(problems));
+    }
+    auto asset = contents.find(read.manifest.assetName);
+    if (!asset) {
+        return broken(QString::fromStdString(asset.error()));
+    }
     read.asset = std::move(*asset);
-    // Its settings are all dropped: none is one WallpaperX has (spec_project_json.md: a video declares
-    // only its accent colour). Sound gets WallpaperX's own mute and volume, as any video does.
     if (lastRead != stamp) {
-        for (const std::string& problem : project->settingProblems) {
+        for (const std::string& problem : problems) {
             qWarning("wallpaperx: ignored in %s: %s", encodeFileName(path).constData(), problem.c_str());
         }
     }
+    if (scene) {
+        Wallpaper item = usableFolder(path, read, AudioStreams::Absent);
+        item.assetPath = path;
+        item.source = Wallpaper::Source::WallpaperEngine;
+        return item;
+    }
+    // A video's settings are all dropped: none is one WallpaperX has (spec_project_json.md: a video
+    // declares only its accent colour). Sound gets WallpaperX's own mute and volume, as any video does.
     const QString assetPath = path + u'/' + QString::fromStdString(project->file);
     const auto audio = manifest::settleSoundFor(read.manifest, [&] { return audioOf(known, assetPath, read); });
     if (!audio) {
-        return brokenItem(path, QString::fromStdString(audio.error()), stamp);
+        return broken(QString::fromStdString(audio.error()));
     }
     Wallpaper item = usableFolder(path, read, *audio);
     item.source = Wallpaper::Source::WallpaperEngine;

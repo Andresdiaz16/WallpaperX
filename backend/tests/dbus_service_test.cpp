@@ -3115,9 +3115,11 @@ void runImportModifierAnnouncementChecks(const wallpaperx::WallpaperManager::Con
     }
 }
 
-// ConfigChanged: what /config answers may have changed, so the plugin reads it again. Sent for an
-// accepted SetWallpaper/SetWallpaperWithProperties and a SetMonitorOutput that moved a name; nothing
-// else. Shader wallpapers, which this build records and never draws, so there is no Device.
+// ConfigChanged: what /config answers may have changed, so the plugin reads it again. This phase grades
+// the request-driven senders: an accepted SetWallpaper/SetWallpaperWithProperties and a SetMonitorOutput
+// that moved a name. The picture report (last_error, a scene's status) announces too, from render passes
+// and clock rounds; video_wallpaper_test sceneFrameFailure and daemon_system configChangedAtRestoredDraw
+// grade that. Shader wallpapers, which this build records and never draws, so there is no Device.
 constexpr int32_t kMonitorNoticeFirst = 0;
 constexpr int32_t kMonitorNoticeSecond = 1;
 
@@ -7198,9 +7200,9 @@ void runResizeBarrierChecks(const wallpaperx::WallpaperManager::Config& config, 
     //       export is queued between that pass and the newer size's own post -- the one order in which
     //       the export runs before anything but the overtaken pass could draw.
     // CONTROL: WallpaperManager::renderPending's attempt loop (backend/daemon/wallpaper_manager.cpp)
-    //       reduced to `return renderPassLocked(monitorId, rebuilt).outcome;` -> "FAIL: an export racing a
-    //       resize pass overtaken mid-rebuild gets the old or the new frame, never none", printing
-    //       "no frame, reason 1" (NotRendered). Observed 2026-09-18. Reverted.
+    //       reduced to a single pass (its return condition made `true || ...`) -> "FAIL: an export racing a
+    //       resize pass overtaken mid-rebuild gets the old or the new frame, never none". Re-run 2026-12-09
+    //       (T33b), control_batch.sh, --phase '^resizeBarrier$', NVIDIA. Reverted.
     if (!firstFrame(kMonitorOvertaken, "DP-RACE", imagePath)) {
         check(false, "the monitor the overtaken pass is about is drawn first");
         return;

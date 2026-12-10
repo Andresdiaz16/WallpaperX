@@ -165,6 +165,19 @@ Item {
                                 // A float that takes only a few values, the speed: one button for each.
                                 readonly property bool isChoice: row.modelData.choices.length > 0
                                 readonly property bool isSlider: row.modelData.type === "float" && !row.isChoice
+                                // From the value held, not the step: a default or a value set elsewhere
+                                // need not lie on the step's grid.
+                                readonly property int decimals: row.decimalsOf(Number(row.current))
+
+                                // Up to six; a binary rounding error such as 0.30000000000000004's is not a decimal.
+                                function decimalsOf(x) {
+                                    for (let d = 0; d < 6; ++d) {
+                                        const scaled = Math.abs(x) * Math.pow(10, d)
+                                        if (Math.abs(scaled - Math.round(scaled)) < 1e-9 * Math.max(1, scaled))
+                                            return d
+                                    }
+                                    return 6
+                                }
 
                                 Layout.fillWidth: true
 
@@ -179,15 +192,66 @@ Item {
                                     visible: row.isSlider
                                     from: row.modelData.minimum
                                     to: row.modelData.maximum
+                                    stepSize: row.modelData.step
+                                    snapMode: row.modelData.step > 0 ? Slider.SnapAlways : Slider.NoSnap
                                     value: row.isSlider ? row.current : 0
                                     onMoved: root.library.setPropertyValue(row.modelData.key, value)
                                 }
                                 Label {
                                     visible: row.isSlider
                                     textFormat: Text.PlainText
+                                    // The value held with the decimals it has, up to six, and every digit
+                                    // before the point.
                                     text: !row.isSlider ? ""
                                         : row.isVolume ? qsTr("%1 %").arg(Math.round(Number(row.current) * 100))
-                                        : Number(row.current).toFixed(2)
+                                        : String(Number(Number(row.current).toFixed(row.decimals)))
+                                }
+                                // A scene's choice: one of its options, by value.
+                                ComboBox {
+                                    Layout.fillWidth: true
+                                    visible: row.modelData.type === "choice"
+                                    model: row.modelData.options
+                                    textRole: "label"
+                                    valueRole: "value"
+                                    currentIndex: row.modelData.options.findIndex(option => option.value === row.current)
+                                    onActivated: root.library.setPropertyValue(row.modelData.key, currentValue)
+                                }
+                                // A scene's text, sent once editing ends. Text it cannot take stays in the
+                                // field, unsent, with why under it.
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    visible: row.modelData.type === "text"
+                                    spacing: 2
+
+                                    TextField {
+                                        id: textValue
+
+                                        readonly property string held: row.modelData.type === "text" ? row.current : ""
+                                        readonly property string refusal: row.modelData.type === "text"
+                                            ? row.modelData.textRefusal(text) : ""
+
+                                        Layout.fillWidth: true
+                                        text: held
+                                        onHeldChanged: text = held
+                                        onEditingFinished: {
+                                            if (refusal === "")
+                                                root.library.setPropertyValue(row.modelData.key, text);
+                                        }
+
+                                        // Reset puts back unsent text too, which `held` changing alone would not.
+                                        Connections {
+                                            target: root.library
+                                            function onPropertyValuesReset() { textValue.text = textValue.held; }
+                                        }
+                                    }
+                                    Label {
+                                        Layout.fillWidth: true
+                                        visible: text !== ""
+                                        wrapMode: Text.Wrap
+                                        textFormat: Text.PlainText
+                                        color: palette.placeholderText
+                                        text: textValue.refusal
+                                    }
                                 }
                                 RowLayout {
                                     Layout.fillWidth: true
@@ -231,15 +295,16 @@ Item {
                                     }
                                 }
                                 Item {
-                                    Layout.fillWidth: !row.isSlider && !row.isChoice
+                                    Layout.fillWidth: !row.isSlider && !row.isChoice && row.modelData.type !== "choice"
+                                                      && row.modelData.type !== "text"
                                 }
                             }
                         }
 
-                        // Holds the video on its picture on the selected screen, whatever that screen's pause mode.
+                        // Holds the video or scene on its picture on the selected screen, whatever that screen's pause mode.
                         RowLayout {
                             Layout.fillWidth: true
-                            visible: root.chosen.type === "video"
+                            visible: root.chosen.type === "video" || root.chosen.type === "scene"
 
                             Label {
                                 Layout.preferredWidth: 120
@@ -410,6 +475,27 @@ Item {
                     textFormat: Text.PlainText
                     visible: text !== ""
                     text: root.applier.processorNotice
+                }
+                Label {
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    textFormat: Text.PlainText
+                    visible: text !== ""
+                    text: root.applier.partlySupportedNotice
+                }
+                Label {
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    textFormat: Text.PlainText
+                    visible: text !== ""
+                    text: root.applier.settingsNotAppliedNotice
+                }
+                Label {
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    textFormat: Text.PlainText
+                    visible: text !== ""
+                    text: root.applier.failedNotice
                 }
             }
         }

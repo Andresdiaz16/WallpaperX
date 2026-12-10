@@ -3,9 +3,9 @@
 #pragma once
 
 // The rules of a wallpaper's wallpaper.json, and the reading of a wallpaper folder: one definition for
-// the app and wpxctl. Standard library and nlohmann only, since the backend links neither Qt Quick nor
-// libzip. What needs those stays with the caller and is handed in: the files of a .wpx archive (a
-// Contents of its own) and whether a video has sound (AudioOf).
+// the app and wpxctl. No Qt and no libzip, since the backend links neither Qt Quick nor libzip. What
+// needs those stays with the caller and is handed in: the files of a .wpx archive (a Contents of its
+// own) and whether a video has sound (AudioOf).
 
 #include "audio_streams.h"
 #include "plain_path.h"
@@ -37,8 +37,8 @@ inline constexpr const char* kSpeedKey = "speed";
 // from a wallpaper known to have none.
 inline constexpr const char* kMuteKey = "mute";
 inline constexpr const char* kVolumeKey = "volume";
-// Holds a video on its picture on the screen it is set for, whatever that screen's pause mode. Taken
-// by every video without being declared; refused in wallpaper.json.
+// Holds a video or a scene on its picture on the screen it is set for, whatever that screen's pause
+// mode. Taken without being declared; refused in wallpaper.json.
 inline constexpr const char* kPausedKey = "paused";
 
 // The keys every wallpaper takes besides its own; "position" and any "position.*" are refused in
@@ -55,25 +55,38 @@ using Value = std::variant<double, bool, std::string>;
 
 // One editable property a wallpaper declares.
 struct Property {
-    enum class Type { Float, Bool, Color };
+    // Choice and Text are a Wallpaper Engine scene's (we::sceneProperties); wallpaper.json has neither.
+    enum class Type { Float, Bool, Color, Choice, Text };
+    struct Option {
+        std::string label;
+        std::string value;
+        friend bool operator==(const Option&, const Option&) = default;
+    };
 
     std::string key;
     std::string label;
     Type type = Type::Float;
-    // A double, a bool, or a lower-case "#rrggbb", by `type`.
+    // A double, a bool, a lower-case "#rrggbb", or text, by `type`.
     Value fallback;
     // Float only; minimum < maximum.
     double minimum = 0.0;
     double maximum = 0.0;
+    // Float only: what a control moves it by, 0 for any value. accept() does not hold a value to it.
+    double step = 0.0;
+    // Choice only: the values it takes, each distinct, and what each is shown as.
+    std::vector<Option> options;
+    // Text only: the most bytes it takes, at most kMaxPropertyTextBytes.
+    std::size_t maxBytes = kMaxPropertyTextBytes;
 
-    // "float", "bool" or "color".
+    // "float", "bool", "color", "choice" or "text".
     std::string_view typeName() const;
     // The only values a float may take, when it has a fixed few: for "speed", the playback speeds
     // inside its declared range. Empty for any other property.
     std::vector<double> choices() const;
     // `value` as this property stores it, or nothing when it cannot hold it: one of choices() for a
     // float that has them, else a finite number in range for a float, a bool for a bool, "#rrggbb"
-    // (kept lower-case) for a colour.
+    // (kept lower-case) for a colour, one of `options`' values for a choice, and isPropertyText()
+    // text of at most `maxBytes` for a text.
     std::optional<Value> accept(const Value& value) const;
 
     friend bool operator==(const Property&, const Property&) = default;
@@ -81,7 +94,7 @@ struct Property {
 
 // What a wallpaper.json says.
 struct Manifest {
-    // "static", "video" or "shader": the values SetWallpaper takes.
+    // "static", "video", "shader" or "scene": the values SetWallpaper takes.
     std::string type;
     std::string title;
     std::string author;
@@ -111,13 +124,21 @@ std::expected<AudioStreams, std::string> settleSoundFor(Manifest& wallpaper,
 // checked, so also from one parse() refuses. Nothing when it names none that is a plain relative path.
 std::optional<std::string> assetNameIn(std::string_view json);
 
+// Whether a wallpaper of `type` takes kPausedKey: a video, and a Wallpaper Engine scene ("scene"),
+// which moves on a clock of its own.
+bool takesPause(std::string_view type);
+
+// Whether a wallpaper of `type` is sent its properties' fallbacks. Not a scene ("scene"): its fallbacks
+// are we::sceneProperties()' rounded copies of the item's own values (a colour to 8 bits a channel, a
+// slider held to its range), and the daemon draws a setting it is not sent at the item's exact value.
+bool sendsFallbacks(std::string_view type);
+
 // `value` as `key` keeps it on a wallpaper of `type`, or nothing when it is refused. `declared` is the
 // wallpaper's property named `key`, or null. A position key takes a mode `type` is shown in, or a finite
-// number within the key's bounds; a video takes kPausedKey as a bool; anything else only as declared.
+// number within the key's bounds; takesPause() types take kPausedKey as a bool; anything else only as
+// declared.
 std::optional<Value> acceptValue(std::string_view type, const Property* declared, std::string_view key,
                                  const Value& value);
-
-bool isValidUtf8(std::string_view text);
 
 // ---- the files ------------------------------------------------------------------------------------
 

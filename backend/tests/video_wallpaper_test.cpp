@@ -1785,9 +1785,9 @@ void runResizeChecks(const WallpaperManager::Config& config, const std::string& 
     //       Asserting on status instead would not do: has_frame is read from a different lock than
     //       the one the export takes, and it is the export that a client actually depends on.
     // CONTROL: WallpaperManager::renderPending's attempt loop (backend/daemon/wallpaper_manager.cpp)
-    //       reduced to a single pass -> "FAIL: an export racing an overtaken video pass gets a frame,
-    //       never none", printing "the export got no frame, reason 1" (NotRendered -- the answer this
-    //       goal forbids). Observed 2026-09-18. Reverted.
+    //       reduced to a single pass (its return condition made `true || ...`) -> "FAIL: an export racing
+    //       an overtaken video pass gets a frame, never none". Re-run 2026-12-09 (T33b), control_batch.sh,
+    //       --phase '^resize$', NVIDIA. Reverted.
     if (!firstFrame(kMonitorRace, "DP-RACE")) {
         check(false, "the monitor the overtaken video pass is about is drawn first");
         return;
@@ -2677,10 +2677,10 @@ void runFailedPassChecks(const WallpaperManager::Config& base, const std::vector
     //       playing clip it was spent on a picture of the video clock instead, the clock's retry then
     //       re-rendered the monitor successfully, and the successful render cleared last_error -- the
     //       check read an empty string and could no longer fail for the reason it names.
-    // CONTROL: in backend/daemon/wallpaper_manager.cpp, recordFailureLocked() made to record a fixed
-    //       string instead of `error` -> "FAIL: the failure the monitor reports is the draw's own
-    //       submission", printing "last_error: a failure this monitor did not have". Observed
-    //       2026-09-18. Reverted.
+    // CONTROL: in backend/daemon/wallpaper_manager.cpp, recordFailureLocked()'s
+    //       `state.lastError = std::move(why);` made to store a fixed string -> "FAIL: the failure the
+    //       monitor reports is the draw's own submission". Re-run 2026-12-09 (T33b), control_batch.sh,
+    //       --phase '^failedPass$', NVIDIA. Reverted.
     {
         const std::optional<wallpaperx::MonitorStatus> status = monitorStatus(manager, kMonitorDrawFault);
         const std::string error = status ? status->lastError : std::string();
@@ -13824,8 +13824,11 @@ void runSceneFrameFailureChecks(const WallpaperManager::Config& base) {
     //       closeFailedSceneSessionLocked() passing SceneGivenBack::Idle -> "...logged as given back, reason 'failed'...".
     {
         PhaseGrade grade("the scene frame-failure phase");
+        // Declared before the manager, which calls it until destroyed.
+        std::atomic<int> notices{0};
         WallpaperManager manager(library.config(base));
         CaptureGradeOnExit captureGrade{grade, manager};
+        manager.onPictureReportChanged([&notices] { ++notices; });
         if (!shareScene(manager, library.item(0))) {
             notVerified(kGoals, "two screens could not be drawn the scene: " + describeScreen(monitorStatus(manager, 0)));
             grade.expectNoDevice();
@@ -13833,7 +13836,28 @@ void runSceneFrameFailureChecks(const WallpaperManager::Config& base) {
         }
         manager.setMonitorPause(1, "always_paused");
         manager.renderPending(1);
+        // GOAL: P4.244 -- a scene playing on unchanged sends no picture-report notice per clock frame.
+        // WHY-THIS-SHAPE: the manager's own notice callback is counted (DbusService turns each call into one
+        //       ConfigChanged); the clock is run by hand for 400 ms so the frames compared are counted.
+        // CONTROL: backend/daemon/wallpaper_manager.cpp, control_batch.sh, --phase '^sceneFrameFailure$', 2026-12-09
+        //       (T33b), NVIDIA, restored: announcePictureReport()'s `if (owed)` made `if (true)` -> this line.
+        // COVERAGE-ASSERT: fewer than 3 clock frames in the window is reported not verified, never a pass.
+        {
+            const int before = notices.load();
+            int shown = 0;
+            for (const Clock::time_point until = Clock::now() + std::chrono::milliseconds(400); Clock::now() < until;) {
+                shown += static_cast<int>(manager.advanceVideo(Clock::now()).shown.size());
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            if (shown < 3) {
+                notVerified("P4.244 (no notice per frame)", "only " + std::to_string(shown) + " clock frame(s) in 400 ms");
+            } else {
+                reportUnless(notices.load() == before, "a scene playing on unchanged sends no picture-report notice per clock frame",
+                             std::to_string(notices.load() - before) + " notice(s) over " + std::to_string(shown) + " frame(s)");
+            }
+        }
         const std::optional<Clock::time_point> due = sceneFrameDue(manager);
+        const int beforeFailure = notices.load();
         const std::optional<wallpaperx::MonitorStatus> before[2] = {monitorStatus(manager, 0), monitorStatus(manager, 1)};
         wallpaperx::ClockRound round;
         std::string logged;
@@ -13864,11 +13888,102 @@ void runSceneFrameFailureChecks(const WallpaperManager::Config& base) {
                              logged.find(" s after its last draw, item ") != std::string::npos,
                          "the scene whose frame failed is logged as given back, reason 'failed', for both its screens",
                          "the round wrote: " + logged);
+            // GOAL: P4.244 -- a failure found by the scene clock, not a render pass, is announced: exactly one
+            //       picture-report notice by the time that clock round returns.
+            // WHY-THIS-SHAPE: read straight after advanceVideo() returns, before any pass runs, so a notice owed
+            //       but sent only by the next render pass reads 0 here.
+            // CONTROL: backend/daemon/wallpaper_manager.cpp, control_batch.sh, --phase '^sceneFrameFailure$',
+            //       2026-12-09 (T33b), NVIDIA, each restored: recordFailureLocked()'s `m_pictureReportOwed = true;`
+            //       deleted -> this line, 0 notices; advanceVideo()'s `const PictureReportAtExit report{*this};`
+            //       deleted -> this line, 0 notices.
+            const int afterFailure = notices.load();
+            reportUnless(afterFailure - beforeFailure == 1,
+                         "a scene frame failed by the clock is announced once, by the clock round itself",
+                         std::to_string(afterFailure - beforeFailure) + " notice(s)");
             const bool redrawn = manager.renderPending(failed).rendered;
             const std::optional<wallpaperx::MonitorStatus> again = monitorStatus(manager, failed);
             // Red under the control that deletes the owed render, with the line above.
             reportUnless(redrawn && again && again->hasFrame && again->lastError.empty(),
                          "and the pass it owes draws the scene again without the user acting", describeScreen(again));
+            // GOAL: P4.244 -- the error clearing (the pass that draws again) is announced exactly once.
+            // CONTROL: backend/daemon/wallpaper_manager.cpp, control_batch.sh, --phase '^sceneFrameFailure$',
+            //       2026-12-09 (T33b), NVIDIA, restored: commitFrameLocked()'s
+            //       `if (!state.lastError.empty()) m_pictureReportOwed = true;` deleted -> this line, 0 notices.
+            if (redrawn) {
+                reportUnless(notices.load() - afterFailure == 1, "the error clearing on the redraw is announced once",
+                             std::to_string(notices.load() - afterFailure) + " notice(s)");
+            }
+        }
+    }
+
+    // GOAL: P4.245 -- a render pass that fails is announced once; the same failure again is not announced; a
+    //       different failure replacing it is announced once.
+    // WHY-THIS-SHAPE: renderPending() run by hand on one screen, so each notice is the pass just run's; the two
+    //       later failures are graded only when they fired and their last_error is the same / a different text,
+    //       else not verified -- equal texts are what makes "no notice" mean "unchanged repeat".
+    // CONTROL: backend/daemon/wallpaper_manager.cpp, control_batch.sh, --phase '^sceneFrameFailure$', 2026-12-09
+    //       (T33b), NVIDIA, each restored: recordFailureLocked()'s `if (why != state.lastError || ...)` made
+    //       `if (true || ...)` -> "the same failure again is not announced" alone; renderPending()'s
+    //       `const PictureReportAtExit report{*this};` deleted, and recordFailureLocked()'s
+    //       `m_pictureReportOwed = true;` deleted -> each "a render pass that fails is announced once" and
+    //       "a different failure replacing the error is announced once".
+    {
+        PhaseGrade grade("the scene pass-failure announcement phase");
+        std::atomic<int> notices{0};
+        WallpaperManager manager(library.config(base));
+        CaptureGradeOnExit captureGrade{grade, manager};
+        manager.onPictureReportChanged([&notices] { ++notices; });
+        wallpaperx::testing::nameScreen(manager, 0, screenOf(0));
+        manager.requestWallpaper("scene", library.item(2), 0);
+        int resizes = 0;
+        if (!manager.renderPending(0).rendered) {
+            notVerified("P4.245", "the scene was not drawn: " + describeScreen(monitorStatus(manager, 0)));
+            grade.expectNoDevice();
+            return;
+        }
+        // One failing pass; nullopt when the pass ran no failure or left no error.
+        const auto failPass = [&](bool deviceLost) -> std::optional<std::string> {
+            if (deviceLost) {
+                g_submitDeviceLost.store(1);
+            } else {
+                g_submitFailAfter.store(0);
+            }
+            std::vector<int> notPosted;
+            // A new size each time, so every call owes a pass.
+            const bool odd = ++resizes % 2 != 0;
+            manager.setOutputSize(screenOf(0), odd ? kResizedWidth : kResizedAgainWidth,
+                                  odd ? kResizedHeight : kResizedAgainHeight, notPosted);
+            manager.renderPending(0);
+            const bool fired = deviceLost ? g_submitDeviceLost.exchange(0) == 0 : g_submitFailAfter.exchange(-1) == -1;
+            const std::optional<wallpaperx::MonitorStatus> s = monitorStatus(manager, 0);
+            if (!fired || !s || s->lastError.empty()) return std::nullopt;
+            return s->lastError;
+        };
+        int mark = notices.load();
+        const std::optional<std::string> first = failPass(false);
+        if (!first) {
+            check(false, "P4.245: a render pass of the scene is failed at its submission (the premise)");
+            return;
+        }
+        reportUnless(notices.load() - mark == 1, "a render pass that fails is announced once",
+                     std::to_string(notices.load() - mark) + " notice(s)");
+        mark = notices.load();
+        const std::optional<std::string> repeat = failPass(false);
+        if (!repeat || *repeat != *first) {
+            notVerified("P4.245 (unchanged repeat)", "the second failing pass " +
+                                                         std::string(repeat ? "left a different text: " + *repeat : "did not fail"));
+        } else {
+            reportUnless(notices.load() == mark, "the same failure again is not announced",
+                         std::to_string(notices.load() - mark) + " notice(s)");
+        }
+        mark = notices.load();
+        const std::optional<std::string> other = failPass(true);
+        if (!other || *other == *first) {
+            notVerified("P4.245 (a different error)", "the lost-device pass " +
+                                                          std::string(other ? "left the same text" : "did not fail"));
+        } else {
+            reportUnless(notices.load() - mark == 1, "a different failure replacing the error is announced once",
+                         std::to_string(notices.load() - mark) + " notice(s); now: " + other->substr(0, 120));
         }
     }
 

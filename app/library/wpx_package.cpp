@@ -94,6 +94,9 @@ manifest::Property sharedProperty(const WallpaperProperty& property)
     shared.type = property.type;
     shared.minimum = property.minimum;
     shared.maximum = property.maximum;
+    shared.step = property.step;
+    shared.options = property.options;
+    shared.maxBytes = property.maxBytes;
     return shared;
 }
 
@@ -106,6 +109,9 @@ WallpaperProperty appProperty(const manifest::Property& shared)
     property.defaultValue = variantOf(shared.fallback);
     property.minimum = shared.minimum;
     property.maximum = shared.maximum;
+    property.step = shared.step;
+    property.options = shared.options;
+    property.maxBytes = shared.maxBytes;
     return property;
 }
 
@@ -330,6 +336,16 @@ QString WallpaperProperty::typeName() const
     return QString::fromLatin1(sharedProperty(*this).typeName());
 }
 
+QVariantList WallpaperProperty::optionList() const
+{
+    QVariantList list;
+    for (const Option& option : options) {
+        list.append(QVariantMap{{QStringLiteral("label"), QString::fromStdString(option.label)},
+                                {QStringLiteral("value"), QString::fromStdString(option.value)}});
+    }
+    return list;
+}
+
 QList<double> WallpaperProperty::choices() const
 {
     const std::vector<double> within = sharedProperty(*this).choices();
@@ -344,6 +360,21 @@ std::optional<QVariant> WallpaperProperty::accept(const QVariant& value) const
     }
     const std::optional<manifest::Value> kept = sharedProperty(*this).accept(*given);
     return kept ? std::optional<QVariant>(variantOf(*kept)) : std::nullopt;
+}
+
+QString WallpaperProperty::textRefusal(const QString& text) const
+{
+    if (type != Type::Text || accept(text)) {
+        return {};
+    }
+    if (const qsizetype bytes = text.toUtf8().size(); std::size_t(bytes) > maxBytes) {
+        return QStringLiteral("Not used: this setting takes at most %1 bytes of text, and this is %2. A letter outside "
+                              "plain English takes 2 to 4.")
+            .arg(maxBytes)
+            .arg(bytes);
+    }
+    return QStringLiteral("Not used: this text holds a character WallpaperX cannot send, such as a tab or a mark that "
+                          "changes the writing direction.");
 }
 
 QUrl Wallpaper::previewSource() const
@@ -381,6 +412,19 @@ QVariantMap Wallpaper::defaultValues() const
     values.insert(QString::fromLatin1(kPositionZoomKey), standard.zoom);
     values.insert(QString::fromLatin1(kPositionXKey), standard.x);
     values.insert(QString::fromLatin1(kPositionYKey), standard.y);
+    return values;
+}
+
+QVariantMap Wallpaper::sentValues(QVariantMap values) const
+{
+    if (manifest::sendsFallbacks(type.toStdString())) {
+        return values;
+    }
+    for (const WallpaperProperty& property : properties) {
+        if (const auto it = values.constFind(property.key); it != values.cend() && *it == property.defaultValue) {
+            values.erase(it);
+        }
+    }
     return values;
 }
 

@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <format>
 #include <fstream>
 #include <future>
 #include <memory>
@@ -439,9 +440,7 @@ struct Steam {
     s.broken = steamItemFolder(s.second) + QStringLiteral("/2004");
     s.missing = steamItemFolder(s.second) + QStringLiteral("/2005");
     s.odd = steamItemFolder(s.second) + QStringLiteral("/2006");
-    Entries web{{QStringLiteral("project.json"), projectBytes("web", QStringLiteral("Page"), QStringLiteral("index.html"))},
-                {QStringLiteral("preview.jpg"), pngBytes(16, 9)},
-                {QStringLiteral("index.html"), QByteArray("<html></html>")}};
+    const Entries web = webItem(QStringLiteral("Page"));
     Entries missing = videoItem(QStringLiteral("Gone"));
     missing.removeLast();
     for (const QString& why : {writeSteamRoot(s.root, {s.root, s.second}),
@@ -502,11 +501,25 @@ void listing(const QString& base) {
         expect(preview && *preview == pngBytes(16, 9), QStringLiteral("the video item's preview could not be read through the provider's path"));
     }
 
-    // GOAL: P4.6 -- a scene and a web item are listed, not selectable, keeping their title and preview.
-    // CONTROL: app/library/wallpaper_engine.cpp, 2026-11-11, control_batch, reverted: the unsupported branch's
-    //       `item.title = ...` deleted -> red, "... is [usable 0, title , problem ...]". Re-run 2026-11-11, same line.
-    for (const auto& [path, title, problem] : {std::tuple{s.scene, "Night City", "Wallpaper Engine scenes are not supported yet."},
-                                               std::tuple{s.web, "Page", "Wallpaper Engine web wallpapers are not supported."}}) {
+    // GOAL: P4.241 -- a scene is usable as type "scene", set by its item folder (not its package), its
+    //       package named; its accent colour, the only setting the fixture has, is not offered.
+    // CONTROL: app/library/wallpaper_engine.cpp, 2026-12-09, control_batch --phase '^listing$', reverted:
+    //       readWorkshopItem()'s `item.assetPath = path;` for a scene deleted -> red, "the scene item is [usable 1,
+    //       type scene, asset .../2002/scene.pkg, 0 properties, problem """; shared/we_project.cpp sceneProperties()
+    //       offering the accent colour -> red, "... asset .../2002, 1 properties ...".
+    const Wallpaper* scene = row(list, s.scene);
+    expect(scene && scene->usable() && scene->fromWallpaperEngine() && scene->type == u"scene" && scene->title == u"Night City" &&
+               scene->assetPath == s.scene && scene->assetName == u"scene.pkg" && scene->properties.isEmpty() &&
+               !scene->previewSource().isEmpty(),
+           QStringLiteral("the scene item is [usable %1, type %2, asset %3, %4 properties, problem \"%5\"]")
+               .arg(scene && scene->usable()).arg(scene ? scene->type : QString(), scene ? scene->assetPath : QString())
+               .arg(scene ? scene->properties.size() : -1).arg(scene ? scene->problem : QString()));
+
+    // GOAL: P4.6 -- a web item is listed, not selectable, keeping its title and preview.
+    // CONTROL: app/library/wallpaper_engine.cpp, 2026-12-09, control_batch --phase '^listing$', reverted:
+    //       readWorkshopItem()'s unsupported-kind `broken(problem)` made `brokenItem(path, problem, stamp)` -> red,
+    //       ".../2003 is [usable 0, title , problem "Wallpaper Engine web wallpapers are not supported.", preview ]".
+    for (const auto& [path, title, problem] : {std::tuple{s.web, "Page", "Wallpaper Engine web wallpapers are not supported."}}) {
         const Wallpaper* item = row(list, path);
         expect(item && !item->usable() && item->fromWallpaperEngine() && item->title == QString::fromUtf8(title) &&
                    item->problem == QString::fromUtf8(problem) && !item->previewSource().isEmpty() && !m->select(path),
@@ -523,8 +536,17 @@ void listing(const QString& base) {
         expect(item && !item->usable() && item->problem == problem,
                QStringLiteral("%1's problem is \"%2\", not \"%3\"").arg(path, item ? item->problem : QStringLiteral("(not listed)"), problem));
     }
-    // Usable first, then by title; a broken item has only its folder's name.
-    expect(rows(list) == u"Ocean Waves,Rain[WE],2004(unusable)[WE],2005(unusable)[WE],App(unusable)[WE],Night City(unusable)[WE],Page(unusable)[WE]",
+    // GOAL: P4.241 -- a video item whose file is missing keeps its title, tags and preview.
+    // CONTROL: app/library/wallpaper_engine.cpp, 2026-12-09, control_batch, reverted: the missing-asset branch's
+    //       `broken(...)` made `brokenItem(path, ..., stamp)` -> red, "P4.241: the video with no file is listed
+    //       [title "", tags , preview ""]" (and, --phase '^otherKinds$', "P4.241: scene 3007 is [... title "" ...]").
+    const Wallpaper* gone = row(list, s.missing);
+    expect(gone && gone->title == u"Gone" && gone->tags == QStringList{QStringLiteral("Landscape")} && !gone->previewSource().isEmpty(),
+           QStringLiteral("P4.241: the video with no file is listed [title \"%1\", tags %2, preview \"%3\"]")
+               .arg(gone ? gone->title : QString(), gone ? gone->tags.join(u',') : QString(),
+                    gone ? gone->previewSource().toString() : QString()));
+    // Usable first, then by title; a broken item whose project.json was not read has only its folder's name.
+    expect(rows(list) == u"Night City[WE],Ocean Waves,Rain[WE],2004(unusable)[WE],App(unusable)[WE],Gone(unusable)[WE],Page(unusable)[WE]",
            QStringLiteral("the library lists [%1]").arg(rows(list)));
     expect(m->wallpaperEngineInstall() == steamInstallFolder(s.second),
            QStringLiteral("Wallpaper Engine's install is \"%1\", not \"%2\"").arg(m->wallpaperEngineInstall(), steamInstallFolder(s.second)));
@@ -1144,6 +1166,8 @@ void otherKinds(const QString& base) {
         {"3004", R"({"type":"video","file":"clip.flv","preview":"","title":"Empty preview"})", true},
         {"3005", R"({"type":"video","file":"clip.flv","preview":null,"title":"Null preview"})", true},
         {"3006", R"({"type":"video","file":"clip.flv","title":"Bad setting","general":{"properties":{"b":{"type":"bool","value":1}}}})", true},
+        {"3007", R"({"type":"scene","file":"scene.json","title":"No package","tags":["Abstract"],"preview":"preview.jpg"})", false},
+        {"3008", R"({"type":"scene","file":"scenes/scene.json","title":"Deep file","tags":["Abstract"],"preview":"preview.jpg"})", false},
     };
     for (const auto& [id, json, video] : items) {
         Entries entries{{QStringLiteral("project.json"), json}, {QStringLiteral("preview.jpg"), preview}};
@@ -1161,18 +1185,38 @@ void otherKinds(const QString& base) {
                  : QStringLiteral("not listed");
     };
 
-    // GOAL: P4.22 -- a scene or an unknown kind with a missing or bad `file`, or a malformed `general`, is
-    //       listed with its kind's sentence, never a project.json parse error.
-    // CONTROL: shared/we_project.cpp, 2026-11-11, control_batch, each alone, reverted: `file` required of every
-    //       kind -> red, "P4.22: item 3001 is [usable 0, problem "project.json does not name its file ..."]" (and
-    //       3002, 3003); parseProject() refusing on any setting problem -> red, "P4.22: item 3002 is [usable 0,
-    //       problem "project.json has a "general" that is not an object." ...]" (and 3003).
-    const QString scene = QStringLiteral("Wallpaper Engine scenes are not supported yet.");
+    // GOAL: P4.22 -- a scene with no `file` or one outside the item (3001, 3002; parseProject() drops a
+    //       `file` that is not a plain path inside the item) gets we::scenePackage()'s "does not name"
+    //       sentence, an unknown kind (3003) its kind's sentence, a malformed `general` no parse error.
+    // CONTROL: shared/we_project.cpp, 2026-12-09, control_batch --phase '^otherKinds$', reverted: scenePackage()'s
+    //       `project.file.empty()` made `!project.file.empty()` -> red, "P4.22: item 3001 is [usable 0, problem "Its
+    //       project.json names a scene file WallpaperX cannot read: ..."]" (and 3002, and scene 3008 the other way).
+    const QString scene = QStringLiteral("Its project.json does not name the scene's file as a path inside the item.");
     const QString application = QStringLiteral("It is a Wallpaper Engine \"application\" wallpaper, which WallpaperX does not know.");
     for (const auto& [id, want] : {std::pair{"3001", scene}, std::pair{"3002", scene}, std::pair{"3003", application}}) {
         const Wallpaper* w = item(id);
         expect(w && !w->usable() && w->problem == want, QStringLiteral("P4.22: item %1 is [%2], not \"%3\"").arg(QString::fromLatin1(id), describe(w), want));
     }
+    // GOAL: P4.241 -- a broken scene keeps its title, tags and preview and has the true sentence: a file
+    //       name in a subfolder (3008) gets scenePackage()'s second sentence, a missing scene.pkg (3007) the
+    //       folder's "has no" sentence; 3001's title and preview are kept too.
+    // CONTROL: app/library/wallpaper_engine.cpp, 2026-12-09, control_batch --phase '^otherKinds$', each alone,
+    //       reverted: the scene branch's `broken(offered.error())` made `brokenItem(...)` -> red, "P4.241: scene 3008
+    //       is [usable 0, problem "Its project.json names a scene file ...", preview "", title "", tags ]" and "the
+    //       scene with no file is [..., title ""]"; the missing-asset branch's likewise -> red, "P4.241: scene 3007 ...".
+    const QString deep = QStringLiteral("Its project.json names a scene file WallpaperX cannot read: it must be a .json file "
+                                        "directly in the item's folder.");
+    for (const auto& [id, title, want] : {std::tuple{"3007", "No package", QStringLiteral("The folder has no scene.pkg, which project.json names.")},
+                                          std::tuple{"3008", "Deep file", deep}}) {
+        const Wallpaper* w = item(id);
+        expect(w && !w->usable() && w->problem == want && w->title == QString::fromLatin1(title) &&
+                   w->tags == QStringList{QStringLiteral("Abstract")} && !w->previewSource().isEmpty(),
+               QStringLiteral("P4.241: scene %1 is [%2, title \"%3\", tags %4], not \"%5\"")
+                   .arg(QString::fromLatin1(id), describe(w), w ? w->title : QString(), w ? w->tags.join(u',') : QString(), want));
+    }
+    const Wallpaper* noFile = item("3001");
+    expect(noFile && noFile->title == u"No file" && !noFile->previewSource().isEmpty(),
+           QStringLiteral("P4.241: the scene with no file is [%1, title \"%2\"]").arg(describe(noFile), noFile ? noFile->title : QString()));
     // GOAL: P4.21 -- a video whose preview is "" or null is usable with no preview.
     // CONTROL: shared/we_project.cpp, 2026-11-11, control_batch, reverted: `!preview->is_null() &&` deleted
     //       -> red, "P4.21: video 3005 is [usable 0, problem "project.json does not name its preview ..."]".
@@ -1638,6 +1682,141 @@ void idleScans(const QString& base) {
 
 } // namespace
 
+// GOAL: P4.241 -- a scene's settings become properties the daemon would store whatever value they
+//       accept: keyed scene.<name>, a colour as "#rrggbb", a switch as its bool, a slider's out-of-range
+//       value held to its range where project.json is read, its control stepping by 1 when not fractional
+//       (the step is a control hint: accept() still takes 5.5) or by its own step, a choice taking only its
+//       options' values, a text only daemon-safe text; the accent colour, headings, an empty range, text
+//       over 64 bytes and a name the daemon refuses left out, each but the silent two with a sentence. A
+//       label's real tags are dropped, a literal '<' kept. A scene takes "paused"; a still does not.
+// CONTROL: shared/we_project.cpp, 2026-12-09, control_batch --phase '^sceneSettings$', each alone, reverted:
+//       parseSetting()'s slider clamp made `setting.value = *current` -> red, "the slider's default 12 is not held
+//       to 0..10, ..."; asProperty()'s bool fallback negated -> red, "the switch is not a bool holding true";
+//       plainLabel()'s opensTag() true before any character -> red, "the slider with a literal '<' is labelled "1 2"
+//       with step 0.25"; asProperty()'s `property.step = *setting.step` made 1.0 -> red, "... labelled "1 < 2 & 3 > 2"
+//       with step 1"; sceneProperties() offering the accent colour -> red, "the scene offers [scene.schemecolor,
+//       scene.tint, ...]". shared/wallpaper_manifest.cpp Property::accept(): a choice taking any text -> red, "the
+//       choice does not take exactly its options' values"; a text without isPropertyText() -> red, "the text takes
+//       text the daemon would refuse".
+void sceneSettings() {
+    const std::string essay(kMaxPropertyTextBytes + 1, 'x');
+    const auto project = we::parseProject(std::string(R"({"type":"scene","file":"scene.json","general":{"properties":{
+        "schemecolor":{"order":0,"text":"ui_browse_properties_scheme_color","type":"color","value":"0.1 0.2 0.3"},
+        "tint":{"order":1,"text":"<b>Tint</b> &amp;  glow","type":"color","value":"1 0.5 0"},
+        "count":{"order":2,"text":"Count","type":"slider","value":12,"min":0,"max":10,"fraction":false},
+        "flat":{"order":3,"text":"Flat","type":"slider","value":1,"min":1,"max":1},
+        "show":{"order":4,"text":"Show","type":"bool","value":true},
+        "mode":{"order":5,"text":"Mode","type":"combo","value":"b","options":[{"label":"A","value":"a"},{"label":"<i>B</i>","value":"b"}]},
+        "caption":{"order":6,"text":"Caption","type":"textinput","value":"hello"},
+        "essay":{"order":7,"text":"Essay","type":"textinput","value":")") + essay + R"("},
+        "bad name":{"order":8,"text":"Bad","type":"bool","value":false},
+        "head":{"order":9,"text":"Heading","type":"group","value":""}}}})");
+    if (!project) {
+        harnessFailure("sceneSettings: the fixture project.json was refused: " + project.error());
+        return;
+    }
+    const we::SceneProperties offered = we::sceneProperties(*project);
+    QStringList keys;
+    for (const manifest::Property& p : offered.properties) keys.append(QString::fromStdString(p.key));
+    expect(keys == QStringList{QStringLiteral("scene.tint"), QStringLiteral("scene.count"), QStringLiteral("scene.show"),
+                               QStringLiteral("scene.mode"), QStringLiteral("scene.caption")} &&
+               offered.leftOut.size() == 3,
+           QStringLiteral("the scene offers [%1] and leaves out %2 with a sentence").arg(keys.join(u',')).arg(offered.leftOut.size()));
+    if (offered.properties.size() != 5) {
+        return;
+    }
+    const manifest::Property& tint = offered.properties[0];
+    const manifest::Property& count = offered.properties[1];
+    const manifest::Property& mode = offered.properties[3];
+    const manifest::Property& caption = offered.properties[4];
+    using T = manifest::Property::Type;
+    expect(tint.type == T::Color && tint.fallback == manifest::Value(std::string("#ff8000")) && tint.label == "Tint & glow",
+           QStringLiteral("the colour reads as %1, labelled \"%2\"")
+               .arg(QString::fromStdString(std::get_if<std::string>(&tint.fallback) ? std::get<std::string>(tint.fallback) : "?"),
+                    QString::fromStdString(tint.label)));
+    expect(count.type == T::Float && count.fallback == manifest::Value(10.0) && count.step == 1.0 && count.accept(5.5) &&
+               !count.accept(11.0),
+           QStringLiteral("the slider's default %1 is not held to 0..10, its step %2 not 1, or it refuses 5.5 or takes 11")
+               .arg(std::get_if<double>(&count.fallback) ? std::get<double>(count.fallback) : -1.0).arg(count.step));
+    const manifest::Property& show = offered.properties[2];
+    expect(show.type == T::Bool && show.fallback == manifest::Value(true), QStringLiteral("the switch is not a bool holding true"));
+    const auto labelled = we::parseProject(R"({"type":"scene","file":"scene.json","general":{"properties":{
+        "less":{"order":0,"text":"<b>1</b> < 2 &amp; 3 > 2","type":"slider","value":0.5,"min":0,"max":1,"step":0.25}}}})");
+    if (!labelled) {
+        harnessFailure("sceneSettings: the label project.json was refused: " + labelled.error());
+        return;
+    }
+    const we::SceneProperties less = we::sceneProperties(*labelled);
+    expect(less.properties.size() == 1 && less.properties[0].label == "1 < 2 & 3 > 2" && less.properties[0].step == 0.25,
+           QStringLiteral("the slider with a literal '<' is labelled \"%1\" with step %2")
+               .arg(less.properties.empty() ? QStringLiteral("(not offered)") : QString::fromStdString(less.properties[0].label))
+               .arg(less.properties.empty() ? -1.0 : less.properties[0].step));
+    expect(mode.type == T::Choice && mode.fallback == manifest::Value(std::string("b")) && mode.options.size() == 2 &&
+               mode.options[1].label == "B" && mode.accept(std::string("a")) && !mode.accept(std::string("c")) && !mode.accept(1.0),
+           QStringLiteral("the choice does not take exactly its options' values"));
+    expect(caption.type == T::Text && caption.accept(std::string("ok")) && !caption.accept(std::string("a\x01" "b")) &&
+               !caption.accept(std::string("\xe2\x80\xae")) && !caption.accept(essay),
+           QStringLiteral("the text takes text the daemon would refuse"));
+    expect(manifest::acceptValue("scene", nullptr, kPausedKey, true) && !manifest::acceptValue("static", nullptr, kPausedKey, true),
+           QStringLiteral("a scene does not take \"paused\", or a still does"));
+
+    // GOAL: P4.241 -- with more text settings than the daemon's 2048 bytes hold at 64 each, every one is
+    //       still offered, and the most each takes adds up to no more than the bound.
+    // CONTROL: shared/we_project.cpp, 2026-12-09, control_batch --phase '^sceneSettings$', reverted: sceneProperties()'s
+    //       shared `maxBytes` made kMaxPropertyTextBytes -> red, "40 text settings: 40 offered, 0 left out, up to 2560
+    //       bytes together".
+    std::string many = R"({"type":"scene","file":"scene.json","general":{"properties":{)";
+    for (int i = 0; i < 40; ++i) {
+        many += std::format(R"({}"t{}":{{"order":{},"type":"textinput","value":"v{}"}})", i == 0 ? "" : ",", i, i, i);
+    }
+    many += "}}}";
+    const auto crowded = we::parseProject(many);
+    if (!crowded) {
+        harnessFailure("sceneSettings: the crowded project.json was refused: " + crowded.error());
+        return;
+    }
+    const we::SceneProperties shared = we::sceneProperties(*crowded);
+    std::size_t most = 0;
+    for (const manifest::Property& p : shared.properties) most += p.maxBytes;
+    expect(shared.properties.size() == 40 && shared.leftOut.empty() && most <= kMaxPropertyTextTotalBytes &&
+               shared.properties.front().maxBytes < kMaxPropertyTextBytes,
+           QStringLiteral("40 text settings: %1 offered, %2 left out, up to %3 bytes together")
+               .arg(shared.properties.size()).arg(shared.leftOut.size()).arg(most));
+}
+
+// GOAL: P4.241 -- a scene's text setting, as the app lists it, refuses text over its byte share and text
+//       holding a character the daemon cannot take, each with WallpaperProperty::textRefusal()'s own plain
+//       reason, and gives no reason for text it takes. (The detail page keeping typed text is QML, unchecked.)
+// WHY-THIS-SHAPE: read from a listed item rather than a hand-built WallpaperProperty, so the share the
+//       sentence quotes is the one sceneProperties() gave the row.
+// CONTROL: app/library/wpx_package.cpp, 2026-12-09, control_batch --phase '^sceneText$', reverted: textRefusal()'s
+//       byte test made `> maxBytes + 100` -> red, "P4.241: the text setting's refusals read [Not used: this text
+//       holds a character ...] for 65 bytes, ...".
+void sceneText(const QString& base) {
+    const QString root = base + QStringLiteral("/text/steam");
+    if (const QString why = writeItem(root, QStringLiteral("5001"),
+                                      sceneItemWith(QStringLiteral("Words"), R"({"caption":{"order":1,"text":"Caption","type":"textinput","value":"hi"}})"));
+        !why.isEmpty()) {
+        harnessFailure("sceneText: " + why.toStdString());
+        return;
+    }
+    const WorkshopScan scan = scanWorkshop({steamItemFolder(root)});
+    const Wallpaper* w = row(scan.items, steamItemFolder(root) + QStringLiteral("/5001"));
+    const auto caption = w ? std::ranges::find(w->properties, QStringLiteral("scene.caption"), &WallpaperProperty::key)
+                           : decltype(w->properties.cend()){};
+    if (!w || !w->usable() || caption == w->properties.cend()) {
+        expect(false, QStringLiteral("P4.241: the scene with a text setting is not listed usable with it: [%1]").arg(w ? w->problem : QStringLiteral("not listed")));
+        return;
+    }
+    const QString tooLong = caption->textRefusal(QString(65, u'x'));
+    const QString control = caption->textRefusal(QStringLiteral("a\tb"));
+    const QString fine = caption->textRefusal(QStringLiteral("hello"));
+    expect(tooLong == u"Not used: this setting takes at most 64 bytes of text, and this is 65. A letter outside plain English takes 2 to 4." &&
+               control == u"Not used: this text holds a character WallpaperX cannot send, such as a tab or a mark that changes the writing direction." &&
+               fine.isEmpty(),
+           QStringLiteral("P4.241: the text setting's refusals read [%1] for 65 bytes, [%2] for a tab, [%3] for \"hello\"").arg(tooLong, control, fine));
+}
+
 int main(int argc, char* argv[]) {
     wallpaperx::testing::g_testName = "wallpaper_engine";
     QTemporaryDir scratch;
@@ -1651,6 +1830,8 @@ int main(int argc, char* argv[]) {
     const QString root = scratch.path();
     runPhase("libraryList", libraryList);
     runPhase("projectFile", projectFile);
+    runPhase("sceneSettings", sceneSettings);
+    runPhase("sceneText", [&] { sceneText(root); });
     runPhase("steamRoots", [&] { steamRoots(root); });
     runPhase("listing", [&] { listing(root); });
     runPhase("readOnly", [&] { readOnly(root); });

@@ -40,9 +40,11 @@ QString workshopItemsOf(const QString& library);
 QString wallpaperEngineInstallOf(const QString& library);
 
 // The Workshop item folder `name` in `parent` (a descriptor, or AT_FDCWD), shown as `path`. A video
-// is usable as a WallpaperX video, its sound probed unless `known` has the answer, a malformed setting
-// only logged, and not logged again when `lastRead` is the stamp of the project.json it was logged
-// for; any other kind is listed with its title and preview, and why it cannot be used.
+// is usable as a WallpaperX video, its sound probed unless `known` has the answer; a scene as type
+// "scene", set by its folder, with its settings as we::sceneProperties() offers them. A malformed or
+// left-out setting is only logged, and not logged again when `lastRead` is the stamp of the
+// project.json it was logged for. An item that cannot be used, any other kind included, is listed with
+// why; once its project.json is read, with its title, tags and preview too.
 Wallpaper readWorkshopItem(int parent, const QByteArray& name, const QString& path, const KnownAudio& known = {},
                            std::optional<FileStamp> lastRead = std::nullopt);
 struct WorkshopScan {

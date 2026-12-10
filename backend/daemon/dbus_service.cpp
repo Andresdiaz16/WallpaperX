@@ -107,7 +107,7 @@ DbusService::DbusService(sdbus::IConnection& connection, WallpaperManager& manag
     // Last, so a constructor that throws leaves the writer no pointer to this object.
     m_manager.onConfigWritten([this] { announcePersistenceChanged(); });
     m_manager.onProcessorDecodingChanged([this] { announceProcessorDecodingChanged(); });
-    m_manager.onSceneNoteChanged([this] { announceConfigChanged(); });
+    m_manager.onPictureReportChanged([this] { announceConfigChanged(); });
 }
 
 void DbusService::watchClientExits() {
@@ -210,7 +210,7 @@ DbusService::~DbusService() {
     // firing before anything else is torn down.
     m_manager.onConfigWritten({});
     m_manager.onProcessorDecodingChanged({});
-    m_manager.onSceneNoteChanged({});
+    m_manager.onPictureReportChanged({});
     m_busWatch.reset();
     m_worker.stop();
 }
@@ -358,7 +358,8 @@ void DbusService::registerVTable() {
             sdbus::registerSignal("ImportModifiersChanged"),
             // No parameters, for the same reason: a consumer reads /config again, and that answer
             // is the whole of what changed. Sent for a wallpaper set, a screen named, a pause, sound
-            // or frame-rate setting changed, and a scene's settings_not_applied set, reworded or gone.
+            // or frame-rate setting changed, a screen's `scene` status first built or changed, and a
+            // screen's last_error appearing, changing or clearing, whatever recorded it.
             sdbus::registerSignal("ConfigChanged"),
             // No parameters: GetStatus's `persistence` may have changed, because a config write
             // returned. Apart from ConfigChanged, which has every consumer read /config again and

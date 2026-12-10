@@ -3,6 +3,7 @@
 #include "apply_controller.h"
 
 #include "daemon_client.h"
+#include "dbus_reply.h"
 #include "kscreen_client.h"
 #include "library_manager.h"
 #include "plasma_controller.h"
@@ -71,6 +72,7 @@ ApplyController::ApplyController(KScreenClient& kscreen, LibraryManager& library
         emit blockedReasonChanged();
         emit applyChanged();
         emit processorNoticeChanged();
+        emit shownNoticeChanged();
     });
     connect(&m_library, &LibraryManager::propertyValuesChanged, this, [this] {
         remember();
@@ -93,9 +95,11 @@ ApplyController::ApplyController(KScreenClient& kscreen, LibraryManager& library
         emit screenSoundChanged();
         emit screenFrameRateChanged();
         emit processorNoticeChanged();
+        emit shownNoticeChanged();
     });
     connect(&m_daemon, &DaemonClient::statusChanged, this, &ApplyController::frameRateNoticeChanged);
     connect(&m_daemon, &DaemonClient::statusChanged, this, &ApplyController::processorNoticeChanged);
+    connect(&m_daemon, &DaemonClient::statusChanged, this, &ApplyController::shownNoticeChanged);
     connect(&m_daemon, &DaemonClient::statusRead, this, &ApplyController::followStatus);
 }
 
@@ -137,7 +141,7 @@ void ApplyController::apply()
     const Wallpaper wallpaper = m_library.selectedWallpaper();
     const Monitor monitor = m_kscreen.selectedMonitor();
     const QString connector = monitor.outputName;
-    const QVariantMap values = m_library.propertyValues();
+    const QVariantMap values = m_library.sentValues();
     const QString title = wallpaper.displayTitle();
     const QString where = monitorName(monitor);
 
@@ -293,6 +297,66 @@ QString ApplyController::processorNotice() const
     }
     return tr("Parts of this video can't be played by your graphics card, so WallpaperX will use the processor for "
               "them, which costs more power. Re-saving the video with a video editor usually fixes this.");
+}
+
+QString ApplyController::partlySupportedNotice() const
+{
+    const Wallpaper open = m_library.selectedWallpaper();
+    const DaemonStatus& status = m_daemon.status();
+    if (m_daemon.state() != DaemonClient::State::Ready || !open.usable() || open.type != u"scene") {
+        return {};
+    }
+    const auto said = [&](int id) {
+        const auto shown = status.wallpapers.constFind(id);
+        return shown != status.wallpapers.cend() && shows(*shown, open.type, open.assetPath) ? shown->partlySupported
+                                                                                              : QString();
+    };
+    QString sentence;
+    if (const auto id = showing(status, m_kscreen.selectedOutput(), open.type, open.assetPath)) {
+        sentence = status.wallpapers.value(*id).partlySupported;
+    }
+    for (auto it = status.wallpapers.cbegin(); sentence.isEmpty() && it != status.wallpapers.cend(); ++it) {
+        sentence = said(it.key());
+    }
+    sentence = clamped(sentence);
+    if (sentence.isEmpty()) {
+        return {};
+    }
+    // The daemon's sentence starts in lower case ("partly supported: 2 effects not drawn yet").
+    sentence[0] = sentence[0].toUpper();
+    return sentence.endsWith(u'.') ? sentence : sentence + u'.';
+}
+
+QString ApplyController::settingsNotAppliedNotice() const
+{
+    const Wallpaper open = m_library.selectedWallpaper();
+    const DaemonStatus& status = m_daemon.status();
+    if (m_daemon.state() != DaemonClient::State::Ready || !open.usable() || open.type != u"scene") {
+        return {};
+    }
+    const auto id = showing(status, m_kscreen.selectedOutput(), open.type, open.assetPath);
+    const QString note = id ? clamped(status.wallpapers.value(*id).settingsNotApplied) : QString();
+    if (note.isEmpty()) {
+        return {};
+    }
+    return tr("This screen shows the scene with the settings of the other screens showing it, not with its own. "
+              "The WallpaperX service says: %1")
+        .arg(note);
+}
+
+QString ApplyController::failedNotice() const
+{
+    const Wallpaper open = m_library.selectedWallpaper();
+    const DaemonStatus& status = m_daemon.status();
+    if (m_daemon.state() != DaemonClient::State::Ready || !open.usable()) {
+        return {};
+    }
+    const auto id = showing(status, m_kscreen.selectedOutput(), open.type, open.assetPath);
+    const QString error = id ? clamped(status.wallpapers.value(*id).lastError) : QString();
+    if (error.isEmpty()) {
+        return {};
+    }
+    return tr("WallpaperX could not show %1 on this screen. The WallpaperX service says: %2").arg(open.displayTitle(), error);
 }
 
 void ApplyController::changeGlobalSetting(Change& change, ChangeSignal changed, const QVariant& value,
@@ -487,7 +551,7 @@ void ApplyController::linkSelected()
     }
     // Adopted while nothing is live, so the change sends nothing back.
     m_library.adoptPropertyValues(status.wallpapers.value(*id).properties);
-    m_live = Live{++m_lastLiveId, open.filePath, open.type, open.assetPath, connector, *id, m_library.propertyValues()};
+    m_live = Live{++m_lastLiveId, open.filePath, open.type, open.assetPath, connector, *id, m_library.sentValues()};
     emit liveChanged();
 }
 
@@ -524,10 +588,10 @@ void ApplyController::sendLive()
     }
     // One at a time to a screen, the latest values next: a slider moves faster than the daemon answers.
     if (const auto inFlight = m_sending.find(m_live->monitorId); inFlight != m_sending.end()) {
-        inFlight->next = Queued{*m_live, m_library.propertyValues()};
+        inFlight->next = Queued{*m_live, m_library.sentValues()};
         return;
     }
-    const QVariantMap values = m_library.propertyValues();
+    const QVariantMap values = m_library.sentValues();
     if (values == m_live->sent) {
         return;
     }
@@ -539,7 +603,10 @@ void ApplyController::sendTo(const Live& to, const QVariantMap& values)
     m_sending.insert(to.monitorId, InFlight{Queued{to, values}, std::nullopt});
     const quint64 id = to.id;
     const int monitorId = to.monitorId;
-    auto done = [this, id, monitorId, values](std::expected<void, QString> set) {
+    // An accepted SetWallpaperWithProperties is read back on the daemon's ConfigChanged; SetWallpaperProperties
+    // and a refused call are not.
+    const bool announced = !to.sent;
+    auto done = [this, id, monitorId, values, announced](std::expected<void, QString> set) {
         if (m_live && m_live->id == id) {
             const QString error = set ? QString()
                                       : tr("A change was not applied to %1. %2").arg(m_live->connector, set.error());
@@ -560,7 +627,7 @@ void ApplyController::sendTo(const Live& to, const QVariantMap& values)
         } else if (next && next->values != next->live.sent) {
             // The link it was asked on has ended: its screen still gets the last values the user set there.
             sendTo(next->live, next->values);
-        } else {
+        } else if (!announced || !set) {
             // A save the daemon could not queue is in its persistence health now; one it queued is
             // announced by PersistenceChanged once written.
             m_daemon.refresh();

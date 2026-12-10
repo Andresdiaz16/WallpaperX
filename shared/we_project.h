@@ -2,8 +2,10 @@
 
 #pragma once
 
-// A Wallpaper Engine item's project.json (docs/phase4/spec_project_json.md). Standard library and
-// nlohmann only.
+// A Wallpaper Engine item's project.json (docs/phase4/spec_project_json.md), and its settings as the
+// shared manifest reader's properties (wallpaper_manifest.h).
+
+#include "wallpaper_manifest.h"
 
 #include <array>
 #include <cstddef>
@@ -32,8 +34,8 @@ struct Setting {
         friend bool operator==(const Option&, const Option&) = default;
     };
     using Rgb = std::array<double, 3>;
-    // By type: Rgb for Color, bool for Bool, double for Slider, text for Combo (the chosen option's
-    // value), TextInput and SceneTexture; nothing for the rest.
+    // By type: Rgb for Color, bool for Bool, double for Slider (held within min..max unless that is
+    // empty), text for Combo (the chosen option's value), TextInput and SceneTexture; nothing for the rest.
     using Value = std::variant<std::monostate, bool, double, std::string, Rgb>;
 
     // What scenes bind to it by.
@@ -81,5 +83,44 @@ struct Project {
 // The error is a sentence for the user. Setting types are matched without case. A malformed setting
 // never refuses the item.
 std::expected<Project, std::string> parseProject(std::string_view json);
+
+// Whether a setting of `type` carries a value a scene is drawn with, and so can be given one.
+bool holdsValue(Setting::Type type);
+
+// What `given` sets `setting` to, as the daemon draws it, or nothing when it is not a value of the
+// setting's kind: the daemon then draws the item's own value, and wpxctl refuses to send it. A slider's is
+// held within min..max unless that is empty; a colour's is "#rrggbb" text.
+std::optional<Setting::Value> settingValue(const Setting& setting, const manifest::Value& given);
+
+// The package a scene's file is read from, beside project.json: "scene.json" from "scene.pkg".
+// Nothing unless `sceneFile` is a ".json" name with no folder in it.
+std::optional<std::string> scenePackageName(std::string_view sceneFile);
+// scenePackageName() of a scene's file, or a sentence for the user saying why it has none.
+std::expected<std::string, std::string> scenePackage(const Project& project);
+
+// A scene's settings as the properties a client offers and sends: each keyed kSceneSettingPrefix +
+// its name, a slider as a float, a switch as a bool, a colour as "#rrggbb", a choice and a text input
+// as text. Every value any of them accepts is one the daemon stores, within its count and text
+// bounds taken together; a setting that cannot be offered so is left out, and the daemon draws it
+// with the item's own value. The accent colour ("schemecolor") is the surrounding interface's, not
+// the scene's, and settings with no value are headings: both are left out silently.
+struct SceneProperties {
+    // In the settings' order.
+    std::vector<manifest::Property> properties;
+    // A sentence for each setting with a value that was left out.
+    std::vector<std::string> leftOut;
+};
+SceneProperties sceneProperties(const Project& project);
+
+// A scene item as the app and wpxctl offer it: a wallpaper of type "scene" with the project's title and
+// tags, its package as the asset and sceneProperties() as its properties. Whether the package is in the
+// item's folder is the caller's to ask. Refuses an item that is not a scene, or names no package, with a
+// sentence for the user.
+struct SceneWallpaper {
+    manifest::Manifest wallpaper;
+    // sceneProperties()'s.
+    std::vector<std::string> leftOut;
+};
+std::expected<SceneWallpaper, std::string> sceneWallpaper(const Project& project);
 
 } // namespace wallpaperx::we

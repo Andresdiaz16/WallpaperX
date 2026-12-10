@@ -167,6 +167,10 @@ std::string openedPath(int fd) {
 
 bool isPositionKey(std::string_view key) { return std::ranges::find(kPositionKeys, key) != std::end(kPositionKeys); }
 
+bool takesPause(std::string_view type) { return type == "video" || type == "scene"; }
+
+bool sendsFallbacks(std::string_view type) { return type != "scene"; }
+
 std::string_view Property::typeName() const {
     switch (type) {
     case Type::Float:
@@ -175,6 +179,10 @@ std::string_view Property::typeName() const {
         return "bool";
     case Type::Color:
         return "color";
+    case Type::Choice:
+        return "choice";
+    case Type::Text:
+        return "text";
     }
     return {};
 }
@@ -207,6 +215,14 @@ std::optional<Value> Property::accept(const Value& value) const {
         const std::string* text = std::get_if<std::string>(&value);
         const std::optional<Colour> colour = text ? parseColour(*text) : std::nullopt;
         return colour ? std::optional(Value(toString(*colour))) : std::nullopt;
+    }
+    case Type::Choice: {
+        const std::string* text = std::get_if<std::string>(&value);
+        return text && std::ranges::contains(options, *text, &Option::value) ? std::optional(value) : std::nullopt;
+    }
+    case Type::Text: {
+        const std::string* text = std::get_if<std::string>(&value);
+        return text && text->size() <= maxBytes && isPropertyText(*text) ? std::optional(value) : std::nullopt;
     }
     }
     return std::nullopt;
@@ -341,7 +357,7 @@ std::optional<std::string> settleSound(Manifest& wallpaper, AudioStreams audio) 
 std::optional<Value> acceptValue(std::string_view type, const Property* declared, std::string_view key,
                                  const Value& value) {
     if (key == kPausedKey) {
-        return type == "video" && std::holds_alternative<bool>(value) ? std::optional(value) : std::nullopt;
+        return takesPause(type) && std::holds_alternative<bool>(value) ? std::optional(value) : std::nullopt;
     }
     if (!isPositionKey(key)) return declared ? declared->accept(value) : std::nullopt;
     if (key == kPositionKey) {
@@ -352,37 +368,6 @@ std::optional<Value> acceptValue(std::string_view type, const Property* declared
     const double* number = std::get_if<double>(&value);
     const bool allowed = number && (key == kPositionZoomKey ? positionZoomAllowed(*number) : positionOffsetAllowed(*number));
     return allowed ? std::optional(value) : std::nullopt;
-}
-
-bool isValidUtf8(std::string_view text) {
-    for (std::size_t i = 0; i < text.size();) {
-        const auto lead = static_cast<unsigned char>(text[i]);
-        std::size_t length = 0;
-        char32_t code = 0;
-        char32_t least = 0;
-        if (lead < 0x80) {
-            ++i;
-            continue;
-        } else if ((lead & 0xE0) == 0xC0) {
-            length = 2, code = lead & 0x1F, least = 0x80;
-        } else if ((lead & 0xF0) == 0xE0) {
-            length = 3, code = lead & 0x0F, least = 0x800;
-        } else if ((lead & 0xF8) == 0xF0) {
-            length = 4, code = lead & 0x07, least = 0x10000;
-        } else {
-            return false;
-        }
-        if (text.size() - i < length) return false;
-        for (std::size_t k = 1; k < length; ++k) {
-            const auto next = static_cast<unsigned char>(text[i + k]);
-            if ((next & 0xC0) != 0x80) return false;
-            code = (code << 6) | (next & 0x3F);
-        }
-        // Overlong forms, UTF-16 surrogates and anything past U+10FFFF are not UTF-8.
-        if (code < least || (code >= 0xD800 && code <= 0xDFFF) || code > 0x10FFFF) return false;
-        i += length;
-    }
-    return true;
 }
 
 int openBeneath(int dirfd, const char* name, int flags) {

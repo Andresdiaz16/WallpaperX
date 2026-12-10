@@ -13,6 +13,7 @@
 #include "tests/spawned_daemon.h"
 #include "tests/test_phase.h"
 #include "tests/test_report.h"
+#include "tests/we_item_fixture.h"
 
 #include <sdbus-c++/sdbus-c++.h>
 
@@ -399,8 +400,8 @@ void setFile(Session& session, const fs::path& root) {
     // WHY-THIS-SHAPE: the refused sets name a different file, so a call that went out anyway shows as
     //       a changed path; comparing properties alone misses a call the daemon would also accept.
     // CONTROL: backend/wpxctl/main.cpp allowedValue(), `else if (!soundOrSpeed(key))` made
-    //       `else if (true)`, so a still's speed is sent (control_batch, 2026-11-10) -> red, "FAIL: a
-    //       refused wpxctl set sends nothing".
+    //       `else if (true)`, so a still's speed is sent (control_batch, 2026-11-10; re-run 2026-12-09,
+    //       T33b) -> red, "FAIL: a refused wpxctl set sends nothing".
     Run refused = expectExit({"set", "DP-3", other, "--speed", "2"}, 2);
     expectText(refused, false, "applies to a video only", "a speed for a still image is refused with the reason");
     expectText(refused, false, "Nothing was sent.", "a refused wpxctl set says nothing was sent");
@@ -458,7 +459,7 @@ void setLibrary(Session& session, const fs::path& root) {
     // GOAL: S17.4 -- a library wallpaper's declared speed and volume ranges are enforced locally, the
     //       volume reason given in percent, and nothing is sent.
     // CONTROL: backend/wpxctl/main.cpp, each through control_batch, 2026-11-10: allowedValue()'s
-    //       `kept = manifest::acceptValue(...)` made `kept = value` -> red, "FAIL: wpxctl set DP-3
+    //       `kept = manifest::acceptValue(...)` made `kept = value` (re-run 2026-12-09, T33b) -> red, "FAIL: wpxctl set DP-3
     //       .../moving --speed 2 exits 2 (got 0)" and the --volume 90 line; refusal()'s
     //       `percent(declared->minimum)` made `percent(declared->maximum)` -> red, "FAIL: a volume
     //       outside the declared range is refused in percent". The range rules themselves
@@ -578,7 +579,7 @@ void props(Session& session, const fs::path& root) {
     // WHY-THIS-SHAPE: each accepted speed is read back from GetStatus; the refusals are followed by a
     //       speed that must not have moved.
     // CONTROL: backend/wpxctl/main.cpp, each through control_batch, 2026-11-10: allowedValue()'s
-    //       `rules = nullptr` line for an undeclared speed deleted -> red, "FAIL: wpxctl set DP-3
+    //       `rules = nullptr` line for an undeclared speed deleted (re-run 2026-12-09, T33b) -> red, "FAIL: wpxctl set DP-3
     //       .../nospeed --speed 0.5 exits 0 (got 2)" (and 1, 2); plainVideoValue() keeping any speed
     //       -> red, "FAIL: props speed=3 on a library video declaring no speed names the speeds"; that
     //       and runSet()'s own --speed test cut to `!speed` -> red, "FAIL: wpxctl set DP-3 .../nospeed
@@ -742,6 +743,88 @@ void props(Session& session, const fs::path& root) {
     const json stillSent = propertiesOf(session.status(), "1");
     check(!stillSent.contains("mute") && !stillSent.contains("volume"), "set on a library still sends no sound keys");
     expectExit({"props", "1", "volume=40"}, 2);
+}
+
+// The scene.* keys of a monitor's properties.
+json sceneKeysOf(const json& properties) {
+    json out = json::object();
+    for (const auto& [key, value] : properties.items()) {
+        if (key.starts_with("scene.")) out[key] = value;
+    }
+    return out;
+}
+
+void scenes(Session& session, const fs::path& root) {
+    if (session.client() == nullptr) return notVerified("wpxctl with scenes", "the daemon did not start");
+    namespace we_item = wallpaperx::testing::we_item;
+    const we_item::Library library(root / "welib");
+    // schemecolor is the accent colour the app does not offer; mode is a choice whose values are digits.
+    const std::string project = R"({"type": "scene", "file": "scene.json", "title": "Settings", "general": {"properties": {
+        "schemecolor": {"order": 0, "text": "ui_browse_properties_scheme_color", "type": "color", "value": "0.1 0.2 0.3"},
+        "speed": {"order": 1, "text": "Speed", "type": "slider", "min": 0, "max": 10, "value": 5},
+        "mode": {"order": 2, "text": "Mode", "type": "combo", "value": "1",
+                 "options": [{"label": "One", "value": "1"}, {"label": "Two", "value": "2"}]},
+        "caption": {"order": 3, "text": "Caption", "type": "textinput", "value": "hi"}}}})";
+    const bool written = library.addAsset("shaders/unused.vert", we_item::kVertex) &&
+                         library.addItem("5000", project, {}, we_item::sceneJson("")) &&
+                         we_item::writeFile(library.item("5001") / "project.json", project);
+    if (!written) return harnessFailure("the synthetic scene items could not be written");
+    const fs::path item = library.item("5000");
+
+    // GOAL: P4.247 -- `set` on a scene item folder sets it as a scene by its folder and sends none of
+    //       the scene's declared values: the daemon draws the item's own unless told otherwise.
+    // CONTROL: backend/wpxctl/main.cpp runSet(), control_batch.sh, --phase '^scenes$', 2026-12-09 (T33b),
+    //       restored: `if (manifest::sendsFallbacks(type))` made `if (true)` -> this line.
+    expectExit({"set", "DP-3", item.string()}, 0);
+    const json status = session.status();
+    check(wallpaperOf(status, "0").value("type", "") == "scene" &&
+              wallpaperOf(status, "0").value("path_literal", "") == item.string(),
+          "wpxctl set on a scene item folder sets it as a scene by its folder");
+    check(sceneKeysOf(propertiesOf(status, "0")).empty(), "wpxctl set on a scene item folder sends no scene defaults");
+
+    // GOAL: P4.247 -- a scene folder without its scene.pkg is refused by `set` and nothing is sent.
+    // CONTROL: backend/wpxctl/main.cpp readScene(), control_batch.sh, --phase '^scenes$', 2026-12-09 (T33b),
+    //       restored: `if (package == ScenePackage::Needed)` made `if (false)` -> "wpxctl set DP-3 .../5001 exits 2".
+    expectExit({"set", "DP-3", library.item("5001").string()}, 2);
+    check(wallpaperOf(session.status(), "0").value("path_literal", "") == item.string(),
+          "a refused scene set sends nothing");
+
+    // GOAL: P4.247 -- `props` takes a value for a declared setting the app does not offer (schemecolor), and a
+    //       choice is sent as the text written, not as a number.
+    // CONTROL: backend/wpxctl/main.cpp, control_batch.sh, --phase '^scenes$', 2026-12-09 (T33b), each restored:
+    //       allowedValue()'s `library->sceneSetting(key)` made `nullptr` -> "wpxctl props DP-3
+    //       scene.schemecolor=#ff0000 exits 0"; runProps() parsing the value with `false && asText` -> "...as
+    //       the text written".
+    expectExit({"props", "DP-3", "scene.schemecolor=#ff0000"}, 0);
+    expectExit({"props", "DP-3", "scene.mode=2", "scene.caption=true"}, 0);
+    const json sent = sceneKeysOf(propertiesOf(session.status(), "0"));
+    check(sent == json{{"scene.schemecolor", "#ff0000"}, {"scene.mode", "2"}, {"scene.caption", "true"}},
+          "wpxctl props sends an un-offered setting's value, and a choice and a text setting as the text written");
+    if (sent != json{{"scene.schemecolor", "#ff0000"}, {"scene.mode", "2"}, {"scene.caption", "true"}}) {
+        std::fprintf(stderr, "  sent: %s\n", sent.dump().c_str());
+    }
+
+    // GOAL: P4.247 -- a value of the wrong kind for a scene setting is refused with the daemon's rule
+    //       (we::settingValue) and sceneRefusal's sentence, and nothing is sent.
+    // CONTROL: backend/wpxctl/main.cpp allowedValue(), control_batch.sh, --phase '^scenes$', 2026-12-09 (T33b),
+    //       restored: `if (!we::settingValue(*setting, value)) fail(...)` made `if (false)` -> "wpxctl props DP-3
+    //       scene.schemecolor=true exits 2".
+    Run wrong = expectExit({"props", "DP-3", "scene.schemecolor=true"}, 2);
+    expectText(wrong, false, "scene.schemecolor must be a colour written #rrggbb. Nothing was sent.",
+               "a wrong-kind scene value is refused with the setting's sentence");
+    check(sceneKeysOf(propertiesOf(session.status(), "0")) == sent, "a refused scene value sends nothing");
+
+    // GOAL: P4.247 -- `props` on a scene already set reads its settings from project.json alone, the package
+    //       gone: the daemon holds the scene built.
+    // CONTROL: backend/wpxctl/main.cpp runProps(), control_batch.sh, --phase '^scenes$', 2026-12-09 (T33b),
+    //       restored: `ScenePackage::NotAsked` made `ScenePackage::Needed` -> "wpxctl props DP-3
+    //       scene.schemecolor=#00ff00 exits 0".
+    std::error_code removed;
+    fs::remove(item / "scene.pkg", removed);
+    if (removed) return harnessFailure("the scene's package could not be removed: " + removed.message());
+    expectExit({"props", "DP-3", "scene.schemecolor=#00ff00"}, 0);
+    check(sceneKeysOf(propertiesOf(session.status(), "0")).value("scene.schemecolor", "") == "#00ff00",
+          "wpxctl props on a scene whose package is gone still sends a declared setting's value");
 }
 
 void settings(Session& session) {
@@ -1110,6 +1193,7 @@ int main() {
         if (phaseSelected("setFile")) guardedPhase("setFile", [&] { setFile(session, root.path()); });
         if (phaseSelected("setLibrary")) guardedPhase("setLibrary", [&] { setLibrary(session, root.path()); });
         if (phaseSelected("props")) guardedPhase("props", [&] { props(session, root.path()); });
+        if (phaseSelected("scenes")) guardedPhase("scenes", [&] { scenes(session, root.path()); });
         if (phaseSelected("settings")) guardedPhase("settings", [&] { settings(session); });
         if (phaseSelected("refused")) guardedPhase("refused", [&] { refused(session, root.path()); });
         if (phaseSelected("activate")) guardedPhase("activate", [&] { activate(session); });

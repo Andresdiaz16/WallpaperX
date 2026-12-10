@@ -859,10 +859,12 @@ public:
     // processor_decoding may have changed; never with m_stateMutex held. Empty stops it: see ChangeNotice.
     void onProcessorDecodingChanged(std::function<void()> changed) { m_processorNotice.set(std::move(changed)); }
 
-    // Called on the render thread with m_gpuMutex held, never m_stateMutex, when a pass has given a
-    // scene's settingsNotApplied another value: once per change, not per pass. A failure taking the
-    // frame clears it unannounced, as the error itself is. Empty stops it: see ChangeNotice.
-    void onSceneNoteChanged(std::function<void()> changed) { m_sceneNoteNotice.set(std::move(changed)); }
+    // Called on the render thread with m_gpuMutex held, never m_stateMutex, when a render, a playing video
+    // or a scene's clock has changed what GetStatus reports of a monitor's picture: its SceneStatus, the
+    // first for a wallpaper included, or its last_error appearing, changing or clearing. Once per render or
+    // clock round that changed one, never for one that changed nothing. Not for a request's own change,
+    // which the request announces. Empty stops it: see ChangeNotice.
+    void onPictureReportChanged(std::function<void()> changed) { m_pictureReportNotice.set(std::move(changed)); }
 
     // Renders the monitor's current request, on the render worker's thread and never the DBus
     // one. rendered=true only when the frame is still the one that was asked for: a request
@@ -1363,8 +1365,8 @@ private:
     // Whether every request since `seq` was a layout change alone. Caller must hold m_stateMutex.
     static bool relaidOnlySince(const MonitorState& state, uint64_t seq);
     // `stillFile` is a still's pass's, for MonitorState::failedStillFile.
-    static void recordFailureLocked(MonitorState& state, const std::string& error, Fault fault,
-                                    std::optional<FileIdentity> stillFile = std::nullopt);
+    void recordFailureLocked(MonitorState& state, const std::string& error, Fault fault,
+                             std::optional<FileIdentity> stillFile = std::nullopt);
 
     // What a failed render or picture was: the message, and who answers for it. Built by
     // rethrowing, so every site sorts the same three kinds the same way rather than carrying its
@@ -2321,8 +2323,20 @@ private:
 
     // onProcessorDecodingChanged()'s callback.
     ChangeNotice m_processorNotice;
-    // onSceneNoteChanged()'s callback.
-    ChangeNotice m_sceneNoteNotice;
+    // onPictureReportChanged()'s callback.
+    ChangeNotice m_pictureReportNotice;
+    // Set, under m_stateMutex, by whatever changes a monitor's last_error or its reported SceneStatus
+    // off a request; announcePictureReport() sends it.
+    bool m_pictureReportOwed = false;
+    // Calls m_pictureReportNotice once if a change is owed. Takes m_stateMutex, so the caller holds
+    // m_gpuMutex and not m_stateMutex.
+    void announcePictureReport() noexcept;
+    // announcePictureReport() at scope exit, a throw's included: every render-thread entry point that
+    // can record a change declares one right after its m_gpuMutex guard.
+    struct PictureReportAtExit {
+        WallpaperManager& manager;
+        ~PictureReportAtExit() { manager.announcePictureReport(); }
+    };
 
     // Starts `path`'s scan for the wallpaper `wallpaperSeq` names on `monitorId`; a scan that cannot be started
     // is recorded as failed. Never under m_stateMutex, which recordScan() takes.

@@ -41,6 +41,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <tuple>
 #include <utility>
 
 namespace wallpaperx::apptest {
@@ -105,17 +106,17 @@ public:
     // Replies held back by `hold`, sent in arrival order.
     void release() {
         const QList<QDBusMessage> pending = std::exchange(held, {});
-        const QList<Refusal> refusals = std::exchange(m_heldRefusals, {});
+        const QList<Outcome> outcomes = std::exchange(m_heldOutcomes, {});
         for (qsizetype i = 0; i < pending.size(); ++i) {
-            reply(pending.at(i), refusals.value(i));
+            reply(pending.at(i), outcomes.value(i));
         }
     }
     // The held reply at `index` alone, built now; the rest stay held.
     void releaseAt(qsizetype index) {
         if (index >= 0 && index < held.size()) {
-            const Refusal refusal = m_heldRefusals.value(index);
-            m_heldRefusals.removeAt(index);
-            reply(held.takeAt(index), refusal);
+            const Outcome outcome = m_heldOutcomes.value(index);
+            m_heldOutcomes.removeAt(index);
+            reply(held.takeAt(index), outcome);
         }
     }
     // The held call at `index` answered with an error instead; the rest stay held. `refuse` answers
@@ -124,7 +125,7 @@ public:
     // daemon acted, not a refusal that changed nothing: for that, use `refuse`.
     void refuseAt(qsizetype index, const QString& name, const QString& message) {
         if (index >= 0 && index < held.size()) {
-            m_heldRefusals.removeAt(index);
+            m_heldOutcomes.removeAt(index);
             m_bus.send(held.takeAt(index).createErrorReply(name, message));
         }
     }
@@ -146,13 +147,13 @@ public:
             m_bus.send(m.createErrorReply(r->first, r->second));
             return true;
         }
-        const Refusal refusal = accept(call);
+        const Outcome outcome = accept(call);
         if (hold.contains(m.member())) {
             held.append(m);
-            m_heldRefusals.append(refusal);
+            m_heldOutcomes.append(outcome);
             return true;
         }
-        reply(m, refusal);
+        reply(m, outcome);
         return true;
     }
 
@@ -166,20 +167,26 @@ public:
 protected:
     // (error name, message), decided when the call arrives as the daemon decides it, even for a held reply.
     using Refusal = std::optional<QPair<QString, QString>>;
+    // A call refused, or taken and whether it changed what the stand-in holds.
+    struct Outcome {
+        Refusal refusal;
+        bool changed = false;
+    };
     // What a call changes, applied when it arrives; a refusal changes nothing.
-    virtual Refusal accept(const FakeCall&) { return std::nullopt; }
-    // The reply, built when it is sent, so a held GetStatus reports the state at release.
-    virtual void answer(const QDBusMessage& m) = 0;
-    void reply(const QDBusMessage& m, const Refusal& refusal) {
-        if (refusal) {
-            m_bus.send(m.createErrorReply(refusal->first, refusal->second));
+    virtual Outcome accept(const FakeCall&) { return {}; }
+    // The reply, built when it is sent, so a held GetStatus reports the state at release. `changed` is
+    // what accept() said of this call.
+    virtual void answer(const QDBusMessage& m, bool changed) = 0;
+    void reply(const QDBusMessage& m, const Outcome& outcome) {
+        if (outcome.refusal) {
+            m_bus.send(m.createErrorReply(outcome.refusal->first, outcome.refusal->second));
         } else {
-            answer(m);
+            answer(m, outcome.changed);
         }
     }
 
     // Beside `held`, index for index.
-    QList<Refusal> m_heldRefusals;
+    QList<Outcome> m_heldOutcomes;
     QString m_service;
     QString m_path;
     QString m_tag;
@@ -228,7 +235,14 @@ public:
         QVariantMap properties;
     };
     QMap<int, Shown> screens;
+    // Keys added to a monitor's `wallpapers` entry as given (`last_error`, the `scene` object), written
+    // as the daemon writes them, log escapes included.
+    QMap<int, QJsonObject> wallpaperExtras;
 
+    // The daemon's ConfigChanged, sent by a test for a change the stand-in's setters do not make.
+    bool announceConfigChanged() {
+        return m_bus.send(QDBusMessage::createSignal(m_path, QStringLiteral("io.wallpaperx.Daemon"), QStringLiteral("ConfigChanged")));
+    }
     // The daemon's PersistenceChanged, from the connection owning the stand-in's name.
     bool announcePersistenceChanged() {
         return m_bus.send(QDBusMessage::createSignal(m_path, QStringLiteral("io.wallpaperx.Daemon"), QStringLiteral("PersistenceChanged")));
@@ -251,6 +265,8 @@ public:
             QJsonObject wallpaper{{QStringLiteral("type"), s.type},
                                   {QStringLiteral("path_literal"), s.path.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(s.path)},
                                   {QStringLiteral("properties"), QJsonObject::fromVariantMap(s.properties)}};
+            const QJsonObject extra = wallpaperExtras.value(id);
+            for (auto e = extra.begin(); e != extra.end(); ++e) wallpaper.insert(e.key(), e.value());
             if (processorDecoding.contains(id)) {
                 const QString state = processorDecoding.value(id);
                 const QJsonArray reasons =
@@ -319,7 +335,17 @@ public:
     }
 
 protected:
-    Refusal accept(const FakeCall& call) override {
+    Outcome accept(const FakeCall& call) override {
+        // The settings whose change the daemon announces with ConfigChanged, and a wallpaper set, which it
+        // announces always.
+        const auto settings = [this] {
+            return std::tuple(pause, sound, screenSound, frameRate, screenFrameRate, keepHigherFrameRate);
+        };
+        const auto before = settings();
+        Refusal refusal = take(call);
+        return Outcome{refusal, !refusal && (call.member == u"SetWallpaperWithProperties" || settings() != before)};
+    }
+    Refusal take(const FakeCall& call) {
         if (call.member == u"SetMonitorOutput") {
             const int id = call.args.value(0).toInt();
             for (auto it = outputs.begin(); it != outputs.end();) {
@@ -377,7 +403,12 @@ protected:
         }
         return std::nullopt;
     }
-    void answer(const QDBusMessage& m) override {
+    void answer(const QDBusMessage& m, bool changed) override {
+        // The daemon's ConfigChanged, just before the reply as the daemon sends it: for a wallpaper set, and
+        // a pause, sound or frame-rate setting that changed. Not modelled: SetMonitorOutput's.
+        if (changed) {
+            m_bus.send(QDBusMessage::createSignal(m_path, QStringLiteral("io.wallpaperx.Daemon"), QStringLiteral("ConfigChanged")));
+        }
         if (m.member() == u"GetStatus") {
             m_bus.send(m.createReply(status()));
         } else if (m.member() == u"SetOutputRefreshRate" && !outputs.contains(m.arguments().value(0).toString())) {
@@ -513,7 +544,7 @@ public:
     }
 
 protected:
-    void answer(const QDBusMessage& m) override {
+    void answer(const QDBusMessage& m, bool) override {
         if (m.member() != u"evaluateScript" || m.interface() != u"org.kde.PlasmaShell") {
             m_bus.send(m.createErrorReply(QStringLiteral("org.freedesktop.DBus.Error.UnknownMethod"), QStringLiteral("no such method")));
             return;

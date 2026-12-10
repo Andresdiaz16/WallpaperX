@@ -116,6 +116,8 @@ public:
     // Every value the selected wallpaper takes by key (Wallpaper::defaultValues), the position keys
     // included: the user's value, or its default. Empty when nothing is selected.
     QVariantMap propertyValues() const;
+    // propertyValues() as the daemon is sent them (Wallpaper::sentValues).
+    QVariantMap sentValues() const;
     // Wallpaper Engine's own folder, whose assets/ its scenes need, as of the latest scan; empty when
     // no Steam library has it.
     QString wallpaperEngineInstall() const { return m_wallpaperEngineInstall; }
