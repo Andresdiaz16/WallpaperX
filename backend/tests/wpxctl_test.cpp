@@ -401,9 +401,15 @@ void setFile(Session& session, const fs::path& root) {
     //       a changed path; comparing properties alone misses a call the daemon would also accept.
     // CONTROL: backend/wpxctl/main.cpp allowedValue(), `else if (!soundOrSpeed(key))` made
     //       `else if (true)`, so a still's speed is sent (control_batch, 2026-11-10; re-run 2026-12-09,
-    //       T33b) -> red, "FAIL: a refused wpxctl set sends nothing".
+    //       T33b, and 2026-12-10, T34a) -> red, "FAIL: a refused wpxctl set sends nothing".
     Run refused = expectExit({"set", "DP-3", other, "--speed", "2"}, 2);
     expectText(refused, false, "applies to a video only", "a speed for a still image is refused with the reason");
+    // GOAL: `set` refusals keep their own text: allowedValue() now returns its reason and runSet() prints
+    //       it, never through props' "<screen> shows the ..." prefix.
+    // CONTROL: control_batch.sh, wpxctl.setFile --phase '^setFile$', backend/wpxctl/main.cpp runSet()
+    //       (T34a, 2026-12-10): the refusal printed as `"DP-3 shows the x. " + error` -> "FAIL: a refused
+    //       wpxctl set does not name a screen's wallpaper".
+    check(refused.err.find("shows the") == std::string::npos, "a refused wpxctl set does not name a screen's wallpaper");
     expectText(refused, false, "Nothing was sent.", "a refused wpxctl set says nothing was sent");
     expectExit({"set", "DP-3", other, "--position", "sideways"}, 2);
     expectExit({"set", "DP-3", other, "--volume", "150"}, 2);
@@ -459,7 +465,7 @@ void setLibrary(Session& session, const fs::path& root) {
     // GOAL: S17.4 -- a library wallpaper's declared speed and volume ranges are enforced locally, the
     //       volume reason given in percent, and nothing is sent.
     // CONTROL: backend/wpxctl/main.cpp, each through control_batch, 2026-11-10: allowedValue()'s
-    //       `kept = manifest::acceptValue(...)` made `kept = value` (re-run 2026-12-09, T33b) -> red, "FAIL: wpxctl set DP-3
+    //       `kept = manifest::acceptValue(...)` made `kept = value` (re-run 2026-12-09, T33b; 2026-12-10, T34a) -> red, "FAIL: wpxctl set DP-3
     //       .../moving --speed 2 exits 2 (got 0)" and the --volume 90 line; refusal()'s
     //       `percent(declared->minimum)` made `percent(declared->maximum)` -> red, "FAIL: a volume
     //       outside the declared range is refused in percent". The range rules themselves
@@ -554,8 +560,30 @@ void props(Session& session, const fs::path& root) {
     check(propertiesOf(session.status(), "0") == json{{"strength", 0.5}, {"position", "center"}},
           "wpxctl props key= removes that property");
 
+    // GOAL: every per-value `props` refusal that depends on the wallpaper starts by naming the screen and
+    //       what it shows -- allowedValue()'s range and no-such-property refusals and the not-a-number one --
+    //       while a malformed argument ("is not key=value"), which does not depend on it, does not.
+    // WHY-THIS-SHAPE: the whole prefix, from "wpxctl: ", is matched before each reason, so a refusal that
+    //       loses the prefix or puts it after the reason fails; the reason alone (the older check) passes both.
+    // CONTROL: control_batch.sh, wpxctl.props --phase '^props$', backend/wpxctl/main.cpp runProps()
+    //       (T34a, 2026-12-10): `if (!allowed) refuse(allowed.error())` made `fail(kUsage, allowed.error())`
+    //       -> "FAIL: a props range refusal names the screen's wallpaper first"; the not-a-number
+    //       `refuse(` made `fail(kUsage, ` -> "FAIL: a props not-a-number refusal names the screen's
+    //       wallpaper first"; "is not key=value" given `shows +` -> "FAIL: a malformed props argument is
+    //       refused without naming the wallpaper".
+    const std::string shows = "wpxctl: DP-3 (monitor 0) shows the static " + (still / "pic.png").string() + ". ";
     Run range = expectExit({"props", "DP-3", "strength=2"}, 2);
     expectText(range, false, "goes from 0 to 1", "wpxctl props refuses a value outside the declared range");
+    expectText(range, false, shows + "strength", "a props range refusal names the screen's wallpaper first");
+    Run notScene = expectExit({"props", "DP-3", "scene.bocchi=false"}, 2);
+    expectText(notScene, false, shows + "This wallpaper has no property \"scene.bocchi\"; it has tint, strength",
+               "a props refusal names the screen's wallpaper before its keys");
+    Run notNumber = expectExit({"props", "DP-3", "strength=lots"}, 2);
+    expectText(notNumber, false, shows + "The value of strength, \"lots\", is not a number",
+               "a props not-a-number refusal names the screen's wallpaper first");
+    Run malformed = expectExit({"props", "DP-3", "strength"}, 2);
+    expectText(malformed, false, "wpxctl: \"strength\" is not key=value.",
+               "a malformed props argument is refused without naming the wallpaper");
     expectExit({"props", "DP-3", "glow=1"}, 2);
     expectExit({"props", "DP-3", "tint=orange"}, 2);
     check(propertiesOf(session.status(), "0") == json{{"strength", 0.5}, {"position", "center"}},
@@ -579,7 +607,7 @@ void props(Session& session, const fs::path& root) {
     // WHY-THIS-SHAPE: each accepted speed is read back from GetStatus; the refusals are followed by a
     //       speed that must not have moved.
     // CONTROL: backend/wpxctl/main.cpp, each through control_batch, 2026-11-10: allowedValue()'s
-    //       `rules = nullptr` line for an undeclared speed deleted (re-run 2026-12-09, T33b) -> red, "FAIL: wpxctl set DP-3
+    //       `rules = nullptr` line for an undeclared speed deleted (re-run 2026-12-09, T33b; 2026-12-10, T34a) -> red, "FAIL: wpxctl set DP-3
     //       .../nospeed --speed 0.5 exits 0 (got 2)" (and 1, 2); plainVideoValue() keeping any speed
     //       -> red, "FAIL: props speed=3 on a library video declaring no speed names the speeds"; that
     //       and runSet()'s own --speed test cut to `!speed` -> red, "FAIL: wpxctl set DP-3 .../nospeed
@@ -792,7 +820,7 @@ void scenes(Session& session, const fs::path& root) {
     // GOAL: P4.247 -- `props` takes a value for a declared setting the app does not offer (schemecolor), and a
     //       choice is sent as the text written, not as a number.
     // CONTROL: backend/wpxctl/main.cpp, control_batch.sh, --phase '^scenes$', 2026-12-09 (T33b), each restored:
-    //       allowedValue()'s `library->sceneSetting(key)` made `nullptr` -> "wpxctl props DP-3
+    //       allowedValue()'s `library->sceneSetting(key)` made `nullptr` (re-run 2026-12-10, T34a, held) -> "wpxctl props DP-3
     //       scene.schemecolor=#ff0000 exits 0"; runProps() parsing the value with `false && asText` -> "...as
     //       the text written".
     expectExit({"props", "DP-3", "scene.schemecolor=#ff0000"}, 0);
@@ -807,11 +835,18 @@ void scenes(Session& session, const fs::path& root) {
     // GOAL: P4.247 -- a value of the wrong kind for a scene setting is refused with the daemon's rule
     //       (we::settingValue) and sceneRefusal's sentence, and nothing is sent.
     // CONTROL: backend/wpxctl/main.cpp allowedValue(), control_batch.sh, --phase '^scenes$', 2026-12-09 (T33b),
-    //       restored: `if (!we::settingValue(*setting, value)) fail(...)` made `if (false)` -> "wpxctl props DP-3
-    //       scene.schemecolor=true exits 2".
+    //       restored: `if (!we::settingValue(*setting, value)) return std::unexpected(...)` made `if (false && ...)`
+    //       (re-run 2026-12-10, T34a, held) -> "wpxctl props DP-3 scene.schemecolor=true exits 2".
+    // ...and names the screen and the scene first.
+    // CONTROL: control_batch.sh, wpxctl.scenes --phase '^scenes$', backend/wpxctl/main.cpp runProps()
+    //       (T34a, 2026-12-10): `if (!allowed) refuse(allowed.error())` made `fail(kUsage, allowed.error())`
+    //       -> "FAIL: a wrong-kind scene value's refusal names the screen's scene first".
+    const std::string showsScene = "wpxctl: DP-3 (monitor 0) shows the scene " + item.string() + ". ";
     Run wrong = expectExit({"props", "DP-3", "scene.schemecolor=true"}, 2);
     expectText(wrong, false, "scene.schemecolor must be a colour written #rrggbb. Nothing was sent.",
                "a wrong-kind scene value is refused with the setting's sentence");
+    expectText(wrong, false, showsScene + "scene.schemecolor must be",
+               "a wrong-kind scene value's refusal names the screen's scene first");
     check(sceneKeysOf(propertiesOf(session.status(), "0")) == sent, "a refused scene value sends nothing");
 
     // GOAL: P4.247 -- `props` on a scene already set reads its settings from project.json alone, the package
@@ -825,6 +860,49 @@ void scenes(Session& session, const fs::path& root) {
     expectExit({"props", "DP-3", "scene.schemecolor=#00ff00"}, 0);
     check(sceneKeysOf(propertiesOf(session.status(), "0")).value("scene.schemecolor", "") == "#00ff00",
           "wpxctl props on a scene whose package is gone still sends a declared setting's value");
+
+    // GOAL: a scene whose project.json can no longer be read refuses a scene value, naming the screen and
+    //       the scene first, and sends nothing.
+    // CONTROL: control_batch.sh, wpxctl.scenes --phase '^scenes$', backend/wpxctl/main.cpp runProps()
+    //       (T34a, 2026-12-10): the unreadable-scene `refuse(` made `fail(kUsage, ` -> "FAIL: an
+    //       unreadable scene's refusal names the screen's scene first".
+    if (!we_item::writeFile(item / "project.json", "{")) return harnessFailure("the scene's project.json could not be spoiled");
+    Run unread = expectExit({"props", "DP-3", "scene.schemecolor=#0000ff"}, 2);
+    expectText(unread, false, showsScene + "The scene's settings cannot be read",
+               "an unreadable scene's refusal names the screen's scene first");
+    check(sceneKeysOf(propertiesOf(session.status(), "0")).value("scene.schemecolor", "") == "#00ff00",
+          "a value refused for an unreadable scene sends nothing");
+    if (!we_item::writeFile(item / "project.json", project)) return harnessFailure("the scene's project.json could not be put back");
+
+    // GOAL: P4.247 -- `props` takes a switch, a choice and a colour on a real item's shape: Workshop item
+    //       2896906752's project.json (switches, colours with a condition, a choice of digits, an HTML "text"
+    //       heading, schemecolor, two settings sharing an order).
+    // CONTROL: none: it passed on the code before P4-9A too, so the live refusal of
+    //       `wpxctl props DP-4 scene.bocchi=false` was not this item's shape.
+    const std::string bocchi = R"({"type": "scene", "file": "scene.json", "title": "Bocchi", "preview": "preview.gif",
+        "general": {"supportsaudioprocessing": true, "properties": {
+        "barcolor": {"condition": "", "index": 3, "order": 103, "text": "bar color", "type": "color",
+                     "value": "0.9176470588235294 0.6705882352941176 0.9686274509803922"},
+        "barstyle": {"index": 2, "options": [{"label": "bar", "value": "0"}, {"label": "curve", "value": "1"},
+                     {"label": "none", "value": "2"}], "order": 102, "text": "Bar Style", "type": "combo", "value": "0"},
+        "bloom": {"index": 4, "order": 104, "text": "Bloom", "type": "bool", "value": true},
+        "bloomcolor": {"condition": "bloom.value == true", "index": 5, "order": 105, "text": "bloom color",
+                       "type": "color", "value": "0 0 0"},
+        "bocchi": {"index": 1, "order": 101, "text": "Bocchi", "type": "bool", "value": true},
+        "musicplayer": {"index": 0, "order": 100, "text": "Music Player", "type": "bool", "value": true},
+        "newproperty": {"index": 6, "order": 106, "text": "<hr><center><a href='https://example.invalid/'><img src='https://example.invalid/visit.png'></a></center>",
+                        "type": "text"},
+        "schemecolor": {"index": 0, "order": 100, "text": "ui_browse_properties_scheme_color", "type": "color",
+                        "value": "0 0 0"}}}})";
+    if (!library.addItem("5002", bocchi, {}, we_item::sceneJson(""))) {
+        return harnessFailure("the Bocchi-shaped scene item could not be written");
+    }
+    expectExit({"set", "DP-3", library.item("5002").string()}, 0);
+    expectExit({"props", "DP-3", "scene.bocchi=false", "scene.barstyle=1", "scene.bloomcolor=#102030"}, 0);
+    const json real = sceneKeysOf(propertiesOf(session.status(), "0"));
+    const json realWant{{"scene.bocchi", false}, {"scene.barstyle", "1"}, {"scene.bloomcolor", "#102030"}};
+    check(real == realWant, "wpxctl props sends a switch, a choice and a colour of a real item's shape");
+    if (real != realWant) std::fprintf(stderr, "  sent: %s\n", real.dump().c_str());
 }
 
 void settings(Session& session) {

@@ -3,10 +3,12 @@
 #include "scene.h"
 
 #include "json_document.h"
+#include "shader_program.h"
 #include "we_numbers.h"
 #include "daemon/log_escape.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <format>
 #include <limits>
@@ -763,84 +765,139 @@ std::string_view kindName(NotDrawn::Kind kind)
         return "hdr";
     case NotDrawn::Kind::Animation:
         return "animation";
+    case NotDrawn::Kind::Media:
+        return "media";
+    case NotDrawn::Kind::SoundReactive:
+        return "sound-reactive";
     }
     return {};
 }
 
 namespace {
 
-// What partlySupported() calls a kind, one and many; a scene-wide kind has no plural and no count.
-struct Noun {
-    std::string_view one;
-    std::string_view many;
-};
+// Names a script uses, as spec_scene_json.md lists them: the hooks the playing music's title, state
+// and album art arrive by, and the call that hands it the sound's levels.
+constexpr std::string_view kMediaHooks[] = {"mediaPlaybackChanged", "mediaThumbnailChanged", "mediaPropertiesChanged",
+                                            "mediaTimelineChanged", "mediaStatusChanged"};
+constexpr std::string_view kAudioHook = "registerAudioBuffers";
+// The shader switch a layer turns its reaction to sound on with.
+constexpr std::string_view kAudioCombo = "AUDIOPROCESSING";
+constexpr std::string_view kMediaTexturePrefix = "$media";
 
-Noun noun(NotDrawn::Kind kind)
+bool callsMedia(std::string_view script)
 {
+    return std::ranges::any_of(kMediaHooks, [script](std::string_view hook) { return script.contains(hook); });
+}
+
+// The places of partlySupported()'s sentence, in its order; LeftOut, its second half, last.
+enum class Part { Effects, Scripts, SoundReactive, Text, Particles, Sound, Puppet, Mesh, Layer, Unknown, LeftOut };
+constexpr std::size_t kParts = std::size_t(Part::LeftOut) + 1;
+
+// No default: a new kind fails -Werror=switch until the sentence has a place for it.
+Part partOf(NotDrawn::Kind kind)
+{
+    using enum NotDrawn::Kind;
     switch (kind) {
-    case NotDrawn::Kind::Particles:
-        return {"particle system", "particle systems"};
-    case NotDrawn::Kind::Text:
-        return {"text layer", "text layers"};
-    case NotDrawn::Kind::Sound:
-        return {"sound", "sounds"};
-    case NotDrawn::Kind::Mesh:
-        return {"3D model", "3D models"};
-    case NotDrawn::Kind::Effect:
-        return {"effect", "effects"};
-    case NotDrawn::Kind::Script:
-        return {"script", "scripts"};
-    case NotDrawn::Kind::Puppet:
-        return {"puppet animation", "puppet animations"};
-    case NotDrawn::Kind::Unknown:
-        return {"object of an unknown kind", "objects of an unknown kind"};
-    case NotDrawn::Kind::Layer:
-        return {"image layer", "image layers"};
-    case NotDrawn::Kind::Bloom:
-        return {"bloom", {}};
-    case NotDrawn::Kind::Hdr:
-        return {"HDR", {}};
-    case NotDrawn::Kind::Animation:
-        return {"animation", "animations"};
+    case Bloom:
+    case Hdr:
+    case Effect:
+        return Part::Effects;
+    case Script:
+    case Media:
+        return Part::Scripts;
+    case SoundReactive:
+        return Part::SoundReactive;
+    case Text:
+        return Part::Text;
+    case Particles:
+        return Part::Particles;
+    case Sound:
+        return Part::Sound;
+    case Puppet:
+        return Part::Puppet;
+    case Mesh:
+        return Part::Mesh;
+    case Layer:
+        return Part::Layer;
+    case Unknown:
+        return Part::Unknown;
+    case Animation:
+        return Part::LeftOut;
     }
-    return {};
+    return Part::Unknown;
 }
 
 } // namespace
 
 std::string partlySupported(const std::vector<NotDrawn>& items)
 {
-    std::map<NotDrawn::Kind, std::size_t> counts;
-    for (const NotDrawn& item : items) ++counts[item.kind];
-    const auto counted = [](NotDrawn::Kind kind, std::size_t count) {
-        const Noun name = noun(kind);
-        return std::format("{} {}", count, count == 1 ? name.one : name.many);
+    using Kind = NotDrawn::Kind;
+    const auto has = [&items](Kind kind) { return std::ranges::contains(items, kind, &NotDrawn::kind); };
+    // A script is "other" unless it is one of those that show the music.
+    const auto otherScript = [&items] {
+        return std::ranges::any_of(items, [&items](const NotDrawn& item) {
+            return item.kind == Kind::Script && !std::ranges::any_of(items, [&item](const NotDrawn& media) {
+                return media.kind == Kind::Media && media.object == item.object && media.what == item.what;
+            });
+        });
     };
-    // Ignored for good, so not among what is "not drawn yet".
-    const auto animations = counts.extract(NotDrawn::Kind::Animation);
-    std::vector<std::string> parts;
-    for (const auto& [kind, count] : counts) {
-        parts.push_back(noun(kind).many.empty() ? std::string(noun(kind).one) : counted(kind, count));
-    }
+    // No default: a new place fails -Werror=switch until it has words.
+    const auto words = [&](Part part) -> std::string_view {
+        switch (part) {
+        case Part::Effects: {
+            const bool glow = has(Kind::Bloom) || has(Kind::Hdr);
+            return !glow ? "effects" : has(Kind::Effect) ? "glow and other effects" : "glow";
+        }
+        case Part::Scripts:
+            if (!has(Kind::Media)) return "scripted parts";
+            return otherScript() ? "the music player and other scripted parts" : "the music player";
+        case Part::SoundReactive: return "sound-reactive parts";
+        case Part::Text: return "text";
+        case Part::Particles: return "particles";
+        case Part::Sound: return "its own sound";
+        case Part::Puppet: return "puppet animation";
+        case Part::Mesh: return "3D models";
+        case Part::Layer: return "some pictures";
+        case Part::Unknown: return "parts of a kind WallpaperX does not know";
+        case Part::LeftOut: return "some animations are left out";
+        }
+        return {};
+    };
+
+    std::array<bool, kParts> present{};
+    for (const NotDrawn& item : items) present[std::size_t(partOf(item.kind))] = true;
+
     std::string text;
-    for (std::size_t i = 0; i < parts.size(); ++i) {
-        if (i > 0) text += i + 1 == parts.size() ? " and " : ", ";
-        text += parts[i];
+    for (std::size_t part = 0; part < std::size_t(Part::LeftOut); ++part) {
+        if (!present[part]) continue;
+        text += text.empty() ? "partly supported, not drawn yet: " : ", ";
+        text += words(Part(part));
     }
-    if (!parts.empty()) text += " not drawn yet";
-    if (animations) text += (text.empty() ? "" : ", and ") + counted(animations.key(), animations.mapped()) + " ignored";
-    return text.empty() ? text : "partly supported: " + text;
+    // Ignored for good, so not among what is "not drawn yet".
+    if (present[std::size_t(Part::LeftOut)]) {
+        text += text.empty() ? "partly supported: " : "; ";
+        text += words(Part::LeftOut);
+    }
+    return text;
 }
 
 std::vector<NotDrawn> notDrawn(const Scene& scene)
 {
     std::vector<NotDrawn> out;
-    // A field's script, then, unless `listed` elsewhere, its ignored animation: the outermost one's.
+    // A field's script, with what it shows of the music and its sound, then, unless `listed` elsewhere,
+    // its ignored animation: the outermost one's.
     const auto scripted = [&out](const auto& field, std::optional<std::int64_t> object, std::string what, bool listed = false) {
-        const auto inner = [](const FieldLayer& layer) { return !layer.script.empty(); };
-        if (!field.script.empty() || std::ranges::any_of(field.within, inner)) {
-            out.push_back({NotDrawn::Kind::Script, object, what});
+        bool any = !field.script.empty();
+        bool media = callsMedia(field.script);
+        bool audio = field.script.contains(kAudioHook);
+        for (const FieldLayer& layer : field.within) {
+            any = any || !layer.script.empty();
+            media = media || callsMedia(layer.script);
+            audio = audio || layer.script.contains(kAudioHook);
         }
+        if (any) out.push_back({NotDrawn::Kind::Script, object, what});
+        if (media) out.push_back({NotDrawn::Kind::Media, object, what});
+        if (audio) out.push_back({NotDrawn::Kind::SoundReactive, object, what});
         const std::string* why = &field.ignoredAnimation;
         for (const FieldLayer& layer : field.within) {
             if (why->empty()) why = &layer.ignoredAnimation;
@@ -859,6 +916,7 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
     };
     sceneWide(scene.bloom, NotDrawn::Kind::Bloom, "bloom");
     sceneWide(scene.hdr, NotDrawn::Kind::Hdr, "hdr");
+    if (scene.reactsToSound) out.push_back({NotDrawn::Kind::SoundReactive, std::nullopt, "supportsaudioprocessing"});
     for (const SceneObject& object : scene.objects) {
         const std::int64_t id = object.id;
         scripted(object.origin, id, "origin");
@@ -875,9 +933,23 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
             if (!model.puppet.empty()) out.push_back({NotDrawn::Kind::Puppet, id, model.puppet});
             const Material& material = scene.materials.at(model.material);
             const bool listed = !seen.insert(&material).second;
+            const std::string* media = nullptr;
+            bool audio = false;
             for (const MaterialPass& pass : material.passes) {
                 for (const auto& [name, constant] : pass.constants) scripted(constant, id, "constant " + name, listed);
+                for (const UserTexture& texture : pass.userTextures) {
+                    const auto* system = std::get_if<SystemTexture>(&texture);
+                    if (!media && system && system->name.starts_with(kMediaTexturePrefix)) media = &system->name;
+                }
+                // The switches as the renderer asks the shader for them.
+                std::map<std::string, std::int64_t> combos;
+                addCombos(combos, pass.combos);
+                if (image->instance) addCombos(combos, image->instance->combos);
+                const auto on = combos.find(std::string(kAudioCombo));
+                audio = audio || (on != combos.end() && on->second > 0);
             }
+            if (media) out.push_back({NotDrawn::Kind::Media, id, *media});
+            if (audio) out.push_back({NotDrawn::Kind::SoundReactive, id, std::string(kAudioCombo)});
         } else if (const auto* particles = std::get_if<ParticleObject>(&object.content)) {
             out.push_back({NotDrawn::Kind::Particles, id, particles->file});
         } else if (const auto* text = std::get_if<TextObject>(&object.content)) {

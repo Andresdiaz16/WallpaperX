@@ -1126,6 +1126,180 @@ void sourceProblemsBanner(QQmlEngine& engine, QQuickWindow& window, const QStrin
                .arg(steamOnly).arg(steamBanner && steamBanner->isVisible()).arg(textsUnder(view.get())));
 }
 
+// Two 1x1 frames, red then green, a tenth of a second each, looping: the GIF format written by hand
+// (GIF89a, a two-colour table, the NETSCAPE loop block, each frame's delay block and 3-bit LZW codes
+// clear, index, end).
+QByteArray twoFrameGif() {
+    static const unsigned char bytes[] = {
+        'G', 'I', 'F', '8', '9', 'a', 1, 0, 1, 0, 0x80, 0, 0, 0xff, 0, 0, 0, 0xff, 0,
+        0x21, 0xff, 11, 'N', 'E', 'T', 'S', 'C', 'A', 'P', 'E', '2', '.', '0', 3, 1, 0, 0, 0,
+        0x21, 0xf9, 4, 0, 10, 0, 0, 0, 0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 0x01, 0,
+        0x21, 0xf9, 4, 0, 10, 0, 0, 0, 0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x4c, 0x01, 0,
+        0x3b};
+    return QByteArray(reinterpret_cast<const char*>(bytes), sizeof bytes);
+}
+
+// The opacity an item is drawn with: its own times every ancestor's.
+qreal drawnOpacity(const QQuickItem* item) {
+    qreal opacity = 1;
+    for (; item != nullptr; item = item->parentItem()) opacity *= item->opacity();
+    return opacity;
+}
+
+// A GIF preview plays only while looked at: on a tile while the pointer is over it, and on the open
+// item's page; it is not there otherwise. Not checked: the pixels updatePaintNode() draws (nothing
+// here grabs the window), so a player that is "shown" but draws nothing or draws wrongly passes.
+// GOAL: AnimatedPreview (app/library/animated_preview.cpp, app/qml/LibraryView.qml) exists on a tile
+//       only while the pointer is over it, plays there (`shown`, set when the first frame decodes),
+//       hides the still under it while playing and gives it back after, and keeps an unusable tile's
+//       faded look while playing.
+// WHY-THIS-SHAPE: the pointer is moved to the "away" corner before the grid loads, and that corner is
+//       checked to be on no tile, since Qt Quick re-delivers hover to new items under a pointer left
+//       by earlier tests. Two tiles, one usable and one faded (a Steam web item with a GIF preview),
+//       since the fade lives on an item the GIF shares and a usable tile cannot show it is lost.
+// CONTROL: control_batch.sh, app_library_view (T34a, 2026-12-10), each in
+//       app/qml/LibraryView.qml unless named: the Loader's `active` without `hover.hovered` -> "FAIL:
+//       P4-9A: a tile not pointed at has a GIF player"; `active: false` -> "FAIL: P4-9A: the tile under
+//       the pointer does not play its GIF (usable)"; the Image's `visible` line removed -> "FAIL: P4-9A:
+//       the still preview shows under the playing GIF (usable)"; the fade moved from the wrapping Item
+//       to the Image -> "FAIL: P4-9A: the faded tile's GIF plays unfaded (1)"; the Image's `visible` made
+//       `false` -> "FAIL: P4-9A: the still preview stays hidden after the GIF stops (usable)";
+//       app/library/animated_preview.cpp never setting `painted` on the first frame -> "FAIL: P4-9A: the
+//       tile under the pointer does not play its GIF (usable)". The entry has no phases; each ran whole.
+void animatedPreviews(QQmlEngine& engine, QQuickWindow& window, const QString& scratchPath) {
+    constexpr const char* goals = "P4-9A (animated previews)";
+    const QString dir = scratchPath + QStringLiteral("/gifs");
+    OrderedJson manifest = planManifest();
+    manifest["preview"] = "preview.gif";
+    Entries entries = planEntries(jsonBytes(manifest));
+    entries.append({QStringLiteral("preview.gif"), twoFrameGif()});
+    const QString steam = scratchPath + QStringLiteral("/gif-steam");
+    const Entries web = {{QStringLiteral("project.json"),
+                          projectBytes("web", QStringLiteral("Faded"), QStringLiteral("index.html"), QStringLiteral("preview.gif"))},
+                         {QStringLiteral("preview.gif"), twoFrameGif()},
+                         {QStringLiteral("index.html"), QByteArray("<html></html>")}};
+    if (!writeFolder(dir + QStringLiteral("/moving"), entries).isEmpty() || !writeSteamRoot(steam, {steam}).isEmpty() ||
+        !writeItem(steam, QStringLiteral("3003"), web).isEmpty()) {
+        harnessFailure(std::string(goals) + ": the wallpaper folders could not be written");
+        return;
+    }
+    LibraryManager library(dir, 30, 200, LibraryManager::Watching::Inotify, 2000, {steam});
+    library.rescan();
+    if (!waitUntil([&] { return library.state() == LibraryManager::State::Ready && library.wallpapers().size() == 2; }, kWaitMs)) {
+        harnessFailure(std::string(goals) + ": the two GIF wallpapers were never listed");
+        return;
+    }
+    const auto players = [](QQuickItem* view) { return allInheriting(view, "wallpaperx::AnimatedPreview"); };
+    const auto playing = [&](QQuickItem* view) {
+        return waitUntil([&] { const auto found = players(view); return found.size() == 1 && found.front()->property("shown").toBool(); },
+                         kWaitMs);
+    };
+    const QPoint away(window.width() - 2, window.height() - 2);
+    {
+        QTest::mouseMove(&window, away);
+        settleEvents(window);
+        Importer importer(scratchPath + QStringLiteral("/gif-drop"), dir, 30);
+        const auto view = load(engine, window, "LibraryView", library, &importer);
+        if (!view || !settleEvents(window)) {
+            notVerified(goals, "the grid did not load or was never laid out");
+            return;
+        }
+        QList<QQuickItem*> tiles;
+        collect<Wallpaper>(view.get(), tiles);
+        // Usable first, then faded.
+        std::ranges::sort(tiles, std::greater{}, [](QQuickItem* tile) { return tile->property("modelData").value<Wallpaper>().usable(); });
+        const bool shapes = tiles.size() == 2 && tiles[0]->property("modelData").value<Wallpaper>().usable() &&
+                            !tiles[1]->property("modelData").value<Wallpaper>().usable();
+        QList<QQuickItem*> stills;
+        for (QQuickItem* tile : tiles) stills.append(firstInheriting(tile, "QQuickImage"));
+        const bool loaded = shapes && !stills.contains(nullptr) && waitUntil([&] {
+            return std::ranges::all_of(stills, [](QQuickItem* image) { return image->property("status").toInt() == 1; });
+        }, kWaitMs);
+        if (!loaded) {
+            harnessFailure(std::string(goals) + ": the grid did not show one usable and one faded tile with loaded stills");
+            return;
+        }
+        if (std::ranges::any_of(tiles, [&](QQuickItem* tile) {
+                return tile->mapRectToScene(QRectF(0, 0, tile->width(), tile->height())).contains(QPointF(away));
+            })) {
+            harnessFailure(std::string(goals) + ": the window corner used as \"away\" lies on a tile");
+            return;
+        }
+        expect(players(view.get()).isEmpty(), QStringLiteral("P4-9A: a tile not pointed at has a GIF player"));
+        for (qsizetype i = 0; i < tiles.size(); ++i) {
+            const QString which = i == 0 ? QStringLiteral("usable") : QStringLiteral("faded");
+            QTest::mouseMove(&window, centreOf(tiles[i]));
+            const bool plays = playing(view.get());
+            expect(plays, QStringLiteral("P4-9A: the tile under the pointer does not play its GIF (%1)").arg(which));
+            if (plays) {
+                expect(!stills[i]->isVisible(), QStringLiteral("P4-9A: the still preview shows under the playing GIF (%1)").arg(which));
+                const qreal opacity = drawnOpacity(players(view.get()).front());
+                if (i == 0) {
+                    expect(opacity > 0.99, QStringLiteral("P4-9A: the usable tile's GIF plays faded (%1)").arg(opacity));
+                } else {
+                    expect(opacity < 0.5, QStringLiteral("P4-9A: the faded tile's GIF plays unfaded (%1)").arg(opacity));
+                }
+            }
+            QTest::mouseMove(&window, away);
+            settleEvents(window);
+            expect(waitUntil([&] { return players(view.get()).isEmpty(); }, kWaitMs),
+                   QStringLiteral("P4-9A: the GIF player outlives the pointer leaving its tile (%1)").arg(which));
+            expect(waitUntil([&] { return stills[i]->isVisible(); }, kWaitMs),
+                   QStringLiteral("P4-9A: the still preview stays hidden after the GIF stops (%1)").arg(which));
+        }
+    }
+    KScreenClient kscreen(dbusSource(QStringLiteral("io.wallpaperx.test.KScreen.unowned")));
+    DaemonClient daemon(QDBusConnection::sessionBus(), QStringLiteral("io.wallpaperx.test.Daemon.unowned"));
+    PlasmaController plasma(QDBusConnection::sessionBus(), QStringLiteral("io.wallpaperx.test.PlasmaShell.unowned"), 2000);
+    ApplyController applier(kscreen, library, daemon, plasma, scratchPath + QStringLiteral("/gif-screen-settings.json"));
+    if (!library.select(dir + QStringLiteral("/moving"))) {
+        harnessFailure(std::string(goals) + ": the GIF wallpaper could not be opened");
+        return;
+    }
+    const auto view = load(engine, window, "WallpaperDetail", library, nullptr, &applier);
+    if (!view || !settleEvents(window)) {
+        notVerified(goals, "the detail view did not load or was never laid out");
+        return;
+    }
+    // GOAL: the detail page (app/qml/WallpaperDetail.qml) plays the GIF with its still hidden, and the
+    //       player is gone while the page is hidden or the window minimised.
+    // WHY-THIS-SHAPE: the page is shown again before minimising, so the minimise check starts from a
+    //       playing player rather than from one the hiding already removed.
+    // CONTROL: control_batch.sh, app_library_view (T34a, 2026-12-10), in
+    //       app/qml/WallpaperDetail.qml: `root.visible &&` dropped from the Loader -> "FAIL: P4-9A: the
+    //       page's GIF player outlives the page being hidden"; the Window.Minimized term dropped -> "FAIL:
+    //       P4-9A: the page's GIF player outlives the window being minimised"; the Image's `visible` line
+    //       removed -> "FAIL: P4-9A: the page's still preview shows under the playing GIF".
+    const QUrl previewUrl = library.selectedWallpaper().previewSource();
+    QQuickItem* still = nullptr;
+    for (QQuickItem* image : allInheriting(view.get(), "QQuickImage")) {
+        if (image->property("source").toUrl() == previewUrl) still = image;
+    }
+    const bool pagePlays = playing(view.get());
+    expect(pagePlays, QStringLiteral("P4-9A: the open item's page does not play its GIF"));
+    if (still == nullptr) {
+        harnessFailure(std::string(goals) + ": the page shows no Image of the selected preview");
+    } else if (pagePlays) {
+        expect(!still->isVisible(), QStringLiteral("P4-9A: the page's still preview shows under the playing GIF"));
+    }
+    view->setVisible(false);
+    expect(waitUntil([&] { return players(view.get()).isEmpty(); }, kWaitMs),
+           QStringLiteral("P4-9A: the page's GIF player outlives the page being hidden"));
+    view->setVisible(true);
+    if (!playing(view.get())) {
+        expect(false, QStringLiteral("P4-9A: the page does not play its GIF again once shown"));
+        return;
+    }
+    window.showMinimized();
+    if (!waitUntil([&] { return window.visibility() == QWindow::Minimized; }, kWaitMs)) {
+        notVerified(goals, "the offscreen platform never reported the window minimised");
+    } else {
+        expect(waitUntil([&] { return players(view.get()).isEmpty(); }, kWaitMs),
+               QStringLiteral("P4-9A: the page's GIF player outlives the window being minimised"));
+    }
+    window.showNormal();
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -1188,6 +1362,7 @@ int main(int argc, char* argv[]) {
             importerViews(engine, window, scratch.path());
             positionControls(engine, window, scratch.path());
             sourceProblemsBanner(engine, window, scratch.path());
+            animatedPreviews(engine, window, scratch.path());
         }
     }
     applier.reset();

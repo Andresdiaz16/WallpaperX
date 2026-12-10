@@ -362,8 +362,13 @@ void describes()
     check(second.parent == 5, "a parent is kept");
 
     const std::string what = listed(*read);
-    check(what == "effect:effects/shake/effect.json;script:origin;particles:particles/fog.json;text:systemfont_arial;"
-                  "sound:sounds/a.mp3, sounds/b.ogg;3D model:models/robot.mdl;puppet:models/p.mdl;",
+    // GOAL: every layer using the material with the $mediaThumbnail slot lists it as media.
+    // CONTROL: control_run.sh, we_scene --phase describes, backend/daemon/we_compat/scene.cpp notDrawn()
+    //       (T34a, 2026-12-10): the image layer's `if (media) out.push_back` removed -> "FAIL: what is not
+    //       drawn is listed".
+    check(what == "effect:effects/shake/effect.json;media:$mediaThumbnail;script:origin;media:$mediaThumbnail;"
+                  "particles:particles/fog.json;text:systemfont_arial;sound:sounds/a.mp3, sounds/b.ogg;"
+                  "3D model:models/robot.mdl;puppet:models/p.mdl;media:$mediaThumbnail;",
           ("what is not drawn is listed: " + what).c_str());
 }
 

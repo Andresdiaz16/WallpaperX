@@ -62,6 +62,8 @@ set(WALLPAPERX_APP_LIBRARY_SOURCES
 set(WALLPAPERX_APP_PREVIEW_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/../library/preview_image_provider.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../library/preview_image_provider.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../library/animated_preview.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../library/animated_preview.h
 )
 
 # This folder, for the functions below: CMAKE_CURRENT_SOURCE_DIR inside a function is the

@@ -26,6 +26,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <expected>
 #include <filesystem>
 #include <format>
 #include <functional>
@@ -722,16 +723,17 @@ std::string sceneRefusal(const we::Setting& setting, const std::string& key) {
     return key + " takes no value.";
 }
 
-// `value` as it is sent for `key`, or the run ends with the reason. A library wallpaper's values are
-// held to the app's rules for it; a plain file's to the daemon's, as is the speed of a library video
-// that declares none and a scene setting the app does not offer.
-Value allowedValue(std::string_view type, const Library* library, const std::string& key, const Value& value) {
+// `value` as it is sent for `key`, or why it is refused. A library wallpaper's values are held to the
+// app's rules for it; a plain file's to the daemon's, as is the speed of a library video that declares
+// none and a scene setting the app does not offer.
+std::expected<Value, std::string> allowedValue(std::string_view type, const Library* library, const std::string& key,
+                                               const Value& value) {
     const manifest::Manifest* rules = library ? &library->wallpaper : nullptr;
     if (rules && key == manifest::kSpeedKey && type == "video" && !rules->find(key)) rules = nullptr;
     std::optional<Value> kept;
     if (const we::Setting* setting = rules && !rules->find(key) ? library->sceneSetting(key) : nullptr) {
         // Sent as given: the daemon converts it by the same rule.
-        if (!we::settingValue(*setting, value)) fail(kUsage, sceneRefusal(*setting, key) + " Nothing was sent.");
+        if (!we::settingValue(*setting, value)) return std::unexpected(sceneRefusal(*setting, key) + " Nothing was sent.");
         kept = value;
     } else if (rules) {
         kept = manifest::acceptValue(type, rules->find(key), key, value);
@@ -742,7 +744,7 @@ Value allowedValue(std::string_view type, const Library* library, const std::str
     } else if (type == "video") {
         kept = plainVideoValue(key, value);
     }
-    if (!kept) fail(kUsage, refusal(type, rules, key, value) + " Nothing was sent.");
+    if (!kept) return std::unexpected(refusal(type, rules, key, value) + " Nothing was sent.");
     return std::move(*kept);
 }
 
@@ -874,7 +876,11 @@ int runSet(std::span<char*> args) {
     if (parsed.has("--mute")) values[manifest::kMuteKey] = true;
     if (parsed.has("--paused")) values[manifest::kPausedKey] = true;
     if (parsed.has("--position")) values[std::string(wallpaperx::kPositionKey)] = parsed.options.at("--position");
-    for (auto& [key, value] : values) value = allowedValue(type, library ? &*library : nullptr, key, value);
+    for (auto& [key, value] : values) {
+        auto allowed = allowedValue(type, library ? &*library : nullptr, key, value);
+        if (!allowed) fail(kUsage, std::move(allowed.error()));
+        value = std::move(*allowed);
+    }
 
     Daemon daemon(parsed.has("--wait"));
     std::optional<FrameWatch> watch;
@@ -920,6 +926,12 @@ int runProps(std::span<char*> args) {
     const int monitor = resolveScreen(status, parsed.positional[0]);
     const json entry = objectAt(objectAt(status, "wallpapers"), std::to_string(monitor));
     const std::string type = entry.value("type", std::string());
+    const std::string where = screenName(screensIn(status), monitor);
+    // A value is judged by what the screen shows, so its refusal names it. A monitor holding nothing has
+    // no type to judge by; the daemon refuses the call itself.
+    const std::string shows =
+        entry.empty() ? std::string() : std::format("{} shows the {} {}. ", where, type, entry.value("path", std::string()));
+    const auto refuse = [&shows] [[noreturn]] (const std::string& why) { fail(kUsage, shows + why); };
 
     std::optional<Library> library;
     // Why a scene's settings cannot be read: then nothing says what type a value under their keys is.
@@ -949,8 +961,8 @@ int runProps(std::span<char*> args) {
             continue;
         }
         if (!sceneUnread.empty() && key.starts_with(wallpaperx::kSceneSettingPrefix)) {
-            fail(kUsage, "The scene's settings cannot be read, so the value of " + key + " cannot be given its type: " +
-                             sceneUnread + " Nothing was sent.");
+            refuse("The scene's settings cannot be read, so the value of " + key + " cannot be given its type: " +
+                   sceneUnread + " Nothing was sent.");
         }
         // A scene's choice or text takes the text as written, "1" and "true" included.
         const manifest::Property* declared = library ? library->wallpaper.find(key) : nullptr;
@@ -961,19 +973,22 @@ int runProps(std::span<char*> args) {
                                                    setting->type == we::Setting::Type::TextInput);
         std::optional<Value> value = asText ? std::optional<Value>(Value(text)) : parseValue(text);
         if (!value) {
-            fail(kUsage, "The value of " + key + ", \"" + text +
-                             "\", is not a number, true or false, a #rrggbb colour or a position mode.");
+            refuse("The value of " + key + ", \"" + text +
+                   "\", is not a number, true or false, a #rrggbb colour or a position mode.");
         }
         if (key == manifest::kVolumeKey && std::holds_alternative<double>(*value)) {
             *value = std::get<double>(*value) / 100.0;
         }
-        // A monitor holding nothing has no type to judge by; the daemon refuses the call itself.
-        if (!entry.empty()) *value = allowedValue(type, library ? &*library : nullptr, key, *value);
+        if (!entry.empty()) {
+            auto allowed = allowedValue(type, library ? &*library : nullptr, key, *value);
+            if (!allowed) refuse(allowed.error());
+            *value = std::move(*allowed);
+        }
         values[key] = std::move(*value);
     }
 
     daemon.call("SetWallpaperProperties", static_cast<int32_t>(monitor), toWire(values));
-    std::printf("Properties set on %s.\n", screenName(screensIn(status), monitor).c_str());
+    std::printf("Properties set on %s.\n", where.c_str());
     return kDone;
 }
 

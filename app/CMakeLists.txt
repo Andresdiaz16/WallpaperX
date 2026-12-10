@@ -91,6 +91,8 @@ qt_add_executable(wallpaperx
     library/importer.h
     library/preview_image_provider.cpp
     library/preview_image_provider.h
+    library/animated_preview.cpp
+    library/animated_preview.h
     setup/first_run_setup.cpp
     setup/first_run_setup.h
 )

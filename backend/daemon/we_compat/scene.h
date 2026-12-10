@@ -256,6 +256,9 @@ struct Scene {
     // general.bloom and general.hdr; neither is drawn yet.
     Field<bool> bloom;
     Field<bool> hdr;
+    // Not in scene.json: project.json's general.supportsaudioprocessing, which readScene() leaves false
+    // for its caller to fill in.
+    bool reactsToSound = false;
     // Back to front.
     std::vector<SceneObject> objects;
     // By file name: every model an image layer names, and every material a model names.
@@ -273,20 +276,27 @@ struct NotDrawn {
     // Bloom, Hdr: the scene's own, listed unless written plainly off, as a setting may turn them on.
     // Animation: one left out (ignoredAnimation), once a field, after the field's script if it has
     // one. A material constant's is listed once, under the first layer using the material.
-    enum class Kind { Particles, Text, Sound, Mesh, Effect, Script, Puppet, Unknown, Layer, Bloom, Hdr, Animation };
+    // Media, SoundReactive: what shows the music playing on the computer, and what moves with its
+    // sound. A script's is listed beside its Script entry, with the same object and field.
+    enum class Kind {
+        Particles, Text, Sound, Mesh, Effect, Script, Puppet, Unknown, Layer, Bloom, Hdr, Animation, Media, SoundReactive
+    };
     Kind kind = Kind::Particles;
     // The object's id; nothing for the scene's own settings.
     std::optional<std::int64_t> object;
     // The file; for a script the field it drives; for an unknown kind its UnknownObject::member; for a
     // refused layer the reason, a sentence; for bloom and HDR the member of general; for an animation
-    // the field and the outermost ignoredAnimation, "alpha: fps is outside 0.001 to 1000".
+    // the field and the outermost ignoredAnimation, "alpha: fps is outside 0.001 to 1000". For media and
+    // sound-reactive content, a script's field, the system texture's name, "AUDIOPROCESSING" for a
+    // layer's shader switch, or "supportsaudioprocessing" for project.json's flag.
     std::string what;
 };
 std::vector<NotDrawn> notDrawn(const Scene& scene);
 std::string_view kindName(NotDrawn::Kind kind);
-// For a person: "partly supported: 3 effects, 2 particle systems and bloom not drawn yet, and 1
-// animation ignored", counted by kind in Kind's order, the scene-wide kinds named without a count
-// and either half left out when it has nothing; empty when the list is.
+// For a person, in words a user of the scene recognises and without counts: "partly supported, not
+// drawn yet: glow and other effects, the music player and other scripted parts, sound-reactive parts,
+// text, particles; some animations are left out", in a fixed order, either half left out when it has
+// nothing; empty when the list is.
 std::string partlySupported(const std::vector<NotDrawn>& items);
 
 } // namespace wallpaperx::we

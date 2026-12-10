@@ -146,7 +146,8 @@ SceneItem openSceneItem(const std::string& folder) {
     if (!package) refuse(package.error(), packageFile);
     UniqueFd assets = openAssets(realPackage, folder);
 
-    SceneItem item{{projectIdentity, packageIdentity}, {}, sceneFile, we::SceneFiles(std::move(*package), std::move(assets))};
+    SceneItem item{{projectIdentity, packageIdentity}, {}, sceneFile, project->reactsToSound,
+                   we::SceneFiles(std::move(*package), std::move(assets))};
     for (we::Setting& setting : project->settings) {
         if (we::holdsValue(setting.type)) item.declared.push_back(std::move(setting));
     }
@@ -156,6 +157,7 @@ SceneItem openSceneItem(const std::string& folder) {
 we::Scene readSceneOf(const SceneItem& item, const std::string& folder) {
     auto scene = we::readScene(item.files, item.sceneFile);
     if (!scene) refuse(scene.error(), folder);
+    scene->reactsToSound = item.reactsToSound;
     return std::move(*scene);
 }
 

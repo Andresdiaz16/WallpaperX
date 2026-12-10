@@ -553,7 +553,7 @@ void slots()
     checkPixel(*frame, 150, 50, kClear, "a refused layer draws nothing");
     const bool listed = notDrawn.size() == 1 && notDrawn[0].kind == NotDrawn::Kind::Layer && notDrawn[0].object == 7;
     check(listed, "the refused layer is listed by its id");
-    check(partlySupported(notDrawn) == "partly supported: 1 image layer not drawn yet", "the refusal is counted for a person");
+    check(partlySupported(notDrawn) == "partly supported, not drawn yet: some pictures", "the refusal is named for a person");
 }
 
 // GOAL: a layer of each of the nine alignments covers exactly the target pixels its origin, size and
@@ -1805,68 +1805,28 @@ bool lists(const std::optional<std::vector<NotDrawn>>& items, NotDrawn::Kind kin
     return items && std::ranges::any_of(*items, [kind](const NotDrawn& item) { return item.kind == kind; });
 }
 
-// GOAL: partlySupported() (backend/daemon/we_compat/scene.cpp) names every kind with its own noun, one
-//       and many, joins mixed kinds as "a, b and c", and names bloom and HDR without a count; and
-//       notDrawn() lists bloom and HDR unless written plainly off, also when the value is unreadable,
-//       which never refuses the scene, while a malformed clearenabled still does.
-// WHY-THIS-SHAPE: the sentences are compared whole against text written here, since a count or a
-//       joining word in the wrong place is exactly what could be wrong. That a kind WITHOUT a noun
-//       cannot ship is a build check, not one made here: noun()'s switch has no default and the
-//       library builds with -Werror=switch; seen once, by removing a case (the build failed).
-// CONTROL (control_run.sh, we_render_cpu --phase notDrawnText,
-//       backend/daemon/we_compat/scene.cpp; the first five re-run on the code that knows the
-//       Animation kind, the reader's three stand from before, their lines unchanged): "3D models" made
-//       "3D model" -> "FAIL: two of kind 3 are counted with their plural noun"; the " and "/", " choice
-//       swapped -> "FAIL: mixed kinds are joined with commas and a final and"; bloom given a plural
-//       -> "FAIL: bloom and HDR are named without a count"; notDrawn()'s `if (!plainlyOff)` made
-//       always -> "FAIL: bloom and HDR written plainly off are not listed"; its Fixed test removed
-//       -> "FAIL: bloom bound to a setting is listed though written off"; the reader's unreadable
-//       bloom taken as off -> "FAIL: a scene whose bloom is written as \"yes\" lists it as not
-//       drawn"; taken as a refusal -> "FAIL: a scene whose bloom is written as \"yes\" still loads";
-//       clearenabled's refusal dropped -> "FAIL: a malformed clearenabled still refuses the scene".
+// GOAL: partlySupported() (backend/daemon/we_compat/scene.cpp) names what is missing in words a user
+//       recognises, without counts, in a fixed order joined by commas: bloom and HDR as "glow", folded
+//       with effects into "glow and other effects"; media as "the music player", followed by "and other
+//       scripted parts" only when a script other than the media one is listed; and notDrawn() lists
+//       bloom and HDR unless written plainly off, also when the value is unreadable, which never
+//       refuses the scene, while a malformed clearenabled still does.
+// WHY-THIS-SHAPE: the sentences are compared whole against text written here, since a word or a
+//       joining mark in the wrong place is exactly what could be wrong.
+// CONTROL: control_run.sh, we_render_cpu --phase notDrawnText, backend/daemon/we_compat/scene.cpp
+//       (T34a, 2026-12-10): Particles moved before Text in `enum class Part` -> "FAIL: kinds are named
+//       in their fixed order, once each, without counts"; words(Effects) returning "glow" whenever
+//       glow is on -> the same FAIL; partOf(Hdr) returning Part::Unknown -> "FAIL: bloom and HDR are
+//       one word, glow". From before, lines unchanged: notDrawn()'s `if (!plainlyOff)` made always -> "FAIL: bloom
+//       and HDR written plainly off are not listed"; its Fixed test removed -> "FAIL: bloom bound to a
+//       setting is listed though written off"; the reader's unreadable bloom
+//       taken as off -> "FAIL: a scene whose bloom is written as \"yes\" lists it as not drawn"; taken
+//       as a refusal -> "FAIL: a scene whose bloom is written as \"yes\" still loads"; clearenabled's
+//       refusal dropped -> "FAIL: a malformed clearenabled still refuses the scene".
 void notDrawnText()
 {
     using Kind = NotDrawn::Kind;
-    struct Noun {
-        Kind kind;
-        const char* one;
-        const char* many;
-    };
-    const Noun nouns[] = {{Kind::Particles, "particle system", "particle systems"},
-                          {Kind::Text, "text layer", "text layers"},
-                          {Kind::Sound, "sound", "sounds"},
-                          {Kind::Mesh, "3D model", "3D models"},
-                          {Kind::Effect, "effect", "effects"},
-                          {Kind::Script, "script", "scripts"},
-                          {Kind::Puppet, "puppet animation", "puppet animations"},
-                          {Kind::Unknown, "object of an unknown kind", "objects of an unknown kind"},
-                          {Kind::Layer, "image layer", "image layers"}};
     const auto item = [](Kind kind) { return NotDrawn{kind, std::nullopt, {}}; };
-    for (const Noun& noun : nouns) {
-        check(partlySupported({item(noun.kind)}) == std::format("partly supported: 1 {} not drawn yet", noun.one),
-              std::format("one of kind {} is counted with its noun", int(noun.kind)).c_str());
-        check(partlySupported({item(noun.kind), item(noun.kind)}) == std::format("partly supported: 2 {} not drawn yet", noun.many),
-              std::format("two of kind {} are counted with their plural noun", int(noun.kind)).c_str());
-    }
-    check(partlySupported({}).empty(), "nothing left out gives no sentence");
-    const std::string mixed = partlySupported({item(Kind::Sound), item(Kind::Particles), item(Kind::Effect), item(Kind::Particles)});
-    check(mixed == "partly supported: 2 particle systems, 1 sound and 1 effect not drawn yet" &&
-              partlySupported({item(Kind::Script), item(Kind::Text)}) == "partly supported: 1 text layer and 1 script not drawn yet",
-          "mixed kinds are joined with commas and a final and");
-    if (mixed.find("1 sound and 1 effect") == std::string::npos) std::fprintf(stderr, "  got: %s\n", mixed.c_str());
-    const std::string wide = partlySupported({item(Kind::Hdr), item(Kind::Bloom), item(Kind::Bloom), item(Kind::Sound)});
-    check(wide == "partly supported: 1 sound, bloom and HDR not drawn yet", "bloom and HDR are named without a count");
-    if (wide != "partly supported: 1 sound, bloom and HDR not drawn yet") std::fprintf(stderr, "  got: %s\n", wide.c_str());
-
-    // GOAL (P4.149): ignored animations are a clause of their own, "N animation(s) ignored", after
-    //       ", and" when anything else is listed, and never among what is "not drawn yet".
-    // WHY-THIS-SHAPE: kept out of the noun table above, whose sentence ("1 {} not drawn yet") this
-    //       kind never makes; compared whole, since the joining words are what could be wrong.
-    // CONTROL (control_run.sh, we_render_cpu --phase notDrawnText,
-    //       backend/daemon/we_compat/scene.cpp): noun()'s "animations" made "animation" -> "FAIL: two
-    //       ignored animations are counted with their plural noun"; partlySupported() not taking the
-    //       kind out of the counted ones -> "FAIL: one ignored animation alone makes the sentence";
-    //       its ", and " made " and " -> "FAIL: ignored animations follow the rest as their own clause".
     const auto sentence = [&](std::initializer_list<Kind> kinds, const char* want, const char* what) {
         std::vector<NotDrawn> items;
         for (const Kind kind : kinds) items.push_back(item(kind));
@@ -1874,20 +1834,54 @@ void notDrawnText()
         check(got == want, what);
         if (got != want) std::fprintf(stderr, "  got: %s\n", got.c_str());
     };
-    sentence({Kind::Animation}, "partly supported: 1 animation ignored", "one ignored animation alone makes the sentence");
-    sentence({Kind::Animation, Kind::Animation}, "partly supported: 2 animations ignored",
-             "two ignored animations are counted with their plural noun");
-    sentence({Kind::Animation, Kind::Script, Kind::Animation, Kind::Effect, Kind::Animation, Kind::Animation, Kind::Animation},
-             "partly supported: 1 effect and 1 script not drawn yet, and 5 animations ignored",
+    check(partlySupported({}).empty(), "nothing left out gives no sentence");
+    sentence({Kind::Particles, Kind::Text, Kind::SoundReactive, Kind::Script, Kind::Effect, Kind::Bloom, Kind::Particles},
+             "partly supported, not drawn yet: glow and other effects, scripted parts, sound-reactive parts, text, particles",
+             "kinds are named in their fixed order, once each, without counts");
+    sentence({Kind::Sound, Kind::Puppet, Kind::Mesh, Kind::Layer, Kind::Unknown},
+             "partly supported, not drawn yet: its own sound, puppet animation, 3D models, some pictures, parts of a kind "
+             "WallpaperX does not know",
+             "the rarer kinds are named in their fixed order");
+    sentence({Kind::Effect}, "partly supported, not drawn yet: effects", "effects alone are effects");
+    sentence({Kind::Hdr, Kind::Bloom}, "partly supported, not drawn yet: glow", "bloom and HDR are one word, glow");
+
+    // GOAL: media is "the music player", and "and other scripted parts" follows only for a script
+    //       that is not the media one (same object and field).
+    // WHY-THIS-SHAPE: one other script differs by object only, one by field only; checking only a
+    //       different object would let a rule that ignores the field pass.
+    // CONTROL: control_run.sh, we_render_cpu --phase notDrawnText, backend/daemon/we_compat/scene.cpp
+    //       partlySupported() (T34a, 2026-12-10): words(Scripts) always "scripted parts" -> "FAIL: a media
+    //       script alone is the music player"; `media.object == item.object` dropped -> "FAIL: another
+    //       script beside the media one is named as other scripted parts"; `media.what == item.what`
+    //       dropped -> "FAIL: another script on the same object, other field, is named as other scripted parts".
+    const NotDrawn mediaScript{Kind::Script, 4, "origin"};
+    const NotDrawn media{Kind::Media, 4, "origin"};
+    check(partlySupported({mediaScript, media}) == "partly supported, not drawn yet: the music player",
+          "a media script alone is the music player");
+    check(partlySupported({mediaScript, media, NotDrawn{Kind::Script, 5, "origin"}}) ==
+              "partly supported, not drawn yet: the music player and other scripted parts",
+          "another script beside the media one is named as other scripted parts");
+    check(partlySupported({mediaScript, media, NotDrawn{Kind::Script, 4, "alpha"}}) ==
+              "partly supported, not drawn yet: the music player and other scripted parts",
+          "another script on the same object, other field, is named as other scripted parts");
+
+    // GOAL (P4.149): ignored animations are a clause of their own, after "; " when anything else is
+    //       listed, and never among what is "not drawn yet".
+    // CONTROL: control_run.sh, we_render_cpu --phase notDrawnText, backend/daemon/we_compat/scene.cpp
+    //       partlySupported() (T34a, 2026-12-10): the LeftOut join "; " made ", " -> "FAIL: ignored
+    //       animations follow the rest as their own clause"; the loop bound `< Part::LeftOut` made
+    //       `<= Part::LeftOut` -> the same FAIL.
+    sentence({Kind::Animation}, "partly supported: some animations are left out",
+             "an ignored animation alone makes the sentence");
+    sentence({Kind::Animation, Kind::Script, Kind::Animation, Kind::Effect},
+             "partly supported, not drawn yet: effects, scripted parts; some animations are left out",
              "ignored animations follow the rest as their own clause");
-    sentence({Kind::Animation, Kind::Hdr, Kind::Bloom}, "partly supported: bloom and HDR not drawn yet, and 1 animation ignored",
-             "an ignored animation follows bloom and HDR as its own clause");
 
     const auto off = listedFor(R"(, "bloom": false, "hdr": false)");
     check(off.has_value(), "a scene with bloom and HDR written off loads");
     check(off && !lists(off, Kind::Bloom) && !lists(off, Kind::Hdr), "bloom and HDR written plainly off are not listed");
     const auto on = listedFor(R"(, "bloom": true, "hdr": true)");
-    check(lists(on, Kind::Bloom) && lists(on, Kind::Hdr) && partlySupported(*on) == "partly supported: bloom and HDR not drawn yet",
+    check(lists(on, Kind::Bloom) && lists(on, Kind::Hdr) && partlySupported(*on) == "partly supported, not drawn yet: glow",
           "bloom and HDR written on are listed, and alone make the sentence");
     const auto bound = listedFor(R"(, "bloom": {"user": "glow", "value": false}, "hdr": false)");
     check(lists(bound, Kind::Bloom) && !lists(bound, Kind::Hdr), "bloom bound to a setting is listed though written off");
@@ -3074,6 +3068,64 @@ std::string listText(const std::vector<NotDrawn>& items, bool animations = true)
     return out;
 }
 
+// GOAL: notDrawn() lists a script that registers audio buffers as sound-reactive and one using a
+//       media hook as media, each beside its script with the same object and field, and project.json's
+//       sound flag (Scene::reactsToSound) as sound-reactive for the whole scene.
+// CONTROL: control_run.sh, we_render_cpu --phase musicAndSound, backend/daemon/we_compat/scene.cpp
+//       notDrawn() (T34a, 2026-12-10): scripted()'s `if (media) out.push_back` removed -> "FAIL: a sound
+//       script and a media script are listed beside their scripts"; the `scene.reactsToSound` push
+//       removed -> "FAIL: project.json's sound flag is listed for the whole scene".
+void musicAndSound()
+{
+    auto scene = sceneOf(kPlainGeneral, R"(
+        {"id": 1, "image": "models/white.json", "origin": "50 25 0", "size": "20 20",
+         "alpha": {"script": "const a = engine.registerAudioBuffers(16);", "value": 1}},
+        {"id": 2, "image": "models/white.json", "size": "20 20",
+         "origin": {"script": "export function mediaPropertiesChanged(event) {}", "value": "50 25 0"}})");
+    check(scene.has_value(), "a scene with a sound and a media script loads");
+    if (!scene) return;
+    const std::string want = "script 1 alpha\nsound-reactive 1 alpha\nscript 2 origin\nmedia 2 origin\n";
+    check(listText(notDrawn(*scene)) == want, "a sound script and a media script are listed beside their scripts");
+    if (listText(notDrawn(*scene)) != want) std::fprintf(stderr, "  got:\n%s", listText(notDrawn(*scene)).c_str());
+    scene->reactsToSound = true;
+    check(listText(notDrawn(*scene)).starts_with("sound-reactive - supportsaudioprocessing\n"),
+          "project.json's sound flag is listed for the whole scene");
+    check(partlySupported(notDrawn(*scene)) == "partly supported, not drawn yet: the music player and other scripted parts, "
+                                               "sound-reactive parts",
+          "the sentence names the music player, the other script and the sound-reactive parts");
+
+    // GOAL: a layer's AUDIOPROCESSING switch makes it sound-reactive in whatever letter case it is
+    //       written, the layer's own switch overriding its material's (the renderer's rule, addCombos),
+    //       and a $media... system texture on its material lists it as media.
+    // WHY-THIS-SHAPE: the material is edited in memory after loading, since the reader keeps a switch's
+    //       spelling as written and the rule under test is notDrawn()'s, not the reader's. The plain
+    //       layer is checked first to list neither, so the later lines are not true of any layer.
+    // CONTROL: control_run.sh, we_render_cpu --phase musicAndSound, backend/daemon/we_compat/scene.cpp
+    //       notDrawn() (T34a, 2026-12-10): the two addCombos lines replaced by an exact-case find in
+    //       pass.combos -> "FAIL: a lower-case audioprocessing switch lists the layer as sound-reactive";
+    //       the `if (image->instance) addCombos` line removed -> "FAIL: the layer's own switch off
+    //       overrides its material's"; kMediaTexturePrefix made "$music" -> "FAIL: a \$media system
+    //       texture lists the layer as media".
+    auto plain = sceneOf(kPlainGeneral, R"(
+        {"id": 7, "image": "models/white.json", "origin": "50 25 0", "size": "20 20"})");
+    check(plain.has_value(), "a scene with one plain layer loads");
+    if (!plain) return;
+    check(listText(notDrawn(*plain)).empty(), "a plain layer lists nothing");
+    const auto* image = std::get_if<ImageObject>(&plain->objects.at(0).content);
+    check(image != nullptr, "the plain layer is an image");
+    if (!image) return;
+    MaterialPass& pass = plain->materials.at(plain->models.at(image->model).material).passes.at(0);
+    pass.combos["audioprocessing"] = 1;
+    check(listText(notDrawn(*plain)) == "sound-reactive 7 AUDIOPROCESSING\n",
+          "a lower-case audioprocessing switch lists the layer as sound-reactive");
+    pass.combos = {{"AUDIOPROCESSING", 1}};
+    std::get<ImageObject>(plain->objects.at(0).content).instance = Instance{{{"AUDIOPROCESSING", 0}}, {}};
+    check(listText(notDrawn(*plain)).empty(), "the layer's own switch off overrides its material's");
+    pass.combos.clear();
+    pass.userTextures = {std::monostate{}, SystemTexture{"$mediaThumbnail"}};
+    check(listText(notDrawn(*plain)) == "media 7 $mediaThumbnail\n", "a $media system texture lists the layer as media");
+}
+
 // GOAL (P4.151-P4.159): an animation outside the reader's limits (fps 0.001 to 1000, length and
 //       keyframes within 1e9 frames) is ignored, not refused: the field reads its written value at
 //       every time and setting, the binding written beside it and whatever is written inside it do
@@ -3242,9 +3294,9 @@ void ignoredAnimations()
         check(!lists(list, Kind::Bloom) && !lists(list, Kind::Hdr) && listText(list).find("animation - bloom: ") != std::string::npos,
               "bloom written off, bound, with an ignored animation is not listed as bloom");
         const std::string sentence = partlySupported(list);
-        check(sentence == "partly supported: 2 scripts not drawn yet, and 12 animations ignored",
-              "the sentence for a real list counts its ignored animations apart");
-        if (sentence != "partly supported: 2 scripts not drawn yet, and 12 animations ignored") std::fprintf(stderr, "  got: %s\n", sentence.c_str());
+        const char* wantSentence = "partly supported, not drawn yet: scripted parts; some animations are left out";
+        check(sentence == wantSentence, "the sentence for a real list names its ignored animations apart");
+        if (sentence != wantSentence) std::fprintf(stderr, "  got: %s\n", sentence.c_str());
     }
 
     const auto others = [&](bool withAnimations) {
@@ -3533,6 +3585,7 @@ int main(int argc, char** argv)
     const std::vector<Phase> cpuPhases = {{"budget", budget},           {"blocks", blocks},           {"values", values},
                                           {"planner", planner},         {"halving", halving},         {"blockDecode", blockDecode},
                                           {"stillValues", stillValues}, {"notDrawnText", notDrawnText},
+                                          {"musicAndSound", musicAndSound},
                                           {"keyframeValues", keyframeValues}, {"ignoredAnimations", ignoredAnimations}};
     const std::vector<Phase> real = {{"realItems", realItems}};
     const std::string_view mode = argc > 1 ? argv[1] : "";

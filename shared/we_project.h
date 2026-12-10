@@ -78,6 +78,8 @@ struct Project {
     // A sentence for each setting left out, or for all of them when "general" or its "properties"
     // is malformed.
     std::vector<std::string> settingProblems;
+    // general.supportsaudioprocessing written true: the item moves with the sound the computer plays.
+    bool reactsToSound = false;
 };
 
 // The error is a sentence for the user. Setting types are matched without case. A malformed setting

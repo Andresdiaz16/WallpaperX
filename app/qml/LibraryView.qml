@@ -132,6 +132,10 @@ Item {
                                                                                         : tile.modelData.problem)
                 Accessible.onPressAction: root.library.select(tile.modelData.filePath)
 
+                HoverHandler {
+                    id: hover
+                }
+
                 ColumnLayout {
                     anchors.fill: parent
                     anchors.margins: 6
@@ -145,17 +149,34 @@ Item {
                         border.color: palette.mid
                         clip: true
 
-                        Image {
-                            id: preview
+                        Item {
                             anchors.fill: parent
                             anchors.margins: 1
                             // A Wallpaper Engine item WallpaperX cannot show yet keeps its picture, faded.
                             opacity: tile.modelData.usable ? 1 : 0.3
-                            asynchronous: true
-                            fillMode: Image.PreserveAspectCrop
-                            // Fixed, so resizing the window does not decode every preview again.
-                            sourceSize: Qt.size(2 * grid.tileWidth, 2 * grid.tileWidth * 9 / 16)
-                            source: tile.modelData.previewSource
+
+                            Image {
+                                id: preview
+                                anchors.fill: parent
+                                // Hidden under a moving GIF, which would show it through its clear areas.
+                                visible: !(player.item && player.item.shown)
+                                asynchronous: true
+                                fillMode: Image.PreserveAspectCrop
+                                // Fixed, so resizing the window does not decode every preview again.
+                                sourceSize: Qt.size(2 * grid.tileWidth, 2 * grid.tileWidth * 9 / 16)
+                                source: tile.modelData.previewSource
+                            }
+                            // A GIF preview moves only while the pointer is over its tile; leaving
+                            // destroys the player, which stops decoding and frees the file.
+                            Loader {
+                                id: player
+                                anchors.fill: parent
+                                active: hover.hovered && root.visible && preview.status === Image.Ready
+                                sourceComponent: AnimatedPreview {
+                                    crop: true
+                                    source: tile.modelData.previewSource
+                                }
+                            }
                         }
                         // Over a faded preview the reason gets a backing, so the picture never makes it unreadable.
                         Rectangle {

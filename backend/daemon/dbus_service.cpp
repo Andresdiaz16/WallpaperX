@@ -1087,7 +1087,7 @@ std::string DbusService::getStatus() {
                                            {"reasons", monitor.processorDecoding->reasons}};
         }
         // A scene's only, once built: what of it is not drawn yet, a sentence of the daemon's own
-        // words and counts, and what in it moves. And settings_not_applied, present only while this
+        // words, and what in it moves. And settings_not_applied, present only while this
         // screen's setting values are not the ones its picture shows: why, escaped like last_error,
         // and beside a frame, which last_error never is.
         if (monitor.scene) entry["scene"] = toJson(*monitor.scene);

@@ -152,13 +152,17 @@ std::expected<Setting, std::string> parseSetting(const std::string& name, const 
     return setting;
 }
 
-// general.properties into `project`, each malformed setting left out with its sentence.
+// general.properties into `project`, each malformed setting left out with its sentence, and its
+// supportsaudioprocessing.
 void readSettings(const Json& doc, Project& project) {
     const auto general = doc.find("general");
     if (general == doc.end() || general->is_null()) return;
     if (!general->is_object()) {
         project.settingProblems.push_back("project.json has a \"general\" that is not an object.");
         return;
+    }
+    if (const auto audio = general->find("supportsaudioprocessing"); audio != general->end()) {
+        project.reactsToSound = audio->is_boolean() && audio->get<bool>();
     }
     const auto properties = general->find("properties");
     if (properties == general->end() || properties->is_null()) return;

@@ -83,10 +83,22 @@ Item {
                     id: preview
                     anchors.fill: parent
                     anchors.margins: 1
+                    // Hidden under a moving GIF, which would show it through its clear areas.
+                    visible: !(player.item && player.item.shown)
                     asynchronous: true
                     fillMode: Image.PreserveAspectFit
                     sourceSize: Qt.size(1920, 1080)
                     source: root.chosen.previewSource
+                }
+                // A GIF preview moves while this page is shown, and stops with it or a minimised window.
+                Loader {
+                    id: player
+                    anchors.fill: preview
+                    active: root.visible && preview.status === Image.Ready && Window.visibility !== Window.Minimized
+                            && Window.visibility !== Window.Hidden
+                    sourceComponent: AnimatedPreview {
+                        source: root.chosen.previewSource
+                    }
                 }
                 Label {
                     anchors.centerIn: parent

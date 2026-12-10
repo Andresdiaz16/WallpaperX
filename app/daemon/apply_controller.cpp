@@ -322,7 +322,7 @@ QString ApplyController::partlySupportedNotice() const
     if (sentence.isEmpty()) {
         return {};
     }
-    // The daemon's sentence starts in lower case ("partly supported: 2 effects not drawn yet").
+    // The daemon's sentence starts in lower case ("partly supported, not drawn yet: effects, particles").
     sentence[0] = sentence[0].toUpper();
     return sentence.endsWith(u'.') ? sentence : sentence + u'.';
 }

@@ -32,6 +32,8 @@ struct SceneItem {
     std::vector<we::Setting> declared;
     // project.json's "file", inside the package.
     std::string sceneFile;
+    // we::Project's.
+    bool reactsToSound = false;
     we::SceneFiles files;
 };
 
