@@ -51,6 +51,9 @@ class OffscreenTargetManager;
 struct OffscreenTarget;
 class StillImage;
 class VideoPipeline;
+namespace we {
+enum class CanvasShortfall;
+}
 
 // A request that was malformed rather than one that failed to render. Its own type so the
 // DBus layer can answer with InvalidArgs instead of a generic failure.
@@ -2045,11 +2048,16 @@ private:
     // again after a shortage, as retryOnShortageLocked() does; kMaxSceneSessions is not one. Throws
     // what openSceneItem() and SceneRenderer's constructor throw, ResourceExhausted at that limit,
     // and std::runtime_error when the shader compiler cannot be started. `own` is told what was
-    // wanted of a session of the screen's own, and when none was attempted (SceneOwnBuild).
-    // Preconditions as below.
+    // wanted of a session of the screen's own, and when none was attempted (SceneOwnBuild). One built
+    // makes its effects' canvases for `drawnOn`, the pass's target and layout, and budgets them for
+    // that layout on the largest screen connected. Preconditions as below.
     struct SceneOwnBuild;
+    struct SceneTarget {
+        OutputSize size;
+        Placement placement;
+    };
     SceneSession& findOrBuildSceneSessionLocked(int monitorId, const std::string& path, uint64_t wallpaperSeq,
-                                                SceneOwnBuild& own);
+                                                const SceneTarget& drawnOn, SceneOwnBuild& own);
     // The same, for a pass to draw with. Where that throws for a screen still in a session other
     // screens are in, and the device has not failed, this logs why (once per reason) and answers
     // that session: the screen goes on being drawn with the others' setting values, in step with
@@ -2067,7 +2075,7 @@ private:
     // ensureGpu() and this pass's dropStaleSceneSessionLocked() must have run. Caller must hold
     // m_gpuMutex and not m_stateMutex, and no pointer to a scene session.
     SceneSession& sceneSessionLocked(int monitorId, const std::string& path, uint64_t wallpaperSeq,
-                                     std::string& notApplied);
+                                     const SceneTarget& drawnOn, std::string& notApplied);
 
     // Why a session's renderer was given back, as logSceneGivenBack() words it.
     enum class SceneGivenBack {
@@ -2117,9 +2125,12 @@ private:
     static void blameFirstMember(SceneSession& session) noexcept;
 
     // Builds what drawSceneLocked() needs for `target` laid out as `drawnWith`, unless the session's
-    // renderer holds it already. A throw is this screen's alone: the renderer draws the others as
-    // before. Caller must hold m_gpuMutex.
-    void prepareSceneViewLocked(SceneSession& session, const OffscreenTarget& target, const Placement& drawnWith);
+    // renderer holds it already, growing its effects' canvases first (SceneRenderer::prepare()).
+    // Allocates, never waits for the GPU, so may run under m_stateMutex; `shortfall` is DrawSmaller
+    // there, where no shortage can be relieved. A throw is this screen's alone: the renderer draws the
+    // others as before. Caller must hold m_gpuMutex.
+    void prepareSceneViewLocked(SceneSession& session, const OffscreenTarget& target, const Placement& drawnWith,
+                                we::CanvasShortfall shortfall);
     // Draws the scene as it stands at `now` into `target`, for the screen `monitorId`, which must be
     // in `session`, laid out as `drawnWith`. Does not wait for the GPU. `slot` is what the screen's
     // frame-rate cap spaces its next frame from. A throw past prepareSceneViewLocked() leaves the
@@ -2127,8 +2138,11 @@ private:
     void drawSceneLocked(SceneSession& session, int monitorId, const OffscreenTarget& target, const Placement& drawnWith,
                          std::chrono::steady_clock::time_point now, std::chrono::steady_clock::time_point slot);
     // Tells the session's renderer which views its screens are drawn at, so it keeps what it built
-    // for those and frees the rest. Waits for the GPU when a freed one is still read, so never under
-    // m_stateMutex. A failure is logged and leaves the rest held until the next call.
+    // for those, frees the rest and shrinks its effects' canvases to them, freeing every canvas block a
+    // growth or shrink replaced (SceneRenderer::keep()). Waits for the GPU and allocates, so never under
+    // m_stateMutex, which it takes to record a GPU fault in the gpu health. A failure is logged and
+    // leaves the renderer drawing as before, what it would have freed or remade waiting for the next
+    // call; a lost device fails the next draw.
     void keepSceneViewsLocked(SceneSession& session) noexcept;
 
     // advanceVideo() for scenes: runs each session's clock while one of its screens moves, draws each

@@ -778,6 +778,46 @@ extern "C" VkResult vkQueueSubmit(VkQueue queue, uint32_t count, const VkSubmitI
     return real(queue, count, infos, fence);
 }
 
+// While armed, the daemon's fences read as still running until something waits on them: a GPU slow to
+// finish, so a canvas block a remake replaces stays held for a frame nothing has waited for. A wait is real,
+// and the fences it returned for read as they are from then on.
+std::atomic<bool> g_fencesSlow{false};
+std::mutex g_waitedMutex;
+std::vector<VkFence> g_waitedFences;
+// Images the daemon destroyed while g_countImageDestroys is set.
+std::atomic<bool> g_countImageDestroys{false};
+std::atomic<int> g_imageDestroys{0};
+
+extern "C" VkResult vkGetFenceStatus(VkDevice device, VkFence fence) {
+    using Fn = VkResult (*)(VkDevice, VkFence);
+    static const Fn real = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "vkGetFenceStatus"));
+    if (real == nullptr) return VK_ERROR_INITIALIZATION_FAILED;
+    if (g_fencesSlow.load()) {
+        std::lock_guard<std::mutex> lock(g_waitedMutex);
+        if (std::ranges::find(g_waitedFences, fence) == g_waitedFences.end()) return VK_NOT_READY;
+    }
+    return real(device, fence);
+}
+
+extern "C" VkResult vkWaitForFences(VkDevice device, uint32_t count, const VkFence* fences, VkBool32 all, uint64_t timeout) {
+    using Fn = VkResult (*)(VkDevice, uint32_t, const VkFence*, VkBool32, uint64_t);
+    static const Fn real = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "vkWaitForFences"));
+    if (real == nullptr) return VK_ERROR_INITIALIZATION_FAILED;
+    const VkResult result = real(device, count, fences, all, timeout);
+    if (result == VK_SUCCESS && all == VK_TRUE && g_fencesSlow.load()) {
+        std::lock_guard<std::mutex> lock(g_waitedMutex);
+        g_waitedFences.insert(g_waitedFences.end(), fences, fences + count);
+    }
+    return result;
+}
+
+extern "C" void vkDestroyImage(VkDevice device, VkImage image, const VkAllocationCallbacks* allocator) {
+    using Fn = void (*)(VkDevice, VkImage, const VkAllocationCallbacks*);
+    static const Fn real = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "vkDestroyImage"));
+    if (g_countImageDestroys.load() && image != VK_NULL_HANDLE) g_imageDestroys.fetch_add(1);
+    if (real != nullptr) real(device, image, allocator);
+}
+
 #if defined(__SANITIZE_THREAD__)
 // ThreadSanitizer's in-process symboliser opens and closes files while it holds the sanitizer's report
 // lock. The ledger and the gates below take mutexes, which re-enter the sanitizer and deadlock it, so
@@ -13452,6 +13492,20 @@ struct SceneLibrary {
         // One file of the install's own, so its assets folder is there to open.
         ok = library.addAsset("shaders/unused.vert", we_item::kVertex);
         for (int i = 0; i < kItems; ++i) ok = ok && we_item::addClockItem(library, std::to_string(4000 + i));
+        // A 640 x 320 clock layer through a one-pass effect, scaled to 80 x 40 of the 100 x 50 scene: on
+        // a small screen its canvases are made far under its own size, so a zoom grows them.
+        we_item::Files grows = {{"shaders/clock.vert", we_item::kVertex},
+                                {"shaders/clock.frag", we_item::kClock},
+                                {"shaders/effects/pass.vert", we_item::kVertex},
+                                {"shaders/effects/pass.frag", we_item::kPlain},
+                                {"materials/effects/pass.json", R"({"passes": [{"shader": "effects/pass"}]})"},
+                                {"effects/pass/effect.json", R"({"passes": [{"material": "materials/effects/pass.json"}]})"}};
+        we_item::addLayerKind(grows, "clock", R"("shader": "clock", "blending": "normal")");
+        ok = ok && library.addAsset("shaders/genericimage2.vert", we_item::kVertex) &&
+             library.addAsset("shaders/genericimage2.frag", we_item::kPlain) &&
+             library.addItem("4900", R"({"type": "scene", "file": "scene.json", "title": "Grows"})", grows,
+                             we_item::sceneJson(R"({"id": 1, "image": "models/clock.json", "origin": "50 25 0", "size": "640 320",
+                                                   "scale": "0.125 0.125 1", "effects": [{"file": "effects/pass/effect.json"}]})"));
         std::error_code ec;
         std::filesystem::create_directories(scratch.path() / "shader-cache", ec);
         ok = ok && !ec;
@@ -13460,6 +13514,8 @@ struct SceneLibrary {
     std::string item(int i) const {
         return we_item::Library(scratch.path() / "library").item(std::to_string(4000 + i)).string();
     }
+    // The scene whose effect canvases a zoom grows.
+    std::string growingItem() const { return we_item::Library(scratch.path() / "library").item("4900").string(); }
     WallpaperManager::Config config(const WallpaperManager::Config& base) const {
         WallpaperManager::Config config = playsUnwatched(base);
         config.shaderCompiler = WALLPAPERX_SHADER_COMPILER_PATH;
@@ -13560,6 +13616,177 @@ void runSceneDrawChecks(const WallpaperManager::Config& base) {
     reportUnless(shown >= 3 && *later >= *first + 10,
                  "the scene's clock advances: the clock draws new frames and the picture's red rises with its time",
                  std::to_string(shown) + " frame(s) in 1.5 s, red " + std::to_string(*first) + " then " + std::to_string(*later));
+}
+
+// A zoom that grows a scene's effect canvases, with every image creation failed meanwhile: the only images
+// such a pass or clock round creates are the grown canvases, each attempt failing at its first, so the
+// failures spent count the growth attempts.
+void runSceneGrowthShortfallChecks(const WallpaperManager::Config& base) {
+    const char* kGoals = "P4.285 (a canvas growth memory cannot hold keeps drawing and is not retried every frame)";
+    const SceneLibrary library;
+    if (!library.ok) {
+        notVerified(kGoals, "the synthetic item library could not be written");
+        return;
+    }
+    PhaseGrade grade("the scene growth shortfall phase");
+    WallpaperManager manager(library.config(base));
+    CaptureGradeOnExit captureGrade{grade, manager};
+    struct Disarm {
+        ~Disarm() { g_failImageCreates.store(0); }
+    } disarm;
+
+    manager.requestWallpaper("scene", library.growingItem(), 0);
+    if (!manager.renderPending(0).rendered) {
+        grade.expectNoDevice();
+        notVerified(kGoals, "the effect scene was not drawn at all: " + describeScreen(monitorStatus(manager, 0)));
+        return;
+    }
+    const std::optional<wallpaperx::MonitorStatus> before = monitorStatus(manager, 0);
+    constexpr int kArmed = 1000;
+    const auto spent = [] { return kArmed - g_failImageCreates.load(); };
+
+    // GOAL: P4.285 -- a render pass whose canvas growth fails (ResourceExhausted from a failed image creation)
+    //       even after retryOnShortageLocked()'s relief draws with the canvases as they are: rendered, a frame,
+    //       no last_error. False if the shortage fails the screen.
+    // WHY-THIS-SHAPE: the growth is staged by a Free-mode zoom of 4 on a scene already drawn, so the pass's
+    //       target and scene exist and nothing but the grown canvases creates an image; failing every creation
+    //       rather than the first makes relief's retry fail too, which is the fallback's case.
+    // CONTROL: control_batch.sh, --phase '^sceneGrowthShortfall$', NVIDIA, T37b, restored green:
+    //       backend/daemon/wallpaper_manager.cpp renderPassLocked(), the two DrawSmaller fallbacks after
+    //       retryOnShortageLocked() made `throw;` -> this line (and the later lines, the screen being failed).
+    // COVERAGE-ASSERT: at least one failure spent, so the pass met a failed growth and did not skip it; this line
+    //       has no control of its own.
+    g_failImageCreates.store(kArmed);
+    const bool zoomOwed = manager.setWallpaperProperties(0, {{"position", wallpaperx::PositionMode::Free}, {"position.zoom", 4.0}});
+    const bool drawn = manager.renderPending(0).rendered;
+    const int passAttempts = spent();
+    const std::optional<wallpaperx::MonitorStatus> after = monitorStatus(manager, 0);
+    std::printf("video_wallpaper_test: sceneGrowthShortfall: the zoomed pass met %d failed canvas image creation(s)\n", passAttempts);
+    check(zoomOwed && passAttempts >= 1, "a Free-mode zoom of 4 on the effect scene owes a pass that tries to grow its canvases");
+    reportUnless(drawn && after && before && after->hasFrame && after->lastError.empty() && after->generation > before->generation,
+                 "a pass whose canvas growth memory cannot hold draws with the canvases as they are", describeScreen(after));
+
+    // GOAL: P4.285 -- under DrawSmaller a growth that fell short is not tried again on every frame: across many
+    //       clock frames with nothing changed it is tried at most once (the first prepare() after the pass's
+    //       keep(), which clears the shortfall). False if each clock frame retries the growth.
+    // WHY-THIS-SHAPE: counted as failures spent while every creation still fails, so a retry is visible however
+    //       it ends; "at most one" and not an exact figure, since whether the pass's commit ran keep() is not this
+    //       check's business.
+    // CONTROL: control_batch.sh, --phase '^sceneGrowthShortfall$', NVIDIA, T37b, restored green:
+    //       backend/daemon/we_render/scene_renderer.cpp growCanvases(), the early `return;` for an unchanged need
+    //       and room made a no-op -> this line alone.
+    // COVERAGE-ASSERT: at least five clock frames of the scene shown, so "at most one" is out of five or more.
+    const int beforeClock = spent();
+    int shown = 0;
+    for (const Clock::time_point until = Clock::now() + std::chrono::milliseconds(1500); Clock::now() < until;) {
+        for (const auto& s : manager.advanceVideo(Clock::now()).shown) shown += s.monitorId == 0;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    const int clockAttempts = spent() - beforeClock;
+    std::printf("video_wallpaper_test: sceneGrowthShortfall: %d clock frame(s), %d growth attempt(s) among them\n", shown, clockAttempts);
+    // GOAL: P4.285 -- the clock round's growth (DrawSmaller) that fails keeps the screen drawn: frames shown, no
+    //       last_error. False if the clock round's prepare() throws the shortage.
+    // CONTROL: control_batch.sh, --phase '^sceneGrowthShortfall$', NVIDIA, T37b, restored green:
+    //       backend/daemon/wallpaper_manager_scenes.cpp advanceScenesLocked(), its prepareSceneViewLocked() given
+    //       CanvasShortfall::Throw -> this line (and the two below it, the failed screen being rebuilt).
+    const std::optional<wallpaperx::MonitorStatus> clocked = monitorStatus(manager, 0);
+    reportUnless(shown >= 5 && clocked && clocked->hasFrame && clocked->lastError.empty(),
+                 "the effect scene's clock draws frames with its canvases short of the zoom",
+                 std::to_string(shown) + " frame(s); " + describeScreen(clocked));
+    reportUnless(clockAttempts <= 1, "a growth that fell short is not tried again on every clock frame",
+                 std::to_string(clockAttempts) + " attempt(s) in " + std::to_string(shown) + " frame(s)");
+
+    // GOAL: P4.285 -- a change of the asked scale tries the growth again: a zoom of 3 after the shortfall at 4
+    //       meets a failed creation again. False if a shortfall, once recorded, stops every later growth.
+    // CONTROL: control_batch.sh, --phase '^sceneGrowthShortfall$', NVIDIA, T37b, restored green:
+    //       backend/daemon/we_render/scene_renderer.cpp growCanvases(), the skip condition reduced to
+    //       `if (m_shortfall)` (any recorded shortfall stops every growth) -> this line alone.
+    const int beforeRezoom = spent();
+    manager.setWallpaperProperties(0, {{"position", wallpaperx::PositionMode::Free}, {"position.zoom", 3.0}});
+    const bool redrawn = manager.renderPending(0).rendered;
+    check(redrawn && spent() > beforeRezoom, "a new zoom after a shortfall tries the canvas growth again");
+
+    // With memory back, the scene goes on drawing at the new zoom.
+    g_failImageCreates.store(0);
+    manager.setWallpaperProperties(0, {{"position", wallpaperx::PositionMode::Free}, {"position.zoom", 2.0}});
+    const bool grown = manager.renderPending(0).rendered;
+    const std::optional<wallpaperx::MonitorStatus> settled = monitorStatus(manager, 0);
+    check(grown && settled && settled->hasFrame && settled->lastError.empty(),
+          "with memory back the scene draws at a new zoom: " + describeScreen(settled));
+}
+
+// A clock round that grows the effect canvases while the frame drawn with the old ones reads as still running.
+void runSceneGrowthKeepChecks(const WallpaperManager::Config& base) {
+    const char* kGoals = "P4.283 (the clock path frees a canvas block it replaced before the turn ends)";
+    const SceneLibrary library;
+    if (!library.ok) {
+        notVerified(kGoals, "the synthetic item library could not be written");
+        return;
+    }
+    PhaseGrade grade("the scene growth keep phase");
+    WallpaperManager manager(library.config(base));
+    CaptureGradeOnExit captureGrade{grade, manager};
+    struct Disarm {
+        ~Disarm() {
+            g_failImageCreates.store(0);
+            g_fencesSlow.store(false);
+            g_countImageDestroys.store(false);
+        }
+    } disarm;
+
+    manager.requestWallpaper("scene", library.growingItem(), 0);
+    if (!manager.renderPending(0).rendered) {
+        grade.expectNoDevice();
+        notVerified(kGoals, "the effect scene was not drawn at all: " + describeScreen(monitorStatus(manager, 0)));
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_waitedMutex);
+        g_waitedFences.clear();
+    }
+    // The zoomed pass draws with its canvases short (every creation failed) and its frame reads as running;
+    // its keep() clears the shortfall, so the next clock round grows them.
+    g_fencesSlow.store(true);
+    g_failImageCreates.store(1000);
+    manager.setWallpaperProperties(0, {{"position", wallpaperx::PositionMode::Free}, {"position.zoom", 4.0}});
+    const bool zoomed = manager.renderPending(0).rendered;
+    const int failed = 1000 - g_failImageCreates.load();
+    g_failImageCreates.store(0);
+    if (!zoomed || failed < 1) {
+        notVerified(kGoals, "the zoomed pass did not stage a short growth: " + std::to_string(failed) +
+                                " failed creation(s), " + describeScreen(monitorStatus(manager, 0)));
+        return;
+    }
+
+    // GOAL: P4.283 -- a clock round that remade the canvases while a frame drawn with the old ones had not
+    //       finished frees the old block before the round returns (keep() after the turn): images destroyed
+    //       within that round. False if the block outlives the turn while the scene stands still.
+    // WHY-THIS-SHAPE: fences are made to read as running until waited on (vkGetFenceStatus/vkWaitForFences
+    //       interposed), because on this GPU the old frame is usually done by the remake, which frees the block
+    //       at once and leaves keep() nothing to do -- the check would pass without the keep. Counted over the
+    //       first round that shows a frame, the one whose prepare() grows.
+    // CONTROL: control_batch.sh, --phase '^sceneGrowthKeep$', NVIDIA, T37b, restored green:
+    //       backend/daemon/wallpaper_manager_scenes.cpp advanceScenesLocked(), the `if
+    //       (session.renderer->holdsRetired()) keepSceneViewsLocked(session);` line removed -> this line.
+    g_imageDestroys.store(0);
+    g_countImageDestroys.store(true);
+    int shown = 0;
+    for (const Clock::time_point until = Clock::now() + std::chrono::seconds(3); shown == 0 && Clock::now() < until;) {
+        for (const auto& s : manager.advanceVideo(Clock::now()).shown) shown += s.monitorId == 0;
+        if (shown == 0) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    g_countImageDestroys.store(false);
+    g_fencesSlow.store(false);
+    const int destroyed = g_imageDestroys.load();
+    std::printf("video_wallpaper_test: sceneGrowthKeep: the growing clock round destroyed %d image(s)\n", destroyed);
+    if (shown == 0) {
+        check(false, "the effect scene's clock draws a frame after its short pass (nothing shown in 3 s)");
+        return;
+    }
+    const std::optional<wallpaperx::MonitorStatus> status = monitorStatus(manager, 0);
+    reportUnless(destroyed >= 1 && status && status->hasFrame && status->lastError.empty(),
+                 "a clock round that grew the canvases under a running frame frees the old block before it returns",
+                 std::to_string(destroyed) + " image(s) destroyed; " + describeScreen(status));
 }
 
 // Prints the core limit a scene child read for itself before it could die.
@@ -14628,7 +14855,8 @@ int main(int argc, char** argv) {
         phase("sceneShortage", [&] { runSceneShortageChecks(config); });
         phase("sceneRetryBudget", [&] { runSceneRetryBudgetChecks(config); });
         phase("sceneRelief", [&] { runSceneReliefChecks(config, clip, still); });
-    } catch (const std::exception& e) {
+        phase("sceneGrowthShortfall", [&] { runSceneGrowthShortfallChecks(config); });
+        phase("sceneGrowthKeep", [&] { runSceneGrowthKeepChecks(config); });    } catch (const std::exception& e) {
         // Without this an escaping sdbus::Error -- what a host with no session bus produces --
         // would abort the process, so ctest would report an opaque SIGABRT instead of the named
         // failures above.

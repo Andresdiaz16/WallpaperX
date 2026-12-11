@@ -10,13 +10,17 @@
 // warps -- is skipped and listed by notDrawn(), and so is a layer or an effect this renderer refuses;
 // neither fails the scene.
 //
-// A layer with effects shown is drawn into a canvas of its own size, each effect's passes run over
-// that picture in turn, and the result is laid into the scene with the layer's blend mode. The
-// canvases are reused from layer to layer: their memory is one block, sized for the layer that needs
-// most, which every layer's canvases take in turn; only a canvas an effect keeps from frame to frame
-// has its own, which moves on once for each new scene time drawn, whatever the view. So a renderer
-// that keepsCanvases() is drawn for one screen: screens drawn at their own moments would step it at
-// their combined rate, and one reading the frame behind it would carry its picture into another's.
+// A layer with effects shown is drawn into a canvas, each effect's passes run over that picture in
+// turn, and the result is laid into the scene with the layer's blend mode. A canvas has about as many
+// pixels as the layer covers on the largest target its views place it on (prepare(), keep()), never more
+// than the layer's own size, which one kept from frame to frame always has; the effects' shaders are
+// told its size in the layer's own units all the same, so an offset they work out from it is the
+// same distance on the layer at any size. The canvases are reused from layer to layer: their memory
+// is one block, sized for the layer that needs most, which every layer's canvases take in turn; only
+// a canvas an effect keeps from frame to frame has its own,
+// which moves on once for each new scene time drawn, whatever the view. So a renderer that
+// keepsCanvases() is drawn for one screen: screens drawn at their own moments would step it at their
+// combined rate, and one reading the frame behind it would carry its picture into another's.
 //
 // It draws only when asked: nextChange() says when the picture next differs, so a scene with
 // nothing moving is drawn once.
@@ -53,6 +57,14 @@ struct Region;
 
 namespace wallpaperx::we {
 
+// What SceneRenderer::prepare() does when there is no memory to make the effects' canvases as large
+// as its view asks (ResourceExhausted, or std::bad_alloc): throw it, or leave them as they are --
+// logged once until they are made again -- and draw with them. A DrawSmaller prepare() tries a growth
+// that fell short again only once its view asks another size or the room left has grown; a Throw one,
+// and the first after a keep(), always. Declared outside the class so a header can name it without
+// this one.
+enum class CanvasShortfall { Throw, DrawSmaller };
+
 class SceneRenderer final : public IRenderer {
 public:
     // A texture the budget halved.
@@ -87,17 +99,31 @@ public:
         bool still() const { return keyframed == 0 && spriteSheets == 0 && timeShaders == 0; }
     };
 
+    // The target the renderer will be drawn on first, laid out as it will be, which the effects'
+    // canvases are made for; and the size of every screen it may be drawn on later, which the budget
+    // leaves the canvases room for at that placement.
+    struct FirstTarget {
+        std::uint32_t width = 0;
+        std::uint32_t height = 0;
+        Placement placement;
+        std::vector<std::array<std::uint32_t, 2>> screens;
+    };
+
     // Reads, compiles and uploads everything a frame can draw, blocking on the shader compiler and the
     // uploads: every layer but one hidden by a value no setting changes, so that a setting shows a
     // layer without building anything. The textures and the effects' canvases share
     // kSceneTextureBudgetBytes: past it the largest textures are halved, and where the canvases leave
     // the textures too little even so, the effects of the layer whose canvases take most are dropped,
-    // again and again. Throws WallpaperContentError for a scene it cannot draw at all -- no canvas
-    // size, or textures past the budget however far they are halved with no effect left to drop --
-    // and what the Device and memory throw. `settings` are the item's settings at their current
-    // values, which bound values take; the scene starts at time 0. `scene` is not kept.
+    // again and again. The canvases are counted at the size the largest of `first`'s target and
+    // screens needs (centred at its zoom where it lies off all of them), or at the layers' own without
+    // it, a canvas kept from frame to frame always at its layer's; what the textures leave of the budget then bounds the canvases for every later
+    // view, one needing more getting fewer pixels than it covers. Throws WallpaperContentError for a scene
+    // it cannot draw at all -- no canvas size, or textures past the budget however far they are halved
+    // with no effect left to drop -- and what the Device and memory throw. `settings` are the item's
+    // settings at their current values, which bound values take; the scene starts at time 0. `scene`
+    // is not kept.
     SceneRenderer(Device& device, const Scene& scene, const SceneFiles& files, const ShaderCompiler& compiler,
-                  std::span<const Setting> settings);
+                  std::span<const Setting> settings, std::optional<FirstTarget> first = std::nullopt);
     ~SceneRenderer() override;
 
     SceneRenderer(const SceneRenderer&) = delete;
@@ -138,12 +164,21 @@ public:
     // the frame drawn so far, the size of the copy it reads -- the part of the target the placed
     // canvas covers, 0 by 0 otherwise. Not the placement: where the canvas lies is each frame's own,
     // so moving it, or zooming it while it still covers the target, builds nothing.
+    //
+    // Besides, and not part of its name: what it asks of the effects' canvases, the target pixels a
+    // scene unit covers across and down, rounded up to a sixteenth of a doubling (a power of two,
+    // times 16); nothing when no layer has effects or the scene lies wholly off the target.
     struct View {
         std::uint32_t width = 0;
         std::uint32_t height = 0;
         std::uint32_t copyWidth = 0;
         std::uint32_t copyHeight = 0;
-        bool operator==(const View&) const = default;
+        std::optional<std::array<std::int16_t, 2>> canvasScale;
+        bool operator==(const View& other) const
+        {
+            return width == other.width && height == other.height && copyWidth == other.copyWidth &&
+                   copyHeight == other.copyHeight;
+        }
     };
     View viewFor(std::uint32_t width, std::uint32_t height, const Placement& placement) const;
     // The most views kept at once.
@@ -151,21 +186,33 @@ public:
 
     // The views later record()s alternate between, each of which keeps what was built for it. What
     // was built for any other is freed here, after the GPU has finished with it, which this waits
-    // for as Device::wait(). None until called. Throws std::invalid_argument past kMaxViews.
+    // for as Device::wait(). Then the effects' canvases not kept from frame to frame are made smaller,
+    // to exactly what is asked, when they were made for more than twice what every one of `views`
+    // asks (a view asking nothing does not count); never larger, which is prepare()'s. Every canvas
+    // block made again, here or by a prepare() since the last keep(), is freed once the frames drawn
+    // with it are done, which this waits for: none is held past a keep() that returns. None until
+    // called. Throws std::invalid_argument past kMaxViews; what Device::wait() throws, before or after
+    // freeing; and what making the canvases throws, which leaves them as they were, the freeing done.
     void keep(std::span<const View> views);
 
     // Builds what a record() onto a target of this size would, with the placement as place() left
-    // it, unless it is there already. A throw leaves the renderer drawing every other view as
-    // before: what failed was this view's alone. Does not wait for the GPU.
-    void prepare(std::uint32_t width, std::uint32_t height);
+    // it, unless it is there already. First the effects' canvases not kept from frame to frame are
+    // made larger, with some headroom over what is asked (construction's first set has none), when
+    // the view asks for more than they were made for, as far as the room left allows; `shortfall`
+    // says what a growth memory cannot hold does. Allocates, never waits: the old block is held until
+    // the frames drawn with it are done, freed by a later prepare() that finds them done or by keep().
+    // A throw leaves the renderer drawing every other view as before: what failed was this view's alone.
+    void prepare(std::uint32_t width, std::uint32_t height, CanvasShortfall shortfall);
+    // A canvas block made again is still held for frames that drew with it: a keep() frees it.
+    bool holdsRetired() const { return !m_retired.empty(); }
 
     // Only inside submit(), which is what OffscreenTargetManager::render() calls it from. What it
     // builds for a view stays while keep() names that view, so drawing a kept view again allocates
     // nothing. A view not kept is built when drawn and frees what the GPU has finished with of
-    // every other view not kept, so alternating two of those rebuilds on every record(). Once in
-    // each submit(); a second throws std::logic_error and changes nothing. Does not wait for the
-    // GPU, unless it is still drawing the frame kUniformSlots frames back on this view; then as
-    // Device::wait().
+    // every other view not kept, so alternating two of those rebuilds on every record(). It draws
+    // with the canvases as construction, prepare() and keep() left them. Once in each submit(); a
+    // second throws std::logic_error and changes nothing. Does not wait for the GPU, unless it is
+    // still drawing the frame kUniformSlots frames back on this view; then as Device::wait().
     [[nodiscard]] VkImageLayout record(VkCommandBuffer cmd, const OffscreenTarget& target) override;
     void submit(Device& device, const std::function<void(VkCommandBuffer)>& recordBatch) override;
 
@@ -178,14 +225,14 @@ public:
     const TextureMemory& textureMemory() const { return m_textureMemory; }
     // The effects it draws when shown, over every layer.
     std::size_t effectsDrawn() const;
-    // The memory the effects' canvases take: the block every layer's take in turn. Besides it,
-    // keptCanvasBytes().
+    // The memory the effects' canvases take as made now: the block every layer's take in turn.
+    // Besides it, keptCanvasBytes().
     std::uint64_t canvasBytes() const { return m_canvasBytes; }
-    // The canvases effects keep from frame to frame, at four bytes a pixel, two pictures each: one set
-    // in the scene's own units, which the budget counts.
+    // The canvases effects keep from frame to frame, at four bytes a pixel, two pictures each: at
+    // their layer's own size, so fixed from construction.
     std::uint64_t keptCanvasBytes() const { return m_keptCanvasBytes; }
     // Some effect keeps a canvas from frame to frame, shown or not: fixed from construction.
-    bool keepsCanvases() const { return m_keptCanvasBytes != 0; }
+    bool keepsCanvases() const;
     // The copy of the frame drawn so far that blend modes read, for a target of this size with the
     // placement as place() left it: 0 when no layer reads one. Besides the target itself.
     std::uint64_t frameCopyBytes(std::uint32_t width, std::uint32_t height) const;
@@ -202,6 +249,7 @@ private:
     struct CanvasImage;
     struct EffectLayer;
     struct Framing;
+    struct Retired;
     class Builder;
 
     // What a pipeline's colour attachment does with the fragment colour.
@@ -228,6 +276,32 @@ private:
     // The view and framebuffer of a canvas whose image is made and bound.
     void finishCanvas(CanvasImage& canvas, std::uint32_t width, std::uint32_t height);
     void releaseCanvas(CanvasImage& canvas) noexcept;
+    // A canvas not kept: its view, framebuffer and image, not the memory it is bound to.
+    void releaseShared(CanvasImage& canvas) noexcept;
+    // m_canvasRoom less every block m_retired holds.
+    std::uint64_t canvasRoomLeft() const;
+    // Each canvas's size for views needing `scale`, as far as canvasRoomLeft() allows, `scale` stepped
+    // down to what it allows.
+    std::vector<std::array<std::uint32_t, 2>> canvasSizes(std::array<std::int16_t, 2>& scale) const;
+    // The canvases made again for views needing `wanted`, unless they are that size already or the
+    // room left allows less than `least` on either axis; m_canvasScale becomes what it allowed.
+    void fitCanvases(std::array<std::int16_t, 2> wanted, std::array<std::int16_t, 2> least);
+    // fitCanvases() with headroom, for a view needing `need`, when they were made for less.
+    void growCanvases(std::array<std::int16_t, 2> need, CanvasShortfall shortfall);
+    // Every canvas not kept made at `sizes`, and every view given descriptor sets naming them; the
+    // old ones go to m_retired. A throw leaves all as it was.
+    void remakeCanvases(const std::vector<std::array<std::uint32_t, 2>>& sizes);
+    // A pool and m_descriptorSets sets from it, not written.
+    void allocateSets(VkDescriptorPool& pool, std::vector<VkDescriptorSet>& sets);
+    // What m_retired holds that the GPU has finished with.
+    void freeRetired() noexcept;
+    // All m_retired holds, waiting for the GPU as Device::wait(); a failed wait frees none of it.
+    void dropRetired();
+    void releaseRetired(Retired& retired) noexcept;
+    // The images of those not kept into `memory`, at the sizes they hold; the block's size.
+    VkDeviceSize makeSharedCanvases(std::vector<Canvas>& canvases, AllocatedMemory& memory);
+    // Every one of the framing's sets, with the canvases as they are now.
+    void writeSets(Framing& framing);
     Moment now() const { return {m_settings, m_seconds}; }
     void showNodes() const;
     bool drawn(const Draw& draw) const;
@@ -235,7 +309,7 @@ private:
     template <class OnField, class OnSheet, class OnTime> void eachSource(OnField&& field, OnSheet&& sheet, OnTime&& time) const;
     void fillUniforms(const Region* region, const OffscreenTarget& target, std::uint8_t* blocks) const;
     void releaseFraming(Framing& framing) noexcept;
-    void releaseCanvases() noexcept;
+    void releaseCanvases(std::vector<Canvas>& canvases, AllocatedMemory& memory) noexcept;
     void releaseObjects() noexcept;
 
     Device& m_device;
@@ -262,6 +336,24 @@ private:
     AllocatedMemory m_canvasMemory;
     std::uint64_t m_canvasBytes = 0;
     std::uint64_t m_keptCanvasBytes = 0;
+    // What the canvases not kept were last made for, View::canvasScale's units, as far as the room
+    // left allowed.
+    std::array<std::int16_t, 2> m_canvasScale{};
+    // What the textures leave of kSceneTextureBudgetBytes, counted as the budget counts canvases.
+    // Blocks m_retired holds count against it (canvasRoomLeft()); the one a remake replaces is held
+    // beside the new one, uncounted, until the remake puts it there.
+    std::uint64_t m_canvasRoom = 0;
+    // A growth that fell short of what its view asks, from the room left or from memory, with that
+    // view's need and the room left then. Cleared by keep() and by a growth that reaches its need.
+    struct Shortfall {
+        std::array<std::int16_t, 2> need{};
+        std::uint64_t room = 0;
+    };
+    std::optional<Shortfall> m_shortfall;
+    // A CanvasShortfall::DrawSmaller growth failed and was logged since the canvases were last made.
+    bool m_shortfallLogged = false;
+    // Canvases made again, and the descriptor sets that named them, until the GPU is done with them.
+    std::vector<Retired> m_retired;
     // record()'s own, per canvas: whether it holds this frame's picture of the layer being drawn.
     std::vector<std::uint8_t> m_canvasWritten;
     // record()'s: the effects with kept canvases it ran, by layer and effect, whose step submit()

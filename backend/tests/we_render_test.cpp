@@ -2026,7 +2026,7 @@ struct Live {
 // CONTROL (test side, by hand): a second live() made in shaderTime while the first was alive ->
 //       "FAIL (harness): live(): target slot 0 is still in use by another scene of this test".
 std::unique_ptr<Live> live(const std::string& scene, const Files& extra = {}, std::span<const Setting> settings = {},
-                           const Files& assets = {})
+                           const Files& assets = {}, std::optional<SceneRenderer::FirstTarget> first = std::nullopt)
 {
     Gpu* g = gpu();
     if (g == nullptr) return nullptr;
@@ -2037,7 +2037,7 @@ std::unique_ptr<Live> live(const std::string& scene, const Files& extra = {}, st
     auto made = std::make_unique<Live>();
     const auto read = fixtureScene(made->files, scene, extra, assets);
     if (!read) return nullptr;
-    made->renderer.emplace(g->device, *read, *made->files, *g->compiler, settings);
+    made->renderer.emplace(g->device, *read, *made->files, *g->compiler, settings, std::move(first));
     made->target = &g->targets.create(Live::kSlot, 200, 100);
     return made;
 }
@@ -3458,7 +3458,8 @@ std::size_t effectsNotDrawn(const SceneRenderer& renderer)
 //       "previous" holds; without the copy or the swap the last pass reads a cleared target and the
 //       layer lays nothing in, leaving the clear colour.
 // CONTROL (control_batch.sh, we_render --phase effectPasses, T36a; each restored green), all in
-//       backend/daemon/we_render/scene_renderer.cpp effect(): a target's `size / scale` made `size`
+//       backend/daemon/we_render/scene_renderer.cpp effect(): a target's `size / scale` made `size` (re-run
+//       T37b at its current site, the effect's own canvases in the plan: red on the same line)
 //       -> "FAIL: a pass reads a half-size target and the picture before the effect" (got red 40, not
 //       20); the copy step not emitted -> "FAIL: the copied target holds the inverted picture"; the
 //       std::swap of the two names removed -> "FAIL: the swapped target holds the inverted picture".
@@ -3598,13 +3599,12 @@ void effectFailure()
 // GOAL: the canvases are one block every layer's take in turn, so a second, smaller layer with effects
 //       adds nothing to it; canvases past the budget on their own cost the layer its effects, which is
 //       drawn without them, and the scene still draws.
-// CONTROL (control_batch.sh, we_render --phase effectCanvases, T36a; each restored green), in
-//       backend/daemon/we_render/scene_renderer.cpp: budget() accepting a plan whose canvases alone
-//       pass the budget -> "FAIL: canvases past the budget cost the layer its effects" and "FAIL:
-//       the layer is drawn without its effects"; createCanvases() growing the block by each canvas
-//       -> "FAIL: a second, smaller layer with effects takes no canvas memory of its own" (18432
-//       bytes for one layer, 22528 for two). canvasBytes() (the budget's figure) summing layers was NOT red:
-//       the check reads the block allocated, which that function does not size.
+// CONTROL (control_batch.sh, we_render --phase effectCanvases, T37a; restored green), in
+//       backend/daemon/we_render/scene_renderer.cpp makeSharedCanvases(): the block summing each
+//       canvas instead of taking the furthest end -> "FAIL: a second, smaller layer with effects
+//       takes no canvas memory of its own". The budget line is NOT controlled now: the T36a break,
+//       budget() accepting a plan whose canvases alone pass the budget (`canvases <= budget` test
+//       dropped), was NOT red at T37a.
 void effectCanvases()
 {
     const Files files = effectFiles("invert", R"({"material": "materials/effects/invert.json"})", "", {{"invert", kInvert}});
@@ -3671,7 +3671,9 @@ void main() {
 //       changed and returned on a paused scene must reproduce the frame before it, which holds only if
 //       neither redraw stepped.
 // CONTROL: see each check.
-void keptCanvas()
+// An effect "trail" that adds a fifth of alpha to a target it keeps, then shows that target's alpha as
+// grey, times g_Tint.
+Files trailFiles()
 {
     Files files = {{"effects/trail/effect.json",
                     R"({"passes": [{"material": "materials/effects/addfifth.json", "target": "_rt_Trail"},
@@ -3681,6 +3683,12 @@ void keptCanvas()
     for (Files more = effectFiles("unused", "", "", {{"addfifth", kAddFifth}, {"showalpha", kShowAlpha}}); const auto& file : more) {
         if (!file.first.starts_with("effects/") && file.first != "materials/effects/addfifth.json") files.push_back(file);
     }
+    return files;
+}
+
+void keptCanvas()
+{
+    const Files files = trailFiles();
     const Setting settings[] = {setting("trailtint", Setting::Type::Color, Setting::Rgb{1, 1, 1})};
     auto scene = live(sceneJson(effectLayer(R"({"file": "effects/trail/effect.json",
                                                 "passes": [{}, {"constantshadervalues": {"tint": {"user": "trailtint", "value": "1 1 1"}}}]})")),
@@ -3693,9 +3701,9 @@ void keptCanvas()
         return;
     }
     // The layer is 40 x 20 scene units, so its canvas is 40 x 20 pixels, and the kept target two of them.
-    // CONTROL (control_batch.sh, we_render --phase keptCanvas, T36a, restored green):
-    //       backend/daemon/we_render/scene_renderer.cpp keptBytes(): `2 * c.bytes()` made `c.bytes()`
-    //       -> "FAIL: a kept target's two pictures are counted as its memory" (kept 3200 bytes).
+    // CONTROL (control_batch.sh, we_render --phase keptCanvas, T37a, restored green):
+    //       backend/daemon/we_render/scene_renderer.cpp, where construction adds to m_keptCanvasBytes:
+    //       `2 *` made `1 *` -> "FAIL: a kept target's two pictures are counted as its memory".
     const std::uint64_t kept = scene->renderer->keptCanvasBytes();
     check(kept == 2 * 40 * 20 * 4, "a kept target's two pictures are counted as its memory");
     if (kept != 2 * 40 * 20 * 4) std::fprintf(stderr, "  kept %llu bytes\n", (unsigned long long)kept);
@@ -3707,7 +3715,7 @@ void keptCanvas()
     const auto grey = [](const Frame& f) { return int(f.at(80, 40).r); };
     std::printf("we_render_test: keptCanvas: grey at times 0, 1, 1 again, 2: %d %d %d %d\n", grey(t0), grey(t1), grey(t1again),
                 grey(t2));
-    // CONTROL (control_batch.sh, we_render --phase keptCanvas, T36a, restored green):
+    // CONTROL (control_batch.sh, we_render --phase keptCanvas, T36a, re-run T37b, restored green):
     //       backend/daemon/we_render/scene_renderer.cpp effect(): the Copy step before a blending first
     //       draw onto a kept target removed -> "FAIL: each new scene time adds one fifth of alpha ...".
     const bool stepped = std::abs(grey(t0) - 51) <= 3 && std::abs(grey(t1) - 102) <= 3 && std::abs(grey(t2) - 153) <= 3;
@@ -3727,6 +3735,306 @@ void keptCanvas()
     scene->renderer->apply(std::array{setting("trailtint", Setting::Type::Color, Setting::Rgb{1, 1, 1})});
     const Frame back = scene->again();
     check(back.bgra == t2.bgra, "a setting changed and changed back on a paused scene draws no step");
+}
+
+// Red: slot 0's width over 1023, green its height from g_TexelSize, blue one less the picture's blue
+// times g_TextureReductionScale.
+constexpr const char* kMeasureWide = R"(
+uniform sampler2D g_Texture0;
+uniform vec4 g_Texture0Resolution;
+uniform vec2 g_TexelSize;
+uniform float g_TextureReductionScale;
+varying vec2 v_TexCoord;
+void main() {
+    vec4 c = texSample2D(g_Texture0, v_TexCoord);
+    gl_FragColor = vec4(g_Texture0Resolution.x / 1023.0, 1.0 / (g_TexelSize.y * 1023.0),
+                        (1.0 - c.b) * g_TextureReductionScale, 1.0);
+}
+)";
+
+// A 640 x 320 quadrants layer scaled by an eighth, so 80 x 40 of the 100 x 50 canvas: 160 x 80 pixels
+// on the 200 x 100 target at Cover, a quarter of its own size; its red quarter is around (60, 30) and
+// its white one around (140, 70).
+std::string bigLayer(const std::string& effects)
+{
+    return std::format(R"({{"id": 1, "image": "models/quadrants.json", "origin": "50 25 0", "size": "640 320",
+                           "scale": "0.125 0.125 1", "effects": [{}]}})",
+                       effects);
+}
+
+// GOAL: a layer's effect canvases are made at the size it covers on the target, not its own: a 640 x
+// 320 layer covering 160 x 80 pixels gets canvases a sixteenth of its own area once that view is kept,
+// prepare() alone never shrinking them; prepare() for a Free-mode zoom that makes it cover more grows
+// them before any keep(), four steps (a quarter of a doubling) past it, and keep() alone never grows
+// them; keeping Cover again shrinks them only when they were made for more than twice what it asks; a
+// view with the scene wholly off its target asks nothing. The effect's shader is told
+// the layer's own size all the same, through g_Texture0Resolution and g_TexelSize, with
+// g_TextureReductionScale 1, and the picture is laid where it was, also after the kept view's sets
+// were rewritten for remade canvases.
+// WHY-THIS-SHAPE: the shader writes the sizes it is given into the pixel, so a size reported as the
+//       smaller canvas's (160, 80) reads 40 and 20 rather than 160 and 80, and a reduction scale of 0
+//       (no default in the shader) blanks the blue; canvasBytes() is read between the steps, as the
+//       block is what the change is meant to shrink. Cover asks 2 target pixels a scene unit, step 16;
+//       a zoom of 2 asks step 32 and is made for 36, which a zoom of 2.35 (step 35.7, rounded up to 36)
+//       fits and Cover's 16 is past a doubling under; a zoom of 1.65 (27.6, so 28) is made for 32,
+//       exactly a doubling over Cover, the edge the shrink must not cross; a zoom of 4 is past it.
+// CONTROL (control_batch.sh, we_render --phase canvasFootprint, T37a; each restored green), in
+//       backend/daemon/we_render/scene_renderer.cpp: canvasExtent() ignoring the scale -> "FAIL: a
+//       layer covering a quarter ..."; prepare() fitting (shrinking) instead of growCanvases() -> "FAIL:
+//       prepare() leaves canvases made for more ..."; prepare()'s growth skipped -> "FAIL: prepare() for
+//       a Free-mode zoom of 2 ..."; keep() fitting to any other need -> "FAIL: keep() alone leaves ...";
+//       kGrowHeadroom 0 -> "FAIL: a zoom of 2.35 ..."; keep() counting a view asking nothing as the
+//       least -> "FAIL: a view with the scene wholly off ..."; shrink past two doublings -> "FAIL: Cover
+//       shown after a zoom of 2 ..."; `>=` a doubling -> "FAIL: ... zoom of 1.65 ..."; shrinks of more
+//       than two doublings skipped -> "FAIL: ... zoom of 4 ..."; g_TextureReductionScale 0, or the
+//       canvas slot's resolution() giving the made size -> "FAIL: ... told the layer's own size";
+//       remakeCanvases() not calling writeSets() -> "FAIL: the effect draws the same after ...".
+void canvasFootprint()
+{
+    const Files files = effectFiles("measurewide", R"({"material": "materials/effects/measurewide.json"})", "",
+                                    {{"measurewide", kMeasureWide}});
+    auto scene = live(sceneJson(bigLayer(R"({"file": "effects/measurewide/effect.json"})")), files, {}, kComposeAssets);
+    if (!scene) return;
+    SceneRenderer& renderer = *scene->renderer;
+    constexpr std::uint64_t own = 2ull * 640 * 320 * 4;
+    constexpr std::uint64_t covered = 2ull * 160 * 80 * 4;
+    const auto keepOnly = [&](const Placement& placement) {
+        renderer.place(placement);
+        const SceneRenderer::View view = renderer.viewFor(200, 100, placement);
+        renderer.keep(std::span(&view, 1));
+        return renderer.canvasBytes();
+    };
+    // As the daemon draws a screen: prepared, then kept.
+    const auto show = [&](const Placement& placement) {
+        renderer.place(placement);
+        renderer.prepare(200, 100, CanvasShortfall::Throw);
+        return keepOnly(placement);
+    };
+    const std::uint64_t unsized = renderer.canvasBytes();
+    renderer.prepare(200, 100, CanvasShortfall::Throw);
+    check(renderer.canvasBytes() == unsized, "prepare() leaves canvases made for more than its view asks as they are");
+    const std::uint64_t atCover = show(Placement{});
+    std::printf("we_render_test: canvasFootprint: canvas block %llu bytes with no target, %llu at Cover\n",
+                (unsigned long long)unsized, (unsigned long long)atCover);
+    // The block is each image's memory, which a device may pad, so sixteen times fewer pixels are not
+    // sixteen times fewer bytes.
+    check(unsized >= own && atCover >= covered && atCover <= unsized / 8,
+          "a layer covering a quarter of its own size has canvases of that size once its view is kept");
+    const Frame frame = scene->at(0);
+    // 640 and 320 over 1023, as bytes.
+    checkPixel(frame, 60, 30, {160, 80, 255, 255}, "an effect on smaller canvases is told the layer's own size");
+    checkPixel(frame, 140, 70, {160, 80, 0, 255}, "the layer's picture is laid where it was on smaller canvases");
+
+    const std::uint64_t notGrown = keepOnly(Placement{PositionMode::Free, 2.0, 0, 0});
+    check(notGrown == atCover, "keep() alone leaves the canvases as they are for a view asking more");
+    renderer.place(Placement{PositionMode::Free, 2.0, 0, 0});
+    renderer.prepare(200, 100, CanvasShortfall::Throw);
+    const std::uint64_t zoomed = renderer.canvasBytes();
+    check(zoomed >= 4 * covered && zoomed > 2 * atCover && zoomed <= unsized / 2,
+          "prepare() for a Free-mode zoom of 2 makes the canvases at least twice as large each way, before keep()");
+    check(keepOnly(Placement{PositionMode::Free, 2.0, 0, 0}) == zoomed, "keeping the zoom of 2 prepared leaves them so");
+    const std::uint64_t ahead = show(Placement{PositionMode::Free, 2.35, 0, 0});
+    check(ahead == zoomed, "a zoom of 2.35 shown after one of 2 fits the headroom the canvases grew with");
+    const std::uint64_t offTarget = show(Placement{PositionMode::Free, 1.0, 5.0, 0});
+    check(offTarget == zoomed, "a view with the scene wholly off its target leaves the canvases as they are");
+    const std::uint64_t pastHeadroom = show(Placement{});
+    check(pastHeadroom == atCover, "Cover shown after a zoom of 2 makes the canvases Cover's size again: 2 and "
+                                   "its headroom are past a doubling");
+    const std::uint64_t edge = show(Placement{PositionMode::Free, 1.65, 0, 0});
+    const std::uint64_t within = show(Placement{});
+    check(edge > atCover && within == edge,
+          "Cover shown after a zoom of 1.65 leaves the canvases made for it: with its headroom, exactly a doubling");
+    show(Placement{PositionMode::Free, 4.0, 0, 0});
+    const std::uint64_t back = show(Placement{});
+    check(back == atCover, "Cover shown after a zoom of 4 makes the canvases Cover's size again: past a doubling");
+    if (notGrown != atCover || ahead != zoomed || offTarget != zoomed || pastHeadroom != atCover || within != edge ||
+        back != atCover || zoomed < 4 * covered) {
+        std::fprintf(stderr,
+                     "  kept unprepared %llu, zoomed %llu bytes, 2.35 after it %llu, off the target %llu, Cover after "
+                     "it %llu, 1.65 %llu, Cover after it %llu, Cover after 4 %llu\n",
+                     (unsigned long long)notGrown, (unsigned long long)zoomed, (unsigned long long)ahead, (unsigned long long)offTarget,
+                     (unsigned long long)pastHeadroom, (unsigned long long)edge, (unsigned long long)within,
+                     (unsigned long long)back);
+    }
+    checkPixel(scene->again(), 60, 30, {160, 80, 255, 255}, "the effect draws the same after its canvases are made again");
+}
+
+// GOAL: a target an effect keeps stays at its layer's own size while the other canvases are made
+// smaller and larger, and its picture carries on through both: each new scene time still adds one
+// fifth of alpha.
+// WHY-THIS-SHAPE: a kept target made anew starts transparent, so the step after the change would read
+//       51 rather than 102 or 153; the other canvases' block is read to show a remake happened.
+// CONTROL (control_batch.sh, we_render --phase keptCanvasResize, T37a; each restored green), in
+//       backend/daemon/we_render/scene_renderer.cpp: canvasExtent() ignoring the scale -> "FAIL: the
+//       canvases not kept are made smaller, then larger"; kept canvases sized like the others
+//       (canvasExtent()'s kept branch and remakeCanvases()'s kept skip removed) -> "FAIL: a kept
+//       target's picture carries on ..."; construction counting one picture per kept canvas into
+//       m_keptCanvasBytes -> "FAIL: the kept target stays at its layer's own size". No resize can move
+//       that figure: it is fixed at construction, so the line guards the count, not a resize.
+void keptCanvasResize()
+{
+    auto scene = live(sceneJson(bigLayer(R"({"file": "effects/trail/effect.json"})")), trailFiles(), {}, kComposeAssets);
+    if (!scene) return;
+    SceneRenderer& renderer = *scene->renderer;
+    // As the daemon draws a screen: prepared, then kept.
+    const auto show = [&](const Placement& placement) {
+        renderer.place(placement);
+        renderer.prepare(200, 100, CanvasShortfall::Throw);
+        const SceneRenderer::View view = renderer.viewFor(200, 100, placement);
+        renderer.keep(std::span(&view, 1));
+    };
+    const auto grey = [](const Frame& f) { return int(f.at(100, 50).r); };
+    const int first = grey(scene->at(0));
+    const std::uint64_t unsized = renderer.canvasBytes();
+    show(Placement{});
+    const std::uint64_t shrunk = renderer.canvasBytes();
+    const std::uint64_t keptShrunk = renderer.keptCanvasBytes();
+    const int second = grey(scene->at(1));
+    show(Placement{PositionMode::Free, 4.0, 0, 0});
+    const std::uint64_t grown = renderer.canvasBytes();
+    const std::uint64_t keptGrown = renderer.keptCanvasBytes();
+    const int third = grey(scene->at(2));
+    std::printf("we_render_test: keptCanvasResize: block %llu, %llu, %llu; kept %llu, %llu; grey %d %d %d\n",
+                (unsigned long long)unsized, (unsigned long long)shrunk, (unsigned long long)grown,
+                (unsigned long long)keptShrunk, (unsigned long long)keptGrown, first, second, third);
+    check(shrunk < unsized && grown > shrunk, "the canvases not kept are made smaller, then larger");
+    check(keptShrunk == 2ull * 640 * 320 * 4 && keptGrown == keptShrunk, "the kept target stays at its layer's own size");
+    check(std::abs(first - 51) <= 3 && std::abs(second - 102) <= 3 && std::abs(third - 153) <= 3,
+          "a kept target's picture carries on while the other canvases change size");
+}
+
+// GOAL: prepare() has no default shortfall policy, so every caller says what a failed growth does.
+// WHY-THIS-SHAPE: a default argument is not part of the function type, so a type trait on &prepare
+//       cannot see it; a call expression in a concept can. A concept, not a bare requires-expression,
+//       since outside a template an invalid call there is a hard error rather than false.
+// CONTROL (by hand, T37a): `= CanvasShortfall::Throw` added to prepare()'s last parameter in
+//       backend/daemon/we_render/scene_renderer.h -> the build stops at this static_assert ("prepare()
+//       takes no default shortfall policy"); restored, builds.
+template <class R> concept PreparesWithoutPolicy = requires(R& r) { r.prepare(1u, 1u); };
+static_assert(!PreparesWithoutPolicy<SceneRenderer>, "prepare() takes no default shortfall policy");
+
+// GOAL: canvases made again while a frame drawn with the old ones may still be running free nothing
+//       the GPU still reads, and keep() returns with no old canvas block held.
+// WHY-THIS-SHAPE: targets.render() and reclaim() do not wait, so each prepare() growing the canvases
+//       for a zoom of 4 remakes them with the frame just submitted possibly pending; Live::again()
+//       waits after every frame and could never catch a free in use. Whether a frame is still pending
+//       is the GPU's timing, so a block held before keep() is counted and printed, not asserted (a
+//       round count catching none says the property went unexercised); after keep() none may be held,
+//       every round. The validation layer judges "in use", as in resize.
+// CONTROL: see the checks below; each patched backend/daemon/we_render/scene_renderer.cpp.
+// COVERAGE-ASSERT: every round must remake the canvases (control: prepare()'s growth skipped -> "FAIL:
+//       each prepare() for a zoom of 4 ..."), so the loop cannot go quiet without a remake to judge.
+void deferredFree()
+{
+    Gpu* g = gpu();
+    if (g == nullptr) return;
+    const Files files = effectFiles("measurewide", R"({"material": "materials/effects/measurewide.json"})", "",
+                                    {{"measurewide", kMeasureWide}});
+    auto scene = live(sceneJson(bigLayer(R"({"file": "effects/measurewide/effect.json"})")), files, {}, kComposeAssets);
+    if (!scene) return;
+    SceneRenderer& renderer = *scene->renderer;
+    const int before = g->device.validationCounter()->load();
+    const auto keepView = [&](const Placement& placement) {
+        const SceneRenderer::View view = renderer.viewFor(200, 100, placement);
+        renderer.keep(std::span(&view, 1));
+    };
+    const Placement near{PositionMode::Free, 1.0, 0, 0};
+    const Placement far{PositionMode::Free, 4.0, 0, 0};
+    const int rounds = 24;
+    int heldBeforeKeep = 0;
+    int heldAfterKeep = 0;
+    int remade = 0;
+    for (int round = 0; round < rounds; ++round) {
+        renderer.place(near);
+        renderer.prepare(200, 100, CanvasShortfall::Throw);
+        keepView(near);
+        if (renderer.holdsRetired()) ++heldAfterKeep;
+        const std::uint64_t small = renderer.canvasBytes();
+        // Several frames queued, so the last is more often still pending at the remake.
+        for (int frame = 0; frame < 3; ++frame) {
+            g->targets.render(renderer, *scene->target);
+            g->targets.reclaim(*scene->target);
+        }
+        renderer.place(far);
+        renderer.prepare(200, 100, CanvasShortfall::Throw);
+        if (renderer.canvasBytes() > small) ++remade;
+        if (renderer.holdsRetired()) ++heldBeforeKeep;
+        g->targets.render(renderer, *scene->target);
+        g->targets.reclaim(*scene->target);
+        keepView(far);
+        if (renderer.holdsRetired()) ++heldAfterKeep;
+    }
+    g->device.waitForSubmissions();
+    std::printf("we_render_test: deferredFree: %d of %d growths remade the canvases, %d with a frame still pending\n",
+                remade, rounds, heldBeforeKeep);
+    check(remade == rounds, "each prepare() for a zoom of 4 after keeping a zoom of 1 makes the canvases again");
+    // CONTROL (control_batch.sh, we_render --phase deferredFree, T37a, restored green):
+    //       backend/daemon/we_render/scene_renderer.cpp keep(): both dropRetired() calls removed, and
+    //       freeRetired() freeing nothing -> "FAIL: keep() returns with no old canvas block held".
+    //       keep()'s dropRetired() calls removed alone were NOT red: on NVIDIA the frames had finished,
+    //       so remakeCanvases()'s own freeRetired() freed the blocks before keep() returned.
+    check(heldAfterKeep == 0, "keep() returns with no old canvas block held");
+    // Not gated on heldBeforeKeep: a remake that frees at once never holds a block, so that count is
+    // itself what the break below zeroes.
+    if (heldBeforeKeep == 0) {
+        std::printf("we_render_test: deferredFree: no growth found a frame still pending; keep()'s shrinks may still remake under one\n");
+    }
+    if (g->device.validationLayerActive()) {
+        // CONTROL (control_batch.sh, we_render --phase deferredFree, T37a, restored green):
+        //       backend/daemon/we_render/scene_renderer.cpp remakeCanvases(): pending frames no longer
+        //       recorded in Retired::readBy, so freeRetired() frees the old block at once
+        //       -> "FAIL: canvases made again with a frame in flight free nothing it reads".
+        check(g->device.validationCounter()->load() == before, "canvases made again with a frame in flight free nothing it reads");
+    } else {
+        std::printf("we_render_test: deferredFree: no validation layer, so freeing in use is not graded\n");
+    }
+}
+
+// GOAL (P4.286): a scene first built wholly off its screen has its effect canvases made at the least
+//       scale, no larger than a build in view makes them, and the first prepare() with the scene moved
+//       into view grows them to at least what a build in view makes.
+// WHY-THIS-SHAPE: two screen sizes, because the least canvas side (64 pixels) hides the growth on a
+//       small one. On the in-process manager test's 64 x 24 screen the layer asks 0.08 of its own size
+//       each way, under the floor of 64 / 320 = 0.2, so built off screen, built in view and moved into
+//       view all make 128 x 64 canvases and the move creates no image. On 200 x 100 it asks 0.25
+//       (160 x 80), past the floor, so the off-screen build is smaller and the move grows it.
+// CONTROL: not yet run -- test-author.
+void offScreenFirst()
+{
+    const Files files = effectFiles("measurewide", R"({"material": "materials/effects/measurewide.json"})", "",
+                                    {{"measurewide", kMeasureWide}});
+    const Placement off{PositionMode::Free, 1.0, 8.0, 0};
+    const Placement in{PositionMode::Free, 1.0, 0, 0};
+    // The canvas block as built for a first target of w x h laid out as `first`, then after prepare()
+    // with the scene in view on it.
+    const auto measure = [&](std::uint32_t w, std::uint32_t h, const Placement& first) -> std::optional<std::array<std::uint64_t, 2>> {
+        auto scene = live(sceneJson(bigLayer(R"({"file": "effects/measurewide/effect.json"})")), files, {}, kComposeAssets,
+                          SceneRenderer::FirstTarget{w, h, first, {{w, h}}});
+        if (!scene) return std::nullopt;
+        const std::uint64_t built = scene->renderer->canvasBytes();
+        scene->renderer->place(in);
+        scene->renderer->prepare(w, h, CanvasShortfall::Throw);
+        return std::array{built, scene->renderer->canvasBytes()};
+    };
+    const auto smallOff = measure(64, 24, off);
+    const auto smallIn = measure(64, 24, in);
+    const auto largeOff = measure(200, 100, off);
+    const auto largeIn = measure(200, 100, in);
+    if (!smallOff || !smallIn || !largeOff || !largeIn) return;
+    std::printf("we_render_test: offScreenFirst: canvas block built then in view, bytes: 64 x 24 off %llu %llu, in "
+                "%llu %llu; 200 x 100 off %llu %llu, in %llu %llu\n",
+                (unsigned long long)(*smallOff)[0], (unsigned long long)(*smallOff)[1], (unsigned long long)(*smallIn)[0],
+                (unsigned long long)(*smallIn)[1], (unsigned long long)(*largeOff)[0], (unsigned long long)(*largeOff)[1],
+                (unsigned long long)(*largeIn)[0], (unsigned long long)(*largeIn)[1]);
+    constexpr std::uint64_t least = 2ull * 128 * 64 * 4;
+    constexpr std::uint64_t covered = 2ull * 160 * 80 * 4;
+    check((*smallOff)[0] == (*smallIn)[0] && (*smallOff)[1] == (*smallOff)[0] && (*smallIn)[1] == (*smallIn)[0],
+          "on a 64 x 24 screen the least canvas side covers what the layer asks: built off it, in view and moved "
+          "into view alike");
+    check((*largeOff)[0] == (*smallOff)[0] && (*largeOff)[0] >= least && (*largeOff)[0] < covered,
+          "a scene built wholly off its 200 x 100 screen has its canvases made at the least scale");
+    check((*largeIn)[0] >= covered && (*largeOff)[1] >= (*largeIn)[0],
+          "the first prepare() with the scene moved into view grows its canvases to what a build in view makes");
 }
 
 // GOAL (P4.263): an effect whose conditions test a switch that one of its passes' programs holds at
@@ -4225,7 +4533,9 @@ void previewComparison()
         const auto rw = std::uint32_t(std::max(16L, std::lround(seen.width * shrink)));
         const auto rh = std::uint32_t(std::max(16L, std::lround(seen.height * shrink)));
         try {
-            SceneRenderer renderer(g->device, *real.scene, *real.files, *g->compiler, real.settings);
+            // As the daemon builds it, so the effects run on canvases of the size they cover here.
+            SceneRenderer renderer(g->device, *real.scene, *real.files, *g->compiler, real.settings,
+                                   SceneRenderer::FirstTarget{rw, rh, Placement{}});
             row.partly = partlySupported(renderer.notDrawn());
             const bool moves = renderer.nextChange().has_value();
             for (const double seconds : kPreviewTimes) {
@@ -4370,6 +4680,7 @@ int main(int argc, char** argv)
         {"liveSettings", liveSettings}, {"recordOnce", recordOnce},     {"ignoredLog", ignoredLog},
         {"scrollShader", scrollShader}, {"effectPasses", effectPasses}, {"effectSettings", effectSettings},
         {"effectFailure", effectFailure}, {"effectCanvases", effectCanvases}, {"keptCanvas", keptCanvas},
+        {"canvasFootprint", canvasFootprint}, {"keptCanvasResize", keptCanvasResize}, {"deferredFree", deferredFree}, {"offScreenFirst", offScreenFirst},
         {"effectConditions", effectConditions}};
     const std::vector<Phase> cpuPhases = {{"budget", budget},           {"blocks", blocks},           {"values", values},
                                           {"planner", planner},         {"halving", halving},         {"blockDecode", blockDecode},

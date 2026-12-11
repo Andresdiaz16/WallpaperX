@@ -182,6 +182,9 @@ enum class Role : std::uint8_t {
     FrameTranslation,
     Resolution,
     TexelSize,
+    // INFERRED from the stock blend and skew shaders: how far the resolutions they are given are
+    // reduced. Always 1, as every resolution given is in the layer's own units.
+    ReductionScale,
     Screen,
     Pointer,
     Time,
@@ -223,6 +226,7 @@ Role roleOf(std::string_view name)
     if (name == "g_Texture0Translation") return Role::FrameTranslation;
     if (resolutionSlot(name)) return Role::Resolution;
     if (name == "g_TexelSize") return Role::TexelSize;
+    if (name == "g_TextureReductionScale") return Role::ReductionScale;
     if (name == "g_Screen") return Role::Screen;
     if (name == "g_PointerPosition" || name == "g_ParallaxPosition") return Role::Pointer;
     if (name == "g_Time") return Role::Time;
@@ -323,6 +327,102 @@ VkImageCreateInfo canvasImageInfo()
     info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     return info;
+}
+
+// View::canvasScale's units: a step is a sixteenth of a doubling (4.4%), rounded up so a canvas is never
+// short of what it covers. Coarse enough that a zoom dragged in Free mode remakes the canvases now and
+// then, not on every move.
+constexpr int kScaleSteps = 16;
+constexpr std::int16_t kLeastScale = -16 * kScaleSteps;
+// Past any layer's own size: what canvases are made at without a target to size them by.
+constexpr std::int16_t kMostScale = 16 * kScaleSteps;
+// Steps canvases grow past what the views need (19%), so a zoom dragged in remakes them every fifth
+// step rather than every one. A layer's own size and the budget's room still bound them (canvasSizes()).
+constexpr int kGrowHeadroom = 4;
+// A canvas's shorter side is made no shorter than this, unless the layer's own is.
+constexpr double kLeastCanvasSide = 64;
+
+std::int16_t scaleStep(double pixelsPerUnit)
+{
+    if (!(pixelsPerUnit > 0)) return kLeastScale;
+    const double step = std::ceil(kScaleSteps * std::log2(pixelsPerUnit) - 1e-6);
+    return std::int16_t(std::clamp(step, double(kLeastScale), double(kMostScale)));
+}
+
+double pixelsPerUnit(std::int16_t step) { return std::exp2(double(step) / kScaleSteps); }
+
+// View::canvasScale for the scene canvas placed as `region` says.
+std::array<std::int16_t, 2> canvasScaleOf(const Region& region)
+{
+    return {scaleStep((region.target.x1 - region.target.x0) / (region.exact.x1 - region.exact.x0)),
+            scaleStep((region.target.y1 - region.target.y0) / (region.exact.y1 - region.exact.y0))};
+}
+
+std::array<std::int16_t, 2> largerScale(std::array<std::int16_t, 2> a, std::array<std::int16_t, 2> b)
+{
+    return {std::max(a[0], b[0]), std::max(a[1], b[1])};
+}
+
+// Why a scene cannot be drawn laid out as `placement`; nothing when it can.
+const char* placementRefusal(const Placement& placement)
+{
+    if (placement.mode == PositionMode::Tile) return "SceneRenderer: a scene cannot be tiled";
+    if (!placementAllowed(placement)) return "SceneRenderer: a zoom or offset outside what Free mode allows";
+    return nullptr;
+}
+
+// Where one unit along a layer's x axis (0, 1) and y axis (2, 3) lands on the scene canvas.
+using Axes = std::array<double, 4>;
+
+// Canvas pixels per layer unit for a w x h layer whose units land as `axes` say (nothing: they may
+// move, so at its own size), on targets with `x` and `y` pixels per scene unit across and down. One
+// figure for both sides, so a canvas pixel stays square; never above 1.
+double layerScale(const std::optional<Axes>& axes, double x, double y, std::uint32_t w, std::uint32_t h)
+{
+    if (!axes) return 1;
+    const Axes& a = *axes;
+    const double along = std::max(std::hypot(x * a[0], y * a[1]), std::hypot(x * a[2], y * a[3]));
+    const double least = std::min(1.0, kLeastCanvasSide / std::min(w, h));
+    return along >= least ? std::min(along, 1.0) : least;
+}
+
+std::uint32_t scaledSide(std::uint32_t side, double scale)
+{
+    return std::uint32_t(std::clamp(std::lround(side * scale), 1l, long(side)));
+}
+
+// A canvas of a layer drawn at `scale`, of `width` x `height` in the layer's units. A kept one stays at
+// that size: its picture builds up over frames, and resampling it at each change of size would blur it.
+std::array<std::uint32_t, 2> canvasExtent(std::uint32_t width, std::uint32_t height, bool kept, double scale)
+{
+    if (kept) return {width, height};
+    return {scaledSide(width, scale), scaledSide(height, scale)};
+}
+
+// A layer's canvases' memory as the budget counts it, at four bytes a pixel. `each(add)` calls
+// add(width, height, kept, effect) for each. Shared: the two pictures and the most any one effect's
+// own take besides, which every layer's take in turn; kept: two pictures for each kept one.
+struct CanvasBytes {
+    std::uint64_t shared = 0;
+    std::uint64_t kept = 0;
+};
+template <class Each> CanvasBytes canvasBytesOf(Each&& each)
+{
+    CanvasBytes out;
+    std::uint64_t pictures = 0;
+    std::map<std::size_t, std::uint64_t> byEffect;
+    each([&](std::uint32_t width, std::uint32_t height, bool kept, std::optional<std::size_t> effect) {
+        const std::uint64_t bytes = std::uint64_t(width) * height * 4;
+        if (kept) {
+            out.kept += 2 * bytes;
+        } else {
+            (effect ? byEffect[*effect] : pictures) += bytes;
+        }
+    });
+    std::uint64_t most = 0;
+    for (const auto& [effect, bytes] : byEffect) most = std::max(most, bytes);
+    out.shared = pictures + most;
+    return out;
 }
 
 // Whether `slot` is the user's own picture or album art.
@@ -589,6 +689,10 @@ struct SceneRenderer::CanvasImage {
 
 // A picture effects draw into, of a layer's size or a share of it.
 struct SceneRenderer::Canvas {
+    // In the layer's own units: the size its readers' shaders are told it has.
+    std::uint32_t nominalWidth = 0;
+    std::uint32_t nominalHeight = 0;
+    // As made: that scaled to what the layer covers on the views' targets (canvasSizes()).
     std::uint32_t width = 0;
     std::uint32_t height = 0;
     // An effect keeps its picture from frame to frame: it has two of its own, `pictures`, one the
@@ -596,6 +700,8 @@ struct SceneRenderer::Canvas {
     // Otherwise it is `shared`, in m_canvasMemory at `offset`, where
     // other layers' canvases lie too, so its picture lasts only while its layer is being drawn.
     bool kept = false;
+    // The effect whose own it is, among its layer's; nothing for the layer's two pictures.
+    std::optional<std::size_t> effect;
     VkDeviceSize offset = 0;
     CanvasImage shared;
     std::array<AllocatedImage, 2> owned;
@@ -640,6 +746,8 @@ struct SceneRenderer::EffectLayer {
         std::uint8_t drawnInto(double seconds) const { return steppedTo == seconds ? newest : 1 - newest; }
     };
     std::size_t node = 0;
+    // Where its units land on the scene canvas; nothing when a scale may change that.
+    std::optional<Axes> axes;
     // Ranges of m_draws: its draws without effects, its picture's, and the one laying the result in.
     std::size_t plainBegin = 0, plainEnd = 0, pictureBegin = 0, pictureEnd = 0, compose = 0;
     // The two canvases its picture moves between, and the range of m_canvases that is its own.
@@ -667,11 +775,21 @@ struct SceneRenderer::Framing {
     std::uint32_t nextSlot() const { return (slot + 1) % kUniformSlots; }
 };
 
+// Freed once every batch in `readBy` has completed: the frames still in flight that drew with it.
+struct SceneRenderer::Retired {
+    std::vector<CanvasImage> images;
+    AllocatedMemory memory;
+    VkDeviceSize bytes = 0;
+    std::vector<VkDescriptorPool> pools;
+    std::vector<Device::SubmitTicket> readBy;
+};
+
 // The constructor's work: what to draw, read, compiled, budgeted and uploaded.
 class SceneRenderer::Builder {
 public:
-    Builder(SceneRenderer& r, const Scene& scene, const SceneFiles& files, const ShaderCompiler& compiler)
-        : r(r), m_scene(scene), m_files(files), m_compiler(compiler)
+    Builder(SceneRenderer& r, const Scene& scene, const SceneFiles& files, const ShaderCompiler& compiler,
+            const std::optional<FirstTarget>& first)
+        : r(r), m_scene(scene), m_files(files), m_compiler(compiler), m_first(first)
     {
         VkPhysicalDeviceProperties properties{};
         vkGetPhysicalDeviceProperties(r.m_device.physicalDevice(), &properties);
@@ -682,10 +800,12 @@ public:
     {
         resolveObjects();
         canvas();
+        firstScale();
         for (const SceneObject& object : m_scene.objects) layer(object);
         const BudgetPlan plan = budget();
         flatten();
         upload(plan);
+        r.m_canvasRoom = kSceneTextureBudgetBytes - std::min(r.m_textureMemory.held, kSceneTextureBudgetBytes);
         createCanvases();
         geometry();
         report();
@@ -741,7 +861,8 @@ private:
             return part == Draw::Part::Compose ? Quad::Whole : Quad::Picture;
         }
     };
-    // A canvas of a layer's: one of its two pictures, or one of an effect's own targets.
+    // A canvas of a layer's: one of its two pictures, or one of an effect's own targets. In the
+    // layer's own units.
     struct CanvasPlan {
         std::uint32_t width = 1;
         std::uint32_t height = 1;
@@ -749,8 +870,6 @@ private:
         // The effect it serves, whose canvases not kept share memory with the other effects' of the
         // layer, each effect's being free once it has run; nothing for the layer's two pictures.
         std::optional<std::size_t> effect;
-
-        std::uint64_t bytes() const { return std::uint64_t(width) * height * 4; }
     };
     struct AppliedPlan {
         const EffectInstance* instance = nullptr;
@@ -771,6 +890,9 @@ private:
         std::vector<AppliedPlan> effects;
         // The layer's two pictures first.
         std::vector<CanvasPlan> canvases;
+        std::optional<Axes> axes;
+        // Canvas pixels per layer unit on the screens the budget plans for.
+        double scale = 1;
 
         // Whether what draws whenever an effect is shown reads the frame: its picture or the laying-in.
         bool ownReadsFrame() const
@@ -778,26 +900,18 @@ private:
             if (compose && compose->readsFrame()) return true;
             return std::ranges::any_of(picture, [](const Pending& p) { return p.readsFrame(); });
         }
-        // Its canvases' memory: the two pictures, the most any one effect's need besides; and those kept,
-        // each two pictures.
-        std::uint64_t sharedBytes() const
+        // Its canvases' memory, as made for the screens the budget plans for.
+        CanvasBytes bytes() const
         {
-            std::uint64_t pictures = 0;
-            std::map<std::size_t, std::uint64_t> byEffect;
-            for (const CanvasPlan& c : canvases) {
-                if (c.kept) continue;
-                (c.effect ? byEffect[*c.effect] : pictures) += c.bytes();
-            }
-            std::uint64_t most = 0;
-            for (const auto& [effect, bytes] : byEffect) most = std::max(most, bytes);
-            return pictures + most;
+            return canvasBytesOf([&](const auto& add) {
+                for (const CanvasPlan& c : canvases) {
+                    const auto [width, height] = canvasExtent(c.width, c.height, c.kept, scale);
+                    add(width, height, c.kept, c.effect);
+                }
+            });
         }
-        std::uint64_t keptBytes() const
-        {
-            std::uint64_t out = 0;
-            for (const CanvasPlan& c : canvases) out += c.kept ? 2 * c.bytes() : 0;
-            return out;
-        }
+        std::uint64_t sharedBytes() const { return bytes().shared; }
+        std::uint64_t keptBytes() const { return bytes().kept; }
         template <class Fn> void eachPending(Fn&& fn) const
         {
             for (const Pending& p : plain) fn(p);
@@ -925,6 +1039,66 @@ private:
             }
         }
         if (m_scene.clearEnabled) r.m_clearColor.emplace(m_scene.clearColor, r.m_settings);
+    }
+
+    // The scale the canvases are made for, the first target's, and the one they are budgeted for, the
+    // largest of it and the screens'. Past every layer's own size without a target or screen of any
+    // size. Where the scene lies wholly off every one, so nothing is drawn, they are made at the least
+    // and budgeted for the largest it would need moved into view at its zoom.
+    void firstScale()
+    {
+        m_budgetScale = {kMostScale, kMostScale};
+        r.m_canvasScale = m_budgetScale;
+        if (!m_first || placementRefusal(m_first->placement)) return;
+        using Scale = std::array<std::int16_t, 2>;
+        Placement centred = m_first->placement;
+        centred.x = 0;
+        centred.y = 0;
+        const auto scaleOn = [&](const Placement& placement, std::uint32_t width, std::uint32_t height) -> std::optional<Scale> {
+            if (width == 0 || height == 0) return std::nullopt;
+            const auto region = placedRegion(placement, r.m_canvasWidth, r.m_canvasHeight, width, height);
+            if (!region) return std::nullopt;
+            return canvasScaleOf(*region);
+        };
+        const auto widen = [](std::optional<Scale>& into, const std::optional<Scale>& scale) {
+            if (scale) into = into ? largerScale(*into, *scale) : *scale;
+        };
+        const std::optional<Scale> made = scaleOn(m_first->placement, m_first->width, m_first->height);
+        std::optional<Scale> planned = made;
+        std::optional<Scale> inView = scaleOn(centred, m_first->width, m_first->height);
+        for (const auto& [width, height] : m_first->screens) {
+            widen(planned, scaleOn(m_first->placement, width, height));
+            widen(inView, scaleOn(centred, width, height));
+        }
+        if (!planned && inView) {
+            m_budgetScale = *inView;
+            r.m_canvasScale = {kLeastScale, kLeastScale};
+            return;
+        }
+        if (!planned) return;
+        m_budgetScale = *planned;
+        r.m_canvasScale = made.value_or(*planned);
+    }
+
+    // Where one unit of the object's layer lands on the scene canvas, through its own and its
+    // ancestors' scales and angles; nothing when a setting or the time can change a scale. Angles
+    // that may change are taken at whatever turn lengthens an axis most, which no turn makes longer
+    // than the largest of the scales.
+    std::optional<Axes> axesOf(const SceneObject& object) const
+    {
+        Mat4 world = identity();
+        double longest = 1;
+        bool turning = false;
+        for (const SceneObject* at = &object; at != nullptr; at = at->parent ? m_byId.at(*at->parent) : nullptr) {
+            if (!fixed(at->scale)) return std::nullopt;
+            const Vec3& s = at->scale.value;
+            const Vec3& a = at->angles.value;
+            longest *= std::max({std::abs(s[0]), std::abs(s[1]), std::abs(s[2])});
+            turning = turning || !fixed(at->angles);
+            world = rotationMatrix(2, a[2]) * rotationMatrix(1, a[1]) * rotationMatrix(0, a[0]) * scalingMatrix(s[0], s[1], s[2]) * world;
+        }
+        if (turning) return Axes{longest, 0, 0, longest};
+        return Axes{world[0], world[1], world[4], world[5]};
     }
 
     // The layer's own size, its model's, or that of the picture its first pass draws in slot 0.
@@ -1089,6 +1263,9 @@ private:
         const Corners rect = rectOf(image, fullScreen);
         const auto [width, height] = canvasSize(rect);
         plan.canvases = {{width, height, false, std::nullopt}, {width, height, false, std::nullopt}};
+        // A full-screen layer's rectangle is the scene canvas, placed as it is.
+        plan.axes = fullScreen ? std::optional(Axes{1, 0, 0, 1}) : axesOf(object);
+        plan.scale = layerScale(plan.axes, pixelsPerUnit(m_budgetScale[0]), pixelsPerUnit(m_budgetScale[1]), width, height);
         for (const EffectInstance& instance : image.effects) {
             auto applied = effect(plan, image, instance, {width, height}, fullScreen);
             if (!applied) {
@@ -1608,15 +1785,18 @@ private:
             r.m_items.push_back({Item::Kind::EffectLayer, layer});
             EffectLayer out;
             out.node = node(*plan.object);
+            out.axes = plan.axes;
             out.readsFrame = plan.ownReadsFrame();
             out.pictures = {base, base + 1};
             out.canvasBegin = base;
             out.canvasEnd = base + plan.canvases.size();
             for (const CanvasPlan& canvas : plan.canvases) {
-                r.m_canvases.push_back(Canvas{canvas.width, canvas.height, canvas.kept});
-                m_canvasEffect.push_back(canvas.effect);
+                Canvas& made = r.m_canvases.emplace_back();
+                made.nominalWidth = canvas.width;
+                made.nominalHeight = canvas.height;
+                made.kept = canvas.kept;
+                made.effect = canvas.effect;
             }
-            r.m_keptCanvasBytes += plan.keptBytes();
             const auto tagged = [&](Pending pending) { return add(std::move(pending), base, layer); };
             out.plainBegin = m_flat.size();
             for (Pending& pending : plan.plain) tagged(std::move(pending));
@@ -1749,56 +1929,22 @@ private:
         held.views.push_back(createView(held.images[0].image, vkFormat(TextureFormat::Rgba8), 1));
     }
 
-    // Each canvas's image. A kept one's two pictures have memory of their own, cleared here and ready
-    // to sample from then on. Every other lies in one block: a layer's two pictures at its start, and
-    // each of its effects' own canvases after them, at the same offsets as its other effects', which
-    // have run by then; every layer starting at the block's start again. So the block is as large as
-    // the layer that needs most, and every layer draws over what the one before left (from
-    // VK_IMAGE_LAYOUT_UNDEFINED, which record() keeps to).
+    // At the first target's sizes. A kept canvas's two pictures have memory of their own, made once and
+    // cleared here, ready to sample from then on.
     void createCanvases()
     {
         r.m_canvasWritten.assign(r.m_canvases.size(), 0);
         if (r.m_canvases.empty()) return;
-        const VkDevice vk = r.m_device.device();
+        const auto sizes = r.canvasSizes(r.m_canvasScale);
+        for (std::size_t i = 0; i < sizes.size(); ++i) {
+            r.m_canvases[i].width = sizes[i][0];
+            r.m_canvases[i].height = sizes[i][1];
+        }
+        r.m_canvasBytes = r.makeSharedCanvases(r.m_canvases, r.m_canvasMemory);
         VkImageCreateInfo info = canvasImageInfo();
-        VkMemoryRequirements block{0, 1, ~0u};
-        const auto align = [](VkDeviceSize at, VkDeviceSize alignment) { return (at + alignment - 1) / alignment * alignment; };
-        for (const EffectLayer& layer : r.m_effectLayers) {
-            VkDeviceSize pictures = 0;
-            std::map<std::size_t, VkDeviceSize> effectEnds;
-            // The layer's pictures before its effects' own, which start where the pictures end.
-            for (const bool ofEffect : {false, true}) {
-                for (std::size_t i = layer.canvasBegin; i < layer.canvasEnd; ++i) {
-                    if (m_canvasEffect[i].has_value() != ofEffect) continue;
-                    Canvas& canvas = r.m_canvases[i];
-                    if (canvas.kept) continue;
-                    info.extent = {canvas.width, canvas.height, 1};
-                    if (const VkResult result = vkCreateImage(vk, &info, nullptr, &canvas.shared.image); result != VK_SUCCESS) {
-                        throwVkFailure("SceneRenderer: vkCreateImage (effect canvas)", result);
-                    }
-                    VkMemoryRequirements need{};
-                    vkGetImageMemoryRequirements(vk, canvas.shared.image, &need);
-                    block.alignment = std::max(block.alignment, need.alignment);
-                    block.memoryTypeBits &= need.memoryTypeBits;
-                    VkDeviceSize& end = ofEffect ? effectEnds.try_emplace(*m_canvasEffect[i], pictures).first->second : pictures;
-                    canvas.offset = align(end, need.alignment);
-                    end = canvas.offset + need.size;
-                    block.size = std::max(block.size, end);
-                }
-            }
-        }
-        if (block.size > 0) {
-            if (block.memoryTypeBits == 0) throw std::runtime_error("SceneRenderer: no memory type holds every effect canvas");
-            r.m_canvasMemory = r.m_device.memory().allocateMemory(block, "scene-effect-canvases");
-            r.m_canvasBytes = block.size;
-        }
         std::vector<VkImage> kept;
         for (Canvas& canvas : r.m_canvases) {
-            if (!canvas.kept) {
-                r.m_device.memory().bindImage(r.m_canvasMemory, canvas.shared.image, canvas.offset);
-                r.finishCanvas(canvas.shared, canvas.width, canvas.height);
-                continue;
-            }
+            if (!canvas.kept) continue;
             info.extent = {canvas.width, canvas.height, 1};
             for (std::size_t p = 0; p < 2; ++p) {
                 canvas.owned[p] = r.m_device.memory().createImage(info, "scene-effect-canvas-kept");
@@ -1806,6 +1952,7 @@ private:
                 r.finishCanvas(canvas.pictures[p], canvas.width, canvas.height);
                 kept.push_back(canvas.owned[p].image);
             }
+            r.m_keptCanvasBytes += 2 * std::uint64_t(canvas.width) * canvas.height * 4;
         }
         if (kept.empty()) return;
         r.m_device.immediateSubmit([&](VkCommandBuffer cmd) {
@@ -2073,12 +2220,13 @@ private:
     std::uint64_t m_budgetedCanvases = 0;
     // In drawing order, each the draw of m_draws at its index.
     std::vector<Pending> m_flat;
-    // Per canvas of m_canvases: the effect whose own it is, nothing for its layer's pictures.
-    std::vector<std::optional<std::size_t>> m_canvasEffect;
+    std::optional<FirstTarget> m_first;
+    // View::canvasScale's units: what the budget counts the canvases at (firstScale()).
+    std::array<std::int16_t, 2> m_budgetScale{};
 };
 
 SceneRenderer::SceneRenderer(Device& device, const Scene& scene, const SceneFiles& files, const ShaderCompiler& compiler,
-                             std::span<const Setting> settings)
+                             std::span<const Setting> settings, std::optional<FirstTarget> first)
     : m_device(device), m_notDrawn(we::notDrawn(scene)), m_settings(settings)
 {
     m_device.assertGpuThread("SceneRenderer::SceneRenderer");
@@ -2087,7 +2235,7 @@ SceneRenderer::SceneRenderer(Device& device, const Scene& scene, const SceneFile
     m_uniformAlignment = std::max<VkDeviceSize>(properties.limits.minUniformBufferOffsetAlignment, 16);
     try {
         createLayouts();
-        Builder(*this, scene, files, compiler).build();
+        Builder(*this, scene, files, compiler, first).build();
     } catch (...) {
         // Only uploads were submitted, and each was waited for.
         if (m_device.safeToFree("a scene's textures, pipelines and layouts, built part way")) releaseObjects();
@@ -2105,6 +2253,8 @@ void SceneRenderer::releaseObjects() noexcept
     const VkDevice vk = m_device.device();
     for (auto& framing : m_framings) releaseFraming(*framing);
     m_framings.clear();
+    for (Retired& retired : m_retired) releaseRetired(retired);
+    m_retired.clear();
     for (auto& texture : m_textures) {
         for (VkImageView view : texture->views) {
             if (view) vkDestroyImageView(vk, view, nullptr);
@@ -2120,7 +2270,8 @@ void SceneRenderer::releaseObjects() noexcept
     m_items.clear();
     m_effectLayers.clear();
     m_nodes.clear();
-    releaseCanvases();
+    releaseCanvases(m_canvases, m_canvasMemory);
+    m_canvases.clear();
     m_device.memory().destroyBuffer(m_vertices);
     for (VkRenderPass& pass : m_renderPasses) {
         if (pass) vkDestroyRenderPass(vk, pass, nullptr);
@@ -2166,18 +2317,276 @@ void SceneRenderer::releaseCanvas(CanvasImage& canvas) noexcept
     canvas.view = VK_NULL_HANDLE;
 }
 
-void SceneRenderer::releaseCanvases() noexcept
+void SceneRenderer::releaseShared(CanvasImage& canvas) noexcept
 {
-    for (Canvas& canvas : m_canvases) {
-        releaseCanvas(canvas.shared);
-        if (canvas.shared.image) vkDestroyImage(m_device.device(), canvas.shared.image, nullptr);
+    releaseCanvas(canvas);
+    if (canvas.image) vkDestroyImage(m_device.device(), canvas.image, nullptr);
+    canvas.image = VK_NULL_HANDLE;
+}
+
+// Their images, views and framebuffers, and the block; what the canvases are stays.
+void SceneRenderer::releaseCanvases(std::vector<Canvas>& canvases, AllocatedMemory& memory) noexcept
+{
+    for (Canvas& canvas : canvases) {
+        releaseShared(canvas.shared);
         for (std::size_t p = 0; p < 2; ++p) {
             releaseCanvas(canvas.pictures[p]);
+            canvas.pictures[p].image = VK_NULL_HANDLE;
             m_device.memory().destroyImage(canvas.owned[p]);
         }
     }
-    m_canvases.clear();
-    m_device.memory().freeMemory(m_canvasMemory);
+    m_device.memory().freeMemory(memory);
+}
+
+void SceneRenderer::releaseRetired(Retired& retired) noexcept
+{
+    for (CanvasImage& image : retired.images) releaseShared(image);
+    retired.images.clear();
+    m_device.memory().freeMemory(retired.memory);
+    retired.bytes = 0;
+    for (VkDescriptorPool pool : retired.pools) vkDestroyDescriptorPool(m_device.device(), pool, nullptr);
+    retired.pools.clear();
+}
+
+void SceneRenderer::freeRetired() noexcept
+{
+    std::erase_if(m_retired, [&](Retired& retired) {
+        if (!std::ranges::all_of(retired.readBy, [&](Device::SubmitTicket use) { return m_device.hasCompleted(use); })) {
+            return false;
+        }
+        releaseRetired(retired);
+        return true;
+    });
+}
+
+void SceneRenderer::dropRetired()
+{
+    for (const Retired& retired : m_retired) {
+        for (const Device::SubmitTicket use : retired.readBy) {
+            if (!m_device.hasCompleted(use)) m_device.wait(use);
+        }
+    }
+    freeRetired();
+}
+
+std::uint64_t SceneRenderer::canvasRoomLeft() const
+{
+    std::uint64_t held = 0;
+    for (const Retired& retired : m_retired) held += retired.bytes;
+    return m_canvasRoom - std::min(held, m_canvasRoom);
+}
+
+bool SceneRenderer::keepsCanvases() const { return std::ranges::any_of(m_canvases, &Canvas::kept); }
+
+std::vector<std::array<std::uint32_t, 2>> SceneRenderer::canvasSizes(std::array<std::int16_t, 2>& scale) const
+{
+    const std::uint64_t room = canvasRoomLeft();
+    std::vector<std::array<std::uint32_t, 2>> sizes(m_canvases.size());
+    for (;;) {
+        const double x = pixelsPerUnit(scale[0]);
+        const double y = pixelsPerUnit(scale[1]);
+        CanvasBytes bytes;
+        for (const EffectLayer& layer : m_effectLayers) {
+            const Canvas& picture = m_canvases[layer.pictures[0]];
+            const double s = layerScale(layer.axes, x, y, picture.nominalWidth, picture.nominalHeight);
+            const CanvasBytes own = canvasBytesOf([&](const auto& add) {
+                for (std::size_t i = layer.canvasBegin; i < layer.canvasEnd; ++i) {
+                    const Canvas& canvas = m_canvases[i];
+                    sizes[i] = canvasExtent(canvas.nominalWidth, canvas.nominalHeight, canvas.kept, s);
+                    add(sizes[i][0], sizes[i][1], canvas.kept, canvas.effect);
+                }
+            });
+            bytes.shared = std::max(bytes.shared, own.shared);
+            bytes.kept += own.kept;
+        }
+        // Smaller steps never take more, and the scale the budget planned for fits beside the textures.
+        if (bytes.shared + bytes.kept <= room || (scale[0] == kLeastScale && scale[1] == kLeastScale)) return sizes;
+        scale = {std::int16_t(std::max<int>(scale[0] - 1, kLeastScale)), std::int16_t(std::max<int>(scale[1] - 1, kLeastScale))};
+    }
+}
+
+void SceneRenderer::fitCanvases(std::array<std::int16_t, 2> wanted, std::array<std::int16_t, 2> least)
+{
+    if (m_canvases.empty() || wanted == m_canvasScale) return;
+    const auto sizes = canvasSizes(wanted);
+    if (wanted[0] < least[0] || wanted[1] < least[1]) return;
+    const bool same = std::ranges::equal(sizes, m_canvases, [](const std::array<std::uint32_t, 2>& size, const Canvas& canvas) {
+        return size[0] == canvas.width && size[1] == canvas.height;
+    });
+    if (!same) remakeCanvases(sizes);
+    m_canvasScale = wanted;
+    m_shortfallLogged = false;
+}
+
+void SceneRenderer::growCanvases(std::array<std::int16_t, 2> need, CanvasShortfall shortfall)
+{
+    const std::array<std::int16_t, 2> made = m_canvasScale;
+    if (need[0] <= made[0] && need[1] <= made[1]) return;
+    const std::uint64_t room = canvasRoomLeft();
+    // Nothing that could let it through has changed: not tried again on every frame.
+    if (shortfall == CanvasShortfall::DrawSmaller && m_shortfall && m_shortfall->need == need && room <= m_shortfall->room) {
+        return;
+    }
+    const auto ahead = [](std::int16_t step) { return std::int16_t(std::min(step + kGrowHeadroom, int(kMostScale))); };
+    const auto fellShort = [&](const char* why) {
+        if (shortfall == CanvasShortfall::Throw) throw;
+        m_shortfall = Shortfall{need, room};
+        if (!m_shortfallLogged) {
+            std::fprintf(stderr,
+                         "SceneRenderer: no memory to make the effects' canvases as large as the screen asks; drawn with "
+                         "them as they are for now: %s\n",
+                         why);
+        }
+        m_shortfallLogged = true;
+    };
+    try {
+        fitCanvases(largerScale(made, {ahead(need[0]), ahead(need[1])}), made);
+    } catch (const ResourceExhausted& e) {
+        fellShort(e.what());
+        return;
+    } catch (const std::bad_alloc& e) {
+        fellShort(e.what());
+        return;
+    }
+    if (m_canvasScale[0] >= need[0] && m_canvasScale[1] >= need[1]) {
+        m_shortfall.reset();
+    } else {
+        m_shortfall = Shortfall{need, room};
+    }
+}
+
+// Every canvas not kept lies in one block: a layer's two pictures at its start, and each of its
+// effects' own canvases after them, at the same offsets as its other effects', which have run by then;
+// every layer starting at the block's start again. So the block is as large as the layer that needs
+// most, and every layer draws over what the one before left (from VK_IMAGE_LAYOUT_UNDEFINED, which
+// record() keeps to).
+VkDeviceSize SceneRenderer::makeSharedCanvases(std::vector<Canvas>& canvases, AllocatedMemory& memory)
+{
+    const VkDevice vk = m_device.device();
+    VkImageCreateInfo info = canvasImageInfo();
+    VkMemoryRequirements block{0, 1, ~0u};
+    const auto align = [](VkDeviceSize at, VkDeviceSize alignment) { return (at + alignment - 1) / alignment * alignment; };
+    for (const EffectLayer& layer : m_effectLayers) {
+        VkDeviceSize pictures = 0;
+        std::map<std::size_t, VkDeviceSize> effectEnds;
+        // The layer's pictures before its effects' own, which start where the pictures end.
+        for (const bool ofEffect : {false, true}) {
+            for (std::size_t i = layer.canvasBegin; i < layer.canvasEnd; ++i) {
+                Canvas& canvas = canvases[i];
+                if (canvas.effect.has_value() != ofEffect || canvas.kept) continue;
+                info.extent = {canvas.width, canvas.height, 1};
+                if (const VkResult result = vkCreateImage(vk, &info, nullptr, &canvas.shared.image); result != VK_SUCCESS) {
+                    throwVkFailure("SceneRenderer: vkCreateImage (effect canvas)", result);
+                }
+                VkMemoryRequirements need{};
+                vkGetImageMemoryRequirements(vk, canvas.shared.image, &need);
+                block.alignment = std::max(block.alignment, need.alignment);
+                block.memoryTypeBits &= need.memoryTypeBits;
+                VkDeviceSize& end = ofEffect ? effectEnds.try_emplace(*canvas.effect, pictures).first->second : pictures;
+                canvas.offset = align(end, need.alignment);
+                end = canvas.offset + need.size;
+                block.size = std::max(block.size, end);
+            }
+        }
+    }
+    if (block.size > 0) {
+        if (block.memoryTypeBits == 0) throw std::runtime_error("SceneRenderer: no memory type holds every effect canvas");
+        memory = m_device.memory().allocateMemory(block, "scene-effect-canvases");
+    }
+    for (Canvas& canvas : canvases) {
+        if (canvas.kept) continue;
+        m_device.memory().bindImage(memory, canvas.shared.image, canvas.offset);
+        finishCanvas(canvas.shared, canvas.width, canvas.height);
+    }
+    return block.size;
+}
+
+void SceneRenderer::remakeCanvases(const std::vector<std::array<std::uint32_t, 2>>& sizes)
+{
+    // Kept ones are left as they are, never resized (canvasExtent()).
+    std::vector<Canvas> made(m_canvases.size());
+    for (std::size_t i = 0; i < made.size(); ++i) {
+        const Canvas& was = m_canvases[i];
+        made[i].width = sizes[i][0];
+        made[i].height = sizes[i][1];
+        made[i].kept = was.kept;
+        made[i].effect = was.effect;
+    }
+    // What a throw leaves made is freed; nothing has read it.
+    struct Partial {
+        SceneRenderer& r;
+        std::vector<Canvas>& made;
+        Retired parts;
+        std::vector<std::vector<VkDescriptorSet>> sets;
+        ~Partial()
+        {
+            r.releaseCanvases(made, parts.memory);
+            r.releaseRetired(parts);
+        }
+    } fresh{*this, made};
+    const VkDeviceSize blockBytes = makeSharedCanvases(made, fresh.parts.memory);
+    // Frames in flight still bind each view's sets, so they are replaced, never rewritten.
+    fresh.parts.pools.resize(m_framings.size());
+    fresh.sets.resize(m_framings.size());
+    for (std::size_t f = 0; f < m_framings.size(); ++f) {
+        if (m_framings[f]->pool) allocateSets(fresh.parts.pools[f], fresh.sets[f]);
+    }
+    // Every frame drawn with the old ones is in some view's slotUse: a slot is written again only once
+    // its frame is done, and a view is freed only once all of its are.
+    Retired retired;
+    for (const auto& framing : m_framings) {
+        for (const Device::SubmitTicket use : framing->slotUse) {
+            if (!m_device.hasCompleted(use)) retired.readBy.push_back(use);
+        }
+    }
+    retired.images.reserve(made.size());
+    retired.pools.reserve(m_framings.size());
+    m_retired.reserve(m_retired.size() + 1);
+
+    // Nothing below throws.
+    for (std::size_t i = 0; i < made.size(); ++i) {
+        if (made[i].kept) continue;
+        Canvas& canvas = m_canvases[i];
+        retired.images.push_back(std::exchange(canvas.shared, std::exchange(made[i].shared, {})));
+        canvas.width = made[i].width;
+        canvas.height = made[i].height;
+        canvas.offset = made[i].offset;
+    }
+    retired.memory = std::exchange(m_canvasMemory, std::exchange(fresh.parts.memory, {}));
+    retired.bytes = std::exchange(m_canvasBytes, blockBytes);
+    for (std::size_t f = 0; f < m_framings.size(); ++f) {
+        Framing& framing = *m_framings[f];
+        if (!framing.pool) continue;
+        retired.pools.push_back(std::exchange(framing.pool, std::exchange(fresh.parts.pools[f], VK_NULL_HANDLE)));
+        framing.sets.swap(fresh.sets[f]);
+        writeSets(framing);
+    }
+    m_retired.push_back(std::move(retired));
+    freeRetired();
+}
+
+void SceneRenderer::allocateSets(VkDescriptorPool& pool, std::vector<VkDescriptorSet>& sets)
+{
+    const VkDevice vk = m_device.device();
+    const std::array<VkDescriptorPoolSize, 2> sizes{
+        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, m_descriptorSets},
+        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, m_descriptorSets * kSlots}};
+    VkDescriptorPoolCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    info.maxSets = m_descriptorSets;
+    info.poolSizeCount = std::uint32_t(sizes.size());
+    info.pPoolSizes = sizes.data();
+    if (const VkResult r = vkCreateDescriptorPool(vk, &info, nullptr, &pool); r != VK_SUCCESS) {
+        throwVkFailure("SceneRenderer: vkCreateDescriptorPool", r);
+    }
+    const std::vector<VkDescriptorSetLayout> layouts(m_descriptorSets, m_setLayout);
+    sets.resize(m_descriptorSets);
+    VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    allocate.descriptorPool = pool;
+    allocate.descriptorSetCount = std::uint32_t(layouts.size());
+    allocate.pSetLayouts = layouts.data();
+    if (const VkResult r = vkAllocateDescriptorSets(vk, &allocate, sets.data()); r != VK_SUCCESS) {
+        throwVkFailure("SceneRenderer: vkAllocateDescriptorSets", r);
+    }
 }
 
 const SceneRenderer::CanvasImage& SceneRenderer::canvasImage(std::size_t index, std::uint8_t drawnInto, bool stepped) const
@@ -2226,7 +2635,8 @@ void SceneRenderer::createLayouts()
     }
 
     std::array<VkDescriptorSetLayoutBinding, 1 + kSlots> bindings{};
-    // Dynamic: a set is written once, and each frame's draw names where in the buffer its block is.
+    // Dynamic: a set is not rewritten from frame to frame (writeSets()), and each frame's draw names
+    // where in the buffer its block is.
     bindings[0] = {shader_layout::kUniformBinding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, kStages, nullptr};
     for (std::uint32_t slot = 0; slot < kSlots; ++slot) {
         bindings[1 + slot] = {shader_layout::textureBinding(slot), VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, kStages, nullptr};
@@ -2363,19 +2773,20 @@ VkPipeline SceneRenderer::pipelineFor(Compiled& compiled, Blend blend, Attachmen
 
 void SceneRenderer::place(const Placement& placement)
 {
-    if (placement.mode == PositionMode::Tile) throw std::invalid_argument("SceneRenderer: a scene cannot be tiled");
-    if (!placementAllowed(placement)) throw std::invalid_argument("SceneRenderer: a zoom or offset outside what Free mode allows");
+    if (const char* refusal = placementRefusal(placement)) throw std::invalid_argument(refusal);
     m_placement = placement;
 }
 
 SceneRenderer::View SceneRenderer::viewFor(std::uint32_t width, std::uint32_t height, const Placement& placement) const
 {
     View view{width, height};
-    if (!m_readsFrame) return view;
-    if (const auto region = placedRegion(placement, m_canvasWidth, m_canvasHeight, width, height)) {
+    if (!m_readsFrame && m_canvases.empty()) return view;
+    const auto region = placedRegion(placement, m_canvasWidth, m_canvasHeight, width, height);
+    if (m_readsFrame && region) {
         view.copyWidth = std::uint32_t(region->target.x1 - region->target.x0);
         view.copyHeight = std::uint32_t(region->target.y1 - region->target.y0);
     }
+    if (!m_canvases.empty() && region) view.canvasScale = canvasScaleOf(*region);
     return view;
 }
 
@@ -2387,10 +2798,14 @@ std::uint64_t SceneRenderer::frameCopyBytes(std::uint32_t width, std::uint32_t h
 
 bool SceneRenderer::kept(const Framing& framing) const { return std::ranges::contains(m_kept, framing.view); }
 
-void SceneRenderer::prepare(std::uint32_t width, std::uint32_t height)
+void SceneRenderer::prepare(std::uint32_t width, std::uint32_t height, CanvasShortfall shortfall)
 {
     m_device.assertGpuThread("SceneRenderer::prepare");
-    framingFor(viewFor(width, height, m_placement));
+    // First, so what it frees makes room for a growth.
+    freeRetired();
+    const View view = viewFor(width, height, m_placement);
+    if (view.canvasScale) growCanvases(*view.canvasScale, shortfall);
+    framingFor(view);
 }
 
 void SceneRenderer::keep(std::span<const View> views)
@@ -2410,6 +2825,19 @@ void SceneRenderer::keep(std::span<const View> views)
         releaseFraming(*framing);
         return true;
     });
+    // Before the shrink, so it has the whole room.
+    dropRetired();
+    m_shortfall.reset();
+    std::optional<std::array<std::int16_t, 2>> need;
+    for (const View& view : views) {
+        if (view.canvasScale) need = need ? largerScale(*need, *view.canvasScale) : *view.canvasScale;
+    }
+    // Smaller only past a doubling, so a zoom dragged back and forth settles.
+    const std::array<std::int16_t, 2> made = m_canvasScale;
+    if (need && made[0] - (*need)[0] > kScaleSteps && made[1] - (*need)[1] > kScaleSteps) {
+        fitCanvases(*need, {kLeastScale, kLeastScale});
+        dropRetired();
+    }
 }
 
 SceneRenderer::Framing& SceneRenderer::framingFor(const View& view)
@@ -2460,61 +2888,50 @@ SceneRenderer::Framing& SceneRenderer::framingFor(const View& view)
             createImageView(vk, framing->frameCopy.image, info.format, 1, "SceneRenderer: vkCreateImageView (frame copy)");
     }
     if (!m_draws.empty()) {
-        const std::array<VkDescriptorPoolSize, 2> sizes{
-            VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, m_descriptorSets},
-            VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, m_descriptorSets * kSlots}};
-        VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        pool.maxSets = m_descriptorSets;
-        pool.poolSizeCount = std::uint32_t(sizes.size());
-        pool.pPoolSizes = sizes.data();
-        if (const VkResult r = vkCreateDescriptorPool(vk, &pool, nullptr, &framing->pool); r != VK_SUCCESS) {
-            throwVkFailure("SceneRenderer: vkCreateDescriptorPool", r);
-        }
-        const std::vector<VkDescriptorSetLayout> layouts(m_descriptorSets, m_setLayout);
-        framing->sets.resize(m_descriptorSets);
-        VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-        allocate.descriptorPool = framing->pool;
-        allocate.descriptorSetCount = std::uint32_t(layouts.size());
-        allocate.pSetLayouts = layouts.data();
-        if (const VkResult r = vkAllocateDescriptorSets(vk, &allocate, framing->sets.data()); r != VK_SUCCESS) {
-            throwVkFailure("SceneRenderer: vkAllocateDescriptorSets", r);
-        }
-        // Written once and never again, so no set the GPU is reading is ever changed: what differs
-        // from frame to frame is which set a draw binds and where in the buffer its block is.
-        for (const Draw& draw : m_draws) {
-            for (std::uint32_t image = 0; image < draw.sets(); ++image) {
-                const VkDescriptorSet set = framing->sets[draw.firstSet + image];
-                // As Draw::effectSet numbers them.
-                const std::uint32_t parity = image % 2;
-                const auto drawnInto = std::uint8_t(image / 2);
-                const VkDescriptorBufferInfo buffer{framing->uniforms.buffer, 0, draw.uniformBytes()};
-                std::array<VkDescriptorImageInfo, kSlots> images{};
-                std::array<VkWriteDescriptorSet, 1 + kSlots> writes{};
-                writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, shader_layout::kUniformBinding, 0, 1,
-                             VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, nullptr, &buffer, nullptr};
-                for (std::uint32_t slot = 0; slot < kSlots; ++slot) {
-                    const Draw::Slot& source = draw.slots[slot];
-                    const Uploaded& placeholder = *m_textures[0];
-                    if (source.kind == Draw::Slot::Kind::Frame && framing->frameCopyView) {
-                        images[slot] = {m_samplers[1], framing->frameCopyView, kSampled};
-                    } else if (source.kind == Draw::Slot::Kind::Canvas) {
-                        images[slot] = {m_samplers[1], canvasImage(source.index[draw.parities ? parity : 0], drawnInto, source.stepped).view,
-                                        kSampled};
-                    } else if (source.kind == Draw::Slot::Kind::Texture) {
-                        const Uploaded& texture = *m_textures[source.index[0]];
-                        images[slot] = {texture.sampler, texture.views.at(slot == 0 && draw.sheet ? image : 0), kSampled};
-                    } else {
-                        images[slot] = {placeholder.sampler, placeholder.views.front(), kSampled};
-                    }
-                    writes[1 + slot] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, shader_layout::textureBinding(slot), 0,
-                                        1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &images[slot], nullptr, nullptr};
-                }
-                vkUpdateDescriptorSets(vk, std::uint32_t(writes.size()), writes.data(), 0, nullptr);
-            }
-        }
+        allocateSets(framing->pool, framing->sets);
+        writeSets(*framing);
     }
     m_framings.push_back(std::move(framing));
     return *m_framings.back();
+}
+
+// Written once, into sets no frame has bound yet: when the framing is built, or when the canvases are
+// remade and the framing given new sets. What differs from frame to frame is which set a draw binds and
+// where in the buffer its block is.
+void SceneRenderer::writeSets(Framing& framing)
+{
+    const VkDevice vk = m_device.device();
+    for (const Draw& draw : m_draws) {
+        for (std::uint32_t image = 0; image < draw.sets(); ++image) {
+            const VkDescriptorSet set = framing.sets[draw.firstSet + image];
+            // As Draw::effectSet numbers them.
+            const std::uint32_t parity = image % 2;
+            const auto drawnInto = std::uint8_t(image / 2);
+            const VkDescriptorBufferInfo buffer{framing.uniforms.buffer, 0, draw.uniformBytes()};
+            std::array<VkDescriptorImageInfo, kSlots> images{};
+            std::array<VkWriteDescriptorSet, 1 + kSlots> writes{};
+            writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, shader_layout::kUniformBinding, 0, 1,
+                         VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, nullptr, &buffer, nullptr};
+            for (std::uint32_t slot = 0; slot < kSlots; ++slot) {
+                const Draw::Slot& source = draw.slots[slot];
+                const Uploaded& placeholder = *m_textures[0];
+                if (source.kind == Draw::Slot::Kind::Frame && framing.frameCopyView) {
+                    images[slot] = {m_samplers[1], framing.frameCopyView, kSampled};
+                } else if (source.kind == Draw::Slot::Kind::Canvas) {
+                    images[slot] = {m_samplers[1], canvasImage(source.index[draw.parities ? parity : 0], drawnInto, source.stepped).view,
+                                    kSampled};
+                } else if (source.kind == Draw::Slot::Kind::Texture) {
+                    const Uploaded& texture = *m_textures[source.index[0]];
+                    images[slot] = {texture.sampler, texture.views.at(slot == 0 && draw.sheet ? image : 0), kSampled};
+                } else {
+                    images[slot] = {placeholder.sampler, placeholder.views.front(), kSampled};
+                }
+                writes[1 + slot] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, shader_layout::textureBinding(slot), 0, 1,
+                                    VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &images[slot], nullptr, nullptr};
+            }
+            vkUpdateDescriptorSets(vk, std::uint32_t(writes.size()), writes.data(), 0, nullptr);
+        }
+    }
 }
 
 namespace {
@@ -2734,9 +3151,12 @@ void SceneRenderer::fillUniforms(const Region* region, const OffscreenTarget& ta
             const Draw::Slot& source = draw.slots[slot];
             if (source.kind == Draw::Slot::Kind::Frame) return {screenWidth, screenHeight, screenWidth, screenHeight};
             if (source.kind == Draw::Slot::Kind::Canvas) {
-                // Both parities' canvases are of one size.
+                // Both parities' canvases are of one size. In layer units however large it is made, so
+                // an offset of a texel or a resolution's ratio to a texture's is a distance on the layer.
                 const Canvas& canvas = m_canvases[source.index[0]];
-                return {double(canvas.width), double(canvas.height), double(canvas.width), double(canvas.height)};
+                const double w = canvas.nominalWidth;
+                const double h = canvas.nominalHeight;
+                return {w, h, w, h};
             }
             const Uploaded& texture = *m_textures[source.index[0]];
             const std::uint32_t shown = slot == 0 && draw.sheet ? image : 0;
@@ -2811,6 +3231,9 @@ void SceneRenderer::fillUniforms(const Region* region, const OffscreenTarget& ta
                 values = {1 / size.numbers[0], 1 / size.numbers[1]};
                 break;
             }
+            case Role::ReductionScale:
+                values = {1.0};
+                break;
             case Role::Screen:
                 values = {screenWidth, screenHeight, screenWidth / screenHeight};
                 break;
@@ -3023,11 +3446,25 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT)};
             vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr,
                                  std::uint32_t(before.size()), before.data());
-            VkImageCopy copy{};
-            copy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            copy.extent = {m_canvases[from].width, m_canvases[from].height, 1};
-            vkCmdCopyImage(cmd, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+            // Of one size in the layer's units, but a kept canvas is made at that size and the other
+            // may be made smaller.
+            const Canvas& a = m_canvases[from];
+            const Canvas& b = m_canvases[to];
+            if (a.width == b.width && a.height == b.height) {
+                VkImageCopy copy{};
+                copy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                copy.extent = {a.width, a.height, 1};
+                vkCmdCopyImage(cmd, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+            } else {
+                VkImageBlit blit{};
+                blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                blit.srcOffsets[1] = {std::int32_t(a.width), std::int32_t(a.height), 1};
+                blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                blit.dstOffsets[1] = {std::int32_t(b.width), std::int32_t(b.height), 1};
+                vkCmdBlitImage(cmd, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
+                               VK_FILTER_LINEAR);
+            }
             const std::array<VkImageMemoryBarrier, 2> after{
                 imageLayoutBarrier(source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, kSampled, VK_ACCESS_TRANSFER_READ_BIT,
                                    VK_ACCESS_SHADER_READ_BIT),

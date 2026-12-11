@@ -75,9 +75,17 @@ void WallpaperManager::keepSceneViewsLocked(SceneSession& session) noexcept {
     }
     try {
         session.renderer->keep(std::span(views.data(), count));
-    } catch (const std::exception& e) {
-        std::fprintf(stderr, "wallpaperx-daemon: a scene's unused drawing state could not be freed yet: %s\n",
-                     sanitizeForLog(e.what(), 1024).c_str());
+    } catch (const std::exception&) {
+        try {
+            const RenderFailure failure = classifyFailure();
+            if (failure.gpuFault) recordHealth(&DaemonHealth::gpu, HealthStatus::Fail, failure.error);
+            std::fprintf(stderr,
+                         "wallpaperx-daemon: a scene could not fit what it holds to the screens showing it -- what "
+                         "it could not free stays held, and its effects keep their canvases' size, until it is tried "
+                         "again: %s\n",
+                         sanitizeForLog(failure.error, 1024).c_str());
+        } catch (const std::exception&) {
+        }
     }
 }
 
@@ -196,11 +204,12 @@ std::bitset<WallpaperManager::kMaxMonitors> WallpaperManager::closeFailedSceneSe
 }
 
 WallpaperManager::SceneSession& WallpaperManager::sceneSessionLocked(int monitorId, const std::string& path,
-                                                                    uint64_t wallpaperSeq, std::string& notApplied) {
+                                                                    uint64_t wallpaperSeq, const SceneTarget& drawnOn,
+                                                                    std::string& notApplied) {
     SceneOwnBuild own;
     SceneSession* session = nullptr;
     try {
-        session = &findOrBuildSceneSessionLocked(monitorId, path, wallpaperSeq, own);
+        session = &findOrBuildSceneSessionLocked(monitorId, path, wallpaperSeq, drawnOn, own);
         // Its values are the ones drawn, so a later failure is a new one.
         if (!own.notTried) session->member(monitorId)->kept.reset();
     } catch (const std::exception&) {
@@ -233,7 +242,8 @@ WallpaperManager::SceneSession& WallpaperManager::sceneSessionLocked(int monitor
 }
 
 WallpaperManager::SceneSession& WallpaperManager::findOrBuildSceneSessionLocked(int monitorId, const std::string& path,
-                                                                               uint64_t wallpaperSeq, SceneOwnBuild& own) {
+                                                                               uint64_t wallpaperSeq, const SceneTarget& drawnOn,
+                                                                               SceneOwnBuild& own) {
     SceneState& scenes = *m_scenes;
     WallpaperProperties properties;
     // Where the scene's clock stood when this screen was last drawn by a session: one built here
@@ -350,12 +360,22 @@ WallpaperManager::SceneSession& WallpaperManager::findOrBuildSceneSessionLocked(
                                 " scenes at once and every one of them is in use; stop one to draw " + path);
     }
 
+    we::SceneRenderer::FirstTarget first{drawnOn.size.width, drawnOn.size.height, drawnOn.placement, {}};
+    {
+        std::lock_guard<std::mutex> stateLock(m_stateMutex);
+        // A screen connected later and larger than these gets canvases smaller than it covers.
+        for (const auto& [name, boundId] : m_outputs) {
+            if (const auto size = m_outputSizes.find(name); size != m_outputSizes.end()) {
+                first.screens.push_back({size->second.width, size->second.height});
+            }
+        }
+    }
     SceneSession built;
     retryOnShortageLocked(Relief::KeptStillsThenIdleSession, [&] {
         Named named;
         name(named);
         const we::Scene scene = readSceneOf(*item, path);
-        built.renderer = std::make_unique<we::SceneRenderer>(*m_device, scene, item->files, *scenes.compiler, wanted);
+        built.renderer = std::make_unique<we::SceneRenderer>(*m_device, scene, item->files, *scenes.compiler, wanted, first);
     });
     built.opened = item->opened;
     built.declared = std::move(item->declared);
@@ -437,9 +457,10 @@ bool WallpaperManager::releaseIdleSceneSessionLocked(SceneGivenBack why) {
     return true;
 }
 
-void WallpaperManager::prepareSceneViewLocked(SceneSession& session, const OffscreenTarget& target, const Placement& drawnWith) {
+void WallpaperManager::prepareSceneViewLocked(SceneSession& session, const OffscreenTarget& target, const Placement& drawnWith,
+                                              we::CanvasShortfall shortfall) {
     session.renderer->place(drawnWith);
-    session.renderer->prepare(target.width, target.height);
+    session.renderer->prepare(target.width, target.height, shortfall);
 }
 
 void WallpaperManager::drawSceneLocked(SceneSession& session, int monitorId, const OffscreenTarget& target,
@@ -571,7 +592,7 @@ void WallpaperManager::advanceScenesLocked(ClockRound& round) {
                 // Built by the pass that drew this screen and kept since, so this finds it; were it
                 // gone, building it again can fail without harm to the renderer.
                 const Placement drawnWith = member.drawn->placement;
-                prepareSceneViewLocked(session, *target, drawnWith);
+                prepareSceneViewLocked(session, *target, drawnWith, we::CanvasShortfall::DrawSmaller);
                 // A frame drawn more than its interval late restarts the spacing, so a stall is not
                 // followed by frames back to back; and it is not clean play.
                 const bool onTime = now - due <= screen.interval;
@@ -609,6 +630,9 @@ void WallpaperManager::advanceScenesLocked(ClockRound& round) {
             std::erase_if(round.shown, [&](const ClockRound::Shown& s) { return failed.test(static_cast<size_t>(s.monitorId)); });
             continue;
         }
+        // A frame this turn grew the canvases for holds the old ones until it is done; nothing else may
+        // come to free them for as long as the scene stands still.
+        if (session.renderer->holdsRetired()) keepSceneViewsLocked(session);
 
         if (changes || owed) {
             session.idleSince.reset();

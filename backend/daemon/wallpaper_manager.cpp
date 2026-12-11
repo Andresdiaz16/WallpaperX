@@ -4220,6 +4220,9 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
     // Read with the sequence number: every change to it bumps that number, so a commit that finds
     // the sequence unmoved was drawn at the size still in force.
     OutputSize size;
+    // With it: a scene is built for this layout and its view prepared for it, so a pass that builds
+    // one draws first at the size its canvases were made for.
+    Placement laid;
     {
         std::lock_guard<std::mutex> stateLock(m_stateMutex);
         auto it = m_monitors.find(monitorId);
@@ -4245,6 +4248,7 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
         seq = it->second.requestSeq;
         wallpaperSeq = it->second.wallpaperSeq;
         size = targetSizeLocked(monitorId);
+        laid = placement(it->second.properties);
     }
 
     const std::optional<Drawable> kind = drawableType(type);
@@ -4360,7 +4364,7 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
                 // Building one carries its own record and its own relief of a shortage, as a video's
                 // open does.
                 std::string notApplied;
-                scene = &sceneSessionLocked(monitorId, path, wallpaperSeq, notApplied);
+                scene = &sceneSessionLocked(monitorId, path, wallpaperSeq, {size, laid}, notApplied);
                 // Copied here, so recording it at the commit cannot throw.
                 sceneBuilt = MonitorState::SceneBuilt{wallpaperSeq, scene->status};
                 sceneBuilt.status.settingsNotApplied = std::move(notApplied);
@@ -4425,13 +4429,9 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
 
                 // Nothing can claim an image between here and the submit: a hand-over needs
                 // m_gpuMutex, which this pass holds, and a release only ever frees one.
-                Placement laid;
                 {
                     std::lock_guard<std::mutex> stateLock(m_stateMutex);
                     target = m_targets->nextUnheld(monitorId, heldBuffersLocked(monitorId));
-                    if (const auto it = m_monitors.find(monitorId); scene != nullptr && it != m_monitors.end()) {
-                        laid = placement(it->second.properties);
-                    }
                 }
                 deferred = target == nullptr;
                 if (!deferred) {
@@ -4453,7 +4453,17 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
                     // shortage can be relieved and costs this screen alone, and so that the commit,
                     // which holds the state lock and lays out afresh, finds it there.
                     if (scene != nullptr) {
-                        retryOnShortageLocked(Relief::KeptStills, [&] { prepareSceneViewLocked(*scene, *target, laid); });
+                        // Past what relief frees, drawn with the canvases as they are; a shortage that
+                        // leaves nothing to draw with throws again.
+                        try {
+                            retryOnShortageLocked(Relief::KeptStills, [&] {
+                                prepareSceneViewLocked(*scene, *target, laid, we::CanvasShortfall::Throw);
+                            });
+                        } catch (const ResourceExhausted&) {
+                            prepareSceneViewLocked(*scene, *target, laid, we::CanvasShortfall::DrawSmaller);
+                        } catch (const std::bad_alloc&) {
+                            prepareSceneViewLocked(*scene, *target, laid, we::CanvasShortfall::DrawSmaller);
+                        }
                         sceneViewFor = laid;
                     }
                 }
@@ -4566,8 +4576,10 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
                     m_targets->render(*still, *target);
                 } else if (*kind == Drawable::Scene) {
                     // Built above unless the layout has changed since; a failure here is still this
-                    // screen's alone.
-                    if (sceneViewFor != drawnWith) prepareSceneViewLocked(*scene, *target, drawnWith);
+                    // screen's alone, and no relief runs under the state lock.
+                    if (sceneViewFor != drawnWith) {
+                        prepareSceneViewLocked(*scene, *target, drawnWith, we::CanvasShortfall::DrawSmaller);
+                    }
                     sceneBroken = true;
                     const SteadyTime drawnAt = std::chrono::steady_clock::now();
                     drawSceneLocked(*scene, monitorId, *target, drawnWith, drawnAt, drawnAt);
