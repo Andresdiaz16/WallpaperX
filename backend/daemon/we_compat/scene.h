@@ -178,6 +178,70 @@ struct Instance {
     TextureSlots textures;
 };
 
+// One effect.json file (spec_scene_json.md, "Effect JSON"), and the bounds on it.
+inline constexpr std::size_t kMaxEffectPasses = 64;
+inline constexpr std::size_t kMaxEffectTargets = 32;
+// The most a target's side is divided by.
+inline constexpr std::int64_t kMaxTargetScale = 64;
+
+// Each holds when every combo it names has the value it gives; a list holds when any of its maps does,
+// and an empty list always. Combos are as the shader sees them: upper case.
+using Conditions = std::vector<std::map<std::string, std::int64_t>>;
+
+struct EffectBind {
+    // "previous" (the layer's picture as the effect found it), or a target's name.
+    std::string name;
+    std::uint32_t slot = 0;
+    Conditions conditions;
+};
+
+struct EffectPass {
+    // Draw: a material's pass drawn into `target`. Copy: `source`'s picture into `target`. Swap:
+    // `source` and `target` change names for the passes after it.
+    enum class Kind { Draw, Copy, Swap };
+    Kind kind = Kind::Draw;
+    // Its key in Scene::materials, a material of one pass.
+    std::string material;
+    // Empty for a Draw onto the layer's next picture.
+    std::string target;
+    std::string source;
+    std::vector<EffectBind> binds;
+    // The pass reads the scene drawn behind the layer.
+    bool compose = false;
+    Conditions conditions;
+};
+
+struct EffectTarget {
+    std::string name;
+    // Its width and height are the layer's divided by this, 1 to kMaxTargetScale.
+    std::int64_t scale = 1;
+    // Its picture is kept from one frame to the next (fbos[].unique).
+    bool kept = false;
+    Conditions conditions;
+};
+
+struct Effect {
+    std::vector<EffectPass> passes;
+    std::vector<EffectTarget> targets;
+};
+
+// What a layer's entry for an effect sets on one of its Draw passes, matched by position.
+struct EffectPassValues {
+    std::map<std::string, std::int64_t> combos;
+    std::map<std::string, Field<Constant>> constants;
+    TextureSlots textures;
+    std::vector<UserTexture> userTextures;
+};
+
+struct EffectInstance {
+    // Its key in Scene::effects.
+    std::string file;
+    Field<bool> visible{true};
+    std::vector<EffectPassValues> passes;
+    // Why the entry itself is not read, a sentence; empty when it is. Such an effect is not drawn.
+    std::string error;
+};
+
 struct ImageObject {
     // Its key in Scene::models.
     std::string model;
@@ -192,8 +256,8 @@ struct ImageObject {
     Alignment alignment = Alignment::Center;
     bool perspective = false;
     std::optional<Instance> instance;
-    // Effect files in order. Not drawn before stage 3.
-    std::vector<std::string> effects;
+    // In the order they apply.
+    std::vector<EffectInstance> effects;
 };
 
 // The kinds below are recognised and kept, with the file each names, but not drawn in stage 2.
@@ -261,9 +325,12 @@ struct Scene {
     bool reactsToSound = false;
     // Back to front.
     std::vector<SceneObject> objects;
-    // By file name: every model an image layer names, and every material a model names.
+    // By file name: every model an image layer names, and every material a model or a read effect names.
     std::map<std::string, Model> models;
     std::map<std::string, Material> materials;
+    // Every effect file a layer names: read, or why not, a sentence. One not read is not drawn, and
+    // costs the scene nothing else.
+    std::map<std::string, std::expected<Effect, std::string>> effects;
 };
 
 // `sceneFile` is project.json's "file"; it must be in the package. Errors are sentences naming the
@@ -272,7 +339,8 @@ std::expected<Scene, std::string> readScene(const SceneFiles& files, std::string
 
 // What the description holds that stage 2 does not draw, derived from it.
 struct NotDrawn {
-    // Layer: an image layer the drawing refused, which notDrawn() never lists; only a renderer does.
+    // Layer: an image layer the drawing refused, and Effect: an effect it does not draw, which
+    // notDrawn() never lists; only a renderer does.
     // Bloom, Hdr: the scene's own, listed unless written plainly off, as a setting may turn them on.
     // Animation: one left out (ignoredAnimation), once a field, after the field's script if it has
     // one. A material constant's is listed once, under the first layer using the material.
@@ -285,7 +353,8 @@ struct NotDrawn {
     // The object's id; nothing for the scene's own settings.
     std::optional<std::int64_t> object;
     // The file; for a script the field it drives; for an unknown kind its UnknownObject::member; for a
-    // refused layer the reason, a sentence; for bloom and HDR the member of general; for an animation
+    // refused layer the reason, a sentence; for an effect not drawn its file, a colon and the reason;
+    // for bloom and HDR the member of general; for an animation
     // the field and the outermost ignoredAnimation, "alpha: fps is outside 0.001 to 1000". For media and
     // sound-reactive content, a script's field, the system texture's name, "AUDIOPROCESSING" for a
     // layer's shader switch, or "supportsaudioprocessing" for project.json's flag.
@@ -294,9 +363,9 @@ struct NotDrawn {
 std::vector<NotDrawn> notDrawn(const Scene& scene);
 std::string_view kindName(NotDrawn::Kind kind);
 // For a person, in words a user of the scene recognises and without counts: "partly supported, not
-// drawn yet: glow and other effects, the music player and other scripted parts, sound-reactive parts,
+// drawn yet: glow and some effects, the music player and other scripted parts, sound-reactive parts,
 // text, particles; some animations are left out", in a fixed order, either half left out when it has
-// nothing; empty when the list is.
+// nothing; empty when the list is. Effects are drawn, so those listed are only "some".
 std::string partlySupported(const std::vector<NotDrawn>& items);
 
 } // namespace wallpaperx::we

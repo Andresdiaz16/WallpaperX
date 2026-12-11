@@ -501,9 +501,10 @@ public:
 
     // Scenes built at once: a ceiling on the texture memory they hold, each up to
     // we::kSceneTextureBudgetBytes. Screens showing one item with the same setting values share one,
-    // so this counts different pictures, not screens. Room for another is made by freeing one
-    // nothing wants, which keeps its picture; with none, the new scene is refused and says so. A
-    // count, not a shortage: nothing else is freed for it.
+    // so this counts different pictures, not screens -- but for a scene whose effects keep canvases,
+    // built once per screen showing it, which counts once per screen. Room for another is made by
+    // freeing one nothing wants, which keeps its picture; with none, the new scene is refused and
+    // says so. A count, not a shortage: nothing else is freed for it.
     static constexpr size_t kMaxSceneSessions = 8;
 
     // How long a published picture may sit uncollected before the monitor stops counting as

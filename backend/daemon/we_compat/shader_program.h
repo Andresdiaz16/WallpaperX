@@ -34,8 +34,8 @@ inline constexpr std::size_t kMaxSpirvBytes = 8u << 20;
 // What the player itself defines for the preprocessor (spec_assets.md 4.2), from the layer and the
 // textures it binds rather than from the material.
 struct ProgramSymbols {
-    // The layer's colorBlendMode: BLENDMODE.
-    std::int64_t blendMode = 0;
+    // The layer's colorBlendMode: BLENDMODE. Nothing for an effect's pass, whose own combo decides it.
+    std::optional<std::int64_t> blendMode = 0;
     // The format of the texture bound to each slot: TEXnFORMAT. Nothing leaves it undefined.
     std::array<std::optional<TextureFormat>, shader_layout::kTextureSlots> textureFormats{};
     bool hdr = false;

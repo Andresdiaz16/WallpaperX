@@ -565,6 +565,9 @@ void Device::createLogicalDevice() {
     m_features.vulkan12.timelineSemaphore = supported12.timelineSemaphore;
     m_features.vulkan12.hostQueryReset = supported12.hostQueryReset;
     m_features.vulkan13.synchronization2 = supported13.synchronization2;
+    // Wallpaper Engine shaders may read fewer components of a value than the stage before wrote,
+    // which the scene renderer's programs keep (shader_translate.cpp) and only this allows.
+    m_features.vulkan13.maintenance4 = supported13.maintenance4;
 
     const bool decoderPrerequisites = m_features.vulkan12.timelineSemaphore == VK_TRUE &&
                                       m_features.vulkan12.hostQueryReset == VK_TRUE &&

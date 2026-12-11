@@ -421,8 +421,34 @@ struct Stage {
     std::vector<Edit> renames;
     // Where the declarations of ours go: after the leading #version and #extension lines.
     std::size_t insertAt = 0;
-    // The parameter types of the inverse() overloads the stage defines.
-    std::set<std::string, std::less<>> ownInverse;
+    // What the stage defines at file scope under a name our prologue gives an overload of: each
+    // function as "name(type,type)", a variable as its bare name.
+    std::set<std::string, std::less<>> ownOverloads;
+
+    bool ownsAny(std::string_view name) const
+    {
+        return std::ranges::any_of(ownOverloads, [&](const std::string& signature) {
+            return signature.starts_with(name) && signature.size() > name.size() && signature[name.size()] == '(';
+        });
+    }
+};
+
+// Overloads the dialect has and GLSL lacks, each made in a stage's prologue unless the stage defines
+// that signature itself: a scalar spread over a vector (stock effects call max(0, colour)).
+struct Overload {
+    std::string_view signature;
+    std::string_view definition;
+};
+constexpr Overload kScalarOverloads[] = {
+    {"max(float,vec2)", "vec2 max(float a, vec2 b) { return max(vec2(a), b); }"},
+    {"max(float,vec3)", "vec3 max(float a, vec3 b) { return max(vec3(a), b); }"},
+    {"max(float,vec4)", "vec4 max(float a, vec4 b) { return max(vec4(a), b); }"},
+    {"min(float,vec2)", "vec2 min(float a, vec2 b) { return min(vec2(a), b); }"},
+    {"min(float,vec3)", "vec3 min(float a, vec3 b) { return min(vec3(a), b); }"},
+    {"min(float,vec4)", "vec4 min(float a, vec4 b) { return min(vec4(a), b); }"},
+    {"pow(vec2,float)", "vec2 pow(vec2 a, float b) { return pow(a, vec2(b)); }"},
+    {"pow(vec3,float)", "vec3 pow(vec3 a, float b) { return pow(a, vec3(b)); }"},
+    {"pow(vec4,float)", "vec4 pow(vec4 a, float b) { return pow(a, vec4(b)); }"},
 };
 
 struct Refusal {
@@ -555,6 +581,34 @@ bool definesFunction(const Stage& stage, std::size_t at)
     return false;
 }
 
+// The function definesFunction() found at `at`, as "name(type,type)": each parameter's type is its
+// first word that is not a qualifier.
+std::string signatureAt(const Stage& stage, std::size_t at)
+{
+    const auto word = [&](std::size_t i) {
+        return std::string_view(stage.text).substr(stage.tokens[i].begin, stage.tokens[i].end - stage.tokens[i].begin);
+    };
+    std::string out = std::string(word(at)) + "(";
+    bool typed = false;
+    int parens = 0;
+    for (std::size_t i = at + 1; i < stage.tokens.size(); ++i) {
+        const std::string_view w = word(i);
+        if (w == "(" && ++parens == 1) continue;
+        if (w == ")" && --parens == 0) break;
+        if (w == "," && parens == 1) {
+            out += ',';
+            typed = false;
+            continue;
+        }
+        const bool qualifier = w == "in" || w == "out" || w == "inout" || w == "const" || isPrecision(w);
+        if (parens == 1 && !typed && stage.tokens[i].kind == Token::Kind::Identifier && !qualifier) {
+            out += w;
+            typed = true;
+        }
+    }
+    return out + ")";
+}
+
 void scanStage(Stage& stage)
 {
     stage.tokens = tokenize(stage.text);
@@ -579,13 +633,15 @@ void scanStage(Stage& stage)
             continue;
         }
         if (t.kind == Token::Kind::Identifier) {
-            if (w == "inverse" && depth == 0 && parens == 0 && definesFunction(stage, i)) {
-                std::size_t p = i + 2;
-                while (p < stage.tokens.size() && (word(stage.tokens[p]) == "in" || word(stage.tokens[p]) == "const" ||
-                                                   isPrecision(word(stage.tokens[p])))) {
-                    ++p;
+            const bool overloaded = w == "inverse" || w == "max" || w == "min" || w == "pow";
+            if (overloaded && depth == 0 && parens == 0) {
+                if (definesFunction(stage, i)) {
+                    stage.ownOverloads.insert(signatureAt(stage, i));
+                } else if (i > 0 && stage.tokens[i - 1].kind == Token::Kind::Identifier &&
+                           (i + 1 == stage.tokens.size() || word(stage.tokens[i + 1]) != "(")) {
+                    // A variable at file scope by that name, which no function may share.
+                    stage.ownOverloads.insert(std::string(w));
                 }
-                stage.ownInverse.emplace(p < stage.tokens.size() ? word(stage.tokens[p]) : std::string_view());
             }
             std::string renamed = glslName(w);
             if (w == "gl_FragColor" && stage.kind == shaderc_fragment_shader) renamed = "wpx_FragColor";
@@ -618,7 +674,7 @@ void scanStage(Stage& stage)
     }
     // common_perspective.h defines its own mat3 inverse(mat3), which GLSL 4.50 has built in. Every
     // inverse is renamed, so the prologue forwards the built-in ones the stage does not replace.
-    if (!stage.ownInverse.empty()) {
+    if (stage.ownsAny("inverse")) {
         for (const Token& t : stage.tokens) {
             if (t.kind == Token::Kind::Identifier && word(t) == "inverse") stage.renames.push_back({t.begin, t.end, "wpx_inverse"});
         }
@@ -675,7 +731,7 @@ std::map<std::string, std::int64_t> defines(const ProgramInput& input, const Ann
     addCombos(out, request.combos);
     const ProgramSymbols& symbols = request.symbols;
     out["GLSL"] = 1;
-    out["BLENDMODE"] = symbols.blendMode;
+    if (symbols.blendMode) out["BLENDMODE"] = *symbols.blendMode;
     out["HDR"] = symbols.hdr ? 1 : 0;
     if (symbols.spriteSheet) out["SPRITESHEET"] = 1;
     for (std::size_t slot = 0; slot < symbols.textureFormats.size(); ++slot) {
@@ -885,10 +941,17 @@ std::expected<Program, std::string> translateProgram(const ProgramInput& input)
             // below it (common_blur.h reads g_Texture0, which 19 real shaders declare after including it).
             std::string prologue = "\n";
             if (!vertex) prologue += std::format("layout(location = {}) out vec4 wpx_FragColor;\n", shader_layout::kColorOutputLocation);
-            if (!stage.ownInverse.empty()) {
+            if (stage.ownsAny("inverse")) {
                 for (std::string_view type : {"mat2", "mat3", "mat4"}) {
-                    if (!stage.ownInverse.contains(type)) prologue += std::format("{0} wpx_inverse({0} m) {{ return inverse(m); }}\n", type);
+                    if (!stage.ownOverloads.contains(std::format("inverse({})", type))) {
+                        prologue += std::format("{0} wpx_inverse({0} m) {{ return inverse(m); }}\n", type);
+                    }
                 }
+            }
+            for (const Overload& overload : kScalarOverloads) {
+                const std::string_view name = overload.signature.substr(0, overload.signature.find('('));
+                if (stage.ownOverloads.contains(overload.signature) || stage.ownOverloads.contains(name)) continue;
+                prologue += std::string(overload.definition) + '\n';
             }
             // By offset: GLSL refuses a member placed before the one declared ahead of it.
             std::map<std::uint32_t, std::string> members;

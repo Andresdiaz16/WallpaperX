@@ -24,6 +24,11 @@ struct AllocatedBuffer {
     void* mapped = nullptr;
 };
 
+// Device memory the caller binds its own images into, several overlapping where they take turns.
+struct AllocatedMemory {
+    VmaAllocation allocation = nullptr;
+};
+
 struct AllocatedImage {
     VkImage image = VK_NULL_HANDLE;
     VmaAllocation allocation = nullptr;
@@ -129,6 +134,14 @@ public:
     const std::vector<uint64_t>& consumerModifiers() const { return m_consumerModifiers; }
     AllocatedImage createImage(const VkImageCreateInfo& imageInfo, const char* debugName = nullptr);
     void destroyImage(AllocatedImage& image);
+
+    // Device-local memory meeting `requirements`. Images bound into it with bindImage() may overlap: an
+    // image whose bytes another has written since must be used from VK_IMAGE_LAYOUT_UNDEFINED, and the
+    // caller orders the two images' use on the GPU. Free it only after every image bound into it is
+    // destroyed.
+    AllocatedMemory allocateMemory(const VkMemoryRequirements& requirements, const char* debugName = nullptr);
+    void bindImage(const AllocatedMemory& memory, VkImage image, VkDeviceSize offset);
+    void freeMemory(AllocatedMemory& memory);
     VkDeviceMemory imageDeviceMemory(const AllocatedImage& image) const;
     VkDeviceSize imageAllocationSize(const AllocatedImage& image) const;
 

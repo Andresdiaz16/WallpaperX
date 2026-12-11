@@ -645,6 +645,43 @@ void headerMacros()
     refusedFor(translateProgram(request), "is not a name", "a request combo that is not a name");
 }
 
+// GOAL (P4.263): the translator's scalar helper overloads (max(float,vecN), min, pow(vecN,float)) are
+//       left out where the shader defines the same signature itself, or has a file-scope variable of
+//       that name, so such a shader compiles; and a compiler request is tagged WPXSHIN2, one carrying
+//       another tag being refused by its tag.
+// WHY-THIS-SHAPE: each shader is one GLSL refuses if the helper is added beside it (a second
+//       definition of one signature; a function sharing a variable's name), so "compiles" is exactly
+//       "the helper was skipped". The tag is changed in an otherwise valid request, so a refusal for
+//       any other reason does not pass.
+// CONTROL: backend/daemon/we_compat/shader_translate.cpp, the kScalarOverloads skip made
+//       `ownOverloads.contains(name)` only -> "FAIL: a shader defining max(float,vec3) itself compiles";
+//       made `ownOverloads.contains(overload.signature)` only -> "FAIL: a shader with a file-scope
+//       variable named pow compiles"; backend/daemon/we_compat/shader_program.cpp kInputMagic made
+//       "WPXSHIN1" -> "FAIL: a compiler request is tagged WPXSHIN2" and "FAIL: a request tagged WPXSHIN1
+//       is refused by its tag". Each through control_batch.sh, we_shader --phase overloadsAndTag (T36a),
+//       restored green.
+void overloadsAndTag()
+{
+    const auto own = translateProgram(minimal("vec3 max(float a, vec3 b) { return b; }\n"
+                                              "void main() { gl_FragColor = vec4(max(0.5, vec3(1.0)), 1.0); }\n"));
+    if (!own) std::fprintf(stderr, "  %s\n", own.error().c_str());
+    check(own.has_value(), "a shader defining max(float,vec3) itself compiles");
+    const auto variable = translateProgram(minimal("float pow = 0.5;\nvoid main() { gl_FragColor = vec4(pow); }\n"));
+    if (!variable) std::fprintf(stderr, "  %s\n", variable.error().c_str());
+    check(variable.has_value(), "a shader with a file-scope variable named pow compiles");
+    const auto helper = translateProgram(minimal("void main() { gl_FragColor = vec4(pow(vec3(0.5), 2.0), 1.0); }\n"));
+    check(helper.has_value(), "a shader calling pow(vec3,float) without defining it compiles through the helper");
+
+    std::string bytes = encodeInput(minimal("void main() { gl_FragColor = vec4(1.0); }\n"));
+    check(bytes.starts_with("WPXSHIN2"), "a compiler request is tagged WPXSHIN2");
+    check(decodeInput(bytes).has_value(), "the tagged request decodes");
+    bytes.replace(0, 8, "WPXSHIN1");
+    const auto other = decodeInput(bytes);
+    check(!other && other.error().find("magic") != std::string::npos, "a request tagged WPXSHIN1 is refused by its tag");
+    if (other) std::fprintf(stderr, "  decoded\n");
+    else if (other.error().find("magic") == std::string::npos) std::fprintf(stderr, "  %s\n", other.error().c_str());
+}
+
 // GOAL: the translator's text handling: on "uniform float a; uniform vec4 b; // {...}" the annotation
 //       goes to b; a file-scope inverse(mat3(...)) initializer compiles with and without the shader's
 //       own inverse for another type, and a shader's own mat3 inverse still lets it call the built-in
@@ -656,7 +693,9 @@ void headerMacros()
 //       definesFunction test dropped so a call counts as an own inverse (inverse_call) -> "FAIL: a
 //       file-scope inverse(mat3) initializer compiles"; the forwarders left out (inverse_fwd) -> "FAIL:
 //       an own mat3 inverse leaves the built-in mat4 one reachable"; a moved declaration keeping no line
-//       breaks (lines) -> "FAIL: a compile error names its author's line". Each restored.
+//       breaks (lines) -> "FAIL: a compile error names its author's line". Each restored. Re-run T36a
+//       after ownInverse became ownOverloads: definesFunction() test made `true` and the inverse
+//       forwarders' `ownsAny("inverse")` made `false` each held, with the lines above.
 void textHandling()
 {
     const auto two = translateProgram(minimal("uniform float g_A; uniform vec4 g_B; // {\"material\":\"b\"}\n"
@@ -1728,7 +1767,7 @@ int main(int argc, char** argv)
     const std::vector<Phase> synthetic = {
         {"digests", digests}, {"translates", translates}, {"combos", combos},   {"refusals", refusals},
         {"decoding", decoding}, {"qualifiers", qualifiers}, {"shapes", shapes}, {"headerMacros", headerMacros},
-        {"textHandling", textHandling}, {"defaults", defaults}, {"textureFormats", textureFormats},
+        {"textHandling", textHandling}, {"overloadsAndTag", overloadsAndTag},{"defaults", defaults}, {"textureFormats", textureFormats},
         {"gathers", gathers},     {"compilesAndCaches", compilesAndCaches}, {"evicts", evicts},
         {"identityOnce", identityOnce}, {"replacedIdentity", replacedIdentity}, {"replacedExecutable", replacedExecutable},
         {"identifyLength", identifyLength}, {"compilerLimits", compilerLimits}, {"outOfMemory", outOfMemory},

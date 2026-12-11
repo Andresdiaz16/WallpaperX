@@ -1574,7 +1574,7 @@ set_tests_properties(we_shader_real_items PROPERTIES LABELS "novulkan" SKIP_RETU
 add_executable(wallpaperx-we-render-test tests/we_render_test.cpp)
 target_link_libraries(wallpaperx-we-render-test PRIVATE wallpaperx-we-render)
 target_include_directories(wallpaperx-we-render-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
-                           ${CMAKE_CURRENT_SOURCE_DIR}/../renderer/tests)
+                           ${CMAKE_CURRENT_SOURCE_DIR}/../renderer/tests ${STB_INCLUDE_DIR})
 target_compile_definitions(wallpaperx-we-render-test PRIVATE
     WALLPAPERX_SHADER_COMPILER_PATH="$<TARGET_FILE:wallpaperx-shader-compiler>")
 add_dependencies(wallpaperx-we-render-test wallpaperx-shader-compiler)
@@ -1592,6 +1592,13 @@ wallpaperx_add_test(NAME we_render_cpu COMMAND $<TARGET_FILE:wallpaperx-we-rende
 set_tests_properties(we_render_cpu PROPERTIES LABELS "novulkan")
 wallpaperx_add_test(NAME we_render_real_items COMMAND $<TARGET_FILE:wallpaperx-we-render-test> real-items)
 set_tests_properties(we_render_real_items PROPERTIES SKIP_RETURN_CODE 77
+                     ENVIRONMENT "WALLPAPERX_TEST_STEAMAPPS=${WALLPAPERX_TEST_STEAMAPPS}")
+# Every real scene with a Wallpaper Engine preview drawn at the preview's shape and scored against it,
+# on the default device; skips without the items. Labelled so it is never taken for a CI entry.
+# WALLPAPERX_TEST_PREVIEW_DIFFS, when set in the environment, names a folder for the worst ten's
+# difference pictures.
+wallpaperx_add_test(NAME we_render_previews COMMAND $<TARGET_FILE:wallpaperx-we-render-test> previews)
+set_tests_properties(we_render_previews PROPERTIES SKIP_RETURN_CODE 77 LABELS "realitems"
                      ENVIRONMENT "WALLPAPERX_TEST_STEAMAPPS=${WALLPAPERX_TEST_STEAMAPPS}")
 
 wallpaperx_add_test(NAME processor_check COMMAND $<TARGET_FILE:wallpaperx-processor-check-test>)

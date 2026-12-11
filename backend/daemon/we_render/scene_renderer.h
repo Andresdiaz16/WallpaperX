@@ -6,9 +6,17 @@
 // back to front, each material pass with its own compiled program, the scene's canvas laid onto the
 // target as place() says, as the scene stands at the time setTime() gave and with the settings
 // apply() gave: keyframe animations, sprite sheets and the shaders' g_Time move with the time, bound
-// values with the settings. What stage 2 does not draw -- effects, particles, text, sound, scripts,
-// puppet warps -- is skipped and listed by notDrawn(), and so is a layer this renderer refuses;
+// values with the settings. What it does not draw yet -- particles, text, sound, scripts, puppet
+// warps -- is skipped and listed by notDrawn(), and so is a layer or an effect this renderer refuses;
 // neither fails the scene.
+//
+// A layer with effects shown is drawn into a canvas of its own size, each effect's passes run over
+// that picture in turn, and the result is laid into the scene with the layer's blend mode. The
+// canvases are reused from layer to layer: their memory is one block, sized for the layer that needs
+// most, which every layer's canvases take in turn; only a canvas an effect keeps from frame to frame
+// has its own, which moves on once for each new scene time drawn, whatever the view. So a renderer
+// that keepsCanvases() is drawn for one screen: screens drawn at their own moments would step it at
+// their combined rate, and one reading the frame behind it would carry its picture into another's.
 //
 // It draws only when asked: nextChange() says when the picture next differs, so a scene with
 // nothing moving is drawn once.
@@ -36,6 +44,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace wallpaperx {
@@ -71,7 +80,8 @@ public:
         // any of them averages.
         std::size_t spriteSheets = 0;
         double spriteFps = 0;
-        // Layers whose shader moves with g_Time: continuously, so at whatever rate frames are drawn.
+        // Draws whose shader moves with g_Time, and layers whose effects carry their picture over from
+        // frame to frame: continuously, so at whatever rate frames are drawn.
         std::size_t timeShaders = 0;
 
         bool still() const { return keyframed == 0 && spriteSheets == 0 && timeShaders == 0; }
@@ -79,8 +89,11 @@ public:
 
     // Reads, compiles and uploads everything a frame can draw, blocking on the shader compiler and the
     // uploads: every layer but one hidden by a value no setting changes, so that a setting shows a
-    // layer without building anything. Throws WallpaperContentError for a scene it cannot draw at
-    // all -- no canvas size, or textures past kSceneTextureBudgetBytes however far they are halved --
+    // layer without building anything. The textures and the effects' canvases share
+    // kSceneTextureBudgetBytes: past it the largest textures are halved, and where the canvases leave
+    // the textures too little even so, the effects of the layer whose canvases take most are dropped,
+    // again and again. Throws WallpaperContentError for a scene it cannot draw at all -- no canvas
+    // size, or textures past the budget however far they are halved with no effect left to drop --
     // and what the Device and memory throw. `settings` are the item's settings at their current
     // values, which bound values take; the scene starts at time 0. `scene` is not kept.
     SceneRenderer(Device& device, const Scene& scene, const SceneFiles& files, const ShaderCompiler& compiler,
@@ -101,13 +114,18 @@ public:
     // it, so stopping it pauses the scene. Negative or not finite reads as 0.
     void setTime(double seconds);
     double time() const { return m_seconds; }
+    // g_Time, the only clock a shader is given, is time() wrapped back to 0 every this many seconds:
+    // the 32-bit float it is read as keeps a step under 8 ms, where a scene left running for weeks
+    // would step visibly. The wrap is a jump once a day for a shader whose motion has another period.
+    // Keyframes and sprite sheets follow time() itself.
+    static constexpr double kShaderTimeWrap = 86400;
 
     // When the picture next differs from one drawn at time(), with the settings as they stand; ask
     // again after apply(). Nothing: never, so no frame is due until a setting, the placement or the
     // target changes. A time after time(): a keyframe animation's next whole frame on its own fps,
     // until which its values hold, or a sprite sheet's next frame. time() itself: a shader moves with
-    // g_Time (or kKeyframeTiming is Continuous and an animation plays), so every frame the caller's
-    // frame-rate cap allows differs.
+    // g_Time, an effect shown carries its picture over from frame to frame (or kKeyframeTiming is
+    // Continuous and an animation plays), so every frame the caller's frame-rate cap allows differs.
     std::optional<double> nextChange() const;
     Motion motion() const;
 
@@ -155,9 +173,19 @@ public:
     // next of this many places in turn.
     static constexpr std::uint32_t kUniformSlots = 3;
 
-    // notDrawn(scene), then the layers refused here.
+    // notDrawn(scene), then the layers and effects refused here.
     const std::vector<NotDrawn>& notDrawn() const { return m_notDrawn; }
     const TextureMemory& textureMemory() const { return m_textureMemory; }
+    // The effects it draws when shown, over every layer.
+    std::size_t effectsDrawn() const;
+    // The memory the effects' canvases take: the block every layer's take in turn. Besides it,
+    // keptCanvasBytes().
+    std::uint64_t canvasBytes() const { return m_canvasBytes; }
+    // The canvases effects keep from frame to frame, at four bytes a pixel, two pictures each: one set
+    // in the scene's own units, which the budget counts.
+    std::uint64_t keptCanvasBytes() const { return m_keptCanvasBytes; }
+    // Some effect keeps a canvas from frame to frame, shown or not: fixed from construction.
+    bool keepsCanvases() const { return m_keptCanvasBytes != 0; }
     // The copy of the frame drawn so far that blend modes read, for a target of this size with the
     // placement as place() left it: 0 when no layer reads one. Besides the target itself.
     std::uint64_t frameCopyBytes(std::uint32_t width, std::uint32_t height) const;
@@ -170,22 +198,44 @@ private:
     struct Compiled;
     struct Node;
     struct Draw;
+    struct Canvas;
+    struct CanvasImage;
+    struct EffectLayer;
     struct Framing;
     class Builder;
 
     // What a pipeline's colour attachment does with the fragment colour.
     enum class Blend { Replace, Alpha, Add };
+    // What a pipeline draws into: the target, whose alpha stays opaque, or a canvas, whose alpha the
+    // effects and the layer's blending read.
+    enum class Attachment { Target, Canvas };
+    // In record()'s order: one draw, or a layer with effects, which draws its own when none is shown.
+    struct Item {
+        enum class Kind { Draw, EffectLayer };
+        Kind kind = Kind::Draw;
+        std::size_t index = 0;
+    };
 
     void createLayouts();
-    VkPipeline pipelineFor(Compiled& compiled, Blend blend);
+    VkPipeline pipelineFor(Compiled& compiled, Blend blend, Attachment attachment);
     VkRenderPass renderPass(bool first, bool last);
+    // Clearing a canvas first, or drawing over its picture; either leaves it ready to sample.
+    VkRenderPass canvasPass(bool clear);
     Framing& framingFor(const View& view);
+    // m_canvases[index]'s image. A kept one's: the picture its effect's steps draw into, `drawnInto`,
+    // when `stepped`, the other (as it was before them) otherwise.
+    const CanvasImage& canvasImage(std::size_t index, std::uint8_t drawnInto, bool stepped) const;
+    // The view and framebuffer of a canvas whose image is made and bound.
+    void finishCanvas(CanvasImage& canvas, std::uint32_t width, std::uint32_t height);
+    void releaseCanvas(CanvasImage& canvas) noexcept;
     Moment now() const { return {m_settings, m_seconds}; }
     void showNodes() const;
+    bool drawn(const Draw& draw) const;
     void pose();
     template <class OnField, class OnSheet, class OnTime> void eachSource(OnField&& field, OnSheet&& sheet, OnTime&& time) const;
     void fillUniforms(const Region* region, const OffscreenTarget& target, std::uint8_t* blocks) const;
     void releaseFraming(Framing& framing) noexcept;
+    void releaseCanvases() noexcept;
     void releaseObjects() noexcept;
 
     Device& m_device;
@@ -205,6 +255,18 @@ private:
     // The objects the draws hang from, each after its parent.
     std::vector<Node> m_nodes;
     std::vector<Draw> m_draws;
+    std::vector<Item> m_items;
+    std::vector<EffectLayer> m_effectLayers;
+    std::vector<Canvas> m_canvases;
+    // The block the canvases not kept are bound into, overlapping from layer to layer.
+    AllocatedMemory m_canvasMemory;
+    std::uint64_t m_canvasBytes = 0;
+    std::uint64_t m_keptCanvasBytes = 0;
+    // record()'s own, per canvas: whether it holds this frame's picture of the layer being drawn.
+    std::vector<std::uint8_t> m_canvasWritten;
+    // record()'s: the effects with kept canvases it ran, by layer and effect, whose step submit()
+    // takes as done once the frame is the GPU's.
+    std::vector<std::pair<std::size_t, std::size_t>> m_stepped;
     bool m_readsFrame = false;
     // One frame's uniforms, every draw's block in turn.
     VkDeviceSize m_frameUniformBytes = 0;
@@ -217,6 +279,8 @@ private:
     // Indexed by first * 2 + last: whether the pass clears, and whether it leaves the target as render()
     // expects or ready for a copy.
     std::array<VkRenderPass, 4> m_renderPasses{};
+    // Indexed by clear.
+    std::array<VkRenderPass, 2> m_canvasPasses{};
     AllocatedBuffer m_vertices;
     VkDeviceSize m_uniformAlignment = 256;
 

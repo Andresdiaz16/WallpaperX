@@ -25,7 +25,7 @@ namespace {
 using SteadyTime = std::chrono::steady_clock::time_point;
 
 static_assert(WallpaperManager::kMaxMonitors <= static_cast<int>(we::SceneRenderer::kMaxViews),
-              "every screen sharing a scene keeps a view of its own");
+              "the view of every screen sharing a scene can be kept at once");
 
 SceneStatus statusOf(const we::SceneRenderer& renderer) {
     const we::SceneRenderer::Motion motion = renderer.motion();
@@ -250,11 +250,20 @@ WallpaperManager::SceneSession& WallpaperManager::findOrBuildSceneSessionLocked(
             shownHere = it->second.sceneBuilt.forSeq == wallpaperSeq;
         }
     }
-    const auto sharing = [&](const SceneItemFiles& opened, const std::vector<we::Setting>& wanted, uint64_t except) {
+    // A scene whose effects keep canvases is never shared: it is known built before anyone could join
+    // it, so such a session holds one screen all its life.
+    const auto showing = [&](const SceneItemFiles& opened, const std::vector<we::Setting>& wanted, uint64_t except,
+                             bool joinable) {
         for (auto& [id, session] : scenes.sessions) {
-            if (id != except && session.path == path && session.opened == opened && session.settings == wanted) return &session;
+            if (id != except && session.path == path && session.opened == opened && session.settings == wanted &&
+                (!joinable || !session.renderer->keepsCanvases())) {
+                return &session;
+            }
         }
         return static_cast<SceneSession*>(nullptr);
+    };
+    const auto sharing = [&](const SceneItemFiles& opened, const std::vector<we::Setting>& wanted, uint64_t except) {
+        return showing(opened, wanted, except, true);
     };
     // From whichever session it is in, which it leaves only here: once there is another to draw it.
     const auto join = [&](SceneSession& session) -> SceneSession& {
@@ -356,7 +365,15 @@ WallpaperManager::SceneSession& WallpaperManager::findOrBuildSceneSessionLocked(
     built.blame = blame;
     built.blamed = monitorId;
     built.status = statusOf(*built.renderer);
-    built.elapsed = resumeAt.value_or(0);
+    // A screen carries on from its own place in the scene, the one it shows (taken below) or left,
+    // rather than jump to another's. One new to it starts in step with a session showing it with
+    // these values -- one keeping canvases, or it would have joined it -- and looked for after the
+    // build, which may have freed it. Pausing or hiding either can still part their clocks.
+    if (resumeAt) {
+        built.elapsed = *resumeAt;
+    } else if (const SceneSession* peer = showing(built.opened, built.settings, 0, false)) {
+        built.elapsed = peer->time(std::chrono::steady_clock::now());
+    }
 
     const we::SceneRenderer::TextureMemory& textures = built.renderer->textureMemory();
     const double buildMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();

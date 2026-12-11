@@ -17,7 +17,8 @@ namespace {
 constexpr std::uint32_t kMaxListed = 4096;
 // Why an include is unavailable: gatherProgramInput() writes a sentence around a name cut to 256.
 constexpr std::size_t kMaxReasonBytes = 4096;
-constexpr std::string_view kInputMagic = "WPXSHIN1";
+// Named anew with every change to the request's layout, so a compiler from another build refuses it.
+constexpr std::string_view kInputMagic = "WPXSHIN2";
 constexpr std::string_view kProgramMagic = "WPXSHPR1";
 constexpr std::uint32_t kSpirvMagic = 0x07230203;
 
@@ -265,7 +266,8 @@ void writeRequest(Writer& w, const ProgramRequest& request, bool withSpellings)
         }
     }
     for (bool bound : request.boundTextures) w.u8(bound ? 1 : 0);
-    w.u64(std::uint64_t(request.symbols.blendMode));
+    w.u8(request.symbols.blendMode ? 1 : 0);
+    w.u64(std::uint64_t(request.symbols.blendMode.value_or(0)));
     for (const auto& format : request.symbols.textureFormats) w.u8(format ? std::uint8_t(1 + int(*format)) : 0);
     w.u8(request.symbols.hdr ? 1 : 0);
     w.u8(request.symbols.spriteSheet ? 1 : 0);
@@ -320,7 +322,9 @@ std::expected<ProgramInput, std::string> decodeInput(std::string_view bytes)
             if (!request.spellings.emplace(std::move(key), std::move(spelling)).second) throw Malformed{"spells a combo twice"};
         }
         for (bool& bound : request.boundTextures) bound = r.u8() != 0;
-        request.symbols.blendMode = std::int64_t(r.u64());
+        const bool layerBlend = r.u8() != 0;
+        const auto blend = std::int64_t(r.u64());
+        request.symbols.blendMode = layerBlend ? std::optional(blend) : std::nullopt;
         for (auto& format : request.symbols.textureFormats) {
             const std::uint8_t v = r.u8();
             if (v == 0) continue;

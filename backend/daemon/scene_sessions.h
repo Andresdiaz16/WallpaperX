@@ -20,8 +20,9 @@
 namespace wallpaperx {
 
 // One scene built, and the screens showing it with one set of setting values: its textures, its
-// programs and its clock. Each screen is drawn at its own size and placement, when its own frame-rate
-// cap allows, into its own images. Guarded by m_gpuMutex, as a video session is and for its reason.
+// programs and its clock. Only one screen when its renderer keepsCanvases(). Each screen is drawn
+// at its own size and placement, when its own frame-rate cap allows, into its own images. Guarded
+// by m_gpuMutex, as a video session is and for its reason.
 struct WallpaperManager::SceneSession {
     using Clock = std::chrono::steady_clock;
 

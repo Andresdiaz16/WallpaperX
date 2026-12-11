@@ -78,6 +78,7 @@ constexpr const char* kTintItem = "1001";
 constexpr const char* kClockItem = "1002";
 constexpr const char* kNoPackageItem = "1003";
 constexpr const char* kKeptItem = "1004";
+constexpr const char* kTrailItem = "1005";
 constexpr int kMovingItems = 9;
 std::string movingItem(int i) { return std::to_string(2001 + i); }
 
@@ -123,8 +124,26 @@ std::optional<we_item::Library> makeLibrary(const fs::path& root) {
                                               {"id": 2, "image": "models/white.json", "origin": "50 25 0", "size": "10 10",
                                                "visible": {"user": "extra", "value": false}})")) &&
         we_item::addClockItem(library, kClockItem) && we_item::writeFile(library.item(kNoPackageItem) / "project.json", kClockProject);
+    // The clock layer passed through a target its effect keeps ("unique"): a scene of kept canvases,
+    // whose picture still reads the scene's clock.
+    we_item::Files trail = {{"shaders/clock.vert", we_item::kVertex},
+                            {"shaders/clock.frag", we_item::kClock},
+                            {"shaders/effects/keep.vert", we_item::kVertex},
+                            {"shaders/effects/keep.frag", we_item::kPlain},
+                            {"materials/effects/keep.json", R"({"passes": [{"shader": "effects/keep", "blending": "normal"}]})"},
+                            {"effects/keep/effect.json",
+                             R"({"passes": [{"material": "materials/effects/keep.json", "target": "_rt_Keep",
+                                             "bind": [{"name": "previous", "index": 0}]},
+                                            {"material": "materials/effects/keep.json", "bind": [{"name": "_rt_Keep", "index": 0}]}],
+                                 "fbos": [{"name": "_rt_Keep", "unique": true}]})"}};
+    we_item::addLayerKind(trail, "clock", R"("shader": "clock", "blending": "normal")");
+    const bool trailWritten =
+        library.addAsset("shaders/genericimage2.vert", we_item::kVertex) && library.addAsset("shaders/genericimage2.frag", we_item::kPlain) &&
+        library.addItem(kTrailItem, R"({"type": "scene", "file": "scene.json", "title": "Trail"})", trail,
+                        we_item::sceneJson(R"({"id": 1, "image": "models/clock.json", "origin": "50 25 0", "size": "100 50",
+                                              "effects": [{"file": "effects/keep/effect.json"}]})"));
     // Nine moving items of their own folders: nine scenes no two screens can share.
-    bool moving = true;
+    bool moving = trailWritten;
     for (int i = 0; i < kMovingItems; ++i) moving = moving && we_item::addClockItem(library, movingItem(i));
     if (!written || !moving) {
         harnessFailure("could not write the synthetic Steam library under " + root.string());
@@ -605,7 +624,8 @@ void settings(NameWatcher& names, const we_item::Library& library) {
 //       exactly one more build"; without the `sharing(session.opened, wanted, in.id)` join -> "a
 //       screen given the shared values again joined ...". backend/daemon/wallpaper_manager.cpp
 //       targetSizeLocked() ignoring the reported size -> "each screen is drawn at its own size".
-//       Not controlled: the placement rounds.
+//       Not controlled: the placement rounds. The three findOrBuildSceneSessionLocked() breaks re-run
+//       T36a (the joins now go through `showing`): each held.
 void sharing(NameWatcher& names, const we_item::Library& library) {
     Rig rig(names);
     if (!rig.up()) return;
@@ -673,6 +693,59 @@ void sharing(NameWatcher& names, const we_item::Library& library) {
                         left[0].after && left[1].after;
     check(leftOk, "each return to the shared scene gives back the screen's own, logged as 'last screen left'");
     if (!leftOk) printGivenBack(output);
+}
+
+// GOAL (P4.263): a scene whose effects keep canvases is built once per screen showing it, never
+//       shared; a second screen given it starts at the first screen's scene time, not at nothing;
+//       and a screen whose session was given back while hidden carries on from its own time when
+//       shown, not from the other screen's, which has run on.
+// WHY-THIS-SHAPE: the item's layer paints its clock (red = seconds * 25.5) through a kept target, so
+//       a frame says what its session's clock read. The first screen plays 2 s (red about 51) before
+//       the second is given the item: a clock from nothing reads a few at its first frame. The hidden
+//       screen stays hidden 6.5 s while the first is collected, so the first's clock is about 165
+//       ahead of it when it is shown again; the bound of 45 on the shown screen's gain separates them.
+// CONTROL: control_batch.sh, phase keptCanvases (T36a, each restored green), in
+//       backend/daemon/wallpaper_manager_scenes.cpp findOrBuildSceneSessionLocked(): `showing` joining
+//       kept-canvas sessions too -> "FAIL: a kept-canvas scene on two screens is built once for each";
+//       the peer start removed -> "FAIL: a second screen ... starts at the first screen's scene time"
+//       (51, then 0); resumeAt yielding to a peer -> "FAIL: a screen built again for a kept-canvas scene
+//       carries on from its own time ..." (68 when hidden, 239 shown).
+// COVERAGE-ASSERT: each clock comparison requires the earlier reading to be at least 30, so two
+//       clocks both at nothing cannot pass as two in step.
+void keptCanvases(NameWatcher& names, const we_item::Library& library) {
+    Rig rig(names);
+    if (!rig.up()) return;
+    const std::string item = library.item(kTrailItem).string();
+    screen(rig, 0, "SCN-K0", 64, 32);
+    screen(rig, 1, "SCN-K1", 64, 32);
+    wallpaperx::testing::setWallpaperWithProperties(rig.proxy(), "scene", item, 0, {});
+    check(rig.awaitFrame(0, 0), "the kept-canvas scene is drawn on the first screen");
+    rig.collectFor(0, 2000ms);
+    const std::optional<Pixel> first = rig.centre(0);
+    wallpaperx::testing::setWallpaperWithProperties(rig.proxy(), "scene", item, 1, {});
+    check(rig.awaitFrame(1, 0), "the kept-canvas scene is drawn on the second screen");
+    const std::optional<Pixel> second = rig.centre(1);
+    check(rig.built(0) == 1 && rig.built(1) == 1, "a kept-canvas scene on two screens is built once for each");
+    const bool inStep = first && second && first->r >= 30 && second->r >= first->r - 3 && second->r - first->r <= 64;
+    check(inStep, "a second screen given a kept-canvas scene starts at the first screen's scene time");
+    if (first && second) std::printf("  red %d on the first screen, %d at the second's first frame\n", first->r, second->r);
+
+    rig.collectFor(1, 500ms);
+    wallpaperx::testing::setOutputVisible(rig.proxy(), "SCN-K1", false);
+    std::this_thread::sleep_for(200ms);
+    const std::optional<Pixel> hidden = rig.centre(1);
+    rig.collectFor(0, 6500ms);
+    wallpaperx::testing::setOutputVisible(rig.proxy(), "SCN-K1", true);
+    check(rig.collectUntilNew(1), "the hidden screen is drawn again once shown");
+    const std::optional<Pixel> shown = rig.centre(1);
+    const std::optional<Pixel> other = rig.centre(0);
+    check(rig.built(1) == 2, "the hidden screen's session was given back and is built again when shown");
+    const bool own = hidden && shown && hidden->r >= 30 && shown->r >= hidden->r && shown->r - hidden->r <= 45;
+    check(own, "a screen built again for a kept-canvas scene carries on from its own time, not the other screen's");
+    if (hidden && shown && other) {
+        std::printf("  red %d when hidden, %d when shown again; the other screen %d\n", hidden->r, shown->r, other->r);
+    }
+    rig.stop();
 }
 
 // GOAL: a scene that moves is drawn as its frames come due while something collects them, never
@@ -764,8 +837,8 @@ void pausing(NameWatcher& names, const we_item::Library& library) {
 //       it read above. The still scene is changed once about 11 s in, past the 5 s an unwatched or
 //       hidden scene is kept and short of its own 30 s: no build then, one after 32 s more.
 // CONTROL: each seen red through control_batch.sh, phase release, and green restored, all in
-//       backend/daemon/wallpaper_manager_scenes.cpp: `built.elapsed = 0` in place of
-//       `resumeAt.value_or(0)` -> "a scene built again carries on from the time it stopped at";
+//       backend/daemon/wallpaper_manager_scenes.cpp: `built.elapsed = *resumeAt` made `= 0` (re-run
+//       T36a: red 84 when hidden, 0 after) -> "a scene built again carries on from the time it stopped at";
 //       advanceScenesLocked() using idleReleaseAt() for a watched still scene too -> "a still scene
 //       on a watched screen is kept past the five seconds ..."; its releaseSceneSessionLocked() call
 //       replaced by a later wake -> "a still scene is built again by the first change after its
@@ -1539,7 +1612,11 @@ void errors(NameWatcher& names, const we_item::Library& library, const fs::path&
 //       those of a desktop showing the wallpaper; each item starts from a shader cache folder of
 //       its own, so "empty" is true of all three. Processor time and the memory after the textures
 //       went back are printed, not graded: neither has a bound a correct daemon cannot cross.
-// CONTROL: none run: no check of this phase has been seen failing.
+//       The still item, 1400256011, is one with no effect at all: in this library every scene
+//       with an effect drawn reads g_Time, has keyframes or a sprite sheet (renderer motion()
+//       per item, T36c). It is the closest to the earlier still item: a 7532-wide canvas, and
+//       only particles not drawn. Re-choose it if particles start to be drawn.
+// CONTROL: the three still-scene checks below; the moving items' checks have none run.
 void realItems(NameWatcher& names) {
     const char* root = std::getenv("WALLPAPERX_TEST_STEAMAPPS");
     const fs::path workshop = root ? fs::path(root) / "workshop/content/431960" : fs::path();
@@ -1553,7 +1630,7 @@ void realItems(NameWatcher& names) {
         const char* kind;
         bool moves;
     };
-    const Item items[] = {{"1195626192", "still", false}, {"3002120692", "keyframed", true}, {"2896906752", "sprite sheets", true}};
+    const Item items[] = {{"1400256011", "still", false}, {"3002120692", "keyframed", true}, {"2896906752", "sprite sheets", true}};
     const long tick = ::sysconf(_SC_CLK_TCK);
     for (const Item& item : items) {
         const fs::path folder = workshop / item.id;
@@ -1607,11 +1684,19 @@ void realItems(NameWatcher& names) {
                         item.id, item.kind, firstFrameMs[0], firstFrameMs[1], static_cast<unsigned long long>(frames), seconds,
                         static_cast<double>(frames) / seconds, share, idle.rssKb / 1024, end.rssKb / 1024, end.peakKb / 1024,
                         entry.contains("scene") ? entry["scene"].dump().c_str() : "no scene status");
+            // CONTROL (control_batch.sh, phase realItems, T36c; backend/daemon/wallpaper_manager_scenes.cpp):
+            //       toJson() writing "moving": true -> "FAIL: the real still scene's status says whether
+            //       it moves", 1400256011 still built "still".
             check(entry.contains("scene") && entry["scene"].value("moving", !item.moves) == item.moves,
                   (std::string("the real ") + item.kind + " scene's status says whether it moves").c_str());
             if (item.moves) {
                 check(frames >= 50 && frames <= 620, (std::string("the real ") + item.kind + " scene keeps being drawn, within the cap").c_str());
             } else {
+                // CONTROL (control_batch.sh, phase realItems, T36c; backend/daemon/wallpaper_manager_scenes.cpp):
+                //       drawSceneLocked() recording a next change at the frame's own time, not nextChange()
+                //       -> this line and "...keeps its one frame..."; the sceneLeftAt->moves test dropped
+                //       from the rebuild owed a scene with no session -> only "...keeps its one frame after
+                //       its textures were given back", the item built a third time after "still kept".
                 check(frames == 0, "a real still scene is drawn once and never again");
                 // Thirty seconds after its one frame its textures go back; the picture stays.
                 std::this_thread::sleep_for(22s);
@@ -1663,6 +1748,7 @@ int main(int argc, char** argv) {
                 if (phaseSelected("ninthScene")) guardedPhase("ninthScene", [&] { ninthScene(names, *library); });
                 if (phaseSelected("scenesInUse")) guardedPhase("scenesInUse", [&] { scenesInUse(names, *library); });
                 if (phaseSelected("keptScreen")) guardedPhase("keptScreen", [&] { keptScreen(names, *library); });
+                if (phaseSelected("keptCanvases")) guardedPhase("keptCanvases", [&] { keptCanvases(names, *library); });
             }
         }
     }

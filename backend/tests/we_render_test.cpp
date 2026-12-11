@@ -20,6 +20,21 @@
 #include "vulkan/offscreen.h"
 #include "vulkan/shader_module.h"
 
+// The test's own static copy of stb_image, for the previews Wallpaper Engine made (GIF, JPEG, PNG);
+// static, so it cannot collide with the renderer's or the texture decoder's copies.
+#define STB_IMAGE_STATIC
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_PNG
+#define STBI_ONLY_JPEG
+#define STBI_ONLY_GIF
+#define STBI_NO_STDIO
+#define STBI_NO_LINEAR
+#define STBI_NO_HDR
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#include <stb_image.h>
+#pragma GCC diagnostic pop
+
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <stdlib.h>
@@ -28,6 +43,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -1807,7 +1823,7 @@ bool lists(const std::optional<std::vector<NotDrawn>>& items, NotDrawn::Kind kin
 
 // GOAL: partlySupported() (backend/daemon/we_compat/scene.cpp) names what is missing in words a user
 //       recognises, without counts, in a fixed order joined by commas: bloom and HDR as "glow", folded
-//       with effects into "glow and other effects"; media as "the music player", followed by "and other
+//       with effects not drawn into "glow and some effects"; media as "the music player", followed by "and other
 //       scripted parts" only when a script other than the media one is listed; and notDrawn() lists
 //       bloom and HDR unless written plainly off, also when the value is unreadable, which never
 //       refuses the scene, while a malformed clearenabled still does.
@@ -1836,13 +1852,13 @@ void notDrawnText()
     };
     check(partlySupported({}).empty(), "nothing left out gives no sentence");
     sentence({Kind::Particles, Kind::Text, Kind::SoundReactive, Kind::Script, Kind::Effect, Kind::Bloom, Kind::Particles},
-             "partly supported, not drawn yet: glow and other effects, scripted parts, sound-reactive parts, text, particles",
+             "partly supported, not drawn yet: glow and some effects, scripted parts, sound-reactive parts, text, particles",
              "kinds are named in their fixed order, once each, without counts");
     sentence({Kind::Sound, Kind::Puppet, Kind::Mesh, Kind::Layer, Kind::Unknown},
              "partly supported, not drawn yet: its own sound, puppet animation, 3D models, some pictures, parts of a kind "
              "WallpaperX does not know",
              "the rarer kinds are named in their fixed order");
-    sentence({Kind::Effect}, "partly supported, not drawn yet: effects", "effects alone are effects");
+    sentence({Kind::Effect}, "partly supported, not drawn yet: some effects", "effects alone are some effects");
     sentence({Kind::Hdr, Kind::Bloom}, "partly supported, not drawn yet: glow", "bloom and HDR are one word, glow");
 
     // GOAL: media is "the music player", and "and other scripted parts" follows only for a script
@@ -1874,7 +1890,7 @@ void notDrawnText()
     sentence({Kind::Animation}, "partly supported: some animations are left out",
              "an ignored animation alone makes the sentence");
     sentence({Kind::Animation, Kind::Script, Kind::Animation, Kind::Effect},
-             "partly supported, not drawn yet: effects, scripted parts; some animations are left out",
+             "partly supported, not drawn yet: some effects, scripted parts; some animations are left out",
              "ignored animations follow the rest as their own clause");
 
     const auto off = listedFor(R"(, "bloom": false, "hdr": false)");
@@ -2385,7 +2401,7 @@ void main() {
 // CONTROL (control_batch.sh, we_render --phase shaderTime; backend/daemon/we_render/scene_renderer.cpp):
 //       fillUniforms() giving g_Time five seconds more -> both pixel lines; nextChange() answering a
 //       second on for a g_Time shader -> "...is due a frame at once, always"; motion() not counting
-//       one -> "...is counted as a g_Time shader".
+//       one -> "...is counted as a g_Time shader". The first re-run T36a: held (red 127 and 255).
 void shaderTime()
 {
     Files extra = {{"shaders/clock.vert", kVertex}, {"shaders/clock.frag", kClock}};
@@ -3105,7 +3121,7 @@ void musicAndSound()
     //       pass.combos -> "FAIL: a lower-case audioprocessing switch lists the layer as sound-reactive";
     //       the `if (image->instance) addCombos` line removed -> "FAIL: the layer's own switch off
     //       overrides its material's"; kMediaTexturePrefix made "$music" -> "FAIL: a \$media system
-    //       texture lists the layer as media".
+    //       texture lists the layer as media" (the last re-run T36a, held).
     auto plain = sceneOf(kPlainGeneral, R"(
         {"id": 7, "image": "models/white.json", "origin": "50 25 0", "size": "20 20"})");
     check(plain.has_value(), "a scene with one plain layer loads");
@@ -3124,6 +3140,31 @@ void musicAndSound()
     pass.combos.clear();
     pass.userTextures = {std::monostate{}, SystemTexture{"$mediaThumbnail"}};
     check(listText(notDrawn(*plain)) == "media 7 $mediaThumbnail\n", "a $media system texture lists the layer as media");
+
+    // GOAL (P4.263): an effect's material is read for what is not drawn as the layer's own is: its
+    //       scripted constant, its $media texture and its sound switch list the layer.
+    // WHY-THIS-SHAPE: the layer's own material is plain, so every line can only come from the effect's
+    //       material, read through readScene() from the effect file.
+    // CONTROL (control_batch.sh, we_render_cpu --phase musicAndSound, T36a, restored green):
+    //       backend/daemon/we_compat/scene.cpp notDrawn(): the read effect's material loop run over no
+    //       passes -> the line below; kMediaTexturePrefix made "$music" (T36a) -> "FAIL: an
+    //       effect material's script, media texture and sound switch are listed under its layer".
+    Files effectParts = {{"effects/m/effect.json", R"({"passes": [{"material": "materials/effects/m.json"}]})"},
+                         {"materials/effects/m.json",
+                          R"({"passes": [{"shader": "plain", "constantshadervalues": {"speed": {"script": "s", "value": 1}},
+                                          "usertextures": [{"name": "$mediaThumbnail"}], "combos": {"AUDIOPROCESSING": 1}}]})"}};
+    std::string why;
+    auto withEffect = sceneOf(kPlainGeneral, R"({"id": 3, "image": "models/white.json", "size": "20 20",
+                                                 "effects": [{"file": "effects/m/effect.json"}]})", &why, effectParts);
+    check(withEffect.has_value(), "a scene whose layer has an effect with a scripted, media and sound material loads");
+    if (!withEffect) {
+        std::fprintf(stderr, "  %s\n", why.c_str());
+        return;
+    }
+    const std::string wantEffect = "script 3 effect constant speed\nmedia 3 $mediaThumbnail\nsound-reactive 3 AUDIOPROCESSING\n";
+    check(listText(notDrawn(*withEffect)) == wantEffect,
+          "an effect material's script, media texture and sound switch are listed under its layer");
+    if (listText(notDrawn(*withEffect)) != wantEffect) std::fprintf(stderr, "  got:\n%s", listText(notDrawn(*withEffect)).c_str());
 }
 
 // GOAL (P4.151-P4.159): an animation outside the reader's limits (fps 0.001 to 1000, length and
@@ -3320,6 +3361,423 @@ void ignoredAnimations()
     }
 }
 
+// ---- effects -------------------------------------------------------------------------------------
+
+// Effect passes, each drawn over the whole of the canvas it is given.
+constexpr const char* kInvert = R"(
+uniform sampler2D g_Texture0;
+varying vec2 v_TexCoord;
+void main() {
+    vec4 c = texSample2D(g_Texture0, v_TexCoord);
+    gl_FragColor = vec4(vec3(1.0) - c.rgb, c.a);
+}
+)";
+
+constexpr const char* kTintEffect = R"(
+uniform sampler2D g_Texture0;
+uniform vec3 g_Tint; // {"material":"tint","default":"1 1 1"}
+varying vec2 v_TexCoord;
+void main() {
+    vec4 c = texSample2D(g_Texture0, v_TexCoord);
+    gl_FragColor = vec4(c.rgb * g_Tint, c.a);
+}
+)";
+
+// Red: slot 0's width in pixels over 255. Green: slot 0's green. Blue: slot 1's blue.
+constexpr const char* kMeasure = R"(
+uniform sampler2D g_Texture0;
+uniform sampler2D g_Texture1;
+uniform vec4 g_Texture0Resolution;
+varying vec2 v_TexCoord;
+void main() {
+    vec4 small = texSample2D(g_Texture0, v_TexCoord);
+    vec4 before = texSample2D(g_Texture1, v_TexCoord);
+    gl_FragColor = vec4(g_Texture0Resolution.x / 255.0, small.g, before.b, 1.0);
+}
+)";
+
+// Moves with the clock.
+constexpr const char* kPulseEffect = R"(
+uniform sampler2D g_Texture0;
+uniform float g_Time;
+varying vec2 v_TexCoord;
+void main() {
+    gl_FragColor = texSample2D(g_Texture0, v_TexCoord) * (0.5 + 0.5 * sin(g_Time));
+}
+)";
+
+// Not GLSL.
+constexpr const char* kBroken = "void main() { this is not a shader }\n";
+
+// The install's layer shader, standing in for the one that lays an effect's result into the scene.
+const Files kComposeAssets = {{"shaders/genericimage2.vert", kVertex}, {"shaders/genericimage2.frag", kPlain}};
+
+// An effect folder `name` whose passes are `passes` (a JSON list's insides) and fbos `fbos`, and a
+// one-pass material materials/effects/<shader>.json for every shader named.
+Files effectFiles(const std::string& name, const std::string& passes, const std::string& fbos = "",
+                  std::initializer_list<std::pair<const char*, const char*>> shaders = {})
+{
+    Files files = {{"effects/" + name + "/effect.json",
+                    R"({"passes": [)" + passes + "]" + (fbos.empty() ? "" : R"(, "fbos": [)" + fbos + "]") + "}"}};
+    for (const auto& [shader, fragment] : shaders) {
+        files.emplace_back(std::string("shaders/effects/") + shader + ".vert", kVertex);
+        files.emplace_back(std::string("shaders/effects/") + shader + ".frag", fragment);
+        files.emplace_back(std::string("materials/effects/") + shader + ".json",
+                           std::string(R"({"passes": [{"shader": "effects/)") + shader + R"(", "blending": "normal"}]})");
+    }
+    return files;
+}
+
+Files joined(std::initializer_list<Files> parts)
+{
+    Files out;
+    for (const Files& part : parts) out.insert(out.end(), part.begin(), part.end());
+    return out;
+}
+
+// The quadrants layer 40 x 20 in the middle of the canvas, with `effects` (a JSON list's insides):
+// on the 200 x 100 target, its red quarter is around (80, 40) and its white one around (120, 60).
+std::string effectLayer(const std::string& effects, int id = 1, const char* origin = "50 25 0", const char* size = "40 20")
+{
+    return std::format(R"({{"id": {}, "image": "models/quadrants.json", "origin": "{}", "size": "{}", "effects": [{}]}})", id,
+                       origin, size, effects);
+}
+
+std::size_t effectsNotDrawn(const SceneRenderer& renderer)
+{
+    return std::size_t(std::ranges::count(renderer.notDrawn(), NotDrawn::Kind::Effect, &NotDrawn::kind));
+}
+
+// GOAL: an effect's passes run over the layer's own picture and the result is laid where the layer
+//       is: a pass drawing into a target declared at scale 2 draws into one half the layer's width,
+//       a later pass reads that target and "previous" (the picture before the effect) through its
+//       binds; a copy command puts one target's picture into another; a swap makes each target's name
+//       the other's for the passes after it.
+// WHY-THIS-SHAPE: each result pixel is one only that path makes: red is the bound target's width,
+//       green the inverted picture only the half target holds, blue the untouched picture only
+//       "previous" holds; without the copy or the swap the last pass reads a cleared target and the
+//       layer lays nothing in, leaving the clear colour.
+// CONTROL (control_batch.sh, we_render --phase effectPasses, T36a; each restored green), all in
+//       backend/daemon/we_render/scene_renderer.cpp effect(): a target's `size / scale` made `size`
+//       -> "FAIL: a pass reads a half-size target and the picture before the effect" (got red 40, not
+//       20); the copy step not emitted -> "FAIL: the copied target holds the inverted picture"; the
+//       std::swap of the two names removed -> "FAIL: the swapped target holds the inverted picture".
+//       "previous" no longer recognised -> "FAIL: the two-pass effect is drawn" and the half-size line
+//       (got 255 0 0). "previous" made the current parity was NOT red here: the first pass draws into
+//       _rt_Half, so current is still previous; the copy-from-previous check below catches that one.
+void effectPasses()
+{
+    const Files half = effectFiles("half",
+                                   R"({"material": "materials/effects/invert.json", "target": "_rt_Half"},
+                                      {"material": "materials/effects/measure.json",
+                                       "bind": [{"name": "_rt_Half", "index": 0}, {"name": "previous", "index": 1}]})",
+                                   R"({"name": "_rt_Half", "scale": 2, "format": "rgba_backbuffer"})",
+                                   {{"invert", kInvert}, {"measure", kMeasure}});
+    {
+        auto scene = live(sceneJson(effectLayer(R"({"file": "effects/half/effect.json"})")), half, {}, kComposeAssets);
+        if (!scene) return;
+        check(scene->renderer->effectsDrawn() == 1 && effectsNotDrawn(*scene->renderer) == 0, "the two-pass effect is drawn");
+        const Frame frame = scene->at(0);
+        // The red quarter: inverted (0, 255, 255) in the half target, red (255, 0, 0) before.
+        checkPixel(frame, 80, 40, {20, 255, 0, 255}, "a pass reads a half-size target and the picture before the effect");
+        checkPixel(frame, 40, 40, kClear, "the effect's result covers only the layer");
+    }
+
+    const Files copied = effectFiles("copied",
+                                     R"({"material": "materials/effects/invert.json", "target": "_rt_A"},
+                                        {"command": "copy", "source": "_rt_A", "target": "_rt_B"},
+                                        {"material": "materials/effects/plain.json", "bind": [{"name": "_rt_B", "index": 0}]})",
+                                     R"({"name": "_rt_A"}, {"name": "_rt_B"})", {{"invert", kInvert}, {"plain", kPlain}});
+    const Files swapped = effectFiles("swapped",
+                                      R"({"material": "materials/effects/invert.json", "target": "_rt_X"},
+                                         {"command": "swap", "source": "_rt_X", "target": "_rt_Y"},
+                                         {"material": "materials/effects/plain.json", "bind": [{"name": "_rt_Y", "index": 0}]})",
+                                      R"({"name": "_rt_X"}, {"name": "_rt_Y"})", {{"invert", kInvert}, {"plain", kPlain}});
+    // A copy or swap of a target onto itself is planned as nothing: the picture passes through it.
+    const Files itself = effectFiles("itself",
+                                     R"({"material": "materials/effects/invert.json", "target": "_rt_S"},
+                                        {"command": "copy", "source": "_rt_S", "target": "_rt_S"},
+                                        {"command": "swap", "source": "_rt_S", "target": "_rt_S"},
+                                        {"material": "materials/effects/plain.json", "bind": [{"name": "_rt_S", "index": 0}]})",
+                                     R"({"name": "_rt_S"})", {{"invert", kInvert}, {"plain", kPlain}});
+    for (const auto& [name, files] : {std::pair{"copied", copied}, std::pair{"swapped", swapped}, std::pair{"itself", itself}}) {
+        auto scene = live(sceneJson(effectLayer(std::format(R"({{"file": "effects/{}/effect.json"}})", name))), files, {},
+                          kComposeAssets);
+        if (!scene) return;
+        checkPixel(scene->at(0), 80, 40, {0, 255, 255, 255}, std::format("the {} target holds the inverted picture", name));
+    }
+    // GOAL: a copy from "previous" puts the picture before the effect into a target: after an inverting
+    //       pass, the copied target still holds red where the layer is red.
+    // CONTROL (control_batch.sh, we_render --phase effectPasses, T36a, restored green):
+    //       backend/daemon/we_render/scene_renderer.cpp effect(): the `previous` source made the current
+    //       parity -> "FAIL: a copy from previous holds the picture before the effect" (got 0 255 255).
+    //       The self-copy skip removed -> "FAIL: the drawing raised no Vulkan validation message" (8
+    //       warnings; the pixel stays right). The self-swap skip has no control: swapping a name with
+    //       itself changes nothing, so its `continue` is unobservable.
+    const Files fromPrevious = effectFiles("fromprevious",
+                                           R"({"material": "materials/effects/invert.json"},
+                                              {"command": "copy", "source": "previous", "target": "_rt_P"},
+                                              {"material": "materials/effects/plain.json", "bind": [{"name": "_rt_P", "index": 0}]})",
+                                           R"({"name": "_rt_P"})", {{"invert", kInvert}, {"plain", kPlain}});
+    auto scene = live(sceneJson(effectLayer(R"({"file": "effects/fromprevious/effect.json"})")), fromPrevious, {}, kComposeAssets);
+    if (!scene) return;
+    checkPixel(scene->at(0), 80, 40, kRed, "a copy from previous holds the picture before the effect");
+}
+
+// GOAL: a value an effect's pass takes from a setting follows the setting live, with nothing rebuilt;
+//       an effect whose visibility a setting turns off leaves the layer drawn as it is; an effect that
+//       uses the clock makes the scene move.
+// CONTROL (control_batch.sh, we_render --phase effectSettings, T36a; each restored green), in
+//       backend/daemon/we_render/scene_renderer.cpp: showNodes() taking every effect as shown ->
+//       "FAIL: an effect turned off by its setting leaves the layer as it is"; compile() setting
+//       readsTime false -> "FAIL: an effect that uses the clock is due a frame at every moment".
+//       apply() returning false -> "FAIL: apply() reports the effect's setting changed" and "... the
+//       switch changed". eachSource() not visiting draw constants was NOT red: apply() reports a
+//       change from the settings alone. Not controlled: "a changed setting changes the effect's value in the next
+//       frame" (no break found that freezes a bound effect value and leaves its first value right).
+void effectSettings()
+{
+    const Files files = joined({effectFiles("tint", R"({"material": "materials/effects/tint.json"})", "", {{"tint", kTintEffect}}),
+                                effectFiles("pulse", R"({"material": "materials/effects/pulse.json"})", "", {{"pulse", kPulseEffect}})});
+    const Setting settings[] = {setting("fxtint", Setting::Type::Color, Setting::Rgb{0, 1, 1}),
+                                setting("fxon", Setting::Type::Bool, true)};
+    auto scene = live(sceneJson(effectLayer(
+                          R"({"file": "effects/tint/effect.json", "visible": {"user": "fxon", "value": true},
+                              "passes": [{"constantshadervalues": {"tint": {"user": "fxtint", "value": "1 1 1"}}}]})")),
+                      files, settings, kComposeAssets);
+    if (!scene) return;
+    checkPixel(scene->at(0), 120, 60, {0, 255, 255, 255}, "a bound effect value starts at its setting's value");
+    checkNotDue(scene->renderer->nextChange(), "an effect with no clock leaves a still scene still");
+    const int modules = g_shaderModuleCalls;
+    const int pipelines = g_pipelineCalls;
+    check(scene->renderer->apply(std::array{setting("fxtint", Setting::Type::Color, Setting::Rgb{1, 0, 0})}),
+          "apply() reports the effect's setting changed");
+    checkPixel(scene->again(), 120, 60, kRed, "a changed setting changes the effect's value in the next frame");
+    check(scene->renderer->apply(std::array{setting("fxon", Setting::Type::Bool, false)}), "apply() reports the switch changed");
+    checkPixel(scene->again(), 120, 60, kWhite, "an effect turned off by its setting leaves the layer as it is");
+    checkCount(g_shaderModuleCalls - modules, 0, "changing an effect's settings makes no shader module");
+    checkCount(g_pipelineCalls - pipelines, 0, "changing an effect's settings makes no pipeline");
+    scene.reset();
+
+    auto moving = live(sceneJson(effectLayer(R"({"file": "effects/pulse/effect.json"})")), files, {}, kComposeAssets);
+    if (!moving) return;
+    const auto due = moving->renderer->nextChange();
+    check(due && *due == moving->renderer->time() && moving->renderer->motion().timeShaders >= 1,
+          "an effect that uses the clock is due a frame at every moment");
+}
+
+// GOAL: an effect that does not build is left out alone, listed by its file, and the layer is drawn
+//       with the effects that do; the scene's sentence names some effects.
+// CONTROL (control_batch.sh, we_render --phase effectFailure, T36a; each restored green), in
+//       backend/daemon/we_render/scene_renderer.cpp effects(): a failed effect dropping all the
+//       layer's effects -> "FAIL: the effect that builds is drawn beside those that do not" (and
+//       the list stopped at broken); its dropEffect() call removed -> "FAIL: each effect that does
+//       not build is listed alone, by its file: " and "FAIL: the sentence names some effects".
+void effectFailure()
+{
+    const Files files = joined({effectFiles("broken", R"({"material": "materials/effects/broken.json"})", "", {{"broken", kBroken}}),
+                                effectFiles("invert", R"({"material": "materials/effects/invert.json"})", "", {{"invert", kInvert}}),
+                                effectFiles("unknown", R"({"material": "materials/effects/invert.json",
+                                                         "bind": [{"name": "_rt_Nowhere", "index": 1}]})")});
+    auto scene = live(sceneJson(effectLayer(R"({"file": "effects/broken/effect.json"}, {"file": "effects/missing/effect.json"},
+                                               {"file": "effects/invert/effect.json"}, {"file": "effects/unknown/effect.json"})")),
+                      files, {}, kComposeAssets);
+    if (!scene) return;
+    checkPixel(scene->at(0), 80, 40, {0, 255, 255, 255}, "the effect that builds is drawn beside those that do not");
+    std::string listed;
+    for (const NotDrawn& item : scene->renderer->notDrawn()) {
+        if (item.kind == NotDrawn::Kind::Effect) listed += item.what.substr(0, item.what.find(':')) + ";";
+    }
+    check(scene->renderer->effectsDrawn() == 1 &&
+              listed == "\"effects/broken/effect.json\";\"effects/missing/effect.json\";\"effects/unknown/effect.json\";",
+          ("each effect that does not build is listed alone, by its file: " + listed).c_str());
+    check(partlySupported(scene->renderer->notDrawn()) == "partly supported, not drawn yet: some effects",
+          "the sentence names some effects");
+}
+
+// GOAL: the canvases are one block every layer's take in turn, so a second, smaller layer with effects
+//       adds nothing to it; canvases past the budget on their own cost the layer its effects, which is
+//       drawn without them, and the scene still draws.
+// CONTROL (control_batch.sh, we_render --phase effectCanvases, T36a; each restored green), in
+//       backend/daemon/we_render/scene_renderer.cpp: budget() accepting a plan whose canvases alone
+//       pass the budget -> "FAIL: canvases past the budget cost the layer its effects" and "FAIL:
+//       the layer is drawn without its effects"; createCanvases() growing the block by each canvas
+//       -> "FAIL: a second, smaller layer with effects takes no canvas memory of its own" (18432
+//       bytes for one layer, 22528 for two). canvasBytes() (the budget's figure) summing layers was NOT red:
+//       the check reads the block allocated, which that function does not size.
+void effectCanvases()
+{
+    const Files files = effectFiles("invert", R"({"material": "materials/effects/invert.json"})", "", {{"invert", kInvert}});
+    const std::string effect = R"({"file": "effects/invert/effect.json"})";
+    std::uint64_t one = 0;
+    {
+        auto scene = live(sceneJson(effectLayer(effect)), files, {}, kComposeAssets);
+        if (!scene) return;
+        one = scene->renderer->canvasBytes();
+    }
+    {
+        auto scene = live(sceneJson(effectLayer(effect) + "," + effectLayer(effect, 2, "20 10 0", "20 10")), files, {}, kComposeAssets);
+        if (!scene) return;
+        check(scene->renderer->effectsDrawn() == 2 && one > 0 && scene->renderer->canvasBytes() == one,
+              "a second, smaller layer with effects takes no canvas memory of its own");
+        if (scene->renderer->canvasBytes() != one) {
+            std::fprintf(stderr, "  one layer %llu bytes, two %llu\n", (unsigned long long)one,
+                         (unsigned long long)scene->renderer->canvasBytes());
+        }
+        const Frame frame = scene->at(0);
+        checkPixel(frame, 80, 40, {0, 255, 255, 255}, "the larger layer's effect is drawn");
+        checkPixel(frame, 35, 75, {0, 255, 255, 255}, "the smaller layer's effect is drawn over the same memory");
+    }
+    {
+        // Two 8192 x 8192 pictures are 512 MiB, past the 384 MiB budget whatever the textures take.
+        auto scene = live(sceneJson(effectLayer(effect, 1, "50 25 0", "8192 8192")), files, {}, kComposeAssets);
+        if (!scene) return;
+        const auto& notDrawn = scene->renderer->notDrawn();
+        const auto effect = std::ranges::find(notDrawn, NotDrawn::Kind::Effect, &NotDrawn::kind);
+        const bool dropped = effectsNotDrawn(*scene->renderer) == 1 && scene->renderer->effectsDrawn() == 0 &&
+                             effect->what.find("budget") != std::string::npos;
+        check(dropped && scene->renderer->canvasBytes() == 0, "canvases past the budget cost the layer its effects");
+        // Left of and above the middle of a layer far larger than the canvas: its red quarter.
+        checkPixel(scene->at(0), 60, 30, kRed, "the layer is drawn without its effects");
+    }
+}
+
+// Adds a fifth of white, alpha included, to whatever it is drawn onto.
+constexpr const char* kAddFifth = R"(
+varying vec2 v_TexCoord;
+void main() {
+    gl_FragColor = vec4(0.2, 0.2, 0.2, 0.2);
+}
+)";
+
+// Slot 0's alpha as an opaque grey, times g_Tint.
+constexpr const char* kShowAlpha = R"(
+uniform sampler2D g_Texture0;
+uniform vec3 g_Tint; // {"material":"tint","default":"1 1 1"}
+varying vec2 v_TexCoord;
+void main() {
+    gl_FragColor = vec4(vec3(texSample2D(g_Texture0, v_TexCoord).a) * g_Tint, 1.0);
+}
+)";
+
+// GOAL (P4.263): a target an effect keeps ("unique") carries its picture from one scene time to the
+//       next: a blending first draw onto it starts from the picture as the last time left it, so each
+//       new scene time adds one step (0.2, 0.4, 0.6 of alpha); a redraw at the same time adds none; a
+//       setting change on a paused scene shows without a step; and its memory, its own two pictures,
+//       is counted in keptCanvasBytes().
+// WHY-THIS-SHAPE: the kept target's alpha is laid in as an opaque grey, so the pixel reads the
+//       accumulated alpha directly (51, 102, 153) rather than through the laying-in's blend; exact
+//       values, not "increasing", so two steps a time or a missed first step each fail. The tint
+//       changed and returned on a paused scene must reproduce the frame before it, which holds only if
+//       neither redraw stepped.
+// CONTROL: see each check.
+void keptCanvas()
+{
+    Files files = {{"effects/trail/effect.json",
+                    R"({"passes": [{"material": "materials/effects/addfifth.json", "target": "_rt_Trail"},
+                                   {"material": "materials/effects/showalpha.json", "bind": [{"name": "_rt_Trail", "index": 0}]}],
+                        "fbos": [{"name": "_rt_Trail", "unique": true}]})"},
+                   {"materials/effects/addfifth.json", R"({"passes": [{"shader": "effects/addfifth", "blending": "additive"}]})"}};
+    for (Files more = effectFiles("unused", "", "", {{"addfifth", kAddFifth}, {"showalpha", kShowAlpha}}); const auto& file : more) {
+        if (!file.first.starts_with("effects/") && file.first != "materials/effects/addfifth.json") files.push_back(file);
+    }
+    const Setting settings[] = {setting("trailtint", Setting::Type::Color, Setting::Rgb{1, 1, 1})};
+    auto scene = live(sceneJson(effectLayer(R"({"file": "effects/trail/effect.json",
+                                                "passes": [{}, {"constantshadervalues": {"tint": {"user": "trailtint", "value": "1 1 1"}}}]})")),
+                      files, settings, kComposeAssets);
+    if (!scene) return;
+    const bool drawn = scene->renderer->effectsDrawn() == 1 && effectsNotDrawn(*scene->renderer) == 0;
+    check(drawn, "an effect blending onto a target it keeps is drawn");
+    if (!drawn) {
+        std::fprintf(stderr, "  %s", listText(scene->renderer->notDrawn()).c_str());
+        return;
+    }
+    // The layer is 40 x 20 scene units, so its canvas is 40 x 20 pixels, and the kept target two of them.
+    // CONTROL (control_batch.sh, we_render --phase keptCanvas, T36a, restored green):
+    //       backend/daemon/we_render/scene_renderer.cpp keptBytes(): `2 * c.bytes()` made `c.bytes()`
+    //       -> "FAIL: a kept target's two pictures are counted as its memory" (kept 3200 bytes).
+    const std::uint64_t kept = scene->renderer->keptCanvasBytes();
+    check(kept == 2 * 40 * 20 * 4, "a kept target's two pictures are counted as its memory");
+    if (kept != 2 * 40 * 20 * 4) std::fprintf(stderr, "  kept %llu bytes\n", (unsigned long long)kept);
+
+    const Frame t0 = scene->at(0);
+    const Frame t1 = scene->at(1);
+    const Frame t1again = scene->again();
+    const Frame t2 = scene->at(2);
+    const auto grey = [](const Frame& f) { return int(f.at(80, 40).r); };
+    std::printf("we_render_test: keptCanvas: grey at times 0, 1, 1 again, 2: %d %d %d %d\n", grey(t0), grey(t1), grey(t1again),
+                grey(t2));
+    // CONTROL (control_batch.sh, we_render --phase keptCanvas, T36a, restored green):
+    //       backend/daemon/we_render/scene_renderer.cpp effect(): the Copy step before a blending first
+    //       draw onto a kept target removed -> "FAIL: each new scene time adds one fifth of alpha ...".
+    const bool stepped = std::abs(grey(t0) - 51) <= 3 && std::abs(grey(t1) - 102) <= 3 && std::abs(grey(t2) - 153) <= 3;
+    check(stepped, "each new scene time adds one fifth of alpha to a kept target: 0.2, 0.4, 0.6");
+    // CONTROL: same file, Applied::drawnInto() stepping at every frame (`steppedTo == seconds` test
+    //       dropped) -> "FAIL: a redraw at the same scene time is identical" and "FAIL: a setting changed
+    //       and changed back on a paused scene draws no step".
+    check(t1again.bgra == t1.bgra, "a redraw at the same scene time is identical");
+
+    // GOAL: a setting change on a paused scene shows at once, without a step.
+    // CONTROL: the "shows" line has none of its own (eachSource() not visiting constants was NOT red);
+    //       the "changed back" line is controlled by the drawnInto() break above.
+    check(scene->renderer->apply(std::array{setting("trailtint", Setting::Type::Color, Setting::Rgb{0, 0, 0})}),
+          "apply() reports the trail's tint changed");
+    const Frame dark = scene->again();
+    checkPixel(dark, 80, 40, {0, 0, 0, 255}, "a setting change on a paused kept-canvas scene shows");
+    scene->renderer->apply(std::array{setting("trailtint", Setting::Type::Color, Setting::Rgb{1, 1, 1})});
+    const Frame back = scene->again();
+    check(back.bgra == t2.bgra, "a setting changed and changed back on a paused scene draws no step");
+}
+
+// GOAL (P4.263): an effect whose conditions test a switch that one of its passes' programs holds at
+//       another value than the effect was planned with is refused alone, by a message naming which
+//       source set it -- the pass's material, or the scene's value for that pass -- and the layer is
+//       still drawn.
+// WHY-THIS-SHAPE: two passes set MODE 1 then 0, so the effect is planned with the later 0 while the
+//       first pass's program holds 1; the second pass's own condition is what makes MODE tested. The
+//       same effect with the 1 moved from the material to the scene's entry must name the scene
+//       instead, so a message that always names one source fails one of the two.
+// CONTROL (control_batch.sh, we_render --phase effectConditions, T36a, each restored green), in
+//       backend/daemon/we_render/scene_renderer.cpp: effect()'s conditionsMisread() call removed ->
+//       both "FAIL: ... is refused, naming ..." lines (and the layer drawn inverted); conditionsMisread()
+//       naming the material where the scene's value set it -> "FAIL: ... naming the scene's value".
+void effectConditions()
+{
+    const auto files = [](const char* firstCombos) {
+        Files out = effectFiles("split", R"({"material": "materials/effects/modeon.json"},
+                                           {"material": "materials/effects/modeoff.json", "conditions": [{"MODE": 1}]})");
+        out.insert(out.end(), {{"shaders/effects/invert.vert", kVertex},
+                               {"shaders/effects/invert.frag", kInvert},
+                               {"materials/effects/modeon.json",
+                                std::string(R"({"passes": [{"shader": "effects/invert", "blending": "normal", "combos": {)") + firstCombos + "}}]}"},
+                               {"materials/effects/modeoff.json",
+                                R"({"passes": [{"shader": "effects/invert", "blending": "normal", "combos": {"MODE": 0}}]})"}});
+        return out;
+    };
+    const struct {
+        const char* name;
+        const char* materialCombos;
+        const char* sceneEntry;
+        const char* source;
+    } cases[] = {{"its material", R"("MODE": 1)", R"({"file": "effects/split/effect.json"})", "its material \"materials/effects/modeon.json\""},
+                 {"the scene's value", "",
+                  R"({"file": "effects/split/effect.json", "passes": [{"combos": {"MODE": 1}}]})", "the scene's value for that pass"}};
+    for (const auto& given : cases) {
+        auto scene = live(sceneJson(effectLayer(given.sceneEntry)), files(given.materialCombos), {}, kComposeAssets);
+        if (!scene) return;
+        std::string what;
+        for (const NotDrawn& item : scene->renderer->notDrawn()) {
+            if (item.kind == NotDrawn::Kind::Effect) what += item.what;
+        }
+        const bool named = what.find("switch \"MODE\"") != std::string::npos && what.find(given.source) != std::string::npos &&
+                           what.find("sets to 1 where it was read as 0") != std::string::npos;
+        check(scene->renderer->effectsDrawn() == 0 && effectsNotDrawn(*scene->renderer) == 1 && named,
+              std::format("an effect whose passes set a tested switch differently is refused, naming {}", given.name).c_str());
+        if (!named) std::fprintf(stderr, "  listed: %s\n", what.c_str());
+        checkPixel(scene->at(0), 80, 40, kRed, std::format("the layer whose effect {} set is drawn without it", given.name));
+    }
+}
+
 // CONTROL (test side): set to 71 with 70 scenes present -> "FAIL: at least the 70 scenes this library
 //       held are found"; set back.
 constexpr int kRealSceneFloor = 70;
@@ -3342,27 +3800,131 @@ std::optional<std::expected<Project, std::string>> projectOf(const fs::path& ite
     return parseProject(*bytes);
 }
 
+// The user's library under WALLPAPERX_TEST_STEAMAPPS: its workshop folder and the install's assets,
+// opened once and checked, since SceneFiles reads an empty descriptor as "no install", which would
+// turn the test's failed open into layers the renderer refuses. Nothing when the phase cannot run,
+// having said why.
+struct RealLibrary {
+    fs::path workshop;
+    fs::path assets;
+    UniqueFd assetsFd;
+};
+
+std::optional<RealLibrary> realLibrary(const char* phase)
+{
+    const char* root = std::getenv("WALLPAPERX_TEST_STEAMAPPS");
+    RealLibrary library;
+    library.workshop = root ? fs::path(root) / "workshop/content/431960" : fs::path();
+    library.assets = root ? fs::path(root) / "common/wallpaper_engine/assets" : fs::path();
+    std::error_code ec;
+    if (!root || !*root || !fs::is_directory(library.workshop, ec) || !fs::is_directory(library.assets, ec)) {
+        wallpaperx::testing::notVerified(phase, "WALLPAPERX_TEST_STEAMAPPS names no steamapps folder with Wallpaper Engine items");
+        return std::nullopt;
+    }
+    const int assetsRaw = ::open(library.assets.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (assetsRaw < 0) {
+        harnessFailure(library.assets.string() + " could not be opened by the test: " + std::strerror(errno));
+        return std::nullopt;
+    }
+    library.assetsFd = UniqueFd(assetsRaw);
+    return library;
+}
+
+// One of the user's items opened as the daemon opens it (backend/daemon/scene_wallpaper.cpp
+// openSceneItem()): its project.json names the scene's file, and the package is found by the shared
+// rule. Built with the project.json settings at their own values: what the daemon builds a scene
+// with when no screen has set any.
+struct RealScene {
+    fs::path pkg;
+    std::optional<Project> project;
+    std::optional<SceneFiles> files;
+    std::optional<Scene> scene;
+    std::vector<Setting> settings;
+};
+
+// NotScene: no scene at all. Refused: a scene production would not set, with the reason printed.
+// Fault: the test's own failure, reported as a harness fault.
+enum class RealOpen { NotScene, Refused, Fault, Opened };
+
+RealOpen openRealScene(const fs::path& item, const RealLibrary& library, RealScene& out)
+{
+    // GOAL: P4.248 -- an item holding a scene package whose project.json is missing or does not parse is
+    //       counted as a refused scene: the daemon would refuse to set it.
+    // WHY-THIS-SHAPE: skipping it, as an item that is no scene, would let a stricter project.json rule
+    //       shrink the denominator instead of failing the "no scene refused" line.
+    // CONTROL (test side): a scratch steamapps holding scene.pkg beside a project.json of "{", scene.pkg
+    //       alone, and a third item below, run by hand 2026-12-09 (T33b) -> "real items: 3 scenes, 2
+    //       refused" and "FAIL: every real scene draws".
+    const auto project = projectOf(item);
+    if (!project || !*project) {
+        std::error_code pkgEc;
+        if (fs::exists(item / "scene.pkg", pkgEc) || fs::exists(item / "gifscene.pkg", pkgEc)) {
+            std::fprintf(stderr, "  %s refused: it holds a scene package but its project.json is %s\n", item.c_str(),
+                         project ? ("not read: " + project->error()).c_str() : "missing");
+            return RealOpen::Refused;
+        }
+        if (project) {
+            std::fprintf(stderr, "  %s: its project.json is not read, so it is not taken as a scene: %s\n", item.c_str(),
+                         project->error().c_str());
+        }
+        return RealOpen::NotScene;
+    }
+    if ((*project)->kind != Project::Kind::Scene) return RealOpen::NotScene;
+    // From here on the item is the user's scene and every refusal is production's: reading the
+    // scene is part of drawing it.
+    const auto offered = sceneWallpaper(**project);
+    if (!offered) {
+        std::fprintf(stderr, "  %s refused: %s\n", item.c_str(), offered.error().c_str());
+        return RealOpen::Refused;
+    }
+    // What a client offers of the settings, for the log: a setting left out keeps its own value.
+    for (const std::string& why : offered->leftOut) std::fprintf(stderr, "  %s: %s\n", item.c_str(), why.c_str());
+    out.pkg = item / offered->wallpaper.assetName;
+    const int raw = ::open(out.pkg.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    // GOAL: P4.248 -- only a package that is not there is the scene's refusal; any other open failure
+    //       (descriptors run out, permission) is the test's, reported as a harness fault.
+    // CONTROL (test side): an item whose scene.pkg is mode 000, run by hand 2026-12-09 (T33b) ->
+    //       "FAIL (harness): .../scene.pkg could not be opened by the test: Permission denied".
+    if (raw < 0) {
+        if (errno != ENOENT && errno != ENOTDIR) {
+            harnessFailure(out.pkg.string() + " could not be opened by the test: " + std::strerror(errno));
+            return RealOpen::Fault;
+        }
+        std::fprintf(stderr, "  %s refused: the package does not open: %s\n", out.pkg.c_str(), std::strerror(errno));
+        return RealOpen::Refused;
+    }
+    const int assetsCopy = ::fcntl(library.assetsFd.get(), F_DUPFD_CLOEXEC, 0);
+    if (assetsCopy < 0) {
+        harnessFailure(library.assets.string() + " could not be opened again by the test: " + std::strerror(errno));
+        ::close(raw);
+        return RealOpen::Fault;
+    }
+    auto package = Package::open(UniqueFd(raw));
+    if (!package) {
+        ::close(assetsCopy);
+        std::fprintf(stderr, "  %s refused: the package does not open: %s\n", out.pkg.c_str(), package.error().c_str());
+        return RealOpen::Refused;
+    }
+    out.files.emplace(std::move(*package), UniqueFd(assetsCopy));
+    auto scene = readScene(*out.files, (*project)->file);
+    if (!scene) {
+        std::fprintf(stderr, "  %s refused: the scene is not read: %s\n", out.pkg.c_str(), scene.error().c_str());
+        return RealOpen::Refused;
+    }
+    out.scene = std::move(*scene);
+    for (const Setting& setting : (*project)->settings) {
+        if (holdsValue(setting.type)) out.settings.push_back(setting);
+    }
+    out.project = **project;
+    return RealOpen::Opened;
+}
+
 // GOAL: every one of the user's scenes (at least the 70 the library held) is read, built with its
 //       project.json settings and drawn to a picture, with no scene and no image layer refused.
 void realItems()
 {
-    const char* root = std::getenv("WALLPAPERX_TEST_STEAMAPPS");
-    const fs::path workshop = root ? fs::path(root) / "workshop/content/431960" : fs::path();
-    const fs::path assets = root ? fs::path(root) / "common/wallpaper_engine/assets" : fs::path();
-    std::error_code ec;
-    if (!root || !*root || !fs::is_directory(workshop, ec) || !fs::is_directory(assets, ec)) {
-        wallpaperx::testing::notVerified("the real-item phase",
-                                         "WALLPAPERX_TEST_STEAMAPPS names no steamapps folder with Wallpaper Engine items");
-        return;
-    }
-    // Opened once and checked: SceneFiles reads an empty descriptor as "no install", which would turn
-    // the test's failed open into layers the renderer refuses.
-    const int assetsRaw = ::open(assets.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (assetsRaw < 0) {
-        harnessFailure(assets.string() + " could not be opened by the test: " + std::strerror(errno));
-        return;
-    }
-    const UniqueFd assetsFd(assetsRaw);
+    const auto library = realLibrary("the real-item phase");
+    if (!library) return;
     Gpu* g = gpu();
     if (g == nullptr) return;
     int scenes = 0;
@@ -3374,86 +3936,37 @@ void realItems()
     int movedOn = 0;
     // Its own error code: a walk that ends early must not look like a walk that finished.
     std::error_code walkEc;
-    for (fs::directory_iterator it(workshop, walkEc), end; !walkEc && it != end; it.increment(walkEc)) {
-        // The item as the daemon opens it (backend/daemon/scene_wallpaper.cpp openSceneItem()): its
-        // project.json names the scene's file, and the package is found by the shared rule.
-        // GOAL: P4.248 -- an item holding a scene package whose project.json is missing or does not parse is
-        //       counted as a refused scene: the daemon would refuse to set it.
-        // WHY-THIS-SHAPE: skipping it, as an item that is no scene, would let a stricter project.json rule
-        //       shrink the denominator instead of failing the "no scene refused" line.
-        // CONTROL (test side): a scratch steamapps holding scene.pkg beside a project.json of "{", scene.pkg
-        //       alone, and a third item below, run by hand 2026-12-09 (T33b) -> "real items: 3 scenes, 2
-        //       refused" and "FAIL: every real scene draws".
-        const auto project = projectOf(it->path());
-        if (!project || !*project) {
-            std::error_code pkgEc;
-            if (fs::exists(it->path() / "scene.pkg", pkgEc) || fs::exists(it->path() / "gifscene.pkg", pkgEc)) {
-                ++scenes;
-                ++refused;
-                std::fprintf(stderr, "  %s refused: it holds a scene package but its project.json is %s\n", it->path().c_str(),
-                             project ? ("not read: " + project->error()).c_str() : "missing");
-            } else if (project) {
-                std::fprintf(stderr, "  %s: its project.json is not read, so it is not taken as a scene: %s\n",
-                             it->path().c_str(), project->error().c_str());
-            }
-            continue;
-        }
-        if ((*project)->kind != Project::Kind::Scene) continue;
-        // From here on the item is the user's scene and every refusal is production's: reading the
-        // scene is part of drawing it.
+    for (fs::directory_iterator it(library->workshop, walkEc), end; !walkEc && it != end; it.increment(walkEc)) {
+        RealScene real;
+        const RealOpen opened = openRealScene(it->path(), *library, real);
+        if (opened == RealOpen::NotScene) continue;
         ++scenes;
-        const auto offered = sceneWallpaper(**project);
-        if (!offered) {
-            ++refused;
-            std::fprintf(stderr, "  %s refused: %s\n", it->path().c_str(), offered.error().c_str());
+        if (opened != RealOpen::Opened) {
+            refused += opened == RealOpen::Refused;
             continue;
         }
-        // What a client offers of the settings, for the log: a setting left out keeps its own value.
-        for (const std::string& why : offered->leftOut) std::fprintf(stderr, "  %s: %s\n", it->path().c_str(), why.c_str());
-        const fs::path pkg = it->path() / offered->wallpaper.assetName;
-        const int raw = ::open(pkg.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-        // GOAL: P4.248 -- only a package that is not there is the scene's refusal; any other open failure
-        //       (descriptors run out, permission) is the test's, reported as a harness fault.
-        // CONTROL (test side): an item whose scene.pkg is mode 000, run by hand 2026-12-09 (T33b) ->
-        //       "FAIL (harness): .../scene.pkg could not be opened by the test: Permission denied".
-        if (raw < 0) {
-            if (errno != ENOENT && errno != ENOTDIR) {
-                harnessFailure(pkg.string() + " could not be opened by the test: " + std::strerror(errno));
-                continue;
-            }
-            ++refused;
-            std::fprintf(stderr, "  %s refused: the package does not open: %s\n", pkg.c_str(), std::strerror(errno));
-            continue;
-        }
-        const int assetsCopy = ::fcntl(assetsFd.get(), F_DUPFD_CLOEXEC, 0);
-        if (assetsCopy < 0) {
-            harnessFailure(assets.string() + " could not be opened again by the test: " + std::strerror(errno));
-            ::close(raw);
-            continue;
-        }
-        auto package = Package::open(UniqueFd(raw));
-        if (!package) {
-            ++refused;
-            ::close(assetsCopy);
-            std::fprintf(stderr, "  %s refused: the package does not open: %s\n", pkg.c_str(), package.error().c_str());
-            continue;
-        }
-        const SceneFiles files(std::move(*package), UniqueFd(assetsCopy));
-        const auto scene = readScene(files, (*project)->file);
-        if (!scene) {
-            ++refused;
-            std::fprintf(stderr, "  %s refused: the scene is not read: %s\n", pkg.c_str(), scene.error().c_str());
-            continue;
-        }
-        // At their own values: what the daemon builds a scene with when no screen has set any.
-        std::vector<Setting> settings;
-        for (const Setting& setting : (*project)->settings) {
-            if (holdsValue(setting.type)) settings.push_back(setting);
-        }
+        const fs::path& pkg = real.pkg;
+        const Scene* scene = &*real.scene;
+        const SceneFiles& files = *real.files;
+        const std::vector<Setting>& settings = real.settings;
         try {
+            const auto started = std::chrono::steady_clock::now();
             SceneRenderer renderer(g->device, *scene, files, *g->compiler, settings);
             const auto pixels = wallpaperx::testing::renderReference(g->device, g->targets, renderer, 0, 640, 360);
+            const double firstFrame = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
             g->targets.destroy(0);
+            // For the report: what of the scene's effects is drawn, and the memory it holds.
+            const std::size_t dropped = effectsNotDrawn(renderer);
+            if (renderer.effectsDrawn() + dropped > 0) {
+                std::printf("we_render_test: effects %s: %zu drawn, %zu not; canvases %.1f MiB, kept %.1f MiB, textures %.1f MiB "
+                            "(of %.1f), first frame %.2f s\n",
+                            it->path().filename().c_str(), renderer.effectsDrawn(), dropped, double(renderer.canvasBytes()) / (1 << 20),
+                            double(renderer.keptCanvasBytes()) / (1 << 20), double(renderer.textureMemory().held) / (1 << 20),
+                            double(renderer.textureMemory().before) / (1 << 20), firstFrame);
+                for (const NotDrawn& item : renderer.notDrawn()) {
+                    if (item.kind == NotDrawn::Kind::Effect) std::printf("we_render_test:   not drawn: %s\n", item.what.c_str());
+                }
+            }
             // Drawn again later in its own time; a throw there counts the scene as refused.
             const bool due = renderer.nextChange().has_value();
             renderer.setTime(kRealLaterSeconds);
@@ -3485,7 +3998,7 @@ void realItems()
                 refused, refusedLayers, flat);
     std::fflush(stdout);
     if (walkEc) {
-        harnessFailure("could not list " + workshop.string() + " to its end: " + walkEc.message());
+        harnessFailure("could not list " + library->workshop.string() + " to its end: " + walkEc.message());
         return;
     }
     if (scenes == 0) {
@@ -3520,6 +4033,280 @@ void realItems()
     std::printf("we_render_test: real items: %d scenes due a frame at their start, %d of them differ %.2f s on\n", moving, movedOn,
                 kRealLaterSeconds);
     check(movedOn >= 1, "a real scene that is due a frame draws a different picture later");
+}
+
+// Luminance on a small grid, each cell the mean of the pixels under it: previews are small, resampled
+// and colour-reduced (a GIF has 256 colours), so only coarse structure and brightness compare fairly.
+struct Grid {
+    int width = 0;
+    int height = 0;
+    std::vector<float> lum;
+};
+
+constexpr int kGridWidth = 64;
+
+// `pixels` RGBA (alpha laid over black) or, with `bgra`, the renderer's opaque BGRA; rows top first.
+Grid gridOf(const unsigned char* pixels, int w, int h, bool bgra, int gridHeight)
+{
+    Grid grid{kGridWidth, gridHeight, std::vector<float>(std::size_t(kGridWidth) * gridHeight, 0.0f)};
+    for (int gy = 0; gy < gridHeight; ++gy) {
+        const int y0 = gy * h / gridHeight, y1 = std::max(y0 + 1, (gy + 1) * h / gridHeight);
+        for (int gx = 0; gx < kGridWidth; ++gx) {
+            const int x0 = gx * w / kGridWidth, x1 = std::max(x0 + 1, (gx + 1) * w / kGridWidth);
+            double sum = 0;
+            for (int y = y0; y < y1; ++y) {
+                const unsigned char* p = pixels + (std::size_t(y) * w + x0) * 4;
+                for (int x = x0; x < x1; ++x, p += 4) {
+                    const int r = bgra ? p[2] : p[0], b = bgra ? p[0] : p[2];
+                    const double a = bgra ? 1.0 : p[3] / 255.0;
+                    sum += a * (0.299 * r + 0.587 * p[1] + 0.114 * b);
+                }
+            }
+            grid.lum[std::size_t(gy) * kGridWidth + gx] = float(sum / double((y1 - y0) * (x1 - x0)));
+        }
+    }
+    return grid;
+}
+
+double meanAbsDiff(const Grid& a, const Grid& b)
+{
+    double sum = 0;
+    for (std::size_t i = 0; i < a.lum.size(); ++i) sum += std::abs(double(a.lum[i]) - b.lum[i]);
+    return sum / double(a.lum.size());
+}
+
+// Zero-mean normalised correlation, -1..1; 0 when either grid is flat, where it means nothing.
+double correlation(const Grid& a, const Grid& b)
+{
+    const double n = double(a.lum.size());
+    double ma = 0, mb = 0;
+    for (std::size_t i = 0; i < a.lum.size(); ++i) ma += a.lum[i], mb += b.lum[i];
+    ma /= n, mb /= n;
+    double ab = 0, aa = 0, bb = 0;
+    for (std::size_t i = 0; i < a.lum.size(); ++i) {
+        const double da = a.lum[i] - ma, db = b.lum[i] - mb;
+        ab += da * db, aa += da * da, bb += db * db;
+    }
+    return aa < 1e-6 || bb < 1e-6 ? 0.0 : ab / std::sqrt(aa * bb);
+}
+
+Grid upsideDown(const Grid& g)
+{
+    Grid out = g;
+    for (int y = 0; y < g.height; ++y) {
+        std::copy_n(g.lum.begin() + std::ptrdiff_t(y) * g.width, g.width,
+                    out.lum.begin() + std::ptrdiff_t(g.height - 1 - y) * g.width);
+    }
+    return out;
+}
+
+// Wallpaper Engine's own picture of the item: still, or a GIF's frames (at most 60, evenly spread).
+struct Preview {
+    fs::path file;
+    int width = 0;
+    int height = 0;
+    int framesInFile = 0;
+    std::vector<Grid> frames;
+};
+
+constexpr std::uintmax_t kMaxPreviewBytes = 64u << 20;
+constexpr int kMaxPreviewFrames = 60;
+
+// Nothing when the item has no preview; an error when its preview does not decode.
+std::optional<std::expected<Preview, std::string>> previewOf(const fs::path& item)
+{
+    for (const char* name : {"preview.gif", "preview.jpg", "preview.jpeg", "preview.png"}) {
+        const fs::path file = item / name;
+        std::error_code ec;
+        if (!fs::is_regular_file(file, ec)) continue;
+        const std::uintmax_t size = fs::file_size(file, ec);
+        if (ec || size == 0 || size > kMaxPreviewBytes) return std::unexpected(file.string() + " is empty, unsized or over 64 MiB");
+        std::string bytes(size, '\0');
+        std::ifstream in(file, std::ios::binary);
+        in.read(bytes.data(), std::streamsize(size));
+        if (!in) return std::unexpected(file.string() + " could not be read to its end");
+        const auto* data = reinterpret_cast<const stbi_uc*>(bytes.data());
+        int w = 0, h = 0, channels = 0, frames = 1;
+        int* delays = nullptr;
+        stbi_uc* raw = file.extension() == ".gif"
+                           ? stbi_load_gif_from_memory(data, int(size), &delays, &w, &h, &frames, &channels, 4)
+                           : stbi_load_from_memory(data, int(size), &w, &h, &channels, 4);
+        const std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> pixels(raw, &stbi_image_free);
+        stbi_image_free(delays);
+        if (!pixels || w <= 0 || h <= 0 || frames <= 0) {
+            const char* why = stbi_failure_reason();
+            return std::unexpected(file.string() + " does not decode: " + (why ? why : "no reason given"));
+        }
+        Preview preview{file, w, h, frames, {}};
+        const int gridHeight = std::max(1, int(std::lround(double(kGridWidth) * h / w)));
+        const int take = std::min(frames, kMaxPreviewFrames);
+        for (int i = 0; i < take; ++i) {
+            const std::size_t frame = std::size_t(std::int64_t(i) * frames / take);
+            preview.frames.push_back(gridOf(pixels.get() + frame * std::size_t(w) * h * 4, w, h, false, gridHeight));
+        }
+        return preview;
+    }
+    return std::nullopt;
+}
+
+// The scene times drawn: a GIF's start is unknown, so every one is tried against every frame.
+constexpr std::array kPreviewTimes{0.0, 1.0, 2.37, 4.0, 6.5};
+constexpr int kMaxRenderSide = 1024;
+// The asserted bound, on mean absolute luminance difference (0..255) over the grid. The eight graded
+// scenes of this library measured 0.8 to 51.8 (2026-12-11), so the bound is the worst plus a margin:
+// it catches a picture grossly wrong (upside down, layers missing), not a subtly wrong effect.
+constexpr double kStillThreshold = 60.0;
+// The fully supported scenes with a still preview this library held when the bound was set.
+constexpr int kStillFloor = 8;
+
+struct PreviewRow {
+    std::string id;
+    bool animated = false;
+    std::string partly;
+    double mad = 1e9;
+    double ncc = 0;
+    double flippedMad = 0;
+    int frame = 0;
+    double seconds = 0;
+    Grid ours;
+    Grid theirs;
+};
+
+// Writes |ours - theirs| x2, four times the grid's size, as a PGM: a derived picture, not the preview.
+void writeDiff(const fs::path& dir, const PreviewRow& row)
+{
+    const int scale = 4, w = row.ours.width * scale, h = row.ours.height * scale;
+    std::ofstream out(dir / (row.id + "_diff.pgm"), std::ios::binary);
+    out << "P5\n" << w << ' ' << h << "\n255\n";
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const std::size_t i = std::size_t(y / scale) * row.ours.width + std::size_t(x / scale);
+            out.put(char(std::min(255.0, 2.0 * std::abs(double(row.ours.lum[i]) - row.theirs.lum[i]))));
+        }
+    }
+    if (!out) std::fprintf(stderr, "  the diff picture for %s could not be written to %s\n", row.id.c_str(), dir.c_str());
+}
+
+// GOAL: P4.273-P4.276 -- each of the user's scenes with a Wallpaper Engine preview is drawn at the
+//       preview's shape and scored against it; a fully supported scene with a still preview comes
+//       within the bound of Wallpaper Engine's own picture of it.
+void previewComparison()
+{
+    const auto library = realLibrary("the preview comparison");
+    if (!library) return;
+    Gpu* g = gpu();
+    if (g == nullptr) return;
+    const char* diffs = std::getenv("WALLPAPERX_TEST_PREVIEW_DIFFS");
+    int withPreview = 0, undecoded = 0, notOpened = 0, notDrawn = 0;
+    std::vector<PreviewRow> rows;
+    std::error_code walkEc;
+    for (fs::directory_iterator it(library->workshop, walkEc), end; !walkEc && it != end; it.increment(walkEc)) {
+        RealScene real;
+        const RealOpen opened = openRealScene(it->path(), *library, real);
+        if (opened == RealOpen::NotScene) continue;
+        const auto preview = previewOf(it->path());
+        if (!preview) continue;
+        ++withPreview;
+        if (!*preview) {
+            ++undecoded;
+            std::fprintf(stderr, "  %s\n", preview->error().c_str());
+            continue;
+        }
+        // A scene production refuses is graded by we_render_real_items; here it has nothing to compare.
+        if (opened != RealOpen::Opened) {
+            ++notOpened;
+            continue;
+        }
+        const Preview& seen = **preview;
+        PreviewRow row;
+        row.id = it->path().filename().string();
+        row.animated = seen.frames.size() > 1;
+        const double shrink = std::min(1.0, double(kMaxRenderSide) / std::max(seen.width, seen.height));
+        const auto rw = std::uint32_t(std::max(16L, std::lround(seen.width * shrink)));
+        const auto rh = std::uint32_t(std::max(16L, std::lround(seen.height * shrink)));
+        try {
+            SceneRenderer renderer(g->device, *real.scene, *real.files, *g->compiler, real.settings);
+            row.partly = partlySupported(renderer.notDrawn());
+            const bool moves = renderer.nextChange().has_value();
+            for (const double seconds : kPreviewTimes) {
+                if (seconds > 0 && !moves) break;
+                renderer.setTime(seconds);
+                const auto pixels = wallpaperx::testing::renderReference(g->device, g->targets, renderer, 0, rw, rh);
+                g->targets.destroy(0);
+                if (pixels.size() != std::size_t(rw) * rh * 4) throw std::runtime_error("the read-back frame is the wrong size");
+                const Grid ours = gridOf(pixels.data(), int(rw), int(rh), true, seen.frames[0].height);
+                for (std::size_t f = 0; f < seen.frames.size(); ++f) {
+                    const double mad = meanAbsDiff(ours, seen.frames[f]);
+                    if (mad < row.mad) row.mad = mad, row.frame = int(f), row.seconds = seconds, row.ours = ours, row.theirs = seen.frames[f];
+                }
+            }
+        } catch (const std::exception& e) {
+            ++notDrawn;
+            std::fprintf(stderr, "  %s: not drawn for the comparison: %s\n", row.id.c_str(), e.what());
+            if (g->targets.has(0)) g->targets.destroy(0);
+            continue;
+        }
+        row.ncc = correlation(row.ours, row.theirs);
+        row.flippedMad = meanAbsDiff(upsideDown(row.ours), row.theirs);
+        rows.push_back(std::move(row));
+    }
+    if (walkEc) {
+        harnessFailure("could not list " + library->workshop.string() + " to its end: " + walkEc.message());
+        return;
+    }
+    std::ranges::sort(rows, {}, &PreviewRow::mad);
+    std::printf("we_render_test: previews: rank, item, preview, difference (0-255, lower is closer), correlation, "
+                "upside-down difference, best GIF frame / scene second, support\n");
+    int stillAsserted = 0, stillOver = 0;
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const PreviewRow& r = rows[i];
+        const bool asserted = !r.animated && r.partly.empty();
+        stillAsserted += asserted;
+        stillOver += asserted && r.mad > kStillThreshold;
+        std::printf("we_render_test: previews: %2zu %-11s %-5s %6.1f %5.2f %6.1f %3d/%4.2f s %s%s\n", i + 1, r.id.c_str(),
+                    r.animated ? "gif" : "still", r.mad, r.ncc, r.flippedMad, r.frame, r.seconds,
+                    asserted ? "fully supported, graded" : r.partly.empty() ? "fully supported" : "partly supported",
+                    asserted && r.mad > kStillThreshold ? "  <-- over the bound" : "");
+        if (i + 10 >= rows.size() && !r.partly.empty()) std::printf("we_render_test: previews:      %s\n", r.partly.c_str());
+    }
+    std::printf("we_render_test: previews: %d scenes with a preview, %zu compared, %d previews not decoded, %d scenes not "
+                "opened, %d not drawn; %d graded against the bound %.0f, %d over it\n",
+                withPreview, rows.size(), undecoded, notOpened, notDrawn, stillAsserted, kStillThreshold, stillOver);
+    std::fflush(stdout);
+    if (diffs != nullptr && *diffs != '\0') {
+        std::error_code ec;
+        fs::create_directories(diffs, ec);
+        for (std::size_t i = rows.size() > 10 ? rows.size() - 10 : 0; i < rows.size(); ++i) writeDiff(diffs, rows[i]);
+    }
+    if (withPreview == 0) {
+        wallpaperx::testing::notVerified("the preview comparison", "no scene in the library has a preview");
+        return;
+    }
+    // GOAL: P4.276 -- a library whose previews are there but none decodes is the test's failure to read
+    //       them, not a pass with nothing compared.
+    // CONTROL (test side, by hand, T36b): a scratch steamapps whose one scene item has a preview.jpg of
+    //       text -> "FAIL (harness): none of the 1 previews decoded", exit 1; unset WALLPAPERX_TEST_STEAMAPPS
+    //       -> "NOT VERIFIED", exit 77.
+    if (undecoded == withPreview) {
+        harnessFailure(std::format("none of the {} previews decoded, so no scene was compared", withPreview));
+        return;
+    }
+    // GOAL: P4.275 -- every fully supported scene with a still preview comes within kStillThreshold of
+    //       Wallpaper Engine's picture of it at its best scene time.
+    // WHY-THIS-SHAPE: only these are graded: an animated preview's frames may come from a stretch the
+    //       times drawn here miss, and a partly supported scene lacks parts by design, so both are printed
+    //       and not asserted. Mean absolute luminance difference on a 64-cell-wide grid, not per-pixel or
+    //       colour equality: previews are resampled, compressed or palette-reduced.
+    // CONTROL (control_batch.sh, --phase previewComparison, T36b, each restored green):
+    //       backend/daemon/we_render/scene_renderer.cpp, the final viewport made negative-height (the
+    //       picture upside down) -> 2 of 8 over the bound (64.3, 79.6); the colour attachment's dstColorBlendFactor ONE
+    //       for every blend (translucent drawn additive) -> 5 of 8 over it (129.5 to 169.6).
+    // COVERAGE-ASSERT: at least kStillFloor scenes graded, so a rule that quietly sends them all to the
+    //       "partly supported" or "not drawn" rows fails instead of passing on none. CONTROL (control_run.sh,
+    //       T36b): backend/daemon/we_compat/scene.cpp partlySupported() returning a sentence always -> "0
+    //       graded" and "FAIL: at least the 8 fully supported scenes ... are graded"; restored green.
+    check(stillOver == 0, "every fully supported scene with a still preview comes within the bound of Wallpaper Engine's picture");
+    check(stillAsserted >= kStillFloor, "at least the 8 fully supported scenes with a still preview are graded");
 }
 
 } // namespace
@@ -3581,22 +4368,27 @@ int main(int argc, char** argv)
         {"blockTexture", blockTexture}, {"volumeTexture", volumeTexture}, {"keyframes", keyframes},
         {"spriteFrames", spriteFrames}, {"paddedPictures", paddedPictures}, {"shaderTime", shaderTime},
         {"liveSettings", liveSettings}, {"recordOnce", recordOnce},     {"ignoredLog", ignoredLog},
-        {"scrollShader", scrollShader}};
+        {"scrollShader", scrollShader}, {"effectPasses", effectPasses}, {"effectSettings", effectSettings},
+        {"effectFailure", effectFailure}, {"effectCanvases", effectCanvases}, {"keptCanvas", keptCanvas},
+        {"effectConditions", effectConditions}};
     const std::vector<Phase> cpuPhases = {{"budget", budget},           {"blocks", blocks},           {"values", values},
                                           {"planner", planner},         {"halving", halving},         {"blockDecode", blockDecode},
                                           {"stillValues", stillValues}, {"notDrawnText", notDrawnText},
                                           {"musicAndSound", musicAndSound},
                                           {"keyframeValues", keyframeValues}, {"ignoredAnimations", ignoredAnimations}};
     const std::vector<Phase> real = {{"realItems", realItems}};
+    const std::vector<Phase> previews = {{"previewComparison", previewComparison}};
     const std::string_view mode = argc > 1 ? argv[1] : "";
     // CONTROL (test side): run with the argument "real_items" -> "FAIL (harness): unknown mode", exit 1
     //       and no phase run; before, the synthetic phases ran and the run passed.
     const std::vector<Phase>* phases = argc <= 1                          ? &gpuPhases
                                        : argc == 2 && mode == "cpu"        ? &cpuPhases
                                        : argc == 2 && mode == "real-items" ? &real
+                                       : argc == 2 && mode == "previews"   ? &previews
                                                                            : nullptr;
     if (phases == nullptr) {
-        harnessFailure("unknown mode '" + std::string(mode) + "'; expected no argument, 'cpu' or 'real-items'; no phase was run");
+        harnessFailure("unknown mode '" + std::string(mode) +
+                       "'; expected no argument, 'cpu', 'real-items' or 'previews'; no phase was run");
     } else if (scratchDir().empty()) {
         harnessFailure("could not make a scratch folder under the temporary directory; no phase was run");
     } else {
@@ -3610,7 +4402,8 @@ int main(int argc, char** argv)
         //       phase made the device, so a run that drew nothing makes none.
         // CONTROL: backend/daemon/we_render/scene_renderer.cpp, record(): the frame copy left in
         //       TRANSFER_DST_OPTIMAL by the `after` barrier, so it is sampled in the wrong layout ->
-        //       "FAIL: the drawing raised no Vulkan validation message", --phase blendMode.
+        //       "FAIL: the drawing raised no Vulkan validation message", --phase blendMode (re-run T36a
+        //       after record()'s restructuring, held).
         if (g_gpuMade) {
             int validationFailures = 0;
             int ungraded = 0;

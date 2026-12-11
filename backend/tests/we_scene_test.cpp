@@ -281,7 +281,8 @@ void naming()
 // GOAL: a scene reads into its canvas, camera, clear colour and objects in order, an image layer with
 //       its geometry, appearance, blend mode, model and material (shader, blending, slots with their
 //       nulls, user textures, combos, constants); every kind is recognised; and every particle, text,
-//       sound, 3D model, effect, scripted field and puppet is listed by notDrawn(), not dropped.
+//       sound, 3D model, scripted field and puppet is listed by notDrawn(), not dropped (effects are
+//       listed by the renderer that does not draw them).
 // WHY-THIS-SHAPE: "read once" is not graded: Scene::models is a map, so its size is 1 however often
 //       the file was parsed, and nothing outside SceneFiles can count reads.
 // CONTROL: backend/daemon/we_compat/scene.cpp: the usertextures readMember deleted (user_textures) ->
@@ -324,8 +325,11 @@ void describes()
     const auto* bg = std::get_if<ImageObject>(&read->objects[0].content);
     check(bg && bg->model == "models/bg.json" && bg->size && bg->size->value == Vec2{1920, 1080} && bg->blendMode == 7 &&
               bg->alignment == Alignment::TopLeft && bg->copyBackground && bg->alpha.value == 1.0 &&
-              bg->color.value == Vec3{1, 1, 1} && bg->effects == std::vector<std::string>{"effects/shake/effect.json"},
+              bg->color.value == Vec3{1, 1, 1} && bg->effects.size() == 1 && bg->effects[0].file == "effects/shake/effect.json",
           "an image layer's fields are read, absent ones at their defaults");
+    const auto shake = read->effects.find("effects/shake/effect.json");
+    check(shake != read->effects.end() && !shake->second && contains(shake->second.error(), "effects/shake/effect.json"),
+          "an effect file not in the package is kept as the reason it is not read, and the scene still reads");
     const auto model = read->models.find("models/bg.json");
     check(model != read->models.end() && model->second.material == "materials/bg.json" && model->second.autosize &&
               model->second.cropOffset == Vec2{4, 8},
@@ -365,8 +369,8 @@ void describes()
     // GOAL: every layer using the material with the $mediaThumbnail slot lists it as media.
     // CONTROL: control_run.sh, we_scene --phase describes, backend/daemon/we_compat/scene.cpp notDrawn()
     //       (T34a, 2026-12-10): the image layer's `if (media) out.push_back` removed -> "FAIL: what is not
-    //       drawn is listed".
-    check(what == "effect:effects/shake/effect.json;media:$mediaThumbnail;script:origin;media:$mediaThumbnail;"
+    //       drawn is listed". Re-run T36a as kMediaTexturePrefix made "$music": held.
+    check(what == "media:$mediaThumbnail;script:origin;media:$mediaThumbnail;"
                   "particles:particles/fog.json;text:systemfont_arial;sound:sounds/a.mp3, sounds/b.ogg;"
                   "3D model:models/robot.mdl;puppet:models/p.mdl;media:$mediaThumbnail;",
           ("what is not drawn is listed: " + what).c_str());
@@ -689,7 +693,8 @@ void numberLists()
 //       (canvas) -> "FAIL: a canvas side past 1048576 is refused"; name() (name_length) -> "FAIL: a name
 //       past 4096 bytes is refused"; the scene's parse limit (scene_size) -> "FAIL: a scene file one byte
 //       over 8 MiB is refused"; the model's (part_size) -> "FAIL: a model file one byte over 1 MiB is
-//       refused"; m_read `>` made `>=` (total_at) -> "FAIL: exactly 32 MiB read is described"; soundFiles
+//       refused"; `size > kMaxSceneReadBytes - m_read` made `>=` (total_at, re-run T36a) -> "FAIL:
+//       exactly 32 MiB read is described"; soundFiles
 //       `>` made `>=` (sounds_at) -> "FAIL: 256 sound files are read". Each restored.
 void bounds()
 {
@@ -813,6 +818,38 @@ void bounds()
     check(atTotal.has_value(), "exactly 32 MiB read is described");
     if (!atTotal) std::fprintf(stderr, "  refused: %s\n", atTotal.error().c_str());
     refusedFor(readText(padded(many.dump(), sceneSize + 1), bigs), "more than 32 MiB", "one byte past the total is refused");
+
+    // GOAL (P4.263): effects are read after every layer's model and material, so an effect that would
+    //       cross the read budget is left unread (kept as its reason) and the scene still loads; and a
+    //       file refused for the budget costs nothing, so a smaller effect read after it still fits.
+    // WHY-THIS-SHAPE: the same exact-32-MiB scene with 100 bytes taken from the scene file: the first
+    //       layer's effect is 1000 bytes, so read in layer order it would fit and push a later 1 MiB
+    //       model past the budget, refusing the scene; the last layer's effect is under 100 bytes and
+    //       names an already-read material, so it fits only if the refused 1000 bytes were not counted.
+    // CONTROL (control_batch.sh, we_scene --phase bounds, T36a, each restored green):
+    //       backend/daemon/we_compat/scene.cpp: each layer's effects read inside the object loop ->
+    //       "FAIL: an effect past the read budget leaves the scene loading"; the budget refusal adding
+    //       the refused file to m_read (capped at the budget) -> "FAIL: a smaller effect after one
+    //       refused for the budget is still read: the refused file cost nothing".
+    {
+        Json withEffects = many;
+        withEffects["objects"][1]["effects"] = Json::array({Json{{"file", "effects/small/effect.json"}}});
+        const std::string effect = R"({"passes": [{"material": "materials/bg.json"}]})";
+        Files files = bigs;
+        files.emplace_back("effects/shake/effect.json", padded(effect, 1000));
+        files.emplace_back("effects/small/effect.json", effect);
+        const auto read = readText(padded(withEffects.dump(), sceneSize - 100), files);
+        check(read.has_value(), "an effect past the read budget leaves the scene loading");
+        if (!read) std::fprintf(stderr, "  refused: %s\n", read.error().c_str());
+        if (read) {
+            const auto big = read->effects.find("effects/shake/effect.json");
+            const auto small = read->effects.find("effects/small/effect.json");
+            check(big != read->effects.end() && !big->second && contains(big->second.error(), "more than 32 MiB"),
+                  "the effect past the read budget is kept unread, for the budget");
+            check(small != read->effects.end() && small->second.has_value(),
+                  "a smaller effect after one refused for the budget is still read: the refused file cost nothing");
+        }
+    }
 
     // Deeper than the shared JSON limit: a scene file, and a built-in file whose brackets follow a quote
     // inside a comment, which a depth count taking it for a string would never see.

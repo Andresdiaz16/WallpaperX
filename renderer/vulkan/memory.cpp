@@ -394,6 +394,33 @@ void Memory::destroyImage(AllocatedImage& image) {
     }
 }
 
+AllocatedMemory Memory::allocateMemory(const VkMemoryRequirements& requirements, const char* debugName) {
+    VmaAllocationCreateInfo allocInfo{};
+    allocInfo.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    AllocatedMemory result;
+    if (const VkResult r = vmaAllocateMemory(m_allocator, &requirements, &allocInfo, &result.allocation, nullptr);
+        r != VK_SUCCESS) {
+        throwVkFailure(std::string("Memory: vmaAllocateMemory for ") + (debugName ? debugName : "(unnamed memory)"), r);
+    }
+    m_liveAllocations[result.allocation] = debugName ? debugName : "(unnamed memory)";
+    return result;
+}
+
+void Memory::bindImage(const AllocatedMemory& memory, VkImage image, VkDeviceSize offset) {
+    requireLiveAllocation(memory.allocation, "Memory::bindImage");
+    if (const VkResult r = vmaBindImageMemory2(m_allocator, memory.allocation, offset, image, nullptr); r != VK_SUCCESS) {
+        throwVkFailure("Memory: vmaBindImageMemory2", r);
+    }
+}
+
+void Memory::freeMemory(AllocatedMemory& memory) {
+    if (memory.allocation != nullptr) {
+        m_liveAllocations.erase(memory.allocation);
+        vmaFreeMemory(m_allocator, memory.allocation);
+        memory.allocation = nullptr;
+    }
+}
+
 void Memory::requireLiveAllocation(VmaAllocation allocation, const char* context) const {
     // Best-effort: VMA may recycle a freed VmaAllocation handle value, so a
     // reused handle can read as "live". This reliably catches the common

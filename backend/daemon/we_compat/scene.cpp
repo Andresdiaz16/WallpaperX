@@ -434,17 +434,131 @@ Read<std::int64_t> blendMode(const Json& value)
     return *read;
 }
 
-Read<std::vector<std::string>> effectFiles(const Json& effects)
+Read<EffectPassValues> effectPassValues(const Json& pass)
+{
+    EffectPassValues out;
+    if (pass.is_null()) return out;
+    if (!pass.is_object()) return fail("is not an object");
+    if (auto why = readMember(pass, "combos", out.combos, readCombos)) return fail(std::move(*why));
+    if (auto why = readMember(pass, "constantshadervalues", out.constants, readConstants)) return fail(std::move(*why));
+    if (auto why = readMember(pass, "textures", out.textures, readTextures)) return fail(std::move(*why));
+    if (auto why = readMember(pass, "usertextures", out.userTextures, readUserTextures)) return fail(std::move(*why));
+    return out;
+}
+
+// What the entry sets besides its file; an error here costs the effect, not the scene.
+Read<EffectInstance> effectValues(const Json& effect)
+{
+    EffectInstance out;
+    if (auto why = readMember(effect, "visible", out.visible, boolField)) return fail(std::move(*why));
+    const Json& passes = member(effect, "passes");
+    if (passes.is_null()) return out;
+    if (!passes.is_array()) return fail("passes is not a list");
+    if (passes.size() > kMaxEffectPasses) return fail(std::format("passes lists {}, more than {}", passes.size(), kMaxEffectPasses));
+    for (const Json& pass : passes) {
+        auto read = effectPassValues(pass);
+        if (!read) return fail(std::format("pass {} {}", out.passes.size(), read.error()));
+        out.passes.push_back(std::move(*read));
+    }
+    return out;
+}
+
+Read<std::vector<EffectInstance>> effectInstances(const Json& effects)
 {
     if (!effects.is_array()) return fail("is not a list");
     if (effects.size() > kMaxLayerEffects) return fail(std::format("lists {}, more than {}", effects.size(), kMaxLayerEffects));
-    std::vector<std::string> out;
+    std::vector<EffectInstance> out;
     for (const Json& effect : effects) {
         if (!effect.is_object()) return fail("lists an effect that is not an object");
         auto file = name(member(effect, "file"));
         if (!file) return fail("lists an effect whose file " + file.error());
-        out.push_back(std::move(*file));
+        auto values = effectValues(effect);
+        EffectInstance instance = values ? std::move(*values) : EffectInstance{};
+        if (!values) instance.error = std::format("its entry in the scene: {}.", values.error());
+        instance.file = std::move(*file);
+        out.push_back(std::move(instance));
     }
+    return out;
+}
+
+Read<Conditions> conditions(const Json& value)
+{
+    if (!value.is_array()) return fail("is not a list");
+    if (value.size() > kMaxPassValues) return fail(std::format("lists {}, more than {}", value.size(), kMaxPassValues));
+    Conditions out;
+    for (const Json& condition : value) {
+        auto combos = readCombos(condition);
+        if (!combos) return fail("lists one that " + combos.error());
+        std::map<std::string, std::int64_t> upper;
+        addCombos(upper, *combos);
+        out.push_back(std::move(upper));
+    }
+    return out;
+}
+
+Read<std::vector<EffectBind>> effectBinds(const Json& binds)
+{
+    if (!binds.is_array()) return fail("is not a list");
+    if (binds.size() > kMaxPassTextures) return fail(std::format("lists {}, more than {}", binds.size(), kMaxPassTextures));
+    std::vector<EffectBind> out;
+    for (const Json& bind : binds) {
+        if (!bind.is_object()) return fail("lists one that is not an object");
+        EffectBind read;
+        if (auto why = readMember(bind, "name", read.name, name)) return fail(std::move(*why));
+        const auto slot = whole(member(bind, "index"));
+        if (read.name.empty() || !slot || *slot < 0 || *slot >= std::int64_t(kMaxPassTextures)) {
+            return fail(std::format("lists one without a name and a slot from 0 to {}", kMaxPassTextures - 1));
+        }
+        read.slot = std::uint32_t(*slot);
+        if (auto why = readMember(bind, "conditions", read.conditions, conditions)) return fail(std::move(*why));
+        out.push_back(std::move(read));
+    }
+    return out;
+}
+
+Read<EffectPass> effectPass(const Json& pass)
+{
+    if (!pass.is_object()) return fail("is not an object");
+    EffectPass out;
+    if (auto why = readMember(pass, "target", out.target, name)) return fail(std::move(*why));
+    if (auto why = readMember(pass, "conditions", out.conditions, conditions)) return fail(std::move(*why));
+    if (const Json& command = member(pass, "command"); !command.is_null()) {
+        if (command == "copy") {
+            out.kind = EffectPass::Kind::Copy;
+        } else if (command == "swap") {
+            out.kind = EffectPass::Kind::Swap;
+        } else {
+            return fail("is a command other than copy or swap");
+        }
+        if (auto why = readMember(pass, "source", out.source, name)) return fail(std::move(*why));
+        if (out.source.empty() || out.target.empty()) return fail("is a command without a source and a target");
+        return out;
+    }
+    if (auto why = readMember(pass, "material", out.material, name)) return fail(std::move(*why));
+    if (out.material.empty()) return fail("names no material");
+    if (auto why = readMember(pass, "bind", out.binds, effectBinds)) return fail(std::move(*why));
+    if (auto why = readMember(pass, "compose", out.compose, flag)) return fail(std::move(*why));
+    return out;
+}
+
+Read<EffectTarget> effectTarget(const Json& fbo)
+{
+    if (!fbo.is_object()) return fail("is not an object");
+    EffectTarget out;
+    if (auto why = readMember(fbo, "name", out.name, name)) return fail(std::move(*why));
+    if (out.name.empty()) return fail("has no name");
+    const auto scale = [](const Json& value) -> Read<std::int64_t> {
+        const auto read = whole(value);
+        if (!read || *read < 1 || *read > kMaxTargetScale) {
+            return fail(std::format("is not a whole number from 1 to {}", kMaxTargetScale));
+        }
+        return *read;
+    };
+    if (auto why = readMember(fbo, "scale", out.scale, scale)) return fail(std::move(*why));
+    // Every target is held as four 8-bit channels, whatever it asks for.
+    if (const Json& format = member(fbo, "format"); !format.is_null() && !format.is_string()) return fail("format is not text");
+    if (auto why = readMember(fbo, "unique", out.kept, flag)) return fail(std::move(*why));
+    if (auto why = readMember(fbo, "conditions", out.conditions, conditions)) return fail(std::move(*why));
     return out;
 }
 
@@ -485,7 +599,7 @@ Read<ImageObject> imageFields(const Json& object)
         if (auto why = readMember(instance, "textures", out.textures, readTextures)) return fail("instance " + *why);
         image.instance = std::move(out);
     }
-    if (auto why = readMember(object, "effects", image.effects, effectFiles)) return fail(std::move(*why));
+    if (auto why = readMember(object, "effects", image.effects, effectInstances)) return fail(std::move(*why));
     return image;
 }
 
@@ -570,6 +684,12 @@ public:
             scene.objects.push_back(std::move(*read));
         }
         if (auto why = parentsProblem(scene.objects)) return refuse(*why);
+        // After every file a layer needs, so the budget an effect spends is never one a layer needed.
+        for (const SceneObject& object : scene.objects) {
+            const auto* image = std::get_if<ImageObject>(&object.content);
+            if (image == nullptr) continue;
+            for (const EffectInstance& instance : image->effects) effect(instance.file, scene);
+        }
         return scene;
     }
 
@@ -580,10 +700,11 @@ private:
         auto read = m_files.read(file, limit);
         if (!read) return std::unexpected(Sentence{std::move(read.error().reason)});
         if (fromPackage && read->origin != SceneFiles::Origin::Package) return sentence(file, "it is not in the package");
-        m_read += read->bytes.size();
-        if (m_read > kMaxSceneReadBytes) {
+        // A file refused costs nothing, so a smaller one after it may still fit.
+        if (read->bytes.size() > kMaxSceneReadBytes - m_read) {
             return sentence(file, std::format("with it the scene's files come to more than {} MiB", kMaxSceneReadBytes >> 20));
         }
+        m_read += read->bytes.size();
         // Wallpaper Engine's own files carry comments; packages were never seen to.
         const JsonComments comments =
             read->origin == SceneFiles::Origin::Assets ? JsonComments::Allowed : JsonComments::Refused;
@@ -695,6 +816,49 @@ private:
         }
         scene.materials.emplace(file, std::move(out));
         return std::nullopt;
+    }
+
+    // Reads `file` and the materials its passes name into the scene unless already there; one that does
+    // not read is kept as its reason.
+    void effect(const std::string& file, Scene& scene)
+    {
+        if (scene.effects.contains(file)) return;
+        scene.effects.emplace(file, readEffect(file, scene));
+    }
+
+    std::expected<Effect, std::string> readEffect(const std::string& file, Scene& scene)
+    {
+        auto json = parse(file, kMaxScenePartBytes);
+        if (!json) return std::unexpected(std::move(json.error().text));
+        const auto refuse = [&file](std::string_view what) { return std::unexpected(sentence(file, what).error().text); };
+        Effect out;
+        const Json& passes = member(*json, "passes");
+        if (!passes.is_array() || passes.empty()) return refuse("it has no list of passes");
+        if (passes.size() > kMaxEffectPasses) {
+            return refuse(std::format("it has {} passes, more than {}", passes.size(), kMaxEffectPasses));
+        }
+        for (const Json& pass : passes) {
+            auto read = effectPass(pass);
+            if (!read) return refuse(std::format("pass {}: {}", out.passes.size(), read.error()));
+            out.passes.push_back(std::move(*read));
+        }
+        if (const Json& fbos = member(*json, "fbos"); !fbos.is_null()) {
+            if (!fbos.is_array()) return refuse("its fbos are not a list");
+            if (fbos.size() > kMaxEffectTargets) return refuse(std::format("it has {} fbos, more than {}", fbos.size(), kMaxEffectTargets));
+            for (const Json& fbo : fbos) {
+                auto read = effectTarget(fbo);
+                if (!read) return refuse(std::format("fbo {}: {}", out.targets.size(), read.error()));
+                if (std::ranges::contains(out.targets, read->name, &EffectTarget::name)) {
+                    return refuse(std::format("it has two fbos named {}", shown(read->name)));
+                }
+                out.targets.push_back(std::move(*read));
+            }
+        }
+        for (const EffectPass& pass : out.passes) {
+            if (pass.kind != EffectPass::Kind::Draw) continue;
+            if (auto missing = material(pass.material, scene)) return std::unexpected(std::move(missing->text));
+        }
+        return out;
     }
 
     // Every parent is another object of the scene, and following parents never comes back round.
@@ -846,7 +1010,7 @@ std::string partlySupported(const std::vector<NotDrawn>& items)
         switch (part) {
         case Part::Effects: {
             const bool glow = has(Kind::Bloom) || has(Kind::Hdr);
-            return !glow ? "effects" : has(Kind::Effect) ? "glow and other effects" : "glow";
+            return !glow ? "some effects" : has(Kind::Effect) ? "glow and some effects" : "glow";
         }
         case Part::Scripts:
             if (!has(Kind::Media)) return "scripted parts";
@@ -928,25 +1092,60 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
             scripted(image->alpha, id, "alpha");
             scripted(image->color, id, "color");
             scripted(image->brightness, id, "brightness");
-            for (const std::string& effect : image->effects) out.push_back({NotDrawn::Kind::Effect, id, effect});
             const Model& model = scene.models.at(image->model);
             if (!model.puppet.empty()) out.push_back({NotDrawn::Kind::Puppet, id, model.puppet});
             const Material& material = scene.materials.at(model.material);
             const bool listed = !seen.insert(&material).second;
             const std::string* media = nullptr;
             bool audio = false;
-            for (const MaterialPass& pass : material.passes) {
-                for (const auto& [name, constant] : pass.constants) scripted(constant, id, "constant " + name, listed);
-                for (const UserTexture& texture : pass.userTextures) {
+            const auto mediaOf = [&media](const std::vector<UserTexture>& textures) {
+                for (const UserTexture& texture : textures) {
                     const auto* system = std::get_if<SystemTexture>(&texture);
                     if (!media && system && system->name.starts_with(kMediaTexturePrefix)) media = &system->name;
                 }
-                // The switches as the renderer asks the shader for them.
-                std::map<std::string, std::int64_t> combos;
-                addCombos(combos, pass.combos);
-                if (image->instance) addCombos(combos, image->instance->combos);
+            };
+            // The switches as the renderer asks the shader for them: `own` over `written`.
+            using Combos = std::map<std::string, std::int64_t>;
+            const auto audioOf = [&audio](const Combos& written, const Combos* own) {
+                Combos combos;
+                addCombos(combos, written);
+                if (own) addCombos(combos, *own);
                 const auto on = combos.find(std::string(kAudioCombo));
                 audio = audio || (on != combos.end() && on->second > 0);
+            };
+            for (const MaterialPass& pass : material.passes) {
+                for (const auto& [name, constant] : pass.constants) scripted(constant, id, "constant " + name, listed);
+                mediaOf(pass.userTextures);
+                audioOf(pass.combos, image->instance ? &image->instance->combos : nullptr);
+            }
+            for (const EffectInstance& effect : image->effects) {
+                scripted(effect.visible, id, "effect visible");
+                for (const EffectPassValues& pass : effect.passes) {
+                    for (const auto& [name, constant] : pass.constants) scripted(constant, id, "effect constant " + name);
+                    mediaOf(pass.userTextures);
+                }
+                const auto read = scene.effects.find(effect.file);
+                if (read == scene.effects.end() || !read->second) {
+                    for (const EffectPassValues& pass : effect.passes) audioOf(pass.combos, nullptr);
+                    continue;
+                }
+                // Each draw pass's material, under the entry's values for it: the n-th draw pass takes
+                // the n-th entry, as the renderer pairs them.
+                std::size_t position = 0;
+                for (const EffectPass& pass : read->second->passes) {
+                    if (pass.kind != EffectPass::Kind::Draw) continue;
+                    const EffectPassValues* values = position < effect.passes.size() ? &effect.passes[position] : nullptr;
+                    ++position;
+                    const Material& drawn = scene.materials.at(pass.material);
+                    const bool listedDrawn = !seen.insert(&drawn).second;
+                    for (const MaterialPass& materialPass : drawn.passes) {
+                        for (const auto& [name, constant] : materialPass.constants) {
+                            scripted(constant, id, "effect constant " + name, listedDrawn);
+                        }
+                        mediaOf(materialPass.userTextures);
+                        audioOf(materialPass.combos, values ? &values->combos : nullptr);
+                    }
+                }
             }
             if (media) out.push_back({NotDrawn::Kind::Media, id, *media});
             if (audio) out.push_back({NotDrawn::Kind::SoundReactive, id, std::string(kAudioCombo)});
