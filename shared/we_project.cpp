@@ -8,6 +8,7 @@
 #include "we_numbers.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <format>
@@ -38,6 +39,18 @@ long long wholeNumber(const Json& number) {
         return kLargest;
     }
     return number.get<long long>();
+}
+
+// `number` when it is a whole number, written as an integer or as a float such as 5.0, held within
+// long long's range.
+std::optional<long long> placeOf(const Json& number) {
+    if (number.is_number_integer()) return wholeNumber(number);
+    if (!number.is_number_float()) return std::nullopt;
+    const double value = number.get<double>();
+    if (!std::isfinite(value) || value != std::floor(value)) return std::nullopt;
+    if (value >= 0x1p63) return std::numeric_limits<long long>::max();
+    if (value < -0x1p63) return std::numeric_limits<long long>::min();
+    return static_cast<long long>(value);
 }
 
 // "r g b".
@@ -73,8 +86,16 @@ std::expected<Setting, std::string> parseSetting(const std::string& name, const 
     if (!text("text", setting.text)) return refuse("has a setting whose label is not text.");
     if (!text("condition", setting.condition)) return refuse("has a setting whose condition is not text.");
     if (const auto order = spec.find("order"); order != spec.end()) {
-        if (!order->is_number_integer()) return refuse("has a setting whose order is not a whole number.");
-        setting.order = wholeNumber(*order);
+        const auto at = placeOf(*order);
+        if (!at) return refuse("has a setting whose order is not a whole number.");
+        setting.order = *at;
+    } else if (const auto index = spec.find("index"); index != spec.end()) {
+        // Only a hint to place it by, so one that is not a whole number is read as none.
+        if (const auto at = placeOf(*index)) {
+            constexpr long long kIndexToOrder = 100;
+            setting.order = *at > std::numeric_limits<long long>::max() - kIndexToOrder ? std::numeric_limits<long long>::max()
+                                                                                         : *at + kIndexToOrder;
+        }
     }
 
     const auto value = spec.find("value");
@@ -180,55 +201,131 @@ void readSettings(const Json& doc, Project& project) {
     std::ranges::stable_sort(project.settings, {}, &Setting::order);
 }
 
-constexpr std::string_view kAccentColour = "schemecolor";
 constexpr std::string_view kSceneFileSuffix = ".json";
 
-// A label as plain text: an author's may hold HTML, which is never shown as such (nor its images
-// fetched), so tags are dropped, the common entities read and runs of white space made one.
-std::string plainLabel(std::string_view html) {
+bool isAsciiLetter(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+bool isHtmlSpace(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
+}
+
+std::string utf8Of(std::uint32_t code) {
+    std::string out;
+    if (code < 0x80) {
+        out += char(code);
+    } else if (code < 0x800) {
+        out += char(0xC0 | (code >> 6));
+        out += char(0x80 | (code & 0x3F));
+    } else if (code < 0x10000) {
+        out += char(0xE0 | (code >> 12));
+        out += char(0x80 | ((code >> 6) & 0x3F));
+        out += char(0x80 | (code & 0x3F));
+    } else {
+        out += char(0xF0 | (code >> 18));
+        out += char(0x80 | ((code >> 12) & 0x3F));
+        out += char(0x80 | ((code >> 6) & 0x3F));
+        out += char(0x80 | (code & 0x3F));
+    }
+    return out;
+}
+
+// The entity `at` starts with, as text, and its length; nothing when it starts with none this reads.
+std::optional<std::pair<std::string, std::size_t>> entityAt(std::string_view at) {
     static constexpr std::pair<std::string_view, std::string_view> kEntities[] = {
         {"&amp;", "&"}, {"&lt;", "<"}, {"&gt;", ">"}, {"&quot;", "\""}, {"&#39;", "'"}, {"&nbsp;", " "}};
-    std::string text;
-    bool space = false;
-    const auto put = [&](std::string_view part) {
-        for (const char c : part) {
-            if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
-                space = !text.empty();
+    for (const auto& [name, text] : kEntities) {
+        if (at.starts_with(name)) return std::pair{std::string(text), name.size()};
+    }
+    if (!at.starts_with("&#")) return std::nullopt;
+    const bool hex = at.size() > 2 && (at[2] == 'x' || at[2] == 'X');
+    const char* digits = at.data() + (hex ? 3 : 2);
+    const char* end = at.data() + at.size();
+    std::uint32_t code = 0;
+    const auto [past, error] = std::from_chars(digits, end, code, hex ? 16 : 10);
+    if (error != std::errc{} || past == digits || past == end || *past != ';') return std::nullopt;
+    if (code == 0 || code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF)) return std::nullopt;
+    const std::size_t length = std::size_t(past - at.data()) + 1;
+    // A control or direction mark is read as nothing, so it costs the label only itself; white space
+    // stays, for the reader to collapse.
+    if (utf8::isControl(code) && !(code < 0x80 && isHtmlSpace(char(code)))) return std::pair{std::string(), length};
+    return std::pair{utf8Of(code), length};
+}
+
+// Where the markup opening at `at` ends (its last '>'), or npos when it does not: a comment at its
+// "-->", a tag ('<' or "</" before a letter) at the first '>' outside a quoted attribute value, anything
+// else (a declaration, "<?") at its first '>'. Anything without a proper end - a comment or quoted value
+// never closed, which HTML would run to the end of the text, or that declaration - ends at the next '>'
+// only if no '<' comes first, and otherwise does not end: the text after an author's typo is kept, and
+// a later tag is never swallowed into it.
+std::size_t tagEnd(std::string_view html, std::size_t at) {
+    const auto nextGt = [html](std::size_t from) {
+        const std::size_t end = html.find_first_of("<>", from);
+        return end != std::string_view::npos && html[end] == '>' ? end : std::string_view::npos;
+    };
+    if (html.substr(at).starts_with("<!--")) {
+        // From the first '-', so "<!-->" and "<!--->" end where HTML ends them.
+        const std::size_t close = html.find("-->", at + 2);
+        return close == std::string_view::npos ? nextGt(at + 1) : close + 2;
+    }
+    const bool closing = html[at + 1] == '/';
+    if (const std::size_t name = at + (closing ? 2 : 1); name >= html.size() || !isAsciiLetter(html[name])) {
+        return nextGt(at + 1);
+    }
+    for (std::size_t k = at + 1; k < html.size(); ++k) {
+        if (html[k] == '>') return k;
+        if (html[k] != '=') continue;
+        while (k + 1 < html.size() && isHtmlSpace(html[k + 1])) ++k;
+        if (k + 1 < html.size() && (html[k + 1] == '"' || html[k + 1] == '\'')) {
+            const std::size_t quote = k + 1;
+            k = html.find(html[quote], quote + 1);
+            if (k == std::string_view::npos) return nextGt(quote + 1);
+        }
+    }
+    return std::string_view::npos;
+}
+
+// `html` in order: `onText` gets each piece of text, entities read; `onTag` each tag's lower-case name
+// ("" for a comment or declaration) and whether it closes. As HTML reads it, '<' opens a tag only
+// before a letter, '/', '!' or '?', and only one that ends (tagEnd()); any other is text.
+template <class OnText, class OnTag>
+void readHtml(std::string_view html, OnText&& onText, OnTag&& onTag) {
+    for (std::size_t i = 0; i < html.size();) {
+        if (html[i] == '<' && i + 1 < html.size()) {
+            const char next = html[i + 1];
+            const std::size_t end = isAsciiLetter(next) || next == '/' || next == '!' || next == '?' ? tagEnd(html, i)
+                                                                                                     : std::string_view::npos;
+            if (end != std::string_view::npos) {
+                const bool closing = next == '/';
+                std::string name;
+                for (std::size_t k = i + (closing ? 2 : 1); k < end && (isAsciiLetter(html[k]) || (html[k] >= '0' && html[k] <= '9')); ++k) {
+                    name += char(html[k] | 0x20);
+                }
+                onTag(std::string_view(name), closing);
+                i = end + 1;
                 continue;
             }
-            if (space) text += ' ';
-            space = false;
-            text += c;
-        }
-    };
-    // As HTML reads it: '<' opens a tag only before a letter, '/', '!' or '?'; any other is text.
-    const auto opensTag = [html](std::size_t i) {
-        if (html[i] != '<' || i + 1 >= html.size()) return false;
-        const char next = html[i + 1];
-        return (next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z') || next == '/' || next == '!' || next == '?';
-    };
-    for (std::size_t i = 0; i < html.size();) {
-        if (const std::size_t end = opensTag(i) ? html.find('>', i) : std::string_view::npos; end != std::string_view::npos) {
-            put(" ");
-            i = end + 1;
-            continue;
         }
         if (html[i] == '&') {
-            const auto entity = std::ranges::find_if(kEntities, [&](const auto& e) { return html.substr(i).starts_with(e.first); });
-            if (entity != std::end(kEntities)) {
-                put(entity->second);
-                i += entity->first.size();
+            if (const auto entity = entityAt(html.substr(i))) {
+                onText(std::string_view(entity->first));
+                i += entity->second;
                 continue;
             }
         }
-        put(html.substr(i, 1));
+        onText(html.substr(i, 1));
         ++i;
     }
-    return text;
 }
 
 std::uint8_t colourByte(double fraction) {
     return static_cast<std::uint8_t>(std::lround(std::clamp(fraction, 0.0, 1.0) * 255.0));
+}
+
+// "#rrggbb", as a client sends a colour.
+std::string colourText(const Setting::Rgb& rgb) {
+    return toString(Colour{colourByte(rgb[0]), colourByte(rgb[1]), colourByte(rgb[2])});
 }
 
 // `setting` as a property keyed `key`, and the most text bytes a value it accepts can hold; or why
@@ -237,9 +334,8 @@ std::expected<std::pair<manifest::Property, std::size_t>, std::string> asPropert
     using Type = manifest::Property::Type;
     manifest::Property property;
     property.key = std::move(key);
-    // A label with a control or direction-changing character is not shown, as no item text is.
     property.label = plainLabel(setting.text);
-    if (property.label.empty() || !showsAsWritten(property.label)) property.label = setting.name;
+    if (property.label.empty()) property.label = setting.name;
     std::size_t textBytes = 0;
     switch (setting.type) {
     case Setting::Type::Slider: {
@@ -266,7 +362,7 @@ std::expected<std::pair<manifest::Property, std::size_t>, std::string> asPropert
         const Setting::Rgb* rgb = std::get_if<Setting::Rgb>(&setting.value);
         if (rgb == nullptr) return std::unexpected("its value is not a colour");
         property.type = Type::Color;
-        property.fallback = toString(Colour{colourByte((*rgb)[0]), colourByte((*rgb)[1]), colourByte((*rgb)[2])});
+        property.fallback = colourText(*rgb);
         // Sent as text, so it counts against the daemon's text bound.
         textBytes = std::get<std::string>(property.fallback).size();
         break;
@@ -277,8 +373,7 @@ std::expected<std::pair<manifest::Property, std::size_t>, std::string> asPropert
         for (const Setting::Option& option : setting.options) {
             if (isPropertyText(option.value) && !std::ranges::contains(property.options, option.value, &manifest::Property::Option::value)) {
                 std::string label = plainLabel(option.label);
-                const bool shown = !label.empty() && showsAsWritten(label);
-                property.options.push_back({shown ? std::move(label) : option.value, option.value});
+                property.options.push_back({label.empty() ? option.value : std::move(label), option.value});
                 textBytes = std::max(textBytes, option.value.size());
             }
         }
@@ -338,6 +433,89 @@ bool holdsValue(Setting::Type type) {
         return false;
     }
     return false;
+}
+
+std::vector<LabelLine> labelLines(std::string_view html) {
+    static constexpr std::string_view kBreaks[] = {"p",  "div", "center", "h1",    "h2",         "h3",  "h4", "h5", "h6", "li",
+                                                   "ul", "ol",  "tr",     "table", "blockquote", "pre", "dt", "dd", "caption"};
+    // Each starts a new piece of the same line.
+    static constexpr std::string_view kGaps[] = {"td", "th"};
+    static constexpr std::string_view kBold[] = {"b", "strong", "h1", "h2", "h3", "h4", "h5", "h6", "th"};
+    std::vector<LabelLine> lines;
+    LabelLine line;
+    bool space = false;
+    std::size_t boldDepth = 0;
+    std::size_t boldBytes = 0;
+    std::size_t plainBytes = 0;
+    const auto push = [&lines](LabelLine next) {
+        const auto blank = [](const LabelLine& l) { return l.kind == LabelLine::Kind::Text && l.text.empty(); };
+        if (blank(next) && (lines.empty() || blank(lines.back()))) return;
+        lines.push_back(std::move(next));
+    };
+    const auto endLine = [&](bool keepBlank) {
+        if ((!line.text.empty() || keepBlank) && showsAsWritten(line.text)) {
+            line.bold = boldBytes > 0 && plainBytes == 0;
+            push(std::move(line));
+        }
+        line = {};
+        space = false;
+        boldBytes = plainBytes = 0;
+    };
+    readHtml(
+        html,
+        [&](std::string_view part) {
+            for (const char c : part) {
+                if (isHtmlSpace(c)) {
+                    space = !line.text.empty();
+                    continue;
+                }
+                if (space) line.text += ' ';
+                space = false;
+                line.text += c;
+                // Anything outside ASCII counts as a letter: only which count is 0 is read.
+                if (isAsciiLetter(c) || static_cast<unsigned char>(c) >= 0x80) ++(boldDepth > 0 ? boldBytes : plainBytes);
+            }
+        },
+        [&](std::string_view name, bool closing) {
+            if (name == "br") {
+                endLine(true);
+            } else if (name == "hr") {
+                endLine(false);
+                push({LabelLine::Kind::Rule, {}, false});
+            } else if (std::ranges::contains(kBreaks, name)) {
+                endLine(false);
+            } else if (std::ranges::contains(kGaps, name)) {
+                space = !line.text.empty();
+            }
+            if (std::ranges::contains(kBold, name)) {
+                if (!closing) {
+                    ++boldDepth;
+                } else if (boldDepth > 0) {
+                    --boldDepth;
+                }
+            }
+        });
+    endLine(false);
+    if (!lines.empty() && lines.back().kind == LabelLine::Kind::Text && lines.back().text.empty()) lines.pop_back();
+    return lines;
+}
+
+std::string plainLabel(std::string_view html) {
+    std::string text;
+    for (const LabelLine& line : labelLines(html)) {
+        if (line.text.empty()) continue;
+        if (!text.empty()) text += ' ';
+        text += line.text;
+    }
+    return text;
+}
+
+std::optional<manifest::Value> ownValue(const Setting& setting) {
+    if (const bool* flag = std::get_if<bool>(&setting.value)) return *flag;
+    if (const double* number = std::get_if<double>(&setting.value)) return *number;
+    if (const std::string* text = std::get_if<std::string>(&setting.value)) return *text;
+    if (const Setting::Rgb* rgb = std::get_if<Setting::Rgb>(&setting.value)) return colourText(*rgb);
+    return std::nullopt;
 }
 
 std::optional<Setting::Value> settingValue(const Setting& setting, const manifest::Value& given) {

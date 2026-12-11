@@ -7,6 +7,7 @@
 #include "unique_fd.h"
 #include "wallpaper_manifest.h"
 #include "wallpaper_position.h"
+#include "we_settings_page.h"
 
 #include <QByteArray>
 #include <QHash>
@@ -22,6 +23,7 @@
 #include <expected>
 #include <functional>
 #include <iterator>
+#include <memory>
 #include <optional>
 #include <string_view>
 #include <vector>
@@ -79,6 +81,44 @@ public:
     friend bool operator==(const WallpaperProperty&, const WallpaperProperty&) = default;
 };
 
+// One entry of a wallpaper's settings page: a setting's control, an author's label, or the heading of
+// a group of the entries after it.
+struct SettingsEntry {
+    Q_GADGET
+    QML_VALUE_TYPE(settingsEntry)
+    Q_PROPERTY(QString kind MEMBER kind CONSTANT)
+    Q_PROPERTY(wallpaperx::WallpaperProperty setting MEMBER setting CONSTANT)
+    Q_PROPERTY(QVariantList lines MEMBER lines CONSTANT)
+    Q_PROPERTY(int group MEMBER group CONSTANT)
+    Q_PROPERTY(int decimals MEMBER decimals CONSTANT)
+
+public:
+    // "setting", "label" or "group".
+    QString kind;
+    // A setting's property.
+    WallpaperProperty setting;
+    // A label's lines, or a group's heading as one: each a map of "text", "bold" and "rule" (a line
+    // drawn across). Plain text, to be shown as such: never markup.
+    QVariantList lines;
+    // The group it is in, by index into the page; -1 for none.
+    int group = -1;
+    // A slider's decimals as its author gives them; -1 to show those of the value held.
+    int decimals = -1;
+
+    friend bool operator==(const SettingsEntry&, const SettingsEntry&) = default;
+};
+
+// A scene's settings page, built once and shared by every copy of its Wallpaper, which is copied on each
+// read of the values being edited; compared by what it holds.
+struct SharedSettingsPage {
+    std::shared_ptr<const we::SettingsPage> page;
+
+    friend bool operator==(const SharedSettingsPage& a, const SharedSettingsPage& b)
+    {
+        return a.page == b.page || (a.page && b.page && *a.page == *b.page);
+    }
+};
+
 // What identifies one version of a file's bytes, so a changed file is noticed without re-reading it.
 struct FileStamp {
     quint64 device = 0;
@@ -111,6 +151,8 @@ struct Wallpaper {
     Q_PROPERTY(QUrl previewSource READ previewSource CONSTANT)
     Q_PROPERTY(QList<wallpaperx::WallpaperProperty> properties MEMBER properties CONSTANT)
     Q_PROPERTY(QStringList positionModes READ positionModes CONSTANT)
+    Q_PROPERTY(QList<wallpaperx::SettingsEntry> settingsPage READ settingsPage CONSTANT)
+    Q_PROPERTY(bool declaresSettings READ declaresSettings CONSTANT)
 
 public:
     // Library: a WallpaperX wallpaper. WallpaperEngine: a Workshop item, whose folder is Steam's and
@@ -148,6 +190,9 @@ public:
     // What the asset holds for sound, in a folder: Absent for a static or shader wallpaper, the
     // probe's answer for a video. Unknown in an archive, which is not probed; not given to QML.
     AudioStreams audio = AudioStreams::Unknown;
+    // A scene's settings page as its author laid it out, each of `properties` on it once; none for any
+    // other, whose page is `properties` in order. Not given to QML but through settingsPage().
+    SharedSettingsPage layout;
 
     // False for a default-constructed Wallpaper, which stands for none.
     bool usable() const { return !filePath.isEmpty() && problem.isEmpty(); }
@@ -171,6 +216,13 @@ public:
     // (manifest::sendsFallbacks()), a property at its default left out, so the daemon draws the item's
     // own value there.
     QVariantMap sentValues(QVariantMap values) const;
+    // The settings page: `layout`, or each property in order when it has none.
+    QList<SettingsEntry> settingsPage() const;
+    // A scene's we::SettingsPage::declaresSettings; false for any other, whose page is all it declares.
+    bool declaresSettings() const { return layout.page && layout.page->declaresSettings; }
+    // Whether each of settingsPage()'s entries is shown while the values being edited are `values`
+    // (we::shownEntries()), unapplied ones included.
+    Q_INVOKABLE QList<bool> shownEntries(const QVariantMap& values) const;
 
     friend bool operator==(const Wallpaper&, const Wallpaper&) = default;
 };

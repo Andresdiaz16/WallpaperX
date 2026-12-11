@@ -10,6 +10,7 @@
 #include "wallpaper_engine.h"
 #include "we_fixtures.h"
 #include "we_project.h"
+#include "we_settings_page.h"
 #include "wpx_fixtures.h"
 #include "wpx_package.h"
 
@@ -17,6 +18,7 @@
 #include <QDir>
 #include <QDirIterator>
 #include <QFile>
+#include <QFileInfo>
 #include <QTemporaryDir>
 #include <QThreadPool>
 
@@ -24,9 +26,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <format>
 #include <fstream>
 #include <future>
+#include <map>
 #include <memory>
 
 #include <dirent.h>
@@ -242,9 +246,9 @@ void projectFile() {
     };
     // GOAL: P4.4 -- each malformed form of the item is refused, and each malformed setting left out, with
     //       its own "project.json ..." sentence (the scene above shows settings sorted by `order`).
-    // CONTROL: shared/we_project.cpp, 2026-11-11, control_batch, each alone, reverted: the order check's
-    //       `is_number_integer()` made `is_number()` -> red, "... was not left out for "order is not a whole
-    //       number""; the switch's sentence changed -> red, "... was not left out for "true or false""; the
+    // CONTROL: shared/we_project.cpp, control_batch, each alone, reverted: placeOf()'s fraction test deleted
+    //       (T35a 2026-12-10) -> red, "... "order":1.5}}}} was not left out for "order is not a whole number": 1
+    //       setting(s), problems []"; 2026-11-11: the switch's sentence changed -> red, "... was not left out for "true or false""; the
     //       `stable_sort` by order deleted -> red, "the scene project.json read as kind 0, settings [...]". All
     //       three re-run 2026-11-11, same lines.
     for (const auto& [bad, why] : refused) {
@@ -318,8 +322,8 @@ void projectFile() {
     //       signed 64-bit value sorts last instead of wrapping to a negative.
     // WHY-THIS-SHAPE: a wrapped order (-1) still sorts after -3, so a negative order is in the list too, and
     //       the whole order is compared; a label (no type) is used for the orders so no value can refuse them.
-    // CONTROL: shared/we_project.cpp, 2026-11-11, control_batch, each alone, reverted: wholeNumber()'s clamp
-    //       deleted -> red, "P4.24: settings sorted [low,big,c,five]"; typeOf()'s `equalsIgnoringAsciiCase` made
+    // CONTROL: shared/we_project.cpp, control_batch, each alone, reverted: wholeNumber()'s clamp deleted (re-run
+    //       T35a 2026-12-10, order now through placeOf()) -> red, "P4.24: settings sorted [low,big,c,five]"; typeOf()'s `equalsIgnoringAsciiCase` made
     //       `==` -> red, "P4.23: a "Color" setting read as type 9, problems 0".
     const auto ordered = we::parseProject(
         R"({"type":"video","file":"a.mp4","general":{"properties":{"big":{"order":18446744073709551615},"c":{"type":"Color","value":"0.1 0.2 0.3"},"five":{"order":5},"low":{"order":-3}}}})");
@@ -1692,8 +1696,8 @@ void idleScans(const QString& base) {
 // CONTROL: shared/we_project.cpp, 2026-12-09, control_batch --phase '^sceneSettings$', each alone, reverted:
 //       parseSetting()'s slider clamp made `setting.value = *current` -> red, "the slider's default 12 is not held
 //       to 0..10, ..."; asProperty()'s bool fallback negated -> red, "the switch is not a bool holding true";
-//       plainLabel()'s opensTag() true before any character -> red, "the slider with a literal '<' is labelled "1 2"
-//       with step 0.25"; asProperty()'s `property.step = *setting.step` made 1.0 -> red, "... labelled "1 < 2 & 3 > 2"
+//       readHtml()'s tag-opening test made true before any character (T35a 2026-12-10) -> red, "the slider with a
+//       literal '<' is labelled "1 2" with step 0.25"; asProperty()'s `property.step = *setting.step` made 1.0 -> red, "... labelled "1 < 2 & 3 > 2"
 //       with step 1"; sceneProperties() offering the accent colour -> red, "the scene offers [scene.schemecolor,
 //       scene.tint, ...]". shared/wallpaper_manifest.cpp Property::accept(): a choice taking any text -> red, "the
 //       choice does not take exactly its options' values"; a text without isPropertyText() -> red, "the text takes
@@ -1817,6 +1821,372 @@ void sceneText(const QString& base) {
            QStringLiteral("P4.241: the text setting's refusals read [%1] for 65 bytes, [%2] for a tab, [%3] for \"hello\"").arg(tooLong, control, fine));
 }
 
+// GOAL: P4-10A, P4.252 -- a setting's `condition` reads every form spec_project_json.md lists (truth of
+//       name.value, '!', == and != against true, numbers and quoted text, && and ||, white space optional,
+//       empty always true) with JavaScript's meaning: && binds tighter than ||, a switch equals 1 when on,
+//       a choice's "4" equals 4; parentheses group. Anything else is refused, never guessed at, and a
+//       name with no value leaves the answer open rather than false.
+// WHY-THIS-SHAPE: `a || a && b` is the one ordering where && first and left-to-right disagree; the
+//       refused list holds near-misses of each accepted form, so a parser that skips what it does not
+//       know is red.
+// CONTROL: shared/we_settings_page.cpp, T35a 2026-12-10, control_batch --phase '^conditionGrammar$', each alone,
+//       restored: parseOr() made one left-to-right loop over || and && -> red, "the condition "on.value ||
+//       on.value && off.value" reads 0, not 1"; parseCompare() taking a third '=' -> red, ""on.value === 1" is read,
+//       not refused"; a Name with no value read as false -> red, "a condition naming a setting with no value is
+//       not left open"; kMaxDepth 1000 -> red, ""((((...on.value))))" is read"; kMaxNodes 100000 -> red, ""on.value
+//       && on.value && ..." is read"; looselyEqual() text vs number made false -> red, ""mode.value ==4" reads 0,
+//       not 1"; a bool counting as 2 -> red, ""on.value == 1" reads 0, not 1".
+void conditionGrammar() {
+    const std::map<std::string, manifest::Value, std::less<>> values{
+        {"on", true},       {"off", false},  {"mode", std::string("4")}, {"name", std::string("none")},
+        {"one", 1.0},       {"zero", 0.0},   {"empty", std::string()},   {"zeroText", std::string("0")}};
+    const we::Condition::Lookup lookup = [&](std::string_view name) -> std::optional<manifest::Value> {
+        const auto it = values.find(name);
+        return it == values.end() ? std::nullopt : std::optional(it->second);
+    };
+    const std::pair<const char*, bool> cases[] = {
+        {"on.value", true},
+        {"!on.value", false},
+        {"!!on.value", true},
+        {"on.value == true", true},
+        {"off.value == true", false},
+        {"on.value == 1", true},
+        {"off.value == 1", false},
+        {"off.value != 1", true},
+        {"mode.value ==4", true},
+        {"mode.value==4", true},
+        {"mode.value == 3", false},
+        {"mode.value != 4", false},
+        {"mode.value !=3", true},
+        {"mode.value == '4'", true},
+        {"one.value == '1'", true},
+        {"name.value == 'none'", true},
+        {"name.value != 'none'", false},
+        {"name.value == 'None'", false},
+        {"on.value && on.value && !off.value", true},
+        {"on.value == true && off.value == true", false},
+        {"off.value || on.value", true},
+        {"name.value == 'none' && on.value", true},
+        {"on.value || on.value && off.value", true},
+        {"(on.value || on.value) && off.value", false},
+        {"empty.value", false},
+        {"zero.value", false},
+        {"zeroText.value", true},
+        {"empty.value == 0", true},
+        {"mode.value", true},
+        {"  on.value&&!off.value  ", true},
+        {"", true},
+        {"   ", true},
+        {"-1 != one.value", true},
+        {"one.value == 1.0", true},
+    };
+    for (const auto& [text, expected] : cases) {
+        const auto condition = we::Condition::parse(text);
+        const std::optional<bool> answer = condition ? condition->holds(lookup) : std::nullopt;
+        expect(answer == expected, QStringLiteral("P4-10A: the condition \"%1\" reads %2, not %3")
+                                       .arg(QString::fromUtf8(text),
+                                            !condition ? QStringLiteral("(refused)")
+                                            : answer   ? QString::number(*answer)
+                                                       : QStringLiteral("(open)"))
+                                       .arg(expected));
+    }
+    std::vector<std::string> refused = {
+        "on",           "on.value ==",    "on.value = 1",      "on.value === 1",  "(on.value",       "on.value)",
+        "name.value == 'none", "on.values", "on.value == 1.",   "on.value == x",   "1 2",             "on.value & off.value",
+        "on.value | off.value", "on.Value", "on .value",        "== 1",            "on.value == - 1", "on.value == \"none\"",
+        "on.value == 1e3", "!",           "&& on.value"};
+    refused.push_back(std::string(40, '(') + "on.value" + std::string(40, ')'));
+    refused.push_back(std::string(40, '!') + "on.value");
+    std::string chain = "on.value";
+    for (int i = 0; i < 200; ++i) chain += " && on.value";
+    refused.push_back(chain);
+    for (const std::string& text : refused) {
+        expect(!we::Condition::parse(text), QStringLiteral("P4-10A: the condition \"%1\" is read, not refused").arg(QString::fromStdString(text).left(80)));
+    }
+    const auto ghost = we::Condition::parse("ghost.value || on.value");
+    expect(ghost && !ghost->holds(lookup) && ghost->names() == std::vector<std::string>{"ghost", "on"},
+           QStringLiteral("P4-10A: a condition naming a setting with no value is not left open, or its names are wrong"));
+}
+
+// GOAL: P4-10A, P4.253, P4.254 -- a scene's settings page is in the author's `order` (`index` + 100 where an entry has
+//       no order); labels and type-less entries are labels, their HTML plain lines (line breaks, bold,
+//       <hr> as a rule, a link as its text, an image as nothing, an image-only label left out); a group
+//       owns the entries after it up to the next; a slider shows its `precision`, at most six. An entry
+//       is hidden while its condition is false, read from the values given and, for a setting not
+//       offered, from its own value; a hidden group hides what it owns; a condition that is not in the
+//       grammar, or names an unknown setting or a label, always shows. The labels take nothing from the
+//       properties a scene sends.
+// WHY-THIS-SHAPE: one synthetic project.json covering each rule, read through scanWorkshop() so the page
+//       is the one the app lists; the values are given as the QML page hands them (a QVariantMap), so a
+//       value changed but not yet applied is what decides.
+// CONTROL: T35a 2026-12-10, control_batch --phase '^settingsPageLayout$', each alone, restored:
+//       shared/we_project.cpp `kIndexToOrder` 0 -> red, "the page reads [byindex, group:Main, ...]";
+//       shared/we_settings_page.cpp settingsPage(): the empty-label `continue` deleted -> red, "the page reads
+//       [..., label:Title, label:, ...]"; the precision cap deleted -> red, "the sliders show 2 and 9 decimals".
+//       The shown/hidden rules: see the CONTROL above the last check.
+void settingsPageLayout(const QString& base) {
+    const QString root = base + QStringLiteral("/page/steam");
+    const char* properties = R"({
+        "late":{"order":20,"text":"Late","type":"slider","value":0.5,"min":0,"max":1,"precision":9},
+        "head":{"order":10,"text":"<b>Main</b>","type":"group","value":""},
+        "sw":{"order":11,"text":"Switch","type":"bool","value":false},
+        "dep":{"order":12,"text":"Depends","type":"slider","value":0.5,"min":0,"max":1,"precision":2,"condition":"sw.value"},
+        "note":{"order":13,"text":"<h3>Title<br>Sub</h3><hr>x &lt;b&gt; y <a href='https://e.invalid/'>site</a><img src='https://e.invalid/a.png'>","type":"text","value":false},
+        "pic":{"order":14,"text":"<center><a href='https://e.invalid/'><img src='https://e.invalid/a.png'></a></center>","type":"text","value":false},
+        "bare":{"order":15,"text":"<strong>Bare</strong>","condition":"sw.value == true"},
+        "bad":{"order":16,"text":"Bad","type":"bool","value":true,"condition":"sw.value =="},
+        "ghost":{"order":17,"text":"Ghost","type":"bool","value":true,"condition":"nothere.value"},
+        "onlabel":{"order":18,"text":"On label","type":"bool","value":true,"condition":"note.value"},
+        "tex":{"order":19,"text":"Picture","type":"scenetexture","value":""},
+        "texd":{"order":19,"text":"Picture set","type":"bool","value":true,"condition":"tex.value"},
+        "col":{"order":19,"text":"Colour","type":"color","value":"1 0 0"},
+        "colq":{"order":19,"text":"Colour test","type":"bool","value":true,"condition":"col.value == '1 0 0'"},
+        "tail":{"order":30,"text":"Tail","type":"group","value":"","condition":"sw.value"},
+        "intail":{"order":31,"text":"In tail","type":"bool","value":true},
+        "byindex":{"index":5,"text":"By index","type":"bool","value":true}})";
+    if (const QString why = writeItem(root, QStringLiteral("6001"), sceneItemWith(QStringLiteral("Page"), properties)); !why.isEmpty()) {
+        harnessFailure("settingsPageLayout: " + why.toStdString());
+        return;
+    }
+    const WorkshopScan scan = scanWorkshop({steamItemFolder(root)});
+    const Wallpaper* w = row(scan.items, steamItemFolder(root) + QStringLiteral("/6001"));
+    if (!w || !w->usable()) {
+        expect(false, QStringLiteral("P4-10A: the page fixture is not listed usable: [%1]").arg(w ? w->problem : QStringLiteral("not listed")));
+        return;
+    }
+    const QList<SettingsEntry> page = w->settingsPage();
+    QStringList shape;
+    for (const SettingsEntry& entry : page) {
+        shape.append(entry.kind == u"setting" ? entry.setting.key.mid(6)
+                                              : entry.kind + u':' + entry.lines.value(0).toMap().value(QStringLiteral("text")).toString());
+    }
+    const QStringList expectedShape{QStringLiteral("group:Main"), QStringLiteral("sw"),     QStringLiteral("dep"),
+                                    QStringLiteral("label:Title"), QStringLiteral("label:Bare"), QStringLiteral("bad"),
+                                    QStringLiteral("ghost"),       QStringLiteral("onlabel"),    QStringLiteral("texd"),
+                                    QStringLiteral("col"),         QStringLiteral("colq"),       QStringLiteral("late"),
+                                    QStringLiteral("group:Tail"),  QStringLiteral("intail"),     QStringLiteral("byindex")};
+    expect(shape == expectedShape, QStringLiteral("P4-10A: the page reads [%1], not [%2]").arg(shape.join(u", "), expectedShape.join(u", ")));
+    if (shape != expectedShape) {
+        return;
+    }
+    QStringList keys;
+    for (const WallpaperProperty& p : w->properties) keys.append(p.key.mid(6));
+    expect(keys == QStringList{QStringLiteral("sw"), QStringLiteral("dep"), QStringLiteral("bad"), QStringLiteral("ghost"),
+                               QStringLiteral("onlabel"), QStringLiteral("texd"), QStringLiteral("col"), QStringLiteral("colq"),
+                               QStringLiteral("late"), QStringLiteral("intail"), QStringLiteral("byindex")},
+           QStringLiteral("P4-10A: the scene sends [%1]").arg(keys.join(u", ")));
+
+    QStringList note;
+    for (const QVariant& line : page[3].lines) {
+        const QVariantMap l = line.toMap();
+        note.append(l.value(QStringLiteral("rule")).toBool() ? QStringLiteral("---")
+                                                             : l.value(QStringLiteral("text")).toString() +
+                                                                   (l.value(QStringLiteral("bold")).toBool() ? QStringLiteral("(b)") : QString()));
+    }
+    expect(note == QStringList{QStringLiteral("Title(b)"), QStringLiteral("Sub(b)"), QStringLiteral("---"), QStringLiteral("x <b> y site")},
+           QStringLiteral("P4-10A: the label reads [%1]").arg(note.join(u" | ")));
+    QList<int> groups;
+    for (const SettingsEntry& entry : page) groups.append(entry.group);
+    expect(groups == QList<int>{-1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, 12, 12},
+           QStringLiteral("P4-10A: the entries' groups are %1").arg(QString::fromStdString(std::format("{}", std::vector<int>(groups.begin(), groups.end())))));
+    expect(page[2].decimals == 2 && page[11].decimals == we::kMaxShownDecimals && page[1].decimals == -1,
+           QStringLiteral("P4-10A: the sliders show %1 and %2 decimals, the switch %3").arg(page[2].decimals).arg(page[11].decimals).arg(page[1].decimals));
+
+    // GOAL: P4.262 -- copying a scene's Wallpaper (done on every read of the values being edited) shares
+    //       its settings page rather than copying it.
+    // WHY-THIS-SHAPE: compared by address; the page's equality compares contents, so == cannot tell a
+    //       shared page from a copied one. It cannot see how often QML copies, only that a copy is cheap.
+    // CONTROL: app/library/wpx_package.h, T35a 2026-12-10, control_run --phase '^settingsPageLayout$', restored:
+    //       SharedSettingsPage given a copy constructor and assignment that clone the page -> red, "P4.262: a
+    //       copied scene Wallpaper holds its own copy of the settings page".
+    {
+        const Wallpaper copy = *w;
+        expect(w->layout.page && copy.layout.page.get() == w->layout.page.get(),
+               QStringLiteral("P4.262: a copied scene Wallpaper holds its own copy of the settings page"));
+    }
+
+    // GOAL: P4.256 -- shownEntries() answers exactly one flag per page entry.
+    // WHY-THIS-SHAPE: the length is its own failure; a loop bounded by the shorter list reads a short
+    //       answer as hidden tail entries and drops a long one's extra flags unseen.
+    // CONTROL: app/library/wpx_package.cpp, T35a 2026-12-10, control_batch, restored: Wallpaper::shownEntries()
+    //       appending one extra `true` -> red, "P4.256: shownEntries gives a flag count other than the page's 15
+    //       entries: off [(16 flags for 15 entries)] ...".
+    int lengthMismatches = 0;
+    const auto shown = [&](const QVariantMap& values) {
+        QStringList out;
+        const QList<bool> flags = w->shownEntries(values);
+        if (flags.size() != shape.size()) {
+            ++lengthMismatches;
+            return QStringLiteral("(%1 flags for %2 entries)").arg(flags.size()).arg(shape.size());
+        }
+        for (qsizetype i = 0; i < flags.size(); ++i) {
+            if (flags[i]) out.append(shape[i]);
+        }
+        return out.join(u", ");
+    };
+    const QString off = shown(w->defaultValues());
+    QVariantMap edited = w->defaultValues();
+    edited.insert(QStringLiteral("scene.sw"), true);
+    const QString on = shown(edited);
+    expect(lengthMismatches == 0, QStringLiteral("P4.256: shownEntries gives a flag count other than the page's %1 entries: off [%2], on [%3]")
+                                      .arg(shape.size()).arg(off, on));
+    // GOAL: P4.253, P4.254 -- see the function's GOAL; each control below names the rule it breaks.
+    // CONTROL: shared/we_settings_page.cpp, T35a 2026-12-10, control_batch, each alone, restored; each red on this
+    //       line: comparedNames()/isColour filter deleted -> off "[..., onlabel, col, late]" (colq hidden);
+    //       shownEntries()' group test made true -> off "[..., late, intail, byindex]"; own values not read -> off
+    //       "[..., onlabel, texd, ...]"; current values not read -> on "[group:Main, sw, label:Title, ...]" (no
+    //       dep); the names filter deleted and value_or(false) -> off "[..., bad, col, colq, late]" (ghost and
+    //       onlabel hidden); a refused condition made "false" -> off "[..., label:Title, ghost, ...]" (bad hidden).
+    expect(off == u"group:Main, sw, label:Title, bad, ghost, onlabel, col, colq, late" &&
+               on == u"group:Main, sw, dep, label:Title, label:Bare, bad, ghost, onlabel, col, colq, late, group:Tail, intail, byindex",
+           QStringLiteral("P4-10A: with the switch off the page shows [%1]; on, [%2]").arg(off, on));
+}
+
+// GOAL: P4.255 -- `order` and `index` take the same whole numbers: an integer or a float with no fraction
+//       (5.0); `order` 2.5 or "5" refuses the setting with "order is not a whole number"; `index` 2.5 or
+//       "5" is ignored (order 0, the setting kept); an `index` sorts at index + 100.
+// WHY-THIS-SHAPE: read through parseProject() and compared as the whole sorted list, so a fraction
+//       truncated into a place (2.5 -> 2) is red as surely as a 5.0 refused.
+// CONTROL: shared/we_project.cpp, T35a 2026-12-10, control_batch --phase '^settingOrder$', each alone, restored:
+//       placeOf()'s fraction test deleted -> red, "settings placed [e@0, g@2, b@3, a@5, f@101, c@102, d@102], 1
+//       refused"; placeOf() refusing every float -> red, "[c@0, d@0, e@0, b@3, f@101], 3 refused"; `kIndexToOrder`
+//       0 -> red, "[d@0, e@0, f@1, c@2, b@3, a@5], 2 refused".
+void settingOrder() {
+    const auto read = we::parseProject(R"({"type":"scene","file":"scene.json","general":{"properties":{
+        "a":{"order":5.0,"type":"bool","value":true},
+        "b":{"order":3,"type":"bool","value":true},
+        "c":{"index":2.0,"type":"bool","value":true},
+        "d":{"index":2.5,"type":"bool","value":true},
+        "e":{"index":"5","type":"bool","value":true},
+        "f":{"index":1,"type":"bool","value":true},
+        "g":{"order":2.5,"type":"bool","value":true},
+        "h":{"order":"5","type":"bool","value":true}}}})");
+    if (!read) {
+        expect(false, QStringLiteral("P4.255: the order fixture was refused: %1").arg(QString::fromStdString(read.error())));
+        return;
+    }
+    QStringList placed;
+    for (const we::Setting& s : read->settings) placed.append(QStringLiteral("%1@%2").arg(QString::fromStdString(s.name)).arg(s.order));
+    const bool refusedTwo = read->settingProblems.size() == 2 && std::ranges::all_of(read->settingProblems, [](const std::string& p) {
+                                return p.find("order is not a whole number") != std::string::npos;
+                            });
+    expect(placed == QStringList{QStringLiteral("d@0"), QStringLiteral("e@0"), QStringLiteral("b@3"), QStringLiteral("a@5"),
+                                 QStringLiteral("f@101"), QStringLiteral("c@102")} &&
+               refusedTwo,
+           QStringLiteral("P4.255: settings placed [%1], %2 refused").arg(placed.join(u", ")).arg(read->settingProblems.size()));
+}
+
+// GOAL: P4.257 -- an author's HTML label reads as plain lines: <br> and block tags (dt, dd, caption
+//       included) end a line, <hr> is a rule, table cells are spaced, a line is bold only when every letter
+//       in it is bold, a comment ends at "-->", a '>' in a quoted attribute does not end its tag, a
+//       declaration ends at its first '>', markup with no proper end before the next '<' is text, entities
+//       (numeric too) are read and a control character written as one drops only itself, a link is its
+//       text and an image nothing.
+// WHY-THIS-SHAPE: every case is compared whole ("a | --- | b", bold as "(b)"), so a reader that keeps the
+//       words but loses a line break or a bold mark is red, not only one that loses text.
+// CONTROL: shared/we_project.cpp, T35a 2026-12-10, control_batch --phase '^labelHtml$', each alone, restored, each
+//       red as "P4.257: the label <html> reads [got], not [want]": kGaps emptied -> "[ab | c(b)]"; dt/dd/caption
+//       out of kBreaks -> "[TermDef]"; tagEnd()'s comment branch off -> "[a c --> d]"; its quote skip off ->
+//       "[y">t]"; declarations through the tag loop -> "[Speed], not [Fast " >Speed]"; nextGt() as find('>') ->
+//       "[Bloom (0-100)]"; an unclosed quote not ending -> "[<font color="#ff0000>Speed]"; entityAt() reading no
+//       "&#" -> "[<b> & &#65;&#x42;]"; the control-entity rule deleted -> "[], not [Speed level]"; every byte
+//       counting for bold -> "[Speed:], not [Speed:(b)]"; the <hr> rule not pushed -> "[a | b]"; "br" not a break
+//       -> "[ab]". The link/image cases have no code of their own to break: tags are dropped, text kept.
+// COVERAGE-ASSERT: the number of cases compared is asserted.
+void labelHtml() {
+    const std::pair<const char*, const char*> cases[] = {
+        {"a<br>b", "a | b"},
+        {"a<br><br>b", "a |  | b"},
+        {"<p>a</p><div>b</div>", "a | b"},
+        {"a<hr>b", "a | --- | b"},
+        {"<h3>Title</h3>plain", "Title(b) | plain"},
+        {"<b>Speed</b>:", "Speed:(b)"},
+        {"<b>12</b>", "12"},
+        {"<b>Half</b> plain", "Half plain"},
+        {"<table><tr><td>a</td><td>b</td></tr><tr><th>c</th></tr></table>", "a b | c(b)"},
+        {"<dl><dt>Term</dt><dd>Def</dd></dl>", "Term | Def"},
+        {"<table><caption>Cap</caption></table>x", "Cap | x"},
+        {"a <!-- b > c --> d", "a d"},
+        {"<!-->x", "x"},
+        {"<a title=\"x>y\">t</a>", "t"},
+        {"a <!DOCTYPE x> b", "a b"},
+        {"<!x a=\">Fast \" >Speed", "Fast \" >Speed"},
+        {"Bloom <!-- strength in % <i>(0-100)</i>", "Bloom <!-- strength in % (0-100)"},
+        {"<font color=\"#ff0000>Speed", "Speed"},
+        {"1 < 2 <b", "1 < 2 <b"},
+        {"&lt;b&gt; &amp; &#65;&#x42;", "<b> & AB"},
+        {"Speed&#x200F;&#133; level", "Speed level"},
+        {"a<br>b\x01" "c", "a"},
+        {"<a href='https://e.invalid/'>site</a><img src='https://e.invalid/a.png'>", "site"},
+        {"<center><img src='https://e.invalid/a.png'></center>", ""},
+    };
+    int compared = 0;
+    for (const auto& [html, want] : cases) {
+        QStringList lines;
+        for (const we::LabelLine& line : we::labelLines(html)) {
+            lines.append(line.kind == we::LabelLine::Kind::Rule ? QStringLiteral("---")
+                                                                 : QString::fromStdString(line.text) + (line.bold ? QStringLiteral("(b)") : QString()));
+        }
+        const QString got = lines.join(QStringLiteral(" | "));
+        expect(got == QString::fromUtf8(want), QStringLiteral("P4.257: the label %1 reads [%2], not [%3]")
+                                                   .arg(QString::fromUtf8(html).toHtmlEscaped(), got, QString::fromUtf8(want)));
+        ++compared;
+    }
+    expect(compared == int(std::size(cases)), QStringLiteral("P4.257: %1 labels compared").arg(compared));
+    expect(we::plainLabel("Colo<b>r</b>s<br>two") == "Colors two",
+           QStringLiteral("P4.257: a control label flattens to [%1]").arg(QString::fromStdString(we::plainLabel("Colo<b>r</b>s<br>two"))));
+}
+
+// GOAL: P4.258 -- every non-blank `condition` in the user's own Wallpaper Engine items (read, never
+//       written) is inside the grammar Condition::parse() reads, so none is shown on a refusal.
+// WHY-THIS-SHAPE: the real parser over the real strings; a survey of their forms only shows the forms are
+//       in the grammar, not that this parser accepts each string. Items are read with parseProject(), as
+//       the app reads them; skipped by name when WALLPAPERX_TEST_STEAMAPPS names no items.
+// CONTROL: shared/we_settings_page.cpp, T35a 2026-12-10, control_run on app/build (WALLPAPERX_TEST_STEAMAPPS set),
+//       restored: parseCompare() not reading "!=" -> red, "P4.258: item 2902406982's setting newproperty21 has the
+//       condition "newproperty20.value !=1", which is refused". Test side: the variable empty -> exit 77, "NOT
+//       VERIFIED -- P4.258 ..."; an empty workshop folder -> exit 1, "FAIL (harness): realConditions: the items
+//       under ... hold no condition".
+// COVERAGE-ASSERT: a run that finds no condition at all is a harness fault, not a pass.
+void realConditions() {
+    constexpr const char* goal = "P4.258 (every condition in the user's items parses)";
+    const char* root = std::getenv("WALLPAPERX_TEST_STEAMAPPS");
+    const QString workshop = root && *root ? QString::fromLocal8Bit(root) + QStringLiteral("/workshop/content/431960") : QString();
+    if (workshop.isEmpty() || !QFileInfo(workshop).isDir()) {
+        notVerified(goal, "WALLPAPERX_TEST_STEAMAPPS names no steamapps folder holding Wallpaper Engine items");
+        return;
+    }
+    int items = 0;
+    int refusedItems = 0;
+    int conditions = 0;
+    int parsed = 0;
+    for (const QFileInfo& item : QDir(workshop).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name)) {
+        QFile file(item.filePath() + QStringLiteral("/project.json"));
+        if (!file.exists()) continue;
+        if (!file.open(QIODevice::ReadOnly)) {
+            harnessFailure("realConditions: could not read " + file.fileName().toStdString());
+            continue;
+        }
+        const QByteArray bytes = file.readAll();
+        const auto project = we::parseProject(std::string_view(bytes.constData(), std::size_t(bytes.size())));
+        if (!project) {
+            ++refusedItems;
+            continue;
+        }
+        ++items;
+        for (const we::Setting& s : project->settings) {
+            if (s.condition.find_first_not_of(" \t\r\n") == std::string::npos) continue;
+            ++conditions;
+            const bool ok = we::Condition::parse(s.condition).has_value();
+            parsed += ok ? 1 : 0;
+            expect(ok, QStringLiteral("P4.258: item %1's setting %2 has the condition \"%3\", which is refused")
+                           .arg(item.fileName(), QString::fromStdString(s.name), QString::fromStdString(s.condition)));
+        }
+    }
+    std::printf("realConditions: %d of %d conditions parse, in %d items read (%d project.json refused)\n", parsed, conditions, items, refusedItems);
+    if (conditions == 0) harnessFailure("realConditions: the items under " + workshop.toStdString() + " hold no condition, so nothing was checked");
+}
+
 int main(int argc, char* argv[]) {
     wallpaperx::testing::g_testName = "wallpaper_engine";
     QTemporaryDir scratch;
@@ -1826,12 +2196,21 @@ int main(int argc, char* argv[]) {
     }
     isolateXdg(scratch.path());
     QCoreApplication app(argc, argv);
+    // The user's items, in an entry of its own that skips without them.
+    if (argc > 1 && std::string_view(argv[1]) == "real-items") {
+        runPhase("realConditions", realConditions);
+        return verdict();
+    }
 
     const QString root = scratch.path();
     runPhase("libraryList", libraryList);
     runPhase("projectFile", projectFile);
     runPhase("sceneSettings", sceneSettings);
     runPhase("sceneText", [&] { sceneText(root); });
+    runPhase("conditionGrammar", conditionGrammar);
+    runPhase("settingsPageLayout", [&] { settingsPageLayout(root); });
+    runPhase("settingOrder", settingOrder);
+    runPhase("labelHtml", labelHtml);
     runPhase("steamRoots", [&] { steamRoots(root); });
     runPhase("listing", [&] { listing(root); });
     runPhase("readOnly", [&] { readOnly(root); });

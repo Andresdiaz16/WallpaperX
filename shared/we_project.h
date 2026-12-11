@@ -23,6 +23,8 @@ inline constexpr const char* kProjectName = "project.json";
 inline constexpr std::size_t kMaxProjectBytes = 1 << 20;
 // Steam's app id for Wallpaper Engine: its Workshop items are under workshop/content/<this>.
 inline constexpr const char* kAppId = "431960";
+// The setting holding the surrounding interface's accent colour, not the scene's.
+inline constexpr std::string_view kAccentColour = "schemecolor";
 
 // One user setting under general.properties.
 struct Setting {
@@ -45,6 +47,9 @@ struct Setting {
     std::string typeName;
     // May hold HTML; never to be shown as rich text.
     std::string text;
+    // `order`, or `index` + 100 where it has none (spec_project_json.md: order = index + 100); 0 when it
+    // has neither, or an `index` that is not a whole number. Either is a whole number written as an
+    // integer or as a float such as 5.0; 2.5 and "5" are not, and an `order` that is not refuses the setting.
     long long order = 0;
     Value value;
     std::string condition;
@@ -88,6 +93,30 @@ std::expected<Project, std::string> parseProject(std::string_view json);
 
 // Whether a setting of `type` carries a value a scene is drawn with, and so can be given one.
 bool holdsValue(Setting::Type type);
+
+// One line of an author's label, as plain text to be shown as written: never markup.
+struct LabelLine {
+    enum class Kind { Text, Rule };
+    Kind kind = Kind::Text;
+    // Text only; empty for a blank line between two others.
+    std::string text;
+    // Text only: it has a letter, and every letter of it (any character outside ASCII counting as one)
+    // was inside <b>, <strong>, a heading or <th>.
+    bool bold = false;
+    friend bool operator==(const LabelLine&, const LabelLine&) = default;
+};
+// A label's HTML as lines: split at <br>, <hr> (a Rule) and block tags, table cells parted by a space,
+// white space collapsed as HTML does, comments dropped, the common and numeric entities read. Every
+// other tag is dropped with nothing in its place: a link shows its text, an image nothing. An entity
+// for a control or direction-changing character reads as nothing; a line holding one written as itself
+// is left out, as no item text is shown with one. No blank line first, last or twice in a row.
+std::vector<LabelLine> labelLines(std::string_view html);
+// labelLines() as one line: its lines' text joined by spaces, rules and blank lines left out.
+std::string plainLabel(std::string_view html);
+
+// The value a setting holds in project.json as a client sends one (a colour as "#rrggbb"), or nothing
+// for a setting that holds none.
+std::optional<manifest::Value> ownValue(const Setting& setting);
 
 // What `given` sets `setting` to, as the daemon draws it, or nothing when it is not a value of the
 // setting's kind: the daemon then draws the item's own value, and wpxctl refuses to send it. A slider's is

@@ -19,6 +19,7 @@
 #include "wpx_package.h"
 
 #include <QDir>
+#include <QFont>
 #include <QGuiApplication>
 #include <QStyleHints>
 #include <QPointer>
@@ -292,9 +293,9 @@ void detail(QQmlEngine& engine, QQuickWindow& window, LibraryManager& library, A
     }
     // GOAL: S15.46 -- the detail view lists the settings top to bottom in wallpaper.json's order, the
     //       volume the library adds for a video with sound after them.
-    // CONTROL: app/qml/WallpaperDetail.qml, the Repeater's `model: root.chosen.properties` made
-    //       `root.chosen.properties.slice().sort((a, b) => a.key.localeCompare(b.key))` (control_batch,
-    //       re-run 2026-10-15) -> red, "S15.46: the settings are shown as mute,speed,tint,volume,zoom, not
+    // CONTROL: app/qml/WallpaperDetail.qml, the Repeater's `model: root.page` made
+    //       `root.page.slice().sort((a, b) => a.setting.key.localeCompare(b.setting.key))` (control_batch,
+    //       re-run T35a 2026-12-10) -> red, "S15.46: the settings are shown as mute,speed,tint,volume,zoom, not
     //       speed,mute,tint,zoom,volume"; restored.
     expect(order.join(u',') == u"speed,mute,tint,zoom,volume",
            QStringLiteral("S15.46: the settings are shown as %1, not speed,mute,tint,zoom,volume").arg(order.join(u',')));
@@ -322,10 +323,11 @@ void detail(QQmlEngine& engine, QQuickWindow& window, LibraryManager& library, A
     //       wallpaper.json calls them, and the volume shows as a whole percentage: 100 % at 1, 25 % at
     //       0.25; the speed row shows its label and its three choices, and no number; any other float
     //       (zoom) shows its value as held, without trailing zeros: 1.25 at its default, 0.5 at 0.5.
-    // CONTROL: via control_batch.sh, 2026-10-11, each alone, reverted, in app/qml/WallpaperDetail.qml: the
-    //       volume's percentage made `Number(row.current).toFixed(2)` -> "FAIL: S15.482: ... the volume row
-    //       [Volume, 1.00] at 1 and [Volume, 0.25] at 0.25 ..."; the label made `row.modelData.label` ->
-    //       "... the mute row reads [Mute], the volume row [volume, 100 %] ...". The speed row,
+    // CONTROL: via control_batch.sh, each alone, reverted, in app/qml/WallpaperDetail.qml, both re-run T35a
+    //       2026-12-10 (row.current now from root.values): the volume's percentage made
+    //       `Number(row.current).toFixed(2)` -> "FAIL: S15.482: ... the volume row [Volume, 1.00] at 1 and [Volume,
+    //       0.25] at 0.25 ..."; the label made `row.modelData.label` -> "... the mute row reads [Mute], the volume
+    //       row [volume, 100 %] ...". The speed row,
     //       control_batch 2026-10-15: the choice button's `text: qsTr("%1×").arg(modelData)` made
     //       `qsTr("%1").arg(modelData)` -> red, "... the speed row [Speed, 0.5, 1, 2] (edits taken 1)".
     {
@@ -349,7 +351,7 @@ void detail(QQmlEngine& engine, QQuickWindow& window, LibraryManager& library, A
         // WHY-THIS-SHAPE: read off the shown Label, since the label is computed in QML; the three values
         //       each fail a different simpler label (fixed decimals, precision digits, raw String()).
         // CONTROL: app/qml/WallpaperDetail.qml, 2026-12-09, control_batch, each alone, reverted: `decimals` made 2
-        //       -> red, "S15.482: the zoom row reads [Zoom, 1.25] at 1.25, [Zoom, 0.5] at 0.5, 0 at 0.004, ...";
+        //       (re-run T35a 2026-12-10 as `: row.decimalsOf(...)` made `: 2`) -> red, "S15.482: the zoom row reads [Zoom, 1.25] at 1.25, [Zoom, 0.5] at 0.5, 0 at 0.004, ...";
         //       the label made `String(Number(row.current))` -> red, "..., 0.30000000000000004 at 0.1+0.2, ...";
         //       made `toPrecision(1)` -> red, "[Zoom, 1] at 1.25, ..., 3 at 2.5".
         const auto zoomAt = [&](double v) {
@@ -909,7 +911,7 @@ void positionControls(QQmlEngine& engine, QQuickWindow& window, const QString& s
     // WHY-THIS-SHAPE: the drag goes through the slider's own moved() handler, so a linear mapping (0.5 ->
     //       zoom 0.5) is red, and reading the slider's position at zoom 1 catches a wrong value binding.
     // CONTROL: app/qml/WallpaperDetail.qml the zoom slider's `onMoved: root.setZoom(Math.pow(10, value))` made
-    //       `root.setZoom(value)` (control_batch 2026-10-18, reverted) -> red, "S15.728: the zoom slider sat at 0.5
+    //       `root.setZoom(value)` (control_batch 2026-10-18, re-run T35a 2026-12-10, reverted) -> red, "S15.728: the zoom slider sat at 0.5
     //       of its track at zoom 1, and three quarters set free zoom 0.5 x 0 y 0".
     const double from = zoomSlider->property("from").toDouble();
     const double to = zoomSlider->property("to").toDouble();
@@ -925,7 +927,7 @@ void positionControls(QQmlEngine& engine, QQuickWindow& window, const QString& s
     //       whose reach is 0.65, so a page that only bounded the sliders and not the stored values is red.
     //       The drag that pulls both offsets in is one change notice (S15.787).
     // CONTROL: app/qml/WallpaperDetail.qml, control_batch 2026-10-18, each reverted: setZoom()'s
-    //       `if (Math.abs(offset) > reach)` made `if (false)` -> red, "S15.729: ... after the drag it reads free
+    //       `if (Math.abs(offset) > reach)` made `if (false)` (re-run T35a 2026-12-10, setZoom reads root.values) -> red, "S15.729: ... after the drag it reads free
     //       zoom 0.5 x 2 y -3"; the offset slider's `from: -root.offsetReach(root.zoom)` made
     //       `-Positioning.maximumOffset` -> red, "... -10 to 0.65 at zoom 0.5 ..."; setZoom()'s
     //       `root.library.setPropertyValues(values);` made one setPropertyValue per key -> red, "... in 3 notice(s)".
@@ -1300,6 +1302,214 @@ void animatedPreviews(QQmlEngine& engine, QQuickWindow& window, const QString& s
     window.showNormal();
 }
 
+// GOAL: P4-10A, P4.259 -- a scene's detail page (app/qml/WallpaperDetail.qml) lays out the author's page:
+//       group headings (a nameless one reading "Settings"), a label with a rule, settings in order; an
+//       entry whose condition is false appears as soon as the value it reads is changed (not applied); a
+//       click on a heading hides what it owns and a second shows it again; a slider with a `precision`
+//       shows that many decimals, trailing zeros kept; author text that decodes to markup is shown as
+//       those characters, never as rich text.
+// WHY-THIS-SHAPE: the entries are collected afresh on every read, since a rescan rebuilds the Repeater;
+//       the markup arrives as entities so it survives labelLines() and reaches QML as "<b>" text -- a
+//       fixture whose tags are stripped in C++ could not tell a PlainText Label from a rich one. Values
+//       are changed through the library, as the page's own controls do.
+// CONTROL: app/qml/WallpaperDetail.qml, T35a 2026-12-10, control_batch (whole entry), each alone, restored:
+//       `qsTr("Settings")` made "" -> red, "the page opens as [... | ▾ | Late]"; the note's `visible` made true ->
+//       red, "..., note [WallpaperX cannot offer ...]"; shownEntries read from {} -> red, "with Seconds on (taken
+//       1) the page reads [▾ Clock <i> | Seconds | --- ...]"; the author's decimals through String(Number(..)) ->
+//       red, "... | Size 0.5 | ..."; the heading's onClicked emptied -> red, "closing Clock reads [▾ Clock ...".
+void scenePage(QQmlEngine& engine, QQuickWindow& window, const QString& scratchPath) {
+    constexpr const char* goals = "P4-10A (the scene settings page)";
+    const QString steam = scratchPath + QStringLiteral("/page-steam");
+    const char* properties = R"({
+        "head":{"order":1,"text":"Clock &lt;i&gt;","type":"group","value":""},
+        "show":{"order":2,"text":"Seconds","type":"bool","value":false},
+        "size":{"order":3,"text":"Size","type":"slider","value":0.5,"min":0,"max":1,"precision":2,"condition":"show.value"},
+        "note":{"order":4,"text":"<hr><b>Note</b> <a href='https://e.invalid/'>site</a><img src='https://e.invalid/a.png'> &lt;img src='http://e.invalid/b.png'&gt;&lt;b&gt;x&lt;/b&gt;","type":"text","value":false},
+        "other":{"order":5,"text":"Other","type":"group","value":""},
+        "glow":{"order":6,"text":"Glow","type":"bool","value":true},
+        "mode":{"order":7,"text":"Mode","type":"combo","value":"a","options":[{"label":"&lt;img src='http://e.invalid/c.png'&gt;A","value":"a"},{"label":"&lt;b&gt;B&lt;/b&gt;","value":"b"}]},
+        "‎":{"order":8,"text":"<img src='https://e.invalid/a.png'>","type":"group","value":""},
+        "late":{"order":9,"text":"Late","type":"bool","value":true}})";
+    const QString solo = R"({"solo":{"order":1,"text":"Solo","type":"group","value":""},"one":{"order":2,"text":"One","type":"bool","value":true}})";
+    if (!writeSteamRoot(steam, {steam}).isEmpty() ||
+        !writeItem(steam, QStringLiteral("7001"), sceneItemWith(QStringLiteral("Page"), properties)).isEmpty() ||
+        !writeItem(steam, QStringLiteral("7002"), sceneItemWith(QStringLiteral("Solo"), solo.toUtf8().constData())).isEmpty() ||
+        !writeItem(steam, QStringLiteral("7003"), sceneItemWith(QStringLiteral("Words"), R"({"words":{"order":1,"text":"Only words"}})")).isEmpty() ||
+        !writeItem(steam, QStringLiteral("7004"), sceneItemWith(QStringLiteral("Empty"), R"({"flat":{"order":1,"text":"Flat","type":"slider","value":1,"min":1,"max":1}})")).isEmpty()) {
+        harnessFailure(std::string(goals) + ": the scene items could not be written");
+        return;
+    }
+    LibraryManager library(scratchPath + QStringLiteral("/page-library"), 30, 200, LibraryManager::Watching::Inotify, 2000, {steam});
+    library.rescan();
+    const QString item = steamItemFolder(steam) + QStringLiteral("/7001");
+    const auto other = [&](const char* id) { return steamItemFolder(steam) + u'/' + QString::fromLatin1(id); };
+    if (!waitUntil([&] { return library.state() == LibraryManager::State::Ready && library.wallpapers().size() == 4; }, kWaitMs) ||
+        !library.select(item)) {
+        harnessFailure(std::string(goals) + ": the scenes were never listed or could not be opened");
+        return;
+    }
+    KScreenClient kscreen(dbusSource(QStringLiteral("io.wallpaperx.test.KScreen.unowned")));
+    DaemonClient daemon(QDBusConnection::sessionBus(), QStringLiteral("io.wallpaperx.test.Daemon.unowned"));
+    PlasmaController plasma(QDBusConnection::sessionBus(), QStringLiteral("io.wallpaperx.test.PlasmaShell.unowned"), 2000);
+    ApplyController applier(kscreen, library, daemon, plasma, scratchPath + QStringLiteral("/page-screen-settings.json"));
+    const auto view = load(engine, window, "WallpaperDetail", library, nullptr, &applier);
+    if (!view || !settleEvents(window)) {
+        notVerified(goals, "the detail view did not load or was never laid out");
+        return;
+    }
+    const auto entries = [&] {
+        QList<QQuickItem*> out;
+        collect<SettingsEntry>(view.get(), out);
+        std::ranges::sort(out, {}, [](const QQuickItem* entry) { return entry->property("index").toInt(); });
+        return out;
+    };
+    // Author text drawn as anything but plain text, by the text it holds.
+    QStringList notPlain;
+    // What each shown entry shows, top to bottom: its visible texts, a rule as "---".
+    const auto page = [&] {
+        settleEvents(window);
+        QStringList out;
+        for (QQuickItem* entry : entries()) {
+            if (!entry->isVisible()) continue;
+            QStringList parts;
+            for (QQuickItem* child : allInheriting(entry, "QQuickItem")) {
+                if (!child->isVisible()) continue;
+                const QVariant text = child->property("text");
+                if (child->inherits("QQuickText") && !text.toString().isEmpty()) {
+                    parts.append(text.toString());
+                    if (child->property("textFormat").toInt() != Qt::PlainText) notPlain.append(text.toString());
+                } else if (child->inherits("QQuickRectangle") && child->height() == 1) {
+                    parts.append(QStringLiteral("---"));
+                }
+            }
+            out.append(parts.join(u' '));
+        }
+        return out.join(u" | ");
+    };
+    // The page's own note above the entries, or "" when none is shown.
+    const auto note = [&] {
+        settleEvents(window);
+        for (QQuickItem* text : allInheriting(view.get(), "QQuickText")) {
+            const QString said = text->property("text").toString();
+            if (text->isVisible() && (said.startsWith(u"WallpaperX cannot offer") || said.startsWith(u"This wallpaper has no settings"))) return said;
+        }
+        return QString();
+    };
+    const auto clickHeading = [&] {
+        for (QQuickItem* entry : entries()) {
+            if (entry->property("modelData").value<SettingsEntry>().kind == u"group") {
+                if (QQuickItem* heading = firstInheriting(entry, "QQuickAbstractButton")) {
+                    QTest::mouseClick(&window, Qt::LeftButton, {}, centreOf(heading));
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    const QString start = page();
+    const QString noteOnPage = note();
+    const bool shownOn = library.setPropertyValue(QStringLiteral("scene.show"), true);
+    const QString withSize = page();
+    const QString kStart = QStringLiteral("▾ Clock <i> | Seconds | --- Note site <img src='http://e.invalid/b.png'><b>x</b> | ▾ Other | Glow | Mode | ▾ Settings | Late");
+    expect(start == kStart && noteOnPage.isEmpty(), QStringLiteral("P4-10A: the page opens as [%1], note [%2]").arg(start, noteOnPage));
+    expect(shownOn && withSize == u"▾ Clock <i> | Seconds | Size 0.50 | --- Note site <img src='http://e.invalid/b.png'><b>x</b> | ▾ Other | Glow | Mode | ▾ Settings | Late",
+           QStringLiteral("P4-10A: with Seconds on (taken %1) the page reads [%2]").arg(shownOn).arg(withSize));
+
+    // GOAL: P4.259 -- a drop-down's entries show the author's option labels as plain text, markup
+    //       decoded from entities shown as those characters, and the current option bold.
+    // WHY-THIS-SHAPE: the popup is opened so its delegates exist; an entry's label is read for its
+    //       textFormat as well as its text, since the text alone is the same plain or rich.
+    // CONTROL: app/qml/WallpaperDetail.qml, T35a 2026-12-10, control_batch, each alone, restored: the entry
+    //       Label's `textFormat: Text.PlainText` deleted -> red, "the drop-down's entries read [<img
+    //       src='http://e.invalid/c.png'>A/format 2/bold | <b>B</b>/format 2]"; its `font.bold` deleted -> red,
+    //       "[<img src='http://e.invalid/c.png'>A/format 0 | <b>B</b>/format 0]".
+    QQuickItem* combo = nullptr;
+    for (QQuickItem* entry : entries()) {
+        for (QQuickItem* c : allInheriting(entry, "QQuickComboBox")) {
+            if (c->isVisible()) combo = c;
+        }
+    }
+    QObject* popup = combo ? combo->property("popup").value<QObject*>() : nullptr;
+    QStringList options;
+    if (popup == nullptr || !QMetaObject::invokeMethod(popup, "open")) {
+        expect(false, QStringLiteral("P4.259: the page has no drop-down whose list can be opened"));
+    } else {
+        QQuickItem* list = popup->property("contentItem").value<QQuickItem*>();
+        const auto optionTexts = [&] {
+            QList<QQuickItem*> out;
+            for (QQuickItem* delegate : list ? allInheriting(list, "QQuickItemDelegate") : QList<QQuickItem*>{}) {
+                if (QQuickItem* label = delegate->property("contentItem").value<QQuickItem*>(); label && label->inherits("QQuickText")) out.append(label);
+            }
+            return out;
+        };
+        if (!waitUntil([&] { return settleEvents(window) && optionTexts().size() == 2; }, kWaitMs)) {
+            expect(false, QStringLiteral("P4.259: the open drop-down never showed its two entries (%1 found, %2 options, popup visible %3)")
+                              .arg(optionTexts().size()).arg(combo->property("count").toInt()).arg(popup->property("visible").toBool()));
+        } else {
+            for (QQuickItem* label : optionTexts()) {
+                options.append(label->property("text").toString() + QStringLiteral("/format %1").arg(label->property("textFormat").toInt()) +
+                               (label->property("font").value<QFont>().bold() ? QStringLiteral("/bold") : QString()));
+            }
+        }
+        QMetaObject::invokeMethod(popup, "close");
+        settleEvents(window);
+    }
+    expect(options == QStringList{QStringLiteral("<img src='http://e.invalid/c.png'>A/format 0/bold"), QStringLiteral("<b>B</b>/format 0")},
+           QStringLiteral("P4.259: the drop-down's entries read [%1]").arg(options.join(u" | ")));
+
+    const bool clicked = clickHeading();
+    const QString closed = page();
+    clickHeading();
+    const QString reopened = page();
+    expect(clicked && closed == u"▸ Clock <i> | ▾ Other | Glow | Mode | ▾ Settings | Late" && reopened == withSize,
+           QStringLiteral("P4-10A: closing Clock reads [%1], opening it again [%2]").arg(closed, reopened));
+
+    // GOAL: P4.260 -- a closed group stays closed across a rescan that changes the same item, and is open
+    //       again once another wallpaper has been chosen and this one chosen back.
+    // WHY-THIS-SHAPE: the rescan changes the item's title and waits for the chosen wallpaper to carry it,
+    //       so the page has provably been handed a new wallpaper; a rescan of identical files might
+    //       change nothing the page sees. A wait that never sees the title fails rather than passing.
+    // CONTROL: app/qml/WallpaperDetail.qml, T35a 2026-12-10, control_batch, each alone, restored:
+    //       `onGroupsKeyChanged` made `onChosenChanged` -> red, "P4.260: after a rescan (seen 1) the closed page
+    //       reads [▾ Clock <i> | Seconds | ...]"; the reset line deleted -> red, "another wallpaper reads [▸ Solo],
+    //       and this one chosen back [▸ Clock <i> | ...]".
+    clickHeading();
+    const QString closedAgain = page();
+    const bool rewritten = writeItem(steam, QStringLiteral("7001"), sceneItemWith(QStringLiteral("Page 2"), properties)).isEmpty();
+    library.rescan();
+    const bool rescanned = rewritten && waitUntil([&] { return library.selectedWallpaper().title == u"Page 2"; }, kWaitMs);
+    const QString afterRescan = page();
+    const bool away = library.select(other("7002"));
+    const QString soloPage = page();
+    const bool back = library.select(item);
+    const QString afterReturn = page();
+    expect(rescanned && closedAgain == u"▸ Clock <i> | ▾ Other | Glow | Mode | ▾ Settings | Late" && afterRescan == closedAgain,
+           QStringLiteral("P4.260: after a rescan (seen %1) the closed page reads [%2], was [%3]").arg(rescanned).arg(afterRescan, closedAgain));
+    expect(away && back && soloPage == u"▾ Solo | One" && afterReturn.startsWith(u"▾ Clock <i> | Seconds"),
+           QStringLiteral("P4.260: another wallpaper reads [%1], and this one chosen back [%2]").arg(soloPage, afterReturn));
+
+    // GOAL: P4.261 -- with no setting entry on its page, a scene that declares no setting says it has
+    //       none of its own, one whose declared settings are all left out says they cannot be offered.
+    // CONTROL: app/qml/WallpaperDetail.qml, T35a 2026-12-10, control_batch, restored: `declaresSettings ?`
+    //       negated -> red, "a scene of labels notes [WallpaperX cannot offer ...], one with its settings left out
+    //       [This wallpaper has no settings of its own.]".
+    const bool words = library.select(other("7003"));
+    const QString wordsNote = note();
+    const bool empty = library.select(other("7004"));
+    const QString emptyNote = note();
+    expect(words && wordsNote == u"This wallpaper has no settings of its own." && empty && emptyNote == u"WallpaperX cannot offer this wallpaper's settings.",
+           QStringLiteral("P4.261: a scene of labels notes [%1], one with its settings left out [%2]").arg(wordsNote, emptyNote));
+    library.select(item);
+    library.resetPropertyValues();
+
+    // GOAL: P4.259 -- no author text on the page (heading, label line) is drawn as anything but plain text.
+    // CONTROL: app/qml/WallpaperDetail.qml, T35a 2026-12-10, control_batch, each alone, restored: the label line's
+    //       `textFormat: Text.PlainText` deleted -> red, "author text drawn other than as plain text: [Note site
+    //       <img src='http://e.invalid/b.png'><b>x</b> | ...]"; the heading's deleted -> red, "[▾ Clock <i> | ▾ Other
+    //       | ▾ Settings | ...]".
+    expect(notPlain.isEmpty(), QStringLiteral("P4.259: author text drawn other than as plain text: [%1]").arg(notPlain.join(u" | ")));
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -1363,6 +1573,7 @@ int main(int argc, char* argv[]) {
             positionControls(engine, window, scratch.path());
             sourceProblemsBanner(engine, window, scratch.path());
             animatedPreviews(engine, window, scratch.path());
+            scenePage(engine, window, scratch.path());
         }
     }
     applier.reset();

@@ -191,11 +191,13 @@ Wallpaper readWorkshopItem(int parent, const QByteArray& name, const QString& pa
     std::vector<std::string> problems = project->settingProblems;
     // A scene is set by its folder; the file checked here is its package, which holds the scene's file.
     read.manifest.assetName = project->file;
+    we::SettingsPage layout;
     if (scene) {
         auto offered = we::sceneWallpaper(*project);
         if (!offered) {
             return broken(QString::fromStdString(offered.error()));
         }
+        layout = we::settingsPage(*project, offered->wallpaper.properties);
         offered->wallpaper.previewName = std::move(read.manifest.previewName);
         read.manifest = std::move(offered->wallpaper);
         std::ranges::move(offered->leftOut, std::back_inserter(problems));
@@ -214,6 +216,7 @@ Wallpaper readWorkshopItem(int parent, const QByteArray& name, const QString& pa
         Wallpaper item = usableFolder(path, read, AudioStreams::Absent);
         item.assetPath = path;
         item.source = Wallpaper::Source::WallpaperEngine;
+        item.layout.page = std::make_shared<const we::SettingsPage>(std::move(layout));
         return item;
     }
     // A video's settings are all dropped: none is one WallpaperX has (spec_project_json.md: a video

@@ -49,6 +49,8 @@ set(WALLPAPERX_APP_LIBRARY_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/../../shared/steam_libraries.h
     ${CMAKE_CURRENT_SOURCE_DIR}/../../shared/we_project.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../../shared/we_project.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../shared/we_settings_page.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../shared/we_settings_page.h
     ${CMAKE_CURRENT_SOURCE_DIR}/../../shared/we_numbers.h
     ${CMAKE_CURRENT_SOURCE_DIR}/../library/wallpaper_engine.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../library/wallpaper_engine.h
@@ -185,6 +187,11 @@ wallpaperx_app_test_target(wallpaperx-wallpaper-engine-test)
 wallpaperx_app_library_test_target(wallpaperx-wallpaper-engine-test)
 wallpaperx_add_test(NAME app_wallpaper_engine COMMAND wallpaperx-wallpaper-engine-test)
 set_tests_properties(app_wallpaper_engine PROPERTIES LABELS "novulkan" SKIP_RETURN_CODE 77 TIMEOUT 90)
+# Every condition in the user's own items (read only) through the real parser; skips without them.
+set(WALLPAPERX_TEST_STEAMAPPS "" CACHE PATH "A steamapps folder holding Wallpaper Engine items, read (never written)")
+wallpaperx_add_test(NAME app_wallpaper_engine_real_items COMMAND wallpaperx-wallpaper-engine-test real-items)
+set_tests_properties(app_wallpaper_engine_real_items PROPERTIES LABELS "novulkan" SKIP_RETURN_CODE 77 TIMEOUT 90
+                     ENVIRONMENT "WALLPAPERX_TEST_STEAMAPPS=${WALLPAPERX_TEST_STEAMAPPS}")
 
 # S15.58, S15.75-S15.81, S15.89-S15.93: unpacking a .wpx into a wallpaper folder, and the Importer's
 # drop folder (links in it included) and explicit imports. The free-space case runs in a user and

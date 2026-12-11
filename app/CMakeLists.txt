@@ -78,6 +78,8 @@ qt_add_executable(wallpaperx
     ../shared/steam_libraries.h
     ../shared/we_project.cpp
     ../shared/we_project.h
+    ../shared/we_settings_page.cpp
+    ../shared/we_settings_page.h
     ../shared/we_numbers.h
     library/wpx_package.cpp
     library/wpx_package.h

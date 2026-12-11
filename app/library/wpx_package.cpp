@@ -428,6 +428,67 @@ QVariantMap Wallpaper::sentValues(QVariantMap values) const
     return values;
 }
 
+namespace {
+
+// The page settingsPage() and shownEntries() both read: a scene's layout, else each property in order,
+// built in `fallback`.
+const we::SettingsPage& pageOf(const Wallpaper& wallpaper, we::SettingsPage& fallback)
+{
+    if (wallpaper.layout.page) {
+        return *wallpaper.layout.page;
+    }
+    for (const WallpaperProperty& property : wallpaper.properties) {
+        fallback.entries.push_back({.kind = we::PageEntry::Kind::Setting, .key = property.key.toStdString()});
+    }
+    return fallback;
+}
+
+} // namespace
+
+QList<SettingsEntry> Wallpaper::settingsPage() const
+{
+    QList<SettingsEntry> entries;
+    we::SettingsPage fallback;
+    for (const we::PageEntry& entry : pageOf(*this, fallback).entries) {
+        SettingsEntry shown;
+        switch (entry.kind) {
+        case we::PageEntry::Kind::Setting: {
+            shown.kind = QStringLiteral("setting");
+            const QString key = QString::fromStdString(entry.key);
+            if (const auto it = std::ranges::find(properties, key, &WallpaperProperty::key); it != properties.end()) {
+                shown.setting = *it;
+            }
+            break;
+        }
+        case we::PageEntry::Kind::Label:
+            shown.kind = QStringLiteral("label");
+            break;
+        case we::PageEntry::Kind::Group:
+            shown.kind = QStringLiteral("group");
+            break;
+        }
+        for (const we::LabelLine& line : entry.lines) {
+            shown.lines.append(QVariantMap{{QStringLiteral("text"), QString::fromStdString(line.text)},
+                                           {QStringLiteral("bold"), line.bold},
+                                           {QStringLiteral("rule"), line.kind == we::LabelLine::Kind::Rule}});
+        }
+        shown.group = entry.group ? int(*entry.group) : -1;
+        shown.decimals = entry.decimals.value_or(-1);
+        entries.append(std::move(shown));
+    }
+    return entries;
+}
+
+QList<bool> Wallpaper::shownEntries(const QVariantMap& values) const
+{
+    we::SettingsPage fallback;
+    const std::vector<bool> shown = we::shownEntries(pageOf(*this, fallback), [&values](std::string_view key) -> std::optional<manifest::Value> {
+        const auto it = values.constFind(QString::fromUtf8(key.data(), qsizetype(key.size())));
+        return it == values.cend() ? std::nullopt : sharedValue(*it);
+    });
+    return QList<bool>(shown.begin(), shown.end());
+}
+
 std::optional<QVariant> Wallpaper::accept(const QString& key, const QVariant& value) const
 {
     if (!usable()) {
