@@ -305,6 +305,18 @@ Vec3 valueAt(const Resolved<Vec3>& field, const Moment& at)
 
 Numbers valueAt(const Resolved<Constant>& field, const Moment& at) { return value(chain(field), at); }
 
+std::string_view valueAt(const Resolved<std::string>& field, const Moment& at)
+{
+    const Source* source = &field.field().source;
+    for (std::size_t i = 0;; ++i) {
+        if (const auto* binding = std::get_if<Binding>(source); binding != nullptr && !binding->condition) {
+            if (const auto* given = std::get_if<std::string>(&at.settings.at(field.settings()[i]).value)) return *given;
+        }
+        if (i == field.field().within.size()) return field.field().value;
+        source = &field.field().within[i].source;
+    }
+}
+
 std::optional<Change> nextChange(const Resolved<double>& field, const Moment& at) { return change(chain(field), at); }
 std::optional<Change> nextChange(const Resolved<bool>& field, const Moment& at) { return change(chain(field), at); }
 std::optional<Change> nextChange(const Resolved<Vec2>& field, const Moment& at) { return change(chain(field), at); }

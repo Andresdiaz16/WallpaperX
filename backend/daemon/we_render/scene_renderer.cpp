@@ -2,6 +2,8 @@
 
 #include "scene_renderer.h"
 
+#include "text_picture.h"
+
 #include "daemon/log_escape.h"
 #include "daemon/we_compat/scene_values.h"
 
@@ -300,9 +302,11 @@ VkFormat vkFormat(TextureFormat format)
 std::string shown(std::string_view name) { return sanitizeForLog(name, 256); }
 
 // `call` names the image in the error, as "SceneRenderer: vkCreateImageView (...)".
-VkImageView createImageView(VkDevice device, VkImage image, VkFormat format, std::uint32_t levels, const char* call)
+VkImageView createImageView(VkDevice device, VkImage image, VkFormat format, std::uint32_t levels, const char* call,
+                            VkComponentMapping components = {})
 {
     VkImageViewCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    info.components = components;
     info.image = image;
     info.viewType = VK_IMAGE_VIEW_TYPE_2D;
     info.format = format;
@@ -391,8 +395,8 @@ std::uint32_t scaledSide(std::uint32_t side, double scale)
     return std::uint32_t(std::clamp(std::lround(side * scale), 1l, long(side)));
 }
 
-// A canvas of a layer drawn at `scale`, of `width` x `height` in the layer's units. A kept one stays at
-// that size: its picture builds up over frames, and resampling it at each change of size would blur it.
+// A canvas of a layer drawn at `scale`, of `width` x `height` in the layer's units. A kept one is always of
+// that size: its picture builds up over frames, and resampling it at each change of scale would blur it.
 std::array<std::uint32_t, 2> canvasExtent(std::uint32_t width, std::uint32_t height, bool kept, double scale)
 {
     if (kept) return {width, height};
@@ -486,6 +490,29 @@ Corners corners(Alignment alignment, double w, double h)
     return {x0, y0, x0 + w, y0 + h};
 }
 
+Corners corners(const TextBox& box) { return {box.x0, box.y0, box.x1, box.y1}; }
+
+// What a text layer's effects work over: all it draws, to whole units, with a clear one around. Not its
+// picture's rectangle, whose edges move with the size the picture is drawn at.
+Corners effectRect(const TextLayout& layout)
+{
+    const TextBox all = layout.covered();
+    return {std::floor(all.x0) - 1, std::floor(all.y0) - 1, std::ceil(all.x1) + 1, std::ceil(all.y1) + 1};
+}
+
+// The canvas a layer's picture is drawn into for its effects: its own size, each side within what the
+// device holds.
+std::array<std::uint32_t, 2> canvasSize(const Corners& rect, std::uint32_t maxSide)
+{
+    const auto side = [&](double length) { return std::uint32_t(std::clamp(std::lround(length), 1l, long(maxSide))); };
+    return {side(rect.x1 - rect.x0), side(rect.y1 - rect.y0)};
+}
+
+std::array<std::uint32_t, 2> dividedSize(std::array<std::uint32_t, 2> size, std::uint32_t divisor)
+{
+    return {std::max(size[0] / divisor, 1u), std::max(size[1] / divisor, 1u)};
+}
+
 // x left..right and y bottom..top, y up, onto Vulkan's clip space, whose y runs down. Depth is
 // flattened to 0.5, so it has no inverse.
 Transform orthographic(double left, double right, double bottom, double top)
@@ -506,6 +533,10 @@ Transform fromCanvas(const Corners& c)
 // The shader that lays a layer's effects' result into the scene, with the layer's blend mode, from
 // the install like every image layer's.
 constexpr std::string_view kComposeShader = "genericimage2";
+// A text layer's words, and the box behind them: the same shader, its switch VERSION giving it the
+// colour, brightness and opacity as g_Color4. The picture reads as white of the words' coverage, so
+// every blend mode an image layer has works on text.
+const MaterialPass kTextPass{.shader = std::string(kComposeShader), .blending = Blending::Translucent, .combos = {{"VERSION", 2}}};
 // An effect's bind naming what the layer looked like when the effect began.
 constexpr std::string_view kPrevious = "previous";
 constexpr std::string_view kTargetPrefix = "_rt_";
@@ -526,8 +557,7 @@ static_assert(kGlowMaterials.size() == kGlowPictures + 1);
 
 std::array<std::uint32_t, 2> glowSize(std::uint32_t frameWidth, std::uint32_t frameHeight, std::size_t picture)
 {
-    const std::uint32_t divisor = kGlowTargets[picture].divisor;
-    return {std::max(frameWidth / divisor, 1u), std::max(frameHeight / divisor, 1u)};
+    return dividedSize({frameWidth, frameHeight}, kGlowTargets[picture].divisor);
 }
 
 bool holds(const Conditions& conditions, const std::map<std::string, std::int64_t>& combos)
@@ -617,12 +647,106 @@ struct SceneRenderer::Node {
     mutable bool shown = true;
 };
 
+// A text layer's picture.
+struct SceneRenderer::TextImage {
+    AllocatedImage image;
+    VkImageView view = VK_NULL_HANDLE;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    // What it was drawn at, View::canvasScale's units: what its view needs, or less where there was no
+    // room. Kept with no image too, for the next words to start from.
+    std::int16_t step = 0;
+    // Where it lies, in the layer's units.
+    TextBox rect;
+    // Its pixels until a frame sends them to the image; none once one has.
+    AllocatedBuffer staging;
+
+    std::uint64_t bytes() const { return std::uint64_t(width) * height; }
+};
+
+struct SceneRenderer::TextLayer {
+    std::size_t node = 0;
+    // The scene's, for notDrawn().
+    std::int64_t object = 0;
+    Resolved<std::string> fontName;
+    Resolved<std::string> words;
+    Resolved<std::string> horizontal;
+    Resolved<std::string> vertical;
+    Resolved<double> pointSize;
+    Resolved<Vec2> padding;
+    Resolved<bool> limitWidth;
+    Resolved<double> maxWidth;
+    Resolved<bool> limitRows;
+    Resolved<double> maxRows;
+    Resolved<bool> ellipsis;
+    Resolved<bool> filled;
+    Resolved<Vec3> backgroundColor;
+    Resolved<double> backgroundBrightness;
+
+    // What `layout` was laid out from: the font is TextFonts' number.
+    std::size_t font = 0;
+    std::string laidWords;
+    TextStyle laidStyle;
+    TextLayout layout;
+    // Of `layout`; no image while that is empty.
+    TextImage picture;
+
+    // Where a setting gives no usable name, or no edge, the one written stands.
+    std::string fontNameAt(const Moment& at) const
+    {
+        const std::string_view given = valueAt(fontName, at);
+        return usableName(given) ? std::string(given) : fontName.field().value;
+    }
+    TextStyle styleAt(const Moment& at) const
+    {
+        const auto edge = [&](const Resolved<std::string>& field, auto read) {
+            const auto given = read(valueAt(field, at));
+            return given ? *given : read(field.field().value).value_or(TextObject::Edge::Center);
+        };
+        TextStyle style;
+        style.horizontal = edge(horizontal, TextObject::horizontalEdge);
+        style.vertical = edge(vertical, TextObject::verticalEdge);
+        style.pointSize = valueAt(pointSize, at);
+        style.padding = valueAt(padding, at);
+        if (valueAt(limitWidth, at)) style.maxWidth = valueAt(maxWidth, at);
+        if (valueAt(limitRows, at)) style.maxRows = valueAt(maxRows, at);
+        style.ellipsis = valueAt(ellipsis, at);
+        return style;
+    }
+    // The box behind the words shows, with or without any.
+    bool boxShown(const Moment& at) const
+    {
+        return valueAt(filled, at) && layout.box.x1 > layout.box.x0 && layout.box.y1 > layout.box.y0;
+    }
+};
+
+// What refreshTexts() is to do with one text layer.
+struct SceneRenderer::TextPlan {
+    // Set when its values ask another layout than the one its picture shows.
+    struct Anew {
+        std::size_t font = 0;
+        std::string words;
+        TextStyle style;
+        TextLayout layout;
+    };
+    std::optional<Anew> anew;
+    const TextLayout* layout = nullptr;
+    bool shown = false;
+    // Its picture's memory and step as they are, the step its view needs, and the one to have.
+    std::uint64_t held = 0;
+    std::int16_t had = 0;
+    std::int16_t need = 0;
+    std::int16_t step = 0;
+
+    bool redrawn() const { return anew || step != had; }
+};
+
 struct SceneRenderer::Draw {
     struct Slot {
         // Texture: m_textures[index[0]], 0 the placeholder. Frame: the frame drawn so far. Canvas:
         // m_canvases[index[p]], p the parity the draw is recorded with. Glow: the view's glow picture
-        // index[0], of kGlowTargets.
-        enum class Kind : std::uint8_t { Texture, Frame, Canvas, Glow };
+        // index[0], of kGlowTargets. Text: the picture of m_texts[index[0]].
+        enum class Kind : std::uint8_t { Texture, Frame, Canvas, Glow, Text };
         Kind kind = Kind::Texture;
         std::array<std::size_t, 2> index{};
         // A kept canvas as the effect's steps this frame have left it, not as before them.
@@ -644,8 +768,13 @@ struct SceneRenderer::Draw {
     // m_effectLayers' entry for every draw of a layer with effects, and the effect of an Effect draw.
     std::optional<std::size_t> layer;
     std::size_t effect = 0;
-    // The layer's rectangle in its own units, before its transform. A full-screen layer's is the canvas.
+    // The layer's rectangle in its own units, before its transform. A full-screen layer's is the canvas;
+    // a text layer's follows its words (effectRect()) and is not held here.
     Corners rect{0, 0, 1, 1};
+    // Of a text layer: m_texts' entry, whose draws have the Clip quad whatever their space; `behind`
+    // is the one filling the box behind the words.
+    std::optional<std::size_t> text;
+    bool behind = false;
     // A full-screen layer's draws place it on the target as it is, not through a node.
     bool fullScreen = false;
     // An Effect draw's canvas, by parity.
@@ -722,6 +851,10 @@ struct SceneRenderer::Canvas {
     bool kept = false;
     // The effect whose own it is, among its layer's; nothing for the layer's two pictures.
     std::optional<std::size_t> effect;
+    // What its nominal size is the layer's divided by (EffectTarget::scale).
+    std::uint32_t divisor = 1;
+    // Of a kept one: no frame has cleared its pictures since they were made.
+    bool blank = false;
     VkDeviceSize offset = 0;
     CanvasImage shared;
     std::array<AllocatedImage, 2> owned;
@@ -766,6 +899,8 @@ struct SceneRenderer::EffectLayer {
         std::uint8_t drawnInto(double seconds) const { return steppedTo == seconds ? newest : 1 - newest; }
     };
     std::size_t node = 0;
+    // Of a text layer: m_texts' entry.
+    std::optional<std::size_t> text;
     // Where its units land on the scene canvas; nothing when a scale may change that.
     std::optional<Axes> axes;
     // Ranges of m_draws: its draws without effects, its picture's, and the one laying the result in.
@@ -805,6 +940,10 @@ struct SceneRenderer::Framing {
 
 struct SceneRenderer::Glow {
     Resolved<bool> on;
+    // While `hdr` is on and the scene gives it, this threshold with its feather stands for the normal one.
+    Resolved<bool> hdr;
+    std::optional<Resolved<double>> hdrThreshold;
+    Resolved<double> hdrFeather;
     // In m_draws: one into each of kGlowTargets in turn, then the one onto the frame.
     std::size_t firstDraw = 0;
     // As showNodes() left it.
@@ -813,9 +952,15 @@ struct SceneRenderer::Glow {
 
 // Freed once every batch in `readBy` has completed: the frames still in flight that drew with it.
 struct SceneRenderer::Retired {
+    // Canvases not kept, in `memory`.
     std::vector<CanvasImage> images;
+    // Kept ones' pictures, each with its own memory.
+    std::vector<std::pair<AllocatedImage, CanvasImage>> kept;
     AllocatedMemory memory;
-    VkDeviceSize bytes = 0;
+    // Text pictures, or only the staging of ones now sent.
+    std::vector<TextImage> texts;
+    // As the budget counts them (countedBytes(), TextImage::bytes()).
+    std::uint64_t bytes = 0;
     std::vector<VkDescriptorPool> pools;
     std::vector<Device::SubmitTicket> readBy;
 };
@@ -837,7 +982,13 @@ public:
         resolveObjects();
         canvas();
         firstScale();
-        for (const SceneObject& object : m_scene.objects) layer(object);
+        for (const SceneObject& object : m_scene.objects) {
+            if (const auto* text = std::get_if<TextObject>(&object.content)) {
+                textLayer(object, *text);
+            } else {
+                layer(object);
+            }
+        }
         glow();
         const BudgetPlan plan = budget();
         flatten();
@@ -846,6 +997,7 @@ public:
         createCanvases();
         geometry();
         report();
+        r.m_posed = false;
     }
 
 private:
@@ -854,9 +1006,9 @@ private:
         std::string error;
     };
     // Where a pass's slot is filled from. Canvas: a layer plan's own canvas, by parity until flatten()
-    // and then m_canvases'. Glow: the glow picture canvas[0].
+    // and then m_canvases'. Glow: the glow picture canvas[0]. Text: the picture of m_texts[canvas[0]].
     struct Source {
-        enum class Kind { Placeholder, Texture, Frame, Canvas, Glow };
+        enum class Kind { Placeholder, Texture, Frame, Canvas, Glow, Text };
         Kind kind = Kind::Placeholder;
         // Texture: into m_parsed.
         std::size_t parsed = 0;
@@ -882,6 +1034,9 @@ private:
         std::array<std::size_t, 2> target{};
         bool parities = false;
         std::size_t effect = 0;
+        // As Draw's.
+        std::optional<std::size_t> text;
+        bool behind = false;
         // Set by flatten() for every pass of a layer with effects.
         std::optional<std::size_t> layer;
 
@@ -894,7 +1049,7 @@ private:
         enum class Quad { Picture, Whole, Clip };
         Quad quad() const
         {
-            if (space == Draw::Space::Clip) return Quad::Clip;
+            if (space == Draw::Space::Clip || text) return Quad::Clip;
             return part == Draw::Part::Compose ? Quad::Whole : Quad::Picture;
         }
     };
@@ -907,6 +1062,18 @@ private:
         // The effect it serves, whose canvases not kept share memory with the other effects' of the
         // layer, each effect's being free once it has run; nothing for the layer's two pictures.
         std::optional<std::size_t> effect;
+        std::uint32_t divisor = 1;
+    };
+    // What a layer with effects is besides them: how its picture is drawn and where it lies.
+    struct Subject {
+        const ImageObject& image;
+        bool fullScreen = false;
+        bool passthrough = false;
+        Corners rect{0, 0, 1, 1};
+        std::optional<std::size_t> text;
+        // Its material's, in order; pass(i, blendMode) is the i-th ready to draw.
+        std::vector<const MaterialPass*> passes;
+        std::function<std::expected<Pending, std::string>(std::size_t, std::int64_t)> pass;
     };
     struct AppliedPlan {
         const EffectInstance* instance = nullptr;
@@ -1009,6 +1176,7 @@ private:
         if (object.parent) parent = node(*m_byId.at(*object.parent));
         r.m_nodes.push_back({{object.origin, r.m_settings}, {object.scale, r.m_settings}, {object.angles, r.m_settings},
                              {object.visible, r.m_settings}, parent, {}, true});
+        r.m_posed = false;
         return m_node.emplace(object.id, r.m_nodes.size() - 1).first->second;
     }
 
@@ -1174,8 +1342,103 @@ private:
                 plan.plain.push_back(std::move(*pending));
             }
         }
-        if (!image->effects.empty()) effects(plan, *image, *model, material->second);
+        if (!image->effects.empty()) {
+            Subject subject{.image = *image, .fullScreen = model->fullscreen, .passthrough = model->passthrough,
+                            .rect = rectOf(*image, model->fullscreen)};
+            for (const MaterialPass& pass : material->second.passes) subject.passes.push_back(&pass);
+            subject.pass = [&](std::size_t i, std::int64_t blendMode) {
+                return layerPass(object, *image, material->second.passes[i], blendMode);
+            };
+            effects(plan, subject);
+        }
         if (!plan.plain.empty() || !plan.effects.empty()) m_plans.push_back(std::move(plan));
+    }
+
+    // Its words drawn at once, at what the first target needs, and their size on the largest screen set
+    // aside for the budget; then planned as an image layer whose picture they are.
+    void textLayer(const SceneObject& object, const TextObject& text)
+    {
+        if (lookOf(object) == nullptr || !canShow(object)) return;
+        const auto list = [&](NotDrawn::Kind kind, std::string what) { r.m_notDrawn.push_back({kind, object.id, std::move(what)}); };
+        if (!r.m_fonts) r.m_fonts = std::make_unique<TextFonts>();
+        // A setting may name another font while the scene runs.
+        if (!fixed(text.font) && !r.m_files) r.m_files = m_files.duplicate();
+
+        const std::size_t index = r.m_texts.size();
+        TextLayer& made = r.m_texts.emplace_back();
+        made.fontName = {text.font, r.m_settings};
+        const auto font = r.m_fonts->font(m_files, made.fontNameAt(start()));
+        if (!font) {
+            r.m_texts.pop_back();
+            return list(NotDrawn::Kind::Text, font.error());
+        }
+        made.node = node(object);
+        made.object = object.id;
+        made.font = *font;
+        made.horizontal = {text.horizontal, r.m_settings};
+        made.vertical = {text.vertical, r.m_settings};
+        made.words = {text.words, r.m_settings};
+        made.pointSize = {text.pointSize, r.m_settings};
+        made.padding = {text.padding, r.m_settings};
+        made.limitWidth = {text.limitWidth, r.m_settings};
+        made.maxWidth = {text.maxWidth, r.m_settings};
+        made.limitRows = {text.limitRows, r.m_settings};
+        made.maxRows = {text.maxRows, r.m_settings};
+        made.ellipsis = {text.ellipsis, r.m_settings};
+        made.filled = {text.opaqueBackground, r.m_settings};
+        made.backgroundColor = {text.backgroundColor, r.m_settings};
+        made.backgroundBrightness = {text.backgroundBrightness, r.m_settings};
+        made.laidWords = valueAt(made.words, start());
+        made.laidStyle = made.styleAt(start());
+        made.layout = r.m_fonts->lay(made.font, made.laidStyle, made.laidWords);
+        r.pose();
+        // Without a target to size it by, a pixel a scene unit. Off every target, as once moved into view.
+        const std::int16_t planned = r.textStep(made, m_budgetScale[0] == kMostScale ? std::array<std::int16_t, 2>{} : m_budgetScale);
+        const bool sized = r.m_canvasScale[0] != kMostScale && r.m_canvasScale[0] != kLeastScale;
+        made.picture = r.makeText(made.layout, r.fittingStep(made.layout, sized ? r.textStep(made, r.m_canvasScale) : planned,
+                                                             kSceneTextBudgetBytes - std::min(r.m_textBytes, kSceneTextBudgetBytes),
+                                                             kLeastScale));
+        r.m_textBytes += made.picture.bytes();
+        const TextPicture largest = TextFonts::measure(made.layout, pixelsPerUnit(planned), r.m_maxImageSide);
+        const std::uint64_t reserve = made.layout.empty() ? 0 : std::uint64_t(largest.width) * largest.height;
+
+        Subject subject{.image = text.look, .rect = effectRect(made.layout), .text = index};
+        const bool canFill = !fixed(text.opaqueBackground) || text.opaqueBackground.value;
+        if (canFill) subject.passes.push_back(&kTextPass);
+        subject.passes.push_back(&kTextPass);
+        subject.pass = [&, index](std::size_t i, std::int64_t blendMode) {
+            const bool behind = canFill && i == 0;
+            SlotNames slots;
+            if (!behind) slots.given[0] = Source{Source::Kind::Text, 0, {index, index}};
+            ProgramRequest request;
+            request.shader = kTextPass.shader;
+            addCombos(request.combos, kTextPass.combos, &request.spellings);
+            request.symbols.blendMode = blendMode;
+            auto out = preparePass(std::move(request), slots);
+            if (!out) return out;
+            out->object = &object;
+            out->image = &text.look;
+            out->pass = &kTextPass;
+            out->text = index;
+            out->behind = behind;
+            return out;
+        };
+        LayerPlan plan{&object};
+        for (std::size_t i = 0; i < subject.passes.size(); ++i) {
+            auto pending = subject.pass(i, text.look.blendMode);
+            if (!pending) {
+                refuse(object, std::move(pending.error()));
+                r.m_textBytes -= r.m_texts.back().picture.bytes();
+                r.releaseText(r.m_texts.back().picture);
+                r.m_texts.pop_back();
+                return;
+            }
+            pending->blend = blendFor(*pending, kTextPass.blending);
+            plan.plain.push_back(std::move(*pending));
+        }
+        if (!text.look.effects.empty()) effects(plan, subject);
+        r.m_textReserve = std::min(r.m_textReserve + reserve, kSceneTextBudgetBytes);
+        m_plans.push_back(std::move(plan));
     }
 
     std::expected<Pending, std::string> layerPass(const SceneObject& object, const ImageObject& image, const MaterialPass& pass,
@@ -1207,7 +1470,7 @@ private:
         for (std::uint32_t slot = 0; slot < kSlots; ++slot) {
             const auto& given = slots.given[slot];
             request.boundTextures[slot] = slots.names[slot].has_value() || given.has_value() || slots.userTexture[slot];
-            if (given && (given->kind == Source::Kind::Canvas || given->kind == Source::Kind::Glow)) {
+            if (given && given->kind != Source::Kind::Frame) {
                 request.symbols.textureFormats[slot] = TextureFormat::Rgba8;
             }
             if (given || !slots.names[slot]) continue;
@@ -1274,16 +1537,7 @@ private:
         return out;
     }
 
-    // The canvas a layer's picture is drawn into for its effects: its own size, a full-screen
-    // layer's the scene's, each side within what the device holds.
-    std::array<std::uint32_t, 2> canvasSize(const Corners& rect) const
-    {
-        const auto side = [&](double length) {
-            return std::uint32_t(std::clamp(std::lround(length), 1l, long(m_limits.maxImageDimension2D)));
-        };
-        return {side(rect.x1 - rect.x0), side(rect.y1 - rect.y0)};
-    }
-
+    // A full-screen layer's is the scene's.
     Corners rectOf(const ImageObject& image, bool fullScreen)
     {
         if (fullScreen) return {0, 0, double(r.m_canvasWidth), double(r.m_canvasHeight)};
@@ -1295,12 +1549,12 @@ private:
     // much of that as builds. An effect that does not is listed and left out alone; when the picture or
     // the laying-in does not, every effect is, and the layer is drawn as it would be without them.
     // The effects are planned first, so a layer none of whose effects builds compiles nothing more.
-    void effects(LayerPlan& plan, const ImageObject& image, const Model& model, const Material& material)
+    void effects(LayerPlan& plan, const Subject& subject)
     {
         const SceneObject& object = *plan.object;
-        const bool fullScreen = model.fullscreen;
-        const Corners rect = rectOf(image, fullScreen);
-        const auto [width, height] = canvasSize(rect);
+        const ImageObject& image = subject.image;
+        const bool fullScreen = subject.fullScreen;
+        const auto [width, height] = canvasSize(subject.rect, r.m_maxImageSide);
         plan.canvases = {{width, height, false, std::nullopt}, {width, height, false, std::nullopt}};
         // A full-screen layer's rectangle is the scene canvas, placed as it is.
         plan.axes = fullScreen ? std::optional(Axes{1, 0, 0, 1}) : axesOf(object);
@@ -1311,6 +1565,7 @@ private:
                 dropEffect(object, instance, applied.error());
                 continue;
             }
+            for (Pending& pending : applied->draws) pending.text = subject.text;
             plan.effects.push_back(std::move(*applied));
         }
         if (plan.effects.empty()) {
@@ -1320,9 +1575,8 @@ private:
 
         // The picture as the material draws it, at the layer's own colour and opacity but without its
         // blend mode, which the laying-in applies.
-        for (std::size_t i = 0; i < material.passes.size(); ++i) {
-            const MaterialPass& pass = material.passes[i];
-            auto pending = layerPass(object, image, pass, 0);
+        for (std::size_t i = 0; i < subject.passes.size(); ++i) {
+            auto pending = subject.pass(i, 0);
             if (!pending) return dropEffects(plan, "the layer's own picture cannot be drawn for its effects: " + pending.error());
             // The frame is copied once, before the layer, so it never holds the picture's earlier passes.
             if (i > 0 && pending->readsFrame()) {
@@ -1332,10 +1586,10 @@ private:
             pending->part = Draw::Part::Picture;
             pending->attachment = Attachment::Canvas;
             // A helper reads the frame at its place on the target, which its shader works out itself.
-            pending->space = fullScreen ? Draw::Space::Clip : model.passthrough ? Draw::Space::Scene : Draw::Space::Layer;
+            pending->space = fullScreen ? Draw::Space::Clip : subject.passthrough ? Draw::Space::Scene : Draw::Space::Layer;
             pending->fullScreen = fullScreen;
             // Onto a cleared canvas the first pass is the picture itself, its alpha kept for the laying-in.
-            pending->blend = i == 0 ? Blend::Replace : blendFor(*pending, pass.blending);
+            pending->blend = i == 0 ? Blend::Replace : blendFor(*pending, subject.passes[i]->blending);
             plan.picture.push_back(std::move(*pending));
         }
 
@@ -1354,7 +1608,8 @@ private:
         compose->space = fullScreen ? Draw::Space::Clip : Draw::Space::Scene;
         compose->fullScreen = fullScreen;
         compose->parities = true;
-        compose->blend = blendFor(*compose, material.passes.front().blending);
+        compose->text = subject.text;
+        compose->blend = blendFor(*compose, subject.passes.front()->blending);
         plan.compose = std::move(*compose);
     }
 
@@ -1392,8 +1647,8 @@ private:
         for (const EffectTarget& target : effect.targets) {
             if (!holds(target.conditions, combos)) continue;
             named[target.name] = plan.canvases.size() + own.size();
-            own.push_back({std::max(size[0] / std::uint32_t(target.scale), 1u), std::max(size[1] / std::uint32_t(target.scale), 1u),
-                           target.kept, index});
+            const auto [width, height] = dividedSize(size, std::uint32_t(target.scale));
+            own.push_back({width, height, target.kept, index, std::uint32_t(target.scale)});
         }
         const auto canvasAt = [&](std::size_t at) -> const CanvasPlan& {
             return at < plan.canvases.size() ? plan.canvases[at] : own[at - plan.canvases.size()];
@@ -1800,8 +2055,8 @@ private:
         return shared + kept;
     }
 
-    // Fits the textures and the canvases into kSceneTextureBudgetBytes together. The canvases are
-    // counted first, at four bytes a pixel each; the textures take what is left, halved as far as
+    // Fits the textures, the canvases and the text pictures into kSceneTextureBudgetBytes together. The
+    // canvases, at four bytes a pixel each, and the text are counted first; the textures take what is left, halved as far as
     // they must. Where that is not enough, the effects of the layer whose dropping frees most --
     // canvases, and textures only they sample, as halved -- are dropped, until it is. A scene whose layers'
     // own textures do not fit even with every effect dropped is refused at once.
@@ -1826,15 +2081,16 @@ private:
                 });
             }
             const std::uint64_t canvases = canvasBytes();
-            const std::uint64_t left = canvases < kSceneTextureBudgetBytes ? kSceneTextureBudgetBytes - canvases : 0;
+            const std::uint64_t taken = canvases + r.textRoom();
+            const std::uint64_t left = taken < kSceneTextureBudgetBytes ? kSceneTextureBudgetBytes - taken : 0;
             BudgetPlan plan = planTextures(m_used, left);
-            if (plan.fits && canvases <= kSceneTextureBudgetBytes) {
+            if (plan.fits && taken <= kSceneTextureBudgetBytes) {
                 m_budgetedCanvases = canvases;
                 return plan;
             }
             if (!plainFits) {
                 const auto plain = [](const LayerPlan&, const Pending& pending) { return pending.part == Draw::Part::Plain; };
-                if (const BudgetPlan bare = planTextures(texturesOf(plain), kSceneTextureBudgetBytes); !bare.fits) {
+                if (const BudgetPlan bare = planTextures(texturesOf(plain), kSceneTextureBudgetBytes - r.textRoom()); !bare.fits) {
                     throw WallpaperContentError(std::format("SceneRenderer: the scene's textures take {} even halved, more than the {} budget",
                                                             mebibytes(bare.bytes), mebibytes(kSceneTextureBudgetBytes)));
                 }
@@ -1843,7 +2099,7 @@ private:
             // With the plain textures fitting, some layer has effects.
             auto drop = m_plans.end();
             std::uint64_t most = 0;
-            std::uint64_t taken = 0;
+            std::uint64_t dropped = 0;
             for (auto at = m_plans.begin(); at != m_plans.end(); ++at) {
                 if (at->effects.empty()) continue;
                 // At the size this plan holds them.
@@ -1855,13 +2111,13 @@ private:
                 if (drop == m_plans.end() || freed > most) {
                     drop = at;
                     most = freed;
-                    taken = at->sharedBytes() + at->keptBytes() + textures;
+                    dropped = at->sharedBytes() + at->keptBytes() + textures;
                 }
             }
             if (drop == m_plans.end()) throw std::logic_error("SceneRenderer: the budget found no effect to drop");
             const std::string why = std::format("the scene's canvases and textures do not fit in the {} budget together, and "
                                                 "this layer's effects take {} of it",
-                                                mebibytes(kSceneTextureBudgetBytes), mebibytes(taken));
+                                                mebibytes(kSceneTextureBudgetBytes), mebibytes(dropped));
             dropEffects(*drop, why);
             if (drop->plain.empty()) m_plans.erase(drop);
         }
@@ -1901,7 +2157,9 @@ private:
                 made.nominalHeight = canvas.height;
                 made.kept = canvas.kept;
                 made.effect = canvas.effect;
+                made.divisor = canvas.divisor;
             }
+            out.text = plan.compose->text;
             const auto tagged = [&](Pending pending) { return add(std::move(pending), base, layer); };
             out.plainBegin = m_flat.size();
             for (Pending& pending : plan.plain) tagged(std::move(pending));
@@ -1934,7 +2192,12 @@ private:
         }
         m_plans.clear();
         if (m_glow.empty()) return;
-        r.m_glow = std::make_unique<Glow>(Glow{{m_scene.bloom, r.m_settings}, m_flat.size()});
+        r.m_glow = std::make_unique<Glow>(Glow{.on = {m_scene.bloom, r.m_settings},
+                                               .hdr = {m_scene.hdr, r.m_settings},
+                                               .hdrThreshold = std::nullopt,
+                                               .hdrFeather = {m_scene.bloomHdrFeather.value_or(Field<double>{}), r.m_settings},
+                                               .firstDraw = m_flat.size()});
+        if (m_scene.bloomHdrThreshold) r.m_glow->hdrThreshold.emplace(*m_scene.bloomHdrThreshold, r.m_settings);
         // The glow starts from the frame copy whatever its materials sample, and its pictures are made with it.
         r.m_readsFrame = true;
         for (Pending& pending : m_glow) add(std::move(pending), 0, std::nullopt);
@@ -1965,9 +2228,11 @@ private:
                                     mebibytes(shrunk.bytes));
             }
             std::fprintf(stderr, "SceneRenderer: the scene's textures take %s, more than the %s the budget leaves them beside "
-                                 "%s of effect canvases, so the largest were halved to %s: %s\n",
-                         mebibytes(plan.bytesBefore).c_str(), mebibytes(kSceneTextureBudgetBytes - m_budgetedCanvases).c_str(),
-                         mebibytes(m_budgetedCanvases).c_str(), mebibytes(plan.bytes).c_str(), list.c_str());
+                                 "%s of effect canvases and %s of text, so the largest were halved to %s: %s\n",
+                         mebibytes(plan.bytesBefore).c_str(),
+                         mebibytes(kSceneTextureBudgetBytes - m_budgetedCanvases - r.textRoom()).c_str(),
+                         mebibytes(m_budgetedCanvases).c_str(), mebibytes(r.textRoom()).c_str(), mebibytes(plan.bytes).c_str(),
+                         list.c_str());
         }
 
         std::unordered_map<std::size_t, std::size_t> uploadedIndex;
@@ -1985,6 +2250,8 @@ private:
             draw.fullScreen = pending.fullScreen;
             draw.target = pending.target;
             draw.parities = pending.parities;
+            draw.text = pending.text;
+            draw.behind = pending.behind;
             for (std::uint32_t slot = 0; slot < kSlots; ++slot) {
                 const Source& source = pending.slots[slot];
                 switch (source.kind) {
@@ -2003,6 +2270,9 @@ private:
                     break;
                 case Source::Kind::Glow:
                     draw.slots[slot] = {Draw::Slot::Kind::Glow, source.canvas, false};
+                    break;
+                case Source::Kind::Text:
+                    draw.slots[slot] = {Draw::Slot::Kind::Text, source.canvas, false};
                     break;
                 }
             }
@@ -2043,51 +2313,25 @@ private:
         held.views.push_back(createView(held.images[0].image, vkFormat(TextureFormat::Rgba8), 1));
     }
 
-    // At the first target's sizes. A kept canvas's two pictures have memory of their own, made once and
-    // cleared here, ready to sample from then on.
+    // At the first target's sizes, the kept ones at their own.
     void createCanvases()
     {
         r.m_canvasWritten.assign(r.m_canvases.size(), 0);
         if (r.m_canvases.empty()) return;
-        const auto sizes = r.canvasSizes(r.m_canvasScale);
+        for (Canvas& canvas : r.m_canvases) {
+            if (!canvas.kept) continue;
+            canvas.width = canvas.nominalWidth;
+            canvas.height = canvas.nominalHeight;
+        }
+        const CanvasSizes sizes = r.canvasSizes(r.m_canvasScale);
         for (std::size_t i = 0; i < sizes.size(); ++i) {
             r.m_canvases[i].width = sizes[i][0];
             r.m_canvases[i].height = sizes[i][1];
         }
         r.m_canvasBytes = r.makeSharedCanvases(r.m_canvases, r.m_canvasMemory);
-        VkImageCreateInfo info = canvasImageInfo();
-        std::vector<VkImage> kept;
         for (Canvas& canvas : r.m_canvases) {
-            if (!canvas.kept) continue;
-            info.extent = {canvas.width, canvas.height, 1};
-            for (std::size_t p = 0; p < 2; ++p) {
-                canvas.owned[p] = r.m_device.memory().createImage(info, "scene-effect-canvas-kept");
-                canvas.pictures[p].image = canvas.owned[p].image;
-                r.finishCanvas(canvas.pictures[p], canvas.width, canvas.height);
-                kept.push_back(canvas.owned[p].image);
-            }
-            r.m_keptCanvasBytes += 2 * std::uint64_t(canvas.width) * canvas.height * 4;
+            if (canvas.kept) r.makeKept(canvas);
         }
-        if (kept.empty()) return;
-        r.m_device.immediateSubmit([&](VkCommandBuffer cmd) {
-            std::vector<VkImageMemoryBarrier> barriers;
-            for (VkImage image : kept) {
-                barriers.push_back(imageLayoutBarrier(image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
-                                                      VK_ACCESS_TRANSFER_WRITE_BIT));
-            }
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr,
-                                 std::uint32_t(barriers.size()), barriers.data());
-            const VkClearColorValue transparent{};
-            const VkImageSubresourceRange all{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-            for (VkImage image : kept) vkCmdClearColorImage(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &transparent, 1, &all);
-            barriers.clear();
-            for (VkImage image : kept) {
-                barriers.push_back(imageLayoutBarrier(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kSampled, VK_ACCESS_TRANSFER_WRITE_BIT,
-                                                      VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT));
-            }
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr,
-                                 std::uint32_t(barriers.size()), barriers.data());
-        });
     }
 
     AllocatedImage createImage(const TextureShape& shape, std::size_t image)
@@ -2205,7 +2449,7 @@ private:
             if (ownValues && !copiesPlain(draw) && pending.image->size && !fixed(*pending.image->size)) ++m_movingSizes;
             // A glow pass is of no layer: it covers what it draws into, through no node.
             const bool ofLayer = pending.part != Draw::Part::Glow;
-            if (ofLayer) draw.rect = rectOf(*pending.image, pending.fullScreen);
+            if (ofLayer && !pending.text) draw.rect = rectOf(*pending.image, pending.fullScreen);
             const Corners at = draw.rect;
             // A frame table on a program that cannot place a frame is no sheet: the program samples the
             // layer's 0..1 over the whole first image, so that is drawn, still, as any plain picture.
@@ -2351,6 +2595,7 @@ SceneRenderer::SceneRenderer(Device& device, const Scene& scene, const SceneFile
     VkPhysicalDeviceProperties properties{};
     vkGetPhysicalDeviceProperties(m_device.physicalDevice(), &properties);
     m_uniformAlignment = std::max<VkDeviceSize>(properties.limits.minUniformBufferOffsetAlignment, 16);
+    m_maxImageSide = properties.limits.maxImageDimension2D;
     try {
         createLayouts();
         Builder(*this, scene, files, compiler, first).build();
@@ -2380,6 +2625,8 @@ void SceneRenderer::releaseObjects() noexcept
         for (AllocatedImage& image : texture->images) m_device.memory().destroyImage(image);
     }
     m_textures.clear();
+    for (TextLayer& text : m_texts) releaseText(text.picture);
+    m_texts.clear();
     for (auto& compiled : m_programs) {
         for (auto& [blend, pipeline] : compiled->pipelines) vkDestroyPipeline(vk, pipeline, nullptr);
     }
@@ -2461,6 +2708,13 @@ void SceneRenderer::releaseRetired(Retired& retired) noexcept
 {
     for (CanvasImage& image : retired.images) releaseShared(image);
     retired.images.clear();
+    for (auto& [memory, image] : retired.kept) {
+        releaseCanvas(image);
+        m_device.memory().destroyImage(memory);
+    }
+    retired.kept.clear();
+    for (TextImage& text : retired.texts) releaseText(text);
+    retired.texts.clear();
     m_device.memory().freeMemory(retired.memory);
     retired.bytes = 0;
     for (VkDescriptorPool pool : retired.pools) vkDestroyDescriptorPool(m_device.device(), pool, nullptr);
@@ -2488,53 +2742,462 @@ void SceneRenderer::dropRetired()
     freeRetired();
 }
 
+std::uint64_t SceneRenderer::canvasRoomBeside(std::uint64_t textBytes) const
+{
+    return m_canvasRoom - std::min(std::max(textBytes, m_textReserve), m_canvasRoom);
+}
+
 std::uint64_t SceneRenderer::canvasRoomLeft() const
 {
+    const std::uint64_t room = canvasRoomBeside(m_textBytes);
     std::uint64_t held = 0;
     for (const Retired& retired : m_retired) held += retired.bytes;
-    return m_canvasRoom - std::min(held, m_canvasRoom);
+    return room - std::min(held, room);
 }
 
 bool SceneRenderer::keepsCanvases() const { return std::ranges::any_of(m_canvases, &Canvas::kept); }
 
-std::vector<std::array<std::uint32_t, 2>> SceneRenderer::canvasSizes(std::array<std::int16_t, 2>& scale) const
+std::uint64_t SceneRenderer::keptCanvasBytes() const
+{
+    std::uint64_t bytes = 0;
+    for (const Canvas& canvas : m_canvases) {
+        if (canvas.kept) bytes += 2 * std::uint64_t(canvas.width) * canvas.height * 4;
+    }
+    return bytes;
+}
+
+SceneRenderer::CanvasSizes SceneRenderer::madeSizes() const
+{
+    CanvasSizes sizes;
+    sizes.reserve(m_canvases.size());
+    for (const Canvas& canvas : m_canvases) sizes.push_back({canvas.width, canvas.height});
+    return sizes;
+}
+
+void SceneRenderer::sizeShared(const EffectLayer& layer, std::array<std::int16_t, 2> scale, CanvasSizes& sizes) const
+{
+    const Canvas& picture = m_canvases[layer.pictures[0]];
+    const double s = layerScale(layer.axes, pixelsPerUnit(scale[0]), pixelsPerUnit(scale[1]), picture.nominalWidth, picture.nominalHeight);
+    for (std::size_t i = layer.canvasBegin; i < layer.canvasEnd; ++i) {
+        const Canvas& canvas = m_canvases[i];
+        if (!canvas.kept) sizes[i] = canvasExtent(canvas.nominalWidth, canvas.nominalHeight, false, s);
+    }
+}
+
+std::uint64_t SceneRenderer::countedBytes(const CanvasSizes& sizes) const
+{
+    CanvasBytes bytes;
+    for (const EffectLayer& layer : m_effectLayers) {
+        const CanvasBytes own = canvasBytesOf([&](const auto& add) {
+            for (std::size_t i = layer.canvasBegin; i < layer.canvasEnd; ++i) {
+                add(sizes[i][0], sizes[i][1], m_canvases[i].kept, m_canvases[i].effect);
+            }
+        });
+        bytes.shared = std::max(bytes.shared, own.shared);
+        bytes.kept += own.kept;
+    }
+    return bytes.shared + bytes.kept;
+}
+
+namespace {
+
+bool isLeast(std::array<std::int16_t, 2> scale) { return scale[0] == kLeastScale && scale[1] == kLeastScale; }
+
+std::array<std::int16_t, 2> stepDown(std::array<std::int16_t, 2> scale)
+{
+    return {std::int16_t(std::max<int>(scale[0] - 1, kLeastScale)), std::int16_t(std::max<int>(scale[1] - 1, kLeastScale))};
+}
+
+// Runs `attempt`. Short of memory, throws on for CanvasShortfall::Throw, else calls `fellShort` with why
+// and answers false.
+template <class Attempt, class FellShort> bool fits(CanvasShortfall shortfall, Attempt&& attempt, FellShort&& fellShort)
+{
+    try {
+        attempt();
+        return true;
+    } catch (const ResourceExhausted& e) {
+        if (shortfall == CanvasShortfall::Throw) throw;
+        fellShort(e.what());
+    } catch (const std::bad_alloc& e) {
+        if (shortfall == CanvasShortfall::Throw) throw;
+        fellShort(e.what());
+    }
+    return false;
+}
+
+} // namespace
+
+SceneRenderer::CanvasSizes SceneRenderer::canvasSizes(std::array<std::int16_t, 2>& scale) const
 {
     const std::uint64_t room = canvasRoomLeft();
-    std::vector<std::array<std::uint32_t, 2>> sizes(m_canvases.size());
-    for (;;) {
-        const double x = pixelsPerUnit(scale[0]);
-        const double y = pixelsPerUnit(scale[1]);
-        CanvasBytes bytes;
-        for (const EffectLayer& layer : m_effectLayers) {
-            const Canvas& picture = m_canvases[layer.pictures[0]];
-            const double s = layerScale(layer.axes, x, y, picture.nominalWidth, picture.nominalHeight);
-            const CanvasBytes own = canvasBytesOf([&](const auto& add) {
-                for (std::size_t i = layer.canvasBegin; i < layer.canvasEnd; ++i) {
-                    const Canvas& canvas = m_canvases[i];
-                    sizes[i] = canvasExtent(canvas.nominalWidth, canvas.nominalHeight, canvas.kept, s);
-                    add(sizes[i][0], sizes[i][1], canvas.kept, canvas.effect);
-                }
-            });
-            bytes.shared = std::max(bytes.shared, own.shared);
-            bytes.kept += own.kept;
-        }
+    CanvasSizes sizes = madeSizes();
+    for (;; scale = stepDown(scale)) {
+        for (const EffectLayer& layer : m_effectLayers) sizeShared(layer, scale, sizes);
         // Smaller steps never take more, and the scale the budget planned for fits beside the textures.
-        if (bytes.shared + bytes.kept <= room || (scale[0] == kLeastScale && scale[1] == kLeastScale)) return sizes;
-        scale = {std::int16_t(std::max<int>(scale[0] - 1, kLeastScale)), std::int16_t(std::max<int>(scale[1] - 1, kLeastScale))};
+        if (countedBytes(sizes) <= room || isLeast(scale)) return sizes;
     }
+}
+
+SceneRenderer::CanvasSizes SceneRenderer::textCanvasSizes(std::uint64_t room, bool& fellShort) const
+{
+    CanvasSizes sizes = madeSizes();
+    const std::uint64_t most = std::max(room, countedBytes(sizes));
+    for (const EffectLayer& layer : m_effectLayers) {
+        if (!layer.text) continue;
+        // Sizes the layer's canvases, its kept ones as its words ask or as they are; how many steps below
+        // m_canvasScale the others had to go, or nothing when even the least does not fit.
+        const auto fitted = [&](bool nominal) -> std::optional<int> {
+            for (std::size_t i = layer.canvasBegin; i < layer.canvasEnd; ++i) {
+                const Canvas& canvas = m_canvases[i];
+                if (canvas.kept) sizes[i] = nominal ? std::array{canvas.nominalWidth, canvas.nominalHeight} : std::array{canvas.width, canvas.height};
+            }
+            int down = 0;
+            for (std::array<std::int16_t, 2> scale = m_canvasScale;; scale = stepDown(scale), ++down) {
+                sizeShared(layer, scale, sizes);
+                if (countedBytes(sizes) <= most) return down;
+                if (isLeast(scale)) return std::nullopt;
+            }
+        };
+        const std::optional<int> asked = fitted(true);
+        if (asked == 0) continue;
+        fellShort = true;
+        // The kept ones take their new size only where that costs the words no sharpness.
+        const std::optional<int> asTheyAre = fitted(false);
+        if (asked && (!asTheyAre || *asked <= *asTheyAre)) fitted(true);
+    }
+    return sizes;
 }
 
 void SceneRenderer::fitCanvases(std::array<std::int16_t, 2> wanted, std::array<std::int16_t, 2> least)
 {
     if (m_canvases.empty() || wanted == m_canvasScale) return;
-    const auto sizes = canvasSizes(wanted);
+    const CanvasSizes sizes = canvasSizes(wanted);
     if (wanted[0] < least[0] || wanted[1] < least[1]) return;
-    const bool same = std::ranges::equal(sizes, m_canvases, [](const std::array<std::uint32_t, 2>& size, const Canvas& canvas) {
-        return size[0] == canvas.width && size[1] == canvas.height;
-    });
-    if (!same) remakeCanvases(sizes);
+    if (sizes != madeSizes()) remake(sizes);
     m_canvasScale = wanted;
     m_shortfallLogged = false;
+}
+
+std::size_t SceneRenderer::textsDrawn() const { return m_texts.size(); }
+
+std::int16_t SceneRenderer::textStep(const TextLayer& text, std::array<std::int16_t, 2> scale) const
+{
+    const Mat4& w = m_nodes[text.node].world.matrix;
+    const double x = pixelsPerUnit(scale[0]);
+    const double y = pixelsPerUnit(scale[1]);
+    return scaleStep(std::max(std::hypot(x * w[0], y * w[1]), std::hypot(x * w[4], y * w[5])));
+}
+
+void SceneRenderer::releaseText(TextImage& image) noexcept
+{
+    if (image.view) vkDestroyImageView(m_device.device(), image.view, nullptr);
+    m_device.memory().destroyImage(image.image);
+    m_device.memory().destroyBuffer(image.staging);
+    image = {};
+}
+
+std::int16_t SceneRenderer::fittingStep(const TextLayout& layout, std::int16_t step, std::uint64_t room, std::int16_t least) const
+{
+    for (; step > least; --step) {
+        const TextPicture size = TextFonts::measure(layout, pixelsPerUnit(step), m_maxImageSide);
+        if (std::uint64_t(size.width) * size.height <= room) break;
+    }
+    return step;
+}
+
+SceneRenderer::TextImage SceneRenderer::makeText(const TextLayout& layout, std::int16_t step)
+{
+    TextImage made;
+    made.step = step;
+    if (layout.empty()) return made;
+    const TextPicture drawn = m_fonts->draw(layout, pixelsPerUnit(step), m_maxImageSide);
+    struct Partial {
+        SceneRenderer& r;
+        TextImage& made;
+        bool done = false;
+        ~Partial()
+        {
+            if (!done) r.releaseText(made);
+        }
+    } partial{*this, made};
+    made.staging = m_device.memory().createBuffer(drawn.coverage.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, HostAccess::Write,
+                                                  "scene-text-staging");
+    std::memcpy(made.staging.mapped, drawn.coverage.data(), drawn.coverage.size());
+    m_device.memory().flushForHostWrite(made.staging);
+    VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    info.imageType = VK_IMAGE_TYPE_2D;
+    info.format = VK_FORMAT_R8_UNORM;
+    info.extent = {drawn.width, drawn.height, 1};
+    info.mipLevels = 1;
+    info.arrayLayers = 1;
+    info.samples = VK_SAMPLE_COUNT_1_BIT;
+    info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    made.image = m_device.memory().createImage(info, "scene-text");
+    // White of the words' coverage, as an image layer's picture would hold them.
+    made.view = createImageView(m_device.device(), made.image.image, info.format, 1, "SceneRenderer: vkCreateImageView (text)",
+                                {VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_R});
+    made.width = drawn.width;
+    made.height = drawn.height;
+    made.rect = drawn.rect;
+    partial.done = true;
+    return made;
+}
+
+std::vector<NotDrawn> SceneRenderer::notDrawn() const
+{
+    std::vector<NotDrawn> out = m_notDrawn;
+    std::set<std::string> families;
+    for (const TextLayer& text : m_texts) {
+        if (const std::string& standIn = m_fonts->standIn(text.font); !standIn.empty()) {
+            out.push_back({NotDrawn::Kind::Font, text.object, standIn});
+        }
+        for (std::string& family : m_fonts->substitutes(text.font, text.layout)) families.insert(std::move(family));
+    }
+    for (const std::string& family : families) out.push_back({NotDrawn::Kind::Font, std::nullopt, "some characters in " + family});
+    return out;
+}
+
+void SceneRenderer::resizeFor(const EffectLayer& layer, const TextLayout& layout)
+{
+    const auto size = canvasSize(effectRect(layout), m_maxImageSide);
+    for (std::size_t i = layer.canvasBegin; i < layer.canvasEnd; ++i) {
+        const auto [width, height] = dividedSize(size, m_canvases[i].divisor);
+        m_canvases[i].nominalWidth = width;
+        m_canvases[i].nominalHeight = height;
+    }
+}
+
+void SceneRenderer::refreshTexts(std::optional<std::array<std::int16_t, 2>> scale, bool shrink)
+{
+    if (m_texts.empty()) return;
+    pose();
+    const Moment at = now();
+    std::vector<TextPlan> plans(m_texts.size());
+    for (std::size_t i = 0; i < m_texts.size(); ++i) {
+        TextLayer& text = m_texts[i];
+        TextPlan& plan = plans[i];
+        plan.layout = &text.layout;
+        plan.held = text.picture.bytes();
+        plan.had = plan.step = text.picture.step;
+        plan.need = scale ? textStep(text, *scale) : plan.had;
+        plan.shown = m_nodes[text.node].shown;
+        // One hidden keeps its old words until it shows, which a prepare() comes before.
+        if (!plan.shown) continue;
+        const std::size_t font = fontOf(text);
+        const std::string_view words = valueAt(text.words, at);
+        const TextStyle style = text.styleAt(at);
+        if (font == text.font && words == text.laidWords && style == text.laidStyle) continue;
+        TextLayout laid = m_fonts->lay(font, style, words);
+        if (laid != text.layout) {
+            plan.anew = TextPlan::Anew{font, std::string(words), style, std::move(laid)};
+            plan.layout = &plan.anew->layout;
+            continue;
+        }
+        text.laidWords = words;
+        text.laidStyle = style;
+        text.font = font;
+    }
+    // Pictures far larger than any view needs go only when their room is wanted: one that pulses would
+    // else be drawn again each time round.
+    const bool canvasesShort = (m_shortfall || m_textCanvasShort) && m_textBytes > m_textReserve;
+    const std::uint64_t canvases = countedBytes(madeSizes());
+    fitTexts(plans, std::min(m_canvasRoom - std::min(canvases, m_canvasRoom), kSceneTextBudgetBytes), shrink || canvasesShort);
+
+    std::uint64_t held = m_textBytes;
+    struct Fresh {
+        SceneRenderer& r;
+        std::vector<std::pair<std::size_t, TextImage>> images;
+        ~Fresh()
+        {
+            for (auto& [text, image] : images) r.releaseText(image);
+        }
+    } fresh{*this, {}};
+    for (std::size_t i = 0; i < plans.size(); ++i) {
+        const TextPlan& plan = plans[i];
+        if (!plan.redrawn()) continue;
+        // Before the picture is made, which nothing would free if growing the list threw.
+        if (fresh.images.empty()) fresh.images.reserve(plans.size());
+        held += fresh.images.emplace_back(i, makeText(*plan.layout, plan.step)).second.bytes() - plan.held;
+    }
+
+    // An effect layer's canvases follow its words; back as they were if the making throws.
+    struct Resized {
+        SceneRenderer& r;
+        std::vector<const EffectLayer*> layers;
+        ~Resized()
+        {
+            for (const EffectLayer* layer : layers) r.resizeFor(*layer, r.m_texts[*layer->text].layout);
+        }
+    } resized{*this, {}};
+    for (const EffectLayer& layer : m_effectLayers) {
+        if (!layer.text || !plans[*layer.text].anew) continue;
+        resized.layers.push_back(&layer);
+        resizeFor(layer, *plans[*layer.text].layout);
+    }
+    // Not less what m_retired holds, which is gone in a few frames.
+    const std::uint64_t room = canvasRoomBeside(held);
+    const bool refit = shrink || !resized.layers.empty() || (m_textCanvasShort && room > *m_textCanvasShort);
+    bool fellShort = false;
+    const CanvasSizes sizes = refit ? textCanvasSizes(room, fellShort) : madeSizes();
+    if (!fresh.images.empty() || sizes != madeSizes()) remake(sizes, fresh.images);
+
+    // Nothing below throws.
+    if (refit) m_textCanvasShort = fellShort ? std::optional(room) : std::nullopt;
+    for (std::size_t i = 0; i < plans.size(); ++i) {
+        if (!plans[i].anew) continue;
+        TextPlan::Anew& anew = *plans[i].anew;
+        TextLayer& text = m_texts[i];
+        text.font = anew.font;
+        text.laidWords = std::move(anew.words);
+        text.laidStyle = anew.style;
+        text.layout = std::move(anew.layout);
+        // Which texts are empty may have changed.
+        m_posed = false;
+    }
+    resized.layers.clear();
+}
+
+std::size_t SceneRenderer::fontOf(const TextLayer& text)
+{
+    if (!m_files || fixed(text.fontName.field())) return text.font;
+    return m_fonts->font(*m_files, text.fontNameAt(now())).value_or(text.font);
+}
+
+void SceneRenderer::fitTexts(std::vector<TextPlan>& plans, std::uint64_t share, bool reclaim) const
+{
+    // Gives each picture the step `stepOf` says; what they all take then.
+    const auto total = [&](const auto& stepOf) {
+        std::uint64_t bytes = 0;
+        for (TextPlan& plan : plans) {
+            if (plan.layout->empty()) continue;
+            plan.step = std::int16_t(std::clamp<int>(stepOf(plan), kLeastScale, kMostScale));
+            if (!plan.redrawn()) {
+                bytes += plan.held;
+                continue;
+            }
+            const TextPicture size = TextFonts::measure(*plan.layout, pixelsPerUnit(plan.step), m_maxImageSide);
+            bytes += std::uint64_t(size.width) * size.height;
+        }
+        return bytes;
+    };
+    const auto larger = [](const TextPlan& plan) { return plan.shown && plan.need > plan.had; };
+    const auto spare = [](const TextPlan& plan) { return plan.had - plan.need > kScaleSteps; };
+
+    // With room to spare: those that need more, with headroom, and no other.
+    if (total([&](const TextPlan& plan) {
+            return larger(plan) ? plan.need + kGrowHeadroom : reclaim && spare(plan) ? plan.need : plan.had;
+        }) <= share ||
+        std::ranges::none_of(plans, &TextPlan::redrawn)) {
+        return;
+    }
+    // With what the far too large ones hold.
+    if (total([&](const TextPlan& plan) { return larger(plan) || spare(plan) ? plan.need : plan.had; }) <= share) return;
+
+    // Each then goes as many steps below its need as every other; a hidden one as if it showed, so that its
+    // showing costs no other picture.
+    const auto lowered = [&](int down) {
+        return total([&](const TextPlan& plan) { return plan.shown ? plan.need - down : std::min<int>(plan.had, plan.need - down); });
+    };
+    // The same words drawn larger are worth it for a whole headroom, or for all they need.
+    const auto worth = [](const TextPlan& plan) { return std::min(kGrowHeadroom, plan.need - plan.had); };
+    if (std::ranges::none_of(plans, [](const TextPlan& plan) { return plan.anew.has_value(); })) {
+        // Then that is all there is to gain, and one look tells whether any would be: a scene short of
+        // room asks on every frame.
+        int most = -1;
+        for (const TextPlan& plan : plans) {
+            if (larger(plan) && !plan.layout->empty()) most = std::max(most, plan.need - plan.had - worth(plan));
+        }
+        if (most < 0 || lowered(most) > share) {
+            total([&](const TextPlan& plan) { return reclaim && spare(plan) ? plan.need : plan.had; });
+            return;
+        }
+    }
+    int down = 0;
+    for (int most = kMostScale - kLeastScale; down < most;) {
+        const int middle = (down + most) / 2;
+        if (lowered(middle) <= share) {
+            most = middle;
+        } else {
+            down = middle + 1;
+        }
+    }
+    total([&](const TextPlan& plan) {
+        const int step = plan.need - down;
+        const bool gains = larger(plan) && step - plan.had >= worth(plan);
+        return plan.anew || plan.had > step || gains ? step : plan.had;
+    });
+}
+
+// Each picture not yet on the GPU copied there, before anything of the frame samples it.
+void SceneRenderer::sendTexts(VkCommandBuffer cmd)
+{
+    std::vector<VkImageMemoryBarrier> barriers;
+    const auto all = [&](VkImageLayout from, VkImageLayout to, VkAccessFlags before, VkAccessFlags after, VkPipelineStageFlags first,
+                         VkPipelineStageFlags second) {
+        barriers.clear();
+        for (const TextLayer& text : m_texts) {
+            if (text.picture.staging.buffer) barriers.push_back(imageLayoutBarrier(text.picture.image.image, from, to, before, after));
+        }
+        if (barriers.empty()) return false;
+        vkCmdPipelineBarrier(cmd, first, second, 0, 0, nullptr, 0, nullptr, std::uint32_t(barriers.size()), barriers.data());
+        return true;
+    };
+    if (!all(VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+             VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT)) {
+        return;
+    }
+    for (const TextLayer& text : m_texts) {
+        const TextImage& picture = text.picture;
+        if (!picture.staging.buffer) continue;
+        VkBufferImageCopy copy{};
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageExtent = {picture.width, picture.height, 1};
+        vkCmdCopyBufferToImage(cmd, picture.staging.buffer, picture.image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    }
+    all(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kSampled, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+}
+
+void SceneRenderer::makeKept(Canvas& canvas)
+{
+    VkImageCreateInfo info = canvasImageInfo();
+    info.extent = {canvas.width, canvas.height, 1};
+    for (std::size_t p = 0; p < 2; ++p) {
+        canvas.owned[p] = m_device.memory().createImage(info, "scene-effect-canvas-kept");
+        canvas.pictures[p].image = canvas.owned[p].image;
+        finishCanvas(canvas.pictures[p], canvas.width, canvas.height);
+    }
+    canvas.blank = true;
+}
+
+void SceneRenderer::clearKept(VkCommandBuffer cmd)
+{
+    std::vector<VkImage> images;
+    for (const Canvas& canvas : m_canvases) {
+        if (!canvas.blank) continue;
+        for (const CanvasImage& picture : canvas.pictures) images.push_back(picture.image);
+    }
+    if (images.empty()) return;
+    std::vector<VkImageMemoryBarrier> barriers;
+    for (VkImage image : images) {
+        barriers.push_back(imageLayoutBarrier(image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+                                              VK_ACCESS_TRANSFER_WRITE_BIT));
+    }
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr,
+                         std::uint32_t(barriers.size()), barriers.data());
+    const VkClearColorValue transparent{};
+    const VkImageSubresourceRange all{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    for (VkImage image : images) vkCmdClearColorImage(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &transparent, 1, &all);
+    barriers.clear();
+    for (VkImage image : images) {
+        barriers.push_back(imageLayoutBarrier(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kSampled, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                              VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT));
+    }
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr,
+                         std::uint32_t(barriers.size()), barriers.data());
 }
 
 void SceneRenderer::growCanvases(std::array<std::int16_t, 2> need, CanvasShortfall shortfall)
@@ -2548,7 +3211,6 @@ void SceneRenderer::growCanvases(std::array<std::int16_t, 2> need, CanvasShortfa
     }
     const auto ahead = [](std::int16_t step) { return std::int16_t(std::min(step + kGrowHeadroom, int(kMostScale))); };
     const auto fellShort = [&](const char* why) {
-        if (shortfall == CanvasShortfall::Throw) throw;
         m_shortfall = Shortfall{need, room};
         if (!m_shortfallLogged) {
             std::fprintf(stderr,
@@ -2558,15 +3220,7 @@ void SceneRenderer::growCanvases(std::array<std::int16_t, 2> need, CanvasShortfa
         }
         m_shortfallLogged = true;
     };
-    try {
-        fitCanvases(largerScale(made, {ahead(need[0]), ahead(need[1])}), made);
-    } catch (const ResourceExhausted& e) {
-        fellShort(e.what());
-        return;
-    } catch (const std::bad_alloc& e) {
-        fellShort(e.what());
-        return;
-    }
+    if (!fits(shortfall, [&] { fitCanvases(largerScale(made, {ahead(need[0]), ahead(need[1])}), made); }, fellShort)) return;
     if (m_canvasScale[0] >= need[0] && m_canvasScale[1] >= need[1]) {
         m_shortfall.reset();
     } else {
@@ -2620,10 +3274,20 @@ VkDeviceSize SceneRenderer::makeSharedCanvases(std::vector<Canvas>& canvases, Al
     return block.size;
 }
 
-void SceneRenderer::remakeCanvases(const std::vector<std::array<std::uint32_t, 2>>& sizes)
+void SceneRenderer::remake(const CanvasSizes& sizes)
 {
-    // Kept ones are left as they are, never resized (canvasExtent()).
-    std::vector<Canvas> made(m_canvases.size());
+    std::vector<std::pair<std::size_t, TextImage>> none;
+    remake(sizes, none);
+}
+
+void SceneRenderer::remake(const CanvasSizes& sizes, std::vector<std::pair<std::size_t, TextImage>>& texts)
+{
+    // None at all when their sizes stand.
+    std::vector<Canvas> made(sizes == madeSizes() ? 0 : m_canvases.size());
+    // Kept ones hold a picture no later frame draws again, so one of the size asked stays.
+    const auto stays = [&](std::size_t i) {
+        return m_canvases[i].kept && m_canvases[i].width == made[i].width && m_canvases[i].height == made[i].height;
+    };
     for (std::size_t i = 0; i < made.size(); ++i) {
         const Canvas& was = m_canvases[i];
         made[i].width = sizes[i][0];
@@ -2643,7 +3307,10 @@ void SceneRenderer::remakeCanvases(const std::vector<std::array<std::uint32_t, 2
             r.releaseRetired(parts);
         }
     } fresh{*this, made};
-    const VkDeviceSize blockBytes = makeSharedCanvases(made, fresh.parts.memory);
+    const VkDeviceSize blockBytes = made.empty() ? 0 : makeSharedCanvases(made, fresh.parts.memory);
+    for (std::size_t i = 0; i < made.size(); ++i) {
+        if (made[i].kept && !stays(i)) makeKept(made[i]);
+    }
     // Frames in flight still bind each view's sets, so they are replaced, never rewritten.
     fresh.parts.pools.resize(m_framings.size());
     fresh.sets.resize(m_framings.size());
@@ -2659,20 +3326,44 @@ void SceneRenderer::remakeCanvases(const std::vector<std::array<std::uint32_t, 2
         }
     }
     retired.images.reserve(made.size());
+    retired.kept.reserve(2 * made.size());
+    retired.texts.reserve(texts.size());
     retired.pools.reserve(m_framings.size());
     m_retired.reserve(m_retired.size() + 1);
+    const std::uint64_t before = countedBytes(madeSizes());
 
     // Nothing below throws.
+    std::uint64_t keptStaying = 0;
     for (std::size_t i = 0; i < made.size(); ++i) {
-        if (made[i].kept) continue;
         Canvas& canvas = m_canvases[i];
-        retired.images.push_back(std::exchange(canvas.shared, std::exchange(made[i].shared, {})));
+        if (stays(i)) {
+            keptStaying += 2 * std::uint64_t(canvas.width) * canvas.height * 4;
+            continue;
+        }
+        if (canvas.kept) {
+            for (std::size_t p = 0; p < 2; ++p) {
+                retired.kept.emplace_back(std::exchange(canvas.owned[p], std::exchange(made[i].owned[p], {})),
+                                          std::exchange(canvas.pictures[p], std::exchange(made[i].pictures[p], {})));
+            }
+            canvas.blank = true;
+        } else {
+            retired.images.push_back(std::exchange(canvas.shared, std::exchange(made[i].shared, {})));
+        }
         canvas.width = made[i].width;
         canvas.height = made[i].height;
         canvas.offset = made[i].offset;
     }
-    retired.memory = std::exchange(m_canvasMemory, std::exchange(fresh.parts.memory, {}));
-    retired.bytes = std::exchange(m_canvasBytes, blockBytes);
+    if (!made.empty()) {
+        retired.memory = std::exchange(m_canvasMemory, std::exchange(fresh.parts.memory, {}));
+        m_canvasBytes = blockBytes;
+        retired.bytes = before - keptStaying;
+    }
+    for (auto& [text, image] : texts) {
+        TextImage old = std::exchange(m_texts[text].picture, std::exchange(image, {}));
+        m_textBytes += m_texts[text].picture.bytes() - old.bytes();
+        retired.bytes += old.bytes();
+        retired.texts.push_back(old);
+    }
     for (std::size_t f = 0; f < m_framings.size(); ++f) {
         Framing& framing = *m_framings[f];
         if (!framing.pool) continue;
@@ -2904,13 +3595,13 @@ void SceneRenderer::place(const Placement& placement)
 SceneRenderer::View SceneRenderer::viewFor(std::uint32_t width, std::uint32_t height, const Placement& placement) const
 {
     View view{width, height};
-    if (!m_readsFrame && m_canvases.empty()) return view;
+    if (!m_readsFrame && m_canvases.empty() && m_texts.empty()) return view;
     const auto region = placedRegion(placement, m_canvasWidth, m_canvasHeight, width, height);
     if (m_readsFrame && region) {
         view.copyWidth = std::uint32_t(region->target.x1 - region->target.x0);
         view.copyHeight = std::uint32_t(region->target.y1 - region->target.y0);
     }
-    if (!m_canvases.empty() && region) view.canvasScale = canvasScaleOf(*region);
+    if ((!m_canvases.empty() || !m_texts.empty()) && region) view.canvasScale = canvasScaleOf(*region);
     return view;
 }
 
@@ -2933,7 +3624,21 @@ void SceneRenderer::prepare(std::uint32_t width, std::uint32_t height, CanvasSho
     // First, so what it frees makes room for a growth.
     freeRetired();
     const View view = viewFor(width, height, m_placement);
-    if (view.canvasScale) growCanvases(*view.canvasScale, shortfall);
+    if (view.canvasScale && !m_canvases.empty()) growCanvases(*view.canvasScale, shortfall);
+    if (!m_textShortAt || shortfall == CanvasShortfall::Throw || std::abs(m_seconds - *m_textShortAt) >= 1) {
+        const auto fellShort = [&](const char* why) {
+            if (!m_textShortAt) {
+                std::fprintf(stderr, "SceneRenderer: no memory to draw the scene's text again; shown as it was for now: %s\n", why);
+            }
+            m_textShortAt = m_seconds;
+        };
+        // The pictures are every screen's, so one another screen still needs large is not taken for too large.
+        std::optional<std::array<std::int16_t, 2>> scale = view.canvasScale;
+        for (const View& other : m_kept) {
+            if (scale && other.canvasScale) scale = largerScale(*scale, *other.canvasScale);
+        }
+        if (fits(shortfall, [&] { refreshTexts(scale, false); }, fellShort)) m_textShortAt.reset();
+    }
     framingFor(view);
 }
 
@@ -2965,6 +3670,11 @@ void SceneRenderer::keep(std::span<const View> views)
     const std::array<std::int16_t, 2> made = m_canvasScale;
     if (need && made[0] - (*need)[0] > kScaleSteps && made[1] - (*need)[1] > kScaleSteps) {
         fitCanvases(*need, {kLeastScale, kLeastScale});
+        dropRetired();
+    }
+    m_textShortAt.reset();
+    if (need) {
+        refreshTexts(need, true);
         dropRetired();
     }
 }
@@ -3062,6 +3772,8 @@ void SceneRenderer::writeSets(Framing& framing)
                 } else if (source.kind == Draw::Slot::Kind::Canvas) {
                     images[slot] = {m_samplers[1], canvasImage(source.index[draw.parities ? parity : 0], drawnInto, source.stepped).view,
                                     kSampled};
+                } else if (source.kind == Draw::Slot::Kind::Text && m_texts[source.index[0]].picture.view) {
+                    images[slot] = {m_samplers[1], m_texts[source.index[0]].picture.view, kSampled};
                 } else if (source.kind == Draw::Slot::Kind::Texture) {
                     const Uploaded& texture = *m_textures[source.index[0]];
                     images[slot] = {texture.sampler, texture.views.at(slot == 0 && draw.sheet ? image : 0), kSampled};
@@ -3119,10 +3831,18 @@ bool SceneRenderer::apply(std::span<const Setting> settings)
 {
     bool changed = false;
     for (const Setting& setting : settings) changed = m_settings.set(setting) || changed;
+    if (changed) {
+        m_textShortAt.reset();
+        m_posed = false;
+    }
     return changed;
 }
 
-void SceneRenderer::setTime(double seconds) { m_seconds = std::isfinite(seconds) && seconds > 0 ? seconds : 0; }
+void SceneRenderer::setTime(double seconds)
+{
+    const double held = std::exchange(m_seconds, std::isfinite(seconds) && seconds > 0 ? seconds : 0);
+    if (m_seconds != held) m_posed = false;
+}
 
 // Every node's `shown`, and every effect's and layer with effects' own, at the time and settings held:
 // the one place those rules are, each node coming after its parent.
@@ -3136,6 +3856,7 @@ void SceneRenderer::showNodes() const
             effect.shown = valueAt(effect.visible, at);
             layer.active = layer.active || effect.shown;
         }
+        if (layer.text && m_texts[*layer.text].layout.empty() && !m_texts[*layer.text].boxShown(at)) layer.active = false;
     }
     if (m_glow) m_glow->shown = valueAt(m_glow->on, at);
 }
@@ -3145,6 +3866,12 @@ bool SceneRenderer::drawn(const Draw& draw) const
 {
     if (draw.part == Draw::Part::Glow) return m_glow->shown;
     if (!m_nodes[draw.node].shown) return false;
+    if (draw.text && (draw.part == Draw::Part::Plain || draw.part == Draw::Part::Picture)) {
+        const TextLayer& text = m_texts[*draw.text];
+        const bool box = text.boxShown(now());
+        if (text.layout.empty() && !(draw.behind && box)) return false;
+        if (draw.behind && draw.part == Draw::Part::Plain && !box) return false;
+    }
     if (!draw.layer) return true;
     const EffectLayer& layer = m_effectLayers[*draw.layer];
     switch (draw.part) {
@@ -3171,7 +3898,26 @@ void SceneRenderer::eachSource(OnField&& field, OnSheet&& sheet, OnTime&& time) 
     const Moment at = now();
     showNodes();
     if (m_clearColor) field(*m_clearColor);
-    if (m_glow) field(m_glow->on);
+    if (m_glow) {
+        field(m_glow->on);
+        field(m_glow->hdr);
+        if (m_glow->hdrThreshold) field(*m_glow->hdrThreshold);
+        field(m_glow->hdrFeather);
+    }
+    for (const TextLayer& text : m_texts) {
+        if (!m_nodes[text.node].shown) continue;
+        field(text.pointSize);
+        field(text.padding);
+        field(text.limitWidth);
+        if (valueAt(text.limitWidth, at)) field(text.maxWidth);
+        field(text.limitRows);
+        if (valueAt(text.limitRows, at)) field(text.maxRows);
+        field(text.ellipsis);
+        field(text.filled);
+        if (!valueAt(text.filled, at)) continue;
+        field(text.backgroundColor);
+        field(text.backgroundBrightness);
+    }
     for (const Node& node : m_nodes) {
         if (node.parent && !m_nodes[*node.parent].shown) continue;
         field(node.visible);
@@ -3234,9 +3980,9 @@ SceneRenderer::Motion SceneRenderer::motion() const
     return motion;
 }
 
-// Every node's transform and visibility, and every sprite sheet's frame, at the time and settings held.
 void SceneRenderer::pose()
 {
+    if (m_posed) return;
     const Moment at = now();
     showNodes();
     for (Node& node : m_nodes) {
@@ -3248,6 +3994,7 @@ void SceneRenderer::pose()
         if (node.parent) node.world = m_nodes[*node.parent].world * node.world;
     }
     for (Draw& draw : m_draws) draw.frame = draw.sheet ? draw.sheet->frameAt(m_seconds) : 0;
+    m_posed = true;
 }
 
 // One frame's uniforms into `blocks`, for the draws pose() left shown.
@@ -3280,26 +4027,35 @@ void SceneRenderer::fillUniforms(const Region* region, const OffscreenTarget& ta
         std::uint8_t* block = blocks + draw.uniformOffset;
         // Where the layer lies on the target, and a Clip draw's quad onto it.
         const Transform onTarget = draw.fullScreen ? Transform{} : projection * node.world;
-        const Transform effectMvp = draw.fullScreen ? Transform{} : onTarget * fromCanvas(draw.rect);
+        const TextLayer* text = draw.text ? &m_texts[*draw.text] : nullptr;
+        const Corners rect = text != nullptr ? effectRect(text->layout) : draw.rect;
+        const bool box = draw.behind && text->boxShown(at);
+        const Transform effectMvp = draw.fullScreen ? Transform{} : onTarget * fromCanvas(rect);
         Transform mvp;
         switch (draw.space) {
         case Draw::Space::Scene:
             mvp = onTarget;
             break;
         case Draw::Space::Layer:
-            mvp = ontoCanvas(draw.rect);
+            mvp = ontoCanvas(rect);
             break;
         case Draw::Space::Clip:
             break;
         }
-        const double alpha = valueAt(draw.alpha, at);
-        const double brightness = valueAt(draw.brightness, at);
-        const Vec3 color = valueAt(draw.color, at);
+        // From the Clip quad a text layer's draws have instead of one at what they cover, which moves: its
+        // picture's rectangle, the box behind the words, or for the laying-in what its effects covered.
+        if (text != nullptr && draw.space != Draw::Space::Clip) {
+            mvp = mvp * fromCanvas(draw.part == Draw::Part::Compose ? rect : corners(box ? text->layout.box : text->picture.rect));
+        }
+        // A box that is not filled is drawn behind the words on a canvas all the same, clear: of their
+        // colour, so that blending over it leaves that colour whole at their edges.
+        const double alpha = draw.behind && !box ? 0 : valueAt(draw.alpha, at);
+        const double brightness = valueAt(box ? text->backgroundBrightness : draw.brightness, at);
+        const Vec3 color = valueAt(box ? text->backgroundColor : draw.color, at);
         const std::uint32_t image = draw.image();
         const auto resolution = [&](std::uint32_t slot) -> Values {
             const Draw::Slot& source = draw.slots[slot];
-            // INFERRED: a glow picture reads as the frame's size, so its g_TexelSize is one frame texel,
-            // not one of the smaller picture's own.
+            // INFERRED: a glow picture reads as the frame's size, not its own smaller one.
             if (source.kind == Draw::Slot::Kind::Frame || source.kind == Draw::Slot::Kind::Glow) {
                 return {screenWidth, screenHeight, screenWidth, screenHeight};
             }
@@ -3309,6 +4065,11 @@ void SceneRenderer::fillUniforms(const Region* region, const OffscreenTarget& ta
                 const Canvas& canvas = m_canvases[source.index[0]];
                 const double w = canvas.nominalWidth;
                 const double h = canvas.nominalHeight;
+                return {w, h, w, h};
+            }
+            if (source.kind == Draw::Slot::Kind::Text) {
+                const double w = text->picture.rect.x1 - text->picture.rect.x0;
+                const double h = text->picture.rect.y1 - text->picture.rect.y0;
                 return {w, h, w, h};
             }
             const Uploaded& texture = *m_textures[source.index[0]];
@@ -3339,6 +4100,10 @@ void SceneRenderer::fillUniforms(const Region* region, const OffscreenTarget& ta
             switch (draw.compiled->roles[i]) {
             case Role::Material:
                 values = draw.written(i, at);
+                if (draw.part == Draw::Part::Glow && parameter.material == "bloomthreshold" && m_glow->hdrThreshold &&
+                    valueAt(m_glow->hdr, at)) {
+                    values = {hdrGlowThreshold(valueAt(*m_glow->hdrThreshold, at), valueAt(m_glow->hdrFeather, at))};
+                }
                 break;
             case Role::Mvp:
                 values = Values(mvp.matrix);
@@ -3379,11 +4144,11 @@ void SceneRenderer::fillUniforms(const Region* region, const OffscreenTarget& ta
             case Role::Resolution:
                 values = resolution(resolutionSlot(parameter.name).value_or(0));
                 break;
-            case Role::TexelSize: {
-                const Values size = resolution(0);
-                values = {1 / size.numbers[0], 1 / size.numbers[1]};
+            case Role::TexelSize:
+                // INFERRED: one of the frame's in every pass, whatever slot 0 holds. Shaders multiply it
+                // by g_Texture0Resolution for the ratio between the two.
+                values = {1 / screenWidth, 1 / screenHeight};
                 break;
-            }
             case Role::ReductionScale:
                 values = {1.0};
                 break;
@@ -3432,6 +4197,20 @@ void SceneRenderer::submit(Device& device, const std::function<void(VkCommandBuf
     const Device::SubmitTicket ticket = device.submit(recordBatch);
     if (m_recording == nullptr) return;
     m_recording->slotUse[m_recording->slot] = ticket;
+    for (Canvas& canvas : m_canvases) canvas.blank = false;
+    // What the text pictures were sent from, until the frame is done. Short of memory to list it, they
+    // are sent once more.
+    try {
+        Retired sent;
+        sent.readBy.push_back(ticket);
+        sent.texts.reserve(m_texts.size());
+        m_retired.reserve(m_retired.size() + 1);
+        for (TextLayer& text : m_texts) {
+            if (text.picture.staging.buffer) sent.texts.emplace_back().staging = std::exchange(text.picture.staging, {});
+        }
+        if (!sent.texts.empty()) m_retired.push_back(std::move(sent));
+    } catch (const std::bad_alloc&) {
+    }
     // Only now, the frame being the GPU's: a frame not submitted has not stepped anything.
     for (const auto& [layer, effect] : m_stepped) {
         EffectLayer::Applied& applied = m_effectLayers[layer].effects[effect];
@@ -3461,6 +4240,9 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
         fillUniforms(region ? &*region : nullptr, target, static_cast<std::uint8_t*>(framing.uniforms.mapped) + frameOffset);
         m_device.memory().flushForHostWrite(framing.uniforms);
     }
+
+    sendTexts(cmd);
+    clearKept(cmd);
 
     // Each pass but the last ends where a layer that is shown reads the frame drawn so far, or runs its
     // effects.
@@ -3641,7 +4423,9 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
             if (layer.readsFrame || std::ranges::any_of(layer.effects, readsFrame)) copyFrame();
             std::fill(m_canvasWritten.begin() + std::ptrdiff_t(layer.canvasBegin), m_canvasWritten.begin() + std::ptrdiff_t(layer.canvasEnd), 0);
             onCanvas(layer.pictures[0], 0, [&] {
-                for (std::size_t d = layer.pictureBegin; d < layer.pictureEnd; ++d) issue(m_draws[d], m_draws[d].image());
+                for (std::size_t d = layer.pictureBegin; d < layer.pictureEnd; ++d) {
+                    if (drawn(m_draws[d])) issue(m_draws[d], m_draws[d].image());
+                }
             });
             std::uint32_t parity = 0;
             for (std::size_t e = 0; e < layer.effects.size(); ++e) {

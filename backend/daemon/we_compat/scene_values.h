@@ -126,6 +126,9 @@ bool valueAt(const Resolved<bool>& field, const Moment& at);
 Vec2 valueAt(const Resolved<Vec2>& field, const Moment& at);
 Vec3 valueAt(const Resolved<Vec3>& field, const Moment& at);
 Numbers valueAt(const Resolved<Constant>& field, const Moment& at);
+// A text setting's words as given, empty ones too; the reader takes no animation on words. Valid until
+// the settings or the field change.
+std::string_view valueAt(const Resolved<std::string>& field, const Moment& at);
 
 // How a field goes on changing after `at`, by the keyframe animation it follows.
 struct Change {

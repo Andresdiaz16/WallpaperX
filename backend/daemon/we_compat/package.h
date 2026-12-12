@@ -45,6 +45,10 @@ public:
     // Sorted by name; names are unique.
     std::span<const Entry> entries() const { return m_entries; }
     const Entry* find(std::string_view name) const;
+    // The package's file, which an entry's offset counts in.
+    int descriptor() const { return m_fd.get(); }
+    // The same package in a descriptor of its own. Throws ResourceExhausted when there is none to have.
+    Package duplicate() const;
 
     // The entry's bytes, or why not: no such entry, larger than `limit`, or the file no longer holds
     // them (it shrank since it was opened). Safe to call from several threads at once.

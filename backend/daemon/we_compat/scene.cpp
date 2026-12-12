@@ -116,6 +116,12 @@ Read<Vec3> vec3(const Json& value)
     return read ? Read<Vec3>(*read) : fail("is not three numbers");
 }
 
+Read<double> plainNumber(const Json& value)
+{
+    const auto read = number(value);
+    return read ? Read<double>(*read) : fail("is not a number");
+}
+
 // Reads `object`'s `key` into `into` when it is there and not null; else leaves `into` as it was.
 template <class T, class Reader> std::optional<std::string> readMember(const Json& object, const char* key, T& into, Reader reader)
 {
@@ -148,12 +154,8 @@ Read<Keyframe::Handle> handle(const Json& value)
     if (!value.is_object()) return fail("is not an object");
     Keyframe::Handle out;
     if (auto why = readMember(value, "enabled", out.enabled, flag)) return fail(std::move(*why));
-    const auto coordinate = [](const Json& v) {
-        const auto read = number(v);
-        return read ? Read<double>(*read) : fail("is not a number");
-    };
-    if (auto why = readMember(value, "x", out.x, coordinate)) return fail(std::move(*why));
-    if (auto why = readMember(value, "y", out.y, coordinate)) return fail(std::move(*why));
+    if (auto why = readMember(value, "x", out.x, plainNumber)) return fail(std::move(*why));
+    if (auto why = readMember(value, "y", out.y, plainNumber)) return fail(std::move(*why));
     return out;
 }
 
@@ -238,8 +240,9 @@ Read<std::variant<Animation, OutOfRange>> readAnimation(const Json& animation)
     return out;
 }
 
-// The source and script of a field written as an object.
-Read<FieldLayer> readLayer(const Json& value)
+// The source and script of a field written as an object. An animation on a field that cannot take its
+// values, not `animates`, is left out unread.
+Read<FieldLayer> readLayer(const Json& value, bool animates)
 {
     FieldLayer layer;
     std::optional<Binding> binding;
@@ -249,7 +252,10 @@ Read<FieldLayer> readLayer(const Json& value)
         binding = std::move(*read);
     }
     std::optional<Animation> played;
-    if (const Json& animation = member(value, "animation"); !animation.is_null()) {
+    const Json& animation = member(value, "animation");
+    if (!animation.is_null() && !animates) {
+        layer.ignoredAnimation = "keyframes cannot give text";
+    } else if (!animation.is_null()) {
         auto read = readAnimation(animation);
         if (!read) return fail(std::move(read.error()));
         if (auto* outside = std::get_if<OutOfRange>(&*read)) {
@@ -262,8 +268,8 @@ Read<FieldLayer> readLayer(const Json& value)
         layer.source = BoundAndAnimated{std::move(*binding), std::move(*played)};
     } else if (played) {
         layer.source = std::move(*played);
-    } else if (binding && layer.ignoredAnimation.empty()) {
-        // An ignored animation still outranks the binding it was written with.
+    } else if (binding && (!animates || layer.ignoredAnimation.empty())) {
+        // An ignored animation still outranks the binding it was written with, where one can play.
         layer.source = std::move(*binding);
     }
     if (const Json& script = member(value, "script"); !script.is_null()) {
@@ -275,7 +281,8 @@ Read<FieldLayer> readLayer(const Json& value)
 
 // `value` as a field whose plain form `plain` reads, `type` saying what that form is. A field written
 // as another's value is read without recursing; the JSON depth limit bounds how many there are.
-template <class T, class Plain> Read<Field<T>> readField(const Json& value, Plain plain, std::string_view type)
+// `animates`: whether keyframes can give it a value.
+template <class T, class Plain> Read<Field<T>> readField(const Json& value, Plain plain, std::string_view type, bool animates = true)
 {
     Field<T> field;
     const Json* written = &value;
@@ -283,10 +290,10 @@ template <class T, class Plain> Read<Field<T>> readField(const Json& value, Plai
     // that decides the value either.
     bool overruled = false;
     for (; written->is_object(); written = &member(*written, "value")) {
-        auto layer = readLayer(*written);
+        auto layer = readLayer(*written, animates);
         if (!layer) return fail(std::move(layer.error()));
         if (overruled) layer->source = Fixed{};
-        overruled = overruled || !layer->ignoredAnimation.empty();
+        overruled = overruled || (animates && !layer->ignoredAnimation.empty());
         if (written == &value) {
             field.source = std::move(layer->source);
             field.script = std::move(layer->script);
@@ -575,20 +582,27 @@ Read<std::vector<std::string>> soundFiles(const Json& sounds)
     return out;
 }
 
+// The fields an image layer and a text layer share.
+std::optional<std::string> readLook(const Json& object, ImageObject& into)
+{
+    for (const auto& [key, field] : {std::pair{"alpha", &into.alpha}, std::pair{"brightness", &into.brightness}}) {
+        if (auto why = readMember(object, key, *field, numberField)) return why;
+    }
+    if (auto why = readMember(object, "color", into.color, vec3Field)) return why;
+    if (auto why = readMember(object, "colorBlendMode", into.blendMode, blendMode)) return why;
+    return readMember(object, "effects", into.effects, effectInstances);
+}
+
 // The fields of an image layer besides its model.
 Read<ImageObject> imageFields(const Json& object)
 {
     ImageObject image;
+    if (auto why = readLook(object, image)) return fail(std::move(*why));
     if (const Json& size = member(object, "size"); !size.is_null()) {
         auto read = vec2Field(size);
         if (!read) return fail("size " + read.error());
         image.size = std::move(*read);
     }
-    for (const auto& [key, into] : {std::pair{"alpha", &image.alpha}, std::pair{"brightness", &image.brightness}}) {
-        if (auto why = readMember(object, key, *into, numberField)) return fail(std::move(*why));
-    }
-    if (auto why = readMember(object, "color", image.color, vec3Field)) return fail(std::move(*why));
-    if (auto why = readMember(object, "colorBlendMode", image.blendMode, blendMode)) return fail(std::move(*why));
     if (auto why = readMember(object, "copybackground", image.copyBackground, flag)) return fail(std::move(*why));
     if (auto why = readMember(object, "alignment", image.alignment, alignment)) return fail(std::move(*why));
     if (auto why = readMember(object, "perspective", image.perspective, flag)) return fail(std::move(*why));
@@ -599,8 +613,71 @@ Read<ImageObject> imageFields(const Json& object)
         if (auto why = readMember(instance, "textures", out.textures, readTextures)) return fail("instance " + *why);
         image.instance = std::move(out);
     }
-    if (auto why = readMember(object, "effects", image.effects, effectInstances)) return fail(std::move(*why));
     return image;
+}
+
+// The fields of a text layer, or why one does not read.
+Read<TextObject> textFields(const Json& object)
+{
+    TextObject out;
+    // One number, or one for across and one for up and down.
+    const auto padding = [](const Json& value) {
+        bool both = false;
+        auto field = readField<Vec2>(
+            value,
+            [&both](const Json& plain) {
+                const auto one = number(plain);
+                both = one.has_value();
+                const auto read = one ? Vec2{*one, *one} : numbers<2>(plain).value_or(Vec2{-1, -1});
+                return read[0] >= 0 && read[1] >= 0 ? std::optional(read) : std::nullopt;
+            },
+            "one or two numbers from 0 up");
+        if (!field || !both) return field;
+        // Written as one number, the keyframes of its one channel are for both sides too.
+        const auto spread = [](Source& source) {
+            auto* animation = std::get_if<Animation>(&source);
+            if (auto* bound = std::get_if<BoundAndAnimated>(&source)) animation = &bound->animation;
+            if (animation != nullptr && animation->channels.size() == 1) animation->channels.resize(2, animation->channels.front());
+        };
+        spread(field->source);
+        for (FieldLayer& layer : field->within) spread(layer.source);
+        return field;
+    };
+    // Text `takes` accepts.
+    const auto textField = [](auto takes, std::string type) {
+        return [takes, type = std::move(type)](const Json& value) {
+            return readField<std::string>(
+                value,
+                [&takes](const Json& plain) {
+                    const bool good = plain.is_string() && takes(std::string_view(plain.get_ref<const std::string&>()));
+                    return good ? std::optional(plain.get<std::string>()) : std::nullopt;
+                },
+                type, false);
+        };
+    };
+    const auto words = textField([](std::string_view text) { return text.size() <= kMaxTextBytes; },
+                                 std::format("text of at most {} bytes", kMaxTextBytes));
+    const auto font = textField(usableName, std::format("a name of 1 to {} bytes", kMaxPackageNameBytes));
+    const auto horizontal = textField([](std::string_view word) { return TextObject::horizontalEdge(word).has_value(); },
+                                      "one of left, center or right");
+    const auto vertical = textField([](std::string_view word) { return TextObject::verticalEdge(word).has_value(); },
+                                    "one of top, center or bottom");
+    if (auto why = readMember(object, "text", out.words, words)) return fail(std::move(*why));
+    if (auto why = readMember(object, "font", out.font, font)) return fail(std::move(*why));
+    if (auto why = readMember(object, "horizontalalign", out.horizontal, horizontal)) return fail(std::move(*why));
+    if (auto why = readMember(object, "verticalalign", out.vertical, vertical)) return fail(std::move(*why));
+    if (auto why = readMember(object, "padding", out.padding, padding)) return fail(std::move(*why));
+    for (const auto& [key, into] : {std::pair{"pointsize", &out.pointSize}, std::pair{"maxwidth", &out.maxWidth},
+                                    std::pair{"maxrows", &out.maxRows}, std::pair{"backgroundbrightness", &out.backgroundBrightness}}) {
+        if (auto why = readMember(object, key, *into, numberField)) return fail(std::move(*why));
+    }
+    for (const auto& [key, into] : {std::pair{"limitwidth", &out.limitWidth}, std::pair{"limitrows", &out.limitRows},
+                                    std::pair{"limituseellipsis", &out.ellipsis}, std::pair{"opaquebackground", &out.opaqueBackground}}) {
+        if (auto why = readMember(object, key, *into, boolField)) return fail(std::move(*why));
+    }
+    if (auto why = readMember(object, "backgroundcolor", out.backgroundColor, vec3Field)) return fail(std::move(*why));
+    if (auto why = readLook(object, out.look)) return fail(std::move(*why));
+    return out;
 }
 
 // The keys that decide an object's kind: at most one is there and not null; with none it is a group,
@@ -633,6 +710,14 @@ Read<SceneObject> objectFields(const Json& object)
     if (auto why = readMember(object, "parallaxDepth", out.parallaxDepth, vec2)) return fail(std::move(*why));
     return out;
 }
+
+// Whether `test` holds for the script of the field, or of one written inside it.
+template <class T, class Test> bool anyScript(const Field<T>& field, const Test& test)
+{
+    return test(field.script) || std::ranges::any_of(field.within, [&](const FieldLayer& layer) { return test(layer.script); });
+}
+
+bool nonEmpty(std::string_view script) { return !script.empty(); }
 
 // Off as written, with nothing -- a setting, an animation, a script -- that could turn it on.
 bool plainlyOff(const Field<bool>& field)
@@ -667,15 +752,21 @@ public:
         if (auto why = readMember(general, "clearcolor", scene.clearColor, vec3Field)) return refuse(*why);
         if (auto why = readMember(general, "clearenabled", scene.clearEnabled, flag)) return refuse(*why);
         // An unreadable bloom is taken as off rather than guessed into a glow the author may not have
-        // made; its reason is the glow's, which a renderer logs. HDR is not drawn, so one unreadable
-        // costs no more than being listed as not drawn: taken as on.
-        std::optional<std::string> unreadableBloom = readMember(general, "bloom", scene.bloom, boolField);
-        if (unreadableBloom) scene.bloom = Field<bool>{};
-        if (readMember(general, "hdr", scene.hdr, boolField)) scene.hdr = Field<bool>{.value = true};
+        // made; its reason is the glow's, which a renderer logs. An unreadable hdr is taken as on, so it is
+        // listed as not drawn, but its thresholds are not used.
+        const std::optional<std::string> unreadableBloom = readMember(general, "bloom", scene.bloom, boolField);
+        const bool unreadableHdr = readMember(general, "hdr", scene.hdr, boolField).has_value();
+        if (unreadableHdr) scene.hdr = Field<bool>{.value = true};
         for (const char* key : {"bloomstrength", "bloomthreshold", "bloomtint"}) {
             const Json& written = member(general, key);
             if (written.is_null()) continue;
             if (auto value = constantField(written)) scene.bloomValues.emplace(key, std::move(*value));
+        }
+        for (const auto& [key, into] : {std::pair{"bloomhdrthreshold", &scene.bloomHdrThreshold},
+                                        std::pair{"bloomhdrfeather", &scene.bloomHdrFeather}}) {
+            const Json& written = member(general, key);
+            if (unreadableHdr || written.is_null()) continue;
+            if (auto value = numberField(written)) *into = std::move(*value);
         }
         if (const Json& camera = member(*json, "camera"); !camera.is_null()) {
             if (!camera.is_object()) return refuse("its camera is not an object");
@@ -699,14 +790,20 @@ public:
         if (auto why = parentsProblem(scene.objects)) return refuse(*why);
         // After every file a layer needs, so the budget an effect spends is never one a layer needed.
         for (const SceneObject& object : scene.objects) {
-            const auto* image = std::get_if<ImageObject>(&object.content);
-            if (image == nullptr) continue;
-            for (const EffectInstance& instance : image->effects) effect(instance.file, scene);
+            const ImageObject* look = lookOf(object);
+            if (look == nullptr) continue;
+            for (const EffectInstance& instance : look->effects) effect(instance.file, scene);
         }
         if (unreadableBloom) {
             scene.glowPasses = std::unexpected(std::format("general.{}, so it is taken as off", *unreadableBloom));
         } else if (!plainlyOff(scene.bloom)) {
             scene.glowPasses = glowPasses();
+        }
+        // Last, as none of these is drawn: only notDrawn() looks into a scripted text's effects.
+        for (const SceneObject& object : scene.objects) {
+            const auto* text = std::get_if<TextObject>(&object.content);
+            if (text == nullptr || !text->error.empty()) continue;
+            for (const EffectInstance& instance : text->look.effects) effect(instance.file, scene);
         }
         return scene;
     }
@@ -763,9 +860,9 @@ private:
             if (auto why = readMember(object, "sound", sound.files, soundFiles)) return refuse(*why);
             out->content = std::move(sound);
         } else if (key == "text") {
-            TextObject text;
-            if (auto why = readMember(object, "font", text.font, name)) return refuse(*why);
-            out->content = std::move(text);
+            auto text = textFields(object);
+            if (!text) text = TextObject{.error = std::format("object {}: {}", *id, text.error())};
+            out->content = std::move(*text);
         } else {
             std::string file;
             if (auto why = readMember(object, kind, file, name)) return refuse(*why);
@@ -935,6 +1032,41 @@ std::string_view kindName(const SceneObject& object)
     return kNames[object.content.index()];
 }
 
+bool TextObject::writtenByScript() const
+{
+    return anyScript(words, nonEmpty);
+}
+
+std::optional<TextObject::Edge> TextObject::horizontalEdge(std::string_view word)
+{
+    if (word == "left") return Edge::Start;
+    if (word == "center") return Edge::Center;
+    if (word == "right") return Edge::End;
+    return std::nullopt;
+}
+
+std::optional<TextObject::Edge> TextObject::verticalEdge(std::string_view word)
+{
+    if (word == "top") return Edge::Start;
+    if (word == "center") return Edge::Center;
+    if (word == "bottom") return Edge::End;
+    return std::nullopt;
+}
+
+const ImageObject* lookOf(const SceneObject& object)
+{
+    if (const auto* image = std::get_if<ImageObject>(&object.content)) return image;
+    const auto* text = std::get_if<TextObject>(&object.content);
+    return text != nullptr && text->error.empty() && !text->writtenByScript() ? &text->look : nullptr;
+}
+
+double hdrGlowThreshold(double threshold, double feather)
+{
+    if (!(feather > 0)) return threshold;
+    const double knee = std::clamp(1 - threshold + feather, 0.0, 2 * feather);
+    return std::min(threshold, 1 - knee * knee / (4 * feather));
+}
+
 std::expected<Scene, std::string> readScene(const SceneFiles& files, std::string_view sceneFile)
 {
     auto scene = Reader(files, std::string(sceneFile)).scene();
@@ -949,6 +1081,10 @@ std::string_view kindName(NotDrawn::Kind kind)
         return "particles";
     case NotDrawn::Kind::Text:
         return "text";
+    case NotDrawn::Kind::ScriptedText:
+        return "scripted-text";
+    case NotDrawn::Kind::Font:
+        return "font";
     case NotDrawn::Kind::Sound:
         return "sound";
     case NotDrawn::Kind::Mesh:
@@ -995,9 +1131,12 @@ bool callsMedia(std::string_view script)
     return std::ranges::any_of(kMediaHooks, [script](std::string_view hook) { return script.contains(hook); });
 }
 
-// The places of partlySupported()'s sentence, in its order; LeftOut, its second half, last.
-enum class Part { Effects, Scripts, SoundReactive, Text, Particles, Sound, Puppet, Mesh, Layer, Unknown, LeftOut };
-constexpr std::size_t kParts = std::size_t(Part::LeftOut) + 1;
+// The places of partlySupported()'s sentence, in its order: what is not drawn yet, then from LeftOut on
+// what stays otherwise than its author made it, each a clause of its own.
+enum class Part { Effects, Scripts, SoundReactive, Text, Particles, Sound, Puppet, Mesh, Layer, Unknown, LeftOut, Fonts };
+constexpr std::size_t kParts = std::size_t(Part::Fonts) + 1;
+// Fonts the sentence names at most.
+constexpr std::size_t kNamedFonts = 3;
 
 // No default: a new kind fails -Werror=switch until the sentence has a place for it.
 Part partOf(NotDrawn::Kind kind)
@@ -1015,7 +1154,10 @@ Part partOf(NotDrawn::Kind kind)
     case SoundReactive:
         return Part::SoundReactive;
     case Text:
+    case ScriptedText:
         return Part::Text;
+    case Font:
+        return Part::Fonts;
     case Particles:
         return Part::Particles;
     case Sound:
@@ -1048,8 +1190,17 @@ std::string partlySupported(const std::vector<NotDrawn>& items)
             });
         });
     };
+    const auto fonts = [&items] {
+        std::vector<std::string_view> named;
+        for (const NotDrawn& item : items) {
+            if (item.kind == Kind::Font && !std::ranges::contains(named, std::string_view(item.what))) named.push_back(item.what);
+        }
+        std::string list;
+        for (std::size_t i = 0; i < std::min(named.size(), kNamedFonts); ++i) list += (i == 0 ? "" : ", ") + std::string(named[i]);
+        return std::format("some text is shown in another font ({}{})", list, named.size() > kNamedFonts ? " and others" : "");
+    };
     // No default: a new place fails -Werror=switch until it has words.
-    const auto words = [&](Part part) -> std::string_view {
+    const auto words = [&](Part part) -> std::string {
         switch (part) {
         case Part::Effects: {
             const bool effects = has(Kind::Effect);
@@ -1062,7 +1213,7 @@ std::string partlySupported(const std::vector<NotDrawn>& items)
             if (!has(Kind::Media)) return "scripted parts";
             return otherScript() ? "the music player and other scripted parts" : "the music player";
         case Part::SoundReactive: return "sound-reactive parts";
-        case Part::Text: return "text";
+        case Part::Text: return has(Kind::Text) ? "text" : "clocks, dates and other scripted text";
         case Part::Particles: return "particles";
         case Part::Sound: return "its own sound";
         case Part::Puppet: return "puppet animation";
@@ -1070,6 +1221,7 @@ std::string partlySupported(const std::vector<NotDrawn>& items)
         case Part::Layer: return "some pictures";
         case Part::Unknown: return "parts of a kind WallpaperX does not know";
         case Part::LeftOut: return "some animations are left out";
+        case Part::Fonts: return fonts();
         }
         return {};
     };
@@ -1083,10 +1235,11 @@ std::string partlySupported(const std::vector<NotDrawn>& items)
         text += text.empty() ? "partly supported, not drawn yet: " : ", ";
         text += words(Part(part));
     }
-    // Ignored for good, so not among what is "not drawn yet".
-    if (present[std::size_t(Part::LeftOut)]) {
+    // These stay this way for good, so they are not among what is "not drawn yet".
+    for (const Part part : {Part::LeftOut, Part::Fonts}) {
+        if (!present[std::size_t(part)]) continue;
         text += text.empty() ? "partly supported: " : "; ";
-        text += words(Part::LeftOut);
+        text += words(part);
     }
     return text;
 }
@@ -1094,25 +1247,26 @@ std::string partlySupported(const std::vector<NotDrawn>& items)
 std::vector<NotDrawn> notDrawn(const Scene& scene)
 {
     std::vector<NotDrawn> out;
-    // A field's script, with what it shows of the music and its sound, then, unless `listed` elsewhere,
-    // its ignored animation: the outermost one's.
-    const auto scripted = [&out](const auto& field, std::optional<std::int64_t> object, std::string what, bool listed = false) {
-        bool any = !field.script.empty();
-        bool media = callsMedia(field.script);
-        bool audio = field.script.contains(kAudioHook);
-        for (const FieldLayer& layer : field.within) {
-            any = any || !layer.script.empty();
-            media = media || callsMedia(layer.script);
-            audio = audio || layer.script.contains(kAudioHook);
+    // What a field's script shows of the music and its sound.
+    const auto listens = [&out](const auto& field, std::optional<std::int64_t> object, const std::string& what) {
+        if (anyScript(field, callsMedia)) out.push_back({NotDrawn::Kind::Media, object, what});
+        if (anyScript(field, [](std::string_view script) { return script.contains(kAudioHook); })) {
+            out.push_back({NotDrawn::Kind::SoundReactive, object, what});
         }
-        if (any) out.push_back({NotDrawn::Kind::Script, object, what});
-        if (media) out.push_back({NotDrawn::Kind::Media, object, what});
-        if (audio) out.push_back({NotDrawn::Kind::SoundReactive, object, what});
+    };
+    // A field's ignored animation: the outermost one's.
+    const auto leftOut = [&out](const auto& field, std::optional<std::int64_t> object, std::string what) {
         const std::string* why = &field.ignoredAnimation;
         for (const FieldLayer& layer : field.within) {
             if (why->empty()) why = &layer.ignoredAnimation;
         }
-        if (!listed && !why->empty()) out.push_back({NotDrawn::Kind::Animation, object, std::move(what) + ": " + *why});
+        if (!why->empty()) out.push_back({NotDrawn::Kind::Animation, object, std::move(what) + ": " + *why});
+    };
+    // A field's script, with what it listens to, then, unless `listed` elsewhere, its ignored animation.
+    const auto scripted = [&](const auto& field, std::optional<std::int64_t> object, std::string what, bool listed = false) {
+        if (anyScript(field, nonEmpty)) out.push_back({NotDrawn::Kind::Script, object, what});
+        listens(field, object, what);
+        if (!listed) leftOut(field, object, std::move(what));
     };
     // The materials whose constants' animations are listed: each is one animation in the files, however
     // many layers use it.
@@ -1131,15 +1285,33 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
         scripted(object.scale, id, "scale");
         scripted(object.angles, id, "angles");
         scripted(object.visible, id, "visible");
-        if (const auto* image = std::get_if<ImageObject>(&object.content)) {
-            if (image->size) scripted(*image->size, id, "size");
-            scripted(image->alpha, id, "alpha");
-            scripted(image->color, id, "color");
-            scripted(image->brightness, id, "brightness");
-            const Model& model = scene.models.at(image->model);
-            if (!model.puppet.empty()) out.push_back({NotDrawn::Kind::Puppet, id, model.puppet});
-            const Material& material = scene.materials.at(model.material);
-            const bool listed = !seen.insert(&material).second;
+        const auto* text = std::get_if<TextObject>(&object.content);
+        // A text layer's fields are listed whenever they read, though its words' script leaves it undrawn.
+        const ImageObject* look = text != nullptr && text->error.empty() ? &text->look : lookOf(object);
+        if (look != nullptr) {
+            if (look->size) scripted(*look->size, id, "size");
+            scripted(look->alpha, id, "alpha");
+            scripted(look->color, id, "color");
+            scripted(look->brightness, id, "brightness");
+            if (text != nullptr) {
+                // Its words' script is what hides it, so it is listed as this and not as a Script too.
+                if (text->writtenByScript()) out.push_back({NotDrawn::Kind::ScriptedText, id, text->font.value});
+                listens(text->words, id, "text");
+                leftOut(text->words, id, "text");
+                scripted(text->font, id, "font");
+                scripted(text->horizontal, id, "horizontalalign");
+                scripted(text->vertical, id, "verticalalign");
+                scripted(text->pointSize, id, "pointsize");
+                scripted(text->padding, id, "padding");
+                scripted(text->limitWidth, id, "limitwidth");
+                scripted(text->maxWidth, id, "maxwidth");
+                scripted(text->limitRows, id, "limitrows");
+                scripted(text->maxRows, id, "maxrows");
+                scripted(text->ellipsis, id, "limituseellipsis");
+                scripted(text->opaqueBackground, id, "opaquebackground");
+                scripted(text->backgroundColor, id, "backgroundcolor");
+                scripted(text->backgroundBrightness, id, "backgroundbrightness");
+            }
             const std::string* media = nullptr;
             bool audio = false;
             const auto mediaOf = [&media](const std::vector<UserTexture>& textures) {
@@ -1157,12 +1329,19 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
                 const auto on = combos.find(std::string(kAudioCombo));
                 audio = audio || (on != combos.end() && on->second > 0);
             };
-            for (const MaterialPass& pass : material.passes) {
-                for (const auto& [name, constant] : pass.constants) scripted(constant, id, "constant " + name, listed);
-                mediaOf(pass.userTextures);
-                audioOf(pass.combos, image->instance ? &image->instance->combos : nullptr);
+            // A text layer has no model: the renderer draws its words itself.
+            if (text == nullptr) {
+                const Model& model = scene.models.at(look->model);
+                if (!model.puppet.empty()) out.push_back({NotDrawn::Kind::Puppet, id, model.puppet});
+                const Material& material = scene.materials.at(model.material);
+                const bool listed = !seen.insert(&material).second;
+                for (const MaterialPass& pass : material.passes) {
+                    for (const auto& [name, constant] : pass.constants) scripted(constant, id, "constant " + name, listed);
+                    mediaOf(pass.userTextures);
+                    audioOf(pass.combos, look->instance ? &look->instance->combos : nullptr);
+                }
             }
-            for (const EffectInstance& effect : image->effects) {
+            for (const EffectInstance& effect : look->effects) {
                 scripted(effect.visible, id, "effect visible");
                 for (const EffectPassValues& pass : effect.passes) {
                     for (const auto& [name, constant] : pass.constants) scripted(constant, id, "effect constant " + name);
@@ -1195,8 +1374,8 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
             if (audio) out.push_back({NotDrawn::Kind::SoundReactive, id, std::string(kAudioCombo)});
         } else if (const auto* particles = std::get_if<ParticleObject>(&object.content)) {
             out.push_back({NotDrawn::Kind::Particles, id, particles->file});
-        } else if (const auto* text = std::get_if<TextObject>(&object.content)) {
-            out.push_back({NotDrawn::Kind::Text, id, text->font});
+        } else if (text != nullptr) {
+            out.push_back({NotDrawn::Kind::Text, id, text->error});
         } else if (const auto* sound = std::get_if<SoundObject>(&object.content)) {
             std::string files;
             for (const std::string& file : sound->files) files += (files.empty() ? "" : ", ") + file;

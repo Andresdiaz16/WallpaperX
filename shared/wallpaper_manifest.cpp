@@ -430,7 +430,11 @@ std::expected<UniqueFd, OpenRefusal> openRegularBeneath(int dirfd, const char* n
             return std::unexpected(OpenRefusal{Unopenable, error});
         }
     }
-    if (::fstat(fd.get(), &st) != 0 || !S_ISREG(st.st_mode)) return std::unexpected(OpenRefusal{NotRegular});
+    if (::fstat(fd.get(), &st) != 0) {
+        const int error = errno;
+        return std::unexpected(OpenRefusal{Unopenable, error});
+    }
+    if (!S_ISREG(st.st_mode)) return std::unexpected(OpenRefusal{NotRegular});
     return fd;
 }
 

@@ -184,13 +184,24 @@ target_link_libraries(wallpaperx-we-shader-translate
 add_executable(wallpaperx-shader-compiler daemon/we_compat/shader_compiler_main.cpp)
 target_link_libraries(wallpaperx-shader-compiler PRIVATE wallpaperx-we-shader-translate)
 set_target_properties(wallpaperx-we-shader-translate wallpaperx-shader-compiler PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+# Text layers' words into pictures: apart from we-compat, which the shader compiler links and whose
+# every library its cache key covers.
+pkg_check_modules(FREETYPE REQUIRED IMPORTED_TARGET freetype2)
+pkg_check_modules(HARFBUZZ REQUIRED IMPORTED_TARGET harfbuzz)
+pkg_check_modules(FONTCONFIG REQUIRED IMPORTED_TARGET fontconfig)
+pkg_check_modules(FRIBIDI REQUIRED IMPORTED_TARGET fribidi)
+add_library(wallpaperx-we-text STATIC daemon/we_render/text_picture.cpp)
+target_link_libraries(wallpaperx-we-text
+    PUBLIC wallpaperx-we-compat
+    PRIVATE PkgConfig::FREETYPE PkgConfig::HARFBUZZ PkgConfig::FONTCONFIG PkgConfig::FRIBIDI)
 # Drawing a scene: the one part of the Wallpaper Engine support that needs a device.
 add_library(wallpaperx-we-render STATIC daemon/we_render/scene_renderer.cpp)
-target_link_libraries(wallpaperx-we-render PUBLIC wallpaperx-we-compat wallpaperx-renderer)
-set_target_properties(wallpaperx-we-render PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+target_link_libraries(wallpaperx-we-render PUBLIC wallpaperx-we-compat wallpaperx-we-text wallpaperx-renderer)
+set_target_properties(wallpaperx-we-text wallpaperx-we-render PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 # The Wallpaper Engine targets check their enums by exhaustive switches; this makes a missed enumerator a build error.
 target_compile_options(wallpaperx-we-compat PRIVATE -Werror=switch)
 target_compile_options(wallpaperx-we-shader-translate PRIVATE -Werror=switch)
+target_compile_options(wallpaperx-we-text PRIVATE -Werror=switch)
 target_compile_options(wallpaperx-we-render PRIVATE -Werror=switch)
 # The one daemon source that switches over their enums.
 set_source_files_properties(daemon/scene_wallpaper.cpp PROPERTIES COMPILE_OPTIONS -Werror=switch)
@@ -1243,7 +1254,7 @@ else()
 endif()
 
 add_executable(wallpaperx-video-wallpaper-test tests/video_wallpaper_test.cpp)
-target_link_libraries(wallpaperx-video-wallpaper-test PRIVATE wallpaperx-daemon-lib)
+target_link_libraries(wallpaperx-video-wallpaper-test PRIVATE wallpaperx-daemon-lib PkgConfig::FONTCONFIG)
 # renderer/tests for the shared probe scaffolding: the frame mapper, the cover-crop
 # expectation, the PNG fixture writer and the validation grade.
 target_include_directories(wallpaperx-video-wallpaper-test PRIVATE
@@ -1572,7 +1583,7 @@ set_tests_properties(we_shader_real_items PROPERTIES LABELS "novulkan" SKIP_RETU
 # lavapipe; the budget, block decoder and still values, which need no device; and every real scene,
 # in an entry that skips without the items.
 add_executable(wallpaperx-we-render-test tests/we_render_test.cpp)
-target_link_libraries(wallpaperx-we-render-test PRIVATE wallpaperx-we-render)
+target_link_libraries(wallpaperx-we-render-test PRIVATE wallpaperx-we-render PkgConfig::FONTCONFIG)
 target_include_directories(wallpaperx-we-render-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
                            ${CMAKE_CURRENT_SOURCE_DIR}/../renderer/tests ${STB_INCLUDE_DIR})
 target_compile_definitions(wallpaperx-we-render-test PRIVATE

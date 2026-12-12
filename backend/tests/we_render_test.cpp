@@ -7,7 +7,12 @@
 // under WALLPAPERX_TEST_STEAMAPPS.
 
 #include "daemon/we_render/scene_renderer.h"
+#include "daemon/we_render/text_picture.h"
 #include "daemon/we_compat/scene_values.h"
+#include "display_text.h"
+#include "resource_shortage.h"
+#include "tests/block_font.h"
+#include "tests/system_fonts.h"
 #include "tests/test_phase.h"
 #include "wallpaper_manifest.h"
 #include "we_project.h"
@@ -37,7 +42,9 @@
 
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <fontconfig/fontconfig.h>
 #include <stdlib.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -50,6 +57,7 @@
 #include <expected>
 #include <format>
 #include <functional>
+#include <map>
 #include <stdexcept>
 #include <string_view>
 #include <system_error>
@@ -73,6 +81,7 @@ using wallpaperx::OffscreenTargetManager;
 using wallpaperx::Placement;
 using wallpaperx::PositionMode;
 using wallpaperx::UniqueFd;
+using wallpaperx::testing::blockFont;
 using wallpaperx::testing::check;
 using wallpaperx::testing::guardedPhase;
 using wallpaperx::testing::harnessFailure;
@@ -1856,10 +1865,33 @@ void notDrawnText()
         check(got == want, what);
         if (got != want) std::fprintf(stderr, "  got: %s\n", got.c_str());
     };
+    // GOAL (P4.312): text that does not read is "text" and text a script writes "clocks, dates and other
+    //       scripted text"; stand-in fonts are named once each, three at most, then "and others", in a
+    //       clause after the animations'.
+    // WHY-THIS-SHAPE: three fonts and four, as either alone lets the limit be off by one.
+    // CONTROL: control_batch.sh, we_render_cpu --phase notDrawnText, backend/daemon/we_compat/scene.cpp
+    //       partlySupported() (T40a, each restored green): words(Text) always "text" -> "FAIL: text its scripts
+    //       write is named as such"; scripted whenever any is -> "FAIL: text that does not read beside a
+    //       script's is text"; a font repeated -> "FAIL: a font stood in for is named once"; "and others" from
+    //       three on -> "FAIL: up to three fonts are all named"; never given, and (apart) the fonts' clause
+    //       put before the animations' -> "FAIL: past three fonts the rest are others ...".
     check(partlySupported({}).empty(), "nothing left out gives no sentence");
     sentence({Kind::Particles, Kind::Text, Kind::SoundReactive, Kind::Script, Kind::Effect, Kind::Bloom, Kind::Particles},
              "partly supported, not drawn yet: glow and some effects, scripted parts, sound-reactive parts, text, particles",
              "kinds are named in their fixed order, once each, without counts");
+    sentence({Kind::ScriptedText, Kind::Particles},
+             "partly supported, not drawn yet: clocks, dates and other scripted text, particles",
+             "text its scripts write is named as such");
+    check(partlySupported({{Kind::Font, 1, "Cambria in Caladea"}, {Kind::Font, 2, "Cambria in Caladea"}}) ==
+              "partly supported: some text is shown in another font (Cambria in Caladea)",
+          "a font stood in for is named once");
+    sentence({Kind::ScriptedText, Kind::Text}, "partly supported, not drawn yet: text", "text that does not read beside a script's is text");
+    const auto font = [](const char* name) { return NotDrawn{Kind::Font, std::nullopt, name}; };
+    check(partlySupported({font("a"), font("b"), font("c")}) == "partly supported: some text is shown in another font (a, b, c)",
+          "up to three fonts are all named");
+    const std::string full = partlySupported({font("a"), font("b"), item(Kind::Animation), font("c"), font("d"), item(Kind::Sound)});
+    check(full == "partly supported, not drawn yet: its own sound; some animations are left out; some text is shown in another font (a, b, c and others)",
+          ("past three fonts the rest are others, in a clause after the animations': " + full).c_str());
     sentence({Kind::Sound, Kind::Puppet, Kind::Mesh, Kind::Layer, Kind::Unknown},
              "partly supported, not drawn yet: its own sound, puppet animation, 3D models, some pictures, parts of a kind "
              "WallpaperX does not know",
@@ -1907,9 +1939,9 @@ void notDrawnText()
     // GOAL (P4.149): ignored animations are a clause of their own, after "; " when anything else is
     //       listed, and never among what is "not drawn yet".
     // CONTROL: control_run.sh, we_render_cpu --phase notDrawnText, backend/daemon/we_compat/scene.cpp
-    //       partlySupported() (T34a, 2026-12-10): the LeftOut join "; " made ", " -> "FAIL: ignored
-    //       animations follow the rest as their own clause"; the loop bound `< Part::LeftOut` made
-    //       `<= Part::LeftOut` -> the same FAIL.
+    //       partlySupported() (T34a, re-run T40a as the fonts' clause joined it, held): the join "; " made
+    //       ", " -> "FAIL: ignored animations follow the rest as their own clause"; the loop bound
+    //       `< Part::LeftOut` made `<= Part::LeftOut` -> the same FAIL.
     sentence({Kind::Animation}, "partly supported: some animations are left out",
              "an ignored animation alone makes the sentence");
     sentence({Kind::Animation, Kind::Script, Kind::Animation, Kind::Effect},
@@ -2047,8 +2079,8 @@ void volumeTexture()
     checkPixel(*drawn, 150, 50, kYellow, "the layer after it is drawn");
 }
 
-// One renderer over a scene written here, drawn again and again onto one 200 x 100 target as its time
-// and settings change.
+// One renderer over a scene written here, drawn again and again onto one target, 200 x 100 unless asked
+// otherwise, as its time and settings change.
 struct Live {
     // The one target slot every Live draws on, so one is alive at a time.
     static constexpr int kSlot = 0;
@@ -2077,7 +2109,8 @@ struct Live {
 // CONTROL (test side, by hand): a second live() made in shaderTime while the first was alive ->
 //       "FAIL (harness): live(): target slot 0 is still in use by another scene of this test".
 std::unique_ptr<Live> live(const std::string& scene, const Files& extra = {}, std::span<const Setting> settings = {},
-                           const Files& assets = {}, std::optional<SceneRenderer::FirstTarget> first = std::nullopt)
+                           const Files& assets = {}, std::optional<SceneRenderer::FirstTarget> first = std::nullopt,
+                           std::uint32_t width = 200, std::uint32_t height = 100)
 {
     Gpu* g = gpu();
     if (g == nullptr) return nullptr;
@@ -2089,7 +2122,7 @@ std::unique_ptr<Live> live(const std::string& scene, const Files& extra = {}, st
     const auto read = fixtureScene(made->files, scene, extra, assets);
     if (!read) return nullptr;
     made->renderer.emplace(g->device, *read, *made->files, *g->compiler, settings, std::move(first));
-    made->target = &g->targets.create(Live::kSlot, 200, 100);
+    made->target = &g->targets.create(Live::kSlot, width, height);
     return made;
 }
 
@@ -3139,9 +3172,9 @@ std::string listText(const std::vector<NotDrawn>& items, bool animations = true)
 //       media hook as media, each beside its script with the same object and field, and project.json's
 //       sound flag (Scene::reactsToSound) as sound-reactive for the whole scene.
 // CONTROL: control_run.sh, we_render_cpu --phase musicAndSound, backend/daemon/we_compat/scene.cpp
-//       notDrawn() (T34a, 2026-12-10): scripted()'s `if (media) out.push_back` removed -> "FAIL: a sound
-//       script and a media script are listed beside their scripts"; the `scene.reactsToSound` push
-//       removed -> "FAIL: project.json's sound flag is listed for the whole scene".
+//       notDrawn(): listens()'s media push removed (T40a) -> "FAIL: a sound script and a media script are
+//       listed beside their scripts"; the `scene.reactsToSound` push removed (T34a, 2026-12-10) -> "FAIL:
+//       project.json's sound flag is listed for the whole scene".
 void musicAndSound()
 {
     auto scene = sceneOf(kPlainGeneral, R"(
@@ -3170,8 +3203,8 @@ void musicAndSound()
     // CONTROL: control_run.sh, we_render_cpu --phase musicAndSound, backend/daemon/we_compat/scene.cpp
     //       notDrawn() (T34a, 2026-12-10): the two addCombos lines replaced by an exact-case find in
     //       pass.combos -> "FAIL: a lower-case audioprocessing switch lists the layer as sound-reactive";
-    //       the `if (image->instance) addCombos` line removed -> "FAIL: the layer's own switch off
-    //       overrides its material's"; kMediaTexturePrefix made "$music" -> "FAIL: a \$media system
+    //       audioOf() not given the layer's instance's switches (re-run T40a) -> "FAIL: the layer's own
+    //       switch off overrides its material's"; kMediaTexturePrefix made "$music" -> "FAIL: a \$media system
     //       texture lists the layer as media" (the last re-run T36a, held).
     auto plain = sceneOf(kPlainGeneral, R"(
         {"id": 7, "image": "models/white.json", "origin": "50 25 0", "size": "20 20"})");
@@ -3229,7 +3262,11 @@ void musicAndSound()
 //       values (0.1, 0.9), so each wrong source reads a different number. Lists are compared whole,
 //       as text, because an entry in the wrong place or twice is what could be wrong.
 // CONTROL (control_run.sh, we_render_cpu --phase ignoredAnimations,
-//       backend/daemon/we_compat/scene.cpp): see each block.
+//       backend/daemon/we_compat/scene.cpp): see each block. Re-run T40a, as readLayer(), readField() and
+//       notDrawn() changed for text layers, and held: the break refusing an animation out of range; the
+//       binding kept beside one; what is inside one not made Fixed, and what is outside made so; a malformed
+//       one taken as ignored; and notDrawn()'s four. Not re-run, their lines untouched: the limits, the
+//       reasons, the malformed binding, fps 0 and the early answer.
 void ignoredAnimations()
 {
     using Kind = NotDrawn::Kind;
@@ -3510,7 +3547,7 @@ std::size_t effectsNotDrawn(const SceneRenderer& renderer)
 //       layer lays nothing in, leaving the clear colour.
 // CONTROL (control_batch.sh, we_render --phase effectPasses, T36a; each restored green), all in
 //       backend/daemon/we_render/scene_renderer.cpp effect(): a target's `size / scale` made `size` (re-run
-//       T37b at its current site, the effect's own canvases in the plan: red on the same line)
+//       T40b at its current site, the size given to dividedSize(): red on the same line)
 //       -> "FAIL: a pass reads a half-size target and the picture before the effect" (got red 40, not
 //       20); the copy step not emitted -> "FAIL: the copied target holds the inverted picture"; the
 //       std::swap of the two names removed -> "FAIL: the swapped target holds the inverted picture".
@@ -3620,7 +3657,7 @@ void effectSettings()
 
 // GOAL: an effect that does not build is left out alone, listed by its file, and the layer is drawn
 //       with the effects that do; the scene's sentence names some effects.
-// CONTROL (control_batch.sh, we_render --phase effectFailure, T36a; each restored green), in
+// CONTROL (control_batch.sh, we_render --phase effectFailure, T36a, re-run T40b; each restored green), in
 //       backend/daemon/we_render/scene_renderer.cpp effects(): a failed effect dropping all the
 //       layer's effects -> "FAIL: the effect that builds is drawn beside those that do not" (and
 //       the list stopped at broken); its dropEffect() call removed -> "FAIL: each effect that does
@@ -3650,12 +3687,11 @@ void effectFailure()
 // GOAL: the canvases are one block every layer's take in turn, so a second, smaller layer with effects
 //       adds nothing to it; canvases past the budget on their own cost the layer its effects, which is
 //       drawn without them, and the scene still draws.
-// CONTROL (control_batch.sh, we_render --phase effectCanvases, T37a; restored green), in
-//       backend/daemon/we_render/scene_renderer.cpp makeSharedCanvases(): the block summing each
+// CONTROL (control_batch.sh, we_render --phase effectCanvases, T40b; each restored green), in
+//       backend/daemon/we_render/scene_renderer.cpp: makeSharedCanvases()'s block summing each
 //       canvas instead of taking the furthest end -> "FAIL: a second, smaller layer with effects
-//       takes no canvas memory of its own". The budget line is NOT controlled now: the T36a break,
-//       budget() accepting a plan whose canvases alone pass the budget (`canvases <= budget` test
-//       dropped), was NOT red at T37a.
+//       takes no canvas memory of its own"; budget() accepting any plan -> "FAIL: canvases past the
+//       budget cost the layer its effects".
 void effectCanvases()
 {
     const Files files = effectFiles("invert", R"({"material": "materials/effects/invert.json"})", "", {{"invert", kInvert}});
@@ -3752,9 +3788,9 @@ void keptCanvas()
         return;
     }
     // The layer is 40 x 20 scene units, so its canvas is 40 x 20 pixels, and the kept target two of them.
-    // CONTROL (control_batch.sh, we_render --phase keptCanvas, T37a, restored green):
-    //       backend/daemon/we_render/scene_renderer.cpp, where construction adds to m_keptCanvasBytes:
-    //       `2 *` made `1 *` -> "FAIL: a kept target's two pictures are counted as its memory".
+    // CONTROL (control_batch.sh, we_render --phase keptCanvas, T40b, restored green):
+    //       backend/daemon/we_render/scene_renderer.cpp keptCanvasBytes(): `2 *` made `1 *` -> "FAIL: a kept
+    //       target's two pictures are counted as its memory".
     const std::uint64_t kept = scene->renderer->keptCanvasBytes();
     check(kept == 2 * 40 * 20 * 4, "a kept target's two pictures are counted as its memory");
     if (kept != 2 * 40 * 20 * 4) std::fprintf(stderr, "  kept %llu bytes\n", (unsigned long long)kept);
@@ -3788,18 +3824,16 @@ void keptCanvas()
     check(back.bgra == t2.bgra, "a setting changed and changed back on a paused scene draws no step");
 }
 
-// Red: slot 0's width over 1023, green its height from g_TexelSize, blue one less the picture's blue
-// times g_TextureReductionScale.
+// Red: slot 0's width over 1023, green its height, blue one less the picture's blue times
+// g_TextureReductionScale.
 constexpr const char* kMeasureWide = R"(
 uniform sampler2D g_Texture0;
 uniform vec4 g_Texture0Resolution;
-uniform vec2 g_TexelSize;
 uniform float g_TextureReductionScale;
 varying vec2 v_TexCoord;
 void main() {
     vec4 c = texSample2D(g_Texture0, v_TexCoord);
-    gl_FragColor = vec4(g_Texture0Resolution.x / 1023.0, 1.0 / (g_TexelSize.y * 1023.0),
-                        (1.0 - c.b) * g_TextureReductionScale, 1.0);
+    gl_FragColor = vec4(g_Texture0Resolution.xy / 1023.0, (1.0 - c.b) * g_TextureReductionScale, 1.0);
 }
 )";
 
@@ -3818,10 +3852,9 @@ std::string bigLayer(const std::string& effects)
 // prepare() alone never shrinking them; prepare() for a Free-mode zoom that makes it cover more grows
 // them before any keep(), four steps (a quarter of a doubling) past it, and keep() alone never grows
 // them; keeping Cover again shrinks them only when they were made for more than twice what it asks; a
-// view with the scene wholly off its target asks nothing. The effect's shader is told
-// the layer's own size all the same, through g_Texture0Resolution and g_TexelSize, with
-// g_TextureReductionScale 1, and the picture is laid where it was, also after the kept view's sets
-// were rewritten for remade canvases.
+// view with the scene wholly off its target asks nothing. The effect's shader is told the layer's own
+// size all the same, through g_Texture0Resolution, with g_TextureReductionScale 1, and the picture is
+// laid where it was, also after the kept view's sets were rewritten for remade canvases.
 // WHY-THIS-SHAPE: the shader writes the sizes it is given into the pixel, so a size reported as the
 //       smaller canvas's (160, 80) reads 40 and 20 rather than 160 and 80, and a reduction scale of 0
 //       (no default in the shader) blanks the blue; canvasBytes() is read between the steps, as the
@@ -3829,7 +3862,8 @@ std::string bigLayer(const std::string& effects)
 //       a zoom of 2 asks step 32 and is made for 36, which a zoom of 2.35 (step 35.7, rounded up to 36)
 //       fits and Cover's 16 is past a doubling under; a zoom of 1.65 (27.6, so 28) is made for 32,
 //       exactly a doubling over Cover, the edge the shrink must not cross; a zoom of 4 is past it.
-// CONTROL (control_batch.sh, we_render --phase canvasFootprint, T37a; each restored green), in
+// CONTROL (control_batch.sh, we_render --phase canvasFootprint, T37a, re-run T40b, those of "told the
+//       layer's own size" T40c; each restored green), in
 //       backend/daemon/we_render/scene_renderer.cpp: canvasExtent() ignoring the scale -> "FAIL: a
 //       layer covering a quarter ..."; prepare() fitting (shrinking) instead of growCanvases() -> "FAIL:
 //       prepare() leaves canvases made for more ..."; prepare()'s growth skipped -> "FAIL: prepare() for
@@ -3838,8 +3872,8 @@ std::string bigLayer(const std::string& effects)
 //       least -> "FAIL: a view with the scene wholly off ..."; shrink past two doublings -> "FAIL: Cover
 //       shown after a zoom of 2 ..."; `>=` a doubling -> "FAIL: ... zoom of 1.65 ..."; shrinks of more
 //       than two doublings skipped -> "FAIL: ... zoom of 4 ..."; g_TextureReductionScale 0, or the
-//       canvas slot's resolution() giving the made size -> "FAIL: ... told the layer's own size";
-//       remakeCanvases() not calling writeSets() -> "FAIL: the effect draws the same after ...".
+//       canvas slot's resolution() giving the made size or the screen's -> "FAIL: ... told the layer's own size";
+//       remake() not calling writeSets() -> "FAIL: the effect draws the same after ...".
 void canvasFootprint()
 {
     const Files files = effectFiles("measurewide", R"({"material": "materials/effects/measurewide.json"})", "",
@@ -3910,18 +3944,90 @@ void canvasFootprint()
     checkPixel(scene->again(), 60, 30, {160, 80, 255, 255}, "the effect draws the same after its canvases are made again");
 }
 
+// The width and height g_TexelSize is one texel of, over 1023, as red and green; slot 0's blue.
+constexpr const char* kTexelFirst = R"(
+uniform sampler2D g_Texture0;
+uniform vec2 g_TexelSize;
+varying vec2 v_TexCoord;
+void main() { gl_FragColor = vec4(1.0 / (g_TexelSize * 1023.0), texSample2D(g_Texture0, v_TexCoord).b, 1.0); }
+)";
+
+// The same in its right half, and slot 0's colour -- what the pass before was told -- in its left.
+constexpr const char* kTexelSecond = R"(
+uniform sampler2D g_Texture0;
+uniform vec2 g_TexelSize;
+varying vec2 v_TexCoord;
+void main() {
+    vec4 before = texSample2D(g_Texture0, v_TexCoord);
+    vec2 told = 1.0 / (g_TexelSize * 1023.0);
+    gl_FragColor = vec4(mix(before.rg, told, step(0.5, v_TexCoord.x)), before.b, 1.0);
+}
+)";
+
+// Beside the other glow fixtures below.
+Files texelGlowAssets();
+std::string glowScene(const std::string& general);
+
+// GOAL (P4.331): g_TexelSize is one texel of the screen the scene is drawn on in every pass, whatever slot 0
+//       holds and whatever the pass draws into: an effect's pass over its layer's picture, one over a smaller
+//       target, a layer's own pass over a texture, a glow pass over the frame and one over a glow picture;
+//       where the scene covers part of the screen, of that part.
+// WHY-THIS-SHAPE: on the 200 x 100 target the other phases share, the screen has the layer's own 2:1 shape;
+//       here it is 300 x 100 against a layer of 640 x 320 (covering 240 x 120), a target of 160 x 80 and a
+//       texture of 2 x 2, so each of those sizes, and any of square texels, reads as another colour. Blue is
+//       slot 0's, so a pass that read something else than it names shows too. Zoomed out to 0.4, not a half:
+//       there the part covered, 150 x 75, reads within the tolerance of the 160 x 80 target.
+// CONTROL: control_batch.sh, we_render --phase screenTexel, backend/daemon/we_render/scene_renderer.cpp
+//       fillUniforms(), Role::TexelSize (T40c, NVIDIA with validation, each restored green), the FAIL line its
+//       check's own text: slot 0's resolution() -> every line of the layers, none of the glow's; the whole
+//       target's size -> the three where the scene covers part; the width for both -> all eight; the layer's
+//       shape for a canvas -> "... reading the layer's picture" and "... a smaller target"; four texels where a
+//       glow pass reads the frame, then where it reads a glow picture -> that line alone. effectsDrawn()
+//       answering 0 -> "the effect reading g_TexelSize builds".
+void screenTexel()
+{
+    Files files = effectFiles("texel", R"({"material": "materials/effects/texelfirst.json", "target": "small"},
+                                          {"material": "materials/effects/texelsecond.json", "bind": [{"name": "small", "index": 0}]})",
+                              R"({"name": "small", "scale": 4})", {{"texelfirst", kTexelFirst}, {"texelsecond", kTexelSecond}});
+    addLayerKind(files, "texellayer", R"("shader": "effects/texelfirst", "blending": "normal", "textures": ["quadrants"])");
+    {
+        auto scene = live(sceneJson(bigLayer(R"({"file": "effects/texel/effect.json"})") +
+                                    R"(, {"id": 2, "image": "models/texellayer.json", "origin": "50 25 0", "size": "10 10"})"),
+                          files, {}, kComposeAssets, std::nullopt, 300, 100);
+        if (!scene) return;
+        checkCount(int(scene->renderer->effectsDrawn()), 1, "the effect reading g_TexelSize builds");
+        // 300 and 100 over 1023, as bytes. Three pixels a unit: the layer lies on x 30..270, its own pass's on 135..165.
+        const Frame whole = scene->at(0);
+        checkPixel(whole, 60, 30, {75, 25, 0, 255}, "g_TexelSize is one screen texel in a pass reading the layer's picture");
+        checkPixel(whole, 240, 70, {75, 25, 255, 255}, "g_TexelSize is one screen texel in a pass reading a smaller target");
+        checkPixel(whole, 158, 58, {75, 25, 255, 255}, "g_TexelSize is one screen texel in a layer's own pass, reading a texture");
+        // The scene then covers 120 x 60.
+        scene->renderer->place(Placement{PositionMode::Free, 0.4, 0, 0});
+        const Frame part = scene->again();
+        checkPixel(part, 115, 38, {30, 15, 0, 255}, "where the scene covers part of the screen, g_TexelSize is one texel of that part");
+        checkPixel(part, 185, 62, {30, 15, 255, 255}, "... in a pass reading a smaller target too");
+        checkPixel(part, 153, 53, {30, 15, 255, 255}, "... in a layer's own pass too");
+    }
+    addLayerKind(files, "greylayer", R"("shader": "plain", "blending": "translucent", "textures": ["grey"])");
+    auto glow = live(glowScene(R"(, "bloom": true)"), files, {}, joined({kComposeAssets, texelGlowAssets()}), std::nullopt, 300, 100);
+    if (!glow) return;
+    // Blue is the frame's: the grey layer's on the left, the clear colour's on the right.
+    const Frame glowing = glow->at(0);
+    checkPixel(glowing, 60, 50, {75, 25, 128, 255}, "g_TexelSize is one screen texel in a glow pass reading the frame");
+    checkPixel(glowing, 240, 50, {75, 25, 77, 255}, "g_TexelSize is one screen texel in a glow pass reading a glow picture");
+}
+
 // GOAL: a target an effect keeps stays at its layer's own size while the other canvases are made
 // smaller and larger, and its picture carries on through both: each new scene time still adds one
 // fifth of alpha.
 // WHY-THIS-SHAPE: a kept target made anew starts transparent, so the step after the change would read
 //       51 rather than 102 or 153; the other canvases' block is read to show a remake happened.
-// CONTROL (control_batch.sh, we_render --phase keptCanvasResize, T37a; each restored green), in
+// CONTROL (control_batch.sh, we_render --phase keptCanvasResize, T40b; each restored green), in
 //       backend/daemon/we_render/scene_renderer.cpp: canvasExtent() ignoring the scale -> "FAIL: the
 //       canvases not kept are made smaller, then larger"; kept canvases sized like the others
-//       (canvasExtent()'s kept branch and remakeCanvases()'s kept skip removed) -> "FAIL: a kept
-//       target's picture carries on ..."; construction counting one picture per kept canvas into
-//       m_keptCanvasBytes -> "FAIL: the kept target stays at its layer's own size". No resize can move
-//       that figure: it is fixed at construction, so the line guards the count, not a resize.
+//       (canvasExtent()'s and sizeShared()'s kept tests removed) -> "FAIL: a kept target's picture
+//       carries on ..." and "FAIL: the kept target stays at its layer's own size"; keptCanvasBytes()
+//       counting one picture for each -> the latter.
 void keptCanvasResize()
 {
     auto scene = live(sceneJson(bigLayer(R"({"file": "effects/trail/effect.json"})")), trailFiles(), {}, kComposeAssets);
@@ -4019,11 +4125,11 @@ void deferredFree()
     std::printf("we_render_test: deferredFree: %d of %d growths remade the canvases, %d with a frame still pending\n",
                 remade, rounds, heldBeforeKeep);
     check(remade == rounds, "each prepare() for a zoom of 4 after keeping a zoom of 1 makes the canvases again");
-    // CONTROL (control_batch.sh, we_render --phase deferredFree, T37a, restored green):
-    //       backend/daemon/we_render/scene_renderer.cpp keep(): both dropRetired() calls removed, and
-    //       freeRetired() freeing nothing -> "FAIL: keep() returns with no old canvas block held".
-    //       keep()'s dropRetired() calls removed alone were NOT red: on NVIDIA the frames had finished,
-    //       so remakeCanvases()'s own freeRetired() freed the blocks before keep() returned.
+    // CONTROL (control_batch.sh, we_render --phase deferredFree, T40b, restored green):
+    //       backend/daemon/we_render/scene_renderer.cpp freeRetired(), which dropRetired() ends with, freeing
+    //       nothing -> "FAIL: keep() returns with no old canvas block held". keep()'s dropRetired() calls
+    //       removed alone were NOT red (T37a): on NVIDIA the frames had finished, so remake()'s own
+    //       freeRetired() freed the blocks before keep() returned.
     check(heldAfterKeep == 0, "keep() returns with no old canvas block held");
     // Not gated on heldBeforeKeep: a remake that frees at once never holds a block, so that count is
     // itself what the break below zeroes.
@@ -4031,8 +4137,8 @@ void deferredFree()
         std::printf("we_render_test: deferredFree: no growth found a frame still pending; keep()'s shrinks may still remake under one\n");
     }
     if (g->device.validationLayerActive()) {
-        // CONTROL (control_batch.sh, we_render --phase deferredFree, T37a, restored green):
-        //       backend/daemon/we_render/scene_renderer.cpp remakeCanvases(): pending frames no longer
+        // CONTROL (control_batch.sh, we_render --phase deferredFree, T40b, restored green):
+        //       backend/daemon/we_render/scene_renderer.cpp remake(): pending frames no longer
         //       recorded in Retired::readBy, so freeRetired() frees the old block at once
         //       -> "FAIL: canvases made again with a frame in flight free nothing it reads".
         check(g->device.validationCounter()->load() == before, "canvases made again with a frame in flight free nothing it reads");
@@ -4049,7 +4155,7 @@ void deferredFree()
 //       each way, under the floor of 64 / 320 = 0.2, so built off screen, built in view and moved into
 //       view all make 128 x 64 canvases and the move creates no image. On 200 x 100 it asks 0.25
 //       (160 x 80), past the floor, so the off-screen build is smaller and the move grows it.
-// CONTROL (control_batch.sh, --phase offScreenFirst, T38a; each restored green), in
+// CONTROL (control_batch.sh, --phase offScreenFirst, T38a, re-run T40b; each restored green), in
 //       backend/daemon/we_render/scene_renderer.cpp: the off-screen build's m_canvasScale set to
 //       kMostScale -> "FAIL: on a 64 x 24 screen ... alike" (off 1966080 against in 65536); set to the
 //       in-view scale -> "FAIL: a scene built wholly off its 200 x 100 screen ..." (163840); prepare()'s
@@ -4136,7 +4242,7 @@ std::optional<std::pair<Frame, std::uint64_t>> builtAt(const Files& files, doubl
 //       are printed. The end state is the need-11 build, not the start's: 11 is under a doubling over 0,
 //       so the drag ends on 129 x 64 canvases where it began on 128 x 64.
 // CONTROL: each check below names its break in backend/daemon/we_render/scene_renderer.cpp; all run
-//       through control_batch.sh, --phase zoomDrag, T38a, each restored green.
+//       through control_batch.sh, --phase zoomDrag, T38a, re-run T40b, each restored green.
 // COVERAGE-ASSERT: all 166 steps run and at least one remake seen, so a drag that stops early or
 //       never remakes cannot pass (a) and (b) on nothing. Red under prepare()'s growth removed ("0
 //       remakes up, 0 down").
@@ -4382,6 +4488,19 @@ void main() {
     return files;
 }
 
+// The glow's stand-in materials with screenTexel's two shaders as the first pass, over the frame, and the
+// last, over the glow's result; the two between copy.
+Files texelGlowAssets()
+{
+    Files files = glowAssets();
+    for (auto& [name, bytes] : files) {
+        if (name == "shaders/glowbright.frag") bytes = kTexelFirst;
+        if (name == "shaders/glowadd.frag") bytes = kTexelSecond;
+        if (name == kGlowMaterials.back()) bytes = R"({"passes": [{"shader": "glowadd", "textures": ["_rt_Bloom"]}]})";
+    }
+    return files;
+}
+
 bool listsKind(const std::vector<NotDrawn>& items, NotDrawn::Kind kind)
 {
     return std::ranges::contains(items, kind, &NotDrawn::kind);
@@ -4407,9 +4526,10 @@ bool listsKind(const std::vector<NotDrawn>& items, NotDrawn::Kind kind)
 //       bound to a setting follows it in the next frame"; record() running the glow's three picture
 //       passes whatever `shown`, only the combine kept to it -> "FAIL: a glow a setting turns off runs
 //       none of its four passes" alone (the pixel stayed grey); apply() calling vkCreateShaderModule ->
-//       "FAIL: changing the glow's settings makes no shader module"; glow() keeping Bloom once built ->
-//       "FAIL: a glow that builds is not listed as not drawn". Not controlled: "...makes no pipeline" (no
-//       break found that makes a pipeline from apply() without a device handle there).
+//       "FAIL: changing the glow's settings makes no shader module" alone (re-run T40c); apply() calling
+//       vkCreateGraphicsPipelines, for none -> "FAIL: changing the glow's settings makes no pipeline" (T40c;
+//       the validation layer objects to the empty call too); glow() keeping Bloom once built ->
+//       "FAIL: a glow that builds is not listed as not drawn".
 void sceneGlow()
 {
     Files extra;
@@ -4488,6 +4608,1174 @@ void sceneGlow()
     check(listsKind(listed, NotDrawn::Kind::Bloom) && listsKind(listed, NotDrawn::Kind::Hdr) &&
               !listsKind(listed, NotDrawn::Kind::HdrGlow) && partlySupported(listed) == "partly supported, not drawn yet: glow",
           "a glow that does not build stays listed, its HDR not made HDR glow");
+}
+
+// The machine's fonts replaced by `fonts`, until destroyed; by none at all where it is empty.
+struct OnlyFonts : wallpaperx::testing::SystemFonts {
+    explicit OnlyFonts(const std::vector<std::string>& fonts) : SystemFonts(scratchDir(), fonts)
+    {
+        if (!ready) harnessFailure("the test's fonts could not be made the system's");
+    }
+};
+
+// What text takes from fonts, and what it does with characters and fonts that are out of the ordinary.
+struct FontFixture {
+    std::optional<SceneFiles> files;
+    wallpaperx::we::TextFonts fonts;
+    std::size_t font = 0;
+
+    wallpaperx::we::TextLayout lay(std::string_view words, std::optional<double> width = {}, std::optional<double> rows = {}, bool ellipsis = false)
+    {
+        // An em of 10, each character of blockFont() 10 wide.
+        return fonts.lay(font, {.pointSize = 2.4, .maxWidth = width, .maxRows = rows, .ellipsis = ellipsis}, words);
+    }
+    // The glyphs drawn (blockFont()'s numbers), from left to right.
+    std::string glyphs(const wallpaperx::we::TextLayout& laid) const
+    {
+        std::string out;
+        for (const auto& glyph : laid.glyphs) out += std::to_string(glyph.id);
+        return out;
+    }
+};
+
+std::unique_ptr<FontFixture> fontFixture(const Files& fonts, const std::string& name)
+{
+    auto out = std::make_unique<FontFixture>();
+    out->files = sceneFiles(sceneJson(""), fonts);
+    if (!out->files) return nullptr;
+    const auto font = out->fonts.font(*out->files, name);
+    check(font.has_value(), ("a font of the package is opened: " + name).c_str());
+    if (!font) return nullptr;
+    out->font = *font;
+    return out;
+}
+
+// Nothing, reported as the harness's fault, where they cannot be counted.
+std::optional<int> openDescriptors()
+{
+    std::error_code ec;
+    int count = 0;
+    for (fs::directory_iterator it("/proc/self/fd", ec), end; !ec && it != end; it.increment(ec)) ++count;
+    if (ec) {
+        harnessFailure("/proc/self/fd could not be listed: " + ec.message());
+        return std::nullopt;
+    }
+    return count;
+}
+
+// As the install's does, it gives the layer's colour only with its VERSION switch: laying an effect's
+// canvas in, the same shader has no switch set.
+constexpr const char* kTextShader = R"(
+uniform sampler2D g_Texture0;
+uniform vec4 g_Color4;
+varying vec2 v_TexCoord;
+void main() {
+    vec4 c = texSample2D(g_Texture0, v_TexCoord);
+#ifdef VERSION
+    c *= g_Color4;
+#endif
+    gl_FragColor = c;
+}
+)";
+
+const Files kTextAssets = {{"shaders/genericimage2.vert", kVertex}, {"shaders/genericimage2.frag", kTextShader}};
+
+// GOAL: a text layer draws its words in its font, colour and place: a pixel a canvas unit at 300 to the
+//       inch, its alignment's edge on its origin; a colour, opacity or visibility setting changes it
+//       with no new picture, new words from the next prepare() on; a picture is drawn larger for a view
+//       zoomed in and smaller again when keep() finds it far too large. Words a script writes are
+//       never drawn and are listed.
+// WHY-THIS-SHAPE: a font made here whose "A" is a full square, so each expected pixel is worked out:
+//       point size 2.4 is an em of 10 units, 20 of this target's pixels. "No new picture" is counted in
+//       images, which a picture of words is: shader modules and pipelines are never made for one. That the
+//       first prepare() and new words do raise the count shows the zero between them is not a deaf counter.
+// CONTROL: control_batch.sh, we_render --phase textLayer, backend/daemon/we_render/scene_renderer.cpp unless
+//       named (T40a, each restored green), the FAIL line its check's own text. textLayer() taking a scripted
+//       text -> "the text layers no script writes are drawn", "a scripted text's placeholder ...";
+//       backend/daemon/we_compat/scene.cpp not listing it -> "only the text a script writes ..."; kTextPass
+//       without VERSION -> "... in its setting's colour"; styleAt() not reading horizontalalign -> "padding is
+//       kept clear"; backend/daemon/we_render/text_picture.cpp lay(): rows moved by the padding -> "an "A"
+//       fills its square ...", "a row ends ..."; its box too wide -> "an opaque background ends ...";
+//       boxShown() false -> "an opaque background fills ..."; eachSource() calling time() for a text -> "a
+//       still text is due no frame"; the text's alpha taken as 1 -> "an opacity setting ..."; drawn() not
+//       asking a text's node -> "a visibility setting ..."; refreshTexts() laying out and drawing every time
+//       -> "... makes no new picture of the words"; not comparing the words -> "new words make a picture ...",
+//       "a setting's new words ...", "an emptied text ..."; `need` left at what it had -> "words built without
+//       a target ...", "a view zoomed in ..."; keep() not asking it to shrink -> "the picture is made small
+//       again ...". Not seen red: the two lines counting shader modules and pipelines.
+void textLayer()
+{
+    const Files extra = {{"fonts/block.ttf", blockFont()}};
+    const auto opacity = [](double value) { return setting("opacity", Setting::Type::Slider, value); };
+    const auto show = [](bool value) { return setting("show", Setting::Type::Bool, value); };
+    const Setting settings[] = {setting("words", Setting::Type::TextInput, std::string("A")),
+                                setting("tint", Setting::Type::Color, Setting::Rgb{1, 0, 0}), show(true), opacity(1)};
+    auto scene = live(sceneJson(R"(
+        {"id": 1, "text": {"user": "words", "value": "BB"}, "font": "fonts/block.ttf", "pointsize": 2.4, "origin": "20 25 0",
+         "horizontalalign": "left", "verticalalign": "center", "padding": 3, "color": {"user": "tint", "value": "0 0 1"},
+         "alpha": {"user": "opacity", "value": 0.25}, "visible": {"user": "show", "value": false}},
+        {"id": 2, "text": {"script": "export function update() { return 'B'; }", "value": "A"}, "font": "fonts/block.ttf",
+         "pointsize": 2.4, "origin": "70 25 0"},
+        {"id": 3, "text": "A", "font": "fonts/block.ttf", "pointsize": 2.4, "origin": "90 45 0", "horizontalalign": "right",
+         "verticalalign": "top", "padding": "2 1", "color": "0 0 0", "opaquebackground": true, "backgroundcolor": "0 1 0"})"),
+                      extra, settings, kTextAssets);
+    if (!scene) return;
+    SceneRenderer& renderer = *scene->renderer;
+    checkCount(int(renderer.textsDrawn()), 2, "the text layers no script writes are drawn");
+    check(listsKind(renderer.notDrawn(), NotDrawn::Kind::ScriptedText) && !listsKind(renderer.notDrawn(), NotDrawn::Kind::Text),
+          "only the text a script writes is listed as not drawn");
+    const Frame first = scene->at(0);
+    checkPixel(first, 50, 50, kRed, "a text layer draws its setting's words in its setting's colour");
+    checkPixel(first, 42, 42, kRed, "an \"A\" fills its square from the origin's left and half its row above it");
+    checkPixel(first, 37, 50, kClear, "padding is kept clear, and does not move the words");
+    checkPixel(first, 63, 50, kClear, "a row ends where its last character does");
+    checkPixel(first, 140, 50, kClear, "a scripted text's placeholder is never shown");
+    checkPixel(first, 170, 20, kBlack, "a text layer aligned right and top ends and starts at its origin");
+    checkPixel(first, 182, 20, {0, 255, 0, 255}, "an opaque background fills the padding");
+    checkPixel(first, 187, 20, kClear, "an opaque background ends with the padding");
+    checkNotDue(renderer.nextChange(), "a still text is due no frame");
+
+    const int modules = g_shaderModuleCalls;
+    const int pipelines = g_pipelineCalls;
+    check(renderer.apply(std::array{setting("tint", Setting::Type::Color, Setting::Rgb{1, 1, 0})}), "apply() reports a text's colour changed");
+    checkPixel(scene->again(), 50, 50, kYellow, "a colour setting changes the text in the next frame");
+    // Built without a target, the words are first drawn for this one's size by its first prepare().
+    const int unsized = g_imagesCreated;
+    renderer.prepare(200, 100, CanvasShortfall::Throw);
+    const int images = g_imagesCreated;
+    checkCount(images - unsized, 2, "words built without a target are drawn for its size by its first prepare()");
+    const auto with = [&](auto... changed) {
+        renderer.apply(std::array{changed...});
+        renderer.prepare(200, 100, CanvasShortfall::Throw);
+        return scene->again();
+    };
+    checkPixel(with(opacity(0.5)), 50, 50, {140, 153, 38, 255}, "an opacity setting blends the text over what is behind it");
+    checkPixel(with(show(false)), 50, 50, kClear, "a visibility setting hides the text");
+    checkPixel(with(show(true), opacity(1)), 50, 50, kYellow, "a text hidden and shown again is drawn as before");
+    checkCount(g_imagesCreated - images, 0, "a colour, opacity or visibility setting makes no new picture of the words");
+    check(renderer.apply(std::array{setting("words", Setting::Type::TextInput, std::string("AA"))}), "apply() reports a text's words changed");
+    renderer.prepare(200, 100, CanvasShortfall::Throw);
+    check(g_imagesCreated > images, "new words make a picture that is counted");
+    checkPixel(scene->again(), 70, 50, kYellow, "a setting's new words are drawn from the next prepare() on");
+    check(renderer.apply(std::array{setting("words", Setting::Type::TextInput, std::string())}), "apply() reports a text emptied");
+    renderer.prepare(200, 100, CanvasShortfall::Throw);
+    checkPixel(scene->again(), 50, 50, kClear, "an emptied text draws nothing");
+    renderer.apply(std::array{setting("words", Setting::Type::TextInput, std::string("A"))});
+    renderer.prepare(200, 100, CanvasShortfall::Throw);
+    checkPixel(scene->again(), 50, 50, kYellow, "a text emptied and written again is drawn");
+    checkCount(g_shaderModuleCalls - modules, 0, "changing a text makes no shader module");
+    checkCount(g_pipelineCalls - pipelines, 0, "changing a text makes no pipeline");
+
+    const std::array fitted{renderer.viewFor(200, 100, Placement{})};
+    renderer.keep(fitted);
+    const std::uint64_t small = renderer.textBytes();
+    renderer.place(Placement{wallpaperx::PositionMode::Free, 4.0});
+    renderer.prepare(200, 100, CanvasShortfall::Throw);
+    check(renderer.textBytes() > 8 * small, "a view zoomed in gets a larger picture of the words");
+    renderer.place(Placement{});
+    renderer.keep(fitted);
+    check(renderer.textBytes() < 2 * small, "the picture is made small again once no view asks for the larger");
+    checkPixel(scene->again(), 50, 50, kYellow, "the words are drawn after their picture is made small again");
+    scene.reset();
+
+    // GOAL: a text whose font is nowhere is drawn in one of the system's, and listed with both names; with
+    //       no system font it is not drawn, and listed with why.
+    // WHY-THIS-SHAPE: the system's fonts are the test's own, so each outcome is asked for by itself. With the
+    //       machine's, either had to pass, and losing the stand-in looked like a machine without fonts.
+    // CONTROL: control_batch.sh, we_render --phase textLayer (T40a, each restored green):
+    //       backend/daemon/we_render/text_picture.cpp font() not asking systemNamed() -> "FAIL: a text whose font
+    //       is nowhere is drawn in one of the system's" and "... is named with what stands in for it: text 1
+    //       NoSuchFontAnywhere is not found ..."; backend/daemon/we_render/scene_renderer.cpp notDrawn() not
+    //       listing standIn() -> "FAIL: a font that is nowhere is named ..."; textLayer() not listing a font that
+    //       failed -> "FAIL: a text no font can draw is listed with why". Its pixel line was not seen red.
+    const std::string nowhere = sceneJson(R"({"id": 1, "text": "A", "font": "fonts/NoSuchFontAnywhere.ttf", "pointsize": 2.4, "origin": "50 25 0", "color": "1 0 0"})");
+    {
+        const OnlyFonts system({blockFont()});
+        if (!system.ready) return;
+        auto missing = live(nowhere, {}, {}, kTextAssets);
+        if (!missing) return;
+        checkPixel(missing->at(0), 100, 50, kRed, "a text whose font is nowhere is drawn in one of the system's");
+        const std::string list = listText(missing->renderer->notDrawn());
+        check(list.starts_with("font 1 NoSuchFontAnywhere in ") && std::ranges::count(list, '\n') == 1,
+              ("a font that is nowhere is named with what stands in for it: " + list).c_str());
+    }
+    const OnlyFonts none({});
+    if (!none.ready) return;
+    auto missing = live(nowhere, {}, {}, kTextAssets);
+    if (!missing) return;
+    checkPixel(missing->at(0), 100, 50, kClear, "a text no font can draw leaves its place clear");
+    const std::string list = listText(missing->renderer->notDrawn());
+    check(list == "text 1 NoSuchFontAnywhere is not found, and the system has no font to stand in for it\n",
+          ("a text no font can draw is listed with why: " + list).c_str());
+}
+
+// GOAL (P4.323): a text layer's font and alignment follow the settings they are bound to from the next prepare() on;
+//       a value that is no edge, or no name a font could have, leaves the one written; a font the setting
+//       names that is nowhere is stood in for and named, and no longer once the setting names another.
+// WHY-THIS-SHAPE: the second font is twice as wide a character, so "AA" in it is clear where the first
+//       font's second square was: an em of 10 units is 20 of this target's pixels. The system's one font is the
+//       test's, so a note that is lost cannot read as a machine with no font to stand in.
+// CONTROL: control_batch.sh, we_render --phase textFollowsSettings, backend/daemon/we_render/scene_renderer.cpp
+//       (T40b, each restored green), the FAIL line its check's own text: fontOf() always giving the font it had ->
+//       "a font setting changes ...", "the words are laid out again ...", "a font a setting names that is
+//       nowhere ..."; fontNameAt() taking any name -> "a setting that can be no font's name ..."; styleAt() not
+//       reading the horizontal, then the vertical edge's setting -> "an alignment setting ...", "a vertical
+//       alignment setting ..."; an edge that does not read taken as the centre -> "a setting that names no
+//       edge ..."; fontOf() keeping a font once it stands in -> "a font the scene has is not listed ...".
+void textFollowsSettings()
+{
+    // Twice as wide a character as the scene's, so that one standing in wrongly shows.
+    const OnlyFonts system({blockFont({.advance = 2000})});
+    if (!system.ready) return;
+    const auto text = [](const char* name, std::string value) { return setting(name, Setting::Type::TextInput, std::move(value)); };
+    const Setting settings[] = {text("face", "fonts/block.ttf"), text("side", "left"), text("end", "center")};
+    auto scene = live(sceneJson(R"({"id": 1, "text": "AA", "font": {"user": "face", "value": "fonts/block.ttf"}, "pointsize": 2.4, "origin": "50 25 0",
+                                    "color": "1 0 0", "horizontalalign": {"user": "side", "value": "left"}, "verticalalign": {"user": "end", "value": "center"}})"),
+                      {{"fonts/block.ttf", blockFont()}, {"fonts/apart.ttf", blockFont({.advance = 2000})}}, settings, kTextAssets);
+    if (!scene) return;
+    SceneRenderer& renderer = *scene->renderer;
+    const auto with = [&](const Setting& one) {
+        renderer.apply(std::array{one});
+        renderer.prepare(200, 100, CanvasShortfall::Throw);
+        return scene->again();
+    };
+    const Frame first = scene->at(0);
+    checkPixel(first, 130, 50, kRed, "a text bound to a font setting starts in the font it names");
+    checkPixel(first, 90, 50, kClear, "a text aligned left starts at its origin");
+    const Frame apart = with(text("face", "fonts/apart.ttf"));
+    checkPixel(apart, 130, 50, kClear, "a font setting changes the text's font");
+    checkPixel(apart, 150, 50, kRed, "the words are laid out again in the font a setting names");
+    checkPixel(with(text("face", std::string(5000, 'x'))), 130, 50, kRed, "a setting that can be no font's name leaves the font written");
+    checkPixel(with(text("side", "right")), 70, 50, kRed, "an alignment setting moves the text");
+    checkPixel(with(text("side", "sideways")), 130, 50, kRed, "a setting that names no edge leaves the one written");
+    const Frame under = with(text("end", "top"));
+    checkPixel(under, 110, 60, kRed, "a vertical alignment setting moves the text");
+    checkPixel(under, 110, 45, kClear, "a text aligned at its top lies under its origin");
+    const std::string before = listText(renderer.notDrawn());
+    with(text("face", "fonts/NoSuchFontAnywhere.ttf"));
+    const std::string missing = listText(renderer.notDrawn());
+    with(text("face", "fonts/block.ttf"));
+    check(before.empty() && listText(renderer.notDrawn()).empty(), "a font the scene has is not listed as stood in for");
+    check(missing.starts_with("font 1 NoSuchFontAnywhere in ") && std::ranges::count(missing, '\n') == 1,
+          ("a font a setting names that is nowhere is named with what stands in: " + missing).c_str());
+    scene.reset();
+
+    // GOAL: a text's padding and its limits follow the settings they are bound to from the next prepare() on.
+    // WHY-THIS-SHAPE: its top left corner on the middle of the canvas, so words that wrap go down the middle and
+    //       padding shows as a band of background left of it; a square is 20 pixels.
+    // CONTROL: control_batch.sh, we_render --phase textFollowsSettings, backend/daemon/we_render/scene_renderer.cpp
+    //       styleAt() (T40b, each restored green) taking the value written for: maxwidth -> "a width limit setting
+    //       ..."; maxrows -> "a row limit setting ..."; padding -> "a padding setting widens ..."; both limits read
+    //       with their switch off -> "a limit a setting turns off ...".
+    const auto number = [](const char* name, double value) { return setting(name, Setting::Type::Slider, value); };
+    const Setting limits[] = {number("width", 100), number("rows", 5), number("pad", 0), setting("limited", Setting::Type::Bool, true)};
+    auto limited = live(sceneJson(R"({"id": 1, "text": "AAA", "font": "fonts/block.ttf", "pointsize": 2.4, "origin": "50 25 0", "color": "1 0 0",
+                                      "horizontalalign": "left", "verticalalign": "top", "opaquebackground": true, "backgroundcolor": "0 1 0",
+                                      "limitwidth": {"user": "limited", "value": true}, "maxwidth": {"user": "width", "value": 100},
+                                      "limitrows": {"user": "limited", "value": true}, "maxrows": {"user": "rows", "value": 5},
+                                      "padding": {"user": "pad", "value": 0}})"),
+                        {{"fonts/block.ttf", blockFont()}}, limits, kTextAssets);
+    if (!limited) return;
+    const auto after = [&](const Setting& one) {
+        limited->renderer->apply(std::array{one});
+        limited->renderer->prepare(200, 100, CanvasShortfall::Throw);
+        return limited->again();
+    };
+    const Frame wide = limited->at(0);
+    checkPixel(wide, 150, 60, kRed, "a text in a wide limit stays on one row");
+    checkPixel(wide, 96, 60, kClear, "a text with no padding starts at its edge");
+    const Frame narrow = after(number("width", 15));
+    checkPixel(narrow, 110, 80, kRed, "a width limit setting wraps the words");
+    checkPixel(narrow, 150, 60, kClear, "a width limit setting narrows the text");
+    checkPixel(after(number("rows", 1)), 110, 80, kClear, "a row limit setting leaves rows out");
+    const Frame padded = after(number("pad", 4));
+    checkPixel(padded, 96, 60, kGreen, "a padding setting widens the background");
+    checkPixel(padded, 110, 60, kRed, "a padding setting moves no word");
+    checkPixel(after(setting("limited", Setting::Type::Bool, false)), 150, 60, kRed, "a limit a setting turns off holds nothing back");
+}
+
+// GOAL: the system fonts listed for characters a scene's font lacks are those of the words as last laid
+//       out: new words add theirs with the prepare() that draws them, and words it has take them out again.
+// WHY-THIS-SHAPE: the one system font is made here and has no name of its own, so the list is compared with
+//       what a renderer built with the same words says; that one must name a font, or two empty lists, as
+//       with notDrawn() naming none at all, would agree.
+// CONTROL: control_batch.sh, we_render --phase textSubstitutes (T40a, each restored green):
+//       backend/daemon/we_render/scene_renderer.cpp notDrawn() dropping the families -> "FAIL: characters the
+//       scene's font lacks list the system font ..."; refreshTexts() not comparing the words -> "FAIL: new
+//       words list the fonts ..."; backend/daemon/we_render/text_picture.cpp substitutes() giving every font
+//       open -> "FAIL: words the scene's font holds again list no other font".
+void textSubstitutes()
+{
+    const OnlyFonts system({blockFont({.characters = {{'Z', 2}, {'z', 2}}})});
+    if (!system.ready) return;
+    const Files extra = {{"fonts/block.ttf", blockFont()}};
+    const std::string scene = sceneJson(R"({"id": 1, "text": {"user": "words", "value": "A"}, "font": "fonts/block.ttf", "origin": "50 25 0"})");
+    const auto words = [](const char* text) { return setting("words", Setting::Type::TextInput, std::string(text)); };
+    auto built = live(scene, extra, std::array{words("Zz")}, kTextAssets);
+    if (!built) return;
+    const std::string fresh = listText(built->renderer->notDrawn());
+    built.reset();
+    auto changed = live(scene, extra, std::array{words("A")}, kTextAssets);
+    if (!changed) return;
+    const auto with = [&](const char* text) {
+        changed->renderer->apply(std::array{words(text)});
+        changed->renderer->prepare(200, 100, CanvasShortfall::Throw);
+        return listText(changed->renderer->notDrawn());
+    };
+    const std::string before = listText(changed->renderer->notDrawn());
+    const std::string after = with("Zz");
+    const std::string back = with("AB");
+    check(fresh.starts_with("font - some characters in ") && std::ranges::count(fresh, '\n') == 1,
+          ("characters the scene's font lacks list the system font they come from, once: " + fresh).c_str());
+    check(before.empty(), "words the scene's font holds list no other font");
+    check(after == fresh, "new words list the fonts a scene built with them lists");
+    check(back.empty(), "words the scene's font holds again list no other font");
+}
+
+// GOAL: an opaque background shows whatever the words: for blank ones, for none once a setting empties
+//       them, and under an effect; one a setting turns off leaves the words as they are without it, under
+//       an effect too. Turning one on or off makes no new picture of the words, and without words there
+//       is none.
+// WHY-THIS-SHAPE: three layers of one size side by side, blank, with words and under an effect, so that the
+//       same setting is read off each in one frame. textLayer shows the image count sees a text's picture.
+// CONTROL: control_batch.sh, we_render --phase textBackground, backend/daemon/we_render/scene_renderer.cpp (T40a,
+//       each restored green), the FAIL line its check's own text: drawn() drawing no layer without words ->
+//       "blank words leave the background ...", "words a setting empties ..."; the box drawn second -> "words
+//       are drawn over their background"; showNodes() turning effects off without words -> "a background with
+//       no words keeps its effects"; boxShown() not reading the setting -> "a background turned off is gone",
+//       "blank words with their background turned off ..."; boxShown() false -> "a background turned on again
+//       shows"; drawn() wanting the box for the words too -> "words without their background ..."; the box's
+//       alpha not 0 when off -> "an effect's canvas is clear ..."; refreshTexts() drawing every time ->
+//       "turning a background on draws no words again"; makeText() drawing an empty layout -> "backgrounds
+//       with no words take no picture"; the effect's draw left out -> its three lines on words and background.
+void textBackground()
+{
+    const Files effect = effectFiles("invert", R"({"material": "materials/effects/invert.json"})", "", {{"invert", kInvert}});
+    const Setting settings[] = {setting("words", Setting::Type::TextInput, std::string("A")), setting("box", Setting::Type::Bool, true)};
+    const auto layer = [](int id, const char* text, const char* origin, const std::string& more) {
+        return std::format(R"({{"id": {}, "text": {}, "font": "fonts/block.ttf", "pointsize": 2.4, "origin": "{}", "padding": 5, "color": "1 0 0",
+                              "opaquebackground": {{"user": "box", "value": false}}, "backgroundcolor": "0 1 0"{}}})",
+                           id, text, origin, more);
+    };
+    const std::string inverted = R"(, "effects": [{"file": "effects/invert/effect.json"}])";
+    auto scene = live(sceneJson(layer(1, R"("  ")", "20 25 0", "") + "," + layer(2, R"({"user": "words", "value": ""})", "50 25 0", "") + "," +
+                                layer(3, R"({"user": "words", "value": ""})", "80 25 0", inverted)),
+                      joined({{{"fonts/block.ttf", blockFont()}}, effect}), settings, kTextAssets);
+    if (!scene) return;
+    SceneRenderer& renderer = *scene->renderer;
+    const Rgba magenta{255, 0, 255, 255};
+    const Frame with = scene->at(0);
+    checkPixel(with, 40, 50, kGreen, "blank words leave the background behind them");
+    checkPixel(with, 100, 50, kRed, "words are drawn over their background");
+    checkPixel(with, 86, 50, kGreen, "a background reaches past its words");
+    checkPixel(with, 160, 50, {0, 255, 255, 255}, "an effect runs over words and their background: the words");
+    checkPixel(with, 146, 50, magenta, "an effect runs over words and their background: the background");
+    renderer.apply(std::array{setting("words", Setting::Type::TextInput, std::string())});
+    renderer.prepare(200, 100, CanvasShortfall::Throw);
+    const Frame emptied = scene->again();
+    checkPixel(emptied, 100, 50, kGreen, "words a setting empties leave their background");
+    checkPixel(emptied, 160, 50, magenta, "a background with no words keeps its effects");
+    check(renderer.textBytes() == 0, "backgrounds with no words take no picture");
+    renderer.apply(std::array{setting("words", Setting::Type::TextInput, std::string("A")), setting("box", Setting::Type::Bool, false)});
+    renderer.prepare(200, 100, CanvasShortfall::Throw);
+    const Frame without = scene->again();
+    checkPixel(without, 40, 50, kClear, "blank words with their background turned off draw nothing");
+    checkPixel(without, 86, 50, kClear, "a background turned off is gone");
+    checkPixel(without, 100, 50, kRed, "words without their background are drawn as before");
+    checkPixel(without, 160, 50, {0, 255, 255, 255}, "an effect runs over words whose background is turned off");
+    checkPixel(without, 146, 50, kClear, "an effect's canvas is clear where a background was turned off");
+    const int images = g_imagesCreated;
+    renderer.apply(std::array{setting("box", Setting::Type::Bool, true)});
+    renderer.prepare(200, 100, CanvasShortfall::Throw);
+    checkPixel(scene->again(), 86, 50, kGreen, "a background turned on again shows");
+    checkCount(g_imagesCreated - images, 0, "turning a background on draws no words again");
+}
+
+// GOAL (P4.324): a canvas an effect keeps on a text layer stands while the view changes size and is made anew, its
+//       picture starting again, when the words change size.
+// WHY-THIS-SHAPE: the trail reads its accumulated alpha as grey: 51, 102, 153 while it stands, 51 after it
+//       starts again. An em of 80 units with a clear unit around makes "A" 82 x 82, "AAA" 242 x 82, shown at an
+//       eighth: small enough on this target that its other canvases are made smaller than that and grow with
+//       the zoom, as a kept one must not. Smaller words would meet the least canvas side at every zoom.
+// CONTROL: control_batch.sh, we_render --phase textKeptCanvas, backend/daemon/we_render/scene_renderer.cpp (T40b,
+//       each restored green): kept canvases sized as the others are -> "FAIL: a text's kept canvas is its words'
+//       size ..."; remake() making every kept canvas again -> "FAIL: a text's kept canvas carries on ...";
+//       textCanvasSizes() leaving kept canvases as they are -> "FAIL: a text's kept canvas follows ..." and "...
+//       starts again ..."; the draws given the rectangle "A" had -> "FAIL: a text's kept canvas covers ...".
+void textKeptCanvas()
+{
+    const Setting settings[] = {setting("words", Setting::Type::TextInput, std::string("A"))};
+    auto scene = live(sceneJson(R"({"id": 1, "text": {"user": "words", "value": ""}, "font": "fonts/block.ttf", "pointsize": 19.2,
+                                    "origin": "50 25 0", "scale": "0.125 0.125 1", "effects": [{"file": "effects/trail/effect.json"}]})"),
+                      joined({{{"fonts/block.ttf", blockFont()}}, trailFiles()}), settings, kTextAssets,
+                      SceneRenderer::FirstTarget{200, 100, Placement{}, {{200, 100}}});
+    if (!scene) return;
+    SceneRenderer& renderer = *scene->renderer;
+    const auto grey = [](const Frame& f) { return int(f.at(100, 50).r); };
+    const std::uint64_t one = renderer.keptCanvasBytes();
+    const std::uint64_t small = renderer.canvasBytes();
+    const int first = grey(scene->at(0));
+    const int second = grey(scene->at(1));
+    renderer.place(Placement{PositionMode::Free, 4.0, 0, 0});
+    renderer.prepare(200, 100, CanvasShortfall::Throw);
+    const int third = grey(scene->at(2));
+    const std::uint64_t zoomed = renderer.keptCanvasBytes();
+    const std::uint64_t others = renderer.canvasBytes();
+    renderer.place(Placement{});
+    renderer.apply(std::array{setting("words", Setting::Type::TextInput, std::string("AAA"))});
+    renderer.prepare(200, 100, CanvasShortfall::Throw);
+    const std::uint64_t three = renderer.keptCanvasBytes();
+    const Frame longer = scene->at(3);
+    const int fifth = grey(scene->at(4));
+    std::printf("we_render_test: textKeptCanvas: kept %llu, zoomed %llu, longer %llu bytes; grey %d %d %d, longer %d %d\n",
+                (unsigned long long)one, (unsigned long long)zoomed, (unsigned long long)three, first, second, third, grey(longer), fifth);
+    check(others > small, "a text's other canvases grow with the view");
+    check(one == 2 * 82 * 82 * 4 && zoomed == one, "a text's kept canvas is its words' size, whatever the view");
+    check(std::abs(first - 51) <= 3 && std::abs(second - 102) <= 3 && std::abs(third - 153) <= 3, "a text's kept canvas carries on while the view changes");
+    check(three == 2 * 242 * 82 * 4, "a text's kept canvas follows its words' size");
+    check(std::abs(grey(longer) - 51) <= 3 && std::abs(fifth - 102) <= 3, "a text's kept canvas starts again with longer words");
+    checkPixel(longer, 125, 50, {51, 51, 51, 255}, "a text's kept canvas covers its longer words");
+}
+
+// An image layer under an effect whose canvases take 372 MiB of the 384 at its own 6980 x 6980 units, shown
+// a hundredth as large, then `objects`.
+std::string crowdedScene(const std::string& objects)
+{
+    return sceneJson(R"({"id": 1, "image": "models/quadrants.json", "origin": "50 25 0", "size": "6980 6980", "scale": "0.01 0.01 1",
+                         "effects": [{"file": "effects/invert/effect.json"}]})" + objects);
+}
+
+// The scene's frame submitted and not waited for, as the daemon draws one.
+void drawUnwaited(Live& scene)
+{
+    gpu()->targets.render(*scene.renderer, *scene.target);
+    gpu()->targets.reclaim(*scene.target);
+}
+
+// GOAL (P4.325): a text picture drawn small for want of room in the budget is drawn larger once there is room, and
+//       is not drawn again at every prepare() until then.
+// WHY-THIS-SHAPE: without a first target the canvases are made at 372 MiB, leaving 12 for three texts that
+//       ask 8 each at a zoom of 4; keep() then makes the canvases small. Images created tell a redraw.
+// CONTROL: control_batch.sh, we_render --phase textRoom, backend/daemon/we_render/scene_renderer.cpp (T40b, each
+//       restored green), the FAIL line its check's own text: refreshTexts() drawing a text that fell short again
+//       each time -> "a text short of room is not drawn again ..."; keep() not refreshing the texts -> "... is
+//       drawn larger once there is room"; textLayer() setting aside what the first target asks -> "text is
+//       budgeted at the size the largest screen asks"; refreshTexts() sizing every layer's canvases for the room
+//       -> "words that outgrow the room leave other layers' ..."; the effect's draw left out -> "words on
+//       canvases made small ...".
+void textRoom()
+{
+    const Files files = joined({effectFiles("invert", R"({"material": "materials/effects/invert.json"})", "", {{"invert", kInvert}}),
+                                {{"fonts/block.ttf", blockFont()}}});
+    const auto big = [](int id) { return std::format(R"(, {{"id": {}, "text": "AA", "font": "fonts/block.ttf", "pointsize": 60, "origin": "50 25 0"}})", id); };
+    {
+        auto scene = live(crowdedScene(big(2) + big(3) + big(4)), files, {}, kTextAssets);
+        if (!scene) return;
+        SceneRenderer& renderer = *scene->renderer;
+        check(renderer.effectsDrawn() == 1 && renderer.canvasBytes() > (370u << 20), "the crowded scene keeps its effect at full size");
+        const Placement zoom{PositionMode::Free, 4.0, 0, 0};
+        renderer.place(zoom);
+        renderer.prepare(200, 100, CanvasShortfall::Throw);
+        const std::uint64_t crowded = renderer.textBytes();
+        scene->again();
+        const int images = g_imagesCreated;
+        for (int i = 0; i < 5; ++i) renderer.prepare(200, 100, CanvasShortfall::DrawSmaller);
+        checkCount(g_imagesCreated - images, 0, "a text short of room is not drawn again while there is no more of it");
+        const std::array views{renderer.viewFor(200, 100, zoom)};
+        renderer.keep(views);
+        const std::uint64_t free = renderer.textBytes();
+        std::printf("we_render_test: textRoom: pictures %.1f MiB beside the large canvases, %.1f once they are small\n", double(crowded) / (1 << 20),
+                    double(free) / (1 << 20));
+        check(crowded < (13u << 20) && free > (20u << 20), "a text drawn small for want of room is drawn larger once there is room");
+    }
+    // GOAL (P4.326): the budget counts the pictures at the size the largest screen asks, not the first target's.
+    // WHY-THIS-SHAPE: a screen of 10000 x 5000 asks the 372 MiB and 8 for each text; one text fits beside
+    //       the canvases and three do not, though on the first target each takes a few bytes.
+    for (const auto& [texts, effects] : {std::pair{big(2), 1}, std::pair{big(2) + big(3) + big(4), 0}}) {
+        auto scene = live(crowdedScene(texts), files, {}, kTextAssets, SceneRenderer::FirstTarget{200, 100, Placement{}, {{200, 100}, {10000, 5000}}});
+        if (!scene) return;
+        checkCount(int(scene->renderer->effectsDrawn()), effects, "text is budgeted at the size the largest screen asks");
+    }
+    // GOAL (P4.328): words that outgrow the room shrink their own canvases, not other layers'.
+    {
+        const Setting settings[] = {setting("words", Setting::Type::TextInput, std::string())};
+        auto scene = live(crowdedScene(R"(, {"id": 2, "text": {"user": "words", "value": ""}, "font": "fonts/block.ttf", "pointsize": 1900, "origin": "50 25 0",
+                                            "effects": [{"file": "effects/invert/effect.json"}]})"),
+                          files, settings, kTextAssets);
+        if (!scene) return;
+        SceneRenderer& renderer = *scene->renderer;
+        const std::uint64_t before = renderer.canvasBytes();
+        renderer.apply(std::array{setting("words", Setting::Type::TextInput, std::string("A"))});
+        renderer.prepare(200, 100, CanvasShortfall::Throw);
+        std::printf("we_render_test: textRoom: canvas block %.1f MiB, %.1f with words past the room\n", double(before) / (1 << 20),
+                    double(renderer.canvasBytes()) / (1 << 20));
+        check(renderer.effectsDrawn() == 2 && renderer.canvasBytes() >= before, "words that outgrow the room leave other layers' canvases as they are");
+        checkPixel(scene->again(), 100, 50, kBlack, "words on canvases made small for them are drawn");
+    }
+}
+
+// GOAL (P4.327, P4.328): pictures that outgrew what they need give their room back to one that needs it, and a text layer's
+//       canvases made small for want of room grow once there is more, by prepare() alone: no keep(), and no
+//       wait for the GPU.
+// WHY-THIS-SHAPE: a clock that draws on never reaches keep(). "AA" of 500 x 250 units takes half a MiB at a
+//       scale of 1 and the 8 MiB limit at 8, so four at 8 fill the texts' 32 MiB; a scale bound to a setting
+//       changes what each needs and not its words. The effect layer's canvases take 365 MiB, which fit the
+//       384 beside its own picture and not beside three more at 8 MiB. Waits are counted with frames just
+//       submitted and not waited for, as a wait for one already done is no wait.
+// CONTROL: control_batch.sh, we_render --phase textGivesBack, backend/daemon/we_render/scene_renderer.cpp (T40b,
+//       each restored green), the FAIL line its check's own text. prepare() waiting for every frame -> "room is
+//       given back with no wait ..." and "a text layer's canvases grow with no wait ..."; the texts' bound not
+//       taken -> "texts past their room ...", "texts that all need more ..."; refreshTexts() always asking for
+//       room back -> "pictures larger than they need stay ..."; fitTexts() leaving pictures as they are where
+//       room is short -> "... give their room ..."; no text redrawn for a gain -> "the text that grew last ...";
+//       refreshTexts() drawing one that fell short again each time -> "texts short of room are not ...";
+//       remake() run while canvases are short -> "canvases short of room ..."; `refit` without m_textCanvasShort,
+//       then room not asked back for canvases -> "... canvases grow to their size ..."; the effect's draw left
+//       out -> "the words are drawn on their canvases grown"; a kept canvas always given its new size -> "a kept
+//       canvas stays ...".
+void textGivesBack()
+{
+    const auto size = [](const char* name, double value) { return setting(name, Setting::Type::Slider, value); };
+    // `written`: the words as the scene writes them, in JSON.
+    const auto text = [](int id, const char* scale, const char* written = R"("AA")") {
+        return std::format(R"({{"id": {}, "text": {}, "font": "fonts/block.ttf", "pointsize": 60, "origin": "50 25 0", "scale": {{"user": "{}", "value": "1 1 1"}}}})",
+                           id, written, scale);
+    };
+    const auto mib = [](std::uint64_t bytes) { return double(bytes) / (1 << 20); };
+    {
+        const Setting settings[] = {size("many", 8), size("one", 1)};
+        auto scene = live(sceneJson(text(1, "many") + "," + text(2, "many") + "," + text(3, "many") + "," + text(4, "many") + "," + text(5, "one")),
+                          {{"fonts/block.ttf", blockFont()}}, settings, kTextAssets);
+        if (!scene) return;
+        SceneRenderer& renderer = *scene->renderer;
+        const auto prepared = [&] {
+            renderer.prepare(200, 100, CanvasShortfall::DrawSmaller);
+            return renderer.textBytes();
+        };
+        const std::uint64_t full = prepared();
+        drawUnwaited(*scene);
+        const int waits = g_fenceWaits;
+        renderer.apply(std::array{size("many", 1), size("one", 1)});
+        const std::uint64_t still = prepared();
+        renderer.apply(std::array{size("one", 8)});
+        const std::uint64_t moved = prepared();
+        checkCount(g_fenceWaits - waits, 0, "room is given back with no wait for the GPU");
+        std::printf("we_render_test: textGivesBack: pictures %.1f MiB, %.1f once four need less, %.1f once the fifth needs more\n", mib(full),
+                    mib(still), mib(moved));
+        check(full > (28u << 20) && full <= (32u << 20), "texts past their room share it");
+        check(still == full, "pictures larger than they need stay while their room is not wanted");
+        check(moved > (8u << 20) && moved < (14u << 20), "pictures larger than they need give their room to one that needs it");
+
+        // GOAL: which text asked first makes no difference: each gets as much less than it needs as every other.
+        // WHY-THIS-SHAPE: the fifth grows last. Emptying the rest off every target, where nothing asks for a
+        //       larger picture, leaves its bytes alone to read.
+        renderer.apply(std::array{size("many", 8)});
+        const std::uint64_t shared = prepared();
+        const int images = g_imagesCreated;
+        for (int i = 0; i < 5; ++i) prepared();
+        checkCount(g_imagesCreated - images, 0, "texts short of room are not drawn again while there is no more of it");
+        std::printf("we_render_test: textGivesBack: all five at 8: %.1f MiB\n", mib(shared));
+        check(shared > (28u << 20) && shared <= (32u << 20), "texts that all need more share the room they have");
+    }
+    {
+        // The texts' 32 MiB, taken by four before the fifth grows.
+        const Setting settings[] = {size("many", 8), size("one", 1), setting("words", Setting::Type::TextInput, std::string("AA"))};
+        std::string objects;
+        for (int id = 1; id <= 4; ++id) objects += text(id, "many", R"({"user": "words", "value": ""})") + ",";
+        auto scene = live(sceneJson(objects + text(5, "one")), {{"fonts/block.ttf", blockFont()}}, settings, kTextAssets);
+        if (!scene) return;
+        SceneRenderer& renderer = *scene->renderer;
+        renderer.prepare(200, 100, CanvasShortfall::DrawSmaller);
+        renderer.apply(std::array{size("one", 8)});
+        renderer.prepare(200, 100, CanvasShortfall::DrawSmaller);
+        renderer.place(Placement{PositionMode::Free, 1.0, 8.0, 0});
+        renderer.apply(std::array{setting("words", Setting::Type::TextInput, std::string())});
+        renderer.prepare(200, 100, CanvasShortfall::DrawSmaller);
+        std::printf("we_render_test: textGivesBack: the last to grow has %.1f MiB\n", mib(renderer.textBytes()));
+        check(renderer.textBytes() > (5u << 20) && renderer.textBytes() < (7u << 20), "the text that grew last has as large a share as the others");
+    }
+    const Files files = joined({effectFiles("invert", R"({"material": "materials/effects/invert.json"})", "", {{"invert", kInvert}}),
+                                {{"fonts/block.ttf", blockFont()}}});
+    const auto words = [](const char* value) { return setting("words", Setting::Type::TextInput, std::string(value)); };
+    {
+        // Built at a scale of 1, so the budget sets no more aside for them than that.
+        const Setting settings[] = {size("many", 1), words("")};
+        auto scene = live(sceneJson(text(1, "many") + "," + text(2, "many") + "," + text(3, "many") + R"(, {"id": 4, "text": {"user": "words", "value": ""},
+                                    "font": "fonts/block.ttf", "pointsize": 1659.6, "origin": "50 25 0", "effects": [{"file": "effects/invert/effect.json"}]})"),
+                          files, settings, kTextAssets);
+        if (!scene) return;
+        SceneRenderer& renderer = *scene->renderer;
+        renderer.apply(std::array{size("many", 8)});
+        renderer.prepare(200, 100, CanvasShortfall::DrawSmaller);
+        renderer.apply(std::array{words("A")});
+        renderer.prepare(200, 100, CanvasShortfall::DrawSmaller);
+        const std::uint64_t small = renderer.canvasBytes();
+        scene->again();
+        const int images = g_imagesCreated;
+        for (int i = 0; i < 5; ++i) renderer.prepare(200, 100, CanvasShortfall::DrawSmaller);
+        checkCount(g_imagesCreated - images, 0, "canvases short of room are not made again while there is no more of it");
+        drawUnwaited(*scene);
+        const int waits = g_fenceWaits;
+        renderer.apply(std::array{size("many", 1)});
+        renderer.prepare(200, 100, CanvasShortfall::DrawSmaller);
+        checkCount(g_fenceWaits - waits, 0, "a text layer's canvases grow with no wait for the GPU");
+        std::printf("we_render_test: textGivesBack: canvases %.1f MiB beside large pictures, %.1f once they need less\n", mib(small), mib(renderer.canvasBytes()));
+        check(renderer.canvasBytes() > small && renderer.canvasBytes() > (360u << 20), "a text layer's canvases grow to their size once there is room");
+        checkPixel(scene->again(), 100, 50, kBlack, "the words are drawn on their canvases grown");
+    }
+    // GOAL: a canvas kept from frame to frame follows its words' size only where that costs the words no
+    //       sharpness.
+    // WHY-THIS-SHAPE: at an em of 4000 units the kept pictures of "AA" take 244 MiB and leave its others 132 of
+    //       the 244 they ask; left as "A" had them, at 122, the others fit whole.
+    {
+        const Setting settings[] = {words("A")};
+        auto scene = live(sceneJson(R"({"id": 1, "text": {"user": "words", "value": ""}, "font": "fonts/block.ttf", "pointsize": 960,
+                                        "origin": "50 25 0", "effects": [{"file": "effects/trail/effect.json"}]})"),
+                          joined({{{"fonts/block.ttf", blockFont()}}, trailFiles()}), settings, kTextAssets);
+        if (!scene) return;
+        SceneRenderer& renderer = *scene->renderer;
+        const std::uint64_t kept = renderer.keptCanvasBytes();
+        renderer.apply(std::array{words("AA")});
+        renderer.prepare(200, 100, CanvasShortfall::DrawSmaller);
+        std::printf("we_render_test: textGivesBack: kept %.1f MiB, then %.1f, the others %.1f\n", mib(kept), mib(renderer.keptCanvasBytes()),
+                    mib(renderer.canvasBytes()));
+        check(renderer.effectsDrawn() == 1 && renderer.keptCanvasBytes() == kept && renderer.canvasBytes() > (240u << 20),
+              "a kept canvas stays as it is where its new size would cost the words their sharpness");
+    }
+}
+
+// GOAL (P4.326): a scene first built off its target has its words drawn for the size they have in view.
+// CONTROL: control_batch.sh, we_render --phase textOffScreen, backend/daemon/we_render/scene_renderer.cpp (T40b,
+//       restored green): textLayer() drawing at the least scale its canvases have off the target -> "FAIL: words
+//       built off the target ...".
+void textOffScreen()
+{
+    const Files extra = {{"fonts/block.ttf", blockFont()}};
+    const std::string scene = sceneJson(R"({"id": 1, "text": "AA", "font": "fonts/block.ttf", "pointsize": 2.4, "origin": "50 25 0"})");
+    const auto built = [&](const Placement& first) -> std::optional<std::uint64_t> {
+        auto made = live(scene, extra, {}, kTextAssets, SceneRenderer::FirstTarget{200, 100, first, {{200, 100}}});
+        if (!made) return std::nullopt;
+        return made->renderer->textBytes();
+    };
+    const auto in = built(Placement{PositionMode::Free, 1.0, 0, 0});
+    const auto off = built(Placement{PositionMode::Free, 1.0, 8.0, 0});
+    if (!in || !off) return;
+    // An em of 10 units is 20 of the target's pixels, so "AA" is at least 40 x 20 of them.
+    check(*in >= 800 && *off == *in, std::format("words built off the target take what they take in view: {}, {}", *off, *in).c_str());
+}
+
+// GOAL: effects run over a text layer, whose canvases follow its words.
+// WHY-THIS-SHAPE: the words grow threefold after the canvases are made, so ones left as they were cut the
+//       words or stretch them; one set of words would fit whatever rectangle it was built with.
+// CONTROL: control_batch.sh, we_render --phase textEffects, backend/daemon/we_render/scene_renderer.cpp (T40a,
+//       each restored green): textLayer() building no effects -> "FAIL: an effect on a text layer builds"; the
+//       effect's draw left out -> "FAIL: an effect runs over a text layer's picture"; the draws given the
+//       rectangle they were built with, not effectRect() of the words -> "FAIL: an effect's canvases grow with
+//       the words", "... longer words start ..."; the canvas laid in 10 units too wide -> "FAIL: an effect's
+//       canvases end with the words".
+void textEffects()
+{
+    const Files effect = effectFiles("swap", R"({"material": "materials/effects/swap.json"})", "",
+                                     {{"swap", R"(
+uniform sampler2D g_Texture0;
+varying vec2 v_TexCoord;
+void main() { vec4 c = texSample2D(g_Texture0, v_TexCoord); gl_FragColor = vec4(c.b, c.g, c.r, c.a); }
+)"}});
+    const Setting settings[] = {setting("words", Setting::Type::TextInput, std::string("A"))};
+    auto scene = live(sceneJson(R"({"id": 1, "text": {"user": "words", "value": ""}, "font": "fonts/block.ttf", "pointsize": 2.4,
+                                    "origin": "20 25 0", "horizontalalign": "left", "color": "1 0 0",
+                                    "effects": [{"file": "effects/swap/effect.json"}]})"),
+                      joined({{{"fonts/block.ttf", blockFont()}}, effect}), settings, kTextAssets);
+    if (!scene) return;
+    checkCount(int(scene->renderer->effectsDrawn()), 1, "an effect on a text layer builds");
+    checkPixel(scene->at(0), 50, 50, kBlue, "an effect runs over a text layer's picture");
+    scene->renderer->apply(std::array{setting("words", Setting::Type::TextInput, std::string("AAA"))});
+    scene->renderer->prepare(200, 100, CanvasShortfall::Throw);
+    const Frame longer = scene->again();
+    checkPixel(longer, 42, 50, kBlue, "longer words start where the shorter did");
+    checkPixel(longer, 97, 50, kBlue, "an effect's canvases grow with the words");
+    checkPixel(longer, 103, 50, kClear, "an effect's canvases end with the words");
+}
+
+// GOAL (P4.329, P4.330): an HDR scene's glow starts from its HDR threshold, lowered to take from a pixel of full brightness
+//       what the install's HDR pass takes, and takes no more than that pass from any other, whatever the
+//       threshold and feather; a scene that is not HDR, or whose hdr does not read, keeps the normal one.
+// WHY-THIS-SHAPE: grey 0.5 lies over the normal threshold (0.3) and under the HDR one (0.6), so which
+//       is used decides whether it glows at all. The two passes' shares are written here from the
+//       install's shader files: (b - t) or the knee over b, against b - bloomthreshold, at most 1.
+// CONTROL: control_batch.sh, we_render --phase hdrGlow (T40b, each restored green), the FAIL line its check's own
+//       text. backend/daemon/we_compat/scene.cpp: hdrGlowThreshold() giving the threshold unlowered -> "the HDR
+//       threshold is lowered ...", "the glow takes from full brightness ..."; its `min` with the threshold gone ->
+//       "the glow takes from full brightness ..."; its knee not held to 2f -> "the glow is never stronger ...";
+//       an unreadable hdr keeping its thresholds -> "an hdr that does not read leaves ..."; the same taken as off
+//       -> "... is listed". backend/daemon/we_render/scene_renderer.cpp fillUniforms(): the HDR threshold never
+//       used -> "an HDR scene's glow leaves ..."; used whatever hdr says -> "the same scene with HDR off ...".
+void hdrGlow()
+{
+    check(std::abs(wallpaperx::we::hdrGlowThreshold(1.0, 0.1) - 0.975) < 1e-12 && wallpaperx::we::hdrGlowThreshold(0.8, 0) == 0.8,
+          "the HDR threshold is lowered by what its feather takes from full brightness");
+    double stronger = 0;
+    double atFull = 0;
+    for (int t = 0; t <= 120; ++t) {
+        for (int f = 0; f <= 100; ++f) {
+            const double threshold = t / 100.0;
+            const double feather = f / 50.0;
+            const double lowered = wallpaperx::we::hdrGlowThreshold(threshold, feather);
+            for (int b = 1; b <= 255; ++b) {
+                const double bright = b / 255.0;
+                const double knee = std::clamp(bright - threshold + feather, 0.0, 2 * feather);
+                const double hdr = std::max(feather > 0 ? knee * knee / (4 * feather) : 0, bright - threshold) / bright;
+                const double normal = std::clamp(bright - lowered, 0.0, 1.0);
+                stronger = std::max(stronger, normal - hdr);
+                if (b == 255) atFull = std::max(atFull, std::abs(normal - std::min(hdr, 1.0)));
+            }
+        }
+    }
+    check(stronger < 1e-9, "the glow is never stronger than the HDR pass's, whatever the threshold and feather");
+    check(atFull < 1e-9, "the glow takes from full brightness what the HDR pass does");
+    Files extra;
+    addLayerKind(extra, "greylayer", R"("shader": "plain", "blending": "translucent", "textures": ["grey"])");
+    const Setting settings[] = {setting("hdr", Setting::Type::Bool, true)};
+    auto scene = live(glowScene(R"(, "bloom": true, "hdr": {"user": "hdr", "value": false}, "bloomthreshold": 0.3, "bloomstrength": 1,
+                                  "bloomhdrthreshold": 0.6, "bloomhdrfeather": 0.1)"),
+                      extra, settings, joined({kComposeAssets, glowAssets()}));
+    if (!scene) return;
+    checkPixel(scene->at(0), 40, 50, kGrey, "an HDR scene's glow leaves what is under its HDR threshold");
+    scene->renderer->apply(std::array{setting("hdr", Setting::Type::Bool, false)});
+    checkPixel(scene->again(), 40, 50, {179, 179, 179, 255}, "the same scene with HDR off glows from its normal threshold");
+    scene.reset();
+    auto unread = live(glowScene(R"(, "bloom": true, "hdr": "maybe", "bloomthreshold": 0.3, "bloomstrength": 1,
+                                   "bloomhdrthreshold": 0.6, "bloomhdrfeather": 0.1)"),
+                       extra, {}, joined({kComposeAssets, glowAssets()}));
+    if (!unread) return;
+    checkPixel(unread->at(0), 40, 50, {179, 179, 179, 255}, "an hdr that does not read leaves the glow its normal threshold");
+    check(listsKind(unread->renderer->notDrawn(), NotDrawn::Kind::HdrGlow), "an hdr that does not read is listed");
+}
+
+// GOAL: rows break between words within the width limit, the last row allowed takes as many characters as
+//       fit, and rows past the limit are left out, marked by an ellipsis only when that is asked for; each
+//       row and the whole lie against the edges asked for, padding around them (P4.299, P4.300).
+// CONTROL: control_batch.sh, we_render_cpu --phase textRows, backend/daemon/we_render/text_picture.cpp
+//       (T40a, the last two re-run T40c, each restored green), the FAIL line its check's own text: wrap()'s lastBreak not taken -> "a
+//       row breaks between words"; a word without one given the whole line -> "a word wider than the limit
+//       breaks inside"; the last row broken by words -> "the last row allowed is filled by characters";
+//       charactersOf() turning a line end into a space -> "a line break starts a row"; wrapped with no limit
+//       set -> "words without a limit stay on one row"; maxRows not read -> "rows past the limit are left
+//       out"; the ellipsis always, then never, added -> "... only when asked: 224, 224", "222, 222"; every
+//       row placed by the widest -> "centred text ..."; the vertical edge turned over -> "text aligned left
+//       and top ..."; the box without its side padding -> "padding widens the box and moves no row".
+void textRows()
+{
+    const auto text = fontFixture({{"fonts/block.ttf", blockFont()}}, "fonts/block.ttf");
+    if (!text) return;
+    check(text->fonts.standIn(text->font).empty(), "a font in the package is read from it");
+    const auto lay = [&](std::string_view words, std::optional<double> width, std::optional<double> rows) { return text->lay(words, width, rows); };
+    const auto size = [](const wallpaperx::we::TextLayout& laid) {
+        return std::pair{std::lround(laid.box.x1 - laid.box.x0), std::lround(laid.box.y1 - laid.box.y0)};
+    };
+    check(size(lay("AA AAA", std::nullopt, std::nullopt)) == std::pair{60l, 10l}, "words without a limit stay on one row");
+    check(size(lay("AA\nAAA", std::nullopt, std::nullopt)) == std::pair{30l, 20l}, "a line break starts a row");
+    check(size(lay("AA AAA", 40, std::nullopt)) == std::pair{30l, 20l}, "a row breaks between words");
+    check(size(lay("AAAAA", 40, std::nullopt)) == std::pair{40l, 20l}, "a word wider than the limit breaks inside");
+    check(size(lay("AA AAA", 40, 1.0)) == std::pair{40l, 10l}, "the last row allowed is filled by characters");
+    check(size(lay("AA AA AA", 20, 2.0)) == std::pair{20l, 20l} && lay("AA AA AA", 20, 2.0).glyphs.size() == 4,
+          "rows past the limit are left out");
+    const std::string unmarked = text->glyphs(text->lay("AA AAA", 40, 1, false));
+    const std::string marked = text->glyphs(text->lay("AA AAA", 40, 1, true));
+    check(unmarked == "222" && marked == "224", ("words left out are marked by an ellipsis only when asked: " + unmarked + ", " + marked).c_str());
+
+    // Rows of three characters and of one, 10 wide and high each: where the box starts and ends at its top,
+    // and where the short row starts.
+    using Edge = wallpaperx::we::TextObject::Edge;
+    const auto placed = [&](Edge horizontal, Edge vertical, wallpaperx::we::Vec2 padding = {}) {
+        const auto laid = text->fonts.lay(text->font, {.pointSize = 2.4, .horizontal = horizontal, .vertical = vertical, .padding = padding}, "AAA\nA");
+        return std::array{std::lround(laid.box.x0), std::lround(laid.box.x1), std::lround(laid.box.y1),
+                          laid.glyphs.size() == 4 ? std::lround(laid.glyphs[3].x) : -1000l};
+    };
+    check(placed(Edge::Start, Edge::Start) == std::array{0l, 30l, 0l, 0l}, "text aligned left and top has its left and top edges on its origin");
+    check(placed(Edge::Center, Edge::Center) == std::array{-15l, 15l, 10l, -5l}, "centred text has each row centred on its origin");
+    check(placed(Edge::End, Edge::End) == std::array{-30l, 0l, 20l, -10l}, "text aligned right and bottom has each row's right and its bottom edge on its origin");
+    check(placed(Edge::Start, Edge::Start, {3, 4}) == std::array{-3l, 33l, 4l, 0l}, "padding widens the box and moves no row");
+
+    // GOAL (P4.332): a font's line gap lies only between rows: the block the vertical edge places, and the box
+    //       padding and a background surround, run from the first row's ascent to the last row's descent. A font
+    //       whose descent lies above its ascent still has a block that is not upside down.
+    // WHY-THIS-SHAPE: an em of 10 with 10 of ascent, 2 of descent and 5 of gap, so rows are 17 apart; in
+    //       tenths, the box's top and bottom, then each row's baseline. The box as well as the baselines:
+    //       centred, half the gap above every row gives the same baselines, and aligned to the top so does a
+    //       gap below the last row. Three rows, as with two a gap counted once for the whole text looks right.
+    // CONTROL: control_batch.sh, we_render_cpu --phase textRows, backend/daemon/we_render/text_picture.cpp
+    //       lay() (T40c, each restored green), the FAIL line its check's own text: half the gap above every row
+    //       (the old rule), a gap counted below the last row, and one gap whatever the rows -> all eight lines of
+    //       rows, the old rule's one centred row with its baseline right and its box 85, -85; padY left out of
+    //       the box, and the rows moved by it -> the two padding lines; the one unit the block is at least high
+    //       removed -> "a font whose descent lies above its ascent ...".
+    const auto gapped = fontFixture({{"fonts/gapped.ttf", blockFont({.descent = 200, .lineGap = 500})}}, "fonts/gapped.ttf");
+    if (!gapped) return;
+    const auto checkRows = [&](Edge vertical, std::string_view words, double padding, const std::vector<long>& want, const char* what) {
+        const auto laid = gapped->fonts.lay(gapped->font, {.pointSize = 2.4, .vertical = vertical, .padding = {0, padding}}, words);
+        std::vector<long> got = {std::lround(laid.box.y1 * 10), std::lround(laid.box.y0 * 10)};
+        for (const auto& glyph : laid.glyphs) got.push_back(std::lround(glyph.y * 10));
+        check(got == want, what);
+        if (got == want) return;
+        std::fprintf(stderr, "  top, bottom and baselines in tenths:");
+        for (const long number : got) std::fprintf(stderr, " %ld", number);
+        std::fprintf(stderr, "\n");
+    };
+    checkRows(Edge::Start, "A", 0, {0, -120, -100}, "one row aligned to the top runs from its ascent down to its descent");
+    checkRows(Edge::Start, "A\nA\nA", 0, {0, -460, -100, -270, -440}, "rows aligned to the top start at the first one's ascent, a line gap between each two");
+    checkRows(Edge::Center, "A", 0, {60, -60, -40}, "one centred row has the middle of its ascent and descent on the origin");
+    checkRows(Edge::Center, "A\nA\nA", 0, {230, -230, 130, -40, -210}, "centred rows have the middle of their whole extent on the origin");
+    checkRows(Edge::End, "A", 0, {120, 0, 20}, "one row aligned to the bottom ends at its descent");
+    checkRows(Edge::End, "A\nA\nA", 0, {460, 0, 360, 190, 20}, "rows aligned to the bottom end at the last one's descent");
+    checkRows(Edge::Start, "A\nA\nA", 4, {40, -500, -100, -270, -440}, "padding above and below rows aligned to the top starts at their extent and moves none");
+    checkRows(Edge::End, "A", 4, {160, -40, 20}, "padding above and below a row aligned to the bottom starts at its extent and does not move it");
+    const auto inverted = fontFixture({{"fonts/inverted.ttf", blockFont({.descent = -2000})}}, "fonts/inverted.ttf");
+    if (!inverted) return;
+    const auto upright = inverted->lay("A").box;
+    check(upright.y1 > upright.y0, "a font whose descent lies above its ascent has a box that is not upside down");
+
+    // GOAL: whatever a text asks for, at most kMaxTextCharacters of it are laid out, in fewer than
+    //       kMaxTextRows rows, into a picture no side and no area of which passes its bound.
+    // WHY-THIS-SHAPE: counted exactly, as "under the bound" also holds for a text that lost all its rows; and
+    //       a picture for each bound, since one long row meets the side's far below the area's.
+    // CONTROL: control_batch.sh, we_render_cpu --phase textRows, backend/daemon/we_render/text_picture.cpp
+    //       (T40a, each restored green): charactersOf()'s bound removed -> "FAIL: the characters laid out are
+    //       bounded"; lay()'s `most` made kMaxTextCharacters -> "FAIL: the rows are bounded"; measure()'s two
+    //       side ratios removed -> "FAIL: a picture's side is kept within its bound: 126346"; its area ratio
+    //       removed -> "FAIL: a picture's area is kept within its bound: 62673312".
+    const auto many = [&](std::optional<double> width) { return lay(std::string(100000, 'A'), width, std::nullopt).glyphs.size(); };
+    checkCount(many(std::nullopt), wallpaperx::we::kMaxTextCharacters, "the characters laid out are bounded");
+    checkCount(many(10), wallpaperx::we::kMaxTextRows - 1, "the rows are bounded");
+    std::string square;
+    for (int row = 0; row < 20; ++row) square += std::string(20, 'A') + "\n";
+    const auto measured = [&](const std::string& words) { return wallpaperx::we::TextFonts::measure(lay(words, std::nullopt, std::nullopt), 100, 16384); };
+    const auto wide = measured(std::string(2000, 'A'));
+    check(wide.width <= wallpaperx::we::kMaxTextPictureSide && wide.width > wallpaperx::we::kMaxTextPictureSide * 9 / 10,
+          ("a picture's side is kept within its bound: " + std::to_string(wide.width)).c_str());
+    const auto large = measured(square);
+    const std::size_t bytes = std::size_t(large.width) * large.height;
+    check(bytes <= wallpaperx::we::kMaxTextPictureBytes && bytes > wallpaperx::we::kMaxTextPictureBytes * 9 / 10,
+          ("a picture's area is kept within its bound: " + std::to_string(bytes)).c_str());
+}
+
+// GOAL: a number in a right-to-left row reads left to right and stands on the side its place in the row
+//       gives it, its separators with it; words of both directions lie in the order of the line's first
+//       letter, row by row, whatever fonts they come from, and follow the marks that choose a direction;
+//       characters that show nothing change nothing and ask for no font; digits beside a character from
+//       another font stay in the scene's; every line break starts a row; a row does not break after a minus
+//       sign, and none is wider than its limit; only words left out are marked by an ellipsis, as many
+//       characters kept as leave it room; a symbol font's letters are its own.
+// WHY-THIS-SHAPE: blockFont() draws each character kind as a glyph of its own number, so the order on
+//       screen reads as digits: 4 is '1' or '-', 5 '2', 3 ':', 2 alef or 'A', 3 bet or 'B'. The system's font
+//       is made here too: with the machine's, a wrong layout read as a machine without the font, and passed.
+// CONTROL: control_batch.sh, we_render_cpu --phase textCharacters, backend/daemon/we_render/text_picture.cpp
+//       (T40a, each restored green), the FAIL line its check's own text. shape(): every level above 0 shaped
+//       right to left -> the three numbers beside Hebrew, the Arabic decimal, "Latin words in a Hebrew
+//       line"; a run's direction taken from its line -> "a Hebrew word in a Latin line"; runs emitted in
+//       reading order -> "a right-to-left word keeps its order ..."; digits following the run before them ->
+//       "... is in the scene's own: sssss"; substitutes() keeping the scene's font -> "the font one letter
+//       comes from ...". Row: part() given the line's first levels -> "each row is put in order by itself";
+//       append() at level 0 -> "an ellipsis ends a right-to-left row at its left". charactersOf(): direction
+//       marks dropped -> "a mark that turns the direction ..."; controls kept -> "characters that show
+//       nothing change nothing"; only U+000A a line end -> "every line break ..."; malformed bytes dropped
+//       -> "bytes that are no character ...". faceFor() asking for invisible() ones -> "... ask for no font".
+//       breaksAfter(): no digit test -> "a row breaks before a minus sign ..."; no hyphen -> "a row breaks
+//       after a hyphen ...". lay(): `cut` by position -> "a last line break ..."; shows() taking a space as
+//       shown -> "blank rows ..."; `cut` false at a blank row -> "words left out past a blank row ..."; no
+//       search -> "a marked row keeps ..."; no lone mark -> "a mark alone ...". widthOf() by advances -> "a
+//       row whose ink runs far ..."; holds() by FT_Get_Char_Index -> both symbol lines; wrap()'s while made
+//       if -> "a word still wider than a row ...".
+void textCharacters()
+{
+    // The one system font: characters the scene's lacks (gimel, Z, and some that show nothing), and some it
+    // has, of which A and B are each other's glyph, so that what is drawn tells which font it came from.
+    const OnlyFonts system({blockFont({.characters = {{0x20, 1}, {0x31, 4}, {0x32, 5}, {0x3A, 3}, {0x41, 3}, {0x42, 2}, {0x5A, 2}, {0xAD, 2}, {0x34F, 2},
+                                                      {0x5D2, 4}, {0x200B, 2}, {0x200E, 2}, {0x206B, 2}, {0xFEFF, 2}}})});
+    if (!system.ready) return;
+    const auto text = fontFixture({{"fonts/block.ttf", blockFont()}}, "fonts/block.ttf");
+    if (!text) return;
+    const auto reads = [&](const wallpaperx::we::TextLayout& laid, const std::string& want, const std::string& what) {
+        const std::string got = text->glyphs(laid);
+        check(got == want, what.c_str());
+        if (got != want) std::fprintf(stderr, "  glyphs %s, wanted %s\n", got.c_str(), want.c_str());
+    };
+    const std::string alef = "\xD7\x90";
+    reads(text->lay(alef + " 12:1"), "45342", "a number after a Hebrew word reads left to right, left of it");
+    reads(text->lay("12:1 " + alef), "24534", "a number before a Hebrew word reads left to right, right of it");
+    reads(text->lay(alef + "1-2"), "4452", "a date beside a Hebrew word reads left to right");
+    reads(text->lay("A 12:1"), "24534", "a number after a Latin word is where it was");
+    reads(text->lay("\xD9\xA3\xD9\xAB\xD9\xA5"), "435", "an Arabic decimal number reads left to right");
+    const std::string bet = "\xD7\x91";
+    reads(text->lay(alef + " A B " + bet), "3232", "Latin words in a Hebrew line read left to right between its words, the first at the right");
+    reads(text->lay("A " + alef + bet + " B"), "2323", "a Hebrew word in a Latin line reads right to left in its place");
+    reads(text->lay(alef + bet + " AB", 20), "3223", "each row is put in order by itself");
+    reads(text->lay("\xE2\x80\xAE" "AB"), "32", "a mark that turns the direction is followed");
+    reads(text->lay(alef + bet + bet, 20, 1, true), "42", "an ellipsis ends a right-to-left row at its left");
+
+    // Each glyph's font from left to right: o the scene's own, s the system's one.
+    const std::size_t own = text->lay("A").glyphs.at(0).face;
+    const auto fontsOf = [&](const wallpaperx::we::TextLayout& laid) {
+        std::string out;
+        for (const auto& glyph : laid.glyphs) out += glyph.face == own ? 'o' : 's';
+        return out;
+    };
+    const auto split = text->lay(alef + "\xD7\x92" + bet);
+    reads(split, "342", "a right-to-left word keeps its order where one of its letters comes from another font");
+    check(fontsOf(split) == "oso", ("only the letter the scene's font lacks comes from another: " + fontsOf(split)).c_str());
+    const auto after = text->lay("Z12:1");
+    reads(after, "24534", "a number after a letter from another font reads as it does after one of its own");
+    check(fontsOf(after) == "soooo", ("a number after a letter from another font is in the scene's own: " + fontsOf(after)).c_str());
+    checkCount(text->fonts.substitutes(text->font, after).size(), std::size_t(1), "the font one letter comes from is named, and the scene's own is not");
+
+    const auto plain = text->lay("AA");
+    check(text->lay("A\xC2\xAD\xE2\x80\x8B\xEF\xBB\xBF\xE2\x81\xAB\xCD\x8F\xE2\x80\x8E\x01\x7F\rA") == plain,
+          "characters that show nothing change nothing");
+    // WHY-THIS-SHAPE: by the descriptors held, with a system font that has these characters. The fonts of
+    //       what is drawn cannot tell: these draw nothing whichever font they are given. Each starts its
+    //       text, as one after a letter is never looked up; the letter after shows that a lookup counts.
+    if (const auto asks = fontFixture({{"fonts/block.ttf", blockFont()}}, "fonts/block.ttf")) {
+        const auto before = openDescriptors();
+        for (const char* mark : {"\xC2\xAD", "\xE2\x80\x8B", "\xEF\xBB\xBF", "\xE2\x81\xAB", "\xCD\x8F", "\xE2\x80\x8E"}) asks->lay(std::string(mark) + "A");
+        const auto shown = openDescriptors();
+        asks->lay("Z");
+        const auto letter = openDescriptors();
+        if (!before || !shown || !letter) return;
+        checkCount(*shown - *before, 0, "characters that show nothing ask for no font");
+        checkCount(*letter - *shown, 1, "a letter the scene's font lacks asks for one");
+    }
+    for (const char* end : {"\n", "\r\n", "\x0B", "\x0C", "\xC2\x85", "\xE2\x80\xA8", "\xE2\x80\xA9"}) {
+        check(text->lay(std::string("A") + end + "A") == text->lay("A\nA"), "every line break starts a row");
+    }
+    check(text->lay("\xFF\xC3") == text->lay("\xEF\xBF\xBD\xEF\xBF\xBD"), "bytes that are no character read as the replacement character");
+
+    // WHY-THIS-SHAPE: whole layouts, which hold where each row lies; the order of glyphs is the same
+    //       wherever the row breaks. Five characters in a limit of four, so that a hyphen that breaks no
+    //       row would leave the fourth on the first.
+    check(text->lay("AA -1", 40) == text->lay("AA\n-1"), "a row breaks before a minus sign, which stays with its number");
+    check(text->lay("AA-AA", 40) == text->lay("AA-\nAA"), "a row breaks after a hyphen between words");
+
+    reads(text->lay("A\n", {}, 1, true), "2", "a last line break is no text left out");
+    reads(text->lay("A\n \n", {}, 1, true), "2", "blank rows are no text left out");
+    reads(text->lay("A\n\nA", {}, 1, true), "24", "words left out past a blank row are marked");
+    reads(text->lay("AAAAAAA", 40, 1, true), "2224", "a marked row keeps as many characters as leave the mark room");
+    reads(text->lay("AAAAAAA", 5, 1, true), "4", "a mark alone is kept where nothing fits");
+
+    const auto wide = fontFixture({{"fonts/wide.ttf", blockFont({.advance = 10})}}, "fonts/wide.ttf");
+    if (wide) reads(wide->lay(std::string(2000, 'A') + "\nA", 5, 1, true), "4", "a row whose ink runs far past its advances is cut");
+    const auto symbol = fontFixture({{"fonts/symbol.ttf", blockFont({.symbol = true})}}, "fonts/symbol.ttf");
+    if (symbol) {
+        reads(symbol->lay("AB"), "23", "a symbol font's letters are drawn from it");
+        check(symbol->fonts.substitutes(symbol->font, symbol->lay("AB")).empty(), "a symbol font's letters ask for no other font");
+    }
+    // '2' three characters wide: a word broken before it, carried to the next row, is too wide for that one too.
+    const auto uneven = fontFixture({{"fonts/uneven.ttf", blockFont({.wide = 3000})}}, "fonts/uneven.ttf");
+    if (uneven) check(uneven->lay("A AA2", 42) == uneven->lay("A\nAA\n2"), "a word still wider than a row after it was moved to its own is broken again");
+}
+
+// GOAL: a direction mark after a space past the width limit makes no row, takes no row's place, and leaves
+//       nothing to mark with an ellipsis: the text is laid out as without the mark.
+// WHY-THIS-SHAPE: whole layouts compared, as a blank row draws nothing and shows only in the box and in
+//       where the other rows lie. The right-to-left line also shows a space left in its row, which would
+//       stand before its ink.
+// CONTROL: control_batch.sh, we_render_cpu --phase textMarksAtLimit, backend/daemon/we_render/text_picture.cpp
+//       Impl::wrap() (T40a, each restored green): a direction mark past the limit breaking the row -> the first
+//       four lines FAIL; a row's trailing marks not dropped -> "FAIL: nor does the mark that ends a
+//       right-to-left part". "a mark left over is no text left out" is held by two rules, and stays green
+//       under either of them broken alone: the first break, with shows() taking a mark as shown too -> red.
+void textMarksAtLimit()
+{
+    const auto text = fontFixture({{"fonts/block.ttf", blockFont()}}, "fonts/block.ttf");
+    if (!text) return;
+    const std::string alef = "\xD7\x90";
+    const std::string bet = "\xD7\x91";
+    const std::string mark = "\xE2\x80\x8F";
+    check(text->lay("AB " + mark, 20) == text->lay("AB", 20), "a mark past the limit at a text's end makes no row");
+    check(text->lay("\xE2\x80\xAB" + alef + bet + " \xE2\x80\xAC", 20) == text->lay(alef + bet, 20),
+          "nor does the mark that ends a right-to-left part");
+    check(text->lay("AB " + mark + " BA", 20) == text->lay("AB BA", 20), "nor one between the words of two rows");
+    check(text->lay("AB " + mark + "\nBA", 20, 2, true) == text->lay("AB\nBA", 20, 2, true), "a mark takes no words' row where rows are limited");
+    check(text->lay("AB " + mark, 20, 1, true) == text->lay("AB", 20, 1, true), "a mark left over is no text left out");
+}
+
+// GOAL: a character shared between scripts that the scene's font lacks is drawn in the font standing in for
+//       the words before it, else for those after it, where that has it; digits and punctuation the
+//       scene's font has are drawn in it, though the stand-in has them too.
+// WHY-THIS-SHAPE: two stand-ins, each with the letter of one script and both with every shared character.
+//       Looked up alone, a shared character comes from the same one of the two whichever words it is with, so
+//       one script's lines fail whatever order fontconfig ranks the two in.
+// CONTROL: control_batch.sh, we_render_cpu --phase textSharedCharacters, backend/daemon/we_render/text_picture.cpp
+//       Impl::shape() (T40a, each restored green), one script's lines red each time unless said: faceAt() not
+//       asking the font of the words before -> "FAIL: one after a word is in the word's font (b, U+060C)" and
+//       the rest after a word; not asking that of those after -> "one before a word ..."; looking one
+//       character ahead only -> "one before a digit before a word ..."; a digit of the scene's ending the
+//       words -> "one after a digit after a word ..."; digits following the run before them -> "a time after a
+//       word is in the scene's font k"; faceAt() not asking whether the scene's font holds one -> "a time
+//       before a word ..." (both); a sign found alone taken for the words -> "one after a sign ..." (both);
+//       faceFor() finding no other font -> "FAIL: the scene's font and the three standing in ..."; every
+//       shared character asked for by itself -> "a shared character inside a word ...".
+void textSharedCharacters()
+{
+    // Space, 1, 2, colon, the Arabic comma, tatweel, the ideographic full stop and opening bracket, the long-vowel mark.
+    const std::vector<std::pair<int, int>> shared = {{0x20, 1},  {0x31, 4},   {0x32, 5},   {0x3A, 3},  {0x60C, 3},
+                                                     {0x640, 3}, {0x3002, 3}, {0x300C, 3}, {0x30FC, 3}};
+    const auto with = [&](int letter) {
+        auto characters = shared;
+        characters.emplace_back(letter, 2);
+        std::ranges::sort(characters);
+        return blockFont({.characters = std::move(characters)});
+    };
+    const OnlyFonts system({with(0x30AB), with(0x628), blockFont({.characters = {{0x2605, 2}, {0x3002, 3}}})});
+    if (!system.ready) return;
+    const auto text = fontFixture({{"fonts/block.ttf", blockFont()}}, "fonts/block.ttf");
+    if (!text) return;
+    const std::string kana = "\xE3\x82\xAB";
+    const std::string beh = "\xD8\xA8";
+    const std::string star = "\xE2\x98\x85";
+    const std::string stop = "\xE3\x80\x82";
+
+    std::map<std::size_t, char> names;
+    for (const auto& [letter, name] : {std::pair{std::string("A"), 'o'}, {kana, 'k'}, {beh, 'b'}, {star, 's'}}) {
+        const auto laid = text->lay(letter);
+        if (laid.glyphs.size() == 1) names.emplace(laid.glyphs[0].face, name);
+    }
+    checkCount(names.size(), std::size_t(4), "the scene's font and the three standing in each draw their own letter");
+    if (names.size() != 4) return;
+    // How many glyphs each font draws: o the scene's own, k, b and s the one with that letter. Sorted, as
+    // the two scripts run opposite ways.
+    const auto drawnIn = [&](const std::string& words, const std::string& want, const std::string& what) {
+        std::string got;
+        for (const auto& glyph : text->lay(words).glyphs) got += names.at(glyph.face);
+        std::ranges::sort(got);
+        check(got == want, what.c_str());
+        if (got != want) std::fprintf(stderr, "  fonts %s, wanted %s\n", got.c_str(), want.c_str());
+    };
+    for (const auto& [letter, name] : {std::pair{kana, 'k'}, {beh, 'b'}}) {
+        const std::string one(1, name);
+        for (const std::string& mark : {std::string("\xD8\x8C"), std::string("\xD9\x80"), stop, std::string("\xE3\x80\x8C"), std::string("\xE3\x83\xBC")}) {
+            const std::string where = std::format(" ({}, U+{:04X})", name, wallpaperx::utf8::decodeUtf8(mark, 0).code);
+            drawnIn(letter + mark + letter, one + one + one, "a shared character inside a word is in the word's font" + where);
+            drawnIn(letter + mark, one + one, "one after a word is in the word's font" + where);
+            drawnIn(mark + letter, one + one, "one before a word is in the word's font" + where);
+            drawnIn(letter + "1" + mark, one + one + "o", "one after a digit after a word is in the word's font" + where);
+            drawnIn(mark + "1" + letter, one + one + "o", "one before a digit before a word is in the word's font" + where);
+        }
+        drawnIn(letter + " 12:12", one + "ooooo", std::string("a time after a word is in the scene's font ") + name);
+        drawnIn("12:12 " + letter, one + "ooooo", std::string("a time before a word is in the scene's font ") + name);
+        drawnIn(letter + star + stop, one + one + "s", std::string("one after a sign the word's font lacks is in the word's font ") + name);
+    }
+}
+
+// GOAL: a scene naming more fonts than the limit holds no more open and still has all its text; a font
+//       found but not usable, and one with no name, are named so; running out of descriptors while a font is
+//       opened is thrown, and not remembered as the font's or the letter's fault.
+// WHY-THIS-SHAPE: the process's own descriptor count and limit, so what is graded is what the daemon would
+//       run out of. The system's font is made here, and then taken away, so both outcomes are graded on
+//       every machine.
+// CONTROL: control_batch.sh, we_render_cpu --phase textFonts, backend/daemon/we_render/text_picture.cpp unless
+//       named (T40a, each restored green), the FAIL line its check's own text: font()'s `full` made false ->
+//       "a scene holds as many fonts open as the limit ..." and "the fonts past the limit are named ...";
+//       systemNamed() refusing a name past the limit -> "... is all given one"; `refused = face.error()`
+//       removed -> "a font found but not usable is named so: bad in system0"; shownName() giving an empty name
+//       -> "a font with no name is called one"; openSystem()'s throw removed, and (apart)
+//       backend/daemon/we_compat/scene_files.cpp open() refusing for want of a descriptor -> "running out of
+//       descriptors is thrown ..."; a name kept as failed when font() throws -> "a scene's font ... opens
+//       later" and "a system font ... opens later"; a letter kept as found nowhere when its lookup throws ->
+//       "a letter ... is drawn later"; the refusal always "is not found", then always "cannot be used" -> "an
+//       unusable font ..." and "a missing font ...".
+void textFonts()
+{
+    Files fonts = {{"fonts/bad.ttf", "not a font"}};
+    constexpr int kNamed = int(wallpaperx::we::kMaxSceneFonts) + 8;
+    for (int i = 0; i < kNamed; ++i) fonts.emplace_back(std::format("fonts/f{}.ttf", i), blockFont());
+    std::optional<OnlyFonts> system;
+    system.emplace(std::vector{blockFont({.characters = {{'Z', 2}}})});
+    if (!system->ready) return;
+    const auto text = fontFixture(fonts, "fonts/f0.ttf");
+    if (!text) return;
+    const auto before = openDescriptors();
+    if (!before) return;
+    int opened = 0;
+    int stoodIn = 0;
+    for (int i = 1; i < kNamed; ++i) {
+        const auto font = text->fonts.font(*text->files, std::format("fonts/f{}.ttf", i));
+        opened += font.has_value();
+        stoodIn += font && !text->fonts.standIn(*font).empty();
+    }
+    checkCount(opened, kNamed - 1, "text naming more fonts than the limit is all given one");
+    checkCount(stoodIn, kNamed - int(wallpaperx::we::kMaxSceneFonts), "the fonts past the limit are named as stood in for");
+    if (const auto after = openDescriptors()) {
+        checkCount(*after - *before, int(wallpaperx::we::kMaxSceneFonts) - 1, "a scene holds as many fonts open as the limit, its first with them, and no more");
+    }
+
+    const auto few = fontFixture(fonts, "fonts/f0.ttf");
+    if (!few) return;
+    const auto standIn = [&](const char* name) {
+        const auto font = few->fonts.font(*few->files, name);
+        return font ? few->fonts.standIn(*font) : "(refused) " + font.error();
+    };
+    const std::string bad = standIn("fonts/bad.ttf");
+    check(bad.starts_with("bad in ") && bad.ends_with(" as its own file cannot be used"), ("a font found but not usable is named so: " + bad).c_str());
+    const std::string unnamed = standIn("");
+    check(unnamed.starts_with("an unnamed font in "), ("a font with no name is called one: " + unnamed).c_str());
+
+    // Run short, the scene's font is asked of `few`, whose system font is open already: one that was not would
+    // be looked for next, and throw in its place. The system's and the letter's are asked where none is open.
+    const auto letter = fontFixture(fonts, "fonts/f0.ttf");
+    if (!letter) return;
+    wallpaperx::we::TextFonts hungry;
+    int thrown = 0;
+    {
+        struct NoDescriptors {
+            rlimit before{};
+            bool read = ::getrlimit(RLIMIT_NOFILE, &before) == 0;
+            bool lowered = false;
+            NoDescriptors()
+            {
+                const rlimit none{0, before.rlim_max};
+                lowered = read && ::setrlimit(RLIMIT_NOFILE, &none) == 0;
+            }
+            ~NoDescriptors()
+            {
+                if (lowered && ::setrlimit(RLIMIT_NOFILE, &before) != 0) harnessFailure("the descriptor limit could not be put back");
+            }
+        } const limit;
+        if (!limit.lowered) {
+            harnessFailure("the descriptor limit could not be lowered");
+            return;
+        }
+        const auto runsShort = [&](const auto& asks) {
+            try {
+                asks();
+            } catch (const wallpaperx::ResourceExhausted&) {
+                ++thrown;
+            }
+        };
+        runsShort([&] { (void)few->fonts.font(*few->files, "fonts/f1.ttf"); });
+        runsShort([&] { (void)hungry.font(*few->files, "systemfont_sans"); });
+        runsShort([&] { (void)letter->lay("Z"); });
+    }
+    checkCount(thrown, 3, "running out of descriptors is thrown: for the scene's font, the system's, and a letter's");
+    const auto again = few->fonts.font(*few->files, "fonts/f1.ttf");
+    check(again && few->fonts.standIn(*again).empty(), "a scene's font that could not be opened for want of descriptors opens later");
+    check(hungry.font(*few->files, "systemfont_sans").has_value(), "a system font that could not be opened for want of descriptors opens later");
+    checkCount(letter->fonts.substitutes(letter->font, letter->lay("Z")).size(), std::size_t(1),
+               "a letter whose font could not be opened for want of descriptors is drawn later");
+
+    // With no system font either, the reason names what was asked for and why it has nothing.
+    system.reset();
+    const OnlyFonts none({});
+    if (!none.ready) return;
+    const auto alone = fontFixture(fonts, "fonts/f0.ttf");
+    if (!alone) return;
+    const auto refused = [&](const char* name) {
+        const auto font = alone->fonts.font(*alone->files, name);
+        return font ? std::string("(given a font)") : font.error();
+    };
+    const std::string unusable = refused("fonts/bad.ttf");
+    const std::string gone = refused("fonts/gone.ttf");
+    check(unusable == "bad cannot be used, and the system has no font to stand in for it", ("an unusable font nothing stands in for says so: " + unusable).c_str());
+    check(gone == "gone is not found, and the system has no font to stand in for it", ("a missing font nothing stands in for says so: " + gone).c_str());
 }
 
 // CONTROL (test side): set to 71 with 70 scenes present -> "FAIL: at least the 70 scenes this library
@@ -5345,11 +6633,15 @@ int main(int argc, char** argv)
         {"liveSettings", liveSettings}, {"recordOnce", recordOnce},     {"ignoredLog", ignoredLog},
         {"scrollShader", scrollShader}, {"effectPasses", effectPasses}, {"effectSettings", effectSettings},
         {"effectFailure", effectFailure}, {"effectCanvases", effectCanvases}, {"keptCanvas", keptCanvas},
-        {"canvasFootprint", canvasFootprint}, {"keptCanvasResize", keptCanvasResize}, {"deferredFree", deferredFree}, {"offScreenFirst", offScreenFirst},
-        {"effectConditions", effectConditions}, {"zoomDrag", zoomDrag}, {"sceneGlow", sceneGlow}};
+        {"canvasFootprint", canvasFootprint}, {"screenTexel", screenTexel}, {"keptCanvasResize", keptCanvasResize}, {"deferredFree", deferredFree}, {"offScreenFirst", offScreenFirst},
+        {"effectConditions", effectConditions}, {"zoomDrag", zoomDrag}, {"sceneGlow", sceneGlow},
+        {"textLayer", textLayer}, {"textEffects", textEffects}, {"textSubstitutes", textSubstitutes}, {"textBackground", textBackground},
+        {"textKeptCanvas", textKeptCanvas}, {"textRoom", textRoom}, {"textGivesBack", textGivesBack}, {"textFollowsSettings", textFollowsSettings}, {"textOffScreen", textOffScreen}, {"hdrGlow", hdrGlow}};
     const std::vector<Phase> cpuPhases = {{"budget", budget},           {"blocks", blocks},           {"values", values},
                                           {"planner", planner},         {"halving", halving},         {"blockDecode", blockDecode},
-                                          {"stillValues", stillValues}, {"notDrawnText", notDrawnText},
+                                          {"stillValues", stillValues}, {"notDrawnText", notDrawnText}, {"textRows", textRows},
+                                          {"textCharacters", textCharacters}, {"textMarksAtLimit", textMarksAtLimit},
+                                          {"textSharedCharacters", textSharedCharacters}, {"textFonts", textFonts},
                                           {"musicAndSound", musicAndSound},
                                           {"keyframeValues", keyframeValues}, {"ignoredAnimations", ignoredAnimations}};
     const std::vector<Phase> real = {{"realItems", realItems}};

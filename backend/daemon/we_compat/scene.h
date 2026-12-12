@@ -33,6 +33,8 @@ inline constexpr std::size_t kMaxSceneObjects = 4096;
 inline constexpr std::size_t kMaxLayerEffects = 256;
 // Files one sound object lists; the most any real one lists is 2.
 inline constexpr std::size_t kMaxSoundFiles = 256;
+// One text layer's words as written; a setting's are bounded where they are laid out (text_picture.h).
+inline constexpr std::size_t kMaxTextBytes = 64u << 10;
 inline constexpr std::size_t kMaxMaterialPasses = 16;
 inline constexpr std::size_t kMaxPassTextures = 16;
 // Combos, and shader constants, of one pass.
@@ -42,10 +44,14 @@ inline constexpr std::size_t kMaxKeyframes = 4096;
 // An animation's fps, and its length and its keyframes' frames either side of 0: within these every
 // time worked out from them is finite and exact to the frame. An animation outside them is not kept,
 // and its field says so (ignoredAnimation) and keeps its written value: the animation outranked the
-// binding written with it and everything written inside it, so those sources are not kept either.
+// binding written with it and everything written inside it, so those sources are not kept either. One on
+// a field of text, which no keyframes can give, is left out and said so as well, but outranks nothing.
 inline constexpr double kMinAnimationFps = 0.001;
 inline constexpr double kMaxAnimationFps = 1000;
 inline constexpr double kMaxAnimationFrames = 1e9;
+
+// Whether `name` is of a length the reader takes for a file's, a setting's or a shader's name.
+inline bool usableName(std::string_view name) { return !name.empty() && name.size() <= kMaxPackageNameBytes; }
 
 using Vec2 = std::array<double, 2>;
 using Vec3 = std::array<double, 3>;
@@ -102,9 +108,9 @@ using Source = std::variant<Fixed, Binding, Animation, BoundAndAnimated>;
 struct FieldLayer {
     Source source;
     std::string script;
-    // Which limit an animation written here is outside, a phrase to follow the field's name and a
-    // colon: "fps is outside 0.001 to 1000". `source` is then Fixed, whatever binding was written
-    // beside it, and so is that of every layer inside this one. Empty when none was left out.
+    // Why an animation written here was left out, a phrase to follow the field's name and a colon: "fps is
+    // outside 0.001 to 1000". Unless the field is text, `source` is then Fixed, whatever binding was
+    // written beside it, and so is that of every layer inside this one. Empty when none was left out.
     std::string ignoredAnimation;
 };
 
@@ -264,8 +270,46 @@ struct ImageObject {
 struct ParticleObject {
     std::string file;
 };
+// A text layer. Its stored box (`size`) is the editor's own measure of the words, so it is not kept.
 struct TextObject {
-    std::string font;
+    enum class Edge { Start, Center, End };
+
+    // Why the entry is not read, "object 12: alpha is not a number"; empty when it is. Such a layer is
+    // not drawn, and costs the scene nothing else.
+    std::string error;
+    // A file in the package or the assets, or "systemfont_<name>": the system's font of that name. Empty
+    // when the layer names none. A setting's is not checked (usableName()).
+    Field<std::string> font;
+    // With a script the value is only a placeholder, which must never be shown: writtenByScript().
+    Field<std::string> words;
+    // Of 300 to the inch, one pixel a canvas unit (INFERRED: the boxes the editor stores).
+    Field<double> pointSize{32.0};
+    // Left, center, right; top, center, bottom: which edge of the text lies on its origin, as
+    // horizontalEdge() and verticalEdge() read them. A setting's may be any text.
+    Field<std::string> horizontal{"center"};
+    Field<std::string> vertical{"center"};
+    // Canvas units kept clear around the words on every side, for effects to spread into; it does not
+    // move them. From 0 up as written; an animation may give less, which reads as 0.
+    Field<Vec2> padding;
+    // Rows wrap at maxWidth when limitWidth, and those past maxRows are left out when limitRows, the
+    // last kept one ending in an ellipsis when that is on.
+    Field<bool> limitWidth;
+    Field<bool> limitRows;
+    Field<bool> ellipsis;
+    Field<double> maxWidth{500.0};
+    Field<double> maxRows{1.0};
+    // A filled box behind the words, padding included.
+    Field<bool> opaqueBackground;
+    Field<Vec3> backgroundColor;
+    Field<double> backgroundBrightness{1.0};
+    // What it shares with an image layer: opacity, brightness, colour, blend mode and effects; the rest
+    // is not read.
+    ImageObject look;
+
+    bool writtenByScript() const;
+    // Nothing for any other word.
+    static std::optional<Edge> horizontalEdge(std::string_view word);
+    static std::optional<Edge> verticalEdge(std::string_view word);
 };
 struct SoundObject {
     std::vector<std::string> files;
@@ -300,6 +344,9 @@ struct SceneObject {
 
 // "image", "particle", "text", "sound", "model", "group" or "unknown".
 std::string_view kindName(const SceneObject& object);
+// What the object is drawn with as a layer: an image layer itself, or the look of a text layer that is
+// read and whose words no script writes; null for any other.
+const ImageObject* lookOf(const SceneObject& object);
 
 // The install's built-in materials the scene-wide glow is drawn with, one pass each, in drawing order
 // (spec_assets.md 4.5).
@@ -323,14 +370,19 @@ struct Scene {
     Camera camera;
     Field<Vec3> clearColor;
     bool clearEnabled = true;
-    // general.bloom and general.hdr. A renderer draws the glow bloom turns on; HDR is not drawn. An
-    // unreadable bloom is off, an unreadable hdr on.
+    // general.bloom and general.hdr. A renderer draws the glow bloom turns on; of HDR only the glow's
+    // threshold is drawn. An unreadable bloom is off, an unreadable hdr on.
     Field<bool> bloom;
     Field<bool> hdr;
     // general.bloomstrength, bloomthreshold and bloomtint as written, keyed by those names, which are
     // also the material names the built-in glow shader gives its parameters. One unreadable is left out,
     // so the shader's default stands.
     std::map<std::string, Field<Constant>> bloomValues;
+    // general.bloomhdrthreshold and bloomhdrfeather, which an HDR scene's glow starts from in place of
+    // bloomthreshold (hdrGlowThreshold()). Nothing for one not written or unreadable, and for both when
+    // hdr itself is unreadable: a guess lists HDR, it does not change the glow.
+    std::optional<Field<double>> bloomHdrThreshold;
+    std::optional<Field<double>> bloomHdrFeather;
     // The pass of each of kGlowMaterials, in that order; or why one could not be read, or why bloom
     // itself could not be, a sentence. Empty when bloom is written plainly off, which no setting can
     // turn on.
@@ -343,10 +395,18 @@ struct Scene {
     // By file name: every model an image layer names, and every material a model or a read effect names.
     std::map<std::string, Model> models;
     std::map<std::string, Material> materials;
-    // Every effect file a layer names: read, or why not, a sentence. One not read is not drawn, and
-    // costs the scene nothing else.
+    // Every effect file an image layer, or a text layer that is read, names: read, or why not, a sentence.
+    // One not read is not drawn, and costs the scene nothing else.
     std::map<std::string, std::expected<Effect, std::string>> effects;
 };
+
+// The bloomthreshold that makes the built-in glow's first pass take from a pixel of full brightness, the
+// most a frame holds, what the install's HDR pass takes from it. From any darker pixel it then takes no
+// more than that pass does, whatever the two values are. That pass (hdr_downsample) takes the share c / b
+// of a pixel of brightness b, c the brightness past the threshold t, or, within the feather f of it either
+// way, (b - t + f)^2 / 4f, whichever is more; this one the share b - bloomthreshold. INFERRED: the feather
+// is that pass's knee, in brightness.
+double hdrGlowThreshold(double threshold, double feather);
 
 // `sceneFile` is project.json's "file"; it must be in the package. Errors are sentences naming the
 // file at fault.
@@ -362,9 +422,12 @@ struct NotDrawn {
     // one. A material constant's is listed once, under the first layer using the material.
     // Media, SoundReactive: what shows the music playing on the computer, and what moves with its
     // sound. A script's is listed beside its Script entry, with the same object and field.
+    // Text: a text layer that cannot be read, or that a renderer has no font for. ScriptedText: one
+    // whose words a script writes, hidden rather than shown with its placeholder. Font: text drawn, but
+    // in another font than its own; only a renderer lists it.
     enum class Kind {
-        Particles, Text, Sound, Mesh, Effect, Script, Puppet, Unknown, Layer, Bloom, Hdr, HdrGlow, Animation, Media,
-        SoundReactive
+        Particles, Text, ScriptedText, Sound, Mesh, Effect, Script, Puppet, Unknown, Layer, Bloom, Hdr, HdrGlow, Animation,
+        Media, SoundReactive, Font
     };
     Kind kind = Kind::Particles;
     // The object's id; nothing for the scene's own settings.
@@ -374,15 +437,17 @@ struct NotDrawn {
     // for bloom and HDR, either kind, the member of general; for an animation
     // the field and the outermost ignoredAnimation, "alpha: fps is outside 0.001 to 1000". For media and
     // sound-reactive content, a script's field, the system texture's name, "AUDIOPROCESSING" for a
-    // layer's shader switch, or "supportsaudioprocessing" for project.json's flag.
+    // layer's shader switch, or "supportsaudioprocessing" for project.json's flag. For text not drawn
+    // its font, or the reason; for a font "Cambria in Caladea", printable and short.
     std::string what;
 };
 std::vector<NotDrawn> notDrawn(const Scene& scene);
 std::string_view kindName(NotDrawn::Kind kind);
 // For a person, in words a user of the scene recognises and without counts: "partly supported, not
 // drawn yet: glow and some effects, the music player and other scripted parts, sound-reactive parts,
-// text, particles; some animations are left out", in a fixed order, either half left out when it has
-// nothing; empty when the list is. Effects are drawn, so those listed are only "some". Bloom, with HDR
+// clocks, dates and other scripted text, particles; some animations are left out; some text is shown in
+// another font (Cambria in Caladea)", in a fixed order, each part left out when it has nothing; empty
+// when the list is. Effects are drawn, so those listed are only "some". Bloom, with HDR
 // or not, is "glow"; HdrGlow "HDR glow", the glow drawn but not as an HDR scene draws it; Hdr alone,
 // with no glow, "HDR lighting".
 std::string partlySupported(const std::vector<NotDrawn>& items);

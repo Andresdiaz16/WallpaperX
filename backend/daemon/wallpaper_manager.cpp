@@ -2877,10 +2877,10 @@ SteadyTime WallpaperManager::idleReleaseAt(std::optional<SteadyTime>& idleSince,
 }
 
 void WallpaperManager::retryOnShortageLocked(Relief relief, void (*attempt)(void*), void* context) {
-    // Cheapest first: a kept still costs only a decode to bring back. Each step is tried once, and
-    // one that frees nothing is passed over rather than spending a retry.
-    enum class Next { KeptStills, IdleScene, IdleVideo, Nothing };
-    Next next = Next::KeptStills;
+    // Cheapest first: what scenes replaced costs nothing, a kept still only a decode to bring back. Each
+    // step is tried once, and one that frees nothing is passed over rather than spending a retry.
+    enum class Next { RetiredSceneParts, KeptStills, IdleScene, IdleVideo, Nothing };
+    Next next = Next::RetiredSceneParts;
     for (;;) {
         try {
             attempt(context);
@@ -2888,7 +2888,11 @@ void WallpaperManager::retryOnShortageLocked(Relief relief, void (*attempt)(void
         } catch (const std::exception&) {
             if (!classifyFailure().exhausted) throw;
             bool freed = false;
-            if (next == Next::KeptStills) {
+            if (next == Next::RetiredSceneParts) {
+                freed = dropRetiredScenePartsLocked();
+                next = Next::KeptStills;
+            }
+            if (!freed && next == Next::KeptStills) {
                 freed = dropKeptStillsLocked();
                 next = relief == Relief::KeptStillsThenIdleSession ? Next::IdleScene : Next::Nothing;
             }
@@ -4308,9 +4312,13 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
     // is unusable for every screen in it.
     SceneSession* scene = nullptr;
     bool sceneBroken = false;
+    // SceneStatus::settingsNotApplied for this pass.
+    std::string sceneNotApplied;
     MonitorState::SceneBuilt sceneBuilt;
     // The layout this pass has built the scene's view of its target for.
     std::optional<Placement> sceneViewFor;
+    // The moment of the scene this pass prepares and draws: one, as its text is laid out when prepared.
+    SteadyTime sceneAt{};
     // The clip is catching up to the picture this monitor already shows, in images this pass keeps:
     // there is nothing to draw, and the clock shows the picture once it is reached.
     bool keepsFrame = false;
@@ -4363,11 +4371,7 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
             } else if (*kind == Drawable::Scene) {
                 // Building one carries its own record and its own relief of a shortage, as a video's
                 // open does.
-                std::string notApplied;
-                scene = &sceneSessionLocked(monitorId, path, wallpaperSeq, {size, laid}, notApplied);
-                // Copied here, so recording it at the commit cannot throw.
-                sceneBuilt = MonitorState::SceneBuilt{wallpaperSeq, scene->status};
-                sceneBuilt.status.settingsNotApplied = std::move(notApplied);
+                scene = &sceneSessionLocked(monitorId, path, wallpaperSeq, {size, laid}, sceneNotApplied);
             } else {
                 bool playsOn = false;
                 {
@@ -4455,16 +4459,25 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
                     if (scene != nullptr) {
                         // Past what relief frees, drawn with the canvases as they are; a shortage that
                         // leaves nothing to draw with throws again.
+                        sceneAt = std::chrono::steady_clock::now();
                         try {
                             retryOnShortageLocked(Relief::KeptStills, [&] {
-                                prepareSceneViewLocked(*scene, *target, laid, we::CanvasShortfall::Throw);
+                                prepareSceneViewLocked(*scene, *target, laid, sceneAt, we::CanvasShortfall::Throw);
                             });
                         } catch (const ResourceExhausted&) {
-                            prepareSceneViewLocked(*scene, *target, laid, we::CanvasShortfall::DrawSmaller);
+                            prepareSceneViewLocked(*scene, *target, laid, sceneAt, we::CanvasShortfall::DrawSmaller);
                         } catch (const std::bad_alloc&) {
-                            prepareSceneViewLocked(*scene, *target, laid, we::CanvasShortfall::DrawSmaller);
+                            prepareSceneViewLocked(*scene, *target, laid, sceneAt, we::CanvasShortfall::DrawSmaller);
                         }
                         sceneViewFor = laid;
+                        // With the text laid out, which the report names the fonts of.
+                        if (scene->statusOwed || scene->renderer->textShort()) {
+                            std::lock_guard<std::mutex> stateLock(m_stateMutex);
+                            settleSceneStatusLocked(*scene);
+                        }
+                        // Copied here, so recording it at the commit cannot throw.
+                        sceneBuilt = MonitorState::SceneBuilt{wallpaperSeq, scene->status};
+                        sceneBuilt.status.settingsNotApplied = std::move(sceneNotApplied);
                     }
                 }
             }
@@ -4578,11 +4591,10 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
                     // Built above unless the layout has changed since; a failure here is still this
                     // screen's alone, and no relief runs under the state lock.
                     if (sceneViewFor != drawnWith) {
-                        prepareSceneViewLocked(*scene, *target, drawnWith, we::CanvasShortfall::DrawSmaller);
+                        prepareSceneViewLocked(*scene, *target, drawnWith, sceneAt, we::CanvasShortfall::DrawSmaller);
                     }
                     sceneBroken = true;
-                    const SteadyTime drawnAt = std::chrono::steady_clock::now();
-                    drawSceneLocked(*scene, monitorId, *target, drawnWith, drawnAt, drawnAt);
+                    drawSceneLocked(*scene, monitorId, *target, drawnWith, sceneAt, sceneAt);
                     sceneBroken = false;
                     // What it holds is wanted again from here, whatever the clock had found.
                     scene->idleSince.reset();

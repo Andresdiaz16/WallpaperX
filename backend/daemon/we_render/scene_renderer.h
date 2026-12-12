@@ -6,9 +6,16 @@
 // back to front, each material pass with its own compiled program, then the scene-wide glow over them
 // with the install's built-in glow materials, the scene's canvas laid onto the target as place() says, as the scene stands at the time setTime() gave and with the settings
 // apply() gave: keyframe animations, sprite sheets and the shaders' g_Time move with the time, bound
-// values with the settings. What it does not draw yet -- particles, text, sound, scripts, puppet
-// warps -- is skipped and listed by notDrawn(), and so is a layer or an effect this renderer refuses;
-// neither fails the scene.
+// values with the settings. What it does not draw yet -- particles, text a script writes, sound,
+// scripts, puppet warps -- is skipped and listed by notDrawn(), and so is a layer or an effect this
+// renderer refuses; neither fails the scene.
+//
+// A text layer is an image layer whose picture is its words' coverage (text_picture.h), drawn on the
+// processor at the size it covers on the largest target its views place it on: again by prepare() when
+// its words, its font, its size or its limits change or a view asks for more pixels, by keep() when far
+// fewer do. Where the budget has less room for them all, the far too large ones are drawn smaller
+// first, then each as much smaller than it needs as every other, and larger again once there is room.
+// Its colour, opacity, visibility and the box behind it need no new picture.
 //
 // A layer with effects shown is drawn into a canvas, each effect's passes run over that picture in
 // turn, and the result is laid into the scene with the layer's blend mode. A canvas has about as many
@@ -18,7 +25,8 @@
 // same distance on the layer at any size. The canvases are reused from layer to layer: their memory
 // is one block, sized for the layer that needs most, which every layer's canvases take in turn; only
 // a canvas an effect keeps from frame to frame has its own,
-// which moves on once for each new scene time drawn, whatever the view. So a renderer that
+// which moves on once for each new scene time drawn, whatever the view, and starts again from clear when
+// a text layer's words change its size. So a renderer that
 // keepsCanvases() is drawn for one screen: screens drawn at their own moments would step it at their
 // combined rate, and one reading the frame behind it would carry its picture into another's.
 //
@@ -42,6 +50,7 @@
 
 #include "wallpaper_position.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -62,8 +71,16 @@ namespace wallpaperx::we {
 // logged once until they are made again -- and draw with them. A DrawSmaller prepare() tries a growth
 // that fell short again only once its view asks another size or the room left has grown; a Throw one,
 // and the first after a keep(), always. Declared outside the class so a header can name it without
-// this one.
+// this one. Text pictures too: a DrawSmaller prepare() that had no memory for new ones keeps those it has,
+// and tries again a second of scene time later, or after a keep() or an apply() that changes a value.
 enum class CanvasShortfall { Throw, DrawSmaller };
+
+// The most a scene's text pictures take together, out of kSceneTextureBudgetBytes: past it they are
+// drawn smaller. The basis is in PLAN.md, "Stage 3c-1 bounds".
+inline constexpr std::uint64_t kSceneTextBudgetBytes = 32ull << 20;
+
+class TextFonts;
+struct TextLayout;
 
 class SceneRenderer final : public IRenderer {
 public:
@@ -111,13 +128,13 @@ public:
 
     // Reads, compiles and uploads everything a frame can draw, blocking on the shader compiler and the
     // uploads: every layer but one hidden by a value no setting changes, so that a setting shows a
-    // layer without building anything. The textures and the effects' canvases share
+    // layer without building anything. The textures, the text pictures and the effects' canvases share
     // kSceneTextureBudgetBytes: past it the largest textures are halved, and where the canvases leave
     // the textures too little even so, the effects of the layer whose canvases take most are dropped,
-    // again and again. The canvases are counted at the size the largest of `first`'s target and
-    // screens needs (centred at its zoom where it lies off all of them), or at the layers' own without
-    // it, a canvas kept from frame to frame always at its layer's; what the textures leave of the budget then bounds the canvases for every later
-    // view, one needing more getting fewer pixels than it covers. Throws WallpaperContentError for a scene
+    // again and again. The canvases and the text pictures are counted at the size the largest of `first`'s
+    // target and screens needs (centred at its zoom where it lies off all of them), or at the layers' own
+    // without it, a canvas kept from frame to frame always at its layer's; what the textures leave of the
+    // budget then bounds both for every later view, one needing more getting fewer pixels than it covers. Throws WallpaperContentError for a scene
     // it cannot draw at all -- no canvas size, or textures past the budget however far they are halved
     // with no effect left to drop -- and what the Device and memory throw. `settings` are the item's
     // settings at their current values, which bound values take; the scene starts at time 0. `scene`
@@ -133,11 +150,14 @@ public:
     // later record(). True when a value changed, so the picture may have and a frame is due now.
     // Nothing is rebuilt: no setting changes a compiled program or a texture, the scene reader
     // refusing a scene whose compile switch is bound to one. A layer's size is the exception to
-    // "live": one bound to a setting stays as constructed (logged then).
+    // "live": one bound to a setting stays as constructed (logged then). A text layer's new words, font,
+    // font size, alignment and limits are shown from the next prepare() on; a font the system has nothing
+    // for either leaves the one it has.
     bool apply(std::span<const Setting> settings);
 
-    // The scene's own clock for every later record(), in seconds since it started; the caller keeps
-    // it, so stopping it pauses the scene. Negative or not finite reads as 0.
+    // The scene's own clock for every later prepare() and record(), in seconds since it started; the
+    // caller keeps it, so stopping it pauses the scene. Set before the prepare() of the frame it is for,
+    // which lays the text out for that moment. Negative or not finite reads as 0.
     void setTime(double seconds);
     double time() const { return m_seconds; }
     // g_Time, the only clock a shader is given, is time() wrapped back to 0 every this many seconds:
@@ -165,9 +185,9 @@ public:
     // canvas covers, 0 by 0 otherwise. Not the placement: where the canvas lies is each frame's own,
     // so moving it, or zooming it while it still covers the target, builds nothing.
     //
-    // Besides, and not part of its name: what it asks of the effects' canvases, the target pixels a
-    // scene unit covers across and down, rounded up to a sixteenth of a doubling (a power of two,
-    // times 16); nothing when no layer has effects or the scene lies wholly off the target.
+    // Besides, and not part of its name: what it asks of the effects' canvases and the text pictures,
+    // the target pixels a scene unit covers across and down, rounded up to a sixteenth of a doubling (a
+    // power of two, times 16); nothing when the scene has neither or lies wholly off the target.
     struct View {
         std::uint32_t width = 0;
         std::uint32_t height = 0;
@@ -195,16 +215,27 @@ public:
     // freeing; and what making the canvases throws, which leaves them as they were, the freeing done.
     void keep(std::span<const View> views);
 
-    // Builds what a record() onto a target of this size would, with the placement as place() left
-    // it, unless it is there already. First the effects' canvases not kept from frame to frame are
-    // made larger, with some headroom over what is asked (construction's first set has none), when
-    // the view asks for more than they were made for, as far as the room left allows; `shortfall`
+    // Builds what a record() onto a target of this size would, with the placement and time as place() and
+    // setTime() left them, unless it is there already. First the effects' canvases not kept from frame to
+    // frame are made larger, with some headroom over what is asked (construction's first set has none),
+    // when the view asks for more than they were made for, as far as the room left allows; `shortfall`
     // says what a growth memory cannot hold does. Allocates, never waits: the old block is held until
     // the frames drawn with it are done, freed by a later prepare() that finds them done or by keep().
     // A throw leaves the renderer drawing every other view as before: what failed was this view's alone.
+    // Then the text pictures, in the same way, and the canvases of a text layer whose words changed size,
+    // kept ones too: smaller than asked, for that layer alone, where the room left is short, until a later
+    // prepare() finds more. Each picture is sent to the GPU by the next record().
     void prepare(std::uint32_t width, std::uint32_t height, CanvasShortfall shortfall);
-    // A canvas block made again is still held for frames that drew with it: a keep() frees it.
+    // The last prepare() had no memory to draw the text as its values ask: what it shows, and notDrawn()
+    // tells of, are still the words before.
+    bool textShort() const { return m_textShortAt.has_value(); }
+    // A canvas block or text picture made again is still held for frames that drew with it, or what a
+    // text picture was sent from: the prepare() of a later frame frees it, or dropRetired() or a keep(),
+    // which wait.
     bool holdsRetired() const { return !m_retired.empty(); }
+    // Frees all of that, waiting for the GPU as Device::wait(), whose failure frees none of it. Allocates
+    // nothing, so it is safe where memory is short.
+    void dropRetired();
 
     // Only inside submit(), which is what OffscreenTargetManager::render() calls it from. What it
     // builds for a view stays while keep() names that view, so drawing a kept view again allocates
@@ -220,17 +251,22 @@ public:
     // next of this many places in turn.
     static constexpr std::uint32_t kUniformSlots = 3;
 
-    // notDrawn(scene), then the layers and effects refused here.
-    const std::vector<NotDrawn>& notDrawn() const { return m_notDrawn; }
+    // notDrawn(scene), then the layers and effects refused here, then the fonts standing in for others and
+    // the system fonts taken for characters a font lacks, in the text as last laid out: ask after the
+    // prepare() that follows a change. Reads no font.
+    std::vector<NotDrawn> notDrawn() const;
     const TextureMemory& textureMemory() const { return m_textureMemory; }
     // The effects it draws when shown, over every layer.
     std::size_t effectsDrawn() const;
+    // The text layers it draws when shown, and their pictures' memory as made now.
+    std::size_t textsDrawn() const;
+    std::uint64_t textBytes() const { return m_textBytes; }
     // The memory the effects' canvases take as made now: the block every layer's take in turn.
     // Besides it, keptCanvasBytes().
     std::uint64_t canvasBytes() const { return m_canvasBytes; }
     // The canvases effects keep from frame to frame, at four bytes a pixel, two pictures each: at
-    // their layer's own size, so fixed from construction.
-    std::uint64_t keptCanvasBytes() const { return m_keptCanvasBytes; }
+    // their layer's own size, so changing only with a text layer's words.
+    std::uint64_t keptCanvasBytes() const;
     // Some effect keeps a canvas from frame to frame, shown or not: fixed from construction.
     bool keepsCanvases() const;
     // The copy of the frame drawn so far that blend modes and the glow read, and the glow's pictures,
@@ -252,7 +288,12 @@ private:
     struct Glow;
     struct Framing;
     struct Retired;
+    struct TextImage;
+    struct TextLayer;
+    struct TextPlan;
     class Builder;
+    // Width and height per entry of m_canvases.
+    using CanvasSizes = std::vector<std::array<std::uint32_t, 2>>;
 
     // What a pipeline's colour attachment does with the fragment colour.
     enum class Blend { Replace, Alpha, Add };
@@ -280,25 +321,66 @@ private:
     void releaseCanvas(CanvasImage& canvas) noexcept;
     // A canvas not kept: its view, framebuffer and image, not the memory it is bound to.
     void releaseShared(CanvasImage& canvas) noexcept;
-    // m_canvasRoom less every block m_retired holds.
+    // A kept canvas's own two pictures at the size it holds, cleared by the next record().
+    void makeKept(Canvas& canvas);
+    // What the text pictures take, or what the budget left for them if that is more.
+    std::uint64_t textRoom() const { return std::max(m_textBytes, m_textReserve); }
+    // m_canvasRoom less the text pictures, were they to take `textBytes`, or what the budget left for them
+    // if that is more.
+    std::uint64_t canvasRoomBeside(std::uint64_t textBytes) const;
+    // That beside the text pictures as they are, less everything m_retired holds.
     std::uint64_t canvasRoomLeft() const;
-    // Each canvas's size for views needing `scale`, as far as canvasRoomLeft() allows, `scale` stepped
-    // down to what it allows.
-    std::vector<std::array<std::uint32_t, 2>> canvasSizes(std::array<std::int16_t, 2>& scale) const;
+    // The canvases as they are.
+    CanvasSizes madeSizes() const;
+    // The layer's canvases not kept, as large as views needing `scale` ask, into `sizes`.
+    void sizeShared(const EffectLayer& layer, std::array<std::int16_t, 2> scale, CanvasSizes& sizes) const;
+    // The canvases' memory at these sizes, as the budget counts it.
+    std::uint64_t countedBytes(const CanvasSizes& sizes) const;
+    // The canvases at the size for views needing `scale`, as far as canvasRoomLeft() allows, `scale`
+    // stepped down to what it allows; kept ones as they are.
+    CanvasSizes canvasSizes(std::array<std::int16_t, 2>& scale) const;
+    // The canvases as they are, but each text layer's at the size its nominal one asks at m_canvasScale:
+    // stepped down, that layer's alone, until they all fit `room`, or what they all take now; its kept ones
+    // only where that costs its others no pixels. `fellShort` is set when some layer got less than it asks.
+    CanvasSizes textCanvasSizes(std::uint64_t room, bool& fellShort) const;
     // The canvases made again for views needing `wanted`, unless they are that size already or the
     // room left allows less than `least` on either axis; m_canvasScale becomes what it allowed.
     void fitCanvases(std::array<std::int16_t, 2> wanted, std::array<std::int16_t, 2> least);
     // fitCanvases() with headroom, for a view needing `need`, when they were made for less.
     void growCanvases(std::array<std::int16_t, 2> need, CanvasShortfall shortfall);
-    // Every canvas not kept made at `sizes`, and every view given descriptor sets naming them; the
-    // old ones go to m_retired. A throw leaves all as it was.
-    void remakeCanvases(const std::vector<std::array<std::uint32_t, 2>>& sizes);
+    // Every canvas not kept made at `sizes`, and each kept one of another size, unless they are all that
+    // size; each of `texts` put in place of the m_texts entry paired with it; and every view given
+    // descriptor sets naming them. The old ones go to m_retired. A throw leaves all as it was.
+    void remake(const CanvasSizes& sizes);
+    void remake(const CanvasSizes& sizes, std::vector<std::pair<std::size_t, TextImage>>& texts);
+    // The text layer's picture step (View::canvasScale's units) for views needing `scale`, where pose()
+    // left it.
+    std::int16_t textStep(const TextLayer& text, std::array<std::int16_t, 2> scale) const;
+    // `step`, or the nearest below it, but not below `least`, whose picture of `layout` takes no more than
+    // `room` bytes.
+    std::int16_t fittingStep(const TextLayout& layout, std::int16_t step, std::uint64_t room, std::int16_t least) const;
+    // `layout` drawn at `step`, and ready to be sent.
+    TextImage makeText(const TextLayout& layout, std::int16_t step);
+    void releaseText(TextImage& image) noexcept;
+    // Every text picture whose layer's values ask other words or, for views needing `scale`, more pixels
+    // there is room for, drawn again, and the canvases of text layers made short of room made larger where
+    // there is more; with `shrink` also the pictures holding more than twice the pixels a side asked,
+    // which otherwise go only where their room is wanted.
+    void refreshTexts(std::optional<std::array<std::int16_t, 2>> scale, bool shrink);
+    // Sets each plan's step, so that the pictures take no more than `share` bytes together: what each
+    // needs where there is room, whatever the others took before.
+    void fitTexts(std::vector<TextPlan>& plans, std::uint64_t share, bool reclaim) const;
+    // TextFonts' number of the font the layer's values ask for.
+    std::size_t fontOf(const TextLayer& text);
+    void sendTexts(VkCommandBuffer cmd);
+    // Kept canvases made since the last frame, made transparent before anything reads them.
+    void clearKept(VkCommandBuffer cmd);
+    // Gives the layer's canvases their size in its units, for its text laid out so.
+    void resizeFor(const EffectLayer& layer, const TextLayout& layout);
     // A pool and m_descriptorSets sets from it, not written.
     void allocateSets(VkDescriptorPool& pool, std::vector<VkDescriptorSet>& sets);
     // What m_retired holds that the GPU has finished with.
     void freeRetired() noexcept;
-    // All m_retired holds, waiting for the GPU as Device::wait(); a failed wait frees none of it.
-    void dropRetired();
     void releaseRetired(Retired& retired) noexcept;
     // The images of those not kept into `memory`, at the sizes they hold; the block's size.
     VkDeviceSize makeSharedCanvases(std::vector<Canvas>& canvases, AllocatedMemory& memory);
@@ -307,6 +389,7 @@ private:
     Moment now() const { return {m_settings, m_seconds}; }
     void showNodes() const;
     bool drawn(const Draw& draw) const;
+    // Every node's transform and visibility and every sprite sheet's frame, unless m_posed.
     void pose();
     template <class OnField, class OnSheet, class OnTime> void eachSource(OnField&& field, OnSheet&& sheet, OnTime&& time) const;
     void fillUniforms(const Region* region, const OffscreenTarget& target, std::uint8_t* blocks) const;
@@ -324,6 +407,9 @@ private:
     Placement m_placement;
     SettingValues m_settings;
     double m_seconds = 0;
+    // pose() has run for all it depends on as it stands: the nodes and draws, m_settings, m_seconds and
+    // which texts are empty. Whatever changes one of them clears this.
+    bool m_posed = false;
 
     // The first is a 1x1 white placeholder, for a slot nothing else fills.
     std::vector<std::unique_ptr<Uploaded>> m_textures;
@@ -335,17 +421,29 @@ private:
     std::vector<EffectLayer> m_effectLayers;
     // The scene-wide glow, drawn over the finished frame; nothing without one.
     std::unique_ptr<Glow> m_glow;
+    std::unique_ptr<TextFonts> m_fonts;
+    // Where a font a setting names is found; nothing when no text layer's font follows one.
+    std::optional<SceneFiles> m_files;
+    std::vector<TextLayer> m_texts;
+    std::uint64_t m_textBytes = 0;
+    // What the budget counted for them: on the largest screen, with the words as constructed.
+    std::uint64_t m_textReserve = 0;
+    std::uint32_t m_maxImageSide = 0;
+    // The scene time at which a DrawSmaller prepare() last had no memory for a text picture; nothing once
+    // one had, or after a keep() or a change of a value.
+    std::optional<double> m_textShortAt;
     std::vector<Canvas> m_canvases;
     // The block the canvases not kept are bound into, overlapping from layer to layer.
     AllocatedMemory m_canvasMemory;
     std::uint64_t m_canvasBytes = 0;
-    std::uint64_t m_keptCanvasBytes = 0;
     // What the canvases not kept were last made for, View::canvasScale's units, as far as the room
-    // left allowed.
+    // left allowed; a text layer's may be smaller (textCanvasSizes()).
     std::array<std::int16_t, 2> m_canvasScale{};
-    // What the textures leave of kSceneTextureBudgetBytes, counted as the budget counts canvases.
-    // Blocks m_retired holds count against it (canvasRoomLeft()); the one a remake replaces is held
-    // beside the new one, uncounted, until the remake puts it there.
+    // What the textures leave of kSceneTextureBudgetBytes. All that is held against it -- canvases, text
+    // pictures, m_retired -- is counted as the budget counts canvases, not at what the driver pads it to.
+    // What m_retired holds counts only against growing every canvas (canvasRoomLeft()): the GPU is done
+    // with it within a few frames, where text's pictures and canvases keep their size for longer. The
+    // canvases a remake replaces are held beside the new ones, uncounted, until the remake puts them there.
     std::uint64_t m_canvasRoom = 0;
     // A growth that fell short of what its view asks, from the room left or from memory, with that
     // view's need and the room left then. Cleared by keep() and by a growth that reaches its need.
@@ -354,6 +452,9 @@ private:
         std::uint64_t room = 0;
     };
     std::optional<Shortfall> m_shortfall;
+    // The room (canvasRoomBeside()) in which some text layer's canvases last got less than they ask; nothing
+    // when none did. They are tried again only once there is more.
+    std::optional<std::uint64_t> m_textCanvasShort;
     // A CanvasShortfall::DrawSmaller growth failed and was logged since the canvases were last made.
     bool m_shortfallLogged = false;
     // Canvases made again, and the descriptor sets that named them, until the GPU is done with them.

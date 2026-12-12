@@ -197,12 +197,12 @@ std::string listed(const Scene& scene)
 //       are Refused; a link staying inside is followed; without an assets folder only the package counts.
 // WHY-THIS-SHAPE: the same name is put in both places with different bytes, so a lookup reading the
 //       assets first returns the wrong bytes rather than an indistinguishable success.
-// CONTROL: backend/daemon/we_compat/scene_files.cpp read(): package looked in only without assets
-//       (lookup_order) -> "FAIL: a name in both places is read from the package"; openAsset's Outside
-//       case returning missing() (link_out) -> "FAIL: a link out of the assets folder is refused:
-//       materials/out.tex"; missing() of kind Refused (missing_kind) -> "FAIL: a name in neither place
-//       is Missing"; shared/wallpaper_manifest.cpp openRegularBeneath's S_ISREG test made S_ISDIR
-//       (fifo) -> "FAIL: a FIFO in the assets is refused". Each restored.
+// CONTROL: control_batch.sh, we_scene --phase lookup (T40a, each restored green).
+//       backend/daemon/we_compat/scene_files.cpp find(): the package looked in only without assets -> "FAIL:
+//       a name in both places is read from the package"; its Outside case returning missing() -> "FAIL: a
+//       link out of the assets folder is refused: materials/out.tex"; missing() of kind Refused -> "FAIL: a
+//       name in neither place is Missing"; shared/wallpaper_manifest.cpp openRegularBeneath() refusing a
+//       folder only, not all that is no regular file -> "FAIL: a FIFO in the assets is refused".
 void lookup()
 {
     const auto files = sceneFiles({{"materials/both.tex", "package"}, {"scene.json", "{}"}},
@@ -278,11 +278,122 @@ void naming()
     check(includeFile("common.h") == "shaders/common.h", "an include maps directly under shaders/");
 }
 
+// GOAL: a text layer's fields are read; one that does not read costs only itself, listed with why; one
+//       whose words a script writes, outright or inside its binding, is listed as scripted text and not
+//       also as a script, its other fields' scripts, sound and ignored animations beside it. A member only
+//       an image layer has cannot cost a text layer; every field, font and alignment too, keeps the setting
+//       it is bound to; an animation on text is listed and takes no setting away, beside it or inside it;
+//       one on a padding written as one number is for both sides; the effects of a text a script writes are
+//       read, so that what they need is listed.
+// WHY-THIS-SHAPE: what is listed is compared whole, with its order: an entry too many or under the wrong
+//       layer is as wrong as one missing.
+// CONTROL: control_batch.sh, we_scene --phase textFields, backend/daemon/we_compat/scene.cpp (T40a, each
+//       restored green), the FAIL line its check's own text. A text that does not read refusing the scene ->
+//       "a text layer that does not read costs the scene nothing else". readLayer(): a text's binding
+//       dropped -> "... keep the settings they are bound to"; dropped only beside an ignored animation ->
+//       "words bound to a setting stay bound ..."; readField()'s `animates &&` removed -> "a setting written
+//       inside an animation on text ...". textFields(): the spread not done in field.within -> "... written
+//       as one number ..."; done whatever was written -> "... written as two numbers ..."; a font required ->
+//       "a text layer naming no font reads"; verticalalign, maxrows and limituseellipsis looked for under
+//       other names -> "... words, font, size, alignment and padding", "... limits and background are read",
+//       "... switches are read inside what wraps them"; limitWidth's source made Fixed -> "... limits,
+//       background and padding follow ..."; imageFields() asked of it too -> "a text layer's look ...".
+//       lookOf() not asking writtenByScript() -> "only text that reads ...". notDrawn() without the words'
+//       ignored animation, without the font's script, or with ScriptedText listed as Script, and scene() not
+//       reading a scripted text's effects -> each "text not drawn is listed with why".
+void textFields()
+{
+    using wallpaperx::we::TextObject;
+    Json scene = baseScene();
+    scene["objects"].push_back(fixture(R"({"id": 901, "text": {"user": "name", "value": "hi"}, "font": "fonts/a.ttf", "pointsize": 12.5,
+        "horizontalalign": "right", "verticalalign": "top", "padding": "3 4", "limitwidth": true, "maxwidth": 250, "limitrows": true,
+        "maxrows": 2, "limituseellipsis": true, "opaquebackground": true, "backgroundcolor": "0 0.5 1", "backgroundbrightness": 0.5,
+        "alpha": 0.25, "color": "1 0 0", "colorBlendMode": 31, "size": "auto", "alignment": "sideways", "instance": 3,
+        "copybackground": "no", "perspective": 2})"));
+    scene["objects"].push_back(fixture(R"({"id": 902, "text": "x", "font": "fonts/a.ttf", "padding": "wide"})"));
+    scene["objects"].push_back(fixture(R"({"id": 903, "text": {"script": "'use strict';", "value": "<Clock>"}, "font": "fonts/a.ttf"})"));
+    scene["objects"].push_back(fixture(R"({"id": 904, "text": {"user": "name", "value": {"script": "mediaPropertiesChanged", "value": "ARTIST"}}, "font": "fonts/a.ttf"})"));
+    const std::string played = R"({"c0": [{"frame": 0, "value": 1}], "options": {"fps": 30, "length": 60, "mode": "loop"}})";
+    const std::string tooFast = R"({"c0": [{"frame": 0, "value": 1}], "options": {"fps": 1e6, "length": 60, "mode": "loop"}})";
+    scene["objects"].push_back(fixture(R"({"id": 905, "text": {"user": "name", "value": "a", "animation": )" + played + R"(},
+        "font": {"user": "face", "value": "fonts/b.ttf"}, "horizontalalign": {"user": "side", "value": "left"},
+        "opaquebackground": {"user": "box", "value": true}, "limitwidth": {"user": "narrow", "value": true},
+        "limituseellipsis": {"value": true}, "backgroundcolor": {"user": "tint", "value": "1 0 0"},
+        "backgroundbrightness": {"user": "bright", "value": 2}, "padding": {"user": "space", "value": 7}})"));
+    scene["objects"].push_back(fixture(R"({"id": 906, "text": {"user": "name", "value": "a", "animation": )" + tooFast + "}}"));
+    scene["objects"].push_back(fixture(R"({"id": 907, "text": {"script": "s", "value": "a"}, "font": "fonts/a.ttf",
+        "color": {"script": "registerAudioBuffers", "value": "1 1 1"}, "alpha": {"animation": )" + tooFast + R"(, "value": 1}})"));
+    scene["objects"].push_back(fixture(R"({"id": 908, "text": "x", "font": {"script": "s", "value": "fonts/a.ttf"},
+        "horizontalalign": {"animation": )" + played + R"(, "value": {"user": "side", "value": "right"}}, "verticalalign": {"script": "s", "value": "top"},
+        "padding": {"animation": )" + played + R"(, "value": 10}})"));
+    scene["objects"].push_back(fixture(R"({"id": 909, "text": "x", "padding": {"user": "space", "value": {"animation": )" + played + R"(, "value": 10}}})"));
+    scene["objects"].push_back(fixture(R"({"id": 910, "text": "x", "padding": {"animation": )" + played + R"(, "value": "10 10"}})"));
+    scene["objects"].push_back(fixture(R"({"id": 911, "text": {"script": "s", "value": "a"}, "effects": [{"file": "effects/loud/effect.json"}]})"));
+    scene["objects"].push_back(fixture(R"({"id": 912, "text": "x", "horizontalalign": "top"})"));
+    const auto read = readFrom(scene, {{"effects/loud/effect.json", R"({"passes": [{"material": "materials/effects/loud.json"}]})"},
+                                       {"materials/effects/loud.json", R"({"passes": [{"shader": "plain", "combos": {"AUDIOPROCESSING": 1}}]})"}});
+    check(read.has_value(), "a text layer that does not read costs the scene nothing else");
+    if (!read) return;
+    const std::size_t first = read->objects.size() - 12;
+    const auto boundTo = [](const auto& field) -> std::string {
+        const auto* bound = std::get_if<Binding>(&field.source);
+        return bound ? bound->setting : "";
+    };
+    const auto& wrapped = std::get<TextObject>(read->objects[first + 4].content);
+    check(wrapped.error.empty() && wrapped.font.value == "fonts/b.ttf" && wrapped.horizontal.value == "left" && wrapped.ellipsis.value,
+          "a text layer's font, alignment and switches are read inside what wraps them");
+    check(boundTo(wrapped.font) == "face" && boundTo(wrapped.horizontal) == "side", "a text layer's font and alignment keep the settings they are bound to");
+    check(boundTo(wrapped.opaqueBackground) == "box" && wrapped.opaqueBackground.value && boundTo(wrapped.limitWidth) == "narrow" &&
+              boundTo(wrapped.backgroundColor) == "tint" && wrapped.backgroundColor.value == Vec3{1, 0, 0} &&
+              boundTo(wrapped.backgroundBrightness) == "bright" && boundTo(wrapped.padding) == "space" && wrapped.padding.value == Vec2{7, 7},
+          "a text layer's limits, background and padding follow the settings they are bound to");
+    const auto& ignored = std::get<TextObject>(read->objects[first + 5].content);
+    check(boundTo(wrapped.words) == "name" && boundTo(ignored.words) == "name",
+          "words bound to a setting stay bound whatever animation is written with them");
+    const auto& inside = std::get<TextObject>(read->objects[first + 7].content);
+    const auto* side = inside.horizontal.within.size() == 1 ? std::get_if<Binding>(&inside.horizontal.within[0].source) : nullptr;
+    check(side && side->setting == "side" && inside.horizontal.value == "right", "a setting written inside an animation on text stays bound");
+    const auto channels = [](const wallpaperx::we::Source& source) {
+        const auto* animation = std::get_if<Animation>(&source);
+        return animation ? animation->channels.size() : 0;
+    };
+    const auto& nested = std::get<TextObject>(read->objects[first + 8].content);
+    const auto& pair = std::get<TextObject>(read->objects[first + 9].content);
+    check(channels(inside.padding.source) == 2 && nested.padding.within.size() == 1 && channels(nested.padding.within[0].source) == 2,
+          "an animated padding written as one number moves both sides, inside a setting too");
+    check(channels(pair.padding.source) == 1, "an animated padding written as two numbers moves the side its channel gives");
+    check(ignored.error.empty() && ignored.font.value.empty(), "a text layer naming no font reads");
+    const auto& text = std::get<TextObject>(read->objects[first].content);
+    const auto* binding = std::get_if<Binding>(&text.words.source);
+    check(binding && binding->setting == "name" && text.words.value == "hi" && text.font.value == "fonts/a.ttf" && text.pointSize.value == 12.5 &&
+              text.horizontal.value == "right" && text.vertical.value == "top" && text.padding.value == Vec2{3, 4},
+          "a text layer's words, font, size, alignment and padding are read");
+    check(text.limitWidth.value && text.limitRows.value && text.ellipsis.value && text.maxWidth.value == 250 && text.maxRows.value == 2 &&
+              text.opaqueBackground.value && text.backgroundColor.value == Vec3{0, 0.5, 1} && text.backgroundBrightness.value == 0.5,
+          "a text layer's limits and background are read");
+    check(text.look.alpha.value == 0.25 && text.look.color.value == Vec3{1, 0, 0} && text.look.blendMode == 31 && !text.look.size,
+          "a text layer's look is read as an image layer's, and what only those have cannot refuse it");
+    check(wallpaperx::we::lookOf(read->objects[first]) == &text.look && !wallpaperx::we::lookOf(read->objects[first + 1]) &&
+              !wallpaperx::we::lookOf(read->objects[first + 2]) && !wallpaperx::we::lookOf(read->objects[first + 3]),
+          "only text that reads and that no script writes has a look to draw");
+    std::string what;
+    for (const NotDrawn& item : notDrawn(*read)) {
+        if (item.object && *item.object > 900) what += std::format("{} {}:{};", *item.object, kindName(item.kind), item.what);
+    }
+    check(what == "902 text:object 902: padding is not one or two numbers from 0 up;903 scripted-text:fonts/a.ttf;"
+                  "904 scripted-text:fonts/a.ttf;904 media:text;905 animation:text: keyframes cannot give text;"
+                  "906 animation:text: keyframes cannot give text;907 animation:alpha: fps is outside 0.001 to 1000;907 script:color;"
+                  "907 sound-reactive:color;907 scripted-text:fonts/a.ttf;908 script:font;"
+                  "908 animation:horizontalalign: keyframes cannot give text;908 script:verticalalign;911 scripted-text:;"
+                  "911 sound-reactive:AUDIOPROCESSING;912 text:object 912: horizontalalign is not one of left, center or right;",
+          ("text not drawn is listed with why: " + what).c_str());
+}
+
 // GOAL: a scene reads into its canvas, camera, clear colour and objects in order, an image layer with
 //       its geometry, appearance, blend mode, model and material (shader, blending, slots with their
-//       nulls, user textures, combos, constants); every kind is recognised; and every particle, text,
+//       nulls, user textures, combos, constants); every kind is recognised; and every particle,
 //       sound, 3D model, scripted field and puppet is listed by notDrawn(), not dropped (effects are
-//       listed by the renderer that does not draw them).
+//       listed by the renderer that does not draw them, and text that reads is drawn).
 // WHY-THIS-SHAPE: "read once" is not graded: Scene::models is a map, so its size is 1 however often
 //       the file was parsed, and nothing outside SceneFiles can count reads.
 // CONTROL: backend/daemon/we_compat/scene.cpp: the usertextures readMember deleted (user_textures) ->
@@ -369,9 +480,10 @@ void describes()
     // GOAL: every layer using the material with the $mediaThumbnail slot lists it as media.
     // CONTROL: control_run.sh, we_scene --phase describes, backend/daemon/we_compat/scene.cpp notDrawn()
     //       (T34a, 2026-12-10): the image layer's `if (media) out.push_back` removed -> "FAIL: what is not
-    //       drawn is listed". Re-run T36a as kMediaTexturePrefix made "$music": held.
+    //       drawn is listed". Re-run T36a as kMediaTexturePrefix made "$music": held; as first written, and
+    //       with the Puppet push removed, held again (T40a), image and text layers sharing that code now.
     check(what == "media:$mediaThumbnail;script:origin;media:$mediaThumbnail;"
-                  "particles:particles/fog.json;text:systemfont_arial;sound:sounds/a.mp3, sounds/b.ogg;"
+                  "particles:particles/fog.json;sound:sounds/a.mp3, sounds/b.ogg;"
                   "3D model:models/robot.mdl;puppet:models/p.mdl;media:$mediaThumbnail;",
           ("what is not drawn is listed: " + what).c_str());
 }
@@ -421,8 +533,8 @@ void builtIns()
 //       so each part is read back.
 // CONTROL: backend/daemon/we_compat/scene.cpp: readLayer's BoundAndAnimated branch disabled
 //       (bound_animated) -> "FAIL: a value bound and animated keeps both"; readField's within.push_back
-//       deleted (nested) -> "FAIL: a nested binding keeps the inner one in within"; notDrawn's
-//       within test deleted (inner_script) -> "FAIL: a script in an inner layer is listed"; frame
+//       deleted (nested) -> "FAIL: a nested binding keeps the inner one in within"; anyScript()
+//       not looking in field.within (T40a) -> "FAIL: a script in an inner layer is listed"; frame
 //       order test `<` made `<=` (equal_frames) -> "FAIL: equal frames and frames outside the length
 //       are read"; the UnknownObject assignment deleted (unknown) -> "FAIL: an object with a member no
 //       group carries is unknown"; the `!value.is_null() &&` test deleted (null_member) -> "FAIL: a null
@@ -915,7 +1027,8 @@ void bounds()
 // CONTROL: shared/wallpaper_manifest.cpp openRegularBeneath's EXDEV case deleted (exdev) -> "FAIL: both
 //       openers refuse a link out of the folder, each in its own words"; its default case returning
 //       Missing (unopenable) -> "FAIL: both openers refuse an unopenable file, each in its own words".
-//       Each restored.
+//       Each restored, and re-run held (T40a) once SceneFiles::find()
+//       (backend/daemon/we_compat/scene_files.cpp) did the assets opener's part.
 void openers()
 {
     const auto files = sceneFiles({{"scene.json", "{}"}}, {{"ok", "fine"}});
@@ -1068,7 +1181,7 @@ int main(int argc, char** argv)
     const std::vector<Phase> synthetic = {
         {"lookup", lookup},         {"naming", naming},     {"describes", describes}, {"builtIns", builtIns},
         {"fieldForms", fieldForms}, {"refusals", refusals}, {"numberLists", numberLists},
-        {"bounds", bounds},         {"openers", openers},
+        {"bounds", bounds},         {"openers", openers},   {"textFields", textFields},
     };
     const std::vector<Phase> real = {{"realItems", realItems}};
     const bool realOnly = argc > 1 && std::string_view(argv[1]) == "real-items";

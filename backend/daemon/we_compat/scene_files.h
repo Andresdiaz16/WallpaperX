@@ -10,6 +10,7 @@
 #include "unique_fd.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <expected>
 #include <optional>
 #include <string>
@@ -43,7 +44,10 @@ public:
     const Package& package() const { return m_package; }
     bool hasAssets() const { return bool(m_assets); }
 
-    // Both throw ResourceExhausted (resource_shortage.h) when the process or the system is out of
+    // The same places in descriptors of their own, so it outlives this. Throws as below.
+    SceneFiles duplicate() const;
+
+    // These throw ResourceExhausted (resource_shortage.h) when the process or the system is out of
     // descriptors or memory: that says nothing about the file, so it is never a Failure.
     //
     // Where `name` would be read from, without reading it.
@@ -51,9 +55,24 @@ public:
     // `name`'s bytes, refused past `limit`. Safe to call from several threads at once.
     std::expected<File, Failure> read(std::string_view name, std::size_t limit) const;
 
+    // `name` left on disk to be read in parts, at `offset` in a descriptor of its own, so it outlives
+    // this; refused past `limit` as read() refuses it. The file may shrink later: a read then falls short.
+    struct Opened {
+        Origin origin = Origin::Package;
+        UniqueFd fd;
+        std::uint64_t offset = 0;
+        std::uint64_t size = 0;
+    };
+    std::expected<Opened, Failure> open(std::string_view name, std::size_t limit) const;
+
 private:
-    // `name` in the assets folder, opened, links followed only while they stay inside it.
-    std::expected<UniqueFd, Failure> openAsset(const std::string& name) const;
+    // Where a name is: the package's entry, or, with none, the assets' file, opened, and its size.
+    struct Found {
+        const Package::Entry* packaged = nullptr;
+        UniqueFd asset;
+        std::uint64_t size = 0;
+    };
+    std::expected<Found, Failure> find(std::string_view name) const;
 
     Package m_package;
     UniqueFd m_assets;

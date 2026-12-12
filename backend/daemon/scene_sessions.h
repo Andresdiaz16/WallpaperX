@@ -82,7 +82,10 @@ struct WallpaperManager::SceneSession {
     // to share this session.
     std::vector<we::Setting> settings;
     std::unique_ptr<we::SceneRenderer> renderer;
+    // What settleSceneStatusLocked() last found, and whether it is to look again: the renderer was given
+    // other values since, or had no memory for the text they ask for.
     SceneStatus status;
+    bool statusOwed = true;
 
     // The scene's clock, the daemon's to run: `elapsed` seconds, and more since `runningSince`
     // while one of its screens moves.

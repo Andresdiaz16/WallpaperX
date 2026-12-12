@@ -24,6 +24,9 @@ namespace {
 
 using SteadyTime = std::chrono::steady_clock::time_point;
 
+// The longest what a frame replaced is left for the next frame to free, rather than waiting for the GPU.
+constexpr std::chrono::seconds kRetiredHeld{5};
+
 static_assert(WallpaperManager::kMaxMonitors <= static_cast<int>(we::SceneRenderer::kMaxViews),
               "the view of every screen sharing a scene can be kept at once");
 
@@ -74,6 +77,8 @@ void WallpaperManager::keepSceneViewsLocked(SceneSession& session) noexcept {
         if (member.drawn && count < views.size()) views[count++] = member.drawn->view;
     }
     try {
+        // Text is drawn again here, from the item's own fonts.
+        const PlayingBlame drawing(session.blame);
         session.renderer->keep(std::span(views.data(), count));
     } catch (const std::exception&) {
         try {
@@ -291,9 +296,10 @@ WallpaperManager::SceneSession& WallpaperManager::findOrBuildSceneSessionLocked(
         if (SceneSession* other = sharing(session.opened, wanted, in.id)) return join(*other);
         if (session.members.size() == 1) {
             const PlayingBlame applying(session.blame);
+            // Told of once the pass has laid the text out with them.
+            session.statusOwed = true;
             session.renderer->apply(wanted);
             session.settings = std::move(wanted);
-            session.status = statusOf(*session.renderer);
             return session;
         }
         // Other screens keep these values, so this one is drawn by a session of its own from here on.
@@ -377,6 +383,10 @@ WallpaperManager::SceneSession& WallpaperManager::findOrBuildSceneSessionLocked(
         const we::Scene scene = readSceneOf(*item, path);
         built.renderer = std::make_unique<we::SceneRenderer>(*m_device, scene, item->files, *scenes.compiler, wanted, first);
     });
+    {
+        std::lock_guard<std::mutex> stateLock(m_stateMutex);
+        settleSceneStatusLocked(built);
+    }
     built.opened = item->opened;
     built.declared = std::move(item->declared);
     built.settings = std::move(wanted);
@@ -384,7 +394,6 @@ WallpaperManager::SceneSession& WallpaperManager::findOrBuildSceneSessionLocked(
     built.path = path;
     built.blame = blame;
     built.blamed = monitorId;
-    built.status = statusOf(*built.renderer);
     // A screen carries on from its own place in the scene, the one it shows (taken below) or left,
     // rather than jump to another's. One new to it starts in step with a session showing it with
     // these values -- one keeping canvases, or it would have joined it -- and looked for after the
@@ -457,9 +466,42 @@ bool WallpaperManager::releaseIdleSceneSessionLocked(SceneGivenBack why) {
     return true;
 }
 
+void WallpaperManager::settleSceneStatusLocked(SceneSession& session) noexcept {
+    try {
+        session.status = statusOf(*session.renderer);
+        for (const SceneSession::Member& member : session.members) {
+            const auto it = m_monitors.find(member.monitorId);
+            if (it == m_monitors.end() || it->second.sceneBuilt.forSeq != member.wallpaperSeq) continue;
+            SceneStatus& told = it->second.sceneBuilt.status;
+            SceneStatus now = session.status;
+            now.settingsNotApplied = told.settingsNotApplied;
+            if (now == told) continue;
+            told = std::move(now);
+            m_pictureReportOwed = true;
+        }
+        session.statusOwed = session.renderer->textShort();
+    } catch (const std::exception&) {
+        session.statusOwed = true;
+        std::fputs("wallpaperx-daemon: no memory to say what a scene does not draw; said again with a later frame\n", stderr);
+    }
+}
+
+bool WallpaperManager::dropRetiredScenePartsLocked() {
+    bool dropped = false;
+    for (auto& [id, session] : m_scenes->sessions) {
+        if (!session.renderer->holdsRetired()) continue;
+        session.renderer->dropRetired();
+        dropped = true;
+    }
+    return dropped;
+}
+
 void WallpaperManager::prepareSceneViewLocked(SceneSession& session, const OffscreenTarget& target, const Placement& drawnWith,
-                                              we::CanvasShortfall shortfall) {
+                                              SteadyTime now, we::CanvasShortfall shortfall) {
+    // Text is drawn again here, from the item's own fonts.
+    const PlayingBlame drawing(session.blame);
     session.renderer->place(drawnWith);
+    session.renderer->setTime(session.time(now));
     session.renderer->prepare(target.width, target.height, shortfall);
 }
 
@@ -467,9 +509,8 @@ void WallpaperManager::drawSceneLocked(SceneSession& session, int monitorId, con
                                        const Placement& drawnWith, SteadyTime now, SteadyTime slot) {
     SceneSession::Member& member = *session.member(monitorId);
     we::SceneRenderer& renderer = *session.renderer;
-    const double at = session.time(now);
-    renderer.place(drawnWith);
-    renderer.setTime(at);
+    // As prepared, so the text laid out then is what this moment shows.
+    const double at = renderer.time();
     m_targets->render(renderer, target);
     session.lastDrawn = now;
     member.drawn = SceneSession::Member::Drawn{renderer.viewFor(target.width, target.height, drawnWith), drawnWith, at,
@@ -592,7 +633,9 @@ void WallpaperManager::advanceScenesLocked(ClockRound& round) {
                 // Built by the pass that drew this screen and kept since, so this finds it; were it
                 // gone, building it again can fail without harm to the renderer.
                 const Placement drawnWith = member.drawn->placement;
-                prepareSceneViewLocked(session, *target, drawnWith, we::CanvasShortfall::DrawSmaller);
+                prepareSceneViewLocked(session, *target, drawnWith, now, we::CanvasShortfall::DrawSmaller);
+                // The text a pass had no memory for is there now, and the note a pass could not give.
+                if (session.statusOwed && !session.renderer->textShort()) settleSceneStatusLocked(session);
                 // A frame drawn more than its interval late restarts the spacing, so a stall is not
                 // followed by frames back to back; and it is not clean play.
                 const bool onTime = now - due <= screen.interval;
@@ -630,9 +673,11 @@ void WallpaperManager::advanceScenesLocked(ClockRound& round) {
             std::erase_if(round.shown, [&](const ClockRound::Shown& s) { return failed.test(static_cast<size_t>(s.monitorId)); });
             continue;
         }
-        // A frame this turn grew the canvases for holds the old ones until it is done; nothing else may
-        // come to free them for as long as the scene stands still.
-        if (session.renderer->holdsRetired()) keepSceneViewsLocked(session);
+        // What this turn's frames replaced -- canvases, text pictures -- is held until they are done. The
+        // next frame's prepare frees it without a wait; with none coming soon, this does, waiting for them.
+        const bool frameSoon = std::any_of(screens.begin(), screens.begin() + static_cast<std::ptrdiff_t>(playing),
+                                           [&](const Screen& s) { return s.member->changes() && dueOf(s) < now + kRetiredHeld; });
+        if (!frameSoon && session.renderer->holdsRetired()) keepSceneViewsLocked(session);
 
         if (changes || owed) {
             session.idleSince.reset();

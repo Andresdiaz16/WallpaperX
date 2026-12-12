@@ -91,11 +91,14 @@
 #include "tests/client/call_gate.h"
 #include "tests/client/daemon_client.h"
 #include "tests/client/scratch_dir.h"
+#include "daemon/we_compat/scene.h"
 #include "tests/manager_output.h"
 #include "tests/served_pixels.h"
 #include "tests/self_exec.h"
 #include "tests/stream_capture.h"
 #include "tests/test_phase.h"
+#include "tests/block_font.h"
+#include "tests/system_fonts.h"
 #include "tests/we_item_fixture.h"
 #include "tests/test_report.h"
 
@@ -124,6 +127,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <random>
 #include <set>
@@ -193,6 +197,8 @@ std::atomic<int> g_submitFailAfter{-1};
 // reaches Vulkan through a function table it fetched from the loader, which no definition here can
 // interpose. A device-decoded video's open creates no image of the daemon's own, so this is for stills.
 std::atomic<int> g_failImageCreates{0};
+// Images created, at any time.
+std::atomic<int> g_imageCreates{0};
 // Video sources (isVideoSourcePool) to be failed as VK_ERROR_OUT_OF_DEVICE_MEMORY: the first source is built
 // when the renderer takes the open's first picture, on the device path and the processor path alike, which is
 // the shortage inside a session's open that the retry-once path exists for.
@@ -424,6 +430,11 @@ public:
         m_left = count;
         m_armed.store(count > 0);
     }
+    // Every font file opened by its own path, as the system's are, instead of one path. fontconfig's own
+    // scan opens them too, so only once the fonts in use are listed (SystemFonts).
+    void armFonts(int error, int count) {
+        arm(std::string(kAnyFont), error, count);
+    }
     void disarm() {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_left = 0;
@@ -432,8 +443,10 @@ public:
     // The errno to fail this open with, or 0.
     int failureFor(const char* path) {
         if (!m_armed.load(std::memory_order_relaxed) || path == nullptr) return 0;
+        const std::string_view name = path;
+        const bool font = name.ends_with(".ttf") || name.ends_with(".otf") || name.ends_with(".ttc");
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (m_left <= 0 || m_path != path) return 0;
+        if (m_left <= 0 || !(m_path == kAnyFont ? font : m_path == name)) return 0;
         if (--m_left == 0) m_armed.store(false);
         ++m_spent;
         return m_error;
@@ -448,6 +461,8 @@ public:
     }
 
 private:
+    // No path: opens name a file.
+    static constexpr std::string_view kAnyFont = "";
     std::atomic<bool> m_armed{false};
     mutable std::mutex m_mutex;
     std::string m_path;
@@ -457,6 +472,16 @@ private:
 };
 
 OpenFailure g_openFailure;
+
+// While not 0: every allocation of exactly this many bytes fails, and is counted.
+std::atomic<std::size_t> g_failNewOf{0};
+std::atomic<int> g_failedNews{0};
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+// The sanitizer's own operator new is in use.
+constexpr bool kNewFails = false;
+#else
+constexpr bool kNewFails = true;
+#endif
 
 // While armed: at every seek the decoder makes, and at the first few packets it is handed after each,
 // whether the crash record for one monitor was on disk naming one file. What says the catch-up of a
@@ -730,7 +755,9 @@ extern "C" VkResult vkCreateImage(VkDevice device, const VkImageCreateInfo* info
     if (info != nullptr && g_countedExtent.load() == ((uint64_t{info->extent.width} << 32) | info->extent.height)) {
         g_extentCreates.fetch_add(1);
     }
-    return real(device, info, allocator, image);
+    const VkResult result = real(device, info, allocator, image);
+    if (result == VK_SUCCESS) g_imageCreates.fetch_add(1);
+    return result;
 }
 
 // YcbcrRenderer's per-source pool, one set of three sampled planes; no other renderer the daemon runs makes
@@ -788,6 +815,19 @@ std::vector<VkFence> g_waitedFences;
 std::atomic<bool> g_countImageDestroys{false};
 std::atomic<int> g_imageDestroys{0};
 
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+void* operator new(std::size_t size) {
+    if (size != 0 && size == g_failNewOf.load(std::memory_order_relaxed)) {
+        g_failedNews.fetch_add(1);
+        throw std::bad_alloc();
+    }
+    if (void* made = std::malloc(size == 0 ? 1 : size)) return made;
+    throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+#endif
+
 extern "C" VkResult vkGetFenceStatus(VkDevice device, VkFence fence) {
     using Fn = VkResult (*)(VkDevice, VkFence);
     static const Fn real = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "vkGetFenceStatus"));
@@ -809,6 +849,18 @@ extern "C" VkResult vkWaitForFences(VkDevice device, uint32_t count, const VkFen
         g_waitedFences.insert(g_waitedFences.end(), fences, fences + count);
     }
     return result;
+}
+
+// A fence reset is another submission's from here on, and reads as running again.
+extern "C" VkResult vkResetFences(VkDevice device, uint32_t count, const VkFence* fences) {
+    using Fn = VkResult (*)(VkDevice, uint32_t, const VkFence*);
+    static const Fn real = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "vkResetFences"));
+    if (real == nullptr) return VK_ERROR_INITIALIZATION_FAILED;
+    if (g_fencesSlow.load()) {
+        std::lock_guard<std::mutex> lock(g_waitedMutex);
+        std::erase_if(g_waitedFences, [&](VkFence waited) { return std::find(fences, fences + count, waited) != fences + count; });
+    }
+    return real(device, count, fences);
 }
 
 extern "C" void vkDestroyImage(VkDevice device, VkImage image, const VkAllocationCallbacks* allocator) {
@@ -7771,8 +7823,8 @@ void runKeptStillChecks(const WallpaperManager::Config& base, const std::vector<
 
     // GOAL: S15.749 -- running out of GPU memory frees the kept still images before an idle video session.
     // CONTROL: control_batch.sh 2026-10-18, phase keptStill, reverted: in retryOnShortageLocked()
-    //       (backend/daemon/wallpaper_manager.cpp) `Next next = Next::KeptStills;` made `Next::IdleVideo` ->
-    //       this line and the replaced-still line below.
+    //       (backend/daemon/wallpaper_manager.cpp) the first step, now `Next next = Next::RetiredSceneParts;`,
+    //       made `Next::IdleVideo` -> this line and the replaced-still line below. Re-run T40b, NVIDIA.
     // COVERAGE-ASSERT: the injected shortage is asserted spent.
     g_files.resetCounts();
     manager.requestWallpaper("static", c2, kC);
@@ -7792,7 +7844,7 @@ void runKeptStillChecks(const WallpaperManager::Config& base, const std::vector<
     // CONTROL: control_batch.sh 2026-10-18, phase keptStill, each alone, reverted (backend/daemon/
     //       wallpaper_manager.cpp): the dropStaleKeptStillLocked call deleted from renderPassLocked -> this
     //       line and the same-path line; in retryOnShortageLocked() `freed = dropKeptStillsLocked();` made
-    //       `dropKeptStillsLocked(); freed = true;` -> this line.
+    //       `dropKeptStillsLocked(); freed = true;` -> this line (re-run T40b, NVIDIA).
     manager.requestWallpaper("shader", shader, kA);
     manager.renderPending(kA);
     g_files.resetCounts();
@@ -13506,6 +13558,30 @@ struct SceneLibrary {
              library.addItem("4900", R"({"type": "scene", "file": "scene.json", "title": "Grows"})", grows,
                              we_item::sceneJson(R"({"id": 1, "image": "models/clock.json", "origin": "50 25 0", "size": "640 320",
                                                    "scale": "0.125 0.125 1", "effects": [{"file": "effects/pass/effect.json"}]})"));
+        // White words from canvas x 30 on, 10 units wide until the last frame of a one-second animation
+        // that plays once makes them 40, over the middle of the canvas.
+        ok = ok && library.addItem("4901", R"({"type": "scene", "file": "scene.json", "title": "Words"})",
+                                   {{"fonts/block.ttf", wallpaperx::testing::blockFont()}},
+                                   we_item::sceneJson(R"({"id": 1, "text": "A", "font": "fonts/block.ttf", "origin": "30 25 0",
+                                       "horizontalalign": "left", "pointsize": {"value": 2.4, "animation": {
+                                           "c0": [{"frame": 0, "value": 2.4}, {"frame": 10, "value": 2.4}, {"frame": 10, "value": 9.6}],
+                                           "options": {"fps": 10, "length": 10, "mode": "single"}}}})"));
+        // A moving scene with words a setting gives.
+        we_item::Files captioned = {{"shaders/clock.vert", we_item::kVertex},
+                                    {"shaders/clock.frag", we_item::kClock},
+                                    {"fonts/block.ttf", wallpaperx::testing::blockFont()}};
+        we_item::addLayerKind(captioned, "clock", R"("shader": "clock", "blending": "normal")");
+        // Again with sounds, each of which its note's list holds an entry for.
+        std::string sounds;
+        for (int i = 0; i < kSounds; ++i) sounds += ", {\"id\": " + std::to_string(10 + i) + R"(, "sound": ["sounds/a.mp3"]})";
+        for (const auto& [name, more] : {std::pair<const char*, std::string>{"4902", ""}, {"4903", sounds}}) {
+            ok = ok && library.addItem(name, R"({"type": "scene", "file": "scene.json", "title": "Caption", "general": {"properties": {
+                                           "words": {"type": "textinput", "text": "Words", "value": "A", "order": 1}}}})",
+                                       captioned,
+                                       we_item::sceneJson(R"({"id": 1, "image": "models/clock.json", "origin": "50 25 0", "size": "100 50"},
+                                           {"id": 2, "text": {"user": "words", "value": "A"}, "font": "fonts/block.ttf", "origin": "50 25 0", "pointsize": 2.4})" +
+                                                          more));
+        }
         std::error_code ec;
         std::filesystem::create_directories(scratch.path() / "shader-cache", ec);
         ok = ok && !ec;
@@ -13516,6 +13592,13 @@ struct SceneLibrary {
     }
     // The scene whose effect canvases a zoom grows.
     std::string growingItem() const { return we_item::Library(scratch.path() / "library").item("4900").string(); }
+    // The scene whose words grow at the last frame of an animation that plays once.
+    std::string wordsItem() const { return we_item::Library(scratch.path() / "library").item("4901").string(); }
+    // The moving scene whose words are the setting "words".
+    std::string captionItem() const { return we_item::Library(scratch.path() / "library").item("4902").string(); }
+    // The same with kSounds sounds, none played.
+    static constexpr int kSounds = 150;
+    std::string soundedCaptionItem() const { return we_item::Library(scratch.path() / "library").item("4903").string(); }
     WallpaperManager::Config config(const WallpaperManager::Config& base) const {
         WallpaperManager::Config config = playsUnwatched(base);
         config.shaderCompiler = WALLPAPERX_SHADER_COMPILER_PATH;
@@ -13583,7 +13666,7 @@ void runSceneDrawChecks(const WallpaperManager::Config& base) {
     //       scratch cache, is drawn by the pass and reported as a moving scene. False if this file's set-up
     //       (library, compiler path, cache) does not give the manager a scene it can build.
     // CONTROL: backend/daemon/wallpaper_manager_scenes.cpp, control_batch.sh, --phase '^sceneDraw$', 2026-12-08
-    //       (T32e), NVIDIA, restored: statusOf() made to report no time shaders -> this line.
+    //       (T32e, re-run T40b), NVIDIA, restored: statusOf() made to report no time shaders -> this line.
     manager.requestWallpaper("scene", library.item(0), 0);
     const bool drawn = manager.renderPending(0).rendered;
     const std::optional<wallpaperx::MonitorStatus> status = monitorStatus(manager, 0);
@@ -13651,7 +13734,7 @@ void runSceneGrowthShortfallChecks(const WallpaperManager::Config& base) {
     // WHY-THIS-SHAPE: the growth is staged by a Free-mode zoom of 4 on a scene already drawn, so the pass's
     //       target and scene exist and nothing but the grown canvases creates an image; failing every creation
     //       rather than the first makes relief's retry fail too, which is the fallback's case.
-    // CONTROL: control_batch.sh, --phase '^sceneGrowthShortfall$', NVIDIA, T37b, restored green:
+    // CONTROL: control_batch.sh, --phase '^sceneGrowthShortfall$', NVIDIA, T37b, re-run T40b, restored green:
     //       backend/daemon/wallpaper_manager.cpp renderPassLocked(), the two DrawSmaller fallbacks after
     //       retryOnShortageLocked() made `throw;` -> this line (and the later lines, the screen being failed).
     // COVERAGE-ASSERT: at least one failure spent, so the pass met a failed growth and did not skip it; this line
@@ -13672,7 +13755,7 @@ void runSceneGrowthShortfallChecks(const WallpaperManager::Config& base) {
     // WHY-THIS-SHAPE: counted as failures spent while every creation still fails, so a retry is visible however
     //       it ends; "at most one" and not an exact figure, since whether the pass's commit ran keep() is not this
     //       check's business.
-    // CONTROL: control_batch.sh, --phase '^sceneGrowthShortfall$', NVIDIA, T37b, restored green:
+    // CONTROL: control_batch.sh, --phase '^sceneGrowthShortfall$', NVIDIA, T37b, re-run T40b, restored green:
     //       backend/daemon/we_render/scene_renderer.cpp growCanvases(), the early `return;` for an unchanged need
     //       and room made a no-op -> this line alone.
     // COVERAGE-ASSERT: at least five clock frames of the scene shown, so "at most one" is out of five or more.
@@ -13686,7 +13769,7 @@ void runSceneGrowthShortfallChecks(const WallpaperManager::Config& base) {
     std::printf("video_wallpaper_test: sceneGrowthShortfall: %d clock frame(s), %d growth attempt(s) among them\n", shown, clockAttempts);
     // GOAL: P4.285 -- the clock round's growth (DrawSmaller) that fails keeps the screen drawn: frames shown, no
     //       last_error. False if the clock round's prepare() throws the shortage.
-    // CONTROL: control_batch.sh, --phase '^sceneGrowthShortfall$', NVIDIA, T37b, restored green:
+    // CONTROL: control_batch.sh, --phase '^sceneGrowthShortfall$', NVIDIA, T37b, re-run T40b, restored green:
     //       backend/daemon/wallpaper_manager_scenes.cpp advanceScenesLocked(), its prepareSceneViewLocked() given
     //       CanvasShortfall::Throw -> this line (and the two below it, the failed screen being rebuilt).
     const std::optional<wallpaperx::MonitorStatus> clocked = monitorStatus(manager, 0);
@@ -13698,7 +13781,7 @@ void runSceneGrowthShortfallChecks(const WallpaperManager::Config& base) {
 
     // GOAL: P4.285 -- a change of the asked scale tries the growth again: a zoom of 3 after the shortfall at 4
     //       meets a failed creation again. False if a shortfall, once recorded, stops every later growth.
-    // CONTROL: control_batch.sh, --phase '^sceneGrowthShortfall$', NVIDIA, T37b, restored green:
+    // CONTROL: control_batch.sh, --phase '^sceneGrowthShortfall$', NVIDIA, T37b, re-run T40b, restored green:
     //       backend/daemon/we_render/scene_renderer.cpp growCanvases(), the skip condition reduced to
     //       `if (m_shortfall)` (any recorded shortfall stops every growth) -> this line alone.
     const int beforeRezoom = spent();
@@ -13715,9 +13798,111 @@ void runSceneGrowthShortfallChecks(const WallpaperManager::Config& base) {
           "with memory back the scene draws at a new zoom: " + describeScreen(settled));
 }
 
+// Words an animation changes at its last frame, drawn by the clock.
+void runSceneWordsClockChecks(const WallpaperManager::Config& base) {
+    const char* kGoals = "the words of a scene's last frame, and what its clock frees as it stops";
+    const SceneLibrary library;
+    if (!library.ok) {
+        notVerified(kGoals, "the synthetic item library could not be written");
+        return;
+    }
+    PhaseGrade grade("the scene words clock phase");
+    WallpaperManager manager(library.config(base));
+    CaptureGradeOnExit captureGrade{grade, manager};
+    struct Disarm {
+        ~Disarm() {
+            g_fencesSlow.store(false);
+            g_countImageDestroys.store(false);
+        }
+    } disarm;
+
+    manager.requestWallpaper("scene", library.wordsItem(), 0);
+    if (!manager.renderPending(0).rendered) {
+        grade.expectNoDevice();
+        notVerified(kGoals, "the words scene was not drawn at all: " + describeScreen(monitorStatus(manager, 0)));
+        return;
+    }
+    std::string reason;
+    const std::optional<int> start = servedRed(manager, 0, reason);
+
+    // GOAL: P4.318 -- the clock lays words out for the moment of the frame it draws: a size that changes at the last
+    //       frame of an animation that plays once is what stays on screen. False if a frame's words are those
+    //       of the frame before it.
+    // WHY-THIS-SHAPE: through the manager, since the order of the time and the layout is the daemon's; the
+    //       size steps at the last frame alone, so words a frame late never cover the middle of the canvas.
+    //       Run until the scene asks for no more frames, however few were drawn: the clock reads the real time
+    //       itself, so a made-up one cannot replace the wait.
+    // CONTROL: control_batch.sh, --phase '^sceneWordsClock$', NVIDIA, T40b, each restored green:
+    //       backend/daemon/wallpaper_manager_scenes.cpp prepareSceneViewLocked() setting the time after prepare()
+    //       -> "words that change at the last frame ..."; advanceScenesLocked()'s `session.run(now)` made
+    //       `session.stop(now)` -> "the words start clear of the middle and the clock draws ...".
+    // COVERAGE-ASSERT: the animation seen to end, not a stretch of time passed.
+    {
+        std::lock_guard<std::mutex> lock(g_waitedMutex);
+        g_waitedFences.clear();
+    }
+    g_fencesSlow.store(true);
+    g_countImageDestroys.store(true);
+    int shown = 0;
+    int lastDestroyed = 0;
+    bool finished = false;
+    for (const Clock::time_point until = Clock::now() + std::chrono::seconds(20); !finished && Clock::now() < until;) {
+        g_imageDestroys.store(0);
+        bool drew = false;
+        const wallpaperx::ClockRound round = manager.advanceVideo(Clock::now());
+        for (const auto& s : round.shown) drew = drew || s.monitorId == 0;
+        if (drew) {
+            ++shown;
+            lastDestroyed = g_imageDestroys.load();
+        }
+        // While it moves, its next frame is at most the animation's second away; then only its release is.
+        finished = shown > 0 && !drew && (!round.nextDue || *round.nextDue > Clock::now() + std::chrono::seconds(2));
+        if (!finished) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    g_countImageDestroys.store(false);
+    g_fencesSlow.store(false);
+    const std::optional<int> end = servedRed(manager, 0, reason);
+    std::printf("video_wallpaper_test: sceneWordsClock: red %d at the start, %d at the end; %d clock frame(s), the last destroyed %d image(s)\n",
+                start.value_or(-1), end.value_or(-1), shown, lastDestroyed);
+    if (!start || !end) {
+        notVerified(kGoals, "the frames could not be read back: " + reason);
+        return;
+    }
+    check(finished && *start < 60, "the words start clear of the middle and the clock draws their animation to its end");
+    check(*end > 250, "words that change at the last frame of an animation are what stays on screen");
+
+    // GOAL: P4.319 -- what the last frame of a scene that stops replaced is freed before the round returns,
+    //       though that frame still reads as running: no later frame comes to free it.
+    // CONTROL: control_batch.sh, --phase '^sceneWordsClock$', NVIDIA, T40b, restored green:
+    //       backend/daemon/wallpaper_manager_scenes.cpp advanceScenesLocked() not calling keepSceneViewsLocked()
+    //       after its frames -> this line.
+    check(lastDestroyed >= 1, "the round that stops a scene frees the picture its last frame replaced");
+}
+
+// Monitor 0's scene, the library's growing one already drawn, zoomed with every image creation failed: the
+// pass draws with its canvases short, and its keep() clears the shortfall, so the next clock round grows
+// them. Every frame from here on reads as running. Nothing staged is the harness's fault, reported here.
+bool stageShortGrowth(WallpaperManager& manager, const char* goals) {
+    {
+        std::lock_guard<std::mutex> lock(g_waitedMutex);
+        g_waitedFences.clear();
+    }
+    constexpr int kArmed = 1000;
+    g_fencesSlow.store(true);
+    g_failImageCreates.store(kArmed);
+    manager.setWallpaperProperties(0, {{"position", wallpaperx::PositionMode::Free}, {"position.zoom", 4.0}});
+    const bool zoomed = manager.renderPending(0).rendered;
+    const int failed = kArmed - g_failImageCreates.load();
+    g_failImageCreates.store(0);
+    if (zoomed && failed >= 1) return true;
+    notVerified(goals, "the zoomed pass did not stage a short growth: " + std::to_string(failed) + " failed creation(s), " +
+                           describeScreen(monitorStatus(manager, 0)));
+    return false;
+}
+
 // A clock round that grows the effect canvases while the frame drawn with the old ones reads as still running.
 void runSceneGrowthKeepChecks(const WallpaperManager::Config& base) {
-    const char* kGoals = "P4.283 (the clock path frees a canvas block it replaced before the turn ends)";
+    const char* kGoals = "P4.319 (a moving scene's clock frees a canvas block it replaced, with no wait for it)";
     const SceneLibrary library;
     if (!library.ok) {
         notVerified(kGoals, "the synthetic item library could not be written");
@@ -13740,53 +13925,251 @@ void runSceneGrowthKeepChecks(const WallpaperManager::Config& base) {
         notVerified(kGoals, "the effect scene was not drawn at all: " + describeScreen(monitorStatus(manager, 0)));
         return;
     }
-    {
-        std::lock_guard<std::mutex> lock(g_waitedMutex);
-        g_waitedFences.clear();
-    }
-    // The zoomed pass draws with its canvases short (every creation failed) and its frame reads as running;
-    // its keep() clears the shortfall, so the next clock round grows them.
-    g_fencesSlow.store(true);
-    g_failImageCreates.store(1000);
-    manager.setWallpaperProperties(0, {{"position", wallpaperx::PositionMode::Free}, {"position.zoom", 4.0}});
-    const bool zoomed = manager.renderPending(0).rendered;
-    const int failed = 1000 - g_failImageCreates.load();
-    g_failImageCreates.store(0);
-    if (!zoomed || failed < 1) {
-        notVerified(kGoals, "the zoomed pass did not stage a short growth: " + std::to_string(failed) +
-                                " failed creation(s), " + describeScreen(monitorStatus(manager, 0)));
-        return;
-    }
+    if (!stageShortGrowth(manager, kGoals)) return;
 
-    // GOAL: P4.283 -- a clock round that remade the canvases while a frame drawn with the old ones had not
-    //       finished frees the old block before the round returns (keep() after the turn): images destroyed
-    //       within that round. False if the block outlives the turn while the scene stands still.
+    // GOAL: P4.319 -- a clock round of a moving scene that remade the canvases while a frame drawn with the
+    //       old ones had not finished returns with the old block still held, not waiting for that frame, and a
+    //       later frame frees it. False if the round waits, or if the block is never freed.
     // WHY-THIS-SHAPE: fences are made to read as running until waited on (vkGetFenceStatus/vkWaitForFences
     //       interposed), because on this GPU the old frame is usually done by the remake, which frees the block
-    //       at once and leaves keep() nothing to do -- the check would pass without the keep. Counted over the
-    //       first round that shows a frame, the one whose prepare() grows.
-    // CONTROL: control_batch.sh, --phase '^sceneGrowthKeep$', NVIDIA, T37b, restored green:
-    //       backend/daemon/wallpaper_manager_scenes.cpp advanceScenesLocked(), the `if
-    //       (session.renderer->holdsRetired()) keepSceneViewsLocked(session);` line removed -> this line.
+    //       at once: so no image destroyed in the round that grows means nothing waited. A frame is waited for
+    //       once its uniforms' place comes round again, three frames on; ten are allowed.
+    // CONTROL: control_batch.sh, --phase '^sceneGrowthKeep$', NVIDIA, T40b, each restored green:
+    //       backend/daemon/wallpaper_manager_scenes.cpp advanceScenesLocked(), keepSceneViewsLocked() run whatever
+    //       `frameSoon` -> "...does not wait for a running frame" ("made 2 image(s) and destroyed 2");
+    //       backend/daemon/we_render/scene_renderer.cpp growCanvases() skipping the clock's first try -> the same
+    //       line ("made 0 ..."), so a late growth is not taken for a quiet one; prepare() without its
+    //       freeRetired() -> "...next frames free the canvas block...".
+    // COVERAGE-ASSERT: the first round must create images, which only the grown canvases are here.
     g_imageDestroys.store(0);
     g_countImageDestroys.store(true);
     int shown = 0;
-    for (const Clock::time_point until = Clock::now() + std::chrono::seconds(3); shown == 0 && Clock::now() < until;) {
+    int madeAtGrowth = 0;
+    int atGrowth = 0;
+    for (const Clock::time_point until = Clock::now() + std::chrono::seconds(3); shown < 10 && Clock::now() < until;) {
+        const int before = shown;
+        const int made = g_imageCreates.load();
         for (const auto& s : manager.advanceVideo(Clock::now()).shown) shown += s.monitorId == 0;
-        if (shown == 0) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        if (before == 0 && shown > 0) {
+            madeAtGrowth = g_imageCreates.load() - made;
+            atGrowth = g_imageDestroys.load();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     g_countImageDestroys.store(false);
     g_fencesSlow.store(false);
-    const int destroyed = g_imageDestroys.load();
-    std::printf("video_wallpaper_test: sceneGrowthKeep: the growing clock round destroyed %d image(s)\n", destroyed);
+    const int destroyed = g_imageDestroys.load() - atGrowth;
+    std::printf("video_wallpaper_test: sceneGrowthKeep: the first clock round made %d image(s) and destroyed %d, %d frame(s) later %d more\n",
+                madeAtGrowth, atGrowth, shown - 1, destroyed);
     if (shown == 0) {
         check(false, "the effect scene's clock draws a frame after its short pass (nothing shown in 3 s)");
         return;
     }
     const std::optional<wallpaperx::MonitorStatus> status = monitorStatus(manager, 0);
+    reportUnless(madeAtGrowth >= 1 && atGrowth == 0,
+                 "a moving scene's first clock round after a short pass grows the canvases and does not wait for a running frame",
+                 "it made " + std::to_string(madeAtGrowth) + " image(s) and destroyed " + std::to_string(atGrowth));
     reportUnless(destroyed >= 1 && status && status->hasFrame && status->lastError.empty(),
-                 "a clock round that grew the canvases under a running frame frees the old block before it returns",
+                 "a moving scene's next frames free the canvas block a clock round replaced",
                  std::to_string(destroyed) + " image(s) destroyed; " + describeScreen(status));
+}
+
+// New words whose font cannot be opened for want of descriptors, and a note there is no memory to make.
+void runSceneNoteChecks(const WallpaperManager::Config& base) {
+    const char* kGoals = "the note on a scene's fonts where a font cannot be opened";
+    const SceneLibrary library;
+    if (!library.ok) {
+        notVerified(kGoals, "the synthetic item library could not be written");
+        return;
+    }
+    // Listed before any open of one is made to fail: fontconfig's own scan would meet the failure otherwise.
+    const wallpaperx::testing::SystemFonts system(library.scratch.path(), {wallpaperx::testing::blockFont({.characters = {{'Z', 2}}})});
+    if (!system.ready) {
+        notVerified(kGoals, "the test's font could not be made the system's");
+        return;
+    }
+    PhaseGrade grade("the scene note phase");
+    WallpaperManager manager(library.config(base));
+    CaptureGradeOnExit captureGrade{grade, manager};
+    struct Disarm {
+        ~Disarm() {
+            g_openFailure.disarm();
+            g_failNewOf.store(0);
+        }
+    } disarm;
+    int notices = 0;
+    manager.onPictureReportChanged([&notices] { ++notices; });
+    const auto noteOf = [](const std::optional<wallpaperx::MonitorStatus>& s) { return s && s->scene ? s->scene->partlySupported : std::string("no scene"); };
+
+    manager.requestWallpaper("scene", library.captionItem(), 0);
+    if (!manager.renderPending(0).rendered) {
+        grade.expectNoDevice();
+        notVerified(kGoals, "the caption scene was not drawn at all: " + describeScreen(monitorStatus(manager, 0)));
+        return;
+    }
+    const std::string before = noteOf(monitorStatus(manager, 0));
+
+    // GOAL: P4.320 -- new words whose font cannot be opened for want of descriptors leave the screen its picture, with the
+    //       words it had and their note; once there are descriptors the clock draws them, and the note follows
+    //       with no pass, announced.
+    // WHY-THIS-SHAPE: the block font has no 'Z', so a system font is opened for it and for nothing else here.
+    //       The scene moves, so its clock tries again: after a second of the scene's time.
+    //       That font is the test's own, so no machine is without one.
+    // CONTROL: control_batch.sh, --phase '^sceneNote$', NVIDIA, T40b, each restored green:
+    //       backend/daemon/we_render/scene_renderer.cpp prepare() given no DrawSmaller for its text -> "words whose
+    //       font cannot be opened leave ..."; the same never trying again after a shortage -> "the note names the
+    //       new words' font ..."; backend/daemon/wallpaper_manager_scenes.cpp settleSceneStatusLocked() not setting
+    //       m_pictureReportOwed -> "a note that changes off a request is announced" alone; advanceScenesLocked() not
+    //       settling a note owed -> "the note names ..." and "a note there was no memory for ...".
+    // COVERAGE-ASSERT: the pass and the clock must each have an open of the font fail (a changed word not laid
+    //       out again -> "the pass and then the clock try to open ...").
+    const auto noteChanges = [&](const std::string& from) {
+        std::string note;
+        for (const Clock::time_point until = Clock::now() + std::chrono::seconds(10); Clock::now() < until;) {
+            manager.advanceVideo(Clock::now());
+            note = noteOf(monitorStatus(manager, 0));
+            if (note != from) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return note;
+    };
+    constexpr const char* kAnotherFont = "some text is shown in another font (some characters in ";
+    constexpr int kArmed = 1000;
+    g_openFailure.armFonts(EMFILE, kArmed);
+    manager.setWallpaperProperties(0, {{"scene.words", std::string("Z")}});
+    const bool drawn = manager.renderPending(0).rendered;
+    const int failed = kArmed - g_openFailure.left();
+    const std::optional<wallpaperx::MonitorStatus> during = monitorStatus(manager, 0);
+    // The clock's own try runs short too, so what draws them below is its trying again.
+    for (const Clock::time_point until = Clock::now() + std::chrono::seconds(5);
+         kArmed - g_openFailure.left() == failed && Clock::now() < until;) {
+        manager.advanceVideo(Clock::now());
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    const int clockFailed = kArmed - g_openFailure.left() - failed;
+    g_openFailure.disarm();
+    check(failed >= 1 && clockFailed >= 1, "the pass and then the clock try to open the system's font for a character the scene's font lacks");
+    reportUnless(drawn && during && during->hasFrame && during->lastError.empty() && noteOf(during) == before,
+                 "words whose font cannot be opened leave a screen its picture and its note",
+                 describeScreen(during) + "; note: " + noteOf(during));
+    const int announced = notices;
+    const std::string after = noteChanges(before);
+    std::printf("video_wallpaper_test: sceneNote: %d font open(s) failed; note \"%s\", then \"%s\"\n", failed, before.c_str(), after.c_str());
+    check(before.empty() && after.find(kAnotherFont) != std::string::npos,
+          "the note names the new words' font once the clock has drawn them");
+    check(notices > announced, "a note that changes off a request is announced");
+
+    // GOAL: P4.321 -- no memory to work out what a scene does not draw never costs the screen its picture: the pass shows
+    //       its new words with the note it had, and a later clock frame gives the note.
+    // WHY-THIS-SHAPE: the note is worked out from a copy of the list of what is not drawn, an allocation of a size
+    //       nothing else here asks for: 150 sounds make it so. Failing every allocation, or the nth, would
+    //       fail the layout or the drawing too, which have their own answer to a shortage.
+    // CONTROL: control_batch.sh, --phase '^sceneNote$', NVIDIA, T40b, each restored green:
+    //       backend/daemon/wallpaper_manager_scenes.cpp settleSceneStatusLocked() throwing the shortage on -> "a
+    //       note there is no memory for costs ..."; its catch leaving the note as settled -> "a note there was no
+    //       memory for is given ...".
+    // COVERAGE-ASSERT: a run in which no such allocation failed is a failure.
+    if (!kNewFails) {
+        notVerified(kGoals, "no allocation can be made to fail under a sanitizer, so a note with no memory is not graded");
+        return;
+    }
+    manager.requestWallpaper("scene", library.soundedCaptionItem(), 0);
+    if (!manager.renderPending(0).rendered) {
+        check(false, ("the scene with sounds is drawn (the premise) -- " + describeScreen(monitorStatus(manager, 0))).c_str());
+        return;
+    }
+    const std::string sounded = noteOf(monitorStatus(manager, 0));
+    g_failedNews.store(0);
+    g_failNewOf.store(SceneLibrary::kSounds * sizeof(wallpaperx::we::NotDrawn));
+    manager.setWallpaperProperties(0, {{"scene.words", std::string("Z")}});
+    const bool shown = manager.renderPending(0).rendered;
+    g_failNewOf.store(0);
+    const int failedNotes = g_failedNews.load();
+    const std::optional<wallpaperx::MonitorStatus> without = monitorStatus(manager, 0);
+    check(failedNotes >= 1, "working out the note met the failed allocation");
+    reportUnless(shown && without && without->hasFrame && without->lastError.empty() && noteOf(without) == sounded,
+                 "a note there is no memory for costs the screen nothing but the note",
+                 describeScreen(without) + "; note: " + noteOf(without));
+    const std::string settled = noteChanges(sounded);
+    std::printf("video_wallpaper_test: sceneNote: %d allocation(s) of the note failed; note \"%s\", then \"%s\"\n", failedNotes, sounded.c_str(),
+                settled.c_str());
+    check(settled.find(kAnotherFont) != std::string::npos, "a note there was no memory for is given with a later frame");
+}
+
+// A shortage on one screen while a moving scene on another still holds canvases it replaced.
+void runSceneRetiredReliefChecks(const WallpaperManager::Config& base) {
+    const char* kGoals = "what a moving scene replaced is given back for a shortage";
+    const SceneLibrary library;
+    if (!library.ok) {
+        notVerified(kGoals, "the synthetic item library could not be written");
+        return;
+    }
+    PhaseGrade grade("the scene retired relief phase");
+    WallpaperManager manager(library.config(base));
+    CaptureGradeOnExit captureGrade{grade, manager};
+    struct Disarm {
+        ~Disarm() {
+            g_failImageCreates.store(0);
+            g_fencesSlow.store(false);
+            g_countImageDestroys.store(false);
+            g_openFailure.disarm();
+        }
+    } disarm;
+
+    manager.requestWallpaper("scene", library.growingItem(), 0);
+    if (!manager.renderPending(0).rendered) {
+        grade.expectNoDevice();
+        notVerified(kGoals, "the effect scene was not drawn at all: " + describeScreen(monitorStatus(manager, 0)));
+        return;
+    }
+    if (!stageShortGrowth(manager, kGoals)) return;
+    // Until a clock frame of the scene on monitor 0 is shown; not after 3 s without one.
+    const auto clockFrame = [&] {
+        for (const Clock::time_point until = Clock::now() + std::chrono::seconds(3); Clock::now() < until;) {
+            for (const auto& s : manager.advanceVideo(Clock::now()).shown) {
+                if (s.monitorId == 0) return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        return false;
+    };
+    // It grows the canvases and holds the old ones (sceneGrowthKeep).
+    const int made = g_imageCreates.load();
+    if (!clockFrame() || g_imageCreates.load() == made) {
+        notVerified(kGoals, "no clock frame grew the canvases after the short pass: " + describeScreen(monitorStatus(manager, 0)));
+        return;
+    }
+
+    // GOAL: P4.322 -- a build that runs short while a moving scene holds canvases it replaced has them freed, waiting for
+    //       the frames that read them, and succeeds; the scene holding them goes on.
+    // WHY-THIS-SHAPE: with no kept still, no video and the only other scene on a watched screen, nothing else can
+    //       be given back, so "applied" is the retry after that release. Fences read as running until waited on.
+    // CONTROL: control_batch.sh, --phase '^sceneRetiredRelief$', NVIDIA, T40b, each restored green:
+    //       backend/daemon/wallpaper_manager.cpp retryOnShortageLocked() made to start at the kept stills -> "a
+    //       scene that runs short is applied ..."; backend/daemon/wallpaper_manager_scenes.cpp
+    //       dropRetiredScenePartsLocked() counting as freed with nothing dropped -> the same line ("0 image(s)
+    //       destroyed"); the same failing each screen showing the scene -> "the scene whose replaced canvases ...".
+    g_imageDestroys.store(0);
+    g_countImageDestroys.store(true);
+    manager.requestWallpaper("scene", library.item(0), 1);
+    g_openFailure.arm(library.item(0) + "/scene.pkg", EMFILE, 1);
+    const bool applied = manager.renderPending(1).rendered;
+    const bool spent = g_openFailure.left() == 0;
+    g_countImageDestroys.store(false);
+    g_fencesSlow.store(false);
+    const int destroyed = g_imageDestroys.load();
+    const std::optional<wallpaperx::MonitorStatus> other = monitorStatus(manager, 1);
+    const std::optional<wallpaperx::MonitorStatus> holder = monitorStatus(manager, 0);
+    std::printf("video_wallpaper_test: sceneRetiredRelief: %d image(s) destroyed for the shortage\n", destroyed);
+    if (!spent) {
+        check(false, "the injected shortage was spent on the open of the scene's package (the premise)");
+        return;
+    }
+    reportUnless(applied && destroyed >= 1 && other && other->hasFrame && other->lastError.empty(),
+                 "a scene that runs short is applied once what another replaced is freed",
+                 std::to_string(destroyed) + " image(s) destroyed; " + describeScreen(other));
+    reportUnless(holder && holder->hasFrame && holder->lastError.empty() && clockFrame(),
+                 "the scene whose replaced canvases were freed goes on", describeScreen(holder));
 }
 
 // Prints the core limit a scene child read for itself before it could die.
@@ -14289,7 +14672,7 @@ void runSceneShortageChecks(const WallpaperManager::Config& base) {
     // WHY-THIS-SHAPE: one EMFILE on the open of the new item's package, armed after the request so it is the
     //       build's open that meets it. With no kept still and no video, the idle scene is the only thing the
     //       relief can free, so "applied" is the retry after that release and nothing else.
-    // CONTROL: control_batch.sh, --phase '^sceneShortage$', 2026-12-08 (T32e), NVIDIA, each restored:
+    // CONTROL: control_batch.sh, --phase '^sceneShortage$', 2026-12-08 (T32e, re-run T40b), NVIDIA, each restored:
     //       backend/daemon/wallpaper_manager.cpp, retryOnShortageLocked()'s idle-scene step made to free nothing
     //       -> "...is applied once an idle scene is given back"; the same step passing SceneGivenBack::Idle ->
     //       "...logged once, reason 'memory shortage'...".
@@ -14471,7 +14854,7 @@ void runSceneReliefChecks(const WallpaperManager::Config& base, const std::strin
     //       and the video's file still open.
     // WHY-THIS-SHAPE: the still's release writes nothing, so it is read from what was NOT freed while the
     //       retry succeeded: with no still kept, one of the two idle scenes would have gone, and be logged.
-    // CONTROL: backend/daemon/wallpaper_manager.cpp, control_batch.sh, --phase '^sceneRelief$', 2026-12-08 (T32e),
+    // CONTROL: backend/daemon/wallpaper_manager.cpp, control_batch.sh, --phase '^sceneRelief$', 2026-12-08 (T32e, re-run T40b),
     //       NVIDIA, restored: retryOnShortageLocked() made to start at the idle-scene step -> this line.
     const Short first = applyShort(1, 1);
     reportUnless(first.spent && first.applied && first.scenesFreed == 0 && g_files.closes(video) == 0,
@@ -14482,7 +14865,7 @@ void runSceneReliefChecks(const WallpaperManager::Config& base, const std::strin
     //       session (of the two), then ONE idle video session, each once, and ends with the scene applied.
     // WHY-THIS-SHAPE: two shortages, so the scene's release does not cure it and only the video's does; two
     //       idle scenes, so a second scene given back in place of the video shows as a count of two.
-    // CONTROL: backend/daemon/wallpaper_manager.cpp, control_batch.sh, --phase '^sceneRelief$', 2026-12-08 (T32e),
+    // CONTROL: backend/daemon/wallpaper_manager.cpp, control_batch.sh, --phase '^sceneRelief$', 2026-12-08 (T32e, re-run T40b),
     //       NVIDIA, each restored: retryOnShortageLocked()'s idle-video step made to free nothing -> this line,
     //       "not applied"; its `next = Next::IdleVideo;` deleted -> this line, "2 scene(s) given back".
     const Short second = applyShort(2, 2);
@@ -14856,7 +15239,11 @@ int main(int argc, char** argv) {
         phase("sceneRetryBudget", [&] { runSceneRetryBudgetChecks(config); });
         phase("sceneRelief", [&] { runSceneReliefChecks(config, clip, still); });
         phase("sceneGrowthShortfall", [&] { runSceneGrowthShortfallChecks(config); });
-        phase("sceneGrowthKeep", [&] { runSceneGrowthKeepChecks(config); });    } catch (const std::exception& e) {
+        phase("sceneGrowthKeep", [&] { runSceneGrowthKeepChecks(config); });
+        phase("sceneWordsClock", [&] { runSceneWordsClockChecks(config); });
+        phase("sceneNote", [&] { runSceneNoteChecks(config); });
+        phase("sceneRetiredRelief", [&] { runSceneRetiredReliefChecks(config); });
+    } catch (const std::exception& e) {
         // Without this an escaping sdbus::Error -- what a host with no session bus produces --
         // would abort the process, so ctest would report an opaque SIGABRT instead of the named
         // failures above.

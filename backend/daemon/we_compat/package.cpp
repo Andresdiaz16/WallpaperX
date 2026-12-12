@@ -7,6 +7,7 @@
 #include "resource_shortage.h"
 #include "system_error.h"
 
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -124,6 +125,9 @@ std::expected<Package, std::string> Package::open(UniqueFd fd)
     struct stat st{};
     if (::fstat(fd.get(), &st) != 0) {
         const int error = errno;
+        if (isResourceShortage(error)) {
+            throw ResourceExhausted(std::format("The package could not be examined: {}.", resourceShortageReason(error)));
+        }
         return refuse(std::format("could not be examined ({}).", manifest::systemError(error)));
     }
     if (!S_ISREG(st.st_mode)) return refuse("is not a regular file.");
@@ -141,6 +145,13 @@ std::expected<Package, std::string> Package::open(UniqueFd fd)
         if (length == fileSize) return refuse("ends inside its table of contents.");
     }
     return refuse(std::format("has a table of contents larger than {} MiB.", kMaxPackageTableBytes >> 20));
+}
+
+Package Package::duplicate() const
+{
+    UniqueFd fd(::fcntl(m_fd.get(), F_DUPFD_CLOEXEC, 0));
+    if (!fd) throw ResourceExhausted(std::format("The package could not be opened again: {}.", resourceShortageReason(errno)));
+    return Package(std::move(fd), m_version, m_entries);
 }
 
 const Package::Entry* Package::find(std::string_view name) const

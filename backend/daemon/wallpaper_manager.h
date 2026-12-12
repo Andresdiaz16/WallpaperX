@@ -1582,17 +1582,19 @@ private:
     std::chrono::steady_clock::time_point idleReleaseAt(std::optional<std::chrono::steady_clock::time_point>& idleSince,
                                                         std::chrono::steady_clock::time_point now, bool paused) const;
 
-    // What a shortage may be relieved with. Kept stills give back only video memory; an idle session
-    // gives back a scene's textures, or a video's decoder and the file descriptor it holds. An
-    // attempt holding a session pointer must not close one, since the session it closes may be that
-    // one.
+    // What a shortage may be relieved with, besides the canvases and text pictures scenes have replaced,
+    // which always go first. Kept stills give back only video memory; an idle session gives back a
+    // scene's textures, or a video's decoder and the file descriptor it holds. An attempt holding a
+    // session pointer must not close one, since the session it closes may be that one.
     enum class Relief { KeptStills, KeptStillsThenIdleSession };
 
-    // Runs `attempt`, and each time it fails for want of a resource, frees the next of what `relief`
-    // allows -- every kept still, then one idle scene session, then one idle video session, each
-    // step once; the scene first since its picture stays and it is rebuilt from cached shaders --
-    // and runs it again. A scene freed does not spare the video: they give back different things.
-    // What the last attempt throws propagates. Caller must hold m_gpuMutex and not m_stateMutex.
+    // Runs `attempt`, and each time it fails for want of a resource, frees the next of what there is --
+    // what scenes have replaced, waiting for the frames drawn with it; then, as `relief` allows, every
+    // kept still, one idle scene session, and one idle video session, each step once; the scene first
+    // since its picture stays and it is rebuilt from cached shaders -- and runs it again. A scene freed
+    // does not spare the video: they give back different things. What the last attempt throws
+    // propagates, and what a failed device throws at the wait. Caller must hold m_gpuMutex and not
+    // m_stateMutex.
     template <typename Attempt>
     void retryOnShortageLocked(Relief relief, Attempt&& attempt) {
         retryOnShortageLocked(
@@ -2124,15 +2126,27 @@ private:
     // Points the session's blame at its first member, as the video one does.
     static void blameFirstMember(SceneSession& session) noexcept;
 
-    // Builds what drawSceneLocked() needs for `target` laid out as `drawnWith`, unless the session's
-    // renderer holds it already, growing its effects' canvases first (SceneRenderer::prepare()).
+    // Reads again what the session's scene is found to be, as its renderer was last prepared, and tells
+    // it of every screen a pass has shown it on. Still owed (SceneSession::statusOwed) while the text
+    // shown is not the one asked for, or when it ran out of memory: never a reason to lose the picture.
+    // Caller must hold m_gpuMutex and m_stateMutex.
+    void settleSceneStatusLocked(SceneSession& session) noexcept;
+    // Frees what every session's renderer replaced and still holds, waiting for the GPU; whether there was
+    // any. Not counted in m_givenBack: a moving scene makes more of it all the time, so a build kept back
+    // until that moves would be tried without end. Caller must hold m_gpuMutex and not m_stateMutex.
+    bool dropRetiredScenePartsLocked();
+
+    // Puts the session's renderer at the moment `now` and builds what drawSceneLocked() needs for `target`
+    // laid out as `drawnWith`, unless it holds it already, growing its effects' canvases and laying out
+    // its text first (SceneRenderer::prepare()).
     // Allocates, never waits for the GPU, so may run under m_stateMutex; `shortfall` is DrawSmaller
     // there, where no shortage can be relieved. A throw is this screen's alone: the renderer draws the
     // others as before. Caller must hold m_gpuMutex.
     void prepareSceneViewLocked(SceneSession& session, const OffscreenTarget& target, const Placement& drawnWith,
-                                we::CanvasShortfall shortfall);
-    // Draws the scene as it stands at `now` into `target`, for the screen `monitorId`, which must be
-    // in `session`, laid out as `drawnWith`. Does not wait for the GPU. `slot` is what the screen's
+                                std::chrono::steady_clock::time_point now, we::CanvasShortfall shortfall);
+    // Draws the scene into `target`, for the screen `monitorId`, which must be in `session`, as the last
+    // prepareSceneViewLocked() left it: that must have been for this target, `drawnWith` and `now`. Does
+    // not wait for the GPU. `slot` is what the screen's
     // frame-rate cap spaces its next frame from. A throw past prepareSceneViewLocked() leaves the
     // renderer unusable. Caller must hold m_gpuMutex.
     void drawSceneLocked(SceneSession& session, int monitorId, const OffscreenTarget& target, const Placement& drawnWith,
