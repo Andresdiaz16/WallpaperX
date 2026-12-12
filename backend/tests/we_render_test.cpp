@@ -61,6 +61,8 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <thread>
+#include <tuple>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -900,6 +902,9 @@ VkResult g_failPipelines = VK_SUCCESS;
 int g_shaderModuleCalls = 0;
 int g_pipelineCalls = 0;
 int g_failuresInjected = 0;
+// Blocking fence waits (a non-zero timeout) and images created, by anything in the process.
+int g_fenceWaits = 0;
+int g_imagesCreated = 0;
 
 // GOAL: a ShaderModule made from an empty word list throws a plain std::runtime_error saying so, and
 //       the empty module never reaches vkCreateShaderModule.
@@ -3998,7 +4003,11 @@ void deferredFree()
 //       each way, under the floor of 64 / 320 = 0.2, so built off screen, built in view and moved into
 //       view all make 128 x 64 canvases and the move creates no image. On 200 x 100 it asks 0.25
 //       (160 x 80), past the floor, so the off-screen build is smaller and the move grows it.
-// CONTROL: not yet run -- test-author.
+// CONTROL (control_batch.sh, --phase offScreenFirst, T38a; each restored green), in
+//       backend/daemon/we_render/scene_renderer.cpp: the off-screen build's m_canvasScale set to
+//       kMostScale -> "FAIL: on a 64 x 24 screen ... alike" (off 1966080 against in 65536); set to the
+//       in-view scale -> "FAIL: a scene built wholly off its 200 x 100 screen ..." (163840); prepare()'s
+//       growCanvases() call removed -> "FAIL: the first prepare() with the scene moved into view ...".
 void offScreenFirst()
 {
     const Files files = effectFiles("measurewide", R"({"material": "materials/effects/measurewide.json"})", "",
@@ -4035,6 +4044,158 @@ void offScreenFirst()
           "a scene built wholly off its 200 x 100 screen has its canvases made at the least scale");
     check((*largeIn)[0] >= covered && (*largeOff)[1] >= (*largeIn)[0],
           "the first prepare() with the scene moved into view grows its canvases to what a build in view makes");
+}
+
+// A Free-mode zoom dragged 0.5 -> 3 -> 0.5 a thirty-second of a doubling a step, each in-between zoom a
+// quarter step off so no need lands on a whole step: 82 up, 3, 82 down, 0.5.
+std::vector<double> dragZooms()
+{
+    std::vector<double> out;
+    for (int k = 1; k <= 82; ++k) out.push_back(0.5 * std::exp2((k + 0.25) / 32));
+    out.push_back(3.0);
+    for (int k = 82; k >= 1; --k) out.push_back(0.5 * std::exp2((k + 0.25) / 32));
+    out.push_back(0.5);
+    return out;
+}
+
+// The bigLayer() quadrants under an invert effect, built for Free zoom `zoom` on the 200 x 100 target,
+// prepared, kept and drawn: its frame and its canvas block.
+std::optional<std::pair<Frame, std::uint64_t>> builtAt(const Files& files, double zoom)
+{
+    const Placement at{PositionMode::Free, zoom, 0, 0};
+    auto scene = live(sceneJson(bigLayer(R"({"file": "effects/invert/effect.json"})")), files, {}, kComposeAssets,
+                      SceneRenderer::FirstTarget{200, 100, at, {{200, 100}}});
+    if (!scene) return std::nullopt;
+    scene->renderer->place(at);
+    scene->renderer->prepare(200, 100, CanvasShortfall::Throw);
+    const SceneRenderer::View view = scene->renderer->viewFor(200, 100, at);
+    scene->renderer->keep(std::span(&view, 1));
+    Frame frame = scene->again();
+    return std::pair{std::move(frame), scene->renderer->canvasBytes()};
+}
+
+// GOAL (P4.287-P4.290): a Free-mode zoom dragged 0.5 -> 3 -> 0.5, each step placed, prepared, drawn and
+//       kept as the daemon's render pass does, (a) remakes the effect canvases at most 7 times going up and
+//       2 coming down; (b) never waits for the GPU in prepare(), nor in keep() on a step that remade
+//       nothing; (c) draws at zoom 3 what a renderer built at zoom 3 draws; (d) ends with the canvas
+//       block a build at the last shrink's need has.
+// WHY-THIS-SHAPE: the counts follow the step rule (scene_renderer.cpp): need = ceil(16 log2(2 zoom)),
+//       growth to need + 4, shrink to the need once made for more than 16 steps over it, the layer's
+//       scale floored at 64 / 320 = 0.2. Worked through every step (t38a model.py), sizes change at needs
+//       11, 16, 21, 26, 31, 36, 41 going up (7) and at 28 and 11 coming down (2); the first 10 steps sit on
+//       the floor. A remake is counted from images created (an interposed vkCreateImage), not from
+//       canvasBytes(), which padding can leave equal across two sizes. Waits are counted at the
+//       interposed vkWaitForFences, not timed: a wall-clock bound would grade the machine's load. keep()
+//       on a remake step waits for frames drawn with the old block by contract (P4.283), so those waits
+//       are printed. The end state is the need-11 build, not the start's: 11 is under a doubling over 0,
+//       so the drag ends on 129 x 64 canvases where it began on 128 x 64.
+// CONTROL: each check below names its break in backend/daemon/we_render/scene_renderer.cpp; all run
+//       through control_batch.sh, --phase zoomDrag, T38a, each restored green.
+// COVERAGE-ASSERT: all 166 steps run and at least one remake seen, so a drag that stops early or
+//       never remakes cannot pass (a) and (b) on nothing. Red under prepare()'s growth removed ("0
+//       remakes up, 0 down").
+void zoomDrag()
+{
+    Gpu* g = gpu();
+    if (g == nullptr) return;
+    const Files files = effectFiles("invert", R"({"material": "materials/effects/invert.json"})", "", {{"invert", kInvert}});
+    const Placement start{PositionMode::Free, 0.5, 0, 0};
+    const std::vector<double> zooms = dragZooms();
+    std::uint64_t before = 0;
+    std::uint64_t after = 0;
+    std::optional<Frame> dragged;
+    int steps = 0, grows = 0, shrinks = 0, prepareWaits = 0, quietKeepWaits = 0, remakeKeepWaits = 0;
+    std::vector<double> quietMs, remakeMs;
+    {
+        auto scene = live(sceneJson(bigLayer(R"({"file": "effects/invert/effect.json"})")), files, {}, kComposeAssets,
+                          SceneRenderer::FirstTarget{200, 100, start, {{200, 100}}});
+        if (!scene) return;
+        SceneRenderer& renderer = *scene->renderer;
+        before = renderer.canvasBytes();
+        using Clock = std::chrono::steady_clock;
+        for (const double zoom : zooms) {
+            const Placement at{PositionMode::Free, zoom, 0, 0};
+            const int images0 = g_imagesCreated;
+            const int waits0 = g_fenceWaits;
+            const auto t0 = Clock::now();
+            renderer.place(at);
+            renderer.prepare(200, 100, CanvasShortfall::Throw);
+            const auto t1 = Clock::now();
+            const int prepared = g_fenceWaits - waits0;
+            const bool grew = g_imagesCreated != images0;
+            g->targets.render(renderer, *scene->target);
+            g->targets.reclaim(*scene->target);
+            const int images1 = g_imagesCreated;
+            const int waits1 = g_fenceWaits;
+            const auto t2 = Clock::now();
+            const SceneRenderer::View view = renderer.viewFor(200, 100, at);
+            renderer.keep(std::span(&view, 1));
+            const auto t3 = Clock::now();
+            const bool shrank = g_imagesCreated != images1;
+            const int kept = g_fenceWaits - waits1;
+            ++steps;
+            grows += grew;
+            shrinks += shrank;
+            prepareWaits += prepared;
+            (grew || shrank ? remakeKeepWaits : quietKeepWaits) += kept;
+            (grew || shrank ? remakeMs : quietMs)
+                .push_back(std::chrono::duration<double, std::milli>((t1 - t0) + (t3 - t2)).count());
+            if (zoom == 3.0) dragged = scene->again();
+        }
+        after = renderer.canvasBytes();
+    }
+    const auto quantile = [](std::vector<double> v, double q) {
+        if (v.empty()) return 0.0;
+        std::ranges::sort(v);
+        return v[std::size_t(q * double(v.size() - 1))];
+    };
+    std::printf("we_render_test: zoomDrag: %d steps, %d remakes up, %d down; fence waits: prepare %d, keep on quiet steps %d, "
+                "keep on remake steps %d; prepare+keep ms quiet median %.3f max %.3f, remake median %.3f max %.3f; "
+                "canvas block %llu bytes before, %llu after\n",
+                steps, grows, shrinks, prepareWaits, quietKeepWaits, remakeKeepWaits, quantile(quietMs, 0.5),
+                quantile(quietMs, 1.0), quantile(remakeMs, 0.5), quantile(remakeMs, 1.0), (unsigned long long)before,
+                (unsigned long long)after);
+    check(steps == int(zooms.size()) && grows + shrinks > 0 && dragged.has_value(),
+          "the zoom drag ran every step and remade the canvases at least once");
+    // CONTROL: kGrowHeadroom 0 -> "FAIL: a zoom dragged 0.5 -> 3 remakes ...".
+    check(grows <= 7, "a zoom dragged 0.5 -> 3 remakes the canvases at most 7 times");
+    // CONTROL: keep()'s shrink taken past 4 steps instead of 16 -> "FAIL: ... back to 0.5 remakes ..." (7 down).
+    check(shrinks <= 2, "a zoom dragged 3 -> back to 0.5 remakes the canvases at most 2 times");
+    // CONTROL: prepare() starting with m_device.waitForSubmissions() -> "FAIL: prepare() never waits ..."
+    //       (161 waits): red only where the last step's frame is still pending, which one just submitted is.
+    check(prepareWaits == 0, "prepare() never waits for the GPU during a zoom drag");
+    // CONTROL: keep() starting with m_device.waitForSubmissions() -> "FAIL: keep() on a step that remade
+    //       nothing ..." (156 waits).
+    check(quietKeepWaits == 0, "keep() on a step that remade nothing never waits for the GPU");
+
+    const auto direct = builtAt(files, 3.0);
+    // The need-11 build: 0.79 asks 16 log2(1.58) = 10.6, so 11.
+    const auto endState = builtAt(files, 0.79);
+    if (!direct || !endState || !dragged) return;
+    int differing = 0;
+    int worst = 0;
+    for (std::uint32_t y = 0; y < 100; ++y) {
+        for (std::uint32_t x = 0; x < 200; ++x) {
+            const Rgba a = dragged->at(x, y);
+            const Rgba b = direct->first.at(x, y);
+            const int d = std::max({std::abs(a.r - b.r), std::abs(a.g - b.g), std::abs(a.b - b.b)});
+            worst = std::max(worst, d);
+            differing += d > 3;
+        }
+    }
+    std::printf("we_render_test: zoomDrag: at zoom 3, %d of 20000 pixels differ from a build at 3 by more than 3 (worst %d); "
+                "need-11 build's block %llu bytes\n",
+                differing, worst, (unsigned long long)endState->second);
+    // At zoom 3 the quadrants' edges cross the target through its middle: 100 rows and 200 columns.
+    // Two pixels per crossing allow the canvases' differing sizes to put an edge a pixel apart; canvases
+    // left at 0.5's 128 x 64 are stretched 3.75 times and blur each edge over about 7 pixels.
+    // CONTROL: prepare()'s growCanvases() call removed -> "FAIL: at zoom 3 the dragged renderer draws
+    //       ..." (1184 pixels, worst 118; 200, worst 18, restored).
+    check(differing <= 600, "at zoom 3 the dragged renderer draws what a renderer built at zoom 3 draws");
+    // Bytes, so padding can hide a size change of a few pixels: a break must move the block a step.
+    // CONTROL: keep()'s shrink to the need + 8 steps -> "FAIL: after the drag back to 0.5 ..."
+    //       (65536 against 73728).
+    check(after == endState->second, "after the drag back to 0.5 the canvas block is what a build at the last shrink's need makes");
 }
 
 // GOAL (P4.263): an effect whose conditions test a switch that one of its passes' programs holds at
@@ -4619,6 +4780,240 @@ void previewComparison()
     check(stillAsserted >= kStillFloor, "at least the 8 fully supported scenes with a still preview are graded");
 }
 
+// The scene's record() between two GPU timestamps in the same command buffer: its passes, effects and
+// copies, not the hand-over barriers around it.
+class TimedScene final : public wallpaperx::IRenderer {
+public:
+    TimedScene(SceneRenderer& scene, VkQueryPool pool) : m_scene(scene), m_pool(pool) {}
+    VkImageLayout record(VkCommandBuffer cmd, const OffscreenTarget& target) override
+    {
+        vkCmdResetQueryPool(cmd, m_pool, 0, 2);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, m_pool, 0);
+        const VkImageLayout layout = m_scene.record(cmd, target);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, m_pool, 1);
+        return layout;
+    }
+    void submit(Device& device, const std::function<void(VkCommandBuffer)>& recordBatch) override { m_scene.submit(device, recordBatch); }
+
+private:
+    SceneRenderer& m_scene;
+    VkQueryPool m_pool;
+};
+
+double medianOf(std::vector<double> v)
+{
+    if (v.empty()) return 0;
+    std::ranges::sort(v);
+    const std::size_t n = v.size();
+    return n % 2 ? v[n / 2] : (v[n / 2 - 1] + v[n / 2]) / 2;
+}
+
+// item -> median GPU ms, from a baseline file of "item,effects_drawn,gpu_ms_median" rows.
+std::optional<std::vector<std::pair<std::string, double>>> readBaseline(const fs::path& file)
+{
+    std::ifstream in(file);
+    if (!in) return std::nullopt;
+    std::vector<std::pair<std::string, double>> out;
+    std::string line;
+    std::getline(in, line);
+    while (std::getline(in, line)) {
+        const auto a = line.find(',');
+        const auto b = line.rfind(',');
+        if (a == std::string::npos || b == a) return std::nullopt;
+        char* end = nullptr;
+        const double ms = std::strtod(line.c_str() + b + 1, &end);
+        if (end == line.c_str() + b + 1 || !(ms > 0)) return std::nullopt;
+        out.emplace_back(line.substr(0, a), ms);
+    }
+    return out;
+}
+
+constexpr std::uint32_t kCostWidth = 2560;
+constexpr std::uint32_t kCostHeight = 1440;
+constexpr int kCostWarmup = 30;
+constexpr int kCostFrames = 120;
+constexpr double kCostPeriod = 1.0 / 60;
+// The median across effect scenes may be this much over the baseline's before the run fails.
+constexpr double kCostAllowance = 1.25;
+
+// GOAL (P4.291): drawn at 2560 x 1440 as the daemon builds a scene for one screen, the median across the
+//       user's effect scenes of each one's median GPU time per frame is not more than 25% over the
+//       baseline recorded at 7b04c8c; a baseline that is missing or unreadable answers nothing.
+// WHY-THIS-SHAPE: GPU timestamps around record() (TimedScene), not CPU time around submit-to-fence,
+//       which carries the queue hand-over, the fence wake-up and scheduling. Paced at 60 frames a second
+//       like the M3a measurement, each waited to completion, so the clocks are the ones a wallpaper gets;
+//       a benchmark loop would drive them to boost and measure another machine state. One median across
+//       scenes graded, per-scene ratios printed: single scenes move by +-30% run to run (M3a), the median
+//       did not. Effect scenes only: the 17 without effects cost ~0.1 ms and cannot move the median.
+//       Writing the baseline compares nothing, so it ends NOT VERIFIED.
+// CONTROL: at the check below.
+// COVERAGE-ASSERT: every baseline scene must be measured today, so a scene that stops drawing (or a
+//       library that changed) cannot drop out of the median silently.
+void gpuCost()
+{
+    const auto library = realLibrary("the GPU cost phase");
+    if (!library) return;
+    const char* baselineEnv = std::getenv("WALLPAPERX_GPU_BASELINE");
+    const char* writeEnv = std::getenv("WALLPAPERX_GPU_BASELINE_WRITE");
+    const bool writing = writeEnv != nullptr && std::string_view(writeEnv) == "1";
+    if (baselineEnv == nullptr || *baselineEnv == '\0') {
+        wallpaperx::testing::notVerified("the GPU cost phase", "WALLPAPERX_GPU_BASELINE names no baseline file");
+        return;
+    }
+    std::optional<std::vector<std::pair<std::string, double>>> baseline;
+    if (!writing) {
+        baseline = readBaseline(baselineEnv);
+        if (!baseline || baseline->empty()) {
+            wallpaperx::testing::notVerified("the GPU cost phase",
+                                             std::string(baselineEnv) + " is missing or unreadable; write one with WALLPAPERX_GPU_BASELINE_WRITE=1");
+            return;
+        }
+    }
+    // Its own device without validation: the layer's CPU cost would change the pacing and the clocks.
+    Device device(false);
+    OffscreenTargetManager targets(device);
+    auto compiler = ShaderCompiler::create(WALLPAPERX_SHADER_COMPILER_PATH, ShaderCache(scratchDir() / "cost-cache"));
+    if (!compiler) {
+        harnessFailure("the shader compiler did not start: " + compiler.error());
+        return;
+    }
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(device.physicalDevice(), &props);
+    std::uint32_t familyCount = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(device.physicalDevice(), &familyCount, nullptr);
+    std::vector<VkQueueFamilyProperties> families(familyCount);
+    vkGetPhysicalDeviceQueueFamilyProperties(device.physicalDevice(), &familyCount, families.data());
+    const std::uint32_t validBits = families.at(device.graphicsQueueFamily()).timestampValidBits;
+    std::printf("we_render_test: gpuCost: %s, timestamp period %.3f ns, %u valid bits\n", device.info().gpuName.c_str(),
+                props.limits.timestampPeriod, validBits);
+    if (validBits == 0) {
+        wallpaperx::testing::notVerified("the GPU cost phase", "the graphics queue has no timestamps");
+        return;
+    }
+    VkQueryPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    poolInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    poolInfo.queryCount = 2;
+    VkQueryPool pool = VK_NULL_HANDLE;
+    if (vkCreateQueryPool(device.device(), &poolInfo, nullptr, &pool) != VK_SUCCESS) {
+        harnessFailure("could not make a timestamp query pool");
+        return;
+    }
+    struct PoolGuard {
+        Device& device;
+        VkQueryPool pool;
+        ~PoolGuard()
+        {
+            try {
+                device.waitForSubmissions();
+            } catch (const std::exception&) {
+            }
+            vkDestroyQueryPool(device.device(), pool, nullptr);
+        }
+    } poolGuard{device, pool};
+    const std::uint64_t mask = validBits >= 64 ? ~0ull : ((1ull << validBits) - 1);
+
+    std::vector<fs::path> items;
+    std::error_code walkEc;
+    for (fs::directory_iterator it(library->workshop, walkEc), end; !walkEc && it != end; it.increment(walkEc)) items.push_back(it->path());
+    if (walkEc) {
+        harnessFailure("the workshop folder could not be listed: " + walkEc.message());
+        return;
+    }
+    std::ranges::sort(items);
+    std::vector<std::tuple<std::string, std::size_t, double>> measured;
+    int failed = 0;
+    using Clock = std::chrono::steady_clock;
+    for (const fs::path& item : items) {
+        RealScene real;
+        const RealOpen opened = openRealScene(item, *library, real);
+        if (opened != RealOpen::Opened) continue;
+        const std::string id = item.filename().string();
+        try {
+            const Placement cover;
+            SceneRenderer renderer(device, *real.scene, *real.files, *compiler, real.settings,
+                                   SceneRenderer::FirstTarget{kCostWidth, kCostHeight, cover, {{kCostWidth, kCostHeight}}});
+            if (renderer.effectsDrawn() == 0) continue;
+            renderer.place(cover);
+            renderer.prepare(kCostWidth, kCostHeight, CanvasShortfall::Throw);
+            const SceneRenderer::View view = renderer.viewFor(kCostWidth, kCostHeight, cover);
+            renderer.keep(std::span(&view, 1));
+            const OffscreenTarget& target = targets.create(0, kCostWidth, kCostHeight, 1);
+            TimedScene timed(renderer, pool);
+            std::vector<double> ms;
+            auto slot = Clock::now();
+            for (int f = 0; f < kCostWarmup + kCostFrames; ++f) {
+                slot += std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(kCostPeriod));
+                std::this_thread::sleep_until(slot);
+                renderer.setTime(double(f) * kCostPeriod);
+                targets.render(timed, target);
+                // Bounded: a stalled frame throws here and the scene counts as failed.
+                device.waitForSubmissions();
+                std::uint64_t stamps[2]{};
+                const VkResult got = vkGetQueryPoolResults(device.device(), pool, 0, 2, sizeof stamps, stamps, sizeof(std::uint64_t),
+                                                           VK_QUERY_RESULT_64_BIT);
+                if (got != VK_SUCCESS) throw std::runtime_error(std::format("timestamps not available after the frame: {}", int(got)));
+                if (f >= kCostWarmup) ms.push_back(double((stamps[1] - stamps[0]) & mask) * props.limits.timestampPeriod / 1e6);
+            }
+            targets.destroy(0);
+            measured.emplace_back(id, renderer.effectsDrawn(), medianOf(ms));
+            std::printf("we_render_test: gpuCost: %s: %zu effects, median %.3f ms over %zu frames\n", id.c_str(),
+                        renderer.effectsDrawn(), medianOf(ms), ms.size());
+        } catch (const std::exception& e) {
+            if (targets.has(0)) targets.destroy(0);
+            ++failed;
+            std::fprintf(stderr, "  %s: not measured: %s\n", id.c_str(), e.what());
+        }
+    }
+    std::vector<double> todayMs;
+    for (const auto& [id, effects, ms] : measured) todayMs.push_back(ms);
+    std::printf("we_render_test: gpuCost: %zu effect scenes measured, %d failed, median across them %.3f ms\n", measured.size(),
+                failed, medianOf(todayMs));
+    if (const char* csv = std::getenv("WALLPAPERX_GPU_COST_CSV"); csv != nullptr && *csv != '\0') {
+        std::ofstream out(csv);
+        out << "item,effects_drawn,gpu_ms_median\n";
+        for (const auto& [id, effects, ms] : measured) out << id << ',' << effects << ',' << ms << '\n';
+        if (!out) harnessFailure(std::string("could not write ") + csv);
+    }
+    check(failed == 0, "every effect scene draws its frames at 2560 x 1440");
+    if (writing) {
+        std::ofstream out(baselineEnv);
+        out << "item,effects_drawn,gpu_ms_median\n";
+        for (const auto& [id, effects, ms] : measured) out << id << ',' << effects << ',' << ms << '\n';
+        if (!out) {
+            harnessFailure(std::string("could not write the baseline ") + baselineEnv);
+            return;
+        }
+        wallpaperx::testing::notVerified("the GPU cost phase", std::format("baseline written to {} ({} scenes, median {:.3f} ms); "
+                                                                           "nothing compared",
+                                                                           baselineEnv, measured.size(), medianOf(todayMs)));
+        return;
+    }
+    std::vector<double> now, then;
+    std::vector<std::string> missing;
+    for (const auto& [id, was] : *baseline) {
+        const auto found = std::ranges::find_if(measured, [&](const auto& m) { return std::get<0>(m) == id; });
+        if (found == measured.end()) {
+            missing.push_back(id);
+            continue;
+        }
+        now.push_back(std::get<2>(*found));
+        then.push_back(was);
+        std::printf("we_render_test: gpuCost: %s: %.3f ms, baseline %.3f, ratio %.2f\n", id.c_str(), std::get<2>(*found), was,
+                    std::get<2>(*found) / was);
+    }
+    const double ratio = then.empty() ? 0 : medianOf(now) / medianOf(then);
+    std::printf("we_render_test: gpuCost: median across %zu scenes %.3f ms, baseline %.3f ms, ratio %.3f (allowed %.2f)\n",
+                now.size(), medianOf(now), medianOf(then), ratio, kCostAllowance);
+    for (const std::string& id : missing) std::fprintf(stderr, "  baseline scene %s was not measured today\n", id.c_str());
+    // CONTROL: not yet run (T38a ran out of time) -- a baseline row naming an item that does not exist
+    //       should give "FAIL: every scene in the baseline is measured today".
+    check(missing.empty() && !now.empty(), "every scene in the baseline is measured today");
+    // CONTROL (control_run.sh, --phase gpuCost, T38a): backend/daemon/we_render/scene_renderer.cpp
+    //       canvasExtent() making every canvas at its layer's own size -> "FAIL: the median GPU time ..."
+    //       (ratio 1.590); restored green (1.096).
+    check(ratio <= kCostAllowance, "the median GPU time across effect scenes is not more than 25% over the baseline's");
+}
+
 } // namespace
 
 namespace {
@@ -4645,6 +5040,25 @@ extern "C" VkResult vkCreateShaderModule(VkDevice device, const VkShaderModuleCr
         return g_failShaderModule;
     }
     return real(device, info, allocator, module);
+}
+
+extern "C" VkResult vkWaitForFences(VkDevice device, uint32_t count, const VkFence* fences, VkBool32 waitAll, uint64_t timeout)
+{
+    using Fn = VkResult (*)(VkDevice, uint32_t, const VkFence*, VkBool32, uint64_t);
+    static const Fn real = realSymbol<Fn>("vkWaitForFences");
+    if (timeout != 0) ++g_fenceWaits;
+    if (real == nullptr) return VK_ERROR_INITIALIZATION_FAILED;
+    return real(device, count, fences, waitAll, timeout);
+}
+
+extern "C" VkResult vkCreateImage(VkDevice device, const VkImageCreateInfo* info, const VkAllocationCallbacks* allocator,
+                                  VkImage* image)
+{
+    using Fn = VkResult (*)(VkDevice, const VkImageCreateInfo*, const VkAllocationCallbacks*, VkImage*);
+    static const Fn real = realSymbol<Fn>("vkCreateImage");
+    ++g_imagesCreated;
+    if (real == nullptr) return VK_ERROR_INITIALIZATION_FAILED;
+    return real(device, info, allocator, image);
 }
 
 extern "C" VkResult vkCreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
@@ -4681,7 +5095,7 @@ int main(int argc, char** argv)
         {"scrollShader", scrollShader}, {"effectPasses", effectPasses}, {"effectSettings", effectSettings},
         {"effectFailure", effectFailure}, {"effectCanvases", effectCanvases}, {"keptCanvas", keptCanvas},
         {"canvasFootprint", canvasFootprint}, {"keptCanvasResize", keptCanvasResize}, {"deferredFree", deferredFree}, {"offScreenFirst", offScreenFirst},
-        {"effectConditions", effectConditions}};
+        {"effectConditions", effectConditions}, {"zoomDrag", zoomDrag}};
     const std::vector<Phase> cpuPhases = {{"budget", budget},           {"blocks", blocks},           {"values", values},
                                           {"planner", planner},         {"halving", halving},         {"blockDecode", blockDecode},
                                           {"stillValues", stillValues}, {"notDrawnText", notDrawnText},
@@ -4689,6 +5103,7 @@ int main(int argc, char** argv)
                                           {"keyframeValues", keyframeValues}, {"ignoredAnimations", ignoredAnimations}};
     const std::vector<Phase> real = {{"realItems", realItems}};
     const std::vector<Phase> previews = {{"previewComparison", previewComparison}};
+    const std::vector<Phase> cost = {{"gpuCost", gpuCost}};
     const std::string_view mode = argc > 1 ? argv[1] : "";
     // CONTROL (test side): run with the argument "real_items" -> "FAIL (harness): unknown mode", exit 1
     //       and no phase run; before, the synthetic phases ran and the run passed.
@@ -4696,10 +5111,11 @@ int main(int argc, char** argv)
                                        : argc == 2 && mode == "cpu"        ? &cpuPhases
                                        : argc == 2 && mode == "real-items" ? &real
                                        : argc == 2 && mode == "previews"   ? &previews
+                                       : argc == 2 && mode == "gpu-cost"   ? &cost
                                                                            : nullptr;
     if (phases == nullptr) {
         harnessFailure("unknown mode '" + std::string(mode) +
-                       "'; expected no argument, 'cpu', 'real-items' or 'previews'; no phase was run");
+                       "'; expected no argument, 'cpu', 'real-items', 'previews' or 'gpu-cost'; no phase was run");
     } else if (scratchDir().empty()) {
         harnessFailure("could not make a scratch folder under the temporary directory; no phase was run");
     } else {

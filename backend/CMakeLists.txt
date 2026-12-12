@@ -1601,6 +1601,13 @@ wallpaperx_add_test(NAME we_render_previews COMMAND $<TARGET_FILE:wallpaperx-we-
 set_tests_properties(we_render_previews PROPERTIES SKIP_RETURN_CODE 77 LABELS "realitems"
                      ENVIRONMENT "WALLPAPERX_TEST_STEAMAPPS=${WALLPAPERX_TEST_STEAMAPPS}")
 
+# Each effect scene's GPU time per frame at 2560x1440 against the baseline file WALLPAPERX_GPU_BASELINE
+# names in the environment (WALLPAPERX_GPU_BASELINE_WRITE=1 rewrites it instead; WALLPAPERX_GPU_COST_CSV
+# names a file for today's figures). Skips without the items or a baseline.
+wallpaperx_add_test(NAME we_render_gpu_cost COMMAND $<TARGET_FILE:wallpaperx-we-render-test> gpu-cost)
+set_tests_properties(we_render_gpu_cost PROPERTIES SKIP_RETURN_CODE 77 LABELS "realitems"
+                     ENVIRONMENT "WALLPAPERX_TEST_STEAMAPPS=${WALLPAPERX_TEST_STEAMAPPS}")
+
 wallpaperx_add_test(NAME processor_check COMMAND $<TARGET_FILE:wallpaperx-processor-check-test>)
 set_tests_properties(processor_check PROPERTIES SKIP_RETURN_CODE 77 LABELS "novulkan")
 
