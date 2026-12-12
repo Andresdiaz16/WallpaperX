@@ -512,6 +512,24 @@ constexpr std::string_view kTargetPrefix = "_rt_";
 // Followed by a layer's id, an underscore and "a" or "b": that layer's two pictures.
 constexpr std::string_view kLayerPicturePrefix = "_rt_imageLayerComposite_";
 
+// The glow's own pictures, by the names its built-in materials read them by, each the frame copy's
+// size divided by `divisor`. INFERRED (spec_assets.md 4.5, from the names each material reads): the
+// materials but the last draw one each, in this order, and _rt_Bloom is what the horizontal blur
+// leaves at the eighth size it reads; the last draws onto the frame.
+struct GlowTarget {
+    std::string_view name;
+    std::uint32_t divisor;
+};
+constexpr GlowTarget kGlowTargets[] = {{"_rt_4FrameBuffer", 4}, {"_rt_8FrameBuffer", 8}, {"_rt_Bloom", 8}};
+constexpr std::size_t kGlowPictures = std::size(kGlowTargets);
+static_assert(kGlowMaterials.size() == kGlowPictures + 1);
+
+std::array<std::uint32_t, 2> glowSize(std::uint32_t frameWidth, std::uint32_t frameHeight, std::size_t picture)
+{
+    const std::uint32_t divisor = kGlowTargets[picture].divisor;
+    return {std::max(frameWidth / divisor, 1u), std::max(frameHeight / divisor, 1u)};
+}
+
 bool holds(const Conditions& conditions, const std::map<std::string, std::int64_t>& combos)
 {
     if (conditions.empty()) return true;
@@ -602,16 +620,18 @@ struct SceneRenderer::Node {
 struct SceneRenderer::Draw {
     struct Slot {
         // Texture: m_textures[index[0]], 0 the placeholder. Frame: the frame drawn so far. Canvas:
-        // m_canvases[index[p]], p the parity the draw is recorded with.
-        enum class Kind : std::uint8_t { Texture, Frame, Canvas };
+        // m_canvases[index[p]], p the parity the draw is recorded with. Glow: the view's glow picture
+        // index[0], of kGlowTargets.
+        enum class Kind : std::uint8_t { Texture, Frame, Canvas, Glow };
         Kind kind = Kind::Texture;
         std::array<std::size_t, 2> index{};
         // A kept canvas as the effect's steps this frame have left it, not as before them.
         bool stepped = false;
     };
     // Which part of a layer with effects it is; Plain for every draw of a layer without them, and for
-    // one with them the layer's own draws, used while none of its effects is shown.
-    enum class Part : std::uint8_t { Plain, Picture, Effect, Compose };
+    // one with them the layer's own draws, used while none of its effects is shown. Glow: a pass of the
+    // scene-wide glow, of no layer.
+    enum class Part : std::uint8_t { Plain, Picture, Effect, Compose, Glow };
     // Where its a_Position lands. Scene: through the node's transform and the canvas's placement onto
     // the target. Layer: the layer's rectangle onto its whole canvas. Clip: as written, the quad
     // covering what it draws into.
@@ -769,10 +789,26 @@ struct SceneRenderer::Framing {
     std::array<Device::SubmitTicket, kUniformSlots> slotUse{};
     AllocatedImage frameCopy;
     VkImageView frameCopyView = VK_NULL_HANDLE;
+    // With the frame copy when the scene has a glow: its pictures, as kGlowTargets sizes them.
+    struct GlowPicture {
+        AllocatedImage memory;
+        CanvasImage image;
+        std::uint32_t width = 0;
+        std::uint32_t height = 0;
+    };
+    std::array<GlowPicture, kGlowPictures> glow;
     VkDescriptorPool pool = VK_NULL_HANDLE;
     std::vector<VkDescriptorSet> sets;
 
     std::uint32_t nextSlot() const { return (slot + 1) % kUniformSlots; }
+};
+
+struct SceneRenderer::Glow {
+    Resolved<bool> on;
+    // In m_draws: one into each of kGlowTargets in turn, then the one onto the frame.
+    std::size_t firstDraw = 0;
+    // As showNodes() left it.
+    mutable bool shown = false;
 };
 
 // Freed once every batch in `readBy` has completed: the frames still in flight that drew with it.
@@ -802,6 +838,7 @@ public:
         canvas();
         firstScale();
         for (const SceneObject& object : m_scene.objects) layer(object);
+        glow();
         const BudgetPlan plan = budget();
         flatten();
         upload(plan);
@@ -817,9 +854,9 @@ private:
         std::string error;
     };
     // Where a pass's slot is filled from. Canvas: a layer plan's own canvas, by parity until flatten()
-    // and then m_canvases'.
+    // and then m_canvases'. Glow: the glow picture canvas[0].
     struct Source {
-        enum class Kind { Placeholder, Texture, Frame, Canvas };
+        enum class Kind { Placeholder, Texture, Frame, Canvas, Glow };
         Kind kind = Kind::Placeholder;
         // Texture: into m_parsed.
         std::size_t parsed = 0;
@@ -1170,7 +1207,9 @@ private:
         for (std::uint32_t slot = 0; slot < kSlots; ++slot) {
             const auto& given = slots.given[slot];
             request.boundTextures[slot] = slots.names[slot].has_value() || given.has_value() || slots.userTexture[slot];
-            if (given && given->kind == Source::Kind::Canvas) request.symbols.textureFormats[slot] = TextureFormat::Rgba8;
+            if (given && (given->kind == Source::Kind::Canvas || given->kind == Source::Kind::Glow)) {
+                request.symbols.textureFormats[slot] = TextureFormat::Rgba8;
+            }
             if (given || !slots.names[slot]) continue;
             if (const we::Texture* texture = parsedTexture(parse(*slots.names[slot]))) {
                 request.symbols.textureFormats[slot] = texture->format;
@@ -1536,6 +1575,72 @@ private:
         return out;
     }
 
+    // The scene-wide glow over the finished frame, unless bloom is plainly off. One that does not build
+    // is logged, stays listed unless its bloom was unreadable and so taken as off, and the scene is
+    // drawn without it.
+    void glow()
+    {
+        if (m_scene.glowPasses && m_scene.glowPasses->empty()) return;
+        auto draws = glowDraws();
+        if (!draws) {
+            std::fprintf(stderr, "SceneRenderer: the scene's glow is not drawn: %s\n", draws.error().c_str());
+            return;
+        }
+        m_glow = std::move(*draws);
+        std::erase_if(r.m_notDrawn, [](const NotDrawn& item) { return item.kind == NotDrawn::Kind::Bloom; });
+        for (NotDrawn& item : r.m_notDrawn) {
+            if (item.kind == NotDrawn::Kind::Hdr) item.kind = NotDrawn::Kind::HdrGlow;
+        }
+    }
+
+    std::expected<std::vector<Pending>, std::string> glowDraws()
+    {
+        if (!m_scene.glowPasses) return std::unexpected(m_scene.glowPasses.error());
+        const std::vector<MaterialPass>& passes = *m_scene.glowPasses;
+        std::vector<Pending> out;
+        for (std::size_t i = 0; i < passes.size(); ++i) {
+            const MaterialPass& pass = passes[i];
+            const auto refuse = [&](std::string_view why) {
+                return std::unexpected(std::format("{}: {}", shown(kGlowMaterials[i]), why));
+            };
+            SlotNames slots;
+            for (std::uint32_t slot = 0; slot < kSlots; ++slot) {
+                slots.userTexture[slot] = userTextureAt(pass.userTextures, slot);
+                if (slot >= pass.textures.size() || !pass.textures[slot]) continue;
+                const std::string& name = *pass.textures[slot];
+                if (name == kFrameTarget) {
+                    slots.given[slot] = Source{Source::Kind::Frame, 0, {}};
+                    continue;
+                }
+                const auto read = std::ranges::find(kGlowTargets, std::string_view(name), &GlowTarget::name);
+                const auto picture = std::size_t(read - std::begin(kGlowTargets));
+                if (read == std::end(kGlowTargets)) return refuse(std::format("it reads {}, which the glow does not draw", shown(name)));
+                // Drawn by the passes before this one only.
+                if (picture >= i) return refuse(std::format("it reads {} before it is drawn", shown(name)));
+                slots.given[slot] = Source{Source::Kind::Glow, 0, {picture, picture}};
+            }
+            ProgramRequest request;
+            request.shader = pass.shader;
+            addCombos(request.combos, pass.combos, &request.spellings);
+            request.symbols.blendMode = std::nullopt;
+            auto pending = preparePass(std::move(request), slots);
+            if (!pending) return refuse(pending.error());
+            // Not budgeted, as no layer's are.
+            if (std::ranges::any_of(pending->slots, [](const Source& s) { return s.kind == Source::Kind::Texture; })) {
+                return refuse("it samples a texture file");
+            }
+            pending->pass = &pass;
+            pending->constants = &m_scene.bloomValues;
+            pending->part = Draw::Part::Glow;
+            pending->space = Draw::Space::Clip;
+            pending->fullScreen = true;
+            pending->attachment = i + 1 == passes.size() ? Attachment::Target : Attachment::Canvas;
+            pending->blend = blendFor(*pending, pass.blending);
+            out.push_back(std::move(*pending));
+        }
+        return out;
+    }
+
     // Every switch the effect's targets, passes and binds test.
     static std::set<std::string> testedSwitches(const Effect& effect)
     {
@@ -1828,6 +1933,12 @@ private:
             r.m_effectLayers.push_back(std::move(out));
         }
         m_plans.clear();
+        if (m_glow.empty()) return;
+        r.m_glow = std::make_unique<Glow>(Glow{{m_scene.bloom, r.m_settings}, m_flat.size()});
+        // The glow starts from the frame copy whatever its materials sample, and its pictures are made with it.
+        r.m_readsFrame = true;
+        for (Pending& pending : m_glow) add(std::move(pending), 0, std::nullopt);
+        m_glow.clear();
     }
 
     // Uploads every texture a pass to be drawn samples, once each, as `plan` holds it.
@@ -1889,6 +2000,9 @@ private:
                 case Source::Kind::Canvas:
                     draw.slots[slot] = {Draw::Slot::Kind::Canvas, source.canvas, source.stepped};
                     draw.readsKept = draw.readsKept || r.m_canvases[source.canvas[0]].kept;
+                    break;
+                case Source::Kind::Glow:
+                    draw.slots[slot] = {Draw::Slot::Kind::Glow, source.canvas, false};
                     break;
                 }
             }
@@ -2089,7 +2203,9 @@ private:
             const bool hasPicture = draw.slots[0].kind == Draw::Slot::Kind::Texture && draw.slots[0].index[0] != 0;
             const Uploaded* picture = hasPicture ? r.m_textures[draw.slots[0].index[0]].get() : nullptr;
             if (ownValues && !copiesPlain(draw) && pending.image->size && !fixed(*pending.image->size)) ++m_movingSizes;
-            draw.rect = rectOf(*pending.image, pending.fullScreen);
+            // A glow pass is of no layer: it covers what it draws into, through no node.
+            const bool ofLayer = pending.part != Draw::Part::Glow;
+            if (ofLayer) draw.rect = rectOf(*pending.image, pending.fullScreen);
             const Corners at = draw.rect;
             // A frame table on a program that cannot place a frame is no sheet: the program samples the
             // layer's 0..1 over the whole first image, so that is drawn, still, as any plain picture.
@@ -2135,7 +2251,7 @@ private:
                 quad({}, 1, 1);
             }
 
-            draw.node = node(*pending.object);
+            if (ofLayer) draw.node = node(*pending.object);
             // An effect's passes and the laying-in are neither tinted nor faded: the picture was.
             draw.alpha = {ownValues ? pending.image->alpha : Field<double>{1.0}, r.m_settings};
             draw.brightness = {ownValues ? pending.image->brightness : Field<double>{1.0}, r.m_settings};
@@ -2174,7 +2290,7 @@ private:
     void report() const
     {
         const auto both = [](const auto& resolved) -> std::size_t { return boundAndAnimated(resolved.field()); };
-        std::size_t count = r.m_clearColor ? both(*r.m_clearColor) : 0;
+        std::size_t count = (r.m_clearColor ? both(*r.m_clearColor) : 0) + (r.m_glow ? both(r.m_glow->on) : 0);
         for (const Node& node : r.m_nodes) count += both(node.origin) + both(node.scale) + both(node.angles) + both(node.visible);
         for (const Draw& draw : r.m_draws) {
             if (copiesPlain(draw)) continue;
@@ -2215,6 +2331,8 @@ private:
     std::unordered_map<std::string, std::size_t> m_parsedByName;
     std::unordered_map<std::string, std::expected<Compiled*, std::string>> m_compiled;
     std::vector<LayerPlan> m_plans;
+    // The glow's passes, in order; none without one.
+    std::vector<Pending> m_glow;
     // What budget() settled: the textures to upload, in BudgetPlan's order, and the canvases' share.
     std::vector<std::size_t> m_used;
     std::uint64_t m_budgetedCanvases = 0;
@@ -2269,6 +2387,7 @@ void SceneRenderer::releaseObjects() noexcept
     m_draws.clear();
     m_items.clear();
     m_effectLayers.clear();
+    m_glow.reset();
     m_nodes.clear();
     releaseCanvases(m_canvases, m_canvasMemory);
     m_canvases.clear();
@@ -2612,6 +2731,11 @@ void SceneRenderer::releaseFraming(Framing& framing) noexcept
     if (framing.frameCopyView) vkDestroyImageView(vk, framing.frameCopyView, nullptr);
     framing.frameCopyView = VK_NULL_HANDLE;
     m_device.memory().destroyImage(framing.frameCopy);
+    for (Framing::GlowPicture& picture : framing.glow) {
+        releaseCanvas(picture.image);
+        picture.image.image = VK_NULL_HANDLE;
+        m_device.memory().destroyImage(picture.memory);
+    }
     m_device.memory().destroyBuffer(framing.uniforms);
 }
 
@@ -2793,7 +2917,12 @@ SceneRenderer::View SceneRenderer::viewFor(std::uint32_t width, std::uint32_t he
 std::uint64_t SceneRenderer::frameCopyBytes(std::uint32_t width, std::uint32_t height) const
 {
     const View view = viewFor(width, height, m_placement);
-    return std::uint64_t(view.copyWidth) * view.copyHeight * 4;
+    std::uint64_t bytes = std::uint64_t(view.copyWidth) * view.copyHeight * 4;
+    for (std::size_t p = 0; m_glow && view.copyWidth != 0 && p < kGlowPictures; ++p) {
+        const auto [w, h] = glowSize(view.copyWidth, view.copyHeight, p);
+        bytes += std::uint64_t(w) * h * 4;
+    }
+    return bytes;
 }
 
 bool SceneRenderer::kept(const Framing& framing) const { return std::ranges::contains(m_kept, framing.view); }
@@ -2886,6 +3015,17 @@ SceneRenderer::Framing& SceneRenderer::framingFor(const View& view)
         framing->frameCopy = m_device.memory().createImage(info, "scene-frame-copy");
         framing->frameCopyView =
             createImageView(vk, framing->frameCopy.image, info.format, 1, "SceneRenderer: vkCreateImageView (frame copy)");
+        VkImageCreateInfo glow = canvasImageInfo();
+        for (std::size_t p = 0; m_glow && p < kGlowPictures; ++p) {
+            Framing::GlowPicture& picture = framing->glow[p];
+            const auto [width, height] = glowSize(view.copyWidth, view.copyHeight, p);
+            glow.extent = {width, height, 1};
+            picture.memory = m_device.memory().createImage(glow, "scene-glow");
+            picture.image.image = picture.memory.image;
+            picture.width = width;
+            picture.height = height;
+            finishCanvas(picture.image, width, height);
+        }
     }
     if (!m_draws.empty()) {
         allocateSets(framing->pool, framing->sets);
@@ -2917,6 +3057,8 @@ void SceneRenderer::writeSets(Framing& framing)
                 const Uploaded& placeholder = *m_textures[0];
                 if (source.kind == Draw::Slot::Kind::Frame && framing.frameCopyView) {
                     images[slot] = {m_samplers[1], framing.frameCopyView, kSampled};
+                } else if (source.kind == Draw::Slot::Kind::Glow && framing.glow[source.index[0]].image.view) {
+                    images[slot] = {m_samplers[1], framing.glow[source.index[0]].image.view, kSampled};
                 } else if (source.kind == Draw::Slot::Kind::Canvas) {
                     images[slot] = {m_samplers[1], canvasImage(source.index[draw.parities ? parity : 0], drawnInto, source.stepped).view,
                                     kSampled};
@@ -2995,11 +3137,13 @@ void SceneRenderer::showNodes() const
             layer.active = layer.active || effect.shown;
         }
     }
+    if (m_glow) m_glow->shown = valueAt(m_glow->on, at);
 }
 
 // Whether a record() with the nodes and effects as showNodes() left them draws it.
 bool SceneRenderer::drawn(const Draw& draw) const
 {
+    if (draw.part == Draw::Part::Glow) return m_glow->shown;
     if (!m_nodes[draw.node].shown) return false;
     if (!draw.layer) return true;
     const EffectLayer& layer = m_effectLayers[*draw.layer];
@@ -3011,6 +3155,8 @@ bool SceneRenderer::drawn(const Draw& draw) const
         return layer.active;
     case Draw::Part::Effect:
         return layer.active && layer.effects[draw.effect].shown;
+    case Draw::Part::Glow:
+        break;
     }
     return false;
 }
@@ -3025,6 +3171,7 @@ void SceneRenderer::eachSource(OnField&& field, OnSheet&& sheet, OnTime&& time) 
     const Moment at = now();
     showNodes();
     if (m_clearColor) field(*m_clearColor);
+    if (m_glow) field(m_glow->on);
     for (const Node& node : m_nodes) {
         if (node.parent && !m_nodes[*node.parent].shown) continue;
         field(node.visible);
@@ -3125,9 +3272,11 @@ void SceneRenderer::fillUniforms(const Region* region, const OffscreenTarget& ta
         const Values set = draw.written(parameter, at);
         std::copy_n(set.numbers.begin(), std::min(set.count, values.count), values.numbers.begin());
     };
+    // What a glow pass, of no layer, is given for a node's.
+    static const Node kNoNode{};
     for (const Draw& draw : m_draws) {
-        const Node& node = m_nodes[draw.node];
         if (!drawn(draw)) continue;
+        const Node& node = draw.part == Draw::Part::Glow ? kNoNode : m_nodes[draw.node];
         std::uint8_t* block = blocks + draw.uniformOffset;
         // Where the layer lies on the target, and a Clip draw's quad onto it.
         const Transform onTarget = draw.fullScreen ? Transform{} : projection * node.world;
@@ -3149,7 +3298,11 @@ void SceneRenderer::fillUniforms(const Region* region, const OffscreenTarget& ta
         const std::uint32_t image = draw.image();
         const auto resolution = [&](std::uint32_t slot) -> Values {
             const Draw::Slot& source = draw.slots[slot];
-            if (source.kind == Draw::Slot::Kind::Frame) return {screenWidth, screenHeight, screenWidth, screenHeight};
+            // INFERRED: a glow picture reads as the frame's size, so its g_TexelSize is one frame texel,
+            // not one of the smaller picture's own.
+            if (source.kind == Draw::Slot::Kind::Frame || source.kind == Draw::Slot::Kind::Glow) {
+                return {screenWidth, screenHeight, screenWidth, screenHeight};
+            }
             if (source.kind == Draw::Slot::Kind::Canvas) {
                 // Both parities' canvases are of one size. In layer units however large it is made, so
                 // an offset of a texel or a resolution's ratio to a texture's is a distance on the layer.
@@ -3327,6 +3480,7 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
             }
             for (std::size_t d = layer.plainBegin; d < layer.plainEnd; ++d) splitsLeft += m_draws[d].readsFrame && drawn(m_draws[d]);
         }
+        if (m_glow && m_glow->shown) ++splitsLeft;
     }
     const VkClearValue black{{{0.0f, 0.0f, 0.0f, 1.0f}}};
     const auto begin = [&](bool first, bool last) {
@@ -3407,25 +3561,27 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
             }
             issue(draw, draw.image());
         };
-        // A render pass of its own on one canvas, which then holds this frame's picture: a kept one's
-        // the picture its effect's steps draw into this frame, `drawnInto`.
-        const auto onCanvas = [&](std::size_t index, std::uint8_t drawnInto, const auto& drawOn) {
-            const Canvas& canvas = m_canvases[index];
-            const bool clear = !m_canvasWritten[index];
+        const auto ownPass = [&](VkFramebuffer framebuffer, std::uint32_t width, std::uint32_t height, bool clear, const auto& drawOn) {
             const VkClearValue transparent{};
             VkRenderPassBeginInfo info{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
             info.renderPass = canvasPass(clear);
-            info.framebuffer = canvasImage(index, drawnInto, true).framebuffer;
-            info.renderArea = {{0, 0}, {canvas.width, canvas.height}};
+            info.framebuffer = framebuffer;
+            info.renderArea = {{0, 0}, {width, height}};
             info.clearValueCount = clear ? 1 : 0;
             info.pClearValues = &transparent;
             vkCmdBeginRenderPass(cmd, &info, VK_SUBPASS_CONTENTS_INLINE);
-            const VkViewport viewport{0.0f, 0.0f, float(canvas.width), float(canvas.height), 0.0f, 1.0f};
-            const VkRect2D scissor{{0, 0}, {canvas.width, canvas.height}};
+            const VkViewport viewport{0.0f, 0.0f, float(width), float(height), 0.0f, 1.0f};
+            const VkRect2D scissor{{0, 0}, {width, height}};
             vkCmdSetViewport(cmd, 0, 1, &viewport);
             vkCmdSetScissor(cmd, 0, 1, &scissor);
             drawOn();
             vkCmdEndRenderPass(cmd);
+        };
+        // A render pass of its own on one canvas, which then holds this frame's picture: a kept one's
+        // the picture its effect's steps draw into this frame, `drawnInto`.
+        const auto onCanvas = [&](std::size_t index, std::uint8_t drawnInto, const auto& drawOn) {
+            const Canvas& canvas = m_canvases[index];
+            ownPass(canvasImage(index, drawnInto, true).framebuffer, canvas.width, canvas.height, !m_canvasWritten[index], drawOn);
             m_canvasWritten[index] = 1;
         };
         // Clear, as a canvas no pass of this frame has drawn yet holds what another layer left. A kept
@@ -3522,6 +3678,20 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
             } else {
                 for (std::size_t d = layer.plainBegin; d < layer.plainEnd; ++d) onTarget(m_draws[d]);
             }
+        }
+        // Over the finished frame: its copy brought down through the glow's pictures, then laid back
+        // with the glow added.
+        if (m_glow && m_glow->shown) {
+            --splitsLeft;
+            vkCmdEndRenderPass(cmd);
+            copyFrame();
+            for (std::size_t p = 0; p < kGlowPictures; ++p) {
+                const Framing::GlowPicture& picture = framing.glow[p];
+                const Draw& draw = m_draws[m_glow->firstDraw + p];
+                ownPass(picture.image.framebuffer, picture.width, picture.height, true, [&] { issue(draw, 0); });
+            }
+            begin(false, splitsLeft == 0);
+            issue(m_draws[m_glow->firstDraw + kGlowPictures], 0);
         }
     }
     vkCmdEndRenderPass(cmd);

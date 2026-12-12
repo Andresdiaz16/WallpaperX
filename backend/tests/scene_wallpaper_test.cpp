@@ -261,6 +261,22 @@ public:
     // The newest frame's centre pixel, the frame given back at once; nothing when it cannot be read.
     // The size is the reply's, so it is reported even where the pixels cannot be mapped.
     std::optional<Pixel> centre(int monitor, uint32_t* width = nullptr, uint32_t* height = nullptr) {
+        const std::optional<Served> frame = served(monitor, "a scene frame's pixels");
+        if (!frame) return std::nullopt;
+        if (width != nullptr) *width = frame->width;
+        if (height != nullptr) *height = frame->height;
+        if (frame->bgra.empty()) return std::nullopt;
+        const unsigned char* p = frame->bgra.data() + (std::size_t(frame->height / 2) * frame->width + frame->width / 2) * 4;
+        return Pixel{p[2], p[1], p[0]};
+    }
+
+    // The newest frame's size and pixels, read as the plugin reads them, the frame given back at once.
+    // Nothing when GetFrame fails (a FAIL); no pixels when they cannot be mapped (NOT VERIFIED, as `what`).
+    struct Served {
+        uint32_t width = 0, height = 0;
+        std::vector<unsigned char> bgra;
+    };
+    std::optional<Served> served(int monitor, const char* what) {
         Frame frame;
         try {
             frame = wallpaperx::testing::getFrame(*m_proxy, monitor);
@@ -269,17 +285,11 @@ public:
             check(false, "GetFrame answers for a screen that has a frame");
             return std::nullopt;
         }
-        if (width != nullptr) *width = frame.width;
-        if (height != nullptr) *height = frame.height;
         std::string why;
-        const std::vector<unsigned char> bgra = wallpaperx::testing::readServedBgra(wallpaperx::testing::layoutOf(frame), why);
+        Served out{frame.width, frame.height, wallpaperx::testing::readServedBgra(wallpaperx::testing::layoutOf(frame), why)};
         wallpaperx::testing::releaseFrame(*m_proxy, monitor, frame);
-        if (bgra.empty()) {
-            wallpaperx::testing::notVerified("a scene frame's pixels", why);
-            return std::nullopt;
-        }
-        const unsigned char* p = bgra.data() + (std::size_t(frame.height / 2) * frame.width + frame.width / 2) * 4;
-        return Pixel{p[2], p[1], p[0]};
+        if (out.bgra.empty()) wallpaperx::testing::notVerified(what, why);
+        return out;
     }
 
     // Collects `monitor`'s frames until one newer than those drawn so far arrives; false after
@@ -1720,6 +1730,104 @@ void realItems(NameWatcher& names) {
     }
 }
 
+// A box of a frame, [x0, x1) x [y0, y1).
+struct Box {
+    uint32_t x0, y0, x1, y1;
+};
+
+// The mean of R, G and B over each of `boxes` in the newest frame `monitor` serves, read as the plugin
+// reads it; nothing when the frame cannot be fetched or read, or is not `width` x `height`.
+std::optional<std::vector<double>> servedMeans(Rig& rig, int monitor, uint32_t width, uint32_t height,
+                                               std::initializer_list<Box> boxes) {
+    const auto frame = rig.served(monitor, "a real scene frame's pixels");
+    if (!frame || frame->bgra.empty()) return std::nullopt;
+    if (frame->width != width || frame->height != height) {
+        check(false, "the real scene's frame is the screen's size");
+        std::fprintf(stderr, "  served %ux%u, screen %ux%u\n", frame->width, frame->height, width, height);
+        return std::nullopt;
+    }
+    const std::vector<unsigned char>& bgra = frame->bgra;
+    std::vector<double> means;
+    for (const Box& box : boxes) {
+        double sum = 0;
+        for (uint32_t y = box.y0; y < box.y1; ++y) {
+            for (uint32_t x = box.x0; x < box.x1; ++x) {
+                const unsigned char* p = bgra.data() + (std::size_t(y) * width + x) * 4;
+                sum += (p[0] + p[1] + p[2]) / 3.0;
+            }
+        }
+        means.push_back(sum / (double(box.x1 - box.x0) * (box.y1 - box.y0)));
+    }
+    return means;
+}
+
+// GOAL (P4.298): a real scene whose glow is on by its own setting's default -- Steam Summer Sale, 3000562427,
+//       "enablebloom" on, no scene.* key sent, as the app sends it -- is served with the glow: the deck
+//       chair's box is brighter than with the setting turned off, a dark part far from anything bright
+//       the same.
+// WHY-THIS-SHAPE: the spawned daemon and the frame the plugin would be handed, since the glow reaching the
+//       screen depends on the daemon's own path (settings from the item, the session, the screen's view)
+//       that an offscreen render skips. The same screen with the setting off is the reference, so the
+//       check needs no picture stored. Read after two seconds of frames, so it is the scene as it plays,
+//       not only its first frame. Wallpaper Engine's own glow adds about 8.6 of 255 on the chair
+//       (docs/phase4/M3c); 3 levels on the box's mean is well under that and far over the noise between
+//       frames on a part of the scene nothing moves (measured: 0.05). The "without" mark is read after
+//       SetWallpaperProperties returns: the call raises the monitor's request number before it answers,
+//       and a clock frame commits only while that number is serviced (wallpaper_manager.cpp's clock
+//       round re-checks it under the commit's lock), so any later frame has the setting applied. A mark
+//       read before the call could be passed by a glowing clock frame already in flight.
+// CONTROL: control_batch.sh, scene_wallpaper_real_items --phase realGlow,
+//       backend/daemon/we_render/scene_renderer.cpp (T39a, NVIDIA, each restored green): record()'s glow
+//       block made `false && ...`
+//       -> "FAIL: Steam Summer Sale's deck chair is served with its glow when no setting is sent";
+//       glowDraws() giving the combine pass Blend::Add -> "FAIL: the glow leaves a dark part far from
+//       anything bright as it is". The mark's order has no control: a glowing in-flight frame is a race
+//       no deterministic break produces.
+void realGlow(NameWatcher& names) {
+    const char* root = std::getenv("WALLPAPERX_TEST_STEAMAPPS");
+    const fs::path folder = root ? fs::path(root) / "workshop/content/431960/3000562427" : fs::path();
+    std::error_code ec;
+    if (!root || !*root || !fs::is_directory(folder, ec)) {
+        wallpaperx::testing::notVerified("the real glow phase", "Steam Summer Sale (3000562427) is not among the user's items");
+        return;
+    }
+    constexpr uint32_t kWidth = 2560, kHeight = 1440;
+    // In a Cover frame of this size: the deck chair, and the dark water bed far below anything bright.
+    constexpr Box kChair{930, 390, 1180, 575};
+    constexpr Box kFar{1700, 1000, 1900, 1100};
+    Rig rig(names);
+    if (!rig.up()) return;
+    screen(rig, 0, "REAL", kWidth, kHeight);
+    const WireProperties position{{"position", sdbus::Variant(std::string("cover"))},
+                                  {"position.zoom", sdbus::Variant(1.0)},
+                                  {"position.x", sdbus::Variant(0.0)},
+                                  {"position.y", sdbus::Variant(0.0)}};
+    wallpaperx::testing::setWallpaperWithProperties(rig.proxy(), "scene", folder.string(), 0, position);
+    if (!rig.awaitFrame(0, 0, 120s)) {
+        check(false, "Steam Summer Sale is drawn");
+        rig.stop();
+        return;
+    }
+    rig.collectFor(0, 2s);
+    const auto on = servedMeans(rig, 0, kWidth, kHeight, {kChair, kFar});
+
+    WireProperties off = position;
+    off.emplace("scene.enablebloom", sdbus::Variant(false));
+    wallpaperx::testing::setWallpaperProperties(rig.proxy(), 0, off);
+    const uint64_t before = rig.generation(0);
+    const bool redrawn = rig.awaitFrame(0, before);
+    check(redrawn, "turning Steam Summer Sale's glow off draws a new frame");
+    const auto without = redrawn ? servedMeans(rig, 0, kWidth, kHeight, {kChair, kFar}) : std::nullopt;
+    if (on && without) {
+        std::printf("MEASURED real glow 3000562427 at %ux%u: deck chair mean %.2f with the glow, %.2f without; dark water bed "
+                    "%.2f, %.2f\n",
+                    kWidth, kHeight, (*on)[0], (*without)[0], (*on)[1], (*without)[1]);
+        check((*on)[0] - (*without)[0] >= 3.0, "Steam Summer Sale's deck chair is served with its glow when no setting is sent");
+        check(std::abs((*on)[1] - (*without)[1]) < 1.0, "the glow leaves a dark part far from anything bright as it is");
+    }
+    rig.stop();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1734,6 +1842,7 @@ int main(int argc, char** argv) {
         NameWatcher names;
         if (mode == "real-items") {
             if (phaseSelected("realItems")) guardedPhase("realItems", [&] { realItems(names); });
+            if (phaseSelected("realGlow")) guardedPhase("realGlow", [&] { realGlow(names); });
         } else {
             wallpaperx::testing::ScratchDir scratch("scene-wallpaper");
             const std::optional<we_item::Library> library = scratch.ok() ? makeLibrary(scratch.path() / "library") : std::nullopt;

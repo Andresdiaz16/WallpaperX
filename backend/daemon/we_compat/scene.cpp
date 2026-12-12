@@ -634,6 +634,12 @@ Read<SceneObject> objectFields(const Json& object)
     return out;
 }
 
+// Off as written, with nothing -- a setting, an animation, a script -- that could turn it on.
+bool plainlyOff(const Field<bool>& field)
+{
+    return !field.value && std::holds_alternative<Fixed>(field.source) && field.within.empty() && field.script.empty();
+}
+
 class Reader {
 public:
     Reader(const SceneFiles& files, std::string sceneFile) : m_files(files), m_sceneFile(std::move(sceneFile)) {}
@@ -660,9 +666,16 @@ public:
         }
         if (auto why = readMember(general, "clearcolor", scene.clearColor, vec3Field)) return refuse(*why);
         if (auto why = readMember(general, "clearenabled", scene.clearEnabled, flag)) return refuse(*why);
-        // Neither is drawn, so one unreadable costs no more than being listed as not drawn: taken as on.
-        for (const auto& [key, field] : {std::pair{"bloom", &scene.bloom}, std::pair{"hdr", &scene.hdr}}) {
-            if (readMember(general, key, *field, boolField)) *field = Field<bool>{.value = true};
+        // An unreadable bloom is taken as off rather than guessed into a glow the author may not have
+        // made; its reason is the glow's, which a renderer logs. HDR is not drawn, so one unreadable
+        // costs no more than being listed as not drawn: taken as on.
+        std::optional<std::string> unreadableBloom = readMember(general, "bloom", scene.bloom, boolField);
+        if (unreadableBloom) scene.bloom = Field<bool>{};
+        if (readMember(general, "hdr", scene.hdr, boolField)) scene.hdr = Field<bool>{.value = true};
+        for (const char* key : {"bloomstrength", "bloomthreshold", "bloomtint"}) {
+            const Json& written = member(general, key);
+            if (written.is_null()) continue;
+            if (auto value = constantField(written)) scene.bloomValues.emplace(key, std::move(*value));
         }
         if (const Json& camera = member(*json, "camera"); !camera.is_null()) {
             if (!camera.is_object()) return refuse("its camera is not an object");
@@ -689,6 +702,11 @@ public:
             const auto* image = std::get_if<ImageObject>(&object.content);
             if (image == nullptr) continue;
             for (const EffectInstance& instance : image->effects) effect(instance.file, scene);
+        }
+        if (unreadableBloom) {
+            scene.glowPasses = std::unexpected(std::format("general.{}, so it is taken as off", *unreadableBloom));
+        } else if (!plainlyOff(scene.bloom)) {
+            scene.glowPasses = glowPasses();
         }
         return scene;
     }
@@ -801,21 +819,43 @@ private:
     std::optional<Sentence> material(const std::string& file, Scene& scene)
     {
         if (scene.materials.contains(file)) return std::nullopt;
+        auto read = readMaterial(file);
+        if (!read) return std::move(read.error());
+        scene.materials.emplace(file, std::move(*read));
+        return std::nullopt;
+    }
+
+    FileRead<Material> readMaterial(const std::string& file)
+    {
         auto json = parse(file, kMaxScenePartBytes);
-        if (!json) return std::move(json.error());
+        if (!json) return std::unexpected(std::move(json.error()));
         const Json& passes = member(*json, "passes");
-        if (!passes.is_array() || passes.empty()) return sentence(file, "it has no list of passes").error();
+        if (!passes.is_array() || passes.empty()) return sentence(file, "it has no list of passes");
         if (passes.size() > kMaxMaterialPasses) {
-            return sentence(file, std::format("it has {} passes, more than {}", passes.size(), kMaxMaterialPasses)).error();
+            return sentence(file, std::format("it has {} passes, more than {}", passes.size(), kMaxMaterialPasses));
         }
         Material out;
         for (const Json& pass : passes) {
             auto read = readPass(pass);
-            if (!read) return sentence(file, std::format("pass {}: {}", out.passes.size(), read.error())).error();
+            if (!read) return sentence(file, std::format("pass {}: {}", out.passes.size(), read.error()));
             out.passes.push_back(std::move(*read));
         }
-        scene.materials.emplace(file, std::move(out));
-        return std::nullopt;
+        return out;
+    }
+
+    std::expected<std::vector<MaterialPass>, std::string> glowPasses()
+    {
+        std::vector<MaterialPass> out;
+        for (const std::string_view name : kGlowMaterials) {
+            const std::string file(name);
+            auto read = readMaterial(file);
+            if (!read) return std::unexpected(std::move(read.error().text));
+            if (read->passes.size() != 1) {
+                return std::unexpected(sentence(file, std::format("it has {} passes, where the glow draws one", read->passes.size())).error().text);
+            }
+            out.push_back(std::move(read->passes.front()));
+        }
+        return out;
     }
 
     // Reads `file` and the materials its passes name into the scene unless already there; one that does
@@ -927,6 +967,8 @@ std::string_view kindName(NotDrawn::Kind kind)
         return "bloom";
     case NotDrawn::Kind::Hdr:
         return "hdr";
+    case NotDrawn::Kind::HdrGlow:
+        return "hdr-glow";
     case NotDrawn::Kind::Animation:
         return "animation";
     case NotDrawn::Kind::Media:
@@ -964,6 +1006,7 @@ Part partOf(NotDrawn::Kind kind)
     switch (kind) {
     case Bloom:
     case Hdr:
+    case HdrGlow:
     case Effect:
         return Part::Effects;
     case Script:
@@ -1009,8 +1052,11 @@ std::string partlySupported(const std::vector<NotDrawn>& items)
     const auto words = [&](Part part) -> std::string_view {
         switch (part) {
         case Part::Effects: {
-            const bool glow = has(Kind::Bloom) || has(Kind::Hdr);
-            return !glow ? "some effects" : has(Kind::Effect) ? "glow and some effects" : "glow";
+            const bool effects = has(Kind::Effect);
+            if (has(Kind::Bloom)) return effects ? "glow and some effects" : "glow";
+            if (has(Kind::HdrGlow)) return effects ? "HDR glow and some effects" : "HDR glow";
+            if (has(Kind::Hdr)) return effects ? "HDR lighting and some effects" : "HDR lighting";
+            return "some effects";
         }
         case Part::Scripts:
             if (!has(Kind::Media)) return "scripted parts";
@@ -1074,9 +1120,7 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
     scripted(scene.clearColor, std::nullopt, "clearcolor");
     const auto sceneWide = [&](const Field<bool>& field, NotDrawn::Kind kind, std::string member) {
         scripted(field, std::nullopt, member);
-        const bool plainlyOff =
-            !field.value && std::holds_alternative<Fixed>(field.source) && field.within.empty() && field.script.empty();
-        if (!plainlyOff) out.push_back({kind, std::nullopt, std::move(member)});
+        if (!plainlyOff(field)) out.push_back({kind, std::nullopt, std::move(member)});
     };
     sceneWide(scene.bloom, NotDrawn::Kind::Bloom, "bloom");
     sceneWide(scene.hdr, NotDrawn::Kind::Hdr, "hdr");

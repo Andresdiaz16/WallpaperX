@@ -905,6 +905,8 @@ int g_failuresInjected = 0;
 // Blocking fence waits (a non-zero timeout) and images created, by anything in the process.
 int g_fenceWaits = 0;
 int g_imagesCreated = 0;
+// Render passes begun, by anything in the process.
+int g_renderPasses = 0;
 
 // GOAL: a ShaderModule made from an empty word list throws a plain std::runtime_error saying so, and
 //       the empty module never reaches vkCreateShaderModule.
@@ -1827,23 +1829,22 @@ bool lists(const std::optional<std::vector<NotDrawn>>& items, NotDrawn::Kind kin
 }
 
 // GOAL: partlySupported() (backend/daemon/we_compat/scene.cpp) names what is missing in words a user
-//       recognises, without counts, in a fixed order joined by commas: bloom and HDR as "glow", folded
-//       with effects not drawn into "glow and some effects"; media as "the music player", followed by "and other
-//       scripted parts" only when a script other than the media one is listed; and notDrawn() lists
-//       bloom and HDR unless written plainly off, also when the value is unreadable, which never
-//       refuses the scene, while a malformed clearenabled still does.
+//       recognises, without counts, in a fixed order joined by commas: bloom (with or without HDR) as
+//       "glow", folded with effects not drawn into "glow and some effects"; media as "the music player",
+//       followed by "and other scripted parts" only when a script other than the media one is listed;
+//       and notDrawn() lists bloom and HDR unless written plainly off; an unreadable value never refuses
+//       the scene, while a malformed clearenabled still refuses it.
 // WHY-THIS-SHAPE: the sentences are compared whole against text written here, since a word or a
 //       joining mark in the wrong place is exactly what could be wrong.
-// CONTROL: control_run.sh, we_render_cpu --phase notDrawnText, backend/daemon/we_compat/scene.cpp
-//       (T34a, 2026-12-10): Particles moved before Text in `enum class Part` -> "FAIL: kinds are named
-//       in their fixed order, once each, without counts"; words(Effects) returning "glow" whenever
-//       glow is on -> the same FAIL; partOf(Hdr) returning Part::Unknown -> "FAIL: bloom and HDR are
-//       one word, glow". From before, lines unchanged: notDrawn()'s `if (!plainlyOff)` made always -> "FAIL: bloom
-//       and HDR written plainly off are not listed"; its Fixed test removed -> "FAIL: bloom bound to a
-//       setting is listed though written off"; the reader's unreadable bloom
-//       taken as off -> "FAIL: a scene whose bloom is written as \"yes\" lists it as not drawn"; taken
-//       as a refusal -> "FAIL: a scene whose bloom is written as \"yes\" still loads"; clearenabled's
-//       refusal dropped -> "FAIL: a malformed clearenabled still refuses the scene".
+// CONTROL: control_batch.sh, we_render_cpu --phase notDrawnText, backend/daemon/we_compat/scene.cpp
+//       (T39a, 2026-12-11; each restored green): words(Effects)'s bloom branch returning "glow" whatever
+//       the effects -> "FAIL: kinds are named in their fixed order, once each, without counts";
+//       partOf(Hdr) returning Part::Unknown -> "FAIL: bloom and HDR are one word, glow"; plainlyOff()
+//       always false -> "FAIL: bloom and HDR written plainly off are not listed"; plainlyOff()'s Fixed
+//       test removed -> "FAIL: bloom bound to a setting is listed though written off"; an unreadable
+//       bloom made a refusal -> "FAIL: a scene whose bloom is written as 3 still loads"; clearenabled's
+//       refusal dropped -> "FAIL: a malformed clearenabled still refuses the scene". Not re-run, code
+//       untouched (T34a): Particles moved before Text in `enum class Part` -> the fixed-order FAIL.
 void notDrawnText()
 {
     using Kind = NotDrawn::Kind;
@@ -1865,6 +1866,23 @@ void notDrawnText()
              "the rarer kinds are named in their fixed order");
     sentence({Kind::Effect}, "partly supported, not drawn yet: some effects", "effects alone are some effects");
     sentence({Kind::Hdr, Kind::Bloom}, "partly supported, not drawn yet: glow", "bloom and HDR are one word, glow");
+    // GOAL (P4.292): the HdrGlow entry reads "HDR glow" and a lone Hdr entry "HDR lighting", each alone
+    //       and each folded with effects into "... and some effects" (which entry the renderer leaves is
+    //       sceneGlow's check, not this one's).
+    // WHY-THIS-SHAPE: each word both with and without effects, since a branch that ignores the effects
+    //       flag passes whichever one of the two it happens to return.
+    // CONTROL: control_batch.sh, we_render_cpu --phase notDrawnText, backend/daemon/we_compat/scene.cpp
+    //       words(Effects) (T39a, each restored green): HdrGlow branch always "HDR glow" -> "FAIL: HDR
+    //       beside a glow drawn without it is HDR glow"; always "HDR glow and some effects" -> "FAIL: HDR
+    //       glow alone is HDR glow"; Hdr branch giving "HDR glow" -> "FAIL: HDR with no glow is HDR
+    //       lighting"; always "HDR lighting and some effects" -> "FAIL: HDR alone with no glow is HDR
+    //       lighting"; partOf(HdrGlow) returning Part::Unknown -> the first two FAILs.
+    sentence({Kind::HdrGlow, Kind::Effect}, "partly supported, not drawn yet: HDR glow and some effects",
+             "HDR beside a glow drawn without it is HDR glow");
+    sentence({Kind::HdrGlow}, "partly supported, not drawn yet: HDR glow", "HDR glow alone is HDR glow");
+    sentence({Kind::Hdr, Kind::Effect}, "partly supported, not drawn yet: HDR lighting and some effects",
+             "HDR with no glow is HDR lighting");
+    sentence({Kind::Hdr}, "partly supported, not drawn yet: HDR lighting", "HDR alone with no glow is HDR lighting");
 
     // GOAL: media is "the music player", and "and other scripted parts" follows only for a script
     //       that is not the media one (same object and field).
@@ -1913,7 +1931,35 @@ void notDrawnText()
             const auto unreadable = listedFor(std::format(R"(, "{}": {})", key, form), &why);
             check(unreadable.has_value(), std::format("a scene whose {} is written as {} still loads", key, form).c_str());
             if (!unreadable) std::fprintf(stderr, "  %s\n", why.c_str());
-            check(lists(unreadable, kind), std::format("a scene whose {} is written as {} lists it as not drawn", key, form).c_str());
+            // GOAL (P4.293): an unreadable bloom is taken as off -- not listed, and the scene's glow
+            //       carries "taken as off" as its reason, so the renderer logs why there is no glow --
+            //       while an unreadable hdr is taken as on and listed.
+            // WHY-THIS-SHAPE: "not listed" alone also holds for a scene the reader refused (nothing is
+            //       listed), so the scene must have loaded; and it holds for a bloom silently dropped with
+            //       no reason, which only the glow's own reason tells apart.
+            // CONTROL: control_batch.sh, we_render_cpu --phase notDrawnText, backend/daemon/we_compat/scene.cpp
+            //       Reader::scene() (T39a, each restored green): an unreadable bloom set to
+            //       Field<bool>{.value = true} -> "FAIL: a scene whose bloom is written as 3 is not listed
+            //       as not drawn" (and "yes", {"bogus": 1}); the `if (unreadableBloom)` glowPasses branch
+            //       removed -> "FAIL: an unreadable bloom written as 3 gives the glow the reason \"taken as
+            //       off\"" (all three forms); the unreadable bloom made a refusal -> "... still loads".
+            check(unreadable && lists(unreadable, kind) == (kind == Kind::Hdr),
+                  std::format("a scene whose {} is written as {} is {}listed as not drawn", key, form,
+                              kind == Kind::Hdr ? "" : "not ").c_str());
+            if (kind != Kind::Bloom) continue;
+            const auto files = sceneFiles(R"({"camera": {"center": "0 0 -1", "eye": "0 0 0", "up": "0 1 0"},
+                "general": {"orthogonalprojection": {"width": 100, "height": 50}, "bloom": )" +
+                                          std::string(form) + R"(}, "objects": []})");
+            std::optional<Scene> scene;
+            if (files) {
+                if (auto read = readScene(*files, "scene.json")) scene = std::move(*read);
+            }
+            const bool reasoned = scene && !scene->glowPasses && scene->glowPasses.error().find("bloom") != std::string::npos &&
+                                  scene->glowPasses.error().find("taken as off") != std::string::npos;
+            check(reasoned, std::format("an unreadable bloom written as {} gives the glow the reason \"taken as off\"", form).c_str());
+            if (scene && !reasoned) {
+                std::fprintf(stderr, "  glow: %s\n", scene->glowPasses ? "passes read" : scene->glowPasses.error().c_str());
+            }
         }
     }
     std::string why;
@@ -4247,6 +4293,203 @@ void effectConditions()
     }
 }
 
+// The glow's built-in materials with stand-in shaders written here: the first pass keeps what is over
+// the threshold, times the strength; the blurs copy; the last adds the result to the frame.
+Files glowAssets()
+{
+    constexpr const char* clipVertex = R"(
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec2 v_TexCoord;
+void main() {
+    gl_Position = vec4(a_Position, 1.0);
+    v_TexCoord = a_TexCoord;
+}
+)";
+    constexpr const char* bright = R"(
+uniform sampler2D g_Texture0;
+uniform float g_BloomStrength; // {"material":"bloomstrength","default":1}
+uniform float g_BloomThreshold; // {"material":"bloomthreshold","default":0.5}
+varying vec2 v_TexCoord;
+void main() {
+    vec3 c = texSample2D(g_Texture0, v_TexCoord).rgb;
+    gl_FragColor = vec4(max(c - vec3(g_BloomThreshold, g_BloomThreshold, g_BloomThreshold), vec3(0.0, 0.0, 0.0)) * g_BloomStrength, 1.0);
+}
+)";
+    constexpr const char* add = R"(
+uniform sampler2D g_Texture0;
+uniform sampler2D g_Texture1;
+varying vec2 v_TexCoord;
+void main() {
+    gl_FragColor = vec4(texSample2D(g_Texture0, v_TexCoord).rgb + texSample2D(g_Texture1, v_TexCoord).rgb, 1.0);
+}
+)";
+    constexpr const char* copy = R"(
+uniform sampler2D g_Texture0;
+varying vec2 v_TexCoord;
+void main() {
+    gl_FragColor = texSample2D(g_Texture0, v_TexCoord);
+}
+)";
+    Files files = {{"shaders/glowbright.vert", clipVertex}, {"shaders/glowbright.frag", bright},
+                   {"shaders/glowcopy.vert", clipVertex},   {"shaders/glowcopy.frag", copy},
+                   {"shaders/glowadd.vert", clipVertex},    {"shaders/glowadd.frag", add}};
+    const std::pair<const char*, const char*> passes[] = {{"glowbright", R"("_rt_FullFrameBuffer")"},
+                                                          {"glowcopy", R"("_rt_4FrameBuffer")"},
+                                                          {"glowcopy", R"("_rt_8FrameBuffer")"},
+                                                          {"glowadd", R"("_rt_FullFrameBuffer", "_rt_Bloom")"}};
+    for (std::size_t i = 0; i < kGlowMaterials.size(); ++i) {
+        files.emplace_back(std::string(kGlowMaterials[i]),
+                           std::format(R"({{"passes": [{{"shader": "{}", "textures": [{}]}}]}})", passes[i].first, passes[i].second));
+    }
+    return files;
+}
+
+// A 100 x 50 scene whose general block also holds `general`, its left half a grey (128) layer, the right
+// its clear colour, every channel of which is under 0.3.
+std::string glowScene(const std::string& general)
+{
+    return R"({"camera": {"center": "0 0 -1", "eye": "0 0 0", "up": "0 1 0"},
+               "general": {"clearcolor": "0.1 0.2 0.3", "orthogonalprojection": {"width": 100, "height": 50})" +
+           general + R"(}, "objects": [{"id": 1, "image": "models/greylayer.json", "origin": "25 25 0", "size": "50 50"}]})";
+}
+
+// The glow's built-in materials as a package of its own could ship them: no pass reads the frame. The
+// first draws a constant, the blurs copy, the last lays the glow's result over the whole frame.
+Files framelessGlowAssets()
+{
+    Files files = glowAssets();
+    files.emplace_back("shaders/glowflat.vert", R"(
+attribute vec3 a_Position;
+void main() {
+    gl_Position = vec4(a_Position, 1.0);
+}
+)");
+    files.emplace_back("shaders/glowflat.frag", R"(
+void main() {
+    gl_FragColor = vec4(0.2, 0.4, 0.6, 1.0);
+}
+)");
+    const std::pair<const char*, const char*> passes[] = {{"glowflat", ""},
+                                                          {"glowcopy", R"("_rt_4FrameBuffer")"},
+                                                          {"glowcopy", R"("_rt_8FrameBuffer")"},
+                                                          {"glowcopy", R"("_rt_Bloom")"}};
+    for (std::size_t i = 0; i < kGlowMaterials.size(); ++i) {
+        std::erase_if(files, [&](const auto& file) { return file.first == kGlowMaterials[i]; });
+        files.emplace_back(std::string(kGlowMaterials[i]),
+                           std::format(R"({{"passes": [{{"shader": "{}", "textures": [{}]}}]}})", passes[i].first, passes[i].second));
+    }
+    return files;
+}
+
+bool listsKind(const std::vector<NotDrawn>& items, NotDrawn::Kind kind)
+{
+    return std::ranges::contains(items, kind, &NotDrawn::kind);
+}
+
+// GOAL (P4.294): the scene-wide glow runs over the finished frame through its four built-in materials, fed
+//       the general block's bloom values: it brightens what is over the threshold by the strength and
+//       leaves the rest; a strength bound to a setting follows it live with no new shader module or
+//       pipeline; bloom a setting turns off runs none of the glow's passes and leaves the frame as it is;
+//       a still glow scene is due no frame.
+// WHY-THIS-SHAPE: stand-in shaders with exact arithmetic, so the expected pixels are worked out here:
+//       grey 0.5 over threshold 0.3 at strength 1 adds 0.2 (128 -> 179), at 0.5 adds 0.1 (-> 154); the
+//       clear colour's channels are all under the threshold. Pixels deep inside each half, where the
+//       quarter and eighth pictures' filtering cannot reach across the edge. "No glow pass" is counted
+//       as render passes begun (the glow adds exactly four: three pictures and the reopened target),
+//       measured on the steady glow-on frame, not the first, which may set things up.
+// CONTROL: control_batch.sh, we_render --phase sceneGlow, backend/daemon/we_render/scene_renderer.cpp
+//       (T39a, NVIDIA with validation, each restored green): record()'s glow block (and its split count)
+//       made `false && ...` -> "FAIL: the glow brightens what is over the threshold by the strength";
+//       glowDraws() giving the last pass Blend::Add -> "FAIL: the glow leaves what is under the threshold
+//       as it is"; eachSource() taking a glow draw as moving with time -> "FAIL: a glow leaves a still
+//       scene still"; apply() not storing Slider settings (still answering true) -> "FAIL: a glow strength
+//       bound to a setting follows it in the next frame"; record() running the glow's three picture
+//       passes whatever `shown`, only the combine kept to it -> "FAIL: a glow a setting turns off runs
+//       none of its four passes" alone (the pixel stayed grey); apply() calling vkCreateShaderModule ->
+//       "FAIL: changing the glow's settings makes no shader module"; glow() keeping Bloom once built ->
+//       "FAIL: a glow that builds is not listed as not drawn". Not controlled: "...makes no pipeline" (no
+//       break found that makes a pipeline from apply() without a device handle there).
+void sceneGlow()
+{
+    Files extra;
+    addLayerKind(extra, "greylayer", R"("shader": "plain", "blending": "translucent", "textures": ["grey"])");
+    const Setting settings[] = {setting("glowon", Setting::Type::Bool, true), setting("glowstrength", Setting::Type::Slider, 1.0)};
+    {
+        auto scene = live(glowScene(R"(, "bloom": {"user": "glowon", "value": false}, "bloomthreshold": 0.3,
+                                      "bloomstrength": {"user": "glowstrength", "value": 0.25})"),
+                          extra, settings, joined({kComposeAssets, glowAssets()}));
+        if (!scene) return;
+        check(!listsKind(scene->renderer->notDrawn(), NotDrawn::Kind::Bloom), "a glow that builds is not listed as not drawn");
+        const Frame on = scene->at(0);
+        checkPixel(on, 40, 50, {179, 179, 179, 255}, "the glow brightens what is over the threshold by the strength");
+        checkPixel(on, 160, 50, kClear, "the glow leaves what is under the threshold as it is");
+        checkNotDue(scene->renderer->nextChange(), "a glow leaves a still scene still");
+        const int modules = g_shaderModuleCalls;
+        const int pipelines = g_pipelineCalls;
+        check(scene->renderer->apply(std::array{setting("glowstrength", Setting::Type::Slider, 0.5)}),
+              "apply() reports the glow's strength changed");
+        const int passesOn0 = g_renderPasses;
+        checkPixel(scene->again(), 40, 50, {154, 154, 154, 255}, "a glow strength bound to a setting follows it in the next frame");
+        const int passesOn = g_renderPasses - passesOn0;
+        check(scene->renderer->apply(std::array{setting("glowon", Setting::Type::Bool, false)}), "apply() reports the glow switched off");
+        const int passesOff0 = g_renderPasses;
+        checkPixel(scene->again(), 40, 50, kGrey, "a glow a setting turns off leaves the frame as it is");
+        checkCount(passesOn - (g_renderPasses - passesOff0), 4, "a glow a setting turns off runs none of its four passes");
+        checkCount(g_shaderModuleCalls - modules, 0, "changing the glow's settings makes no shader module");
+        checkCount(g_pipelineCalls - pipelines, 0, "changing the glow's settings makes no pipeline");
+    }
+    // GOAL (P4.295): with hdr on, a glow that builds turns the Hdr entry into HdrGlow ("HDR glow") and
+    //       drops Bloom; the same scene whose glow cannot build keeps Hdr and Bloom and reads "glow".
+    // WHY-THIS-SHAPE: through a renderer, since the rewrite is the renderer's (notDrawnText hands the
+    //       sentence a list made by hand and so never reaches it); both sides, since a rewrite done
+    //       whether or not the glow built passes the first alone.
+    // CONTROL: control_batch.sh, we_render --phase sceneGlow, backend/daemon/we_render/scene_renderer.cpp
+    //       glow() (T39a, each restored green): the Hdr -> HdrGlow loop removed -> "FAIL: an HDR scene
+    //       whose glow builds lists HDR glow, not HDR or the glow" and "... reads HDR glow"; the loop moved
+    //       before the `if (!draws)` return -> "FAIL: a glow that does not build stays listed, its HDR not
+    //       made HDR glow".
+    {
+        auto hdr = live(glowScene(R"(, "bloom": true, "hdr": true, "bloomthreshold": 0.3)"), extra, {},
+                        joined({kComposeAssets, glowAssets()}));
+        if (!hdr) return;
+        const std::vector<NotDrawn> listed = hdr->renderer->notDrawn();
+        check(listsKind(listed, NotDrawn::Kind::HdrGlow) && !listsKind(listed, NotDrawn::Kind::Hdr) &&
+                  !listsKind(listed, NotDrawn::Kind::Bloom),
+              "an HDR scene whose glow builds lists HDR glow, not HDR or the glow");
+        check(partlySupported(listed) == "partly supported, not drawn yet: HDR glow", "an HDR scene whose glow builds reads HDR glow");
+    }
+    // GOAL (P4.296): a glow whose materials never read the frame (as a package's own could) still gets
+    //       the frame copy and pictures it draws through: it records with no validation message and draws.
+    // WHY-THIS-SHAPE: the reader accepts such a glow -- glowDraws() refuses only an unknown picture, one
+    //       read before it is drawn, or a texture file -- so the renderer's forced frame copy is the only
+    //       thing that makes its pictures; the pixel is the constant the stand-ins carry (0.2 0.4 0.6).
+    //       Validation is graded by the harness after every phase.
+    // CONTROL: control_batch.sh, we_render --phase sceneGlow, backend/daemon/we_render/scene_renderer.cpp
+    //       (T39a, restored green): the builder's `r.m_readsFrame = true;` removed -> the validation layer
+    //       stops the run at "[vulkan] vkCmdPipelineBarrier(): pImageMemoryBarriers[1].image is
+    //       VK_NULL_HANDLE" before the pixel is read; so the forced flag is not redundant.
+    {
+        auto frameless = live(glowScene(R"(, "bloom": true)"), extra, {}, joined({kComposeAssets, framelessGlowAssets()}));
+        if (!frameless) return;
+        check(!listsKind(frameless->renderer->notDrawn(), NotDrawn::Kind::Bloom), "a glow that never reads the frame builds");
+        checkPixel(frameless->at(0), 40, 50, {51, 102, 153, 255}, "a glow whose materials never read the frame draws");
+    }
+    // GOAL (P4.297): a scene whose glow materials are missing still draws, without the glow, and lists it.
+    // CONTROL: control_batch.sh, we_render --phase sceneGlow, backend/daemon/we_render/scene_renderer.cpp
+    //       glow() (T39a, each restored green): Bloom erased before the `if (!draws)` return -> "FAIL: a glow
+    //       that does not build stays listed, its HDR not made HDR glow"; the return made a throw ->
+    //       "FAIL: sceneGlow: unexpected exception: SceneRenderer: the glow does not build" (the scene is
+    //       never drawn, so the red is the phase's, not the pixel line's).
+    auto missing = live(glowScene(R"(, "bloom": true, "hdr": true)"), extra, {}, kComposeAssets);
+    if (!missing) return;
+    checkPixel(missing->at(0), 40, 50, kGrey, "a scene whose glow materials are missing draws without the glow");
+    const std::vector<NotDrawn> listed = missing->renderer->notDrawn();
+    check(listsKind(listed, NotDrawn::Kind::Bloom) && listsKind(listed, NotDrawn::Kind::Hdr) &&
+              !listsKind(listed, NotDrawn::Kind::HdrGlow) && partlySupported(listed) == "partly supported, not drawn yet: glow",
+          "a glow that does not build stays listed, its HDR not made HDR glow");
+}
+
 // CONTROL (test side): set to 71 with 70 scenes present -> "FAIL: at least the 70 scenes this library
 //       held are found"; set back.
 constexpr int kRealSceneFloor = 70;
@@ -5051,6 +5294,14 @@ extern "C" VkResult vkWaitForFences(VkDevice device, uint32_t count, const VkFen
     return real(device, count, fences, waitAll, timeout);
 }
 
+extern "C" void vkCmdBeginRenderPass(VkCommandBuffer cmd, const VkRenderPassBeginInfo* info, VkSubpassContents contents)
+{
+    using Fn = void (*)(VkCommandBuffer, const VkRenderPassBeginInfo*, VkSubpassContents);
+    static const Fn real = realSymbol<Fn>("vkCmdBeginRenderPass");
+    ++g_renderPasses;
+    if (real != nullptr) real(cmd, info, contents);
+}
+
 extern "C" VkResult vkCreateImage(VkDevice device, const VkImageCreateInfo* info, const VkAllocationCallbacks* allocator,
                                   VkImage* image)
 {
@@ -5095,7 +5346,7 @@ int main(int argc, char** argv)
         {"scrollShader", scrollShader}, {"effectPasses", effectPasses}, {"effectSettings", effectSettings},
         {"effectFailure", effectFailure}, {"effectCanvases", effectCanvases}, {"keptCanvas", keptCanvas},
         {"canvasFootprint", canvasFootprint}, {"keptCanvasResize", keptCanvasResize}, {"deferredFree", deferredFree}, {"offScreenFirst", offScreenFirst},
-        {"effectConditions", effectConditions}, {"zoomDrag", zoomDrag}};
+        {"effectConditions", effectConditions}, {"zoomDrag", zoomDrag}, {"sceneGlow", sceneGlow}};
     const std::vector<Phase> cpuPhases = {{"budget", budget},           {"blocks", blocks},           {"values", values},
                                           {"planner", planner},         {"halving", halving},         {"blockDecode", blockDecode},
                                           {"stillValues", stillValues}, {"notDrawnText", notDrawnText},

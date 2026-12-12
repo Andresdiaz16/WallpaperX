@@ -3,8 +3,8 @@
 #pragma once
 
 // Draws a Wallpaper Engine scene onto offscreen targets (docs/phase4/spec_*.md): its image layers
-// back to front, each material pass with its own compiled program, the scene's canvas laid onto the
-// target as place() says, as the scene stands at the time setTime() gave and with the settings
+// back to front, each material pass with its own compiled program, then the scene-wide glow over them
+// with the install's built-in glow materials, the scene's canvas laid onto the target as place() says, as the scene stands at the time setTime() gave and with the settings
 // apply() gave: keyframe animations, sprite sheets and the shaders' g_Time move with the time, bound
 // values with the settings. What it does not draw yet -- particles, text, sound, scripts, puppet
 // warps -- is skipped and listed by notDrawn(), and so is a layer or an effect this renderer refuses;
@@ -233,8 +233,9 @@ public:
     std::uint64_t keptCanvasBytes() const { return m_keptCanvasBytes; }
     // Some effect keeps a canvas from frame to frame, shown or not: fixed from construction.
     bool keepsCanvases() const;
-    // The copy of the frame drawn so far that blend modes read, for a target of this size with the
-    // placement as place() left it: 0 when no layer reads one. Besides the target itself.
+    // The copy of the frame drawn so far that blend modes and the glow read, and the glow's pictures,
+    // for a target of this size with the placement as place() left it: 0 when nothing reads one.
+    // Besides the target itself.
     std::uint64_t frameCopyBytes(std::uint32_t width, std::uint32_t height) const;
     // In canvas units.
     std::uint32_t canvasWidth() const { return m_canvasWidth; }
@@ -248,6 +249,7 @@ private:
     struct Canvas;
     struct CanvasImage;
     struct EffectLayer;
+    struct Glow;
     struct Framing;
     struct Retired;
     class Builder;
@@ -331,6 +333,8 @@ private:
     std::vector<Draw> m_draws;
     std::vector<Item> m_items;
     std::vector<EffectLayer> m_effectLayers;
+    // The scene-wide glow, drawn over the finished frame; nothing without one.
+    std::unique_ptr<Glow> m_glow;
     std::vector<Canvas> m_canvases;
     // The block the canvases not kept are bound into, overlapping from layer to layer.
     AllocatedMemory m_canvasMemory;

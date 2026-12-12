@@ -301,6 +301,12 @@ struct SceneObject {
 // "image", "particle", "text", "sound", "model", "group" or "unknown".
 std::string_view kindName(const SceneObject& object);
 
+// The install's built-in materials the scene-wide glow is drawn with, one pass each, in drawing order
+// (spec_assets.md 4.5).
+inline constexpr std::array<std::string_view, 4> kGlowMaterials = {
+    "materials/util/downsample_quarter_bloom.json", "materials/util/downsample_eighth_blur_v.json",
+    "materials/util/blur_h_bloom.json", "materials/util/combine_ldr.json"};
+
 struct Scene {
     struct Canvas {
         std::int64_t width = 0;
@@ -317,9 +323,18 @@ struct Scene {
     Camera camera;
     Field<Vec3> clearColor;
     bool clearEnabled = true;
-    // general.bloom and general.hdr; neither is drawn yet.
+    // general.bloom and general.hdr. A renderer draws the glow bloom turns on; HDR is not drawn. An
+    // unreadable bloom is off, an unreadable hdr on.
     Field<bool> bloom;
     Field<bool> hdr;
+    // general.bloomstrength, bloomthreshold and bloomtint as written, keyed by those names, which are
+    // also the material names the built-in glow shader gives its parameters. One unreadable is left out,
+    // so the shader's default stands.
+    std::map<std::string, Field<Constant>> bloomValues;
+    // The pass of each of kGlowMaterials, in that order; or why one could not be read, or why bloom
+    // itself could not be, a sentence. Empty when bloom is written plainly off, which no setting can
+    // turn on.
+    std::expected<std::vector<MaterialPass>, std::string> glowPasses;
     // Not in scene.json: project.json's general.supportsaudioprocessing, which readScene() leaves false
     // for its caller to fill in.
     bool reactsToSound = false;
@@ -341,20 +356,22 @@ std::expected<Scene, std::string> readScene(const SceneFiles& files, std::string
 struct NotDrawn {
     // Layer: an image layer the drawing refused, and Effect: an effect it does not draw, which
     // notDrawn() never lists; only a renderer does.
-    // Bloom, Hdr: the scene's own, listed unless written plainly off, as a setting may turn them on.
+    // Bloom, Hdr: the scene's own, listed unless written plainly off, as a setting may turn them on; a
+    // renderer that draws the glow takes Bloom out and makes Hdr HdrGlow, the glow drawn without HDR.
     // Animation: one left out (ignoredAnimation), once a field, after the field's script if it has
     // one. A material constant's is listed once, under the first layer using the material.
     // Media, SoundReactive: what shows the music playing on the computer, and what moves with its
     // sound. A script's is listed beside its Script entry, with the same object and field.
     enum class Kind {
-        Particles, Text, Sound, Mesh, Effect, Script, Puppet, Unknown, Layer, Bloom, Hdr, Animation, Media, SoundReactive
+        Particles, Text, Sound, Mesh, Effect, Script, Puppet, Unknown, Layer, Bloom, Hdr, HdrGlow, Animation, Media,
+        SoundReactive
     };
     Kind kind = Kind::Particles;
     // The object's id; nothing for the scene's own settings.
     std::optional<std::int64_t> object;
     // The file; for a script the field it drives; for an unknown kind its UnknownObject::member; for a
     // refused layer the reason, a sentence; for an effect not drawn its file, a colon and the reason;
-    // for bloom and HDR the member of general; for an animation
+    // for bloom and HDR, either kind, the member of general; for an animation
     // the field and the outermost ignoredAnimation, "alpha: fps is outside 0.001 to 1000". For media and
     // sound-reactive content, a script's field, the system texture's name, "AUDIOPROCESSING" for a
     // layer's shader switch, or "supportsaudioprocessing" for project.json's flag.
@@ -365,7 +382,9 @@ std::string_view kindName(NotDrawn::Kind kind);
 // For a person, in words a user of the scene recognises and without counts: "partly supported, not
 // drawn yet: glow and some effects, the music player and other scripted parts, sound-reactive parts,
 // text, particles; some animations are left out", in a fixed order, either half left out when it has
-// nothing; empty when the list is. Effects are drawn, so those listed are only "some".
+// nothing; empty when the list is. Effects are drawn, so those listed are only "some". Bloom, with HDR
+// or not, is "glow"; HdrGlow "HDR glow", the glow drawn but not as an HDR scene draws it; Hdr alone,
+// with no glow, "HDR lighting".
 std::string partlySupported(const std::vector<NotDrawn>& items);
 
 } // namespace wallpaperx::we
