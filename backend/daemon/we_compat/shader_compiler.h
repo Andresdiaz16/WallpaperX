@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <stop_token>
 #include <string>
 
 namespace wallpaperx::we {
@@ -42,17 +43,27 @@ std::expected<ProgramInput, CompileFailure> gatherProgramInput(const SceneFiles&
 
 class ShaderCompiler {
 public:
-    // `compiler` is the wallpaperx-shader-compiler executable. It is started here, though not yet made
-    // ready to compile, for its identity: part of every cache key, so a change to the translation or a
-    // system update to a library it uses retires the old answers. A program the cache does not hold may
-    // start it again later, and an answer is stored under the identity of the process that gave it. No
-    // cache: every compile runs a process.
+    // `compiler` is the wallpaperx-shader-compiler executable, not started yet. No cache: every compile
+    // runs a process. An error, a sentence, means that the machine has no thread to spare.
     static std::expected<ShaderCompiler, std::string> create(std::filesystem::path compiler, std::optional<ShaderCache> cache);
 
+    // Whether a start has succeeded, one that start() gave up waiting for included. Stays so when the compiler
+    // ends for want of work: the program that needs it starts it again. Never waits for a start.
+    bool started() const;
+
+    // While not started(), and before any compile(). Starts the compiler, though not yet made ready to
+    // compile, for its identity: part of every cache key, so a change to the translation or a system
+    // update to a library it uses retires the old answers. A program the cache does not hold may start it
+    // again later, and an answer is stored under the identity of the process that gave it. An error, a
+    // sentence, when it cannot be started, or soon after `stop` asks; the compiler then goes on starting,
+    // and the next call waits for that same start.
+    std::expected<void, std::string> start(std::stop_token stop = {});
+
     // Safe to call from several threads at once. On a cache miss, blocks for up to kCompileTimeLimit,
-    // or a few times that when the compiler process itself hangs.
+    // or a few times that when the compiler process itself hangs, or until `stop` asks: what is answered
+    // then says nothing of the shader.
     std::expected<Program, CompileFailure> compile(const SceneFiles& files, const ProgramRequest& request) const;
-    std::expected<Program, CompileFailure> compile(const ProgramInput& input) const;
+    std::expected<Program, CompileFailure> compile(const ProgramInput& input, std::stop_token stop = {}) const;
 
 private:
     ShaderCompiler(std::unique_ptr<CompilerClient> client, std::optional<ShaderCache> cache)

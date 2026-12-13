@@ -148,7 +148,7 @@ void DbusService::forgetClient(const std::string& client) {
 }
 
 template <class Call, class Complete>
-void DbusService::postCall(Call call, Complete complete) {
+void DbusService::postCall(int screen, Call call, Complete complete) {
     const char* sender = m_object->getCurrentlyProcessedMessage().getSender();
     const std::string client = sender ? sender : "";
     // Answered here, before anything is recorded or queued, so a burst costs the worker nothing.
@@ -192,7 +192,7 @@ void DbusService::postCall(Call call, Complete complete) {
                 forgetClient(client);
             }
             if (failed) std::rethrow_exception(failed);
-        });
+        }, screen);
     } catch (...) {
         // postTask throws only before the task is queued, so nothing else will count this one down.
         if (m_manager.noteRequestDone(client)) forgetClient(client);
@@ -250,8 +250,8 @@ void DbusService::registerVTable() {
                         call.returnError(sdbus::Error(sdbus::Error::Name{kErrorInvalidArgs}, e.what()));
                         return;
                     }
-                    postCall(std::move(call), [this, monitorId, knownBuffers = std::move(knownBuffers),
-                                               onTimeline](FrameCall&& queued, const std::string& client) {
+                    postCall(monitorId, std::move(call), [this, monitorId, knownBuffers = std::move(knownBuffers),
+                                                          onTimeline](FrameCall&& queued, const std::string& client) {
                         completeFrame(std::move(queued), monitorId, client, onTimeline, knownBuffers);
                     });
                 })
@@ -261,7 +261,7 @@ void DbusService::registerVTable() {
                                       "buffer_id", "acquire_value", "handover")),
             answeredOnly(sdbus::registerMethod("GetAcquireTimeline")
                 .implementedAs([this](AcquireTimelineCall&& call) {
-                    postCall(std::move(call), [this](AcquireTimelineCall&& queued, const std::string& client) {
+                    postCall(RenderWorker::kNoScreen, std::move(call), [this](AcquireTimelineCall&& queued, const std::string& client) {
                         completeGetAcquireTimeline(std::move(queued), client);
                     });
                 })

@@ -7,6 +7,7 @@
 #include "crash_record.h"
 #include "kept_rows.h"
 #include "log_escape.h"
+#include "pass_breaks.h"
 #include "renderers/static_renderer.h"
 #include "resume_record.h"
 #include "scan_record.h"
@@ -4196,7 +4197,7 @@ std::optional<SteadyTime> WallpaperManager::advanceSessionLocked(uint64_t sessio
     }
 }
 
-RenderOutcome WallpaperManager::renderPending(int monitorId) {
+RenderOutcome WallpaperManager::renderPending(int monitorId, OtherWork* other) {
     // Bounds how long a stream of size changes, each landing mid-draw, can hold the worker. Past it
     // the monitor goes without a frame until the newest request's own post runs.
     constexpr int kAttemptsAfterRebuild = 3;
@@ -4205,7 +4206,7 @@ RenderOutcome WallpaperManager::renderPending(int monitorId) {
     const PictureReportAtExit report{*this};
     bool rebuilt = false;
     for (int attempt = 0;; ++attempt) {
-        const RenderPass pass = renderPassLocked(monitorId, rebuilt);
+        const RenderPass pass = renderPassLocked(monitorId, rebuilt, other);
         // An attempt overtaken after the images were replaced has already thrown away the frame.
         // So the newer request is drawn now, still under the GPU lock, before any export can see
         // the gap -- rather than after whatever else is queued ahead of its own post.
@@ -4213,7 +4214,7 @@ RenderOutcome WallpaperManager::renderPending(int monitorId) {
     }
 }
 
-WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, bool& rebuilt) {
+WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, bool& rebuilt, OtherWork* other) {
 
     std::string type;
     std::string path;
@@ -4282,6 +4283,8 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
         }
         return {};
     }
+
+    PassBreaks breaks(*this, other, monitorId, wallpaperSeq);
 
     // Everything expensive happens here, outside m_stateMutex: decoding the image,
     // uploading the texture, building the pipeline, creating the target. None of it
@@ -4358,7 +4361,7 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
                 // this picture's doing.
                 retryOnShortageLocked(Relief::KeptStillsThenIdleSession, [&] {
                     const ApplyingRecord building(m_config.stateDir, monitorId, type, path);
-                    image = StillImage::load(*m_device, path, std::move(image));
+                    image = StillImage::load(*m_device, path, std::move(image), breaks);
                     still.emplace(*m_device, m_targets->renderPass(), image, m_resolvedShaderDir);
                 });
                 // Losing the copy costs the next redraw a decode, not this one its frame.
@@ -4371,7 +4374,7 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
             } else if (*kind == Drawable::Scene) {
                 // Building one carries its own record and its own relief of a shortage, as a video's
                 // open does.
-                scene = &sceneSessionLocked(monitorId, path, wallpaperSeq, {size, laid}, sceneNotApplied);
+                scene = &sceneSessionLocked(monitorId, path, wallpaperSeq, {size, laid}, sceneNotApplied, breaks);
             } else {
                 bool playsOn = false;
                 {
@@ -4482,6 +4485,14 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
                 }
             }
         }
+    } catch (const BuildAbandoned& abandoned) {
+        // Only a build gives way, so this pass has published nothing, replaced no image and left nothing
+        // of its own behind; what the screen was in or showed is the next pass's to drop.
+        const bool replaced = abandoned.why == BuildAbandoned::Why::Replaced;
+        std::printf("wallpaperx-daemon: monitor %d %s given up while it was built: %s, item %s\n", monitorId, type.c_str(),
+                    replaced ? "another wallpaper was set" : "the daemon is stopping", sanitizeForLog(path).c_str());
+        std::fflush(stdout);
+        return RenderPass{{}, replaced};
     } catch (const std::exception&) {
         failure = classifyFailure();
         clipBroken = clipBroken || failure->gpuFault;

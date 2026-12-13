@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include "wallpaper_manager.h"
+
 #include <chrono>
 #include <cstdint>
 #include <condition_variable>
@@ -11,10 +13,9 @@
 #include <optional>
 #include <set>
 #include <thread>
+#include <variant>
 
 namespace wallpaperx {
-
-class WallpaperManager;
 
 // The daemon's one GPU thread, so the DBus event loop never touches the GPU: that loop is
 // single and blocking, and a render on a cold GPU stack can approach sd-bus's 25 s timeout.
@@ -28,7 +29,10 @@ class WallpaperManager;
 // one round between two jobs: a hand-over waits for at most one round of pictures, and a picture
 // for at most one job. Each round also asks WallpaperManager::planRestart(), whose time is folded
 // into the next wake.
-class RenderWorker {
+//
+// A render that takes long gives both their turn from inside it (OtherWork): a round, and the tasks that
+// may go ahead of it. No render runs inside another, and no restart is planned then.
+class RenderWorker : private OtherWork {
 public:
     // Called on the worker thread after each committed frame, a video's pictures included, so it
     // must be safe off the DBus event loop -- emitting a signal is, per sdbus-c++'s IObject
@@ -58,7 +62,7 @@ public:
     RenderWorker& operator=(const RenderWorker&) = delete;
 
     // Queues a render for `monitorId`, or nothing if one is already queued or the id is
-    // negative, which is how a task is told from a render. Non-blocking.
+    // negative. Non-blocking.
     void post(int monitorId);
 
     // Runs a clock round now, without queuing any work. What a change that only the manager can
@@ -71,20 +75,41 @@ public:
     // Queues arbitrary GPU work -- an export, replying from the worker thread. Never coalesced,
     // since each task carries its own reply. Non-blocking; a task refused because the worker is
     // stopping or already full is answered inline on the calling thread.
-    void postTask(Task task);
+    //
+    // `screen` is the monitor whose picture the task is about. Jobs run in the order posted, with one
+    // exception: while a render gives way, the tasks about other screens run, those behind a queued render
+    // of their own screen excepted. So what is about one screen never changes places. A number no screen has
+    // is kNoScreen's equal: such a task waits for no render that gives way.
+    static constexpr int kNoScreen = -1;
+    void postTask(Task task, int screen);
 
     // Stops accepting work, joins, then cancels every task still queued. Idempotent, and safe
     // mid-dispatch: post() becomes a no-op rather than touching a half-destroyed object.
     void stop();
 
 private:
-    struct Job {
-        int monitorId = -1;  // >= 0 for a render; a task otherwise
+    struct Render {
+        int monitorId;
+    };
+    struct Posted {
+        int screen;
         Task task;
     };
+    using Job = std::variant<Render, Posted>;
 
-    void run();
+    bool run() override;
+    void wait() override;
+    void interrupt() override;
+    // The first queued task that may go ahead of m_rendering, or the queue's end. Caller holds m_mutex.
+    std::deque<Job>::iterator firstToGoAheadLocked();
+
+    void serve();
     void runJob(Job& job);
+
+    // `job`, if there is one, then the clock round that follows every job, and the look at the device after
+    // each. False when it is lost: see stopForLostDevice().
+    enum class Restart { MayPlan, NotNow };
+    bool runThenClock(std::optional<Job> job, Restart restart);
 
     // Runs `task` with nothing escaping: it is called on the worker thread, on a handler thread that
     // posted into a full queue, and from stop() during teardown -- on every one of them a throw
@@ -94,9 +119,14 @@ private:
     // Rounds that have thrown in a row, so an episode is logged once and retried more slowly the
     // longer it lasts. Worker thread only.
     unsigned m_clockFailures = 0;
-    // One clock round and its announcements. Returns when the next is due, or nothing while nothing
-    // waits on time.
-    std::optional<std::chrono::steady_clock::time_point> runClock();
+    // When the next clock round is due, or nothing while nothing waits on time. Only this thread changes
+    // what plays, and it asks again after every job, so the answer is current whenever it waits. Worker
+    // thread only.
+    std::optional<std::chrono::steady_clock::time_point> m_clockDue;
+    // The monitor whose render is under way, and only then. Worker thread only.
+    std::optional<int> m_rendering;
+    // One clock round and its announcements, which sets m_clockDue.
+    void runClock(Restart restart);
 
     // True when a job or a clock round left the device lost in a daemon that stops for it (see
     // WallpaperManager::stopsForLostDevice). The worker then runs nothing more and refuses posts as
@@ -116,6 +146,8 @@ private:
     // wait_until with a predicate loops until the predicate holds, so a notify alone is spurious
     // and the worker goes straight back to sleep until its own deadline.
     bool m_wakeClock = false;
+    // Anything that could give run() something to do since it last began, or an interrupt().
+    bool m_news = false;
     bool m_stop = false;
     std::once_flag m_joined;
 

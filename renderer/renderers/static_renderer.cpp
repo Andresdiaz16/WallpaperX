@@ -13,6 +13,7 @@
 #include "../vulkan/gpu_fault.h"
 #include "../vulkan/image_barrier.h"
 #include "../vulkan/shader_module.h"
+#include "../vulkan/staging_guard.h"
 #include "../wallpaper_file.h"
 
 #define STB_IMAGE_IMPLEMENTATION
@@ -30,6 +31,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace wallpaperx {
 
@@ -183,31 +185,8 @@ struct StbFreer {
 };
 using PixelsPtr = std::unique_ptr<stbi_uc, StbFreer>;
 
-// A local buffer is unreachable from cleanup(), so nothing else would ever free it.
-//
-// The check is not redundant with the wait immediateSubmit already did: the path that reaches
-// here by that wait FAILING leaves the upload batch running, still reading this buffer, and
-// freeing it then is the corruption the bound exists to avoid. When the GPU has not finished,
-// the buffer is left behind instead -- Device then leaks itself rather than letting VMA abort
-// the process over the orphan.
-//
-// The upload is the only batch that reads this buffer and the newest one submitted while the
-// guard is alive, so lastSubmission() names it. A batch older than the upload cannot read the
-// buffer, so naming one on the path where nothing was submitted at all is conservative only.
-struct BufferGuard {
-    Device& device;
-    AllocatedBuffer& buffer;
-    ~BufferGuard() {
-        if (device.safeToFree("a wallpaper texture's staging buffer", device.lastSubmission())) {
-            device.memory().destroyBuffer(buffer);
-        }
-    }
-};
-
-}  // namespace
-
-std::shared_ptr<const StillImage> StillImage::load(Device& device, const std::string& imagePath,
-                                                   std::shared_ptr<const StillImage> kept) {
+// `imagePath` open to read, and its attributes.
+std::pair<FilePtr, struct stat> openImage(const std::string& imagePath) {
     // Probes, decode and the identity check share one open: reopening by path lets a swapped file
     // be charged the wrong peak factor, or be taken for the one already decoded. Safe without a
     // rewind because both _from_file probes ftell/fseek around their work (stb_image.h:7701, :7722).
@@ -236,27 +215,47 @@ std::shared_ptr<const StillImage> StillImage::load(Device& device, const std::st
         if (why == ENOMEM) throw ResourceExhausted(describeRejection(kComponent, reason, imagePath));
         throw WallpaperContentError(describeRejection(kComponent, reason, imagePath));
     }
-    // Read before the decode, so a write landing during it is a change the next load sees.
-    const FileIdentity identity{st.st_dev, st.st_ino, st.st_size, st.st_mtim, st.st_ctim};
-    if (kept && kept->m_file == identity) return kept;
-    kept.reset();
-
-    return std::shared_ptr<const StillImage>(new StillImage(device, file.get(), imagePath, identity));
+    return {std::move(file), st};
 }
 
-StillImage::StillImage(Device& device, FILE* file, const std::string& imagePath, const FileIdentity& identity)
+}  // namespace
+
+// R, G, B, A bytes, tightly packed.
+struct StillImage::Decoded {
+    PixelsPtr pixels;
+    uint32_t width = 0;
+    uint32_t height = 0;
+};
+
+std::shared_ptr<const StillImage> StillImage::load(Device& device, const std::string& imagePath,
+                                                   std::shared_ptr<const StillImage> kept, GiveWay& giveWay) {
+    std::pair<FilePtr, struct stat> opened;
+    giveWay.await([&](std::stop_token) { opened = openImage(imagePath); });
+    // Read before the decode, so a write landing during it is a change the next load sees.
+    const struct stat& st = opened.second;
+    const FileIdentity identity{st.st_dev, st.st_ino, st.st_size, st.st_mtim, st.st_ctim};
+    if (kept && kept->m_file == identity) return kept;
+    // Here, not in the work below: it frees GPU objects.
+    kept.reset();
+
+    Decoded decoded;
+    giveWay.await([&](std::stop_token) { decoded = decode(opened.first.get(), imagePath); });
+    return std::shared_ptr<const StillImage>(new StillImage(device, std::move(decoded), identity, giveWay));
+}
+
+StillImage::StillImage(Device& device, Decoded decoded, const FileIdentity& identity, GiveWay& giveWay)
     : m_device(device),
       m_heapAllocator(dynamic_cast<DescriptorHeapAllocator*>(&device.descriptorAllocator())),
       m_file(identity) {
     try {
-        upload(file, imagePath);
+        upload(std::move(decoded), giveWay);
     } catch (...) {
         cleanup();
         throw;
     }
 }
 
-void StillImage::upload(FILE* probe, const std::string& imagePath) {
+StillImage::Decoded StillImage::decode(FILE* probe, const std::string& imagePath) {
     int probeWidth = 0;
     int probeHeight = 0;
     int probeChannels = 0;
@@ -312,21 +311,27 @@ void StillImage::upload(FILE* probe, const std::string& imagePath) {
             imagePath));
     }
 
-    const VkDeviceSize imageSize = static_cast<VkDeviceSize>(imageWidth) * imageHeight * 4;
+    return Decoded{std::move(pixels), static_cast<uint32_t>(imageWidth), static_cast<uint32_t>(imageHeight)};
+}
+
+void StillImage::upload(Decoded decoded, GiveWay& giveWay) {
+    const VkDeviceSize imageSize = static_cast<VkDeviceSize>(decoded.width) * decoded.height * 4;
 
     AllocatedBuffer staging = m_device.memory().createBuffer(
         imageSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, HostAccess::Write, "static-renderer-staging");
-    BufferGuard stagingGuard{m_device, staging};
-    std::memcpy(staging.mapped, pixels.get(), static_cast<size_t>(imageSize));
+    StagingGuard stagingGuard(m_device, staging, "a wallpaper texture's staging buffer");
+    giveWay.await([&](std::stop_token) {
+        std::memcpy(staging.mapped, decoded.pixels.get(), static_cast<size_t>(imageSize));
+        // Released before the GPU work, not at scope exit: it is the other half of the peak the
+        // decode budget bounds.
+        decoded.pixels.reset();
+    });
     m_device.memory().flushForHostWrite(staging);
-    // Released before the GPU work, not at scope exit: it is the other half of the peak the
-    // decode budget bounds.
-    pixels.reset();
 
     VkImageCreateInfo imageInfo{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     imageInfo.imageType = VK_IMAGE_TYPE_2D;
     imageInfo.format = VK_FORMAT_R8G8B8A8_UNORM;
-    imageInfo.extent = {static_cast<uint32_t>(imageWidth), static_cast<uint32_t>(imageHeight), 1};
+    imageInfo.extent = {decoded.width, decoded.height, 1};
     imageInfo.mipLevels = 1;
     imageInfo.arrayLayers = 1;
     imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -338,6 +343,8 @@ void StillImage::upload(FILE* probe, const std::string& imagePath) {
     m_texture = m_device.memory().createImage(imageInfo, "static-renderer-texture");
     m_extent = {imageInfo.extent.width, imageInfo.extent.height};
 
+    giveWay.step();
+    stagingGuard.read = true;
     m_device.immediateSubmit([&](VkCommandBuffer cmd) {
         const VkImageMemoryBarrier toTransferDst =
             imageLayoutBarrier(m_texture.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
@@ -347,7 +354,7 @@ void StillImage::upload(FILE* probe, const std::string& imagePath) {
 
         VkBufferImageCopy region{};
         region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        region.imageExtent = {static_cast<uint32_t>(imageWidth), static_cast<uint32_t>(imageHeight), 1};
+        region.imageExtent = {decoded.width, decoded.height, 1};
 
         vkCmdCopyBufferToImage(cmd, staging.buffer, m_texture.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 

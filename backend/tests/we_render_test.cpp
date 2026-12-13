@@ -12,6 +12,7 @@
 #include "display_text.h"
 #include "resource_shortage.h"
 #include "tests/block_font.h"
+#include "tests/started_compiler.h"
 #include "tests/system_fonts.h"
 #include "tests/test_phase.h"
 #include "wallpaper_manifest.h"
@@ -19,7 +20,9 @@
 #include "tests/test_report.h"
 
 #include "support/gpu_readback.h"
+#include "support/test_image.h"
 #include "support/validation_grade.h"
+#include "renderers/static_renderer.h"
 #include "vulkan/device.h"
 #include "vulkan/gpu_fault.h"
 #include "vulkan/offscreen.h"
@@ -384,7 +387,7 @@ Gpu* gpu()
             harnessFailure(std::string("no usable Vulkan device, so nothing was drawn: ") + e.what());
             return std::unique_ptr<Gpu>();
         }
-        auto compiler = ShaderCompiler::create(WALLPAPERX_SHADER_COMPILER_PATH, ShaderCache(scratchDir() / "cache"));
+        auto compiler = wallpaperx::testing::startedCompiler(WALLPAPERX_SHADER_COMPILER_PATH, ShaderCache(scratchDir() / "cache"));
         if (!compiler) {
             harnessFailure("the shader compiler did not start: " + compiler.error());
             return std::unique_ptr<Gpu>();
@@ -914,6 +917,9 @@ int g_failuresInjected = 0;
 // Blocking fence waits (a non-zero timeout) and images created, by anything in the process.
 int g_fenceWaits = 0;
 int g_imagesCreated = 0;
+// Made and not destroyed yet, memory behind them or not.
+int g_liveBuffers = 0;
+int g_liveImages = 0;
 // Render passes begun, by anything in the process.
 int g_renderPasses = 0;
 
@@ -1019,6 +1025,110 @@ void exhaustion()
           "the same scene builds once the driver answers again");
 }
 
+// Gives way as a daemon's pass does, and gives the build up at break number `at`, with a batch of somebody
+// else's the newest on the queue and not finished until a while later.
+class GivenUpAt final : public wallpaperx::GiveWay {
+public:
+    struct GaveUp {
+        int liveBuffers;
+    };
+    GivenUpAt(Device& device, int at) : m_device(device), m_at(at)
+    {
+        VkSemaphoreTypeCreateInfo type{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+        type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+        VkSemaphoreCreateInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type};
+        if (vkCreateSemaphore(device.device(), &info, nullptr, &m_finish) != VK_SUCCESS) throw std::runtime_error("no semaphore");
+    }
+    ~GivenUpAt() override
+    {
+        m_later = {};
+        // Behind the other batch, so the semaphore is nobody's once this returns.
+        m_device.immediateSubmit([](VkCommandBuffer) {});
+        vkDestroySemaphore(m_device.device(), m_finish, nullptr);
+    }
+    void step() override { pass(); }
+    void await(const std::function<void(std::stop_token)>& work) override
+    {
+        pass();
+        work({});
+        pass();
+    }
+
+private:
+    void pass()
+    {
+        if (m_seen++ != m_at) return;
+        Device::SubmitScope scope;
+        scope.timelineWait.emplace_back(m_finish, uint64_t{1}, VkPipelineStageFlags(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT));
+        m_device.submit([](VkCommandBuffer) {}, scope);
+        m_later = std::jthread([this] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            VkSemaphoreSignalInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
+            signal.semaphore = m_finish;
+            signal.value = 1;
+            vkSignalSemaphore(m_device.device(), &signal);
+        });
+        throw GaveUp{g_liveBuffers};
+    }
+
+    Device& m_device;
+    const int m_at;
+    int m_seen = 0;
+    VkSemaphore m_finish = VK_NULL_HANDLE;
+    std::jthread m_later;
+};
+
+// GOAL (P4.381): a scene or a still given up at any of its breaks, while another screen's batch is on the GPU,
+//       leaves no buffer and no image behind, and raises no validation message (graded at the run's end).
+// WHY-THIS-SHAPE: every break in turn until one build gets through, counted on the driver's own calls: a buffer
+//       left behind says nothing by itself, as the Device then only leaves itself undestroyed. The other batch
+//       waits for a semaphore signalled 100 ms later, or it would mostly have finished by the time the upload
+//       buffer's guard asks, and a guard that asks after the wrong batch would pass.
+// CONTROL: control_batch.sh, --phase givenUp, each restored green: renderer/vulkan/staging_guard.h the guard
+//       asking for the newest batch whether or not its upload was submitted (newest_scene, newest_still) ->
+//       "FAIL: a scene given up at any break leaves no buffer and no image" and the still's line;
+//       renderer/renderers/static_renderer.cpp StillImage's constructor without its cleanup() (texture_left) ->
+//       the still's line.
+// COVERAGE-ASSERT: at least one break of each must come while the upload buffer exists.
+void givenUp()
+{
+    Gpu* g = gpu();
+    if (g == nullptr) return;
+    std::optional<SceneFiles> files;
+    const auto scene = fixtureScene(files, sceneJson(R"(
+        {"id": 1, "image": "models/quadrants.json", "origin": "30 25 0", "size": "40 20"},
+        {"id": 2, "image": "models/yellow.json", "origin": "60 45 0", "size": "20 10"})"), {});
+    if (!scene) return;
+    const std::string still = wallpaperx::testing::writeSolidPng((scratchDir() / "givenup.png").string(), 64, 64, {9, 9, 9, 255});
+    const std::pair<const char*, std::function<void(wallpaperx::GiveWay&)>> builds[] = {
+        {"scene", [&](wallpaperx::GiveWay& giveWay) { SceneRenderer renderer(g->device, *scene, *files, *g->compiler, {}, std::nullopt, giveWay); }},
+        {"still", [&](wallpaperx::GiveWay& giveWay) { wallpaperx::StillImage::load(g->device, still, nullptr, giveWay); }}};
+    for (const auto& [what, build] : builds) {
+        int given = 0, left = 0, uploading = 0;
+        bool through = false;
+        for (int at = 0; at < 200 && !through; ++at) {
+            const int buffers = g_liveBuffers, images = g_liveImages;
+            {
+                GivenUpAt giveWay(g->device, at);
+                try {
+                    build(giveWay);
+                    through = true;
+                } catch (const GivenUpAt::GaveUp& gave) {
+                    ++given;
+                    if (gave.liveBuffers > buffers) ++uploading;
+                }
+            }
+            if (g_liveBuffers != buffers || g_liveImages != images) {
+                ++left;
+                std::fprintf(stderr, "  %s given up at break %d left %d buffer(s) and %d image(s)\n", what, at, g_liveBuffers - buffers, g_liveImages - images);
+            }
+        }
+        check(through && given >= 5 && uploading >= 1, std::format("a {} is given up at each of its breaks, its upload buffer there at some, and then built", what).c_str());
+        check(left == 0, std::format("a {} given up at any break leaves no buffer and no image", what).c_str());
+        std::printf("  %s: given up at %d breaks, %d of them with the upload buffer there\n", what, given, uploading);
+    }
+}
+
 // GOAL: a request's identity (what the renderer keys its compiled programs by) is the same for a combo
 //       written foo and written FOO with one value, and different when any one field differs, and a
 //       combo named "A=1;B" does not read as combos A and B.
@@ -1096,7 +1206,7 @@ std::string comboLayer(int id, const char* kind, int x)
 std::optional<std::vector<int>> storedAfterEach(const std::vector<std::string>& scenes)
 {
     const fs::path dir = scratchDir() / "combo-cache";
-    auto compiler = ShaderCompiler::create(WALLPAPERX_SHADER_COMPILER_PATH, ShaderCache(dir));
+    auto compiler = wallpaperx::testing::startedCompiler(WALLPAPERX_SHADER_COMPILER_PATH, ShaderCache(dir));
     if (!compiler) {
         harnessFailure("the shader compiler did not start: " + compiler.error());
         return std::nullopt;
@@ -6403,7 +6513,7 @@ void gpuCost()
     // Its own device without validation: the layer's CPU cost would change the pacing and the clocks.
     Device device(false);
     OffscreenTargetManager targets(device);
-    auto compiler = ShaderCompiler::create(WALLPAPERX_SHADER_COMPILER_PATH, ShaderCache(scratchDir() / "cost-cache"));
+    auto compiler = wallpaperx::testing::startedCompiler(WALLPAPERX_SHADER_COMPILER_PATH, ShaderCache(scratchDir() / "cost-cache"));
     if (!compiler) {
         harnessFailure("the shader compiler did not start: " + compiler.error());
         return;
@@ -6597,7 +6707,36 @@ extern "C" VkResult vkCreateImage(VkDevice device, const VkImageCreateInfo* info
     static const Fn real = realSymbol<Fn>("vkCreateImage");
     ++g_imagesCreated;
     if (real == nullptr) return VK_ERROR_INITIALIZATION_FAILED;
-    return real(device, info, allocator, image);
+    const VkResult made = real(device, info, allocator, image);
+    if (made == VK_SUCCESS) ++g_liveImages;
+    return made;
+}
+
+extern "C" void vkDestroyImage(VkDevice device, VkImage image, const VkAllocationCallbacks* allocator)
+{
+    using Fn = void (*)(VkDevice, VkImage, const VkAllocationCallbacks*);
+    static const Fn real = realSymbol<Fn>("vkDestroyImage");
+    if (image != VK_NULL_HANDLE) --g_liveImages;
+    if (real != nullptr) real(device, image, allocator);
+}
+
+extern "C" VkResult vkCreateBuffer(VkDevice device, const VkBufferCreateInfo* info, const VkAllocationCallbacks* allocator,
+                                   VkBuffer* buffer)
+{
+    using Fn = VkResult (*)(VkDevice, const VkBufferCreateInfo*, const VkAllocationCallbacks*, VkBuffer*);
+    static const Fn real = realSymbol<Fn>("vkCreateBuffer");
+    if (real == nullptr) return VK_ERROR_INITIALIZATION_FAILED;
+    const VkResult made = real(device, info, allocator, buffer);
+    if (made == VK_SUCCESS) ++g_liveBuffers;
+    return made;
+}
+
+extern "C" void vkDestroyBuffer(VkDevice device, VkBuffer buffer, const VkAllocationCallbacks* allocator)
+{
+    using Fn = void (*)(VkDevice, VkBuffer, const VkAllocationCallbacks*);
+    static const Fn real = realSymbol<Fn>("vkDestroyBuffer");
+    if (buffer != VK_NULL_HANDLE) --g_liveBuffers;
+    if (real != nullptr) real(device, buffer, allocator);
 }
 
 extern "C" VkResult vkCreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
@@ -6627,7 +6766,7 @@ int main(int argc, char** argv)
         {"placement", placement},     {"alignments", alignments},     {"alpha", alpha},           {"blendMode", blendMode},
         {"frameReads", frameReads},   {"slots", slots},               {"refusals", refusals},     {"replacedSize", replacedSize},
         {"transforms", transforms},   {"resize", resize},             {"shaderModule", shaderModule},
-        {"exhaustion", exhaustion},   {"identity", identity},         {"comboKeys", comboKeys},
+        {"exhaustion", exhaustion},   {"givenUp", givenUp},   {"identity", identity},         {"comboKeys", comboKeys},
         {"blockTexture", blockTexture}, {"volumeTexture", volumeTexture}, {"keyframes", keyframes},
         {"spriteFrames", spriteFrames}, {"paddedPictures", paddedPictures}, {"shaderTime", shaderTime},
         {"liveSettings", liveSettings}, {"recordOnce", recordOnce},     {"ignoredLog", ignoredLog},

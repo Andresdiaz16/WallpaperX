@@ -118,14 +118,21 @@ std::expected<ProgramInput, CompileFailure> gatherProgramInput(const SceneFiles&
 
 std::expected<ShaderCompiler, std::string> ShaderCompiler::create(std::filesystem::path compiler, std::optional<ShaderCache> cache)
 {
-    std::unique_ptr<CompilerClient> client;
     try {
-        client = std::make_unique<CompilerClient>(std::move(compiler));
+        return ShaderCompiler(std::make_unique<CompilerClient>(std::move(compiler)), std::move(cache));
     } catch (const std::system_error& e) {
         return std::unexpected(std::format("The shader compiler cannot be watched: {}.", e.what()));
     }
-    if (auto started = client->start(); !started) return std::unexpected(std::move(started.error()));
-    return ShaderCompiler(std::move(client), std::move(cache));
+}
+
+bool ShaderCompiler::started() const
+{
+    return m_client->identity() != Sha256Digest{};
+}
+
+std::expected<void, std::string> ShaderCompiler::start(std::stop_token stop)
+{
+    return m_client->start(std::move(stop));
 }
 
 std::expected<Program, CompileFailure> ShaderCompiler::compile(const SceneFiles& files, const ProgramRequest& request) const
@@ -135,7 +142,7 @@ std::expected<Program, CompileFailure> ShaderCompiler::compile(const SceneFiles&
     return compile(*input);
 }
 
-std::expected<Program, CompileFailure> ShaderCompiler::compile(const ProgramInput& input) const
+std::expected<Program, CompileFailure> ShaderCompiler::compile(const ProgramInput& input, std::stop_token stop) const
 {
     using Kind = CompileFailure::Kind;
     const std::string shown = sanitizeForLog(input.request.shader, 256);
@@ -169,7 +176,7 @@ std::expected<Program, CompileFailure> ShaderCompiler::compile(const ProgramInpu
             if (cacheable(result)) return result;
         }
     }
-    auto reply = m_client->run(request);
+    auto reply = m_client->run(request, std::move(stop));
     if (!reply) return failure(Kind::Compiler, std::move(reply.error()));
     auto result = answer(reply->bytes);
     if (m_cache && cacheable(result)) m_cache->store(keyUnder(reply->identity, identity), reply->bytes);

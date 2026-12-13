@@ -6,6 +6,7 @@
 #include "../vulkan/descriptor_allocator.h"
 #include "../vulkan/memory.h"
 
+#include "give_way.h"
 #include "wallpaper_position.h"
 
 #include <sys/types.h>
@@ -30,9 +31,11 @@ public:
     // Opens `imagePath` once, by descriptor, as every read of a wallpaper is. When `kept` was read
     // from that same file and nothing has changed it since, `kept` is returned and nothing is
     // decoded. Otherwise `kept` is released before the decode, so this call never holds two copies
-    // at once. Throws what a decode or an upload throws.
+    // at once. Throws what a decode or an upload throws. Reading, decoding and copying run under
+    // `giveWay`'s await(); what that throws passes through.
     static std::shared_ptr<const StillImage> load(Device& device, const std::string& imagePath,
-                                                  std::shared_ptr<const StillImage> kept = nullptr);
+                                                  std::shared_ptr<const StillImage> kept = nullptr,
+                                                  GiveWay& giveWay = GiveWay::inPlace());
     ~StillImage();
 
     StillImage(const StillImage&) = delete;
@@ -53,8 +56,10 @@ private:
         bool operator==(const FileIdentity& other) const;
     };
 
-    StillImage(Device& device, FILE* file, const std::string& imagePath, const FileIdentity& identity);
-    void upload(FILE* file, const std::string& imagePath);
+    struct Decoded;
+    StillImage(Device& device, Decoded decoded, const FileIdentity& identity, GiveWay& giveWay);
+    static Decoded decode(FILE* file, const std::string& imagePath);
+    void upload(Decoded decoded, GiveWay& giveWay);
     void cleanup();
 
     Device& m_device;

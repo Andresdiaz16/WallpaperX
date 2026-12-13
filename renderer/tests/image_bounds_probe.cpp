@@ -1012,9 +1012,9 @@ struct RedirectPhase {
 //       replacement on both opens and passes identically -- measured, see CONTROL (b).
 //       Phase 1 (identical copy) is the attribution control; phase 3 arms the old swap at
 //       open 2 and requires it to deliver nothing.
-// CONTROL: (a) in renderer/renderers/static_renderer.cpp, StillImage::upload's decode given a
+// CONTROL: (a) in renderer/renderers/static_renderer.cpp, StillImage::decode() given a
 //       second descriptor from the same path (openWallpaperFile + fdopen feeding
-//       stbi_load_from_file), control_batch.sh 2026-10-18 -> 10 FAILs here, four on the
+//       stbi_load_from_file), control_batch.sh 2026-10-18 (re-run 2026-12-13 for the open count) -> 10 FAILs here, four on the
 //       differently-sized phase ("...(1044995 bytes): NO", "...(264453 bytes): it did", "saw:
 //       header-vs-decoder disagreement", "exactly 1 open (saw 2)") and five on the old-swap
 //       phase, "0 redirects expected, saw 1" among them. Phase 1 reddened only on the open

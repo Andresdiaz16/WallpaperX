@@ -164,10 +164,10 @@ private:
 
     // Posts `complete(call, client)` to the render worker for an asynchronous method, reading the
     // caller's name here -- the message is current only inside the handler -- and answering the
-    // call itself when the caller is over its share of the queue or the worker refuses it. Call
-    // from inside the handler.
+    // call itself when the caller is over its share of the queue or the worker refuses it. `screen` is
+    // RenderWorker::postTask()'s. Call from inside the handler.
     template <class Call, class Complete>
-    void postCall(Call call, Complete complete);
+    void postCall(int screen, Call call, Complete complete);
 
     // Everything the daemon keeps for `client`, dropped because it left the bus. On the bus thread
     // with the departure, and on the worker again when a request `client` queued before leaving

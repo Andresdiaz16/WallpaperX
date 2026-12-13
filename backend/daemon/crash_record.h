@@ -39,10 +39,12 @@ void removeCrashRecord(const std::filesystem::path& stateDir, int monitorId);
 // The reason a client reads, raw: sanitized where it is recorded.
 std::string describeCrash(const CrashRecord& crash);
 
-// On disk from construction to destruction, on the thread that is applying the wallpaper. One at
-// a time, enforced: the fatal-signal handler has a single slot, and a record constructed while
-// another is live gets no slot and writes no file. A record that could not be written is
-// silently absent -- there is nothing to report it to that the next start would read.
+// On disk from construction to destruction, and there to be read while a thread works on what it names:
+// the one that made it and, through BlameScope, one working for it. While none does, because a BlameScope
+// has the maker on something else, the next start finds no record, however the process ends. One at a
+// time, enforced: the fatal-signal handler has a single slot, and a record constructed while another is
+// live gets no slot and writes no file. A record that could not be written is silently absent -- there is
+// nothing to report it to that the next start would read.
 class ApplyingRecord {
 public:
     ApplyingRecord(const std::filesystem::path& stateDir, int monitorId, const std::string& type,
@@ -51,6 +53,11 @@ public:
 
     ApplyingRecord(const ApplyingRecord&) = delete;
     ApplyingRecord& operator=(const ApplyingRecord&) = delete;
+
+    // Takes the live record off disk, if the calling thread is applying under it: what it names is
+    // given up, so how the process ends from here says nothing about it. Call only once no other thread
+    // works on that: one that never ends is what the record is for.
+    static void withdraw() noexcept;
 
 private:
     std::string m_file;
@@ -154,8 +161,31 @@ private:
     const std::string* m_previous;
 };
 
+// Until destroyed, what a fatal signal on the thread that made it is put down to: `names`, in place of
+// what the thread's ApplyingRecord and PlayingBlame say. Guards nest, with PlayingBlame's too.
+class BlameScope {
+public:
+    struct Names {
+        // Whatever the live ApplyingRecord names.
+        bool applying = false;
+        // A PlayingBlame's line, or null.
+        const std::string* playing = nullptr;
+    };
+    // The calling thread's, for a thread that works for it. What both name must outlive that work.
+    static Names current() noexcept;
+
+    explicit BlameScope(Names names) noexcept;
+    ~BlameScope();
+
+    BlameScope(const BlameScope&) = delete;
+    BlameScope& operator=(const BlameScope&) = delete;
+
+private:
+    const Names m_previous;
+};
+
 // SIGSEGV, SIGBUS, SIGILL, SIGFPE and SIGABRT: stamps the live record with the signal when the
-// dying thread is the one applying, and otherwise stopBlamingWallpapers() -- the wallpaper being
+// dying thread is applying it, and otherwise stopBlamingWallpapers() -- the wallpaper being
 // applied is not what killed that thread -- and names in the playing record the video the dying
 // thread's PlayingBlame names, if any. Then flushes the log pump and hands the signal to whatever
 // handler was there before, and re-raises it. Call once, before any thread exists.

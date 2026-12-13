@@ -386,6 +386,23 @@ struct FrameExport {
     bool firstRefusal = false;
 };
 
+// The render worker's other work, for a long renderPending() to let through: the clock's round when it is
+// due, and the hand-overs that need not wait for that render. Called on the render thread, from inside
+// renderPending(), but for interrupt().
+class OtherWork {
+public:
+    // One turn of it, which ends however much more is asked for meanwhile. False, with nothing begun,
+    // once the worker is stopping. Takes m_gpuMutex and m_stateMutex, so neither may be held.
+    virtual bool run() = 0;
+    // Until run() may have something to do, or an interrupt() since the last run().
+    virtual void wait() = 0;
+    // Any thread.
+    virtual void interrupt() = 0;
+
+protected:
+    ~OtherWork() = default;
+};
+
 // What renderPending() did, so the caller knows whether to announce a new frame.
 struct RenderOutcome {
     bool rendered = false;
@@ -437,7 +454,7 @@ struct ImportModifierUpdate {
 // Two locks, strictly ordered: m_gpuMutex before m_stateMutex, never the reverse.
 //
 //   m_gpuMutex   the Device, the offscreen targets, and all GPU submission; held for a whole
-//                render. Also what makes export safe: it reads the Device's live-allocation
+//                render, but for the breaks it gives other work (PassBreaks). Also what makes export safe: it reads the Device's live-allocation
 //                map and a target that a render's create/destroy can replace underneath it.
 //   m_stateMutex the per-monitor bookkeeping only -- a map lookup or a string copy -- so
 //                GetStatus never waits on a render.
@@ -874,7 +891,11 @@ public:
     // one. rendered=true only when the frame is still the one that was asked for: a request
     // arriving mid-render supersedes this one, and committing anyway would flag the monitor as
     // holding pixels of the previous wallpaper. Failures land in lastError; nobody is waiting.
-    RenderOutcome renderPending(int monitorId);
+    //
+    // Building a scene or decoding a still gives `other` its turns, between its steps and while it waits,
+    // and ends early, with the request left owing, once the screen has been given another wallpaper or
+    // the worker is stopping (PassBreaks). Without `other` nothing else runs meanwhile.
+    RenderOutcome renderPending(int monitorId, OtherWork* other = nullptr);
 
     // Moves every playing video on by at most one picture, on the render worker's thread: decodes
     // the next picture of one whose picture is on screen, and shows one whose next picture is due.
@@ -1350,7 +1371,10 @@ private:
         RenderOutcome outcome;
         bool superseded = false;
     };
-    RenderPass renderPassLocked(int monitorId, bool& rebuilt);
+    RenderPass renderPassLocked(int monitorId, bool& rebuilt, OtherWork* other);
+
+    // How a pass gives way (pass_breaks.h).
+    class PassBreaks;
 
     struct VideoSession;
     // A screen a session draws. A monitor is a member of at most one session, for the wallpaper
@@ -2052,14 +2076,15 @@ private:
     // and std::runtime_error when the shader compiler cannot be started. `own` is told what was
     // wanted of a session of the screen's own, and when none was attempted (SceneOwnBuild). One built
     // makes its effects' canvases for `drawnOn`, the pass's target and layout, and budgets them for
-    // that layout on the largest screen connected. Preconditions as below.
+    // that layout on the largest screen connected. Building gives way through `breaks`, so what the caller
+    // knows of other sessions may no longer hold after it. Preconditions as below.
     struct SceneOwnBuild;
     struct SceneTarget {
         OutputSize size;
         Placement placement;
     };
     SceneSession& findOrBuildSceneSessionLocked(int monitorId, const std::string& path, uint64_t wallpaperSeq,
-                                                const SceneTarget& drawnOn, SceneOwnBuild& own);
+                                                const SceneTarget& drawnOn, SceneOwnBuild& own, PassBreaks& breaks);
     // The same, for a pass to draw with. Where that throws for a screen still in a session other
     // screens are in, and the device has not failed, this logs why (once per reason) and answers
     // that session: the screen goes on being drawn with the others' setting values, in step with
@@ -2077,7 +2102,7 @@ private:
     // ensureGpu() and this pass's dropStaleSceneSessionLocked() must have run. Caller must hold
     // m_gpuMutex and not m_stateMutex, and no pointer to a scene session.
     SceneSession& sceneSessionLocked(int monitorId, const std::string& path, uint64_t wallpaperSeq,
-                                     const SceneTarget& drawnOn, std::string& notApplied);
+                                     const SceneTarget& drawnOn, std::string& notApplied, PassBreaks& breaks);
 
     // Why a session's renderer was given back, as logSceneGivenBack() words it.
     enum class SceneGivenBack {

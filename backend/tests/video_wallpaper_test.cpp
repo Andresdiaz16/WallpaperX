@@ -669,8 +669,8 @@ std::string fileOfContext(const AVCodecContext* context) {
 // was released, the resume's seek back. CatchUp: any packet sent for that file -- armed the same way,
 // the first is the resume's catch-up, before the picture it resumes on.
 // SceneDraw: the render thread's next queue submission -- armed once a scene's clock is drawing it and
-// nothing else submits. SceneOpen: the render thread's open of the armed path, a scene's package --
-// inside the build.
+// nothing else submits. SceneOpen: the open of the armed path, a scene's package, on any thread but the
+// child's main one, where a request reads the item: inside the build, which opens it on a helper thread.
 enum class CrashOn { Nothing, Decode, Free, Seek, CatchUp, SceneDraw, SceneOpen };
 std::atomic<CrashOn> g_crashOn{CrashOn::Nothing};
 std::atomic<pid_t> g_crashThread{0};
@@ -960,7 +960,7 @@ extern "C" int open(const char* path, int flags, ...) {
         va_end(args);
     }
     if (calledFromSanitizer(__builtin_return_address(0))) return real(path, flags, mode);
-    if (g_crashOn.load() == CrashOn::SceneOpen && path != nullptr && ::gettid() == g_crashThread.load()) {
+    if (g_crashOn.load() == CrashOn::SceneOpen && path != nullptr && g_crashThread.load() != 0 && ::gettid() != ::getpid() && !t_scanThread) {
         bool due = false;
         {
             std::lock_guard<std::mutex> lock(g_crashPathMutex);
@@ -1206,15 +1206,15 @@ std::string writeUndecodable(const std::string& name) {
     return path;
 }
 
-// Runs an empty task on the render worker and waits for it. The worker runs one clock round after
-// every job, so a drain that returns means: the queue was emptied, and at least one clock round has
-// finished since the job before this task. That is the barrier every count-inside-a-pass check
+// Runs an empty task about `screen` on the render worker and waits for it. The worker runs one clock round
+// after every job, so a drain that returns means: every render of `screen` queued before it has ended, and
+// at least one clock round has finished since the job before this task. That is the barrier every count-inside-a-pass check
 // below is opened with -- a sleep would be an assertion on the scheduler, and there is no state the
 // test can read that says "the clock is between rounds".
-bool drainWorker(RenderWorker& worker) {
+bool drainWorker(RenderWorker& worker, int screen) {
     auto done = std::make_shared<std::promise<void>>();
     std::future<void> future = done->get_future();
-    worker.postTask([done](RenderWorker::TaskState) { done->set_value(); });
+    worker.postTask([done](RenderWorker::TaskState) { done->set_value(); }, screen);
     return future.wait_for(std::chrono::seconds(60)) == std::future_status::ready;
 }
 
@@ -1222,7 +1222,7 @@ bool drainWorker(RenderWorker& worker) {
 std::optional<pid_t> workerThreadId(RenderWorker& worker) {
     auto answer = std::make_shared<std::promise<pid_t>>();
     std::future<pid_t> future = answer->get_future();
-    worker.postTask([answer](RenderWorker::TaskState) { answer->set_value(::gettid()); });
+    worker.postTask([answer](RenderWorker::TaskState) { answer->set_value(::gettid()); }, RenderWorker::kNoScreen);
     if (future.wait_for(std::chrono::seconds(60)) != std::future_status::ready) return std::nullopt;
     return future.get();
 }
@@ -1742,7 +1742,7 @@ void runResizeChecks(const WallpaperManager::Config& config, const std::string& 
         wallpaperx::testing::nameScreen(manager, monitorId, name);
         manager.requestWallpaper("video", clip, monitorId);
         worker.post(monitorId);
-        return signals.wait(monitorId, 1) && drainWorker(worker);
+        return signals.wait(monitorId, 1) && drainWorker(worker, monitorId);
     };
     const auto resize = [&](const std::string& name, uint32_t width, uint32_t height) {
         std::vector<int> redraw;
@@ -1773,7 +1773,7 @@ void runResizeChecks(const WallpaperManager::Config& config, const std::string& 
                 }
             }
             answer->set_value(std::move(out));
-        });
+        }, monitorId);
         return future;
     };
 
@@ -1866,7 +1866,7 @@ void runResizeChecks(const WallpaperManager::Config& config, const std::string& 
     check(signals.wait(kMonitorOrder, 3), "and that redraw commits once the rebuild is let go");
     // This monitor's session is new, so the round that parks it has still to run; the counters
     // below must not carry its decode.
-    check(drainWorker(worker), "the worker keeps serving after the reopened session's first frame");
+    check(drainWorker(worker, kMonitorOrder), "the worker keeps serving after the reopened session's first frame");
 
     // GOAL: S13.118 -- a video pass overtaken by a newer request after it replaced the monitor's
     //       images never leaves that monitor without a frame: an export queued behind it is
@@ -2040,7 +2040,7 @@ void runCrashRecordSpanChecks(const WallpaperManager::Config& base, const std::s
     // The clock round that parks this phase's one-picture session runs after the job that drew it,
     // and it decodes; the gate below must not be armed while that round is still to come, or the
     // teardown it catches could be the decoder's rather than the replaced session's.
-    check(drainWorker(worker), "the worker answers a task before the replaced session is torn down");
+    check(drainWorker(worker, kMonitorRecord), "the worker answers a task before the replaced session is torn down");
     g_codecFrees.store(0);
     g_freeCodecGate.arm(CallGate::Mode::Hold);
     manager.requestWallpaper("video", clip, kMonitorRecord);
@@ -2567,7 +2567,7 @@ void runFailedPassChecks(const WallpaperManager::Config& base, const std::vector
         wallpaperx::testing::nameScreen(manager, id, screenOf(id));
         manager.requestWallpaper("video", path, id);
         worker.post(id);
-        return signals.wait(id, 1) && drainWorker(worker);
+        return signals.wait(id, 1) && drainWorker(worker, id);
     };
     const auto resize = [&](int id, uint32_t width, uint32_t height) {
         std::vector<int> redraw;
@@ -2618,7 +2618,7 @@ void runFailedPassChecks(const WallpaperManager::Config& base, const std::vector
     }
     g_closeFileGate.release();
     g_framebufferFailGate.release();
-    check(drainWorker(worker), "the failed pass finishes once its teardown is let go");
+    check(drainWorker(worker, kMonitorGpuFault), "the failed pass finishes once its teardown is let go");
     {
         const std::optional<wallpaperx::MonitorStatus> status = monitorStatus(manager, kMonitorGpuFault);
         check(status.has_value() && !status->lastError.empty() && status->lastErrorIsDaemonFault,
@@ -2717,7 +2717,7 @@ void runFailedPassChecks(const WallpaperManager::Config& base, const std::vector
         }
     }
     g_submitFailGate.release();
-    check(signals.wait(kMonitorDrawFault, 2) && drainWorker(worker), "and that draw commits once it is let go");
+    check(signals.wait(kMonitorDrawFault, 2) && drainWorker(worker, kMonitorDrawFault), "and that draw commits once it is let go");
 
     // GOAL: S13.129, RESTATED for Stage E5 -- a draw that fails for a reason that is NOT the file's
     //       (here the device running out of memory at the submit, which the daemon sorts as its own
@@ -2755,7 +2755,7 @@ void runFailedPassChecks(const WallpaperManager::Config& base, const std::vector
     }
     g_closeFileGate.release();
     g_submitFailGate.release();
-    check(drainWorker(worker), "the pass whose draw failed finishes once its teardown is let go");
+    check(drainWorker(worker, kMonitorDrawFault), "the pass whose draw failed finishes once its teardown is let go");
     {
         const std::optional<wallpaperx::MonitorStatus> status = monitorStatus(manager, kMonitorDrawFault);
         check(status && status->lastErrorIsDaemonFault, "and the failed draw is reported as the daemon's failure, not "
@@ -2858,7 +2858,7 @@ void runEvictionRecordCheck(const WallpaperManager::Config& base, const std::vec
     // parked by a clock round: none of them is playing, all of them are free to close, and the
     // choice below is the least recently drawn of eight equals rather than a race between whichever
     // rounds happened to have run.
-    if (!drainWorker(worker)) {
+    if (!drainWorker(worker, kEvictionMonitors[std::size(kEvictionMonitors) - 2])) {
         check(false, "the render worker answers a task once the eight sessions are open");
         return;
     }
@@ -3109,7 +3109,7 @@ public:
             // Never wait when the worker is answering a task it will not run: stop() is waiting for
             // this thread, and waiting back is a deadlock that costs the run its diagnostics.
             if (state == RenderWorker::TaskState::Run) gate.wait();
-        });
+        }, RenderWorker::kNoScreen);
         m_held = arrived.wait_for(std::chrono::seconds(30)) == std::future_status::ready;
     }
     HeldWorker(const HeldWorker&) = delete;
@@ -3174,7 +3174,7 @@ Handover handOver(WallpaperManager& manager, RenderWorker& worker, int monitorId
             out.threw = ex.what();
         }
         done->set_value(out);
-    });
+    }, monitorId);
     // Reported, never fallen through: a hand-over that never came back must not be graded as a
     // refusal, which is what a default-constructed Handover would look like without `answered`.
     if (answer.wait_for(limit) != std::future_status::ready) return Handover{};
@@ -3210,7 +3210,7 @@ public:
         m_worker->postTask([this](RenderWorker::TaskState state) {
             if (state == RenderWorker::TaskState::Run) collectOnce();
             m_inFlight.store(false);
-        });
+        }, m_monitorId);
     }
 
     int served() const { return m_served.load(); }
@@ -3518,7 +3518,7 @@ void runOnePictureChecks(const WallpaperManager::Config& config, const std::stri
     wallpaperx::testing::nameScreen(manager, kMonitorParked, screenOf(kMonitorParked));
     manager.requestWallpaper("video", onePicture, kMonitorParked);
     worker.post(kMonitorParked);
-    if (!signals.wait(kMonitorParked, 1) || !drainWorker(worker)) {
+    if (!signals.wait(kMonitorParked, 1) || !drainWorker(worker, kMonitorParked)) {
         grade.expectNoDevice();
         notVerified(kGoals, "the one-picture video produced no frame on this host");
         return;
@@ -5176,7 +5176,7 @@ void runIrregularWallpaperChecks(const WallpaperManager::Config& config, const s
             }
             out.reason = exportDelivered(manager, monitorId).reason;
             done->set_value(out);
-        });
+        }, monitorId);
         if (answer.wait_for(limit) != std::future_status::ready) return Refusal{};
         return answer.get();
     };
@@ -6153,7 +6153,7 @@ void runThinSliceChecks(const WallpaperManager::Config& config, const std::strin
         auto ran = std::make_shared<std::promise<Clock::time_point>>();
         std::future<Clock::time_point> future = ran->get_future();
         const Clock::time_point posted = Clock::now();
-        worker.postTask([ran](RenderWorker::TaskState) { ran->set_value(Clock::now()); });
+        worker.postTask([ran](RenderWorker::TaskState) { ran->set_value(Clock::now()); }, RenderWorker::kNoScreen);
         if (future.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
             check(false, "a task posted to the render worker while it passes over pictures runs within 5 s");
             return;
@@ -6617,7 +6617,7 @@ public:
                       const Clock::time_point end = Clock::now();
                       std::lock_guard<std::mutex> lock(shared->mutex);
                       shared->holds.push_back(Hold{start, end});
-                  });
+                  }, RenderWorker::kNoScreen);
                   std::this_thread::sleep_for(std::chrono::milliseconds(spacing(random)));
               }
           }) {}
@@ -8082,7 +8082,7 @@ void runLayoutDragChecks(const WallpaperManager::Config& config) {
     };
     manager.requestWallpaper("static", a, kDrag);
     worker.post(kDrag);
-    if (!drainWorker(worker) || generation() == 0) {
+    if (!drainWorker(worker, kDrag) || generation() == 0) {
         grade.expectNoDevice();
         notVerified(kGoals, "the first still render on this host produced no frame");
         return;
@@ -8109,13 +8109,13 @@ void runLayoutDragChecks(const WallpaperManager::Config& config) {
                 }
             }
             answer->set_value(black);
-        });
+        }, kDrag);
         if (future.wait_for(std::chrono::seconds(60)) != std::future_status::ready) return std::optional<bool>{};
         return future.get();
     };
     const auto settle = [&] {
         worker.post(kDrag);
-        return drainWorker(worker) && !owesRender(manager, kDrag);
+        return drainWorker(worker, kDrag) && !owesRender(manager, kDrag);
     };
 
     // GOAL: S15.784 -- a still pass overtaken only by a layout change commits, laid out the newest way, and
@@ -8132,7 +8132,7 @@ void runLayoutDragChecks(const WallpaperManager::Config& config) {
         if (!holdPass(a)) return;
         const bool owed = manager.setWallpaperProperties(kDrag, {{"position", PositionMode::Fit}});
         g_imageGate.release();
-        const bool drained = drainWorker(worker);
+        const bool drained = drainWorker(worker, kDrag);
         const uint64_t after = generation();
         const bool stillOwed = owesRender(manager, kDrag);
         const std::optional<bool> black = edgeBlack();
@@ -8160,7 +8160,7 @@ void runLayoutDragChecks(const WallpaperManager::Config& config) {
         if (!holdPass(a)) return;
         const bool owed = change();
         g_imageGate.release();
-        const bool drained = drainWorker(worker);
+        const bool drained = drainWorker(worker, kDrag);
         const uint64_t after = generation();
         const bool stillOwed = owesRender(manager, kDrag);
         reportUnless(owed && drained && after == before && stillOwed, what,
@@ -8221,7 +8221,7 @@ void runLayoutDragChecks(const WallpaperManager::Config& config) {
     g_extentCreates.store(0);
     g_framebufferGate.release();
     worker.post(kDrag);
-    const bool drained = drainWorker(worker);
+    const bool drained = drainWorker(worker, kDrag);
     const bool failedLost = g_framebufferLostGate.waitFired(std::chrono::seconds(0));
     check(relaidOwed && drained && failedLost, "the held pass is overtaken by a layout change and fails (the premise)");
     const int decodes = g_extentCreates.load();
@@ -8625,7 +8625,7 @@ bool coreLimitIsOneByte(const std::filesystem::path& note) {
             worker.postTask([&known](RenderWorker::TaskState) {
                 g_crashThread.store(::gettid());
                 known.set_value();
-            });
+            }, RenderWorker::kNoScreen);
             if (recorded.wait_for(std::chrono::seconds(30)) != std::future_status::ready) {
                 std::_Exit(kBlameChildSetupFailed);
             }
@@ -8666,7 +8666,7 @@ bool coreLimitIsOneByte(const std::filesystem::path& note) {
             std::_Exit(kBlameChildNeverDied);
         }
         if (scene) {
-            // scene-build   in the render thread's open of <path>'s package: the scene's first build
+            // scene-build   in the build's open of <path>'s package: the scene's first build
             // scene-draw    in the clock's draw of <path>, after three frames of it were shown
             // scene-clean   the same, after it played for well over kSceneCleanPlayAfter
             // scene-leave   <path> on <monitor> and <extra monitor>; <monitor> is given the still <extra>,
@@ -8904,7 +8904,7 @@ void runPlaybackBlameChecks(const WallpaperManager::Config& base, const std::vec
         check(plays, "while the other video is drawn and keeps playing");
         // The ledger's own evidence here comes after the reset: the bystander's file, which this start
         // opened to play it, must have been seen, or the zero below reads a blind hook.
-        reportUnless(drainWorker(worker) && g_files.opens(bystander) >= 1 && g_files.opens(blamed) == 0,
+        reportUnless(drainWorker(worker, kMonitorBystander) && g_files.opens(bystander) >= 1 && g_files.opens(blamed) == 0,
                      "and the refused file is never opened, while the ledger saw the other video's opened",
                      std::to_string(g_files.opens(blamed)) + " open(s) of the refused file, " +
                          std::to_string(g_files.opens(bystander)) + " of the other");
@@ -9218,7 +9218,7 @@ void runSlowStallCreditChecks(const WallpaperManager::Config& base, const std::s
     const Clock::time_point heldFrom = Clock::now();
     worker.postTask([](RenderWorker::TaskState state) {
         if (state == RenderWorker::TaskState::Run) std::this_thread::sleep_for(std::chrono::milliseconds(7000));
-    });
+    }, kMonitorClean);
     const bool third = signals.wait(kMonitorClean, 3);
     const int afterStall = countNow();
     const uint64_t latestAtRead = latestGeneration(pictures, kMonitorClean);
@@ -9526,7 +9526,7 @@ void runDueSlowdownChecks(const WallpaperManager::Config& base, const std::strin
         holdFrom->store(Clock::now().time_since_epoch().count());
         std::this_thread::sleep_for(std::chrono::milliseconds(3400));
         holdTo->store(Clock::now().time_since_epoch().count());
-    });
+    }, kMonitorClean);
     std::this_thread::sleep_until(*second + std::chrono::milliseconds(2000));
     manager.setWallpaperProperties(kMonitorClean, {{"speed", 0.5}});
     worker.wake();
@@ -13475,7 +13475,7 @@ void runSharedGpuFaultChecks(const WallpaperManager::Config& base, const std::st
         wallpaperx::testing::nameScreen(manager, id, screenOf(id));
         manager.requestWallpaper("video", path, id);
         worker.post(id);
-        return signals.wait(id, 1) && drainWorker(worker);
+        return signals.wait(id, 1) && drainWorker(worker, id);
     };
     if (!show(kOther)) {
         grade.expectNoDevice();
@@ -13521,7 +13521,7 @@ void runSharedGpuFaultChecks(const WallpaperManager::Config& base, const std::st
         }
     }
     g_closeFileGate.release();
-    check(drainWorker(worker), "S15.876: the faulted pass finishes once its teardown is let go");
+    check(drainWorker(worker, kFaulted), "S15.876: the faulted pass finishes once its teardown is let go");
     const std::optional<wallpaperx::MonitorStatus> other = monitorStatus(manager, kOther);
     check(g_submitDeviceLost.load() == 0 && other && !other->lastError.empty(),
           "S15.876: the injected device loss was spent and recorded on the other screen too (the premise)");
@@ -14274,10 +14274,12 @@ void runSceneBlameChecks(const WallpaperManager::Config& base, const std::string
 
     // GOAL: P4.203 -- a death in a scene's first build on a screen is the apply's: it leaves the apply-time
     //       crash record naming the scene and no playing record naming it.
-    // WHY-THIS-SHAPE: the fault is in the render thread's open of the item's package, which only the build
-    //       makes there; the request's own read of the item is on the child's main thread.
+    // WHY-THIS-SHAPE: the fault is in the build's open of the item's package, on whichever thread the build
+    //       gives it to; the request's own read of the item is on the child's main thread and is passed over.
     // CONTROL: backend/daemon/wallpaper_manager_scenes.cpp, control_batch.sh, --phase '^sceneBlame$', 2026-12-08
-    //       (T32e), NVIDIA, restored: findOrBuildSceneSessionLocked()'s `if (shownHere)` made `if (true)` -> this line.
+    //       (T32e), NVIDIA, restored: findOrBuildSceneSessionLocked()'s `if (shownHere)` made `if (true)` -> this line;
+    //       again 2026-12-13 (T43a, scene_build_shown), with the fault on the helper thread, as is
+    //       backend/daemon/pass_breaks.cpp's helper without its BlameScope (scene_helper_blame) -> this line.
     {
         const std::filesystem::path dir = library.scratch.path() / "build";
         writeConfig(dir / "config.json", {{kMonitorBlamed, "scene", blamed}});
@@ -14296,7 +14298,8 @@ void runSceneBlameChecks(const WallpaperManager::Config& base, const std::string
     //       times the idle release, so the open that meets it is the rebuild's. A session not given back by
     //       then is not rebuilt and the child reports that it never died: not verified, never a pass.
     // CONTROL: backend/daemon/wallpaper_manager_scenes.cpp, control_batch.sh, --phase '^sceneBlame$', 2026-12-08
-    //       (T32e), NVIDIA, restored: findOrBuildSceneSessionLocked()'s `if (shownHere)` made `if (false)` -> this line.
+    //       (T32e), NVIDIA, restored: findOrBuildSceneSessionLocked()'s `if (shownHere)` made `if (false)` -> this line;
+    //       again 2026-12-13 (T43a, scene_build_never).
     {
         const std::filesystem::path dir = library.scratch.path() / "rebuild";
         writeConfig(dir / "config.json", {{kMonitorBlamed, "scene", blamed}});

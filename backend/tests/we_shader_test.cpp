@@ -13,6 +13,7 @@
 #include "daemon/we_compat/shader_conversions.h"
 #include "daemon/we_compat/shader_translate.h"
 #include "support/forked_child.h"
+#include "tests/started_compiler.h"
 #include "tests/test_phase.h"
 #include "tests/test_report.h"
 
@@ -66,6 +67,7 @@ using wallpaperx::testing::check;
 using wallpaperx::testing::guardedPhase;
 using wallpaperx::testing::harnessFailure;
 using wallpaperx::testing::phaseSelected;
+using wallpaperx::testing::startedCompiler;
 
 namespace {
 
@@ -1788,7 +1790,7 @@ void conversionBounds()
     check(bounded, "refused for what would be written");
     if (!bounded) std::fprintf(stderr, "  %.300s\n", grown ? "converted" : grown.error().c_str());
     // As long as is read, through the compiler process: glslang must live to answer.
-    const auto compiler = ShaderCompiler::create(WALLPAPERX_SHADER_COMPILER_PATH, std::nullopt);
+    const auto compiler = startedCompiler(WALLPAPERX_SHADER_COMPILER_PATH, std::nullopt);
     if (!compiler) harnessFailure(compiler.error());
     const std::pair<const char*, std::string> longest[] = {
         {"remainders", "float a = v_T; a = a" + times(" % 2", 2000) + "; gl_FragColor = vec4(a);"},
@@ -2134,7 +2136,7 @@ std::optional<Obeying> obeying(const std::string& name)
     Obeying out{dir / "log", dir / "entries", {}};
     const fs::path told = script(dir, "told", logged(out.log, standIn(dir / "stand-in")));
     if (told.empty()) return std::nullopt;
-    auto made = ShaderCompiler::create(told, ShaderCache(out.entries));
+    auto made = startedCompiler(told, ShaderCache(out.entries));
     if (!made || starts(out.log).size() != 1) {
         harnessFailure("the stand-in could not be started" + (made ? std::string() : ": " + made.error()));
         return std::nullopt;
@@ -2189,7 +2191,7 @@ void compilesAndCaches()
     const fs::path copy = script(dir, "compiler", logged(log, kRealCompiler));
     if (copy.empty()) return;
     const fs::path folder = dir / "entries";
-    auto compiler = ShaderCompiler::create(copy, ShaderCache(folder));
+    auto compiler = startedCompiler(copy, ShaderCache(folder));
     check(compiler.has_value(), "a compiler is made from its executable");
     if (!compiler) return;
     const ProgramInput in = synthetic();
@@ -2257,8 +2259,8 @@ void startedOnce()
     const fs::path standInLog = dir / "stand-in-log";
     const fs::path told = script(dir, "told", logged(standInLog, program));
     if (counted.empty() || program.empty() || told.empty()) return;
-    const auto compiler = ShaderCompiler::create(counted, ShaderCache(dir / "entries"));
-    const auto obedient = ShaderCompiler::create(told, std::nullopt);
+    const auto compiler = startedCompiler(counted, ShaderCache(dir / "entries"));
+    const auto obedient = startedCompiler(told, std::nullopt);
     if (!compiler || !obedient) {
         harnessFailure("a stand-in could not be started: " + (compiler ? obedient.error() : compiler.error()));
         return;
@@ -2350,7 +2352,7 @@ void replacedLibrary()
     const fs::path told = script(dir, "told", logged(log, standIn(dir / "system")));
     if (told.empty()) return;
     const fs::path folder = dir / "entries";
-    const auto before = ShaderCompiler::create(told, ShaderCache(folder));
+    const auto before = startedCompiler(told, ShaderCache(folder));
     if (!before) {
         harnessFailure("the stand-in could not be started: " + before.error());
         return;
@@ -2370,7 +2372,7 @@ void replacedLibrary()
     const std::string anew = ordered(*before, "echo a");
     check(starts(log).size() == 2 && other.starts_with("b pid=") && anew.starts_with("a pid=") && anew != old,
           "once the compiler has started again, the old library's answers are not served");
-    const auto after = ShaderCompiler::create(told, ShaderCache(folder));
+    const auto after = startedCompiler(told, ShaderCache(folder));
     if (!after) {
         harnessFailure("the stand-in could not be started again: " + after.error());
         return;
@@ -2379,7 +2381,7 @@ void replacedLibrary()
           "a compiler made after the change is served the new library's answers alone");
 }
 
-// GOAL: a compiler process that dies before it says who it is is started once more, for create() and for
+// GOAL: a compiler process that dies before it says who it is is started once more, for start() and for
 //       a compile alike; one that can never start is given up after two, in bounded time, and the failure
 //       says how it ended: its exit status, a missing library, its signal, or no answer in time.
 // WHY-THIS-SHAPE: the scripts log each start, so a success is told to have taken two.
@@ -2397,8 +2399,8 @@ void failedStarts()
     const fs::path faulty = script(dir, "faulty", "echo $$ >> " + quoted(log) + "\ncase $(/usr/bin/wc -l < " + quoted(log) +
                                                       ") in 1|3) exit 9;; esac\nexec " + quoted(kRealCompiler) + "\n");
     if (faulty.empty()) return;
-    const auto compiler = ShaderCompiler::create(faulty, std::nullopt);
-    check(compiler && starts(log).size() == 2, "a compiler process that dies once before its identity is started again by create()");
+    const auto compiler = startedCompiler(faulty, std::nullopt);
+    check(compiler && starts(log).size() == 2, "a compiler process that dies once before its identity is started again by start()");
     if (compiler) {
         killServer(log);
         check(compiler->compile(synthetic()).has_value() && starts(log).size() == 4, "and by a compile that found its process dead");
@@ -2416,7 +2418,7 @@ void failedStarts()
         const fs::path program = script(dir, "never", "echo $$ >> " + quoted(never) + "\n" + end + "\n");
         if (program.empty()) return;
         const auto start = std::chrono::steady_clock::now();
-        const auto made = ShaderCompiler::create(program, std::nullopt);
+        const auto made = startedCompiler(program, std::nullopt);
         const auto took = std::chrono::steady_clock::now() - start;
         check(!made && contains(made.error(), "gives no identity") && contains(made.error(), reason),
               (std::string("a compiler that never starts is said to have ended by ") + what).c_str());
@@ -2424,7 +2426,7 @@ void failedStarts()
               (std::string("after two starts, in bounded time: ") + what).c_str());
         if (!made) std::fprintf(stderr, "  %s\n", made.error().c_str());
     }
-    const auto missing = ShaderCompiler::create(dir / "absent", std::nullopt);
+    const auto missing = startedCompiler(dir / "absent", std::nullopt);
     check(!missing && contains(missing.error(), "could not be started"), "a compiler that is not there is said not to start");
     if (!missing) std::fprintf(stderr, "  %s\n", missing.error().c_str());
 }
@@ -2435,8 +2437,9 @@ void failedStarts()
 //       kCompilerServerLimit. A lookup that waited for it would come back only after that, so finding it
 //       alive after the answer shows there was no wait, with no bound on how fast the answer came. The
 //       script logs after it has seen `slow`, so removing the file cannot change what a logged one became.
-// CONTROL: each alone: backend/daemon/we_compat/shader_compiler.cpp compile() calling start() before it
-//       looks in the cache -> "FAIL: a cached program does not wait for a compiler process to start";
+// CONTROL: each alone: backend/daemon/we_compat/shader_compiler.cpp compile() calling m_client->start()
+//       before it looks in the cache -> "FAIL: a cached program does not wait for a compiler process to
+//       start" (re-run as worded here, T43a, cache_waits);
 //       backend/daemon/we_compat/compiler_client.cpp started() giving up at the first failed start ->
 //       "FAIL: the program that needs the process is compiled once the slow one is replaced". Each
 //       restored (T42a).
@@ -2448,7 +2451,7 @@ void cachedWhileStarting()
     const fs::path program = script(dir, "compiler", "if [ -e " + quoted(slow) + " ]; then echo $$ >> " + quoted(log) +
                                                          "; exec /bin/sleep 60; fi\n" + logged(log, kRealCompiler));
     if (program.empty()) return;
-    const auto compiler = ShaderCompiler::create(program, ShaderCache(dir / "entries"));
+    const auto compiler = startedCompiler(program, ShaderCache(dir / "entries"));
     if (!compiler || !compiler->compile(synthetic())) {
         harnessFailure("the compiler could not be started, or does not compile");
         return;
@@ -2468,6 +2471,63 @@ void cachedWhileStarting()
         fs::remove(slow, ec);
     }
     check(compiled && starts(log).size() == 3, "the program that needs the process is compiled once the slow one is replaced");
+}
+
+// GOAL (P4.379): a start that its caller stops waiting for ends that wait at once and goes on by itself, and the
+//       next start() is answered by that same process; a ShaderCompiler given back while its process starts
+//       ends it without waiting out the start.
+// WHY-THIS-SHAPE: the process is held by a file, for as long as the test likes. Both waits would otherwise last
+//       kCompilerServerLimit, 5 s, so the bound of half that is far from either answer.
+// CONTROL: control_batch.sh, --phase startGivenUp, each restored green, in backend/daemon/we_compat/compiler_client.cpp:
+//       current() waiting whatever its token says (current_deaf) -> "FAIL: a start nobody waits for any more
+//       ends its caller's wait at once"; launch() not listening to its token (launch_deaf) -> "FAIL: a compiler
+//       given back while it starts ends at once".
+void startGivenUp()
+{
+    const fs::path dir = freshDir("givenup");
+    const fs::path log = dir / "log";
+    const fs::path slow = dir / "slow";
+    const fs::path program = script(dir, "compiler", "echo $$ >> " + quoted(log) + "\nwhile [ -e " + quoted(slow) +
+                                                         " ]; do /bin/sleep 0.01; done\nexec " + quoted(kRealCompiler) + "\n");
+    if (program.empty() || !writeFile(slow, "")) return;
+    auto compiler = ShaderCompiler::create(program, std::nullopt);
+    if (!compiler) {
+        harnessFailure("a ShaderCompiler could not be made: " + compiler.error());
+        return;
+    }
+    using Clock = std::chrono::steady_clock;
+    const auto giveUp = [&](ShaderCompiler& starting, std::size_t process) -> std::optional<Clock::duration> {
+        std::stop_source stop;
+        bool refused = false;
+        Clock::time_point asked, ended;
+        {
+            const std::jthread waiting([&] {
+                refused = !starting.start(stop.get_token()).has_value();
+                ended = Clock::now();
+            });
+            const bool begun = waitFor([&] { return starts(log).size() == process; }, std::chrono::seconds(3));
+            asked = Clock::now();
+            stop.request_stop();
+            if (!begun) harnessFailure("the held compiler process was not started");
+        }
+        return refused ? std::optional(ended - asked) : std::nullopt;
+    };
+    const auto took = giveUp(*compiler, 1);
+    check(took && *took < kCompilerServerLimit / 2 && !compiler->started(), "a start nobody waits for any more ends its caller's wait at once");
+    const bool alive = starts(log).size() == 1 && !ended(starts(log)[0]);
+    std::error_code ec;
+    fs::remove(slow, ec);
+    const bool joined = compiler->start().has_value() && compiler->started() && starts(log).size() == 1;
+    check(alive && joined, "the next start is answered by the process the one given up began");
+
+    if (!writeFile(slow, "")) return;
+    auto second = ShaderCompiler::create(program, std::nullopt);
+    if (!second || !giveUp(*second, 2)) return;
+    const int process = starts(log)[1];
+    const auto from = Clock::now();
+    second = std::unexpected(std::string());
+    check(Clock::now() - from < kCompilerServerLimit / 2 && ended(process), "a compiler given back while it starts ends at once");
+    fs::remove(slow, ec);
 }
 
 // GOAL: a compiler process that was killed is said to have been given up for what it did: no answer in
@@ -2499,15 +2559,15 @@ void whyKilled()
     for (const auto& [name, text, reason, what] : starts) {
         const fs::path program = script(dir, name, text);
         if (program.empty()) return;
-        const auto made = ShaderCompiler::create(program, std::nullopt);
+        const auto made = startedCompiler(program, std::nullopt);
         saysOnly(made ? "started" : made.error(), reason, what);
     }
 
     const fs::path dies = script(dir, "dies", kIdentity + "kill -KILL $$\n");
     const fs::path hangs = script(dir, "hangs", kIdentity + "exec /bin/sleep 60\n");
     if (dies.empty() || hangs.empty()) return;
-    const auto dying = ShaderCompiler::create(dies, std::nullopt);
-    const auto hanging = ShaderCompiler::create(hangs, std::nullopt);
+    const auto dying = startedCompiler(dies, std::nullopt);
+    const auto hanging = startedCompiler(hangs, std::nullopt);
     if (!dying || !hanging) {
         harnessFailure("a stand-in could not be started");
         return;
@@ -2521,7 +2581,7 @@ void whyKilled()
     for (const std::string& one : said) saysOnly(one, silent, "every program waiting on a silent compiler is told that it was silent");
 }
 
-// GOAL: create() takes an identity of exactly 32 bytes and refuses 0, 31 and 33, saying of the last two
+// GOAL: start() takes an identity of exactly 32 bytes and refuses 0, 31 and 33, saying of the last two
 //       that their form is wrong.
 // CONTROL: backend/daemon/we_compat/compiler_client.cpp launch(), each alone: 31 bytes accepted, 0
 //       accepted, the read cut at 32, 33 asked for -> the 31, 0, 33 and 32-byte lines. Each restored
@@ -2533,7 +2593,7 @@ void identifyLength()
         const std::string answer = n == 0 ? ":" : std::format("printf '%0{}d' 0 >&0", n);
         const fs::path silent = script(dir, std::format("id{}", n), answer + "\nexit 0\n");
         if (silent.empty()) return;
-        const auto made = ShaderCompiler::create(silent, std::nullopt);
+        const auto made = startedCompiler(silent, std::nullopt);
         if (n == 32) {
             check(made.has_value(), "a 32-byte identity is taken");
         } else {
@@ -2709,7 +2769,7 @@ void outOfMemory()
     for (int i = 1; i <= 20; ++i) shader += std::format("#define D{} (D{} + D{})\n", i, i - 1, i - 1);
     shader += "void main() { float x = 1.0; gl_FragColor = vec4(D20); }\n";
     if (kMemoryLimited) {
-        const auto compiler = ShaderCompiler::create(kRealCompiler, ShaderCache(dir / "entries"));
+        const auto compiler = startedCompiler(kRealCompiler, ShaderCache(dir / "entries"));
         if (!compiler) {
             harnessFailure("the compiler could not be started: " + compiler.error());
             return;
@@ -2724,7 +2784,7 @@ void outOfMemory()
     }
 
     const fs::path folder = dir / "own";
-    const auto own = ShaderCompiler::create(standIn(dir / "stand-in"), ShaderCache(folder));
+    const auto own = startedCompiler(standIn(dir / "stand-in"), ShaderCache(folder));
     if (!own) {
         harnessFailure("the stand-in could not be started: " + own.error());
         return;
@@ -2750,7 +2810,7 @@ void refusedEarly()
     const fs::path log = dir / "log";
     const fs::path counted = script(dir, "counted", "echo $$ >> " + quoted(log) + "\n" + kIdentity);
     if (counted.empty()) return;
-    const auto compiler = ShaderCompiler::create(counted, std::nullopt);
+    const auto compiler = startedCompiler(counted, std::nullopt);
     if (!compiler) {
         harnessFailure("the counting stand-in could not be identified: " + compiler.error());
         return;
@@ -2936,7 +2996,7 @@ void recovery()
     const fs::path told = script(killed, "told", "echo $$ >> " + quoted(killedLog) + "\nif [ -e " + quoted(killed / "again") + " ]; then exec " +
                                                      quoted(program) + " again; fi\necho > " + quoted(killed / "again") + "\nexec " + quoted(program) + "\n");
     if (program.empty() || told.empty()) return;
-    const auto stand = ShaderCompiler::create(told, std::nullopt);
+    const auto stand = startedCompiler(told, std::nullopt);
     if (!stand) {
         harnessFailure("the stand-in could not be started: " + stand.error());
         return;
@@ -2968,8 +3028,8 @@ void recovery()
                                                              kIdentity + "exec /bin/sleep 60\nfi\nexec " + quoted(kRealCompiler) + "\n");
     if (dying.empty() || hangsOnce.empty()) return;
     const fs::path folder = dir / "entries";
-    const auto twice = ShaderCompiler::create(dying, ShaderCache(folder));
-    const auto hanging = ShaderCompiler::create(hangsOnce, ShaderCache(folder));
+    const auto twice = startedCompiler(dying, ShaderCache(folder));
+    const auto hanging = startedCompiler(hangsOnce, ShaderCache(folder));
     if (!twice || !hanging) {
         harnessFailure("a stand-in could not be started");
         return;
@@ -3012,6 +3072,15 @@ void idleEnd()
     check(std::chrono::steady_clock::now() - start >= kCompilerIdleLimit, "not before it has been idle that long");
     check(ordered(*stand->compiler, "echo b").starts_with("b pid=") && starts(stand->log).size() == 2, "the next program starts another");
     const int second = stand->server();
+    // GOAL (P4.380): a compiler process is not idle while a program compiles, however long ago the last one ended.
+    // WHY-THIS-SHAPE: the program is begun two seconds after the last and takes nine, near the ten a program may
+    //       take, so the idle limit passes in its middle. Ended there, it would be answered by another process.
+    // CONTROL: control_batch.sh, --phase idleEnd, restored green: backend/daemon/we_compat/compiler_client.cpp
+    //       keep()'s idle test without `m_uses == 0` (idle_in_use) -> this line.
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+    const std::string slow = ordered(*stand->compiler, "wait 9000 c");
+    check(slow.starts_with("c pid=") && stand->server() == second && starts(stand->log).size() == 2,
+          "the compiler process is not ended as idle while a program compiles");
     stand->compiler.reset();
     check(gone(second), "the compiler process ends with the ShaderCompiler that started it");
 }
@@ -3036,7 +3105,7 @@ void daemonKilled()
         const pid_t daemon = ::fork();
         if (daemon == 0) {
             if (!wallpaperx::testing::armAgainstParentDeath(parent)) ::_exit(wallpaperx::testing::kChildArmFailedExit);
-            const auto compiler = ShaderCompiler::create(told, std::nullopt);
+            const auto compiler = startedCompiler(told, std::nullopt);
             if (compiler) ordered(*compiler, "spin");
             ::_exit(0);
         }
@@ -3110,7 +3179,7 @@ void inheritance()
             ::close(57);
         }
     } restore{&previous, &before};
-    const auto compiler = ShaderCompiler::create(inspector, std::nullopt);
+    const auto compiler = startedCompiler(inspector, std::nullopt);
     if (!compiler) {
         harnessFailure("the inspecting stand-in could not be identified: " + compiler.error());
         return;
@@ -3150,7 +3219,7 @@ void threads()
     const fs::path copy = compilerCopy(dir);
     if (copy.empty()) return;
     const fs::path folder = dir / "entries";
-    const auto compiler = ShaderCompiler::create(copy, ShaderCache(folder));
+    const auto compiler = startedCompiler(copy, ShaderCache(folder));
     if (!compiler) {
         harnessFailure("the compiler copy could not be identified: " + compiler.error());
         return;
@@ -3265,7 +3334,7 @@ void keysFollowInputs()
     const fs::path folder = dir / "entries";
     const fs::path copy = script(dir, "compiler", logged(log, kRealCompiler));
     if (copy.empty()) return;
-    const auto compiler = ShaderCompiler::create(copy, ShaderCache(folder));
+    const auto compiler = startedCompiler(copy, ShaderCache(folder));
     if (!compiler) {
         harnessFailure("the compiler could not be started: " + compiler.error());
         return;
@@ -3417,7 +3486,7 @@ void realItems()
                                                                 "Wallpaper Engine items and its assets");
         return;
     }
-    auto compiler = ShaderCompiler::create(WALLPAPERX_SHADER_COMPILER_PATH, ShaderCache(freshDir("real")));
+    auto compiler = startedCompiler(WALLPAPERX_SHADER_COMPILER_PATH, ShaderCache(freshDir("real")));
     if (!compiler) {
         harnessFailure(compiler.error());
         return;
@@ -3568,7 +3637,7 @@ int main(int argc, char** argv)
         {"failedStarts", failedStarts}, {"cachedWhileStarting", cachedWhileStarting},
         {"whyKilled", whyKilled}, {"identifyLength", identifyLength}, {"compilerLimits", compilerLimits}, {"outOfMemory", outOfMemory},
         {"refusedEarly", refusedEarly}, {"hostileEnds", hostileEnds}, {"hostileReach", hostileReach},
-        {"hostileNeighbours", hostileNeighbours}, {"recovery", recovery}, {"idleEnd", idleEnd},
+        {"hostileNeighbours", hostileNeighbours}, {"recovery", recovery}, {"idleEnd", idleEnd}, {"startGivenUp", startGivenUp},
         {"daemonKilled", daemonKilled}, {"inheritance", inheritance}, {"threads", threads},
         {"damagedEntries", damagedEntries}, {"keysFollowInputs", keysFollowInputs}, {"defaultCap", defaultCap},
         {"temporaries", temporaries},

@@ -48,6 +48,7 @@
 #include "vulkan/device.h"
 #include "vulkan/memory.h"
 
+#include "give_way.h"
 #include "wallpaper_position.h"
 
 #include <algorithm>
@@ -138,9 +139,10 @@ public:
     // it cannot draw at all -- no canvas size, or textures past the budget however far they are halved
     // with no effect left to drop -- and what the Device and memory throw. `settings` are the item's
     // settings at their current values, which bound values take; the scene starts at time 0. `scene`
-    // is not kept.
+    // is not kept. Reading and unpacking a texture and compiling a program run under `giveWay`'s await(),
+    // with a step() between any two pieces of the rest; what those throw passes through.
     SceneRenderer(Device& device, const Scene& scene, const SceneFiles& files, const ShaderCompiler& compiler,
-                  std::span<const Setting> settings, std::optional<FirstTarget> first = std::nullopt);
+                  std::span<const Setting> settings, std::optional<FirstTarget> first = std::nullopt, GiveWay& giveWay = GiveWay::inPlace());
     ~SceneRenderer() override;
 
     SceneRenderer(const SceneRenderer&) = delete;

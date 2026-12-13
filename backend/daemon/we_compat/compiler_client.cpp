@@ -11,6 +11,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -41,6 +42,28 @@ int remainingMs(Clock::time_point deadline)
     const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
     return int(std::max<long long>(left, 0));
 }
+
+// What a call answers once its token stopped it. Nobody reads it.
+constexpr const char* kGivenUp = "The shader compiler was not waited for.";
+
+// For poll() beside what is waited for: readable once `stop` asks. Where no descriptor is left, or `stop`
+// can never ask, it is -1, which poll() passes over.
+class StopEvent {
+public:
+    explicit StopEvent(const std::stop_token& stop)
+        : m_event(stop.stop_possible() ? ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) : -1), m_onStop(stop, Write{m_event.get()})
+    {
+    }
+    int get() const { return m_event.get(); }
+
+private:
+    struct Write {
+        int event;
+        void operator()() const { (void)::eventfd_write(event, 1); }
+    };
+    UniqueFd m_event;
+    std::stop_callback<Write> m_onStop;
+};
 
 // Both ends close on exec; false with errno set.
 bool socketPair(int type, UniqueFd& ours, UniqueFd& theirs)
@@ -109,8 +132,9 @@ std::string endedHow(int status)
 
 // One request through the server at `control`. GaveUp when it is the server that failed, which says
 // nothing of the request.
-std::variant<std::expected<std::string, std::string>, GaveUp> ask(int control, std::string_view request)
+std::variant<std::expected<std::string, std::string>, GaveUp> ask(int control, std::string_view request, const std::stop_token& stopped)
 {
+    const StopEvent given(stopped);
     UniqueFd work, theirWork, report, theirReport;
     if (!socketPair(SOCK_STREAM, work, theirWork) || !socketPair(SOCK_SEQPACKET, report, theirReport)) return broken("no socket pair", errno);
     if (const int error = handOver(control, theirWork.get(), theirReport.get())) {
@@ -155,10 +179,13 @@ std::variant<std::expected<std::string, std::string>, GaveUp> ask(int control, s
 
     for (;;) {
         const bool talking = talk != Talk::Over && phase != Phase::Stopping;
-        pollfd events[] = {{report.get(), POLLIN, 0}, {talking ? work.get() : -1, short(talk == Talk::Reading ? POLLOUT : POLLIN), 0}};
-        const int ready = ::poll(events, 2, remainingMs(deadline));
+        pollfd events[] = {{report.get(), POLLIN, 0}, {talking ? work.get() : -1, short(talk == Talk::Reading ? POLLOUT : POLLIN), 0},
+                           {given.get(), POLLIN, 0}};
+        const int ready = ::poll(events, 3, remainingMs(deadline));
         if (ready < 0 && errno == EINTR) continue;
         if (ready < 0) return broken("poll failed", errno);
+        // The server kills the child as `report` closes.
+        if (events[2].revents != 0) return std::unexpected(std::string(kGivenUp));
         if (ready == 0) {
             if (phase != Phase::Running) return GaveUp::Silent;
             stop(std::format("The shader compiler took longer than {} seconds.",
@@ -219,11 +246,12 @@ struct CompilerClient::Server {
     }
     // Ends it, if it still runs, and gives why it ended in words that follow "it ". Any thread holding it
     // may ask: it stays this process's child, so its pid names no other, until the destructor reaps it.
-    // The first to ask settles it for all, as the others see only what its SIGKILL did.
-    std::string end(GaveUp why)
+    // The first to ask settles it for all, as the others see only what its SIGKILL did. `stop` ends the
+    // wait for a server on its way out, which is then killed as one that is not.
+    std::string end(GaveUp why, const std::stop_token& stop)
     {
         const std::lock_guard<std::mutex> lock(m_endMutex);
-        if (m_end.empty()) m_end = endNow(why);
+        if (m_end.empty()) m_end = endNow(why, stop);
         return m_end;
     }
 
@@ -235,14 +263,15 @@ struct CompilerClient::Server {
     Sha256Digest identity{};
 
 private:
-    std::string endNow(GaveUp why) const
+    std::string endNow(GaveUp why, const std::stop_token& stop) const
     {
         // One whose socket closed is mostly still on its way out, and how it ends is the reason.
         if (why == GaveUp::Closed) {
             const UniqueFd process(int(::syscall(SYS_pidfd_open, pid, 0)));
             const Clock::time_point deadline = Clock::now() + kCompilerServerLimit;
-            pollfd event{process.get(), POLLIN, 0};
-            while (process && ::poll(&event, 1, remainingMs(deadline)) < 0 && errno == EINTR) {
+            const StopEvent given(stop);
+            pollfd events[] = {{process.get(), POLLIN, 0}, {given.get(), POLLIN, 0}};
+            while (process && ::poll(events, 2, remainingMs(deadline)) < 0 && errno == EINTR) {
             }
         }
         // Read before our own SIGKILL, so that a signal seen here is another's.
@@ -303,28 +332,28 @@ Sha256Digest CompilerClient::identity() const
     return m_identity;
 }
 
-std::expected<void, std::string> CompilerClient::start()
+std::expected<void, std::string> CompilerClient::start(std::stop_token stop)
 {
     // Here and in run(): outlives every reference to a server, so that an idle one is held by m_server alone.
     const Use use(*this);
     int failedStarts = 0;
-    if (const auto server = started(failedStarts); !server) return std::unexpected(server.error());
+    if (const auto server = started(failedStarts, stop); !server) return std::unexpected(server.error());
     return {};
 }
 
-std::expected<CompilerClient::Answer, std::string> CompilerClient::run(std::string_view request)
+std::expected<CompilerClient::Answer, std::string> CompilerClient::run(std::string_view request, std::stop_token stop)
 {
     const Use use(*this);
     std::string how;
     // Counted apart from the answers, so that a server found dead leaves its replacement both its starts.
     int failedStarts = 0;
     for (int failedAnswers = 0; failedAnswers < 2; ++failedAnswers) {
-        const auto server = started(failedStarts);
+        const auto server = started(failedStarts, stop);
         if (!server) return std::unexpected(server.error());
-        auto reply = ask((*server)->control.get(), request);
+        auto reply = ask((*server)->control.get(), request, stop);
         if (const auto* failed = std::get_if<GaveUp>(&reply)) {
             // Which frees every other program waiting on it to do the same.
-            how = (*server)->end(*failed);
+            how = (*server)->end(*failed, stop);
             drop(*server);
             continue;
         }
@@ -335,10 +364,12 @@ std::expected<CompilerClient::Answer, std::string> CompilerClient::run(std::stri
     return std::unexpected(std::format("The shader compiler {} failed twice, whatever the shader: it {}.", m_compiler.string(), how));
 }
 
-std::expected<std::shared_ptr<CompilerClient::Server>, std::string> CompilerClient::started(int& failedStarts)
+std::expected<std::shared_ptr<CompilerClient::Server>, std::string> CompilerClient::started(int& failedStarts,
+                                                                                            const std::stop_token& stop)
 {
     for (;;) {
-        std::shared_ptr<Server> server = current();
+        std::shared_ptr<Server> server = current(stop);
+        if (!server) return std::unexpected(std::string(kGivenUp));
         if (*server->started) return server;
         drop(server);
         if (++failedStarts == 2) {
@@ -353,7 +384,7 @@ void CompilerClient::drop(const std::shared_ptr<Server>& server)
     if (m_server == server) m_server.reset();
 }
 
-std::shared_ptr<CompilerClient::Server> CompilerClient::current()
+std::shared_ptr<CompilerClient::Server> CompilerClient::current(const std::stop_token& stop)
 {
     std::unique_lock<std::mutex> lock(m_mutex);
     if (!m_server) {
@@ -361,11 +392,10 @@ std::shared_ptr<CompilerClient::Server> CompilerClient::current()
         m_changed.notify_all();
     }
     const std::shared_ptr<Server> server = m_server;
-    m_changed.wait(lock, [&] { return server->started.has_value(); });
-    return server;
+    return m_changed.wait(lock, stop, [&] { return server->started.has_value(); }) ? server : nullptr;
 }
 
-std::expected<void, std::string> CompilerClient::launch(Server& server) const
+std::expected<void, std::string> CompilerClient::launch(Server& server, const std::stop_token& stop) const
 {
     const auto broken = [](std::string_view what, int error) {
         return std::unexpected(std::format("could not be started: {} ({})", what, manifest::systemError(error)));
@@ -412,16 +442,18 @@ std::expected<void, std::string> CompilerClient::launch(Server& server) const
     theirs.reset();
 
     const Clock::time_point deadline = Clock::now() + kCompilerServerLimit;
-    pollfd event{server.control.get(), POLLIN, 0};
+    const StopEvent given(stop);
+    pollfd events[] = {{server.control.get(), POLLIN, 0}, {given.get(), POLLIN, 0}};
     int ready;
-    while ((ready = ::poll(&event, 1, remainingMs(deadline))) < 0 && errno == EINTR) {
+    while ((ready = ::poll(events, 2, remainingMs(deadline))) < 0 && errno == EINTR) {
     }
     if (ready < 0) return broken("poll failed", errno);
+    if (events[1].revents != 0) return std::unexpected(std::string(kGivenUp));
     // One byte more than an identity, so that a longer message is not taken for one.
     char identity[sizeof(Sha256Digest) + 1];
     const ssize_t n = ready > 0 ? ::recv(server.control.get(), identity, sizeof identity, MSG_DONTWAIT) : -1;
     if (n != ssize_t(sizeof(Sha256Digest))) {
-        return std::unexpected("gives no identity: it " + server.end(ready == 0 ? GaveUp::Silent : n > 0 ? GaveUp::Wrong : GaveUp::Closed));
+        return std::unexpected("gives no identity: it " + server.end(ready == 0 ? GaveUp::Silent : n > 0 ? GaveUp::Wrong : GaveUp::Closed, stop));
     }
     std::memcpy(server.identity.data(), identity, sizeof(Sha256Digest));
     return {};
@@ -439,7 +471,7 @@ void CompilerClient::keep(std::stop_token stop)
             lock.unlock();
             std::expected<void, std::string> started;
             try {
-                started = launch(server);
+                started = launch(server, stop);
             } catch (const std::bad_alloc&) {
                 // Short enough to need no memory of its own.
                 started = std::unexpected("had no memory");

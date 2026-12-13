@@ -51,6 +51,7 @@
 #include <unistd.h>
 
 using wallpaperx::ApplyingRecord;
+using wallpaperx::BlameScope;
 using wallpaperx::CrashRecord;
 using wallpaperx::crashRecordPath;
 using wallpaperx::describeCrash;
@@ -1705,6 +1706,58 @@ void runResumeRecordSymlink() {
           "resume record: a symlink in place of the record is not followed");
 }
 
+// GOAL (P4.378): the record can be read by the next start exactly while some thread works on what it names:
+//       not while its maker does other work in a break, unless a helper still works for it then, and not once
+//       that helper ends in the middle of the break; again when the maker comes back to it; and gone for good
+//       once the maker withdraws it, which a thread not applying cannot do.
+// WHY-THIS-SHAPE: read through readCrashRecord(), as a start would, at each change, each of them set by this
+//       test: a daemon killed at one of them cannot be aimed, and an abort would run the handler, which looks at
+//       the thread and not at the file.
+// CONTROL: control_batch.sh, --phase breaks, each restored green, in backend/daemon/crash_record.cpp:
+//       setApplying() never writing kIdleStart (never_idle) -> "FAIL: a record is not read while its maker does
+//       other work"; writing it whenever one thread lays the blame down (idle_at_once) -> "FAIL: a record is
+//       read while a helper works for its maker's break"; withdraw() without its test of the thread
+//       (withdraw_any) -> "FAIL: a thread not applying withdraws nothing"; withdraw() doing nothing
+//       (withdraw_none) -> "FAIL: a withdrawn record is gone while its maker still unwinds".
+void runBreakChecks() {
+    ScratchDir scratch("crashbreaks");
+    if (!scratch.ok()) {
+        notVerified("P4.378 (the record in a build's breaks)", "no scratch state directory could be created");
+        return;
+    }
+    const std::filesystem::path dir = scratch.path();
+    const auto readable = [&dir] { return readCrashRecord(dir, kMonitorId).has_value(); };
+    const ApplyingRecord record(dir, kMonitorId, kType, kPath);
+    check(readable(), "a record is read while its maker works on what it names");
+    const BlameScope::Names names = BlameScope::current();
+    {
+        const BlameScope other({});
+        check(!readable(), "a record is not read while its maker does other work");
+    }
+    check(readable(), "a record is read again once its maker is back at it");
+    std::promise<void> working, finish;
+    std::future<void> told = finish.get_future();
+    std::jthread helper([&] {
+        const BlameScope same(names);
+        working.set_value();
+        told.wait();
+    });
+    working.get_future().wait();
+    {
+        const BlameScope other({});
+        check(readable(), "a record is read while a helper works for its maker's break");
+        ApplyingRecord::withdraw();
+        check(readable(), "a thread not applying withdraws nothing");
+        finish.set_value();
+        helper.join();
+        check(!readable(), "a record is not read once the helper has ended in the middle of the break");
+    }
+    check(readable(), "a record is read again after a break its helper ended in");
+    ApplyingRecord::withdraw();
+    std::error_code ec;
+    check(!std::filesystem::exists(crashRecordPath(dir, kMonitorId), ec), "a withdrawn record is gone while its maker still unwinds");
+}
+
 int main() {
     wallpaperx::testing::g_testName = "crash_record_test";
 
@@ -1728,6 +1781,7 @@ int main() {
         if (phaseSelected("report")) runReportChecks();
         if (phaseSelected("killed")) runKilledChecks();
         if (phaseSelected("cleanExit")) runCleanExitChecks();
+        if (phaseSelected("breaks")) runBreakChecks();
         if (phaseSelected("chaining")) runChainingChecks();
         if (phaseSelected("onDisk")) runOnDiskChecks();
         if (phaseSelected("playingBlame")) runPlayingBlameChecks();

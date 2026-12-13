@@ -32,14 +32,15 @@ class CompilerClient {
 public:
     // Starts nothing yet. Throws std::system_error when its thread cannot be made.
     explicit CompilerClient(std::filesystem::path compiler);
-    // Ends the server, and whatever it was compiling.
+    // Ends the server, one still starting too, and whatever it was compiling.
     ~CompilerClient();
     CompilerClient(const CompilerClient&) = delete;
     CompilerClient& operator=(const CompilerClient&) = delete;
 
     // Starts the server, unless one runs, and learns its identity. An error, a sentence, means that
-    // two in a row failed, each within kCompilerServerLimit.
-    std::expected<void, std::string> start();
+    // two in a row failed, each within kCompilerServerLimit, or that `stop` ended the wait; the server
+    // then goes on starting.
+    std::expected<void, std::string> start(std::stop_token stop = {});
     // Of the server last started: the code and the libraries whose answers these are. All zero before
     // start(). Never waits for a server to start.
     Sha256Digest identity() const;
@@ -51,8 +52,9 @@ public:
     };
     // One request through a child of its own. A failure, a sentence, is never a word about the shader
     // itself: the child crashed, ran past a limit or could not be started, or two servers failed at
-    // their start, or two later. Safe to call from several threads at once, each with its own child.
-    std::expected<Answer, std::string> run(std::string_view request);
+    // their start, or two later; or `stop` ended it, and the child with it. Safe to call from several
+    // threads at once, each with its own child.
+    std::expected<Answer, std::string> run(std::string_view request, std::stop_token stop = {});
 
 private:
     struct Server;
@@ -60,14 +62,14 @@ private:
 
     // current(), or another if it failed to start. `failedStarts` counts those over one call's servers; an
     // error, a sentence, at the second.
-    std::expected<std::shared_ptr<Server>, std::string> started(int& failedStarts);
+    std::expected<std::shared_ptr<Server>, std::string> started(int& failedStarts, const std::stop_token& stop);
     // No new program goes to `server`.
     void drop(const std::shared_ptr<Server>& server);
     // The server new programs go to, a new one if there is none, once it has started or failed to:
-    // everyone who asks meanwhile shares the one start.
-    std::shared_ptr<Server> current();
-    // Makes the process of a new server. An error follows "it ".
-    std::expected<void, std::string> launch(Server& server) const;
+    // everyone who asks meanwhile shares the one start. Null once `stop` ended the wait for that.
+    std::shared_ptr<Server> current(const std::stop_token& stop);
+    // Makes the process of a new server. An error follows "it ", unless `stop` ended the wait.
+    std::expected<void, std::string> launch(Server& server, const std::stop_token& stop) const;
     // Starts and ends every server, on the one thread that lasts as long as this object: the kernel kills
     // a server with the thread that started it (PR_SET_PDEATHSIG).
     void keep(std::stop_token stop);

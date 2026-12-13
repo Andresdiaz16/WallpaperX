@@ -151,7 +151,7 @@ void withCallback(const std::string& blue, const std::string& red) {
     //       (renderer/vulkan/device.cpp) made to call its handler for every result -> "the
     //       device-lost callback is not called for a healthy device" red, with the two lines of
     //       the exactly-once check below.
-    worker.postTask(healthy.task());
+    worker.postTask(healthy.task(), 0);
     const std::optional<TaskState> healthyState = healthy.await();
     check(healthyState == TaskState::Run, "a task after a frame on a healthy device runs");
     check(calls.load() == 0, "the device-lost callback is not called for a healthy device");
@@ -185,7 +185,7 @@ void withCallback(const std::string& blue, const std::string& red) {
     bool refusedInline = false;
     for (const auto until = std::chrono::steady_clock::now() + kWait; std::chrono::steady_clock::now() < until;) {
         Answer& probe = *probes.emplace_back(std::make_unique<Answer>());
-        worker.postTask(probe.task());
+        worker.postTask(probe.task(), 1);
         if (probe.answered.load() && probe.thread == std::this_thread::get_id()) {
             refusedInline = probe.await() == TaskState::ShuttingDown;
             break;
@@ -198,7 +198,7 @@ void withCallback(const std::string& blue, const std::string& red) {
     manager.requestWallpaper("static", blue, 2);
     worker.post(2);
     worker.wake();
-    worker.postTask(later.task());
+    worker.postTask(later.task(), 2);
     const std::optional<TaskState> laterState = later.await();
     check(laterState == TaskState::ShuttingDown, "a task posted after a later render request is refused too");
     if (laterState != TaskState::ShuttingDown) std::fprintf(stderr, "  answered %s\n", nameOf(laterState));
@@ -263,7 +263,7 @@ void withoutCallback(const std::string& blue, const std::string& red) {
     const int before = g_submits.load();
     manager.requestWallpaper("static", red, 1);
     worker.post(1);
-    worker.postTask(first.task());
+    worker.postTask(first.task(), 1);
     const std::optional<TaskState> firstState = first.await();
     check(firstState == TaskState::Run, "without a callback, a task after the loss still runs");
     if (firstState != TaskState::Run) std::fprintf(stderr, "  answered %s\n", nameOf(firstState));
@@ -271,7 +271,7 @@ void withoutCallback(const std::string& blue, const std::string& red) {
 
     manager.requestWallpaper("static", blue, 2);
     worker.post(2);
-    worker.postTask(second.task());
+    worker.postTask(second.task(), 2);
     check(second.await() == TaskState::Run, "without a callback, the worker is still serving after two lost renders");
     worker.stop();
 }

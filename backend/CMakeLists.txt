@@ -132,6 +132,7 @@ add_library(wallpaperx-daemon-lib STATIC
     daemon/log_pump.cpp
     daemon/processor_check.cpp
     daemon/record_file.cpp
+    daemon/pass_breaks.cpp
     daemon/render_worker.cpp
     daemon/resume_record.cpp
     daemon/scan_record.cpp
@@ -2054,6 +2055,30 @@ if(WALLPAPERX_DBUS_RUN_SESSION)
             LABELS "lavapipe"
             SKIP_RETURN_CODE 77)
     endif()
+    # What happens around a wallpaper while it loads: the spawned daemon, its loads held where the test
+    # says by a library preloaded into it, which does nothing without the test's folder of orders.
+    add_library(wallpaperx-test-load-stage-shim SHARED tests/load_stage_shim.cpp)
+    target_link_libraries(wallpaperx-test-load-stage-shim PRIVATE ${CMAKE_DL_LIBS} Vulkan::Headers)
+    target_include_directories(wallpaperx-test-load-stage-shim PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../renderer/tests)
+    add_executable(wallpaperx-load-gives-way-test tests/load_gives_way_test.cpp)
+    target_link_libraries(wallpaperx-load-gives-way-test PRIVATE wallpaperx-daemon-lib)
+    target_include_directories(wallpaperx-load-gives-way-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../renderer/tests)
+    target_compile_definitions(wallpaperx-load-gives-way-test PRIVATE
+        WALLPAPERX_DAEMON_BINARY="$<TARGET_FILE:wallpaperx-daemon>"
+        WALLPAPERX_SHADER_COMPILER_PATH="$<TARGET_FILE:wallpaperx-shader-compiler>"
+        WALLPAPERX_LOAD_STAGE_SHIM="$<TARGET_FILE:wallpaperx-test-load-stage-shim>"
+        WALLPAPERX_VIDEO_ASSET_DIR="${WALLPAPERX_BACKEND_VIDEO_ASSET_DIR}")
+    add_dependencies(wallpaperx-load-gives-way-test wallpaperx-daemon wallpaperx-shader-compiler wallpaperx-test-load-stage-shim)
+    if(WALLPAPERX_FFMPEG_EXECUTABLE)
+        add_dependencies(wallpaperx-load-gives-way-test wallpaperx-backend-video-fixtures)
+    endif()
+    set_target_properties(wallpaperx-load-gives-way-test wallpaperx-test-load-stage-shim
+        PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+    if(WALLPAPERX_HAVE_FRAME_IMPORT)
+        target_link_libraries(wallpaperx-load-gives-way-test PRIVATE wallpaperx-frame-import)
+        target_compile_definitions(wallpaperx-load-gives-way-test PRIVATE WALLPAPERX_HAVE_FRAME_IMPORT=1)
+    endif()
+
     wallpaperx_add_test(NAME scene_wallpaper_real_items COMMAND $<TARGET_FILE:wallpaperx-scene-wallpaper-test> real-items)
     set_tests_properties(scene_wallpaper_real_items PROPERTIES SKIP_RETURN_CODE 77
                          ENVIRONMENT "WALLPAPERX_TEST_STEAMAPPS=${WALLPAPERX_TEST_STEAMAPPS}")
@@ -2185,6 +2210,15 @@ if(WALLPAPERX_DBUS_RUN_SESSION)
             ENVIRONMENT "VK_ICD_FILENAMES=${WALLPAPERX_LAVAPIPE_ICD}" "WALLPAPERX_FORCE_TIER="
             LABELS "lavapipe"
             SERIAL ${_wx_video_serial})
+    endif()
+
+    wallpaperx_add_phase_tests(BASE load_gives_way TARGET wallpaperx-load-gives-way-test
+        SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/tests/load_gives_way_test.cpp)
+    if(WALLPAPERX_LAVAPIPE_ICD)
+        wallpaperx_add_phase_tests(BASE load_gives_way_lavapipe TARGET wallpaperx-load-gives-way-test
+            SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/tests/load_gives_way_test.cpp
+            ENVIRONMENT "VK_ICD_FILENAMES=${WALLPAPERX_LAVAPIPE_ICD}"
+            LABELS "lavapipe")
     endif()
 
     # A video's sound. SKIP_RETURN_CODE for a host with no ffmpeg command line, no pipewire binary

@@ -160,8 +160,10 @@ void commitToExit() noexcept {
     std::_Exit(failureStatus());
 }
 
-// Lets a second SIGINT/SIGTERM end a stop that is stuck.
+// Lets a second SIGINT/SIGTERM end a stop that is stuck. Ahead of the limit, so it says nothing about a
+// wallpaper still loading. Before the flush, which the teardown alarm may cut short.
 void forceExitOnSecondSignal(int) {
+    wallpaperx::stopBlamingWallpapers();
     exitCutShort("wallpaperx-daemon: asked again, exiting now\n");
 }
 
@@ -484,10 +486,15 @@ int serve(int argc, char** argv) {
                                            [&teardown] { return teardown.finished; })) {
                     return;
                 }
+                // The limit has passed, and refuses a wallpaper still loading: a second ask during the
+                // flush below must not undo that.
+                if (outside) pthread_sigmask(SIG_BLOCK, &shutdownSignals, nullptr);
                 // Not stdio, whose locks the thread this is escaping from may hold.
                 exitCutShort("wallpaperx-daemon: shutdown blocked, exiting now\n");
             } catch (...) {
-                // The deadline went with the stack it was on, so nothing bounds this stop now.
+                // The deadline went with the stack it was on, so nothing bounds this stop now. Nor has it
+                // passed, so no wallpaper is to blame.
+                wallpaperx::stopBlamingWallpapers();
                 exitCutShort("wallpaperx-daemon: shutdown watch failed, exiting now\n");
             }
         }), teardown, teardownArmed, shutdownSignals};

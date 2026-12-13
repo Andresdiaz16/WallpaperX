@@ -17,6 +17,7 @@
 #include <csignal>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <string_view>
 #include <system_error>
 
@@ -51,7 +52,6 @@ constexpr uint64_t kHeld = 1;
 std::atomic<uint64_t> g_slot{kFree};
 uint64_t g_lastGeneration = kHeld;  // holder-only; ordered between holders by the claim
 std::atomic<int> g_fd{-1};
-std::atomic<pid_t> g_tid{0};
 char g_path[PATH_MAX] = {};
 
 // The playing record's descriptor, -1 while none is open; claimed by compare-exchange.
@@ -63,6 +63,17 @@ std::atomic<int> g_playingFd{-1};
 // thread sees a live string. Constant-initialized and initial-exec: the handler's read then runs
 // no TLS initializer and no __tls_get_addr, neither of which is async-signal-safe.
 [[gnu::tls_model("initial-exec")]] constinit thread_local std::atomic<const std::string*> t_blame{nullptr};
+
+// Whether this thread works on what the live ApplyingRecord names. In the same way, and only ever true
+// while that record lives.
+[[gnu::tls_model("initial-exec")]] constinit thread_local std::atomic<bool> t_applying{false};
+
+// How many threads have it set. While none does, the record on disk starts with kIdleStart, which is no
+// JSON, so that no start can read it.
+std::mutex g_applyingMutex;
+int g_applyingThreads = 0;
+constexpr char kRecordStart = '{';
+constexpr char kIdleStart = '-';
 
 // Set by stopBlamingWallpapers(). Sequentially consistent against g_slot's publish, so a record
 // being constructed as it is set is seen by one side or the other and removed.
@@ -115,6 +126,25 @@ void unlinkPublished(uint64_t generation) {
     if (g_slot.compare_exchange_strong(still, generation, std::memory_order_acq_rel)) ::unlink(path);
 }
 
+// Sets t_applying, and with it whether the live record can be read. One byte of an open file rather than
+// its name or its presence, as a build passes here twice at every break. Never from the handler.
+void setApplying(bool applying) noexcept {
+    if (t_applying.load(std::memory_order_relaxed) == applying) return;
+    const auto startWith = [](char start) {
+        const ssize_t ignored = ::pwrite(g_fd.load(std::memory_order_relaxed), &start, 1, 0);
+        (void)ignored;
+    };
+    std::lock_guard<std::mutex> lock(g_applyingMutex);
+    // Readable whenever t_applying is set, for a handler that interrupts this thread here.
+    if (applying) {
+        if (g_applyingThreads++ == 0) startWith(kRecordStart);
+        t_applying.store(true, std::memory_order_relaxed);
+    } else {
+        t_applying.store(false, std::memory_order_relaxed);
+        if (--g_applyingThreads == 0) startWith(kIdleStart);
+    }
+}
+
 // Everything here is async-signal-safe: the records were formatted in advance, so this only
 // writes to open descriptors, or unlinks a path already spelled out.
 void onFatalSignal(int sig, siginfo_t* info, void* context) {
@@ -128,8 +158,8 @@ void onFatalSignal(int sig, siginfo_t* info, void* context) {
     }
 
     const uint64_t generation = g_slot.load(std::memory_order_acquire);
-    if (!blameless && generation != kFree && generation != kHeld && ::gettid() == g_tid.load(std::memory_order_relaxed)) {
-        // The record is this thread's, and this thread is here, so nothing withdraws it.
+    if (!blameless && generation != kFree && generation != kHeld && t_applying.load(std::memory_order_relaxed)) {
+        // The record outlives this thread's work on it, so its descriptor is open.
         writeSignalLine(g_fd.load(std::memory_order_relaxed), sig);
     } else {
         // This thread's death says nothing about the wallpaper, nor about any the other threads
@@ -445,9 +475,9 @@ ApplyingRecord::ApplyingRecord(const std::filesystem::path& stateDir, int monito
     m_file = file.native();
     m_fd = fd;
     std::memcpy(g_path, m_file.c_str(), m_file.size() + 1);
-    g_tid.store(::gettid(), std::memory_order_relaxed);
     g_fd.store(fd, std::memory_order_relaxed);
     g_slot.store(++g_lastGeneration);
+    setApplying(true);
     // Set since the check above: stopBlamingWallpapers() may have looked before this record was
     // published, and nothing may stay on disk once it has run.
     if (g_blameless.load()) ::unlink(m_file.c_str());
@@ -458,10 +488,30 @@ ApplyingRecord::~ApplyingRecord() {
     // Withdrawn before the close, so a handler interrupting this thread finds a live record
     // or none; freed only after the unlink, so the next record -- possibly the same monitor's,
     // at the same path -- cannot be created and then removed by this one's unlink.
+    setApplying(false);
     g_slot.store(kHeld, std::memory_order_release);
     ::close(m_fd);
     ::unlink(m_file.c_str());
     g_slot.store(kFree, std::memory_order_release);
+}
+
+void ApplyingRecord::withdraw() noexcept {
+    // Not closed: a handler on another thread may be writing into it.
+    if (t_applying.load(std::memory_order_relaxed)) unlinkPublished(g_slot.load());
+}
+
+BlameScope::Names BlameScope::current() noexcept {
+    return {t_applying.load(std::memory_order_relaxed), t_blame.load(std::memory_order_relaxed)};
+}
+
+BlameScope::BlameScope(Names names) noexcept : m_previous(current()) {
+    setApplying(names.applying);
+    t_blame.store(names.playing, std::memory_order_release);
+}
+
+BlameScope::~BlameScope() {
+    setApplying(m_previous.applying);
+    t_blame.store(m_previous.playing, std::memory_order_release);
 }
 
 void stopBlamingWallpapers() noexcept {

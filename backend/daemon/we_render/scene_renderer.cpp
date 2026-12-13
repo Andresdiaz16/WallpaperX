@@ -12,6 +12,7 @@
 #include "vulkan/image_barrier.h"
 #include "vulkan/offscreen.h"
 #include "vulkan/shader_module.h"
+#include "vulkan/staging_guard.h"
 
 #include <algorithm>
 #include <cmath>
@@ -571,15 +572,6 @@ bool holds(const Conditions& conditions, const std::map<std::string, std::int64_
     });
 }
 
-struct BufferGuard {
-    Device& device;
-    AllocatedBuffer& buffer;
-    ~BufferGuard()
-    {
-        if (device.safeToFree("a scene texture's staging buffer", device.lastSubmission())) device.memory().destroyBuffer(buffer);
-    }
-};
-
 } // namespace
 
 struct SceneRenderer::Uploaded {
@@ -969,8 +961,8 @@ struct SceneRenderer::Retired {
 class SceneRenderer::Builder {
 public:
     Builder(SceneRenderer& r, const Scene& scene, const SceneFiles& files, const ShaderCompiler& compiler,
-            const std::optional<FirstTarget>& first)
-        : r(r), m_scene(scene), m_files(files), m_compiler(compiler), m_first(first)
+            const std::optional<FirstTarget>& first, GiveWay& giveWay)
+        : r(r), m_scene(scene), m_files(files), m_compiler(compiler), m_first(first), m_giveWay(giveWay)
     {
         VkPhysicalDeviceProperties properties{};
         vkGetPhysicalDeviceProperties(r.m_device.physicalDevice(), &properties);
@@ -988,13 +980,16 @@ public:
             } else {
                 layer(object);
             }
+            m_giveWay.step();
         }
         glow();
+        m_giveWay.step();
         const BudgetPlan plan = budget();
         flatten();
         upload(plan);
         r.m_canvasRoom = kSceneTextureBudgetBytes - std::min(r.m_textureMemory.held, kSceneTextureBudgetBytes);
         createCanvases();
+        m_giveWay.step();
         geometry();
         report();
         r.m_posed = false;
@@ -1201,14 +1196,16 @@ private:
         const auto file = textureFile(name);
         if (!file) return std::nullopt;
         Parsed parsed;
-        auto bytes = m_files.read(*file, kMaxTextureFileBytes);
-        if (!bytes) {
-            parsed.error = bytes.error().reason;
-        } else if (auto texture = TextureFile::parse(std::move(bytes->bytes)); !texture) {
-            parsed.error = std::format("{} is not a texture it can read: {}", shown(*file), texture.error());
-        } else {
-            parsed.file = std::move(*texture);
-        }
+        m_giveWay.await([&](std::stop_token) {
+            auto bytes = m_files.read(*file, kMaxTextureFileBytes);
+            if (!bytes) {
+                parsed.error = bytes.error().reason;
+            } else if (auto texture = TextureFile::parse(std::move(bytes->bytes)); !texture) {
+                parsed.error = std::format("{} is not a texture it can read: {}", shown(*file), texture.error());
+            } else {
+                parsed.file = std::move(*texture);
+            }
+        });
         m_parsed.push_back(std::move(parsed));
         m_parsedName.push_back(*file);
         m_parsedByName.emplace(name, m_parsed.size() - 1);
@@ -1951,8 +1948,16 @@ private:
         if (const auto known = m_compiled.find(key); known != m_compiled.end()) return known->second;
 
         // Gathered here, not by the compiler, for the files the program was read from.
-        const auto input = we::gatherProgramInput(m_files, request);
-        auto program = input ? m_compiler.compile(*input) : std::expected<we::Program, CompileFailure>(std::unexpected(input.error()));
+        std::expected<ProgramInput, CompileFailure> input;
+        std::expected<we::Program, CompileFailure> program;
+        m_giveWay.await([&](std::stop_token stop) {
+            input = we::gatherProgramInput(m_files, request);
+            if (input) {
+                program = m_compiler.compile(*input, std::move(stop));
+            } else {
+                program = std::unexpected(input.error());
+            }
+        });
         std::expected<Compiled*, std::string> result;
         if (!program) {
             // More than shown() gives, as the reason follows the shader's name and its file's. It comes before
@@ -2241,6 +2246,7 @@ private:
         for (std::size_t i = 0; i < used.size(); ++i) {
             uploadTexture(*m_parsed[used[i]].file, plan.shapes[i], m_parsedName[used[i]]);
             uploadedIndex.emplace(used[i], r.m_textures.size() - 1);
+            m_giveWay.step();
         }
         for (const Pending& pending : m_flat) {
             Draw draw;
@@ -2281,6 +2287,7 @@ private:
             draw.pipeline = r.pipelineFor(*pending.compiled, pending.blend, pending.attachment);
             r.m_readsFrame = r.m_readsFrame || draw.readsFrame;
             r.m_draws.push_back(draw);
+            m_giveWay.step();
         }
         // Every effect's, shown or not, so the copy is there when a setting shows one.
         for (const EffectLayer& layer : r.m_effectLayers) {
@@ -2359,7 +2366,8 @@ private:
     }
 
     // Every level of `image` through one staging buffer, left ready to sample. `level(i)` gives level i
-    // in `format`, as textureLevelBytes() sizes it; each is copied in and dropped before the next. The
+    // in `format`, as textureLevelBytes() sizes it, and is called only under await(); each is copied in and
+    // dropped before the next. The
     // buffer is made only once level 0, the largest, is decoded, so the buffer and that decode's own
     // working memory (a whole picture, or a level before halving) are never held together.
     void copyLevels(VkImage image, std::string_view name, TextureFormat format, const std::vector<HeldLevel>& sizes,
@@ -2376,21 +2384,25 @@ private:
             copies.push_back(copy);
             total += textureLevelBytes(format, sizes[i].width, sizes[i].height);
         }
-        std::vector<std::uint8_t> first = level(0);
+        std::vector<std::uint8_t> first;
+        m_giveWay.await([&](std::stop_token) { first = level(0); });
         AllocatedBuffer staging = r.m_device.memory().createBuffer(total, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, HostAccess::Write,
                                                                    "scene-texture-staging");
-        BufferGuard guard{r.m_device, staging};
-        for (std::size_t i = 0; i < sizes.size(); ++i) {
-            const std::vector<std::uint8_t> bytes = i == 0 ? std::move(first) : level(i);
-            const VkDeviceSize end = i + 1 < copies.size() ? copies[i + 1].bufferOffset : total;
-            if (bytes.size() != end - copies[i].bufferOffset) {
-                throw WallpaperContentError(std::format("SceneRenderer: the texture {} decodes level {} to {} bytes, not {}",
-                                                        shown(name), i, bytes.size(), end - copies[i].bufferOffset));
+        StagingGuard guard(r.m_device, staging, "a scene texture's staging buffer");
+        m_giveWay.await([&](std::stop_token stop) {
+            for (std::size_t i = 0; i < sizes.size() && !stop.stop_requested(); ++i) {
+                const std::vector<std::uint8_t> bytes = i == 0 ? std::move(first) : level(i);
+                const VkDeviceSize end = i + 1 < copies.size() ? copies[i + 1].bufferOffset : total;
+                if (bytes.size() != end - copies[i].bufferOffset) {
+                    throw WallpaperContentError(std::format("SceneRenderer: the texture {} decodes level {} to {} bytes, not {}",
+                                                            shown(name), i, bytes.size(), end - copies[i].bufferOffset));
+                }
+                std::memcpy(static_cast<std::uint8_t*>(staging.mapped) + copies[i].bufferOffset, bytes.data(), bytes.size());
             }
-            std::memcpy(static_cast<std::uint8_t*>(staging.mapped) + copies[i].bufferOffset, bytes.data(), bytes.size());
-        }
+        });
         r.m_device.memory().flushForHostWrite(staging);
         const auto count = std::uint32_t(sizes.size());
+        guard.read = true;
         r.m_device.immediateSubmit([&](VkCommandBuffer cmd) {
             VkImageMemoryBarrier toCopy = imageLayoutBarrier(image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                                              0, VK_ACCESS_TRANSFER_WRITE_BIT);
@@ -2585,12 +2597,14 @@ private:
     // In drawing order, each the draw of m_draws at its index.
     std::vector<Pending> m_flat;
     std::optional<FirstTarget> m_first;
+    // No frame of this renderer is drawn in its breaks, so nothing here changes across one.
+    GiveWay& m_giveWay;
     // View::canvasScale's units: what the budget counts the canvases at (firstScale()).
     std::array<std::int16_t, 2> m_budgetScale{};
 };
 
 SceneRenderer::SceneRenderer(Device& device, const Scene& scene, const SceneFiles& files, const ShaderCompiler& compiler,
-                             std::span<const Setting> settings, std::optional<FirstTarget> first)
+                             std::span<const Setting> settings, std::optional<FirstTarget> first, GiveWay& giveWay)
     : m_device(device), m_notDrawn(we::notDrawn(scene)), m_settings(settings)
 {
     m_device.assertGpuThread("SceneRenderer::SceneRenderer");
@@ -2600,9 +2614,9 @@ SceneRenderer::SceneRenderer(Device& device, const Scene& scene, const SceneFile
     m_maxImageSide = properties.limits.maxImageDimension2D;
     try {
         createLayouts();
-        Builder(*this, scene, files, compiler, first).build();
+        Builder(*this, scene, files, compiler, first, giveWay).build();
     } catch (...) {
-        // Only uploads were submitted, and each was waited for.
+        // Of this renderer's only uploads were submitted, and each was waited for.
         if (m_device.safeToFree("a scene's textures, pipelines and layouts, built part way")) releaseObjects();
         throw;
     }

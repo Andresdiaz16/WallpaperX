@@ -3534,7 +3534,7 @@ void runWorkerTaskAnswerChecks(wallpaperx::WallpaperManager& manager, const Chec
         answers.record(state);
         enteredOne.set_value();
         gateOne.wait();
-    });
+    }, wallpaperx::RenderWorker::kNoScreen);
     ++posted;
     if (insideOne.wait_for(wallpaperx::testing::kSignalTimeout) != std::future_status::ready) {
         check(false, "the render worker picked up the task that holds it");
@@ -3562,11 +3562,11 @@ void runWorkerTaskAnswerChecks(wallpaperx::WallpaperManager& manager, const Chec
         // Widens the window in which a stop() that skipped the join returns early (200 ms, once).
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
         secondTaskFinished.store(true);
-    });
+    }, wallpaperx::RenderWorker::kNoScreen);
     ++posted;
 
     const auto fill = [&worker, &answers, &posted] {
-        worker.postTask([&answers](TaskState state) { answers.record(state); });
+        worker.postTask([&answers](TaskState state) { answers.record(state); }, wallpaperx::RenderWorker::kNoScreen);
         ++posted;
     };
     for (int i = 1; i < kMax; ++i) fill();  // the holding task above is the first of kMax
@@ -3580,7 +3580,7 @@ void runWorkerTaskAnswerChecks(wallpaperx::WallpaperManager& manager, const Chec
     worker.postTask([&answers, &overflowAnswer](TaskState state) {
         answers.record(state);
         overflowAnswer.store(state);
-    });
+    }, wallpaperx::RenderWorker::kNoScreen);
     ++posted;
     const bool refusedInline = overflowAnswer.load() == TaskState::Busy;
     check(refusedInline, "a task posted past the queue limit is answered Busy before postTask returns");
@@ -3608,7 +3608,7 @@ void runWorkerTaskAnswerChecks(wallpaperx::WallpaperManager& manager, const Chec
         worker.postTask([&answers, answer](TaskState state) {
             answers.record(state);
             answer->store(state);
-        });
+        }, wallpaperx::RenderWorker::kNoScreen);
         ++posted;
         if (answer->load() == TaskState::Busy) break;
         ++accepted;
@@ -3636,7 +3636,7 @@ void runWorkerTaskAnswerChecks(wallpaperx::WallpaperManager& manager, const Chec
             for (int i = 0; i < 2000 && !sawStopping.load(); ++i) {
                 // shared_ptr, in case the queue were not full and this were queued.
                 const auto seen = std::make_shared<std::atomic<TaskState>>(TaskState::Run);
-                worker.postTask([seen](TaskState state) { seen->store(state); });
+                worker.postTask([seen](TaskState state) { seen->store(state); }, wallpaperx::RenderWorker::kNoScreen);
                 if (seen->load() == TaskState::ShuttingDown) {
                     sawStopping.store(true);
                     break;
@@ -3676,7 +3676,7 @@ void runWorkerTaskAnswerChecks(wallpaperx::WallpaperManager& manager, const Chec
     worker.postTask([&answers, &afterStop](TaskState state) {
         answers.record(state);
         afterStop.store(state);
-    });
+    }, wallpaperx::RenderWorker::kNoScreen);
     ++posted;
     const bool answeredAfterStop = afterStop.load() == TaskState::ShuttingDown;
     check(answeredAfterStop, "a task posted to a worker that has stopped is answered ShuttingDown, not dropped");
@@ -6254,7 +6254,7 @@ void runWorkerCoalescingChecks(const wallpaperx::WallpaperManager::Config& confi
     const std::shared_future<void> gateOpen = gate.promise.get_future().share();
 
     wallpaperx::RenderWorker worker(manager, [&](int, uint64_t) { ++frameReadySignals; });
-    worker.postTask([gateOpen](wallpaperx::RenderWorker::TaskState) { gateOpen.wait(); });
+    worker.postTask([gateOpen](wallpaperx::RenderWorker::TaskState) { gateOpen.wait(); }, wallpaperx::RenderWorker::kNoScreen);
 
     for (const std::string& path : burstPaths) {
         manager.requestWallpaper("static", path, kMonitorWorkerCoalesce);
@@ -6274,7 +6274,7 @@ void runWorkerCoalescingChecks(const wallpaperx::WallpaperManager::Config& confi
         std::future<void> future = done.get_future();
         // Moved into the task: a promise left on this stack would be destroyed while
         // the worker still held a reference to it if the wait below timed out.
-        worker.postTask([done = std::move(done)](wallpaperx::RenderWorker::TaskState) mutable { done.set_value(); });
+        worker.postTask([done = std::move(done)](wallpaperx::RenderWorker::TaskState) mutable { done.set_value(); }, kMonitorWorkerCoalesce);
         if (future.wait_for(wallpaperx::testing::kSignalTimeout) == std::future_status::ready) return;
         c(false, what);
         std::fprintf(stderr,
@@ -7123,7 +7123,7 @@ void runResizeBarrierChecks(const wallpaperx::WallpaperManager::Config& config, 
                 }
             }
             answer->set_value(std::move(out));
-        });
+        }, monitorId);
         return future;
     };
     const auto describeExport = [](const Exported& e) {
@@ -7131,11 +7131,11 @@ void runResizeBarrierChecks(const wallpaperx::WallpaperManager::Config& config, 
         if (!e.error.empty()) return "an exception: " + e.error;
         return "no frame, reason " + std::to_string(static_cast<int>(e.reason));
     };
-    // True once everything queued on the worker before this call has run.
-    const auto drained = [&worker]() {
+    // True once every render of the monitor queued on the worker before this call has run.
+    const auto drained = [&worker](int32_t monitorId) {
         auto done = std::make_shared<std::promise<void>>();
         std::future<void> future = done->get_future();
-        worker.postTask([done](RenderWorker::TaskState) { done->set_value(); });
+        worker.postTask([done](RenderWorker::TaskState) { done->set_value(); }, monitorId);
         return future.wait_for(std::chrono::seconds(60)) == std::future_status::ready;
     };
 
@@ -7243,7 +7243,7 @@ void runResizeBarrierChecks(const wallpaperx::WallpaperManager::Config& config, 
     resize("DP-NOIMAGE", kReportedWidth, kReportedHeight);
     const bool failedOnce = g_framebufferGate.waitFired(kGateLimit);
     check(failedOnce, "the image creation for the new size was reached, and failed once");
-    if (failedOnce && drained()) {
+    if (failedOnce && drained(kMonitorCreateFails)) {
         const wallpaperx::MonitorStatus once = monitorStatus(manager, kMonitorCreateFails);
         std::future<Exported> answer = exportOnWorker(kMonitorCreateFails);
         const bool exportAnswered = answer.wait_for(std::chrono::seconds(60)) == std::future_status::ready;
@@ -7274,7 +7274,7 @@ void runResizeBarrierChecks(const wallpaperx::WallpaperManager::Config& config, 
     resize("DP-NOIMAGE", kResizedWidth, kResizedHeight);
     const bool failedInside = g_framebufferGate.waitFired(kGateLimit);
     check(failedInside, "the image creation for the new size was reached, and failed");
-    if (failedInside && drained()) {
+    if (failedInside && drained(kMonitorCreateFails)) {
         const int unspent = g_framebufferGate.remaining();
         check(unspent == 0, "both injected creation failures were spent: the shortage was retried once, and failed again");
         if (unspent != 0) std::fprintf(stderr, "  %d injected failure(s) unspent\n", unspent);
@@ -7288,7 +7288,7 @@ void runResizeBarrierChecks(const wallpaperx::WallpaperManager::Config& config, 
                              got.reason == wallpaperx::NoFrameReason::RenderFailed;
         check(refused, "and an export answers RenderFailed");
         if (!refused) std::fprintf(stderr, "  the export got %s\n", exportAnswered ? describeExport(got).c_str() : "(no answer)");
-        const bool quiet = drained() && monitorStatus(manager, kMonitorCreateFails).generation == after.generation &&
+        const bool quiet = drained(kMonitorCreateFails) && monitorStatus(manager, kMonitorCreateFails).generation == after.generation &&
                            !monitorStatus(manager, kMonitorCreateFails).renderOutstanding;
         check(quiet, "and nothing retries it");
     }
@@ -7341,7 +7341,7 @@ void runResizeBarrierChecks(const wallpaperx::WallpaperManager::Config& config, 
         if (both) std::fprintf(stderr, "  has_frame is true beside last_error: %s\n", during.lastError.c_str());
     }
     g_destroyFramebufferGate.release();
-    if (drained()) {
+    if (drained(kMonitorFileGone)) {
         const wallpaperx::MonitorStatus after = monitorStatus(manager, kMonitorFileGone);
         check(!after.lastError.empty() && !after.hasFrame, "once it has finished, the failed redraw has an error and no frame");
     }

@@ -6,6 +6,7 @@
 
 #include "crash_record.h"
 #include "log_escape.h"
+#include "pass_breaks.h"
 #include "vulkan/device.h"
 #include "vulkan/offscreen.h"
 #include "wallpaper_file.h"
@@ -15,7 +16,9 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <expected>
 #include <span>
+#include <stop_token>
 #include <utility>
 
 namespace wallpaperx {
@@ -210,19 +213,20 @@ std::bitset<WallpaperManager::kMaxMonitors> WallpaperManager::closeFailedSceneSe
 
 WallpaperManager::SceneSession& WallpaperManager::sceneSessionLocked(int monitorId, const std::string& path,
                                                                     uint64_t wallpaperSeq, const SceneTarget& drawnOn,
-                                                                    std::string& notApplied) {
+                                                                    std::string& notApplied, PassBreaks& breaks) {
     SceneOwnBuild own;
     SceneSession* session = nullptr;
     try {
-        session = &findOrBuildSceneSessionLocked(monitorId, path, wallpaperSeq, drawnOn, own);
+        session = &findOrBuildSceneSessionLocked(monitorId, path, wallpaperSeq, drawnOn, own, breaks);
         // Its values are the ones drawn, so a later failure is a new one.
         if (!own.notTried) session->member(monitorId)->kept.reset();
     } catch (const std::exception&) {
-        // Still in a session with other screens: one nothing above changed, since only a session
-        // of this screen's own is given new values, and it draws this screen as it did. A failed
-        // device is no session's to draw on.
+        // Still in the session it shared, when one of its own was to be built: one nothing above
+        // changed, since only a session of this screen's own is given new values, and it draws this
+        // screen as it did. Left alone in it meanwhile, the next round has those values applied. A
+        // failed device is no session's to draw on.
         const SceneSessionRef shared = sceneSessionOfLocked(monitorId);
-        if (shared.session == nullptr || shared.session->members.size() == 1) throw;
+        if (shared.session == nullptr || (shared.session->members.size() == 1 && !own.wanted)) throw;
         const RenderFailure failure = classifyFailure();
         if (failure.gpuFault) throw;
         session = shared.session;
@@ -239,8 +243,9 @@ WallpaperManager::SceneSession& WallpaperManager::sceneSessionLocked(int monitor
                          "session holding its own setting values could not be built: %s\n",
                          monitorId, sanitizeForLog(failure.error, 1024).c_str());
         }
-        // The count as it stands after the attempt: what its own relief freed is no news to it.
-        self.kept = SceneSession::Member::Kept{std::move(own.wanted), std::move(note), m_givenBack};
+        // The count as it stands after the attempt, as what its own relief freed is no news to it; but
+        // what others gave back while it was built is.
+        self.kept = SceneSession::Member::Kept{std::move(own.wanted), std::move(note), m_givenBack - breaks.givenBack()};
     }
     if (const auto& kept = session->member(monitorId)->kept) notApplied = kept->note;
     return *session;
@@ -248,20 +253,15 @@ WallpaperManager::SceneSession& WallpaperManager::sceneSessionLocked(int monitor
 
 WallpaperManager::SceneSession& WallpaperManager::findOrBuildSceneSessionLocked(int monitorId, const std::string& path,
                                                                                uint64_t wallpaperSeq, const SceneTarget& drawnOn,
-                                                                               SceneOwnBuild& own) {
+                                                                               SceneOwnBuild& own, PassBreaks& breaks) {
     SceneState& scenes = *m_scenes;
     WallpaperProperties properties;
-    // Where the scene's clock stood when this screen was last drawn by a session: one built here
-    // carries on from there.
-    std::optional<double> resumeAt;
     // A pass of this run has shown this scene on this screen.
     bool shownHere = false;
     {
         std::lock_guard<std::mutex> stateLock(m_stateMutex);
         if (const auto it = m_monitors.find(monitorId); it != m_monitors.end()) {
             properties = it->second.properties;
-            const auto& left = it->second.sceneLeftAt;
-            if (left && left->forSeq == wallpaperSeq) resumeAt = left->seconds;
             shownHere = it->second.sceneBuilt.forSeq == wallpaperSeq;
         }
     }
@@ -312,7 +312,6 @@ WallpaperManager::SceneSession& WallpaperManager::findOrBuildSceneSessionLocked(
             return session;
         }
         own.wanted = std::move(wanted);
-        resumeAt = session.time(std::chrono::steady_clock::now());
     }
 
     if (!scenes.compiler) {
@@ -321,9 +320,15 @@ WallpaperManager::SceneSession& WallpaperManager::findOrBuildSceneSessionLocked(
         std::optional<we::ShaderCache> cache;
         if (!m_config.shaderCacheDir.empty()) cache.emplace(m_config.shaderCacheDir);
         auto made = we::ShaderCompiler::create(program, std::move(cache));
-        // The daemon's own to answer for: its install is missing a part, whatever the item.
         if (!made) throw std::runtime_error("a scene cannot be drawn without the shader compiler: " + made.error());
         scenes.compiler.emplace(std::move(*made));
+    }
+    // The daemon's, not this pass's: one still starting when the pass is given up is there for the next.
+    if (!scenes.compiler->started()) {
+        std::expected<void, std::string> ready;
+        breaks.await([&](std::stop_token stop) { ready = scenes.compiler->start(std::move(stop)); });
+        // The daemon's own to answer for: its install is missing a part, whatever the item.
+        if (!ready) throw std::runtime_error("a scene cannot be drawn without the shader compiler: " + ready.error());
     }
 
     // Named across the spans in which the item's content is what runs -- reading it, then compiling
@@ -353,7 +358,7 @@ WallpaperManager::SceneSession& WallpaperManager::findOrBuildSceneSessionLocked(
         Named named;
         name(named);
         ignored = 0;
-        item.emplace(openSceneItem(path));
+        breaks.await([&](std::stop_token) { item.emplace(openSceneItem(path)); });
         wanted = sceneSettings(item->declared, properties, ignored);
     });
     if (SceneSession* other = sharing(item->opened, wanted, 0)) return join(*other);
@@ -380,8 +385,10 @@ WallpaperManager::SceneSession& WallpaperManager::findOrBuildSceneSessionLocked(
     retryOnShortageLocked(Relief::KeptStillsThenIdleSession, [&] {
         Named named;
         name(named);
-        const we::Scene scene = readSceneOf(*item, path);
-        built.renderer = std::make_unique<we::SceneRenderer>(*m_device, scene, item->files, *scenes.compiler, wanted, first);
+        std::optional<we::Scene> scene;
+        breaks.await([&](std::stop_token) { scene.emplace(readSceneOf(*item, path)); });
+        built.renderer =
+            std::make_unique<we::SceneRenderer>(*m_device, *scene, item->files, *scenes.compiler, wanted, first, breaks);
     });
     {
         std::lock_guard<std::mutex> stateLock(m_stateMutex);
@@ -398,6 +405,16 @@ WallpaperManager::SceneSession& WallpaperManager::findOrBuildSceneSessionLocked(
     // rather than jump to another's. One new to it starts in step with a session showing it with
     // these values -- one keeping canvases, or it would have joined it -- and looked for after the
     // build, which may have freed it. Pausing or hiding either can still part their clocks.
+    std::optional<double> resumeAt;
+    {
+        std::lock_guard<std::mutex> stateLock(m_stateMutex);
+        // Where it stood when this screen was last drawn by a session: read here, as the one it shared may
+        // have ended during the build.
+        if (const auto it = m_monitors.find(monitorId); it != m_monitors.end()) {
+            const auto& left = it->second.sceneLeftAt;
+            if (left && left->forSeq == wallpaperSeq) resumeAt = left->seconds;
+        }
+    }
     if (resumeAt) {
         built.elapsed = *resumeAt;
     } else if (const SceneSession* peer = showing(built.opened, built.settings, 0, false)) {
