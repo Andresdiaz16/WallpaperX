@@ -671,16 +671,15 @@ void runHostChecks(sdbus::IProxy& proxy, const std::string& imagePath, const Che
         {"method", "SetMonitorSound", ArgList{{"in", "i:monitor_id"}, {"in", "b:on"}}},
         {"method", "SetOutputFocusState",
          ArgList{{"in", "s:output_name"}, {"in", "s:focus"}, {"in", "b:window_maximized"}}},
-        // GOAL: the four frame-rate setters are exported with these signatures: an int rate, a monitor's
-        //       int rate, a bool keep-higher, and an output's refresh rate as a double.
-        // CONTROL: via control_batch.sh, --phase '^host$', 2026-10-20, in DbusService::registerVTable
+        // GOAL: the three frame-rate setters are exported with these signatures: an int rate, a monitor's
+        //       int rate, and an output's refresh rate as a double.
+        // CONTROL: via control_batch.sh, --phase '^host$', 2026-12-13 (T44b), in DbusService::registerVTable
         //       (backend/daemon/dbus_service.cpp), each alone -> "FAIL: wire signature of method <it> is
         //       unchanged": SetFrameRate's "rate" renamed "fps"; SetMonitorFrameRate's rate taken as bool;
-        //       SetKeepHigherFrameRate's "keep" renamed "on"; SetOutputRefreshRate's rate taken as int32_t.
+        //       SetOutputRefreshRate's rate taken as int32_t.
         //       Reverted.
         {"method", "SetFrameRate", ArgList{{"in", "i:rate"}}},
         {"method", "SetMonitorFrameRate", ArgList{{"in", "i:monitor_id"}, {"in", "i:rate"}}},
-        {"method", "SetKeepHigherFrameRate", ArgList{{"in", "b:keep"}}},
         {"method", "SetOutputRefreshRate", ArgList{{"in", "s:output_name"}, {"in", "d:refresh_rate"}}},
         {"method", "GetStatus", ArgList{{"out", "s:status"}}},
         {"signal", "FrameReady", ArgList{{"", "i:monitor_id"}, {"", "t:frame_generation"}}},
@@ -4480,12 +4479,12 @@ void runSoundWireChecks(const wallpaperx::WallpaperManager::Config& base, const 
 // --------------------------------------------------------------------------- //
 constexpr int32_t kMonitorFrameRateNamed = 0;  // a wallpaper, answers to DP-FR
 constexpr int32_t kMonitorFrameRateOwn = 2;    // a frame-rate setting of its own and no wallpaper
+constexpr int32_t kMonitorFrameRateScreen = 3; // as that, set to as fast as the screen
 
 void runFrameRateWireChecks(const wallpaperx::WallpaperManager::Config& base, const std::string& unrenderablePath,
                             const Check& check) {
     using wallpaperx::testing::frameRateStatus;
     using wallpaperx::testing::setFrameRate;
-    using wallpaperx::testing::setKeepHigherFrameRate;
     using wallpaperx::testing::setMonitorFrameRate;
     using wallpaperx::testing::setMonitorOutput;
     using wallpaperx::testing::setOutputRefreshRate;
@@ -4540,30 +4539,29 @@ void runFrameRateWireChecks(const wallpaperx::WallpaperManager::Config& base, co
         return;
     }
 
-    // GOAL: S15.909 -- with nothing set, GetStatus's `frame_rate` reports rate 60, keep_higher false, and the
-    //       monitor holding a wallpaper as following the global rate, with no refresh rate and target 60.
+    // GOAL: S15.909 -- with nothing set, GetStatus's `frame_rate` reports rate 25, and the
+    //       monitor holding a wallpaper as following the global rate, with no refresh rate and target 25.
     {
         const json section = sectionOf();
-        const json expected = {{"rate", 60},
-                               {"keep_higher", false},
+        const json expected = {{"rate", 25},
                                {"monitors",
-                                {{"0", {{"rate", nullptr}, {"follows_global", true}, {"refresh_rate", nullptr}, {"target", 60}}}}}};
-        check(section == expected, "with no frame-rate setting, GetStatus reports 60, keep_higher off, and the monitor following it");
+                                {{"0", {{"rate", nullptr}, {"follows_global", true}, {"refresh_rate", nullptr}, {"target", 25}}}}}};
+        check(section == expected, "with no frame-rate setting, GetStatus reports 25 and the monitor following it");
         if (section != expected) std::fprintf(stderr, "  frame_rate: %s\n", section.dump().c_str());
     }
 
-    // GOAL: S15.909 -- SetFrameRate refuses every rate but 30, 60 and 120, and SetMonitorFrameRate every rate but
-    //       0, 30, 60 and 120 or a monitor id out of range, as InvalidArgs; a refusal changes no status, writes
+    // GOAL: S15.909 -- SetFrameRate refuses every rate but 15, 25, 30, 60, 120 and -1, and SetMonitorFrameRate every rate
+    //       but those and 0 or a monitor id out of range, as InvalidArgs; a refusal changes no status, writes
     //       nothing and announces nothing.
-    // CONTROL: control_batch.sh 2026-10-20, --phase '^frameRateWire$', reverted: `requireFrameRate(rate);` deleted from WallpaperManager::setFrameRate,
-    //       then from setMonitorFrameRate (backend/daemon/wallpaper_manager.cpp) -> "FAIL: a frame rate other than
-    //       30, 60 or 120 ... is refused as InvalidArgs" and "... changes no status, writes nothing", each.
+    // CONTROL: control_batch.sh 2026-12-13 (T44b), --phase '^frameRateWire$', reverted: `requireFrameRate(rate);` deleted from WallpaperManager::setFrameRate,
+    //       then from setMonitorFrameRate (backend/daemon/wallpaper_manager.cpp) -> "FAIL: a frame rate that is
+    //       no setting ... is refused as InvalidArgs" and "... changes no status, writes nothing", each.
     {
         const json sectionBefore = sectionOf();
         const std::string textBefore = fileNow();
         const std::optional<int> countBefore = settledCount();
         bool refused = true;
-        for (const int32_t rate : {0, 29, 45, 59, 61, 90, 121, 240, -60}) {
+        for (const int32_t rate : {0, 29, 45, 59, 61, 90, 121, 240, -2, -60}) {
             const std::string answer = errorNameFrom([&] { setFrameRate(proxy, rate); });
             if (answer != kInvalidArgs) {
                 refused = false;
@@ -4571,14 +4569,14 @@ void runFrameRateWireChecks(const wallpaperx::WallpaperManager::Config& base, co
             }
         }
         for (const auto& [monitorId, rate] : std::vector<std::pair<int32_t, int32_t>>{
-                 {kMonitorFrameRateNamed, 45}, {kMonitorFrameRateNamed, -30}, {kMonitorFrameRateNamed, 240}, {-1, 60}}) {
+                 {kMonitorFrameRateNamed, 45}, {kMonitorFrameRateNamed, -2}, {kMonitorFrameRateNamed, -30}, {kMonitorFrameRateNamed, 240}, {-1, 60}}) {
             const std::string answer = errorNameFrom([&] { setMonitorFrameRate(proxy, monitorId, rate); });
             if (answer != kInvalidArgs) {
                 refused = false;
                 std::fprintf(stderr, "  SetMonitorFrameRate(%d, %d) answered '%s'\n", monitorId, rate, answer.c_str());
             }
         }
-        check(refused, "a frame rate other than 30, 60 or 120 (or 0 for a monitor), or a bad monitor id, is refused as InvalidArgs");
+        check(refused, "a frame rate that is no setting (or 0 for a monitor), or a bad monitor id, is refused as InvalidArgs");
         const json sectionAfter = sectionOf();
         const std::string textAfter = fileNow();
         const std::optional<int> countAfter = settledCount();
@@ -4592,16 +4590,17 @@ void runFrameRateWireChecks(const wallpaperx::WallpaperManager::Config& base, co
     }
 
     // GOAL: S15.909 -- each accepted setting is reported and written: the global rate at the config root as
-    //       `frame_rate` except 60, which is the default and leaves the file byte for byte as before; a monitor's
-    //       rate on its row (a row of its own for a monitor with no wallpaper), 0 removing it; keep-higher at the
-    //       root as `keep_higher_frame_rate`, false removing it. GetStatus's target follows the setting.
+    //       `frame_rate`, 25 chosen included and -1 as "screen", with nothing else in the file changed; a monitor's
+    //       rate on its row (a row of its own for a monitor with no wallpaper), 0 removing it. GetStatus's target
+    //       follows the setting.
     // WHY-THIS-SHAPE: the file is read once the writer is idle, after every step; reading GetStatus alone would
     //       pass a setting that never reaches the file.
-    // CONTROL: control_batch.sh 2026-10-20, --phase '^frameRateWire$', reverted: setFrameRate writing 60 too (wallpaper_manager.cpp) ->
-    //       "FAIL: ... the config file is byte for byte as before (60 is not written)"; the `live.frameRate` loop's
-    //       row write deleted (backend/daemon/kept_rows.cpp) -> "FAIL: each accepted frame-rate setting is reported
-    //       ... and written" and the restart line; GetStatus's follows_global always true
-    //       (backend/daemon/dbus_service.cpp) -> the same accepted-setting line.
+    // CONTROL: control_batch.sh 2026-12-13 (T44b), --phase '^frameRateWire$', reverted. "FAIL: each accepted frame-rate setting is
+    //       reported ... and written" for each of: the `live.frameRate` loop's row write deleted
+    //       (backend/daemon/kept_rows.cpp); GetStatus's follows_global always true, or its rate as -1 and not "screen"
+    //       (backend/daemon/dbus_service.cpp); isFrameRate() refusing -1 (shared/frame_rate_setting.h); setFrameRate()
+    //       (backend/daemon/wallpaper_manager.cpp) writing 25 as nothing, which is also "FAIL: a config that never
+    //       chose a frame rate ...".
     {
         const std::string pristine = fileNow();
         struct Step {
@@ -4657,18 +4656,36 @@ void runFrameRateWireChecks(const wallpaperx::WallpaperManager::Config& base, co
              }},
             {"SetMonitorFrameRate(2, 0)", [&] { setMonitorFrameRate(proxy, kMonitorFrameRateOwn, 0); },
              [&](const json& root, const json&) { return rowOf(root, kMonitorFrameRateOwn).is_null() || !rowOf(root, kMonitorFrameRateOwn).contains("frame_rate"); }},
-            {"SetKeepHigherFrameRate(true)", [&] { setKeepHigherFrameRate(proxy, true); },
+            {"SetFrameRate(15)", [&] { setFrameRate(proxy, 15); },
              [&](const json& root, const json& section) {
-                 return root.value("keep_higher_frame_rate", json()) == true && section.value("keep_higher", json()) == true;
+                 return root.value("frame_rate", json()) == 15 && section.value("rate", json()) == 15 &&
+                        monitorIn(section, kMonitorFrameRateNamed).value("target", json()) == 15;
              }},
-            {"SetKeepHigherFrameRate(false)", [&] { setKeepHigherFrameRate(proxy, false); },
+            {"SetMonitorFrameRate(0, -1)", [&] { setMonitorFrameRate(proxy, kMonitorFrameRateNamed, -1); },
              [&](const json& root, const json& section) {
-                 return !root.contains("keep_higher_frame_rate") && section.value("keep_higher", json()) == false;
+                 const json entry = monitorIn(section, kMonitorFrameRateNamed);
+                 return rowOf(root, kMonitorFrameRateNamed).value("frame_rate", json()) == "screen" && entry.value("rate", json()) == "screen" &&
+                        entry.value("follows_global", true) == false && entry.value("target", json()) == 60;
+             }},
+            {"SetMonitorFrameRate(0, 0) after it", [&] { setMonitorFrameRate(proxy, kMonitorFrameRateNamed, 0); },
+             [&](const json& root, const json& section) {
+                 return !rowOf(root, kMonitorFrameRateNamed).contains("frame_rate") &&
+                        monitorIn(section, kMonitorFrameRateNamed).value("target", json()) == 15;
+             }},
+            {"SetFrameRate(-1)", [&] { setFrameRate(proxy, -1); },
+             [&](const json& root, const json& section) {
+                 return root.value("frame_rate", json()) == "screen" && section.value("rate", json()) == "screen" &&
+                        monitorIn(section, kMonitorFrameRateNamed).value("target", json()) == 60;
              }},
             {"SetFrameRate(60)", [&] { setFrameRate(proxy, 60); },
              [&](const json& root, const json& section) {
-                 return root.is_object() && !root.contains("frame_rate") && section.value("rate", json()) == 60 &&
+                 return root.value("frame_rate", json()) == 60 && section.value("rate", json()) == 60 &&
                         monitorIn(section, kMonitorFrameRateNamed).value("target", json()) == 60;
+             }},
+            {"SetFrameRate(25)", [&] { setFrameRate(proxy, 25); },
+             [&](const json& root, const json& section) {
+                 return root.value("frame_rate", json()) == 25 && section.value("rate", json()) == 25 &&
+                        monitorIn(section, kMonitorFrameRateNamed).value("target", json()) == 25;
              }},
         };
         bool all = !pristine.empty();
@@ -4688,18 +4705,24 @@ void runFrameRateWireChecks(const wallpaperx::WallpaperManager::Config& base, co
         check(all, "each accepted frame-rate setting is reported in GetStatus and written to the config file");
         check(compared == steps.size(), "every frame-rate setting step was compared");
         const std::string back = fileNow();
-        check(!pristine.empty() && back == pristine,
-              "with every frame-rate setting back at its default, the config file is byte for byte as before (60 is not written)");
-        if (back != pristine) std::fprintf(stderr, "  before: %s\n  after:  %s\n", pristine.c_str(), back.c_str());
+        json expected = configRootOf(pristine);
+        const bool neverChosen = expected.is_object() && !expected.contains("frame_rate");
+        if (neverChosen) expected["frame_rate"] = 25;
+        check(neverChosen && configRootOf(back) == expected,
+              "a config that never chose a frame rate holds none; with 25 chosen and no monitor's own, it holds that and is otherwise as before");
+        if (!neverChosen || configRootOf(back) != expected) {
+            std::fprintf(stderr, "  before: %s\n  after:  %s\n", pristine.c_str(), back.c_str());
+        }
     }
 
     // GOAL: S15.909 -- each frame-rate setting announces ConfigChanged exactly once for a change and never for a
     //       repeat of the setting in force.
     // WHY-THIS-SHAPE: read after announcementsSettled(), as S15.451's; "at least N" would pass a repeat's late signal.
     // COVERAGE-ASSERT: every step compared.
-    // CONTROL: control_batch.sh 2026-10-20, --phase '^frameRateWire$', reverted: DbusService::setFrameRate's `changed` forced true -> "FAIL: a frame-rate
-    //       setting announces ConfigChanged once per change ..."; DbusService::setOutputRefreshRate announcing on a
-    //       change (backend/daemon/dbus_service.cpp) -> the same line.
+    // CONTROL: control_batch.sh, --phase '^frameRateWire$', reverted: DbusService::setFrameRate's `changed` forced true
+    //       (2026-12-13, T44b) -> "FAIL: a frame-rate setting announces ConfigChanged once per change ...";
+    //       DbusService::setOutputRefreshRate announcing on a change (2026-10-20), both in
+    //       backend/daemon/dbus_service.cpp -> the same line.
     {
         struct Step {
             const char* what;
@@ -4712,9 +4735,6 @@ void runFrameRateWireChecks(const wallpaperx::WallpaperManager::Config& base, co
             {"SetMonitorFrameRate(0, 120), a change", [&] { setMonitorFrameRate(proxy, kMonitorFrameRateNamed, 120); }, 1},
             {"SetMonitorFrameRate(0, 120) again", [&] { setMonitorFrameRate(proxy, kMonitorFrameRateNamed, 120); }, 0},
             {"SetMonitorFrameRate(0, 0), a change", [&] { setMonitorFrameRate(proxy, kMonitorFrameRateNamed, 0); }, 1},
-            {"SetKeepHigherFrameRate(true), a change", [&] { setKeepHigherFrameRate(proxy, true); }, 1},
-            {"SetKeepHigherFrameRate(true) again", [&] { setKeepHigherFrameRate(proxy, true); }, 0},
-            {"SetKeepHigherFrameRate(false), a change", [&] { setKeepHigherFrameRate(proxy, false); }, 1},
             {"SetFrameRate(60), a change", [&] { setFrameRate(proxy, 60); }, 1},
             {"SetOutputRefreshRate(DP-FR, 50)", [&] { setOutputRefreshRate(proxy, "DP-FR", 50.0); }, 0},
             {"SetOutputRefreshRate(DP-FR, 0)", [&] { setOutputRefreshRate(proxy, "DP-FR", 0.0); }, 0},
@@ -4744,9 +4764,9 @@ void runFrameRateWireChecks(const wallpaperx::WallpaperManager::Config& base, co
 
     // GOAL: S15.910 -- SetOutputRefreshRate refuses a rate that is not 0 or 1 to 1000 (fractions inside are fine)
     //       as InvalidArgs, and a name no monitor answers to as UnknownOutput, changing nothing.
-    // CONTROL: control_batch.sh 2026-10-20, --phase '^frameRateWire$', reverted: refreshRateError's bound 10 x 1000 (backend/daemon/frame_rate_setting.h)
-    //       -> "FAIL: a refresh rate other than 0 or 1 to 1000 is refused" and "... records nothing"; the
-    //       UnknownOutput arm deleted from DbusService::setOutputRefreshRate -> "FAIL: ... refused as UnknownOutput".
+    // CONTROL: control_batch.sh, --phase '^frameRateWire$', reverted: refreshRateError's bound 10 x 1000
+    //       (shared/frame_rate_setting.h; 2026-12-13, T44b) -> "FAIL: a refresh rate other than 0 or 1 to 1000 is
+    //       refused" and "... records nothing"; 2026-10-20: the UnknownOutput arm deleted from DbusService::setOutputRefreshRate -> "FAIL: ... refused as UnknownOutput".
     {
         bool refused = true;
         for (const double rate : {0.5, -1.0, 1000.5, 5000.0, std::nan(""), std::numeric_limits<double>::infinity()}) {
@@ -4765,13 +4785,14 @@ void runFrameRateWireChecks(const wallpaperx::WallpaperManager::Config& base, co
         if (!entry.is_object() || !entry.value("refresh_rate", json(0)).is_null()) std::fprintf(stderr, "  monitor: %s\n", entry.dump().c_str());
     }
 
-    // GOAL: S15.909/S15.910 -- GetStatus's target is min(setting, refresh rate), or the setting with keep-higher on;
+    // GOAL: S15.909/S15.910 -- GetStatus's target is min(setting, refresh rate), and for -1 the refresh rate itself;
     //       1 and 1000 are accepted, 0 clears the refresh rate, and no refresh rate is written to the file.
     // WHY-THIS-SHAPE: a refresh of 50 sits between the rates 30 and 60, so a target of max() or of the setting
     //       alone is told apart from min() at each step.
-    // CONTROL: control_batch.sh 2026-10-20, --phase '^frameRateWire$', reverted: targetRateLocked returning max(), then ignoring keep-higher
-    //       (wallpaper_manager.cpp), then GetStatus's refresh_rate always null (dbus_service.cpp) -> "FAIL: GetStatus's
-    //       target is the lower of the setting and the refresh rate ...", each. The "never written" line has no
+    // CONTROL: control_batch.sh 2026-12-13 (T44b), --phase '^frameRateWire$', reverted: drawnRate() returning the higher of the two,
+    //       then -1 as 60 whatever the refresh rate (shared/frame_rate_setting.h), then GetStatus's refresh_rate always
+    //       null (backend/daemon/dbus_service.cpp) -> "FAIL: GetStatus's target is the lower of the setting and the
+    //       refresh rate ...", each. The "never written" line has no
     //       control: no one-line break makes production write a refresh rate.
     {
         const std::string textBefore = fileNow();
@@ -4784,8 +4805,10 @@ void runFrameRateWireChecks(const wallpaperx::WallpaperManager::Config& base, co
         const std::vector<Step> steps = {
             {"refresh 50 at rate 60", [&] { setOutputRefreshRate(proxy, "DP-FR", 50.0); }, 50.0, 50.0},
             {"rate 30 at refresh 50", [&] { setFrameRate(proxy, 30); }, 50.0, 30.0},
-            {"rate 60, keep-higher on, at refresh 50", [&] { setFrameRate(proxy, 60); setKeepHigherFrameRate(proxy, true); }, 50.0, 60.0},
-            {"keep-higher off again", [&] { setKeepHigherFrameRate(proxy, false); }, 50.0, 50.0},
+            {"rate 60 again at refresh 50", [&] { setFrameRate(proxy, 60); }, 50.0, 50.0},
+            {"as the screen at refresh 50", [&] { setFrameRate(proxy, -1); }, 50.0, 50.0},
+            {"as the screen at refresh 165", [&] { setOutputRefreshRate(proxy, "DP-FR", 165.0); }, 165.0, 165.0},
+            {"rate 60 again at refresh 165", [&] { setFrameRate(proxy, 60); }, 165.0, 60.0},
             {"refresh 1", [&] { setOutputRefreshRate(proxy, "DP-FR", 1.0); }, 1.0, 1.0},
             {"refresh 1000", [&] { setOutputRefreshRate(proxy, "DP-FR", 1000.0); }, 1000.0, 60.0},
             {"refresh 0 clears it", [&] { setOutputRefreshRate(proxy, "DP-FR", 0.0); }, nullptr, 60.0},
@@ -4802,7 +4825,7 @@ void runFrameRateWireChecks(const wallpaperx::WallpaperManager::Config& base, co
                 std::fprintf(stderr, "  %s answered '%s'; monitor %s\n", step.what, answer.c_str(), entry.dump().c_str());
             }
         }
-        check(all, "GetStatus's target is the lower of the setting and the refresh rate unless keep-higher is on; 1 and 1000 "
+        check(all, "GetStatus's target is the lower of the setting and the refresh rate; 1 and 1000 "
                    "are accepted and 0 clears it");
         check(compared == steps.size(), "every refresh-rate step was compared");
         // Leaves a refresh rate in force for the restart below to show it is not kept.
@@ -4814,8 +4837,8 @@ void runFrameRateWireChecks(const wallpaperx::WallpaperManager::Config& base, co
         // The state the restart must bring back.
         const std::string set = errorNameFrom([&] {
             setFrameRate(proxy, 30);
-            setKeepHigherFrameRate(proxy, true);
             setMonitorFrameRate(proxy, kMonitorFrameRateOwn, 120);
+            setMonitorFrameRate(proxy, kMonitorFrameRateScreen, -1);
         });
         firstRunComplete = set.empty() && !fileNow().empty();
         if (!firstRunComplete) std::fprintf(stderr, "  setting the state for the restart answered '%s'\n", set.c_str());
@@ -4827,9 +4850,12 @@ void runFrameRateWireChecks(const wallpaperx::WallpaperManager::Config& base, co
     }
 
     // GOAL: S15.909/S15.910 -- the frame-rate settings survive a restart; a screen's refresh rate does not.
-    // CONTROL: control_batch.sh 2026-10-20, --phase '^frameRateWire$', reverted: ConfigStore's load dropping keep_higher_frame_rate
-    //       (backend/daemon/config_store.cpp) -> "FAIL: the global rate, keep-higher and a monitor's own rate survive
-    //       a restart". The refresh-rate line has no control, for the reason above.
+    // CONTROL: control_batch.sh 2026-12-13 (T44b), --phase '^frameRateWire$', reverted: ConfigStore::load() dropping the root's
+    //       frame_rate (backend/daemon/config_store.cpp) -> "FAIL: the global rate and a monitor's own rate survive a
+    //       restart" and, its target with it, "a screen's refresh rate does not survive a restart"; the row write in
+    //       backend/daemon/kept_rows.cpp deleted -> the first and "a monitor set to as fast as the screen is so after a
+    //       restart"; frameRateFromJson() (shared/frame_rate_setting.h) not knowing "screen" -> the last. That no refresh
+    //       rate is reported has no control of its own, for the reason above.
     withNoDeviceManager(config, "the frame-rate wire phase after a restart", check, [&](wallpaperx::WallpaperManager& manager) {
         // As the daemon starts: the saved rows are read back before the bus is served. Nothing is posted,
         // so nothing is drawn.
@@ -4848,13 +4874,94 @@ void runFrameRateWireChecks(const wallpaperx::WallpaperManager::Config& base, co
         };
         const json own = monitorIn(kMonitorFrameRateOwn);
         const json named = monitorIn(kMonitorFrameRateNamed);
-        check(got.is_object() && got.value("rate", json()) == 30 && got.value("keep_higher", json()) == true && own.is_object() &&
+        check(got.is_object() && got.value("rate", json()) == 30 && own.is_object() &&
                   own.value("rate", json()) == 120 && own.value("follows_global", true) == false,
-              "the global rate, keep-higher and a monitor's own rate survive a restart");
+              "the global rate and a monitor's own rate survive a restart");
+        const json asScreen = monitorIn(kMonitorFrameRateScreen);
+        check(asScreen.is_object() && asScreen.value("rate", json()) == "screen" && asScreen.value("follows_global", true) == false &&
+                  asScreen.value("target", json()) == 60,
+              "a monitor set to as fast as the screen is so after a restart");
         check(named.is_object() && named.value("refresh_rate", json(0)).is_null() && named.value("target", json()) == 30,
               "a screen's refresh rate does not survive a restart");
         std::printf("dbus_service_test: frameRateWire: after the restart frame_rate is %s\n", got.dump().c_str());
     });
+}
+
+// GOAL: P4.388 -- on a config from before the frame rates changed: one with no `frame_rate` draws at 25 and a save
+//       leaves it out; a saved 25, 60 or 120 stays; the removed `keep_higher_frame_rate` gives no warning and costs
+//       no other setting, a start does not rewrite the file, and the next save drops the field.
+// WHY-THIS-SHAPE: the file is written by hand, since this daemon cannot write the old field. "No warning" compares
+//       the persistence health with that of the same file without the field, so no wording is fixed here, and wants
+//       nothing copied aside. The save is another monitor's setting, which touches none of what is compared.
+// CONTROL: control_batch.sh 2026-12-13 (T44b), --phase '^frameRateOldConfig$', restored. backend/daemon/config_store.cpp: load() counting
+//       the removed field as malformed -> "... gives no warning and no copy of the file is made"; load() dropping the
+//       sound setting beside it -> "... the other settings are in force"; serialise() writing it -> "... the removed field
+//       no longer". backend/daemon/wallpaper_manager.cpp: restoreSaved() choosing the default where none is saved -> "no saved
+//       rate: a start does not rewrite the file"; the constructor dropping a saved 25 -> "a saved 25: the next save holds
+//       the same settings". shared/frame_rate_setting.h: frameRateFromJson() not knowing 60 and 120 -> "a saved 60: the
+//       rate" and "a saved 120: the rate".
+// COVERAGE-ASSERT: every case compared.
+void runFrameRateOldConfigChecks(const wallpaperx::WallpaperManager::Config& base, const std::string& unrenderablePath,
+                                 const Check& check) {
+    using nlohmann::json;
+    const char* kGoals = "P4.388 (a config from before the frame-rate settings changed)";
+    constexpr int kOther = 5;
+    size_t compared = 0;
+    const std::vector<std::optional<int>> saved = {std::nullopt, 25, 60, 120};
+    for (const std::optional<int>& rate : saved) {
+        const std::string name = rate ? "a saved " + std::to_string(*rate) : std::string("no saved rate");
+        const wallpaperx::testing::ScratchDir scratch("dbusoldrate");
+        if (!scratch.ok()) return wallpaperx::testing::notVerified(kGoals, "a scratch directory for this phase's config could not be made");
+        wallpaperx::WallpaperManager::Config config = base;
+        config.configFile = scratch.path() / "wallpaperx" / "config.json";
+        std::filesystem::create_directories(config.configFile.parent_path());
+        json root = {{"version", 1},
+                     {"sound", false},
+                     {"monitors", {{{"monitor_id", 0}, {"type", "shader"}, {"path", unrenderablePath}, {"output", "DP-OLD"}, {"frame_rate", 30}}}}};
+        if (rate) root["frame_rate"] = *rate;
+        std::string plainDetail;
+        for (const bool withOldField : {false, true}) {
+            if (withOldField) root["keep_higher_frame_rate"] = true;
+            const std::string text = root.dump(2) + "\n";
+            std::ofstream(config.configFile, std::ios::binary) << text;
+            const std::string what = name + (withOldField ? ", with the removed field" : "");
+            withNoDeviceManager(config, "the old frame-rate config phase", check, [&](wallpaperx::WallpaperManager& manager) {
+                static_cast<void>(manager.restoreSaved());
+                const std::string afterStart = configTextOnceIdle(manager, config.configFile);
+                const wallpaperx::WallpaperManager::Snapshot snap = manager.snapshot();
+                check(afterStart == text, (what + ": a start does not rewrite the file").c_str());
+                if (withOldField) {
+                    size_t files = 0;
+                    for (const auto& entry : std::filesystem::directory_iterator(config.configFile.parent_path())) files += entry.is_regular_file();
+                    const bool quiet = snap.health.persistence.status == wallpaperx::HealthStatus::Ok &&
+                                       snap.health.persistence.detail == plainDetail && files == 1;
+                    check(quiet, (what + ": the field gives no warning and no copy of the file is made").c_str());
+                    if (!quiet) std::fprintf(stderr, "  %zu file(s); persistence: %s, against %s\n", files, snap.health.persistence.detail.c_str(), plainDetail.c_str());
+                } else {
+                    plainDetail = snap.health.persistence.detail;
+                }
+                const auto own = snap.monitorFrameRate.find(0);
+                const bool read = snap.frameRate == rate.value_or(25) && snap.sound == false && own != snap.monitorFrameRate.end() &&
+                                  own->second.rate == 30;
+                check(read, (what + ": the rate, 25 for none, and the other settings are in force").c_str());
+
+                manager.setMonitorFrameRate(kOther, 60);
+                json expected = root;
+                expected.erase("keep_higher_frame_rate");
+                json now = configRootOf(configTextOnceIdle(manager, config.configFile));
+                if (now.is_object() && now.contains("monitors") && now["monitors"].is_array()) {
+                    json& rows = now["monitors"];
+                    for (size_t i = rows.size(); i-- > 0;) {
+                        if (rows[i].value("monitor_id", -1) == kOther) rows.erase(i);
+                    }
+                }
+                check(now == expected, (what + ": the next save holds the same settings, and the removed field no longer").c_str());
+                if (now != expected) std::fprintf(stderr, "  expected %s\n  got      %s\n", expected.dump().c_str(), now.dump().c_str());
+                ++compared;
+            });
+        }
+    }
+    check(compared == 2 * saved.size(), "every old config was compared");
 }
 
 void runFocusStateWireChecks(const wallpaperx::WallpaperManager::Config& base, const std::string& unrenderablePath,
@@ -9737,6 +9844,7 @@ int main() {
         phase("pauseWire", [&] { runPauseWireChecks(config, unrenderablePath, check); });
         phase("soundWire", [&] { runSoundWireChecks(config, unrenderablePath, check); });
         phase("frameRateWire", [&] { runFrameRateWireChecks(config, unrenderablePath, check); });
+        phase("frameRateOldConfig", [&] { runFrameRateOldConfigChecks(config, unrenderablePath, check); });
         phase("focusStateWire", [&] { runFocusStateWireChecks(config, unrenderablePath, check); });
         phase("importModifierClient", [&] { runImportModifierClientChecks(config, imagePath, check); });
         phase("importModifierClientWire", [&] { runImportModifierClientWireChecks(config, check); });

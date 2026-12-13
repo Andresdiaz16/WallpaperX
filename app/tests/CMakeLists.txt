@@ -82,6 +82,7 @@ function(wallpaperx_app_test_target target)
         ${WALLPAPERX_APP_TESTS_DIR}
         ${WALLPAPERX_APP_TESTS_DIR}/../kde
         ${WALLPAPERX_APP_TESTS_DIR}/../daemon
+        ${WALLPAPERX_APP_TESTS_DIR}/../../shared
         # tests/test_report.h: the pass / fail / skip contract every test binary here shares.
         ${WALLPAPERX_APP_TESTS_DIR}/../../backend
         # support/forked_child.h: the children's preamble and core suppression, shared with the daemon's tests.

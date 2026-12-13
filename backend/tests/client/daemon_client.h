@@ -508,10 +508,6 @@ inline void setMonitorFrameRate(sdbus::IProxy& proxy, int32_t monitorId, int32_t
     proxy.callMethod("SetMonitorFrameRate").onInterface(DbusService::kInterface).withArguments(monitorId, rate);
 }
 
-inline void setKeepHigherFrameRate(sdbus::IProxy& proxy, bool keep) {
-    proxy.callMethod("SetKeepHigherFrameRate").onInterface(DbusService::kInterface).withArguments(keep);
-}
-
 inline void setOutputRefreshRate(sdbus::IProxy& proxy, const std::string& outputName, double rate) {
     proxy.callMethod("SetOutputRefreshRate").onInterface(DbusService::kInterface).withArguments(outputName, rate);
 }

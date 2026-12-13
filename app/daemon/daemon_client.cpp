@@ -78,16 +78,14 @@ FrameRates& written(std::optional<FrameRates>& rates)
     return rates ? *rates : rates.emplace();
 }
 
-bool isFrameRateChoice(int rate)
-{
-    return std::ranges::find(kFrameRates, rate) != std::end(kFrameRates);
-}
-
-// Nothing for a rate this app does not know, as a newer daemon may report.
+// Nothing for a setting this app does not know, as a newer daemon may report.
 std::optional<int> frameRateOf(const QJsonValue& value)
 {
+    if (value == QJsonValue(QLatin1StringView(kScreenFrameRateName))) {
+        return kScreenFrameRate;
+    }
     const int rate = value.toInt(0);
-    return isFrameRateChoice(rate) ? std::optional<int>(rate) : std::nullopt;
+    return rate > 0 && isFrameRate(rate) ? std::optional<int>(rate) : std::nullopt;
 }
 
 std::expected<DaemonStatus, QString> statusOf(const QDBusMessage& reply)
@@ -230,8 +228,6 @@ std::expected<DaemonStatus, QString> parseDaemonStatus(const QByteArray& json)
         const QJsonObject settings = frameRate.toObject();
         FrameRates& rates = status.frameRates.emplace();
         rates.rate = frameRateOf(settings.value(QStringLiteral("rate")));
-        // A newer daemon's value is null, and applied as off.
-        rates.keepHigher = settings.value(QStringLiteral("keep_higher")).toBool(false);
         const QJsonValue monitors = settings.value(QStringLiteral("monitors"));
         if (!monitors.isUndefined() && !monitors.isObject()) {
             return refuse("has a list of monitors that is not an object");
@@ -323,7 +319,7 @@ QVariantMap DaemonClient::screenSound() const
 
 int DaemonClient::frameRate() const
 {
-    return m_status.frameRates ? m_status.frameRates->rate.value_or(0) : kDefaultFrameRate;
+    return m_status.frameRates ? m_status.frameRates->rate.value_or(kUnknownFrameRate) : kDefaultFrameRate;
 }
 
 QVariantMap DaemonClient::screenFrameRates() const
@@ -334,7 +330,7 @@ QVariantMap DaemonClient::screenFrameRates() const
         if (m_status.frameRates) {
             if (const auto own = m_status.frameRates->screenRates.constFind(it.value());
                 own != m_status.frameRates->screenRates.cend()) {
-                rate = own->value_or(-1);
+                rate = own->value_or(kUnknownFrameRate);
             }
         }
         rates.insert(it.key(), rate);
@@ -342,9 +338,17 @@ QVariantMap DaemonClient::screenFrameRates() const
     return rates;
 }
 
-bool DaemonClient::keepHigherFrameRate() const
+QVariantList DaemonClient::frameRateChoices() const
 {
-    return m_status.frameRates && m_status.frameRates->keepHigher;
+    QVariantList choices;
+    const auto add = [&choices](int rate) {
+        choices.append(QVariantMap{{QStringLiteral("rate"), rate}, {QStringLiteral("heavier"), isHeavierFrameRate(rate)}});
+    };
+    for (const int rate : kFrameRates) {
+        add(rate);
+    }
+    add(kScreenFrameRate);
+    return choices;
 }
 
 QString DaemonClient::persistenceProblem() const
@@ -540,14 +544,6 @@ void DaemonClient::setScreenFrameRate(QObject* context, int monitorId, int rate,
     }, std::move(done));
 }
 
-void DaemonClient::setKeepHigherFrameRate(QObject* context, bool keep, Done done)
-{
-    QDBusMessage message = method("SetKeepHigherFrameRate");
-    message.setArguments({keep});
-    sendSetting(context, message, [this, keep] { written(m_status.frameRates).keepHigher = keep; },
-                std::move(done));
-}
-
 void DaemonClient::setOutputRefreshRate(QObject* context, const QString& connector, double rate, Done done)
 {
     QDBusMessage message = method("SetOutputRefreshRate");
@@ -561,14 +557,8 @@ void DaemonClient::setOutputRefreshRate(QObject* context, const QString& connect
     };
     sendSetting(context, message, [this, connector, rate] {
         const auto id = m_status.outputs.constFind(connector);
-        if (id == m_status.outputs.cend()) {
-            return;
-        }
-        FrameRates& rates = written(m_status.frameRates);
-        if (rate == 0) {
-            rates.refreshRates.remove(*id);
-        } else {
-            rates.refreshRates.insert(*id, rate);
+        if (id != m_status.outputs.cend()) {
+            written(m_status.frameRates).refreshRates.insert(*id, rate);
         }
     }, std::move(reread));
 }

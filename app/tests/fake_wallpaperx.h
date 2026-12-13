@@ -214,12 +214,11 @@ public:
     bool reportsSound = true;
     QJsonValue sound = true;
     QMap<int, QJsonValue> screenSound;
-    // GetStatus's `frame_rate`: null is a value a newer daemon wrote. A monitor with no entry in
+    // GetStatus's `frame_rate`: "screen" is as fast as the screen refreshes, null a value a newer daemon wrote. A monitor with no entry in
     // screenFrameRate follows frameRate. Refresh rates are keyed by connector, as the daemon keeps them.
     // With reportsFrameRate false there is no `frame_rate` key, as a daemon older than the setting answers.
     bool reportsFrameRate = true;
     QJsonValue frameRate = kDefaultFrameRate;
-    QJsonValue keepHigherFrameRate = false;
     QMap<int, QJsonValue> screenFrameRate;
     QMap<QString, double> refreshRates;
     // Monitor id -> the processor_decoding state GetStatus reports for its video ("parts" with a reason, any
@@ -314,21 +313,12 @@ public:
                     refresh = refreshRates.value(name);
                 }
                 const bool own = screenFrameRate.contains(id);
-                // `target` as the daemon works it out: the rate it applies, no higher than the refresh
-                // rate it holds unless keeping a higher one.
-                const int global = frameRate.isDouble() ? frameRate.toInt() : kDefaultFrameRate;
                 const QJsonValue setting = screenFrameRate.value(id);
-                double target = own && setting.isDouble() ? setting.toInt() : global;
-                if (refresh.isDouble() && !keepHigherFrameRate.toBool(false)) {
-                    target = std::min(target, refresh.toDouble());
-                }
                 monitors.insert(QString::number(id), QJsonObject{{QStringLiteral("rate"), own ? setting : QJsonValue()},
                                                                  {QStringLiteral("follows_global"), !own},
-                                                                 {QStringLiteral("refresh_rate"), refresh},
-                                                                 {QStringLiteral("target"), target}});
+                                                                 {QStringLiteral("refresh_rate"), refresh}});
             }
             root.insert(QStringLiteral("frame_rate"), QJsonObject{{QStringLiteral("rate"), frameRate},
-                                                                  {QStringLiteral("keep_higher"), keepHigherFrameRate},
                                                                   {QStringLiteral("monitors"), monitors}});
         }
         return QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact));
@@ -339,12 +329,15 @@ protected:
         // The settings whose change the daemon announces with ConfigChanged, and a wallpaper set, which it
         // announces always.
         const auto settings = [this] {
-            return std::tuple(pause, sound, screenSound, frameRate, screenFrameRate, keepHigherFrameRate);
+            return std::tuple(pause, sound, screenSound, frameRate, screenFrameRate);
         };
         const auto before = settings();
         Refusal refusal = take(call);
         return Outcome{refusal, !refusal && (call.member == u"SetWallpaperWithProperties" || settings() != before)};
     }
+    // What GetStatus reports for a rate a setter took. Written out, not the app's constants, so that the app
+    // reading another word is seen.
+    static QJsonValue reportedRate(int rate) { return rate == -1 ? QJsonValue(QStringLiteral("screen")) : QJsonValue(rate); }
     Refusal take(const FakeCall& call) {
         if (call.member == u"SetMonitorOutput") {
             const int id = call.args.value(0).toInt();
@@ -380,16 +373,14 @@ protected:
                 screenSound.insert(id, false);
             }
         } else if (call.member == u"SetFrameRate") {
-            frameRate = call.args.value(0).toInt();
+            frameRate = reportedRate(call.args.value(0).toInt());
         } else if (call.member == u"SetMonitorFrameRate") {
             const int id = call.args.value(0).toInt();
             if (const int rate = call.args.value(1).toInt(); rate == 0) {
                 screenFrameRate.remove(id);
             } else {
-                screenFrameRate.insert(id, rate);
+                screenFrameRate.insert(id, reportedRate(rate));
             }
-        } else if (call.member == u"SetKeepHigherFrameRate") {
-            keepHigherFrameRate = call.args.value(0).toBool();
         } else if (call.member == u"SetOutputRefreshRate") {
             const QString name = call.args.value(0).toString();
             if (!outputs.contains(name)) {

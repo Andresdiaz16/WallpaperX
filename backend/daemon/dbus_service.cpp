@@ -311,9 +311,6 @@ void DbusService::registerVTable() {
             sdbus::registerMethod("SetMonitorFrameRate")
                 .implementedAs([this](int32_t monitorId, int32_t rate) { setMonitorFrameRate(monitorId, rate); })
                 .withInputParamNames("monitor_id", "rate"),
-            sdbus::registerMethod("SetKeepHigherFrameRate")
-                .implementedAs([this](bool keep) { setKeepHigherFrameRate(keep); })
-                .withInputParamNames("keep"),
             sdbus::registerMethod("SetOutputRefreshRate")
                 .implementedAs([this](const std::string& outputName, double rate) {
                     setOutputRefreshRate(outputName, rate);
@@ -698,22 +695,6 @@ void DbusService::setMonitorFrameRate(int32_t monitorId, int32_t rate) {
     }
     if (changed) {
         std::printf("wallpaperx-daemon: SetMonitorFrameRate(monitor=%d, rate=%d)\n", monitorId, rate);
-        std::fflush(stdout);
-        announceConfigChanged();
-        m_worker.wake();
-    }
-}
-
-void DbusService::setKeepHigherFrameRate(bool keep) {
-    bool changed = false;
-    try {
-        changed = m_manager.setKeepHigherFrameRate(keep);
-    } catch (const std::exception& e) {
-        std::fprintf(stderr, "wallpaperx-daemon: SetKeepHigherFrameRate failed: %s\n", e.what());
-        throw sdbus::Error(sdbus::Error::Name{kErrorRenderFailed}, e.what());
-    }
-    if (changed) {
-        std::printf("wallpaperx-daemon: SetKeepHigherFrameRate(keep=%s)\n", keep ? "true" : "false");
         std::fflush(stdout);
         announceConfigChanged();
         m_worker.wake();
@@ -1139,18 +1120,21 @@ std::string DbusService::getStatus() {
                        {"monitors", std::move(monitorSound)}};
 
     // `rate` is null for a value a newer build wrote, which this one keeps and does not apply; a monitor's
-    // is null too while it follows the global one, which `follows_global` tells apart. `target` is the most
-    // pictures a second that monitor's video is drawn at now.
+    // is null too while it follows the global one, which `follows_global` tells apart. "screen" is
+    // kScreenFrameRate: a word, so a client that knows only rates does not take it for one. `target` is the
+    // most pictures a second that monitor's wallpaper is drawn at now.
     const auto orNull = [](const auto& value) { return value ? nlohmann::json(*value) : nlohmann::json(nullptr); };
+    const auto setting = [&orNull](const std::optional<int>& rate) {
+        return rate == kScreenFrameRate ? nlohmann::json(kScreenFrameRateName) : orNull(rate);
+    };
     nlohmann::json monitorFrameRate = nlohmann::json::object();
     for (const auto& [monitorId, monitor] : snap.monitorFrameRate) {
-        monitorFrameRate[std::to_string(monitorId)] = {{"rate", orNull(monitor.rate)},
+        monitorFrameRate[std::to_string(monitorId)] = {{"rate", setting(monitor.rate)},
                                                        {"follows_global", monitor.followsGlobal},
                                                        {"refresh_rate", orNull(monitor.refreshRate)},
                                                        {"target", monitor.target}};
     }
-    status["frame_rate"] = {{"rate", orNull(snap.frameRate)},
-                            {"keep_higher", orNull(snap.keepHigherFrameRate)},
+    status["frame_rate"] = {{"rate", setting(snap.frameRate)},
                             {"monitors", std::move(monitorFrameRate)}};
 
     return status.dump();

@@ -5,7 +5,8 @@
 // it -- once the triggers have stopped for 250 ms, again whenever the size, the scale, the monitor id
 // or the daemon changes. UnknownOutput waits for the daemon's ConfigChanged and ServiceUnknown for a
 // daemon to arrive; InvalidArgs and UnknownMethod are not sent again and are logged each time they
-// happen; any other refusal -- nothing announces its end -- is resent after 2, 4, 8, 8 ... s.
+// happen; any other refusal -- nothing announces its end -- is resent after 2, 4, 8, 8 ... s. And how fast
+// the screen refreshes (P4.385): SetOutputRefreshRate, once the size was taken.
 //
 // A stub on this run's private bus stands in for the daemon and records every call with its arrival
 // time. The item is the plugin's own registered type, parented into a QQuickWindow on the offscreen
@@ -36,7 +37,11 @@
 #include <QTemporaryDir>
 #include <QUrl>
 #include <QVariant>
+#ifdef WALLPAPERX_QT_GUI_PRIVATE
+#include <qpa/qwindowsysteminterface.h>
+#endif
 
+#include <algorithm>
 #include <cstdio>
 #include <memory>
 #include <string>
@@ -307,9 +312,9 @@ void reportingPhase(Harness& harness) {
 
     // GOAL: S13.106 -- a monitor-id change sends the unchanged size again. The daemon may have
     //       unbound and rebound the name in between, and the plugin cannot tell.
-    // CONTROL: `m_sizeReported.reset();` deleted from WallpaperXItem::setMonitorId
+    // CONTROL: `forgetSizeReport();` deleted from WallpaperXItem::setMonitorId
     //       (backend/kde/wallpaperx_item.cpp) -> "FAIL: a monitor-id change reports the unchanged
-    //       size again". Reverted.
+    //       size again". Re-run 2026-12-13 via control_batch.sh. Reverted.
     {
         const size_t before = harness.reportsFor(sized).size();
         const ReportStub::Call last = harness.reportsFor(sized).back();
@@ -325,9 +330,9 @@ void reportingPhase(Harness& harness) {
     //       restarted daemon has only what its config file kept.
     // WHY-THIS-SHAPE: the stub gives the name up and takes it back, which is a real
     //       NameOwnerChanged pair on the bus the plugin watches -- not a call into the plugin.
-    // CONTROL: `m_sizeReported.reset();` deleted from the DaemonWatch::replaced handler in
+    // CONTROL: `forgetSizeReport();` deleted from the DaemonWatch::replaced handler in
     //       WallpaperXItem::connectToDaemon (backend/kde/wallpaperx_item.cpp) -> "FAIL: a daemon
-    //       restart reports the unchanged size again". Re-run 2026-10-05 via control_batch.sh. Reverted.
+    //       restart reports the unchanged size again". Re-run 2026-12-13 via control_batch.sh. Reverted.
     {
         const size_t before = harness.reportsFor(sized).size();
         if (!wallpaperx::testing::restartDaemonName(bus)) {
@@ -681,6 +686,211 @@ void newSizeBackoffPhase(Harness& h) {
                  static_cast<long long>(gap), ReportStub::describe(h.reportsFor(out)).c_str());
 }
 
+// Sets how fast the offscreen platform says `screen` refreshes, as a mode change does. Qt raises a rate below
+// 1 to 60, so a screen of unknown rate cannot be staged through it.
+bool setRefresh(QScreen* screen, double hz) {
+#ifdef WALLPAPERX_QT_GUI_PRIVATE
+    QWindowSystemInterface::handleScreenRefreshRateChange(screen, hz);
+    QWindowSystemInterface::flushWindowSystemEvents();
+#endif
+    return screen->refreshRate() == hz;
+}
+
+void refreshRatePhase(Harness& h) {
+    constexpr const char* kClause = "P4.385 (the plugin reports its screen's refresh rate)";
+    const QString rateCall = QStringLiteral("SetOutputRefreshRate");
+    const QString one = QStringLiteral("WPX-1X");
+    const QString two = QStringLiteral("WPX-2X");
+    QScreen* first = h.screens.at(0);
+    QScreen* second = h.screens.at(1);
+    h.window.setScreen(first);
+    if (first->name() != one || second->name() != two || !pumpUntil([&] { return h.window.screen() == first; }, kArrivalLimitMs) ||
+        !setRefresh(first, 165) || !setRefresh(second, 75)) {
+        notVerified(kClause, "the offscreen screens could not be given refresh rates (Qt6's GuiPrivate headers are needed)");
+        return;
+    }
+    const auto rates = [&](const QString& output, std::size_t since = 0) {
+        std::string out;
+        for (const ReportStub::Call& c : h.stub.calls(rateCall, output, since)) {
+            out += (out.empty() ? "" : " ") + c.args.value(1).toString().toStdString() + (c.error.isEmpty() ? "" : "!");
+        }
+        return out;
+    };
+    const auto grade = [&](const std::string& got, const std::string& want, const char* what) {
+        check(got == want, (std::string("P4.385: ") + what).c_str());
+        if (got != want) std::fprintf(stderr, "  sent [%s], not [%s] (\"!\" is refused)\n", got.c_str(), want.c_str());
+    };
+    // Everything that makes the item look at its rate again, with the rate unchanged: the daemon's ConfigChanged
+    // and two accepted sizes. The second arrives after the item has handled the first and the notice, so a
+    // repeat of the rate would be on its way; the next rate to arrive then proves it had arrived.
+    bool staged = true;
+    const auto provoke = [&](const Scene& scene, const QString& output, QDBusConnection& bus) {
+        bool ok = wallpaperx::testing::announceConfigChanged(bus);
+        for (int i = 0; ok && i < 2; ++i) {
+            const std::size_t before = h.reportsFor(output).size();
+            auto* top = qobject_cast<QQuickItem*>(scene.root.get());
+            top->setWidth(top->width() + 1);
+            ok = pumpUntil([&] { return h.reportsFor(output).size() > before; }, kArrivalLimitMs);
+        }
+        pumpFor(kTurnMs);
+        staged = staged && ok;
+    };
+    // Graded, since provoke() would later send what should have gone by itself.
+    const auto arrived = [&](const QString& output, std::size_t since, std::size_t count, const std::string& what) {
+        check(pumpUntil([&] { return h.stub.calls(rateCall, output, since).size() >= count; }, kArrivalLimitMs), ("P4.385: " + what).c_str());
+    };
+
+    // GOAL: P4.385 -- the rate is sent after the size, under the screen's name, once per change: not again
+    //       when the daemon's settings change or another size is accepted.
+    // WHY-THIS-SHAPE: the rate changes before the size has settled, which is when a report that does not wait
+    //       for the size goes out early. Each list is compared whole after everything that could repeat the
+    //       rate has happened and a later call has arrived.
+    // CONTROL: control_batch.sh, 2026-12-13, each alone, reverted (bytes restored, green again), --phase
+    //       '^refresh-rate$', in backend/kde/wallpaperx_item.cpp: the report deleted from reportSize's success ->
+    //       "FAIL: P4.385: the refresh rate is sent once the size is taken"; reportRefreshRate() not asking for the
+    //       size -> "... the first refresh rate is sent after the first size", order [r]; the test against the rate
+    //       last sent deleted -> "... each refresh rate is sent once", sent [144 144 144 144 165 ...];
+    //       watchScreen()'s refreshRateChanged connection deleted -> "... a changed refresh rate is sent by itself".
+    Scene scene = h.scene(one);
+    if (scene.item == nullptr || !setRefresh(first, 144)) {
+        notVerified(kClause, "the plugin's QML type could not be instantiated, or the rate not changed");
+        return;
+    }
+    arrived(one, 0, 1, "the refresh rate is sent once the size is taken");
+    const std::vector<ReportStub::Call> all = h.stub.callsFor(one);
+    std::string order;
+    for (const ReportStub::Call& c : all) {
+        if (c.method == kSize || c.method == rateCall) order += c.method == kSize ? "s" : "r";
+    }
+    check(order == "sr", "P4.385: the first refresh rate is sent after the first size");
+    if (order != "sr") std::fprintf(stderr, "  size (s) and rate (r) calls in order: [%s]\n", order.c_str());
+    provoke(scene, one, h.bus);
+    setRefresh(first, 165);
+    arrived(one, 0, 2, "a changed refresh rate is sent by itself");
+    provoke(scene, one, h.bus);
+    grade(rates(one), "144 165", "each refresh rate is sent once");
+
+    // GOAL: P4.385 -- a rate the daemon would refuse is not sent, nor a 0 for it; coming back to the rate
+    //       last sent sends nothing either.
+    // WHY-THIS-SHAPE: staged with 2000: Qt raises anything below 1 to 60, so the item is never given a 0.
+    // CONTROL: control_batch.sh, 2026-12-13, each alone, reverted (bytes restored, green again), --phase
+    //       '^refresh-rate$', in backend/kde/wallpaperx_item.cpp: 0 sent for an unusable rate -> "FAIL: P4.385: an
+    //       unusable refresh rate sends nothing, not even 0", sent [144 165 0 165], and "every SetOutputRefreshRate
+    //       carried a name and a rate above 0"; the refreshRateError() test deleted -> the first line, sent [144 165
+    //       2000 165].
+    const bool unusable = setRefresh(first, 2000);
+    provoke(scene, one, h.bus);
+    setRefresh(first, 165);
+    provoke(scene, one, h.bus);
+    setRefresh(first, 120);
+    arrived(one, 0, 3, "a usable refresh rate after an unusable one is sent");
+    check(unusable, "P4.385: the harness gave the screen a rate of 2000");
+    grade(rates(one), "144 165 120", "an unusable refresh rate sends nothing, not even 0");
+
+    // GOAL: P4.385 -- a rate refused for a reason that can pass is sent again with the daemon's next
+    //       ConfigChanged, once; one refused for good is not, though the next rate is sent.
+    // WHY-THIS-SHAPE: one error of each kind the plugin tells apart; the refusal's reply and the notice come
+    //       from one connection, so the item has handled the refusal first.
+    // CONTROL: control_batch.sh, 2026-12-13, each alone, reverted (bytes restored, green again), --phase
+    //       '^refresh-rate$', in backend/kde/wallpaperx_item.cpp: the refusal's reset deleted -> the three "refused
+    //       with ... is sent again" pairs; made for every refusal -> "... UnknownMethod is not sent again", sent [87!
+    //       87], InvalidArgs alike; the report deleted from onConfigChanged() -> the three "is sent again with the
+    //       next ConfigChanged" alone.
+    // COVERAGE-ASSERT: every refusal of the table arrived and was refused, or its list lacks the "!".
+    struct Refused {
+        const char* error;
+        bool passes;
+    };
+    const Refused refusals[] = {{"io.wallpaperx.Daemon.Error.RenderFailed", true}, {"io.wallpaperx.Daemon.Error.UnknownOutput", true},
+                                {"org.freedesktop.DBus.Error.NoReply", true}, {"org.freedesktop.DBus.Error.UnknownMethod", false},
+                                {"org.freedesktop.DBus.Error.InvalidArgs", false}};
+    int hz = 80;
+    for (const Refused& r : refusals) {
+        const std::size_t mark = h.stub.mark();
+        h.stub.refuseNext(rateCall, one, QString::fromLatin1(r.error));
+        setRefresh(first, ++hz);
+        std::string want = std::to_string(hz) + "!";
+        arrived(one, mark, 1, "the refresh rate to refuse is sent");
+        if (r.passes) {
+            staged = wallpaperx::testing::announceConfigChanged(h.bus) && staged;
+            arrived(one, mark, 2, std::string("a refresh rate refused with ") + r.error + " is sent again with the next ConfigChanged");
+            want += " " + std::to_string(hz);
+        }
+        provoke(scene, one, h.bus);
+        setRefresh(first, ++hz);
+        want += " " + std::to_string(hz);
+        arrived(one, mark, r.passes ? 3 : 2, std::string("the refresh rate after one refused with ") + r.error + " is sent");
+        grade(rates(one, mark), want,
+              (std::string("a refresh rate refused with ") + r.error + (r.passes ? " is sent again once" : " is not sent again")).c_str());
+    }
+
+    // GOAL: P4.385 -- a new daemon is sent the unchanged rate, after the size and once.
+    // CONTROL: control_batch.sh, 2026-12-13, each alone, reverted (bytes restored, green again), --phase
+    //       '^refresh-rate$', in backend/kde/wallpaperx_item.cpp: the rate kept in forgetSizeReport() -> "FAIL:
+    //       P4.385: a new daemon is sent the refresh rate", sent []; reported at once by the DaemonWatch::replaced
+    //       handler, with reportRefreshRate() not asking for the size -> "... a new daemon is sent the size before
+    //       the refresh rate".
+    QDBusConnection newer = QDBusConnection::connectToBus(QDBusConnection::SessionBus, QStringLiteral("wallpaperx-report-stub-newer"));
+    const std::size_t handover = h.stub.mark();
+    if (!newer.isConnected() || !newer.registerVirtualObject(QString::fromUtf8(wallpaperx::testing::kPath), &h.stub) ||
+        !wallpaperx::testing::handDaemonName(h.bus, newer)) {
+        notVerified(kClause, "a second connection could not take the daemon's bus name over");
+        return;
+    }
+    arrived(one, handover, 1, "a new daemon is sent the refresh rate");
+    const std::vector<ReportStub::Call> toNewer = h.stub.callsFor(one, handover);
+    const auto isA = [](const QString& method) { return [&method](const ReportStub::Call& c) { return c.method == method; }; };
+    const bool sizeFirst = std::ranges::find_if(toNewer, isA(kSize)) < std::ranges::find_if(toNewer, isA(rateCall));
+    provoke(scene, one, newer);
+    grade(rates(one, handover), std::to_string(hz), "a new daemon is sent the unchanged refresh rate once");
+    check(sizeFirst, "P4.385: a new daemon is sent the size before the refresh rate");
+
+    // GOAL: P4.385 -- an item named for a screen its window is not on sends no rate for it: not the one the
+    //       window is on, and not its own screen's changes; once the window is there, its rate goes.
+    // WHY-THIS-SHAPE: two items in one window, named for a screen each, so every moment has one that must send
+    //       and one that must not, under the same events.
+    // CONTROL: control_batch.sh, 2026-12-13, each alone, reverted (bytes restored, green again), --phase
+    //       '^refresh-rate$', in backend/kde/wallpaperx_item.cpp: the screen-name test deleted -> "FAIL: P4.385: an
+    //       item whose window is on another screen sends no refresh rate", sent [90], and "... has left its screen
+    //       sends nothing more", sent [76 77]; watchScreen()'s screenChanged connection deleted -> "... a change of
+    //       the screen the window moved to is sent by itself" alone, since the move's new scale resends the size and
+    //       with it the rate; with that report deleted too -> "... the refresh rate is sent once the window is on the
+    //       item's screen".
+    Scene other = h.scene(two);
+    if (other.item == nullptr) {
+        notVerified(kClause, "a second item could not be instantiated");
+        return;
+    }
+    const std::size_t placed = h.stub.mark();
+    provoke(other, two, newer);
+    setRefresh(second, 76);
+    provoke(other, two, newer);
+    grade(rates(two), "", "an item whose window is on another screen sends no refresh rate");
+    h.window.setScreen(second);
+    arrived(two, placed, 1, "the refresh rate is sent once the window is on the item's screen");
+    setRefresh(second, 77);
+    arrived(two, placed, 2, "a change of the screen the window moved to is sent by itself");
+    setRefresh(first, 50);
+    provoke(other, two, newer);
+    provoke(scene, one, newer);
+    grade(rates(two), "76 77", "once its window is on its screen, the refresh rate is sent");
+    grade(rates(one, placed), "", "an item whose window has left its screen sends nothing more");
+    h.window.setScreen(first);
+    arrived(one, placed, 1, "the refresh rate is sent once the window is back");
+    provoke(scene, one, newer);
+    grade(rates(one, placed), "50", "back on its screen, the rate changed meanwhile is sent once");
+
+    bool wellFormed = true;
+    for (const ReportStub::Call& c : h.stub.allCalls(rateCall)) {
+        wellFormed = wellFormed && c.args.size() == 2 && c.args.at(1).typeId() == QMetaType::Double && c.args.at(1).toDouble() > 0;
+    }
+    check(wellFormed, "P4.385: every SetOutputRefreshRate carried a name and a rate above 0");
+    if (!staged) wallpaperx::testing::harnessFailure("P4.385: a notice was not sent, or a size it waits on never arrived");
+    static_cast<void>(wallpaperx::testing::handDaemonName(newer, h.bus));
+    newer.unregisterObject(QString::fromUtf8(wallpaperx::testing::kPath));
+    QDBusConnection::disconnectFromBus(QStringLiteral("wallpaperx-report-stub-newer"));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -734,6 +944,7 @@ int main(int argc, char** argv) {
     if (phaseSelected("event-refusals")) eventRefusalsPhase(harness);
     if (phaseSelected("transient-backoff")) transientBackoffPhase(harness);
     if (phaseSelected("new-size-backoff")) newSizeBackoffPhase(harness);
+    if (phaseSelected("refresh-rate")) refreshRatePhase(harness);
 
     if (wallpaperx::testing::reportCheckFailures()) return 1;
     return wallpaperx::testing::reportNotVerifiedOrPassed();

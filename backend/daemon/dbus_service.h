@@ -108,12 +108,11 @@ private:
     void setSound(bool on);
     void setMonitorSound(int32_t monitorId, bool on);
 
-    // The frame-rate settings, as the sound ones are: global, one monitor's (0 drops it), and whether a
-    // rate above a screen's refresh rate is kept. A change announces ConfigChanged and wakes the worker,
-    // which plays at the new rate from its next round.
+    // The frame-rate settings, as the sound ones are: global, one monitor's (0 drops it), each a rate or
+    // kScreenFrameRate for as fast as the screen refreshes. A change announces ConfigChanged and wakes the
+    // worker, which draws at the new rate from its next round. Neither changes a video.
     void setFrameRate(int32_t rate);
     void setMonitorFrameRate(int32_t monitorId, int32_t rate);
-    void setKeepHigherFrameRate(bool keep);
 
     // How many times a second the screen named `outputName` refreshes, 0 for not known. Not saved;
     // wakes the worker when it changed.

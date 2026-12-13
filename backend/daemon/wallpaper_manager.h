@@ -246,7 +246,7 @@ struct MonitorFrameRateStatus {
     bool followsGlobal = true;
     // What its screen last reported; nothing when not known.
     std::optional<double> refreshRate;
-    // The most pictures a second its video is drawn at now.
+    // The most pictures a second its wallpaper is drawn at now.
     double target = kDefaultFrameRate;
 };
 
@@ -776,23 +776,21 @@ public:
     // every wallpaper change. Throws InvalidRequest for a bad id.
     bool setMonitorSound(int monitorId, bool on);
 
-    // Sets the most pictures a second every screen draws, one of kFrameRates; a monitor's own setting
-    // replaces it there. Throws InvalidRequest for any other value. Persisted, saved and waited on as
-    // setSound() is. The caller wakes the render worker. Returns whether the setting changed.
+    // Sets the most pictures a second every screen draws of a moving wallpaper that is not a video, one of
+    // kFrameRates or kScreenFrameRate; a monitor's own setting replaces it there. Throws InvalidRequest for
+    // any other value. Persisted, saved and waited on as setSound() is. The caller wakes the render worker.
+    // Returns whether the setting changed.
     bool setFrameRate(int rate);
 
     // The same for one monitor, above the global setting; 0 drops the monitor's own so the global one
     // applies again. Survives every wallpaper change. Throws InvalidRequest for a bad id or a rate that
-    // is neither 0 nor one of kFrameRates.
+    // is neither 0 nor a setting setFrameRate() takes.
     bool setMonitorFrameRate(int monitorId, int rate);
-
-    // Whether a screen is drawn at its frame-rate setting even where its refresh rate is lower, which
-    // otherwise caps it. Persisted as setSound() is.
-    bool setKeepHigherFrameRate(bool keep);
 
     // Records how many times a second the screen named `outputName` refreshes, 0 for not known. Not
     // persisted: a rate left from another session would cap a screen that has since changed below what
-    // it shows, where an unknown one only costs pictures it cannot show. Kept by name as a size is.
+    // it shows. Until the plugin or the app reports one, a video and kScreenFrameRate take it as
+    // kUnknownScreenRate, and any other setting is drawn as it is. Kept by name as a size is.
     // Throws InvalidRequest for a name the shared validator rejects or a rate refreshRateError()
     // refuses, and UnknownOutput for a name no monitor answers to. Returns whether the recorded rate
     // changed, when the caller wakes the render worker.
@@ -1069,10 +1067,8 @@ public:
         // Every monitor holding a wallpaper or a sound setting.
         std::map<int, MonitorSoundStatus> monitorSound;
 
-        // The global frame-rate setting and whether a higher one is kept; nothing for a value a newer
-        // build wrote, applied as the default.
+        // The global frame-rate setting; nothing for a value a newer build wrote, applied as the default.
         std::optional<int> frameRate = kDefaultFrameRate;
-        std::optional<bool> keepHigherFrameRate = false;
 
         // Every monitor holding a wallpaper or a frame-rate setting, or answering to a screen name.
         std::map<int, MonitorFrameRateStatus> monitorFrameRate;
@@ -2185,10 +2181,10 @@ private:
     void keepSceneViewsLocked(SceneSession& session) noexcept;
 
     // advanceVideo() for scenes: runs each session's clock while one of its screens moves, draws each
-    // moving screen whose next frame is due -- when the picture next differs, never sooner than its
-    // frame-rate cap allows after its last -- and frees a session nothing wants once it has been so
-    // for the wait its state calls for. A scene nothing changes in asks for no round at all. A frame
-    // that fails costs its own screen its picture and leaves a render owed, as a video's does.
+    // moving screen whose next frame is due -- when the picture next differs, never more often than its
+    // frame-rate cap allows, pictures missed not made up for -- and frees a session nothing wants once it
+    // has been so for the wait its state calls for. A scene nothing changes in asks for no round at all. A
+    // frame that fails costs its own screen its picture and leaves a render owed, as a video's does.
     // Appends to `round` what it showed, the monitors owed a session again or, kept in a shared one,
     // another try at their own (sceneSessionLocked()), and when it next has work. Allocates nothing
     // while drawing. Caller must hold m_gpuMutex and not m_stateMutex.
@@ -2295,11 +2291,10 @@ private:
     std::string m_sound;
     std::map<int, std::string> m_soundSettings;
 
-    // The global frame-rate setting, whether a higher one is kept, and each monitor's own, as the config
-    // carries them (frame_rate_setting.h): JSON text kept as read for pause's reason, empty or absent for
-    // none. Guarded by m_stateMutex.
+    // The global frame-rate setting and each monitor's own, as the config carries them
+    // (frame_rate_setting.h): JSON text kept as read for pause's reason, empty or absent for none.
+    // Guarded by m_stateMutex.
     std::string m_frameRate;
-    std::string m_keepHigherFrameRate;
     std::map<int, std::string> m_frameRateSettings;
 
     // Connector name -> how many times a second that screen refreshes, as last reported; absent is not
@@ -2308,8 +2303,8 @@ private:
 
     // The refresh rate of the screen bound to this monitor, if reported. Caller must hold m_stateMutex.
     std::optional<double> refreshRateLocked(int monitorId) const;
-    // The most pictures a second this monitor's video is drawn at: its frame-rate setting, capped at its
-    // screen's refresh rate when that is known and no higher rate is kept. Caller must hold m_stateMutex.
+    // The most pictures a second this monitor's wallpaper is drawn at: videoRate() for a video, else its
+    // frame-rate setting on its screen, as drawnRate() works it out. Caller must hold m_stateMutex.
     double targetRateLocked(int monitorId) const;
 
     // What each screen reported about its windows, by name for m_outputsDrawn's reason, and who

@@ -3393,10 +3393,8 @@ void runClockChecks(const WallpaperManager::Config& config, const std::string& c
         // CONTROL: in backend/daemon/wallpaper_manager.cpp, gapBetween() made to return
         //       kMinPictureInterval always, via control_batch.sh, 2026-09-29, this phase alone -> "FAIL: the
         //       pictures are paced by the file's own rate", printing "20 pictures took 0.166692 s", where
-        //       the file's own rate makes them 2.000 s. Reverted. Re-run at the default frame rate 60,
-        //       control_batch.sh 2026-10-20 (O1), --phase '^clock$', NVIDIA -> the same line, 0.166670 s
-        //       (green 2.000 s): kMinPictureInterval stays 1/120 s whatever the setting, so the rate is
-        //       not what this check depends on.
+        //       the file's own rate makes them 2.000 s. Reverted. Re-run 2026-12-13
+        //       (T44b), --phase '^clock$', NVIDIA -> the same line, 0.166670 s (green 2.000 s).
         const std::optional<Clock::time_point> from = firstSeen(shown, kRateFrom);
         const std::optional<Clock::time_point> to = firstSeen(shown, kGradedPictures);
         if (!from || !to) {
@@ -4410,8 +4408,8 @@ void runSpeedChecks(sdbus::IProxy& proxy, const PictureLog& pictures, const std:
     // WHY-THIS-SHAPE: the time a fixed NUMBER of pictures takes, never pictures counted in a fixed
     //       time. Speed 1 makes these 20 take 2.0 s and speed 2 1.0 s: the upper bound, 1.5 s, splits
     //       the two, and the lower, 0.5 s, is half the speed-2 time, which a clock free-running at the
-    //       daemon's 1/120 s floor on one picture's interval (0.17 s) cannot meet; the frame-rate setting
-    //       does not move that floor. The times are FrameReady receipts, so a client-side
+    //       daemon's 1/120 s floor on one picture's interval (0.17 s) cannot meet; the screen's refresh
+    //       rate does not move that floor. The times are FrameReady receipts, so a client-side
     //       stall that delays generation 5's signal shortens the span; a burst of receipts under 1 ms
     //       apart (the daemon spaces these 50 ms, and even the floor 8.3 ms) means that happened, and the
     //       lower bound is then not graded. A stall only lengthens the span, so the upper bound always is.
@@ -4424,8 +4422,8 @@ void runSpeedChecks(sdbus::IProxy& proxy, const PictureLog& pictures, const std:
     //       `speed = 1.0;` after the round's speed-change block -> the same line and the speed-0.5 one.
     // CONTROL: gapBetween() (backend/daemon/wallpaper_manager.cpp) made to return kMinPictureInterval
     //       always, a clock free-running at the floor -> the same line, by the lower bound: "20 pictures
-    //       took 0.166630 s". Reverted. Re-run at the default frame rate 60, control_batch.sh 2026-10-20 (O1),
-    //       --phase '^speed$', NVIDIA -> the same line, 0.166632 s (green 1.000 s).
+    //       took 0.166630 s". Reverted. Re-run via control_batch.sh 2026-12-13 (T44b),
+    //       --phase '^speed$', NVIDIA -> the same line, 0.166701 s (green 1.000 s).
     // CONTROL (harness): FrameReady for generation 5 held 800 ms in this phase's proxy callback -- a
     //       client stall -> "NOT VERIFIED -- S15.100's lower bound ...", the span read 0.200 s; the same
     //       stall with the burst test disabled -> "FAIL: a video set with speed 2 shows its pictures
@@ -5600,11 +5598,12 @@ void runResumeCreditChecks(const WallpaperManager::Config& config, const std::st
 
 constexpr int kMonitorClamp = 0;
 
-// The frame-rate setting a rate phase runs at, through the manager's own setter (60 is the default, so
-// setting it changes nothing). False, failed, when refused.
+// The rate a rate phase runs at: monitor 0's screen refreshing that often, since a video follows the screen
+// and not the frame-rate setting. False, failed, when refused.
 bool runAtFrameRate(WallpaperManager& manager, int rate) {
     try {
-        manager.setFrameRate(rate);
+        wallpaperx::testing::nameScreen(manager, 0, screenOf(0));
+        manager.setOutputRefreshRate(screenOf(0), rate);
     } catch (const std::exception& e) {
         wallpaperx::testing::check(false, ("the frame rate " + std::to_string(rate) + " is accepted").c_str());
         std::fprintf(stderr, "  refused: %s\n", e.what());
@@ -5616,33 +5615,34 @@ bool runAtFrameRate(WallpaperManager& manager, int rate) {
 // S13.175 and S13.176 -- the two bounds the daemon puts on the gap between one picture and the
 // next, each driven by a file whose own timing sits outside it. Its own phase, with one monitor and
 // one collecting consumer, because both halves are measurements of how often that monitor commits
-// and anything else drawing on the same GPU thread is noise in them. Run at the frame-rate setting
-// 120 (S15.895) and at the default 60 (S15.896).
+// and anything else drawing on the same GPU thread is noise in them. Run on a screen refreshing
+// at 120 (S15.895) and at 60 (S15.896).
 void runIntervalClampChecks(const WallpaperManager::Config& config, const std::string& fast,
                             const std::string& gap, int frameRate) {
     const char* kGoals = "S13.175-S13.176 (a file asking for more pictures a second than a screen can show is "
                          "played at the daemon's own ceiling, and a gap longer than five seconds is not waited out)";
     PhaseGrade grade("the interval-clamp phase");
 
-    // GOAL: S13.175 -- a file declaring a thousand pictures a second is committed AT MOST the frame-rate
-    //       setting's times a second (the thinning half is graded per setting below). False for
+    // GOAL: S13.175 -- a file declaring a thousand pictures a second is committed AT MOST as often
+    //       as its screen refreshes (the thinning half is graded per refresh rate below). False for
     //       the code before this fix, whose floor was four milliseconds -- 250 a second -- which
     //       the QA pass measured as 688 renders a second across four screens, the daemon at 43% of
     //       a core and every other client's frame fetch going from 0.8 ms to 12 ms. Also false for
     //       a fix that capped the rate by dropping pictures, which would play a two-second clip in
     //       a quarter of a second and show a quarter of its content.
     // WHY-THIS-SHAPE: two oracles, because either alone is satisfied by a wrong daemon. The rate
-    //       alone is satisfied by one that slows the file to the setting. Packets per picture alone is
+    //       alone is satisfied by one that slows the file to the refresh rate. Packets per picture alone is
     //       satisfied by one that thins right and draws too often. The second oracle is the number of
     //       PACKETS the decoder was given against the number of pictures committed, which no status
     //       field can say. The rate is measured across a fixed number of pictures rather than counting
-    //       pictures in a fixed time, and the bound is twice the setting at 120, so a loaded machine
+    //       pictures in a fixed time, and the bound is twice the rate on a 120 Hz screen, so a loaded machine
     //       cannot cross it.
     // CONTROL: three things in backend/daemon/wallpaper_manager.cpp hold the ceiling: the frame-rate grid
-    //       (targetRateLocked()), the 120 cap kPictureRateCap (overflowsCap() thins to its grid) and the floor
-    //       kMinPictureInterval derived from it. control_batch.sh, --phase intervalClamp, G3e 2026-10-23, NVIDIA,
-    //       reverted: kMinPictureInterval 4 ms with targetRateLocked() returning 250 stays green (120.7 a second:
-    //       the cap thins it); kPictureRateCap 250 with targetRateLocked() returning 250 -> "FAIL: a file declaring
+    //       (targetRateLocked(), for a video videoRate()), the 120 cap kPictureRateCap (overflowsCap() thins to its
+    //       grid) and the floor kMinPictureInterval derived from it. control_batch.sh, --phase intervalClamp, G3e
+    //       2026-10-23, NVIDIA, reverted: kMinPictureInterval 4 ms with targetRateLocked() returning 250 stays green
+    //       (120.7 a second: the cap thins it). Re-run 2026-12-13 (T44b), targetRateLocked() returning 250 for a video:
+    //       with kPictureRateCap 250 -> "FAIL: a file declaring
     //       a thousand pictures a second is committed no faster than the daemon's own ceiling ...", 250.0 a second.
     //       The same with the floor kept at 1/120 s commits 120.0 a second, so the floor alone still holds this
     //       line; only the packets-per-picture check below goes red ("498 packet(s) decoded for 125 picture(s)").
@@ -5716,14 +5716,14 @@ void runIntervalClampChecks(const WallpaperManager::Config& config, const std::s
                 // GOAL: S13.175 as restated 2026-10-20 -- at 120 the file plays at its own speed, thinned, not
                 //       slowed: each committed picture stands for 1/120 s of the file, about 1000/120 = 8.3 packets
                 //       sent per picture shown. False for a daemon that slows the file (1 per picture, every
-                //       picture played) or thins past the setting (16.7 per picture at a 60 grid).
+                //       picture played) or thins past the refresh rate (16.7 per picture at a 60 grid).
                 // WHY-THIS-SHAPE: packets per committed picture, as the 60 form below; the old "every picture"
                 //       bound (packets <= 1.5 x pictures) is the superseded wording and is red by design now.
                 //       25% either side keeps both wrong answers out (1 and 16.7 against 8.3).
-                // CONTROL: control_batch.sh 2026-10-20 (F2), NVIDIA, reverted, --phase '^intervalClamp$', both in
-                //       renderer/video/picture_skip.h: ShowGrid::shows() answering true at once -> this line, 1995
-                //       packets for 125 pictures at 62.5 a second; ShowGrid::shows()' step doubled -> this line,
-                //       123 packets for 125 pictures (every picture, slowed). Green: 1031 packets.
+                // CONTROL: control_batch.sh, NVIDIA, reverted, --phase '^intervalClamp$', both in
+                //       renderer/video/picture_skip.h: ShowGrid::shows()' step doubled (2026-12-13, T44b) -> this line,
+                //       1995 packets for 125 pictures; ShowGrid::shows() answering true at once (2026-10-20, F2)
+                //       -> this line, 123 packets (every picture, slowed). Green: 1031 packets.
                 const double perPicture = static_cast<double>(packets) / static_cast<double>(kTo);
                 const double expected = kFastClipDeclaredFps / frameRate;
                 reportUnless(packets > 0 && perPicture >= 0.75 * expected && perPicture <= 1.25 * expected,
@@ -5732,20 +5732,21 @@ void runIntervalClampChecks(const WallpaperManager::Config& config, const std::s
                              std::to_string(packets) + " packet(s) decoded for " + std::to_string(kTo) +
                                  " picture(s) committed");
             } else {
-                // GOAL: S15.896 -- at the default 60, the thousand-a-second file is committed at most 60 a second,
+                // GOAL: S15.896 -- on a 60 Hz screen, the thousand-a-second file is committed at most 60 a second,
                 //       and by thinning, not slowing: each committed picture stands for 1/60 s of the file, so
                 //       about 1000/60 packets are sent per picture shown. False for a daemon that slows the file
-                //       (1 per picture), ignores the setting (120 a second, 8.3 per picture) or thins too far.
+                //       (1 per picture), ignores the screen's refresh rate (120 a second, 8.3 per picture) or thins too
+                //       far.
                 // WHY-THIS-SHAPE: the same two oracles as at 120, the second restated -- at 60 thinning is the
                 //       point. The rate bound is 1.5x, not 120's 2x: 2x of 60 is 120, which a daemon ignoring the
-                //       setting would meet exactly. Packets per picture within 25% of the file's rate over 60.
-                // CONTROL: control_batch.sh 2026-10-20 (F1), NVIDIA, reverted: targetRateLocked() returning 120
-                //       (backend/daemon/wallpaper_manager.cpp) -> both lines red; ShowGrid::shows()' step doubled
-                //       (renderer/video/picture_skip.h) -> the packets line alone. Green: 62.5 a second, 1995 packets.
+                //       refresh rate would meet exactly. Packets per picture within 25% of the file's rate over 60.
+                // CONTROL: control_batch.sh 2026-12-13 (T44b), NVIDIA, reverted: targetRateLocked() returning 120 for a
+                //       video (backend/daemon/wallpaper_manager.cpp) -> both lines red; ShowGrid::shows()' step doubled
+                //       (renderer/video/picture_skip.h) -> the packets line alone.
                 reportUnless(perSecond <= 1.5 * floorRate,
                              "at frame rate 60, a file declaring a thousand pictures a second is committed no faster "
                              "than 60 a second",
-                             std::to_string(perSecond) + " a second, where the setting allows " +
+                             std::to_string(perSecond) + " a second, where the screen's refresh rate allows " +
                                  std::to_string(floorRate));
                 const double perPicture = static_cast<double>(packets) / static_cast<double>(kTo);
                 const double expected = kFastClipDeclaredFps / frameRate;
@@ -5860,7 +5861,7 @@ double medianOf(const std::vector<double>& sorted) { return sorted.empty() ? 0.0
 
 // S13.183 -- the 120 a second cap is held between the times successive pictures are DUE, not on
 // each gap in the file on its own.
-// Run at the frame-rate setting 120 (S15.895) and at the default 60 (S15.896): at 60 the same file plays
+// Run on a screen refreshing at 120 (S15.895) and at 60 (S15.896): at 60 the same file plays
 // at 60 a second, every other picture passed over.
 void runCapBudgetChecks(const WallpaperManager::Config& config, const std::string& rate120, int frameRate) {
     const char* kGoal = "S13.183 (a 120 a second file with millisecond timestamps plays at the frame rate, not slower)";
@@ -5913,15 +5914,15 @@ void runCapBudgetChecks(const WallpaperManager::Config& config, const std::strin
     //       at 10 a second and misses the 30 s wait, via control_batch.sh, --phase capBudget, 2026-09-29 ->
     //       "FAIL: a 120 a second file with millisecond timestamps plays at 120 a second, not slower",
     //       median 10.00 over the 175 windows that arrived, not NOT VERIFIED. Reverted.
-    //       F1 2026-10-20, frame rate 120, NVIDIA: both re-run, held; targetRateLocked() returning 60
-    //       (backend/daemon/wallpaper_manager.cpp) -> the same line, median 60.
+    //       F1 2026-10-20, on a 120 Hz screen, NVIDIA: both re-run, held. 2026-12-13 (T44b): targetRateLocked()
+    //       returning 60 for a video (backend/daemon/wallpaper_manager.cpp) -> the same line, median 60.
     // COVERAGE-ASSERT: the number of windows compared is asserted, and a wait that ran out grades the
     //       windows that did arrive: only a video that drew less than one window after the first
     //       picture is not graded, since a slow video is the defect and a stopped one is not a rate.
     // GOAL: S15.896 -- at 60 the same file plays at 60 a second, median one-second window at least 59.5 (the
     //       119/120 margin of 120's bound), every other picture passed over. False for a grid that passes over
     //       a picture it should show, or a floor that slows the shown pictures.
-    // CONTROL: control_batch.sh 2026-10-20 (F1), NVIDIA, reverted: targetRateLocked() returning 120
+    // CONTROL: control_batch.sh 2026-12-13 (T44b), NVIDIA, reverted: targetRateLocked() returning 120 for a video
     //       (backend/daemon/wallpaper_manager.cpp) -> "... drawn no faster than 60 a second"; ShowGrid::shows()'
     //       step doubled (renderer/video/picture_skip.h) -> "... plays at 60 a second, not slower".
     const uint64_t kWindow = static_cast<uint64_t>(frameRate);
@@ -6036,10 +6037,10 @@ void gradeEvenDrawing(const DrawShape& shape, double rate, const std::string& wh
                  std::to_string(shape.fractionAbove(1.5 * interval) * 100.0) + "% of gaps above 1.5 intervals");
 }
 
-// S15.897 and S15.898 -- a 120 a second file on one screen at the frame-rate setting `frameRate`, in
-// H.264, H.265 and AV1. Its own phase per setting, one monitor and one consumer, RUN_SERIAL.
+// S15.897 and S15.898 -- a 120 a second file on one screen refreshing `frameRate` times a second, in
+// H.264, H.265 and AV1. Its own phase per refresh rate, one monitor and one consumer, RUN_SERIAL.
 // GOAL: S15.897 -- at 60 the 120 a second file draws 60 a second, evenly; at 120 it draws 120. False for a
-//       daemon that slows, ignores the setting, or picks pictures off an uneven grid. S15.898 -- on H.265
+//       daemon that slows, ignores the screen's refresh rate, or picks pictures off an uneven grid. S15.898 -- on H.265
 //       (x265 defaults) at 60 no picture is doubled: false if a gap is two intervals while the file has a
 //       picture for it (the ~52 a second pattern from leaving out pictures a screen shows).
 // WHY-THIS-SHAPE: commit times are wall-clock, so every bound is on a robust statistic, never on one gap:
@@ -6048,10 +6049,10 @@ void gradeEvenDrawing(const DrawShape& shape, double rate, const std::string& wh
 //       at most 3% of gaps above 1.5 intervals (the doubling defect is ~13% of gaps; a late round on an idle,
 //       serial run is rare). "None late" for every single gap is printed (longest gap), not asserted: a
 //       correct daemon on a busy host can be late once, and that would be asserting on the scheduler.
-// CONTROL: control_batch.sh 2026-10-20 (F2), NVIDIA, reverted: targetRateLocked() returning 120
+// CONTROL: control_batch.sh 2026-12-13 (T44b), NVIDIA, reverted: targetRateLocked() returning 120 for a video
 //       (backend/daemon/wallpaper_manager.cpp) -> thinRate60's rate and evenness lines, all three codecs;
-//       returning 60 -> thinRate120's three lines, all codecs; showSpacing() times 1.25 (same file) -> all three
-//       lines at 60, all codecs; DecodeLoad::skip() held at Unreferenced (backend/daemon/decode_load.h)
+//       returning 60 -> thinRate120's three lines, all codecs; showSpacing() times 1.25 (same file) -> all three lines
+//       at 60, all codecs. 2026-10-20 (F2): DecodeLoad::skip() held at Unreferenced (backend/daemon/decode_load.h)
 //       -> the H.265 lines alone, median 24.3 a second, 75 gaps of 50-67 ms. Re-run at decode_load.h,
 //       control_batch.sh 2026-10-20 (F5): held, the three hevc lines at 60.
 // COVERAGE-ASSERT: the numbers of windows and gaps compared are asserted, and a wait that ran out is
@@ -6132,7 +6133,7 @@ void runThinSliceChecks(const WallpaperManager::Config& config, const std::strin
     });
     collector.attach(worker);
     WorkerUnblock unblock{worker};
-    wallpaperx::testing::nameScreen(manager, kMonitorClamp, screenOf(kMonitorClamp));
+    if (!runAtFrameRate(manager, 60)) return;
     manager.requestWallpaper("video", fast, kMonitorClamp);
     worker.post(kMonitorClamp);
     if (!signals.wait(kMonitorClamp, 1)) {
@@ -6212,6 +6213,7 @@ void runThinSharedChecks(const WallpaperManager::Config& config) {
     g_files.watch(path);
     g_files.resetCounts();
     for (const int id : {kFast, kSlow}) wallpaperx::testing::nameScreen(manager, id, screenOf(id));
+    manager.setOutputRefreshRate(screenOf(kFast), 60.0);
     manager.setOutputRefreshRate(screenOf(kSlow), 50.0);
     for (const int id : {kFast, kSlow}) manager.requestWallpaper("video", path, id);
     for (const int id : {kFast, kSlow}) worker.post(id);
@@ -6252,8 +6254,8 @@ void runThinSharedChecks(const WallpaperManager::Config& config) {
     //       of the 60 screen the 120 screen draws exactly twice, under any interleaving that holds the rule.
     //       Only the run after both have drawn 30 more pictures since the change is counted.
     // CONTROL: the same per-screen shows() break -> this line, "1:120" (one draw of the 120 screen per interval).
-    manager.setOutputRefreshRate(screenOf(kSlow), 0.0);
-    manager.setMonitorFrameRate(kFast, 120);
+    manager.setOutputRefreshRate(screenOf(kSlow), 60.0);
+    manager.setOutputRefreshRate(screenOf(kFast), 120.0);
     for (const int id : {kFast, kSlow}) worker.post(id);
     const uint64_t slowFrom = latestGeneration(pictures, kSlow) + 30;
     const uint64_t slowEnd = slowFrom + 120;
@@ -6357,8 +6359,7 @@ void runCapSharedChecks(const WallpaperManager::Config& config, double slowRate)
     g_files.watch(path);
     g_files.resetCounts();
     for (const int id : {kFast, kSlow}) wallpaperx::testing::nameScreen(manager, id, screenOf(id));
-    manager.setMonitorFrameRate(kFast, 120);
-    manager.setMonitorFrameRate(kSlow, 120);
+    manager.setOutputRefreshRate(screenOf(kFast), 120.0);
     manager.setOutputRefreshRate(screenOf(kSlow), slowRate);
     // The 120 screen alone first, so the session's first cap verdict is taken under the cap and the join must
     // recompute it.
@@ -6439,6 +6440,70 @@ void runCapSharedChecks(const WallpaperManager::Config& config, double slowRate)
                  fastCollector.threw() + slowCollector.threw());
 }
 
+// P4.386 -- a video is drawn at its own rate, whatever the frame-rate setting.
+// GOAL: P4.386 -- with every screen set to 15 and this one to 30, a 240 a second file draws 60 a second while its
+//       screen's refresh rate is unknown, 50 on a 50 Hz screen, 120 on a 240 Hz one, 60 again once the rate is
+//       withdrawn; and with the screen's own setting dropped, the every-screen 15 does not hold it to 15 either.
+// WHY-THIS-SHAPE: the rate phases set no frame-rate setting, so a daemon that caps a video by one is green there
+//       but for the default. Both settings lie well under every rate expected here. Pictures over 2 s after half a
+//       second to settle, not gaps.
+// CONTROL: control_batch.sh 2026-12-13 (T44b), NVIDIA, --phase '^videoOwnRate$', restored: targetRateLocked()
+//       (backend/daemon/wallpaper_manager.cpp) without its video branch -> all five lines, 30 a second and 15 for the last;
+//       kUnknownScreenRate 120 (shared/frame_rate_setting.h) -> the three lines expecting 60 with none reported;
+//       setOutputRefreshRate() (backend/daemon/wallpaper_manager.cpp) keeping a withdrawn rate -> the last two.
+void runVideoOwnRateChecks(const WallpaperManager::Config& config) {
+    const char* kGoal = "P4.386 (a video is drawn at its own rate, whatever the frame-rate setting)";
+    const std::string path = rate240ClipPath();
+    if (!std::filesystem::exists(path)) {
+        notVerified(kGoal, "the fixture " + path + " was not generated");
+        return;
+    }
+    PhaseGrade grade("the video's own rate phase");
+    FrameReadyLog signals;
+    PictureLog pictures;
+    WallpaperManager manager(config);
+    CaptureGradeOnExit captureGrade{grade, manager};
+    Collector collector(manager, 0, ":1.788");
+    RenderWorker worker(manager, [&](int monitorId, uint64_t generation) {
+        pictures.record(monitorId, generation);
+        signals.record(monitorId, generation);
+        collector.announced(monitorId, generation);
+    });
+    collector.attach(worker);
+    WorkerUnblock unblock{worker};
+    wallpaperx::testing::nameScreen(manager, 0, screenOf(0));
+    manager.setFrameRate(15);
+    manager.setMonitorFrameRate(0, 30);
+    manager.requestWallpaper("video", path, 0);
+    worker.post(0);
+    if (!signals.wait(0, 1)) {
+        grade.expectNoDevice();
+        notVerified(kGoal, "the video produced no first picture on this host");
+        return;
+    }
+    const auto draws = [&](const std::string& what, double expected) {
+        worker.post(0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        const Clock::time_point from = Clock::now();
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+        const double perSecond = drawRateIn(pictures, 0, from, Clock::now());
+        std::printf("video_wallpaper_test: videoOwnRate: %s: %.1f pictures a second\n", what.c_str(), perSecond);
+        reportUnless(perSecond >= 0.9 * expected && perSecond <= 1.08 * expected,
+                     ("a video set below its rate, " + what + ", draws " + std::to_string(static_cast<int>(expected)) + " a second").c_str(),
+                     std::to_string(perSecond) + " a second");
+    };
+    draws("its screen's refresh rate unknown", 60);
+    manager.setOutputRefreshRate(screenOf(0), 50.0);
+    draws("on a 50 Hz screen", 50);
+    manager.setOutputRefreshRate(screenOf(0), 240.0);
+    draws("on a 240 Hz screen", 120);
+    manager.setOutputRefreshRate(screenOf(0), 0.0);
+    draws("the refresh rate withdrawn", 60);
+    manager.setMonitorFrameRate(0, 0);
+    draws("by the every-screen setting alone", 60);
+    reportUnless(collector.threw().empty(), "the consumer's hand-overs did not throw", collector.threw());
+}
+
 // S15.922 / S15.923 (a screen leaving) -- two screens sharing the thousand-a-second file at pairs of rates over and
 // under the cap with no screen at 120. Its own phase, RUN_SERIAL.
 void runCapNoTopChecks(const WallpaperManager::Config& config, const std::string& fast) {
@@ -6454,7 +6519,6 @@ void runCapNoTopChecks(const WallpaperManager::Config& config, const std::string
     // Every rate is set before the join, so no case depends on a refresh changed under a playing session.
     struct Case {
         const char* what;
-        int frameA, frameB;
         double refreshA, refreshB;
         bool leaves;
         bool rate240 = false;
@@ -6478,8 +6542,6 @@ void runCapNoTopChecks(const WallpaperManager::Config& config, const std::string
         bCollector.attach(worker);
         WorkerUnblock unblock{worker};
         for (const int id : {kA, kB}) wallpaperx::testing::nameScreen(manager, id, screenOf(id));
-        manager.setMonitorFrameRate(kA, c.frameA);
-        manager.setMonitorFrameRate(kB, c.frameB);
         manager.setOutputRefreshRate(screenOf(kA), c.refreshA);
         manager.setOutputRefreshRate(screenOf(kB), c.refreshB);
         const std::string& file = c.rate240 ? rate240 : fast;
@@ -6539,7 +6601,7 @@ void runCapNoTopChecks(const WallpaperManager::Config& config, const std::string
     // CONTROL: control_batch.sh 2026-10-21 (G2a), NVIDIA, reverted, backend/daemon/wallpaper_manager.cpp: the
     //       verdict recomputed only when the count of spacings grows -> "after a 120 screen left: the 50 screen
     //       draws every 20 ms".
-    run({"after a 120 screen left", 120, 0, 0.0, 50.0, true}, [&](PictureLog& pictures, Clock::time_point from, Clock::time_point to, double) {
+    run({"after a 120 screen left", 120.0, 50.0, true}, [&](PictureLog& pictures, Clock::time_point from, Clock::time_point to, double) {
         if (const auto q = quartiles(pictures, from, to, "after a 120 screen left")) {
             reportUnless(q->first >= 0.0175 && q->second <= 0.0225, "after a 120 screen left: the 50 screen draws every 20 ms",
                          std::to_string(q->first * 1e3) + " / " + std::to_string(q->second * 1e3) + " ms quartiles");
@@ -6559,7 +6621,7 @@ void runCapNoTopChecks(const WallpaperManager::Config& config, const std::string
     //       overflowsCap() returning true -> "60 beside 50: the 50 screen draws on its own 20 ms grid"; the "no
     //       screen draws it, pass it over" clause removed -> "100 beside 75: the faster screen draws its own rate"
     //       and the other three rate lines, 0.0 draws a second on both screens.
-    run({"60 beside 50", 0, 0, 0.0, 50.0, false}, [&](PictureLog& pictures, Clock::time_point from, Clock::time_point to, double) {
+    run({"60 beside 50", 60.0, 50.0, false}, [&](PictureLog& pictures, Clock::time_point from, Clock::time_point to, double) {
         if (quartiles(pictures, from, to, "60 beside 50")) {
             const std::vector<double> gaps = drawGapsIn(pictures, kB, from, to);
             const double shortShare = static_cast<double>(std::count_if(gaps.begin(), gaps.end(), [](double g) { return g < 0.0175; })) /
@@ -6572,8 +6634,8 @@ void runCapNoTopChecks(const WallpaperManager::Config& config, const std::string
         Case c;
         double rateA, rateB;
     };
-    for (const Pair& p : {Pair{{"100 beside 75", 120, 120, 100.0, 75.0, false, true}, 100, 75},
-                          Pair{{"75 beside 60", 120, 0, 75.0, 0.0, false, true}, 75, 60}}) {
+    for (const Pair& p : {Pair{{"100 beside 75", 100.0, 75.0, false, true}, 100, 75},
+                          Pair{{"75 beside 60", 75.0, 60.0, false, true}, 75, 60}}) {
         run(p.c, [&](PictureLog& pictures, Clock::time_point from, Clock::time_point to, double cpu) {
             const double a = drawRateIn(pictures, kA, from, to);
             const double b = drawRateIn(pictures, kB, from, to);
@@ -6788,7 +6850,7 @@ std::optional<StalledStretch> stalledWindowRates(RenderWorker& worker, FrameRead
 // S15.109-S15.110 -- the schedule when the file asks for more than the 120-a-second cap: a 240 a second
 // file at speed 1 and then at speed 2, each with the render thread held up for less than one capped
 // interval. A file above the cap is thinned, not slowed, so it banks no lag to bound.
-// Run at the frame-rate setting 120 (S15.895) and at the default 60 (S15.896), where the cap is 60 a second.
+// Run on a screen refreshing at 120 (S15.895) and at 60 (S15.896), where the cap is 60 a second.
 void runHighRateChecks(const WallpaperManager::Config& config, const std::string& rate240, int frameRate) {
     const std::string rate = std::to_string(frameRate);
     const char* kGoals = "S15.109-S15.110 (a video asking for more than 120 pictures a second: its rate and a late "
@@ -6887,13 +6949,14 @@ void runHighRateChecks(const WallpaperManager::Config& config, const std::string
     //       kHoldLimit), since a busy host alone moves an unfiltered median well below the cap. The median
     //       window, for runCapBudgetChecks()' reason. Missing windows and a slow video fail: they are the
     //       daemon's.
-    // CONTROL: control_batch.sh 2026-10-20 (F1), NVIDIA, --phase highRate, reverted, in
-    //       backend/daemon/wallpaper_manager.cpp: targetRateLocked() returning 240 with
-    //       VideoSession::Waiting::planned() given no floor under the due time -> "the 240 a second file at
+    // CONTROL: control_batch.sh 2026-12-13 (T44b), NVIDIA, --phase highRate, reverted, in
+    //       backend/daemon/wallpaper_manager.cpp, each for a video: targetRateLocked() returning 240 with
+    //       kPictureRateCap 250 (216 a second; with the cap kept and only the floor under the due time gone, 240 stays
+    //       green, the cap thinning it) -> "the 240 a second file at
     //       speed 1 plays no faster than the 120 a second cap"; targetRateLocked() returning 60 -> the speed-1
     //       rate line.
     // GOAL: S15.896 -- at 60, the same file at speed 1 and 2 holds a median of at least 59.5 and at most 61 under
-    //       the same holds. CONTROL: control_batch.sh 2026-10-20 (F1), NVIDIA, reverted, --phase highRate60:
+    //       the same holds. CONTROL: control_batch.sh 2026-12-13 (T44b), NVIDIA, reverted, --phase highRate60:
     //       targetRateLocked() returning 120 (backend/daemon/wallpaper_manager.cpp) -> both "no faster than the 60
     //       a second cap" lines; ShowGrid::shows()' step doubled (renderer/video/picture_skip.h) -> both rate lines;
     //       showSpacing() squaring the speed -> the speed-2 line alone.
@@ -13566,6 +13629,14 @@ struct SceneLibrary {
                                        "horizontalalign": "left", "pointsize": {"value": 2.4, "animation": {
                                            "c0": [{"frame": 0, "value": 2.4}, {"frame": 10, "value": 2.4}, {"frame": 10, "value": 9.6}],
                                            "options": {"fps": 10, "length": 10, "mode": "single"}}}})"));
+        // The same words growing a step ten times a second, over and over: a moving scene that changes less often
+        // than the default frame rate would draw it.
+        ok = ok && library.addItem("4904", R"({"type": "scene", "file": "scene.json", "title": "Slow"})",
+                                   {{"fonts/block.ttf", wallpaperx::testing::blockFont()}},
+                                   we_item::sceneJson(R"({"id": 1, "text": "A", "font": "fonts/block.ttf", "origin": "30 25 0",
+                                       "horizontalalign": "left", "pointsize": {"value": 2.4, "animation": {
+                                           "c0": [{"frame": 0, "value": 2.4}, {"frame": 10, "value": 9.6}],
+                                           "options": {"fps": 10, "length": 10, "mode": "loop"}}}})"));
         // A moving scene with words a setting gives.
         we_item::Files captioned = {{"shaders/clock.vert", we_item::kVertex},
                                     {"shaders/clock.frag", we_item::kClock},
@@ -13594,6 +13665,8 @@ struct SceneLibrary {
     std::string growingItem() const { return we_item::Library(scratch.path() / "library").item("4900").string(); }
     // The scene whose words grow at the last frame of an animation that plays once.
     std::string wordsItem() const { return we_item::Library(scratch.path() / "library").item("4901").string(); }
+    // The scene that changes ten times a second.
+    std::string slowItem() const { return we_item::Library(scratch.path() / "library").item("4904").string(); }
     // The moving scene whose words are the setting "words".
     std::string captionItem() const { return we_item::Library(scratch.path() / "library").item("4902").string(); }
     // The same with kSounds sounds, none played.
@@ -14180,6 +14253,273 @@ void printChildCoreLimit(const std::filesystem::path& dir) {
     std::printf("video_wallpaper_test: the scene child's own /proc/self/limits before its staged death: %s\n",
                 line.empty() ? "(no note left)" : line.c_str());
     std::fflush(stdout);
+}
+
+// One scene picture of monitor 0: when it was due, the times before and after its round, and when that round says
+// the next is due.
+struct PacedPicture {
+    Clock::time_point due, at, after;
+    std::optional<Clock::time_point> nextDue;
+};
+
+// Runs clock rounds until one shows monitor 0 a picture, each held until `late` after the time the round before
+// said work was due, so how late a picture is drawn is the test's doing and not the machine's. Nothing after 5 s.
+std::optional<PacedPicture> nextPicture(WallpaperManager& manager, Clock::time_point due, Clock::duration late) {
+    for (const Clock::time_point deadline = Clock::now() + std::chrono::seconds(5); Clock::now() < deadline;) {
+        std::this_thread::sleep_until(due + late);
+        const Clock::time_point at = Clock::now();
+        const wallpaperx::ClockRound round = manager.advanceVideo(at);
+        const Clock::time_point after = Clock::now();
+        for (const auto& s : round.shown) {
+            if (s.monitorId == 0) return PacedPicture{due, at, after, round.nextDue};
+        }
+        if (!round.nextDue) return std::nullopt;
+        due = *round.nextDue;
+    }
+    return std::nullopt;
+}
+
+double secondsOf(Clock::duration d) { return std::chrono::duration<double>(d).count(); }
+
+// P4.389, on a manager with no render worker: the test runs the clock's rounds, so it decides how late each is.
+void runScenePacingChecks(const WallpaperManager::Config& base) {
+    const char* kGoals = "P4.389 (what a scene's late pictures do to its schedule)";
+    const SceneLibrary library;
+    if (!library.ok) {
+        notVerified(kGoals, "the synthetic item library could not be written");
+        return;
+    }
+    PhaseGrade grade("the scene pacing phase");
+    WallpaperManager manager(library.config(base));
+    CaptureGradeOnExit captureGrade{grade, manager};
+    manager.requestWallpaper("scene", library.item(0), 0);
+    if (!manager.renderPending(0).rendered) {
+        grade.expectNoDevice();
+        notVerified(kGoals, "the moving scene was not drawn at all: " + describeScreen(monitorStatus(manager, 0)));
+        return;
+    }
+    const auto stopped = [&](const std::string& what) {
+        check(false, (what + ": the scene goes on being drawn -- " + describeScreen(monitorStatus(manager, 0))).c_str());
+    };
+
+    // GOAL: P4.389 -- a scene whose every picture is drawn 0.6 of an interval late still draws its frame rate, at 60
+    //       and at 120. False if a picture late by less than an interval moves the schedule on, which misses
+    //       every other picture.
+    // WHY-THIS-SHAPE: every round is run 0.6 of an interval after the time the round before named. Drawing at
+    //       the named time grades nothing (either rule keeps its rate), and lateness from load is neither steady
+    //       nor known. A rate over 2 s, not single gaps; 0.6 leaves the machine 0.4 of an interval to be late in.
+    // CONTROL: control_batch.sh 2026-12-13 (T44b), NVIDIA, --phase '^scenePacing$', restored: backend/daemon/wallpaper_manager_scenes.cpp
+    //       advanceScenesLocked() giving every late picture the nearest place, not only one past an interval -> both
+    //       "... keeps its rate" lines, 30.0 and 60.0 a second.
+    // COVERAGE-ASSERT: a second's worth of pictures at least is measured, or the rate line is red.
+    for (const int rate : {60, 120}) {
+        const std::string what = "a scene drawn 0.6 of an interval late at " + std::to_string(rate) + " a second";
+        manager.setFrameRate(rate);
+        const Clock::duration interval = std::chrono::nanoseconds(1'000'000'000 / rate);
+        std::optional<Clock::time_point> due = sceneFrameDue(manager);
+        std::vector<Clock::time_point> drawn;
+        while (due && (drawn.empty() || drawn.back() - drawn.front() < std::chrono::seconds(2))) {
+            const std::optional<PacedPicture> picture = nextPicture(manager, *due, interval * 3 / 5);
+            due = picture ? picture->nextDue : std::nullopt;
+            if (picture) drawn.push_back(picture->at);
+        }
+        if (!due || drawn.size() < 2) {
+            stopped(what);
+            return;
+        }
+        const double perSecond = static_cast<double>(drawn.size() - 1) / secondsOf(drawn.back() - drawn.front());
+        std::printf("video_wallpaper_test: scenePacing: %s: %.1f pictures a second over %zu pictures\n", what.c_str(), perSecond,
+                    drawn.size());
+        reportUnless(drawn.size() >= static_cast<size_t>(rate) && perSecond >= 0.9 * rate && perSecond <= 1.05 * rate,
+                     (what + " keeps its rate").c_str(), std::to_string(perSecond) + " pictures a second");
+    }
+
+    // GOAL: P4.389 -- after a picture drawn more than an interval late the next comes at least half an interval
+    //       later, and the pictures after it stand on the schedule from before the hold-up.
+    // WHY-THIS-SHAPE: at 15 a second, so a machine late by milliseconds is far inside the bounds. Late by 1.3, 1.7
+    //       and 2.3 intervals: 1.3 and 2.3 are nearest the place just missed, 1.7 the one after, and none is a
+    //       whole number, so a schedule restarted at the late picture stands off the old one. The gap is timed from
+    //       before the late round, so the bound holds exactly. Each later picture can only be late, so the least
+    //       of four is what the schedule says whatever the machine did to the others.
+    // CONTROL: control_batch.sh 2026-12-13 (T44b), NVIDIA, --phase '^scenePacing$', restored, each in backend/daemon/wallpaper_manager_scenes.cpp
+    //       advanceScenesLocked()'s `slot`: `now` for a picture past an interval -> "... the schedule from before it is
+    //       kept"; `due` always -> "... comes at least half an interval on" (0.00); the place missed last instead of the
+    //       nearest -> the same line (0.30 after 1.7).
+    // COVERAGE-ASSERT: every hold-up's picture is required to have been drawn that late; all six are compared.
+    manager.setFrameRate(15);
+    const Clock::duration interval = std::chrono::nanoseconds(1'000'000'000 / 15);
+    std::optional<Clock::time_point> due = sceneFrameDue(manager);
+    bool spaced = true, kept = true;
+    int compared = 0;
+    for (const double late : {1.3, 1.7, 2.3, 1.3, 1.7, 2.3}) {
+        const std::optional<PacedPicture> held =
+            due ? nextPicture(manager, *due, std::chrono::duration_cast<Clock::duration>(interval * late)) : std::nullopt;
+        std::optional<Clock::time_point> from = held ? held->nextDue : std::nullopt;
+        double gap = -1.0, off = 1.0;
+        for (int i = 0; from && i < 4; ++i) {
+            const std::optional<PacedPicture> picture = nextPicture(manager, *from, Clock::duration::zero());
+            from = picture ? picture->nextDue : std::nullopt;
+            if (!picture) break;
+            if (i == 0) gap = secondsOf(picture->at - held->at) / secondsOf(interval);
+            // A millisecond over the schedule's own place, so rounding never reads as a whole interval off.
+            const double places = secondsOf(picture->at - held->due + std::chrono::milliseconds(1)) / secondsOf(interval);
+            off = std::min(off, places - std::floor(places));
+        }
+        if (!from) {
+            stopped("after a picture held up for " + std::to_string(late) + " intervals");
+            return;
+        }
+        ++compared;
+        std::printf("video_wallpaper_test: scenePacing: held up %.2f intervals: the next picture %.2f intervals on, the "
+                    "schedule %.2f off\n", secondsOf(held->at - held->due) / secondsOf(interval), gap, off);
+        spaced = spaced && gap >= 0.5;
+        kept = kept && off <= 0.2;
+        due = from;
+    }
+    check(compared == 6, "every hold-up was compared");
+    check(spaced, "after a scene picture more than an interval late the next comes at least half an interval on");
+    check(kept, "after a scene picture more than an interval late the schedule from before it is kept");
+}
+
+// P4.390, on managers started on the state one staged death left, the clock's rounds run by the test.
+void runSceneCleanPlayChecks(const WallpaperManager::Config& base) {
+    const char* kGoals = "P4.390 (what earns a scene clean playing time)";
+    const SceneLibrary library;
+    if (!library.ok) {
+        notVerified(kGoals, "the synthetic item library could not be written");
+        return;
+    }
+    const std::string path = library.slowItem();
+    const std::filesystem::path dir = library.scratch.path() / "earned";
+    writeConfig(dir / "config.json", {{0, "scene", path}});
+    if (!stageDeath("P4.390", dir / "config.json", dir / "state", {"scene-draw", "0", path}).died) return;
+    constexpr std::chrono::milliseconds kCleanAfter{1000};
+
+    // Starts on a copy of that state, checks the scene still answers for one death, and hands `body` the manager,
+    // the first due time and a reader of the count.
+    Clock::time_point begun;
+    const auto started = [&](const char* name, const auto& body) {
+        const std::filesystem::path copy = library.scratch.path() / name;
+        std::error_code ec;
+        std::filesystem::copy(dir, copy, std::filesystem::copy_options::recursive, ec);
+        WallpaperManager::Config config = library.config(base);
+        config.configFile = copy / "config.json";
+        config.stateDir = copy / "state";
+        config.cleanPlayAfter = kCleanAfter;
+        PhaseGrade grade("the scene clean-play phase");
+        WallpaperManager manager(config);
+        CaptureGradeOnExit captureGrade{grade, manager};
+        manager.restoreSaved();
+        manager.recordStartingVideos();
+        const auto deaths = [&] {
+            const std::optional<wallpaperx::PlayingHistory> record = wallpaperx::readPlayingRecord(copy / "state");
+            if (!record) return -1;
+            for (const wallpaperx::PlayingVideo& v : record->videos) {
+                if (v.monitorId == 0 && v.path == path) return v.deaths;
+            }
+            return 0;
+        };
+        begun = Clock::now();
+        const bool drawn = !ec && manager.renderPending(0).rendered;
+        const std::optional<Clock::time_point> due = drawn ? sceneFrameDue(manager) : std::nullopt;
+        if (!due || deaths() != 1) {
+            if (!drawn) grade.expectNoDevice();
+            notVerified(kGoals, std::string(name) + ": the start did not draw the scene carrying one death (count " +
+                                    std::to_string(deaths()) + "): " + describeScreen(monitorStatus(manager, 0)));
+            return;
+        }
+        body(manager, *due, deaths);
+    };
+    // The pictures drawn until the death is forgiven, the last the one that earned it; nothing after 6 s.
+    const auto untilForgiven = [](WallpaperManager& manager, Clock::time_point due, const auto& deaths) {
+        std::vector<PacedPicture> pictures;
+        for (const Clock::time_point deadline = Clock::now() + std::chrono::seconds(6); Clock::now() < deadline;) {
+            const std::optional<PacedPicture> picture = nextPicture(manager, due, Clock::duration::zero());
+            if (!picture || !picture->nextDue) break;
+            pictures.push_back(*picture);
+            if (deaths() == 0) return std::optional(pictures);
+            due = *picture->nextDue;
+        }
+        std::fprintf(stderr, "  not forgiven after %zu pictures\n", pictures.size());
+        return std::optional<std::vector<PacedPicture>>();
+    };
+
+    // GOAL: P4.390 -- a scene that changes 10 times a second under a frame rate of 25 has its old crash forgiven once
+    //       it played for the configured time. False if its pictures, due when the scene changes, are taken as late
+    //       because the frame rate would have allowed them sooner.
+    // WHY-THIS-SHAPE: sceneBlame's clean-play scene changes at every frame, so it is due as often as it may be
+    //       drawn and never shows the difference. The playing record on disk is read, which is what a start reads.
+    // CONTROL: control_batch.sh 2026-12-13 (T44b), NVIDIA, --phase '^sceneCleanPlay$', restored: backend/daemon/wallpaper_manager_scenes.cpp
+    //       advanceScenesLocked()'s dueOf() counting from the last picture's place once the scene has changed -> this line.
+    // COVERAGE-ASSERT: the pictures are required to come slower than the frame rate allows.
+    started("slow", [&](WallpaperManager& manager, Clock::time_point due, const auto& deaths) {
+        const auto pictures = untilForgiven(manager, due, deaths);
+        check(pictures.has_value(), "a scene that changes less often than its frame rate has an old crash forgiven by clean play");
+        if (!pictures) return;
+        const double played = secondsOf(pictures->back().at - pictures->front().at);
+        const double perSecond = static_cast<double>(pictures->size() - 1) / played;
+        std::printf("video_wallpaper_test: sceneCleanPlay: forgiven after %.2f s at %.1f pictures a second\n", played, perSecond);
+        check(perSecond >= 5.0 && perSecond <= 12.5, "the slow scene is drawn when it changes, not at its frame rate (the premise)");
+    });
+
+    // GOAL: P4.390 -- pictures drawn more than an interval late earn nothing: after 2.5 s of them, forgiving takes the
+    //       whole configured time of pictures drawn on time.
+    // WHY-THIS-SHAPE: timed from the last late picture to the one that earned it, so any credit a hold-up gave
+    //       shortens it below the setting; a count read straight after the hold-ups would pass a part credit.
+    // CONTROL: control_batch.sh 2026-12-13 (T44b), NVIDIA, --phase '^sceneCleanPlay$', restored: backend/daemon/wallpaper_manager_scenes.cpp
+    //       handing creditCleanPlayLocked() every picture as on time -> this line.
+    // COVERAGE-ASSERT: at least ten late pictures; and the forgiving is required to come, so a manager that gives
+    //       no credit at all does not pass.
+    started("held", [&](WallpaperManager& manager, Clock::time_point due, const auto& deaths) {
+        std::optional<PacedPicture> last;
+        int late = 0;
+        for (const Clock::time_point until = Clock::now() + std::chrono::milliseconds(2500); Clock::now() < until; ++late) {
+            last = nextPicture(manager, due, std::chrono::milliseconds(60));  // 1.5 intervals of the default 25
+            if (!last || !last->nextDue) break;
+            due = *last->nextDue;
+        }
+        const auto pictures = last && last->nextDue ? untilForgiven(manager, due, deaths) : std::nullopt;
+        const double took = pictures ? secondsOf(pictures->back().after - last->at) : -1.0;
+        std::printf("video_wallpaper_test: sceneCleanPlay: %d pictures held up, then forgiven %.2f s after the last\n", late, took);
+        check(late >= 10, "ten pictures at least were drawn late");
+        check(took >= secondsOf(kCleanAfter), "pictures drawn more than an interval late earn a scene no clean playing time");
+    });
+
+    // GOAL: P4.390 -- a pause earns nothing: the time played before it and after it makes up the configured time alone.
+    // WHY-THIS-SHAPE: the pause is longer than the setting and follows half of it played, so one counted as play
+    //       forgives at the first picture after it. The time before counts from the scene's first draw, the time
+    //       after ends as the last round returns: neither can come out less than what was earned.
+    // CONTROL: control_batch.sh 2026-12-13 (T44b), NVIDIA, --phase '^sceneCleanPlay$', restored: the two places that end
+    //       the stretch at a pause removed, advanceScenesLocked()'s reset (backend/daemon/wallpaper_manager_scenes.cpp) and
+    //       endPlayIfPausedLocked() (backend/daemon/wallpaper_manager.cpp) -> this line.
+    started("paused", [&](WallpaperManager& manager, Clock::time_point due, const auto& deaths) {
+        std::optional<PacedPicture> last;
+        for (const Clock::time_point until = Clock::now() + kCleanAfter / 2; Clock::now() < until;) {
+            last = nextPicture(manager, due, Clock::duration::zero());
+            if (!last || !last->nextDue) break;
+            due = *last->nextDue;
+        }
+        manager.setMonitorPause(0, "always_paused");
+        manager.renderPending(0);
+        int whilePaused = 0;
+        for (const Clock::time_point until = Clock::now() + std::chrono::milliseconds(1500); Clock::now() < until;) {
+            whilePaused += static_cast<int>(manager.advanceVideo(Clock::now()).shown.size());
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        const int count = deaths();
+        manager.setMonitorPause(0, "play");
+        manager.renderPending(0);
+        const auto pictures = last && last->nextDue ? untilForgiven(manager, Clock::now(), deaths) : std::nullopt;
+        const double before = last ? secondsOf(last->after - begun) : 0.0;
+        const double after = pictures ? secondsOf(pictures->back().after - pictures->front().at) : -1.0;
+        std::printf("video_wallpaper_test: sceneCleanPlay: played %.2f s, paused 1.5 s, then forgiven %.2f s in\n", before, after);
+        check(whilePaused == 0 && count == 1, "a paused scene is not drawn, and its crash is not forgiven meanwhile");
+        if (before < 0.2 || before > 0.8) {
+            notVerified("P4.390 (a pause)", "the scene played " + std::to_string(before) + " s before the pause, not about half the setting");
+            return;
+        }
+        check(after >= secondsOf(kCleanAfter) - before, "a pause earns a scene no clean playing time");
+    });
 }
 
 void runSceneBlameChecks(const WallpaperManager::Config& base, const std::string& still) {
@@ -15140,7 +15480,7 @@ int main(int argc, char** argv) {
             }
         });
         phase("irregularWallpaper", [&] { runIrregularWallpaperChecks(config, clip, still); });
-        // Each rate phase at the frame-rate setting 120 (S15.895) and, with "60" in its name, at the default 60
+        // Each rate phase on a screen refreshing at 120 (S15.895) and, with "60" in its name, at 60
         // (S15.896).
         const bool clampSelected = phaseSelected("intervalClamp");
         const bool clamp60Selected = phaseSelected("intervalClamp60");
@@ -15179,6 +15519,7 @@ int main(int argc, char** argv) {
                 for (const double slow : {50.0, 75.0}) runCapSharedChecks(config, slow);
             });
         }
+        phase("videoOwnRate", [&] { runVideoOwnRateChecks(config); });
         if (phaseSelected("capNoTop")) guardedPhase("capNoTop", [&] { runCapNoTopChecks(config, fast); });
         const auto highRateAt = [&](int frameRate) {
             if (std::filesystem::exists(rate240)) {
@@ -15236,6 +15577,8 @@ int main(int argc, char** argv) {
         phase("sharedGpuFault", [&] { runSharedGpuFaultChecks(config, onePicture); });
         // Wallpaper Engine scenes drawn by this process's manager, and their failures.
         phase("sceneDraw", [&] { runSceneDrawChecks(config); });
+        phase("scenePacing", [&] { runScenePacingChecks(config); });
+        phase("sceneCleanPlay", [&] { runSceneCleanPlayChecks(config); });
         phase("sceneBlame", [&] { runSceneBlameChecks(config, still); });
         phase("sceneFrameFailure", [&] { runSceneFrameFailureChecks(config); });
         phase("sceneShortage", [&] { runSceneShortageChecks(config); });

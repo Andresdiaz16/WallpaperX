@@ -68,10 +68,8 @@ struct PersistedConfig {
     // The root `sound` field as JSON text, empty when absent (sound_setting.h).
     std::string soundJson;
 
-    // The root `frame_rate` and `keep_higher_frame_rate` fields as JSON text, empty when absent
-    // (frame_rate_setting.h).
+    // The root `frame_rate` field as JSON text, empty when absent (frame_rate_setting.h).
     std::string frameRateJson;
-    std::string keepHigherFrameRateJson;
 };
 
 // Not a fit -- real names run under a dozen bytes -- but a finite bound on a string a
@@ -121,10 +119,9 @@ OutputSize outputSizeFromJson(const std::string& text);
 struct LoadResult {
     std::vector<PersistedWallpaper> entries;
 
-    // The root `sound`, `frame_rate` and `keep_higher_frame_rate` fields as JSON text, empty when absent.
+    // The root `sound` and `frame_rate` fields as JSON text, empty when absent.
     std::string soundJson;
     std::string frameRateJson;
-    std::string keepHigherFrameRateJson;
 
     // Empty when nothing was wrong, including the ordinary case of no file at all.
     std::string error;

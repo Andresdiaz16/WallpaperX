@@ -2,15 +2,15 @@
 
 #pragma once
 
-// A stand-in daemon for the plugin's screen reports -- SetOutputSize, SetOutputVisible, and the focus
-// report as SetOutputFocusState or an older daemon's SetOutputFocus -- for tests that run the item with
-// no GPU. Every report is recorded in arrival
+// A stand-in daemon for the plugin's screen reports -- SetOutputSize, SetOutputVisible, SetOutputRefreshRate,
+// and the focus report as SetOutputFocusState or an older daemon's SetOutputFocus -- for tests that run the
+// item with no GPU. Every report is recorded in arrival
 // order and answered with success unless a test told it otherwise. GetFrame is refused with
 // NoFrame, so the item never imports anything and never arms its paint watch; GetAcquireTimeline is
 // answered as a daemon from before it existed.
 //
-// Answering all three matters: Qt answers a method a virtual object declines with an error, which
-// the item logs and retries, so a stub that knew only one report would put traffic and log lines
+// Answering all of them matters: Qt answers a method a virtual object declines with an error, which
+// the item logs and retries, so a stub that knew only some reports would put traffic and log lines
 // into every test that are about nothing the test asked.
 //
 // GUI thread only: Qt dispatches this object on the thread the tests pump.
@@ -76,7 +76,8 @@ public:
             return connection.send(message.createReply());
         }
         if (member != QLatin1String("SetOutputSize") && member != QLatin1String("SetOutputVisible") &&
-            member != QLatin1String("SetOutputFocus") && member != QLatin1String("SetOutputFocusState")) {
+            member != QLatin1String("SetOutputFocus") && member != QLatin1String("SetOutputFocusState") &&
+            member != QLatin1String("SetOutputRefreshRate")) {
             return false;
         }
 
@@ -150,7 +151,7 @@ public:
         }
         return out;
     }
-    // Every call for `output` after `since`, of any of the three methods, in arrival order.
+    // Every call for `output` after `since`, of any report, in arrival order.
     std::vector<Call> callsFor(const QString& output, std::size_t since = 0) const {
         std::vector<Call> out;
         for (std::size_t i = since; i < m_calls.size(); ++i) {

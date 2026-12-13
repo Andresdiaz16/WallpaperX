@@ -7,6 +7,7 @@
 #include "daemon/daemon_bus.h"
 #include "daemon/log_escape.h"
 #include "daemon/ring_depth.h"
+#include "frame_rate_setting.h"
 
 #include <QCoreApplication>
 #include <QDBusArgument>
@@ -26,6 +27,7 @@
 #include <QSGRendererInterface>
 #include <QSGSimpleTextureNode>
 #include <QSGTexture>
+#include <QScreen>
 #include <QSocketNotifier>
 #include <QThread>
 #include <QTimer>
@@ -1060,7 +1062,7 @@ void WallpaperXItem::setMonitorId(int monitorId) {
     // A new id can mean the daemon moved this name to another monitor, and a move drops what the
     // name reported. The id is read back from the daemon, so the move is done: sent now, as
     // setOutput does, since the size report has failures it never retries.
-    m_sizeReported.reset();
+    forgetSizeReport();
     m_visibleReported.reset();
     m_windowsReported.reset();
     restartWindowRetry();
@@ -1082,7 +1084,7 @@ void WallpaperXItem::setOutput(const QString& output) {
     m_output = output;
     // Every report is filed under the screen's name, so none says anything about the new one. The
     // window record carries the name, so it never matches a report for the new one.
-    m_sizeReported.reset();
+    forgetSizeReport();
     m_visibleReported.reset();
     emit outputChanged();
     scheduleSizeReport();
@@ -1320,7 +1322,7 @@ void WallpaperXItem::reportVisible() {
             // The size report's success is what says the daemon can place this screen, and it is
             // not sent again while the size has not changed -- so it is reopened here, to go with
             // the ConfigChanged that naming the screen sends.
-            m_sizeReported.reset();
+            forgetSizeReport();
             return;
         }
         // No daemon: its arrival reports again, through the owner watcher.
@@ -1400,7 +1402,7 @@ void WallpaperXItem::sendWindowReport(const WindowReport& report, WindowCall cal
         // Not logged, and resent through the size report as visibility is: its success is the only
         // sign the daemon knows the name again.
         if (refusal == Refusal::Unnamed) {
-            m_sizeReported.reset();
+            forgetSizeReport();
             return;
         }
         // A refusal that does not clear repeats with every retry, so a run of them is logged once.
@@ -1453,6 +1455,7 @@ void WallpaperXItem::reportSize() {
             // daemon could not place is sent again.
             reportVisible();
             reportWindows();
+            reportRefreshRate();
             return;
         }
         // Nothing to undo once a newer report has replaced this one.
@@ -1461,7 +1464,7 @@ void WallpaperXItem::reportSize() {
         const Refusal refusal = classifyRefusal(done->error().name());
         // Not logged: an unnamed screen is ordinary until the app runs.
         if (refusal == Refusal::Absent || refusal == Refusal::Unnamed) {
-            m_sizeReported.reset();
+            forgetSizeReport();
             return;
         }
         const bool retried = refusal == Refusal::Retried;
@@ -1474,12 +1477,58 @@ void WallpaperXItem::reportSize() {
         // Refused again while the size and the daemon stay as they are, so the record stays: only a
         // change of either sends it.
         if (!retried) return;
-        m_sizeReported.reset();
+        forgetSizeReport();
         m_sizeRefusals = SizeRefusals{report, times};
         // A trigger already pending goes sooner.
         if (!m_sizeReportTimer.isActive()) {
             m_sizeReportTimer.start(doubledWait(kRefusedRetryMs, times, kSizeRetryMaxMs));
         }
+    });
+}
+
+void WallpaperXItem::forgetSizeReport() {
+    m_sizeReported.reset();
+    m_refreshRateReported.reset();
+}
+
+void WallpaperXItem::watchScreen() {
+    QObject::disconnect(m_windowScreenWatch);
+    QObject::disconnect(m_refreshRateWatch);
+    const QQuickWindow* host = window();
+    if (host == nullptr) return;
+    m_windowScreenWatch = connect(host, &QWindow::screenChanged, this, &WallpaperXItem::watchScreen);
+    if (const QScreen* screen = host->screen()) {
+        m_refreshRateWatch = connect(screen, &QScreen::refreshRateChanged, this, &WallpaperXItem::reportRefreshRate);
+    }
+    reportRefreshRate();
+}
+
+void WallpaperXItem::reportRefreshRate() {
+    const QQuickWindow* host = window();
+    const QScreen* screen = host != nullptr ? host->screen() : nullptr;
+    // After the size, whose refusal is what tells that the daemon does not know the name yet, and whose
+    // success sends this.
+    if (m_output.isEmpty() || !m_sizeReported || screen == nullptr || screen->name() != m_output) return;
+    const double rate = screen->refreshRate();
+    // Nothing is said of a rate the daemon would refuse, nor the one said before withdrawn: the daemon's may
+    // be the app's by now.
+    if (rate <= 0 || !refreshRateError(rate).empty() || m_refreshRateReported == rate) return;
+
+    QDBusConnection bus = QDBusConnection::sessionBus();
+    if (!bus.isConnected()) return;
+    QDBusMessage request = QDBusMessage::createMethodCall(QString::fromUtf8(kDaemonBusName), QString::fromUtf8(kDaemonObjectPath),
+                                                          QString::fromUtf8(kDaemonInterface),
+                                                          QStringLiteral("SetOutputRefreshRate"));
+    request.setArguments({m_output, rate});
+    m_refreshRateReported = rate;
+
+    auto* watcher = new QDBusPendingCallWatcher(bus.asyncCall(request), this);
+    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, rate](QDBusPendingCallWatcher* done) {
+        done->deleteLater();
+        if (!done->isError() || m_refreshRateReported != rate) return;
+        // Refused for good by a daemon older than the call. Anything else goes again with the daemon's
+        // next ConfigChanged: until then it draws at its setting, or at 60 for as fast as the screen.
+        if (classifyRefusal(done->error().name()) != Refusal::Permanent) m_refreshRateReported.reset();
     });
 }
 
@@ -1622,7 +1671,7 @@ void WallpaperXItem::connectToDaemon() {
             if (DaemonWatch::lookupFailed()) setFetchReason(tr("WallpaperX could not be reached."));
         });
         connect(watch, &DaemonWatch::replaced, this, [this](const QString& newOwner) {
-            m_sizeReported.reset();
+            forgetSizeReport();
             // The old daemon's refusals: the new one's first is logged and retried at the first delay.
             m_sizeRefusals.reset();
             // A new daemon takes every screen to be drawn until it is told otherwise, and one
@@ -1668,6 +1717,7 @@ void WallpaperXItem::connectToDaemon() {
 // A size already reported is not sent again, and one waiting to settle or to be retried goes then.
 void WallpaperXItem::onConfigChanged() {
     if (!m_sizeReportTimer.isActive()) reportSize();
+    reportRefreshRate();
 }
 
 void WallpaperXItem::onFrameReady(int monitorId, qulonglong generation) {
@@ -2597,6 +2647,7 @@ void WallpaperXItem::itemChange(ItemChange change, const ItemChangeData& value) 
     if (change != ItemSceneChange) return;
     updateOnScreen();
     updateShellFocus();
+    watchScreen();
     if (value.window == nullptr) return;
     ensureFrameRequested();
     scheduleSizeReport();

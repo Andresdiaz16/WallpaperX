@@ -6,7 +6,7 @@
 set(qml_dir ${WALLPAPERX_APP_TESTS_DIR}/../qml)
 qt_add_executable(wallpaperx-main-window-test ${WALLPAPERX_APP_TESTS_DIR}/main_window_test.cpp
                   ${WALLPAPERX_APP_TESTS_DIR}/daemon_rules.cpp ${WALLPAPERX_APP_TESTS_DIR}/../../backend/daemon/wallpaper_properties.cpp)
-foreach(view Main MonitorPicker LibraryView WallpaperDetail ScreenSettings)
+foreach(view Main MonitorPicker LibraryView WallpaperDetail ScreenSettings FrameRateChoice)
     set_source_files_properties(${qml_dir}/${view}.qml PROPERTIES QT_RESOURCE_ALIAS ${view}.qml)
 endforeach()
 qt_add_qml_module(wallpaperx-main-window-test
@@ -15,7 +15,7 @@ qt_add_qml_module(wallpaperx-main-window-test
     SOURCES ${WALLPAPERX_APP_KDE_SOURCES} ${WALLPAPERX_APP_LIBRARY_SOURCES} ${WALLPAPERX_APP_PREVIEW_SOURCES}
             ${WALLPAPERX_APP_APPLY_SOURCES}
     QML_FILES ${qml_dir}/Main.qml ${qml_dir}/MonitorPicker.qml ${qml_dir}/LibraryView.qml ${qml_dir}/WallpaperDetail.qml
-              ${qml_dir}/ScreenSettings.qml
+              ${qml_dir}/ScreenSettings.qml ${qml_dir}/FrameRateChoice.qml
 )
 wallpaperx_app_test_target(wallpaperx-main-window-test)
 wallpaperx_app_library_test_target(wallpaperx-main-window-test)

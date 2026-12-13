@@ -107,7 +107,7 @@ endif()
 
 # The generated QML type registration includes these headers by bare name.
 target_include_directories(wallpaperx PRIVATE kde library daemon setup)
-# playback_speed.h, which the daemon includes too.
+# The headers the daemon includes too.
 target_include_directories(wallpaperx PRIVATE ../shared)
 
 target_link_libraries(wallpaperx PRIVATE
@@ -132,6 +132,7 @@ qt_add_qml_module(wallpaperx
         qml/LibraryView.qml
         qml/WallpaperDetail.qml
         qml/ScreenSettings.qml
+        qml/FrameRateChoice.qml
         qml/Setup.qml
 )
 

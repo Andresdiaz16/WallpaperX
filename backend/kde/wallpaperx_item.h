@@ -324,6 +324,16 @@ private:
     // Restarts the settle timer; reportSize() runs when the triggers stop. GUI thread.
     void scheduleSizeReport();
     void reportSize();
+    // Has the size sent at the next trigger, and the refresh rate after it: what could have lost one at the
+    // daemon could have lost both.
+    void forgetSizeReport();
+
+    // Follows the screen this item's window is on and how fast it refreshes, and reports it. GUI thread.
+    void watchScreen();
+    // Tells the daemon how fast this screen refreshes, when that is known and changed or the daemon may have
+    // lost it. Nothing while the window is on another screen than the one named, as while it moves between two.
+    // GUI thread.
+    void reportRefreshRate();
 
     // Recomputes whether this item is on the screen at all -- in a window and visible -- and acts
     // on the change. See the definition for what leaving costs. GUI thread.
@@ -411,6 +421,13 @@ private:
         int times = 0;
     };
     std::optional<SizeRefusals> m_sizeRefusals;
+
+    // The window's screenChanged and its screen's refreshRateChanged. GUI thread.
+    QMetaObject::Connection m_windowScreenWatch;
+    QMetaObject::Connection m_refreshRateWatch;
+    // The last refresh rate sent and not refused for a reason that can pass. Forgotten with the size
+    // report, whose success sends it again. GUI thread only.
+    std::optional<double> m_refreshRateReported;
 
     // Whether this item is in a window and visible, which is Qt's answer, and whether the scene
     // graph is actually painting it, which is the compositor's -- Qt goes on calling an occluded

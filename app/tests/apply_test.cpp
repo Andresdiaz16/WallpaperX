@@ -5,7 +5,7 @@
 // the private bus (fake_wallpaperx.h), with a real KScreenClient reading a fake KScreen and a real
 // LibraryManager over a scratch library. The plasmashell stand-in runs the activation script it
 // receives against a model of Plasma 6.7.5's scripting API. Goals S15.226-S15.253, S15.256-S15.264
-// and S15.911-S15.913 in GOALS.md.
+// and S15.912-S15.913 in GOALS.md.
 // Built with AddressSanitizer, so a reply that reaches a destroyed caller aborts the run (S15.247).
 
 #include "apply_controller.h"
@@ -3334,7 +3334,7 @@ void statusNoAnswer() {
     rig.daemonFake->release();
 }
 
-// ---- frame rates: the notice, the refresh-rate reporter and the setters (S15.911-S15.913) ----
+// ---- frame rates: the refresh-rate reporter and the setters (S15.912-S15.913) ----
 
 // `out` showing a mode at `hz`, as KScreen lists the current mode.
 QVariantMap atRate(QVariantMap out, double hz) {
@@ -3394,161 +3394,12 @@ bool reread(Rig& rig) {
     return quiet(rig);
 }
 
-// The approved sentence, written out here rather than taken from the app.
-QString approvedNotice(int n) {
-    return QString::fromUtf8("Your screens refresh at most %1 times a second. Pictures above that can't be shown — they only "
-                             "cost power and memory — so WallpaperX plays at your screen's rate. You can keep a higher rate anyway.")
-        .arg(n);
-}
-
 QString describeReports(const QList<FakeCall>& calls) {
     QStringList out;
     for (const FakeCall& c : calls) {
         out.append(c.args.value(0).toString() + u' ' + QString::number(c.args.value(1).toDouble()));
     }
     return u'[' + out.join(QStringLiteral(", ")) + u']';
-}
-
-void frameRateNotice() {
-    constexpr const char* goals = "S15.911";
-    Rig rig;
-    if (!build(rig, goals, QStringLiteral("notice"))) {
-        return;
-    }
-    // KScreen says HDMI-A-1 is 60 Hz throughout, so a notice decided from KScreen rather than from the
-    // daemon's status shows on the rows below where the daemon does not slow HDMI-A-1.
-    if (!showScreens(rig, screensAt(165, 60))) {
-        harnessFailure(std::string(goals) + ": the fake KScreen's 165 Hz and 60 Hz screens never reached the client");
-        return;
-    }
-    FakeDaemon& fake = *rig.daemonFake;
-    const QString dp1 = QStringLiteral("DP-1");
-    const QString hdmi = QStringLiteral("HDMI-A-1");
-    const QMap<QString, int> both{{dp1, 0}, {hdmi, 1}};
-    struct Row {
-        const char* what;
-        QMap<QString, int> outputs;
-        QSet<int> wallpapers;
-        QMap<QString, double> refresh;
-        int global;
-        QMap<int, QJsonValue> own;
-        bool keepHigher;
-        bool above;
-        int n;  // 0: no notice
-    };
-    // GOAL: S15.911 -- the notice is the approved sentence exactly when a screen holding a wallpaper,
-    //       named by the daemon, has a frame rate above the refresh rate the daemon holds for it and
-    //       keep-higher is off; N is the highest rounded refresh among only those screens; the "Keep a
-    //       higher rate anyway" row shows whenever such a screen exists, keep-higher on or off.
-    // WHY-THIS-SHAPE: one row per way the answer could come from the wrong input. HDMI-A-1 is 60 Hz in
-    //       KScreen on every row, so the rows where the daemon holds no rate, the screen holds no
-    //       wallpaper or has no daemon name tell a status-based notice from a KScreen-based one. The
-    //       165 Hz + 60 Hz row tells "N among the over-rate screens" from "N among all screens".
-    // CONTROL: control_batch.sh, 2026-10-20, each alone, reverted (bytes restored, green again), --phase '^frameRateNotice$',
-    //       in app/daemon/apply_controller.cpp: N taken as the highest refresh rate of every screen ->
-    //       "FAIL: S15.911: 165 Hz and 60 Hz both at 120: ... at most 165 times a second"; the wallpaper
-    //       test deleted -> "... the 60 Hz screen holds no wallpaper: the row shows 1"; the loop reading
-    //       KScreen's monitors instead of the daemon's refresh rates -> "... the daemon holds no refresh
-    //       rate for the 60 Hz screen: the row shows 1", and with the wallpaper test also gone -> also
-    //       "... the 60 Hz screen has no daemon name"; frameRateNotice() ignoring keep-higher -> "...
-    //       keep-higher on: the row shows 1 and the notice reads "Your screens ..."; screensAboveRefresh()
-    //       giving nothing under keep-higher -> "... keep-higher on: the row shows 0".
-    // COVERAGE-ASSERT: every row was read by the client and graded.
-    const Row rows[] = {
-        {"165 Hz and 60 Hz both at 120", both, {0, 1}, {{dp1, 165}, {hdmi, 60}}, 120, {}, false, true, 60},
-        {"100 Hz and 60 Hz both at 120", both, {0, 1}, {{dp1, 100}, {hdmi, 60}}, 120, {}, false, true, 100},
-        {"the 60 Hz screen's own rate 120, every screen's 60", both, {0, 1}, {{dp1, 165}, {hdmi, 60}}, 60, {{1, 120}}, false, true, 60},
-        {"the daemon holds no refresh rate for the 60 Hz screen", both, {0, 1}, {{dp1, 165}}, 120, {}, false, false, 0},
-        {"the 60 Hz screen holds no wallpaper", both, {0}, {{dp1, 165}, {hdmi, 60}}, 120, {}, false, false, 0},
-        {"the 60 Hz screen has no daemon name", {{dp1, 0}}, {0, 1}, {{dp1, 165}, {hdmi, 60}}, 120, {}, false, false, 0},
-        {"a 59.94 Hz screen at 60", both, {0, 1}, {{dp1, 165}, {hdmi, 59.94}}, 60, {}, false, false, 0},
-        {"keep-higher on", both, {0, 1}, {{dp1, 165}, {hdmi, 60}}, 120, {}, true, true, 0},
-    };
-    const auto load = [&](const Row& row) {
-        fake.outputs = row.outputs;
-        fake.wallpapers = row.wallpapers;
-        fake.refreshRates = row.refresh;
-        fake.frameRate = row.global;
-        fake.screenFrameRate = row.own;
-        fake.keepHigherFrameRate = row.keepHigher;
-        return reread(rig) && rig.client->status().frameRates && rig.client->status().outputs.size() == row.outputs.size() &&
-               rig.client->status().frameRates->keepHigher == row.keepHigher;
-    };
-    qsizetype graded = 0;
-    for (const Row& row : rows) {
-        if (!load(row)) {
-            harnessFailure(std::string(goals) + ": the client never read the status for " + row.what);
-            continue;
-        }
-        const QString want = row.n > 0 ? approvedNotice(row.n) : QString();
-        expect(rig.applier->frameRateAboveScreens() == row.above && rig.applier->frameRateNotice() == want,
-               QStringLiteral("S15.911: %1: the row shows %2 and the notice reads \"%3\", not %4 and \"%5\"")
-                   .arg(QLatin1StringView(row.what))
-                   .arg(rig.applier->frameRateAboveScreens())
-                   .arg(rig.applier->frameRateNotice())
-                   .arg(row.above)
-                   .arg(want));
-        ++graded;
-    }
-    expect(graded == qsizetype(std::size(rows)), QStringLiteral("S15.911: %1 of %2 notice rows were graded").arg(graded).arg(std::size(rows)));
-
-    // GOAL: S15.911 -- with no daemon, neither the notice nor the row shows, though the last status
-    //       read had a screen over its refresh rate.
-    // CONTROL: control_batch.sh, 2026-10-20, each alone, reverted (bytes restored, green again), --phase '^frameRateNotice$':
-    //       only both layers broken together go red -- screensAboveRefresh()'s daemon-state test deleted
-    //       (app/daemon/apply_controller.cpp) and the client keeping the last status when the daemon
-    //       leaves (app/daemon/daemon_client.cpp) -> "FAIL: S15.911: with no daemon (gone 1) the row
-    //       shows 1 ...". The state test deleted alone stays green: the client empties its status then.
-    if (!load(rows[0]) || rig.applier->frameRateNotice() != approvedNotice(60)) {
-        harnessFailure(std::string(goals) + ": the notice was not showing before the daemon left, so its going cannot be graded");
-        return;
-    }
-    fake.stop();
-    const bool gone = waitUntil([&] { return rig.client->state() == DaemonClient::State::Unavailable; }, kWaitMs);
-    expect(gone && !rig.applier->frameRateAboveScreens() && rig.applier->frameRateNotice().isEmpty(),
-           QStringLiteral("S15.911: with no daemon (gone %1) the row shows %2 and the notice reads \"%3\"")
-               .arg(gone).arg(rig.applier->frameRateAboveScreens()).arg(rig.applier->frameRateNotice()));
-    if (const QString why = fake.start();
-        !why.isEmpty() || !waitUntil([&] { return rig.client->state() == DaemonClient::State::Ready; }, kWaitMs)) {
-        harnessFailure(std::string(goals) + ": the daemon stand-in did not come back: " + why.toStdString());
-        return;
-    }
-
-    // GOAL: S15.911 -- unticking keep-higher shows the notice as soon as the daemon accepts it, not one
-    //       status read later, and the notice does not disappear while that read lands.
-    // WHY-THIS-SHAPE: GetStatus is held from before the change, so the notice at Done can only come from
-    //       what the reply recorded; every value the notice signal carries from then on is kept, so a
-    //       blank between the reply and the read is caught even if the end state is right.
-    // CONTROL: control_batch.sh, 2026-10-20, each alone, reverted (bytes restored, green again), --phase '^frameRateNotice$',
-    //       DaemonClient::setKeepHigherFrameRate recording nothing on the reply (app/daemon/daemon_client.cpp)
-    //       -> "FAIL: S15.911: after keep-higher was unticked (done 1, status read held 1) the notice read ""
-    //       with the read held ...".
-    Row keep = rows[0];
-    keep.keepHigher = true;
-    if (!load(keep) || !rig.applier->frameRateAboveScreens() || !rig.applier->frameRateNotice().isEmpty()) {
-        harnessFailure(std::string(goals) + ": keep-higher on did not leave the row shown and the notice hidden to start from");
-        return;
-    }
-    QStringList seen;
-    const auto watch = QObject::connect(rig.applier.get(), &ApplyController::frameRateNoticeChanged,
-                                        [&] { seen.append(rig.applier->frameRateNotice()); });
-    fake.hold = {QStringLiteral("GetStatus")};
-    rig.applier->setKeepHigherFrameRate(false);
-    const bool done = waitUntil([&] { return rig.applier->keepHigherState() == Progress::Done; }, kWaitMs);
-    const QString atDone = rig.applier->frameRateNotice();
-    const bool statusHeld = waitUntil([&] {
-        return std::ranges::any_of(fake.held, [](const QDBusMessage& m) { return m.member() == u"GetStatus"; });
-    }, kWaitMs);
-    fake.hold.clear();
-    fake.release();
-    const bool settled = quiet(rig);
-    QObject::disconnect(watch);
-    const auto shown = std::ranges::find_if(seen, [](const QString& s) { return !s.isEmpty(); });
-    const bool blanked = std::any_of(shown, seen.end(), [](const QString& s) { return s.isEmpty(); });
-    expect(done && statusHeld && settled && atDone == approvedNotice(60) && !blanked && rig.applier->frameRateNotice() == approvedNotice(60),
-           QStringLiteral("S15.911: after keep-higher was unticked (done %1, status read held %2) the notice read \"%3\" with the read "
-                          "held, blanked %4 before it landed, and reads \"%5\"")
-               .arg(done).arg(statusHeld).arg(atDone).arg(blanked).arg(rig.applier->frameRateNotice()));
 }
 
 void processorNotice() {
@@ -3696,12 +3547,13 @@ void refreshReporter() {
            QStringLiteral("S15.912: with only DP-1 linked, over three status reads the daemon was sent %1 (settled %2)")
                .arg(describeReports(reports())).arg(ok));
 
-    // GOAL: S15.912 -- a linked screen that KScreen shows mirrored, with no area, or not at all is
-    //       reported as 0, and as its rate again once shown.
-    // CONTROL: control_batch.sh, 2026-10-20, each alone, reverted (bytes restored, green again), --phase '^refreshReporter$',
-    //       in app/daemon/refresh_rate_reporter.cpp: wanted() without `selectable()` -> "FAIL: S15.912:
-    //       HDMI-A-1 mirrored (staged 1): sent 0 0 ..." and the same for "disabled with no area"; wanted()
-    //       giving 30 for a screen KScreen does not list -> those two and "HDMI-A-1 gone (staged 1): sent 0 0".
+    // GOAL: S15.912 -- for a linked screen that KScreen shows mirrored, with no area, or not at all nothing
+    //       is sent, and the daemon keeps the rate it holds, which the Plasma plugin may have given it.
+    // CONTROL: control_batch.sh, 2026-12-13, each alone, reverted (bytes restored, green again), --phase
+    //       '^refreshReporter$', in app/daemon/refresh_rate_reporter.cpp: a screen with no known rate sent 0 instead
+    //       of skipped -> "FAIL: S15.912: HDMI-A-1 gone (staged 1): the daemon was sent nothing and kept 60 0 (shown
+    //       again 1); all sent [..., HDMI-A-1 0, HDMI-A-1 60]", and the mirrored and no-area lines alike; sent 59 ->
+    //       the same three with "HDMI-A-1 59".
     // COVERAGE-ASSERT: each of the three cases was staged and graded.
     fake.outputs.insert(hdmi, 1);
     if (!reread(rig) || !lastIs(hdmi, 60)) {
@@ -3712,11 +3564,13 @@ void refreshReporter() {
     int cases = 0;
     for (const auto& [kind, what] : {std::pair{Hdmi::Mirrored, "mirrored"}, std::pair{Hdmi::ZeroArea, "disabled with no area"},
                                      std::pair{Hdmi::Gone, "gone"}}) {
+        const qsizetype before = reports().size();
         const bool staged = showScreens(rig, screensAt(165, 60, kind)) && quiet(rig);
-        const bool zero = staged && lastIs(hdmi, 0) && !fake.refreshRates.contains(hdmi);
-        const bool back = showScreens(rig, screensAt(165, 60)) && quiet(rig) && lastIs(hdmi, 60);
-        expect(staged && zero && back, QStringLiteral("S15.912: HDMI-A-1 %1 (staged %2): sent 0 %3, its 60 again %4; all sent %5")
-                                           .arg(QLatin1StringView(what)).arg(staged).arg(zero).arg(back).arg(describeReports(reports())));
+        const bool kept = staged && reports().size() == before && fake.refreshRates.value(hdmi) == 60;
+        const bool back = showScreens(rig, screensAt(165, 60)) && quiet(rig);
+        expect(staged && kept && back, QStringLiteral("S15.912: HDMI-A-1 %1 (staged %2): the daemon was sent nothing and kept 60 %3 "
+                                                      "(shown again %4); all sent %5")
+                                           .arg(QLatin1StringView(what)).arg(staged).arg(kept).arg(back).arg(describeReports(reports())));
         ++cases;
     }
     expect(cases == 3, QStringLiteral("S15.912: %1 of 3 hidden-screen cases were graded").arg(cases));
@@ -3725,10 +3579,10 @@ void refreshReporter() {
     //       sent again once KScreen reports another rate for that screen.
     // WHY-THIS-SHAPE: the calls are counted across three unrelated reads that each provably reached the
     //       client, so "no resend" is not the absence of reads.
-    // CONTROL: control_batch.sh, 2026-10-20, each alone, reverted (bytes restored, green again), --phase '^refreshReporter$',
-    //       in app/daemon/refresh_rate_reporter.cpp: the Failed entry never blocking a resend -> "FAIL:
-    //       S15.912: after DP-1's 144 was refused (sent 1), 3 of 3 unrelated status reads sent 18 more";
-    //       the block ignoring KScreen's rate -> "... after the refusal KScreen's new 120 for DP-1 was not
+    // CONTROL: control_batch.sh, 2026-12-13, each alone, reverted (bytes restored, green again), --phase
+    //       '^refreshReporter$', in app/daemon/refresh_rate_reporter.cpp: a failure never blocking a resend (`if
+    //       (false)`) -> "FAIL: S15.912: after DP-1's 144 was refused (sent 1), 3 of 3 unrelated status reads sent 18
+    //       more"; the block ignoring KScreen's rate -> "... after the refusal KScreen's new 120 for DP-1 was not
     //       given to the daemon".
     fake.refuse.insert(QStringLiteral("SetOutputRefreshRate"), {refused, QStringLiteral("no")});
     const bool refusedSent = showScreens(rig, screensAt(144, 60)) && quiet(rig) && lastIs(dp1, 144);
@@ -3747,9 +3601,10 @@ void refreshReporter() {
                        .arg(describeReports(reports())));
 
     // GOAL: S15.912 -- a name the daemon refused, then unlinked and linked again, is sent again.
-    // CONTROL: control_batch.sh, 2026-10-20, each alone, reverted (bytes restored, green again), --phase '^refreshReporter$',
-    //       the removeIf forgetting unlisted failures deleted (app/daemon/refresh_rate_reporter.cpp) -> "FAIL:
-    //       S15.912: HDMI-A-1 refused (staged 1), unlinked and linked again was sent 0 more".
+    // CONTROL: control_batch.sh, 2026-12-13, each alone, reverted (bytes restored, green again), --phase
+    //       '^refreshReporter$', in app/daemon/refresh_rate_reporter.cpp: removeIf's test made to keep every failure
+    //       -> "FAIL: S15.912: HDMI-A-1 refused (staged 1), unlinked and linked again was sent 0 more"; removeIf
+    //       asking only whether KScreen knows the rate -> the same line.
     fake.outputs.remove(hdmi);
     fake.refreshRates.remove(hdmi);
     bool staged = reread(rig);
@@ -3793,9 +3648,9 @@ void refreshReporter() {
     //       one.
     // WHY-THIS-SHAPE: the call is held across the restart and its failure released only after the new
     //       daemon is Ready, so the failure arrives when the reporter already counts the new daemon.
-    // CONTROL: control_batch.sh, 2026-10-20, each alone, reverted (bytes restored, green again), --phase '^refreshReporter$',
-    //       in app/daemon/refresh_rate_reporter.cpp: the block no longer comparing which daemon the call
-    //       went to -> "FAIL: S15.912: DP-1's 90 failed by the old daemon after the new one started (held 1,
+    // CONTROL: control_batch.sh, 2026-12-13, each alone, reverted (bytes restored, green again), --phase
+    //       '^refreshReporter$', in app/daemon/refresh_rate_reporter.cpp: the block no longer comparing which daemon
+    //       the call went to -> "FAIL: S15.912: DP-1's 90 failed by the old daemon after the new one started (held 1,
     //       back 1) was sent 0 more"; the callback's closing `sync();` deleted -> the same line.
     fake.hold = {QStringLiteral("SetOutputRefreshRate")};
     const bool held = showScreens(rig, screensAt(90, 60)) && waitUntil([&] { return fake.held.size() == 1; }, kWaitMs);
@@ -3807,6 +3662,87 @@ void refreshReporter() {
     expect(midCall, QStringLiteral("S15.912: DP-1's 90 failed by the old daemon after the new one started (held %1, back %2) was sent "
                                    "%3 more: %4")
                         .arg(held).arg(backAgain).arg(reports().size() - beforeFailure).arg(describeReports(reports())));
+
+    // GOAL: S15.912 -- a report that failed is sent once more, and only once, when HDMI-A-1 went away or was
+    //       mirrored, its rate changed, or the daemon lost its name, and each came back, while the call was
+    //       unanswered or after it failed; when none of that happened it is not sent again.
+    // WHY-THIS-SHAPE: everything is back as it was before the count is read, so only a remembered change can
+    //       cause the resend. Every later report is refused too, so one that is repeated without end is
+    //       counted as more than one. The stand-in records a held report's rate as it arrives; that is undone
+    //       at once, or the resend would be skipped as already held by the daemon.
+    // CONTROL: control_batch.sh, 2026-12-13, each alone, reverted (bytes restored, green again), --phase
+    //       '^refreshReporter$', in app/daemon/refresh_rate_reporter.cpp: `report->rate.reset()` deleted -> "FAIL:
+    //       S15.912: HDMI-A-1's 72 Hz failed and the screen went away and came back while it was unanswered (staged
+    //       1): sent 0 more, not 1", the mirrored and lost-name lines alike; the `!same` reset deleted -> the
+    //       rate-changed-and-back line, 0 more; removeIf not asking known() -> the went-away lines, unanswered and
+    //       after, 0 more; not asking the daemon's names -> the lost-name line, 0 more; a failure erased instead of
+    //       kept -> "... nothing changed while it was unanswered (staged 1): sent 17 more, not 0".
+    // COVERAGE-ASSERT: every case was staged and graded.
+    struct Return {
+        const char* what;
+        bool during;  // while the call is unanswered; else after it failed
+        std::function<bool(double)> change;
+        int more;
+    };
+    const auto hidden = [&](Hdmi how) {
+        return [&rig, how](double hz) {
+            return showScreens(rig, screensAt(90, hz, how)) && quiet(rig) && showScreens(rig, screensAt(90, hz)) && quiet(rig);
+        };
+    };
+    const auto otherRate = [&](double hz) {
+        return showScreens(rig, screensAt(90, 200)) && quiet(rig) && showScreens(rig, screensAt(90, hz)) && quiet(rig);
+    };
+    const auto renamed = [&](double) {
+        fake.outputs.remove(hdmi);
+        const bool lost = reread(rig) && !rig.client->status().outputs.contains(hdmi);
+        fake.outputs.insert(hdmi, 1);
+        return lost && reread(rig) && rig.client->status().outputs.contains(hdmi);
+    };
+    const auto nothing = [&](double) { return reread(rig); };
+    const Return returns[] = {
+        {"nothing changed while it was unanswered", true, nothing, 0},
+        {"the screen went away and came back while it was unanswered", true, hidden(Hdmi::Gone), 1},
+        {"the screen was mirrored and came back while it was unanswered", true, hidden(Hdmi::Mirrored), 1},
+        {"the rate changed and changed back while it was unanswered", true, otherRate, 1},
+        {"the daemon lost the name and got it back while it was unanswered", true, renamed, 1},
+        {"nothing changed after it failed", false, nothing, 0},
+        {"the screen went away and came back after it failed", false, hidden(Hdmi::Gone), 1},
+        // The other rate is sent, and refused, in between.
+        {"the rate changed and changed back after it failed", false, otherRate, 2},
+    };
+    int returnsGraded = 0;
+    double hz = 70;
+    for (const Return& c : returns) {
+        hz += 1;
+        fake.refreshRates.insert(hdmi, 60);
+        const qsizetype start = reports().size();
+        bool ready = true;
+        if (c.during) {
+            fake.hold = {QStringLiteral("SetOutputRefreshRate")};
+            ready = showScreens(rig, screensAt(90, hz)) && waitUntil([&] { return fake.held.size() == 1; }, kWaitMs);
+            fake.refreshRates.insert(hdmi, 60);
+            fake.hold.clear();
+            ready = ready && c.change(hz) && fake.held.size() == 1;
+            fake.refuse.insert(QStringLiteral("SetOutputRefreshRate"), {refused, QStringLiteral("no")});
+            fake.refuseAt(0, refused, QStringLiteral("no"));
+        } else {
+            fake.refuse.insert(QStringLiteral("SetOutputRefreshRate"), {refused, QStringLiteral("no")});
+            ready = showScreens(rig, screensAt(90, hz)) && quiet(rig) && reports().size() == start + 1 && c.change(hz);
+        }
+        ready = ready && quiet(rig) && reread(rig) && reread(rig) && fake.refreshRates.value(hdmi) == 60;
+        const qsizetype more = reports().size() - start - 1;
+        expect(ready && more == c.more && lastIs(hdmi, hz),
+               QStringLiteral("S15.912: HDMI-A-1's %1 Hz failed and %2 (staged %3): sent %4 more, not %5: %6")
+                   .arg(hz).arg(QLatin1StringView(c.what)).arg(ready).arg(more).arg(c.more).arg(describeReports(reports().mid(start))));
+        fake.refuse.clear();
+        ++returnsGraded;
+    }
+    expect(returnsGraded == 8, QStringLiteral("S15.912: %1 of 8 failed-report cases were graded").arg(returnsGraded));
+    // Accepted again, so nothing is owed below.
+    if (!showScreens(rig, screensAt(90, 60)) || !quiet(rig)) {
+        harnessFailure(std::string(goals) + ": HDMI-A-1 could not be put back to 60 Hz after the failed reports");
+        return;
+    }
 
     // GOAL: S15.912 -- the reporter does not poll: with nothing changing, nothing is sent or read.
     // WHY-THIS-SHAPE: an absence over 1.5 s; it catches a poll at any interval under that, not a slower
@@ -3834,16 +3770,20 @@ void frameRateSetters() {
         return;
     }
     FakeDaemon& fake = *rig.daemonFake;
-    // GOAL: S15.913 -- setFrameRate, setScreenFrameRate (0 = "Same as all screens") and
-    //       setKeepHigherFrameRate reach the daemon typed as it takes them, end Done, and the client
-    //       then reads what was set; a rate outside 30/60/120 is not sent.
-    // CONTROL: control_batch.sh, 2026-10-20, each alone, reverted (bytes restored, green again), --phase '^frameRateSetters$',
-    //       in app/daemon/daemon_client.cpp unless named: SetFrameRate sent `rate / 2` -> "FAIL: S15.913:
-    //       setFrameRate(120) ended state 2 and sent i ..."; SetMonitorFrameRate sent 60 -> "...
-    //       setScreenFrameRate(30) ..."; SetKeepHigherFrameRate sent `!keep` -> "... setKeepHigherFrameRate
-    //       (true) ..."; setScreenFrameRate refusing 0 (app/daemon/apply_controller.cpp) -> "...
-    //       setScreenFrameRate(0) ended state 2 and sent (none or several) (0 calls)"; setFrameRate's
-    //       allowed-rate test deleted (app/daemon/apply_controller.cpp) -> "... a rate of 45 sent [SetFrameRate]".
+    // GOAL: S15.913 -- setFrameRate and setScreenFrameRate (0 = "Same as all screens", -1 = as fast as the
+    //       screen) reach the daemon typed as it takes them, end Done, and the client reads what was set from
+    //       the daemon's next status, where -1 is "screen"; a rate that is no choice is not sent.
+    // WHY-THIS-SHAPE: a status is read before the client is asked, since the client records an accepted rate
+    //       itself and would answer right without reading the daemon's word for it.
+    // CONTROL: control_batch.sh, 2026-12-13, each alone, reverted (bytes restored, green again), --phase
+    //       '^frameRateSetters$', in app/daemon/daemon_client.cpp unless named: SetFrameRate sent `rate / 2` ->
+    //       "FAIL: S15.913: setFrameRate(120) ended state 2 and sent i 60"; SetMonitorFrameRate sent 60 -> "...
+    //       setScreenFrameRate(30) ended state 2 and sent ii 0,60"; frameRateOf()'s "screen" test deleted ->
+    //       "setFrameRate(-1) ended state 2 and sent i -1 (1 calls); the client and the daemon read it 0", the
+    //       screen's alike; setScreenFrameRate refusing 0 (app/daemon/apply_controller.cpp) -> "setScreenFrameRate(0)
+    //       ended state 2 and sent (none or several) (0 calls)"; setFrameRate's allowed-rate test deleted
+    //       (app/daemon/apply_controller.cpp) -> "a rate of 45 sent [SetFrameRate]". The stand-in storing -1 as it
+    //       came (app/tests/fake_wallpaperx.h) -> both -1 lines.
     struct Step {
         const char* what;
         std::function<void()> act;
@@ -3861,17 +3801,20 @@ void frameRateSetters() {
         {"setScreenFrameRate(30)", [&] { rig.applier->setScreenFrameRate(30); }, [&] { return rig.applier->screenFrameRateState(); },
          "SetMonitorFrameRate", "ii", [&] { return QVariantList{dp1Id(), 30}; },
          [&] { return screenRate() == QVariant(30) && fake.screenFrameRate.value(dp1Id()) == QJsonValue(30); }},
+        {"setScreenFrameRate(-1)", [&] { rig.applier->setScreenFrameRate(-1); }, [&] { return rig.applier->screenFrameRateState(); },
+         "SetMonitorFrameRate", "ii", [&] { return QVariantList{dp1Id(), -1}; },
+         [&] { return screenRate() == QVariant(-1) && fake.screenFrameRate.value(dp1Id()) == QJsonValue(QStringLiteral("screen")); }},
         {"setScreenFrameRate(0)", [&] { rig.applier->setScreenFrameRate(0); }, [&] { return rig.applier->screenFrameRateState(); },
          "SetMonitorFrameRate", "ii", [&] { return QVariantList{dp1Id(), 0}; },
          [&] { return screenRate() == QVariant(0) && !fake.screenFrameRate.contains(dp1Id()); }},
-        {"setKeepHigherFrameRate(true)", [&] { rig.applier->setKeepHigherFrameRate(true); }, [&] { return rig.applier->keepHigherState(); },
-         "SetKeepHigherFrameRate", "b", [] { return QVariantList{true}; },
-         [&] { return rig.client->keepHigherFrameRate() && fake.keepHigherFrameRate == QJsonValue(true); }},
+        {"setFrameRate(-1)", [&] { rig.applier->setFrameRate(-1); }, [&] { return rig.applier->frameRateState(); }, "SetFrameRate", "i",
+         [] { return QVariantList{-1}; },
+         [&] { return rig.client->frameRate() == -1 && fake.frameRate == QJsonValue(QStringLiteral("screen")); }},
     };
     for (const Step& step : steps) {
         const qsizetype before = fake.named(QString::fromLatin1(step.member)).size();
         step.act();
-        const bool done = waitUntil([&] { return step.state() != Progress::Working; }, kWaitMs) && quiet(rig);
+        const bool done = waitUntil([&] { return step.state() != Progress::Working; }, kWaitMs) && quiet(rig) && reread(rig);
         const auto sent = fake.named(QString::fromLatin1(step.member));
         const bool one = sent.size() == before + 1;
         QStringList args;
@@ -3898,25 +3841,21 @@ void frameRateSetters() {
 
     // GOAL: S15.913 -- a refused frame-rate change says which setting and the daemon's reason, worded as
     //       the sound and pause refusals are.
-    // CONTROL: control_batch.sh, 2026-10-20, each alone, reverted (bytes restored, green again), --phase '^frameRateSetters$',
-    //       each of the three sentence starts reworded in app/daemon/apply_controller.cpp -> "FAIL: S15.913:
-    //       the refusals (failed 1) read "The frame rate was not set. ...", "... The screen rate for DP-1
-    //       ..." and "... Keep-higher was not changed. ...".
+    // CONTROL: control_batch.sh, 2026-12-13, each alone, reverted (bytes restored, green again), --phase
+    //       '^frameRateSetters$', each of the two sentence starts reworded in app/daemon/apply_controller.cpp ->
+    //       "FAIL: S15.913: the refusals (failed 1) read "The frame rate was not set. ..." and "... "The screen rate
+    //       for DP-1 was not changed. ..."".
     fake.refuse.insert(QStringLiteral("SetFrameRate"), {QStringLiteral("io.wallpaperx.Daemon.Error.RenderFailed"), QStringLiteral("disk full")});
     fake.refuse.insert(QStringLiteral("SetMonitorFrameRate"), {QStringLiteral("org.freedesktop.DBus.Error.InvalidArgs"), QStringLiteral("no")});
-    fake.refuse.insert(QStringLiteral("SetKeepHigherFrameRate"), {QStringLiteral("io.wallpaperx.Daemon.Error.RenderFailed"), QStringLiteral("disk full")});
     rig.applier->setFrameRate(30);
     rig.applier->setScreenFrameRate(60);
-    rig.applier->setKeepHigherFrameRate(false);
     const bool failed = waitUntil([&] {
-        return rig.applier->frameRateState() == Progress::Failed && rig.applier->screenFrameRateState() == Progress::Failed &&
-               rig.applier->keepHigherState() == Progress::Failed;
+        return rig.applier->frameRateState() == Progress::Failed && rig.applier->screenFrameRateState() == Progress::Failed;
     }, kWaitMs);
     expect(failed && rig.applier->frameRateMessage() == u"The frame rate was not changed for every screen. The WallpaperX service could not do it: disk full" &&
-               rig.applier->screenFrameRateMessage() == u"The frame rate for DP-1 was not changed. The WallpaperX service refused it: no" &&
-               rig.applier->keepHigherMessage() == u"Keeping a higher frame rate was not changed. The WallpaperX service could not do it: disk full",
-           QStringLiteral("S15.913: the refusals (failed %1) read \"%2\", \"%3\" and \"%4\"")
-               .arg(failed).arg(rig.applier->frameRateMessage(), rig.applier->screenFrameRateMessage(), rig.applier->keepHigherMessage()));
+               rig.applier->screenFrameRateMessage() == u"The frame rate for DP-1 was not changed. The WallpaperX service refused it: no",
+           QStringLiteral("S15.913: the refusals (failed %1) read \"%2\" and \"%3\"")
+               .arg(failed).arg(rig.applier->frameRateMessage(), rig.applier->screenFrameRateMessage()));
     fake.refuse.clear();
 }
 
@@ -4518,7 +4457,6 @@ int main(int argc, char* argv[]) {
     runPhase("statusNoAnswer", statusNoAnswer);
     runPhase("soundStatus", soundStatus);
     runPhase("soundSetters", soundSetters);
-    runPhase("frameRateNotice", frameRateNotice);
     runPhase("processorNotice", processorNotice);
     runPhase("refreshReporter", refreshReporter);
     runPhase("frameRateSetters", frameRateSetters);

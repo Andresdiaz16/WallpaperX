@@ -3,7 +3,7 @@
 // app/qml/Main.qml offscreen, as the app loads it, with a real KScreenClient reading a fake KScreen
 // on a private bus, a real LibraryManager and Importer over scratch folders, and the real
 // DaemonClient and ApplyController talking to stand-ins for the daemon and plasmashell. Goals
-// S15.54, S15.55, S15.82, S15.243, S15.245 and S15.248-S15.250 in GOALS.md.
+// S15.54, S15.55, S15.82, S15.243, S15.245, S15.248-S15.250, S15.913 and P4.382-P4.384 in GOALS.md.
 
 #include "apply_controller.h"
 #include "daemon_client.h"
@@ -28,10 +28,13 @@
 #include <QTest>
 #include <QtQuickTest/quicktest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <memory>
+#include <utility>
 
 using namespace wallpaperx;
 using namespace wallpaperx::apptest;
@@ -40,7 +43,7 @@ using wallpaperx::testing::notVerified;
 
 namespace {
 
-constexpr const char* kGoals = "S15.54, S15.55, S15.82, S15.243, S15.245, S15.248-S15.250, S15.913";
+constexpr const char* kGoals = "S15.54, S15.55, S15.82, S15.243, S15.245, S15.248-S15.250, S15.913, P4.382-P4.384";
 constexpr int kWaitMs = 5000;
 
 // Qt answers a platform plugin it cannot load with qFatal, which aborts before this file can
@@ -663,7 +666,7 @@ void soundSwitches(Window& w, QQuickItem* root, Services& s) {
     }
 }
 
-// The shown frame-rate selector with `entries` entries: 3 for every screen, 4 for this screen.
+// The shown frame-rate selector with `entries` entries: 6 for every screen, 7 for this screen.
 QQuickItem* rateSelector(QQuickItem* root, int entries) {
     for (QQuickItem* item : allInheriting(root, "QQuickComboBox")) {
         if (item->isVisible() && item->property("valueRole").toString() == u"rate" && item->property("count").toInt() == entries) {
@@ -676,79 +679,69 @@ QQuickItem* rateSelector(QQuickItem* root, int entries) {
 void frameRateControls(Window& w, QQuickItem* root, Services& s) {
     FakeDaemon& fake = s.daemonFake;
     const int dp1 = fake.outputs.value(QStringLiteral("DP-1"), -1);
-    if (!w.client.select(QStringLiteral("DP-1")) || !settle(w.window) || dp1 < 0 || !fake.wallpapers.contains(dp1)) {
-        testing::harnessFailure("S15.913: DP-1 holds no wallpaper in the stand-in daemon, so the keep-higher row cannot be shown");
+    if (!w.client.select(QStringLiteral("DP-1")) || !settle(w.window) || dp1 < 0) {
+        testing::harnessFailure("S15.913: the stand-in daemon has no monitor for DP-1, or it could not be selected");
         return;
     }
-    // DP-1 at 120 over a 60 Hz refresh rate the daemon holds, so the keep-higher row shows.
-    fake.refreshRates.insert(QStringLiteral("DP-1"), 60);
     fake.frameRate = 120;
     fake.screenFrameRate.remove(dp1);
-    fake.keepHigherFrameRate = false;
     s.daemon.refresh();
-    const QString keepText = QStringLiteral("Keep a higher rate anyway");
-    if (!waitFor([&] { return s.applier.frameRateAboveScreens(); }, kWaitMs) || !settle(w.window)) {
-        testing::harnessFailure("S15.913: the stand-in's 120 over 60 Hz never reached the window");
+    if (!waitFor([&] { return s.daemon.frameRate() == 120; }, kWaitMs) || !settle(w.window)) {
+        testing::harnessFailure("S15.913: the stand-in's 120 never reached the window");
         return;
     }
-    QQuickItem* global = rateSelector(root, 3);
-    QQuickItem* screen = rateSelector(root, 4);
-    QQuickItem* keep = buttonNamed(root, keepText);
-    if (global == nullptr || screen == nullptr || keep == nullptr) {
-        expect(false, QStringLiteral("S15.913: Main shows the every-screen selector %1, this screen's %2, the keep-higher box %3")
-                          .arg(global != nullptr).arg(screen != nullptr).arg(keep != nullptr));
+    QQuickItem* global = rateSelector(root, 6);
+    QQuickItem* screen = rateSelector(root, 7);
+    if (global == nullptr || screen == nullptr) {
+        expect(false, QStringLiteral("S15.913: Main shows the every-screen selector %1, this screen's %2")
+                          .arg(global != nullptr).arg(screen != nullptr));
         return;
     }
 
-    // GOAL: S15.913 -- with no daemon the two frame-rate selectors and the keep-higher box are greyed
-    //       out, and they are usable again once it is back.
+    // GOAL: S15.913 -- with no daemon the two frame-rate selectors are greyed out, and they are usable
+    //       again once it is back.
     // WHY-THIS-SHAPE: read before, during and after, so a control that is always disabled fails the
-    //       "before" half rather than passing. The box is read through the pointer taken while shown:
-    //       with no daemon its row is hidden too, which would make a visibility check vacuous.
-    // CONTROL: control_batch.sh, 2026-10-20, each alone, reverted (bytes restored, green again): the
-    //       daemon-state test deleted from the `enabled:` of Main.qml's every-screen selector -> "FAIL:
-    //       S15.913: ... with no daemon (gone 1) greyed 0 (every screen 1, this screen 0, keep-higher 0)";
-    //       of ScreenSettings.qml's selector -> "... (every screen 0, this screen 1, keep-higher 0)"; of
-    //       Main.qml's keep-higher box -> "... (every screen 0, this screen 0, keep-higher 1)".
+    //       "before" half rather than passing.
+    // CONTROL: control_batch.sh, 2026-12-13, each alone, reverted (bytes restored, green again): the daemon-state
+    //       test deleted from the `enabled:` of app/qml/Main.qml's every-screen selector -> "FAIL: S15.913: the
+    //       frame-rate controls were usable 1; with no daemon (gone 1) greyed 0 (every screen 1, this screen 0); back
+    //       1 usable 1"; of app/qml/ScreenSettings.qml's selector -> "... greyed 0 (every screen 0, this screen 1)
+    //       ...".
     {
-        const bool before = global->isEnabled() && screen->isEnabled() && keep->isEnabled();
+        const bool before = global->isEnabled() && screen->isEnabled();
         fake.stop();
         const bool gone = waitFor([&] { return s.daemon.state() == DaemonClient::State::Unavailable; }, kWaitMs) && settle(w.window);
         const bool globalOn = global->isEnabled();
         const bool screenOn = screen->isEnabled();
-        const bool keepOn = keep->isEnabled();
-        const bool greyed = !globalOn && !screenOn && !keepOn;
+        const bool greyed = !globalOn && !screenOn;
         const QString why = fake.start();
         const bool back = why.isEmpty() && waitFor([&] { return s.daemon.state() == DaemonClient::State::Ready; }, kWaitMs) && settle(w.window);
-        const bool after = global->isEnabled() && screen->isEnabled() && keep->isEnabled();
+        const bool after = global->isEnabled() && screen->isEnabled();
         expect(before && gone && greyed && back && after,
                QStringLiteral("S15.913: the frame-rate controls were usable %1; with no daemon (gone %2) greyed %3 (every screen %4, this "
-                              "screen %5, keep-higher %6); back %7 usable %8")
-                   .arg(before).arg(gone).arg(greyed).arg(globalOn).arg(screenOn).arg(keepOn).arg(back).arg(after));
+                              "screen %5); back %6 usable %7")
+                   .arg(before).arg(gone).arg(greyed).arg(globalOn).arg(screenOn).arg(back).arg(after));
     }
 
     // GOAL: S15.913 -- a refused frame-rate change shows its sentence under its control in the window,
-    //       as the sound and pause refusals do: every screen's and keep-higher's whichever screen is
-    //       selected, this screen's only under DP-1.
-    // CONTROL: control_batch.sh, 2026-10-20, each alone, reverted (bytes restored, green again): the
-    //       message label given `text: ""` -- every screen's (app/qml/Main.qml), this screen's
-    //       (app/qml/ScreenSettings.qml), keep-higher's (app/qml/Main.qml) -> "FAIL: S15.913: the frame-rate
-    //       refusals (failed 1) show all three on DP-1 0 ..."; screenFrameRateMessage() returning the message
-    //       whatever is selected (app/daemon/apply_controller.h) -> "... on DP-1 1, every screen's and
-    //       keep-higher's only on HDMI-A-1 0".
+    //       as the sound and pause refusals do: every screen's whichever screen is selected, this
+    //       screen's only under DP-1.
+    // CONTROL: control_batch.sh, 2026-12-13, each alone, reverted (bytes restored, green again): the message label
+    //       given `text: ""` -- every screen's (app/qml/Main.qml) -> "FAIL: S15.913: the frame-rate refusals (failed
+    //       1) show both on DP-1 0, only every screen's on HDMI-A-1 0"; this screen's (app/qml/ScreenSettings.qml) ->
+    //       "... on DP-1 0, only every screen's on HDMI-A-1 1"; screenFrameRateMessage() returning the message
+    //       whatever is selected (app/daemon/apply_controller.h) -> "... on DP-1 1, only every screen's on HDMI-A-1
+    //       0".
     {
         fake.refuse.insert(QStringLiteral("SetFrameRate"), {QStringLiteral("io.wallpaperx.Daemon.Error.RenderFailed"), QStringLiteral("disk full")});
         fake.refuse.insert(QStringLiteral("SetMonitorFrameRate"), {QStringLiteral("org.freedesktop.DBus.Error.InvalidArgs"), QStringLiteral("no")});
-        fake.refuse.insert(QStringLiteral("SetKeepHigherFrameRate"), {QStringLiteral("io.wallpaperx.Daemon.Error.RenderFailed"), QStringLiteral("disk full")});
         global->setProperty("currentIndex", 0);
         QMetaObject::invokeMethod(global, "activated", Q_ARG(int, 0));
         screen->setProperty("currentIndex", 2);
         QMetaObject::invokeMethod(screen, "activated", Q_ARG(int, 2));
-        clickOn(w.window, keep);
         const bool failed = waitFor([&] {
             return s.applier.frameRateState() == ApplyController::Progress::Failed &&
-                   s.applier.screenFrameRateState() == ApplyController::Progress::Failed &&
-                   s.applier.keepHigherState() == ApplyController::Progress::Failed;
+                   s.applier.screenFrameRateState() == ApplyController::Progress::Failed;
         }, kWaitMs) && settle(w.window);
         const auto shown = [&](const char* prefix) {
             const QQuickItem* label = labelStarting(root, QString::fromUtf8(prefix));
@@ -756,16 +749,374 @@ void frameRateControls(Window& w, QQuickItem* root, Services& s) {
         };
         const char* everyScreen = "The frame rate was not changed for every screen.";
         const char* thisScreen = "The frame rate for DP-1 was not changed.";
-        const char* keepHigher = "Keeping a higher frame rate was not changed.";
-        const bool onDp1 = shown(everyScreen) && shown(thisScreen) && shown(keepHigher);
-        const bool onHdmi = w.client.select(QStringLiteral("HDMI-A-1")) && settle(w.window) && shown(everyScreen) && !shown(thisScreen) && shown(keepHigher);
+        const bool onDp1 = shown(everyScreen) && shown(thisScreen);
+        const bool onHdmi = w.client.select(QStringLiteral("HDMI-A-1")) && settle(w.window) && shown(everyScreen) && !shown(thisScreen);
         expect(failed && onDp1 && onHdmi,
-               QStringLiteral("S15.913: the frame-rate refusals (failed %1) show all three on DP-1 %2, every screen's and keep-higher's only on "
-                              "HDMI-A-1 %3")
+               QStringLiteral("S15.913: the frame-rate refusals (failed %1) show both on DP-1 %2, only every screen's on HDMI-A-1 %3")
                    .arg(failed).arg(onDp1).arg(onHdmi));
         fake.refuse.clear();
         w.client.select(QStringLiteral("DP-1"));
     }
+}
+
+// The two frame-rate selectors, the question each asks, and what the stand-in daemon was sent.
+struct RateBoxes {
+    Window& w;
+    Services& s;
+    QQuickItem* every = nullptr;
+    QQuickItem* own = nullptr;
+    qsizetype mark = 0;
+
+    static QObject* questionOf(QQuickItem* box) {
+        for (QObject* child : box->findChildren<QObject*>()) {
+            if (child->inherits("QQuickDialog")) {
+                return child;
+            }
+        }
+        return nullptr;
+    }
+    static bool asking(QQuickItem* box) { return questionOf(box)->property("visible").toBool(); }
+    static QString shows(QQuickItem* box) { return box->property("displayText").toString(); }
+
+    // The entry for `rate`, as a user picks it. The order is the selectors' own, written out.
+    void choose(QQuickItem* box, int rate) {
+        const int at = int(QList<int>{15, 25, 30, 60, 120, -1}.indexOf(rate));
+        choosePause(box, rate == 0 ? 0 : box == own ? at + 1 : at);
+    }
+    // Waits for the question to be open; false when it does not open.
+    bool asked(QQuickItem* box) {
+        return waitFor([&] { return questionOf(box)->property("opened").toBool(); }, kWaitMs) && settle(w.window);
+    }
+    bool closed(QQuickItem* box) { return waitFor([&] { return !asking(box); }, kWaitMs) && settle(w.window); }
+    // Clicks the open question's button and waits for it to close.
+    bool answer(QQuickItem* box, const char* text) {
+        auto* footer = questionOf(box)->property("footer").value<QQuickItem*>();
+        QQuickItem* button = footer != nullptr ? buttonNamed(footer, QString::fromLatin1(text)) : nullptr;
+        if (button == nullptr) {
+            return false;
+        }
+        clickOn(w.window, button);
+        return closed(box);
+    }
+    // Two status reads sent and landed after every change so far ended: a setter sent before this is in `sent`,
+    // and what the selectors show comes from the daemon.
+    bool landed() {
+        using Progress = ApplyController::Progress;
+        const auto idle = [&] {
+            return s.applier.frameRateState() != Progress::Working && s.applier.screenFrameRateState() != Progress::Working;
+        };
+        bool ok = true;
+        for (int i = 0; ok && i < 2; ++i) {
+            bool read = false;
+            const auto c = QObject::connect(&s.daemon, &DaemonClient::statusRead, [&] { read = true; });
+            ok = waitFor(idle, kWaitMs);
+            s.daemon.refresh();
+            ok = ok && waitFor([&] { return read; }, kWaitMs);
+            QObject::disconnect(c);
+        }
+        return ok && settle(w.window);
+    }
+    // The frame-rate setters that arrived since `mark`.
+    QString sent() const {
+        QStringList out;
+        for (const FakeCall& c : s.daemonFake.calls.mid(mark)) {
+            if (c.member == u"SetFrameRate" || c.member == u"SetMonitorFrameRate") {
+                out.append(c.member + u' ' + c.args.value(0).toString() + (c.args.size() > 1 ? u' ' + c.args.value(1).toString() : QString()));
+            }
+        }
+        return out.join(QStringLiteral(", "));
+    }
+    // `output` selected, with the given settings in force: JSON as GetStatus carries them, undefined for a
+    // screen with none of its own.
+    bool begin(const QString& output, const QJsonValue& everyScreen, const QJsonValue& ownRate) {
+        const int id = s.daemonFake.outputs.value(output, -1);
+        s.daemonFake.frameRate = everyScreen;
+        if (ownRate.isUndefined()) {
+            s.daemonFake.screenFrameRate.remove(id);
+        } else {
+            s.daemonFake.screenFrameRate.insert(id, ownRate);
+        }
+        const bool ready = id >= 0 && w.client.select(output) && landed() && !asking(every) && !asking(own) && every->isEnabled() &&
+                           own->isEnabled();
+        mark = s.daemonFake.calls.size();
+        return ready;
+    }
+    // Whatever a failed check left open would cover the window for the next one.
+    void dismiss() {
+        for (QQuickItem* box : {every, own}) {
+            if (asking(box)) {
+                QMetaObject::invokeMethod(questionOf(box), "close");
+                closed(box);
+            }
+        }
+    }
+};
+
+const char* const kAsFast = "As fast as your screen (heavier on your PC)";
+
+// Run before anything has set a frame rate or selected a screen.
+void frameRatesFromStart(Window& w, QQuickItem* root, Services& s) {
+    // GOAL: P4.384 -- from the app's start, with no frame rate ever chosen, the every-screen selector shows 25
+    //       and a screen's own "Same as all screens".
+    // WHY-THIS-SHAPE: first in the file and with no setting touched: any change of the rate makes a selector
+    //       that came up blank look right from then on.
+    // CONTROL: control_batch.sh, 2026-12-13, each alone, reverted (bytes restored, green again), in
+    //       app/qml/FrameRateChoice.qml: `currentIndex: root.shownIndex()` made `root.indexOfValue(root.shown)` ->
+    //       "FAIL: P4.384: at the start the every-screen selector shows "Set by a newer WallpaperX""; made one too
+    //       many for one screen -> "... at the start DP-1's selector shows "15 frames a second"". The first break
+    //       leaves DP-1's green: a blank box falls back to its first entry.
+    if (!waitFor([&] { return s.daemon.state() == DaemonClient::State::Ready; }, kWaitMs) || !settle(w.window)) {
+        testing::harnessFailure("P4.384: the stand-in daemon's first status never reached the window");
+        return;
+    }
+    const QQuickItem* every = rateSelector(root, 6);
+    const QString everyShows = every != nullptr ? every->property("displayText").toString() : QStringLiteral("(no selector)");
+    expect(everyShows == u"25 frames a second", QStringLiteral("P4.384: at the start the every-screen selector shows \"%1\"").arg(everyShows));
+    if (!w.show("P4.384", layoutOf({{"DP-1", 1, 0, 0, 1920, 1080}, {"HDMI-A-1", 2, 1920, 0, 1920, 1080}}), QSize(1280, 800)) ||
+        !w.client.select(QStringLiteral("DP-1")) || !settle(w.window)) {
+        testing::harnessFailure("P4.384: DP-1 could not be selected");
+        return;
+    }
+    const QQuickItem* own = rateSelector(root, 7);
+    const QString ownShows = own != nullptr ? own->property("displayText").toString() : QStringLiteral("(no selector)");
+    expect(ownShows == u"Same as all screens", QStringLiteral("P4.384: at the start DP-1's selector shows \"%1\"").arg(ownShows));
+}
+
+void frameRateQuestion(Window& w, QQuickItem* root, Services& s) {
+    FakeDaemon& fake = s.daemonFake;
+    const QString dp1 = QStringLiteral("DP-1");
+    const QString hdmi = QStringLiteral("HDMI-A-1");
+    fake.outputs.insert(hdmi, fake.outputs.value(hdmi, fake.outputs.value(dp1, 0) + 1));
+    RateBoxes r{w, s};
+    r.every = rateSelector(root, 6);
+    r.own = rateSelector(root, 7);
+    if (r.every == nullptr || r.own == nullptr || RateBoxes::questionOf(r.every) == nullptr || RateBoxes::questionOf(r.own) == nullptr) {
+        expect(false, QStringLiteral("P4.382: Main shows no two frame-rate selectors that can ask"));
+        return;
+    }
+    const QJsonValue none(QJsonValue::Undefined);
+    const QJsonValue unknown(QJsonValue::Null);
+    const QJsonValue screen(QStringLiteral("screen"));
+
+    // GOAL: P4.382 -- choosing 60, 120 or as fast as the screen asks first when it is later in the list than
+    //       the setting in force, on both selectors; "Same as all screens" and a screen's setting this app does
+    //       not know count as the every-screen setting. Nothing is sent before the answer; "Use it anyway" sends
+    //       exactly that choice, once, for that screen; "Cancel" sends nothing. Anything else is sent unasked.
+    //       P4.383 -- the question names the rate chosen, or what "Same as all screens" comes to.
+    // WHY-THIS-SHAPE: each asking row is cancelled and then accepted, and the whole list of setters is compared
+    //       each time, after status reads sent later have landed, so "nothing sent" is not a wait that ran out.
+    //       An unasked row must have sent its one call with no question ever opened.
+    // CONTROL: control_batch.sh, 2026-12-13, each alone, reverted (bytes restored, green again), in
+    //       app/qml/FrameRateChoice.qml: never asking -> "FAIL: P4.382: every screen with 25 in force ..., 60 chosen:
+    //       asked 0 ..."; asking for every heavier choice, up or down -> "... 120 in force ..., 60 chosen: asked 1
+    //       and sent []"; asking for every step up -> "... 15 in force ..., 25 chosen: asked 1"; place() not taking 0
+    //       and an unknown setting as every screen's -> "DP-1 with none of its own in force and 60 for every screen,
+    //       60 chosen: asked 1"; `onAccepted` deleted -> "accepted 1, sent []"; `onRejected` also sending ->
+    //       "cancelled 1, after which it was sent [SetFrameRate 60]"; the choice sent as the question opens ->
+    //       "nothing sent before the answer 0"; onAccepted sending `question.applied` -> "... 60 for every screen, 0
+    //       chosen: accepted 1, sent [SetMonitorFrameRate 0 60]"; `applied` set to the choice itself -> "FAIL:
+    //       P4.383: ... the question reads "Drawing moving wallpapers at 0 frames a second ..."".
+    // COVERAGE-ASSERT: the numbers of rows that asked and that did not are compared with the table's.
+    struct Row {
+        QJsonValue every;
+        QJsonValue own;
+        bool onOwn;
+        int rate;
+        const char* names;  // what the question must name; nullptr when none may open
+        QString output = QStringLiteral("DP-1");
+    };
+    const char* at60 = "at 60 frames a second makes";
+    const char* at120 = "at 120 frames a second makes";
+    const char* asScreen = "as fast as your screen refreshes makes";
+    const Row rows[] = {
+        {25, none, false, 60, at60},
+        {25, none, false, 120, at120},
+        {25, none, false, -1, asScreen},
+        {60, none, false, 120, at120},
+        {120, none, false, -1, asScreen},
+        {unknown, none, false, 60, at60},
+        {120, none, false, 60, nullptr},
+        {screen, none, false, 120, nullptr},
+        {60, none, false, 60, nullptr},
+        {screen, none, false, -1, nullptr},
+        {15, none, false, 25, nullptr},
+        {15, none, false, 30, nullptr},
+        {60, none, false, 15, nullptr},
+        {25, none, true, 60, at60},
+        {25, none, true, 120, at120},
+        {25, none, true, -1, asScreen},
+        {25, none, true, 60, at60, hdmi},
+        {15, 60, true, 120, at120},
+        {60, 30, true, 0, at60},
+        {screen, 120, true, 0, asScreen},
+        {25, unknown, true, 60, at60},
+        {60, unknown, true, 60, nullptr},
+        {60, none, true, 60, nullptr},
+        {60, 120, true, 0, nullptr},
+        {25, 15, true, 0, nullptr},
+        {15, 120, true, 60, nullptr},
+        {15, 60, true, 60, nullptr},
+        {25, 15, true, 30, nullptr},
+    };
+    int askedRows = 0;
+    int unaskedRows = 0;
+    for (const Row& row : rows) {
+        QQuickItem* box = row.onOwn ? r.own : r.every;
+        const auto named = [](const QJsonValue& v) {
+            return v.isUndefined() ? QStringLiteral("none of its own") : v.isNull() ? QStringLiteral("an unknown one") : v.toVariant().toString();
+        };
+        const QString what = QStringLiteral("%1 with %2 in force and %3 for every screen, %4 chosen")
+                                 .arg(row.onOwn ? row.output : QStringLiteral("every screen"), named(row.onOwn ? row.own : row.every), named(row.every))
+                                 .arg(row.rate);
+        if (!r.begin(row.output, row.every, row.own)) {
+            testing::harnessFailure("P4.382: " + what.toStdString() + ": the settings to start from never reached the window");
+            return;
+        }
+        const QString want = row.onOwn ? QStringLiteral("SetMonitorFrameRate %1 %2").arg(fake.outputs.value(row.output)).arg(row.rate)
+                                       : QStringLiteral("SetFrameRate %1").arg(row.rate);
+        const QString before = RateBoxes::shows(box);
+        r.choose(box, row.rate);
+        const bool asking = RateBoxes::asking(box);
+        if (row.names == nullptr) {
+            const bool done = r.landed();
+            const QString sent = r.sent();
+            expect(!asking && done && sent == want,
+                   QStringLiteral("P4.382: %1: asked %2 and sent [%3]; expected no question and [%4]").arg(what).arg(asking).arg(sent, want));
+            ++unaskedRows;
+            r.dismiss();
+            continue;
+        }
+        const bool open = asking && r.asked(box);
+        const auto* words = RateBoxes::questionOf(box)->property("contentItem").value<QQuickItem*>();
+        const QString text = words != nullptr ? words->property("text").toString() : QString();
+        const bool unsent = r.landed() && r.sent().isEmpty();
+        const bool stillOpen = RateBoxes::asking(box);
+        const bool cancelled = open && r.answer(box, "Cancel");
+        const bool nothing = r.landed() && r.sent().isEmpty();
+        const QString sentByCancel = r.sent();
+        expect(open && unsent && stillOpen && cancelled && nothing && RateBoxes::shows(box) == before,
+               QStringLiteral("P4.382: %1: asked %2, nothing sent before the answer %3 (still open %4); cancelled %5, after which it was "
+                              "sent [%6] and shows \"%7\"")
+                   .arg(what).arg(open).arg(unsent).arg(stillOpen).arg(cancelled).arg(sentByCancel, RateBoxes::shows(box)));
+        expect(open && text.startsWith(QStringLiteral("Drawing moving wallpapers ") + QLatin1StringView(row.names)),
+               QStringLiteral("P4.383: %1: the question reads \"%2\"").arg(what, text.left(70)));
+        r.dismiss();
+        r.mark = fake.calls.size();
+        r.choose(box, row.rate);
+        const bool accepted = r.asked(box) && r.answer(box, "Use it anyway");
+        const bool done = r.landed();
+        const QString sent = r.sent();
+        expect(accepted && done && sent == want,
+               QStringLiteral("P4.382: %1: accepted %2, sent [%3]; expected [%4]").arg(what).arg(accepted).arg(sent, want));
+        ++askedRows;
+        r.dismiss();
+    }
+    expect(askedRows == 14 && unaskedRows == 14,
+           QStringLiteral("P4.382: %1 rows that ask and %2 that do not were graded, not 14 and 14").arg(askedRows).arg(unaskedRows));
+
+    // GOAL: P4.383 -- an open question closes, and nothing is sent, when the selected screen or the every-screen
+    //       setting changes, or the daemon goes.
+    // WHY-THIS-SHAPE: one cause at a time: the every-screen setting is 25 when the daemon goes, which is also
+    //       what the app shows without one, so that change cannot close the question instead. The question must
+    //       have been open, and a later status read have landed, before "nothing sent" is read.
+    // CONTROL: control_batch.sh, 2026-12-13, each alone, reverted (bytes restored, green again), in
+    //       app/qml/FrameRateChoice.qml: `onOutputChanged` deleted -> "FAIL: P4.383: the question was DP-1's,
+    //       HDMI-A-1 selected: it was open 1 and closed by itself 0", made to accept instead -> "... closed by itself
+    //       1; the daemon (there 1) was sent [SetMonitorFrameRate 1 60]"; `onEveryScreenChanged` deleted -> both
+    //       every-screen lines "closed by itself 0"; the close in `onEnabledChanged` deleted -> both daemon-gone
+    //       lines "closed by itself 0".
+    // COVERAGE-ASSERT: all five cases were graded.
+    struct Closing {
+        const char* what;
+        bool onOwn;
+        std::function<void()> act;
+    };
+    const auto change = [&] {
+        fake.frameRate = 15;
+        s.daemon.refresh();
+    };
+    const Closing closings[] = {
+        {"DP-1's, HDMI-A-1 selected", true, [&] { w.client.select(hdmi); }},
+        {"DP-1's, the every-screen setting changed", true, change},
+        {"every screen's, the every-screen setting changed", false, change},
+        {"DP-1's, the daemon gone", true, [&] { fake.stop(); }},
+        {"every screen's, the daemon gone", false, [&] { fake.stop(); }},
+    };
+    int closingsGraded = 0;
+    for (const Closing& c : closings) {
+        QQuickItem* box = c.onOwn ? r.own : r.every;
+        if (!r.begin(dp1, 25, none)) {
+            testing::harnessFailure(std::string("P4.383: ") + c.what + ": the settings to start from never reached the window");
+            return;
+        }
+        r.choose(box, 60);
+        const bool open = r.asked(box);
+        c.act();
+        const bool gone = r.closed(box);
+        r.dismiss();
+        const QString fault = fake.start();
+        const bool back = fault.isEmpty() && waitFor([&] { return s.daemon.state() == DaemonClient::State::Ready; }, kWaitMs) && r.landed();
+        const QString sent = r.sent();
+        expect(open && gone && back && sent.isEmpty(),
+               QStringLiteral("P4.383: the question was %1: it was open %2 and closed by itself %3; the daemon (there %4) was sent [%5]")
+                   .arg(QLatin1StringView(c.what)).arg(open).arg(gone).arg(back).arg(sent));
+        ++closingsGraded;
+    }
+    expect(closingsGraded == 5, QStringLiteral("P4.383: %1 of 5 closings were graded").arg(closingsGraded));
+
+    // GOAL: P4.384 -- both selectors show a newly accepted setting before the daemon's next status: a rate, and
+    //       a screen's own given up for "Same as all screens".
+    // WHY-THIS-SHAPE: the status read that follows is held unanswered while the selectors are read, so what
+    //       they show cannot have come from it. The setter is held first, so that the read held is one made
+    //       after the daemon accepted. One setting at a time: setting a screen reads the status first, which
+    //       would already carry an every-screen rate set together with it.
+    // CONTROL: control_batch.sh, 2026-12-13, each alone, reverted (bytes restored, green again), in
+    //       app/daemon/daemon_client.cpp: setFrameRate()'s record emptied -> "FAIL: P4.384: SetFrameRate 30 accepted,
+    //       the next status not yet read (1): the selector shows "25 frames a second" ..."; setScreenFrameRate()'s
+    //       insert deleted -> "SetMonitorFrameRate 15 accepted ...: the selector shows "Same as all screens""; its
+    //       remove deleted -> "SetMonitorFrameRate 0 accepted ...: the selector shows "15 frames a second"".
+    if (!r.begin(dp1, 25, none)) {
+        testing::harnessFailure("P4.384: 25 for every screen never reached the window");
+        return;
+    }
+    struct Accepted {
+        QQuickItem* box;
+        int rate;
+        const char* member;
+        const char* shows;
+    };
+    for (const Accepted& c : {Accepted{r.every, 30, "SetFrameRate", "30 frames a second"}, Accepted{r.own, 15, "SetMonitorFrameRate", "15 frames a second"},
+                              Accepted{r.own, 0, "SetMonitorFrameRate", "Same as all screens"}}) {
+        fake.hold = {QString::fromLatin1(c.member)};
+        r.choose(c.box, c.rate);
+        const bool held = waitFor([&] { return fake.held.size() == 1; }, kWaitMs);
+        fake.hold = {QStringLiteral("GetStatus")};
+        fake.release();
+        const bool taken = held && waitFor([&] {
+            return (c.box == r.own ? s.applier.screenFrameRateState() : s.applier.frameRateState()) == ApplyController::Progress::Done &&
+                   std::ranges::any_of(fake.held, [](const QDBusMessage& m) { return m.member() == u"GetStatus"; });
+        }, kWaitMs) && settle(w.window);
+        const QString now = RateBoxes::shows(c.box);
+        fake.hold.clear();
+        fake.release();
+        const bool read = r.landed();
+        const QString after = RateBoxes::shows(c.box);
+        expect(taken && now == QLatin1StringView(c.shows) && read && after == now,
+               QStringLiteral("P4.384: %1 %2 accepted, the next status not yet read (%3): the selector shows \"%4\", and \"%5\" once it is")
+                   .arg(QLatin1StringView(c.member)).arg(c.rate).arg(taken).arg(now, after));
+    }
+
+    // GOAL: P4.384 -- both selectors show "as fast as your screen" once the daemon's status has been read again.
+    // CONTROL: control_batch.sh, 2026-12-13, each alone, reverted (bytes restored, green again): frameRateOf()'s
+    //       "screen" test deleted (app/daemon/daemon_client.cpp) -> "FAIL: P4.384: with the daemon reporting "screen"
+    //       for both, the selectors show "Set by a newer WallpaperX" and "Set by a newer WallpaperX"".
+    if (!r.begin(dp1, screen, screen)) {
+        testing::harnessFailure("P4.384: \"screen\" for both selectors was never read by the app");
+        return;
+    }
+    expect(RateBoxes::shows(r.every) == QLatin1StringView(kAsFast) && RateBoxes::shows(r.own) == QLatin1StringView(kAsFast),
+           QStringLiteral("P4.384: with the daemon reporting \"screen\" for both, the selectors show \"%1\" and \"%2\"")
+               .arg(RateBoxes::shows(r.every), RateBoxes::shows(r.own)));
 }
 
 } // namespace
@@ -837,14 +1188,16 @@ int main(int argc, char* argv[]) {
         notVerified(kGoals, "the offscreen window was never exposed");
     } else {
         Window w{*window, *client, *fake};
+        Services services{*daemonFake, *daemon, *applier};
+        frameRatesFromStart(w, window->contentItem(), services);
         pickerHeight(w);
         selectedLabel(w, window->contentItem());
         importerWired(w, window->contentItem(), *library, *importer);
-        Services services{*daemonFake, *daemon, *applier};
         applyAndPause(w, window->contentItem(), *library, services);
         scopedMessages(w, window->contentItem(), *library, services);
         soundSwitches(w, window->contentItem(), services);
         frameRateControls(w, window->contentItem(), services);
+        frameRateQuestion(w, window->contentItem(), services);
     }
 
     root.reset();

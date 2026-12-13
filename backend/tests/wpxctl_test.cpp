@@ -326,10 +326,15 @@ void usage() {
     // WHY-THIS-SHAPE: run with no daemon on the bus, so a wpxctl that sent SetFrameRate(0) instead
     //       exits 3 and the 2 can only come from the local refusal.
     // CONTROL: backend/wpxctl/main.cpp runFps(), `if (off && parsed.positional.size() == 1)` made
-    //       `if (false)` (control_batch, 2026-11-07) -> red, "FAIL: wpxctl fps off exits 2 (got 3)".
+    //       `if (false)` (control_batch, 2026-12-13) -> red, "FAIL: wpxctl fps off exits 2 (got 3)".
     Run fpsOff = expectExit({"fps", "off"}, 2);
     expectText(fpsOff, false, "name the screen", "wpxctl fps off says a screen must be named");
-    expectExit({"fps", "60", "--keep-higher", "--no-keep-higher"}, 2);
+    // GOAL: S17.10 -- the removed --keep-higher is an unknown option: exit 2, named, and nothing sent.
+    // WHY-THIS-SHAPE: no daemon on the bus, as above, so an option taken and the rate sent exits 3.
+    // CONTROL: backend/wpxctl/main.cpp runFps() taking --keep-higher (control_batch, 2026-12-13, T44b) -> red, "FAIL:
+    //       wpxctl fps 60 --keep-higher exits 2 (got 3)".
+    Run keepHigher = expectExit({"fps", "60", "--keep-higher"}, 2);
+    expectText(keepHigher, false, "--keep-higher", "the removed --keep-higher is refused by name");
     expectExit({"set", "0", "/nonexistent", "--frobnicate"}, 2);
 }
 
@@ -943,22 +948,27 @@ void settings(Session& session) {
     check(status["sound"]["enabled"] == false, "wpxctl sound off switches sound off for every screen");
 
     // GOAL: S17.1, S17.10 -- `fps <n>` sends SetFrameRate, `fps <n> <screen>` SetMonitorFrameRate,
-    //       `off` sends 0 so the screen follows the shared rate, and --keep-higher / --no-keep-higher
-    //       send SetKeepHigherFrameRate true / false.
-    // CONTROL: backend/wpxctl/main.cpp runFps(), each through control_batch, 2026-11-07: SetFrameRate
-    //       sent 60 -> red, "FAIL: wpxctl fps 120 sets the rate for every screen"; `off` sending 30 ->
-    //       red, "FAIL: wpxctl fps off DP-3 drops monitor 0's rate"; `keep` made `true` -> red,
-    //       "FAIL: --no-keep-higher stops keeping them".
+    //       `screen` for the rate sends -1 either way, and `off` sends 0 so the screen follows the shared rate.
+    // WHY-THIS-SHAPE: one screen is given `screen` while every screen is at 120, and every screen while that one
+    //       follows, so a call sent the other way shows.
+    // CONTROL: backend/wpxctl/main.cpp runFps(), each through control_batch, 2026-12-13 (T44b): SetFrameRate
+    //       sent 60 -> red, "FAIL: wpxctl fps 120 sets the rate for every screen"; `off` sending 30 -> red, "FAIL:
+    //       wpxctl fps off DP-3 drops monitor 0's rate"; `screen` sending 60 -> red, "FAIL: wpxctl fps screen DP-3 sets
+    //       monitor 0 alone ..." and "FAIL: wpxctl fps screen sets every screen ...".
     expectExit({"fps", "120"}, 0);
-    expectExit({"fps", "30", "DP-3", "--keep-higher"}, 0);
+    expectExit({"fps", "30", "DP-3"}, 0);
     status = session.status();
     check(status["frame_rate"]["rate"] == 120, "wpxctl fps 120 sets the rate for every screen");
     check(status["frame_rate"]["monitors"]["0"]["rate"] == 30, "wpxctl fps 30 DP-3 sets monitor 0's rate");
-    check(status["frame_rate"]["keep_higher"] == true, "--keep-higher keeps rates above the refresh rate");
-    expectExit({"fps", "off", "DP-3", "--no-keep-higher"}, 0);
+    expectExit({"fps", "screen", "DP-3"}, 0);
     status = session.status();
+    check(status["frame_rate"]["monitors"]["0"]["rate"] == "screen" && status["frame_rate"]["rate"] == 120,
+          "wpxctl fps screen DP-3 sets monitor 0 alone to as fast as the screen");
+    expectExit({"fps", "off", "DP-3"}, 0);
+    expectExit({"fps", "screen"}, 0);
+    status = session.status();
+    check(status["frame_rate"]["rate"] == "screen", "wpxctl fps screen sets every screen to as fast as it refreshes");
     check(status["frame_rate"]["monitors"]["0"]["follows_global"] == true, "wpxctl fps off DP-3 drops monitor 0's rate");
-    check(status["frame_rate"]["keep_higher"] == false, "--no-keep-higher stops keeping them");
 }
 
 void refused(Session& session, const fs::path& root) {

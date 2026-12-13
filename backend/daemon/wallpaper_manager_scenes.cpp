@@ -603,11 +603,10 @@ void WallpaperManager::advanceScenesLocked(ClockRound& round) {
             session.stop(now);
         }
         const double sceneNow = session.time(now);
+        // When the picture changes, or once the cap allows it if that is later; past when that is past.
         const auto dueOf = [&](const Screen& screen) {
             const SceneSession::Member::Drawn& drawn = *screen.member->drawn;
-            SteadyTime due = drawn.slot + screen.interval;
-            if (*drawn.next > sceneNow) due = std::max(due, now + seconds(*drawn.next - sceneNow));
-            return due;
+            return std::max(drawn.slot + screen.interval, now + seconds(*drawn.next - sceneNow));
         };
 
         bool changes = false;
@@ -653,11 +652,16 @@ void WallpaperManager::advanceScenesLocked(ClockRound& round) {
                 prepareSceneViewLocked(session, *target, drawnWith, now, we::CanvasShortfall::DrawSmaller);
                 // The text a pass had no memory for is there now, and the note a pass could not give.
                 if (session.statusOwed && !session.renderer->textShort()) settleSceneStatusLocked(session);
-                // A frame drawn more than its interval late restarts the spacing, so a stall is not
-                // followed by frames back to back; and it is not clean play.
-                const bool onTime = now - due <= screen.interval;
+                // A frame drawn more than its interval late is not clean play, and takes the place nearest to
+                // now among those an interval apart from when it was due, so the next comes no sooner than
+                // half an interval from now. Any other keeps its own place: moved on, a screen always a
+                // little late would miss every other frame.
+                const std::chrono::nanoseconds late = now - due;
+                const bool onTime = late <= screen.interval;
+                const SteadyTime slot =
+                    onTime ? due : due + (late + screen.interval / 2) / screen.interval * screen.interval;
                 broken = true;
-                drawSceneLocked(session, member.monitorId, *target, drawnWith, now, onTime ? due : now);
+                drawSceneLocked(session, member.monitorId, *target, drawnWith, now, slot);
                 broken = false;
                 round.shown.push_back(
                     ClockRound::Shown{member.monitorId, commitFrameLocked(state->second, *target, drawnWith)});

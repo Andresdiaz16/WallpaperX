@@ -3,9 +3,9 @@
 // wpxctl: the WallpaperX daemon from the command line, over io.wallpaperx.Daemon on the session bus.
 
 #include "daemon/daemon_bus.h"
-#include "daemon/frame_rate_setting.h"
 #include "daemon/pause_mode.h"
 #include "plasma_activation.h"
+#include "frame_rate_setting.h"
 #include "playback_speed.h"
 #include "wallpaper_manifest.h"
 #include "wallpaper_position.h"
@@ -74,7 +74,7 @@ Commands:
   props <screen> key=value...      change the properties of the wallpaper a screen shows
   pause <screen> <mode>            when a screen's video pauses
   sound on|off [<screen>]          sound for every screen, or for one
-  fps <n>|off [<screen>]           the most pictures a second a video is drawn at
+  fps <n>|screen|off [<screen>]    the most pictures a second a moving scene is drawn at
   activate <screen>                make WallpaperX the Plasma wallpaper of a screen
 
 A screen is its connector name (DP-3) or the daemon's monitor number (0).
@@ -136,12 +136,14 @@ scene is drawn with, is sent for the daemon to judge.
 
 Switches sound on or off for every screen, or for one screen.
 )"},
-    {"fps", R"(Usage: wpxctl fps <n>|off [<screen>] [--keep-higher|--no-keep-higher]
+    {"fps", std::format(R"(Usage: wpxctl fps <n>|screen|off [<screen>]
 
-Sets the most pictures a second a video is drawn at, for every screen or for one: 30, 60 or 120.
-"off" drops a screen's own setting so it follows the one for every screen. --keep-higher draws at
-the setting even where it is above what the screen refreshes at; --no-keep-higher stops that.
-)"},
+Sets the most pictures a second a moving wallpaper is drawn at, for every screen or for one: {}.
+Videos are not affected: they play at their own speed. "screen" draws as fast as each screen refreshes. It
+and the rates above {} are heavier on the PC. The rate for every screen is {} until it is set. Nothing is
+drawn faster than its screen refreshes, where the daemon knows that rate. "off" drops a screen's own
+setting so it follows the one for every screen.
+)", wallpaperx::frameRateChoices(), wallpaperx::kHighestNormalFrameRate, wallpaperx::kDefaultFrameRate)},
     {"activate", R"(Usage: wpxctl activate <screen>
 
 Makes WallpaperX the Plasma wallpaper of a screen, on every activity, through Plasma's desktop shell.
@@ -378,6 +380,17 @@ std::string pauseText(const json& entry) {
     return text;
 }
 
+std::string frameRateText(int setting) {
+    return setting == wallpaperx::kScreenFrameRate ? "as fast as the screen" : std::format("{} a second", setting);
+}
+
+// A `rate` of GetStatus's `frame_rate`; nothing for a value this wpxctl does not know.
+std::optional<std::string> reportedFrameRateText(const json& rate) {
+    if (rate.is_number_integer()) return frameRateText(rate.get<int>());
+    if (rate == wallpaperx::kScreenFrameRateName) return frameRateText(wallpaperx::kScreenFrameRate);
+    return std::nullopt;
+}
+
 std::string onOff(const json& value, std::string_view unknown) {
     return value.is_boolean() ? (value.get<bool>() ? "on" : "off") : std::string(unknown);
 }
@@ -438,20 +451,18 @@ int runStatus(std::span<char*> args) {
         }
         if (const json& own = objectAt(objectAt(frameRate, "monitors"), key); !own.empty()) {
             const json& rate = own.contains("rate") ? own["rate"] : json();
-            const std::string setting = own.value("follows_global", true) ? std::string("as every screen")
-                                        : rate.is_number_integer()        ? std::format("{} a second", rate.get<int>())
-                                                                          : std::string("not known to this wpxctl");
-            std::printf("  frame rate: %s, drawn at up to %d a second\n", setting.c_str(), own.value("target", 0));
+            const std::string setting = own.value("follows_global", true)
+                                            ? std::string("as every screen")
+                                            : reportedFrameRateText(rate).value_or("not known to this wpxctl");
+            std::printf("  frame rate: %s, drawn at up to %ld a second\n", setting.c_str(),
+                        std::lround(own.value("target", 0.0)));
         }
     }
 
     const json& rate = frameRate.contains("rate") ? frameRate["rate"] : json();
-    const json& keep = frameRate.contains("keep_higher") ? frameRate["keep_higher"] : json();
-    std::printf("Every screen: sound %s, frame rate %s, %s\n",
+    std::printf("Every screen: sound %s, frame rate %s (videos at their own)\n",
                 onOff(sound.contains("enabled") ? sound["enabled"] : json(), "on").c_str(),
-                rate.is_number_integer() ? std::format("{} a second", rate.get<int>()).c_str() : "not known",
-                keep.is_boolean() && keep.get<bool>() ? "kept above a screen's refresh rate"
-                                                      : "held to a screen's refresh rate");
+                reportedFrameRateText(rate).value_or("not known").c_str());
     const json& gpu = objectAt(status, "gpu");
     if (gpu.value("initialized", false)) {
         std::printf("GPU: %s (%s)\n", gpu.value("name", std::string()).c_str(),
@@ -1034,26 +1045,25 @@ int runSound(std::span<char*> args) {
 }
 
 int runFps(std::span<char*> args) {
-    const Arguments parsed = parseArguments("fps", args, {"--keep-higher", "--no-keep-higher"}, {});
+    const Arguments parsed = parseArguments("fps", args, {}, {});
     expectPositional("fps", parsed, 1, 2);
-    if (parsed.has("--keep-higher") && parsed.has("--no-keep-higher")) {
-        fail(kUsage, "--keep-higher and --no-keep-higher cannot both be given.");
-    }
     const std::string& given = parsed.positional[0];
     const bool off = given == "off";
-    const std::optional<int> rate = off ? std::optional<int>(0) : parseIndex(given);
+    const std::optional<int> rate = off                                           ? std::optional<int>(0)
+                                    : given == wallpaperx::kScreenFrameRateName ? std::optional<int>(wallpaperx::kScreenFrameRate)
+                                                                                  : parseIndex(given);
     if (!rate || (!off && !wallpaperx::isFrameRate(*rate))) {
-        fail(kUsage, "\"" + given + "\" is not a frame rate: " + wallpaperx::frameRateChoices() + ", or off.");
+        fail(kUsage, "\"" + given + "\" is not a frame rate: " + wallpaperx::frameRateChoices() + ", screen, or off.");
     }
     if (off && parsed.positional.size() == 1) {
         fail(kUsage, "off drops one screen's own frame rate; name the screen. The rate for every screen is " +
-                         wallpaperx::frameRateChoices() + ".");
+                         wallpaperx::frameRateChoices() + ", or screen.");
     }
 
     Daemon daemon;
     if (parsed.positional.size() == 1) {
         daemon.call("SetFrameRate", static_cast<int32_t>(*rate));
-        std::printf("Frame rate %d a second for every screen.\n", *rate);
+        std::printf("Frame rate %s for every screen.\n", frameRateText(*rate).c_str());
     } else {
         const json status = daemon.status();
         const int monitor = resolveScreen(status, parsed.positional[1]);
@@ -1062,14 +1072,12 @@ int runFps(std::span<char*> args) {
         if (off) {
             std::printf("%s follows the frame rate for every screen.\n", where.c_str());
         } else {
-            std::printf("Frame rate %d a second on %s.\n", *rate, where.c_str());
+            std::printf("Frame rate %s on %s.\n", frameRateText(*rate).c_str(), where.c_str());
         }
     }
-    if (parsed.has("--keep-higher") || parsed.has("--no-keep-higher")) {
-        const bool keep = parsed.has("--keep-higher");
-        daemon.call("SetKeepHigherFrameRate", keep);
-        std::printf("%s\n", keep ? "Rates above a screen's refresh rate are kept."
-                                 : "Rates are held to each screen's refresh rate.");
+    std::printf("Videos are not affected: they play at their own speed.\n");
+    if (wallpaperx::isHeavierFrameRate(*rate)) {
+        std::printf("This is heavier on the PC than %d a second or less.\n", wallpaperx::kHighestNormalFrameRate);
     }
     return kDone;
 }

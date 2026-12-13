@@ -144,7 +144,7 @@ add_library(wallpaperx-daemon-lib STATIC
 
 target_include_directories(wallpaperx-daemon-lib PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
-    # playback_speed.h, which the app includes too.
+    # The headers the app includes too.
     ${CMAKE_CURRENT_SOURCE_DIR}/../shared
     ${HTTPLIB_INCLUDE_DIR}
 )
@@ -2195,7 +2195,7 @@ if(WALLPAPERX_DBUS_RUN_SESSION)
     # RUN_SERIAL, not a lock, for the phases that count pictures a second against the frame-rate
     # setting, 120 or 60 a second: any neighbour's load moves that (measured at -j8: 104.7-119.0 a
     # second against 120, alone 119.99), and a lock would only keep out entries holding the same lock.
-    set(_wx_video_serial capBudget capBudget60 highRate highRate60 thinRate60 thinRate120 thinShared thinSlice capShared capNoTop)
+    set(_wx_video_serial scenePacing videoOwnRate capBudget capBudget60 highRate highRate60 thinRate60 thinRate120 thinShared thinSlice capShared capNoTop)
     wallpaperx_add_phase_tests(BASE video_wallpaper TARGET wallpaperx-video-wallpaper-test
         SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/tests/video_wallpaper_test.cpp
         ENVIRONMENT "WALLPAPERX_FORCE_TIER="
@@ -2379,6 +2379,12 @@ if(WALLPAPERX_DBUS_RUN_SESSION)
         target_include_directories(wallpaperx-item-size-report-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
         target_compile_definitions(wallpaperx-item-size-report-test PRIVATE
             WALLPAPERX_QML_MODULE_PATH="${CMAKE_CURRENT_BINARY_DIR}/qml")
+        # The only way to change an offscreen screen's refresh rate; without it that phase is not verified.
+        find_package(Qt6 QUIET COMPONENTS GuiPrivate)
+        if(Qt6GuiPrivate_FOUND)
+            target_link_libraries(wallpaperx-item-size-report-test PRIVATE Qt6::GuiPrivate)
+            target_compile_definitions(wallpaperx-item-size-report-test PRIVATE WALLPAPERX_QT_GUI_PRIVATE)
+        endif()
         add_dependencies(wallpaperx-item-size-report-test wallpaperxplugin)
         wallpaperx_add_test(NAME item_size_report
                  COMMAND $<TARGET_FILE:wallpaperx-item-size-report-test>)
@@ -3122,6 +3128,7 @@ if(WALLPAPERX_BUILD_KDE_PLUGIN)
             SOURCES kde/wallpaperx_item.cpp kde/wallpaperx_item.h kde/config_read.cpp kde/config_read.h
                     kde/buffer_claims.h
             OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/qml/${WALLPAPERX_PLUGIN_MODULE})
+        target_include_directories(wallpaperxplugin PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../shared)
         target_link_libraries(wallpaperxplugin PRIVATE
             wallpaperx-frame-import wallpaperx-log-escape Qt6::Core Qt6::DBus Qt6::Network Qt6::Quick Qt6::Qml)
 

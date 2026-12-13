@@ -678,11 +678,11 @@ int main(int argc, char** argv) {
         //       stub's record, not timed: the size's success is what re-sends the report, so "size,
         //       then report" is the property and any gap is the scheduler's.
         // CONTROL: `if (!m_sizeReportTimer.isActive()) m_sizeReportTimer.start(kRefusedRetryMs);` put
-        //       back after `m_sizeReported.reset();` in reportWindows's UnknownOutput branch
+        //       back after `forgetSizeReport();` in reportWindows's UnknownOutput branch
         //       (backend/kde/wallpaperx_item.cpp) -> "sends nothing more without a ConfigChanged" red, and the
-        //       "goes again" line with it (the size went before the notice).
-        // CONTROL: `m_sizeReported.reset();` deleted from the same branch -> "goes again at
-        //       ConfigChanged, after the size" red.
+        //       "goes again" line with it (the size went before the notice). Re-run 2026-12-13.
+        // CONTROL: `forgetSizeReport();` deleted from the same branch -> "goes again at
+        //       ConfigChanged, after the size" red. Re-run 2026-12-13.
         unknownOutputWaitsForNotice("the unknown-output-notice phase", QStringLiteral("DP-LOST"), kFocus,
                                     [](const Scene& scene) { scene.renderer->setProperty("windowFocused", true); });
     }
@@ -692,9 +692,9 @@ int main(int argc, char** argv) {
         //       nothing more until ConfigChanged, then the size and the visibility report, both accepted.
         // WHY-THIS-SHAPE: as the phase above; hidden through the scene's root, which is the change
         //       that sends visibility.
-        // CONTROL: `m_sizeReported.reset();` deleted from reportVisible's UnknownOutput branch
+        // CONTROL: `forgetSizeReport();` deleted from reportVisible's UnknownOutput branch
         //       (backend/kde/wallpaperx_item.cpp) -> "SetOutputVisible refused as UnknownOutput goes again
-        //       at ConfigChanged, after the size" red.
+        //       at ConfigChanged, after the size" red. Re-run 2026-12-13.
         unknownOutputWaitsForNotice("the visible-unknown-notice phase", QStringLiteral("DP-LOST-VISIBLE"), kVisible,
                                     [](const Scene& scene) { scene.rootItem()->setVisible(false); });
     }
@@ -914,9 +914,9 @@ int main(int argc, char** argv) {
             // CONTROL: in sendWindowReport's reply handler (backend/kde/wallpaperx_item.cpp), via
             //       control_batch.sh, re-run 2026-10-11, --phase '^transient-backoff$', each reverted. The line
             //       doubling `m_windowRetryMs` deleted -> the doubling line red, and the log-count line
-            //       (the wait never leaves the base the log condition reads). `m_sizeReported.reset();`
+            //       (the wait never leaves the base the log condition reads). `forgetSizeReport();`
             //       and a `m_sizeReportTimer.start(kRefusedRetryMs)` added to the `Refusal::Retried`
-            //       branch -> the size line red, and the doubling line. The log condition made
+            //       branch (re-run 2026-12-13) -> the size line red, and the doubling line. The log condition made
             //       `if (true)` -> the log-count line alone.
             // COVERAGE-ASSERT: three refused calls must have arrived, so two waits were measured.
             stub.refuseAlways(kFocus, out, kRenderFailed);
@@ -1307,8 +1307,8 @@ int main(int argc, char** argv) {
             //       `reportVisible();` deleted -> the visibility line red. `|| refusal == Refusal::Unnamed`
             //       deleted from reportSize's `if (refusal == Refusal::Absent || ...)` reset-and-return
             //       -> both lines red. Via control_run.sh 2026-10-08, --phase '^restart-unknown$'.
-            //       Deleting `m_sizeReported.reset();` from either reply handler's UnknownOutput branch
-            //       leaves it green: the size report's own refusal clears the same record here.
+            //       Deleting `forgetSizeReport();` from either reply handler's UnknownOutput branch (re-run
+            //       2026-12-13) leaves it green: the size report's own refusal clears the same record here.
             if (!focusAccepted(stub, scene, out)) {
                 notVerified("the restart-unknown phase", "the focused state was never accepted before the restart");
             } else {

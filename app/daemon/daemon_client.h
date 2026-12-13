@@ -2,12 +2,15 @@
 
 #pragma once
 
+#include "frame_rate_setting.h"
+
 #include <QDBusConnection>
 #include <QHash>
 #include <QObject>
 #include <QPointer>
 #include <QSet>
 #include <QString>
+#include <QVariantList>
 #include <QVariantMap>
 #include <QtQml/qqmlregistration.h>
 
@@ -23,7 +26,7 @@ namespace wallpaperx {
 // The daemon's monitor ids are 0 to kMonitorIds - 1 (requireValidMonitorId).
 inline constexpr int kMonitorIds = 32;
 
-// Copies of the daemon's own constants, under its names, so not `inline`: an inline variable of
+// Copies of two of the daemon's own constants, under its names, so not `inline`: an inline variable of
 // the daemon's with the same name would merge with it silently in a program linking both (a
 // variable's linker name has no type), where internal linkage keeps each to its own file.
 
@@ -32,18 +35,17 @@ constexpr const char* kPauseModes[] = {"play", "always_paused", "paused_while_fo
 // The daemon refuses a longer connector name (config_store.h); the user cannot rename one.
 constexpr qsizetype kMaxOutputNameBytes = 256;
 bool isPauseMode(const QString& mode);
-// The frame rates SetFrameRate and SetMonitorFrameRate take, and the one a daemon plays at unless told.
-constexpr int kFrameRates[] = {30, 60, 120};
-constexpr int kDefaultFrameRate = 60;
+
+// What the frame-rate properties below hold for a setting isFrameRate() does not take.
+inline constexpr int kUnknownFrameRate = -2;
 
 // GetStatus's `frame_rate`.
 struct FrameRates {
-    // nullopt for a value a newer daemon wrote, which this one plays at kDefaultFrameRate.
+    // A setting isFrameRate() takes; nullopt for a value a newer daemon wrote.
     std::optional<int> rate = kDefaultFrameRate;
     // A monitor's own rate; nullopt for a newer daemon's value, under which the daemon applies `rate`.
     // A monitor with no entry follows `rate`.
     QHash<int, std::optional<int>> screenRates;
-    bool keepHigher = false;
     // The refresh rate the daemon was told for the screen each monitor answers to; no entry for none.
     QHash<int, double> refreshRates;
 
@@ -133,13 +135,15 @@ class DaemonClient : public QObject {
     Q_PROPERTY(bool sound READ sound NOTIFY statusChanged)
     // Connector name to whether sound is on there, for every named screen.
     Q_PROPERTY(QVariantMap screenSound READ screenSound NOTIFY statusChanged)
-    // The frame rate on every screen; 0 for a value this app does not know.
+    // The frame rate on every screen: kScreenFrameRate for as fast as each refreshes, kUnknownFrameRate
+    // for a value this app does not know.
     Q_PROPERTY(int frameRate READ frameRate NOTIFY statusChanged)
     // Connector name to that screen's own frame rate, for every named screen: 0 when it follows
-    // frameRate, -1 for a value this app does not know.
+    // frameRate, else as frameRate.
     Q_PROPERTY(QVariantMap screenFrameRates READ screenFrameRates NOTIFY statusChanged)
-    // Whether a screen plays at its frame rate even above what it refreshes at.
-    Q_PROPERTY(bool keepHigherFrameRate READ keepHigherFrameRate NOTIFY statusChanged)
+    // Every setting isFrameRate() takes, each {rate, heavier}, lightest first; kScreenFrameRate, the
+    // only one below 0, is last.
+    Q_PROPERTY(QVariantList frameRateChoices READ frameRateChoices CONSTANT)
     // Why the daemon's settings may not be on disk, or empty.
     Q_PROPERTY(QString persistenceProblem READ persistenceProblem NOTIFY statusChanged)
 
@@ -164,7 +168,7 @@ public:
     QVariantMap screenSound() const;
     int frameRate() const;
     QVariantMap screenFrameRates() const;
-    bool keepHigherFrameRate() const;
+    QVariantList frameRateChoices() const;
     QString persistenceProblem() const;
     // The last GetStatus answer as shown, empty while not Ready.
     const DaemonStatus& status() const { return m_status; }
@@ -189,8 +193,7 @@ public:
     void setFrameRate(QObject* context, int rate, Done done);
     // `rate` 0 has the monitor follow the frame rate on every screen.
     void setScreenFrameRate(QObject* context, int monitorId, int rate, Done done);
-    void setKeepHigherFrameRate(QObject* context, bool keep, Done done);
-    // `rate` 0 says it is not known. The daemon refuses a connector no monitor answers to.
+    // `rate` is above 0. The daemon refuses a connector no monitor answers to.
     void setOutputRefreshRate(QObject* context, const QString& connector, double rate, Done done);
 
 signals:

@@ -14,6 +14,8 @@ ColumnLayout {
     required property KScreenClient kscreen
     required property DaemonClient daemon
     required property ApplyController applier
+    // The frame rate of every screen that has none of its own, as being set or else as the daemon has it.
+    required property int everyScreenFrameRate
 
     readonly property string output: kscreen.selectedOutput
     // A screen the daemon has no setting for plays; "" is a mode a newer WallpaperX set.
@@ -29,8 +31,7 @@ ColumnLayout {
             return pending;
         return root.daemon.screenSound[root.output] !== false;
     }
-    // 0 follows the frame rate on every screen, as does a screen the daemon has no name for; -1 is a
-    // rate a newer WallpaperX set.
+    // 0 follows the frame rate on every screen, as does a screen the daemon has no name for.
     readonly property int shownFrameRate: {
         const pending = root.applier.pendingScreenFrameRate;
         if (pending !== undefined)
@@ -104,25 +105,15 @@ ColumnLayout {
             textFormat: Text.PlainText
             text: qsTr("Frame rate on this screen:")
         }
-        ComboBox {
+        FrameRateChoice {
             id: frameRate
 
-            Layout.preferredWidth: 220
-            textRole: "text"
-            valueRole: "rate"
-            model: [
-                { rate: 0, text: qsTr("Same as all screens") },
-                { rate: 30, text: qsTr("30 frames a second") },
-                { rate: 60, text: qsTr("60 frames a second") },
-                { rate: 120, text: qsTr("120 frames a second") }
-            ]
             enabled: root.daemon.state === DaemonClient.Ready && root.applier.screenFrameRateState !== ApplyController.Working
-            currentIndex: frameRate.indexOfValue(root.shownFrameRate)
-            displayText: frameRate.currentIndex < 0 ? qsTr("Set by a newer WallpaperX") : frameRate.currentText
-            onActivated: {
-                root.applier.setScreenFrameRate(frameRate.currentValue);
-                frameRate.currentIndex = Qt.binding(() => frameRate.indexOfValue(root.shownFrameRate));
-            }
+            daemon: root.daemon
+            output: root.output
+            ownSetting: root.shownFrameRate
+            everyScreen: root.everyScreenFrameRate
+            onChosen: rate => root.applier.setScreenFrameRate(rate)
         }
         BusyIndicator {
             Layout.preferredHeight: frameRate.implicitHeight
@@ -130,8 +121,11 @@ ColumnLayout {
             visible: root.applier.screenFrameRateState === ApplyController.Working
             running: visible
         }
-        Item {
+        Label {
             Layout.fillWidth: true
+            wrapMode: Text.Wrap
+            textFormat: Text.PlainText
+            text: frameRate.videosNote
         }
     }
     Label {

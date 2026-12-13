@@ -116,15 +116,15 @@ std::string resolveShaderDir(const std::string& configured) {
 
 using SteadyTime = std::chrono::steady_clock::time_point;
 
-// Bounds on the time between two pictures. The floor is a budget, not a display fact: 120 pictures
-// a second per monitor on the one thread that also answers every monitor's frame request, and the
-// highest frame-rate setting; a lower setting or refresh rate thins the pictures shown instead
-// (showSpacing()). It is held between the times successive pictures are due, not imposed on
-// each gap in the file: timestamps rounded to whole milliseconds put a 120 a second file at 8, 8,
-// 9 ms, and raising every 8 without lowering the 9 plays it slow. The cost is real: a file authored
-// above 120 on a 144, 165 or 240 Hz screen is played slower than its author meant. The ceiling reads a
-// longer gap in the timestamps as a discontinuity rather than a pause, so a timestamp jump cannot
-// freeze a wallpaper.
+// Bounds on the time between two pictures of a video; a scene's are spaced by targetRateLocked() alone,
+// which may ask for more. The floor is a budget, not a display fact: 120 pictures a second per monitor on
+// the one thread that also answers every monitor's frame request, and the most a video is drawn at
+// (videoRate()); a lower refresh rate thins the pictures shown instead (showSpacing()). It is held between
+// the times successive pictures are due, not imposed on each gap in the file: timestamps rounded to whole
+// milliseconds put a 120 a second file at 8, 8, 9 ms, and raising every 8 without lowering the 9 plays it
+// slow. The cost is real: a file authored above 120 on a 144, 165 or 240 Hz screen is played slower than its
+// author meant. The ceiling reads a longer gap in the timestamps as a discontinuity rather than a pause, so a
+// timestamp jump cannot freeze a wallpaper.
 constexpr int kPictureRateCap = 120;
 constexpr std::chrono::nanoseconds kMinPictureInterval{1'000'000'000 / kPictureRateCap};
 constexpr std::chrono::nanoseconds kMaxPictureInterval = std::chrono::seconds(5);
@@ -311,8 +311,7 @@ WallpaperManager::WallpaperManager(Config config)
     m_restore = loaded.entries;
     // An explicit on is no setting at all, as play is for pause.
     if (soundFromJson(loaded.soundJson) != true) m_sound = loaded.soundJson;
-    if (frameRateFromJson(loaded.frameRateJson) != kDefaultFrameRate) m_frameRate = loaded.frameRateJson;
-    if (keepHigherFromJson(loaded.keepHigherFrameRateJson) != false) m_keepHigherFrameRate = loaded.keepHigherFrameRateJson;
+    m_frameRate = loaded.frameRateJson;
     m_loadPreservable = loaded.preservable;
     m_loadMalformed = loaded.malformedEntries;
     m_loadError = loaded.error;
@@ -545,7 +544,7 @@ LiveWallpapers WallpaperManager::liveWallpapers() const {
 }
 
 PersistedConfig WallpaperManager::configToWriteLocked() const {
-    return PersistedConfig{m_kept.rowsToWrite(liveWallpapers()), m_sound, m_frameRate, m_keepHigherFrameRate};
+    return PersistedConfig{m_kept.rowsToWrite(liveWallpapers()), m_sound, m_frameRate};
 }
 
 std::string WallpaperManager::keptDetail(const std::string& base) const {
@@ -751,14 +750,16 @@ std::optional<double> WallpaperManager::refreshRateLocked(int monitorId) const {
 }
 
 double WallpaperManager::targetRateLocked(int monitorId) const {
+    const std::optional<double> refresh = refreshRateLocked(monitorId);
+    if (const auto shown = m_monitors.find(monitorId);
+        shown != m_monitors.end() && drawableType(shown->second.type) == Drawable::Clip) {
+        return videoRate(refresh);
+    }
     std::optional<int> setting;
     if (const auto own = m_frameRateSettings.find(monitorId); own != m_frameRateSettings.end()) {
         setting = frameRateFromJson(own->second);
     }
-    const auto rate = static_cast<double>(setting.value_or(frameRateFromJson(m_frameRate).value_or(kDefaultFrameRate)));
-    const std::optional<double> refresh = refreshRateLocked(monitorId);
-    if (!refresh || keepHigherFromJson(m_keepHigherFrameRate).value_or(false)) return rate;
-    return std::min(rate, *refresh);
+    return drawnRate(setting.value_or(frameRateFromJson(m_frameRate).value_or(kDefaultFrameRate)), refresh);
 }
 
 // Bound names number at most kMaxMonitors, so past that there is always an unbound one to drop.
@@ -1744,7 +1745,8 @@ namespace {
 
 void requireFrameRate(int rate) {
     if (!isFrameRate(rate)) {
-        throw InvalidRequest("unknown frame rate " + std::to_string(rate) + " (expected " + frameRateChoices() + ")");
+        throw InvalidRequest("unknown frame rate " + std::to_string(rate) + " (expected " + frameRateChoices() + ", or " +
+                             std::to_string(kScreenFrameRate) + " for as fast as the screen refreshes)");
     }
 }
 
@@ -1755,8 +1757,7 @@ bool WallpaperManager::setFrameRate(int rate) {
     SettingCommit commit = SettingCommit::Skipped;
     {
         std::lock_guard<std::mutex> stateLock(m_stateMutex);
-        // The default is no setting at all, as sound's on is.
-        commit = commitSettingLocked(m_frameRate, rate == kDefaultFrameRate ? std::string() : frameRateJsonText(rate));
+        commit = commitSettingLocked(m_frameRate, frameRateJsonText(rate));
     }
     if (commit == SettingCommit::Skipped) return false;
     awaitPersisted();
@@ -1774,17 +1775,6 @@ bool WallpaperManager::setMonitorFrameRate(int monitorId, int rate) {
     {
         std::lock_guard<std::mutex> stateLock(m_stateMutex);
         commit = commitSettingLocked(m_frameRateSettings, monitorId, std::move(next));
-    }
-    if (commit == SettingCommit::Skipped) return false;
-    awaitPersisted();
-    return commit == SettingCommit::Changed;
-}
-
-bool WallpaperManager::setKeepHigherFrameRate(bool keep) {
-    SettingCommit commit = SettingCommit::Skipped;
-    {
-        std::lock_guard<std::mutex> stateLock(m_stateMutex);
-        commit = commitSettingLocked(m_keepHigherFrameRate, keepHigherJsonText(keep));
     }
     if (commit == SettingCommit::Skipped) return false;
     awaitPersisted();
@@ -4977,7 +4967,6 @@ WallpaperManager::Snapshot WallpaperManager::snapshot() const {
     }
 
     out.frameRate = m_frameRate.empty() ? std::optional(kDefaultFrameRate) : frameRateFromJson(m_frameRate);
-    out.keepHigherFrameRate = keepHigherFromJson(m_keepHigherFrameRate);
     const auto frameRateStatus = [this](int monitorId) {
         MonitorFrameRateStatus status;
         if (const auto own = m_frameRateSettings.find(monitorId); own != m_frameRateSettings.end()) {

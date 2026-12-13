@@ -1860,6 +1860,11 @@ struct Daemon {
         manager.requestWallpaper("video", file, 1);
         worker.post(1);
     }
+    // Monitor 0 as DP-1, as play() names it, for a phase that reports its refresh rate first.
+    void nameHeardScreen() {
+        std::vector<int> redraw;
+        manager.setMonitorOutput(0, "DP-1", redraw);
+    }
     // Monitor 0 on DP-1 playing `file`, with `focus` reported first when there is one.
     void play(const std::string& file, std::optional<ScreenFocus> focus) {
         std::vector<int> redraw;
@@ -3517,23 +3522,30 @@ void runSharedSyncChecks() {
 //       zero. Graded from 50 ms after the first loud sample, so the first loop is inside the window and the
 //       start's own fade-in is not. Loops are counted from the pictures the commits showed (a pass starts
 //       where the presentation time goes back), not from time, which dropped pictures would throw off.
-// CONTROL: control_batch.sh 2026-10-27, reverted: joins never taken in AudioOutput
+// CONTROL: control_batch.sh 2026-12-13 (T44b), NVIDIA, reverted: joins never taken in AudioOutput
 //       (renderer/audio/audio_output.cpp, `anchor.joins &&` made `false &&`) -> "FAIL: loop rule: no 1 ms window
-//       under 90 % of the tone, at any loop" (27 low windows from 1988 ms, the first loop; lowest 0.045), and the
-//       same line on loop120 and loopShared. S15.1005, control_batch.sh 2026-10-28, reverted: the
+//       under 90 % of the tone, at any loop" (27 low windows; lowest 0.043), and the
+//       same line on loop120 and loopShared. S15.1005, re-run with it: the
 //       declared pass never set at session open (backend/daemon/wallpaper_manager.cpp) -> "FAIL: double-speed loop
-//       rule: no silence inside the tone ..." and "... no 1 ms window under 80 % ..." (4 silent windows, lowest
-//       0.000; green 0.338). At 1x that break stays green, so only loopDouble grades the declared end.
-//       Test-side, control_batch.sh 2026-10-28, phase loop: record() dropping the buffers queued 3.00-3.15 s
+//       rule: no silence inside the tone ..." and "... no 1 ms window under 80 % ..." (2 silent windows, lowest
+//       0.000; green 0.332). At 1x that break stays green, so only loopDouble grades the declared end.
+//       Test-side, re-run with them, phase loop: record() dropping the buffers queued 3.00-3.15 s
 //       into the run -> "FAIL: loop rule: no silence inside the tone ..." (0 gaps over 10 ms by continuity(), 149
 //       silent windows from levelWindows' count of heard time no buffer covered); green.
-// COVERAGE-ASSERT: at least `seconds - 2` of sound analysed in level windows, and `minLoops` loops crossed.
+// COVERAGE-ASSERT: at least `seconds - 2` of sound analysed in level windows, and `minLoops` loops crossed; with
+//       `picturesAtLeast`, that many pictures a second drawn, since a loop at 120 drawn at 60 sounds the same.
+//       CONTROL for that: control_batch.sh 2026-12-13 (T44b), NVIDIA, reverted, --phase '^loop120$': targetRateLocked()
+//       returning 60 for a video (backend/daemon/wallpaper_manager.cpp) -> "FAIL: loop 120 rule: its pictures are drawn at
+//       the file's rate" (60.0 a second), every other line green.
 void runSeamlessLoop(const char* rule, const char* goals, const char* name, double speed, bool shared, float fraction,
-                     int seconds, int minLoops) {
+                     int seconds, int minLoops, double picturesAtLeast = 0.0) {
     SoundServer sound(goals);
     if (!sound.ready) return;
     Daemon d(smallConfig());
     const std::string file = asset(name);
+    // Told no rate, the screen is taken to refresh at 60 and every other picture of the 120 file is passed over.
+    d.nameHeardScreen();
+    d.manager.setOutputRefreshRate("DP-1", 120.0);
     if (!startHeard(d, file, goals)) return;
     if (shared) d.playOther(file);
     // A speed change crossfades for 2 ms; graded from 500 ms after it, so only loops at that speed are.
@@ -3546,6 +3558,11 @@ void runSeamlessLoop(const char* rule, const char* goals, const char* name, doub
     std::this_thread::sleep_for(std::chrono::seconds(seconds));
     const std::vector<Commit> commits = d.takeCommits();
     const Capture cap = takeCapture();
+    if (picturesAtLeast > 0.0) {
+        const double drawn = commits.size() < 2 ? 0.0 : double(commits.size() - 1) / ((commits.back().at - commits.front().at) / 1e9);
+        std::printf("audio_playback_test: %s: %.1f pictures a second\n", rule, drawn);
+        check(drawn >= picturesAtLeast, r + ": its pictures are drawn at the file's rate", fmt("%.1f a second", drawn));
+    }
     if (shared) {
         const int decoders = decodersOf(file);
         check(decoders == 1, r + ": DP-2 plays from DP-1's picture decoder", fmt("%.0f decoders", decoders));
@@ -3581,7 +3598,7 @@ void runSeamlessLoop(const char* rule, const char* goals, const char* name, doub
 void runLoopChecks() { runSeamlessLoop("loop rule", "S15.498, S15.985 (a loop plays through)", "wallpaper_tone.mp4", 1.0, false, 0.9f, 7, 2); }
 void runLoop120Checks() {
     runSeamlessLoop("loop 120 rule", "S15.985 (a loop at 120 pictures a second)", "wallpaper_tone_rate120.mp4", 1.0, false,
-                    0.9f, 7, 1);
+                    0.9f, 7, 1, 100.0);
 }
 void runLoopSharedChecks() {
     runSeamlessLoop("shared loop rule", "S15.985 (a shared session's loop)", "wallpaper_tone.mp4", 1.0, true, 0.9f, 7, 2);
@@ -6589,7 +6606,7 @@ void runStreamNameChecks() {
 //       target under 20 ms (the sound moved into a pass's first 150 ms, which isPassStartSeek() must not take for a
 //       start) -> "FAIL: rate cap rule: a capped file's sound is moved only onto a pass's start" (3 seeks, 3
 //       mid-pass), with the pictures' rate and beep lines.
-// Run at the frame-rate setting 120 (S15.895) and at the default 60 (S15.896): at 60 the cap is 60 a second,
+// Run on a screen refreshing at 120 (S15.895) and at 60 (S15.896): at 60 the cap is 60 a second,
 // so the same file shows 50 to 62.5 pictures a second, with every other line unchanged.
 // CONTROL: control_batch.sh 2026-10-20 (F1), NVIDIA, reverted: --phase rateCap60, targetRateLocked() returning 120
 //       (backend/daemon/wallpaper_manager.cpp) and ShowGrid::shows()' step doubled (renderer/video/picture_skip.h)
@@ -6606,8 +6623,10 @@ void runRateCapChecks(int frameRate) {
     SoundServer sound(kGoals);
     if (!sound.ready) return;
     const auto atFrameRate = [&](Daemon& d) {
+        // A video follows its screen, not the frame-rate setting.
         try {
-            d.manager.setFrameRate(frameRate);
+            d.nameHeardScreen();
+            d.manager.setOutputRefreshRate("DP-1", frameRate);
         } catch (const std::exception& e) {
             check(false, rule + ": the frame rate " + std::to_string(frameRate) + " is accepted", e.what());
             return false;
@@ -7333,7 +7352,7 @@ void runSlowLoopWakeChecks() {
 //       thread over a slice, a second, unheard screen playing at the 120-a-second cap draws with no gap over
 //       28 ms, the stall's end counted as an edge. False if the heard screen drops the pictures the sound
 //       has passed for as long as that takes in one round, instead of within the round's 4 ms catch-up slice.
-// WHY-THIS-SHAPE: the frame-rate setting is 120, or the default 60 thins both screens and the other is due
+// WHY-THIS-SHAPE: both screens refresh at 120, or a 60 Hz one thins both and the other is due
 //       only every 16.7 ms. The stall is on the render thread as it lets go of a heard picture
 //       (g_releaseStallFile): a read stall lands on a hardware decoder's decode thread, which leaves its
 //       queue empty, so pictures arrive one by one and no round ever has a spent slice with a late picture
@@ -7360,15 +7379,12 @@ void runDropSliceChecks() {
     if (!sound.ready) return;
     StallReset reset;
     Daemon d(smallConfig());
-    try {
-        d.manager.setFrameRate(120);
-    } catch (const std::exception& e) {
-        check(false, "drop slice rule: the frame rate 120 is accepted", e.what());
-        return;
-    }
     const std::string heard = asset("wallpaper_tone_rate120.mp4"), other = asset("wallpaper_tone_rate240.mp4");
+    d.nameHeardScreen();
+    d.manager.setOutputRefreshRate("DP-1", 120.0);
     if (!startHeard(d, heard, kGoals)) return;
     d.playOther(other);
+    d.manager.setOutputRefreshRate("DP-2", 120.0);
     std::this_thread::sleep_for(1000ms);
     {
         std::lock_guard<std::mutex> lock(probe::g_stallFileMutex);
@@ -9668,14 +9684,10 @@ void stageLongLastLoop(const char* kGoals, const char* rule, std::optional<int64
     }
     probe::g_holdAtNs.store(beforeLast);
     Daemon d(smallConfig());
-    // At the default 60 a second the 10 ms steps are thinned to the screen's rate and the held picture is
-    // passed over undrawn, so no attempt stages; at 120 every picture of the fixture is drawn.
-    try {
-        d.manager.setFrameRate(120);
-    } catch (const std::exception& e) {
-        notVerified(kGoals, std::string("the frame rate 120 was refused: ") + e.what());
-        return;
-    }
+    // Not the 60 a screen of no known rate is held to: the 10 ms steps would be thinned to it and the held
+    // picture passed over undrawn, so no attempt would stage.
+    d.nameHeardScreen();
+    d.manager.setOutputRefreshRate("DP-1", 120.0);
     if (!startHeard(d, heard, kGoals)) return;
     // The first loop learns the pass; the hand-over is early from the second on.
     if (!waitFor(5000ms, [&] {
@@ -10091,7 +10103,7 @@ void runLoopRestartLoadChecks() {
 }
 
 // GOAL: S15.567 -- a picture the daemon drops is never converted: over five 60 ms stalls of the heard
-//       120-a-second tone, at the default frame rate 60 (so also every picture the setting passes over),
+//       120-a-second tone, on a 60 Hz screen (so also every picture the screen passes over),
 //       conversions beyond the pictures committed stay under half the pictures dropped. False if every
 //       decoded picture is converted, dropped or not.
 // WHY-THIS-SHAPE: a conversion is a picture handed to the renderer. Decoded on the device that records no Vulkan
@@ -10117,6 +10129,8 @@ void runConvertDroppedChecks() {
     StallReset reset;
     Daemon d(smallConfig());
     const std::string file = asset("wallpaper_tone_rate120.mp4");
+    d.nameHeardScreen();
+    d.manager.setOutputRefreshRate("DP-1", 60.0);
     if (!startHeard(d, file, kGoals)) return;
     std::this_thread::sleep_for(1500ms);
     const std::optional<bool> startedOnDevice = decodedOnDevice(file);

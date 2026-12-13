@@ -34,11 +34,14 @@ RefreshRateReporter::RefreshRateReporter(KScreenClient& kscreen, DaemonClient& d
     });
 }
 
-double RefreshRateReporter::wanted(const QString& connector) const
+std::optional<double> RefreshRateReporter::known(const QString& connector) const
 {
     const QList<Monitor> monitors = m_kscreen.monitors();
     const auto it = std::ranges::find(monitors, connector, &Monitor::outputName);
-    return it != monitors.end() && it->selectable() ? it->refreshRate : 0;
+    if (it == monitors.end() || !it->selectable() || it->refreshRate <= 0) {
+        return std::nullopt;
+    }
+    return it->refreshRate;
 }
 
 void RefreshRateReporter::sync()
@@ -48,17 +51,32 @@ void RefreshRateReporter::sync()
         !status.frameRates) {
         return;
     }
-    // A failure for a name the daemon no longer lists is forgotten, so the name is sent once named again.
-    m_reports.removeIf([&status](QHash<QString, Report>::iterator report) {
-        return report->outcome == Report::Outcome::Failed && !status.outputs.contains(report.key());
+    // A failure is forgotten with its name in the daemon or its rate in KScreen, so the rate is sent once
+    // both are back. A call still out stays, one at a time, but a failure of it will not hold.
+    m_reports.removeIf([this, &status](QHash<QString, Report>::iterator report) {
+        if (status.outputs.contains(report.key()) && known(report.key())) {
+            return false;
+        }
+        report->rate.reset();
+        return report->outcome == Report::Outcome::Failed;
     });
     for (auto it = status.outputs.cbegin(); it != status.outputs.cend(); ++it) {
         const QString& connector = it.key();
-        const double rate = wanted(connector);
-        if (const auto last = m_reports.constFind(connector); last != m_reports.cend()) {
+        const std::optional<double> reported = known(connector);
+        if (!reported) {
+            continue;
+        }
+        const double rate = *reported;
+        if (const auto last = m_reports.find(connector); last != m_reports.end()) {
+            const bool same = last->rate && sameRate(*last->rate, rate);
+            if (last->outcome == Report::Outcome::Sending) {
+                if (!same) {
+                    last->rate.reset();
+                }
+                continue;
+            }
             // Retrying what this daemon just failed would only fail again, once per unrelated change.
-            if (last->outcome == Report::Outcome::Sending ||
-                (last->daemon == m_daemonStarts && sameRate(last->rate, rate))) {
+            if (same && last->daemon == m_daemonStarts) {
                 continue;
             }
             m_reports.erase(last);

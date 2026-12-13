@@ -97,7 +97,6 @@ ApplyController::ApplyController(KScreenClient& kscreen, LibraryManager& library
         emit processorNoticeChanged();
         emit shownNoticeChanged();
     });
-    connect(&m_daemon, &DaemonClient::statusChanged, this, &ApplyController::frameRateNoticeChanged);
     connect(&m_daemon, &DaemonClient::statusChanged, this, &ApplyController::processorNoticeChanged);
     connect(&m_daemon, &DaemonClient::statusChanged, this, &ApplyController::shownNoticeChanged);
     connect(&m_daemon, &DaemonClient::statusRead, this, &ApplyController::followStatus);
@@ -217,7 +216,7 @@ void ApplyController::setSound(bool on)
 
 void ApplyController::setFrameRate(int rate)
 {
-    if (std::ranges::find(kFrameRates, rate) == std::end(kFrameRates)) {
+    if (!isFrameRate(rate)) {
         return;
     }
     changeGlobalSetting(m_frameRate, &ApplyController::frameRateChanged, rate,
@@ -227,56 +226,13 @@ void ApplyController::setFrameRate(int rate)
 
 void ApplyController::setScreenFrameRate(int rate)
 {
-    if (rate != 0 && std::ranges::find(kFrameRates, rate) == std::end(kFrameRates)) {
+    if (rate != 0 && !isFrameRate(rate)) {
         return;
     }
     changeScreenSetting(m_screenFrameRate, &ApplyController::screenFrameRateChanged, rate, tr("The frame rate"),
                         [this, rate](int monitorId, DaemonClient::Done done) {
                             m_daemon.setScreenFrameRate(this, monitorId, rate, std::move(done));
                         });
-}
-
-void ApplyController::setKeepHigherFrameRate(bool keep)
-{
-    changeGlobalSetting(m_keepHigher, &ApplyController::keepHigherChanged, keep,
-                        tr("Keeping a higher frame rate was not changed."),
-                        [this, keep](DaemonClient::Done done) { m_daemon.setKeepHigherFrameRate(this, keep, std::move(done)); });
-}
-
-std::optional<ApplyController::AboveRefresh> ApplyController::screensAboveRefresh() const
-{
-    const DaemonStatus& status = m_daemon.status();
-    if (m_daemon.state() != DaemonClient::State::Ready || !status.frameRates) {
-        return std::nullopt;
-    }
-    const FrameRates& rates = *status.frameRates;
-    // As the daemon applies them: a value it does not know gives way to the one above it.
-    const int global = rates.rate.value_or(kDefaultFrameRate);
-    std::optional<AboveRefresh> above;
-    // The daemon holds a refresh rate only for a screen it has a name for, and slows no other.
-    for (auto it = rates.refreshRates.cbegin(); it != rates.refreshRates.cend(); ++it) {
-        const int id = it.key();
-        const int refresh = qRound(it.value());
-        const int rate = rates.screenRates.value(id, global).value_or(global);
-        // Against the rounded rate, the one the notice names: 60 on a 59.94 Hz screen loses nothing.
-        if (!status.wallpapers.contains(id) || rate <= refresh) {
-            continue;
-        }
-        AboveRefresh& found = above ? *above : above.emplace();
-        found.fastest = std::max(found.fastest, refresh);
-    }
-    return above;
-}
-
-QString ApplyController::frameRateNotice() const
-{
-    const auto above = screensAboveRefresh();
-    if (!above || m_daemon.status().frameRates->keepHigher) {
-        return {};
-    }
-    return tr("Your screens refresh at most %1 times a second. Pictures above that can't be shown — they only cost "
-              "power and memory — so WallpaperX plays at your screen's rate. You can keep a higher rate anyway.")
-        .arg(above->fastest);
 }
 
 QString ApplyController::processorNotice() const

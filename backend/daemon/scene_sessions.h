@@ -38,8 +38,9 @@ struct WallpaperManager::SceneSession {
             // for never, as SceneRenderer::nextChange() answers.
             double shown = 0;
             std::optional<double> next;
-            // When that frame was due, or drawn when it was drawn late or unasked: what the cap
-            // spaces the next one from, so waking late is not charged to it.
+            // What the cap spaces the next frame from, so waking late is not charged to it: when a pass drew
+            // this one, or for the clock when it was due; drawn more than an interval after that, the time
+            // nearest to its drawing among those whole intervals after it was due.
             Clock::time_point slot;
         };
         std::optional<Drawn> drawn;

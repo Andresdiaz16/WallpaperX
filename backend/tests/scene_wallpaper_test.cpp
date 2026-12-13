@@ -10,6 +10,7 @@
 
 #include "daemon/dbus_service.h"
 #include "daemon/http_server.h"
+#include "daemon/ring_depth.h"
 #include "tests/client/daemon_client.h"
 #include "tests/client/http_probe.h"
 #include "tests/client/scratch_dir.h"
@@ -21,9 +22,12 @@
 #include "tests/test_report.h"
 #include "tests/we_item_fixture.h"
 
+#include "frame_rate_setting.h"
+
 #include <nlohmann/json.hpp>
 #include <sdbus-c++/sdbus-c++.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -32,6 +36,8 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <regex>
 #include <sstream>
@@ -552,13 +558,13 @@ void keptCanvases(NameWatcher& names, const we_item::Library& library) {
 // CONTROL: each seen red through control_batch.sh, phase pausing, and green restored:
 //       backend/daemon/scene_sessions.h SceneSession::stop() keeping runningSince -> "the scene's
 //       clock stood still while the wallpaper is paused"; backend/daemon/wallpaper_manager_scenes.cpp
-//       advanceScenesLocked() with a quarter of the interval -> "... drawn at the frame-rate cap,
-//       not faster"; backend/daemon/wallpaper_manager.cpp motionLocked() without pausedLocked() ->
+//       advanceScenesLocked() with a quarter of the interval (re-run 2026-12-13, T44b, 101 frames) -> "... drawn
+//       at the frame-rate cap, not faster"; backend/daemon/wallpaper_manager.cpp motionLocked() without pausedLocked() ->
 //       "no frame is drawn while the wallpaper is paused" (dropping only the clock round's own
 //       `motion != Motion::Playing` test was not red: playingSeqLocked() stops the draw as well);
 //       backend/daemon/wallpaper_manager.cpp setOutputVisible() recording every report as shown ->
 //       "no frame is drawn while the screen is hidden" (the pause break never reaches that path).
-//       Not controlled: the lower bound of 30 frames, the unwatched stop.
+//       Not controlled: the lower bound of 15 frames, the unwatched stop.
 // COVERAGE-ASSERT: each clock comparison requires a reading of at least 20 before the stop, so a
 //       clock set back to nothing cannot pass as one that stood.
 void pausing(NameWatcher& names, const we_item::Library& library) {
@@ -572,9 +578,9 @@ void pausing(NameWatcher& names, const we_item::Library& library) {
           "GetStatus says the scene moves and why");
 
     const uint64_t playing = rig.collectFor(0, 1000ms);
-    std::printf("MEASURED scene pacing: %llu frames in 1 s at the default 60 a second cap\n",
+    std::printf("MEASURED scene pacing: %llu frames in 1 s at the default 25 a second cap\n",
                 static_cast<unsigned long long>(playing));
-    check(playing >= 30 && playing <= 66, "a scene whose shader moves with the time is drawn at the frame-rate cap, not faster");
+    check(playing >= 15 && playing <= 28, "a scene whose shader moves with the time is drawn at the frame-rate cap, not faster");
 
     const auto redNow = [&] {
         const std::optional<Pixel> pixel = rig.centre(0);
@@ -610,6 +616,152 @@ void pausing(NameWatcher& names, const we_item::Library& library) {
     const uint64_t unwatched = rig.generation(0);
     std::this_thread::sleep_for(1s);
     check(rig.generation(0) == unwatched, "a moving scene nothing collects stops being drawn");
+    rig.stop();
+}
+
+// Collects one screen's pictures as the Plasma plugin does, on a connection and a thread of its own: an acquire
+// timeline where the daemon has one, the memory it holds named so it is not sent again, and each picture given
+// back when the next arrives.
+class PluginClient {
+public:
+    explicit PluginClient(int monitor)
+        : m_monitor(monitor),
+          m_proxy(sdbus::createProxy(sdbus::ServiceName{DbusService::kBusName}, sdbus::ObjectPath{DbusService::kObjectPath})),
+          m_signals(wallpaperx::testing::subscribeFrameReady(m_log)) {
+        try {
+            m_timeline = wallpaperx::testing::getAcquireTimeline(*m_proxy);
+        } catch (const std::exception& e) {
+            std::printf("  monitor %d collects without an acquire timeline: %s\n", m_monitor, e.what());
+        }
+        m_thread = std::jthread([this](std::stop_token stop) { collect(stop); });
+    }
+
+    // Pictures a second the daemon drew over 1.5 s, 0.4 s after the call, from the numbers of the pictures
+    // collected. Nothing when fewer than two came or a fetch failed, the reason printed.
+    std::optional<double> rate() {
+        std::this_thread::sleep_for(400ms);
+        const Sample from = last();
+        std::this_thread::sleep_for(1500ms);
+        const Sample to = last();
+        if (!to.error.empty() || from.generation == 0 || to.generation == from.generation) {
+            std::fprintf(stderr, "  monitor %d: no rate, pictures %llu to %llu; %s\n", m_monitor,
+                         static_cast<unsigned long long>(from.generation), static_cast<unsigned long long>(to.generation),
+                         to.error.empty() ? "no error" : to.error.c_str());
+            return std::nullopt;
+        }
+        return static_cast<double>(to.generation - from.generation) / std::chrono::duration<double>(to.at - from.at).count();
+    }
+
+private:
+    struct Sample {
+        uint64_t generation = 0;
+        Clock::time_point at;
+        std::string error;
+    };
+    Sample last() {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_last;
+    }
+    void collect(std::stop_token stop) {
+        wallpaperx::testing::FrameRequest request;
+        request.onTimeline = m_timeline.isValid();
+        std::vector<sdbus::UnixFd> memory;
+        std::optional<Frame> held;
+        uint64_t seen = 0;
+        try {
+            while (!stop.stop_requested()) {
+                if (!m_log.waitPast(m_monitor, seen, 20ms)) continue;
+                Frame frame = wallpaperx::testing::getFrame(*m_proxy, m_monitor, request);
+                seen = std::max(seen, frame.generation);
+                if (frame.fd.isValid() && std::ranges::find(request.knownBuffers, frame.bufferId) == request.knownBuffers.end()) {
+                    // The daemon takes no more names than this: the oldest goes.
+                    if (memory.size() == wallpaperx::kMaxKnownBuffers) {
+                        memory.erase(memory.begin());
+                        request.knownBuffers.erase(request.knownBuffers.begin());
+                    }
+                    memory.push_back(std::move(frame.fd));
+                    request.knownBuffers.push_back(frame.bufferId);
+                }
+                if (held) wallpaperx::testing::releaseFrame(*m_proxy, m_monitor, *held);
+                held = std::move(frame);
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_last.generation = seen;
+                m_last.at = Clock::now();
+            }
+        } catch (const std::exception& e) {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_last.error = e.what();
+        }
+    }
+
+    const int m_monitor;
+    std::unique_ptr<sdbus::IProxy> m_proxy;
+    FrameReadyLog m_log;
+    std::unique_ptr<sdbus::IProxy> m_signals;
+    sdbus::UnixFd m_timeline;
+    std::mutex m_mutex;
+    Sample m_last;
+    std::jthread m_thread;  // last: joined before anything it uses goes
+};
+
+// GOAL: P4.387 -- a moving scene is drawn at 25 a second with nothing set, at 15 when set so, and for "as fast as the
+//       screen" at 60 while the refresh rate is unknown and at the rate reported, following a change of it up and
+//       down; two screens sharing one scene each reach their own rate, however the other's compares.
+// WHY-THIS-SHAPE: PluginClient and no validation, since a client that takes new descriptors every time, or the
+//       layer's cost, holds the daemon below these rates by itself. Pictures over 1.5 s from the daemon's own
+//       numbering, so a picture this client was too slow to fetch still counts. 165 and 170 are the rates of the
+//       desktop this was written for; 165 beside 60 is what tells one screen's rate from the other's.
+// CONTROL: control_batch.sh 2026-12-13 (T44b), NVIDIA, --phase '^frameRates$', restored. shared/frame_rate_setting.h:
+//       a setting on a screen of unknown rate drawn at 60 -> "nothing set" and "set to 15"; kUnknownScreenRate 120 ->
+//       "its rate unknown". backend/daemon/wallpaper_manager.cpp: targetRateLocked() passing no refresh rate on -> every line
+//       with one reported but those at 60; setOutputRefreshRate() keeping the first rate reported -> "changed to 50".
+//       backend/daemon/wallpaper_manager_scenes.cpp: advanceScenesLocked() giving every screen of a scene the highest
+//       of their rates -> the line of the 60 screen beside 165, either way round.
+// COVERAGE-ASSERT: the two screens are required to share one build, or the pair grades two scenes.
+void frameRates(NameWatcher& names, const we_item::Library& library) {
+    Rig rig(names, {}, false);
+    if (!rig.up()) return;
+    const std::string item = library.item(kClockItem).string();
+    screen(rig, 0, "SCN-R0", 64, 32);
+    screen(rig, 1, "SCN-R1", 64, 32);
+    wallpaperx::testing::setWallpaperWithProperties(rig.proxy(), "scene", item, 0, {});
+    if (!rig.awaitFrame(0, 0)) return check(false, "the moving scene is drawn (the premise)");
+    {
+        PluginClient first(0);
+        const auto grade = [](const std::optional<double>& rate, const std::string& what, double expected) {
+            std::printf("MEASURED scene rate: %s: %.1f a second, %g expected\n", what.c_str(), rate.value_or(0.0), expected);
+            check(rate && *rate >= 0.9 * expected && *rate <= 1.06 * expected, ("a moving scene is drawn at its rate: " + what).c_str());
+        };
+        const auto draws = [&](PluginClient& client, const std::string& what, double expected) { grade(client.rate(), what, expected); };
+        draws(first, "nothing set", 25);
+        wallpaperx::testing::setFrameRate(rig.proxy(), 15);
+        draws(first, "set to 15", 15);
+        wallpaperx::testing::setFrameRate(rig.proxy(), wallpaperx::kScreenFrameRate);
+        draws(first, "as the screen, its rate unknown", 60);
+        wallpaperx::testing::setOutputRefreshRate(rig.proxy(), "SCN-R0", 165.0);
+        draws(first, "as the screen, 165 reported", 165);
+        wallpaperx::testing::setOutputRefreshRate(rig.proxy(), "SCN-R0", 50.0);
+        draws(first, "as the screen, changed to 50", 50);
+
+        wallpaperx::testing::setWallpaperWithProperties(rig.proxy(), "scene", item, 1, {});
+        if (!rig.awaitFrame(1, 0)) return check(false, "the second screen is drawn the scene (the premise)");
+        check(rig.built(0) + rig.built(1) == 1, "the two screens share one scene (the premise)");
+        PluginClient second(1);
+        for (const auto& [a, b] : {std::pair{165.0, 60.0}, {60.0, 165.0}, {165.0, 170.0}}) {
+            wallpaperx::testing::setOutputRefreshRate(rig.proxy(), "SCN-R0", a);
+            wallpaperx::testing::setOutputRefreshRate(rig.proxy(), "SCN-R1", b);
+            const std::string pair = std::to_string(static_cast<int>(a)) + " beside " + std::to_string(static_cast<int>(b));
+            // Both over the same stretch.
+            std::optional<double> rateOfSecond;
+            std::optional<double> rateOfFirst;
+            {
+                const std::jthread beside([&] { rateOfSecond = second.rate(); });
+                rateOfFirst = first.rate();
+            }
+            grade(rateOfFirst, "shared, the first screen of " + pair, a);
+            grade(rateOfSecond, "shared, the second screen of " + pair, b);
+        }
+    }
     rig.stop();
 }
 
@@ -1632,6 +1784,7 @@ int main(int argc, char** argv) {
                 if (phaseSelected("settings")) guardedPhase("settings", [&] { settings(names, *library); });
                 if (phaseSelected("sharing")) guardedPhase("sharing", [&] { sharing(names, *library); });
                 if (phaseSelected("pausing")) guardedPhase("pausing", [&] { pausing(names, *library); });
+                if (phaseSelected("frameRates")) guardedPhase("frameRates", [&] { frameRates(names, *library); });
                 if (phaseSelected("release")) guardedPhase("release", [&] { release(names, *library); });
                 if (phaseSelected("restart")) guardedPhase("restart", [&] { restart(names, *library); });
                 if (phaseSelected("errors")) guardedPhase("errors", [&] { errors(names, *library, scratch.path()); });
