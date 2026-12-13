@@ -4,6 +4,8 @@
 
 #include "json_document.h"
 #include "shader_compiler.h"
+#include "shader_conversions.h"
+#include "shader_text.h"
 #include "we_numbers.h"
 
 #include <shaderc/shaderc.h>
@@ -12,6 +14,7 @@
 #include <cmath>
 #include <cstring>
 #include <format>
+#include <functional>
 #include <optional>
 #include <set>
 #include <utility>
@@ -25,9 +28,6 @@ using Json = nlohmann::ordered_json;
 // Symbols one program may be compiled with, declared combos and the player's own together.
 constexpr std::size_t kMaxDefines = 1024;
 constexpr std::size_t kMaxShownError = 2048;
-
-bool identifierStart(char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'; }
-bool identifierPart(char c) { return identifierStart(c) || (c >= '0' && c <= '9'); }
 
 bool isIdentifier(std::string_view s)
 {
@@ -88,9 +88,37 @@ std::optional<std::uint32_t> textureSlot(std::string_view name)
     return slot;
 }
 
+// `json` with the zeros before a number's first other digit left out, as in "[0,01]", which JSON does
+// not allow. Numbers in strings, fractions and exponents stay as they are.
+std::string withoutLeadingZeros(std::string_view json)
+{
+    const auto digit = [&](std::size_t i) { return i < json.size() && json[i] >= '0' && json[i] <= '9'; };
+    std::string out;
+    out.reserve(json.size());
+    bool inString = false;
+    for (std::size_t i = 0; i < json.size(); ++i) {
+        const char c = json[i];
+        if (inString) {
+            out += c;
+            if (c == '\\' && i + 1 < json.size()) out += json[++i];
+            inString = c != '"';
+        } else if (digit(i)) {
+            while (json[i] == '0' && digit(i + 1)) ++i;
+            // The rest of the number at once, so that no digit after its first is taken for the start of one.
+            for (; i < json.size() && (identifierPart(json[i]) || json[i] == '.' || json[i] == '+' || json[i] == '-'); ++i) out += json[i];
+            --i;
+        } else {
+            out += c;
+            inString = c == '"';
+        }
+    }
+    return out;
+}
+
 std::optional<Json> annotation(std::string_view text)
 {
     auto parsed = parseJsonDocument(text, "a shader annotation");
+    if (!parsed) parsed = parseJsonDocument(withoutLeadingZeros(text), "a shader annotation");
     if (!parsed || !parsed->is_object()) return std::nullopt;
     return std::move(*parsed);
 }
@@ -231,7 +259,8 @@ struct Options {
 struct Result {
     shaderc_compilation_result_t result;
     ~Result() { shaderc_result_release(result); }
-    bool ok() const { return shaderc_result_get_compilation_status(result) == shaderc_compilation_status_success; }
+    shaderc_compilation_status status() const { return shaderc_result_get_compilation_status(result); }
+    bool ok() const { return status() == shaderc_compilation_status_success; }
     std::string_view bytes() const { return {shaderc_result_get_bytes(result), shaderc_result_get_length(result)}; }
     std::string error() const
     {
@@ -241,13 +270,12 @@ struct Result {
         if (!text.empty()) return text;
         // glslang out of memory gives an internal error and no message (PLAN.md). The limit is fixed and
         // part of the compiler's identity, so that is an answer about the shader.
-        const shaderc_compilation_status status = shaderc_result_get_compilation_status(result);
-        if (status == shaderc_compilation_status_internal_error) {
+        if (status() == shaderc_compilation_status_internal_error) {
             return std::format("shaderc failed internally and gave no reason, as it does when the compiler's {} MiB of "
                                "memory runs out",
                                kCompilerMemoryBytes >> 20);
         }
-        return std::format("shaderc failed with status {} and gave no reason", int(status));
+        return std::format("shaderc failed with status {} and gave no reason", int(status()));
     }
 };
 
@@ -301,88 +329,6 @@ void releaseInclude(void*, shaderc_include_result* result) { delete static_cast<
 
 // ---- the preprocessed text ---------------------------------------------------------------------------
 
-struct Token {
-    enum class Kind { Directive, Identifier, Number, Punct };
-    Kind kind;
-    std::size_t begin;
-    std::size_t end;
-};
-
-std::vector<Token> tokenize(std::string_view text)
-{
-    std::vector<Token> out;
-    bool lineStart = true;
-    for (std::size_t i = 0; i < text.size();) {
-        const char c = text[i];
-        if (c == '\n') {
-            lineStart = true;
-            ++i;
-        } else if (c == ' ' || c == '\t' || c == '\r') {
-            ++i;
-        } else if (c == '#' && lineStart) {
-            const std::size_t end = std::min(text.find('\n', i), text.size());
-            out.push_back({Token::Kind::Directive, i, end});
-            i = end;
-        } else if (identifierStart(c)) {
-            std::size_t end = i;
-            while (end < text.size() && identifierPart(text[end])) ++end;
-            out.push_back({Token::Kind::Identifier, i, end});
-            i = end;
-            lineStart = false;
-        } else if ((c >= '0' && c <= '9') || (c == '.' && i + 1 < text.size() && text[i + 1] >= '0' && text[i + 1] <= '9')) {
-            std::size_t end = i;
-            while (end < text.size() &&
-                   (identifierPart(text[end]) || text[end] == '.' ||
-                    ((text[end] == '+' || text[end] == '-') && (text[end - 1] == 'e' || text[end - 1] == 'E')))) {
-                ++end;
-            }
-            out.push_back({Token::Kind::Number, i, end});
-            i = end;
-            lineStart = false;
-        } else {
-            out.push_back({Token::Kind::Punct, i, i + 1});
-            ++i;
-            lineStart = false;
-        }
-    }
-    return out;
-}
-
-struct ParsedType {
-    // Nothing for a sampler.
-    std::optional<GlslType> value;
-    Sampler::Kind sampler = Sampler::Kind::Texture2D;
-};
-
-std::optional<ParsedType> parseType(std::string_view name)
-{
-    using Base = GlslType::Base;
-    if (name == "sampler2D") return ParsedType{std::nullopt, Sampler::Kind::Texture2D};
-    if (name == "sampler3D") return ParsedType{std::nullopt, Sampler::Kind::Texture3D};
-    if (name == "sampler2DShadow") return ParsedType{std::nullopt, Sampler::Kind::Shadow2D};
-    const std::pair<std::string_view, Base> scalars[] = {
-        {"float", Base::Float}, {"int", Base::Int}, {"uint", Base::UInt}, {"bool", Base::Bool}};
-    for (const auto& [scalar, base] : scalars) {
-        if (name == scalar) return ParsedType{GlslType{base, 1, 1}};
-    }
-    const std::pair<std::string_view, Base> vectors[] = {
-        {"vec", Base::Float}, {"ivec", Base::Int}, {"uvec", Base::UInt}, {"bvec", Base::Bool}};
-    for (const auto& [prefix, base] : vectors) {
-        if (name.size() == prefix.size() + 1 && name.starts_with(prefix) && name.back() >= '2' && name.back() <= '4') {
-            return ParsedType{GlslType{base, 1, std::uint8_t(name.back() - '0')}};
-        }
-    }
-    const auto dimension = [](char c) { return c >= '2' && c <= '4'; };
-    if (name.size() == 4 && name.starts_with("mat") && dimension(name[3])) {
-        const auto n = std::uint8_t(name[3] - '0');
-        return ParsedType{GlslType{Base::Float, n, n}};
-    }
-    if (name.size() == 6 && name.starts_with("mat") && dimension(name[3]) && name[4] == 'x' && dimension(name[5])) {
-        return ParsedType{GlslType{Base::Float, std::uint8_t(name[3] - '0'), std::uint8_t(name[5] - '0')}};
-    }
-    return std::nullopt;
-}
-
 std::uint32_t roundUp(std::uint32_t value, std::uint32_t to) { return (value + to - 1) / to * to; }
 
 std::uint32_t std140Alignment(const GlslType& type, bool array)
@@ -397,6 +343,7 @@ struct Declaration {
     // The statement's text, its ';' included.
     std::size_t begin;
     std::size_t end;
+    // In GLSL's spelling.
     std::string typeName;
     ParsedType type;
     std::string name;
@@ -472,8 +419,6 @@ std::string glslName(std::string_view name)
     return std::string(name);
 }
 
-bool isPrecision(std::string_view word) { return word == "lowp" || word == "mediump" || word == "highp"; }
-
 bool isQualifier(std::string_view word)
 {
     for (std::string_view q : {"flat", "smooth", "noperspective", "centroid", "invariant"}) {
@@ -526,7 +471,7 @@ void parseStatement(Stage& stage, std::size_t first, std::size_t last)
     const bool shaped = i + 2 <= last && stage.tokens[i].kind == Token::Kind::Identifier &&
                         stage.tokens[i + 1].kind == Token::Kind::Identifier;
     if (!shaped) throw Refusal{std::format("has a declaration this player does not read: \"{}\"", shown())};
-    d.typeName = word(i);
+    d.typeName = canonicalType(word(i));
     d.name = word(i + 1);
     std::size_t j = i + 2;
     if (word(j) == "[") {
@@ -544,7 +489,7 @@ void parseStatement(Stage& stage, std::size_t first, std::size_t last)
     }
     if (j != last || word(j) != ";") throw Refusal{std::format("has a declaration this player does not read: \"{}\"", shown())};
     const auto type = parseType(d.typeName);
-    if (!type) throw Refusal{std::format("declares {} of a type this player does not read: {}", d.name, d.typeName)};
+    if (!type) throw Refusal{std::format("declares {} of a type this player does not read: {}", d.name, word(i))};
     d.type = *type;
     if (!d.type.value && *kind != Declaration::Kind::Uniform) {
         throw Refusal{std::format("declares the sampler {} as other than a uniform", d.name)};
@@ -582,7 +527,7 @@ bool definesFunction(const Stage& stage, std::size_t at)
 }
 
 // The function definesFunction() found at `at`, as "name(type,type)": each parameter's type is its
-// first word that is not a qualifier.
+// first word that is not a qualifier, in GLSL's spelling.
 std::string signatureAt(const Stage& stage, std::size_t at)
 {
     const auto word = [&](std::size_t i) {
@@ -602,9 +547,11 @@ std::string signatureAt(const Stage& stage, std::size_t at)
         }
         const bool qualifier = w == "in" || w == "out" || w == "inout" || w == "const" || isPrecision(w);
         if (parens == 1 && !typed && stage.tokens[i].kind == Token::Kind::Identifier && !qualifier) {
-            out += w;
+            out += canonicalType(w);
             typed = true;
         }
+        // Without its size: an array is only to be told from what is none.
+        if (w == "[" && parens == 1) out += "[]";
     }
     return out + ")";
 }
@@ -867,7 +814,7 @@ std::expected<Program, std::string> translateProgram(const ProgramInput& input)
                     // components than the vertex output holds (a vec4 written, a vec2 read: real shaders).
                     const bool narrower = stage.kind == shaderc_fragment_shader && first.arraySize == 0 && d.arraySize == 0 &&
                                           a.columns == 1 && b.columns == 1 && a.base == b.base && b.rows <= a.rows;
-                    if (!added && !narrower && (first.typeName != d.typeName || first.arraySize != d.arraySize)) {
+                    if (!added && !narrower && (a != b || first.arraySize != d.arraySize)) {
                         throw Refusal{std::format("gives the stages' {} different types", d.name)};
                     }
                     continue;
@@ -948,10 +895,12 @@ std::expected<Program, std::string> translateProgram(const ProgramInput& input)
                     }
                 }
             }
+            const std::size_t overloadsAt = prologue.size();
+            std::string overloads;
             for (const Overload& overload : kScalarOverloads) {
                 const std::string_view name = overload.signature.substr(0, overload.signature.find('('));
                 if (stage.ownOverloads.contains(overload.signature) || stage.ownOverloads.contains(name)) continue;
-                prologue += std::string(overload.definition) + '\n';
+                overloads += std::string(overload.definition) + '\n';
             }
             // By offset: GLSL refuses a member placed before the one declared ahead of it.
             std::map<std::uint32_t, std::string> members;
@@ -1022,25 +971,56 @@ std::expected<Program, std::string> translateProgram(const ProgramInput& input)
                 prologue += std::format("layout(std140, set = {}, binding = {}) uniform WpxParameters {{\n{}}};\n", shader_layout::kSet,
                                         shader_layout::kUniformBinding, block);
             }
-            edits.push_back({stage.insertAt, stage.insertAt, std::move(prologue)});
+            // Every edit lies past insertAt, which follows only leading directives.
             std::sort(edits.begin(), edits.end(), [](const Edit& a, const Edit& b) { return a.begin < b.begin; });
-            std::string final;
-            final.reserve(stage.text.size() + 4096);
-            std::size_t at = 0;
-            for (const Edit& e : edits) {
-                final.append(stage.text, at, e.begin - at);
-                final += e.text;
-                at = e.end;
-            }
-            final.append(stage.text, at);
-
-            const Result spirv{shaderc_compile_into_spv(compiler.compiler, final.data(), final.size(), stage.kind,
+            const auto assemble = [&] {
+                std::string out(stage.text, 0, stage.insertAt);
+                out.reserve(stage.text.size() + prologue.size() + 4096);
+                out += prologue;
+                std::size_t at = stage.insertAt;
+                for (const Edit& e : edits) {
+                    out.append(stage.text, at, e.begin - at);
+                    out += e.text;
+                    at = e.end;
+                }
+                out.append(stage.text, at);
+                return out;
+            };
+            const auto compile = [&](const std::string& text) {
+                return Result{shaderc_compile_into_spv(compiler.compiler, text.data(), text.size(), stage.kind,
                                                        stage.file->name.c_str(), "main", compiling.options)};
-            if (!spirv.ok()) throw Refusal{std::format("does not compile: {}", spirv.error())};
-            if (spirv.bytes().size() % 4 != 0 || spirv.bytes().size() > kMaxSpirvBytes) {
-                throw Refusal{"compiles to more SPIR-V than a program may hold"};
+            };
+            const auto take = [&](const Result& spirv) {
+                if (spirv.bytes().size() % 4 != 0 || spirv.bytes().size() > kMaxSpirvBytes) {
+                    throw Refusal{"compiles to more SPIR-V than a program may hold"};
+                }
+                (vertex ? program.vertex : program.fragment) = words(spirv.bytes());
+            };
+            prologue.insert(overloadsAt, overloads);
+            const Result asWritten = compile(assemble());
+            if (asWritten.ok()) {
+                take(asWritten);
+                continue;
             }
-            (vertex ? program.vertex : program.fragment) = words(spirv.bytes());
+            if (asWritten.status() != shaderc_compilation_status_compilation_error) {
+                throw Refusal{std::format("does not compile: {}", asWritten.error())};
+            }
+            // What stops the shader comes first, as whoever shows a refusal cuts its end; the errors it has
+            // as written are mostly ones the conversions mend.
+            const auto refuse = [&](std::string_view why) {
+                throw Refusal{std::format("does not compile with HLSL's conversions: {}.\nAs written: {}", why, asWritten.error())};
+            };
+            // Without the overloads, which the conversions do not need: one hides the built-in function
+            // of its name from GLSL's own int-to-float conversion.
+            prologue.erase(overloadsAt, overloads.size());
+            const auto converted = writeConversions(assemble());
+            if (!converted) refuse("it " + converted.error());
+            const Result again = compile(*converted);
+            if (!again.ok()) {
+                const std::string second = again.error();
+                refuse(second.substr(0, second.find('\n')));
+            }
+            take(again);
         }
         // decodeProgram() refuses a longer text, which would make a well-formed answer unreadable.
         const auto tooLong = [](std::string_view text) { return text.size() > kMaxPackageNameBytes; };

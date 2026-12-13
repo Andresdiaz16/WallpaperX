@@ -8,6 +8,7 @@
 #include "daemon/we_compat/sha256.h"
 #include "daemon/we_compat/shader_cache.h"
 #include "daemon/we_compat/shader_compiler.h"
+#include "daemon/we_compat/shader_conversions.h"
 #include "daemon/we_compat/shader_translate.h"
 #include "tests/test_phase.h"
 #include "tests/test_report.h"
@@ -39,6 +40,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 #ifndef WALLPAPERX_SHADER_COMPILER_PATH
@@ -172,6 +174,20 @@ Spirv readSpirv(const std::vector<std::uint32_t>& words)
         // A decoration with no literal (Flat, NoPerspective) is recorded as 0.
         if (op == 71 && count >= 3) out.decorations[words[at + 1]][words[at + 2]] = count >= 4 ? words[at + 3] : 0;
         if (op == 72 && count >= 5 && words[at + 3] == 35) out.memberOffsets[words[at + 1]][words[at + 2]] = words[at + 4];
+        at += count;
+    }
+    return out;
+}
+
+// The module without its names and member names, which change nothing it computes.
+std::vector<std::uint32_t> withoutNames(const std::vector<std::uint32_t>& words)
+{
+    std::vector<std::uint32_t> out(words.begin(), words.begin() + std::ptrdiff_t(std::min<std::size_t>(words.size(), 5)));
+    for (std::size_t at = 5; at < words.size();) {
+        const std::uint32_t count = words[at] >> 16;
+        const std::uint32_t op = words[at] & 0xffff;
+        if (count == 0 || at + count > words.size()) break;
+        if (op != 5 && op != 6) out.insert(out.end(), words.begin() + std::ptrdiff_t(at), words.begin() + std::ptrdiff_t(at + count));
         at += count;
     }
     return out;
@@ -647,30 +663,38 @@ void headerMacros()
 
 // GOAL (P4.263): the translator's scalar helper overloads (max(float,vecN), min, pow(vecN,float)) are
 //       left out where the shader defines the same signature itself, or has a file-scope variable of
-//       that name, so such a shader compiles; and a compiler request is tagged WPXSHIN2, one carrying
-//       another tag being refused by its tag.
+//       that name, so such a shader compiles as written; and a compiler request is tagged WPXSHIN2, one
+//       carrying another tag being refused by its tag.
 // WHY-THIS-SHAPE: each shader is one GLSL refuses if the helper is added beside it (a second
-//       definition of one signature; a function sharing a variable's name), so "compiles" is exactly
-//       "the helper was skipped". The tag is changed in an otherwise valid request, so a refusal for
-//       any other reason does not pass.
-// CONTROL: backend/daemon/we_compat/shader_translate.cpp, the kScalarOverloads skip made
-//       `ownOverloads.contains(name)` only -> "FAIL: a shader defining max(float,vec3) itself compiles";
-//       made `ownOverloads.contains(overload.signature)` only -> "FAIL: a shader with a file-scope
-//       variable named pow compiles"; backend/daemon/we_compat/shader_program.cpp kInputMagic made
-//       "WPXSHIN1" -> "FAIL: a compiler request is tagged WPXSHIN2" and "FAIL: a request tagged WPXSHIN1
-//       is refused by its tag". Each through control_batch.sh, we_shader --phase overloadsAndTag (T36a),
-//       restored green.
+//       definition of one signature; a function sharing a variable's name), or left out. Compiling is not
+//       enough to show that: a refused stage is tried again without the helpers, with HLSL's conversions,
+//       where sign(x) / 2 is 0 and not GLSL's half. So each is compared with itself dividing by 2.0.
+//       The tag is changed in an otherwise valid request, so a refusal for any other reason does not pass.
+// CONTROL: T41a, control_batch.sh, --phase overloadsAndTag, each restored.
+//       backend/daemon/we_compat/shader_translate.cpp, the kScalarOverloads skip made
+//       `ownOverloads.contains(name)` only -> "FAIL: a shader defining max(float,vec3) itself compiles as
+//       written"; made `ownOverloads.contains(overload.signature)` only -> "FAIL: a shader with a file-scope
+//       variable named pow compiles as written"; the pow(vec3,float) helper removed -> "FAIL: a shader calling
+//       pow(vec3,float) without defining it compiles through the helper".
+//       backend/daemon/we_compat/shader_program.cpp kInputMagic made "WPXSHIN1" -> "FAIL: a compiler request
+//       is tagged WPXSHIN2" and "FAIL: a request tagged WPXSHIN1 is refused by its tag".
 void overloadsAndTag()
 {
-    const auto own = translateProgram(minimal("vec3 max(float a, vec3 b) { return b; }\n"
-                                              "void main() { gl_FragColor = vec4(max(0.5, vec3(1.0)), 1.0); }\n"));
-    if (!own) std::fprintf(stderr, "  %s\n", own.error().c_str());
-    check(own.has_value(), "a shader defining max(float,vec3) itself compiles");
-    const auto variable = translateProgram(minimal("float pow = 0.5;\nvoid main() { gl_FragColor = vec4(pow); }\n"));
-    if (!variable) std::fprintf(stderr, "  %s\n", variable.error().c_str());
-    check(variable.has_value(), "a shader with a file-scope variable named pow compiles");
-    const auto helper = translateProgram(minimal("void main() { gl_FragColor = vec4(pow(vec3(0.5), 2.0), 1.0); }\n"));
-    check(helper.has_value(), "a shader calling pow(vec3,float) without defining it compiles through the helper");
+    const auto asWritten = [](const std::string& globals, const std::string& colour, const char* what) {
+        const auto dividedBy = [&](const char* two) {
+            return translateProgram(minimal("uniform float g_S;\n" + globals + "void main() { gl_FragColor = vec4(" + colour +
+                                            ", sign(g_S) / " + two + "); }\n"));
+        };
+        const auto whole = dividedBy("2");
+        const auto fraction = dividedBy("2.0");
+        const bool same = whole && fraction && whole->fragment == fraction->fragment;
+        check(same, what);
+        if (!same) std::fprintf(stderr, "  %s\n", whole ? "compiled with HLSL's conversions" : whole.error().c_str());
+    };
+    asWritten("vec3 max(float a, vec3 b) { return b; }\n", "max(0.5, vec3(1.0))",
+              "a shader defining max(float,vec3) itself compiles as written");
+    asWritten("float pow = 0.5;\n", "vec3(pow)", "a shader with a file-scope variable named pow compiles as written");
+    asWritten("", "pow(vec3(0.5), 2.0)", "a shader calling pow(vec3,float) without defining it compiles through the helper");
 
     std::string bytes = encodeInput(minimal("void main() { gl_FragColor = vec4(1.0); }\n"));
     check(bytes.starts_with("WPXSHIN2"), "a compiler request is tagged WPXSHIN2");
@@ -680,6 +704,1098 @@ void overloadsAndTag()
     check(!other && other.error().find("magic") != std::string::npos, "a request tagged WPXSHIN1 is refused by its tag");
     if (other) std::fprintf(stderr, "  decoded\n");
     else if (other.error().find("magic") == std::string::npos) std::fprintf(stderr, "  %s\n", other.error().c_str());
+}
+
+// ---- HLSL's silent conversions (backend/daemon/we_compat/shader_conversions.cpp) ------------------
+
+// What every snippet below has in scope; `body` is main's, or a whole file's rest when it has its own.
+ProgramInput loose(const std::string& body)
+{
+    ProgramInput in = minimal("uniform sampler2D g_Texture0;\nuniform float u_f;\nuniform int u_i;\nuniform vec2 u_v2;\n"
+                              "uniform vec3 u_v3;\nuniform mat4 u_m;\nvarying vec4 v_T;\nvarying float v_F;\n"
+                              "vec3 scaled(vec3 a, float b) { return a * b; }\nvoid fill(out vec3 a) { a = vec3(1.0); }\n" +
+                              (contains(body, "main()") ? body : "void main() {\n" + body + "\n}\n"));
+    in.vertex.bytes = "attribute vec3 a_Position;\nvarying vec4 v_T;\nvarying float v_F;\n"
+                      "void main() { v_T = vec4(a_Position, 1.0); v_F = 0.5; gl_Position = v_T; }\n";
+    return in;
+}
+
+// Whether `tested` draws what `plain`, the same shader written by hand, does. A `plain` that does not
+// compile is this file's fault and says nothing of `tested`.
+void sameFragment(const std::expected<Program, std::string>& tested, const std::expected<Program, std::string>& plain, const std::string& what)
+{
+    if (!plain) {
+        harnessFailure(what + ": the hand-written shader does not compile: " + plain.error());
+        return;
+    }
+    // The names differ where the loose shader declares what the plain one cannot.
+    const bool same = tested && withoutNames(tested->fragment) == withoutNames(plain->fragment);
+    check(same, what.c_str());
+    if (!same) std::fprintf(stderr, "  %s: %s\n", what.c_str(), tested ? "compiled to something else" : tested.error().c_str());
+}
+
+// A shader with HLSL's loose ways, and the same one with its conversions written out.
+struct Rule {
+    const char* what;
+    const char* loose;
+    const char* plain;
+};
+void sameAsPlain(const Rule& rule, const char* claim)
+{
+    sameFragment(translateProgram(loose(rule.loose)), translateProgram(loose(rule.plain)), std::string(claim) + rule.what);
+}
+
+// GOAL: each conversion HLSL makes silently is written into a stage GLSL refuses, meaning what HLSL
+//       means: the loose shader compiles to the very SPIR-V of the same shader with the conversion
+//       written out by hand.
+// WHY-THIS-SHAPE: compared with a hand-written shader rather than with expected text, so a conversion
+//       of the wrong kind, place or order fails while its spelling is free; GLSL alone judges the
+//       hand-written one, which has nothing to convert.
+// CONTROL: T41a, control_batch.sh, --phase conversionRules, each break alone and restored, some 50 of them in
+//       backend/daemon/we_compat/shader_conversions.cpp, so that every row went red, each at least once:
+//       together() taking the longer length -> "FAIL: HLSL conversion: arithmetic on unequal vectors";
+//       common() preferring signed -> "a signed and an unsigned whole number"; sign() left a fraction ->
+//       "sign() as whole numbers"; combineMatrix() cutting to one side's length -> "a product of a vector
+//       and a longer matrix" or "a product with a longer vector"; numberBase() giving 2 a fraction ->
+//       "components of a whole number written"; `%` of two constants made a call -> "a remainder of
+//       written numbers"; a shift taking the common kind -> "a shifted number keeping its kind"; overload()
+//       preferring the farther -> "the closest of two definitions"; braces() converting no element ->
+//       "a fraction in a list of whole numbers". backend/daemon/we_compat/shader_text.h tokenize() keeping
+//       every dot in a number -> "components of a written number". In this file, a hand-written shader
+//       made not to compile -> "FAIL (harness)" for its row and no FAIL of the conversion.
+// COVERAGE-ASSERT: none can be made here, so run as a control: a row whose loose shader GLSL accepts as
+//       written would pass whatever the conversions do. backend/daemon/we_compat/shader_translate.cpp refusing
+//       at the first refusal turns every row red; a new row must go red under it too.
+void conversionRules()
+{
+    const Rule rules[] = {
+        {"a vector cut on assignment", "vec2 a = v_T; gl_FragColor = a.xyxy;", "vec2 a = vec2(v_T); gl_FragColor = a.xyxy;"},
+        {"a longer and a fractional value assigned to a variable", "vec2 a; a = v_T; ivec2 b; b = u_v3; gl_FragColor = vec4(a, b);",
+         "vec2 a; a = vec2(v_T); ivec2 b; b = ivec2(u_v3); gl_FragColor = vec4(a, b);"},
+        {"the one component of a number written", "float a = v_T; a.x += u_f; gl_FragColor = vec4(a);", "float a = float(v_T); a += u_f; gl_FragColor = vec4(a);"},
+        {"a number from a vector", "float a = v_T; gl_FragColor = vec4(a);", "float a = float(v_T); gl_FragColor = vec4(a);"},
+        {"a number spread over a vector", "vec3 a = u_f; gl_FragColor = a.xyzz;", "vec3 a = vec3(u_f); gl_FragColor = a.xyzz;"},
+        {"arithmetic on unequal vectors", "vec3 a = v_T * u_v3 + 1; gl_FragColor = a.xyzz;",
+         "vec3 a = vec3(v_T) * u_v3 + float(1); gl_FragColor = a.xyzz;"},
+        {"a longer vector in a compound assignment", "vec2 a = u_v2; a += v_T; gl_FragColor = a.xyxy;",
+         "vec2 a = u_v2; a += vec2(v_T); gl_FragColor = a.xyxy;"},
+        {"mix of unequal vectors", "vec3 a = mix(v_T, u_v3, u_f); gl_FragColor = a.xyzz;",
+         "vec3 a = mix(vec3(v_T), u_v3, vec3(u_f)); gl_FragColor = a.xyzz;"},
+        {"a whole number in a built-in our overloads hide", "gl_FragColor = vec4(max(0, u_f));", "gl_FragColor = vec4(max(0.0, u_f));"},
+        {"sampling by a longer vector", "gl_FragColor = texSample2D(g_Texture0, v_T);", "gl_FragColor = texSample2D(g_Texture0, vec2(v_T));"},
+        {"a whole number from a fraction", "int a = u_f * 5.0; gl_FragColor = vec4(a);", "int a = int(u_f * 5.0); gl_FragColor = vec4(a);"},
+        {"a truth as a number", "float a = (u_f > 0.25) * 2.0; gl_FragColor = vec4(a);",
+         "float a = float(int(u_f > 0.25)) * 2.0; gl_FragColor = vec4(a);"},
+        {"a number as a condition", "gl_FragColor = vec4(0.0); if (u_i && u_f > 0.0) gl_FragColor = v_T;",
+         "gl_FragColor = vec4(0.0); if (bool(u_i) && u_f > 0.0) gl_FragColor = v_T;"},
+        {"a vector against a number of another kind", "float cut = v_T; vec2 a = ivec2(u_i, 2) * u_f; gl_FragColor = a.xyxy * cut;",
+         "float cut = float(v_T); vec2 a = vec2(ivec2(u_i, 2)) * u_f; gl_FragColor = a.xyxy * cut;"},
+        {"loose arguments to the shader's own function", "gl_FragColor = vec4(scaled(v_T, 1), 1.0);",
+         "gl_FragColor = vec4(scaled(vec3(v_T), float(1)), 1.0);"},
+        {"a loose return value", "vec2 cut(float a) { return vec3(a); }\nvoid main() { gl_FragColor = cut(u_f).xyxy; }\n",
+         "vec2 cut(float a) { return vec2(vec3(a)); }\nvoid main() { gl_FragColor = cut(u_f).xyxy; }\n"},
+        {"the closest of two definitions",
+         "float pick(float a) { return a; }\nfloat pick(vec2 a) { return a.y; }\nvoid main() { vec2 c = v_T; gl_FragColor = vec4(pick(c), pick(u_i), 0.0, 1.0); }\n",
+         "float pick(float a) { return a; }\nfloat pick(vec2 a) { return a.y; }\nvoid main() { vec2 c = vec2(v_T); gl_FragColor = vec4(pick(c), pick(float(u_i)), 0.0, 1.0); }\n"},
+        {"a list in braces", "float cut = v_T; float w[3] = {0.25, 1, u_f}; gl_FragColor = vec4(w[u_i] * cut);",
+         "float cut = float(v_T); float w[3] = float[](0.25, float(1), u_f); gl_FragColor = vec4(w[u_i] * cut);"},
+        {"a fraction in a list of whole numbers", "int w[2] = {u_f, 2}; gl_FragColor = vec4(w[u_i]);", "int w[2] = int[](int(u_f), 2); gl_FragColor = vec4(w[u_i]);"},
+        {"a flat list filling vectors", "vec2 o[2] = {{1.0, 2.0}, u_f, 3.0,}; gl_FragColor = o[u_i].xyxy;",
+         "vec2 o[2] = vec2[](vec2(1.0, 2.0), vec2(u_f, 3.0)); gl_FragColor = o[u_i].xyxy;"},
+        {"a vector in braces", "vec3 a = {u_v2, 1.0}; gl_FragColor = a.xyzz;", "vec3 a = vec3(u_v2, 1.0); gl_FragColor = a.xyzz;"},
+        {"HLSL's casts and type names", "float3 a = (float3)u_f; half b = 0.5; gl_FragColor = vec4(a, b);",
+         "vec3 a = vec3(u_f); float b = 0.5; gl_FragColor = vec4(a, b);"},
+        {"a cast that cuts", "vec2 a = (int)u_f * (half2)v_T; gl_FragColor = a.xyxy;", "vec2 a = float(int(u_f)) * vec2(v_T); gl_FragColor = a.xyxy;"},
+        {"a choice between vectors of unequal length", "vec3 a = u_f > 0.0 ? v_T : u_v3; gl_FragColor = a.xyzz;", "vec3 a = u_f > 0.0 ? vec3(v_T) : u_v3; gl_FragColor = a.xyzz;"},
+        // GLSL takes these as written, so the cut vector has them converted.
+        {"components of a number", "float a = v_T; gl_FragColor = vec4(u_f.xxx * a, u_f.x);", "float a = float(v_T); gl_FragColor = vec4(vec3(u_f) * a, u_f);"},
+        {"a product with a longer vector", "vec3 a = mul(v_T, CAST3X3(u_m)); gl_FragColor = a.xyzz;",
+         "vec3 a = mat3(u_m) * vec3(v_T); gl_FragColor = a.xyzz;"},
+        {"a choice between a vector and a number", "vec3 a = u_f > 0.0 ? u_v3 : 0; gl_FragColor = a.xyzz;",
+         "vec3 a = u_f > 0.0 ? u_v3 : vec3(float(0)); gl_FragColor = a.xyzz;"},
+        {"an index by a fraction", "float w[2] = float[](1.0, 2.0); gl_FragColor = vec4(w[min(u_f, 1.0)]);",
+         "float w[2] = float[](1.0, 2.0); gl_FragColor = vec4(w[int(min(u_f, 1.0))]);"},
+        {"sign() as whole numbers", "float a = v_T; gl_FragColor = vec4(a + sign(u_f) / 2);",
+         "float a = float(v_T); gl_FragColor = vec4(a + float(int(sign(u_f)) / 2));"},
+        {"a static constant and a loop hint", "static const float k = 0.75;\nvoid main() { float a = v_T;\n[unroll(2)] for (int i = 0; i < 2; i++) a += k;\ngl_FragColor = vec4(a); }\n",
+         "const float k = 0.75;\nvoid main() { float a = float(v_T);\nfor (int i = 0; i < 2; i++) a += k;\ngl_FragColor = vec4(a); }\n"},
+        {"a global constant known at run time", "const float k = u_f * 2.0;\nvoid main() { gl_FragColor = vec4(k); }\n",
+         "float k = u_f * 2.0;\nvoid main() { gl_FragColor = vec4(k); }\n"},
+        {"CASTI", "gl_FragColor = vec4(CASTI(u_f));", "gl_FragColor = vec4(int(u_f));"},
+        {"the bits of each component", "vec2 a = v_T; gl_FragColor = vec4(intBitsToFloat(floatBitsToInt(a) ^ 1), uintBitsToFloat(floatBitsToUint(a) ^ 2u));",
+         "vec2 a = vec2(v_T); gl_FragColor = vec4(intBitsToFloat(floatBitsToInt(a) ^ 1), uintBitsToFloat(floatBitsToUint(a) ^ 2u));"},
+        {"abs() of unsigned numbers", "uint k = CASTU(u_f); uint a = abs(k); uvec2 b = abs(uvec2(k, 3u)) / 2u; gl_FragColor = vec4(a, b, 1.0);",
+         "uint k = uint(u_f); uint a = k; uvec2 b = uvec2(k, 3u) / 2u; gl_FragColor = vec4(a, b, 1.0);"},
+        {"sign() of unsigned numbers", "uint k = CASTU(u_f); int a = sign(k) / 2; ivec2 b = sign(uvec2(k, 3u)) / 2; gl_FragColor = vec4(a, b, 1.0);",
+         "uint k = uint(u_f); int a = int(sign(float(k))) / 2; ivec2 b = ivec2(sign(vec2(uvec2(k, 3u)))) / 2; gl_FragColor = vec4(a, b, 1.0);"},
+        {"a product of a vector and a longer matrix", "vec3 a = mul(u_v3, u_m); gl_FragColor = a.xyzz;",
+         "vec3 a = vec3(mat3x4(u_m) * u_v3); gl_FragColor = a.xyzz;"},
+        {"a product of a longer matrix and a vector", "gl_FragColor = mul(u_m, u_v3);", "gl_FragColor = u_v3 * mat4x3(u_m);"},
+        {"a product of unequal matrices", "mat3 a = mul(CAST3X3(u_m), u_m); gl_FragColor = a[u_i].xyzz;",
+         "mat3 a = mat3(mat3x4(u_m) * mat3(u_m)); gl_FragColor = a[u_i].xyzz;"},
+        {"a vector multiplied by a matrix in place", "vec3 a = u_v3; a *= CAST3X3(u_m); a += v_T; gl_FragColor = a.xyzz;",
+         "vec3 a = u_v3; a *= mat3(u_m); a += vec3(v_T); gl_FragColor = a.xyzz;"},
+        {"matrices changed in place", "mat3 a = CAST3X3(u_m); a /= mat3(2.0); a += a; a *= 2; a = a * (u_f > 0.25); gl_FragColor = a[u_i].xyzz;",
+         "mat3 a = mat3(u_m); a /= mat3(2.0); a += a; a *= 2.0; a = a * float(u_f > 0.25); gl_FragColor = a[u_i].xyzz;"},
+        {"modf", "vec2 w; vec2 a = modf(v_T, w); gl_FragColor = vec4(a, w);", "vec2 w; vec2 a = modf(vec2(v_T), w); gl_FragColor = vec4(a, w);"},
+        {"frexp with a whole exponent", "int e; float a = frexp(v_T, e); gl_FragColor = vec4(a, e, 0.0, 1.0);",
+         "int e; float a = frexp(float(v_T), e); gl_FragColor = vec4(a, e, 0.0, 1.0);"},
+        {"sampling beside a place", "gl_FragColor = textureOffset(g_Texture0, v_T, ivec2(1)) + textureLodOffset(g_Texture0, v_T, 1, ivec2(2)) + textureGather(g_Texture0, v_T);",
+         "gl_FragColor = textureOffset(g_Texture0, vec2(v_T), ivec2(1)) + textureLodOffset(g_Texture0, vec2(v_T), 1.0, ivec2(2)) + textureGather(g_Texture0, vec2(v_T));"},
+        {"fetching one texel", "gl_FragColor = texelFetch(g_Texture0, ivec3(u_i), u_f) + texelFetchOffset(g_Texture0, ivec3(u_i), 0, ivec2(1));",
+         "gl_FragColor = texelFetch(g_Texture0, ivec2(ivec3(u_i)), int(u_f)) + texelFetchOffset(g_Texture0, ivec2(ivec3(u_i)), 0, ivec2(1));"},
+        {"bits of a whole number", "uint k = packUnorm2x16(v_T); int a = bitCount(k); gl_FragColor = vec4(unpackUnorm2x16(k >> 1), a, bitfieldExtract(u_i, 1, 2));",
+         "uint k = packUnorm2x16(vec2(v_T)); int a = bitCount(k); gl_FragColor = vec4(unpackUnorm2x16(k >> 1), a, bitfieldExtract(u_i, 1, 2));"},
+        {"outerProduct", "mat3x2 a = outerProduct(u_v2, u_v3); float b = v_T; gl_FragColor = vec4(a[u_i], b, 1.0);",
+         "mat3x2 a = outerProduct(u_v2, u_v3); float b = float(v_T); gl_FragColor = vec4(a[u_i], b, 1.0);"},
+        {"components of a written number", "gl_FragColor = vec4(2.0.xxx * v_T, 0.5f.x + 3..x);", "gl_FragColor = vec4(vec3(2.0) * vec3(v_T), 0.5 + 3.0);"},
+        {"components of a whole number written", "vec3 a = 3.xxx / 2; vec2 b = 1.rr * u_f; gl_FragColor = vec4(a.xy, b);",
+         "vec3 a = vec3(ivec3(3) / 2); vec2 b = vec2(ivec2(1)) * u_f; gl_FragColor = vec4(a.xy, b);"},
+        {"a global constant glslang does not fold", "const float k = fma(1.0, 2.0, 3.0);\nvoid main() { gl_FragColor = vec4(k); }\n",
+         "float k = fma(1.0, 2.0, 3.0);\nvoid main() { gl_FragColor = vec4(k); }\n"},
+        {"variables named as HLSL's qualifiers", "float precise = v_T; precise *= 2.0; float inline = 1.0; inline++; float static = 2.0; static = precise + inline; gl_FragColor = vec4(static);",
+         "float a = float(v_T); a *= 2.0; float b = 1.0; b++; float c = 2.0; c = a + b; gl_FragColor = vec4(c);"},
+        {"a static constant of a function", "static const float k = 0.75; float a = v_T; gl_FragColor = vec4(a * k);",
+         "const float k = 0.75; float a = float(v_T); gl_FragColor = vec4(a * k);"},
+        {"array sizes after the type", "struct S { float[2] w; };\nfloat[2] both(float a) { return float[2](a, 1.0); }\nvoid main() { S s; s.w = both(v_T); gl_FragColor = vec4(s.w[u_i]); }\n",
+         "struct S { float w[2]; };\nfloat[2] both(float a) { return float[2](a, 1.0); }\nvoid main() { S s; s.w = both(float(v_T)); gl_FragColor = vec4(s.w[u_i]); }\n"},
+        {"a matrix cut for the shader's own function", "vec3 turn(mat3 m, vec3 v) { return m * v; }\nvoid main() { gl_FragColor = turn(u_m, u_v3).xyzz; }\n",
+         "vec3 turn(mat3 m, vec3 v) { return m * v; }\nvoid main() { gl_FragColor = turn(mat3(u_m), u_v3).xyzz; }\n"},
+        {"the definition taking the matrix whole",
+         "float pick(mat3 m, float a) { return a; }\nfloat pick(mat4 m, float a) { return 2.0 * a; }\nvoid main() { gl_FragColor = vec4(pick(u_m, v_T)); }\n",
+         "float pick(mat3 m, float a) { return a; }\nfloat pick(mat4 m, float a) { return 2.0 * a; }\nvoid main() { gl_FragColor = vec4(pick(u_m, float(v_T))); }\n"},
+        {"a built-in beside the shader's own for another matrix",
+         "float determinant(mat3x2 m) { return 5.0; }\nvoid main() { float a = v_T; gl_FragColor = vec4(determinant(u_m) * a); }\n",
+         "float determinant(mat3x2 m) { return 5.0; }\nvoid main() { float a = float(v_T); gl_FragColor = vec4(determinant(u_m) * a); }\n"},
+        {"any() beside the shader's own for whole numbers",
+         "bool any(ivec3 a) { return a.x > 5; }\nvoid main() { float a = any(u_v3); gl_FragColor = vec4(a); }\n",
+         "bool any(ivec3 a) { return a.x > 5; }\nvoid main() { float a = float(any(bvec3(u_v3))); gl_FragColor = vec4(a); }\n"},
+        {"a signed and an unsigned whole number", "uint k = CASTU(u_f); float a = u_i < k; gl_FragColor = vec4(u_i / k, a, v_T.xy);",
+         "uint k = uint(u_f); float a = float(uint(u_i) < k); gl_FragColor = vec4(uint(u_i) / k, a, v_T.xy);"},
+        {"a shifted number keeping its kind", "float a = (u_i >> 1u) < 0; gl_FragColor = vec4(a);", "float a = float((u_i >> 1u) < 0); gl_FragColor = vec4(a);"},
+        {"shifts of unequal length", "ivec2 a = (1 << ivec2(u_i)) + (ivec2(u_i) << ivec3(1)); gl_FragColor = vec4(a, v_T.xy);",
+         "ivec2 a = (ivec2(1) << ivec2(u_i)) + (ivec2(u_i) << ivec2(ivec3(1))); gl_FragColor = vec4(a, v_T.xy);"},
+        {"a remainder of written numbers", "float a = v_T; float w[5 % 3] = {a, 1}; gl_FragColor = vec4(w[u_i], -5 % 3, 0.0, 1.0);",
+         "float a = float(v_T); float w[2] = float[](a, float(1)); gl_FragColor = vec4(w[u_i], -2, 0.0, 1.0);"},
+        {"a truth negated and compared as a number", "float a = -(u_f > 0.5); a += (u_f > 0.25) == 1; gl_FragColor = vec4(a);",
+         "float a = float(-int(u_f > 0.5)); a += float(int(int(u_f > 0.25) == 1)); gl_FragColor = vec4(a);"},
+        {"numbers as loops' conditions", "int n = u_i; float a = v_T; while (n) n--; for (int i = 3; i; i--) a += 1.0; do { n++; } while (n - 4); gl_FragColor = vec4(a, n, 0.0, 1.0);",
+         "int n = u_i; float a = float(v_T); while (bool(n)) n--; for (int i = 3; bool(i); i--) a += 1.0; do { n++; } while (bool(n - 4)); gl_FragColor = vec4(a, n, 0.0, 1.0);"},
+        {"loose values given to a structure and an array", "struct S { float a; vec2 b; };\nvoid main() { S s = S(u_v2, v_T); float w[2] = float[2](v_T, u_i); gl_FragColor = vec4(s.a, s.b, w[u_i]); }\n",
+         "struct S { float a; vec2 b; };\nvoid main() { S s = S(float(u_v2), vec2(v_T)); float w[2] = float[2](float(v_T), float(u_i)); gl_FragColor = vec4(s.a, s.b, w[u_i]); }\n"},
+        {"the kinds of written numbers", "vec3 a = v_T; a *= 0x1F / 2; a += 1e1 / 4; a += 7u / 2; a += .5 + 3. / 2; gl_FragColor = a.xyzz;",
+         "vec3 a = vec3(v_T); a *= float(15); a += 2.5; a += float(3u); a += 2.0; gl_FragColor = a.xyzz;"},
+        {"the definition a whole number widens to",
+         "float pick(int a) { return 2.0; }\nfloat pick(float a) { return a; }\nvoid main() { float b = v_T; gl_FragColor = vec4(b * pick(CASTU(u_f))); }\n",
+         "float pick(int a) { return 2.0; }\nfloat pick(float a) { return a; }\nvoid main() { float b = float(v_T); gl_FragColor = vec4(b * pick(float(uint(u_f)))); }\n"},
+        {"the definition a number is cut for before one it fills",
+         "float pick(int a) { return float(a); }\nfloat pick(vec2 a) { return a.y; }\nvoid main() { float a = v_T; gl_FragColor = vec4(pick(u_f) * a); }\n",
+         "float pick(int a) { return float(a); }\nfloat pick(vec2 a) { return a.y; }\nvoid main() { float a = float(v_T); gl_FragColor = vec4(pick(int(u_f)) * a); }\n"},
+    };
+    for (const Rule& rule : rules) sameAsPlain(rule, "HLSL conversion: ");
+}
+
+// GOAL: every built-in function the conversions know takes what HLSL converts its arguments to and gives a
+//       result of its true kind and length; and one of constants starts a constant of the file.
+// WHY-THIS-SHAPE: each row's call beside the call written out, compared as SPIR-V. `@` is each of the names
+//       in turn, so a wrong entry for one name is named. The result is always used where its kind or length
+//       matters, or a wrong one would compile to the same.
+// CONTROL: T41a, control_batch.sh, each restored. backend/daemon/we_compat/shader_conversions.cpp
+//       builtInCall(): arguments not converted, every result made an int, the longest vector's length taken,
+//       the first argument's kind taken, no result a constant (every "starts a constant of the file" line);
+//       and kBuiltIns: floatBitsToInt on one component -> "FAIL: a built-in is called with HLSL's
+//       conversions: floatBitsToInt(u_v3) / 2", floatBitsToUint signed, intBitsToFloat and
+//       uintBitsToFloat on one component, dot() a vector, texture() of a shadow a vec4, textureLodOffset's
+//       offset a fraction, a 3D textureSize an ivec2, bitfieldExtract signed, and call() choosing a
+//       texture's row whatever its sampler -> each the line of its own name. In this file, one
+//       ofConstants() name left out -> "FAIL: every built-in's calls are compared".
+// COVERAGE-ASSERT: the number of calls compared.
+void conversionBuiltIns()
+{
+    struct Row {
+        std::vector<const char*> names;
+        // `a` is a float, or the vector the name of `type` says.
+        const char* type;
+        const char* loose;
+        const char* plain;
+    };
+    const std::vector<const char*> angles = {"radians", "degrees", "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh",
+                                             "exp", "log", "exp2", "log2", "sqrt", "inversesqrt", "floor", "trunc", "round", "roundEven", "ceil", "fract", "normalize"};
+    const std::vector<const char*> slopes = {"dFdx", "dFdy", "fwidth", "dFdxFine", "dFdyFine", "fwidthFine", "dFdxCoarse", "dFdyCoarse", "fwidthCoarse"};
+    const Row rows[] = {
+        {angles, "vec3", "@(u_v3) + v_T", "@(u_v3) + vec3(v_T)"},
+        {slopes, "vec3", "@(v_T.xyz) + v_T", "@(v_T.xyz) + vec3(v_T)"},
+        {{"atan", "pow", "mod", "step", "reflect"}, "vec2", "@(v_T, u_v2) + u_v3", "@(vec2(v_T), u_v2) + vec2(u_v3)"},
+        {{"atan", "pow", "mod", "step"}, "vec2", "@(u_f, u_v2) + @(u_v2, u_i) + u_v3", "@(vec2(u_f), u_v2) + @(u_v2, vec2(u_i)) + vec2(u_v3)"},
+        {{"refract"}, "vec3", "@(v_T, u_v3, u_v2) + v_T", "@(vec3(v_T), u_v3, float(u_v2)) + vec3(v_T)"},
+        {{"faceforward", "mix", "smoothstep", "fma"}, "vec3", "@(v_T, u_v3, u_f) + v_T", "@(vec3(v_T), u_v3, vec3(u_f)) + vec3(v_T)"},
+        {{"length"}, "vec3", "@(u_v3) * v_T", "vec3(@(u_v3) * v_T)"},
+        {{"distance", "dot"}, "vec3", "@(v_T, u_v3) * v_T", "vec3(@(vec3(v_T), u_v3) * v_T)"},
+        {{"cross"}, "vec2", "@(v_T, u_v3) + u_v2", "vec2(@(vec3(v_T), u_v3)) + u_v2"},
+        {{"abs"}, "vec3", "@(u_v3) + @(ivec3(u_i)) / 2 + v_T", "@(u_v3) + vec3(@(ivec3(u_i)) / 2) + vec3(v_T)"},
+        {{"sign"}, "vec3", "@(ivec3(u_i)) / 2 + v_T", "vec3(@(ivec3(u_i)) / 2) + vec3(v_T)"},
+        {{"min", "max"}, "vec2", "@(ivec2(u_i), ivec3(2)) / 2 + @(u_i, v_T) + u_v2", "vec2(@(ivec2(u_i), ivec2(ivec3(2))) / 2) + vec2(@(vec4(u_i), v_T)) + u_v2"},
+        {{"clamp"}, "vec2", "@(u_i, 1, CASTU(u_f)) / 2 + @(v_T, 0, u_v2)", "float(@(uint(u_i), uint(1), uint(u_f)) / uint(2)) + @(vec2(v_T), vec2(0), u_v2)"},
+        {{"isnan", "isinf"}, "vec3", "@(v_T)", "vec3(@(v_T))"},
+        {{"lessThan", "lessThanEqual", "greaterThan", "greaterThanEqual", "equal", "notEqual"}, "vec2", "@(u_v3, ivec4(u_i))", "vec2(@(u_v3, vec3(ivec4(u_i))))"},
+        {{"texture"}, "vec3", "@(g_Texture0, v_T) + @(g_Texture0, u_v3, u_v2) + @(g_Texture1, v_T) + @(g_Texture1, v_T, u_v2)",
+         "vec3(@(g_Texture0, vec2(v_T)) + @(g_Texture0, vec2(u_v3), float(u_v2)) + @(g_Texture1, vec3(v_T)) + @(g_Texture1, vec3(v_T), float(u_v2)))"},
+        {{"texture"}, "vec3", "@(g_Texture2, v_T) * u_v3 + @(g_Texture2, v_T, u_v2)", "@(g_Texture2, vec3(v_T)) * u_v3 + vec3(@(g_Texture2, vec3(v_T), float(u_v2)))"},
+        {{"textureLod"}, "vec3", "@(g_Texture0, v_T, u_v2) + @(g_Texture1, v_T, u_v2) + @(g_Texture2, v_T, u_v2)",
+         "vec3(@(g_Texture0, vec2(v_T), float(u_v2)) + @(g_Texture1, vec3(v_T), float(u_v2)) + @(g_Texture2, vec3(v_T), float(u_v2)))"},
+        {{"textureGrad"}, "vec3", "@(g_Texture0, v_T, u_v3, v_T) + @(g_Texture1, v_T, v_T, u_v3) + @(g_Texture2, v_T, u_v3, v_T)",
+         "vec3(@(g_Texture0, vec2(v_T), vec2(u_v3), vec2(v_T)) + @(g_Texture1, vec3(v_T), vec3(v_T), u_v3) + @(g_Texture2, vec3(v_T), vec2(u_v3), vec2(v_T)))"},
+        {{"textureOffset"}, "vec3", "@(g_Texture0, v_T, ivec3(1)) + @(g_Texture0, v_T, vec2(2.0), u_v2) + @(g_Texture1, v_T, ivec4(1)) + @(g_Texture1, v_T, ivec4(1), u_v2)",
+         "vec3(@(g_Texture0, vec2(v_T), ivec2(1)) + @(g_Texture0, vec2(v_T), ivec2(2), float(u_v2)) + @(g_Texture1, vec3(v_T), ivec3(1)) + @(g_Texture1, vec3(v_T), ivec3(1), float(u_v2)))"},
+        {{"textureOffset"}, "vec3", "@(g_Texture2, v_T, ivec3(1)) * u_v3 + @(g_Texture2, v_T, ivec3(1), u_v2)",
+         "@(g_Texture2, vec3(v_T), ivec2(1)) * u_v3 + vec3(@(g_Texture2, vec3(v_T), ivec2(1), float(u_v2)))"},
+        {{"textureLodOffset"}, "vec3", "@(g_Texture0, v_T, u_v2, ivec3(1)) + @(g_Texture1, v_T, u_v2, ivec4(1)) + @(g_Texture2, v_T, u_v2, ivec3(1))",
+         "vec3(@(g_Texture0, vec2(v_T), float(u_v2), ivec2(1)) + @(g_Texture1, vec3(v_T), float(u_v2), ivec3(1)) + @(g_Texture2, vec3(v_T), float(u_v2), ivec2(1)))"},
+        {{"textureGradOffset"}, "vec3", "@(g_Texture0, v_T, u_v3, v_T, ivec3(1)) + @(g_Texture1, v_T, v_T, u_v3, ivec4(1)) + @(g_Texture2, v_T, u_v3, v_T, ivec3(1))",
+         "vec3(@(g_Texture0, vec2(v_T), vec2(u_v3), vec2(v_T), ivec2(1)) + @(g_Texture1, vec3(v_T), vec3(v_T), u_v3, ivec3(1)) + @(g_Texture2, vec3(v_T), vec2(u_v3), vec2(v_T), ivec2(1)))"},
+        {{"textureGather"}, "vec3", "@(g_Texture0, v_T) + @(g_Texture0, v_T, 1u) + @(g_Texture2, v_T, u_v2)",
+         "vec3(@(g_Texture0, vec2(v_T)) + @(g_Texture0, vec2(v_T), 1) + @(g_Texture2, vec2(v_T), float(u_v2)))"},
+        {{"textureGatherOffset"}, "vec3", "@(g_Texture0, v_T, ivec3(1)) + @(g_Texture0, v_T, ivec3(1), 1u) + @(g_Texture2, v_T, u_v2, ivec3(1))",
+         "vec3(@(g_Texture0, vec2(v_T), ivec2(1)) + @(g_Texture0, vec2(v_T), ivec2(1), 1) + @(g_Texture2, vec2(v_T), float(u_v2), ivec2(1)))"},
+        {{"texelFetch"}, "vec3", "@(g_Texture0, v_T, u_f) + @(g_Texture1, v_T, u_f)", "vec3(@(g_Texture0, ivec2(v_T), int(u_f)) + @(g_Texture1, ivec3(v_T), int(u_f)))"},
+        {{"texelFetchOffset"}, "vec3", "@(g_Texture0, v_T, u_f, ivec3(1)) + @(g_Texture1, v_T, u_f, ivec4(1))",
+         "vec3(@(g_Texture0, ivec2(v_T), int(u_f), ivec2(1)) + @(g_Texture1, ivec3(v_T), int(u_f), ivec3(1)))"},
+        {{"textureSize"}, "vec2", "@(g_Texture0, u_f) / 2 + @(g_Texture1, u_f) / 2 + @(g_Texture2, u_f) / 2",
+         "vec2(@(g_Texture0, int(u_f)) / 2 + ivec2(@(g_Texture1, int(u_f)) / 2) + @(g_Texture2, int(u_f)) / 2)"},
+        {{"textureQueryLod"}, "vec2", "@(g_Texture0, v_T) + @(g_Texture1, v_T) + @(g_Texture2, v_T) + u_v3",
+         "@(g_Texture0, vec2(v_T)) + @(g_Texture1, vec3(v_T)) + @(g_Texture2, vec2(v_T)) + vec2(u_v3)"},
+        {{"textureQueryLevels"}, "vec2", "(@(g_Texture0) + @(g_Texture1) + @(g_Texture2)) / 2 + u_v3", "vec2(float((@(g_Texture0) + @(g_Texture1) + @(g_Texture2)) / 2) + u_v3)"},
+        {{"floatBitsToInt"}, "vec2", "@(u_v3) / 2", "vec2(@(u_v3) / 2)"},
+        // A remainder tells an unsigned number from a signed one, for which it needs a function of ours.
+        {{"floatBitsToUint"}, "vec2", "@(u_v3) % 2", "vec2(@(u_v3) % 2u)"},
+        {{"intBitsToFloat"}, "vec2", "@(ivec3(u_i)) + v_T", "vec2(@(ivec3(u_i)) + vec3(v_T))"},
+        {{"uintBitsToFloat"}, "vec2", "@(uvec3(u_i)) + v_T", "vec2(@(uvec3(u_i)) + vec3(v_T))"},
+        {{"packUnorm2x16", "packSnorm2x16", "packHalf2x16"}, "vec2", "@(v_T) % 2", "vec2(float(@(vec2(v_T)) % 2u))"},
+        {{"packUnorm4x8", "packSnorm4x8"}, "vec2", "@(v_T) % 2 + u_v3", "vec2(float(@(v_T) % 2u) + u_v3)"},
+        {{"unpackUnorm2x16", "unpackSnorm2x16", "unpackHalf2x16"}, "vec2", "@(u_i) + u_v3", "@(uint(u_i)) + vec2(u_v3)"},
+        {{"unpackUnorm4x8", "unpackSnorm4x8"}, "vec3", "@(u_i) * u_v3", "vec3(@(uint(u_i))) * u_v3"},
+        {{"bitCount", "findLSB", "findMSB"}, "vec2", "@(uvec3(u_i)) / 2", "vec2(@(uvec3(u_i)) / 2)"},
+        {{"bitfieldReverse"}, "vec2", "@(uvec3(u_i)) % 2", "vec2(@(uvec3(u_i)) % 2u)"},
+        {{"bitfieldExtract"}, "vec2", "@(uvec3(u_i), u_f, 2u) % 2", "vec2(@(uvec3(u_i), int(u_f), 2) % 2u)"},
+        {{"bitfieldInsert"}, "vec2", "@(uvec3(u_i), ivec2(u_i), u_f, 2u) % 2", "vec2(@(uvec2(uvec3(u_i)), uvec2(ivec2(u_i)), int(u_f), 2) % 2u)"},
+    };
+    int compared = 0;
+    const auto named = [](std::string text, const char* name) {
+        for (std::size_t at; (at = text.find('@')) != std::string::npos;) text.replace(at, 1, name);
+        return text;
+    };
+    const std::string samplers = "uniform sampler3D g_Texture1;\nuniform sampler2DComparison g_Texture2;\n";
+    for (const Row& row : rows) {
+        for (const char* name : row.names) {
+            const auto program = [&](const char* call, const char* cut) {
+                return translateProgram(loose(std::format("{}void main() {{ float cut = {}; {} a = {}; gl_FragColor = cut * a.xyxy + a.{}; }}\n", samplers, cut, row.type,
+                                                          named(call, name), std::string_view(row.type) == "vec2" ? "yyyy" : "zzzz")));
+            };
+            sameFragment(program(row.loose, "v_T"), program(row.plain, "float(v_T)"), std::format("a built-in is called with HLSL's conversions: {}", named(row.loose, name)));
+            ++compared;
+        }
+    }
+    const auto ofConstants = [&](const std::vector<const char*>& names, std::string_view arguments) {
+        for (const char* name : names) {
+            const auto program = [&](const char* cut) {
+                return translateProgram(loose(std::format("const float k = {}({});\nvoid main() {{ float a = {}; gl_FragColor = vec4(a * k); }}\n", name, arguments, cut)));
+            };
+            sameFragment(program("v_T"), program("float(v_T)"), std::format("a built-in of constants starts a constant of the file: {}", name));
+            ++compared;
+        }
+    };
+    ofConstants(angles, "0.5");
+    ofConstants({"atan", "pow", "mod", "step", "reflect", "distance", "dot", "min", "max"}, "0.5, 0.25");
+    ofConstants({"mix", "smoothstep", "clamp", "faceforward", "refract"}, "0.5, 0.25, 0.75");
+    ofConstants({"abs", "sign", "length"}, "0.5");
+    check(compared == 146, "every built-in's calls are compared");
+    if (compared != 146)std::fprintf(stderr, "  %d calls compared\n", compared);
+}
+
+// The GLSL the conversions make of a file of `globals` and a main of `body`, blanks taken out.
+std::string convertedText(const std::string& globals, const std::string& body)
+{
+    const auto out = writeConversions("#version 450\nlayout(location = 0) in vec4 v_T;\nlayout(location = 0) out vec4 c;\n"
+                                      "layout(std140, set = 0, binding = 0) uniform WpxParameters {\n"
+                                      "layout(offset = 0) float u_f;\nlayout(offset = 16) vec3 u_v3;\n};\n" +
+                                      globals + "\nvoid main() { " + body + " }\n");
+    if (!out) return "refused: " + out.error();
+    std::string packed;
+    for (const char ch : *out) {
+        if (ch != ' ' && ch != '\n') packed += ch;
+    }
+    return packed;
+}
+
+// GOAL: the conversions that need a function of ours say what HLSL defines: % on fractions, and on
+//       whole numbers, takes its sign from the first operand; a whole number changed by a fraction is
+//       worked out as a fraction and then cut; vectors compare and choose component by component;
+//       so do && and ||; a truth is gathered by &=, |= and ^=; dot() of whole numbers is one; sincos,
+//       rcp, mad, ldexp and frexp; and an input written to becomes a variable that starts as the input.
+// WHY-THIS-SHAPE: on the text, as no plain shader compiles to the same SPIR-V once a function of ours
+//       is in it; the same snippets must also compile, so text glslang refuses does not pass.
+// CONTROL: T41a, control_batch.sh, --phase conversionFunctions, each restored, every row red at least once:
+//       backend/daemon/we_compat/shader_conversions.cpp remainder() using floor() -> "FAIL: HLSL function: %
+//       on fractions"; its whole-number form made `%` -> "% on whole numbers"; compound() cutting the right
+//       side first -> "a whole number changed by a fraction"; wpx_select's mix() turned round -> "a choice
+//       by each component"; wpx_and and wpx_or exchanged -> "&& by each component"; write() not starting
+//       the variable as the input -> "an input written to"; modf not calling write() -> "modf into an
+//       input"; dot() of whole numbers left to GLSL -> "dot() of whole numbers"; and sincos, rcp, ldexp,
+//       frexp, |=, &= and %= each given a wrong body or none -> the line of its own name.
+void conversionFunctions()
+{
+    struct Case {
+        const char* what;
+        const char* body;
+        std::vector<std::string> parts;
+    };
+    const Case cases[] = {
+        {"% on fractions", "float a = u_f % 3; c = vec4(a);", {"wpx_remainder(u_f,float(3))", "floatwpx_remainder(floata,floatb){returna-b*trunc(a/b);}"}},
+        {"% on whole numbers", "int i = int(u_f) % 3; float cut = v_T; c = vec4(i * cut);", {"wpx_remainder(int(u_f),3)", "intwpx_remainder(inta,intb){returna-b*(a/b);}"}},
+        {"a whole number changed by a fraction", "int i = 4; i *= 1.75; c = vec4(i);",
+         {"wpx_set_multiply(i,1.75);", "intwpx_set_multiply(inoutinta,floatb){a=int(float(a)*b);returna;}"}},
+        {"a fraction changed by %=", "float a = 4.5; a %= 2; c = vec4(a);",
+         {"wpx_set_remainder(a,float(2));", "floatwpx_set_remainder(inoutfloata,floatb){a=float(float(a)-b*trunc(float(a)/b));returna;}"}},
+        {"a choice by each component", "vec3 a = u_v3 > 0.5 ? u_v3 : v_T; c = a.xyzz;",
+         {"wpx_select(greaterThan(u_v3,vec3(0.5)),u_v3,vec3(v_T))", "vec3wpx_select(bvec3c,vec3a,vec3b){returnmix(b,a,c);}"}},
+        {"vectors compared for equality", "float a = any(u_v3 == v_T); c = vec4(a);", {"float(any(equal(u_v3,vec3(v_T))))"}},
+        {"sincos", "float s, o; sincos(v_T, s, o); c = vec4(s, o, 0.0, 1.0);", {"wpx_sincos(float(v_T),s,o)", "{s=sin(x);c=cos(x);}"}},
+        {"rcp and mad", "c = vec4(rcp(u_v3), mad(u_f, 2, 1.0));",
+         {"wpx_rcp(u_v3)", "returnvec3(1.0)/x;", "wpx_mad(u_f,float(2),1.0)", "returna*b+c;"}},
+        {"an input written to", "v_T.xy *= 2.0; c = v_T;",
+         {"layout(location=0)invec4wpx_in_v_T;vec4v_T=wpx_in_v_T;", "v_T.xy*=2.0;c=v_T;"}},
+        {"modf into an input", "float a = modf(u_f, v_T.x); c = vec4(a, v_T.x, 0.0, 1.0);",
+         {"vec4v_T=wpx_in_v_T;", "floata=modf(u_f,v_T.x);"}},
+        {"&& by each component","float a = any(u_v3 > 0.0 && v_T < 1.0); c = vec4(a);",
+         {"any(wpx_and(greaterThan(u_v3,vec3(0.0)),bvec3(lessThan(v_T,vec4(1.0)))))", "bvec3wpx_and(bvec3a,bvec3b){returnbvec3(uvec3(a)&uvec3(b));}"}},
+        {"|| of a truth and a vector", "float a = all(u_f > 0.5 || u_v3 > 0.0); c = vec4(a);",
+         {"all(wpx_or(bvec3(u_f>0.5),greaterThan(u_v3,vec3(0.0))))", "bvec3wpx_or(bvec3a,bvec3b){returnbvec3(uvec3(a)|uvec3(b));}"}},
+        {"a truth gathered by |=", "bool h = false; h |= u_f > 0.5; c = vec4(float(h));",
+         {"wpx_set_or(h,int(u_f>0.5));", "boolwpx_set_or(inoutboola,intb){a=bool(int(a)|b);returna;}"}},
+        {"truths gathered by &= and ^=", "bvec3 h = bvec3(true); h &= u_v3 > 0.5; h ^= true; c = vec4(float(all(h)));",
+         {"wpx_set_and(h,ivec3(greaterThan(u_v3,vec3(0.5))));", "wpx_set_xor(h,ivec3(int(true)));",
+          "bvec3wpx_set_and(inoutbvec3a,ivec3b){a=bvec3(ivec3(a)&b);returna;}", "a=bvec3(ivec3(a)^b);"}},
+        {"dot() of whole numbers", "int i = dot(ivec2(int(u_f)), ivec3(3)) / 2; c = vec4(float(i));",
+         {"wpx_dot(ivec2(int(u_f)),ivec2(ivec3(3)))/2", "intwpx_dot(ivec2a,ivec2b){returna.x*b.x+a.y*b.y;}"}},
+        {"ldexp", "float a = ldexp(v_T, 2); c = vec4(ldexp(u_v3, u_f), a);",
+         {"wpx_ldexp(u_v3,vec3(u_f))", "vec3wpx_ldexp(vec3x,vec3e){returnx*exp2(e);}", "=float(wpx_ldexp(v_T,vec4(2)));"}},
+        {"frexp with a fraction for its exponent", "vec2 e; vec2 a = frexp(v_T, e); c = vec4(a, e);",
+         {"wpx_frexp(vec2(v_T),e)", "vec2wpx_frexp(vec2x,outvec2e){ivec2i;vec2m=frexp(x,i);e=vec2(i);returnm;}"}},
+    };
+    for (const Case& one : cases) {
+        const std::string text = convertedText("", one.body);
+        bool all = true;
+        for (const std::string& part : one.parts) all = all && contains(text, part);
+        const std::string what = std::string("HLSL function: ") + one.what;
+        check(all, what.c_str());
+        if (!all) std::fprintf(stderr, "  %s: %s\n", one.what, text.c_str());
+        std::string body = one.body;
+        for (std::size_t at = 0; (at = body.find("c = ", at)) != std::string::npos; at += 8) body.replace(at, 4, "gl_FragColor = ");
+        const auto program = translateProgram(loose(body));
+        check(program.has_value(), (what + " compiles").c_str());
+        if (!program) std::fprintf(stderr, "  %s\n", program.error().c_str());
+    }
+}
+
+// GOAL: what HLSL refuses too, and what the conversions do not read, stays refused, and the refusal
+//       opens with why converting did not help and then gives the errors the stage had as written.
+// WHY-THIS-SHAPE: each is matched by its own reason, so one refused for another fails. The last shader
+//       has more errors as written than a log line holds: whoever shows a refusal cuts its end.
+// CONTROL: T41a, control_batch.sh, --phase conversionRefusals, each restored, every row red at least once:
+//       backend/daemon/we_compat/shader_conversions.cpp convert() taking a shorter vector -> "FAIL: refused
+//       with why, then its errors as written: a shorter vector where a longer is wanted"; condition()
+//       taking a vector -> "a vector as a condition"; overload()'s ambiguity test gone -> "a call fitting
+//       two definitions alike"; a textureProj row added to kBuiltIns -> "a built-in left out"; matrix *=
+//       matrix let through -> "matrices multiplied in place"; T41b: overload()'s distance() not comparing
+//       arrays' sizes, or spelled() leaving the size out -> "an array of another size than a function takes";
+//       and the test behind each other row gone.
+//       backend/daemon/we_compat/shader_translate.cpp refuse() leaving out the errors as written -> every
+//       row; giving them first -> "FAIL: what stops a shader with many errors as written is at its
+//       refusal's start".
+void conversionRefusals()
+{
+    struct Case {
+        const char* what;
+        const char* body;
+        const char* second;
+    };
+    const Case cases[] = {
+        {"a shorter vector where a longer is wanted", "vec4 a = u_v3; gl_FragColor = a;", "gives a vec3 where a vec4 is wanted"},
+        {"a vector made of too little", "gl_FragColor = vec4(u_v3);", "do not fill it"},
+        {"a component a vector lacks", "gl_FragColor = u_v2.xyzx;", "takes .xyzx of a vec2"},
+        {"an unknown function", "gl_FragColor = vec4(nothing(1.0));", "calls nothing(float), which the shader does not define and this player does not know"},
+        // A real form of it, so only its being left out refuses the stage; the cut vector has it converted.
+        {"a built-in left out", "float a = v_T; gl_FragColor = textureProj(g_Texture0, v_T) * a;", "calls textureProj(sampler, vec4), which the shader does not define"},
+        {"a whole part given to a whole number", "int w; gl_FragColor = vec4(modf(v_T, w));", "calls modf(vec4, int), which the shader does not define"},
+        {"an unknown name", "gl_FragColor = vec4(nowhere);", "uses nowhere, which nothing declares"},
+        {"a vector as a condition", "gl_FragColor = v_T; if (u_v3) gl_FragColor = vec4(0.0);", "tests a vec3"},
+        {"vectors joined by && as a condition", "gl_FragColor = v_T; if (u_v2 > 0.0 && u_v2 < 1.0) gl_FragColor = vec4(0.0);", "tests a bvec2"},
+        {"vectors joined by ^^", "gl_FragColor = vec4(all(u_v2 > 0.0 ^^ u_v2 < 1.0));", "tests a bvec2"},
+        {"a component a written number lacks", "vec2 a = 3.xy; gl_FragColor = a.xyxy;", "takes .xy of a int"},
+        {"a truth added to", "bool b = true; b += 1; gl_FragColor = vec4(b);", "applies += to a bool and a int"},
+        {"a vector multiplied in place by a smaller matrix", "vec4 a = v_T; a *= CAST3X3(u_m); gl_FragColor = a;", "applies *= to a vec4 and a mat3x3"},
+        {"whole numbers multiplied in place by a matrix", "ivec3 a = ivec3(1); a *= CAST3X3(u_m); gl_FragColor = vec4(a, 1);", "applies *= to a ivec3 and a mat3x3"},
+        {"matrices multiplied in place", "mat3 a = CAST3X3(u_m); a *= a; float b = v_T; gl_FragColor = vec4(a[0], b);", "applies *= to a mat3x3 and a mat3x3"},
+        {"a smaller matrix than a function takes", "vec4 turn(mat4 m) { return m[0]; }\nvoid main() { gl_FragColor = turn(CAST3X3(u_m)); }\n", "calls turn(mat3x3), which the shader does not define"},
+        {"an array of another size than a function takes", "float f(float a[2]) { return a[0]; }\nvoid main() { float p[3] = float[](1.0, 2.0, 3.0); gl_FragColor = vec4(f(p)); }\n",
+         "calls f(float[3]), which the shader does not define"},
+        {"bits of a fraction", "int a = u_f & 1; gl_FragColor = vec4(a);", "applies & to a float and a int"},
+        {"a vector written into a longer variable", "vec4 a; fill(a); gl_FragColor = a;", "calls fill(vec4), which the shader does not define"},
+        {"a matrix made from one number by a cast", "mat2 a = (mat2)u_f; gl_FragColor = a[0].xyxy;", "gives a float where a mat2x2 is wanted"},
+        {"a call fitting two definitions alike",
+         "float pick(vec2 a, vec3 b) { return 1.0; }\nfloat pick(vec3 a, vec2 b) { return 2.0; }\nvoid main() { gl_FragColor = vec4(pick(v_T, v_T)); }\n",
+         "fits more than one definition"},
+        {"braces that do not fill", "vec3 a = {1.0, 2.0}; gl_FragColor = a.xyzz;", "does not fill its type"},
+        {"braces whose values straddle", "vec2 a[2] = {1.0, u_v2, 2.0}; gl_FragColor = a[0].xyxy;", "straddle"},
+        {"a structure in braces", "struct S { float a; };\nvoid main() { S s = {u_v3}; gl_FragColor = vec4(s.a); }\n", "gives a structure a list in braces"},
+        {"a parameter written to", "u_f = v_T; gl_FragColor = vec4(u_f);", "shaders/m.frag:12: error: 'assign' :  l-value required"},
+        {"a run-time constant written to", "const float k = u_f;\nvoid main() { k = 1.0; gl_FragColor = vec4(k); }\n", "writes to a constant"},
+        {"an attribute that is no hint", "[numthreads(1)] gl_FragColor = v_T;", "an attribute this player does not read"},
+        {"an output semantic", "float4 shade() : COLOR { return v_T; }\nvoid main() { gl_FragColor = shade(); }\n", "belongs"},
+    };
+    for (const Case& one : cases) {
+        const auto program = translateProgram(loose(one.body));
+        const std::string what = std::string("refused with why, then its errors as written: ") + one.what;
+        const std::size_t asWritten = program ? std::string::npos : program.error().find(".\nAs written: shaders/m.frag:");
+        const bool held = asWritten != std::string::npos && program.error().starts_with("The shader m does not compile with HLSL's conversions: ") &&
+                          program.error().find(one.second) < asWritten;
+        check(held, what.c_str());
+        if (!held) std::fprintf(stderr, "  %s: %s\n", one.what, program ? "compiled" : program.error().c_str());
+    }
+
+    std::string many;
+    for (int i = 0; i < 15; ++i) many += std::format("vec3 a{} = v_T;\n", i);
+    const auto program = translateProgram(loose(many + "gl_FragColor = vec4(nothing(a0));"));
+    const std::size_t why = program ? std::string::npos : program.error().find("calls nothing(vec3)");
+    check(why < 100 && program.error().size() > 1500, "what stops a shader with many errors as written is at its refusal's start");
+    if (why >= 100) std::fprintf(stderr, "  %s\n", program ? "compiled" : program.error().c_str());
+}
+
+// GOAL: a function's `static` variable is translated, as an ordinary one of the function, where that gives
+//       what HLSL's single start does: nothing writes to it, and its value reads only constants, uniforms
+//       and other such variables. Whatever writes to it, by any route, or may start it differently at
+//       another call, refuses the shader for that reason.
+// WHY-THIS-SHAPE: the translated ones are compared with the same shader written by hand, so one given
+//       another value fails. Every refused one is valid but for `static`: the same text without the word
+//       must compile, so a row refused for anything else cannot pass.
+// CONTROL: T41a, control_batch.sh, --phase conversionStatics, each restored, every row red at least once.
+//       backend/daemon/we_compat/shader_conversions.cpp: write() not asking for Fixed::Static -> every
+//       "written" and "given" row; write() left out of assignment(), or of its compound form alone, of step(),
+//       of call()'s out parameters, sincos (each result), modf and frexp, and the variable lost by a cast, a
+//       component, an element, a member or brackets -> "FAIL: a function's static variable is refused: " and
+//       that route's row; primary() or call() not setting m_varies, or declaration() not refusing a value
+//       that varies -> the "started" rows; declaration() starting m_varies false -> "FAIL: a function's
+//       static variable without a value"; not starting it again -> "... is translated: after a value that
+//       varies was read"; refusing what GLSL does not fold -> "... is translated: of any()".
+//       backend/daemon/we_compat/shader_translate.cpp keeping its own overloads for the second compile ->
+//       "... is translated: of a built-in our own helpers share a name with".
+void conversionStatics()
+{
+    const Rule rules[] = {
+        {"of a built-in GLSL does not fold", "static const mat3 t = transpose(mat3(2.0)); float a = v_T; gl_FragColor = vec4(t[u_i], a);",
+         "const mat3 t = transpose(mat3(2.0)); float a = float(v_T); gl_FragColor = vec4(t[u_i], a);"},
+        {"of any()", "static const bool t = any(bvec2(true)); float a = v_T; gl_FragColor = vec4(t ? a : 0.0);",
+         "const bool t = any(bvec2(true)); float a = float(v_T); gl_FragColor = vec4(t ? a : 0.0);"},
+        {"of a uniform", "float by(float a) { static const float k = u_f * 2; return a * k; }\nvoid main() { gl_FragColor = vec4(by(v_T)); }\n",
+         "float by(float a) { const float k = u_f * float(2); return a * k; }\nvoid main() { gl_FragColor = vec4(by(float(v_T))); }\n"},
+        {"of a texture at a uniform place", "static const vec4 t = texSample2D(g_Texture0, u_v3); gl_FragColor = t;",
+         "const vec4 t = texSample2D(g_Texture0, vec2(u_v3)); gl_FragColor = t;"},
+        {"of a run-time constant of the file", "const float k = u_f;\nvoid main() { static float s = k; gl_FragColor = vec4(s); }\n",
+         "float k = u_f;\nvoid main() { float s = k; gl_FragColor = vec4(s); }\n"},
+        {"not const, never written", "static float q = 2.0; float a = v_T; gl_FragColor = vec4(a * q);",
+         "float q = 2.0; float a = float(v_T); gl_FragColor = vec4(a * q);"},
+        {"a table", "static float w[3] = {0.25, 1, u_f}; gl_FragColor = vec4(w[u_i]);",
+         "float w[3] = float[](0.25, float(1), u_f); gl_FragColor = vec4(w[u_i]);"},
+        {"of another static one", "static float p = u_f, q = p * 2.0; gl_FragColor = vec4(q);", "float p = u_f, q = p * 2.0; gl_FragColor = vec4(q);"},
+        {"the length of an array that varies", "float w[2] = {v_F, u_f}; static const int n = w.length(); gl_FragColor = vec4(w[u_i] * n);",
+         "float w[2] = float[](v_F, u_f); const int n = w.length(); gl_FragColor = vec4(w[u_i] * float(n));"},
+        {"given to a parameter that is only read", "static vec3 s = vec3(0.5); gl_FragColor = scaled(s, v_T).xyzz;",
+         "vec3 s = vec3(0.5); gl_FragColor = scaled(s, float(v_T)).xyzz;"},
+        {"hidden by a variable that is written", "static float s = 0.5; { float s = v_T; s += 1.0; gl_FragColor = vec4(s); } gl_FragColor.x = s;",
+         "float s = 0.5; { float s = float(v_T); s += 1.0; gl_FragColor = vec4(s); } gl_FragColor.x = s;"},
+        {"of a built-in our own helpers share a name with", "static vec3 s = max(0.5, u_v3); gl_FragColor = vec4(s * v_T, 1.0);",
+         "vec3 s = max(vec3(0.5), u_v3); gl_FragColor = vec4(s * vec3(v_T), 1.0);"},
+        {"after a value that varies was read", "float a = v_T; static float s = u_f, t = 1.0; gl_FragColor = vec4(a * s + t);",
+         "float a = float(v_T); float s = u_f, t = 1.0; gl_FragColor = vec4(a * s + t);"},
+    };
+    for (const Rule& rule : rules) sameAsPlain(rule, "a function's static variable is translated: ");
+
+    // Each `@` is the word `static`. `bump` and `halve` write to what they are given.
+    const std::string helpers = "struct S { float a; vec2 b; };\nfloat g = 1.0;\nfloat own() { return 1.0; }\n"
+                                "float bump(inout float a) { a += 1.0; return a; }\nvoid halve(out vec3 a) { a = vec3(0.5); }\n"
+                                "bool any(bvec3 a) { return g > 0.0; }\nvoid pair(out float a[2]) { a[0] = 0.5; a[1] = 0.25; }\n";
+    const std::pair<const char*, const char*> refused[] = {
+        {"written by =", "@ float s = 0.0; s = 1.0; return s;"},
+        {"written by +=", "@ float s = 0.0; s += 1.0; return s;"},
+        {"written by %=", "@ float s = 5.0; s %= 2.0; return s;"},
+        {"written by *= with a matrix", "@ vec4 s = vec4(1.0); s *= u_m; return s.x;"},
+        {"written by <<=", "@ int s = 1; s <<= 1; return s;"},
+        {"written by ++ before it", "@ float s = 0.0; return ++s;"},
+        {"written by ++ after it", "@ float s = 0.0; return s++;"},
+        {"written by -- before it", "@ float s = 0.0; return --s;"},
+        {"written by -- after it", "@ float s = 0.0; return s--;"},
+        {"a component written", "@ vec3 s = vec3(0.0); s.y += 1.0; return s.y;"},
+        {"the one component of a number written", "@ float s = 0.0; s.x += 1.0; return s;"},
+        {"an array given to an out parameter", "@ float s[2] = {0.0, 1.0}; pair(s); return s[0];"},
+        {"an element written", "@ float s[2] = {0.0, 1.0}; s[u_i]++; return s[0];"},
+        {"a column's component written", "@ mat3 s = mat3(1.0); s[1].x = a; return s[1].x;"},
+        {"a member's component written", "@ S s = S(0.0, vec2(1.0)); s.b.x -= 1.0; return s.b.x;"},
+        {"written in brackets", "@ float s = 0.0; ((s)) += 1.0; return s;"},
+        {"written through a cast to its own type", "@ float s = 0.0; (float)s += 1.0; return s;"},
+        {"stepped through a cast to its own type", "@ float s = 0.0; ((float)s)++; return s;"},
+        {"written inside another expression", "@ float s = 0.0; float b = a * (s = a); return b + s;"},
+        {"written by a loop", "float b = 0.0; for (@ int i = 0; i < 3; i++) b += a; return b;"},
+        {"written in an inner block", "@ float s = 0.0; if (a > 0.0) { s = a; } return s;"},
+        {"given to an inout parameter", "@ float s = 0.0; return bump(s);"},
+        {"given to an out parameter", "@ vec3 s = vec3(0.0); halve(s); return s.x;"},
+        {"a part given to an inout parameter", "@ vec3 s = vec3(0.0); return bump(s.y);"},
+        {"given through a cast to an inout parameter", "@ float s = 0.0; return bump((float)s);"},
+        {"written by sincos, the sine", "@ float s = 0.0; float c; sincos(a, s, c); return s;"},
+        {"written by sincos, the cosine", "@ float c = 0.0; float s; sincos(a, s, c); return c;"},
+        {"written by modf", "@ float s = 0.0; modf(a, s); return s;"},
+        {"written by frexp, a whole number", "@ int s = 0; frexp(a, s); return s;"},
+        {"written by frexp, a fraction", "@ float s = 0.0; frexp(a, s); return s;"},
+        {"started from a parameter", "@ const float s = a; return s;"},
+        {"started from a parameter among constants", "@ const float s[2] = {1.0, a * 2.0}; return s[u_i];"},
+        {"started from an ordinary variable", "float b = a; @ float s = b; return s;"},
+        {"started from a varying", "@ float s = v_T.x; return s;"},
+        {"started from the fragment's place", "@ float s = gl_FragCoord.x; return s;"},
+        {"started from a global that may be written", "@ float s = g; return s;"},
+        {"started by the shader's own function", "@ float s = own(); return s;"},
+        {"started by the shader's own function of a built-in's name", "@ bool s = any(bvec3(u_v3)); return s;"},
+        {"the second of two started from a parameter", "@ float s = 1.0, t = a; return s + t;"},
+    };
+    for (const auto& [what, text] : refused) {
+        const auto program = [&](std::string_view word) {
+            std::string body(text);
+            body.replace(body.find('@'), 1, word);
+            // The cut vector has both forms converted, so only the word tells them apart.
+            return translateProgram(loose(helpers + "float next(float a) { " + body + " }\nvoid main() { float b = v_T; gl_FragColor = vec4(next(b), next(2.0), 0.0, 1.0); }\n"));
+        };
+        const auto without = program("");
+        if (!without) {
+            harnessFailure(std::string(what) + ": the shader does not compile without `static`: " + without.error());
+            continue;
+        }
+        const auto with = program("static");
+        const bool held = !with && with.error().starts_with("The shader m does not compile with HLSL's conversions: it keeps a variable from one call of a function to the next");
+        check(held, (std::string("a function's static variable is refused: ") + what).c_str());
+        if (!held) std::fprintf(stderr, "  %s: %s\n", what, with ? "compiled" : with.error().c_str());
+    }
+    const char* const unset = "float next() { static float s; return s; }\nvoid main() { gl_FragColor = vec4(next()); }\n";
+    refusedFor(translateProgram(loose(unset)), "keeps a variable from one call of a function to the next", "a function's static variable without a value");
+    refusedFor(translateProgram(loose("static const float s = u_f; s = v_T; gl_FragColor = vec4(s);")), "writes to a constant",
+               "a function's static constant that is written");
+    refusedFor(translateProgram(loose("const float k = u_f;\nvoid main() { (float)k += 1.0; gl_FragColor = vec4(k); }\n")), "writes to a constant",
+               "a run-time constant written through a cast to its own type");
+}
+
+// GOAL: a shader's own inverse() is known by its parameter's type, however it is spelled: it replaces the
+//       built-in one for that type, and for that type alone. So is its own max() of a number and a vector.
+// WHY-THIS-SHAPE: compared with the same shader in GLSL's short names, whose own inverse() gives a value
+//       the built-in does not, so calling the wrong one fails as well as a clash of the two.
+// CONTROL: T41a, control_batch.sh, --phase conversionOwnFunctions, each restored.
+//       backend/daemon/we_compat/shader_translate.cpp signatureAt() keeping the word as written -> "FAIL: a
+//       shader's own inverse(float3x3) and inverse(mat2) replace the built-in ones";
+//       backend/daemon/we_compat/shader_text.h canonicalType() leaving a square matrix both its digits -> the
+//       same lines, dropping one of any matrix's -> "FAIL: a shader's own inverse(mat3x2) leaves the built-in
+//       mat3 one reachable"; backend/daemon/we_compat/shader_conversions.cpp call() always preferring the
+//       built-in -> "FAIL: a shader's own max(float,float3) replaces the helper of that type".
+void conversionOwnFunctions()
+{
+    const auto program = [](std::string_view three, std::string_view two) {
+        return translateProgram(loose(std::format("{0} inverse({0} m) {{ return m * 3.0; }}\n{1} inverse(const in {1} m) {{ return m * 5.0; }}\n"
+                                                  "void main() {{ gl_FragColor = inverse(u_m)[0] + vec4(inverse(mat3(u_m))[1], inverse(mat2(u_m))[0].x); }}\n",
+                                                  three, two)));
+    };
+    const auto plain = program("mat3", "mat2");
+    for (const auto& [three, two] : {std::pair("float3x3", "mat2"), std::pair("mat3x3", "mat2x2"), std::pair("half3x3", "float2x2"), std::pair("mat3", "half2x2")}) {
+        sameFragment(program(three, two), plain, std::format("a shader's own inverse({}) and inverse({}) replace the built-in ones", three, two));
+    }
+    // A matrix that is not square keeps both its sides.
+    const auto oblong = translateProgram(loose("mat3x2 inverse(mat3x2 m) { return m; }\nfloat3x2 twice(float3x2 m) { return m * 2.0; }\n"
+                                               "void main() { gl_FragColor = vec4(inverse(mat3(u_m))[0], twice(inverse(mat3x2(u_m)))[2].y); }\n"));
+    check(oblong.has_value(), "a shader's own inverse(mat3x2) leaves the built-in mat3 one reachable");
+    if (!oblong) std::fprintf(stderr, "  %s\n", oblong.error().c_str());
+    const auto scalar = [](const char* type) {
+        return translateProgram(loose(std::format("{0} max(float a, {0} b) {{ return b * 3.0; }}\nvoid main() {{ gl_FragColor = max(0.5, u_v3).xyzz; }}\n", type)));
+    };
+    sameFragment(scalar("float3"), scalar("vec3"), "a shader's own max(float,float3) replaces the helper of that type");
+    // GOAL: an own inverse() of an array of matrices replaces no built-in one, in a stage taken as written and
+    //       in a converted one, and each call reaches the one of its argument's type.
+    // WHY-THIS-SHAPE: compared with the same shader whose function is called `mine`. Both own an inverse() of
+    //       mat2 besides, unused: an own one has the built-in called through a function of ours, which is
+    //       another SPIR-V than the bare built-in.
+    // CONTROL: T41b, control_batch.sh, --phase conversionOwnFunctions, each restored.
+    //       backend/daemon/we_compat/shader_translate.cpp signatureAt() not adding "[]" -> all four lines, adding it
+    //       only after a type or only after a name -> the two of the other form.
+    //       backend/daemon/we_compat/shader_conversions.cpp overload()'s distance() fitting no array of matrices ->
+    //       "FAIL: the same in a converted stage: mat3 m[2]", the stage taken as written staying green.
+    for (const char* parameter : {"mat3 m[2]", "mat3[2] m"}) {
+        const auto array = [&](const char* name, const char* cut) {
+            return translateProgram(loose(std::format("mat2 inverse(mat2 m) {{ return m; }}\nmat3 {0}({1}) {{ return m[0] * m[1]; }}\n"
+                                                      "void main() {{ float cut = {2}; mat3 m[2]; m[0] = mat3(u_m); m[1] = inverse(m[0]); gl_FragColor = {0}(m)[0].xyzz * cut; }}\n",
+                                                      name, parameter, cut)));
+        };
+        sameFragment(array("inverse", "v_F"), array("mine", "v_F"), std::format("the built-in mat3 inverse stays reachable beside the shader's own inverse of {}", parameter));
+        sameFragment(array("inverse", "v_T"), array("mine", "float(v_T)"), std::format("the same in a converted stage: {}", parameter));
+    }
+}
+
+// GOAL: a shader's own functions that differ only in an array parameter's size are told apart by it, wherever
+//       the size is written and also when a constant gives it: a call has the result and the writes of the one
+//       GLSL calls. Where a size is not known, a write it may make is seen, or the call is refused.
+// WHY-THIS-SHAPE: `$` is the word `static`, and `@` a vector cut to a number, which has every row converted.
+//       The same text without the word and with the cut written out is GLSL as it stands: the translated rows
+//       must give its SPIR-V, and it must compile for the refused ones, so that none is refused for another fault.
+//       Of two result types only the vec2 is read by its `.y`: assigned to a vec2, a number taken for it would be
+//       converted to the same SPIR-V.
+// CONTROL: T41b, control_batch.sh, --phase conversionArraySizes, each restored, every row red at least once. In
+//       backend/daemon/we_compat/shader_conversions.cpp: overload()'s distance() not comparing sizes -> "FAIL:
+//       functions told apart by an array's size: results of two types"; taking a size not known for a sure fit ->
+//       "... one that fits beside a writing one", for no fit -> "FAIL: a call refused by an array's size: the
+//       writing one's size worked out", for the best fit -> "... the reading one's size worked out"; its ambiguity
+//       test without equal fits, and function() comparing the parameters' types alone -> "... both sizes worked
+//       out"; function() keeping each prototype -> "... the only one, its size worked out, with a prototype";
+//       arraySize() never knowing a size -> "... a static given to the one that writes"; wholeNumber() not reading
+//       a constant -> "... sizes given by constants", brackets or a `u` -> "... sizes by constants", reading
+//       base eight as ten -> "... a size in base eight"; declaration() keeping a truth's number -> "... given by a
+//       truth"; lookup() starting at the file's scope -> "... a size by a constant that hides another"; convert()
+//       or ternary() comparing sizes -> "... arrays joined"; and the size lost after the type or after the name, of
+//       a variable, a parameter, a member, a result or a made array, each alone -> a row of that place.
+//       backend/daemon/we_compat/shader_translate.cpp refusing at the first refusal, never converting -> every
+//       row, so GLSL accepts none of them as written.
+void conversionArraySizes()
+{
+    const auto program = [](std::string text, std::string_view lasting, std::string_view cut) {
+        for (std::size_t at; (at = text.find('$')) != std::string::npos;) text.replace(at, 1, lasting);
+        for (std::size_t at; (at = text.find('@')) != std::string::npos;) text.replace(at, 1, cut);
+        return translateProgram(loose(text));
+    };
+    struct Row {
+        const char* what;
+        const char* globals;
+        const char* body;
+    };
+    const Row rows[] = {
+        {"a static given to the one that only reads", "float f(float a[2]) { return a[0]; }\nfloat f(inout float a[3]) { a[0] += 1.0; return a[0]; }",
+         "$ float s[2] = float[](0.5, u_f); return f(s);"},
+        {"the same, the writing one first", "float f(inout float a[3]) { a[0] += 1.0; return a[0]; }\nfloat f(float a[2]) { return a[0]; }",
+         "$ float s[2] = float[](0.5, u_f); return f(s);"},
+        {"results of two types", "float f(float a[2]) { return a[0]; }\nvec2 f(float a[3]) { return vec2(a[1], a[2]); }",
+         "float p[2] = float[](0.5, u_f); float q[3] = float[](0.5, u_f, 2.0); return f(p) + f(q).y;"},
+        {"results of two types, sizes after the type", "float f(float[2] a) { return a[0]; }\nvec2 f(float[3] a) { return vec2(a[1], a[2]); }",
+         "float[2] p = float[2](0.5, u_f); float[3] q = float[3](0.5, u_f, 2.0); return f(p) + f(q).y;"},
+        {"results of two types, sizes by constants",
+         "const int N = 2;\nconst uint M = 3u;\nconst int K = (N);\nfloat f(float a[K]) { return a[0]; }\nvec2 f(float a[(M)]) { return vec2(a[1], a[2]); }",
+         "float p[2] = float[](0.5, u_f); float q[3u] = float[](0.5, u_f, 2.0); return f(p) + f(q).y;"},
+        {"a constant hidden by another", "const int N = 2;\nfloat f(float a[2]) { return a[0]; }\nvec2 f(float a[3]) { return vec2(a[1], a[2]); }",
+         "const int N = 3; float q[N]; q[0] = q[1] = q[2] = u_f; return f(q).y;"},
+        {"a result and a made array",
+         "float f(float a[2]) { return a[0]; }\nvec2 f(float a[3]) { return vec2(a[1], a[2]); }\nfloat[3] made() { return float[3](0.5, u_f, 2.0); }",
+         "return f(made()).y + f(float[3](u_f, 1.0, 2.0)).y + f(float[2](u_f, 1.0));"},
+        {"a structure's members, the size after the name and after the type",
+         "struct S { float a[3]; float[2] b; };\nfloat f(float a[2]) { return a[0]; }\nvec2 f(float a[3]) { return vec2(a[1], a[2]); }",
+         "S s = S(float[](0.5, u_f, 2.0), float[](u_f, 1.0)); return f(s.a).y + f(s.b);"},
+        {"one that fits beside a writing one whose size is worked out",
+         "const int N = 1;\nfloat f(inout float a[N + 2]) { a[0] += 1.0; return a[0]; }\nfloat f(float a[2]) { return a[0]; }", "$ float s[2] = float[](0.5, u_f); return f(s);"},
+        {"a prototype and its function, the size worked out in one", "const int N = 1;\nfloat f(float a[2]);\nfloat f(float a[N * 2]) { return a[0]; }",
+         "$ float s[2] = float[](0.5, u_f); return f(s);"},
+        {"the only one, its size worked out, with a prototype", "const int N = 1;\nfloat f(float a[N * 2]);\nfloat f(float a[N * 2]) { return a[0]; }",
+         "$ float s[2] = float[](0.5, u_f); return f(s);"},
+        {"an array whose size its value gives", "float f(float a[2]) { return a[0]; }", "$ float s[] = float[](0.5, u_f); return f(s);"},
+        {"arrays joined where one's size is worked out", "const int N = 1;\nfloat[2] f(float a[N * 2]) { float b[2] = a; return u_f > 0.0 ? a : b; }",
+         "float p[N * 2] = float[](0.5, u_f); float q[2]; q = p; q = f(q); return q[0];"},
+    };
+    const auto whole = [](const Row& row) {
+        return std::format("{}\nfloat next() {{ {} }}\nvoid main() {{ float cut = @; gl_FragColor = vec4(next(), next(), cut, 1.0); }}\n", row.globals, row.body);
+    };
+    for (const Row& row : rows) {
+        sameFragment(program(whole(row), "static", "v_T"), program(whole(row), "", "float(v_T)"),
+                     std::string("functions told apart by an array's size: ") + row.what);
+    }
+
+    const char* const lasting = "keeps a variable from one call of a function to the next";
+    const char* const unclear = "calls f in a way that fits more than one definition";
+    const char* const writing = "float f(float a[2]) { return a[0]; }\nfloat f(inout float a[3]) { a[0] += 1.0; return a[0]; }";
+    const std::tuple<Row, const char*> refused[] = {
+        {{"a static given to the one that writes", writing, "$ float s[3] = {0.5, 1.0, 2.0}; return f(s);"}, lasting},
+        {{"a static with its size after the type", writing, "$ float[3] s = {0.5, 1.0, 2.0}; return f(s);"}, lasting},
+        {{"parameters with their sizes after the type", "float f(float[2] a) { return a[0]; }\nfloat f(inout float[3] a) { a[0] += 1.0; return a[0]; }",
+          "$ float s[3] = {0.5, 1.0, 2.0}; return f(s);"}, lasting},
+        {{"sizes given by constants", "const int N = 2;\nconst int M = 3;\nfloat f(float a[N]) { return a[0]; }\nfloat f(inout float a[M]) { a[0] += 1.0; return a[0]; }",
+          "$ float s[M] = {0.5, 1.0, 2.0}; return f(s);"}, lasting},
+        {{"a size by a constant that hides another", "const int N = 2;\nfloat f(float a[2]) { return a[0]; }\nfloat f(inout float a[3]) { a[0] += 1.0; return a[0]; }",
+          "const int N = 3; $ float s[N] = {0.5, 1.0, 2.0}; return f(s);"}, lasting},
+        {{"the writing one's size worked out", "const int N = 2;\nfloat f(float a[2]) { return a[0]; }\nfloat f(inout float a[N + 1]) { a[0] += 1.0; return a[0]; }",
+          "$ float s[3] = {0.5, 1.0, 2.0}; return f(s);"}, lasting},
+        {{"the reading one's size worked out", "const int N = 1;\nfloat f(float a[N * 2]) { return a[0]; }\nfloat f(inout float a[3]) { a[0] += 1.0; return a[0]; }",
+          "$ float s[3] = {0.5, 1.0, 2.0}; return f(s);"}, lasting},
+        {{"both sizes worked out", "const int N = 1;\nfloat f(float a[N * 2]) { return a[0]; }\nfloat f(inout float a[N + 2]) { a[0] += 1.0; return a[0]; }",
+          "$ float s[3] = {0.5, 1.0, 2.0}; return f(s);"}, unclear},
+        {{"a static whose size its value gives", writing, "$ float s[] = float[](0.5, 1.0, 2.0); return f(s);"}, unclear},
+        // Read as ten, it would be the one that only reads.
+        {{"a size in base eight", "float f(float a[10]) { return a[0]; }\nfloat f(inout float a[8]) { a[0] += 1.0; return a[0]; }", "$ float s[010] = {0.5, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0}; return f(s);"}, unclear},
+    };
+    for (const auto& [row, why] : refused) {
+        // A list in braces is HLSL's: as GLSL has it, with the array's constructor.
+        std::string plain = whole(row);
+        if (const std::size_t at = plain.find("= {"); at != std::string::npos) {
+            plain.replace(at, 3, "= float[](");
+            plain.replace(plain.find("};", at), 2, ");");
+        }
+        if (const auto valid = program(plain, "", "float(v_T)"); !valid) {
+            harnessFailure(std::string(row.what) + ": the hand-written shader does not compile: " + valid.error());
+            continue;
+        }
+        refusedFor(program(whole(row), "static", "v_T"), why, (std::string("a call refused by an array's size: ") + row.what).c_str());
+    }
+    // A truth holds 1 of the 2 it is given, so it is the one that writes. GLSL wants the truth written out.
+    const auto truth = [&](const std::string& constants) {
+        return constants + "\nfloat f(float a[2]) { return a[0]; }\nfloat f(inout float a[1]) { a[0] += 1.0; return a[0]; }\n"
+                           "float next() { $ float s[N] = float[](0.5); return f(s); }\nvoid main() { float cut = @; gl_FragColor = vec4(next(), next(), cut, 1.0); }\n";
+    };
+    if (const auto valid = program(truth("const bool B = bool(2);\nconst int N = int(B);"), "", "float(v_T)"); !valid) {
+        harnessFailure("a size given by a truth: the hand-written shader does not compile: " + valid.error());
+        return;
+    }
+    refusedFor(program(truth("const bool B = 2;\nconst int N = B;"), "static", "v_T"), unclear, "a call refused by an array's size: given by a truth");
+}
+
+// GOAL: where a shader defines a function under a built-in's name, GLSL calls the one the conversions chose,
+//       the shader's own or the built-in, also when the converted arguments would fit the other; so a
+//       `static` variable is refused exactly when the function chosen writes to it or may start it anew.
+// WHY-THIS-SHAPE: `@` is the shader's own function and `#` the built-in. The same text with the own one
+//       called `mine`, where there is nothing to choose, must compile to the same SPIR-V, so either call
+//       reaching the other function fails. Most `#` calls convert to the very types the own one takes. The
+//       cut vector in main has every row converted.
+// CONTROL: T41a, control_batch.sh, --phase conversionOwnNames, each restored, every row red at least once.
+//       backend/daemon/we_compat/shader_conversions.cpp: nameOwn() doing nothing, or not called by
+//       function(), or by call() -> "FAIL: a shader's own function of a built-in's name and the built-in are
+//       each called where chosen: max"; kSpecialNames left out of namesBuiltIn() -> the same for "any",
+//       kBuiltIns -> for "max"; m_own left "wpx_own_" -> for "words of the shader's that the private name could
+//       be"; call() setting m_varies for any name the shader defines -> for "any starting a static", not
+//       setting it for its own -> "FAIL: a static started by the shader's own pow()"; not calling write() ->
+//       "FAIL: a static written by the shader's own max()"; the shader's own preferred on a loose match ->
+//       for "pow starting a static", the built-in always preferred -> for "rcp".
+void conversionOwnNames()
+{
+    const auto program = [](std::string text, std::string_view builtIn, std::string_view own) {
+        for (std::size_t at; (at = text.find('@')) != std::string::npos;) text.replace(at, 1, own);
+        for (std::size_t at; (at = text.find('#')) != std::string::npos;) text.replace(at, 1, builtIn);
+        return translateProgram(loose(text));
+    };
+    const auto whole = [](std::string_view globals, std::string_view body) {
+        return std::format("float g = 1.0;\n{}\nvoid main() {{ float cut = v_T; {} }}\n", globals, body);
+    };
+    struct Row {
+        const char* what;
+        const char* name;
+        const char* globals;
+        const char* body;
+    };
+    const Row rows[] = {
+        {"max", "max", "vec3 @(vec3 a, vec3 b) { return a * b * g; }", "gl_FragColor = vec4(@(u_v3, u_v3) + #(0.5, u_v3) + @(ivec3(u_i), u_v3), #(u_f, 1));"},
+        {"pow starting a static", "pow", "vec2 @(vec2 a, vec2 b) { return a * b * g; }\nfloat next() { static vec2 s = #(2.0, vec2(3.0)); g += 1.0; return s.x; }",
+         "gl_FragColor = vec4(next(), next(), @(u_v2, u_v2));"},
+        {"intBitsToFloat starting a static", "intBitsToFloat",
+         "vec2 @(ivec2 a) { return vec2(a) * g; }\nfloat next() { static vec2 s = #(vec2(1.5)); g += 1.0; return s.x; }", "gl_FragColor = vec4(next(), next(), @(ivec2(u_i)));"},
+        {"max with an inout parameter beside a static", "max",
+         "vec3 @(vec3 a, inout vec3 b) { b += a; return b; }\nfloat next() { static vec3 s = vec3(0.25); return #(0.5, s).x; }",
+         "vec3 w = u_v3; gl_FragColor = vec4(@(u_v3, w), next() + w.x);"},
+        {"texture with an inout parameter beside a static", "texture",
+         "vec4 @(sampler2D s, inout vec2 p) { p += 0.5; return vec4(p, p); }\nvec4 next() { static const vec3 s = vec3(0.25); return #(g_Texture0, s); }",
+         "vec2 p = u_v2; gl_FragColor = @(g_Texture0, p) + next() + p.xyxy;"},
+        {"max with an out parameter", "max", "float @(float a, out float b) { b = a * 2.0; return a; }", "float w; gl_FragColor = vec4(@(u_i, w), w, #(u_f, u_v2));"},
+        {"sign", "sign", "float @(float a) { return a * g; }", "gl_FragColor = vec4(#(u_v3), @(u_f));"},
+        {"abs of unsigned numbers", "abs", "uint @(uint a) { return a + 1u; }", "gl_FragColor = vec4(#(uvec2(uint(u_f))), @(uint(u_f)), #(u_f));"},
+        {"dot of whole numbers", "dot", "int @(ivec3 a, ivec3 b) { return a.x + b.y; }", "gl_FragColor = vec4(#(ivec2(u_i), ivec2(3)), @(ivec3(u_i), ivec3(2)), #(u_v3, u_v3), 1.0);"},
+        {"rcp", "rcp", "vec3 @(vec3 a) { return a * g; }", "gl_FragColor = vec4(@(u_v3), 1.0) + #(u_v2).xyxy;"},
+        {"mad", "mad", "float @(float a, float b, float c) { return a * g; }", "gl_FragColor = vec4(#(u_v3, 2, 1.0), @(u_f, 2, 1.0));"},
+        {"ldexp", "ldexp", "vec3 @(vec3 a, vec3 b) { return a * g; }", "gl_FragColor = vec4(#(u_v3, u_f) + @(u_v3, u_v3), 1.0);"},
+        {"lessThan, which < is written with", "lessThan", "bvec3 @(vec3 a, vec3 b) { return bvec3(a * b * g); }",
+         "gl_FragColor = vec4(any(u_v3 < 0.5), any(@(u_v3, u_v3)), all(#(u_f, u_v3)), 1.0);"},
+        {"not, which ! is written with", "not", "bvec3 @(bvec3 a) { return a; }", "gl_FragColor = vec4(any(!u_v3), any(#(u_v3)), any(@(bvec3(u_v3))), 1.0);"},
+        {"any", "any", "bool @(bvec3 a) { return a.x && g > 0.0; }", "gl_FragColor = vec4(#(u_v3), @(bvec3(u_v3)), #(u_f), 1.0);"},
+        {"any starting a static", "any", "bool @(bvec3 a) { return g > 0.0; }\nbool next() { static bool s = #(u_v3); g -= 1.0; return s; }",
+         "gl_FragColor = vec4(next(), next(), @(bvec3(u_v3)), 1.0);"},
+        {"all", "all", "bool @(bvec3 a) { return a.x && g > 0.0; }", "gl_FragColor = vec4(#(u_v3), @(bvec3(u_v3)), #(u_f), 1.0);"},
+        {"transpose", "transpose", "mat3 @(mat3 m) { return m * 2.0; }", "gl_FragColor = #(u_m)[0] + @(mat3(u_m))[0].xyzz;"},
+        {"determinant", "determinant", "float @(mat3 m) { return g; }", "gl_FragColor = vec4(#(u_m), @(mat3(u_m)), 0.0, 1.0);"},
+        {"matrixCompMult", "matrixCompMult", "mat3 @(mat3 a, mat3 b) { return a; }", "gl_FragColor = #(u_m, u_m)[0] + @(mat3(u_m), mat3(u_m))[0].xyzz;"},
+        {"outerProduct", "outerProduct", "mat2x3 @(vec3 a, vec2 b) { return mat2x3(a * g, a); }", "gl_FragColor = #(u_v2, u_v3)[0].xyxy + @(u_v3, u_v2)[0].xyzz;"},
+        {"CASTI", "CASTI", "int @(float a) { return 7; }", "gl_FragColor = vec4(#(u_v2), @(u_f) / 2, 0.0, 1.0);"},
+        {"sincos", "sincos", "void @(float a, out float b, out float c) { b = a; c = g; }", "float a, b, c, d; #(u_v3, a, b); @(u_f, c, d); gl_FragColor = vec4(a, b, c, d);"},
+        {"modf", "modf", "float @(float a, out float b) { b = g; return a; }", "float a, b; gl_FragColor = vec4(#(u_v3, a), @(u_f, b), a, b);"},
+        {"frexp with a whole exponent", "frexp", "float @(float a, out int b) { b = 3; return a; }", "int a, b; gl_FragColor = vec4(#(u_v3, a), @(u_f, b), a, b);"},
+        {"frexp with a fraction for its exponent", "frexp", "float @(float a, out float b) { b = g; return a; }", "float a, b; gl_FragColor = vec4(#(u_v3, a), @(u_f, b), a, b);"},
+        {"a prototype in front of a call", "determinant", "float @(mat3 m);\nfloat before() { return @(mat3(u_m)) + #(u_m); }\nfloat @(mat3 m) { return g; }",
+         "gl_FragColor = vec4(before());"},
+        {"overloads with prototypes, one calling another and the built-in", "max",
+         "float @(vec2 a);\nvec3 @(vec3 a, vec3 b);\nfloat @(vec2 a) { return #(a.x, a.y) * g; }\nvec3 @(vec3 a, vec3 b) { return a * @(b.xy); }",
+         "gl_FragColor = vec4(@(u_v3, u_v3), @(u_v2) + #(u_v2, u_f).x);"},
+        {"a variable of the function's name", "max", "vec3 @(vec3 max, vec3 b) { return max * b * g; }", "vec3 a = @(u_v3, u_v3); { float max = u_f; a += max; } gl_FragColor = vec4(a, 1.0);"},
+        {"words of the shader's that the private name could be", "max",
+         "float wpx_ownxx_max = 2.0;\nvec3 wpx_own_max(vec3 a, vec3 b) { return a; }\nvec3 wpx_ownx_max(vec3 a, vec3 b) { return b; }\nvec3 @(vec3 a, vec3 b) { return a * b * g; }",
+         "gl_FragColor = vec4(@(u_v3, u_v3) + wpx_own_max(u_v3, u_v3) + wpx_ownx_max(u_v3, u_v3), wpx_ownxx_max);"},
+    };
+    for (const Row& row : rows) {
+        const std::string text = whole(row.globals, row.body);
+        const auto plain = program(text, row.name, "mine");
+        if (!plain) {
+            harnessFailure(std::string(row.what) + ": the shader whose function has a name of its own does not compile: " + plain.error());
+            continue;
+        }
+        const auto own = program(text, row.name, row.name);
+        const bool equal = own && withoutNames(own->fragment) == withoutNames(plain->fragment);
+        check(equal, (std::string("a shader's own function of a built-in's name and the built-in are each called where chosen: ") + row.what).c_str());
+        if (!equal) std::fprintf(stderr, "  %s: %s\n", row.what, own ? "compiled to something else" : own.error().c_str());
+    }
+
+    const char* const lasting = "keeps a variable from one call of a function to the next";
+    const Row refused[] = {
+        {"a static started by the shader's own pow()", "pow", "vec2 @(vec2 a, vec2 b) { return a * b * g; }\nfloat next() { static vec2 s = @(vec2(2.0), vec2(3.0)); g += 1.0; return s.x; }",
+         "gl_FragColor = vec4(next(), next(), 0.0, 1.0);"},
+        {"a static written by the shader's own max()", "max", "vec3 @(vec3 a, inout vec3 b) { b += a; return b; }\nfloat next() { static vec3 s = vec3(0.0); return @(vec3(0.5), s).x; }",
+         "gl_FragColor = vec4(next(), next(), 0.0, 1.0);"},
+        {"a static written by the shader's own texture()", "texture",
+         "vec4 @(sampler2D s, inout vec2 p) { p += 0.5; return vec4(p, p); }\nvec4 next() { static vec2 s = vec2(0.0); return @(g_Texture0, s); }", "gl_FragColor = next() + next();"},
+        {"a static written by the shader's own modf()", "modf", "float @(float a, out float b) { b = a; return a; }\nfloat next() { static float s = 0.0; return @(u_f, s) + s; }",
+         "gl_FragColor = vec4(next());"},
+    };
+    for (const Row& row : refused) refusedFor(program(whole(row.globals, row.body), row.name, row.name), lasting, row.what);
+    // GLSL has no recursion, so it is refused by that name rather than turned into the built-in.
+    refusedFor(program(whole("float @(float a, float b) { return a > 0.0 ? @(a - 1.0, b) : b; }", "gl_FragColor = vec4(@(u_f, 1.0));"), "max", "max"), "ecursi",
+               "a shader's own max() calling itself");
+}
+
+// GOAL: uniforms, varyings and vertex inputs declared with HLSL's type names are GLSL's of the same
+//       shape: the same program, interface and description as one declared with GLSL's names, also when
+//       the two stages spell one varying differently; a name neither language has is refused as written.
+// WHY-THIS-SHAPE: the whole encoded programs are compared, so an offset, a location or a type that
+//       differs fails; float4x3 is the one matrix whose sides could be swapped.
+// CONTROL: T41a, control_batch.sh, --phase conversionDeclarations, each restored.
+//       backend/daemon/we_compat/shader_text.h canonicalType() swapping the sides of HLSL's matrices ->
+//       "FAIL: declarations with HLSL's type names"; taking float5 for a vec4 -> "FAIL: a type named nearly as
+//       one of HLSL's"; backend/daemon/we_compat/shader_translate.cpp parseStatement() keeping the type as
+//       written -> "FAIL: HLSL's type names in the fragment stage alone".
+void conversionDeclarations()
+{
+    const auto written = [](std::string_view stage, bool hlsl) {
+        std::string out(stage);
+        for (const auto& [theirs, glsl] : {std::pair("float4x4", "mat4"), std::pair("float4x3", "mat4x3"), std::pair("float3x3", "mat3"),
+                                           std::pair("float4", "vec4"), std::pair("float3", "vec3"), std::pair("int2", "ivec2"),
+                                           std::pair("half2", "vec2"), std::pair("half", "float")}) {
+            for (std::size_t at; !hlsl && (at = out.find(theirs)) != std::string::npos;) out.replace(at, std::strlen(theirs), glsl);
+        }
+        return out;
+    };
+    const char* vertex = "uniform float4x4 u_m;\nuniform float4x3 u_n;\nattribute float3 a_Position;\nattribute half2 a_T;\n"
+                         "varying float4 v_T;\nvarying float3x3 v_M;\nvarying half v_F;\n"
+                         "void main() { v_T = u_m * vec4(u_n * vec4(a_Position, 1.0), 1.0); v_M = mat3(u_m); v_F = a_T.x; gl_Position = v_T; }\n";
+    const char* fragment = "uniform half u_f;\nuniform float3 u_v3; // {\"material\":\"tint\",\"default\":\"1 0.5 0.25\"}\nuniform int2 u_i[3];\n"
+                           "uniform float4x3 u_n;\nvarying float4 v_T;\nvarying float3x3 v_M;\nvarying half v_F;\n"
+                           "void main() { gl_FragColor = vec4(v_M * u_v3 * u_f + u_n[1], v_F) + v_T * vec4(u_i[2], u_i[0]); }\n";
+    const auto program = [&](bool hlslVertex, bool hlslFragment) {
+        ProgramInput in = minimal(written(fragment, hlslFragment));
+        in.vertex.bytes = written(vertex, hlslVertex);
+        return translateProgram(in);
+    };
+    const auto glsl = program(false, false);
+    if (!glsl) {
+        harnessFailure("the shader with GLSL's names does not compile: " + glsl.error());
+        return;
+    }
+    for (const auto& [hlslVertex, hlslFragment, what] :
+         {std::tuple(true, true, "declarations with HLSL's type names"), std::tuple(true, false, "HLSL's type names in the vertex stage alone"),
+          std::tuple(false, true, "HLSL's type names in the fragment stage alone")}) {
+        const auto hlsl = program(hlslVertex, hlslFragment);
+        const bool same = hlsl && encodeProgram(*hlsl) == encodeProgram(*glsl);
+        check(same, what);
+        if (!same) std::fprintf(stderr, "  %s: %s\n", what, hlsl ? "another program" : hlsl.error().c_str());
+    }
+    refusedFor(translateProgram(minimal("uniform float5 u_a;\nvoid main() { gl_FragColor = vec4(1.0); }\n")),
+               "declares u_a of a type this player does not read: float5", "a type neither language has");
+    refusedFor(translateProgram(minimal("uniform floaty u_a;\nvoid main() { gl_FragColor = vec4(1.0); }\n")),
+               "declares u_a of a type this player does not read: floaty", "a type named nearly as one of HLSL's");
+}
+
+// GOAL: a shader GLSL accepts as written is never converted, whatever HLSL would make of it; and a
+//       stage that is converted keeps the parameters, offsets, bindings and locations it has written
+//       out by hand, its partner stage unchanged.
+// WHY-THIS-SHAPE: sign(x) / 2 is a half in GLSL and 0 in HLSL, so only a stage left alone computes the
+//       half. The interface is read from the SPIR-V, an input by either name, beside the whole
+//       reflection.
+// CONTROL: T41a, control_batch.sh, --phase conversionInterface, each restored.
+//       backend/daemon/we_compat/shader_translate.cpp never taking the first compile -> "FAIL: a shader GLSL
+//       accepts keeps GLSL's meaning"; converting the fragment stage because the vertex stage was -> "FAIL: a
+//       fragment stage GLSL accepts is left as written beside it"; not converting a vertex stage -> "FAIL: a
+//       vertex stage alone is converted", any stage -> "FAIL: a stage reading every kind of input is
+//       converted"; counting a location more -> "FAIL: converting one stage changes neither the other nor the
+//       description". backend/daemon/we_compat/shader_conversions.cpp rewriting an input's location, the
+//       sampler's binding or the last parameter's offset -> the line of each.
+void conversionInterface()
+{
+    const auto asWritten = translateProgram(loose("gl_FragColor = vec4(sign(u_f) / 2);"));
+    const auto half = translateProgram(loose("gl_FragColor = vec4(sign(u_f) / 2.0);"));
+    check(asWritten && half && asWritten->fragment == half->fragment, "a shader GLSL accepts keeps GLSL's meaning");
+
+    const auto converted = translateProgram(loose("v_T.x += v_F;\nvec3 a = texSample2D(g_Texture0, v_T) * u_f; gl_FragColor = vec4(a, u_v2.x);"));
+    const auto plain = translateProgram(loose("vec4 t = v_T; t.x += v_F;\n"
+                                              "vec3 a = vec3(texSample2D(g_Texture0, vec2(t)) * u_f); gl_FragColor = vec4(a, u_v2.x);"));
+    if (!plain) {
+        harnessFailure("the hand-written shader reading every kind of input does not compile: " + plain.error());
+        return;
+    }
+    if (!converted) std::fprintf(stderr, "  %s\n", converted.error().c_str());
+    check(converted.has_value(), "a stage reading every kind of input is converted");
+    if (!converted) return;
+    Program described = *converted;
+    described.fragment = plain->fragment;
+    check(encodeProgram(described) == encodeProgram(*plain), "converting one stage changes neither the other nor the description");
+    const Spirv ours = readSpirv(converted->fragment);
+    const Spirv theirs = readSpirv(plain->fragment);
+    check(ours.decoration("wpx_in_v_T", kLocation) && ours.decoration("wpx_in_v_T", kLocation) == theirs.decoration("v_T", kLocation) &&
+              ours.decoration("v_F", kLocation) == theirs.decoration("v_F", kLocation),
+          "a converted stage's inputs keep their locations");
+    check(ours.decoration("g_Texture0", kBinding) == theirs.decoration("g_Texture0", kBinding) &&
+              ours.decoration("g_Texture0", kDescriptorSet) == theirs.decoration("g_Texture0", kDescriptorSet),
+          "a converted stage's sampler keeps its binding");
+    for (const char* member : {"u_f", "u_i", "u_v2", "u_v3", "u_m"}) {
+        check(ours.offset("WpxParameters", member) && ours.offset("WpxParameters", member) == theirs.offset("WpxParameters", member),
+              (std::string("a converted stage's parameter keeps its offset: ") + member).c_str());
+    }
+
+    // The fragment stage halves in GLSL alone, so converting it along with the vertex stage shows.
+    ProgramInput vertexOnly = loose("gl_FragColor = v_T + sign(v_F) / 2;");
+    const auto fragmentBefore = translateProgram(vertexOnly);
+    if (!fragmentBefore) {
+        harnessFailure("the shader whose vertex stage needs nothing does not compile: " + fragmentBefore.error());
+        return;
+    }
+    vertexOnly.vertex.bytes = "attribute vec3 a_Position;\nvarying vec4 v_T;\nvarying float v_F;\n"
+                              "void main() { v_F = a_Position; a_Position.x += 1.0; v_T = vec4(a_Position, 1); gl_Position = v_T; }\n";
+    const auto vertexConverted = translateProgram(vertexOnly);
+    if (!vertexConverted) std::fprintf(stderr, "  %s\n", vertexConverted.error().c_str());
+    check(vertexConverted && readSpirv(vertexConverted->vertex).decoration("wpx_in_a_Position", kLocation) == 0u,
+          "a vertex stage alone is converted");
+    check(vertexConverted && fragmentBefore->fragment == vertexConverted->fragment, "a fragment stage GLSL accepts is left as written beside it");
+}
+
+// GOAL: text made to exhaust the conversions is refused or read in bounded room: brackets, braces,
+//       signs, choices and statements nested without end, chains of operators and of else-ifs, more
+//       tokens than any shader has, and more definitions of one name; while the longest chains it
+//       accepts still leave the compiler process an answer to give.
+// WHY-THIS-SHAPE: the refusals are asked of writeConversions() itself, since glslang may not survive
+//       such text; every nest is far past what the stack would hold without the bound, so losing it is a
+//       crash, not a slow pass. The accepted chains go through the process, where glslang's stack is.
+// CONTROL: T41a, control_batch.sh, --phase conversionBounds, each restored.
+//       backend/daemon/we_compat/shader_conversions.cpp: Nested's test never true -> "FAIL: refused for its
+//       nesting, 300 deep: brackets" and the ten beside it, the run then dying without its summary; link()'s -> "FAIL: refused for
+//       its length: remainders"; kMaxTokens' -> "FAIL: refused for its length"; kMaxOverloads' -> "FAIL: refused for
+//       one name's definitions", in structure() -> "FAIL: refused for one structure's members"; kMaxChain made
+//       900 -> "FAIL: a long chain compiles"; kMaxNesting made 32 -> "FAIL: forty brackets are read"; block()
+//       ending quietly at the text's end -> "FAIL: cut short".
+void conversionBounds()
+{
+    const auto times = [](const char* part, int count) {
+        std::string out;
+        for (int i = 0; i < count; ++i) out += part;
+        return out;
+    };
+    const auto wrapped = [](const std::string& body) { return "#version 450\nvoid main() { float a = 1.0;\n" + body + "\n}\n"; };
+    // Under the token bound even at ten tokens a level.
+    const int deep = 25'000;
+    // First at a depth the stack holds without the bound, so that losing it is named before it crashes.
+    for (const int levels : {300, deep}) {
+        const std::pair<const char*, std::string> nests[] = {
+            {"brackets", wrapped("a = " + times("(", levels) + "a" + times(")", levels) + ";")},
+            {"signs", wrapped("a = " + times("- ", levels) + "a;")},
+            {"casts", wrapped("a = " + times("(float)", levels) + "a;")},
+            {"blocks", wrapped(times("{", levels) + times("}", levels))},
+            {"choices", wrapped("a = " + times("true ? a : ", levels) + "a;")},
+            {"assignments", wrapped(times("a = ", levels) + "a;")},
+            {"indexes", wrapped(times("a[", levels))},
+            {"calls", wrapped("a = " + times("sin(", levels) + "a" + times(")", levels) + ";")},
+            {"loops", wrapped(times("while (true) ", levels) + ";")},
+            {"else branches", wrapped(times("if (true) ; else { ", levels))},
+            {"attributes", wrapped(times("[loop] ", levels) + ";")},
+        };
+        for (const auto& [what, text] : nests) {
+            const auto out = writeConversions(text);
+            const bool refused = !out && contains(out.error(), "nests deeper than");
+            check(refused, std::format("refused for its nesting, {} deep: {}", levels, what).c_str());
+            if (!refused) std::fprintf(stderr, "  %s: %.300s\n", what, out ? "converted" : out.error().c_str());
+        }
+    }
+    const auto tokens = writeConversions(wrapped(times("a += 1.0;", 100'000)));
+    check(!tokens && contains(tokens.error(), "words and signs"), "refused for its length");
+    std::string overloads = "#version 450\nstruct S0 { float a; };\n";
+    for (int i = 1; i <= 70; ++i) overloads += std::format("struct S{0} {{ float a; }}; void f(S{0} s) {{}}\n", i);
+    const auto many = writeConversions(overloads);
+    check(!many && contains(many.error(), "too many times"), "refused for one name's definitions");
+    std::string members = "#version 450\nstruct S {\n";
+    for (int i = 0; i < 70; ++i) members += std::format("float m{};\n", i);
+    const auto wide = writeConversions(members + "};\n");
+    check(!wide && contains(wide.error(), "too many members"), "refused for one structure's members");
+
+    const std::pair<const char*, std::string> chains[] = {
+        {"remainders", wrapped("a = a" + times(" % 2", deep) + ";")},
+        {"parts", wrapped("a = vec2(a)" + times(".xy", deep) + ".x;")},
+        {"a comma list", wrapped("a = 1.0" + times(", a", deep) + ";")},
+        {"else-ifs", wrapped("if (a) a = 1;" + times(" else if (a > 1) a = 2;", 15'000))},
+    };
+    for (const auto& [what, text] : chains) {
+        const auto out = writeConversions(text);
+        check(!out && contains(out.error(), "chains more than"), (std::string("refused for its length: ") + what).c_str());
+        if (!out && !contains(out.error(), "chains more than")) std::fprintf(stderr, "  %s: %s\n", what, out.error().c_str());
+    }
+    // GOAL: the bound on a chain is each whole expression's own: one long expression after another is read,
+    //       wherever an expression may stand.
+    // WHY-THIS-SHAPE: two of them pass the bound together, so a place that goes on counting refuses.
+    //       The braces follow a value with no bracket between, since an array's size starts the count too.
+    // CONTROL: T41a: backend/daemon/we_compat/shader_conversions.cpp whole(), wholeList(), arraySuffix() and
+    //       braces() each not starting the count again -> "FAIL: long expressions one after another are each
+    //       read". Each restored.
+    const std::string sum = "1" + times(" + 1", 1500);
+    const auto apart = writeConversions(wrapped("int i = " + sum + "; i = " + sum + "; if (" + sum + ") ; for (i = " + sum + "; " + sum +
+                                                " < i; i = " + sum + ") ; switch (" + sum + ") { case " + sum + ": break; } float w[" + sum +
+                                                "]; float l = " + sum + ", m = {" + sum + "}; while (" + sum + ") ; return;"));
+    check(apart.has_value(), "long expressions one after another are each read");
+    if (!apart) std::fprintf(stderr, "  %.300s\n", apart.error().c_str());
+    // GOAL: what the conversions write is bounded apart from what they read: a short text that would grow past
+    //       4 MiB is refused.
+    // WHY-THIS-SHAPE: the private name of a shader's own max() is longer than any word of the shader's that
+    //       starts like it, so one long word makes every call long; no other insertion is near the bound
+    //       within the token bound.
+    // CONTROL: T41a: backend/daemon/we_compat/shader_conversions.cpp count() allowing a hundred times
+    //       kMaxWrittenBytes -> "FAIL: refused for what would be written". Restored.
+    const auto grown = writeConversions("#version 450\nfloat wpx_own" + std::string(8000, 'x') + ";\nvec3 max(vec3 a, vec3 b) { return a; }\n"
+                                        "void main() { vec3 a = vec3(1.0);\n" + times("a = max(a, a);\n", 1000) + "}\n");
+    const bool bounded = !grown && contains(grown.error(), "bytes of conversions");
+    check(bounded, "refused for what would be written");
+    if (!bounded) std::fprintf(stderr, "  %.300s\n", grown ? "converted" : grown.error().c_str());
+    // As long as is read, through the compiler process: glslang must live to answer.
+    const auto compiler = ShaderCompiler::create(WALLPAPERX_SHADER_COMPILER_PATH, std::nullopt);
+    if (!compiler) harnessFailure(compiler.error());
+    const std::pair<const char*, std::string> longest[] = {
+        {"remainders", "float a = v_T; a = a" + times(" % 2", 2000) + "; gl_FragColor = vec4(a);"},
+        {"a sum", "float a = v_T" + times(" + v_T * 2", 1000) + "; gl_FragColor = vec4(a);"},
+        {"else-ifs", "float a = v_T; if (a) a = 1;" + times(" else if (a > 1) a = 2;", 1000) + " gl_FragColor = vec4(a);"},
+    };
+    for (const auto& [what, body] : longest) {
+        if (!compiler) break;
+        const auto out = compiler->compile(loose(body));
+        check(out.has_value(), (std::string("a long chain compiles: ") + what).c_str());
+        if (!out) std::fprintf(stderr, "  %s: %s\n", what, out.error().reason.c_str());
+    }
+    // Brackets no author comes near, with room to spare under the bound.
+    check(writeConversions(wrapped("a = " + times("(", 40) + "1" + times(")", 40) + ";")).has_value(), "forty brackets are read");
+    for (const char* cut : {"#version 450\nvoid main() {", "#version 450\nvoid main(", "#version 450\nstruct", "#version 450\nlayout(", "",
+                            "#version 450\nvoid main() { float a[", "#version 450\nvoid main() { float a[2] = {1.0,", "#version 450\nprecision"}) {
+        const auto out = writeConversions(cut);
+        check(std::string_view(cut).empty() ? out.has_value() : !out.has_value(), (std::string("cut short: ") + cut).c_str());
+    }
 }
 
 // GOAL: the translator's text handling: on "uniform float a; uniform vec4 b; // {...}" the annotation
@@ -693,9 +1809,8 @@ void overloadsAndTag()
 //       definesFunction test dropped so a call counts as an own inverse (inverse_call) -> "FAIL: a
 //       file-scope inverse(mat3) initializer compiles"; the forwarders left out (inverse_fwd) -> "FAIL:
 //       an own mat3 inverse leaves the built-in mat4 one reachable"; a moved declaration keeping no line
-//       breaks (lines) -> "FAIL: a compile error names its author's line". Each restored. Re-run T36a
-//       after ownInverse became ownOverloads: definesFunction() test made `true` and the inverse
-//       forwarders' `ownsAny("inverse")` made `false` each held, with the lines above.
+//       breaks (lines) -> "FAIL: a compile error names its author's line". Each restored; all four held
+//       again in T41a.
 void textHandling()
 {
     const auto two = translateProgram(minimal("uniform float g_A; uniform vec4 g_B; // {\"material\":\"b\"}\n"
@@ -759,6 +1874,45 @@ void defaults()
                                                                : std::string("the default \"") + bad + "\" is refused";
         refusedFor(program, "gives g_D the default", what.c_str());
     }
+}
+
+// GOAL: an annotation that is JSON but for zeros before a number is read, the zeros making no
+//       difference: the number is decimal, a string keeps its zeros, and so do a fraction and an
+//       exponent; a switch's annotation too. One with another fault stays unread, its zeros mended or not.
+// WHY-THIS-SHAPE: the material's name and the value are compared; each text is refused by JSON, so one
+//       read without the rule gives neither.
+// CONTROL: T41a, control_batch.sh, --phase leadingZeros, each restored.
+//       backend/daemon/we_compat/shader_translate.cpp withoutLeadingZeros() not knowing strings, ending a string
+//       at an escaped quote, taking a digit after a point or an exponent for a number's first, or dropping a
+//       lone 0 -> "FAIL: read past its leading zeros: "; annotation() not trying it -> "FAIL: a switch's default
+//       is read past its leading zeros"; giving an unread one a material -> "FAIL: left unread: ".
+void leadingZeros()
+{
+    struct Row {
+        const char* json;
+        const char* material;
+        std::vector<double> value;
+    };
+    const Row rows[] = {
+        {R"({"material":"Speed","default":1,"range":[0,01]})", "Speed", {1}},
+        {R"({"material":"a 01 \" 02","default":010,"range":[00, 1]})", "a 01 \" 02", {10}},
+        {R"({"material":"s","default":-007.050})", "s", {-7.05}},
+        {R"({"material":"s","default":00.5e-01})", "s", {0.05}},
+        {R"({"material":"s","default":1.001e02,"x":[ 01 ,-00,1.0]})", "s", {100.1}},
+        {R"({"material":"s","default":"01 002.5","x":000})", "s", {1, 2.5}},
+        {R"({"material":"s","default":01,})", "", {}},
+        {R"({"material":"s","default":01x})", "", {}},
+        {R"({"material":"s" "default":01})", "", {}},
+    };
+    for (const Row& row : rows) {
+        const auto program = translateProgram(minimal(std::string("uniform vec4 g_D; // ") + row.json + "\nvoid main() { gl_FragColor = g_D; }\n"));
+        const Parameter* d = program && program->parameters.size() == 1 ? &program->parameters[0] : nullptr;
+        const bool held = d && d->material == row.material && d->defaultValue == row.value;
+        check(held, (std::string(*row.material ? "read past its leading zeros: " : "left unread: ") + row.json).c_str());
+        if (!held) std::fprintf(stderr, "  %s\n", !program ? program.error().c_str() : d ? d->material.c_str() : "no parameter");
+    }
+    const auto combo = translateProgram(minimal("// [COMBO] {\"combo\":\"MODE\",\"default\":03}\nvoid main() { gl_FragColor = vec4(1.0); }\n"));
+    check(combo && combo->defines.contains("MODE") && combo->defines.at("MODE") == 3, "a switch's default is read past its leading zeros");
 }
 
 // GOAL: every TextureFormat a player symbol names is defined as its .tex file number (spec_tex.md):
@@ -1668,6 +2822,8 @@ void realItems()
     int passes = 0;
     int failed = 0;
     int undescribed = 0;
+    int carried = 0;
+    int carriedFailed = 0;
     // The listing's own error, kept apart from the per-file checks so a cut-short scan is reported.
     std::error_code listing;
     for (fs::directory_iterator it(workshop, listing), end; !listing && it != end; it.increment(listing)) {
@@ -1696,6 +2852,21 @@ void realItems()
                 continue;
             }
             ++scenes;
+            // Every shader the package carries, at its own default switches: its effects', mostly.
+            for (const auto& entry : files.package().entries()) {
+                constexpr std::string_view kFolder = "shaders/", kFragment = ".frag";
+                if (!entry.name.starts_with(kFolder) || !entry.name.ends_with(kFragment)) continue;
+                ProgramRequest request;
+                request.shader = entry.name.substr(kFolder.size(), entry.name.size() - kFolder.size() - kFragment.size());
+                request.symbols.blendMode = std::nullopt;
+                if (files.package().find(shaderFile(request.shader, ShaderStage::Vertex)) == nullptr) continue;
+                ++carried;
+                const auto program = compiler->compile(files, request);
+                if (program) continue;
+                std::fprintf(stderr, "  %s %s: %s\n", pkg.c_str(), request.shader.c_str(), program.error().reason.c_str());
+                // Passing more between its stages than a device must take is no fault of its language.
+                carriedFailed += !contains(program.error().reason, "interface locations between its stages");
+            }
             for (const SceneObject& object : scene->objects) {
                 const auto* image = std::get_if<ImageObject>(&object.content);
                 if (image == nullptr) continue;
@@ -1737,8 +2908,8 @@ void realItems()
         harnessFailure("could not finish listing " + workshop.string() + ": " + listing.message());
         return;
     }
-    std::printf("we_shader_test: real items: %d packages, %d scenes, %d image-layer passes, %d failed\n", packages, scenes, passes,
-                failed);
+    std::printf("we_shader_test: real items: %d packages, %d scenes, %d image-layer passes, %d failed; %d shaders carried, %d failed\n",
+                packages, scenes, passes, failed, carried, carriedFailed);
     if (packages == 0) {
         wallpaperx::testing::notVerified("the real-item phase", "the steamapps folder holds no scene packages");
         return;
@@ -1755,6 +2926,18 @@ void realItems()
     check(undescribed == 0, "every real scene package is described");
     check(passes > 0, "the real scenes have image-layer passes");
     check(failed == 0, "every real image-layer pass compiles");
+    // GOAL: every shader the real scene packages carry compiles at its default switches, those written
+    //       in HLSL's loose ways included.
+    // WHY-THIS-SHAPE: the community's own shaders are what no shader written here stands for. A library
+    //       whose scenes carry none is not verified, not failed: that says nothing of the translation.
+    // CONTROL: T41a: backend/daemon/we_compat/shader_translate.cpp refusing a stage at its first refusal ->
+    //       "FAIL: every shader the real scenes carry compiles". Restored. The not-verified branch has no
+    //       control: the user's items do carry shaders.
+    if (carried == 0) {
+        wallpaperx::testing::notVerified("the shaders real scenes carry", "no installed scene package carries a shader of its own");
+        return;
+    }
+    check(carriedFailed == 0, "every shader the real scenes carry compiles");
 }
 
 } // namespace
@@ -1767,7 +2950,14 @@ int main(int argc, char** argv)
     const std::vector<Phase> synthetic = {
         {"digests", digests}, {"translates", translates}, {"combos", combos},   {"refusals", refusals},
         {"decoding", decoding}, {"qualifiers", qualifiers}, {"shapes", shapes}, {"headerMacros", headerMacros},
-        {"textHandling", textHandling}, {"overloadsAndTag", overloadsAndTag},{"defaults", defaults}, {"textureFormats", textureFormats},
+        {"textHandling", textHandling}, {"overloadsAndTag", overloadsAndTag}, {"conversionRules", conversionRules},
+        {"conversionBuiltIns", conversionBuiltIns},
+        {"conversionFunctions", conversionFunctions}, {"conversionRefusals", conversionRefusals},
+        {"conversionStatics", conversionStatics}, {"conversionOwnFunctions", conversionOwnFunctions},
+        {"conversionArraySizes", conversionArraySizes}, {"conversionOwnNames", conversionOwnNames},
+        {"conversionDeclarations", conversionDeclarations},
+        {"conversionInterface", conversionInterface}, {"conversionBounds", conversionBounds}, {"defaults", defaults},
+        {"leadingZeros", leadingZeros}, {"textureFormats", textureFormats},
         {"gathers", gathers},     {"compilesAndCaches", compilesAndCaches}, {"evicts", evicts},
         {"identityOnce", identityOnce}, {"replacedIdentity", replacedIdentity}, {"replacedExecutable", replacedExecutable},
         {"identifyLength", identifyLength}, {"compilerLimits", compilerLimits}, {"outOfMemory", outOfMemory},

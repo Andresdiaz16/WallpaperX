@@ -18,7 +18,10 @@ namespace wallpaperx::we {
 // put before every stage's source.
 std::string_view dialectHeader();
 
-// A sentence naming the shader and what is wrong on failure, glslang running out of memory included.
+// Each stage is compiled as written; only one GLSL refuses is tried again, with HLSL's silent
+// conversions spelled out (shader_conversions.h). A stage converted and one not fit together.
+// A sentence naming the shader and what is wrong on failure, glslang running out of memory included:
+// why the second try failed, then the errors of the stage as written.
 std::expected<Program, std::string> translateProgram(const ProgramInput& input);
 
 } // namespace wallpaperx::we

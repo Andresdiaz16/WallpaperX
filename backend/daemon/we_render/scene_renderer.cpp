@@ -1955,8 +1955,10 @@ private:
         auto program = input ? m_compiler.compile(*input) : std::expected<we::Program, CompileFailure>(std::unexpected(input.error()));
         std::expected<Compiled*, std::string> result;
         if (!program) {
-            result = std::unexpected(
-                std::format("its shader {} does not compile: {}", shown(request.shader), shown(program.error().reason)));
+            // More than shown() gives, as the reason follows the shader's name and its file's. It comes before
+            // the errors the shader has as written, which are what the cut takes.
+            result = std::unexpected(std::format("its shader {} does not compile: {}", shown(request.shader),
+                                                 sanitizeForLog(program.error().reason, 1024)));
         } else {
             auto compiled = std::make_unique<Compiled>();
             const auto sheet = program->defines.find("SPRITESHEET");

@@ -177,7 +177,9 @@ target_link_libraries(wallpaperx-we-compat PRIVATE PkgConfig::LZ4 nlohmann_json:
 # calls shaderc. Linked shared: the cache key covers the executable and every library it loads
 # (ShaderCompiler::create()), so a system update to shaderc, glslang or SPIRV-Tools retires old answers.
 pkg_check_modules(WX_SHADERC REQUIRED IMPORTED_TARGET shaderc)
-add_library(wallpaperx-we-shader-translate STATIC daemon/we_compat/shader_translate.cpp)
+add_library(wallpaperx-we-shader-translate STATIC
+    daemon/we_compat/shader_conversions.cpp
+    daemon/we_compat/shader_translate.cpp)
 target_link_libraries(wallpaperx-we-shader-translate
     PUBLIC wallpaperx-we-compat
     PRIVATE PkgConfig::WX_SHADERC Threads::Threads nlohmann_json::nlohmann_json)
