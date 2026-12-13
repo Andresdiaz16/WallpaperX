@@ -43,6 +43,8 @@
 #include <stb_image.h>
 #pragma GCC diagnostic pop
 
+#include <vk_mem_alloc.h>
+
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <fontconfig/fontconfig.h>
@@ -53,6 +55,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -74,6 +77,7 @@
 #include <string>
 #include <thread>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -920,8 +924,39 @@ int g_imagesCreated = 0;
 // Made and not destroyed yet, memory behind them or not.
 int g_liveBuffers = 0;
 int g_liveImages = 0;
+// The card the process is told it has, where a phase asks for one: its kind and its memory heaps.
+struct FakeCard {
+    VkPhysicalDeviceType type;
+    std::vector<VkMemoryHeap> heaps;
+};
+std::optional<FakeCard> g_fakeCard;
+// The pixels of every living image made to be drawn onto.
+std::unordered_map<VkImage, std::uint64_t> g_drawnOnto;
 // Render passes begun, by anything in the process.
 int g_renderPasses = 0;
+
+// What gpuCost() counts of a scene. Pictures: every image filled from a buffer, so textures and drawn
+// words. Canvases: every other byte the scene allocates, so also the frame's copy, the glow's pictures
+// and the buffers.
+enum Counted : std::size_t { Passes, Draws, Copies, PixelsShaded, PixelsCopied, PictureBytes, CanvasBytes, kCounted };
+using Counts = std::array<std::uint64_t, kCounted>;
+
+// Filled by the entry points at the end of this file; idle unless `wanted`.
+struct Work {
+    struct Image {
+        std::uint64_t bytes = 0;
+        std::uint32_t width = 0;
+        std::uint32_t height = 0;
+        bool filled = false;
+    };
+    bool wanted = false;
+    // The device was made with statistics queries.
+    bool enabled = false;
+    // A scene is being recorded: only its own commands count.
+    bool counting = false;
+    Counts frame{};
+    std::map<VkImage, Image> images;
+} g_work;
 
 // GOAL: a ShaderModule made from an empty word list throws a plain std::runtime_error saying so, and
 //       the empty module never reaches vkCreateShaderModule.
@@ -1287,8 +1322,28 @@ Texture describe(TextureFormat format, std::uint32_t width, std::uint32_t height
     return texture;
 }
 
-// GOAL: the budget halves the largest texture first, by its stored levels while there are any, and a
-//       block texture with none left until it is actually smaller.
+// GOAL (P4.391): the limit of one scene is a sixteenth of the card's memory, not under 320 nor over 768 MiB,
+//       and 384 MiB without memory of its own.
+// CONTROL: (control_batch.sh, T46a, each restored green, we_render_cpu --phase memoryLimit) in backend/daemon/we_compat/texture_plan.h
+//       sceneMemoryLimit(): a fifteenth -> "FAIL: a card of 8192 MiB ..."; the least made 256 -> "... of 4096 MiB
+//       ..."; the most made 1024 -> "... of 24576 MiB ..."; 320 for no memory -> "... of no memory of its own ...".
+void memoryLimit()
+{
+    constexpr std::uint64_t kMiB = 1ull << 20;
+    const std::pair<std::optional<std::uint64_t>, std::uint64_t> cards[] = {
+        {std::nullopt, 384 * kMiB},      {0, 320 * kMiB},                     {4096 * kMiB, 320 * kMiB},   {5120 * kMiB, 320 * kMiB},
+        {5136 * kMiB, 321 * kMiB},       {6144 * kMiB, 384 * kMiB},           {8192 * kMiB, 512 * kMiB},   {8188 * kMiB + 16, 511 * kMiB + 3 * kMiB / 4 + 1},
+        {12272 * kMiB, 767 * kMiB},      {12288 * kMiB, 768 * kMiB},          {24576 * kMiB, 768 * kMiB}};
+    for (const auto& [card, want] : cards) {
+        const std::uint64_t got = wallpaperx::we::sceneMemoryLimit(card);
+        check(got == want, std::format("a card of {} gives one scene {} MiB", card ? std::format("{} MiB", *card / kMiB) : "no memory of its own",
+                                       want / kMiB).c_str());
+        if (got != want) std::fprintf(stderr, "  got %llu bytes, wanted %llu\n", (unsigned long long)got, (unsigned long long)want);
+    }
+}
+
+// GOAL: the budget halves the largest texture first, once, by its stored levels when there are any, and
+//       leaves a block texture with none whole.
 void budget()
 {
     const Texture large = describe(TextureFormat::Rgba8, 64, 64, 2);
@@ -1300,7 +1355,7 @@ void budget()
     const bool shaped = plan.shapes.size() == 2 && !plan.shapes[0].images.empty();
     check(shaped, "the plan holds one shape per texture, each with its image");
     if (!shaped) return;
-    check(plan.fits && plan.shapes[0].halvings == 1 && plan.shapes[1].halvings == 0, "only the largest is halved");
+    check(plan.bytes <= 8192 && plan.shapes[0].halved && !plan.shapes[1].halved, "only the largest is halved");
     check(plan.shapes[0].images[0].firstLevel == 1 && plan.bytes == 4096 + 1024, "a halving drops the top level");
 
     const Texture blocks = describe(TextureFormat::Bc1, 64, 64, 1);
@@ -1308,9 +1363,11 @@ void budget()
     const BudgetPlan shrunk = planBudget(one, true, 1000);
     check(shrunk.shapes.size() == 1, "the plan for one texture holds one shape");
     if (shrunk.shapes.size() != 1) return;
-    check(shrunk.fits && shrunk.shapes[0].format == TextureFormat::Rgba8 && shrunk.shapes[0].halvings == 3,
-          "a single-level block texture is decoded and halved until it fits");
-    check(!planBudget(one, true, 1).fits, "a texture that cannot shrink enough does not fit");
+    check(shrunk.shapes[0].format == TextureFormat::Bc1 && !shrunk.shapes[0].halved && shrunk.bytes == 64 * 64 / 2,
+          "a single-level block texture is left whole");
+    const Texture* deep[] = {&large};
+    const BudgetPlan once = planBudget(deep, true, 1);
+    check(once.shapes.size() == 1 && once.shapes[0].halved && once.bytes == 32 * 32 * 4, "a texture still over the budget is halved once only");
 }
 
 // GOAL: block pictures decode to the colours their endpoints and indices name.
@@ -1405,67 +1462,47 @@ struct Own {
     std::uint64_t bytes;
 };
 
-// A one-image texture after `halvings`: stored levels dropped from the top while one is left, then
-// the last one halved per side and held alone, decoded if it was in blocks.
-Own ownShape(const Texture& texture, bool blocksSampled, std::uint32_t halvings)
+// A one-image texture whole or `halved`: its top stored level dropped, or the only one halved per side,
+// decoded if it was in blocks.
+Own ownShape(const Texture& texture, bool blocksSampled, bool halved)
 {
     const auto& levels = texture.images.front().levels;
     const auto stored = std::uint32_t(levels.size());
-    const bool past = halvings > stored - 1;
+    const bool past = halved && stored == 1;
     const bool block = texture.format == TextureFormat::Bc1 || texture.format == TextureFormat::Bc2 ||
                        texture.format == TextureFormat::Bc3;
     Own own{block && (!blocksSampled || past) ? TextureFormat::Rgba8 : texture.format, 0};
     if (!past) {
-        for (std::uint32_t i = halvings; i < stored; ++i) own.bytes += ownBytes(own.format, levels[i].width, levels[i].height);
+        for (std::uint32_t i = halved ? 1 : 0; i < stored; ++i) own.bytes += ownBytes(own.format, levels[i].width, levels[i].height);
     } else {
-        const std::uint32_t extra = std::min(halvings - (stored - 1), 31u);
-        own.bytes = ownBytes(own.format, std::max(levels.back().width >> extra, 1u), std::max(levels.back().height >> extra, 1u));
+        own.bytes = ownBytes(own.format, std::max(levels.back().width / 2, 1u), std::max(levels.back().height / 2, 1u));
     }
     return own;
 }
 
-// What a texture held just before the step that brought it to `halvings`; a step may pass over a
-// count that would not have shrunk it, so the smallest larger size within three counts back.
-std::uint64_t bytesBeforeLastStep(const Texture& texture, bool blocksSampled, std::uint32_t halvings)
+bool canShrink(const Texture& texture, bool blocksSampled, bool halved)
 {
-    const std::uint64_t now = ownShape(texture, blocksSampled, halvings).bytes;
-    std::uint64_t least = 0;
-    for (std::uint32_t back = 1; back <= 3 && back <= halvings; ++back) {
-        const std::uint64_t then = ownShape(texture, blocksSampled, halvings - back).bytes;
-        if (then > now && (least == 0 || then < least)) least = then;
-    }
-    return least;
-}
-
-bool canShrink(const Texture& texture, bool blocksSampled, std::uint32_t halvings)
-{
-    const std::uint64_t now = ownShape(texture, blocksSampled, halvings).bytes;
-    for (std::uint32_t more = 1; more <= 3; ++more) {
-        if (ownShape(texture, blocksSampled, halvings + more).bytes < now) return true;
-    }
-    return false;
+    return !halved && ownShape(texture, blocksSampled, true).bytes < ownShape(texture, blocksSampled, false).bytes;
 }
 
 // GOAL: over many texture sets and budgets, planBudget (backend/daemon/we_compat/texture_plan.cpp)
-//       leaves a set within its budget as stored; never calls a plan fitting while over budget; holds
-//       exactly the bytes its shapes add up to; halves a texture only while no shrinkable one is
-//       larger, and never once more than the budget needed; and gives the same plan when asked again.
+//       leaves a set within its budget as stored; holds exactly the bytes its shapes add up to; halves a
+//       texture only while no shrinkable one is larger, only as the budget needed and only to a gain; and
+//       gives the same plan when asked again.
 // WHY-THIS-SHAPE: properties of the finished plan, judged with sizes computed here (ownShape), not a
 //       second copy of the planner's loop compared step by step: a copy would repeat any mistake in
 //       the rule it copies. The few exact cases after the loop pin what a property cannot (which of
-//       two equal textures goes first, the double halving of a block texture).
-// CONTROL (each control_batch.sh, we_render_cpu --phase planner, in
-//       backend/daemon/we_compat/texture_plan.cpp):
-//       `while (plan.bytes > budget)` made `>=` -> "FAIL: a set within its budget is left as stored";
-//       `plan.fits = true` -> "FAIL: a plan fits exactly when it is within its budget";
-//       the loop run to `budget / 2` -> "FAIL: no texture is halved once more than its budget needed";
-//       the largest test `>` made `<` -> "FAIL: a texture is halved only while no shrinkable one is larger";
-//       `plan.bytes -= ...` removed -> "FAIL: a plan's total is the sum of its shapes";
-//       textureShape() keeping the block format when halved past its levels -> "FAIL: every shape
-//       holds the bytes and format its halvings give"; the largest test alternating `>` and `>=` from
-//       call to call -> "FAIL: planning the same set twice gives the same plan"; `>=` always ->
-//       "FAIL: of two equal textures the first given is halved"; `more <= 3` made `more <= 1` ->
-//       "FAIL: a block texture with one level is halved twice at once".
+//       two equal textures goes first, a block texture its half would not shrink).
+// CONTROL (control_batch.sh, we_render_cpu --phase planner, T46a, each restored green), in
+//       backend/daemon/we_compat/texture_plan.cpp planBudget(): stopping at `<` the budget, not `<=` -> "FAIL: a
+//       set within its budget is left as stored"; stopping at half the budget -> "FAIL: no texture is halved once
+//       more than its budget needed"; the smallest first -> "FAIL: a texture is halved only while no shrinkable
+//       one is larger"; `plan.bytes -= ...` removed -> "FAIL: a plan's total is the sum of its shapes"; the order
+//       reversed before the sort, in every call -> "FAIL: of two equal textures the first given is halved", in
+//       every other -> "FAIL: planning the same set twice gives the same plan"; a halving that gains nothing
+//       taken -> "FAIL: a block texture with one level is left whole". textureShape() keeping the block format
+//       when the processor halves, or dropping every stored level but the last -> "FAIL: every shape holds the
+//       bytes and format its halving gives".
 // COVERAGE-ASSERT: the plans that shrank something, that could not fit and that were within budget,
 //       and the halved textures the two rules were applied to, are counted and each has a floor.
 void planner()
@@ -1479,13 +1516,13 @@ void planner()
     const Texture lone = describe(TextureFormat::Bc1, 64, 64, 1);
     const std::vector<std::vector<const Texture*>> sets = {
         {&big, &small, &chain, &single, &big}, {&lone}, {&mask, &odd}, {&single, &chain, &lone}};
-    int shapeWrong = 0, sumWrong = 0, fitsWrong = 0, touched = 0, over = 0, notLargest = 0, unstable = 0;
+    int shapeWrong = 0, sumWrong = 0, touched = 0, over = 0, notLargest = 0, unstable = 0;
     int shrunkPlans = 0, unfitPlans = 0, withinPlans = 0, halvedTextures = 0;
     for (std::size_t s = 0; s < sets.size(); ++s) {
         const auto& set = sets[s];
         for (const bool blocks : {true, false}) {
             std::uint64_t whole = 0;
-            for (const Texture* texture : set) whole += ownShape(*texture, blocks, 0).bytes;
+            for (const Texture* texture : set) whole += ownShape(*texture, blocks, false).bytes;
             for (const std::uint64_t budget : {whole + 1, whole, whole - 1, whole / 2, whole / 3, whole / 7, whole / 50,
                                                std::uint64_t(64), std::uint64_t(1), std::uint64_t(0)}) {
                 const auto note = [&](const char* what) {
@@ -1501,41 +1538,41 @@ void planner()
                 std::uint64_t sum = 0;
                 bool any = false;
                 for (std::size_t i = 0; i < set.size(); ++i) {
-                    const Own own = ownShape(*set[i], blocks, plan.shapes[i].halvings);
+                    const Own own = ownShape(*set[i], blocks, plan.shapes[i].halved);
                     if (own.bytes != plan.shapes[i].bytes || own.format != plan.shapes[i].format) {
                         ++shapeWrong;
-                        note("a shape's bytes or format are not what its halvings give");
+                        note("a shape's bytes or format are not what its halving gives");
                     }
                     sum += plan.shapes[i].bytes;
-                    any = any || plan.shapes[i].halvings > 0;
+                    any = any || plan.shapes[i].halved;
                 }
                 if (sum != plan.bytes || plan.bytesBefore != whole) {
                     ++sumWrong;
                     note("the totals are not the sums");
                 }
-                if (plan.fits != (plan.bytes <= budget)) {
-                    ++fitsWrong;
-                    note("fits disagrees with the bytes held");
-                }
                 if (budget >= whole) {
                     ++withinPlans;
-                    if (any || plan.bytes != whole || !plan.fits) {
+                    if (any || plan.bytes != whole) {
                         ++touched;
                         note("a set within its budget was changed");
                     }
                 }
                 shrunkPlans += any;
-                unfitPlans += !plan.fits;
+                unfitPlans += plan.bytes > budget;
                 for (std::size_t i = 0; i < set.size(); ++i) {
-                    if (plan.shapes[i].halvings == 0) continue;
+                    if (!plan.shapes[i].halved) continue;
                     ++halvedTextures;
-                    const std::uint64_t before = bytesBeforeLastStep(*set[i], blocks, plan.shapes[i].halvings);
+                    if (!canShrink(*set[i], blocks, false)) {
+                        ++over;
+                        note("a texture was halved to no gain");
+                    }
+                    const std::uint64_t before = ownShape(*set[i], blocks, false).bytes;
                     if (plan.bytes - plan.shapes[i].bytes + before <= budget) {
                         ++over;
-                        note("a texture's last halving was not needed");
+                        note("a texture's halving was not needed");
                     }
                     for (std::size_t j = 0; j < set.size(); ++j) {
-                        if (j != i && canShrink(*set[j], blocks, plan.shapes[j].halvings) && plan.shapes[j].bytes > before) {
+                        if (j != i && canShrink(*set[j], blocks, plan.shapes[j].halved) && plan.shapes[j].bytes > before) {
                             ++notLargest;
                             note("a texture was halved while a larger shrinkable one was left");
                         }
@@ -1543,7 +1580,7 @@ void planner()
                 }
                 const BudgetPlan again = planBudget(set, blocks, budget);
                 bool same = again.shapes.size() == plan.shapes.size() && again.bytes == plan.bytes;
-                for (std::size_t i = 0; same && i < set.size(); ++i) same = again.shapes[i].halvings == plan.shapes[i].halvings;
+                for (std::size_t i = 0; same && i < set.size(); ++i) same = again.shapes[i].halved == plan.shapes[i].halved;
                 if (!same) {
                     ++unstable;
                     note("a second plan differs");
@@ -1551,9 +1588,8 @@ void planner()
             }
         }
     }
-    check(shapeWrong == 0, "every shape holds the bytes and format its halvings give");
+    check(shapeWrong == 0, "every shape holds the bytes and format its halving gives");
     check(sumWrong == 0, "a plan's total is the sum of its shapes");
-    check(fitsWrong == 0, "a plan fits exactly when it is within its budget");
     check(touched == 0, "a set within its budget is left as stored");
     check(over == 0, "no texture is halved once more than its budget needed");
     check(notLargest == 0, "a texture is halved only while no shrinkable one is larger");
@@ -1568,17 +1604,17 @@ void planner()
     const Texture twin = describe(TextureFormat::Rgba8, 64, 64, 2);
     const Texture* twins[] = {&twin, &twin};
     const BudgetPlan first = planBudget(twins, true, 2 * (16384 + 4096) - 1);
-    check(first.shapes.size() == 2 && first.fits && first.shapes[0].halvings == 1 && first.shapes[1].halvings == 0,
+    check(first.shapes.size() == 2 && first.shapes[0].halved && !first.shapes[1].halved,
           "of two equal textures the first given is halved");
 
     // 64x64 in 16-byte blocks is 4096 bytes, and so is its decoded half (32x32x4): one halving saves nothing.
     const Texture* one[] = {&single};
-    const BudgetPlan twice = planBudget(one, true, 4095);
-    const bool twiceOk = twice.shapes.size() == 1 && twice.fits && twice.shapes[0].halvings == 2 &&
-                         twice.shapes[0].format == TextureFormat::Rgba8 && twice.bytes == 16 * 16 * 4;
-    check(twiceOk, "a block texture with one level is halved twice at once");
-    if (!twiceOk && twice.shapes.size() == 1) {
-        std::fprintf(stderr, "  halvings %u, %llu bytes, fits %d\n", twice.shapes[0].halvings, (unsigned long long)twice.bytes, twice.fits);
+    const BudgetPlan whole = planBudget(one, true, 4095);
+    const bool wholeOk = whole.shapes.size() == 1 && !whole.shapes[0].halved &&
+                         whole.shapes[0].format == TextureFormat::Bc3 && whole.bytes == 4096;
+    check(wholeOk, "a block texture with one level is left whole");
+    if (!wholeOk && whole.shapes.size() == 1) {
+        std::fprintf(stderr, "  halved %d, %llu bytes\n", whole.shapes[0].halved, (unsigned long long)whole.bytes);
     }
 }
 
@@ -1591,7 +1627,7 @@ std::optional<std::vector<std::uint8_t>> halvedOnce(std::uint32_t w, std::uint32
         std::fprintf(stderr, "  %ux%u: %s\n", w, h, file.error().c_str());
         return std::nullopt;
     }
-    auto level = heldLevel(*file, textureShape(file->texture(), true, 1), 0, 0);
+    auto level = heldLevel(*file, textureShape(file->texture(), true, true), 0, 0);
     if (!level) {
         check(false, "a one-level picture halved once is produced");
         std::fprintf(stderr, "  %ux%u: %s\n", w, h, level.error().c_str());
@@ -1605,13 +1641,13 @@ std::optional<std::vector<std::uint8_t>> halvedOnce(std::uint32_t w, std::uint32
 // WHY-THIS-SHAPE: through heldLevel() on a parsed file, the only way in: halve() is private to
 //       backend/daemon/we_compat/texture_plan.cpp. One lit pixel at each of the nine places of a 3x3,
 //       since a single gradient can hide a dropped row behind a compensating column.
-// CONTROL (control_batch.sh, we_render_cpu --phase halving,
-//       backend/daemon/we_compat/texture_plan.cpp): span() returning only
-//       its first pixel -> "FAIL: a 3x3 picture's one pixel counts each of its nine" and, as a second
-//       run, "FAIL: a 5x1 picture halves to two pixels, the last counting three"; halve()'s
-//       `(sum + count / 2) / count` made `sum / count` -> "FAIL: an even-sided picture halves to the
-//       bytes of a 2x2 box average" and, as a second run, "FAIL: a 1x2 picture halves to the rounded
-//       mean of its two". The 1x1 line has no control: heldLevel() never calls halve() on a 1x1.
+// CONTROL (control_batch.sh, we_render_cpu --phase halving, T46a, each restored green), in
+//       backend/daemon/we_compat/texture_plan.cpp: span() returning only its first pixel -> "FAIL: a 3x3
+//       picture's one pixel counts each of its nine" and, as a second run, "FAIL: a 5x1 picture halves to two
+//       pixels, the last counting three"; halve()'s `(sum + count / 2) / count` made `sum / count` -> "FAIL: an
+//       even-sided picture halves to the bytes of a 2x2 box average" and, as a second run, "FAIL: a 1x2 picture
+//       halves to the rounded mean of its two"; halve() returning a 1x1 blank -> "FAIL: a 1x1 picture stays as it
+//       is" (a budget never asks that of it: a 1x1 gains nothing).
 void halving()
 {
     int counted = 0;
@@ -2216,11 +2252,15 @@ struct Live {
     }
 };
 
+// The limit live() gives a scene on any device, which the room phases below are worked out for.
+constexpr std::uint64_t kLiveLimit = 384ull << 20;
+
 // CONTROL (test side, by hand): a second live() made in shaderTime while the first was alive ->
 //       "FAIL (harness): live(): target slot 0 is still in use by another scene of this test".
 std::unique_ptr<Live> live(const std::string& scene, const Files& extra = {}, std::span<const Setting> settings = {},
                            const Files& assets = {}, std::optional<SceneRenderer::FirstTarget> first = std::nullopt,
-                           std::uint32_t width = 200, std::uint32_t height = 100)
+                           std::uint32_t width = 200, std::uint32_t height = 100,
+                           std::optional<wallpaperx::we::SceneMemory> memory = wallpaperx::we::SceneMemory{kLiveLimit})
 {
     Gpu* g = gpu();
     if (g == nullptr) return nullptr;
@@ -2231,7 +2271,8 @@ std::unique_ptr<Live> live(const std::string& scene, const Files& extra = {}, st
     auto made = std::make_unique<Live>();
     const auto read = fixtureScene(made->files, scene, extra, assets);
     if (!read) return nullptr;
-    made->renderer.emplace(g->device, *read, *made->files, *g->compiler, settings, std::move(first));
+    made->renderer.emplace(g->device, *read, *made->files, *g->compiler, settings, std::move(first), wallpaperx::GiveWay::inPlace(),
+                           memory);
     made->target = &g->targets.create(Live::kSlot, width, height);
     return made;
 }
@@ -3795,13 +3836,12 @@ void effectFailure()
 }
 
 // GOAL: the canvases are one block every layer's take in turn, so a second, smaller layer with effects
-//       adds nothing to it; canvases past the budget on their own cost the layer its effects, which is
-//       drawn without them, and the scene still draws.
+//       adds nothing to it; a scene whose canvases are past the limit on their own is refused.
 // CONTROL (control_batch.sh, we_render --phase effectCanvases, T40b; each restored green), in
 //       backend/daemon/we_render/scene_renderer.cpp: makeSharedCanvases()'s block summing each
 //       canvas instead of taking the furthest end -> "FAIL: a second, smaller layer with effects
-//       takes no canvas memory of its own"; budget() accepting any plan -> "FAIL: canvases past the
-//       budget cost the layer its effects".
+//       takes no canvas memory of its own"; budget() refusing nothing (T46a) -> "FAIL: a scene whose
+//       canvases are past the limit is refused with both figures".
 void effectCanvases()
 {
     const Files files = effectFiles("invert", R"({"material": "materials/effects/invert.json"})", "", {{"invert", kInvert}});
@@ -3826,16 +3866,15 @@ void effectCanvases()
         checkPixel(frame, 35, 75, {0, 255, 255, 255}, "the smaller layer's effect is drawn over the same memory");
     }
     {
-        // Two 8192 x 8192 pictures are 512 MiB, past the 384 MiB budget whatever the textures take.
-        auto scene = live(sceneJson(effectLayer(effect, 1, "50 25 0", "8192 8192")), files, {}, kComposeAssets);
-        if (!scene) return;
-        const auto& notDrawn = scene->renderer->notDrawn();
-        const auto effect = std::ranges::find(notDrawn, NotDrawn::Kind::Effect, &NotDrawn::kind);
-        const bool dropped = effectsNotDrawn(*scene->renderer) == 1 && scene->renderer->effectsDrawn() == 0 &&
-                             effect->what.find("budget") != std::string::npos;
-        check(dropped && scene->renderer->canvasBytes() == 0, "canvases past the budget cost the layer its effects");
-        // Left of and above the middle of a layer far larger than the canvas: its red quarter.
-        checkPixel(scene->at(0), 60, 30, kRed, "the layer is drawn without its effects");
+        // Two 8192 x 8192 pictures are 512 MiB, past the 384 MiB limit whatever the textures take.
+        std::string refused;
+        try {
+            if (!live(sceneJson(effectLayer(effect, 1, "50 25 0", "8192 8192")), files, {}, kComposeAssets)) return;
+        } catch (const wallpaperx::WallpaperContentError& e) {
+            refused = e.what();
+        }
+        check(refused.starts_with("this scene needs 512.") && refused.ends_with("graphics card is 384.0 MiB"),
+              ("a scene whose canvases are past the limit is refused with both figures: " + refused).c_str());
     }
 }
 
@@ -4265,11 +4304,11 @@ void deferredFree()
 //       each way, under the floor of 64 / 320 = 0.2, so built off screen, built in view and moved into
 //       view all make 128 x 64 canvases and the move creates no image. On 200 x 100 it asks 0.25
 //       (160 x 80), past the floor, so the off-screen build is smaller and the move grows it.
-// CONTROL (control_batch.sh, --phase offScreenFirst, T38a, re-run T40b; each restored green), in
-//       backend/daemon/we_render/scene_renderer.cpp: the off-screen build's m_canvasScale set to
-//       kMostScale -> "FAIL: on a 64 x 24 screen ... alike" (off 1966080 against in 65536); set to the
-//       in-view scale -> "FAIL: a scene built wholly off its 200 x 100 screen ..." (163840); prepare()'s
-//       growCanvases() call removed -> "FAIL: the first prepare() with the scene moved into view ...".
+// CONTROL (control_batch.sh, --phase offScreenFirst; each restored green), in
+//       backend/daemon/we_render/scene_renderer.cpp, T46a, firstScale()'s scale of a scene off its target,
+//       kLeastScale, made kMostScale -> "FAIL: on a 64 x 24 screen ... alike"; made the budgeted scale ->
+//       "FAIL: a scene built wholly off its 200 x 100 screen ..."; T40b, prepare()'s growCanvases() call
+//       removed -> "FAIL: the first prepare() with the scene moved into view ...".
 void offScreenFirst()
 {
     const Files files = effectFiles("measurewide", R"({"material": "materials/effects/measurewide.json"})", "",
@@ -5169,8 +5208,8 @@ void drawUnwaited(Live& scene)
 // CONTROL: control_batch.sh, we_render --phase textRoom, backend/daemon/we_render/scene_renderer.cpp (T40b, each
 //       restored green), the FAIL line its check's own text: refreshTexts() drawing a text that fell short again
 //       each time -> "a text short of room is not drawn again ..."; keep() not refreshing the texts -> "... is
-//       drawn larger once there is room"; textLayer() setting aside what the first target asks -> "text is
-//       budgeted at the size the largest screen asks"; refreshTexts() sizing every layer's canvases for the room
+//       drawn larger once there is room"; textLayer() setting aside the size the words are
+//       drawn at, not planned for (T46a) -> "text is budgeted at the size the largest screen asks"; refreshTexts() sizing every layer's canvases for the room
 //       -> "words that outgrow the room leave other layers' ..."; the effect's draw left out -> "words on
 //       canvases made small ...".
 void textRoom()
@@ -5201,10 +5240,14 @@ void textRoom()
     // GOAL (P4.326): the budget counts the pictures at the size the largest screen asks, not the first target's.
     // WHY-THIS-SHAPE: a screen of 10000 x 5000 asks the 372 MiB and 8 for each text; one text fits beside
     //       the canvases and three do not, though on the first target each takes a few bytes.
-    for (const auto& [texts, effects] : {std::pair{big(2), 1}, std::pair{big(2) + big(3) + big(4), 0}}) {
-        auto scene = live(crowdedScene(texts), files, {}, kTextAssets, SceneRenderer::FirstTarget{200, 100, Placement{}, {{200, 100}, {10000, 5000}}});
-        if (!scene) return;
-        checkCount(int(scene->renderer->effectsDrawn()), effects, "text is budgeted at the size the largest screen asks");
+    for (const auto& [texts, fits] : {std::pair{big(2), true}, std::pair{big(2) + big(3) + big(4), false}}) {
+        bool built = true;
+        try {
+            if (!live(crowdedScene(texts), files, {}, kTextAssets, SceneRenderer::FirstTarget{200, 100, Placement{}, {{200, 100}, {10000, 5000}}})) return;
+        } catch (const wallpaperx::WallpaperContentError&) {
+            built = false;
+        }
+        check(built == fits, "text is budgeted at the size the largest screen asks");
     }
     // GOAL (P4.328): words that outgrow the room shrink their own canvases, not other layers'.
     {
@@ -5222,6 +5265,289 @@ void textRoom()
         check(renderer.effectsDrawn() == 2 && renderer.canvasBytes() >= before, "words that outgrow the room leave other layers' canvases as they are");
         checkPixel(scene->again(), 100, 50, kBlack, "words on canvases made small for them are drawn");
     }
+}
+
+// GOAL (P4.391): the limit comes from the largest of the card's own heaps on a discrete card and is 384 MiB on
+//       any other kind of device; a renderer given no limit takes its device's.
+// WHY-THIS-SHAPE: the card is made up, by the entry points at the end of this file: this one's 12 GiB gives the
+//       most there is, 768 MiB, which a fixed number would give too. The small heap first stands for the
+//       window the processor sees of a card's memory, the largest heap of all for the computer's.
+// CONTROL: (control_batch.sh, T46a, each restored green, we_render --phase cardLimit) in backend/daemon/we_render/scene_renderer.cpp:
+//       sceneMemoryLimit() not asking the device's kind -> "FAIL: graphics in the processor gives ..."; taking the last
+//       heap -> "... its largest heap first gives ..."; taking any heap -> "FAIL: a discrete card of 8 GiB gives ...";
+//       the constructor with 384 MiB in its place -> "FAIL: a renderer given no limit takes that of ...".
+void cardLimit()
+{
+    Gpu* g = gpu();
+    if (g == nullptr) return;
+    constexpr VkMemoryHeapFlags kOwn = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
+    constexpr std::uint64_t kMiB = 1ull << 20;
+    const auto heap = [](std::uint64_t mib, VkMemoryHeapFlags flags) { return VkMemoryHeap{mib << 20, flags}; };
+    struct Restore {
+        ~Restore() { g_fakeCard.reset(); }
+    } restore;
+    const std::tuple<const char*, FakeCard, std::uint64_t> cards[] = {
+        {"a discrete card of 8 GiB", {VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, {heap(256, kOwn), heap(65536, 0), heap(8192, kOwn)}}, 512},
+        {"a discrete card of 6.5 GiB, its largest heap first", {VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, {heap(6656, kOwn), heap(256, kOwn)}}, 416},
+        {"a discrete card of 4 GiB", {VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, {heap(65536, 0), heap(4096, kOwn)}}, 320},
+        {"graphics in the processor", {VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, {heap(16384, kOwn)}}, 384},
+        {"a virtual card", {VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU, {heap(16384, kOwn)}}, 384},
+        {"a processor drawing", {VK_PHYSICAL_DEVICE_TYPE_CPU, {heap(65536, kOwn)}}, 384}};
+    const Files files = effectFiles("invert", R"({"material": "materials/effects/invert.json"})", "", {{"invert", kInvert}});
+    const std::string scene = sceneJson(effectLayer(R"({"file": "effects/invert/effect.json"})", 1, "50 25 0", "8192 8192"));
+    for (const auto& [name, card, mib] : cards) {
+        g_fakeCard = card;
+        const std::uint64_t got = wallpaperx::we::sceneMemoryLimit(g->device);
+        check(got == mib * kMiB, std::format("{} gives one scene {} MiB", name, mib).c_str());
+        if (got != mib * kMiB) std::fprintf(stderr, "  got %.2f MiB\n", double(got) / double(kMiB));
+        // 512 MiB of canvases and one small picture, so past every limit here.
+        std::string refused;
+        try {
+            if (!live(scene, files, {}, kComposeAssets, std::nullopt, 200, 100, std::nullopt)) return;
+        } catch (const wallpaperx::WallpaperContentError& e) {
+            refused = e.what();
+        }
+        check(refused.ends_with(std::format("graphics card is {}.0 MiB", mib)),
+              std::format("a renderer given no limit takes that of {}: {}", name, refused).c_str());
+        g_fakeCard.reset();
+    }
+}
+
+// Pictures of 1024 x 1024 red and 512 x 512 green, 4 and 1 MiB, and a layer kind of each.
+Files bigPictures()
+{
+    Files files = {{"materials/big.tex", texture(1024, 1024, std::vector<Rgba>(1024 * 1024, kRed))},
+                   {"materials/mid.tex", texture(512, 512, std::vector<Rgba>(512 * 512, kGreen))}};
+    addLayerKind(files, "big", R"("shader": "plain", "blending": "translucent", "textures": ["big"])");
+    addLayerKind(files, "mid", R"("shader": "plain", "blending": "translucent", "textures": ["mid"])");
+    return files;
+}
+
+// The pictures halved, by the first letters of their files: "big" "mid".
+std::string halvedIn(const SceneRenderer& renderer)
+{
+    std::string out;
+    for (const SceneRenderer::Shrunk& shrunk : renderer.textureMemory().shrunk) {
+        for (const char* name : {"big", "mid"}) {
+            if (shrunk.file.contains(name)) out += std::string(out.empty() ? "" : " ") + name;
+        }
+    }
+    return out;
+}
+
+// GOAL (P4.392, P4.393, P4.140): to the byte, a scene over its limit has only as many pictures halved as it takes, the
+//       largest first; every effect is still drawn; with all of them halved and one byte short it is refused
+//       with what it needs and the limit, and no picture was sent to the card.
+// WHY-THIS-SHAPE: without a first target the canvases are of the layer's own 40 x 20, twice, so what the scene
+//       takes is known to the byte and each limit is at an edge: a limit between two would let an off-by-one
+//       or a thing left uncounted pass.
+// CONTROL: (control_batch.sh, T46a, each restored green, we_render --phase fitted) in backend/daemon/we_render/scene_renderer.cpp
+//       budget(): refusing nothing -> "FAIL: a scene one byte over ..."; dropping the effects of a scene with
+//       pictures halved -> "FAIL: no effect is left out ..."; the canvases not counted -> "FAIL: at a limit of ...";
+//       the need given unhalved -> "FAIL: the refusal gives what the scene needs ..."; build() uploading its
+//       placeholder before budget() -> "FAIL: a scene refused sends no picture ...".
+void fitted()
+{
+    if (gpu() == nullptr) return;
+    const Files files = joined({effectFiles("invert", R"({"material": "materials/effects/invert.json"})", "", {{"invert", kInvert}}), bigPictures()});
+    const std::string scene = sceneJson(R"({"id": 1, "image": "models/big.json", "origin": "50 25 0", "size": "40 20",
+                                            "effects": [{"file": "effects/invert/effect.json"}]},
+                                           {"id": 2, "image": "models/mid.json", "origin": "90 25 0", "size": "10 10"})");
+    constexpr std::uint64_t kMiB = 1ull << 20;
+    constexpr std::uint64_t canvases = 2 * 40 * 20 * 4, big = 4 * kMiB, mid = kMiB;
+    const auto built = [&](std::uint64_t limit) {
+        return live(scene, files, {}, kComposeAssets, std::nullopt, 200, 100, wallpaperx::we::SceneMemory{limit});
+    };
+    const std::tuple<std::uint64_t, const char*, std::uint64_t> limits[] = {{big + mid + canvases, "", big + mid},
+                                                                            {big + mid + canvases - 1, "big", big / 4 + mid},
+                                                                            {big / 4 + mid + canvases, "big", big / 4 + mid},
+                                                                            {big / 4 + mid + canvases - 1, "big mid", big / 4 + mid / 4},
+                                                                            {big / 4 + mid / 4 + canvases, "big mid", big / 4 + mid / 4}};
+    for (const auto& [limit, halved, held] : limits) {
+        std::unique_ptr<Live> made;
+        const auto log = stderrOf([&] { made = built(limit); });
+        if (!made || !log) return;
+        // CONTROL: (as above) the line left out, or written once for each picture -> this check.
+        const std::string_view line = "SceneRenderer: the scene's textures take ";
+        const std::size_t first = log->find(line);
+        const bool once = first != std::string::npos && log->find(line, first + 1) == std::string::npos;
+        const bool names = log->contains("\"materials/big.tex\"") == std::string_view(halved).contains("big") &&
+                           log->contains("\"materials/mid.tex\"") == std::string_view(halved).contains("mid");
+        check((*halved == '\0' ? first == std::string::npos : once) && names, "one line of the log names every picture halved, and none is written without any");
+        const SceneRenderer& renderer = *made->renderer;
+        const std::string got = halvedIn(renderer);
+        const std::uint64_t holds = renderer.textureMemory().held;
+        check(got == halved && holds == held, std::format("at a limit of {} bytes the pictures halved are \"{}\"", limit, halved).c_str());
+        if (got != halved || holds != held) std::fprintf(stderr, "  got \"%s\", %llu bytes held\n", got.c_str(), (unsigned long long)holds);
+        check(renderer.effectsDrawn() == 1 && effectsNotDrawn(renderer) == 0, "no effect is left out to fit a scene in its limit");
+        const Frame frame = made->at(0);
+        checkPixel(frame, 100, 50, {0, 255, 255, 255}, "the effect is drawn over the picture fitted in");
+        checkPixel(frame, 180, 50, kGreen, "the other picture is drawn as before");
+    }
+    const auto refusedAt = [&](std::uint64_t limit) {
+        const int images = g_imagesCreated;
+        std::string refused;
+        try {
+            if (!built(limit)) return std::string("(harness)");
+        } catch (const wallpaperx::WallpaperContentError& e) {
+            refused = e.what();
+        }
+        // The target live() draws on comes after the renderer, so a refusal makes no image at all.
+        checkCount(g_imagesCreated - images, 0, "a scene refused sends no picture to the card");
+        return refused;
+    };
+    const std::string byOne = refusedAt(big / 4 + mid / 4 + canvases - 1);
+    check(!byOne.empty(), "a scene one byte over with every picture halved is refused");
+    const std::string refused = refusedAt(kMiB);
+    check(refused.starts_with("this scene needs 1.3 MiB") && refused.ends_with("is 1.0 MiB"),
+          ("the refusal gives what the scene needs, halved, and the limit: " + refused).c_str());
+}
+
+// GOAL (P4.394): whether a scene is refused and which of its pictures are halved is the same at any zoom, off the
+//       screen too, and whichever screen is first; built zoomed in it holds no more than the limit, its words no
+//       more than they are counted at, and its effects no less than covering the largest screen takes.
+// WHY-THIS-SHAPE: the layer asks 32 MiB of canvases to cover 2560 x 1440 and over 100 to cover 1440 x 2560, 137 at
+//       its own size, which a zoom of 4 asks: a count that followed the zoom or the first screen would change
+//       the answer at each of the first four limits. These stand a little either side of what the scene needs,
+//       read from its own refusal at 1 MiB; the fifth leaves the canvases room for their next step, 110 MiB, only
+//       if the 5 of the pictures were forgotten. The words, 5 MiB as counted, would take 32 at a zoom of 4.
+//       The canvases are counted by the pixels of the images made to be drawn onto, as canvasBytes() is as the
+//       driver pads it, 5 MiB more here; the half MiB spare is for the test's own target among them.
+// CONTROL: (control_batch.sh, T46a, each restored green, we_render --phase sameVerdict) in backend/daemon/we_render/scene_renderer.cpp
+//       firstScale(): counting at the first target's placement, or at the first target alone -> "FAIL: a scene gets
+//       the same answer ..."; textLayer() drawing the words as large as the zoom asks -> "FAIL: words are built no
+//       larger ..." and, as a second run, "FAIL: words take nothing from the effects ..."; the canvases' room not
+//       less the pictures -> "FAIL: what a scene holds once built ...".
+void sameVerdict()
+{
+    if (gpu() == nullptr) return;
+    const Files files = joined({effectFiles("invert", R"({"material": "materials/effects/invert.json"})", "", {{"invert", kInvert}}), bigPictures(),
+                                {{"fonts/block.ttf", blockFont()}}});
+    const std::string scene = sceneJson(R"({"id": 1, "image": "models/quadrants.json", "origin": "50 25 0", "size": "6000 3000",
+                                            "scale": "0.0166667 0.0166667 1", "effects": [{"file": "effects/invert/effect.json"}]},
+                                           {"id": 2, "image": "models/big.json", "origin": "20 25 0", "size": "10 10"},
+                                           {"id": 3, "image": "models/mid.json", "origin": "80 25 0", "size": "10 10"},
+                                           {"id": 4, "text": "AA", "font": "fonts/block.ttf", "pointsize": 7.4, "origin": "50 25 0"})");
+    constexpr double kMiB = 1 << 20;
+    constexpr std::array<std::array<std::uint32_t, 2>, 2> screens{{{2560, 1440}, {1440, 2560}}};
+    const std::pair<const char*, Placement> placements[] = {{"covering", {}},
+                                                            {"at a zoom of 4", {PositionMode::Free, 4.0, 0, 0}},
+                                                            {"at a zoom of 0.5", {PositionMode::Free, 0.5, 0, 0}},
+                                                            {"off the screen", {PositionMode::Free, 1.0, 8.0, 0}}};
+    struct Built {
+        std::string answer; // "halved: " and which, or the refusal
+        double textures = 0, canvases = 0, text = 0;
+    };
+    const auto build = [&](double limitMib, std::size_t screen, const Placement& placement) -> std::optional<Built> {
+        const auto drawnOnto = [] {
+            std::uint64_t pixels = 0;
+            for (const auto& [image, size] : g_drawnOnto) pixels += size;
+            return pixels;
+        };
+        const std::uint64_t before = drawnOnto();
+        try {
+            const auto made = live(scene, files, {}, kTextAssets,
+                                   SceneRenderer::FirstTarget{screens[screen][0], screens[screen][1], placement, {screens.begin(), screens.end()}}, 200,
+                                   100, wallpaperx::we::SceneMemory{std::uint64_t(limitMib * kMiB)});
+            if (!made) return std::nullopt;
+            const SceneRenderer& renderer = *made->renderer;
+            return Built{"halved: " + halvedIn(renderer), double(renderer.textureMemory().held) / kMiB, double((drawnOnto() - before) * 4) / kMiB,
+                         double(renderer.textBytes()) / kMiB};
+        } catch (const wallpaperx::WallpaperContentError& e) {
+            return Built{e.what()};
+        }
+    };
+    const auto least = build(1, 1, Placement{});
+    if (!least) return;
+    double needs = 0;
+    const bool read = std::sscanf(least->answer.c_str(), "this scene needs %lf MiB", &needs) == 1;
+    check(read && needs > 100 && needs < 130, ("a scene past its limit says what it needs: " + least->answer).c_str());
+    if (!read) return;
+    // Covering the largest screen with room to spare: what the words and the effects are counted at.
+    const auto counted = build(needs + 60, 1, Placement{});
+    if (!counted) return;
+    int answers = 0;
+    for (const auto& [over, want] : {std::pair{-0.3, "this scene needs "}, {0.3, "halved: big mid"}, {1.1, "halved: big"}, {4.1, "halved: "}, {9.5, "halved: "}}) {
+        for (std::size_t screen = 0; screen < screens.size(); ++screen) {
+            for (const auto& [name, placement] : placements) {
+                const double limit = needs + over;
+                const auto got = build(limit, screen, placement);
+                if (!got) return;
+                ++answers;
+                const std::string where = std::format("{}, {} x {} first, limit {:.1f} MiB", name, screens[screen][0], screens[screen][1], limit);
+                const bool refusal = over < 0;
+                const bool same = refusal ? got->answer.starts_with(std::format("this scene needs {:.1f} MiB", needs)) : got->answer == want;
+                check(same, ("a scene gets the same answer at any zoom and whichever screen is first: " + where).c_str());
+                if (!same) std::fprintf(stderr, "  got \"%s\"\n", got->answer.c_str());
+                if (refusal || !got->answer.starts_with("halved")) continue;
+                const bool within = got->textures + got->canvases + got->text <= limit + 0.5;
+                check(within, ("what a scene holds once built is within its limit: " + where).c_str());
+                check(got->text > 0 && got->text <= counted->text + 0.001, ("words are built no larger than they are counted: " + where).c_str());
+                const bool zoomedIn = placement.mode == PositionMode::Free && placement.zoom > 1;
+                if (zoomedIn) check(got->canvases >= counted->canvases - 0.01, ("words take nothing from the effects of a scene built zoomed in: " + where).c_str());
+                if (!within || got->text > counted->text + 0.001 || (zoomedIn && got->canvases < counted->canvases - 0.01)) {
+                    std::fprintf(stderr, "  textures %.2f, canvases %.2f, text %.2f MiB\n", got->textures, got->canvases, got->text);
+                }
+            }
+        }
+    }
+    std::printf("we_render_test: sameVerdict: needs %.1f MiB; counted: canvases %.1f, text %.2f; %d answers\n", needs, counted->canvases, counted->text,
+                answers);
+    // COVERAGE-ASSERT: five limits, two screens, four placements.
+    checkCount(answers, 40, "every limit was asked on both screens at every placement");
+}
+
+// GOAL (P4.395): a scene that runs is not refused by longer words, a zoom, a layer grown by a setting or a larger
+//       screen, though a build as it then stands would be, and is.
+// WHY-THIS-SHAPE: the same words and limit twice, once reached while running and once built with, so the running
+//       half cannot pass for a scene that fitted all along. CanvasShortfall::Throw is the pass's own, which may
+//       refuse for memory.
+// CONTROL: (control_batch.sh, T46a, each restored green, we_render --phase runningPastLimit) in backend/daemon/we_render/scene_renderer.cpp:
+//       textCanvasSizes() refusing a scene where it falls short -> "FAIL: a running scene is not refused ...";
+//       budget() refusing nothing -> "FAIL: the same scene built with those words is refused".
+void runningPastLimit()
+{
+    const Files files = joined({effectFiles("invert", R"({"material": "materials/effects/invert.json"})", "", {{"invert", kInvert}}),
+                                {{"fonts/block.ttf", blockFont()}}});
+    // An em of 1000 units: two canvases of each character take 8 MiB, and its picture one.
+    const std::string scene = sceneJson(R"({"id": 1, "text": {"user": "words", "value": ""}, "font": "fonts/block.ttf", "pointsize": 240,
+                                            "origin": "50 25 0", "scale": {"user": "size", "value": "1 1 1"}, "effects": [{"file": "effects/invert/effect.json"}]})");
+    const auto settings = [](const char* words, double size) {
+        return std::array{setting("words", Setting::Type::TextInput, std::string(words)), setting("size", Setting::Type::Slider, size)};
+    };
+    constexpr wallpaperx::we::SceneMemory kMemory{24ull << 20};
+    {
+        const auto start = settings("A", 1);
+        auto made = live(scene, files, start, kTextAssets, std::nullopt, 200, 100, kMemory);
+        if (!made) return;
+        SceneRenderer& renderer = *made->renderer;
+        std::string refused;
+        int steps = 0;
+        const auto step = [&](const char* what, auto&& change, std::uint32_t width = 200, std::uint32_t height = 100) {
+            if (!refused.empty()) return;
+            try {
+                change();
+                renderer.prepare(width, height, CanvasShortfall::Throw);
+                checkPixel(made->again(), 100, 50, kBlack, std::format("a running scene is drawn on after {}", what));
+                ++steps;
+            } catch (const std::exception& e) {
+                refused = std::format("{}: {}", what, e.what());
+            }
+        };
+        step("longer words", [&] { renderer.apply(settings("AAAA", 1)); });
+        step("a zoom", [&] { renderer.place(Placement{PositionMode::Free, 4.0, 0, 0}); });
+        step("a layer grown by a setting", [&] { renderer.apply(settings("AAAA", 8)); });
+        step("a larger screen", [&] { renderer.place(Placement{}); }, 4000, 2000);
+        check(refused.empty() && steps == 4, ("a running scene is not refused for what it grows to: " + refused).c_str());
+    }
+    std::string refused;
+    try {
+        const auto start = settings("AAAA", 1);
+        if (!live(scene, files, start, kTextAssets, std::nullopt, 200, 100, kMemory)) return;
+    } catch (const wallpaperx::WallpaperContentError& e) {
+        refused = e.what();
+    }
+    check(refused.ends_with("is 24.0 MiB"), ("the same scene built with those words is refused: " + refused).c_str());
 }
 
 // GOAL (P4.327, P4.328): pictures that outgrew what they need give their room back to one that needs it, and a text layer's
@@ -5355,9 +5681,9 @@ void textGivesBack()
 }
 
 // GOAL (P4.326): a scene first built off its target has its words drawn for the size they have in view.
-// CONTROL: control_batch.sh, we_render --phase textOffScreen, backend/daemon/we_render/scene_renderer.cpp (T40b,
-//       restored green): textLayer() drawing at the least scale its canvases have off the target -> "FAIL: words
-//       built off the target ...".
+// CONTROL: control_batch.sh, we_render --phase textOffScreen, backend/daemon/we_render/scene_renderer.cpp (T46a,
+//       restored green): textLayer() choosing the words' first size without asking whether the scene is off its
+//       target, so at its canvases' least scale -> "FAIL: words built off the target ...".
 void textOffScreen()
 {
     const Files extra = {{"fonts/block.ttf", blockFont()}};
@@ -6421,17 +6747,24 @@ void previewComparison()
     check(stillAsserted >= kStillFloor, "at least the 8 fully supported scenes with a still preview are graded");
 }
 
-// The scene's record() between two GPU timestamps in the same command buffer: its passes, effects and
-// copies, not the hand-over barriers around it.
-class TimedScene final : public wallpaperx::IRenderer {
+// The scene's record() inside one pipeline statistics query, while the entry points at the end of this
+// file count what it records. The hand-over barriers around it are outside both.
+class CountedScene final : public wallpaperx::IRenderer {
 public:
-    TimedScene(SceneRenderer& scene, VkQueryPool pool) : m_scene(scene), m_pool(pool) {}
+    CountedScene(SceneRenderer& scene, VkQueryPool pool) : m_scene(scene), m_pool(pool) {}
     VkImageLayout record(VkCommandBuffer cmd, const OffscreenTarget& target) override
     {
-        vkCmdResetQueryPool(cmd, m_pool, 0, 2);
-        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, m_pool, 0);
-        const VkImageLayout layout = m_scene.record(cmd, target);
-        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, m_pool, 1);
+        struct Counting {
+            Counting() { g_work.counting = true; }
+            ~Counting() { g_work.counting = false; }
+        };
+        vkCmdResetQueryPool(cmd, m_pool, 0, 1);
+        vkCmdBeginQuery(cmd, m_pool, 0, 0);
+        const VkImageLayout layout = [&] {
+            const Counting counting;
+            return m_scene.record(cmd, target);
+        }();
+        vkCmdEndQuery(cmd, m_pool, 0);
         return layout;
     }
     void submit(Device& device, const std::function<void(VkCommandBuffer)>& recordBatch) override { m_scene.submit(device, recordBatch); }
@@ -6441,55 +6774,205 @@ private:
     VkQueryPool m_pool;
 };
 
-double medianOf(std::vector<double> v)
-{
-    if (v.empty()) return 0;
-    std::ranges::sort(v);
-    const std::size_t n = v.size();
-    return n % 2 ? v[n / 2] : (v[n / 2 - 1] + v[n / 2]) / 2;
-}
+struct CountedName {
+    const char* column;
+    const char* words;
+    bool memory;
+};
+constexpr std::array<CountedName, kCounted> kCountedNames{{{"passes", "render passes", false},
+                                                           {"draws", "draws", false},
+                                                           {"copies", "copies and clears", false},
+                                                           {"pixels_shaded", "pixels shaded", false},
+                                                           {"pixels_copied", "pixels copied or cleared", false},
+                                                           {"picture_bytes", "bytes held for pictures", true},
+                                                           {"canvas_bytes", "bytes held for canvases and the rest", true}}};
 
-// item -> median GPU ms, from a baseline file of "item,effects_drawn,gpu_ms_median" rows.
-std::optional<std::vector<std::pair<std::string, double>>> readBaseline(const fs::path& file)
-{
-    std::ifstream in(file);
-    if (!in) return std::nullopt;
-    std::vector<std::pair<std::string, double>> out;
-    std::string line;
-    std::getline(in, line);
-    while (std::getline(in, line)) {
-        const auto a = line.find(',');
-        const auto b = line.rfind(',');
-        if (a == std::string::npos || b == a) return std::nullopt;
-        char* end = nullptr;
-        const double ms = std::strtod(line.c_str() + b + 1, &end);
-        if (end == line.c_str() + b + 1 || !(ms > 0)) return std::nullopt;
-        out.emplace_back(line.substr(0, a), ms);
-    }
-    return out;
-}
+struct CostRow {
+    std::string item;
+    // Of the package and project.json: tells an item the Workshop changed from one it did not.
+    std::uint64_t content = 0;
+    Counts counts{};
+};
 
 constexpr std::uint32_t kCostWidth = 2560;
 constexpr std::uint32_t kCostHeight = 1440;
-constexpr int kCostWarmup = 30;
-constexpr int kCostFrames = 120;
-constexpr double kCostPeriod = 1.0 / 60;
-// The median across effect scenes may be this much over the baseline's before the run fails.
-constexpr double kCostAllowance = 1.25;
+// Drawn once at second 0, uncounted, then at each of these, counted.
+constexpr std::array<double, 10> kCostTimes{1.0 / 60, 2.0 / 60, 0.5, 1, 2, 5, 10, 30, 60, 3600};
 
-// GOAL (P4.291): drawn at 2560 x 1440 as the daemon builds a scene for one screen, the median across the
-//       user's effect scenes of each one's median GPU time per frame is not more than 25% over the
-//       baseline recorded at 7b04c8c; a baseline that is missing or unreadable answers nothing.
-// WHY-THIS-SHAPE: GPU timestamps around record() (TimedScene), not CPU time around submit-to-fence,
-//       which carries the queue hand-over, the fence wake-up and scheduling. Paced at 60 frames a second
-//       like the M3a measurement, each waited to completion, so the clocks are the ones a wallpaper gets;
-//       a benchmark loop would drive them to boost and measure another machine state. One median across
-//       scenes graded, per-scene ratios printed: single scenes move by +-30% run to run (M3a), the median
-//       did not. Effect scenes only: the 17 without effects cost ~0.1 ms and cannot move the median.
-//       Writing the baseline compares nothing, so it ends NOT VERIFIED.
-// CONTROL: at the check below.
-// COVERAGE-ASSERT: every baseline scene must be measured today, so a scene that stops drawing (or a
-//       library that changed) cannot drop out of the median silently.
+// The file's first line; the second names the machine it was written on.
+std::string costFormat()
+{
+    return std::format("# WallpaperX scene drawing work, format 1, {} x {}, {} frames", kCostWidth, kCostHeight, kCostTimes.size());
+}
+
+std::string costColumns()
+{
+    std::string out = "item,content";
+    for (const CountedName& name : kCountedNames) out += std::string(",") + name.column;
+    return out;
+}
+
+bool writeCosts(const fs::path& file, const std::string& machine, const std::vector<CostRow>& rows)
+{
+    std::ofstream out(file);
+    out << costFormat() << "\n# " << machine << '\n' << costColumns() << '\n';
+    for (const CostRow& row : rows) {
+        out << row.item << ',' << std::format("{:016x}", row.content);
+        for (const std::uint64_t n : row.counts) out << ',' << n;
+        out << '\n';
+    }
+    out.close();
+    return bool(out);
+}
+
+struct CostBaseline {
+    std::string machine;
+    std::vector<CostRow> rows;
+};
+
+// The error says what is wrong with the file, to follow its name.
+std::expected<CostBaseline, std::string> readCosts(const fs::path& file)
+{
+    std::ifstream in(file);
+    if (!in) return std::unexpected("is missing or unreadable");
+    std::string line;
+    std::getline(in, line);
+    if (line.starts_with("item,") && line.find("gpu_ms") != std::string::npos) {
+        return std::unexpected("is in the old format, which holds GPU milliseconds and not counted work");
+    }
+    if (line != costFormat()) return std::unexpected("does not begin with \"" + costFormat() + "\"");
+    CostBaseline out;
+    std::getline(in, line);
+    if (!line.starts_with("# ")) return std::unexpected("does not name the machine it was written on in line 2");
+    out.machine = line.substr(2);
+    std::getline(in, line);
+    if (line != costColumns()) return std::unexpected("does not have the columns " + costColumns());
+    for (int number = 4; std::getline(in, line); ++number) {
+        std::vector<std::string> cells;
+        std::istringstream cut(line);
+        for (std::string cell; std::getline(cut, cell, ',');) cells.push_back(cell);
+        const auto whole = [](const std::string& cell, std::uint64_t& to, int base) {
+            const auto [end, ec] = std::from_chars(cell.data(), cell.data() + cell.size(), to, base);
+            return ec == std::errc() && end == cell.data() + cell.size();
+        };
+        CostRow row;
+        bool good = cells.size() == 2 + kCounted && !cells[0].empty() && whole(cells[1], row.content, 16);
+        for (std::size_t i = 0; good && i < kCounted; ++i) good = whole(cells[2 + i], row.counts[i], 10);
+        if (!good) return std::unexpected(std::format("has a line {} that does not hold an item and its numbers", number));
+        row.item = cells[0];
+        out.rows.push_back(std::move(row));
+    }
+    if (out.rows.empty()) return std::unexpected("holds no scene");
+    return out;
+}
+
+constexpr std::uint64_t kHashPrime = 0x100000001b3ull;
+constexpr std::uint64_t kHashSeed = 0xcbf29ce484222325ull;
+
+// FNV-1a, eight bytes at a time. False when the file could not be read to its end.
+bool addFile(std::uint64_t& hash, const fs::path& file)
+{
+    std::ifstream in(file, std::ios::binary);
+    if (!in) return false;
+    static std::vector<char> block(1 << 20);
+    do {
+        in.read(block.data(), std::streamsize(block.size()));
+        const auto got = std::size_t(in.gcount());
+        for (std::size_t i = 0; i < got; i += 8) {
+            std::uint64_t word = 0;
+            std::memcpy(&word, block.data() + i, std::min<std::size_t>(8, got - i));
+            hash = (hash ^ word) * kHashPrime;
+            hash ^= hash >> 32;
+        }
+        hash = (hash ^ got) * kHashPrime;
+    } while (in);
+    return in.eof();
+}
+
+std::uint64_t contentOf(const fs::path& item, const fs::path& pkg)
+{
+    std::uint64_t hash = kHashSeed;
+    const bool project = addFile(hash, item / kProjectName);
+    const bool package = addFile(hash, pkg.empty() ? item / "scene.pkg" : pkg);
+    return project && package ? hash : 0;
+}
+
+// Wallpaper Engine's own shaders and pictures, which scenes share: an update of the install can change
+// what a scene costs with neither the scene nor this project changed.
+std::uint64_t contentOfAssets(const fs::path& assets)
+{
+    std::vector<fs::path> files;
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(assets, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code fileEc;
+        if (it->is_regular_file(fileEc)) files.push_back(it->path());
+    }
+    std::ranges::sort(files);
+    std::uint64_t hash = kHashSeed;
+    for (const fs::path& file : files) {
+        for (const char c : file.lexically_relative(assets).string()) hash = (hash ^ std::uint8_t(c)) * kHashPrime;
+        addFile(hash, file);
+    }
+    return hash;
+}
+
+// What one scene's counted frames do, and what it holds after them. Throws as drawing it does.
+Counts countScene(Device& device, OffscreenTargetManager& targets, const OffscreenTarget& target, ShaderCompiler& compiler,
+                  const RealScene& real, VkQueryPool pool)
+{
+    const auto allocated = [&] {
+        VmaTotalStatistics stats{};
+        vmaCalculateStatistics(device.memory().handle(), &stats);
+        return stats.total.statistics.allocationBytes;
+    };
+    const std::uint64_t before = allocated();
+    const Placement cover;
+    SceneRenderer renderer(device, *real.scene, *real.files, compiler, real.settings,
+                           SceneRenderer::FirstTarget{kCostWidth, kCostHeight, cover, {{kCostWidth, kCostHeight}}});
+    CountedScene counted(renderer, pool);
+    const auto frame = [&](double seconds) {
+        renderer.setTime(seconds);
+        renderer.place(cover);
+        renderer.prepare(kCostWidth, kCostHeight, CanvasShortfall::Throw);
+        const SceneRenderer::View view = renderer.viewFor(kCostWidth, kCostHeight, cover);
+        renderer.keep(std::span(&view, 1));
+        g_work.frame = {};
+        targets.render(counted, target);
+        // Bounded: a stalled frame throws here and the scene counts as failed.
+        device.waitForSubmissions();
+        std::uint64_t shaded = 0;
+        const VkResult got = vkGetQueryPoolResults(device.device(), pool, 0, 1, sizeof shaded, &shaded, sizeof shaded, VK_QUERY_RESULT_64_BIT);
+        if (got != VK_SUCCESS) throw std::runtime_error(std::format("no statistics after the frame: {}", int(got)));
+        g_work.frame[PixelsShaded] = shaded;
+    };
+    frame(0);
+    Counts out{};
+    for (const double seconds : kCostTimes) {
+        frame(seconds);
+        for (std::size_t i = 0; i < kCounted; ++i) out[i] += g_work.frame[i];
+    }
+    renderer.dropRetired();
+    for (const auto& [image, held] : g_work.images) {
+        if (held.filled) out[PictureBytes] += held.bytes;
+    }
+    out[CanvasBytes] = allocated() - before - out[PictureBytes];
+    return out;
+}
+
+// GOAL (P4.291): what ten frames of each of the user's scenes take to draw at 2560 x 1440, at fixed scene
+//       times, and the GPU memory the scene holds after them, are not more than in the baseline; a rise
+//       names the scene and what rose.
+// WHY-THIS-SHAPE: work counted, not time: the same code gave a median of 0.623 and 1.638 ms in one evening,
+//       as the card's clock and the desktop moved. Passes, draws and copies are counted where production
+//       hands them to Vulkan (the entry points at the end of this file), not from the renderer's own
+//       figures, which a fault could leave wrong too. Pixels come from the GPU's count of fragment shader
+//       runs, not from canvas sizes, which say nothing of how much of the target a layer covers. Any rise
+//       fails, with no allowance: nine runs gave the same numbers to the last one, idle, under load and with the
+//       shaders already compiled. The frame at second 0 is not counted: it also sends every word and
+//       clears the kept canvases, once. No validation layer: it adds nothing here that `we_render` does not grade.
+// CONTROL: at the checks below.
+// COVERAGE-ASSERT: a baseline scene still here unchanged must be counted, and with under half of the
+//       baseline's scenes left to compare the run is NOT VERIFIED, not passed.
 void gpuCost()
 {
     const auto library = realLibrary("the GPU cost phase");
@@ -6501,17 +6984,26 @@ void gpuCost()
         wallpaperx::testing::notVerified("the GPU cost phase", "WALLPAPERX_GPU_BASELINE names no baseline file");
         return;
     }
-    std::optional<std::vector<std::pair<std::string, double>>> baseline;
+    CostBaseline baseline;
     if (!writing) {
-        baseline = readBaseline(baselineEnv);
-        if (!baseline || baseline->empty()) {
-            wallpaperx::testing::notVerified("the GPU cost phase",
-                                             std::string(baselineEnv) + " is missing or unreadable; write one with WALLPAPERX_GPU_BASELINE_WRITE=1");
+        auto read = readCosts(baselineEnv);
+        if (!read) {
+            wallpaperx::testing::notVerified("the GPU cost phase", std::format("{} {}; write one with WALLPAPERX_GPU_BASELINE_WRITE=1",
+                                                                               baselineEnv, read.error()));
             return;
         }
+        baseline = std::move(*read);
     }
-    // Its own device without validation: the layer's CPU cost would change the pacing and the clocks.
+    g_work = {};
+    g_work.wanted = true;
+    struct Off {
+        ~Off() { g_work.wanted = false; }
+    } off;
     Device device(false);
+    if (!g_work.enabled) {
+        wallpaperx::testing::notVerified("the GPU cost phase", "the device was not made with pipeline statistics queries");
+        return;
+    }
     OffscreenTargetManager targets(device);
     auto compiler = wallpaperx::testing::startedCompiler(WALLPAPERX_SHADER_COMPILER_PATH, ShaderCache(scratchDir() / "cost-cache"));
     if (!compiler) {
@@ -6520,23 +7012,16 @@ void gpuCost()
     }
     VkPhysicalDeviceProperties props{};
     vkGetPhysicalDeviceProperties(device.physicalDevice(), &props);
-    std::uint32_t familyCount = 0;
-    vkGetPhysicalDeviceQueueFamilyProperties(device.physicalDevice(), &familyCount, nullptr);
-    std::vector<VkQueueFamilyProperties> families(familyCount);
-    vkGetPhysicalDeviceQueueFamilyProperties(device.physicalDevice(), &familyCount, families.data());
-    const std::uint32_t validBits = families.at(device.graphicsQueueFamily()).timestampValidBits;
-    std::printf("we_render_test: gpuCost: %s, timestamp period %.3f ns, %u valid bits\n", device.info().gpuName.c_str(),
-                props.limits.timestampPeriod, validBits);
-    if (validBits == 0) {
-        wallpaperx::testing::notVerified("the GPU cost phase", "the graphics queue has no timestamps");
-        return;
-    }
+    const std::string machine = std::format("{}, driver {:#x}, Wallpaper Engine assets {:016x}", device.info().gpuName,
+                                            props.driverVersion, contentOfAssets(library->assets));
+    std::printf("we_render_test: gpuCost: %s\n", machine.c_str());
     VkQueryPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
-    poolInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
-    poolInfo.queryCount = 2;
+    poolInfo.queryType = VK_QUERY_TYPE_PIPELINE_STATISTICS;
+    poolInfo.queryCount = 1;
+    poolInfo.pipelineStatistics = VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT;
     VkQueryPool pool = VK_NULL_HANDLE;
     if (vkCreateQueryPool(device.device(), &poolInfo, nullptr, &pool) != VK_SUCCESS) {
-        harnessFailure("could not make a timestamp query pool");
+        harnessFailure("could not make a pipeline statistics query pool");
         return;
     }
     struct PoolGuard {
@@ -6551,7 +7036,6 @@ void gpuCost()
             vkDestroyQueryPool(device.device(), pool, nullptr);
         }
     } poolGuard{device, pool};
-    const std::uint64_t mask = validBits >= 64 ? ~0ull : ((1ull << validBits) - 1);
 
     std::vector<fs::path> items;
     std::error_code walkEc;
@@ -6561,98 +7045,130 @@ void gpuCost()
         return;
     }
     std::ranges::sort(items);
-    std::vector<std::tuple<std::string, std::size_t, double>> measured;
+    std::vector<CostRow> measured;
+    std::map<std::string, std::string> titles;
+    // Items here that gave no counts, by their content (0: not readable): no scene any more, refused, or failed to draw.
+    std::map<std::string, std::uint64_t> notCounted;
     int failed = 0;
-    using Clock = std::chrono::steady_clock;
+    const OffscreenTarget& target = targets.create(0, kCostWidth, kCostHeight, 1);
     for (const fs::path& item : items) {
         RealScene real;
         const RealOpen opened = openRealScene(item, *library, real);
-        if (opened != RealOpen::Opened) continue;
-        const std::string id = item.filename().string();
-        try {
-            const Placement cover;
-            SceneRenderer renderer(device, *real.scene, *real.files, *compiler, real.settings,
-                                   SceneRenderer::FirstTarget{kCostWidth, kCostHeight, cover, {{kCostWidth, kCostHeight}}});
-            if (renderer.effectsDrawn() == 0) continue;
-            renderer.place(cover);
-            renderer.prepare(kCostWidth, kCostHeight, CanvasShortfall::Throw);
-            const SceneRenderer::View view = renderer.viewFor(kCostWidth, kCostHeight, cover);
-            renderer.keep(std::span(&view, 1));
-            const OffscreenTarget& target = targets.create(0, kCostWidth, kCostHeight, 1);
-            TimedScene timed(renderer, pool);
-            std::vector<double> ms;
-            auto slot = Clock::now();
-            for (int f = 0; f < kCostWarmup + kCostFrames; ++f) {
-                slot += std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(kCostPeriod));
-                std::this_thread::sleep_until(slot);
-                renderer.setTime(double(f) * kCostPeriod);
-                targets.render(timed, target);
-                // Bounded: a stalled frame throws here and the scene counts as failed.
-                device.waitForSubmissions();
-                std::uint64_t stamps[2]{};
-                const VkResult got = vkGetQueryPoolResults(device.device(), pool, 0, 2, sizeof stamps, stamps, sizeof(std::uint64_t),
-                                                           VK_QUERY_RESULT_64_BIT);
-                if (got != VK_SUCCESS) throw std::runtime_error(std::format("timestamps not available after the frame: {}", int(got)));
-                if (f >= kCostWarmup) ms.push_back(double((stamps[1] - stamps[0]) & mask) * props.limits.timestampPeriod / 1e6);
-            }
-            targets.destroy(0);
-            measured.emplace_back(id, renderer.effectsDrawn(), medianOf(ms));
-            std::printf("we_render_test: gpuCost: %s: %zu effects, median %.3f ms over %zu frames\n", id.c_str(),
-                        renderer.effectsDrawn(), medianOf(ms), ms.size());
-        } catch (const std::exception& e) {
-            if (targets.has(0)) targets.destroy(0);
-            ++failed;
-            std::fprintf(stderr, "  %s: not measured: %s\n", id.c_str(), e.what());
-        }
-    }
-    std::vector<double> todayMs;
-    for (const auto& [id, effects, ms] : measured) todayMs.push_back(ms);
-    std::printf("we_render_test: gpuCost: %zu effect scenes measured, %d failed, median across them %.3f ms\n", measured.size(),
-                failed, medianOf(todayMs));
-    if (const char* csv = std::getenv("WALLPAPERX_GPU_COST_CSV"); csv != nullptr && *csv != '\0') {
-        std::ofstream out(csv);
-        out << "item,effects_drawn,gpu_ms_median\n";
-        for (const auto& [id, effects, ms] : measured) out << id << ',' << effects << ',' << ms << '\n';
-        if (!out) harnessFailure(std::string("could not write ") + csv);
-    }
-    check(failed == 0, "every effect scene draws its frames at 2560 x 1440");
-    if (writing) {
-        std::ofstream out(baselineEnv);
-        out << "item,effects_drawn,gpu_ms_median\n";
-        for (const auto& [id, effects, ms] : measured) out << id << ',' << effects << ',' << ms << '\n';
-        if (!out) {
-            harnessFailure(std::string("could not write the baseline ") + baselineEnv);
-            return;
-        }
-        wallpaperx::testing::notVerified("the GPU cost phase", std::format("baseline written to {} ({} scenes, median {:.3f} ms); "
-                                                                           "nothing compared",
-                                                                           baselineEnv, measured.size(), medianOf(todayMs)));
-        return;
-    }
-    std::vector<double> now, then;
-    std::vector<std::string> missing;
-    for (const auto& [id, was] : *baseline) {
-        const auto found = std::ranges::find_if(measured, [&](const auto& m) { return std::get<0>(m) == id; });
-        if (found == measured.end()) {
-            missing.push_back(id);
+        CostRow row{item.filename().string(), contentOf(item, real.pkg), {}};
+        if (opened != RealOpen::Opened) {
+            notCounted.emplace(row.item, row.content);
             continue;
         }
-        now.push_back(std::get<2>(*found));
-        then.push_back(was);
-        std::printf("we_render_test: gpuCost: %s: %.3f ms, baseline %.3f, ratio %.2f\n", id.c_str(), std::get<2>(*found), was,
-                    std::get<2>(*found) / was);
+        titles[row.item] = real.project->title;
+        try {
+            row.counts = countScene(device, targets, target, *compiler, real, pool);
+            measured.push_back(std::move(row));
+        } catch (const std::exception& e) {
+            ++failed;
+            notCounted.emplace(row.item, row.content);
+            std::fprintf(stderr, "  %s (%s): not counted: %s\n", row.item.c_str(), real.project->title.c_str(), e.what());
+        }
     }
-    const double ratio = then.empty() ? 0 : medianOf(now) / medianOf(then);
-    std::printf("we_render_test: gpuCost: median across %zu scenes %.3f ms, baseline %.3f ms, ratio %.3f (allowed %.2f)\n",
-                now.size(), medianOf(now), medianOf(then), ratio, kCostAllowance);
-    for (const std::string& id : missing) std::fprintf(stderr, "  baseline scene %s was not measured today\n", id.c_str());
-    // CONTROL: not yet run (T38a ran out of time) -- a baseline row naming an item that does not exist
-    //       should give "FAIL: every scene in the baseline is measured today".
-    check(missing.empty() && !now.empty(), "every scene in the baseline is measured today");
-    // CONTROL (control_run.sh, --phase gpuCost, T38a): backend/daemon/we_render/scene_renderer.cpp
-    //       canvasExtent() making every canvas at its layer's own size -> "FAIL: the median GPU time ..."
-    //       (ratio 1.590); restored green (1.096).
-    check(ratio <= kCostAllowance, "the median GPU time across effect scenes is not more than 25% over the baseline's");
+    Counts all{};
+    for (const CostRow& row : measured) {
+        for (std::size_t i = 0; i < kCounted; ++i) all[i] += row.counts[i];
+    }
+    std::printf("we_render_test: gpuCost: %zu scenes counted, %d failed; together", measured.size(), failed);
+    for (std::size_t i = 0; i < kCounted; ++i) std::printf("%s %llu %s", i ? "," : "", (unsigned long long)all[i], kCountedNames[i].words);
+    std::printf("\n");
+    if (const char* csv = std::getenv("WALLPAPERX_GPU_COST_CSV"); csv != nullptr && *csv != '\0') {
+        if (!writeCosts(csv, machine, measured)) harnessFailure(std::string("could not write ") + csv);
+    }
+    if (writing) {
+        if (measured.empty()) {
+            harnessFailure("no baseline written: no scene was counted");
+        } else if (!writeCosts(baselineEnv, machine, measured)) {
+            harnessFailure(std::string("could not write the baseline ") + baselineEnv);
+        } else {
+            wallpaperx::testing::notVerified("the GPU cost phase", std::format("baseline written to {} ({} scenes, {} that failed left "
+                                                                               "out); nothing compared",
+                                                                               baselineEnv, measured.size(), failed));
+        }
+        return;
+    }
+    if (machine != baseline.machine) {
+        std::fprintf(stderr, "  the baseline was written with %s: a rise below can come from that change\n", baseline.machine.c_str());
+    }
+    const auto nameOf = [&](const std::string& item) {
+        const auto found = titles.find(item);
+        return found == titles.end() ? item : std::format("{} ({})", item, found->second);
+    };
+    int compared = 0, drawsMore = 0, holdsMore = 0, lost = 0, added = 0;
+    for (const CostRow& was : baseline.rows) {
+        const auto now = std::ranges::find(measured, was.item, &CostRow::item);
+        const std::string name = nameOf(was.item);
+        if (now == measured.end()) {
+            const auto here = notCounted.find(was.item);
+            if (here != notCounted.end() && here->second == was.content) {
+                ++lost;
+                std::fprintf(stderr, "  %s: unchanged since the baseline, but not counted today\n", name.c_str());
+            } else {
+                std::printf("we_render_test: gpuCost: %s: %s since the baseline; not compared\n", name.c_str(),
+                            here == notCounted.end() ? "removed" : "updated, and not drawn,");
+            }
+            continue;
+        }
+        const bool updated = now->content != was.content;
+        if (updated) {
+            std::printf("we_render_test: gpuCost: %s: updated since the baseline; its differences are not graded\n", name.c_str());
+        } else {
+            ++compared;
+        }
+        std::array<bool, 2> more{};
+        for (std::size_t i = 0; i < kCounted; ++i) {
+            const std::uint64_t then = was.counts[i], today = now->counts[i];
+            if (then == today) continue;
+            const bool rose = today > then;
+            const bool memory = kCountedNames[i].memory;
+            // Memory is held, the rest is spent again by every frame.
+            const double frames = memory ? 1.0 : double(kCostTimes.size());
+            std::fprintf(rose && !updated ? stderr : stdout, "  %s: %s%s %s, %.12g to %.12g (%+.3f%%)\n", name.c_str(),
+                         kCountedNames[i].words, memory ? "" : " per frame", rose ? "rose" : "fell", double(then) / frames,
+                         double(today) / frames, then ? (double(today) / double(then) - 1) * 100 : 100.0);
+            if (rose && !updated) more[memory] = true;
+        }
+        drawsMore += more[0];
+        holdsMore += more[1];
+    }
+    for (const CostRow& row : measured) {
+        if (std::ranges::find(baseline.rows, row.item, &CostRow::item) != baseline.rows.end()) continue;
+        ++added;
+        std::printf("we_render_test: gpuCost: %s: added since the baseline; not compared\n", nameOf(row.item).c_str());
+    }
+    std::printf("we_render_test: gpuCost: %d of the baseline's %zu scenes compared, %d added; %d draw more, %d hold more memory\n",
+                compared, baseline.rows.size(), added, drawsMore, holdsMore);
+    // CONTROL: (control_batch.sh, --phase gpuCost, T45a) all in backend/daemon/we_render/scene_renderer.cpp,
+    //       each restored green:
+    //       canvasExtent() making every canvas at its layer's own size -> 41 scenes draw more, one by 529%;
+    //       canvasExtent() one pixel wider -> 53 scenes; an effect's pass recorded twice -> 53 scenes;
+    //       drawn() without its "node is shown" line -> 4 scenes, each naming the added draws; the glow's
+    //       copyFrame() called twice -> 8 scenes' copies. Each "FAIL: no scene takes more passes, ...".
+    check(drawsMore == 0, "no scene takes more passes, draws, copies or pixels than in the baseline");
+    // CONTROL: (as above)
+    //       backend/daemon/we_render/scene_renderer.cpp canvasExtent() as above -> 38 scenes hold more for
+    //       canvases; createImage() making each texture twice as wide -> all 70 hold more for pictures;
+    //       (T46a) backend/daemon/we_compat/texture_plan.h sceneMemoryLimit() an eighth, up to 1536 MiB, in place of a
+    //       sixteenth, up to 768 -> one scene. Each "FAIL: no scene holds more GPU memory ...".
+    check(holdsMore == 0, "no scene holds more GPU memory than in the baseline");
+    // GOAL: a scene that stops drawing cannot leave the comparison unseen, while one the Workshop updated
+    //       or the user removed or added is named and fails nothing.
+    // WHY-THIS-SHAPE: an item is the same one only when its package and project.json are, by content: the
+    //       file times change when Steam checks an item.
+    // CONTROL: (control_batch.sh, --phase gpuCost, T45a) backend/daemon/we_render/scene_renderer.cpp
+    //       record() throwing at second 5 in a scene with a glow -> "unchanged since the baseline, but not
+    //       counted today" for each and "FAIL: every baseline scene ...", restored green.
+    // CONTROL: (test side, by hand, T45a) on a scratch library of four items: one item's project.json made
+    //       longer together with a rise in it, one removed, one added -> each named, no FAIL.
+    check(lost == 0, "every baseline scene that is still here unchanged is counted today");
+    if (std::size_t(compared) * 2 < baseline.rows.size()) {
+        wallpaperx::testing::notVerified("the GPU cost phase", "fewer than half of the baseline's scenes are still here unchanged; write a "
+                                                               "new one with WALLPAPERX_GPU_BASELINE_WRITE=1");
+    }
 }
 
 } // namespace
@@ -6663,6 +7179,13 @@ template <typename Fn> Fn realSymbol(const char* name)
     const Fn real = reinterpret_cast<Fn>(dlsym(RTLD_NEXT, name));
     if (real == nullptr) harnessFailure(std::string("cannot resolve the Vulkan loader's ") + name);
     return real;
+}
+
+void countCopy(std::uint32_t width, std::uint32_t height)
+{
+    if (!g_work.counting) return;
+    ++g_work.frame[Copies];
+    g_work.frame[PixelsCopied] += std::uint64_t(width) * height;
 }
 } // namespace
 
@@ -6683,6 +7206,24 @@ extern "C" VkResult vkCreateShaderModule(VkDevice device, const VkShaderModuleCr
     return real(device, info, allocator, module);
 }
 
+extern "C" void vkGetPhysicalDeviceProperties(VkPhysicalDevice physical, VkPhysicalDeviceProperties* out)
+{
+    using Fn = void (*)(VkPhysicalDevice, VkPhysicalDeviceProperties*);
+    static const Fn real = realSymbol<Fn>("vkGetPhysicalDeviceProperties");
+    if (real != nullptr) real(physical, out);
+    if (g_fakeCard) out->deviceType = g_fakeCard->type;
+}
+
+extern "C" void vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice physical, VkPhysicalDeviceMemoryProperties* out)
+{
+    using Fn = void (*)(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties*);
+    static const Fn real = realSymbol<Fn>("vkGetPhysicalDeviceMemoryProperties");
+    if (real != nullptr) real(physical, out);
+    if (!g_fakeCard) return;
+    out->memoryHeapCount = std::uint32_t(g_fakeCard->heaps.size());
+    std::ranges::copy(g_fakeCard->heaps, out->memoryHeaps);
+}
+
 extern "C" VkResult vkWaitForFences(VkDevice device, uint32_t count, const VkFence* fences, VkBool32 waitAll, uint64_t timeout)
 {
     using Fn = VkResult (*)(VkDevice, uint32_t, const VkFence*, VkBool32, uint64_t);
@@ -6697,6 +7238,13 @@ extern "C" void vkCmdBeginRenderPass(VkCommandBuffer cmd, const VkRenderPassBegi
     using Fn = void (*)(VkCommandBuffer, const VkRenderPassBeginInfo*, VkSubpassContents);
     static const Fn real = realSymbol<Fn>("vkCmdBeginRenderPass");
     ++g_renderPasses;
+    if (g_work.counting) {
+        ++g_work.frame[Passes];
+        // Only a pass that clears is given clear values.
+        if (info->clearValueCount > 0) {
+            g_work.frame[PixelsCopied] += std::uint64_t(info->renderArea.extent.width) * info->renderArea.extent.height;
+        }
+    }
     if (real != nullptr) real(cmd, info, contents);
 }
 
@@ -6709,6 +7257,14 @@ extern "C" VkResult vkCreateImage(VkDevice device, const VkImageCreateInfo* info
     if (real == nullptr) return VK_ERROR_INITIALIZATION_FAILED;
     const VkResult made = real(device, info, allocator, image);
     if (made == VK_SUCCESS) ++g_liveImages;
+    if (made == VK_SUCCESS && (info->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
+        g_drawnOnto[*image] = std::uint64_t(info->extent.width) * info->extent.height;
+    }
+    if (made == VK_SUCCESS && g_work.wanted) {
+        VkMemoryRequirements needs{};
+        vkGetImageMemoryRequirements(device, *image, &needs);
+        g_work.images[*image] = {needs.size, info->extent.width, info->extent.height, false};
+    }
     return made;
 }
 
@@ -6717,6 +7273,8 @@ extern "C" void vkDestroyImage(VkDevice device, VkImage image, const VkAllocatio
     using Fn = void (*)(VkDevice, VkImage, const VkAllocationCallbacks*);
     static const Fn real = realSymbol<Fn>("vkDestroyImage");
     if (image != VK_NULL_HANDLE) --g_liveImages;
+    g_drawnOnto.erase(image);
+    g_work.images.erase(image);
     if (real != nullptr) real(device, image, allocator);
 }
 
@@ -6756,6 +7314,85 @@ extern "C" VkResult vkCreateGraphicsPipelines(VkDevice device, VkPipelineCache c
     return real(device, cache, count, infos, allocator, pipelines);
 }
 
+// Production never asks for statistics queries, so the counting phase's device is given them here.
+extern "C" VkResult vkCreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo* info, const VkAllocationCallbacks* allocator,
+                                   VkDevice* device)
+{
+    using Fn = VkResult (*)(VkPhysicalDevice, const VkDeviceCreateInfo*, const VkAllocationCallbacks*, VkDevice*);
+    static const Fn real = realSymbol<Fn>("vkCreateDevice");
+    if (real == nullptr) return VK_ERROR_INITIALIZATION_FAILED;
+    const auto* head = static_cast<const VkPhysicalDeviceFeatures2*>(info->pNext);
+    VkPhysicalDeviceFeatures has{};
+    vkGetPhysicalDeviceFeatures(physical, &has);
+    if (!g_work.wanted || !has.pipelineStatisticsQuery || head == nullptr || head->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) {
+        return real(physical, info, allocator, device);
+    }
+    VkPhysicalDeviceFeatures2 features = *head;
+    features.features.pipelineStatisticsQuery = VK_TRUE;
+    VkDeviceCreateInfo with = *info;
+    with.pNext = &features;
+    const VkResult made = real(physical, &with, allocator, device);
+    g_work.enabled = made == VK_SUCCESS;
+    return made;
+}
+
+extern "C" void vkCmdDraw(VkCommandBuffer cmd, uint32_t vertices, uint32_t instances, uint32_t firstVertex, uint32_t firstInstance)
+{
+    using Fn = void (*)(VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t);
+    static const Fn real = realSymbol<Fn>("vkCmdDraw");
+    if (g_work.counting) ++g_work.frame[Draws];
+    if (real != nullptr) real(cmd, vertices, instances, firstVertex, firstInstance);
+}
+
+extern "C" void vkCmdClearAttachments(VkCommandBuffer cmd, uint32_t attachmentCount, const VkClearAttachment* attachments,
+                                      uint32_t rectCount, const VkClearRect* rects)
+{
+    using Fn = void (*)(VkCommandBuffer, uint32_t, const VkClearAttachment*, uint32_t, const VkClearRect*);
+    static const Fn real = realSymbol<Fn>("vkCmdClearAttachments");
+    for (uint32_t i = 0; i < rectCount; ++i) countCopy(rects[i].rect.extent.width, rects[i].rect.extent.height);
+    if (real != nullptr) real(cmd, attachmentCount, attachments, rectCount, rects);
+}
+
+extern "C" void vkCmdClearColorImage(VkCommandBuffer cmd, VkImage image, VkImageLayout layout, const VkClearColorValue* color,
+                                     uint32_t rangeCount, const VkImageSubresourceRange* ranges)
+{
+    using Fn = void (*)(VkCommandBuffer, VkImage, VkImageLayout, const VkClearColorValue*, uint32_t, const VkImageSubresourceRange*);
+    static const Fn real = realSymbol<Fn>("vkCmdClearColorImage");
+    if (const auto held = g_work.images.find(image); held != g_work.images.end()) countCopy(held->second.width, held->second.height);
+    if (real != nullptr) real(cmd, image, layout, color, rangeCount, ranges);
+}
+
+extern "C" void vkCmdCopyImage(VkCommandBuffer cmd, VkImage source, VkImageLayout sourceLayout, VkImage target, VkImageLayout targetLayout,
+                               uint32_t count, const VkImageCopy* regions)
+{
+    using Fn = void (*)(VkCommandBuffer, VkImage, VkImageLayout, VkImage, VkImageLayout, uint32_t, const VkImageCopy*);
+    static const Fn real = realSymbol<Fn>("vkCmdCopyImage");
+    for (uint32_t i = 0; i < count; ++i) countCopy(regions[i].extent.width, regions[i].extent.height);
+    if (real != nullptr) real(cmd, source, sourceLayout, target, targetLayout, count, regions);
+}
+
+extern "C" void vkCmdBlitImage(VkCommandBuffer cmd, VkImage source, VkImageLayout sourceLayout, VkImage target, VkImageLayout targetLayout,
+                               uint32_t count, const VkImageBlit* regions, VkFilter filter)
+{
+    using Fn = void (*)(VkCommandBuffer, VkImage, VkImageLayout, VkImage, VkImageLayout, uint32_t, const VkImageBlit*, VkFilter);
+    static const Fn real = realSymbol<Fn>("vkCmdBlitImage");
+    for (uint32_t i = 0; i < count; ++i) {
+        const VkOffset3D* to = regions[i].dstOffsets;
+        countCopy(std::uint32_t(std::abs(to[1].x - to[0].x)), std::uint32_t(std::abs(to[1].y - to[0].y)));
+    }
+    if (real != nullptr) real(cmd, source, sourceLayout, target, targetLayout, count, regions, filter);
+}
+
+extern "C" void vkCmdCopyBufferToImage(VkCommandBuffer cmd, VkBuffer buffer, VkImage image, VkImageLayout layout, uint32_t count,
+                                       const VkBufferImageCopy* regions)
+{
+    using Fn = void (*)(VkCommandBuffer, VkBuffer, VkImage, VkImageLayout, uint32_t, const VkBufferImageCopy*);
+    static const Fn real = realSymbol<Fn>("vkCmdCopyBufferToImage");
+    if (const auto held = g_work.images.find(image); held != g_work.images.end()) held->second.filled = true;
+    for (uint32_t i = 0; i < count; ++i) countCopy(regions[i].imageExtent.width, regions[i].imageExtent.height);
+    if (real != nullptr) real(cmd, buffer, image, layout, count, regions);
+}
+
 // No argument: the synthetic phases on the device. "cpu": the parts that need none. "real-items": the
 // user's items alone.
 int main(int argc, char** argv)
@@ -6775,8 +7412,9 @@ int main(int argc, char** argv)
         {"canvasFootprint", canvasFootprint}, {"screenTexel", screenTexel}, {"keptCanvasResize", keptCanvasResize}, {"deferredFree", deferredFree}, {"offScreenFirst", offScreenFirst},
         {"effectConditions", effectConditions}, {"zoomDrag", zoomDrag}, {"sceneGlow", sceneGlow},
         {"textLayer", textLayer}, {"textEffects", textEffects}, {"textSubstitutes", textSubstitutes}, {"textBackground", textBackground},
-        {"textKeptCanvas", textKeptCanvas}, {"textRoom", textRoom}, {"textGivesBack", textGivesBack}, {"textFollowsSettings", textFollowsSettings}, {"textOffScreen", textOffScreen}, {"hdrGlow", hdrGlow}};
-    const std::vector<Phase> cpuPhases = {{"budget", budget},           {"blocks", blocks},           {"values", values},
+        {"textKeptCanvas", textKeptCanvas}, {"textRoom", textRoom}, {"textGivesBack", textGivesBack}, {"textFollowsSettings", textFollowsSettings}, {"textOffScreen", textOffScreen}, {"hdrGlow", hdrGlow},
+        {"cardLimit", cardLimit}, {"fitted", fitted}, {"sameVerdict", sameVerdict}, {"runningPastLimit", runningPastLimit}};
+    const std::vector<Phase> cpuPhases = {{"memoryLimit", memoryLimit}, {"budget", budget},           {"blocks", blocks},           {"values", values},
                                           {"planner", planner},         {"halving", halving},         {"blockDecode", blockDecode},
                                           {"stillValues", stillValues}, {"notDrawnText", notDrawnText}, {"textRows", textRows},
                                           {"textCharacters", textCharacters}, {"textMarksAtLimit", textMarksAtLimit},

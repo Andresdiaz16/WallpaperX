@@ -1789,9 +1789,10 @@ wallpaperx_add_test(NAME we_render_previews COMMAND $<TARGET_FILE:wallpaperx-we-
 set_tests_properties(we_render_previews PROPERTIES SKIP_RETURN_CODE 77 LABELS "realitems"
                      ENVIRONMENT "WALLPAPERX_TEST_STEAMAPPS=${WALLPAPERX_TEST_STEAMAPPS}")
 
-# Each effect scene's GPU time per frame at 2560x1440 against the baseline file WALLPAPERX_GPU_BASELINE
-# names in the environment (WALLPAPERX_GPU_BASELINE_WRITE=1 rewrites it instead; WALLPAPERX_GPU_COST_CSV
-# names a file for today's figures). Skips without the items or a baseline.
+# The work each scene's frames take at 2560x1440 (passes, draws, copies, pixels) and the GPU memory it
+# holds, against the baseline file WALLPAPERX_GPU_BASELINE names in the environment
+# (WALLPAPERX_GPU_BASELINE_WRITE=1 rewrites it instead; WALLPAPERX_GPU_COST_CSV names a file for today's
+# figures). Skips without the items or a baseline of this format.
 wallpaperx_add_test(NAME we_render_gpu_cost COMMAND $<TARGET_FILE:wallpaperx-we-render-test> gpu-cost)
 set_tests_properties(we_render_gpu_cost PROPERTIES SKIP_RETURN_CODE 77 LABELS "realitems"
                      ENVIRONMENT "WALLPAPERX_TEST_STEAMAPPS=${WALLPAPERX_TEST_STEAMAPPS}")
@@ -2037,10 +2038,15 @@ if(WALLPAPERX_DBUS_RUN_SESSION)
     add_executable(wallpaperx-scene-wallpaper-test tests/scene_wallpaper_test.cpp)
     target_link_libraries(wallpaperx-scene-wallpaper-test PRIVATE wallpaperx-daemon-lib)
     target_include_directories(wallpaperx-scene-wallpaper-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../renderer/tests)
+    # Tells the daemon its card has another amount of memory, for one phase.
+    add_library(wallpaperx-test-card-memory-shim SHARED tests/card_memory_shim.cpp)
+    target_link_libraries(wallpaperx-test-card-memory-shim PRIVATE ${CMAKE_DL_LIBS} Vulkan::Headers)
+    target_include_directories(wallpaperx-test-card-memory-shim PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../renderer/tests)
     target_compile_definitions(wallpaperx-scene-wallpaper-test PRIVATE
-        WALLPAPERX_DAEMON_BINARY="$<TARGET_FILE:wallpaperx-daemon>")
-    add_dependencies(wallpaperx-scene-wallpaper-test wallpaperx-daemon)
-    set_target_properties(wallpaperx-scene-wallpaper-test PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+        WALLPAPERX_DAEMON_BINARY="$<TARGET_FILE:wallpaperx-daemon>"
+        WALLPAPERX_CARD_MEMORY_SHIM="$<TARGET_FILE:wallpaperx-test-card-memory-shim>")
+    add_dependencies(wallpaperx-scene-wallpaper-test wallpaperx-daemon wallpaperx-test-card-memory-shim)
+    set_target_properties(wallpaperx-scene-wallpaper-test wallpaperx-test-card-memory-shim PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
     if(WALLPAPERX_HAVE_FRAME_IMPORT)
         target_link_libraries(wallpaperx-scene-wallpaper-test PRIVATE wallpaperx-frame-import)
         target_compile_definitions(wallpaperx-scene-wallpaper-test PRIVATE WALLPAPERX_HAVE_FRAME_IMPORT=1)

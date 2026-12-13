@@ -76,7 +76,17 @@ namespace wallpaperx::we {
 // and tries again a second of scene time later, or after a keep() or an apply() that changes a value.
 enum class CanvasShortfall { Throw, DrawSmaller };
 
-// The most a scene's text pictures take together, out of kSceneTextureBudgetBytes: past it they are
+// The one place the limit of a scene drawn on this device comes from: sceneMemoryLimit() of its largest
+// device-local heap on a discrete card, of graphics sharing the computer's memory on anything else.
+std::uint64_t sceneMemoryLimit(const Device& device);
+
+// How a scene is fitted into the graphics memory.
+struct SceneMemory {
+    // What its textures, effect canvases and text pictures may take together.
+    std::uint64_t limit = 0;
+};
+
+// The most a scene's text pictures take together, out of SceneMemory::limit: past it they are
 // drawn smaller. The basis is in PLAN.md, "Stage 3c-1 bounds".
 inline constexpr std::uint64_t kSceneTextBudgetBytes = 32ull << 20;
 
@@ -85,11 +95,10 @@ struct TextLayout;
 
 class SceneRenderer final : public IRenderer {
 public:
-    // A texture the budget halved.
+    // A texture halved to fit the limit.
     struct Shrunk {
         // Its file, sanitised for a log.
         std::string file;
-        std::uint32_t halvings = 0;
         std::uint64_t bytesBefore = 0;
         std::uint64_t bytes = 0;
     };
@@ -118,8 +127,8 @@ public:
     };
 
     // The target the renderer will be drawn on first, laid out as it will be, which the effects'
-    // canvases are made for; and the size of every screen it may be drawn on later, which the budget
-    // leaves the canvases room for at that placement.
+    // canvases are made for; and the size of every screen it may be drawn on later, whose canvases are
+    // counted against the limit.
     struct FirstTarget {
         std::uint32_t width = 0;
         std::uint32_t height = 0;
@@ -130,19 +139,19 @@ public:
     // Reads, compiles and uploads everything a frame can draw, blocking on the shader compiler and the
     // uploads: every layer but one hidden by a value no setting changes, so that a setting shows a
     // layer without building anything. The textures, the text pictures and the effects' canvases share
-    // kSceneTextureBudgetBytes: past it the largest textures are halved, and where the canvases leave
-    // the textures too little even so, the effects of the layer whose canvases take most are dropped,
-    // again and again. The canvases and the text pictures are counted at the size the largest of `first`'s
-    // target and screens needs (centred at its zoom where it lies off all of them), or at the layers' own
-    // without it, a canvas kept from frame to frame always at its layer's; what the textures leave of the
-    // budget then bounds both for every later view, one needing more getting fewer pixels than it covers. Throws WallpaperContentError for a scene
-    // it cannot draw at all -- no canvas size, or textures past the budget however far they are halved
-    // with no effect left to drop -- and what the Device and memory throw. `settings` are the item's
-    // settings at their current values, which bound values take; the scene starts at time 0. `scene`
-    // is not kept. Reading and unpacking a texture and compiling a program run under `giveWay`'s await(),
+    // memory.limit (sceneMemoryLimit(device) unless given): past it the largest textures are halved, each
+    // once, until all of it fits. The canvases and the text pictures are counted at the size the largest of
+    // `first`'s target and screens needs to be covered, whatever the placement, or at the layers' own without
+    // it, a canvas kept from frame to frame always at its layer's; what the textures leave of the limit
+    // bounds both for every view, this first one included, one needing more getting fewer pixels than it
+    // covers. Throws WallpaperContentError for a scene it cannot draw at all -- no canvas size, or still past
+    // the limit with every texture halved that can be -- and what the Device and memory throw. `settings`
+    // are the item's settings at their current values, which bound values take; the scene starts at time 0.
+    // `scene` is not kept. Reading and unpacking a texture and compiling a program run under `giveWay`'s await(),
     // with a step() between any two pieces of the rest; what those throw passes through.
     SceneRenderer(Device& device, const Scene& scene, const SceneFiles& files, const ShaderCompiler& compiler,
-                  std::span<const Setting> settings, std::optional<FirstTarget> first = std::nullopt, GiveWay& giveWay = GiveWay::inPlace());
+                  std::span<const Setting> settings, std::optional<FirstTarget> first = std::nullopt, GiveWay& giveWay = GiveWay::inPlace(),
+                  std::optional<SceneMemory> memory = std::nullopt);
     ~SceneRenderer() override;
 
     SceneRenderer(const SceneRenderer&) = delete;
@@ -325,8 +334,6 @@ private:
     void releaseShared(CanvasImage& canvas) noexcept;
     // A kept canvas's own two pictures at the size it holds, cleared by the next record().
     void makeKept(Canvas& canvas);
-    // What the text pictures take, or what the budget left for them if that is more.
-    std::uint64_t textRoom() const { return std::max(m_textBytes, m_textReserve); }
     // m_canvasRoom less the text pictures, were they to take `textBytes`, or what the budget left for them
     // if that is more.
     std::uint64_t canvasRoomBeside(std::uint64_t textBytes) const;
@@ -339,7 +346,7 @@ private:
     // The canvases' memory at these sizes, as the budget counts it.
     std::uint64_t countedBytes(const CanvasSizes& sizes) const;
     // The canvases at the size for views needing `scale`, as far as canvasRoomLeft() allows, `scale`
-    // stepped down to what it allows; kept ones as they are.
+    // stepped down to what it allows, or to the least; kept ones as they are.
     CanvasSizes canvasSizes(std::array<std::int16_t, 2>& scale) const;
     // The canvases as they are, but each text layer's at the size its nominal one asks at m_canvasScale:
     // stepped down, that layer's alone, until they all fit `room`, or what they all take now; its kept ones
@@ -441,7 +448,7 @@ private:
     // What the canvases not kept were last made for, View::canvasScale's units, as far as the room
     // left allowed; a text layer's may be smaller (textCanvasSizes()).
     std::array<std::int16_t, 2> m_canvasScale{};
-    // What the textures leave of kSceneTextureBudgetBytes. All that is held against it -- canvases, text
+    // What the textures leave of SceneMemory::limit. All that is held against it -- canvases, text
     // pictures, m_retired -- is counted as the budget counts canvases, not at what the driver pads it to.
     // What m_retired holds counts only against growing every canvas (canvasRoomLeft()): the GPU is done
     // with it within a few frames, where text's pictures and canvases keep their size for longer. The

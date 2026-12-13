@@ -374,13 +374,15 @@ WallpaperManager::SceneSession& WallpaperManager::findOrBuildSceneSessionLocked(
     we::SceneRenderer::FirstTarget first{drawnOn.size.width, drawnOn.size.height, drawnOn.placement, {}};
     {
         std::lock_guard<std::mutex> stateLock(m_stateMutex);
-        // A screen connected later and larger than these gets canvases smaller than it covers.
+        // One connected later and larger gets canvases as large as the room left allows, and is counted
+        // when the scene is next built.
         for (const auto& [name, boundId] : m_outputs) {
             if (const auto size = m_outputSizes.find(name); size != m_outputSizes.end()) {
                 first.screens.push_back({size->second.width, size->second.height});
             }
         }
     }
+    const we::SceneMemory memory{we::sceneMemoryLimit(*m_device)};
     SceneSession built;
     retryOnShortageLocked(Relief::KeptStillsThenIdleSession, [&] {
         Named named;
@@ -388,7 +390,7 @@ WallpaperManager::SceneSession& WallpaperManager::findOrBuildSceneSessionLocked(
         std::optional<we::Scene> scene;
         breaks.await([&](std::stop_token) { scene.emplace(readSceneOf(*item, path)); });
         built.renderer =
-            std::make_unique<we::SceneRenderer>(*m_device, *scene, item->files, *scenes.compiler, wanted, first, breaks);
+            std::make_unique<we::SceneRenderer>(*m_device, *scene, item->files, *scenes.compiler, wanted, first, breaks, memory);
     });
     {
         std::lock_guard<std::mutex> stateLock(m_stateMutex);

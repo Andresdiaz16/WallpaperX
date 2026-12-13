@@ -2,48 +2,56 @@
 
 #pragma once
 
-// How a scene's textures are held on the GPU, and the budget that bounds them: when a scene's
-// textures together would take more than kSceneTextureBudgetBytes, the largest are halved, width and
-// height, until they fit. A halving drops the top stored level while a lower one is stored, and past
-// the last stored level halves that one on the processor.
+// How a scene's textures are held on the GPU, and the limit on what one scene holds: over it the largest
+// are halved, width and height, each once at most, until the scene fits. A halving drops the top stored
+// level while a lower one is stored, and halves the only level on the processor.
 
 #include "texture.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
 
 namespace wallpaperx::we {
 
-// The basis is in PLAN.md, "Stage 2d-1 measurements".
-inline constexpr std::uint64_t kSceneTextureBudgetBytes = 384ull << 20;
+// What one scene may hold on a card with `cardBytes` of memory of its own; nothing: graphics that share the
+// computer's memory. A ceiling, not a reservation, whatever is free now. The basis is in
+// PLAN.md, "Scene memory limit approved".
+constexpr std::uint64_t sceneMemoryLimit(std::optional<std::uint64_t> cardBytes)
+{
+    constexpr std::uint64_t kMiB = 1ull << 20;
+    if (!cardBytes) return 384 * kMiB;
+    return std::clamp(*cardBytes / 16, 320 * kMiB, 768 * kMiB);
+}
 
 struct HeldLevel {
     std::uint32_t width = 0;
     std::uint32_t height = 0;
 };
 
-// One texture as uploaded after `halvings`.
+// One texture as uploaded, whole or `halved`.
 struct TextureShape {
-    // Rgba8 where block formats are decoded: when the device cannot sample them, or a level is halved
-    // past the stored chain.
+    // Rgba8 where block formats are decoded: when the device cannot sample them, or the processor halves
+    // an image.
     TextureFormat format = TextureFormat::Rgba8;
-    std::uint32_t halvings = 0;
-    // Per image: the stored level the upload starts from, and how many more times the processor
-    // halves it (then it is the only level).
+    bool halved = false;
+    // Per image: the stored level the upload starts from, and whether the processor halves it, the only
+    // one stored.
     struct Image {
         std::uint32_t firstLevel = 0;
-        std::uint32_t extraHalvings = 0;
+        bool onProcessor = false;
         std::vector<HeldLevel> levels;
     };
     std::vector<Image> images;
     std::uint64_t bytes = 0;
 };
 
-TextureShape textureShape(const Texture& texture, bool blocksSampled, std::uint32_t halvings);
+TextureShape textureShape(const Texture& texture, bool blocksSampled, bool halved);
 
 // One level of one image as `shape` holds it, in shape.format, tightly packed.
 std::expected<std::vector<std::uint8_t>, std::string> heldLevel(const TextureFile& file, const TextureShape& shape,
@@ -54,12 +62,11 @@ struct BudgetPlan {
     std::vector<TextureShape> shapes;
     std::uint64_t bytesBefore = 0;
     std::uint64_t bytes = 0;
-    bool fits = false;
 };
 
-// Halves the largest texture that can still shrink, again and again, until the total is within
-// `budget` or nothing can. A block texture with no stored level left is halved twice at once: once
-// only decodes it to as many bytes as its blocks took.
+// Halves the largest textures, each once, until the total is within `budget` or none is left: the caller
+// asks whether it is. A block texture with a single stored level is left whole: its half, decoded, takes
+// no fewer bytes than its blocks.
 BudgetPlan planBudget(std::span<const Texture* const> textures, bool blocksSampled, std::uint64_t budget);
 
 // 4x4-block pictures to R, G, B, A bytes, `width` x `height`. `blocks` must hold every block.

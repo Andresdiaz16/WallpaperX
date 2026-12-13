@@ -46,6 +46,7 @@
 #include <vector>
 
 #include <signal.h>
+#include <sys/inotify.h>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
@@ -87,6 +88,7 @@ constexpr const char* kClockItem = "1002";
 constexpr const char* kNoPackageItem = "1003";
 constexpr const char* kKeptItem = "1004";
 constexpr const char* kTrailItem = "1005";
+constexpr const char* kLargeItem = "1006";
 constexpr int kMovingItems = 9;
 std::string movingItem(int i) { return std::to_string(2001 + i); }
 
@@ -150,8 +152,27 @@ std::optional<we_item::Library> makeLibrary(const fs::path& root) {
         library.addItem(kTrailItem, R"({"type": "scene", "file": "scene.json", "title": "Trail"})", trail,
                         we_item::sceneJson(R"({"id": 1, "image": "models/clock.json", "origin": "50 25 0", "size": "100 50",
                                               "effects": [{"file": "effects/keep/effect.json"}]})"));
+    // The clock layer again, of 16000 x 8000 units under an effect: its two canvases take next to nothing on
+    // the tests' small screens and 976.6 MiB to cover one of 8000 x 8000, past the limit of any card.
+    we_item::Files large = {{"shaders/clock.vert", we_item::kVertex},
+                            {"shaders/clock.frag", we_item::kClock},
+                            {"shaders/plain.vert", we_item::kVertex},
+                            {"shaders/plain.frag", we_item::kPlain},
+                            {"materials/white.tex", we_item::texture({255, 255, 255, 255})},
+                            {"shaders/effects/pass.vert", we_item::kVertex},
+                            {"shaders/effects/pass.frag", we_item::kPlain},
+                            {"materials/effects/pass.json", R"({"passes": [{"shader": "effects/pass", "blending": "normal"}]})"},
+                            {"effects/pass/effect.json", R"({"passes": [{"material": "materials/effects/pass.json"}]})"}};
+    we_item::addLayerKind(large, "clock", R"("shader": "clock", "blending": "normal")");
+    we_item::addLayerKind(large, "white", R"("shader": "plain", "blending": "translucent", "textures": ["white"])");
+    const bool largeWritten =
+        library.addItem(kLargeItem, kKeptProject, large,
+                        we_item::sceneJson(R"({"id": 1, "image": "models/clock.json", "origin": "50 25 0", "size": "16000 8000",
+                                               "scale": "0.00625 0.00625 1", "effects": [{"file": "effects/pass/effect.json"}]},
+                                              {"id": 2, "image": "models/white.json", "origin": "50 25 0", "size": "10 10",
+                                               "visible": {"user": "extra", "value": false}})"));
     // Nine moving items of their own folders: nine scenes no two screens can share.
-    bool moving = trailWritten;
+    bool moving = trailWritten && largeWritten;
     for (int i = 0; i < kMovingItems; ++i) moving = moving && we_item::addClockItem(library, movingItem(i));
     if (!written || !moving) {
         harnessFailure("could not write the synthetic Steam library under " + root.string());
@@ -1546,6 +1567,247 @@ void errors(NameWatcher& names, const we_item::Library& library, const fs::path&
     rig.stop();
 }
 
+// Counts the times an item's scene.pkg is opened, which the daemon does once or more for every build it tries,
+// refused ones too, and for nothing else.
+class PackageOpens {
+public:
+    explicit PackageOpens(const fs::path& item) : m_fd(::inotify_init1(IN_NONBLOCK | IN_CLOEXEC)) {
+        if (m_fd < 0 || ::inotify_add_watch(m_fd, (item / "scene.pkg").c_str(), IN_OPEN) < 0) {
+            harnessFailure("the opens of " + item.string() + "/scene.pkg cannot be watched");
+        }
+    }
+    ~PackageOpens() {
+        if (m_fd >= 0) ::close(m_fd);
+    }
+    PackageOpens(const PackageOpens&) = delete;
+    PackageOpens& operator=(const PackageOpens&) = delete;
+
+    // Since the one before.
+    int taken() {
+        int n = 0;
+        alignas(inotify_event) char buffer[4096];
+        for (ssize_t got; (got = ::read(m_fd, buffer, sizeof buffer)) > 0;) {
+            for (ssize_t at = 0; at < got;) {
+                const auto* event = reinterpret_cast<const inotify_event*>(buffer + at);
+                n += (event->mask & IN_OPEN) != 0;
+                at += ssize_t(sizeof(inotify_event)) + event->len;
+            }
+        }
+        return n;
+    }
+
+private:
+    int m_fd;
+};
+
+constexpr const char* kRefusedFor = "this scene needs 976.6 MiB of graphics memory";
+constexpr const char* kLimitIs = "the limit for one scene on this graphics card is ";
+
+bool refusedForMemory(const std::string& error) {
+    return error.find(kRefusedFor) != std::string::npos && error.find(kLimitIs) != std::string::npos;
+}
+
+// GOAL (P4.395, P4.396): a running scene is kept when a screen is connected that it is too large for, through a
+//       zoom and a setting too; given back and shown again it is refused with the reason in its status, as the
+//       item's fault; it is not tried again by itself, and is when set again; after a restart it is refused at
+//       once. Another screen's scene plays on throughout.
+// WHY-THIS-SHAPE: the large screen is only named with its size, as one connected is, and shows nothing, so the
+//       scene outgrows the limit with no large picture made. "Not tried again" counts opens of the item's
+//       package while the other screen draws at least 30 more frames, each a round in which the daemon looks
+//       for scenes to build; setting the scene again then has to count, or the counter sees nothing.
+// CONTROL: control_batch.sh, T46a, each restored green, --phase refusedRebuild. In
+//       backend/daemon/wallpaper_manager_scenes.cpp: a 4 GiB limit for a scene shown before -> "FAIL: a scene given
+//       back is judged as a new one ..."; the same for the first build of a run -> "FAIL: a saved scene past the
+//       limit is refused when the daemon starts"; advanceScenesLocked() owing a build to a screen that is not
+//       playing -> "FAIL: a refused rebuild is not tried again by itself"; its frames throwing once a large screen
+//       is named -> "FAIL: a running scene is kept ..."; findOrBuildSceneSessionLocked() refusing a running scene
+//       then, at any pass -> "FAIL: a running scene past the limit is drawn at another zoom", or only where it has
+//       new values to apply -> "FAIL: ... is drawn with a setting changed". In backend/daemon/wallpaper_manager.cpp:
+//       recordFailureLocked() taking every screen's picture -> "FAIL: another screen's scene plays on ...";
+//       classifyFailure() blaming the daemon for an item -> "FAIL: a scene past the limit is the item's fault ...".
+void refusedRebuild(NameWatcher& names, const we_item::Library& library) {
+    wallpaperx::testing::ScratchDir home("scene-refused");
+    if (!home.ok()) {
+        harnessFailure("no scratch directory for the refused rebuild phase");
+        return;
+    }
+    const std::vector<std::string> env = {home.env(), home.stateEnv()};
+    const std::string item = library.item(kLargeItem).string();
+    const auto healthOf = [] {
+        httplib::Client http = wallpaperx::testing::makeClient(wallpaperx::HttpServer::kDefaultPort);
+        const wallpaperx::testing::HttpReply reply = wallpaperx::testing::get(http, "/health");
+        return reply.hasJsonObject() ? reply.json.value("status", std::string("(no status)")) : std::string("(no answer)");
+    };
+    {
+        Rig rig(names, env);
+        if (!rig.up()) return;
+        PackageOpens opens(library.item(kLargeItem));
+        screen(rig, 0, "SCN-R0", 64, 32);
+        screen(rig, 1, "SCN-R1", 64, 32);
+        wallpaperx::testing::setWallpaperWithProperties(rig.proxy(), "scene", item, 0, {});
+        wallpaperx::testing::setWallpaperWithProperties(rig.proxy(), "scene", library.item(kClockItem).string(), 1, {});
+        const bool drawn = rig.awaitFrame(0, 0) && rig.awaitFrame(1, 0);
+        check(drawn, "the large scene is drawn while only small screens are known");
+        if (!drawn) return;
+        check(opens.taken() > 0, "a build opens the item's package");
+
+        screen(rig, 2, "SCN-LARGE", 8000, 8000);
+        const uint64_t ranOn = rig.collectFor(0, 600ms);
+        check(ranOn > 0 && !rig.wallpaper(0).contains("last_error"), "a running scene is kept when a screen it is too large for is connected");
+        uint64_t at = rig.generation(0);
+        wallpaperx::testing::setWallpaperProperties(
+            rig.proxy(), 0, {{"position", sdbus::Variant(std::string("free"))}, {"position.zoom", sdbus::Variant(4.0)}});
+        check(rig.awaitFrame(0, at), "a running scene past the limit is drawn at another zoom");
+        at = rig.generation(0);
+        wallpaperx::testing::setWallpaperProperties(rig.proxy(), 0, {{"scene.extra", sdbus::Variant(true)}});
+        check(rig.awaitFrame(0, at), "a running scene past the limit is drawn with a setting changed");
+        checkPixel(rig.centre(0), Pixel{255, 255, 255}, "a running scene past the limit shows the setting changed");
+        check(rig.built(0) == 1 && opens.taken() == 0, "none of it builds the running scene again");
+
+        wallpaperx::testing::setOutputVisible(rig.proxy(), "SCN-R0", false);
+        rig.collectFor(1, 6500ms);
+        check(givenBack(rig.daemon().output(), "idle").size() == 1, "the hidden scene was given back");
+        opens.taken();
+        wallpaperx::testing::setOutputVisible(rig.proxy(), "SCN-R0", true);
+        const auto refusal = [&](uint64_t after) {
+            const auto deadline = Clock::now() + 20s;
+            std::string error = "(no answer)";
+            while (Clock::now() < deadline && !refusedForMemory(error)) {
+                rig.watch(2);
+                error = rig.awaitOutcome(0, after, 100ms);
+            }
+            return error;
+        };
+        const std::string shown = refusal(rig.generation(0) + 1000000);
+        check(refusedForMemory(shown), ("a scene given back is judged as a new one when built again: " + shown).c_str());
+        const nlohmann::json entry = rig.wallpaper(0);
+        check(!entry.value("has_frame", true), "a refused scene leaves no picture on its screen");
+        check(healthOf() == "ok", "a scene past the limit is the item's fault, not the daemon's");
+        check(opens.taken() > 0, "the refused rebuild was tried");
+
+        const uint64_t others = rig.collectFor(1, 3000ms);
+        const int again = opens.taken();
+        check(others >= 30 && !rig.wallpaper(1).contains("last_error"), "another screen's scene plays on after a refusal");
+        check(again == 0, "a refused rebuild is not tried again by itself");
+        std::printf("  %llu frames on the other screen after the refusal, %d opens of the refused item; %s\n",
+                    static_cast<unsigned long long>(others), again, shown.c_str());
+
+        // The same call again: what it refuses is a new request, so the error it leaves is its own.
+        wallpaperx::testing::setWallpaperWithProperties(rig.proxy(), "scene", item, 0, {});
+        bool tried = false;
+        for (const auto deadline = Clock::now() + 10s; !tried && Clock::now() < deadline;) {
+            rig.collectFor(1, 100ms);
+            tried = opens.taken() > 0;
+        }
+        check(tried, "a refused scene set again is tried again");
+        const std::string set = refusal(0);
+        check(refusedForMemory(set), ("a refused scene set again is refused again: " + set).c_str());
+        check(rig.built(0) == 1, "nothing was built after the larger screen was connected");
+        rig.stop();
+    }
+    Rig rig(names, env);
+    if (!rig.up()) return;
+    const std::string login = rig.awaitOutcome(0, 0);
+    check(refusedForMemory(login), ("a saved scene past the limit is refused when the daemon starts: " + login).c_str());
+    check(rig.awaitFrame(1, 0), "the other screen's saved scene is drawn beside it");
+    rig.stop();
+}
+
+// GOAL (P4.395, P4.396): of two screens sharing a scene past the limit, one given another setting value keeps the
+//       shared picture, with the reason in its status and no error, and its own copy is not tried again, not even
+//       by a pass of that screen; given back and shown again, both are refused.
+// WHY-THIS-SHAPE: the shared picture is red and the setting would show white at its centre, so the pixel tells which
+//       is drawn. A placement change makes a pass that asks for the screen's own values once more, which frames
+//       alone do not.
+// CONTROL: control_batch.sh, T46a, each restored green, --phase refusedCopy, in
+//       backend/daemon/wallpaper_manager_scenes.cpp: sceneSessionLocked() passing the refusal on -> "FAIL: a screen
+//       whose own copy is refused says ..."; findOrBuildSceneSessionLocked() building again for values that failed
+//       -> "FAIL: a screen's own copy that was refused is not tried again"; a 4 GiB limit for a scene shown before,
+//       but not for the copy -> "FAIL: both screens of a shared scene given back are refused ...".
+void refusedCopy(NameWatcher& names, const we_item::Library& library) {
+    Rig rig(names);
+    if (!rig.up()) return;
+    const std::string item = library.item(kLargeItem).string();
+    PackageOpens opens(library.item(kLargeItem));
+    screen(rig, 0, "SCN-C0", 64, 32);
+    screen(rig, 1, "SCN-C1", 64, 32);
+    for (const int monitor : {0, 1}) {
+        wallpaperx::testing::setWallpaperWithProperties(rig.proxy(), "scene", item, monitor, {});
+        const bool drawn = rig.awaitFrame(monitor, 0);
+        check(drawn, "both screens are drawn before a larger one is known");
+        if (!drawn) return;
+    }
+    check(rig.built(0) + rig.built(1) == 1, "the two screens share one build of the large scene");
+    screen(rig, 2, "SCN-LARGE", 8000, 8000);
+    opens.taken();
+
+    wallpaperx::testing::setWallpaperProperties(rig.proxy(), 1, {{"scene.extra", sdbus::Variant(true)}});
+    const auto noteOf = [&](int monitor) {
+        const nlohmann::json entry = rig.wallpaper(monitor);
+        return entry.contains("scene") && entry["scene"].is_object() ? entry["scene"].value("settings_not_applied", std::string()) : std::string();
+    };
+    std::string note;
+    for (const auto deadline = Clock::now() + 20s; note.empty() && Clock::now() < deadline;) {
+        rig.watch(2);
+        note = noteOf(1);
+        std::this_thread::sleep_for(20ms);
+    }
+    check(note.starts_with("this screen's setting values are not applied") && refusedForMemory(note),
+          ("a screen whose own copy is refused says its setting is not applied, and why: " + note).c_str());
+    check(noteOf(0).empty(), "the other screen of the shared scene says nothing of it");
+    check(opens.taken() > 0, "the screen's own copy was tried");
+
+    uint64_t at = rig.generation(1);
+    wallpaperx::testing::setWallpaperProperties(
+        rig.proxy(), 1, {{"scene.extra", sdbus::Variant(true)}, {"position", sdbus::Variant(std::string("fit"))}});
+    check(rig.awaitFrame(1, at), "the screen keeping the shared picture is drawn again when laid out anew");
+    const uint64_t both[] = {rig.collectFor(0, 1500ms), rig.collectFor(1, 1500ms)};
+    const int again = opens.taken();
+    check(both[0] >= 10 && both[1] >= 10, "both screens of the shared scene play on after the refusal");
+    check(again == 0, "a screen's own copy that was refused is not tried again");
+    const std::optional<Pixel> centre = rig.centre(1);
+    if (centre) check(centre->g < 40 && centre->b < 40, "the screen keeps the shared picture, not its own setting's");
+    const nlohmann::json entry = rig.wallpaper(1);
+    check(!entry.contains("last_error") && entry.value("has_frame", false), "keeping the shared picture is no error");
+    std::printf("  %llu and %llu frames after the refusal, %d opens of the item\n", static_cast<unsigned long long>(both[0]),
+                static_cast<unsigned long long>(both[1]), again);
+
+    wallpaperx::testing::setOutputVisible(rig.proxy(), "SCN-C0", false);
+    wallpaperx::testing::setOutputVisible(rig.proxy(), "SCN-C1", false);
+    std::this_thread::sleep_for(6500ms);
+    check(givenBack(rig.daemon().output(), "idle").size() == 1, "the shared scene was given back once both screens were hidden");
+    wallpaperx::testing::setOutputVisible(rig.proxy(), "SCN-C0", true);
+    wallpaperx::testing::setOutputVisible(rig.proxy(), "SCN-C1", true);
+    for (const int monitor : {0, 1}) {
+        const std::string error = rig.awaitOutcome(monitor, rig.generation(monitor) + 1000000, 20s);
+        check(refusedForMemory(error), ("both screens of a shared scene given back are refused when shown: " + error).c_str());
+    }
+    rig.stop();
+}
+
+// GOAL (P4.391): the daemon gives a scene the limit of the card it runs on.
+// WHY-THIS-SHAPE: a library preloaded into the daemon tells it its card has 8 GiB, or 4: this card's own 12 give the
+//       most any card gets, which a number written into the daemon would give too. The limit is read from the
+//       refusal, the one place the daemon says it.
+// CONTROL: control_batch.sh, T46a, each restored green, --phase daemonLimit:
+//       backend/daemon/wallpaper_manager_scenes.cpp findOrBuildSceneSessionLocked() building with 768 MiB ->
+//       "FAIL: on a card of 8192 MiB the daemon gives ...".
+void daemonLimit(NameWatcher& names, const we_item::Library& library) {
+    for (const auto& [card, limit] : {std::pair{"8192", "512.0 MiB"}, {"4096", "320.0 MiB"}}) {
+        const char* inherited = std::getenv("LD_PRELOAD");
+        const std::string preload = (inherited != nullptr && *inherited != '\0' ? std::string(inherited) + ":" : std::string()) + WALLPAPERX_CARD_MEMORY_SHIM;
+        Rig rig(names, {"LD_PRELOAD=" + preload, std::string("WALLPAPERX_TEST_CARD_MIB=") + card});
+        if (!rig.up()) return;
+        screen(rig, 0, "SCN-L0", 64, 32);
+        screen(rig, 1, "SCN-LARGE", 8000, 8000);
+        wallpaperx::testing::setWallpaperWithProperties(rig.proxy(), "scene", library.item(kLargeItem).string(), 0, {});
+        const std::string error = rig.awaitOutcome(0, 0);
+        check(refusedForMemory(error) && error.find(std::string(kLimitIs) + limit) != std::string::npos,
+              (std::string("on a card of ") + card + " MiB the daemon gives a scene " + limit + ": " + error).c_str());
+        rig.stop();
+    }
+}
+
 // GOAL: the user's own items apply through the daemon: a still one is drawn once, a keyframed one
 //       and a sprite-sheet one keep being drawn at the rate their motion asks. Reports how long the
 //       first frame takes with the shader cache empty and filled, the frames drawn and the daemon's
@@ -1788,6 +2050,9 @@ int main(int argc, char** argv) {
                 if (phaseSelected("release")) guardedPhase("release", [&] { release(names, *library); });
                 if (phaseSelected("restart")) guardedPhase("restart", [&] { restart(names, *library); });
                 if (phaseSelected("errors")) guardedPhase("errors", [&] { errors(names, *library, scratch.path()); });
+                if (phaseSelected("refusedRebuild")) guardedPhase("refusedRebuild", [&] { refusedRebuild(names, *library); });
+                if (phaseSelected("refusedCopy")) guardedPhase("refusedCopy", [&] { refusedCopy(names, *library); });
+                if (phaseSelected("daemonLimit")) guardedPhase("daemonLimit", [&] { daemonLimit(names, *library); });
                 if (phaseSelected("ninthScene")) guardedPhase("ninthScene", [&] { ninthScene(names, *library); });
                 if (phaseSelected("scenesInUse")) guardedPhase("scenesInUse", [&] { scenesInUse(names, *library); });
                 if (phaseSelected("keptScreen")) guardedPhase("keptScreen", [&] { keptScreen(names, *library); });

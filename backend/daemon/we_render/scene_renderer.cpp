@@ -961,8 +961,8 @@ struct SceneRenderer::Retired {
 class SceneRenderer::Builder {
 public:
     Builder(SceneRenderer& r, const Scene& scene, const SceneFiles& files, const ShaderCompiler& compiler,
-            const std::optional<FirstTarget>& first, GiveWay& giveWay)
-        : r(r), m_scene(scene), m_files(files), m_compiler(compiler), m_first(first), m_giveWay(giveWay)
+            const std::optional<FirstTarget>& first, GiveWay& giveWay, const SceneMemory& memory)
+        : r(r), m_scene(scene), m_files(files), m_compiler(compiler), m_first(first), m_memory(memory), m_giveWay(giveWay)
     {
         VkPhysicalDeviceProperties properties{};
         vkGetPhysicalDeviceProperties(r.m_device.physicalDevice(), &properties);
@@ -987,7 +987,7 @@ public:
         const BudgetPlan plan = budget();
         flatten();
         upload(plan);
-        r.m_canvasRoom = kSceneTextureBudgetBytes - std::min(r.m_textureMemory.held, kSceneTextureBudgetBytes);
+        r.m_canvasRoom = m_memory.limit - r.m_textureMemory.held;
         createCanvases();
         m_giveWay.step();
         geometry();
@@ -1109,8 +1109,6 @@ private:
                 }
             });
         }
-        std::uint64_t sharedBytes() const { return bytes().shared; }
-        std::uint64_t keptBytes() const { return bytes().kept; }
         template <class Fn> void eachPending(Fn&& fn) const
         {
             for (const Pending& p : plain) fn(p);
@@ -1243,43 +1241,30 @@ private:
         if (m_scene.clearEnabled) r.m_clearColor.emplace(m_scene.clearColor, r.m_settings);
     }
 
-    // The scale the canvases are made for, the first target's, and the one they are budgeted for, the
-    // largest of it and the screens'. Past every layer's own size without a target or screen of any
-    // size. Where the scene lies wholly off every one, so nothing is drawn, they are made at the least
-    // and budgeted for the largest it would need moved into view at its zoom.
+    // The scale the canvases are made for, the first target's as laid out, the least where the scene lies
+    // wholly off it; and the one they are budgeted for, the largest that covering it or a screen needs,
+    // so that no zoom decides whether the scene fits. Past every layer's own size without a target or
+    // screen of any size.
     void firstScale()
     {
         m_budgetScale = {kMostScale, kMostScale};
         r.m_canvasScale = m_budgetScale;
         if (!m_first || placementRefusal(m_first->placement)) return;
         using Scale = std::array<std::int16_t, 2>;
-        Placement centred = m_first->placement;
-        centred.x = 0;
-        centred.y = 0;
         const auto scaleOn = [&](const Placement& placement, std::uint32_t width, std::uint32_t height) -> std::optional<Scale> {
             if (width == 0 || height == 0) return std::nullopt;
             const auto region = placedRegion(placement, r.m_canvasWidth, r.m_canvasHeight, width, height);
             if (!region) return std::nullopt;
             return canvasScaleOf(*region);
         };
-        const auto widen = [](std::optional<Scale>& into, const std::optional<Scale>& scale) {
-            if (scale) into = into ? largerScale(*into, *scale) : *scale;
-        };
-        const std::optional<Scale> made = scaleOn(m_first->placement, m_first->width, m_first->height);
-        std::optional<Scale> planned = made;
-        std::optional<Scale> inView = scaleOn(centred, m_first->width, m_first->height);
+        const Placement cover;
+        std::optional<Scale> largest = scaleOn(cover, m_first->width, m_first->height);
         for (const auto& [width, height] : m_first->screens) {
-            widen(planned, scaleOn(m_first->placement, width, height));
-            widen(inView, scaleOn(centred, width, height));
+            if (const auto scale = scaleOn(cover, width, height)) largest = largest ? largerScale(*largest, *scale) : *scale;
         }
-        if (!planned && inView) {
-            m_budgetScale = *inView;
-            r.m_canvasScale = {kLeastScale, kLeastScale};
-            return;
-        }
-        if (!planned) return;
-        m_budgetScale = *planned;
-        r.m_canvasScale = made.value_or(*planned);
+        if (!largest) return;
+        m_budgetScale = *largest;
+        r.m_canvasScale = scaleOn(m_first->placement, m_first->width, m_first->height).value_or(Scale{kLeastScale, kLeastScale});
     }
 
     // Where one unit of the object's layer lands on the scene canvas, through its own and its
@@ -1351,8 +1336,9 @@ private:
         if (!plan.plain.empty() || !plan.effects.empty()) m_plans.push_back(std::move(plan));
     }
 
-    // Its words drawn at once, at what the first target needs, and their size on the largest screen set
-    // aside for the budget; then planned as an image layer whose picture they are.
+    // Its words drawn at once, at what the first target needs but no larger than the budget counts them, the
+    // size covering the largest screen needs: a closer zoom is prepare()'s to draw, in the room left. Then
+    // planned as an image layer whose picture they are.
     void textLayer(const SceneObject& object, const TextObject& text)
     {
         if (lookOf(object) == nullptr || !canShow(object)) return;
@@ -1391,8 +1377,9 @@ private:
         r.pose();
         // Without a target to size it by, a pixel a scene unit. Off every target, as once moved into view.
         const std::int16_t planned = r.textStep(made, m_budgetScale[0] == kMostScale ? std::array<std::int16_t, 2>{} : m_budgetScale);
-        const bool sized = r.m_canvasScale[0] != kMostScale && r.m_canvasScale[0] != kLeastScale;
-        made.picture = r.makeText(made.layout, r.fittingStep(made.layout, sized ? r.textStep(made, r.m_canvasScale) : planned,
+        const bool offTarget = r.m_canvasScale[0] == kLeastScale;
+        const std::int16_t step = offTarget ? planned : std::min(planned, r.textStep(made, r.m_canvasScale));
+        made.picture = r.makeText(made.layout, r.fittingStep(made.layout, step,
                                                              kSceneTextBudgetBytes - std::min(r.m_textBytes, kSceneTextBudgetBytes),
                                                              kLeastScale));
         r.m_textBytes += made.picture.bytes();
@@ -2026,108 +2013,37 @@ private:
         return std::nullopt;
     }
 
-    // Every texture a pass that `take(plan, pass)` keeps samples, once each, in the order first sampled.
-    template <class Take> std::vector<std::size_t> texturesOf(Take&& take) const
+    // Fits the textures, the canvases and the text pictures into m_memory.limit together. The canvases, at
+    // four bytes a pixel each, and the text are counted first; the textures take what is left, the largest
+    // halved until they do. Refuses the scene where they cannot.
+    BudgetPlan budget()
     {
-        std::vector<std::size_t> used;
-        for (const LayerPlan& plan : m_plans) {
-            plan.eachPending([&](const Pending& pending) {
-                if (!take(plan, pending)) return;
-                for (const Source& source : pending.slots) {
-                    if (source.kind == Source::Kind::Texture && !std::ranges::contains(used, source.parsed)) used.push_back(source.parsed);
-                }
-            });
-        }
-        return used;
-    }
-
-    BudgetPlan planTextures(const std::vector<std::size_t>& used, std::uint64_t room) const
-    {
+        // Every texture sampled, once each, in the order first sampled.
         std::vector<const we::Texture*> textures;
-        for (std::size_t index : used) textures.push_back(&m_parsed[index].file->texture());
-        return planBudget(textures, r.m_device.textureCompressionBC(), room);
-    }
-
-    // The canvases' memory as budgeted, without `leftOut`'s: the most any layer's shared ones take,
-    // and every kept one's two pictures.
-    std::uint64_t canvasBytes(const LayerPlan* leftOut = nullptr) const
-    {
+        // The most any layer's shared canvases take, and every kept one's two pictures.
         std::uint64_t shared = 0;
         std::uint64_t kept = 0;
         for (const LayerPlan& plan : m_plans) {
-            if (&plan == leftOut) continue;
-            shared = std::max(shared, plan.sharedBytes());
-            kept += plan.keptBytes();
+            plan.eachPending([&](const Pending& pending) {
+                for (const Source& source : pending.slots) {
+                    if (source.kind != Source::Kind::Texture || std::ranges::contains(m_used, source.parsed)) continue;
+                    m_used.push_back(source.parsed);
+                    textures.push_back(&m_parsed[source.parsed].file->texture());
+                }
+            });
+            const CanvasBytes canvases = plan.bytes();
+            shared = std::max(shared, canvases.shared);
+            kept += canvases.kept;
         }
-        return shared + kept;
-    }
-
-    // Fits the textures, the canvases and the text pictures into kSceneTextureBudgetBytes together. The
-    // canvases, at four bytes a pixel each, and the text are counted first; the textures take what is left, halved as far as
-    // they must. Where that is not enough, the effects of the layer whose dropping frees most --
-    // canvases, and textures only they sample, as halved -- are dropped, until it is. A scene whose layers'
-    // own textures do not fit even with every effect dropped is refused at once.
-    BudgetPlan budget()
-    {
-        // The plain passes are never dropped, so whether their textures fit is asked once.
-        bool plainFits = false;
-        for (;;) {
-            // Every texture sampled, once each, in the order first sampled; and of each, the one layer
-            // whose effects, picture or laying-in alone sample it (nullptr: other passes do too).
-            m_used.clear();
-            std::unordered_map<std::size_t, const LayerPlan*> onlyUser;
-            for (const LayerPlan& layer : m_plans) {
-                layer.eachPending([&](const Pending& pending) {
-                    const LayerPlan* user = pending.part == Draw::Part::Plain ? nullptr : &layer;
-                    for (const Source& source : pending.slots) {
-                        if (source.kind != Source::Kind::Texture) continue;
-                        const auto [at, first] = onlyUser.try_emplace(source.parsed, user);
-                        if (first) m_used.push_back(source.parsed);
-                        if (at->second != user) at->second = nullptr;
-                    }
-                });
-            }
-            const std::uint64_t canvases = canvasBytes();
-            const std::uint64_t taken = canvases + r.textRoom();
-            const std::uint64_t left = taken < kSceneTextureBudgetBytes ? kSceneTextureBudgetBytes - taken : 0;
-            BudgetPlan plan = planTextures(m_used, left);
-            if (plan.fits && taken <= kSceneTextureBudgetBytes) {
-                m_budgetedCanvases = canvases;
-                return plan;
-            }
-            if (!plainFits) {
-                const auto plain = [](const LayerPlan&, const Pending& pending) { return pending.part == Draw::Part::Plain; };
-                if (const BudgetPlan bare = planTextures(texturesOf(plain), kSceneTextureBudgetBytes - r.textRoom()); !bare.fits) {
-                    throw WallpaperContentError(std::format("SceneRenderer: the scene's textures take {} even halved, more than the {} budget",
-                                                            mebibytes(bare.bytes), mebibytes(kSceneTextureBudgetBytes)));
-                }
-                plainFits = true;
-            }
-            // With the plain textures fitting, some layer has effects.
-            auto drop = m_plans.end();
-            std::uint64_t most = 0;
-            std::uint64_t dropped = 0;
-            for (auto at = m_plans.begin(); at != m_plans.end(); ++at) {
-                if (at->effects.empty()) continue;
-                // At the size this plan holds them.
-                std::uint64_t textures = 0;
-                for (std::size_t i = 0; i < m_used.size(); ++i) {
-                    if (onlyUser.at(m_used[i]) == &*at) textures += plan.shapes[i].bytes;
-                }
-                const std::uint64_t freed = canvases - canvasBytes(&*at) + textures;
-                if (drop == m_plans.end() || freed > most) {
-                    drop = at;
-                    most = freed;
-                    dropped = at->sharedBytes() + at->keptBytes() + textures;
-                }
-            }
-            if (drop == m_plans.end()) throw std::logic_error("SceneRenderer: the budget found no effect to drop");
-            const std::string why = std::format("the scene's canvases and textures do not fit in the {} budget together, and "
-                                                "this layer's effects take {} of it",
-                                                mebibytes(kSceneTextureBudgetBytes), mebibytes(dropped));
-            dropEffects(*drop, why);
-            if (drop->plain.empty()) m_plans.erase(drop);
+        m_budgetedCanvases = shared + kept;
+        const std::uint64_t taken = m_budgetedCanvases + r.m_textReserve;
+        BudgetPlan plan = planBudget(textures, r.m_device.textureCompressionBC(), m_memory.limit - std::min(taken, m_memory.limit));
+        if (taken + plan.bytes > m_memory.limit) {
+            throw WallpaperContentError(std::format("this scene needs {} of graphics memory even with every picture that can be at half size, "
+                                                    "and the limit for one scene on this graphics card is {}",
+                                                    mebibytes(taken + plan.bytes), mebibytes(m_memory.limit)));
         }
+        return plan;
     }
 
     // The plans in drawing order: the passes in m_flat, the records record() walks, and each layer's
@@ -2222,23 +2138,21 @@ private:
         r.m_textureMemory.before = plan.bytesBefore;
         r.m_textureMemory.held = plan.bytes;
         for (std::size_t i = 0; i < used.size(); ++i) {
-            if (plan.shapes[i].halvings > 0) {
-                r.m_textureMemory.shrunk.push_back({shown(m_parsedName[used[i]]), plan.shapes[i].halvings,
-                                                    textureShape(*textures[i], blocks, 0).bytes, plan.shapes[i].bytes});
+            if (plan.shapes[i].halved) {
+                r.m_textureMemory.shrunk.push_back({shown(m_parsedName[used[i]]), textureShape(*textures[i], blocks, false).bytes,
+                                                    plan.shapes[i].bytes});
             }
         }
         if (!r.m_textureMemory.shrunk.empty()) {
             std::string list;
             for (const Shrunk& shrunk : r.m_textureMemory.shrunk) {
-                list += std::format("{}{} halved {} time{} ({} -> {})", list.empty() ? "" : ", ", shrunk.file,
-                                    shrunk.halvings, shrunk.halvings == 1 ? "" : "s", mebibytes(shrunk.bytesBefore),
+                list += std::format("{}{} ({} -> {})", list.empty() ? "" : ", ", shrunk.file, mebibytes(shrunk.bytesBefore),
                                     mebibytes(shrunk.bytes));
             }
-            std::fprintf(stderr, "SceneRenderer: the scene's textures take %s, more than the %s the budget leaves them beside "
-                                 "%s of effect canvases and %s of text, so the largest were halved to %s: %s\n",
-                         mebibytes(plan.bytesBefore).c_str(),
-                         mebibytes(kSceneTextureBudgetBytes - m_budgetedCanvases - r.textRoom()).c_str(),
-                         mebibytes(m_budgetedCanvases).c_str(), mebibytes(r.textRoom()).c_str(), mebibytes(plan.bytes).c_str(),
+            std::fprintf(stderr, "SceneRenderer: the scene's textures take %s, which with %s of effect canvases and %s of text is "
+                                 "more than its limit of %s, so the largest were halved to %s: %s\n",
+                         mebibytes(plan.bytesBefore).c_str(), mebibytes(m_budgetedCanvases).c_str(),
+                         mebibytes(r.m_textReserve).c_str(), mebibytes(m_memory.limit).c_str(), mebibytes(plan.bytes).c_str(),
                          list.c_str());
         }
 
@@ -2312,7 +2226,7 @@ private:
     {
         TextureShape shape;
         shape.format = TextureFormat::Rgba8;
-        shape.images.push_back({0, 0, {{1, 1}}});
+        shape.images.push_back({0, false, {{1, 1}}});
         Uploaded& held = emplaceTexture("placeholder", std::move(shape));
         held.stored.push_back({1, 1});
         held.sampler = r.m_samplers[1];
@@ -2597,14 +2511,31 @@ private:
     // In drawing order, each the draw of m_draws at its index.
     std::vector<Pending> m_flat;
     std::optional<FirstTarget> m_first;
+    SceneMemory m_memory;
     // No frame of this renderer is drawn in its breaks, so nothing here changes across one.
     GiveWay& m_giveWay;
     // View::canvasScale's units: what the budget counts the canvases at (firstScale()).
     std::array<std::int16_t, 2> m_budgetScale{};
 };
 
+std::uint64_t sceneMemoryLimit(const Device& device)
+{
+    VkPhysicalDeviceProperties properties{};
+    vkGetPhysicalDeviceProperties(device.physicalDevice(), &properties);
+    if (properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) return sceneMemoryLimit(std::nullopt);
+    VkPhysicalDeviceMemoryProperties memory{};
+    vkGetPhysicalDeviceMemoryProperties(device.physicalDevice(), &memory);
+    std::uint64_t largest = 0;
+    for (std::uint32_t i = 0; i < memory.memoryHeapCount; ++i) {
+        const VkMemoryHeap& heap = memory.memoryHeaps[i];
+        if (heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) largest = std::max<std::uint64_t>(largest, heap.size);
+    }
+    return sceneMemoryLimit(largest);
+}
+
 SceneRenderer::SceneRenderer(Device& device, const Scene& scene, const SceneFiles& files, const ShaderCompiler& compiler,
-                             std::span<const Setting> settings, std::optional<FirstTarget> first, GiveWay& giveWay)
+                             std::span<const Setting> settings, std::optional<FirstTarget> first, GiveWay& giveWay,
+                             std::optional<SceneMemory> memory)
     : m_device(device), m_notDrawn(we::notDrawn(scene)), m_settings(settings)
 {
     m_device.assertGpuThread("SceneRenderer::SceneRenderer");
@@ -2614,7 +2545,7 @@ SceneRenderer::SceneRenderer(Device& device, const Scene& scene, const SceneFile
     m_maxImageSide = properties.limits.maxImageDimension2D;
     try {
         createLayouts();
-        Builder(*this, scene, files, compiler, first, giveWay).build();
+        Builder(*this, scene, files, compiler, first, giveWay, memory.value_or(SceneMemory{sceneMemoryLimit(device)})).build();
     } catch (...) {
         // Of this renderer's only uploads were submitted, and each was waited for.
         if (m_device.safeToFree("a scene's textures, pipelines and layouts, built part way")) releaseObjects();
@@ -2849,7 +2780,8 @@ SceneRenderer::CanvasSizes SceneRenderer::canvasSizes(std::array<std::int16_t, 2
     CanvasSizes sizes = madeSizes();
     for (;; scale = stepDown(scale)) {
         for (const EffectLayer& layer : m_effectLayers) sizeShared(layer, scale, sizes);
-        // Smaller steps never take more, and the scale the budget planned for fits beside the textures.
+        // Smaller steps never take more. At construction the scale the budget planned for fits; later,
+        // words grown since and what m_retired holds may leave too little even for the least.
         if (countedBytes(sizes) <= room || isLeast(scale)) return sizes;
     }
 }

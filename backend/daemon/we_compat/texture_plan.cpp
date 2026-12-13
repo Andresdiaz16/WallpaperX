@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <array>
+#include <functional>
+#include <numeric>
 
 namespace wallpaperx::we {
 
@@ -77,25 +79,24 @@ std::array<std::array<std::uint8_t, 4>, 4> colourPalette(const std::uint8_t* blo
 
 } // namespace
 
-TextureShape textureShape(const Texture& texture, bool blocksSampled, std::uint32_t halvings)
+TextureShape textureShape(const Texture& texture, bool blocksSampled, bool halved)
 {
     TextureShape shape;
-    shape.halvings = halvings;
+    shape.halved = halved;
     bool processorHalved = false;
     for (const TextureImage& image : texture.images) {
         TextureShape::Image held;
         const auto stored = std::uint32_t(image.levels.size());
-        held.firstLevel = std::min(halvings, stored - 1);
-        held.extraHalvings = halvings - held.firstLevel;
-        processorHalved = processorHalved || held.extraHalvings > 0;
-        if (held.extraHalvings == 0) {
+        held.firstLevel = halved && stored > 1 ? 1 : 0;
+        held.onProcessor = halved && stored == 1;
+        processorHalved = processorHalved || held.onProcessor;
+        if (held.onProcessor) {
+            const TextureLevel& only = image.levels.front();
+            held.levels.push_back({std::max(only.width / 2, 1u), std::max(only.height / 2, 1u)});
+        } else {
             for (std::uint32_t i = held.firstLevel; i < stored; ++i) {
                 held.levels.push_back({image.levels[i].width, image.levels[i].height});
             }
-        } else {
-            const TextureLevel& last = image.levels.back();
-            const std::uint32_t shift = std::min(held.extraHalvings, 31u);
-            held.levels.push_back({std::max(last.width >> shift, 1u), std::max(last.height >> shift, 1u)});
         }
         shape.images.push_back(std::move(held));
     }
@@ -112,19 +113,15 @@ std::expected<std::vector<std::uint8_t>, std::string> heldLevel(const TextureFil
 {
     const Texture& texture = file.texture();
     const TextureShape::Image& held = shape.images.at(image);
-    const std::size_t stored = held.extraHalvings == 0 ? held.firstLevel + level : texture.images[image].levels.size() - 1;
+    const std::size_t stored = held.firstLevel + level;
     auto bytes = file.decode(image, stored);
     if (!bytes) return bytes;
-    std::uint32_t width = texture.images[image].levels[stored].width;
-    std::uint32_t height = texture.images[image].levels[stored].height;
+    const std::uint32_t width = texture.images[image].levels[stored].width;
+    const std::uint32_t height = texture.images[image].levels[stored].height;
     if (isBlockFormat(texture.format) && !isBlockFormat(shape.format)) {
         *bytes = decodeBlocks(texture.format, *bytes, width, height);
     }
-    for (std::uint32_t i = 0; i < held.extraHalvings && (width > 1 || height > 1); ++i) {
-        *bytes = halve(*bytes, width, height, shape.format);
-        width = std::max(width / 2, 1u);
-        height = std::max(height / 2, 1u);
-    }
+    if (held.onProcessor) *bytes = halve(*bytes, width, height, shape.format);
     return bytes;
 }
 
@@ -132,33 +129,20 @@ BudgetPlan planBudget(std::span<const Texture* const> textures, bool blocksSampl
 {
     BudgetPlan plan;
     for (const Texture* texture : textures) {
-        plan.shapes.push_back(textureShape(*texture, blocksSampled, 0));
+        plan.shapes.push_back(textureShape(*texture, blocksSampled, false));
         plan.bytesBefore += plan.shapes.back().bytes;
     }
     plan.bytes = plan.bytesBefore;
-    // A shape whose next halving would not shrink it is left alone from then on.
-    std::vector<bool> stuck(textures.size(), false);
-    while (plan.bytes > budget) {
-        std::size_t largest = textures.size();
-        for (std::size_t i = 0; i < textures.size(); ++i) {
-            if (!stuck[i] && (largest == textures.size() || plan.shapes[i].bytes > plan.shapes[largest].bytes)) largest = i;
-        }
-        if (largest == textures.size()) break;
-        // A block texture halved past its stored levels is decoded to four bytes a pixel, which only a
-        // second halving makes smaller than its blocks were.
-        TextureShape next;
-        for (std::uint32_t more = 1; more <= 3; ++more) {
-            next = textureShape(*textures[largest], blocksSampled, plan.shapes[largest].halvings + more);
-            if (next.bytes < plan.shapes[largest].bytes) break;
-        }
-        if (next.bytes >= plan.shapes[largest].bytes) {
-            stuck[largest] = true;
-            continue;
-        }
-        plan.bytes -= plan.shapes[largest].bytes - next.bytes;
-        plan.shapes[largest] = std::move(next);
+    std::vector<std::size_t> largestFirst(textures.size());
+    std::ranges::iota(largestFirst, std::size_t(0));
+    std::ranges::stable_sort(largestFirst, std::ranges::greater{}, [&](std::size_t i) { return plan.shapes[i].bytes; });
+    for (const std::size_t i : largestFirst) {
+        if (plan.bytes <= budget) break;
+        TextureShape half = textureShape(*textures[i], blocksSampled, true);
+        if (half.bytes >= plan.shapes[i].bytes) continue;
+        plan.bytes -= plan.shapes[i].bytes - half.bytes;
+        plan.shapes[i] = std::move(half);
     }
-    plan.fits = plan.bytes <= budget;
     return plan;
 }
 

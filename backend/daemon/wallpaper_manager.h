@@ -519,8 +519,8 @@ public:
     // and with nothing free to close the new wallpaper is refused and says so.
     static constexpr size_t kMaxVideoSessions = 8;
 
-    // Scenes built at once: a ceiling on the texture memory they hold, each up to
-    // we::kSceneTextureBudgetBytes. Screens showing one item with the same setting values share one,
+    // Scenes built at once: a ceiling on the graphics memory they hold, each up to
+    // we::sceneMemoryLimit(). Screens showing one item with the same setting values share one,
     // so this counts different pictures, not screens -- but for a scene whose effects keep canvases,
     // built once per screen showing it, which counts once per screen. Room for another is made by
     // freeing one nothing wants, which keeps its picture; with none, the new scene is refused and
@@ -2071,9 +2071,11 @@ private:
     // what openSceneItem() and SceneRenderer's constructor throw, ResourceExhausted at that limit,
     // and std::runtime_error when the shader compiler cannot be started. `own` is told what was
     // wanted of a session of the screen's own, and when none was attempted (SceneOwnBuild). One built
-    // makes its effects' canvases for `drawnOn`, the pass's target and layout, and budgets them for
-    // that layout on the largest screen connected. Building gives way through `breaks`, so what the caller
-    // knows of other sessions may no longer hold after it. Preconditions as below.
+    // makes its effects' canvases for `drawnOn`, the pass's target and layout, as far as there is room.
+    // It is refused as the item's own fault, shown before or not, where covering the largest of that
+    // target and every screen named with a size takes it past we::sceneMemoryLimit(). Building gives way
+    // through `breaks`, so what the caller knows of other sessions may no longer hold after it.
+    // Preconditions as below.
     struct SceneOwnBuild;
     struct SceneTarget {
         OutputSize size;
