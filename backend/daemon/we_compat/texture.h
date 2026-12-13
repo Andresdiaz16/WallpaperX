@@ -6,6 +6,8 @@
 // whole layout is checked, and every size bounded, when the file is parsed; pixels are decoded one
 // level at a time, so the memory a decode takes is one level's, not the whole texture's.
 
+#include "texture_format.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -31,20 +33,6 @@ inline constexpr std::uint64_t kMaxTextureLevelBytes = 1ull << 30;
 // All levels of all images together, decoded.
 inline constexpr std::uint64_t kMaxTextureDecodedBytes = 2ull << 30;
 
-// The layout of a decoded level's bytes. Embedded PNG and JPEG pictures decode to Rgba8; the block
-// formats stay compressed, since the GPU samples them as they are.
-enum class TextureFormat {
-    Rgba8, // R, G, B, A
-    Rg8,
-    R8,
-    Bc1, // 8 bytes per 4x4 block
-    Bc2, // 16 bytes per 4x4 block, explicit 4-bit alpha
-    Bc3, // 16 bytes per 4x4 block, interpolated alpha
-};
-
-// The number a .tex file gives the format (spec_tex.md), which shaders also compare against.
-// `format` must be an enumerator: every one has a number, checked at build time.
-std::uint32_t textureFormatNumber(TextureFormat format);
 // Held in 4x4 blocks rather than per pixel.
 bool isBlockFormat(TextureFormat format);
 // The bytes a level of `format` takes at this size, partial blocks counted whole.

@@ -2,32 +2,23 @@
 
 #include "shader_compiler.h"
 
+#include "compiler_server.h"
 #include "daemon/log_escape.h"
-#include "system_error.h"
-#include "unique_fd.h"
-#include "wallpaper_manifest.h"
+#include "scene.h"
 
-#include <fcntl.h>
-#include <poll.h>
-#include <signal.h>
-#include <spawn.h>
-#include <sys/socket.h>
-#include <sys/syscall.h>
-#include <sys/wait.h>
-#include <unistd.h>
-
-#include <cerrno>
-#include <cstring>
+#include <algorithm>
 #include <deque>
 #include <format>
 #include <set>
+#include <system_error>
 #include <utility>
+#include <vector>
 
 namespace wallpaperx::we {
 
-namespace {
+static_assert(shader_layout::kTextureSlots == kMaxPassTextures, "a material can name a texture for every slot a program has");
 
-using Clock = std::chrono::steady_clock;
+namespace {
 
 std::unexpected<CompileFailure> failure(CompileFailure::Kind kind, std::string reason)
 {
@@ -60,26 +51,14 @@ std::vector<std::string> includeNames(std::string_view text)
     return out;
 }
 
-int pidfdOpen(pid_t pid) { return int(::syscall(SYS_pidfd_open, pid, 0)); }
-
-int remainingMs(Clock::time_point deadline)
+// `input` is the digest of an inputIdentity().
+Sha256Digest keyUnder(const Sha256Digest& compiler, const Sha256Digest& input)
 {
-    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
-    return int(std::max<long long>(left, 0));
+    Sha256 hash;
+    hash.update(view(compiler));
+    hash.update(view(input));
+    return hash.finish();
 }
-
-class Child {
-public:
-    ~Child()
-    {
-        if (m_pid <= 0) return;
-        ::kill(m_pid, SIGKILL);
-        int status = 0;
-        while (::waitpid(m_pid, &status, 0) < 0 && errno == EINTR) {
-        }
-    }
-    pid_t m_pid = -1;
-};
 
 } // namespace
 
@@ -139,17 +118,14 @@ std::expected<ProgramInput, CompileFailure> gatherProgramInput(const SceneFiles&
 
 std::expected<ShaderCompiler, std::string> ShaderCompiler::create(std::filesystem::path compiler, std::optional<ShaderCache> cache)
 {
-    ShaderCompiler made(std::move(compiler), {}, std::move(cache));
-    const auto identity = made.run({}, Mode::Identify);
-    if (!identity) {
-        return std::unexpected(std::format("The shader compiler {} cannot be identified: {}", made.m_compiler.string(),
-                                           identity.error().reason));
+    std::unique_ptr<CompilerClient> client;
+    try {
+        client = std::make_unique<CompilerClient>(std::move(compiler));
+    } catch (const std::system_error& e) {
+        return std::unexpected(std::format("The shader compiler cannot be watched: {}.", e.what()));
     }
-    if (identity->size() != made.m_identity.size()) {
-        return std::unexpected(std::format("The shader compiler {} gives no identity.", made.m_compiler.string()));
-    }
-    std::memcpy(made.m_identity.data(), identity->data(), identity->size());
-    return made;
+    if (auto started = client->start(); !started) return std::unexpected(std::move(started.error()));
+    return ShaderCompiler(std::move(client), std::move(cache));
 }
 
 std::expected<Program, CompileFailure> ShaderCompiler::compile(const SceneFiles& files, const ProgramRequest& request) const
@@ -172,12 +148,8 @@ std::expected<Program, CompileFailure> ShaderCompiler::compile(const ProgramInpu
     if (const auto decoded = decodeInput(request); !decoded) {
         return failure(Kind::Source, std::format("The shader {} cannot be given to the compiler: {}", shown, decoded.error()));
     }
-    Sha256 hash;
-    hash.update(std::string_view(reinterpret_cast<const char*>(m_identity.data()), m_identity.size()));
-    hash.update(inputIdentity(input));
-    const Sha256Digest key = hash.finish();
     // Only an answer the request alone decides is cached: a program, or the shader refused. A crash,
-    // a time-out or the process's own allocation failing may be the machine's, and comes with no answer.
+    // a time-out or memory running out may be the machine's, and comes with no answer.
     const auto cacheable = [](const std::expected<Program, CompileFailure>& result) {
         return result || result.error().kind == Kind::Shader;
     };
@@ -189,137 +161,19 @@ std::expected<Program, CompileFailure> ShaderCompiler::compile(const ProgramInpu
         }
         return std::move(*program);
     };
+    // Only the cache's keys are made from it.
+    const Sha256Digest identity = m_cache ? sha256(inputIdentity(input)) : Sha256Digest{};
     if (m_cache) {
-        if (const auto cached = m_cache->load(key)) {
+        if (const auto cached = m_cache->load(keyUnder(m_client->identity(), identity))) {
             auto result = answer(*cached);
             if (cacheable(result)) return result;
         }
     }
-    auto reply = run(request, Mode::Compile);
-    if (!reply) return std::unexpected(std::move(reply.error()));
-    auto result = answer(*reply);
-    if (m_cache && cacheable(result)) m_cache->store(key, *reply);
+    auto reply = m_client->run(request);
+    if (!reply) return failure(Kind::Compiler, std::move(reply.error()));
+    auto result = answer(reply->bytes);
+    if (m_cache && cacheable(result)) m_cache->store(keyUnder(reply->identity, identity), reply->bytes);
     return result;
-}
-
-std::expected<std::string, CompileFailure> ShaderCompiler::run(std::string_view request, Mode mode) const
-{
-    using Kind = CompileFailure::Kind;
-    const auto broken = [](std::string_view what, int error) {
-        return failure(Kind::Compiler, std::format("The shader compiler could not be run: {} ({}).", what, manifest::systemError(error)));
-    };
-    int pair[2];
-    if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) != 0) return broken("no socket pair", errno);
-    const UniqueFd ours(pair[0]);
-    UniqueFd theirs(pair[1]);
-    // dup2 onto itself would keep close-on-exec, and the child would start with no request.
-    if (theirs.get() <= STDERR_FILENO) {
-        theirs = UniqueFd(::fcntl(theirs.get(), F_DUPFD_CLOEXEC, STDERR_FILENO + 1));
-        if (!theirs) return broken("no descriptor", errno);
-    }
-
-    posix_spawn_file_actions_t actions;
-    posix_spawnattr_t attributes;
-    if (posix_spawn_file_actions_init(&actions) != 0) return broken("no spawn actions", ENOMEM);
-    if (posix_spawnattr_init(&attributes) != 0) {
-        posix_spawn_file_actions_destroy(&actions);
-        return broken("no spawn attributes", ENOMEM);
-    }
-    sigset_t none;
-    sigset_t all;
-    sigemptyset(&none);
-    sigfillset(&all);
-    int setup = posix_spawn_file_actions_adddup2(&actions, theirs.get(), STDIN_FILENO);
-    setup = setup ? setup : posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
-    setup = setup ? setup : posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
-    setup = setup ? setup : posix_spawn_file_actions_addclosefrom_np(&actions, STDERR_FILENO + 1);
-    setup = setup ? setup : posix_spawn_file_actions_addchdir_np(&actions, "/");
-    // The daemon blocks its stop signals for a sigwait thread; the child must not inherit that.
-    setup = setup ? setup : posix_spawnattr_setsigmask(&attributes, &none);
-    setup = setup ? setup : posix_spawnattr_setsigdefault(&attributes, &all);
-    setup = setup ? setup : posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
-    Child child;
-    if (setup == 0) {
-        char name[] = "wallpaperx-shader-compiler";
-        std::string identify(kIdentifyArgument);
-        char* argv[] = {name, mode == Mode::Identify ? identify.data() : nullptr, nullptr};
-        char* envp[] = {nullptr};
-        setup = posix_spawn(&child.m_pid, m_compiler.c_str(), &actions, &attributes, argv, envp);
-        if (setup != 0) child.m_pid = -1;
-    }
-    posix_spawn_file_actions_destroy(&actions);
-    posix_spawnattr_destroy(&attributes);
-    if (setup != 0) return broken(m_compiler.string(), setup);
-    theirs.reset();
-    const UniqueFd exited(pidfdOpen(child.m_pid));
-    if (!exited) return broken("no process descriptor", errno);
-
-    const Clock::time_point deadline = Clock::now() + kCompileTimeLimit;
-    const auto timedOut = [&] {
-        return failure(Kind::Compiler, std::format("The shader compiler took longer than {} seconds.",
-                                                   std::chrono::duration_cast<std::chrono::seconds>(kCompileTimeLimit).count()));
-    };
-    std::string_view unsent = request;
-    std::string reply;
-    bool sending = true;
-    bool replying = true;
-    while (replying) {
-        pollfd fd{ours.get(), short(sending ? POLLOUT : POLLIN), 0};
-        const int ready = ::poll(&fd, 1, remainingMs(deadline));
-        if (ready < 0 && errno == EINTR) continue;
-        if (ready < 0) return broken("poll failed", errno);
-        if (ready == 0) return timedOut();
-        if (sending) {
-            const ssize_t n = ::send(ours.get(), unsent.data(), unsent.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
-            if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
-            // A child that stopped reading has died or refused the request; its exit says which.
-            if (n < 0) {
-                sending = false;
-                replying = false;
-                break;
-            }
-            unsent.remove_prefix(std::size_t(n));
-            if (unsent.empty()) {
-                ::shutdown(ours.get(), SHUT_WR);
-                sending = false;
-            }
-            continue;
-        }
-        char buffer[65536];
-        const ssize_t n = ::recv(ours.get(), buffer, sizeof buffer, MSG_DONTWAIT);
-        if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
-        if (n <= 0) break;
-        if (reply.size() + std::size_t(n) > kMaxCompilerReplyBytes) {
-            return failure(Kind::Compiler, std::format("The shader compiler answered more than {} bytes.", kMaxCompilerReplyBytes));
-        }
-        reply.append(buffer, std::size_t(n));
-    }
-    for (;;) {
-        pollfd fd{exited.get(), POLLIN, 0};
-        const int ready = ::poll(&fd, 1, remainingMs(deadline));
-        if (ready < 0 && errno == EINTR) continue;
-        if (ready < 0) return broken("poll failed", errno);
-        if (ready == 0) return timedOut();
-        break;
-    }
-    int status = 0;
-    pid_t waited;
-    while ((waited = ::waitpid(child.m_pid, &status, 0)) < 0 && errno == EINTR) {
-    }
-    child.m_pid = -1;
-    if (waited < 0) return broken("its exit was lost", errno);
-    if (WIFSIGNALED(status)) {
-        return failure(Kind::Compiler, std::format("The shader compiler stopped on signal {} ({}): it crashed, or passed its "
-                                                   "memory or processor-time limit.",
-                                                   WTERMSIG(status), sigabbrev_np(WTERMSIG(status)) ? sigabbrev_np(WTERMSIG(status)) : "?"));
-    }
-    if (WIFEXITED(status) && WEXITSTATUS(status) == kCompilerOutOfMemoryStatus) {
-        return failure(Kind::Compiler, std::format("The shader compiler ran out of its {} MiB of memory.", kCompilerMemoryBytes >> 20));
-    }
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        return failure(Kind::Compiler, std::format("The shader compiler failed with exit status {}.", WEXITSTATUS(status)));
-    }
-    return reply;
 }
 
 } // namespace wallpaperx::we

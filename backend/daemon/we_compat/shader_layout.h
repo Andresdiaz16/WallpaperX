@@ -14,8 +14,6 @@
 // vertex stage too (morph targets). No push constants. Vertex inputs are at the locations
 // Program::attributes gives; the fragment colour is written to location 0.
 
-#include "scene.h"
-
 #include <cstdint>
 
 namespace wallpaperx::we::shader_layout {
@@ -32,8 +30,6 @@ inline constexpr std::uint32_t kMaxVertexInputLocations = 16;
 // Locations between the stages: above the Vulkan minimum of 16 (64 output components), so the drawing
 // must still compare a program's with the device's own maxVertexOutputComponents. Basis in PLAN.md.
 inline constexpr std::uint32_t kMaxVaryingLocations = 32;
-
-static_assert(kTextureSlots == kMaxPassTextures, "a material can name a texture for every slot a program has");
 
 constexpr std::uint32_t textureBinding(std::uint32_t slot) { return kFirstTextureBinding + slot; }
 

@@ -4,33 +4,22 @@
 
 // Compiles a material pass's shader into a Program. shaderc is not run in this process: it reads
 // untrusted text, and a 40 KB source crashes it by stack overflow (measured, PLAN.md), so each
-// compile runs in a short-lived wallpaperx-shader-compiler process under memory, processor-time and
-// wall-clock limits, which is killed past them. Results are cached by everything that decides them.
+// compile runs in a short-lived child of the wallpaperx-shader-compiler process (compiler_server.h)
+// under memory, processor-time and wall-clock limits, which is killed past them. Results are cached by
+// everything that decides them.
 
+#include "compiler_client.h"
 #include "scene_files.h"
 #include "shader_cache.h"
 #include "shader_program.h"
 
-#include <chrono>
-#include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
-#include <string_view>
 
 namespace wallpaperx::we {
-
-// The compiler process's limits; the bases are in PLAN.md.
-inline constexpr std::chrono::milliseconds kCompileTimeLimit{10'000};
-inline constexpr std::uint64_t kCompilerMemoryBytes = 384ull << 20;
-inline constexpr std::uint64_t kMaxCompilerRequestBytes = 2 * kMaxProgramSourceBytes + (1u << 20);
-inline constexpr std::uint64_t kMaxCompilerReplyBytes = 2 * kMaxSpirvBytes + (1u << 20);
-// Started with this argument, the compiler answers with the SHA-256 of its own executable and every
-// library loaded into it, rather than compiling.
-inline constexpr std::string_view kIdentifyArgument = "--identify";
-// The compiler's exit status when an allocation of its own fails; it sends no answer then.
-inline constexpr int kCompilerOutOfMemoryStatus = 6;
 
 struct CompileFailure {
     enum class Kind {
@@ -53,29 +42,25 @@ std::expected<ProgramInput, CompileFailure> gatherProgramInput(const SceneFiles&
 
 class ShaderCompiler {
 public:
-    // `compiler` is the wallpaperx-shader-compiler executable. It is run once here, under the same
-    // limits as a compile, to identify the code that will answer: part of every cache key, so a
-    // rebuild or a system update to a library it loads retires the old answers. It is measured only
-    // here: a library updated while the daemon runs takes effect at the next daemon start (every
-    // login), and until then answers cached under the old identity are served. No cache: every
-    // compile runs the process.
+    // `compiler` is the wallpaperx-shader-compiler executable. It is started here, though not yet made
+    // ready to compile, for its identity: part of every cache key, so a change to the translation or a
+    // system update to a library it uses retires the old answers. A program the cache does not hold may
+    // start it again later, and an answer is stored under the identity of the process that gave it. No
+    // cache: every compile runs a process.
     static std::expected<ShaderCompiler, std::string> create(std::filesystem::path compiler, std::optional<ShaderCache> cache);
 
-    // Safe to call from several threads at once. Blocks for up to kCompileTimeLimit on a cache miss.
+    // Safe to call from several threads at once. On a cache miss, blocks for up to kCompileTimeLimit,
+    // or a few times that when the compiler process itself hangs.
     std::expected<Program, CompileFailure> compile(const SceneFiles& files, const ProgramRequest& request) const;
     std::expected<Program, CompileFailure> compile(const ProgramInput& input) const;
 
 private:
-    ShaderCompiler(std::filesystem::path compiler, Sha256Digest identity, std::optional<ShaderCache> cache)
-        : m_compiler(std::move(compiler)), m_identity(identity), m_cache(std::move(cache))
+    ShaderCompiler(std::unique_ptr<CompilerClient> client, std::optional<ShaderCache> cache)
+        : m_client(std::move(client)), m_cache(std::move(cache))
     {
     }
 
-    enum class Mode { Compile, Identify };
-    std::expected<std::string, CompileFailure> run(std::string_view request, Mode mode) const;
-
-    std::filesystem::path m_compiler;
-    Sha256Digest m_identity;
+    std::unique_ptr<CompilerClient> m_client;
     std::optional<ShaderCache> m_cache;
 };
 

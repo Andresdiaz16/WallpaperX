@@ -148,11 +148,21 @@ target_include_directories(wallpaperx-daemon-lib PUBLIC
     ${HTTPLIB_INCLUDE_DIR}
 )
 
+# What the daemon and the shader compiler program both hold of a compiled Wallpaper Engine program. Apart
+# from the rest, as every source here retires the cached shaders when it changes (below).
+add_library(wallpaperx-we-program STATIC
+    daemon/we_compat/shader_program.cpp
+    ../shared/json_document.cpp
+)
+target_include_directories(wallpaperx-we-program PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../shared)
+target_link_libraries(wallpaperx-we-program PRIVATE nlohmann_json::nlohmann_json)
+
 # Wallpaper Engine scene packages, textures and scene descriptions (docs/phase4): bytes in, CPU-side
 # descriptions out. Its own library with no Vulkan and no bus, so its tests run anywhere. shared/'s
 # JSON reader and folder-confined opener come with it.
 pkg_check_modules(LZ4 REQUIRED IMPORTED_TARGET liblz4)
 add_library(wallpaperx-we-compat STATIC
+    daemon/we_compat/compiler_client.cpp
     daemon/we_compat/package.cpp
     daemon/we_compat/scene.cpp
     daemon/we_compat/scene_files.cpp
@@ -160,34 +170,158 @@ add_library(wallpaperx-we-compat STATIC
     daemon/we_compat/sha256.cpp
     daemon/we_compat/shader_cache.cpp
     daemon/we_compat/shader_compiler.cpp
-    daemon/we_compat/shader_program.cpp
     daemon/we_compat/texture.cpp
     daemon/we_compat/texture_plan.cpp
-    ../shared/json_document.cpp
     ../shared/wallpaper_manifest.cpp
     ../shared/we_project.cpp
 )
 target_include_directories(wallpaperx-we-compat
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../shared
     PRIVATE ${STB_INCLUDE_DIR})
-target_link_libraries(wallpaperx-we-compat PRIVATE PkgConfig::LZ4 nlohmann_json::nlohmann_json)
+target_link_libraries(wallpaperx-we-compat PUBLIC wallpaperx-we-program PRIVATE PkgConfig::LZ4 nlohmann_json::nlohmann_json)
 
 # Shader translation runs shaderc on untrusted text, so it lives in a process of its own,
-# wallpaperx-shader-compiler, which the daemon starts per compile (shader_compiler.h); nothing above
-# calls shaderc. Linked shared: the cache key covers the executable and every library it loads
-# (ShaderCompiler::create()), so a system update to shaderc, glslang or SPIRV-Tools retires old answers.
+# wallpaperx-shader-compiler, which the daemon starts and which forks a child per program
+# (compiler_server.h); nothing above calls shaderc. Linked shared: the cache key covers the libraries
+# it loads, so a system update to shaderc, glslang or SPIRV-Tools retires old answers.
+#
+# The key also covers every source of the libraries this program links and how they are built (below), so
+# it links the translation and the process's mechanics, whose limits can make a compile fail, and not
+# we-compat, whose sources decide no answer. Its one own source names the two to each other.
 pkg_check_modules(WX_SHADERC REQUIRED IMPORTED_TARGET shaderc)
 add_library(wallpaperx-we-shader-translate STATIC
     daemon/we_compat/shader_conversions.cpp
     daemon/we_compat/shader_translate.cpp)
 target_link_libraries(wallpaperx-we-shader-translate
-    PUBLIC wallpaperx-we-compat
+    PUBLIC wallpaperx-we-program
     PRIVATE PkgConfig::WX_SHADERC Threads::Threads nlohmann_json::nlohmann_json)
+add_library(wallpaperx-we-compiler-server STATIC daemon/we_compat/compiler_server.cpp daemon/we_compat/sha256.cpp)
+target_link_libraries(wallpaperx-we-compiler-server PUBLIC wallpaperx-we-program)
 add_executable(wallpaperx-shader-compiler daemon/we_compat/shader_compiler_main.cpp)
-target_link_libraries(wallpaperx-shader-compiler PRIVATE wallpaperx-we-shader-translate)
-set_target_properties(wallpaperx-we-shader-translate wallpaperx-shader-compiler PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
-# Text layers' words into pictures: apart from we-compat, which the shader compiler links and whose
-# every library its cache key covers.
+target_link_libraries(wallpaperx-shader-compiler PRIVATE wallpaperx-we-shader-translate wallpaperx-we-compiler-server)
+set_target_properties(wallpaperx-we-program wallpaperx-we-shader-translate wallpaperx-we-compiler-server wallpaperx-shader-compiler
+                      PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+
+# translation_digest.h, this build's part of the key, from whatever the compiler program turns out to
+# link. Run once this file has been read, so that a library linked or a source added further down counts.
+# A linked thing it cannot tell to be covered stops the build: our own code is, through its sources, a
+# shared library is, as the running compiler hashes it, and a flag is, by its text, unless it brings in
+# code that the text only names.
+function(_wx_add_translation_digest)
+    set(pending wallpaperx-shader-compiler)
+    set(libraries "")
+    # How our code is built and linked, but for the compile flags, which the listing of the headers needs apart.
+    set(how "$<CONFIG>")
+    set(brings_code "(^|,)(-l|--library|--?static|-Bstatic)|\\.[ao](,|$)|^@")
+    while(pending)
+        list(POP_FRONT pending target)
+        set(linked "")
+        foreach(property LINK_LIBRARIES INTERFACE_LINK_LIBRARIES LINK_OPTIONS INTERFACE_LINK_OPTIONS)
+            get_target_property(names ${target} ${property})
+            if(names)
+                list(APPEND linked ${names})
+            endif()
+        endforeach()
+        foreach(name IN LISTS linked)
+            string(REGEX REPLACE "^\\$<LINK_ONLY:(.*)>$" "\\1" name "${name}")
+            set(covered FALSE)
+            if(TARGET "${name}")
+                get_target_property(imported ${name} IMPORTED)
+                get_target_property(type ${name} TYPE)
+                if(NOT imported OR type MATCHES "^(INTERFACE|SHARED)_LIBRARY$")
+                    set(covered TRUE)
+                endif()
+                if(covered AND NOT name IN_LIST libraries)
+                    list(APPEND libraries ${name})
+                    list(APPEND pending ${name})
+                endif()
+            elseif(name MATCHES "^/.*\\.so[.0-9]*$")
+                set(covered TRUE)
+            elseif(name MATCHES "^-" AND NOT name MATCHES "${brings_code}|\\$<")
+                set(covered TRUE)
+                string(APPEND how " ${name}")
+            endif()
+            if(NOT covered)
+                message(FATAL_ERROR "${target} links ${name} into the shader compiler: the cached shaders' key covers "
+                                    "this project's libraries and shared ones, so it could miss a change to it")
+            endif()
+        endforeach()
+    endwhile()
+
+    # The flags no target carries. The link takes the compile flags as well.
+    separate_arguments(options NATIVE_COMMAND "${CMAKE_CXX23_STANDARD_COMPILE_OPTION} ${CMAKE_CXX_FLAGS}")
+    set(configurations ${CMAKE_CONFIGURATION_TYPES})
+    if(NOT configurations)
+        set(configurations "${CMAKE_BUILD_TYPE}")
+    endif()
+    foreach(configuration IN LISTS configurations)
+        string(TOUPPER "${configuration}" suffix)
+        separate_arguments(compile_flags NATIVE_COMMAND "${CMAKE_CXX_FLAGS_${suffix}}")
+        list(APPEND options "$<$<CONFIG:${configuration}>:${compile_flags}>")
+        set(link_flags "${CMAKE_EXE_LINKER_FLAGS} ${CMAKE_EXE_LINKER_FLAGS_${suffix}} ${CMAKE_CXX_STANDARD_LIBRARIES}")
+        foreach(property LINK_FLAGS LINK_FLAGS_${suffix})
+            get_property(value TARGET wallpaperx-shader-compiler PROPERTY ${property})
+            string(APPEND link_flags " ${value}")
+        endforeach()
+        string(APPEND how "$<$<CONFIG:${configuration}>: ${link_flags}>")
+        separate_arguments(words NATIVE_COMMAND "${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_${suffix}} ${link_flags}")
+        foreach(word IN LISTS words)
+            if(word MATCHES "${brings_code}")
+                message(FATAL_ERROR "The flag ${word} brings code into the shader compiler that the cached shaders' key does "
+                                    "not cover, so it could miss a change to it")
+            endif()
+        endforeach()
+    endforeach()
+    set(sources "")
+    set(includes "")
+    set(definitions "")
+    foreach(library IN LISTS libraries)
+        get_target_property(imported ${library} IMPORTED)
+        if(imported)
+            continue()
+        endif()
+        foreach(property CXX_STANDARD CXX_EXTENSIONS COMPILE_FLAGS INTERPROCEDURAL_OPTIMIZATION)
+            get_target_property(value ${library} ${property})
+            string(APPEND how " ${value}")
+        endforeach()
+        list(APPEND options "$<TARGET_PROPERTY:${library},COMPILE_OPTIONS>")
+        get_target_property(folder ${library} SOURCE_DIR)
+        get_target_property(names ${library} SOURCES)
+        foreach(source IN LISTS names)
+            cmake_path(ABSOLUTE_PATH source BASE_DIRECTORY "${folder}" NORMALIZE)
+            list(APPEND sources "${source}")
+        endforeach()
+        list(APPEND includes "$<TARGET_PROPERTY:${library},INCLUDE_DIRECTORIES>")
+        list(APPEND definitions "$<TARGET_PROPERTY:${library},COMPILE_DEFINITIONS>")
+    endforeach()
+
+    # One for each configuration of a generator that builds several in one tree.
+    set(folder "${CMAKE_CURRENT_BINARY_DIR}/translation_digest/$<CONFIG>")
+    set(script "${CMAKE_CURRENT_SOURCE_DIR}/daemon/we_compat/translation_digest.cmake")
+    cmake_path(SET root NORMALIZE "${CMAKE_CURRENT_SOURCE_DIR}/..")
+    file(GENERATE OUTPUT "${folder}/arguments.cmake" CONTENT
+"set(OUT \"${folder}/translation_digest.h\")
+set(DEPFILE \"${folder}/translation_digest.d\")
+set(ROOT \"${root}\")
+set(COMPILER \"${CMAKE_CXX_COMPILER}\")
+set(OPTIONS \"${options}\")
+set(HOW \"${how}\")
+set(SOURCES \"${sources}\")
+set(INCLUDES \"$<REMOVE_DUPLICATES:${includes}>\")
+set(DEFINITIONS \"$<REMOVE_DUPLICATES:${definitions}>\")
+")
+    add_custom_command(OUTPUT "${folder}/translation_digest.h"
+        COMMAND ${CMAKE_COMMAND} "-DARGUMENTS=${folder}/arguments.cmake" -P "${script}"
+        DEPENDS ${sources} "${script}" "${folder}/arguments.cmake" "${CMAKE_CXX_COMPILER}"
+        DEPFILE "${folder}/translation_digest.d"
+        COMMENT "Identifying the shader translation's sources"
+        VERBATIM)
+    target_sources(wallpaperx-shader-compiler PRIVATE "${folder}/translation_digest.h")
+    target_include_directories(wallpaperx-shader-compiler PRIVATE "${folder}")
+endfunction()
+cmake_language(DEFER CALL _wx_add_translation_digest)
+
+# Text layers' words into pictures: apart from we-compat, which draws nothing.
 pkg_check_modules(FREETYPE REQUIRED IMPORTED_TARGET freetype2)
 pkg_check_modules(HARFBUZZ REQUIRED IMPORTED_TARGET harfbuzz)
 pkg_check_modules(FONTCONFIG REQUIRED IMPORTED_TARGET fontconfig)
@@ -201,8 +335,10 @@ add_library(wallpaperx-we-render STATIC daemon/we_render/scene_renderer.cpp)
 target_link_libraries(wallpaperx-we-render PUBLIC wallpaperx-we-compat wallpaperx-we-text wallpaperx-renderer)
 set_target_properties(wallpaperx-we-text wallpaperx-we-render PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 # The Wallpaper Engine targets check their enums by exhaustive switches; this makes a missed enumerator a build error.
+target_compile_options(wallpaperx-we-program PRIVATE -Werror=switch)
 target_compile_options(wallpaperx-we-compat PRIVATE -Werror=switch)
 target_compile_options(wallpaperx-we-shader-translate PRIVATE -Werror=switch)
+target_compile_options(wallpaperx-we-compiler-server PRIVATE -Werror=switch)
 target_compile_options(wallpaperx-we-text PRIVATE -Werror=switch)
 target_compile_options(wallpaperx-we-render PRIVATE -Werror=switch)
 # The one daemon source that switches over their enums.
@@ -1569,11 +1705,49 @@ set_tests_properties(we_scene_real_items PROPERTIES LABELS "novulkan" SKIP_RETUR
 # Shader translation in process on shaders written for the test, then through the compiler process
 # and its cache; and every real image-layer pass, in an entry that skips without the items. No device.
 add_executable(wallpaperx-we-shader-test tests/we_shader_test.cpp)
-target_link_libraries(wallpaperx-we-shader-test PRIVATE wallpaperx-we-shader-translate)
-target_include_directories(wallpaperx-we-shader-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(wallpaperx-we-shader-test PRIVATE wallpaperx-we-shader-translate wallpaperx-we-compat)
+target_include_directories(wallpaperx-we-shader-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../renderer/tests)
+# A compiler that does as it is told, and the library it loads in two versions, each with the linker's
+# build id and without; the test lays them out side by side as it needs them.
+foreach(version 1 2)
+    foreach(id build-id no-id)
+        set(_wx_library wallpaperx-test-stand-in-library-${version}-${id})
+        add_library(${_wx_library} SHARED tests/compiler_stand_in_library.cpp)
+        target_compile_definitions(${_wx_library} PRIVATE STAND_IN_LIBRARY_NUMBER=${version})
+        set_target_properties(${_wx_library} PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF
+            LIBRARY_OUTPUT_NAME standin LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/stand-in/$<CONFIG>/${version}-${id}")
+        target_link_options(${_wx_library} PRIVATE $<IF:$<STREQUAL:${id},no-id>,-Wl$<COMMA>--build-id=none,-Wl$<COMMA>--build-id=sha1>)
+        add_dependencies(wallpaperx-we-shader-test ${_wx_library})
+    endforeach()
+endforeach()
+add_executable(wallpaperx-test-compiler-stand-in tests/compiler_stand_in.cpp)
+target_link_libraries(wallpaperx-test-compiler-stand-in PRIVATE wallpaperx-we-compiler-server wallpaperx-test-stand-in-library-1-build-id)
+set_target_properties(wallpaperx-test-compiler-stand-in PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF
+    BUILD_WITH_INSTALL_RPATH ON INSTALL_RPATH "$ORIGIN")
+# The shader compiler itself but for its translation digest. Links what wallpaperx-shader-compiler does: were the
+# libraries to differ, they alone would tell the two apart.
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/other-digest/translation_digest.h" CONTENT
+"#pragma once\n#include <string_view>\ninline constexpr std::string_view kTranslationDigest = \"other sources\";\n")
+add_executable(wallpaperx-test-compiler-other-digest daemon/we_compat/shader_compiler_main.cpp)
+target_include_directories(wallpaperx-test-compiler-other-digest PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/other-digest")
+target_link_libraries(wallpaperx-test-compiler-other-digest PRIVATE wallpaperx-we-shader-translate wallpaperx-we-compiler-server)
+set_target_properties(wallpaperx-test-compiler-other-digest PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 target_compile_definitions(wallpaperx-we-shader-test PRIVATE
-    WALLPAPERX_SHADER_COMPILER_PATH="$<TARGET_FILE:wallpaperx-shader-compiler>")
-add_dependencies(wallpaperx-we-shader-test wallpaperx-shader-compiler)
+    WALLPAPERX_OTHER_DIGEST_COMPILER_PATH="$<TARGET_FILE:wallpaperx-test-compiler-other-digest>"
+    WALLPAPERX_SHADER_COMPILER_PATH="$<TARGET_FILE:wallpaperx-shader-compiler>"
+    WALLPAPERX_COMPILER_STAND_IN_PATH="$<TARGET_FILE:wallpaperx-test-compiler-stand-in>"
+    WALLPAPERX_STAND_IN_LIBRARIES="${CMAKE_CURRENT_BINARY_DIR}/stand-in/$<CONFIG>")
+add_dependencies(wallpaperx-we-shader-test wallpaperx-shader-compiler wallpaperx-test-compiler-stand-in
+                 wallpaperx-test-compiler-other-digest)
+wallpaperx_add_test(NAME translation_digest COMMAND ${CMAKE_COMMAND}
+    -DARGUMENTS=${CMAKE_CURRENT_BINARY_DIR}/translation_digest/$<CONFIG>/arguments.cmake
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/translation_digest_test.cmake)
+set_tests_properties(translation_digest PROPERTIES LABELS "novulkan")
+# An entry of its own: it needs ninja, and an entry that skips hides what else it checked.
+wallpaperx_add_test(NAME translation_digest_multi_config COMMAND ${CMAKE_COMMAND}
+    -DARGUMENTS=${CMAKE_CURRENT_BINARY_DIR}/translation_digest/$<CONFIG>/arguments.cmake -DMULTI_CONFIG=ON
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/translation_digest_test.cmake)
+set_tests_properties(translation_digest_multi_config PROPERTIES LABELS "novulkan" SKIP_REGULAR_EXPRESSION "NOT VERIFIED:")
 set_target_properties(wallpaperx-we-shader-test PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 wallpaperx_add_test(NAME we_shader COMMAND $<TARGET_FILE:wallpaperx-we-shader-test>)
 set_tests_properties(we_shader PROPERTIES LABELS "novulkan")

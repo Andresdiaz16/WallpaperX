@@ -3,7 +3,6 @@
 #include "shader_translate.h"
 
 #include "json_document.h"
-#include "shader_compiler.h"
 #include "shader_conversions.h"
 #include "shader_text.h"
 #include "we_numbers.h"
@@ -15,6 +14,7 @@
 #include <cstring>
 #include <format>
 #include <functional>
+#include <new>
 #include <optional>
 #include <set>
 #include <utility>
@@ -262,19 +262,15 @@ struct Result {
     shaderc_compilation_status status() const { return shaderc_result_get_compilation_status(result); }
     bool ok() const { return status() == shaderc_compilation_status_success; }
     std::string_view bytes() const { return {shaderc_result_get_bytes(result), shaderc_result_get_length(result)}; }
+    // Throws std::bad_alloc for an internal error with no message.
     std::string error() const
     {
         std::string text = shaderc_result_get_error_message(result);
         if (text.size() > kMaxShownError) text = text.substr(0, kMaxShownError) + "...";
         while (!text.empty() && text.back() == '\n') text.pop_back();
         if (!text.empty()) return text;
-        // glslang out of memory gives an internal error and no message (PLAN.md). The limit is fixed and
-        // part of the compiler's identity, so that is an answer about the shader.
-        if (status() == shaderc_compilation_status_internal_error) {
-            return std::format("shaderc failed internally and gave no reason, as it does when the compiler's {} MiB of "
-                               "memory runs out",
-                               kCompilerMemoryBytes >> 20);
-        }
+        // How shaderc reports glslang running out of memory (PLAN.md), and perhaps other failures inside it.
+        if (status() == shaderc_compilation_status_internal_error) throw std::bad_alloc();
         return std::format("shaderc failed with status {} and gave no reason", int(status()));
     }
 };
@@ -1034,6 +1030,25 @@ std::expected<Program, std::string> translateProgram(const ProgramInput& input)
     } catch (const Refusal& refusal) {
         return std::unexpected(std::format("The shader {} {}.", shader, refusal.why));
     }
+}
+
+std::string answerRequest(std::string_view request)
+{
+    const auto input = decodeInput(request);
+    if (!input) return "E" + input.error();
+    const auto program = translateProgram(*input);
+    return program ? "P" + encodeProgram(*program) : "E" + program.error();
+}
+
+bool prepareTranslation()
+{
+    static const Compiler kept;
+    ProgramInput input;
+    input.request.shader = "prepare";
+    input.vertex = {"shaders/prepare.vert", "attribute vec3 a_Position;\nvoid main() { gl_Position = vec4(a_Position, 1.0); }\n"};
+    input.fragment = {"shaders/prepare.frag", "uniform sampler2D g_Texture0;\n"
+                                              "void main() { gl_FragColor = texSample2D(g_Texture0, vec2(0.5, 0.5)); }\n"};
+    return translateProgram(input).has_value();
 }
 
 } // namespace wallpaperx::we

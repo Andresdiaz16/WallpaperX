@@ -84,9 +84,9 @@ bool ShaderCache::store(const Sha256Digest& key, std::string_view payload) const
     if (ec) return false;
 
     std::string entry(kMagic);
-    entry.append(reinterpret_cast<const char*>(key.data()), key.size());
+    entry += view(key);
     const Sha256Digest digest = sha256(payload);
-    entry.append(reinterpret_cast<const char*>(digest.data()), digest.size());
+    entry += view(digest);
     for (int i = 0; i < 8; ++i) entry += char((std::uint64_t(payload.size()) >> (8 * i)) & 0xff);
     entry += payload;
 

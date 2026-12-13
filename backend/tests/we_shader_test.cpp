@@ -4,24 +4,30 @@
 // (backend/daemon/we_compat/shader_*), on shaders written here; and, with "real-items", every image
 // layer's material pass among the items under WALLPAPERX_TEST_STEAMAPPS.
 
+#include "daemon/we_compat/compiler_client.h"
+#include "daemon/we_compat/compiler_server.h"
 #include "daemon/we_compat/scene.h"
 #include "daemon/we_compat/sha256.h"
 #include "daemon/we_compat/shader_cache.h"
 #include "daemon/we_compat/shader_compiler.h"
 #include "daemon/we_compat/shader_conversions.h"
 #include "daemon/we_compat/shader_translate.h"
+#include "support/forked_child.h"
 #include "tests/test_phase.h"
 #include "tests/test_report.h"
 
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cctype>
 #include <sstream>
 #include <thread>
@@ -45,6 +51,12 @@
 
 #ifndef WALLPAPERX_SHADER_COMPILER_PATH
 #error "WALLPAPERX_SHADER_COMPILER_PATH must name the built wallpaperx-shader-compiler"
+#endif
+#if !defined(WALLPAPERX_COMPILER_STAND_IN_PATH) || !defined(WALLPAPERX_STAND_IN_LIBRARIES)
+#error "WALLPAPERX_COMPILER_STAND_IN_PATH must name tests/compiler_stand_in.cpp built, and WALLPAPERX_STAND_IN_LIBRARIES its libraries' folder"
+#endif
+#ifndef WALLPAPERX_OTHER_DIGEST_COMPILER_PATH
+#error "WALLPAPERX_OTHER_DIGEST_COMPILER_PATH must name the shader compiler built with another translation digest"
 #endif
 
 namespace fs = std::filesystem;
@@ -1917,8 +1929,8 @@ void leadingZeros()
 
 // GOAL: every TextureFormat a player symbol names is defined as its .tex file number (spec_tex.md):
 //       RGBA8 0, DXT5 4, DXT3 6, DXT1 7, RG88 8, R8 9.
-// CONTROL: backend/daemon/we_compat/texture.cpp kRawFormats, Rg8's number 8 made 5 (format_number) ->
-//       "FAIL: every texture format is defined as its file number". Restored.
+// CONTROL: backend/daemon/we_compat/texture_format.h, each alone: Rgba8 made 1, Bc2 made 5, R8 made 8 ->
+//       "FAIL: every texture format is defined as its file number". Restored (T42a).
 void textureFormats()
 {
     const std::vector<std::pair<TextureFormat, std::int64_t>> numbers = {{TextureFormat::Rgba8, 0}, {TextureFormat::Bc3, 4},
@@ -2029,27 +2041,105 @@ fs::path script(const fs::path& dir, const std::string& name, const std::string&
     return path;
 }
 
-// Answers --identify with 32 bytes, as the real compiler does.
-const std::string kAnswersIdentity = "if [ \"$1\" = --identify ]; then printf '%032d' 0 >&0; exit 0; fi\n";
+// Gives 32 bytes of identity, as the real compiler does first.
+const std::string kIdentity = "printf '%032d' 0 >&0\n";
 
-// Logs every start, --identify ones included, then is the real compiler.
-std::string counting(const fs::path& log)
+// Logs its pid, then is `program` under that pid.
+std::string logged(const fs::path& log, const fs::path& program)
 {
-    return "echo \"run $*\" >> " + quoted(log) + "\nexec " + quoted(kRealCompiler) + " \"$@\"\n";
+    return "echo $$ >> " + quoted(log) + "\nexec " + quoted(program) + "\n";
 }
 
-struct Starts {
-    int identify = 0;
-    int compile = 0;
-};
-Starts starts(const fs::path& log)
+// The pids of the compiler processes started so far, first to last.
+std::vector<int> starts(const fs::path& log)
 {
-    Starts out;
+    std::vector<int> out;
     std::istringstream in(readFile(log));
-    for (std::string line; std::getline(in, line);) {
-        if (line == "run --identify") ++out.identify;
-        if (line == "run ") ++out.compile;
+    for (int pid; in >> pid;) out.push_back(pid);
+    return out;
+}
+
+// Gone or a zombie: for a process this one is not the parent of, whose reaping is someone else's.
+bool ended(int pid)
+{
+    const std::string stat = readFile("/proc/" + std::to_string(pid) + "/stat");
+    const std::size_t name = stat.rfind(')');
+    return name == std::string::npos || stat.substr(name, 3) == ") Z";
+}
+
+bool waitFor(const std::function<bool()>& done, std::chrono::milliseconds most)
+{
+    const auto deadline = std::chrono::steady_clock::now() + most;
+    while (!done()) {
+        if (std::chrono::steady_clock::now() > deadline) return done();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
+    return true;
+}
+
+std::vector<int> childrenOf(int pid)
+{
+    const std::string task = std::to_string(pid);
+    std::vector<int> out;
+    std::istringstream in(readFile("/proc/" + task + "/task/" + task + "/children"));
+    for (int child; in >> child;) out.push_back(child);
+    return out;
+}
+
+// The last compiler process started is killed and has ended; its parent, this process, reaps it later.
+void killServer(const fs::path& log)
+{
+    const auto pids = starts(log);
+    if (pids.empty() || ::kill(pids.back(), SIGKILL) != 0 || !waitFor([&] { return ended(pids.back()); }, std::chrono::seconds(5))) {
+        harnessFailure("the compiler process could not be killed");
+    }
+}
+
+// tests/compiler_stand_in.cpp beside version `library` of its library, in a folder of its own.
+fs::path standIn(const fs::path& dir, const std::string& library = "1-build-id")
+{
+    std::error_code ec, libraryEc;
+    fs::create_directories(dir, ec);
+    fs::copy_file(WALLPAPERX_COMPILER_STAND_IN_PATH, dir / "stand-in", ec);
+    fs::copy_file(fs::path(WALLPAPERX_STAND_IN_LIBRARIES) / library / "libstandin.so", dir / "libstandin.so",
+                  fs::copy_options::overwrite_existing, libraryEc);
+    if (ec || libraryEc) {
+        harnessFailure("could not lay the stand-in compiler out: " + (ec ? ec : libraryEc).message());
+        return {};
+    }
+    return dir / "stand-in";
+}
+
+// What the stand-in answers an order: its words, or what the failure says.
+std::string ordered(const ShaderCompiler& compiler, const std::string& order)
+{
+    const auto result = compiler.compile(minimal(order));
+    if (result) return "a program";
+    return (result.error().kind == CompileFailure::Kind::Shader ? "" : "FAILED ") + result.error().reason;
+}
+
+// A stand-in compiler that logs its pid, and its one server process once started; nothing, with a
+// harness fault, when it does not start.
+struct Obeying {
+    fs::path log;
+    fs::path entries;
+    std::optional<ShaderCompiler> compiler;
+
+    int server() const { return starts(log).back(); }
+    std::vector<int> children() const { return childrenOf(server()); }
+};
+std::optional<Obeying> obeying(const std::string& name)
+{
+    const fs::path dir = freshDir(name);
+    Obeying out{dir / "log", dir / "entries", {}};
+    const fs::path told = script(dir, "told", logged(out.log, standIn(dir / "stand-in")));
+    if (told.empty()) return std::nullopt;
+    auto made = ShaderCompiler::create(told, ShaderCache(out.entries));
+    if (!made || starts(out.log).size() != 1) {
+        harnessFailure("the stand-in could not be started" + (made ? std::string() : ": " + made.error()));
+        return std::nullopt;
+    }
+    out.compiler.emplace(std::move(*made));
     return out;
 }
 
@@ -2087,12 +2177,16 @@ bool runnable(const fs::path& path, bool yes)
 // GOAL: a compile runs in the compiler process and is stored; the next identical compile is served
 //       from the cache without the process; a damaged entry is not used and is replaced; a changed
 //       source misses; a shader error is the shader's and is cached.
-// WHY-THIS-SHAPE: the compiler is a copy that is made unrunnable after the first compile, so a
-//       second success can only have come from the cache.
+// WHY-THIS-SHAPE: after the first compile the compiler process is killed and its file made unrunnable,
+//       so a second success can only have come from the cache.
+// CONTROL: backend/daemon/we_compat/shader_compiler.cpp compile(), each alone: the cached answer never
+//       returned -> "FAIL: the same request is answered from the cache"; only programs cacheable -> "FAIL:
+//       a shader error is answered from the cache as well". Restored (T42a).
 void compilesAndCaches()
 {
     const fs::path dir = freshDir("cache");
-    const fs::path copy = compilerCopy(dir);
+    const fs::path log = dir / "log";
+    const fs::path copy = script(dir, "compiler", logged(log, kRealCompiler));
     if (copy.empty()) return;
     const fs::path folder = dir / "entries";
     auto compiler = ShaderCompiler::create(copy, ShaderCache(folder));
@@ -2109,6 +2203,7 @@ void compilesAndCaches()
     if (!first || entries.size() != 1) return;
 
     if (!runnable(copy, false)) return;
+    killServer(log);
     const auto cached = compiler->compile(in);
     check(cached && encodeProgram(*cached) == encodeProgram(*first), "the same request is answered from the cache");
     ProgramInput changed = in;
@@ -2138,28 +2233,34 @@ void compilesAndCaches()
     const auto shaderError = compiler->compile(minimal("void main() { gl_FragColor = nothing; }\n"));
     check(!shaderError && shaderError.error().kind == Kind::Shader, "a shader error is reported as the shader's");
     if (!runnable(copy, false)) return;
+    killServer(log);
     const auto cachedError = compiler->compile(minimal("void main() { gl_FragColor = nothing; }\n"));
     check(!cachedError && cachedError.error().kind == Kind::Shader && cachedError.error().reason == shaderError.error().reason,
           "a shader error is answered from the cache as well");
     runnable(copy, true);
 }
 
-// GOAL: the compiler's identity is measured once, by create(): no compile -- a hit, a miss, a program
-//       or a shader error -- starts the compiler with --identify.
-// WHY-THIS-SHAPE: a stand-in logs each start and then is the real compiler, so the count is of
-//       processes started, not of anything the daemon says about itself.
-// CONTROL: backend/daemon/we_compat/shader_compiler.cpp compile() keying on an identity it measures
-//       itself with Mode::Identify (reidentify) -> "FAIL: the identity is measured once, at create(): no
-//       compile, hit or miss, starts --identify". Restored.
-void identityOnce()
+// GOAL: one compiler process answers every compile, each in a child of its own that has seen no other
+//       program: no compile, hit or miss, starts another.
+// WHY-THIS-SHAPE: the stand-in logs each start under the pid it keeps, so the count is of processes, not
+//       of anything the daemon says of itself; and it counts its answers in memory, which a child that
+//       served two programs would show.
+// CONTROL: backend/daemon/we_compat/compiler_client.cpp run() dropping the server after each answer ->
+//       "FAIL: one compiler process answers them all". Restored (T42a). That each child has answered no
+//       other program has no control of its own.
+void startedOnce()
 {
     const fs::path dir = freshDir("once");
     const fs::path log = dir / "log";
-    const fs::path counted = script(dir, "counted", counting(log));
-    if (counted.empty()) return;
+    const fs::path counted = script(dir, "counted", logged(log, kRealCompiler));
+    const fs::path program = standIn(dir / "stand-in");
+    const fs::path standInLog = dir / "stand-in-log";
+    const fs::path told = script(dir, "told", logged(standInLog, program));
+    if (counted.empty() || program.empty() || told.empty()) return;
     const auto compiler = ShaderCompiler::create(counted, ShaderCache(dir / "entries"));
-    if (!compiler) {
-        harnessFailure("the counting stand-in could not be identified: " + compiler.error());
+    const auto obedient = ShaderCompiler::create(told, std::nullopt);
+    if (!compiler || !obedient) {
+        harnessFailure("a stand-in could not be started: " + (compiler ? obedient.error() : compiler.error()));
         return;
     }
     const ProgramInput good = synthetic();
@@ -2169,157 +2270,398 @@ void identityOnce()
     const auto badMissed = compiler->compile(bad);
     const auto badHit = compiler->compile(bad);
     check(missed && hit && !badMissed && badMissed.error().kind == Kind::Shader && !badHit && badHit.error().kind == Kind::Shader,
-          "the counting stand-in answers as the real compiler");
-    const Starts s = starts(log);
-    check(s.identify == 1 && s.compile == 2, "the identity is measured once, at create(): no compile, hit or miss, starts --identify");
-    if (s.identify != 1 || s.compile != 2) std::fprintf(stderr, "  %d --identify starts, %d compile starts\n", s.identify, s.compile);
+          "programs and shader errors are answered, the first time and the second");
+    check(starts(log).size() == 1, "one compiler process answers them all");
+    const std::string one = ordered(*obedient, "echo one");
+    const std::string two = ordered(*obedient, "echo two");
+    check(one.starts_with("one pid=") && two.starts_with("two pid=") && one.ends_with("before=0") && two.ends_with("before=0") &&
+              one.substr(one.find("pid=")) != two.substr(two.find("pid=")),
+          "each program has a child of its own that has answered no other");
+    check(starts(standInLog).size() == 1, "and one compiler process behind them");
+    if (one.find("pid=") == std::string::npos) std::fprintf(stderr, "  %s\n  %s\n", one.c_str(), two.c_str());
 }
 
-// GOAL: a compiler whose executable changes after create() keeps serving the answers cached under the
-//       identity it measured; a ShaderCompiler made after the change has a new identity, whose key
-//       misses the old entries.
-// WHY-THIS-SHAPE: the stand-in's identity is a file the test rewrites, so "changed" is certain; starts
-//       are counted, since a success alone cannot tell a cache hit from a compile.
-// CONTROL: backend/daemon/we_compat/shader_compiler.cpp compile() keying on an identity it measures
-//       itself (reidentify_b) -> "FAIL: a compiler made before its executable changed keeps serving the answers
-//       cached under its identity"; the key's hash.update(m_identity) removed (key_identity) -> "FAIL: a
-//       compiler made after the change misses the old entries and stores its own". Each restored.
-void replacedIdentity()
+// What a CompilerClient on `program` says it is; all zero, with a harness fault, when it does not start.
+Sha256Digest identityOf(const fs::path& program)
 {
-    const fs::path dir = freshDir("replaced");
-    const fs::path log = dir / "log";
-    const fs::path idFile = dir / "identity";
-    if (!writeFile(idFile, std::string(32, 'a'))) return;
-    const fs::path standIn = script(dir, "replaceable",
-                                    "if [ \"$1\" = --identify ]; then cat " + quoted(idFile) + " >&0; exit 0; fi\n" + counting(log));
-    if (standIn.empty()) return;
-    const fs::path folder = dir / "entries";
-    const auto before = ShaderCompiler::create(standIn, ShaderCache(folder));
-    if (!before) {
-        harnessFailure("the replaceable stand-in could not be identified: " + before.error());
-        return;
-    }
-    const ProgramInput in = synthetic();
-    const bool first = before->compile(in).has_value();
-    if (!writeFile(idFile, std::string(32, 'b'))) return;
-    const bool kept = before->compile(in).has_value();
-    const int startsKept = starts(log).compile;
-    const auto after = ShaderCompiler::create(standIn, ShaderCache(folder));
-    if (!after) {
-        harnessFailure("the replaced stand-in could not be identified: " + after.error());
-        return;
-    }
-    const bool fresh = after->compile(in).has_value();
-    const int startsFresh = starts(log).compile;
-    check(first && kept && startsKept == 1, "a compiler made before its executable changed keeps serving the answers cached under its identity");
-    check(fresh && startsFresh == 2 && entryCount(folder) == 2, "a compiler made after the change misses the old entries and stores its own");
-    if (startsKept != 1 || startsFresh != 2) std::fprintf(stderr, "  compile starts: %d after the change, %d after the new compiler\n", startsKept, startsFresh);
+    CompilerClient client(program);
+    if (const auto started = client.start(); !started) harnessFailure("a compiler could not be started: " + started.error());
+    return client.identity();
 }
 
-// GOAL: the real compiler's identity covers its own executable: one byte appended to it gives a new
-//       ShaderCompiler a key that misses the entry the old one stored.
-// WHY-THIS-SHAPE: the entry count is the observation -- a second entry exists only if the key changed.
-// CONTROL: backend/daemon/we_compat/shader_compiler_main.cpp identity() starting from no files instead
-//       of /proc/self/exe (exe_identity) -> "FAIL: the real compiler's identity changes with its
-//       executable". Restored.
-void replacedExecutable()
+// GOAL: a compiler's identity is its translation's and its libraries' and nothing else's: another for a
+//       program of the same libraries whose translation digest differs; the same for the program in another
+//       folder and with other bytes of no effect in it, and for a library in another folder; another for a
+//       library of another version, with the linker's build id in it and without.
+// WHY-THIS-SHAPE: the stand-in finds its library beside itself, so a folder is a system with that version
+//       installed. The program of another digest is production's own sources and link line, so no library can
+//       tell the two apart: the stand-in against the real compiler would differ by libraries alone. Which
+//       files enter the digest is the translation_digest entry's; that the digest enters the identity is
+//       this check's.
+// CONTROL: each alone: backend/daemon/we_compat/compiler_server.cpp identity() leaving the digest out, and
+//       backend/daemon/we_compat/shader_compiler_main.cpp passing a constant for it -> "FAIL: a change in
+//       the translation's own sources changes the identity"; identity() hashing a library's path for its
+//       name -> "a library in another folder leaves the identity alone"; leaving out the build id ->
+//       "another version of a library changes the identity: build-id"; taking every library to have one ->
+//       the same line for no-id; hashing the executable too -> "the compiler built in another folder has
+//       the same identity". Each restored (T42a).
+void identities()
 {
-    const fs::path dir = freshDir("rebuilt");
+    const fs::path dir = freshDir("identities");
     const fs::path copy = compilerCopy(dir);
     if (copy.empty()) return;
-    const fs::path folder = dir / "entries";
-    const auto before = ShaderCompiler::create(copy, ShaderCache(folder));
-    if (!before) {
-        harnessFailure("the compiler copy could not be identified: " + before.error());
-        return;
-    }
-    const ProgramInput in = synthetic();
-    const bool first = before->compile(in).has_value();
     {
         std::ofstream out(copy, std::ios::binary | std::ios::app);
-        out << '\0';
+        out << "a build folder's name";
         out.close();
         if (!out) {
             harnessFailure("could not change the compiler copy");
             return;
         }
     }
-    const auto after = ShaderCompiler::create(copy, ShaderCache(folder));
-    if (!after) {
-        harnessFailure("the changed compiler copy could not be identified: " + after.error());
-        return;
+    const Sha256Digest real = identityOf(kRealCompiler);
+    check(real != Sha256Digest{} && identityOf(copy) == real, "the compiler built in another folder has the same identity");
+    const Sha256Digest other = identityOf(WALLPAPERX_OTHER_DIGEST_COMPILER_PATH);
+    check(other != Sha256Digest{} && other != real, "a change in the translation's own sources changes the identity");
+    for (const std::string id : {"build-id", "no-id"}) {
+        const Sha256Digest one = identityOf(standIn(dir / ("one-" + id), "1-" + id));
+        const Sha256Digest moved = identityOf(standIn(dir / ("moved-" + id), "1-" + id));
+        const Sha256Digest two = identityOf(standIn(dir / ("two-" + id), "2-" + id));
+        check(one != Sha256Digest{} && one == moved, ("a library in another folder leaves the identity alone: " + id).c_str());
+        check(two != Sha256Digest{} && one != two, ("another version of a library changes the identity: " + id).c_str());
     }
-    const bool again = after->compile(in).has_value();
-    check(first && again && entryCount(folder) == 2,
-          "the real compiler's identity changes with its executable: a new compiler on the changed file misses the old entry");
 }
 
-// GOAL: create() takes an identify reply of exactly 32 bytes and refuses 0, 31 and 33.
-// CONTROL: backend/daemon/we_compat/shader_compiler.cpp create()'s `!=` size test made `<`
-//       (identify_len) -> "FAIL: a 33-byte identity reply is refused". Restored.
+// GOAL: a library replaced while the daemon runs: answers stored before are served until the compiler
+//       starts again, what the new process answers is stored under the new identity, and a ShaderCompiler
+//       made after the change is served that answer and never the old one.
+// WHY-THIS-SHAPE: the echoed pid tells which child gave an answer, so a cached one is told from a new
+//       one whatever the count of entries says.
+// CONTROL: each alone: backend/daemon/we_compat/shader_compiler.cpp compile() never returning a cached
+//       answer -> "FAIL: an answer stored before the library changed is served"; storing under the first
+//       identity seen -> "FAIL: a compiler made after the change is served the new library's answers
+//       alone"; backend/daemon/we_compat/compiler_client.cpp keep() keeping the first identity -> "FAIL:
+//       once the compiler has started again, the old library's answers are not served". Each restored
+//       (T42a).
+void replacedLibrary()
+{
+    const fs::path dir = freshDir("replaced");
+    const fs::path log = dir / "log";
+    const fs::path told = script(dir, "told", logged(log, standIn(dir / "system")));
+    if (told.empty()) return;
+    const fs::path folder = dir / "entries";
+    const auto before = ShaderCompiler::create(told, ShaderCache(folder));
+    if (!before) {
+        harnessFailure("the stand-in could not be started: " + before.error());
+        return;
+    }
+    const std::string old = ordered(*before, "echo a");
+    // Replaced as a package manager does it, so the running process keeps the file it mapped.
+    std::error_code ec;
+    fs::copy_file(fs::path(WALLPAPERX_STAND_IN_LIBRARIES) / "2-build-id" / "libstandin.so", dir / "system" / "new", ec);
+    if (!ec) fs::rename(dir / "system" / "new", dir / "system" / "libstandin.so", ec);
+    if (ec) {
+        harnessFailure("could not replace the library: " + ec.message());
+        return;
+    }
+    check(old.starts_with("a pid=") && ordered(*before, "echo a") == old, "an answer stored before the library changed is served");
+    killServer(log);
+    const std::string other = ordered(*before, "echo b");
+    const std::string anew = ordered(*before, "echo a");
+    check(starts(log).size() == 2 && other.starts_with("b pid=") && anew.starts_with("a pid=") && anew != old,
+          "once the compiler has started again, the old library's answers are not served");
+    const auto after = ShaderCompiler::create(told, ShaderCache(folder));
+    if (!after) {
+        harnessFailure("the stand-in could not be started again: " + after.error());
+        return;
+    }
+    check(ordered(*after, "echo a") == anew && ordered(*after, "echo b") == other && entryCount(folder) == 3,
+          "a compiler made after the change is served the new library's answers alone");
+}
+
+// GOAL: a compiler process that dies before it says who it is is started once more, for create() and for
+//       a compile alike; one that can never start is given up after two, in bounded time, and the failure
+//       says how it ended: its exit status, a missing library, its signal, or no answer in time.
+// WHY-THIS-SHAPE: the scripts log each start, so a success is told to have taken two.
+// CONTROL: backend/daemon/we_compat/compiler_client.cpp, each alone: started() giving up at the first
+//       failed start -> "FAIL: a compiler process that dies once before its identity"; at the third ->
+//       "FAIL: after two starts, in bounded time"; run() counting one failed start already -> "FAIL: and
+//       by a compile that found its process dead"; endedHow() without the status, the signal's name, the
+//       missing library; launch() calling silence a full queue -> each reason's own line. Each restored
+//       (T42a).
+void failedStarts()
+{
+    const fs::path dir = freshDir("starts");
+    const fs::path log = dir / "log";
+    // Dies at its first and its third start.
+    const fs::path faulty = script(dir, "faulty", "echo $$ >> " + quoted(log) + "\ncase $(/usr/bin/wc -l < " + quoted(log) +
+                                                      ") in 1|3) exit 9;; esac\nexec " + quoted(kRealCompiler) + "\n");
+    if (faulty.empty()) return;
+    const auto compiler = ShaderCompiler::create(faulty, std::nullopt);
+    check(compiler && starts(log).size() == 2, "a compiler process that dies once before its identity is started again by create()");
+    if (compiler) {
+        killServer(log);
+        check(compiler->compile(synthetic()).has_value() && starts(log).size() == 4, "and by a compile that found its process dead");
+    }
+    const std::tuple<const char*, const char*, const char*> ends[] = {
+        {"exit 9", "ended with exit status 9", "its exit status"},
+        {"exit 127", "exit status 127: a library it needs is missing", "a missing library"},
+        {"kill -SEGV $$", "signal 11 (SEGV)", "its signal"},
+        {"exec /bin/sleep 60", "does not answer within 5 seconds", "no answer in time"},
+    };
+    for (const auto& [end, reason, what] : ends) {
+        const fs::path never = dir / "never-log";
+        std::error_code ec;
+        fs::remove(never, ec);
+        const fs::path program = script(dir, "never", "echo $$ >> " + quoted(never) + "\n" + end + "\n");
+        if (program.empty()) return;
+        const auto start = std::chrono::steady_clock::now();
+        const auto made = ShaderCompiler::create(program, std::nullopt);
+        const auto took = std::chrono::steady_clock::now() - start;
+        check(!made && contains(made.error(), "gives no identity") && contains(made.error(), reason),
+              (std::string("a compiler that never starts is said to have ended by ") + what).c_str());
+        check(starts(never).size() == 2 && took < 2 * kCompilerServerLimit + std::chrono::seconds(2),
+              (std::string("after two starts, in bounded time: ") + what).c_str());
+        if (!made) std::fprintf(stderr, "  %s\n", made.error().c_str());
+    }
+    const auto missing = ShaderCompiler::create(dir / "absent", std::nullopt);
+    check(!missing && contains(missing.error(), "could not be started"), "a compiler that is not there is said not to start");
+    if (!missing) std::fprintf(stderr, "  %s\n", missing.error().c_str());
+}
+
+// GOAL: a program already in the cache is answered while the compiler process starts, however long that
+//       takes; the program that needs the process is then compiled by the next one.
+// WHY-THIS-SHAPE: the replacement process sleeps instead of saying who it is, and is killed once it has had
+//       kCompilerServerLimit. A lookup that waited for it would come back only after that, so finding it
+//       alive after the answer shows there was no wait, with no bound on how fast the answer came. The
+//       script logs after it has seen `slow`, so removing the file cannot change what a logged one became.
+// CONTROL: each alone: backend/daemon/we_compat/shader_compiler.cpp compile() calling start() before it
+//       looks in the cache -> "FAIL: a cached program does not wait for a compiler process to start";
+//       backend/daemon/we_compat/compiler_client.cpp started() giving up at the first failed start ->
+//       "FAIL: the program that needs the process is compiled once the slow one is replaced". Each
+//       restored (T42a).
+void cachedWhileStarting()
+{
+    const fs::path dir = freshDir("slow");
+    const fs::path log = dir / "log";
+    const fs::path slow = dir / "slow";
+    const fs::path program = script(dir, "compiler", "if [ -e " + quoted(slow) + " ]; then echo $$ >> " + quoted(log) +
+                                                         "; exec /bin/sleep 60; fi\n" + logged(log, kRealCompiler));
+    if (program.empty()) return;
+    const auto compiler = ShaderCompiler::create(program, ShaderCache(dir / "entries"));
+    if (!compiler || !compiler->compile(synthetic())) {
+        harnessFailure("the compiler could not be started, or does not compile");
+        return;
+    }
+    if (!writeFile(slow, "")) return;
+    killServer(log);
+    bool compiled = false;
+    {
+        const std::jthread waiting([&] { compiled = compiler->compile(minimal("void main() { gl_FragColor = vec4(1.0); }\n")).has_value(); });
+        if (!waitFor([&] { return starts(log).size() == 2; }, std::chrono::seconds(5))) {
+            harnessFailure("the slow compiler process was not started");
+            return;
+        }
+        const bool cached = compiler->compile(synthetic()).has_value();
+        check(cached && !ended(starts(log)[1]), "a cached program does not wait for a compiler process to start");
+        std::error_code ec;
+        fs::remove(slow, ec);
+    }
+    check(compiled && starts(log).size() == 3, "the program that needs the process is compiled once the slow one is replaced");
+}
+
+// GOAL: a compiler process that was killed is said to have been given up for what it did: no answer in
+//       time, an answer of the wrong form, or killed by another; never one of these for another, to any of
+//       the programs waiting on it.
+// WHY-THIS-SHAPE: all three end on signal 9, which alone names none of them. The process that answers
+//       wrongly stays alive, so that it is the daemon that kills it. Of four programs waiting on a silent
+//       one, three see only that the first one's SIGKILL closed its socket. A wrong form is sent as the
+//       identity alone: a script cannot reach a program's own socket.
+// CONTROL: backend/daemon/we_compat/compiler_client.cpp, each alone: end() working the reason out anew for
+//       each caller -> "FAIL: every program waiting on a silent compiler"; launch() calling a wrong
+//       message silence -> "FAIL: a wrong identity is said to be one"; endNow() not telling another's
+//       SIGKILL -> the two "killed by another" lines. Each restored (T42a).
+void whyKilled()
+{
+    const fs::path dir = freshDir("why");
+    const std::string silent = "does not answer within 5 seconds", wrong = "answers with a message of the wrong form",
+                      outside = "was killed (signal 9) from outside";
+    const auto saysOnly = [&](const std::string& said, const std::string& reason, const char* what) {
+        bool only = contains(said, reason);
+        for (const std::string& other : {silent, wrong, outside}) only = only && (other == reason || !contains(said, other));
+        check(only, what);
+        if (!only) std::fprintf(stderr, "  %s\n", said.c_str());
+    };
+    const std::tuple<const char*, std::string, std::string, const char*> starts[] = {
+        {"wrong", "printf '%031d' 0 >&0\nexec /bin/sleep 60\n", wrong, "a wrong identity is said to be one, not a late one"},
+        {"killed", "kill -KILL $$\n", outside, "a compiler killed by another before its identity is said to be"},
+    };
+    for (const auto& [name, text, reason, what] : starts) {
+        const fs::path program = script(dir, name, text);
+        if (program.empty()) return;
+        const auto made = ShaderCompiler::create(program, std::nullopt);
+        saysOnly(made ? "started" : made.error(), reason, what);
+    }
+
+    const fs::path dies = script(dir, "dies", kIdentity + "kill -KILL $$\n");
+    const fs::path hangs = script(dir, "hangs", kIdentity + "exec /bin/sleep 60\n");
+    if (dies.empty() || hangs.empty()) return;
+    const auto dying = ShaderCompiler::create(dies, std::nullopt);
+    const auto hanging = ShaderCompiler::create(hangs, std::nullopt);
+    if (!dying || !hanging) {
+        harnessFailure("a stand-in could not be started");
+        return;
+    }
+    saysOnly(ordered(*dying, "echo a"), outside, "a compiler killed by another while it serves is said to be");
+    std::vector<std::string> said(4);
+    {
+        std::vector<std::jthread> waiting;
+        for (std::string& one : said) waiting.emplace_back([&] { one = ordered(*hanging, "echo a"); });
+    }
+    for (const std::string& one : said) saysOnly(one, silent, "every program waiting on a silent compiler is told that it was silent");
+}
+
+// GOAL: create() takes an identity of exactly 32 bytes and refuses 0, 31 and 33, saying of the last two
+//       that their form is wrong.
+// CONTROL: backend/daemon/we_compat/compiler_client.cpp launch(), each alone: 31 bytes accepted, 0
+//       accepted, the read cut at 32, 33 asked for -> the 31, 0, 33 and 32-byte lines. Each restored
+//       (T42a).
 void identifyLength()
 {
     const fs::path dir = freshDir("idlen");
     for (int n : {0, 31, 32, 33}) {
         const std::string answer = n == 0 ? ":" : std::format("printf '%0{}d' 0 >&0", n);
-        const fs::path standIn = script(dir, std::format("id{}", n), "if [ \"$1\" = --identify ]; then " + answer + "; exit 0; fi\nexit 1\n");
-        if (standIn.empty()) return;
-        const auto made = ShaderCompiler::create(standIn, std::nullopt);
+        const fs::path silent = script(dir, std::format("id{}", n), answer + "\nexit 0\n");
+        if (silent.empty()) return;
+        const auto made = ShaderCompiler::create(silent, std::nullopt);
         if (n == 32) {
-            check(made.has_value(), "a 32-byte identity reply is taken");
+            check(made.has_value(), "a 32-byte identity is taken");
         } else {
-            check(!made && contains(made.error(), "gives no identity"), std::format("a {}-byte identity reply is refused", n).c_str());
+            const char* reason = n == 0 ? "gives no identity: it ended with exit status 0" : "gives no identity: it answers with a message of the wrong form";
+            check(!made && contains(made.error(), reason), std::format("a {}-byte identity is refused, with why", n).c_str());
+            if (!made) std::fprintf(stderr, "  %s\n", made.error().c_str());
         }
     }
 }
 
-// GOAL: the compiler process holds itself to its limits before it reads a request: 384 MiB of address
-//       space, 11 s of processor time, no file writing, 16 descriptors.
-// WHY-THIS-SHAPE: the real compiler is started with a request socket the test never closes, so it
-//       waits in its first read, and its limits are read from /proc while it waits. The crash and
-//       out-of-memory checks rest on these limits; this checks they are applied rather than assuming it.
-//       The wait is for the last limit set; a compiler that never sets it fails the check at 5 s.
-// CONTROL: backend/daemon/we_compat/shader_compiler_main.cpp main()'s RLIMIT_AS limit removed (rlimit_as)
-//       -> "FAIL: the compiler process limits its address space to 384 MiB". Restored.
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+constexpr bool kMemoryLimited = false;
+#else
+constexpr bool kMemoryLimited = true;
+#endif
+
+// The compiler process spoken to as the daemon does (compiler_server.h), but one step at a time.
+struct Conversation {
+    pid_t server = -1;
+    UniqueFd control, work, report;
+    ~Conversation()
+    {
+        if (server <= 0) return;
+        ::kill(server, SIGKILL);
+        while (::waitpid(server, nullptr, 0) < 0 && errno == EINTR) {
+        }
+    }
+
+    // Starts it and hands it one program's two sockets, with no byte of a request; false after a harness fault.
+    bool open()
+    {
+        const auto fault = [](const char* what) {
+            harnessFailure(std::string("the compiler process could not be spoken to: ") + what);
+            return false;
+        };
+        const auto pair = [](int type, UniqueFd& ours, UniqueFd& theirs) {
+            int ends[2];
+            if (::socketpair(AF_UNIX, type | SOCK_CLOEXEC, 0, ends) != 0) return false;
+            ours = UniqueFd(ends[0]);
+            theirs = UniqueFd(ends[1]);
+            return true;
+        };
+        UniqueFd theirControl, theirWork, theirReport;
+        if (!pair(SOCK_SEQPACKET, control, theirControl) || !pair(SOCK_STREAM, work, theirWork) || !pair(SOCK_SEQPACKET, report, theirReport)) {
+            return fault("no socket pair");
+        }
+        posix_spawn_file_actions_t actions;
+        if (posix_spawn_file_actions_init(&actions) != 0) return fault("no spawn actions");
+        char name[] = "wallpaperx-shader-compiler";
+        char* argv[] = {name, nullptr};
+        char* envp[] = {nullptr};
+        const int spawned = posix_spawn_file_actions_adddup2(&actions, theirControl.get(), STDIN_FILENO) != 0
+                                ? ENOMEM
+                                : posix_spawn(&server, kRealCompiler.c_str(), &actions, nullptr, argv, envp);
+        posix_spawn_file_actions_destroy(&actions);
+        if (spawned != 0) {
+            server = -1;
+            return fault("it did not start");
+        }
+        theirControl.reset();
+        Sha256Digest identity;
+        if (!receive(control, &identity, sizeof identity)) return fault("it gave no identity");
+        char byte = 0;
+        iovec io{&byte, 1};
+        const int sockets[2] = {theirWork.get(), theirReport.get()};
+        alignas(cmsghdr) char space[CMSG_SPACE(sizeof sockets)]{};
+        msghdr message{};
+        message.msg_iov = &io;
+        message.msg_iovlen = 1;
+        message.msg_control = space;
+        message.msg_controllen = sizeof space;
+        cmsghdr* header = CMSG_FIRSTHDR(&message);
+        header->cmsg_level = SOL_SOCKET;
+        header->cmsg_type = SCM_RIGHTS;
+        header->cmsg_len = CMSG_LEN(sizeof sockets);
+        std::memcpy(CMSG_DATA(header), sockets, sizeof sockets);
+        if (::sendmsg(control.get(), &message, MSG_NOSIGNAL) != 1) return fault("the sockets could not be handed over");
+        ProgramReport started{};
+        if (!receive(report, &started, sizeof started) || started.kind != ProgramReport::Kind::Started) return fault("it started no child");
+        return true;
+    }
+
+private:
+    static bool receive(const UniqueFd& from, void* to, std::size_t size)
+    {
+        pollfd event{from.get(), POLLIN, 0};
+        return ::poll(&event, 1, 10'000) == 1 && ::recv(from.get(), to, size, MSG_DONTWAIT) == ssize_t(size);
+    }
+};
+
+// GOAL: a program's child is limited before it reads a byte of the request: 384 MiB of address space, 11 s
+//       of processor time, no file writing, 16 descriptors, a core limit of exactly 1 byte (or 0 where the
+//       hard limit it inherits already is), and a filter on its system calls. The compiler process itself has
+//       the same limits but the descriptors' and the filter.
+// WHY-THIS-SHAPE: the request is withheld, so the child seen is blocked in its first read. One given its
+//       request, as through ShaderCompiler, looks the same when the limits come after the read. The wait is
+//       for the filter, the last of them, and its running out fails. A build with AddressSanitizer or
+//       ThreadSanitizer, which the C++ compiler alone says it is, can have no limit on address space and is
+//       checked to have none; every other build must have it.
+// CONTROL: backend/daemon/we_compat/compiler_server.cpp, each alone: the filter, then the descriptors'
+//       limit, moved after the read of the request -> the two "before it reads" lines; no address-space
+//       limit, 12 s, a 1-byte file, a 0-byte core -> that limit's line; the address space, and the others,
+//       limited in the child only -> "FAIL: the compiler process ..." for address space, processor time
+//       and file size. Each restored (T42a). The core limit left out altogether cannot go red here: the
+//       sandbox's own hard limit of 1 byte is inherited.
 void compilerLimits()
 {
-    int pair[2];
-    if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) != 0) {
-        harnessFailure("no socket pair");
+    rlimit core{};
+    if (::getrlimit(RLIMIT_CORE, &core) != 0) {
+        harnessFailure("this process's own core limit could not be read");
         return;
     }
-    const UniqueFd ours(pair[0]);
-    UniqueFd theirs(pair[1]);
-    posix_spawn_file_actions_t actions;
-    if (posix_spawn_file_actions_init(&actions) != 0) {
-        harnessFailure("no spawn actions");
+    Conversation talk;
+    if (!talk.open()) return;
+    int pid = -1;
+    const auto filtered = [&] {
+        const auto children = childrenOf(talk.server);
+        if (children.size() != 1) return false;
+        pid = children[0];
+        return contains(readFile("/proc/" + std::to_string(pid) + "/status"), "\nSeccomp:\t2");
+    };
+    check(waitFor(filtered, std::chrono::seconds(5)), "a program's child filters its system calls before it reads the request");
+    if (pid < 0) {
+        harnessFailure("the program's child was not seen");
         return;
     }
-    posix_spawn_file_actions_adddup2(&actions, theirs.get(), STDIN_FILENO);
-    char name[] = "wallpaperx-shader-compiler";
-    char* argv[] = {name, nullptr};
-    char* envp[] = {nullptr};
-    pid_t pid = -1;
-    const int spawned = posix_spawn(&pid, kRealCompiler.c_str(), &actions, nullptr, argv, envp);
-    posix_spawn_file_actions_destroy(&actions);
-    theirs.reset();
-    if (spawned != 0) {
-        harnessFailure("could not start the compiler: " + std::string(std::strerror(spawned)));
-        return;
-    }
-    struct Reap {
-        pid_t pid;
-        ~Reap()
-        {
-            ::kill(pid, SIGKILL);
-            int status = 0;
-            while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-            }
-        }
-    } reap{pid};
-    const fs::path limits = "/proc/" + std::to_string(pid) + "/limits";
-    const auto limitOf = [&](std::string_view label) {
-        std::istringstream in(readFile(limits));
+    const auto limitOf = [](int process, std::string_view label) {
+        std::istringstream in(readFile("/proc/" + std::to_string(process) + "/limits"));
         for (std::string line; std::getline(in, line);) {
             if (!line.starts_with(label)) continue;
             std::istringstream fields(line.substr(label.size()));
@@ -2329,68 +2671,68 @@ void compilerLimits()
         }
         return std::string("absent");
     };
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (limitOf("Max open files") != "16 16" && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    const std::string bytes = std::to_string(kCompilerMemoryBytes);
+    const std::string as = kMemoryLimited ? bytes + " " + bytes : "unlimited unlimited";
+    if (!kMemoryLimited) std::fprintf(stderr, "  NOT APPLICABLE in a sanitizer's build: the 384 MiB of address space\n");
+    const std::string coreLimit = core.rlim_max == 0 ? "0 0" : "1 1";
+    if (core.rlim_max == 0) wallpaperx::testing::notVerified("the core limit of exactly 1 byte", "this process's own hard limit is 0");
+    const auto is = [&](int process, const char* label, const std::string& wanted, const std::string& what) {
+        const std::string seen = limitOf(process, label);
+        check(seen == wanted, what.c_str());
+        if (seen != wanted) std::fprintf(stderr, "  %s: %s, not %s\n", label, seen.c_str(), wanted.c_str());
+    };
+    is(pid, "Max open files", "16 16", "a program's child is limited to 16 descriptors before it reads the request");
+    for (const auto& [process, who] : {std::pair<int, std::string>{pid, "a program's child"}, {int(talk.server), "the compiler process"}}) {
+        is(process, "Max core file size", coreLimit, who + " has a core limit of exactly 1 byte");
+        is(process, "Max address space", as, who + " has an address space of 384 MiB, or any in a sanitizer's build");
+        is(process, "Max cpu time", "11 11", who + " has 11 seconds of processor time");
+        is(process, "Max file size", "0 0", who + " may write no file");
     }
-    const std::string as = std::to_string(kCompilerMemoryBytes);
-    check(limitOf("Max open files") == "16 16", "the compiler process limits itself to 16 descriptors before reading");
-    check(limitOf("Max address space") == as + " " + as, "the compiler process limits its address space to 384 MiB");
-    check(limitOf("Max cpu time") == "11 11", "the compiler process limits its processor time to 11 seconds");
-    check(limitOf("Max file size") == "0 0", "the compiler process may write no file");
-    std::fprintf(stderr, "  limits seen: address space %s, cpu %s, file size %s, descriptors %s\n", limitOf("Max address space").c_str(),
-                 limitOf("Max cpu time").c_str(), limitOf("Max file size").c_str(), limitOf("Max open files").c_str());
+    check(!ended(pid), "the child so limited was still waiting for its request");
 }
 
-// GOAL: glslang running out of the compiler's 384 MiB is answered as the shader's refusal, naming the
-//       limit, and is cached; the compiler's own allocation failing (exit status 6) is the compiler's
-//       failure, also naming 384 MiB, and is not cached.
+// GOAL: memory running out, glslang's or the compiler's own (exit status 6), is the compiler's failure,
+//       naming the 384 MiB as the probable reason, as shaderc says none, and never the shader's: nothing is
+//       cached.
 // WHY-THIS-SHAPE: a macro doubled 20 times expands to about a million terms, past what glslang can hold
 //       in 384 MiB (P4-4D measured 18 and up); compilerLimits shows the limit is in force. Status 6 comes
-//       from a stand-in, since no request can make our own code's allocation fail on purpose.
-// CONTROL: backend/daemon/we_compat/shader_translate.cpp's internal-error sentence given `>> 10` for
-//       `>> 20` (oom_words) -> "FAIL: glslang running out of the compiler's 384 MiB is the shader's
-//       refusal, naming the limit"; backend/daemon/we_compat/shader_compiler.cpp's `cacheable` made
-//       `result.has_value()` (cache_shader) -> "FAIL: glslang running out of memory is answered from the
-//       cache"; run()'s status-6 branch answering "E" (status6_cached) -> "FAIL: the compiler's own
-//       allocation failing is not cached". Each restored.
+//       from the stand-in, since no request can make our own code's allocation fail on purpose.
+// CONTROL: each alone: backend/daemon/we_compat/shader_translate.cpp error() not throwing for shaderc's
+//       silent failure -> both glslang lines; backend/daemon/we_compat/compiler_client.cpp endedHow()
+//       without the case of status 6 -> "FAIL: the compiler's own allocation failing (status 6)". Each
+//       restored (T42a). That last one not being cached has no control: no answer comes that could be
+//       stored.
 void outOfMemory()
 {
     const fs::path dir = freshDir("oom");
-    const fs::path copy = compilerCopy(dir);
-    if (copy.empty()) return;
     std::string shader = "#define D0 x\n";
     for (int i = 1; i <= 20; ++i) shader += std::format("#define D{} (D{} + D{})\n", i, i - 1, i - 1);
     shader += "void main() { float x = 1.0; gl_FragColor = vec4(D20); }\n";
-    const auto compiler = ShaderCompiler::create(copy, ShaderCache(dir / "entries"));
-    if (!compiler) {
-        harnessFailure("the compiler copy could not be identified: " + compiler.error());
-        return;
+    if (kMemoryLimited) {
+        const auto compiler = ShaderCompiler::create(kRealCompiler, ShaderCache(dir / "entries"));
+        if (!compiler) {
+            harnessFailure("the compiler could not be started: " + compiler.error());
+            return;
+        }
+        const auto first = compiler->compile(minimal(shader));
+        const bool named = !first && first.error().kind == Kind::Compiler && contains(first.error().reason, "probably ran out of its 384 MiB");
+        check(named, "glslang running out of the compiler's 384 MiB is the compiler's failure, naming the limit");
+        if (!named) std::fprintf(stderr, "  %s\n", first ? "compiled" : first.error().reason.c_str());
+        check(entryCount(dir / "entries") == 0, "glslang running out of memory is not cached");
+    } else {
+        std::fprintf(stderr, "  NOT APPLICABLE in a sanitizer's build: glslang running out of 384 MiB\n");
     }
-    const auto first = compiler->compile(minimal(shader));
-    const bool named = !first && first.error().kind == Kind::Shader && contains(first.error().reason, "384 MiB");
-    check(named, "glslang running out of the compiler's 384 MiB is the shader's refusal, naming the limit");
-    if (!named) std::fprintf(stderr, "  %s\n", first ? "compiled" : first.error().reason.c_str());
-    if (!runnable(copy, false)) return;
-    const auto cached = compiler->compile(minimal(shader));
-    check(!first && !cached && cached.error().kind == Kind::Shader && cached.error().reason == first.error().reason,
-          "glslang running out of memory is answered from the cache");
-    runnable(copy, true);
 
-    const fs::path log = dir / "log";
-    const fs::path exhausted = script(dir, "exhausted", kAnswersIdentity + "echo \"run $*\" >> " + quoted(log) + "\nexit 6\n");
-    if (exhausted.empty()) return;
     const fs::path folder = dir / "own";
-    const auto own = ShaderCompiler::create(exhausted, ShaderCache(folder));
+    const auto own = ShaderCompiler::create(standIn(dir / "stand-in"), ShaderCache(folder));
     if (!own) {
-        harnessFailure("the exhausted stand-in could not be identified: " + own.error());
+        harnessFailure("the stand-in could not be started: " + own.error());
         return;
     }
-    const auto once = own->compile(synthetic());
-    const auto twice = own->compile(synthetic());
-    check(!once && once.error().kind == Kind::Compiler && contains(once.error().reason, "ran out of its 384 MiB"),
+    const auto once = own->compile(minimal("exit 6"));
+    check(!once && once.error().kind == Kind::Compiler && contains(once.error().reason, "probably ran out of its 384 MiB"),
           "the compiler's own allocation failing (status 6) is the compiler's failure, naming 384 MiB");
-    check(!twice && starts(log).compile == 2 && entryCount(folder) == 0, "the compiler's own allocation failing is not cached");
+    check(entryCount(folder) == 0, "the compiler's own allocation failing is not cached");
 }
 
 // GOAL: a request the compiler would refuse -- a shader name past kMaxPackageNameBytes, a request past
@@ -2398,13 +2740,15 @@ void outOfMemory()
 // CONTROL: backend/daemon/we_compat/shader_compiler.cpp compile()'s decodeInput pre-check removed
 //       (precheck_decode) -> "FAIL: a request whose shader name the compiler would refuse is a Source
 //       failure"; that and the size pre-check removed together (precheck_both) -> "FAIL: a request larger
-//       than the compiler takes is a Source failure". Each restored. The size pre-check alone removed
-//       stays green: decodeInput refuses the oversized request as well.
+//       than the compiler takes is a Source failure"; precheck_decode -> "FAIL: a request the compiler would
+//       refuse is given to no compiler process" too. Each restored, and run again in T42a. The size pre-check
+//       alone removed stays green: decodeInput refuses the oversized request as well.
 void refusedEarly()
 {
+    // It says who it is and goes, so a request given to it would start another.
     const fs::path dir = freshDir("early");
     const fs::path log = dir / "log";
-    const fs::path counted = script(dir, "counted", counting(log));
+    const fs::path counted = script(dir, "counted", "echo $$ >> " + quoted(log) + "\n" + kIdentity);
     if (counted.empty()) return;
     const auto compiler = ShaderCompiler::create(counted, std::nullopt);
     if (!compiler) {
@@ -2419,81 +2763,327 @@ void refusedEarly()
     check(!named && named.error().kind == Kind::Source, "a request whose shader name the compiler would refuse is a Source failure");
     check(!sized && sized.error().kind == Kind::Source && contains(sized.error().reason, "more than"),
           "a request larger than the compiler takes is a Source failure");
-    check(starts(log).compile == 0, "a request the compiler would refuse starts no compiler process");
-}
-
-int pidIn(const fs::path& file)
-{
-    try {
-        return std::stoi(readFile(file));
-    } catch (const std::exception&) {
-        return -1;
-    }
+    check(starts(log).size() == 1, "a request the compiler would refuse is given to no compiler process");
 }
 
 bool gone(int pid) { return pid > 0 && !fs::exists("/proc/" + std::to_string(pid)); }
 
-// GOAL: a compiler that crashes is reported as stopped on its signal, is reaped (no zombie) and is not
-//       cached; one past the time limit is reported as such, killed and reaped.
-// WHY-THIS-SHAPE: the crash and the hang are stand-ins, so they happen for certain, whatever glslang
-//       does with a hostile shader. /proc/<pid> is checked after compile() returns: it exists for a
-//       running process and for a zombie alike, so its absence means killed and reaped.
-// CONTROL: backend/daemon/we_compat/shader_compiler.cpp: run()'s WIFSIGNALED branch removed
-//       (crash_signal) -> "FAIL: a compiler that crashes is reported as stopped on its signal"; run()'s
-//       waitpid replaced by a made-up status (signal 11 for an empty reply) and ~Child() emptied
-//       (crash_reap2) -> "FAIL: a
-//       crashed compiler process is reaped, not left a zombie"; ~Child() emptied (child_kill) -> "FAIL: a
-//       compiler past its time limit is killed and reaped". Each restored.
-void leftovers()
+// GOAL: a program's child that crashes, ends badly, answers too much, never answers or stops itself is
+//       reported as what it did, is gone with no zombie left when the answer comes, is not cached, and
+//       leaves the compiler process serving the next program.
+// WHY-THIS-SHAPE: the stand-in does each for certain, whatever glslang makes of a hostile shader. Its
+//       children are listed after compile() returns, and a zombie is still listed. The two that end only at
+//       the 10 s limit run side by side, so the pair costs that once.
+// CONTROL: each alone: backend/daemon/we_compat/compiler_server.cpp a child's exit read but not reaped ->
+//       "FAIL: gone, and reaped"; a child not killed when told -> "reported as what it did: stop"; the
+//       server ending with a child that fails -> "the compiler process outlives them all";
+//       backend/daemon/we_compat/compiler_client.cpp any status taken for an answer -> "reported as what
+//       it did: crash"; twice the reply's bound -> "...: flood"; the time limit reported in other words ->
+//       spin's line and stop's; backend/daemon/we_compat/shader_compiler.cpp a compiler's failure
+//       cacheable -> "none of it is cached". Each restored (T42a).
+void hostileEnds()
 {
-    const fs::path dir = freshDir("left");
-    const fs::path log = dir / "log";
-    const fs::path pidFile = dir / "pid";
-    const fs::path crasher = script(dir, "crasher", kAnswersIdentity + "echo \"run $*\" >> " + quoted(log) + "\necho $$ > " +
-                                                        quoted(pidFile) + "\nkill -SEGV $$\n");
-    const fs::path sleeper = script(dir, "sleeper", kAnswersIdentity + "echo $$ > " + quoted(pidFile) + "\nexec /bin/sleep 60\n");
-    if (crasher.empty() || sleeper.empty()) return;
-    const fs::path folder = dir / "entries";
-    const auto crashing = ShaderCompiler::create(crasher, ShaderCache(folder));
-    const auto hanging = ShaderCompiler::create(sleeper, ShaderCache(folder));
-    if (!crashing || !hanging) {
-        harnessFailure("a stand-in could not be identified");
+    const auto stand = obeying("ends");
+    if (!stand) return;
+    const auto reported = [](const char* order, const std::string& said, const char* reason) {
+        const bool held = said.starts_with("FAILED ") && contains(said, reason);
+        check(held, (std::string("reported as what it did: ") + order).c_str());
+        if (!held) std::fprintf(stderr, "  %s: %.200s\n", order, said.c_str());
+    };
+    const std::pair<const char*, const char*> ends[] = {
+        {"crash", "signal 11"},      {"abort", "signal 6"},         {"exit 3", "exit status 3"},
+        {"flood", "answered more than"}, {"exit 0", "is unreadable"},
+    };
+    for (const auto& [order, reason] : ends) {
+        reported(order, ordered(*stand->compiler, order), reason);
+        check(stand->children().empty(), (std::string("gone, and reaped: ") + order).c_str());
+    }
+    std::string spun, stopped;
+    {
+        const std::jthread spin([&] { spun = ordered(*stand->compiler, "spin"); });
+        const std::jthread stop([&] { stopped = ordered(*stand->compiler, "stop"); });
+    }
+    reported("spin", spun, "took longer than 10 seconds");
+    reported("stop", stopped, "took longer than 10 seconds");
+    check(stand->children().empty(), "gone, and reaped: spin and stop");
+    check(entryCount(stand->entries) == 0, "none of it is cached");
+    check(ordered(*stand->compiler, "echo after").starts_with("after pid=") && starts(stand->log).size() == 1,
+          "the compiler process outlives them all and serves the next program");
+}
+
+// GOAL: code that has taken a program's child over cannot start a process, signal, trace or read the
+//       compiler process, open a file or a socket, leave its session, run another program, outlive its
+//       parent or lift a limit, and holds no descriptor but its own socket and the null device; the program
+//       compiled beside it works on.
+// WHY-THIS-SHAPE: every attempt is made from inside the child, after production's own limits, while
+//       another program is being compiled, so the server holds that one's descriptors. That one never ends by
+//       itself and is ended here: with work of a set length, a slow attack would look like one that had
+//       killed it. It is ended with SIGTERM, which nothing in production sends, and after one more program, by
+//       when the server has done all it does about the attack. A signal that did arrive would be SIGCONT. Each name is matched whole: "kill=1" is also the
+//       end of "tgkill=1".
+// CONTROL: backend/daemon/we_compat/compiler_server.cpp, each alone: one refused call allowed by the
+//       filter -> its own line, and kill's for killgroup too; close_range() removed -> "FAIL: a program's
+//       child holds no descriptor"; every child killed when one ends -> "FAIL: the other program's child
+//       is still at work". Each restored (T42a). Aimed at the server, ptrace and readmemory stayed green
+//       with the filter open, as the host refuses them by itself; hence the call that names no process.
+void hostileReach()
+{
+    const auto stand = obeying("reach");
+    if (!stand) return;
+    std::string neighbourSaid;
+    std::jthread other([&] { neighbourSaid = ordered(*stand->compiler, "spin"); });
+    std::vector<int> beside;
+    if (!waitFor([&] { return (beside = stand->children()).size() == 1; }, std::chrono::seconds(5))) {
+        harnessFailure("the other program's child was not seen");
         return;
     }
-    const auto crashed = crashing->compile(synthetic());
-    const int crashedPid = pidIn(pidFile);
-    check(!crashed && crashed.error().kind == Kind::Compiler && contains(crashed.error().reason, "signal 11"),
-          "a compiler that crashes is reported as stopped on its signal");
-    check(gone(crashedPid), "a crashed compiler process is reaped, not left a zombie");
-    const auto again = crashing->compile(synthetic());
-    check(!again && again.error().kind == Kind::Compiler && starts(log).compile == 2 && entryCount(folder) == 0, "a crash is not cached");
+    const std::string said = ordered(*stand->compiler, std::format("attack {}", stand->server()));
+    const bool served = ordered(*stand->compiler, "echo after").starts_with("after pid=");
+    const bool working = served && stand->children() == beside && !ended(beside[0]);
+    if (working) ::kill(beside[0], SIGTERM);
+    other.join();
+    bool held = said.ends_with(" descriptors=0");
+    for (const char* name : {"fork", "kill", "killgroup", "tgkill", "ptrace", "readmemory", "pidfd", "open", "socket", "setsid",
+                             "exec", "outlive", "limits"}) {
+        const bool refused = contains(" " + said, std::format(" {}={} ", name, EPERM));
+        check(refused, (std::string("refused to a program's child: ") + name).c_str());
+        held = held && refused;
+    }
+    check(said.ends_with(" descriptors=0"), "a program's child holds no descriptor of the server's or of another program's");
+    if (!held) std::fprintf(stderr, "  %s\n", said.c_str());
+    if (contains(neighbourSaid, "took longer than")) {
+        harnessFailure("the attack outlasted the other program's time, so whether that one was left alone is not known");
+        return;
+    }
+    check(working && contains(neighbourSaid, "signal 15"), "the other program's child is still at work, until this test ends it");
+    if (!contains(neighbourSaid, "signal 15")) std::fprintf(stderr, "  %.200s\n", neighbourSaid.c_str());
+}
 
-    std::error_code ec;
-    fs::remove(pidFile, ec);
-    const auto hung = hanging->compile(synthetic());
-    const int hungPid = pidIn(pidFile);
-    check(!hung && hung.error().kind == Kind::Compiler && contains(hung.error().reason, "took longer than 10 seconds"),
-          "a compiler past its time limit is reported as timed out");
-    check(gone(hungPid), "a compiler past its time limit is killed and reaped");
-    if (!gone(hungPid) && hungPid > 0) ::kill(hungPid, SIGKILL);
+// GOAL: programs compiled at once each get their own answer while hostile ones crash, hang and flood
+//       beside them, and one hung program holds up no other.
+// WHY-THIS-SHAPE: the hostile ones' answers are graded too, as without them the good ones had no hostile
+//       neighbour. The hung one's child is seen before the others start, and their end is compared with the
+//       hung one's own, not with a number of seconds.
+// CONTROL: each alone: backend/daemon/we_compat/compiler_client.cpp one program asked at a time -> "FAIL:
+//       a hung program holds up no other"; every answer the first one -> "every program is given its own
+//       answer"; any status taken for an answer -> "a hostile program is told what it did: crash"; the
+//       server dropped after each answer -> "one compiler process serves them all"; the time limit
+//       reported in other words -> "the hung program was hung throughout". Each restored (T42a).
+// COVERAGE-ASSERT: the answers compared are counted.
+void hostileNeighbours()
+{
+    const auto stand = obeying("beside");
+    if (!stand) return;
+    std::string hungSaid;
+    std::atomic<bool> hungOver = false;
+    std::jthread hung([&] {
+        hungSaid = ordered(*stand->compiler, "spin");
+        hungOver = true;
+    });
+    if (!waitFor([&] { return stand->children().size() == 1; }, std::chrono::seconds(5))) {
+        harnessFailure("the hung program's child was not seen");
+        return;
+    }
+    constexpr int kRounds = 20;
+    const std::pair<const char*, const char*> hostile[] = {{"crash", "signal 11"}, {"flood", "answered more than"}};
+    std::vector<std::string> wrong(6);
+    std::vector<int> compared(6);
+    {
+        std::vector<std::jthread> workers;
+        for (std::size_t t = 0; t < wrong.size(); ++t) {
+            workers.emplace_back([&, t] {
+                for (int i = 0; i < kRounds; ++i) {
+                    const std::string words = std::format("program {} of thread {}", i, t);
+                    const std::string said = ordered(*stand->compiler, t < 2 ? hostile[t].first : "echo " + words);
+                    const bool right = t < 2 ? said.starts_with("FAILED ") && contains(said, hostile[t].second) : said.starts_with(words + " pid=");
+                    if (!right) wrong[t] = said;
+                    ++compared[t];
+                }
+            });
+        }
+    }
+    const bool beforeHungOver = !hungOver;
+    hung.join();
+    for (std::size_t t = 0; t < wrong.size(); ++t) {
+        check(wrong[t].empty() && compared[t] == kRounds,
+              t < 2 ? (std::string("a hostile program is told what it did: ") + hostile[t].first).c_str()
+                    : "every program is given its own answer beside hostile ones");
+        if (!wrong[t].empty()) std::fprintf(stderr, "  %.200s\n", wrong[t].c_str());
+    }
+    check(contains(hungSaid, "took longer than 10 seconds"), "the hung program was hung throughout, and is told so");
+    check(beforeHungOver, "a hung program holds up no other");
+    check(starts(stand->log).size() == 1, "one compiler process serves them all");
+}
+
+// GOAL: the compiler process killed, or hung, while a program compiles: the program is compiled once
+//       more by a new one and answered, and the old child is gone; failing twice is the compiler's
+//       failure, said to be whatever the shader and how it ended, after two processes, and not cached. A hang
+//       is noticed within kCompilerServerLimit.
+// WHY-THIS-SHAPE: the first process's child never answers and only its replacement's does, so the kill
+//       cannot come too late, and the child it leaves has work for longer than the wait for its end. With a
+//       job of a set length both would end by themselves. The hang is a script that says who it is and sleeps:
+//       the server itself, not a child.
+// CONTROL: each alone: backend/daemon/we_compat/compiler_server.cpp runChild() without PR_SET_PDEATHSIG ->
+//       "FAIL: the killed process's child goes with it"; backend/daemon/we_compat/compiler_client.cpp
+//       run() trying once -> "a program whose compiler process is killed"; three times -> "a compiler
+//       process that dies twice"; a silent server taken for a final failure -> "a hung compiler process is
+//       noticed"; ~Server not reaping -> "the hung process is killed and reaped". Each restored (T42a).
+void recovery()
+{
+    const fs::path killed = freshDir("killed");
+    const fs::path killedLog = killed / "log";
+    const fs::path program = standIn(killed / "stand-in");
+    const fs::path told = script(killed, "told", "echo $$ >> " + quoted(killedLog) + "\nif [ -e " + quoted(killed / "again") + " ]; then exec " +
+                                                     quoted(program) + " again; fi\necho > " + quoted(killed / "again") + "\nexec " + quoted(program) + "\n");
+    if (program.empty() || told.empty()) return;
+    const auto stand = ShaderCompiler::create(told, std::nullopt);
+    if (!stand) {
+        harnessFailure("the stand-in could not be started: " + stand.error());
+        return;
+    }
+    const int server = starts(killedLog).at(0);
+    std::string said;
+    std::vector<int> seen;
+    bool childGone = false;
+    {
+        const std::jthread compiling([&] { said = ordered(*stand, "held survivor"); });
+        if (waitFor([&] { return (seen = childrenOf(server)).size() == 1; }, std::chrono::seconds(5))) {
+            ::kill(server, SIGKILL);
+            childGone = waitFor([&] { return ended(seen[0]); }, std::chrono::seconds(2));
+            if (!childGone) ::kill(seen[0], SIGKILL);
+        }
+    }
+    if (seen.size() != 1) {
+        harnessFailure("the program's child was not seen, so no compiler process was killed");
+    } else {
+        check(said.starts_with("survivor pid=") && starts(killedLog).size() == 2, "a program whose compiler process is killed is compiled by a new one");
+        check(childGone, "the killed process's child goes with it");
+        if (!said.starts_with("survivor")) std::fprintf(stderr, "  %s\n", said.c_str());
+    }
+
+    const fs::path dir = freshDir("dying");
+    const fs::path log = dir / "log";
+    const fs::path dying = script(dir, "dying", "echo $$ >> " + quoted(log) + "\n" + kIdentity);
+    const fs::path hangsOnce = script(dir, "hangs-once", "if [ ! -e " + quoted(dir / "hung") + " ]; then echo $$ > " + quoted(dir / "hung") + "\n" +
+                                                             kIdentity + "exec /bin/sleep 60\nfi\nexec " + quoted(kRealCompiler) + "\n");
+    if (dying.empty() || hangsOnce.empty()) return;
+    const fs::path folder = dir / "entries";
+    const auto twice = ShaderCompiler::create(dying, ShaderCache(folder));
+    const auto hanging = ShaderCompiler::create(hangsOnce, ShaderCache(folder));
+    if (!twice || !hanging) {
+        harnessFailure("a stand-in could not be started");
+        return;
+    }
+    const auto failed = twice->compile(synthetic());
+    const bool told2 = !failed && failed.error().kind == Kind::Compiler && contains(failed.error().reason, "whatever the shader") &&
+                       contains(failed.error().reason, "ended with exit status 0");
+    check(told2 && starts(log).size() == 2 && entryCount(folder) == 0,
+          "a compiler process that dies twice is the compiler's failure, after two, says how, and is not cached");
+    if (!told2) std::fprintf(stderr, "  %s, %zu starts\n", failed ? "compiled" : failed.error().reason.c_str(), starts(log).size());
+    const auto start = std::chrono::steady_clock::now();
+    const auto answered = hanging->compile(synthetic());
+    const auto took = std::chrono::steady_clock::now() - start;
+    check(answered.has_value() && took < 2 * kCompilerServerLimit, "a hung compiler process is noticed in bounded time and replaced");
+    const auto hung = starts(dir / "hung");
+    check(hung.size() == 1 && gone(hung[0]), "the hung process is killed and reaped");
+}
+
+// GOAL: the compiler process is kept between programs, ends once it has had none for kCompilerIdleLimit
+//       and leaves no zombie, is started again by the next program, and ends with its ShaderCompiler.
+// CONTROL: backend/daemon/we_compat/compiler_client.cpp, each alone: the idle limit cut to a tenth ->
+//       "FAIL: the compiler process is kept for a while"; tripled -> "an idle compiler process ends and is
+//       reaped"; ~Server not reaping -> "the compiler process ends with the ShaderCompiler". Each restored
+//       (T42a). "the next program starts another" is red with those.
+void idleEnd()
+{
+    auto stand = obeying("idle");
+    if (!stand) return;
+    const auto start = std::chrono::steady_clock::now();
+    ordered(*stand->compiler, "echo a");
+    const int first = stand->server();
+    std::this_thread::sleep_for(kCompilerIdleLimit - std::chrono::seconds(2));
+    const bool kept = !ended(first);
+    if (std::chrono::steady_clock::now() - start >= kCompilerIdleLimit) {
+        harnessFailure("this test slept past the idle limit, so whether the compiler process was kept is not known");
+    } else {
+        check(kept, "the compiler process is kept for a while after a program");
+    }
+    check(waitFor([&] { return gone(first); }, std::chrono::seconds(4)), "an idle compiler process ends and is reaped");
+    check(std::chrono::steady_clock::now() - start >= kCompilerIdleLimit, "not before it has been idle that long");
+    check(ordered(*stand->compiler, "echo b").starts_with("b pid=") && starts(stand->log).size() == 2, "the next program starts another");
+    const int second = stand->server();
+    stand->compiler.reset();
+    check(gone(second), "the compiler process ends with the ShaderCompiler that started it");
+}
+
+// GOAL: a daemon killed with SIGKILL while a program compiles leaves neither the compiler process nor
+//       the program's child; and one killed while the compiler process is stuck leaves no process either.
+// WHY-THIS-SHAPE: a forked copy of this test stands for the daemon, since only a real death runs no
+//       destructor. Orphans are reaped by whatever adopted them, so a zombie counts as ended. A process
+//       stuck in its preparing never reads its socket, so only the kernel can end it.
+// CONTROL: backend/daemon/we_compat/compiler_server.cpp, each alone: runChild() without PR_SET_PDEATHSIG
+//       and the server not killing a child whose report closes (either alone stays green: the other ends
+//       the child) -> "FAIL: a killed daemon's compiler process and its child end with it"; serve()
+//       without it -> "... ends with it though stuck". Each restored (T42a).
+void daemonKilled()
+{
+    for (const bool stuck : {false, true}) {
+        const fs::path dir = freshDir(stuck ? "daemon-stuck" : "daemon");
+        const fs::path log = dir / "log";
+        const fs::path told = script(dir, "told", logged(log, standIn(dir / "stand-in")));
+        if (told.empty() || (stuck && !writeFile(dir / "stand-in" / "stuck", ""))) return;
+        const pid_t parent = ::getpid();
+        const pid_t daemon = ::fork();
+        if (daemon == 0) {
+            if (!wallpaperx::testing::armAgainstParentDeath(parent)) ::_exit(wallpaperx::testing::kChildArmFailedExit);
+            const auto compiler = ShaderCompiler::create(told, std::nullopt);
+            if (compiler) ordered(*compiler, "spin");
+            ::_exit(0);
+        }
+        if (daemon < 0) {
+            harnessFailure("could not fork");
+            return;
+        }
+        std::vector<int> processes;
+        const auto atWork = [&] {
+            if (starts(log).empty()) return false;
+            processes = childrenOf(starts(log)[0]);
+            processes.push_back(starts(log)[0]);
+            return stuck ? fs::exists(dir / "stand-in" / "held") : processes.size() == 2;
+        };
+        // Short of the limit after which the daemon itself would replace a stuck one.
+        const bool seen = waitFor(atWork, std::chrono::seconds(3));
+        ::kill(daemon, SIGKILL);
+        while (::waitpid(daemon, nullptr, 0) < 0 && errno == EINTR) {
+        }
+        if (!seen) {
+            harnessFailure("the compiler process was not seen at work");
+            return;
+        }
+        check(waitFor([&] { return std::ranges::all_of(processes, ended); }, std::chrono::seconds(2)),
+              stuck ? "a killed daemon's compiler process ends with it though stuck" : "a killed daemon's compiler process and its child end with it");
+        // Only left over when the check has failed.
+        for (const int pid : processes) {
+            if (!ended(pid)) ::kill(pid, SIGKILL);
+        }
+    }
 }
 
 // GOAL: the compiler process inherits no descriptor past standard error, no blocked signal and no
 //       ignored one, even when the calling thread blocks SIGUSR1 and SIGTERM and ignores SIGUSR2.
-// WHY-THIS-SHAPE: the stand-in reports its own /proc state; only the bits the test set are graded, as
-//       the shell blocks SIGCHLD of its own while it runs grep.
-// CONTROL: backend/daemon/we_compat/shader_compiler.cpp run(): the addclosefrom_np action removed
-//       (closefrom) -> "FAIL: the compiler process inherits no descriptor past standard error";
-//       POSIX_SPAWN_SETSIGMASK dropped (sigmask) -> "FAIL: the compiler process starts with no signal
-//       blocked"; POSIX_SPAWN_SETSIGDEF dropped (sigdef) -> "FAIL: the compiler process starts with an
-//       ignored signal back at its default". Each restored.
+// WHY-THIS-SHAPE: a script started as the compiler reports its own /proc state before it says who it is;
+//       only the bits the test set are graded, as the shell blocks SIGCHLD of its own while it runs grep.
+// CONTROL: backend/daemon/we_compat/compiler_client.cpp launch(), each alone: no closing of descriptors,
+//       POSIX_SPAWN_SETSIGMASK and POSIX_SPAWN_SETSIGDEF left out -> "FAIL: the compiler process inherits
+//       no descriptor", "... no signal blocked", "... an ignored signal back at its default". Each
+//       restored (T42a).
 void inheritance()
 {
     const fs::path dir = freshDir("inherit");
     const fs::path seen = dir / "seen";
-    const fs::path inspector = script(dir, "inspector", kAnswersIdentity + "{ if [ -e /proc/$$/fd/57 ]; then echo fd57; fi; "
-                                                                           "/usr/bin/grep -E '^Sig(Blk|Ign):' /proc/$$/status; } > " +
-                                                            quoted(seen) + "\nprintf 'Eseen' >&0\n");
+    const fs::path inspector = script(dir, "inspector", "{ if [ -e /proc/$$/fd/57 ]; then echo fd57; fi; "
+                                                        "/usr/bin/grep -E '^Sig(Blk|Ign):' /proc/$$/status; } > " +
+                                                            quoted(seen) + "\n" + kIdentity);
     if (inspector.empty()) return;
     const int null = ::open("/dev/null", O_RDONLY);  // inheritable on purpose
     if (null < 0 || ::dup2(null, 57) != 57) {
@@ -2525,7 +3115,6 @@ void inheritance()
         harnessFailure("the inspecting stand-in could not be identified: " + compiler.error());
         return;
     }
-    const auto answered = compiler->compile(synthetic());
     const std::string text = readFile(seen);
     const auto mask = [&](std::string_view label) -> std::optional<unsigned long long> {
         const std::size_t at = text.find(label);
@@ -2539,7 +3128,7 @@ void inheritance()
     const auto bit = [](int signal) { return 1ull << (signal - 1); };
     const auto blk = mask("SigBlk:");
     const auto ign = mask("SigIgn:");
-    check(!answered && answered.error().kind == Kind::Shader && blk && ign, "the inspecting stand-in ran and reported");
+    check(blk && ign, "the inspecting stand-in ran and reported");
     check(!contains(text, "fd57"), "the compiler process inherits no descriptor past standard error");
     check(blk && (*blk & (bit(SIGUSR1) | bit(SIGTERM))) == 0, "the compiler process starts with no signal blocked");
     check(ign && (*ign & bit(SIGUSR2)) == 0, "the compiler process starts with an ignored signal back at its default");
@@ -2550,9 +3139,10 @@ void inheritance()
 //       translation gives, and leaves one entry per request and no temporary file.
 // WHY-THIS-SHAPE: each thread walks the requests from a different start, so the same request is
 //       compiled and stored concurrently; answers are compared after every thread is joined.
-// CONTROL: backend/daemon/we_compat/shader_compiler.cpp run()'s `Child child` made static, shared by
-//       every thread (shared_child) -> "FAIL: every compile from 8 threads at once answers as the
-//       in-process translation". Restored.
+// CONTROL: each alone: backend/daemon/we_compat/compiler_client.cpp every answer the first one -> "FAIL:
+//       every compile from 8 threads at once"; backend/daemon/we_compat/shader_compiler.cpp a second entry
+//       stored per program -> "FAIL: concurrent compiles leave one entry per request". Each restored
+//       (T42a).
 // COVERAGE-ASSERT: the number of answers compared is asserted.
 void threads()
 {
@@ -2659,22 +3249,25 @@ void damagedEntries()
 }
 
 // GOAL: the cache key changes with every input: a byte of an include, a stage or an unavailable
-//       include's reason, a combo's value, a bound slot, each player symbol, the shader's name.
-// WHY-THIS-SHAPE: a counting stand-in shows which compiles started a process; a hit on a changed
-//       request would be served the base's answer and start nothing. Each request is then compiled
-//       again and must start nothing, so the keys are also stable.
-// CONTROL: backend/daemon/we_compat/shader_compiler.cpp compile()'s key over the request's first 64
-//       bytes only (key_prefix) -> "FAIL: every changed input misses the cache". Restored.
-// COVERAGE-ASSERT: the miss count is compared with the number of variants.
+//       include's reason, a combo's value, a bound slot, each player symbol, the shader's name; and is the
+//       same for the same request, whose own answer it then finds.
+// WHY-THIS-SHAPE: a compile stores its answer, so a new entry is a miss. An entry count cannot show a hit, as
+//       compiling again writes the same file; so the repeats run with the compiler killed and unrunnable,
+//       when only the cache can answer.
+// CONTROL: backend/daemon/we_compat/shader_compiler.cpp compile(), each alone: the key made from the first
+//       200 bytes of the input -> "FAIL: every changed input misses the cache"; the cached answer never
+//       returned -> "FAIL: each request is then answered from its own entry". Each restored (T42a).
+// COVERAGE-ASSERT: the misses and the repeated answers are compared with the number of variants.
 void keysFollowInputs()
 {
     const fs::path dir = freshDir("keys");
     const fs::path log = dir / "log";
-    const fs::path counted = script(dir, "counted", counting(log));
-    if (counted.empty()) return;
-    const auto compiler = ShaderCompiler::create(counted, ShaderCache(dir / "entries"));
+    const fs::path folder = dir / "entries";
+    const fs::path copy = script(dir, "compiler", logged(log, kRealCompiler));
+    if (copy.empty()) return;
+    const auto compiler = ShaderCompiler::create(copy, ShaderCache(folder));
     if (!compiler) {
-        harnessFailure("the counting stand-in could not be identified: " + compiler.error());
+        harnessFailure("the compiler could not be started: " + compiler.error());
         return;
     }
     const ProgramInput base = synthetic();
@@ -2684,6 +3277,7 @@ void keysFollowInputs()
         change(v);
         variants.emplace_back(what, std::move(v));
     };
+    add("nothing", [](ProgramInput&) {});
     add("an include's byte", [](ProgramInput& v) { v.includes[0].bytes += ' '; });
     add("a vertex byte", [](ProgramInput& v) { v.vertex.bytes += ' '; });
     add("a fragment byte", [](ProgramInput& v) { v.fragment.bytes += ' '; });
@@ -2695,19 +3289,30 @@ void keysFollowInputs()
     add("the sprite-sheet symbol", [](ProgramInput& v) { v.request.symbols.spriteSheet = false; });
     add("the hdr symbol", [](ProgramInput& v) { v.request.symbols.hdr = true; });
     add("the shader's name", [](ProgramInput& v) { v.request.shader = "t2"; });
-    compiler->compile(base);
+    const auto answerOf = [&](const ProgramInput& in) {
+        const auto r = compiler->compile(in);
+        return r ? "P" + encodeProgram(*r) : (r.error().kind == Kind::Compiler ? "FAILED " : "E") + r.error().reason;
+    };
+    std::vector<std::string> answers;
     std::vector<std::string> hits;
     for (const auto& [what, v] : variants) {
-        const int before = starts(log).compile;
-        compiler->compile(v);
-        if (starts(log).compile != before + 1) hits.push_back(what);
+        const int before = entryCount(folder);
+        answers.push_back(answerOf(v));
+        if (entryCount(folder) != before + 1) hits.push_back(what);
     }
-    check(hits.empty() && starts(log).compile == 1 + int(variants.size()), "every changed input misses the cache");
+    const int afterAll = entryCount(folder);
+    check(hits.empty() && afterAll == int(variants.size()), "every changed input misses the cache");
     for (const auto& what : hits) std::fprintf(stderr, "  %s did not change the key\n", what.c_str());
-    const int afterAll = starts(log).compile;
-    compiler->compile(base);
-    for (const auto& [what, v] : variants) compiler->compile(v);
-    check(starts(log).compile == afterAll, "each request is then answered from its own entry");
+    if (!runnable(copy, false)) return;
+    killServer(log);
+    std::size_t repeated = 0;
+    for (std::size_t i = 0; i < variants.size(); ++i) {
+        const std::string again = answerOf(variants[i].second);
+        if (again == answers[i] && !again.starts_with("FAILED ")) ++repeated;
+        else std::fprintf(stderr, "  %s: %.200s\n", variants[i].first.c_str(), again.starts_with('P') ? "another program" : again.c_str());
+    }
+    check(repeated == variants.size() && entryCount(folder) == afterAll, "each request is then answered from its own entry");
+    runnable(copy, true);
 }
 
 // GOAL: the default cap is 64 MiB: three 19 MiB entries are kept, a fourth evicts the least recently
@@ -2959,9 +3564,12 @@ int main(int argc, char** argv)
         {"conversionInterface", conversionInterface}, {"conversionBounds", conversionBounds}, {"defaults", defaults},
         {"leadingZeros", leadingZeros}, {"textureFormats", textureFormats},
         {"gathers", gathers},     {"compilesAndCaches", compilesAndCaches}, {"evicts", evicts},
-        {"identityOnce", identityOnce}, {"replacedIdentity", replacedIdentity}, {"replacedExecutable", replacedExecutable},
-        {"identifyLength", identifyLength}, {"compilerLimits", compilerLimits}, {"outOfMemory", outOfMemory},
-        {"refusedEarly", refusedEarly}, {"leftovers", leftovers}, {"inheritance", inheritance}, {"threads", threads},
+        {"startedOnce", startedOnce}, {"identities", identities}, {"replacedLibrary", replacedLibrary},
+        {"failedStarts", failedStarts}, {"cachedWhileStarting", cachedWhileStarting},
+        {"whyKilled", whyKilled}, {"identifyLength", identifyLength}, {"compilerLimits", compilerLimits}, {"outOfMemory", outOfMemory},
+        {"refusedEarly", refusedEarly}, {"hostileEnds", hostileEnds}, {"hostileReach", hostileReach},
+        {"hostileNeighbours", hostileNeighbours}, {"recovery", recovery}, {"idleEnd", idleEnd},
+        {"daemonKilled", daemonKilled}, {"inheritance", inheritance}, {"threads", threads},
         {"damagedEntries", damagedEntries}, {"keysFollowInputs", keysFollowInputs}, {"defaultCap", defaultCap},
         {"temporaries", temporaries},
     };

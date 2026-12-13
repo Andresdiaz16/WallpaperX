@@ -131,7 +131,7 @@ struct WallpaperManager::SceneOwnBuild {
 };
 
 struct WallpaperManager::SceneState {
-    // Made at the first scene and kept: making it runs the compiler once to identify it.
+    // Made at the first scene and kept. Its process is not: that ends after a short time without work.
     std::optional<we::ShaderCompiler> compiler;
     // By a number of their own, as video sessions are.
     std::map<uint64_t, SceneSession> sessions;

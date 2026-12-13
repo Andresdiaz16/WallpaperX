@@ -6,6 +6,7 @@
 // untrusted: its table is checked against the file's real size before anything is kept, and entries
 // are read from the file on demand, never the whole package at once.
 
+#include "package_name.h"
 #include "unique_fd.h"
 
 #include <cstddef>
@@ -21,7 +22,6 @@ namespace wallpaperx::we {
 
 // Far above any real package (the bases are in PLAN.md); a package past one of them is refused.
 inline constexpr std::uint32_t kMaxPackageEntries = 65536;
-inline constexpr std::uint32_t kMaxPackageNameBytes = 4096;
 inline constexpr std::size_t kMaxPackageTableBytes = 1u << 20;
 
 class Package {

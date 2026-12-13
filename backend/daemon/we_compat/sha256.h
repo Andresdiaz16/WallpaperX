@@ -33,5 +33,7 @@ private:
 Sha256Digest sha256(std::string_view bytes);
 // Lower-case hexadecimal, 64 characters.
 std::string hex(const Sha256Digest& digest);
+// Its bytes, valid as long as `digest`.
+inline std::string_view view(const Sha256Digest& digest) { return {reinterpret_cast<const char*>(digest.data()), digest.size()}; }
 
 } // namespace wallpaperx::we

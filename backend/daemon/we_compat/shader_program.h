@@ -7,8 +7,9 @@
 // both between the daemon, the compiler process and the cache. The binding layout every program
 // shares is in shader_layout.h.
 
+#include "package_name.h"
 #include "shader_layout.h"
-#include "texture.h"
+#include "texture_format.h"
 
 #include <array>
 #include <cstddef>

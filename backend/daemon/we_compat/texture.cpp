@@ -158,8 +158,6 @@ std::optional<unsigned> versionTag(ByteCursor& in, std::string_view tag)
 }
 
 struct Raw {
-    // As the file numbers it.
-    std::uint32_t number;
     TextureFormat format;
     // Per block of 4x4 pixels for a block format, else per pixel.
     std::uint32_t bytes;
@@ -167,8 +165,8 @@ struct Raw {
 };
 
 constexpr Raw kRawFormats[] = {
-    {0, TextureFormat::Rgba8, 4, false}, {4, TextureFormat::Bc3, 16, true}, {6, TextureFormat::Bc2, 16, true},
-    {7, TextureFormat::Bc1, 8, true},    {8, TextureFormat::Rg8, 2, false}, {9, TextureFormat::R8, 1, false},
+    {TextureFormat::Rgba8, 4, false}, {TextureFormat::Bc3, 16, true}, {TextureFormat::Bc2, 16, true},
+    {TextureFormat::Bc1, 8, true},    {TextureFormat::Rg8, 2, false}, {TextureFormat::R8, 1, false},
 };
 
 // The enumerators are numbered from 0, so the first value no case takes is past the last. A new one
@@ -190,12 +188,12 @@ constexpr bool everyFormatHasRow()
         return true;
     }
 }
-static_assert(everyFormatHasRow(), "every TextureFormat has its file number in kRawFormats");
+static_assert(everyFormatHasRow(), "every TextureFormat has its row in kRawFormats");
 
 std::optional<Raw> rawFormat(std::uint32_t number)
 {
     for (const Raw& raw : kRawFormats) {
-        if (raw.number == number) return raw;
+        if (textureFormatNumber(raw.format) == number) return raw;
     }
     return std::nullopt;
 }
@@ -290,8 +288,6 @@ std::expected<TextureFrames, std::string> readFrames(ByteCursor& in, const Textu
 }
 
 } // namespace
-
-std::uint32_t textureFormatNumber(TextureFormat format) { return rowOf(format).number; }
 
 bool isBlockFormat(TextureFormat format) { return rowOf(format).blocks; }
 
