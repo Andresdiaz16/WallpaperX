@@ -228,6 +228,8 @@ public:
     // The same of `other_app_audio`.
     bool reportsOtherAudio = true;
     QJsonValue otherAudio = QStringLiteral("keep_running");
+    // What GetPlasmaPlugin answers.
+    QString plasmaPlugin = QStringLiteral("none");
     // Monitor id -> the processor_decoding state GetStatus reports for its video ("parts" with a reason, any
     // other state with none). The file it names is the monitor's `screens` entry's.
     QMap<int, QString> processorDecoding;
@@ -423,6 +425,8 @@ protected:
         }
         if (m.member() == u"GetStatus") {
             m_bus.send(m.createReply(status()));
+        } else if (m.member() == u"GetPlasmaPlugin") {
+            m_bus.send(m.createReply(plasmaPlugin));
         } else if (m.member() == u"SetOutputRefreshRate" && !outputs.contains(m.arguments().value(0).toString())) {
             // As the daemon refuses a name no monitor answers to; checked when the reply is built.
             m_bus.send(m.createErrorReply(QStringLiteral("io.wallpaperx.Daemon.Error.UnknownOutput"),

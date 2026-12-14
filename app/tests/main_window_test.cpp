@@ -12,6 +12,7 @@
 #include "fake_wallpaperx.h"
 #include "importer.h"
 #include "plasma_controller.h"
+#include "plasma_update.h"
 #include "kscreen_client.h"
 #include "kscreen_config.h"
 #include "kscreen_fixtures.h"
@@ -43,7 +44,7 @@ using wallpaperx::testing::notVerified;
 
 namespace {
 
-constexpr const char* kGoals = "S15.54, S15.55, S15.82, S15.243, S15.245, S15.248-S15.250, S15.913, P4.382-P4.384, P4.400";
+constexpr const char* kGoals = "S15.54, S15.55, S15.82, S15.243, S15.245, S15.248-S15.250, S15.913, P4.382-P4.384, P4.400, P4.419, P4.420";
 constexpr int kWaitMs = 5000;
 
 // Qt answers a platform plugin it cannot load with qFatal, which aborts before this file can
@@ -1305,6 +1306,50 @@ void otherAppChoice(Window& w, QQuickItem* root, Services& s, const OtherAppSett
     fake.refuse.clear();
 }
 
+// P4.419, P4.420: the line that asks to restart Plasma. No systemd is on this bus, so a restart fails at once.
+void plasmaNotice(Window& w, QQuickItem* root, FakeDaemon& fake, PlasmaUpdate& update) {
+    const QString ask = QStringLiteral("Restart Plasma to finish the update. The panels and the desktop disappear for a few seconds, then come back.");
+    const auto shown = [&] {
+        static_cast<void>(settle(w.window));
+        return QStringLiteral("%1%2").arg(labelStarting(root, ask) != nullptr ? u"message " : u"")
+            .arg(buttonNamed(root, QStringLiteral("Restart Plasma")) != nullptr ? u"button" : u"");
+    };
+    const auto after = [&](const char* answer, PlasmaUpdate::State state) {
+        fake.plasmaPlugin = QString::fromLatin1(answer);
+        update.check();
+        return waitFor([&] { return update.state() == state; }, kWaitMs) ? shown() : QStringLiteral("(state never came)");
+    };
+    // GOAL: P4.419 -- the window shows the message and the button while the plugin loaded is outdated, and neither
+    //       before nor once it is current.
+    // CONTROL: control_batch.sh 2026-12-14, reverted: the line's `visible` dropped (app/qml/Main.qml) -> "P4.419: the window
+    //       shows [message button], ...".
+    const QString before = shown();
+    const QString outdated = after("outdated", PlasmaUpdate::State::OutOfDate);
+    const QString current = after("current", PlasmaUpdate::State::UpToDate);
+    expect(before.isEmpty() && outdated == u"message button" && current.isEmpty(),
+           QStringLiteral("P4.419: the window shows [%1], outdated [%2], current [%3]").arg(before, outdated, current));
+
+    // GOAL: P4.419, P4.420 -- a click on the button starts the restart, and one that fails shows why, the command to run by
+    //       hand and "Try again".
+    // CONTROL: control_batch.sh 2026-12-14, reverted: the button's onClicked dropped (app/qml/Main.qml) -> "P4.420: the click
+    //       led to a failure 0, ...".
+    static_cast<void>(after("outdated", PlasmaUpdate::State::OutOfDate));
+    QQuickItem* const button = buttonNamed(root, QStringLiteral("Restart Plasma"));
+    if (button != nullptr) QMetaObject::invokeMethod(button, "clicked");
+    const bool failed = waitFor([&] { return update.state() == PlasmaUpdate::State::Failed; }, kWaitMs);
+    static_cast<void>(settle(w.window));
+    const bool why = !update.message().isEmpty() && labelStarting(root, update.message()) != nullptr;
+    const bool again = buttonNamed(root, QStringLiteral("Try again")) != nullptr;
+    QString command;
+    for (QQuickItem* field : allInheriting(root, "QQuickTextField")) {
+        if (field->isVisible() && field->property("readOnly").toBool()) command = field->property("text").toString();
+    }
+    expect(failed && why && again && command == u"systemctl --user restart plasma-plasmashell.service",
+           QStringLiteral("P4.420: the click led to a failure %1, its reason shown %2, \"Try again\" %3, the command \"%4\"")
+               .arg(failed).arg(why).arg(again).arg(command));
+    static_cast<void>(after("current", PlasmaUpdate::State::UpToDate));
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -1353,6 +1398,7 @@ int main(int argc, char* argv[]) {
     auto plasma = std::make_unique<PlasmaController>(QDBusConnection::sessionBus(), shellFake->service(), 2000);
     auto applier = std::make_unique<ApplyController>(*client, *library, *daemon, *plasma,
                                                      scratch.path() + QStringLiteral("/screen-settings.json"));
+    auto plasmaUpdate = std::make_unique<PlasmaUpdate>(QDBusConnection::sessionBus(), *daemon);
     daemon->refresh();
 
     QQmlEngine engine;
@@ -1362,7 +1408,8 @@ int main(int argc, char* argv[]) {
                             {QStringLiteral("library"), QVariant::fromValue(library.get())},
                             {QStringLiteral("importer"), QVariant::fromValue(importer.get())},
                             {QStringLiteral("daemon"), QVariant::fromValue(daemon.get())},
-                            {QStringLiteral("applier"), QVariant::fromValue(applier.get())}};
+                            {QStringLiteral("applier"), QVariant::fromValue(applier.get())},
+                            {QStringLiteral("plasmaUpdate"), QVariant::fromValue(plasmaUpdate.get())}};
     std::unique_ptr<QObject> root(component.createWithInitialProperties(given));
     auto* window = qobject_cast<QQuickWindow*>(root.get());
     if (window == nullptr) {
@@ -1376,6 +1423,7 @@ int main(int argc, char* argv[]) {
         Window w{*window, *client, *fake};
         Services services{*daemonFake, *daemon, *applier};
         frameRatesFromStart(w, window->contentItem(), services);
+        plasmaNotice(w, window->contentItem(), *daemonFake, *plasmaUpdate);
         pickerHeight(w);
         selectedLabel(w, window->contentItem());
         importerWired(w, window->contentItem(), *library, *importer);

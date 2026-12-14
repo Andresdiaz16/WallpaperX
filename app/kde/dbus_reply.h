@@ -34,6 +34,13 @@ inline bool isNoAnswer(const QDBusError& error)
            || error.type() == QDBusError::TimedOut;
 }
 
+// Whether systemd sends this connection its job signals, by its reply to Subscribe. It counts one
+// subscription per connection, which every part of the app shares, and refuses a second.
+inline bool isSubscribed(const QDBusMessage& reply)
+{
+    return reply.type() == QDBusMessage::ReplyMessage || reply.errorName() == u"org.freedesktop.systemd1.AlreadySubscribed";
+}
+
 // Calls `onReply(const QDBusMessage&)` with the reply or error to `pending`, only while `context`
 // lives. The watcher is the context's child, so a context destroyed first takes the call's
 // tracking with it and nothing is left to answer it. `context` must not be null.

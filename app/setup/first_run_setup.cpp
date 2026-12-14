@@ -2,7 +2,9 @@
 
 #include "first_run_setup.h"
 
+#include "kde/dbus_reply.h"
 #include "library/wpx_package.h"
+#include "plasma_activation.h"
 
 #include <QCoreApplication>
 #include <QDBusConnectionInterface>
@@ -43,7 +45,6 @@ constexpr const char* kManagerPath = "/org/freedesktop/systemd1";
 constexpr const char* kManager = "org.freedesktop.systemd1.Manager";
 constexpr const char* kUnitInterface = "org.freedesktop.systemd1.Unit";
 constexpr const char* kServiceInterface = "org.freedesktop.systemd1.Service";
-constexpr const char* kPackageId = "com.wallpaperx.wallpaper";
 constexpr const char* kDaemonExecutable = "bin/wallpaperx-daemon";
 // Started by the daemon from beside itself for every scene's shaders; without it every scene fails.
 constexpr const char* kShaderCompilerExecutable = "bin/wallpaperx-shader-compiler";
@@ -75,12 +76,12 @@ Layout layoutOf(const SetupPaths& paths) {
     const fs::path dataHome = fsPath(paths.dataHome);
     const fs::path runtime = library / "runtime";
     return {fsPath(paths.bundle) / "daemon",
-            fsPath(paths.bundle) / "plasma" / "wallpapers" / kPackageId,
+            fsPath(paths.bundle) / "plasma" / "wallpapers" / kWallpaperPluginId,
             fsPath(wallpapersDirectory(paths.library)),
             runtime,
             runtime / "stamp",
             dataHome / "systemd" / "user" / FirstRunSetup::kUnitName,
-            dataHome / "plasma" / "wallpapers" / kPackageId};
+            dataHome / "plasma" / "wallpapers" / kWallpaperPluginId};
 }
 
 bool isExecutableFile(const fs::path& path) {
@@ -259,6 +260,30 @@ std::expected<void, QString> removeOldCopies(const Layout& layout, const QString
     return {};
 }
 
+// Whether `installed` is a folder, not a link to one, holding exactly what `bundled` does.
+bool isSameTree(const fs::path& bundled, const fs::path& installed) {
+    std::error_code ec;
+    if (!fs::is_directory(fs::symlink_status(installed, ec))) return false;
+    std::size_t entries = 0;
+    fs::recursive_directory_iterator it(bundled, ec);
+    for (; !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        ++entries;
+        const fs::path other = installed / it->path().lexically_relative(bundled);
+        std::error_code unread;
+        const fs::file_status status = it->symlink_status(unread);
+        if (unread || fs::symlink_status(other, unread).type() != status.type()) return false;
+        if (fs::is_directory(status)) continue;
+        if (!fs::is_regular_file(status)) return false;
+        QFile ours(shown(it->path()));
+        QFile theirs(shown(other));
+        if (!ours.open(QIODevice::ReadOnly) || !theirs.open(QIODevice::ReadOnly) || ours.readAll() != theirs.readAll()) return false;
+    }
+    if (ec) return false;
+    fs::recursive_directory_iterator there(installed, ec);
+    for (; !ec && there != fs::recursive_directory_iterator(); there.increment(ec)) --entries;
+    return !ec && entries == 0;
+}
+
 // Written beside the installed package and swapped in by rename: plasmashell keeps the old module
 // mapped, and a file rewritten in place under it can crash it.
 std::expected<void, QString> installPackage(const Layout& layout) {
@@ -268,6 +293,8 @@ std::expected<void, QString> installPackage(const Layout& layout) {
     if (ec) return std::unexpected(QStringLiteral("Could not create %1: %2").arg(shown(parent), why(ec)));
     const fs::path incoming = parent / ("." + layout.package.filename().string() + ".new");
     fs::remove_all(incoming, ec);
+    // Nothing to write, so a folder that cannot be written is no failure.
+    if (isSameTree(layout.bundlePackage, layout.package)) return {};
     fs::copy(layout.bundlePackage, incoming, fs::copy_options::recursive | fs::copy_options::copy_symlinks, ec);
     if (ec) {
         std::error_code cleanup;
@@ -732,7 +759,11 @@ void FirstRunSetup::restartDaemon() {
     // error, which is no reason to stop.
     callManager(QStringLiteral("ResetFailedUnit"), {unit}, {}, [this, unit](const QDBusMessage&) {
         // Job signals are sent only while some client has subscribed.
-        callManager(QStringLiteral("Subscribe"), {}, QStringLiteral("systemd would not report on its jobs"), [this, unit](const QDBusMessage&) {
+        callManager(QStringLiteral("Subscribe"), {}, {}, [this, unit](const QDBusMessage& subscribed) {
+            if (!isSubscribed(subscribed)) {
+                finish(State::Failed, QStringLiteral("systemd would not report on its jobs: %1").arg(subscribed.errorMessage()));
+                return;
+            }
             m_daemonDeadline->start();
             // Counted as asked from here: an error answer, a timeout among them, may still have queued the job.
             if (m_rollback) m_rollback->restarted = true;

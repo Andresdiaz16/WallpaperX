@@ -130,6 +130,7 @@ add_library(wallpaperx-daemon-lib STATIC
     daemon/kept_rows.cpp
     daemon/http_server.cpp
     daemon/log_pump.cpp
+    daemon/plasma_plugin.cpp
     daemon/processor_check.cpp
     daemon/record_file.cpp
     daemon/pass_breaks.cpp
@@ -2227,6 +2228,13 @@ if(WALLPAPERX_DBUS_RUN_SESSION)
             LABELS "lavapipe")
     endif()
 
+    # P4.417, P4.418: which plugin plasmashell has loaded, this test being plasmashell.
+    add_executable(wallpaperx-plasma-plugin-test tests/plasma_plugin_test.cpp)
+    target_link_libraries(wallpaperx-plasma-plugin-test PRIVATE wallpaperx-daemon-lib systemd)
+    set_target_properties(wallpaperx-plasma-plugin-test PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+    wallpaperx_add_test(NAME plasma_plugin COMMAND $<TARGET_FILE:wallpaperx-plasma-plugin-test>)
+    set_tests_properties(plasma_plugin PROPERTIES LABELS "novulkan" SKIP_RETURN_CODE 77 TIMEOUT 120)
+
     # What the wallpapers do while another application is fullscreen.
     add_executable(wallpaperx-other-app-fullscreen-test tests/other_app_fullscreen_test.cpp)
     target_link_libraries(wallpaperx-other-app-fullscreen-test PRIVATE wallpaperx-daemon-lib ${CMAKE_DL_LIBS})
@@ -2276,7 +2284,8 @@ if(WALLPAPERX_DBUS_RUN_SESSION)
     # rateCap RUN_SERIAL on the graphics card: at -j8 it once heard a capped file's sound moved
     # mid-pass (1 of 3 seeks), and passed four times alone. cleanCredit likewise: its slowed run
     # needs 1500 ms of drawing, and drew 1221 ms at -j24 against 2665 ms alone.
-    set(_wx_audio_serial rateCap rateCap60 cleanCredit)
+    # dropSlice likewise: beside other daemons playing video it failed 1 run in 100, alone never in 118.
+    set(_wx_audio_serial rateCap rateCap60 cleanCredit dropSlice)
     wallpaperx_add_phase_tests(BASE audio_playback TARGET wallpaperx-audio-playback-test
         SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/tests/audio_playback_test.cpp
         ENVIRONMENT "WALLPAPERX_FORCE_TIER="
@@ -3173,6 +3182,22 @@ if(WALLPAPERX_BUILD_KDE_PLUGIN)
     # as "not found" even with the module on its import path, which left the file that draws the
     # wallpaper unlintable and the lint suite's own completeness check red.
     if(WALLPAPERX_HAVE_FRAME_IMPORT)
+        file(GLOB_RECURSE _wx_package_sources CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/kde/kpackage/*)
+        # Built into the module: kde/package_id.cpp says why. The script ignores PACKAGE_FILES: a file added or
+        # deleted changes the command, and so runs it, where no time stamp says that it must.
+        set(_wx_package_id ${CMAKE_CURRENT_BINARY_DIR}/generated/package_id.h)
+        add_custom_command(OUTPUT ${_wx_package_id}
+            COMMAND ${CMAKE_COMMAND}
+                -DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/kde/kpackage
+                -DHEADER=${_wx_package_id}
+                "-DPACKAGE_FILES=${_wx_package_sources}"
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/packaging/write_package_id.cmake
+            DEPENDS ${_wx_package_sources}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/packaging/write_package_id.cmake
+                    ${CMAKE_CURRENT_SOURCE_DIR}/packaging/content_id.cmake
+            VERBATIM)
+        set_source_files_properties(${_wx_package_id} PROPERTIES SKIP_AUTOGEN ON)
+
         qt_add_qml_module(wallpaperxplugin
             URI ${WALLPAPERX_PLUGIN_MODULE}
             VERSION 1.0
@@ -3182,11 +3207,15 @@ if(WALLPAPERX_BUILD_KDE_PLUGIN)
             # WallpaperXRenderer never gets registered and nothing instantiates.
             NO_PLUGIN_OPTIONAL
             SOURCES kde/wallpaperx_item.cpp kde/wallpaperx_item.h kde/config_read.cpp kde/config_read.h
-                    kde/buffer_claims.h
+                    kde/buffer_claims.h kde/package_id.cpp ${_wx_package_id}
             OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/qml/${WALLPAPERX_PLUGIN_MODULE})
-        target_include_directories(wallpaperxplugin PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../shared)
+        target_include_directories(wallpaperxplugin PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/../shared ${CMAKE_CURRENT_BINARY_DIR}/generated)
         target_link_libraries(wallpaperxplugin PRIVATE
             wallpaperx-frame-import wallpaperx-log-escape Qt6::Core Qt6::DBus Qt6::Network Qt6::Quick Qt6::Qml)
+
+        # What the daemon tells one build of the plugin from another by; not every compiler asks for one.
+        target_link_options(wallpaperxplugin PRIVATE -Wl,--build-id=sha1)
 
         # The QML engine looks for lib<plugin>.so, and this target builds as
         # wallpaperxplugin.so without it -- so the module resolves, the type information is read,
@@ -3203,7 +3232,6 @@ if(WALLPAPERX_BUILD_KDE_PLUGIN)
 
         # The package as the app's first-run setup installs it, module inside: the bundle's half
         # beside the daemon's, and what the tests that load the package's QML load.
-        file(GLOB_RECURSE _wx_package_sources CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/kde/kpackage/*)
         add_custom_command(OUTPUT ${WALLPAPERX_BUNDLE_DIR}/package.stamp
             COMMAND ${CMAKE_COMMAND}
                 -DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/kde/kpackage
@@ -3223,6 +3251,13 @@ if(WALLPAPERX_BUILD_KDE_PLUGIN)
             COMMAND ${CMAKE_COMMAND} -DPACKAGE_DIR=${WALLPAPERX_PACKAGE_BUILD_DIR} -DMODULE_NAME=${WALLPAPERX_PLUGIN_MODULE}
                     -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/package_runpath_test.cmake)
         set_tests_properties(package_no_runpath PROPERTIES LABELS "novulkan" TIMEOUT 60 SKIP_REGULAR_EXPRESSION "NOT VERIFIED:")
+        # P4.423: the plugin carries a hash of its package's files.
+        wallpaperx_add_test(NAME package_id
+            COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/kde/kpackage
+                    -DSCRIPT=${CMAKE_CURRENT_SOURCE_DIR}/packaging/write_package_id.cmake
+                    -DPLUGIN=$<TARGET_FILE:wallpaperxplugin> -DSCRATCH=${CMAKE_CURRENT_BINARY_DIR}
+                    -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/package_id_test.cmake)
+        set_tests_properties(package_id PROPERTIES LABELS "novulkan" TIMEOUT 60 SKIP_REGULAR_EXPRESSION "NOT VERIFIED:")
     else()
         message(WARNING
             "The frame importer is not built, so the QML module that draws wallpapers is not "

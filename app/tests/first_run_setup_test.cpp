@@ -49,6 +49,7 @@
 #include <thread>
 
 #include <dlfcn.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace {
@@ -196,6 +197,8 @@ struct Behaviour {
     QString fragmentPath; // reported instead of the unit file when set
     int registerDelayMs = 0;
     bool holdConfirmingMainPid = false;
+    // Answers Subscribe with this error name.
+    QString subscribeError;
     // Answers a RestartUnit after the first (the rollback's) this much later.
     int delayRollbackRestartMs = 0;
 };
@@ -248,6 +251,8 @@ public:
     std::function<void()> onReload;
     // Set when the delayed rollback RestartUnit is answered.
     bool rollbackAnswered = false;
+    // Subscribe calls refused because their client had subscribed before.
+    int subscribedAgain = 0;
 
 public slots:
     bool EnableUnitFiles(const QStringList& files, bool runtime, bool force) {
@@ -277,7 +282,18 @@ public slots:
         calls << QStringLiteral("ResetFailedUnit %1").arg(name);
         if (behaviour.resetFailedErrors) sendErrorReply(QDBusError::Failed, QStringLiteral("Unit wallpaperx-daemon.service is not loaded."));
     }
-    void Subscribe() { calls << QStringLiteral("Subscribe"); }
+    // As systemd: one subscription a client, and a second is an error.
+    void Subscribe() {
+        calls << QStringLiteral("Subscribe");
+        if (!behaviour.subscribeError.isEmpty()) {
+            sendErrorReply(behaviour.subscribeError, QStringLiteral("stand-in refuses the subscription"));
+        } else if (m_subscribers.contains(message().service())) {
+            ++subscribedAgain;
+            sendErrorReply(QStringLiteral("org.freedesktop.systemd1.AlreadySubscribed"), QStringLiteral("Client is already subscribed."));
+        } else {
+            m_subscribers << message().service();
+        }
+    }
     // Not recorded: answered after every call sent before it on the same connection (see drained()).
     void Barrier() {}
     QDBusObjectPath RestartUnit(const QString& name, const QString& mode) {
@@ -362,6 +378,7 @@ private:
     QString m_runtime;
     QList<QProcess*> m_processes;
     uint m_jobs = 0;
+    QStringList m_subscribers;
 };
 
 bool writeFile(const QString& path, const QByteArray& bytes) {
@@ -1667,6 +1684,113 @@ void packageSwap() {
     }
 }
 
+// P4.421
+void alreadySubscribed() {
+    {
+        const auto install = freshInstall(QStringLiteral("already-subscribed"));
+        if (!install) return;
+        StandInSystemd systemd(install->unitFile(), install->runtime(), {.restartErrors = true});
+        if (!systemd.own()) {
+            notVerified(kGoals, "the stand-in could not own org.freedesktop.systemd1 on this bus");
+            return;
+        }
+        FirstRunSetup setup(QDBusConnection::sessionBus(), install->paths, asSource(QString::fromLatin1(kVersion)), plasmaWayland());
+        const bool failed = runToEnd(setup) && setup.state() == FirstRunSetup::State::Failed;
+        systemd.behaviour.restartErrors = false;
+        const bool ended = runToEnd(setup);
+        // GOAL: P4.421 -- "Try again" after a run that failed past its subscription works, though systemd has this
+        //       connection subscribed already and says so with an error.
+        // CONTROL: control_batch.sh 2026-12-14, reverted: isSubscribed() without AlreadySubscribed (app/kde/dbus_reply.h) ->
+        //       "P4.421: after a failed run (1) ...: state ..., said "systemd would not report on its jobs: ..."".
+        // COVERAGE-ASSERT: the stand-in must have refused a second Subscribe.
+        expect(failed && ended && setup.state() == FirstRunSetup::State::Done && systemd.subscribedAgain > 0,
+               QStringLiteral("P4.421: after a failed run (%1) and %2 refused second subscriptions, setup: %3")
+                   .arg(failed).arg(systemd.subscribedAgain).arg(describe(setup)));
+    }
+    const auto install = freshInstall(QStringLiteral("not-subscribed"));
+    if (!install) return;
+    StandInSystemd systemd(install->unitFile(), install->runtime(), {.subscribeError = QStringLiteral("org.freedesktop.DBus.Error.AccessDenied")});
+    if (!systemd.own()) {
+        notVerified(kGoals, "the stand-in could not own org.freedesktop.systemd1 on this bus");
+        return;
+    }
+    FirstRunSetup setup(QDBusConnection::sessionBus(), install->paths, asSource(QString::fromLatin1(kVersion)), plasmaWayland());
+    const bool ended = runToEnd(setup);
+    // GOAL: P4.421 -- any other error to Subscribe fails setup, which asks for no restart it could not follow.
+    // CONTROL: control_batch.sh 2026-12-14, reverted: restartDaemon() not looking at Subscribe's answer
+    //       (app/setup/first_run_setup.cpp) -> "P4.421: a refused subscription: ...; asked ...; RestartUnit ...".
+    expect(ended && setup.state() == FirstRunSetup::State::Failed && setup.message().startsWith(u"systemd would not report on its jobs") &&
+               drained() && countOf(systemd.calls, kRestartCall) == 0,
+           QStringLiteral("P4.421: a refused subscription: %1; asked %2").arg(describe(setup), systemd.calls.join(QStringLiteral("; "))));
+}
+
+// P4.422
+void identicalPackage() {
+    if (::geteuid() == 0) {
+        notVerified("P4.422", "this runs as root, which no folder refuses");
+        return;
+    }
+    // GOAL: P4.422 -- setup leaves an identical plugin package as it is, also under a folder it cannot write, and
+    //       replaces one with a changed, missing or extra file, or that is a link to an identical one.
+    // WHY-THIS-SHAPE: the folder's inode, since equal contents are what a needless replacement leaves too. Each
+    //       difference alone, the changed file at its old size, so no other of the comparison's tests sees it.
+    // CONTROL: control_batch.sh 2026-12-14, each alone, reverted (bytes restored, green again), app/setup/first_run_setup.cpp: installPackage()
+    //       without isSameTree() -> "identical, in a folder that cannot be written: ..."; isSameTree() without its contents
+    //       compared, passing over a missing file, not counting entries, or following a link -> "one file changed: the folder
+    //       was kept", and the same for missing, too many and the link.
+    // COVERAGE-ASSERT: the number of cases run is asserted.
+    const QString qmldir = QStringLiteral("/contents/ui/WallpaperXPlugin/qmldir");
+    const struct {
+        const char* what;
+        bool kept;
+        std::function<bool(const QString&)> arrange;
+    } cases[] = {
+        {"identical, in a folder that cannot be written", true,
+         [](const QString& package) { return ::chmod(QFile::encodeName(QFileInfo(package).path()).constData(), 0500) == 0; }},
+        {"one file changed", false, [&](const QString& package) { return writeFile(package + qmldir, "module WallpaperXPlugiM\n"); }},
+        {"one file missing", false, [&](const QString& package) { return QFile::remove(package + qmldir); }},
+        {"one file too many", false, [](const QString& package) { return writeFile(package + QStringLiteral("/contents/extra"), "x"); }},
+        {"a link to an identical folder", false,
+         [](const QString& package) {
+             const QString elsewhere = package + QStringLiteral(".elsewhere");
+             return QFile::rename(package, elsewhere) && QFile::link(elsewhere, package);
+         }},
+    };
+    const auto inodeOf = [](const QString& path) {
+        struct stat at {};
+        return ::lstat(QFile::encodeName(path).constData(), &at) == 0 ? quint64(at.st_ino) : 0;
+    };
+    int run = 0;
+    for (const auto& c : cases) {
+        const auto install = freshInstall(QStringLiteral("identical-%1").arg(run));
+        std::error_code ec;
+        if (install) {
+            fs::create_directories(native(install->package()).parent_path(), ec);
+            fs::copy(native(install->bundlePackage()), native(install->package()), fs::copy_options::recursive, ec);
+        }
+        if (!install || ec || !c.arrange(install->package())) {
+            fault("P4.422", QStringLiteral("could not lay out the package: %1").arg(QLatin1String(c.what)));
+            return;
+        }
+        StandInSystemd systemd(install->unitFile(), install->runtime());
+        if (!systemd.own()) {
+            notVerified("P4.422", "the stand-in could not own org.freedesktop.systemd1 on this bus");
+            return;
+        }
+        const quint64 before = inodeOf(install->package());
+        FirstRunSetup setup(QDBusConnection::sessionBus(), install->paths, asSource(QString::fromLatin1(kVersion)), plasmaWayland());
+        const bool ended = runToEnd(setup);
+        const quint64 after = inodeOf(install->package());
+        ::chmod(QFile::encodeName(QFileInfo(install->package()).path()).constData(), 0700);
+        expect(ended && setup.state() == FirstRunSetup::State::Done && before != 0 && (before == after) == c.kept &&
+                   !QFileInfo(install->package()).isSymLink() && relativeSnapshot(install->package()) == relativeSnapshot(install->bundlePackage()) &&
+                   readAll(install->stamp()) == QString::fromLatin1(kVersion) + u'\n',
+               QStringLiteral("P4.422: %1: the folder was %2; %3").arg(QLatin1String(c.what), before == after ? QStringLiteral("kept") : QStringLiteral("replaced"), describe(setup)));
+        ++run;
+    }
+    expect(run == 5, QStringLiteral("P4.422: %1 of 5 packages were graded").arg(run));
+}
+
 // S16.10: the unit's escaping.
 void unitEscaping() {
     {
@@ -2292,6 +2416,8 @@ int main(int argc, char* argv[]) {
     runPhase("release_plain_folder", [&] { releaseFromPlainFolder(); });
     runPhase("late_answer", [&] { lateAnswer(); });
     runPhase("package_swap", [&] { packageSwap(); });
+    runPhase("already_subscribed", [&] { alreadySubscribed(); });
+    runPhase("identical_package", [&] { identicalPackage(); });
     runPhase("unit_escaping", [&] { unitEscaping(); });
     runPhase("interrupted_rollback", [&] { interruptedRollback(); });
     runPhase("previous_copy_cases", [&] { previousCopyCases(); });

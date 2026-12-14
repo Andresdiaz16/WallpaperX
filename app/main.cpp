@@ -7,6 +7,7 @@
 #include "kde/kscreen_client.h"
 #include "kde/kscreen_source.h"
 #include "kde/plasma_controller.h"
+#include "kde/plasma_update.h"
 #include "library/importer.h"
 #include "library/library_manager.h"
 #include "library/preview_image_provider.h"
@@ -191,12 +192,18 @@ int main(int argc, char* argv[])
     wallpaperx::PlasmaController plasma(QDBusConnection::sessionBus());
     wallpaperx::ApplyController applier(kscreen, library, daemon, plasma, wallpaperx::defaultRememberedSettingsFile());
     wallpaperx::RefreshRateReporter refreshRates(kscreen, daemon);
+    wallpaperx::PlasmaUpdate plasmaUpdate(QDBusConnection::sessionBus(), daemon);
 
     const wallpaperx::SetupPaths setupPaths = wallpaperx::SetupPaths::forThisApp();
     constexpr auto buildKind = WALLPAPERX_RELEASE_BUILD ? wallpaperx::BuildKind::Release : wallpaperx::BuildKind::Source;
     wallpaperx::FirstRunSetup setup(QDBusConnection::sessionBus(), setupPaths,
                                     wallpaperx::setupVersion(QStringLiteral(WALLPAPERX_APP_VERSION), buildKind, setupPaths.bundle),
                                     QProcessEnvironment::systemEnvironment());
+    QObject::connect(&setup, &wallpaperx::FirstRunSetup::finished, &plasmaUpdate, &wallpaperx::PlasmaUpdate::check);
+    // A package manager may have replaced the plugin meanwhile.
+    QObject::connect(&app, &QGuiApplication::applicationStateChanged, &plasmaUpdate, [&plasmaUpdate](Qt::ApplicationState state) {
+        if (state == Qt::ApplicationActive) plasmaUpdate.check();
+    });
 
     QQmlApplicationEngine engine;
     engine.addImageProvider(QString::fromLatin1(wallpaperx::kPreviewProviderId), new wallpaperx::PreviewImageProvider);
@@ -213,7 +220,8 @@ int main(int argc, char* argv[])
                                      {QStringLiteral("library"), QVariant::fromValue(&library)},
                                      {QStringLiteral("importer"), QVariant::fromValue(&importer)},
                                      {QStringLiteral("daemon"), QVariant::fromValue(&daemon)},
-                                     {QStringLiteral("applier"), QVariant::fromValue(&applier)}};
+                                     {QStringLiteral("applier"), QVariant::fromValue(&applier)},
+                                     {QStringLiteral("plasmaUpdate"), QVariant::fromValue(&plasmaUpdate)}};
     const auto setupProperties = [&setup](bool blocking) {
         return QVariantMap{{QStringLiteral("setup"), QVariant::fromValue(&setup)}, {QStringLiteral("blocking"), blocking}};
     };
@@ -279,6 +287,7 @@ int main(int argc, char* argv[])
     }
     kscreen.refresh();
     daemon.refresh();
+    plasmaUpdate.check();
     library.rescan();
     importer.rescan();
     return QGuiApplication::exec();

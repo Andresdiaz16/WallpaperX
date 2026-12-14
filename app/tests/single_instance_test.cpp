@@ -5,6 +5,7 @@
 // org.freedesktop.Application. Goals S15.83, S15.84, S15.93-S15.95 in GOALS.md.
 
 #include "fake_kscreen.h"
+#include "fake_wallpaperx.h"
 #include "single_instance.h"
 #include "wpx_fixtures.h"
 #include "wpx_package.h"
@@ -617,6 +618,32 @@ void quitSignals(const QString& root) {
     expect(graded == 3, QStringLiteral("S15.1206: %1 of 3 signals graded").arg(graded));
 }
 
+// P4.419: what app/main.cpp connects.
+void asksAboutPlasma(const QString& root) {
+    FakeDaemon daemon(QStringLiteral("io.wallpaperx.Daemon"), nullptr);
+    if (const QString why = daemon.start(); !why.isEmpty()) {
+        notVerified("P4.419 (the app's questions)", why.toStdString());
+        return;
+    }
+    // GOAL: P4.419 -- the app asks which plugin Plasma has loaded at its start, when setup has ended and when its window
+    //       becomes active.
+    // WHY-THIS-SHAPE: the real app, since app/main.cpp alone connects the three; each makes one question in a run whose
+    //       window becomes active once and whose setup ends (refused here: no Plasma session), so any of them missing
+    //       leaves one too few. Nothing can make the window of another process active a second time offscreen.
+    // CONTROL: control_batch.sh 2026-12-14, each alone, reverted (bytes restored, green again), app/main.cpp: check() at the start,
+    //       on FirstRunSetup::finished and on Qt::ApplicationActive, each dropped -> "the app asked 2 times, not 3".
+    const int expected = WALLPAPERX_APP_HAS_BUNDLE ? 3 : 2;
+    QProcess app;
+    startApp(app, root + QStringLiteral("/asks"), root, QStringLiteral("exec \"$0\""));
+    const auto asked = [&] { return int(daemon.named(QStringLiteral("GetPlasmaPlugin")).size()); };
+    const bool all = waitFor([&] { return asked() >= expected || app.state() == QProcess::NotRunning; }, 15000) && asked() >= expected;
+    const bool running = app.state() == QProcess::Running;
+    stop(app);
+    expect(all, QStringLiteral("P4.419: the app asked %1 times, not %2 (start, setup's end, window active); running %3, said: %4")
+                    .arg(asked()).arg(expected).arg(running).arg(QString::fromLocal8Bit(app.readAll()).trimmed().left(300)));
+    if (!WALLPAPERX_APP_HAS_BUNDLE) notVerified("P4.419 (after setup)", "this app was built without a bundle, so it runs no setup");
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -648,6 +675,7 @@ int main(int argc, char* argv[]) {
     runPhase("unansweredHandOver", [&] { unansweredHandOver(root); });
     runPhase("handOver", [&] { handOver(root); });
     runPhase("quitSignals", [&] { quitSignals(root); });
+    runPhase("asksAboutPlasma", [&] { asksAboutPlasma(root); });
 
     const bool failed = wallpaperx::testing::reportCheckFailures();
     const bool faulted = wallpaperx::testing::reportHarnessFaults("in this test file or its fixtures, not in the app");

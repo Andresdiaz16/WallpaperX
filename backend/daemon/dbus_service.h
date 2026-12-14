@@ -3,6 +3,7 @@
 #pragma once
 
 #include "daemon_bus.h"
+#include "plasma_plugin.h"
 #include "render_worker.h"
 #include "wallpaper_manager.h"
 
@@ -206,11 +207,18 @@ private:
 
     std::string getStatus();
 
+    // GetPlasmaPlugin: plasmaPluginName() of the process holding Plasma's shell name, "none" when nobody
+    // does. The event loop waits for neither the bus, which says which process that is, nor the disk.
+    using PlasmaPluginCall = sdbus::Result<std::string>;
+    void completeGetPlasmaPlugin(PlasmaPluginCall call);
+
     // ~DbusService stops the worker before any member is destroyed: the ordering cannot be
     // left to declaration order alone, and that destructor says why.
     WallpaperManager& m_manager;
-    std::unique_ptr<sdbus::IObject> m_object;
+    // Before m_busWatch, whose replies use it, and that before m_object, whose GetPlasmaPlugin uses it.
+    PlasmaPluginReader m_plasmaPlugin;
     std::unique_ptr<sdbus::IProxy> m_busWatch;
+    std::unique_ptr<sdbus::IObject> m_object;
     RenderWorker m_worker;
 
     // What restoreSaved() applied, until renderRestored() posts it. Main thread, before the loop.

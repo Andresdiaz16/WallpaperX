@@ -56,6 +56,8 @@ qt_add_executable(wallpaperx
     kde/kscreen_dbus_source.h
     kde/plasma_controller.cpp
     kde/plasma_controller.h
+    kde/plasma_update.cpp
+    kde/plasma_update.h
     daemon/daemon_client.cpp
     daemon/daemon_client.h
     daemon/apply_controller.cpp

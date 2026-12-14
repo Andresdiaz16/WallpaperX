@@ -6,12 +6,16 @@
 #include "log_escape.h"
 #include "wallpaper_manager.h"
 
+#include "../../shared/plasma_activation.h"
+
 #include <nlohmann/json.hpp>
 
 #include <cstdio>
 #include <exception>
+#include <memory>
 #include <new>
 #include <optional>
+#include <system_error>
 #include <utility>
 
 namespace wallpaperx {
@@ -213,7 +217,7 @@ DbusService::~DbusService() {
     m_manager.onConfigWritten({});
     m_manager.onProcessorDecodingChanged({});
     m_manager.onPictureReportChanged({});
-    m_busWatch.reset();
+    m_busWatch->unregister();
     m_worker.stop();
 }
 
@@ -355,6 +359,9 @@ void DbusService::registerVTable() {
                 })
                 .withInputParamNames("output_name", "focus", "window_maximized"),
             sdbus::registerMethod("GetStatus").implementedAs([this]() { return getStatus(); }).withOutputParamNames("status"),
+            sdbus::registerMethod("GetPlasmaPlugin")
+                .implementedAs([this](PlasmaPluginCall&& call) { completeGetPlasmaPlugin(std::move(call)); })
+                .withOutputParamNames("loaded"),
             // frame_generation rides along with the monitor id. A bare FrameReady(monitor)
             // was unambiguous only while rendering was synchronous; now that several
             // requests for one monitor can be in flight, a consumer receiving the signal
@@ -382,6 +389,27 @@ void DbusService::registerVTable() {
             // may have changed -- its file's scan ended, or its first picture was drawn.
             sdbus::registerSignal("ProcessorDecodingChanged"))
         .forInterface(std::string(kInterface));
+}
+
+void DbusService::completeGetPlasmaPlugin(PlasmaPluginCall call) {
+    // Shared: the reply callback must be copyable, and a Result is not.
+    const auto answer = std::make_shared<PlasmaPluginCall>(std::move(call));
+    m_busWatch->callMethodAsync("GetConnectionUnixProcessID")
+        .onInterface("org.freedesktop.DBus")
+        .withArguments(std::string(kPlasmaShellService))
+        .uponReplyInvoke([this, answer](std::optional<sdbus::Error> error, uint32_t pid) {
+            const auto send = [answer](PlasmaPlugin plugin) { answer->returnResults(plasmaPluginName(plugin)); };
+            if (error) {
+                send(error->getName() == "org.freedesktop.DBus.Error.NameHasNoOwner" ? PlasmaPlugin::None : PlasmaPlugin::Unknown);
+                return;
+            }
+            try {
+                m_plasmaPlugin.read(static_cast<pid_t>(pid), send);
+            } catch (const std::system_error&) {
+                // No thread to be had.
+                send(PlasmaPlugin::Unknown);
+            }
+        });
 }
 
 void DbusService::restoreSaved() { m_restored = m_manager.restoreSaved(); }

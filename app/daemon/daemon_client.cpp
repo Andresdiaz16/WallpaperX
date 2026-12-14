@@ -621,6 +621,15 @@ void DaemonClient::setOutputRefreshRate(QObject* context, const QString& connect
     }, std::move(reread));
 }
 
+void DaemonClient::readPlasmaPlugin(QObject* context, std::function<void(std::expected<QString, QString>)> done)
+{
+    send(context, method("GetPlasmaPlugin"), m_timeouts.callMs,
+         [done = std::move(done)](std::expected<QDBusMessage, QString> reply) {
+             done(reply ? std::expected<QString, QString>(reply->arguments().value(0).toString())
+                        : std::unexpected(std::move(reply.error())));
+         });
+}
+
 void DaemonClient::sendSetting(QObject* context, const QDBusMessage& message, std::function<void()> record, Done done)
 {
     send(context, message, m_timeouts.callMs,

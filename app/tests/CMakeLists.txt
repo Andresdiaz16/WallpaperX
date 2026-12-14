@@ -32,6 +32,8 @@ set(WALLPAPERX_APP_APPLY_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/../daemon/remembered_settings.h
     ${CMAKE_CURRENT_SOURCE_DIR}/../kde/plasma_controller.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../kde/plasma_controller.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../kde/plasma_update.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../kde/plasma_update.h
 )
 
 # The library: reading .wpx archives and watching the folder. The preview provider is separate
@@ -276,11 +278,14 @@ if(WALLPAPERX_DBUS_RUN_SESSION)
     # S15.83, S15.84, S15.93-S15.95: the app this tree built, run as separate processes on the private bus -- a
     # second launch hands its files to the first over org.freedesktop.Application and exits.
     qt_add_executable(wallpaperx-single-instance-test single_instance_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../single_instance.cpp
-                      ${CMAKE_CURRENT_SOURCE_DIR}/../single_instance.h ${WALLPAPERX_APP_LIBRARY_SOURCES})
+                      ${CMAKE_CURRENT_SOURCE_DIR}/../single_instance.h ${CMAKE_CURRENT_SOURCE_DIR}/../daemon/daemon_client.cpp
+                      ${CMAKE_CURRENT_SOURCE_DIR}/../daemon/daemon_client.h ${CMAKE_CURRENT_SOURCE_DIR}/../kde/kscreen_config.cpp
+                      ${WALLPAPERX_APP_LIBRARY_SOURCES})
     wallpaperx_app_test_target(wallpaperx-single-instance-test)
     wallpaperx_app_library_test_target(wallpaperx-single-instance-test)
     target_include_directories(wallpaperx-single-instance-test PRIVATE ${WALLPAPERX_APP_TESTS_DIR}/..)
-    target_compile_definitions(wallpaperx-single-instance-test PRIVATE WALLPAPERX_APP_BINARY="$<TARGET_FILE:wallpaperx>")
+    target_compile_definitions(wallpaperx-single-instance-test PRIVATE WALLPAPERX_APP_BINARY="$<TARGET_FILE:wallpaperx>"
+        WALLPAPERX_APP_HAS_BUNDLE=$<BOOL:${WALLPAPERX_BACKEND_BUILD_DIR}>)
     add_dependencies(wallpaperx-single-instance-test wallpaperx)
     wallpaperx_add_test(NAME app_single_instance COMMAND wallpaperx-single-instance-test)
     set_tests_properties(app_single_instance PROPERTIES LABELS "novulkan" SKIP_RETURN_CODE 77 TIMEOUT 120)
@@ -301,6 +306,15 @@ if(WALLPAPERX_DBUS_RUN_SESSION)
     wallpaperx_add_test(NAME app_apply COMMAND wallpaperx-apply-test)
     set_tests_properties(app_apply PROPERTIES LABELS "novulkan" SKIP_RETURN_CODE 77 TIMEOUT 120
                          ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0")
+
+    # P4.419-P4.421: whether Plasma still runs the plugin of before an update, and its restart, against
+    # stand-ins for the daemon, plasmashell and systemd.
+    qt_add_executable(wallpaperx-plasma-update-test plasma_update_test.cpp
+                      ${WALLPAPERX_APP_KDE_SOURCES} ${WALLPAPERX_APP_APPLY_SOURCES} ${WALLPAPERX_APP_LIBRARY_SOURCES})
+    wallpaperx_app_test_target(wallpaperx-plasma-update-test)
+    wallpaperx_app_library_test_target(wallpaperx-plasma-update-test)
+    wallpaperx_add_test(NAME app_plasma_update COMMAND wallpaperx-plasma-update-test)
+    set_tests_properties(app_plasma_update PROPERTIES LABELS "novulkan" SKIP_RETURN_CODE 77 TIMEOUT 90)
 
     # S15.959-S15.964, S15.967: the monitor list read through libKF6Screen in this process, and the
     # run-time choice of source. Only where the app builds that source; AddressSanitizer for S15.964.

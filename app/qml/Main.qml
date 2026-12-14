@@ -13,6 +13,7 @@ ApplicationWindow {
     required property Importer importer
     required property DaemonClient daemon
     required property ApplyController applier
+    required property PlasmaUpdate plasmaUpdate
 
     width: 1280
     height: 800
@@ -29,6 +30,48 @@ ApplicationWindow {
         anchors.fill: parent
         anchors.margins: 16
         spacing: 8
+
+        RowLayout {
+            Layout.fillWidth: true
+            visible: window.plasmaUpdate.state !== PlasmaUpdate.UpToDate
+
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                textFormat: Text.PlainText
+                text: window.plasmaUpdate.state === PlasmaUpdate.Restarting ? qsTr("Restarting Plasma...")
+                    : window.plasmaUpdate.state === PlasmaUpdate.Failed ? window.plasmaUpdate.message
+                    : qsTr("Restart Plasma to finish the update. The panels and the desktop disappear for a few seconds, then come back.")
+            }
+            BusyIndicator {
+                Layout.preferredHeight: restartPlasma.implicitHeight
+                Layout.preferredWidth: restartPlasma.implicitHeight
+                visible: window.plasmaUpdate.state === PlasmaUpdate.Restarting
+                running: visible
+            }
+            Button {
+                id: restartPlasma
+
+                text: window.plasmaUpdate.state === PlasmaUpdate.Failed ? qsTr("Try again") : qsTr("Restart Plasma")
+                enabled: window.plasmaUpdate.state !== PlasmaUpdate.Restarting
+                onClicked: window.plasmaUpdate.restart()
+            }
+        }
+        RowLayout {
+            Layout.fillWidth: true
+            visible: window.plasmaUpdate.state === PlasmaUpdate.Failed
+
+            Label {
+                textFormat: Text.PlainText
+                text: qsTr("To restart it by hand, run this in a terminal:")
+            }
+            TextField {
+                Layout.fillWidth: true
+                readOnly: true
+                selectByMouse: true
+                text: window.plasmaUpdate.command
+            }
+        }
 
         RowLayout {
             Layout.fillWidth: true
