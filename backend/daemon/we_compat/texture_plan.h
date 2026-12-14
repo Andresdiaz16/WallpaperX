@@ -2,8 +2,8 @@
 
 #pragma once
 
-// How a scene's textures are held on the GPU, and the limit on what one scene holds: over it the largest
-// are halved, width and height, each once at most, until the scene fits. A halving drops the top stored
+// How a scene's textures are held on the GPU, and the limit on what one scene holds. To fit in it the largest
+// are halved, width and height, each once at most and no more than it takes. A halving drops the top stored
 // level while a lower one is stored, and halves the only level on the processor.
 
 #include "texture.h"

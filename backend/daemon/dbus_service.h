@@ -125,6 +125,19 @@ private:
     void setFrameRate(int32_t rate);
     void setMonitorFrameRate(int32_t monitorId, int32_t rate);
 
+    // The glow of Wallpaper Engine scenes on every screen, by PostProcessing name, and the frame rate and
+    // post-processing of a Preset in one. Saved, waited on and announced like SetMonitorPause; posts the screens
+    // the change shows on.
+    void setPostProcessing(const std::string& action);
+    void setPreset(const std::string& preset);
+    void setGlow(const char* method, const char* argument, const std::string& value,
+                 bool (WallpaperManager::*set)(const std::string&, std::vector<int>&));
+
+    // How large the pictures of scenes are held, by TextureResolution name. Answered from the render worker
+    // once every scene on screen is built with it, or with why it stays as it was; a change is announced.
+    using SettingCall = sdbus::Result<>;
+    void setTextureResolution(SettingCall call, const std::string& action);
+
     // How many times a second the screen named `outputName` refreshes, 0 for not known. Not saved;
     // wakes the worker when it changed.
     void setOutputRefreshRate(const std::string& outputName, double rate);

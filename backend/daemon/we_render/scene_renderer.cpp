@@ -21,6 +21,7 @@
 #include <cstring>
 #include <format>
 #include <functional>
+#include <limits>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -916,7 +917,8 @@ struct SceneRenderer::Framing {
     std::array<Device::SubmitTicket, kUniformSlots> slotUse{};
     AllocatedImage frameCopy;
     VkImageView frameCopyView = VK_NULL_HANDLE;
-    // With the frame copy when the scene has a glow: its pictures, as kGlowTargets sizes them.
+    // With the frame copy when the scene has a glow, drawn or not, so that switching it makes nothing where the
+    // copy stays for a layer: its pictures, as kGlowTargets sizes them.
     struct GlowPicture {
         AllocatedImage memory;
         CanvasImage image;
@@ -932,7 +934,7 @@ struct SceneRenderer::Framing {
 
 struct SceneRenderer::Glow {
     Resolved<bool> on;
-    // While `hdr` is on and the scene gives it, this threshold with its feather stands for the normal one.
+    // For Ultra, while `hdr` is on and the scene gives it, this threshold with its feather stands for the normal one.
     Resolved<bool> hdr;
     std::optional<Resolved<double>> hdrThreshold;
     Resolved<double> hdrFeather;
@@ -961,8 +963,9 @@ struct SceneRenderer::Retired {
 class SceneRenderer::Builder {
 public:
     Builder(SceneRenderer& r, const Scene& scene, const SceneFiles& files, const ShaderCompiler& compiler,
-            const std::optional<FirstTarget>& first, GiveWay& giveWay, const SceneMemory& memory)
-        : r(r), m_scene(scene), m_files(files), m_compiler(compiler), m_first(first), m_memory(memory), m_giveWay(giveWay)
+            const std::optional<FirstTarget>& first, GiveWay& giveWay, std::uint64_t memoryLimit, TextureResolution textures)
+        : r(r), m_scene(scene), m_files(files), m_compiler(compiler), m_first(first), m_memoryLimit(memoryLimit),
+          m_resolution(textures), m_giveWay(giveWay)
     {
         VkPhysicalDeviceProperties properties{};
         vkGetPhysicalDeviceProperties(r.m_device.physicalDevice(), &properties);
@@ -987,7 +990,7 @@ public:
         const BudgetPlan plan = budget();
         flatten();
         upload(plan);
-        r.m_canvasRoom = m_memory.limit - r.m_textureMemory.held;
+        r.m_canvasRoom = m_memoryLimit - std::min(r.m_textureMemory.held, m_textureRoom);
         createCanvases();
         m_giveWay.step();
         geometry();
@@ -2013,9 +2016,9 @@ private:
         return std::nullopt;
     }
 
-    // Fits the textures, the canvases and the text pictures into m_memory.limit together. The canvases, at
-    // four bytes a pixel each, and the text are counted first; the textures take what is left, the largest
-    // halved until they do. Refuses the scene where they cannot.
+    // Fits the textures, the canvases and the text pictures into m_memoryLimit together. The canvases, at
+    // four bytes a pixel each, and the text are counted first; the textures take what is left, halved as
+    // m_resolution says. Refuses the scene where they cannot, but for textures HighQuality lets past it.
     BudgetPlan budget()
     {
         // Every texture sampled, once each, in the order first sampled.
@@ -2037,11 +2040,28 @@ private:
         }
         m_budgetedCanvases = shared + kept;
         const std::uint64_t taken = m_budgetedCanvases + r.m_textReserve;
-        BudgetPlan plan = planBudget(textures, r.m_device.textureCompressionBC(), m_memory.limit - std::min(taken, m_memory.limit));
-        if (taken + plan.bytes > m_memory.limit) {
+        m_textureRoom = m_memoryLimit - std::min(taken, m_memoryLimit);
+        BudgetPlan plan;
+        for (const auto& row : kTextureResolutions) {
+            const std::uint64_t halvedTo = row.action == TextureResolution::HighQuality       ? std::numeric_limits<std::uint64_t>::max()
+                                           : row.action == TextureResolution::HighPerformance ? 0
+                                                                                              : m_textureRoom;
+            BudgetPlan under = planBudget(textures, r.m_device.textureCompressionBC(), halvedTo);
+            const std::uint64_t bytes = under.bytes;
+            // Before a refusal is passed over: the refusal's text tells of its size.
+            if (row.action == m_resolution) plan = std::move(under);
+            if (taken > m_memoryLimit || (row.action != TextureResolution::HighQuality && bytes > m_textureRoom)) continue;
+            r.m_texturesUnder[std::size_t(row.action)] = bytes;
+        }
+        if (!r.m_texturesUnder[std::size_t(m_resolution)]) {
+            if (m_resolution == TextureResolution::HighQuality) {
+                throw WallpaperContentError(std::format("this scene's effects and text need {} of graphics memory without its pictures, "
+                                                        "and the limit for one scene on this graphics card is {}",
+                                                        mebibytes(taken), mebibytes(m_memoryLimit)));
+            }
             throw WallpaperContentError(std::format("this scene needs {} of graphics memory even with every picture that can be at half size, "
                                                     "and the limit for one scene on this graphics card is {}",
-                                                    mebibytes(taken + plan.bytes), mebibytes(m_memory.limit)));
+                                                    mebibytes(taken + plan.bytes), mebibytes(m_memoryLimit)));
         }
         return plan;
     }
@@ -2121,8 +2141,6 @@ private:
                                                .hdrFeather = {m_scene.bloomHdrFeather.value_or(Field<double>{}), r.m_settings},
                                                .firstDraw = m_flat.size()});
         if (m_scene.bloomHdrThreshold) r.m_glow->hdrThreshold.emplace(*m_scene.bloomHdrThreshold, r.m_settings);
-        // The glow starts from the frame copy whatever its materials sample, and its pictures are made with it.
-        r.m_readsFrame = true;
         for (Pending& pending : m_glow) add(std::move(pending), 0, std::nullopt);
         m_glow.clear();
     }
@@ -2143,7 +2161,10 @@ private:
                                                     plan.shapes[i].bytes});
             }
         }
-        if (!r.m_textureMemory.shrunk.empty()) {
+        if (m_resolution == TextureResolution::HighPerformance) {
+            std::fprintf(stderr, "SceneRenderer: %zu of the scene's %zu textures are held at half size as set, %s instead of %s\n",
+                         r.m_textureMemory.shrunk.size(), used.size(), mebibytes(plan.bytes).c_str(), mebibytes(plan.bytesBefore).c_str());
+        } else if (!r.m_textureMemory.shrunk.empty()) {
             std::string list;
             for (const Shrunk& shrunk : r.m_textureMemory.shrunk) {
                 list += std::format("{}{} ({} -> {})", list.empty() ? "" : ", ", shrunk.file, mebibytes(shrunk.bytesBefore),
@@ -2152,7 +2173,7 @@ private:
             std::fprintf(stderr, "SceneRenderer: the scene's textures take %s, which with %s of effect canvases and %s of text is "
                                  "more than its limit of %s, so the largest were halved to %s: %s\n",
                          mebibytes(plan.bytesBefore).c_str(), mebibytes(m_budgetedCanvases).c_str(),
-                         mebibytes(r.m_textReserve).c_str(), mebibytes(m_memory.limit).c_str(), mebibytes(plan.bytes).c_str(),
+                         mebibytes(r.m_textReserve).c_str(), mebibytes(m_memoryLimit).c_str(), mebibytes(plan.bytes).c_str(),
                          list.c_str());
         }
 
@@ -2199,14 +2220,14 @@ private:
                 }
             }
             draw.pipeline = r.pipelineFor(*pending.compiled, pending.blend, pending.attachment);
-            r.m_readsFrame = r.m_readsFrame || draw.readsFrame;
+            r.m_layersReadFrame = r.m_layersReadFrame || (draw.readsFrame && draw.part != Draw::Part::Glow);
             r.m_draws.push_back(draw);
             m_giveWay.step();
         }
         // Every effect's, shown or not, so the copy is there when a setting shows one.
         for (const EffectLayer& layer : r.m_effectLayers) {
-            r.m_readsFrame = r.m_readsFrame || layer.readsFrame ||
-                             std::ranges::any_of(layer.effects, [](const EffectLayer::Applied& e) { return e.readsFrame; });
+            r.m_layersReadFrame = r.m_layersReadFrame || layer.readsFrame ||
+                                  std::ranges::any_of(layer.effects, [](const EffectLayer::Applied& e) { return e.readsFrame; });
         }
     }
 
@@ -2511,7 +2532,10 @@ private:
     // In drawing order, each the draw of m_draws at its index.
     std::vector<Pending> m_flat;
     std::optional<FirstTarget> m_first;
-    SceneMemory m_memory;
+    std::uint64_t m_memoryLimit;
+    TextureResolution m_resolution;
+    // Set by budget(): what the canvases and the text leave of the limit for the textures.
+    std::uint64_t m_textureRoom = 0;
     // No frame of this renderer is drawn in its breaks, so nothing here changes across one.
     GiveWay& m_giveWay;
     // View::canvasScale's units: what the budget counts the canvases at (firstScale()).
@@ -2535,7 +2559,7 @@ std::uint64_t sceneMemoryLimit(const Device& device)
 
 SceneRenderer::SceneRenderer(Device& device, const Scene& scene, const SceneFiles& files, const ShaderCompiler& compiler,
                              std::span<const Setting> settings, std::optional<FirstTarget> first, GiveWay& giveWay,
-                             std::optional<SceneMemory> memory)
+                             const SceneMemory& memory)
     : m_device(device), m_notDrawn(we::notDrawn(scene)), m_settings(settings)
 {
     m_device.assertGpuThread("SceneRenderer::SceneRenderer");
@@ -2545,7 +2569,8 @@ SceneRenderer::SceneRenderer(Device& device, const Scene& scene, const SceneFile
     m_maxImageSide = properties.limits.maxImageDimension2D;
     try {
         createLayouts();
-        Builder(*this, scene, files, compiler, first, giveWay, memory.value_or(SceneMemory{sceneMemoryLimit(device)})).build();
+        Builder(*this, scene, files, compiler, first, giveWay, memory.limit ? *memory.limit : sceneMemoryLimit(device), memory.textures)
+            .build();
     } catch (...) {
         // Of this renderer's only uploads were submitted, and each was waited for.
         if (m_device.safeToFree("a scene's textures, pipelines and layouts, built part way")) releaseObjects();
@@ -3543,9 +3568,9 @@ void SceneRenderer::place(const Placement& placement)
 SceneRenderer::View SceneRenderer::viewFor(std::uint32_t width, std::uint32_t height, const Placement& placement) const
 {
     View view{width, height};
-    if (!m_readsFrame && m_canvases.empty() && m_texts.empty()) return view;
+    if (!readsFrame() && m_canvases.empty() && m_texts.empty()) return view;
     const auto region = placedRegion(placement, m_canvasWidth, m_canvasHeight, width, height);
-    if (m_readsFrame && region) {
+    if (readsFrame() && region) {
         view.copyWidth = std::uint32_t(region->target.x1 - region->target.x0);
         view.copyHeight = std::uint32_t(region->target.y1 - region->target.y0);
     }
@@ -3786,6 +3811,20 @@ bool SceneRenderer::apply(std::span<const Setting> settings)
     return changed;
 }
 
+bool SceneRenderer::setPostProcessing(PostProcessing setting)
+{
+    if (std::exchange(m_postProcessing, setting) == setting) return false;
+    m_posed = false;
+    return true;
+}
+
+GlowKind SceneRenderer::glowKind() const
+{
+    if (!m_glow) return GlowKind::None;
+    const bool hdr = m_glow->hdrThreshold && (!fixed(m_glow->hdr.field()) || m_glow->hdr.field().value);
+    return hdr ? GlowKind::Hdr : GlowKind::Normal;
+}
+
 void SceneRenderer::setTime(double seconds)
 {
     const double held = std::exchange(m_seconds, std::isfinite(seconds) && seconds > 0 ? seconds : 0);
@@ -3806,7 +3845,7 @@ void SceneRenderer::showNodes() const
         }
         if (layer.text && m_texts[*layer.text].layout.empty() && !m_texts[*layer.text].boxShown(at)) layer.active = false;
     }
-    if (m_glow) m_glow->shown = valueAt(m_glow->on, at);
+    if (m_glow) m_glow->shown = glowDrawn() && valueAt(m_glow->on, at);
 }
 
 // Whether a record() with the nodes and effects as showNodes() left them draws it.
@@ -3846,11 +3885,13 @@ void SceneRenderer::eachSource(OnField&& field, OnSheet&& sheet, OnTime&& time) 
     const Moment at = now();
     showNodes();
     if (m_clearColor) field(*m_clearColor);
-    if (m_glow) {
+    if (glowDrawn()) {
         field(m_glow->on);
-        field(m_glow->hdr);
-        if (m_glow->hdrThreshold) field(*m_glow->hdrThreshold);
-        field(m_glow->hdrFeather);
+        if (m_postProcessing == PostProcessing::Ultra) {
+            field(m_glow->hdr);
+            if (m_glow->hdrThreshold) field(*m_glow->hdrThreshold);
+            field(m_glow->hdrFeather);
+        }
     }
     for (const TextLayer& text : m_texts) {
         if (!m_nodes[text.node].shown) continue;
@@ -4048,8 +4089,8 @@ void SceneRenderer::fillUniforms(const Region* region, const OffscreenTarget& ta
             switch (draw.compiled->roles[i]) {
             case Role::Material:
                 values = draw.written(i, at);
-                if (draw.part == Draw::Part::Glow && parameter.material == "bloomthreshold" && m_glow->hdrThreshold &&
-                    valueAt(m_glow->hdr, at)) {
+                if (draw.part == Draw::Part::Glow && parameter.material == "bloomthreshold" &&
+                    m_postProcessing == PostProcessing::Ultra && m_glow->hdrThreshold && valueAt(m_glow->hdr, at)) {
                     values = {hdrGlowThreshold(valueAt(*m_glow->hdrThreshold, at), valueAt(m_glow->hdrFeather, at))};
                 }
                 break;

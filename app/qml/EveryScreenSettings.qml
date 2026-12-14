@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+pragma ComponentBehavior: Bound
+
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+import WallpaperX
+
+// The settings for every screen, over the window that opens it: no larger than that, scrolled where they do not fit.
+Dialog {
+    id: root
+
+    required property LibraryManager library
+    required property DaemonClient daemon
+    required property ApplyController applier
+    // The frame rate of every screen that has none of its own, as being set or else as the daemon has it.
+    required property int everyScreenFrameRate
+
+    // Sound on every screen, as being set or else as the daemon has it.
+    readonly property bool shownSound: root.applier.pendingSound ?? root.daemon.sound
+
+    parent: Overlay.overlay
+    anchors.centerIn: parent
+    width: Math.min(560, (parent?.width ?? 560) - 32)
+    height: Math.min(root.implicitHeight, (parent?.height ?? root.implicitHeight) - 32)
+    modal: true
+    title: qsTr("Settings for every screen")
+    standardButtons: Dialog.Close
+    // Read here; one that comes while this closes or later is the window's to show.
+    onAboutToHide: root.applier.forgetEveryScreenFailures()
+
+    component Heading: Label {
+        Layout.fillWidth: true
+        Layout.topMargin: 8
+        elide: Text.ElideRight
+        textFormat: Text.PlainText
+        font.bold: true
+    }
+
+    contentItem: WheelScroll {
+        SettingRow.Line {
+            text: root.daemon.state === DaemonClient.Unavailable
+                ? qsTr("These settings cannot be shown. %1").arg(root.daemon.unavailableReason) : root.daemon.persistenceProblem
+        }
+
+        SettingRow {
+            Layout.fillWidth: true
+            title: ""
+            progress: root.applier.soundState
+            message: root.applier.soundMessage
+
+            Switch {
+                id: sound
+
+                text: qsTr("Sound on every screen")
+                enabled: root.daemon.state === DaemonClient.Ready && root.applier.soundState !== ApplyController.Working
+                checked: root.shownSound
+                onToggled: {
+                    root.applier.setSound(sound.checked);
+                    // The value shows only once the daemon has it, through the binding.
+                    sound.checked = Qt.binding(() => root.shownSound);
+                }
+            }
+        }
+
+        SettingRow {
+            Layout.fillWidth: true
+            title: qsTr("Frame rate on every screen:")
+            progress: root.applier.frameRateState
+            message: root.applier.frameRateMessage
+            note: frameRate.videosNote
+
+            FrameRateChoice {
+                id: frameRate
+
+                Layout.fillWidth: true
+                daemon: root.daemon
+                enabled: root.daemon.state === DaemonClient.Ready && root.applier.frameRateState !== ApplyController.Working
+                everyScreen: root.everyScreenFrameRate
+                onChosen: rate => root.applier.setFrameRate(rate)
+            }
+        }
+
+        SettingChoice {
+            Layout.fillWidth: true
+            title: qsTr("Other application fullscreen:")
+            actions: root.daemon.otherAppActions
+            labels: ({
+                keep_running: qsTr("Keep running"),
+                mute: qsTr("Mute"),
+                pause_per_monitor: qsTr("Pause per monitor"),
+                pause_all: qsTr("Pause all"),
+                stop: qsTr("Stop (free memory)")
+            })
+            shown: root.applier.pendingOtherAppFullscreen ?? root.daemon.otherAppFullscreen
+            known: root.daemon.knowsOtherAppFullscreen
+            progress: root.applier.otherAppFullscreenState
+            message: root.applier.otherAppFullscreenMessage
+            onChosen: action => root.applier.setOtherAppFullscreen(action)
+        }
+        SettingChoice {
+            Layout.fillWidth: true
+            title: qsTr("Other application playing audio:")
+            actions: root.daemon.otherAudioActions
+            labels: ({
+                keep_running: qsTr("Keep running"),
+                mute: qsTr("Mute"),
+                pause: qsTr("Pause")
+            })
+            shown: root.applier.pendingOtherAppAudio ?? root.daemon.otherAppAudio
+            known: root.daemon.knowsOtherAppAudio
+            progress: root.applier.otherAppAudioState
+            message: root.applier.otherAppAudioMessage
+            onChosen: action => root.applier.setOtherAppAudio(action)
+        }
+
+        ColumnLayout {
+            Layout.fillWidth: true
+            spacing: 8
+            visible: root.library.holdsScenes
+
+            Heading {
+                text: qsTr("Wallpaper Engine scenes")
+            }
+            SettingChoice {
+                Layout.fillWidth: true
+                title: qsTr("Preset:")
+                actions: root.daemon.presets
+                labels: ({
+                    low: qsTr("Low"),
+                    medium: qsTr("Medium"),
+                    high: qsTr("High"),
+                    ultra: qsTr("Ultra")
+                })
+                shown: root.applier.pendingPreset ?? root.daemon.preset
+                known: root.daemon.knowsPostProcessing
+                noneText: qsTr("None of these")
+                progress: root.applier.presetState
+                message: root.applier.presetMessage
+                onChosen: preset => root.applier.setPreset(preset)
+            }
+            SettingChoice {
+                Layout.fillWidth: true
+                title: qsTr("Post-processing:")
+                actions: root.daemon.postProcessingChoices
+                labels: ({
+                    disabled: qsTr("Disabled"),
+                    enabled: qsTr("Enabled"),
+                    ultra: qsTr("Ultra")
+                })
+                shown: root.applier.pendingPostProcessing ?? root.daemon.postProcessing
+                known: root.daemon.knowsPostProcessing
+                progress: root.applier.postProcessingState
+                message: root.applier.postProcessingMessage
+                onChosen: action => root.applier.setPostProcessing(action)
+            }
+            SettingChoice {
+                Layout.fillWidth: true
+                title: qsTr("Texture resolution:")
+                actions: root.daemon.textureResolutionChoices
+                labels: ({
+                    high_quality: qsTr("High Quality"),
+                    high_performance: qsTr("High Performance"),
+                    automatic: qsTr("Automatic")
+                })
+                shown: root.applier.pendingTextureResolution ?? root.daemon.textureResolution
+                known: root.daemon.knowsTextureResolution
+                progress: root.applier.textureResolutionState
+                message: root.applier.textureResolutionMessage
+                onChosen: action => root.applier.setTextureResolution(action)
+            }
+        }
+    }
+}

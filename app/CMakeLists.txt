@@ -135,7 +135,10 @@ qt_add_qml_module(wallpaperx
         qml/WallpaperDetail.qml
         qml/ScreenSettings.qml
         qml/FrameRateChoice.qml
-        qml/OtherAppChoice.qml
+        qml/SettingRow.qml
+        qml/SettingChoice.qml
+        qml/WheelScroll.qml
+        qml/EveryScreenSettings.qml
         qml/Setup.qml
 )
 

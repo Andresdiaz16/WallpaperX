@@ -437,13 +437,13 @@ void settings(NameWatcher& names, const we_item::Library& library) {
 //       second time (one more build if it had joined, none if not) shows the join.
 // CONTROL: each seen red through control_batch.sh, phase sharing, and green restored, all in
 //       backend/daemon/wallpaper_manager_scenes.cpp findOrBuildSceneSessionLocked(): without the
-//       `sharing(item->opened, wanted, 0)` join -> "two screens with the same item and values share
-//       one build"; `members.size() == 1` made `>= 1` -> "other values cost the screen given them
+//       `sharing(build.item->opened, build.settings, 0)` join -> "two screens with the same item and values share
+//       one build"; `alone` made `members.size() >= 1` -> "other values cost the screen given them
 //       exactly one more build"; without the `sharing(session.opened, wanted, in.id)` join -> "a
 //       screen given the shared values again joined ...". backend/daemon/wallpaper_manager.cpp
 //       targetSizeLocked() ignoring the reported size -> "each screen is drawn at its own size".
 //       Not controlled: the placement rounds. The three findOrBuildSceneSessionLocked() breaks re-run
-//       T36a (the joins now go through `showing`): each held.
+//       T36a (the joins now go through `showing`) and T50a (NVIDIA): each held.
 void sharing(NameWatcher& names, const we_item::Library& library) {
     Rig rig(names);
     if (!rig.up()) return;
@@ -1081,15 +1081,15 @@ void scenesInUse(NameWatcher& names, const we_item::Library& library) {
 //       backend/daemon/wallpaper_manager_scenes.cpp: sceneSessionLocked() rethrowing where it
 //       falls back -> "... keeps its frame and reports no last_error"; toJson(SceneStatus) without
 //       settings_not_applied -> "... says so in settings_not_applied"; findOrBuildSceneSessionLocked()'s
-//       not-tried test made `false &&` -> "passes that leave the kept screen's values alone
-//       attempt no build ..."; the same test without `kept->wanted == wanted` -> "a changed value
+//       not-tried test made false (re-run T50a) -> "passes that leave the kept screen's values alone
+//       attempt no build ..."; the same test without `kept->wanted == own.wanted` (re-run T50a) -> "a changed value
 //       attempts the build again"; the "keeps its scene" line written at every failure -> "failing
 //       attempts in one stay log one line ..."; `kept.reset()` removed -> "the shared values given
 //       back remove the note ..."; advanceScenesLocked()'s closing loop never owing a kept screen
 //       a pass -> "a slot freed by another screen builds the kept screen's scene ...";
 //       joinedSceneSessionLocked() not clearing `served` -> "one hand-over line per consumer ..."
-//       (1 line for each screen); the single-member branch of findOrBuildSceneSessionLocked() made
-//       `false &&` -> "a kept screen left alone in its scene has its values applied in place ...";
+//       (1 line for each screen); findOrBuildSceneSessionLocked()'s `alone` made
+//       false (re-run T50a) -> "a kept screen left alone in its scene has its values applied in place ...";
 //       the fallback also recording DaemonHealth::shaders as failed -> "/health is unchanged ..."
 //       (recording DaemonHealth::gpu as failed was NOT red: the next frame drawn sets it right).
 //       In backend/daemon/wallpaper_manager.cpp: renderPending()'s scene commit setting
@@ -1600,7 +1600,11 @@ private:
     int m_fd;
 };
 
-constexpr const char* kRefusedFor = "this scene needs 976.6 MiB of graphics memory";
+// As high quality, in force with nothing chosen, says it: it counts no picture.
+// CONTROL: control_batch.sh, T50c, each restored green, backend/daemon/we_render/scene_renderer.cpp budget() refusing nothing at high
+//       quality: --phase refusedRebuild -> "FAIL: a scene given back is judged as a new one ..."; refusedCopy -> "FAIL: a screen
+//       whose own copy is refused says ..."; daemonLimit -> "FAIL: on a card of 8192 MiB the daemon gives ...".
+constexpr const char* kRefusedFor = "this scene's effects and text need 976.6 MiB of graphics memory without its pictures";
 constexpr const char* kLimitIs = "the limit for one scene on this graphics card is ";
 
 bool refusedForMemory(const std::string& error) {
@@ -1615,7 +1619,8 @@ bool refusedForMemory(const std::string& error) {
 //       scene outgrows the limit with no large picture made. "Not tried again" counts opens of the item's
 //       package while the other screen draws at least 30 more frames, each a round in which the daemon looks
 //       for scenes to build; setting the scene again then has to count, or the counter sees nothing.
-// CONTROL: control_batch.sh, T46a, each restored green, --phase refusedRebuild. In
+// CONTROL: control_batch.sh, T46a, each restored green, --phase refusedRebuild; the two about the limit, now given in
+//       buildSceneLocked(), again T50a. In
 //       backend/daemon/wallpaper_manager_scenes.cpp: a 4 GiB limit for a scene shown before -> "FAIL: a scene given
 //       back is judged as a new one ..."; the same for the first build of a run -> "FAIL: a saved scene past the
 //       limit is refused when the daemon starts"; advanceScenesLocked() owing a build to a screen that is not
@@ -1719,7 +1724,7 @@ void refusedRebuild(NameWatcher& names, const we_item::Library& library) {
 // WHY-THIS-SHAPE: the shared picture is red and the setting would show white at its centre, so the pixel tells which
 //       is drawn. A placement change makes a pass that asks for the screen's own values once more, which frames
 //       alone do not.
-// CONTROL: control_batch.sh, T46a, each restored green, --phase refusedCopy, in
+// CONTROL: control_batch.sh, T46a, the last two again T50a, each restored green, --phase refusedCopy, in
 //       backend/daemon/wallpaper_manager_scenes.cpp: sceneSessionLocked() passing the refusal on -> "FAIL: a screen
 //       whose own copy is refused says ..."; findOrBuildSceneSessionLocked() building again for values that failed
 //       -> "FAIL: a screen's own copy that was refused is not tried again"; a 4 GiB limit for a scene shown before,
@@ -1789,8 +1794,8 @@ void refusedCopy(NameWatcher& names, const we_item::Library& library) {
 // WHY-THIS-SHAPE: a library preloaded into the daemon tells it its card has 8 GiB, or 4: this card's own 12 give the
 //       most any card gets, which a number written into the daemon would give too. The limit is read from the
 //       refusal, the one place the daemon says it.
-// CONTROL: control_batch.sh, T46a, each restored green, --phase daemonLimit:
-//       backend/daemon/wallpaper_manager_scenes.cpp findOrBuildSceneSessionLocked() building with 768 MiB ->
+// CONTROL: control_batch.sh, T50a, each restored green, --phase daemonLimit:
+//       backend/daemon/wallpaper_manager_scenes.cpp buildSceneLocked() building with 768 MiB ->
 //       "FAIL: on a card of 8192 MiB the daemon gives ...".
 void daemonLimit(NameWatcher& names, const we_item::Library& library) {
     for (const auto& [card, limit] : {std::pair{"8192", "512.0 MiB"}, {"4096", "320.0 MiB"}}) {

@@ -75,6 +75,11 @@ struct PersistedConfig {
     // (other_app_setting.h).
     std::string otherAppFullscreenJson;
     std::string otherAppAudioJson;
+
+    // The root `post_processing` and `texture_resolution` fields as JSON text, empty when absent
+    // (scene_quality_setting.h).
+    std::string postProcessingJson;
+    std::string textureResolutionJson;
 };
 
 // Not a fit -- real names run under a dozen bytes -- but a finite bound on a string a
@@ -129,6 +134,8 @@ struct LoadResult {
     std::string frameRateJson;
     std::string otherAppFullscreenJson;
     std::string otherAppAudioJson;
+    std::string postProcessingJson;
+    std::string textureResolutionJson;
 
     // Empty when nothing was wrong, including the ordinary case of no file at all.
     std::string error;

@@ -152,6 +152,8 @@ private:
 class PlayingBlame {
 public:
     explicit PlayingBlame(const std::string& line);
+    // A temporary would be gone while the guard still points to it.
+    explicit PlayingBlame(const std::string&& line) = delete;
     ~PlayingBlame();
 
     PlayingBlame(const PlayingBlame&) = delete;

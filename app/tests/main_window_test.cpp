@@ -18,6 +18,7 @@
 #include "kscreen_fixtures.h"
 #include "library_manager.h"
 #include "qml_load.h"
+#include "we_fixtures.h"
 #include "wpx_fixtures.h"
 
 #include <QGuiApplication>
@@ -44,7 +45,7 @@ using wallpaperx::testing::notVerified;
 
 namespace {
 
-constexpr const char* kGoals = "S15.54, S15.55, S15.82, S15.243, S15.245, S15.248-S15.250, S15.913, P4.382-P4.384, P4.400, P4.419, P4.420";
+constexpr const char* kGoals = "S15.54, S15.55, S15.82, S15.243, S15.245, S15.248-S15.250, S15.913, P4.382-P4.384, P4.400, P4.419, P4.420, P4.435, P4.436";
 constexpr int kWaitMs = 5000;
 
 // Qt answers a platform plugin it cannot load with qFatal, which aborts before this file can
@@ -290,6 +291,31 @@ QQuickItem* buttonNamed(QQuickItem* root, const QString& text) {
     return nullptr;
 }
 
+// The settings for every screen, opened with the button as the user does, or closed; reported where they do not.
+void everyScreenSettings(QQuickWindow& window, bool open) {
+    QObject* dialog = nullptr;
+    for (QObject* child : window.findChildren<QObject*>()) {
+        if (child->inherits("QQuickDialog") && child->property("title").toString() == u"Settings for every screen") {
+            dialog = child;
+        }
+    }
+    if (dialog == nullptr) {
+        expect(false, QStringLiteral("the window has no \"Settings for every screen\" dialog"));
+        return;
+    }
+    if (dialog->property("visible").toBool() != open) {
+        if (!open) {
+            QMetaObject::invokeMethod(dialog, "close");
+        } else if (QQuickItem* button = buttonNamed(window.contentItem(), QStringLiteral("Settings"))) {
+            QMetaObject::invokeMethod(button, "clicked");
+        }
+    }
+    const bool done =
+        waitFor([&] { return dialog->property(open ? "opened" : "visible").toBool() == open; }, kWaitMs) && settle(window);
+    expect(done, open ? QStringLiteral("the \"Settings for every screen\" dialog did not open from the \"Settings\" button")
+                      : QStringLiteral("the \"Settings for every screen\" dialog did not close"));
+}
+
 struct Services {
     FakeDaemon& daemonFake;
     DaemonClient& daemon;
@@ -509,10 +535,11 @@ void soundSwitches(Window& w, QQuickItem* root, Services& s) {
         expect(false, QStringLiteral("S15.483: DP-1 could not be selected"));
         return;
     }
+    everyScreenSettings(w.window, true);
     QQuickItem* global = buttonNamed(root, QStringLiteral("Sound on every screen"));
     QQuickItem* screen = buttonNamed(root, QStringLiteral("Sound on this screen"));
     if (global == nullptr || screen == nullptr) {
-        expect(false, QStringLiteral("S15.483: Main shows %1 switch for every screen and %2 for the screen")
+        expect(false, QStringLiteral("S15.483: the window shows %1 switch for every screen and %2 for the screen")
                           .arg(global ? QStringLiteral("a") : QStringLiteral("no"), screen ? QStringLiteral("a") : QStringLiteral("no")));
         return;
     }
@@ -525,8 +552,8 @@ void soundSwitches(Window& w, QQuickItem* root, Services& s) {
     // WHY-THIS-SHAPE: the daemon's own value is changed behind the window after the click, so a
     //       switch the click cut loose from its binding is caught; the held reply makes the pending
     //       value the only source the switch can be showing.
-    // CONTROL: via control_batch.sh, 2026-10-11, each alone, reverted, in app/qml/Main.qml: shownSound made
-    //       `window.daemon.sound` alone -> "FAIL: S15.483: ... held 1, it was checked 1 (enabled 0) ..."; the
+    // CONTROL: via control_batch.sh, 2026-10-11, again 2026-12-14 (T50b), each alone, reverted, in app/qml/EveryScreenSettings.qml: shownSound
+    //       made `root.daemon.sound` alone -> "FAIL: S15.483: ... held 1, it was checked 1 (enabled 0) ..."; the
     //       switch's `enabled` without the Working test -> "... it was checked 0 (enabled 1) ..."; the
     //       onToggled re-binding replaced by `sound.checked = sound.checked;` -> "... it followed the daemon on
     //       0, off 1, and a newer build's value as on 0 ...". Deleting the re-binding line instead stays green:
@@ -577,6 +604,7 @@ void soundSwitches(Window& w, QQuickItem* root, Services& s) {
     //       re-binding line instead stays green, as for S15.483. The client reading a listed monitor's
     //       `heard` in place of `enabled` (app/daemon/daemon_client.cpp) -> "... started 0 ...; followed the
     //       daemon 0 ...": DP-1 holds a wallpaper, so the stand-in daemon lists it as the real one does.
+    everyScreenSettings(w.window, false);
     {
         const bool startsOn = checked(screen);
         s.daemonFake.hold.insert(QStringLiteral("SetMonitorSound"));
@@ -619,8 +647,9 @@ void soundSwitches(Window& w, QQuickItem* root, Services& s) {
     //       every screen 0 and DP-1 1 once the daemon answered (done 1)". Reverted.
     {
         s.daemonFake.hold = {QStringLiteral("SetSound"), QStringLiteral("SetMonitorSound")};
-        clickOn(w.window, global);
         clickOn(w.window, screen);
+        everyScreenSettings(w.window, true);
+        clickOn(w.window, global);
         const bool settersHeld = waitFor([&] { return s.daemonFake.held.size() == 2; }, kWaitMs);
         s.daemonFake.hold = {QStringLiteral("GetStatus")};
         s.daemonFake.release();
@@ -639,19 +668,21 @@ void soundSwitches(Window& w, QQuickItem* root, Services& s) {
                    .arg(statusHeld).arg(globalOn).arg(screenOn).arg(done));
         s.daemonFake.hold.clear();
         s.daemonFake.release();
+        everyScreenSettings(w.window, false);
     }
 
     // GOAL: S15.486 -- a refused sound change says so under its switch: the every-screen sentence
     //       whichever screen is selected, the screen's only under DP-1.
     // CONTROL: via control_batch.sh, 2026-10-11, each alone, reverted: screenSoundMessage() returning the
     //       message whatever is selected (app/daemon/apply_controller.h) -> "FAIL: S15.486: the refusals show
-    //       both on DP-1 1, only every screen's on HDMI-A-1 0"; Main.qml's sound message label given `text:
-    //       ""` (app/qml/Main.qml) -> "... both on DP-1 0, only every screen's on HDMI-A-1 0".
+    //       both on DP-1 1, only every screen's on HDMI-A-1 0"; the message label of every setting given
+    //       `text: ""` (app/qml/SettingRow.qml, 2026-12-14, T50b) -> "... both on DP-1 0, only every screen's on HDMI-A-1 0".
     {
         s.daemonFake.refuse.insert(QStringLiteral("SetSound"), {QStringLiteral("io.wallpaperx.Daemon.Error.RenderFailed"), QStringLiteral("disk full")});
         s.daemonFake.refuse.insert(QStringLiteral("SetMonitorSound"), {QStringLiteral("org.freedesktop.DBus.Error.InvalidArgs"), QStringLiteral("no")});
-        clickOn(w.window, global);
         clickOn(w.window, screen);
+        everyScreenSettings(w.window, true);
+        clickOn(w.window, global);
         const bool failed = waitFor([&] {
             return s.applier.soundState() == ApplyController::Progress::Failed && s.applier.screenSoundState() == ApplyController::Progress::Failed;
         }, kWaitMs) && settle(w.window);
@@ -664,6 +695,7 @@ void soundSwitches(Window& w, QQuickItem* root, Services& s) {
                QStringLiteral("S15.486: the refusals show both on DP-1 %1, only every screen's on HDMI-A-1 %2 (failed %3)")
                    .arg(onDp1).arg(onHdmi).arg(failed));
         s.daemonFake.refuse.clear();
+        everyScreenSettings(w.window, false);
     }
 }
 
@@ -691,10 +723,11 @@ void frameRateControls(Window& w, QQuickItem* root, Services& s) {
         testing::harnessFailure("S15.913: the stand-in's 120 never reached the window");
         return;
     }
+    everyScreenSettings(w.window, true);
     QQuickItem* global = rateSelector(root, 6);
     QQuickItem* screen = rateSelector(root, 7);
     if (global == nullptr || screen == nullptr) {
-        expect(false, QStringLiteral("S15.913: Main shows the every-screen selector %1, this screen's %2")
+        expect(false, QStringLiteral("S15.913: the window shows the every-screen selector %1, this screen's %2")
                           .arg(global != nullptr).arg(screen != nullptr));
         return;
     }
@@ -704,7 +737,7 @@ void frameRateControls(Window& w, QQuickItem* root, Services& s) {
     // WHY-THIS-SHAPE: read before, during and after, so a control that is always disabled fails the
     //       "before" half rather than passing.
     // CONTROL: control_batch.sh, 2026-12-13, each alone, reverted (bytes restored, green again): the daemon-state
-    //       test deleted from the `enabled:` of app/qml/Main.qml's every-screen selector -> "FAIL: S15.913: the
+    //       test deleted from the `enabled:` of the every-screen selector (app/qml/EveryScreenSettings.qml, again 2026-12-14, T50b) -> "FAIL: S15.913: the
     //       frame-rate controls were usable 1; with no daemon (gone 1) greyed 0 (every screen 1, this screen 0); back
     //       1 usable 1"; of app/qml/ScreenSettings.qml's selector -> "... greyed 0 (every screen 0, this screen 1)
     //       ...".
@@ -727,8 +760,8 @@ void frameRateControls(Window& w, QQuickItem* root, Services& s) {
     // GOAL: S15.913 -- a refused frame-rate change shows its sentence under its control in the window,
     //       as the sound and pause refusals do: every screen's whichever screen is selected, this
     //       screen's only under DP-1.
-    // CONTROL: control_batch.sh, 2026-12-13, each alone, reverted (bytes restored, green again): the message label
-    //       given `text: ""` -- every screen's (app/qml/Main.qml) -> "FAIL: S15.913: the frame-rate refusals (failed
+    // CONTROL: control_batch.sh, 2026-12-13, each alone, reverted (bytes restored, green again): the message
+    //       made "" -- every screen's (app/qml/EveryScreenSettings.qml, 2026-12-14, T50b) -> "FAIL: S15.913: the frame-rate refusals (failed
     //       1) show both on DP-1 0, only every screen's on HDMI-A-1 0"; this screen's (app/qml/ScreenSettings.qml) ->
     //       "... on DP-1 0, only every screen's on HDMI-A-1 1"; screenFrameRateMessage() returning the message
     //       whatever is selected (app/daemon/apply_controller.h) -> "... on DP-1 1, only every screen's on HDMI-A-1
@@ -870,9 +903,11 @@ void frameRatesFromStart(Window& w, QQuickItem* root, Services& s) {
         testing::harnessFailure("P4.384: the stand-in daemon's first status never reached the window");
         return;
     }
+    everyScreenSettings(w.window, true);
     const QQuickItem* every = rateSelector(root, 6);
     const QString everyShows = every != nullptr ? every->property("displayText").toString() : QStringLiteral("(no selector)");
     expect(everyShows == u"25 frames a second", QStringLiteral("P4.384: at the start the every-screen selector shows \"%1\"").arg(everyShows));
+    everyScreenSettings(w.window, false);
     if (!w.show("P4.384", layoutOf({{"DP-1", 1, 0, 0, 1920, 1080}, {"HDMI-A-1", 2, 1920, 0, 1920, 1080}}), QSize(1280, 800)) ||
         !w.client.select(QStringLiteral("DP-1")) || !settle(w.window)) {
         testing::harnessFailure("P4.384: DP-1 could not be selected");
@@ -888,11 +923,12 @@ void frameRateQuestion(Window& w, QQuickItem* root, Services& s) {
     const QString dp1 = QStringLiteral("DP-1");
     const QString hdmi = QStringLiteral("HDMI-A-1");
     fake.outputs.insert(hdmi, fake.outputs.value(hdmi, fake.outputs.value(dp1, 0) + 1));
+    everyScreenSettings(w.window, true);
     RateBoxes r{w, s};
     r.every = rateSelector(root, 6);
     r.own = rateSelector(root, 7);
     if (r.every == nullptr || r.own == nullptr || RateBoxes::questionOf(r.every) == nullptr || RateBoxes::questionOf(r.own) == nullptr) {
-        expect(false, QStringLiteral("P4.382: Main shows no two frame-rate selectors that can ask"));
+        expect(false, QStringLiteral("P4.382: the window shows no two frame-rate selectors that can ask"));
         return;
     }
     const QJsonValue none(QJsonValue::Undefined);
@@ -1120,8 +1156,8 @@ void frameRateQuestion(Window& w, QQuickItem* root, Services& s) {
                .arg(RateBoxes::shows(r.every), RateBoxes::shows(r.own)));
 }
 
-// One of the two settings about other applications: its row in the window, its method, where the stand-in daemon
-// holds it, and its choices.
+// One of the settings of every screen that are a few choices: its row in the window, its method, where the stand-in
+// daemon holds it, and its choices.
 struct OtherAppSetting {
     struct Choice {
         const char* action;
@@ -1147,15 +1183,16 @@ QStringList namesIn(const Table& table) {
     return names;
 }
 
-// The selector beside `title`: the two settings' differ in nothing else.
+// The selector of the setting `title` names, with that title on screen: the two settings' differ in nothing else.
 QQuickItem* otherAppSelector(QQuickItem* root, const char* title) {
-    for (QQuickItem* item : allInheriting(root, "QQuickComboBox")) {
-        if (!item->isVisible() || item->property("valueRole").toString() != u"action" || item->parentItem() == nullptr) {
+    const QString name = QString::fromLatin1(title);
+    for (QQuickItem* setting : allInheriting(root, "QQuickColumnLayout")) {
+        if (!setting->isVisible() || setting->property("title").toString() != name || labelStarting(setting, name) == nullptr) {
             continue;
         }
-        for (const QQuickItem* beside : item->parentItem()->childItems()) {
-            if (beside->property("text").toString() == QLatin1StringView(title)) {
-                return item;
+        for (QQuickItem* box : allInheriting(setting, "QQuickComboBox")) {
+            if (box->isVisible()) {
+                return box;
             }
         }
     }
@@ -1168,9 +1205,10 @@ void otherAppChoice(Window& w, QQuickItem* root, Services& s, const OtherAppSett
     const QString goal = QLatin1StringView(setting.goal) + QStringLiteral(": ");
     const QString method = QString::fromLatin1(setting.method);
     const auto state = [&] { return (s.applier.*setting.state)(); };
+    everyScreenSettings(w.window, true);
     QQuickItem* box = otherAppSelector(root, setting.title);
     if (box == nullptr) {
-        expect(false, goal + QStringLiteral("Main shows no selector beside \"%1\"").arg(QLatin1StringView(setting.title)));
+        expect(false, goal + QStringLiteral("the settings for every screen show no selector under \"%1\"").arg(QLatin1StringView(setting.title)));
         return;
     }
     const auto shows = [&] { return box->property("displayText").toString(); };
@@ -1195,19 +1233,23 @@ void otherAppChoice(Window& w, QQuickItem* root, Services& s, const OtherAppSett
         return out.join(QLatin1Char(','));
     };
 
-    // GOAL: P4.400, P4.416 -- the selector offers the choices of its shared list, in its order, in these words,
+    // GOAL: P4.400, P4.416, P4.435 -- the selector offers the choices of its shared list, in its order, in these words,
     //       and shows the one in force, by whoever it was set.
     // WHY-THIS-SHAPE: names and words are written out, and the names are compared with the shared table too, so
     //       neither a choice missing from the selector nor one added to the table alone passes. Each choice is
     //       put in force at the daemon, so what the selector shows cannot be its own last choice.
-    // CONTROL: control_batch.sh, 2026-12-13 (T48b), each alone, reverted (bytes restored, green again): the words of
-    //       "mute" and "pause" exchanged for audio (app/qml/Main.qml) -> "P4.416: entry 1 is mute ..." red; the
+    // CONTROL: control_batch.sh, 2026-12-13 (T48b), again 2026-12-14 (T50b) but for actionNames(), each alone, reverted: the words of
+    //       "mute" and "pause" exchanged for audio (app/qml/EveryScreenSettings.qml) -> "P4.416: entry 1 is mute ..." red; the
     //       audio selector given the other's list (the same file) -> "P4.416: 3 choices graded, the selector has 5"
     //       red; in app/daemon/daemon_client.cpp, actionNames() without its last name -> "P4.400: 5 choices graded,
-    //       the selector has 4" red, and actionIn() reading every known choice as "mute" -> "P4.400: entry 0 is
+    //       the selector has 4" red, and readAction() reading every known choice as "mute" -> "P4.400: entry 0 is
     //       keep_running ..." red.
+    //       For the two settings of scenes (2026-12-14, T50b, each alone, reverted, app/qml/EveryScreenSettings.qml): "disabled"
+    //       worded "Enabled" -> "P4.435: entry 0 is disabled ..."; the textures' selector setting the post-processing ->
+    //       "P4.435: picking high_quality sent [] ...", from the check of what a pick sends.
     // COVERAGE-ASSERT: the choices put in force are as many as the shared table has.
     const QList<OtherAppSetting::Choice>& choices = setting.choices;
+    const QString another = QString::fromLatin1(choices[1].action);
     int graded = 0;
     for (qsizetype i = 0; i < choices.size(); ++i) {
         const QString action = QString::fromLatin1(choices[i].action);
@@ -1226,15 +1268,15 @@ void otherAppChoice(Window& w, QQuickItem* root, Services& s, const OtherAppSett
     expect(graded == setting.sharedNames.size() && box->property("count").toInt() == graded,
            goal + QStringLiteral("%1 choices graded, the selector has %2").arg(graded).arg(box->property("count").toInt()));
 
-    // GOAL: P4.400, P4.416 -- picking a choice sends it once, the selector shows it while the daemon has not answered
+    // GOAL: P4.400, P4.416, P4.435 -- picking a choice sends it once, the selector shows it while the daemon has not answered
     //       and is greyed out meanwhile, and shows it once the daemon has it.
     // WHY-THIS-SHAPE: the setter is held, so "while" is a state and not a race; one pick per choice, each from
     //       another one in force, so a pick that sent a fixed name is seen.
     // CONTROL: control_batch.sh, 2026-12-13, each alone, reverted (bytes restored, green again):
-    //       setOtherAppFullscreen() sending "stop" (app/daemon/daemon_client.cpp, T47a) -> "P4.400: picking
-    //       keep_running sent [stop] ..." red; for T48b, the first selector not showing the pending choice
-    //       (app/qml/Main.qml) -> the same line red; none greyed while a choice is sent (app/qml/OtherAppChoice.qml)
-    //       -> the same with "greyed 0"; the audio selector setting the other setting (app/qml/Main.qml) ->
+    //       setOtherAppFullscreen() sending "stop" (app/daemon/daemon_client.cpp, T50b) -> "P4.400: picking
+    //       keep_running sent [stop] ..." red; for T50b, the first selector not showing the pending choice
+    //       (app/qml/EveryScreenSettings.qml) -> the same line red; none greyed while a choice is sent (app/qml/SettingChoice.qml, T48b)
+    //       -> the same with "greyed 0"; the audio selector setting the other setting (app/qml/EveryScreenSettings.qml, T50b) ->
     //       "P4.416: picking keep_running sent [] ..." red.
     for (int i = 0; i < int(choices.size()); ++i) {
         const QString action = QString::fromLatin1(choices[i].action);
@@ -1257,17 +1299,18 @@ void otherAppChoice(Window& w, QQuickItem* root, Services& s, const OtherAppSett
                    .arg(action, sent(mark)).arg(held).arg(during).arg(greyed).arg(done).arg(shows()).arg(box->isEnabled()));
     }
 
-    // GOAL: P4.400, P4.416 -- the selector is greyed out without a daemon, and with one that has no such setting, where
+    // GOAL: P4.400, P4.416, P4.435 -- the selector is greyed out without a daemon, and with one that has no such setting, where
     //       it shows nothing; a choice this app does not know is said to be a newer one's, and can be replaced.
     // WHY-THIS-SHAPE: usable before and after each, so a selector that is always greyed fails.
     // CONTROL: control_batch.sh, 2026-12-13 (T48b), each alone, reverted (bytes restored, green again): in
-    //       app/qml/OtherAppChoice.qml, `root.known` dropped from `enabled:` -> "an older daemon (read 1): greyed 0"
+    //       app/qml/SettingChoice.qml, `root.known` dropped from `enabled:` -> "an older daemon (read 1): greyed 0"
     //       and "no daemon (gone 1): greyed 0" in the one red line; "Set by a newer WallpaperX" made empty -> "usable
-    //       1 showing """ red; the audio selector asking whether the other setting is known (app/qml/Main.qml) ->
+    //       1 showing """ red; the audio selector asking whether the other setting is known
+    //       (app/qml/EveryScreenSettings.qml, 2026-12-14, T50b) ->
     //       the "P4.416: usable ..." line red.
     {
-        const bool before = inForce(QStringLiteral("mute"), true) && box->isEnabled();
-        const bool older = inForce(QStringLiteral("mute"), false);
+        const bool before = inForce(another, true) && box->isEnabled();
+        const bool older = inForce(another, false);
         const bool olderGreyed = !box->isEnabled();
         const QString olderShows = shows();
         const bool newer = inForce(QJsonValue::Null, true);
@@ -1278,7 +1321,7 @@ void otherAppChoice(Window& w, QQuickItem* root, Services& s, const OtherAppSett
         const bool goneGreyed = !box->isEnabled();
         const QString why = fake.start();
         const bool back = why.isEmpty() && waitFor([&] { return s.daemon.state() == DaemonClient::State::Ready; }, kWaitMs) &&
-                          inForce(QStringLiteral("mute"), true) && box->isEnabled();
+                          inForce(another, true) && box->isEnabled();
         expect(before && older && olderGreyed && olderShows.isEmpty() && newer && newerUsable &&
                    newerShows == u"Set by a newer WallpaperX" && gone && goneGreyed && back,
                goal + QStringLiteral("usable %1; an older daemon (read %2): greyed %3 showing \"%4\"; a newer choice (read %5): usable %6 "
@@ -1287,10 +1330,10 @@ void otherAppChoice(Window& w, QQuickItem* root, Services& s, const OtherAppSett
                    .arg(gone).arg(goneGreyed).arg(back));
     }
 
-    // GOAL: P4.400, P4.416 -- a refused change says so in the window, and the selector goes back to the choice in force.
+    // GOAL: P4.400, P4.416, P4.435 -- a refused change says so in the window, and the selector goes back to the choice in force.
     // CONTROL: control_batch.sh, 2026-12-13, each alone, reverted (bytes restored, green again): the message label
-    //       given `text: ""` (app/qml/OtherAppChoice.qml, T48b) -> "a refused choice (failed 1) says """ red; the
-    //       audio selector given the other's message (app/qml/Main.qml, T48b) -> the same for P4.416; ApplyController
+    //       given `text: ""` (app/qml/SettingRow.qml, T50b) -> "a refused choice (failed 1) says """ red; the
+    //       audio selector given the other's message (app/qml/EveryScreenSettings.qml, T50b) -> the same for P4.416; ApplyController
     //       keeping the refused choice as the pending one (app/daemon/apply_controller.h, T47a) -> "leaves the
     //       selector on "Stop (free memory)"" red. onActivated not restoring the binding stays green: the pending
     //       choice coming and going moves the selector anyway.
@@ -1300,10 +1343,260 @@ void otherAppChoice(Window& w, QQuickItem* root, Services& s, const OtherAppSett
     const bool failed = waitFor([&] { return state() == Progress::Failed; }, kWaitMs) && settle(w.window);
     const QQuickItem* label = labelStarting(root, QString::fromLatin1(setting.notChanged));
     const QString said = label != nullptr ? label->property("text").toString() : QString();
-    expect(failed && said.endsWith(u"disk full") && shows() == u"Mute" && box->isEnabled(),
+    expect(failed && said.endsWith(u"disk full") && shows() == QLatin1StringView(choices[1].words) && box->isEnabled(),
            goal + QStringLiteral("a refused choice (failed %1) says \"%2\" and leaves the selector on \"%3\", usable %4")
                .arg(failed).arg(said, shows()).arg(box->isEnabled()));
     fake.refuse.clear();
+}
+
+// P4.435, P4.436: the settings for scenes, why a change failed, and the wheel over them. `steam` holds no item yet.
+void sceneSettings(Window& w, QQuickItem* root, LibraryManager& library, Services& s, const QString& steam) {
+    using Progress = ApplyController::Progress;
+    FakeDaemon& fake = s.daemonFake;
+    const auto shown = [&](const char* text) {
+        qsizetype n = 0;
+        for (QQuickItem* item : allInheriting(root, "QQuickItem")) {
+            n += item->isVisible() && item->property("text").toString().contains(QString::fromUtf8(text)) ? 1 : 0;
+        }
+        return int(n);
+    };
+
+    // GOAL: P4.435 -- the settings for scenes are shown only while the library lists a scene, one that cannot be used too.
+    // WHY-THIS-SHAPE: one item, first without its package and then with it, so only whether it can be used differs.
+    // CONTROL: control_batch.sh 2026-12-14 (T50b), each alone, reverted: holdsScenes() asking for a usable one
+    //       (app/library/library_manager.cpp, app-usable-only) -> "... shown with an unusable one 0, ..."; the section's `visible`
+    //       made true (app/qml/EveryScreenSettings.qml, app-always-there) -> "P4.435: the scenes' settings are hidden with no scene
+    //       0, ..."; the Settings button's onClicked emptied (app/qml/Main.qml, app-no-button) -> "the "Settings for every screen"
+    //       dialog did not open from the "Settings" button".
+    everyScreenSettings(w.window, true);
+    const bool none = !library.holdsScenes() && shown("Wallpaper Engine scenes") == 0 && otherAppSelector(root, "Preset:") == nullptr;
+    Entries item = sceneItem(QStringLiteral("Night"));
+    const auto package = item.takeLast();
+    const auto listed = [&](bool usable) {
+        library.rescan();
+        return waitFor([&] {
+            return std::ranges::any_of(library.wallpapers(), [&](const Wallpaper& found) { return found.title == u"Night" && found.usable() == usable; });
+        }, kWaitMs) && settle(w.window);
+    };
+    const auto offered = [&] { return shown("Wallpaper Engine scenes") == 1 && otherAppSelector(root, "Preset:") != nullptr; };
+    if (!writeItem(steam, QStringLiteral("3001"), item).isEmpty() || !listed(false)) {
+        testing::harnessFailure("P4.435: the scene with no package was not listed as one that cannot be used");
+        return;
+    }
+    const bool unusable = offered();
+    if (!writeBytes(steamItemFolder(steam) + QStringLiteral("/3001/") + package.first, package.second) || !listed(true)) {
+        testing::harnessFailure("P4.435: the scene was not listed as usable");
+        return;
+    }
+    const bool usable = offered();
+    expect(none && unusable && usable,
+           QStringLiteral("P4.435: the scenes' settings are hidden with no scene %1, shown with an unusable one %2, with a usable one %3")
+               .arg(none).arg(unusable).arg(usable));
+    if (!usable) {
+        return;
+    }
+
+    otherAppChoice(w, root, s,
+                   {"P4.435", "Post-processing:", "SetPostProcessing", "Post-processing was not changed.", &FakeDaemon::postProcessing,
+                    &FakeDaemon::reportsSceneQuality, &ApplyController::postProcessingState,
+                    {{"disabled", "Disabled"}, {"enabled", "Enabled"}, {"ultra", "Ultra"}}, namesIn(kPostProcessing)});
+    otherAppChoice(w, root, s,
+                   {"P4.435", "Texture resolution:", "SetTextureResolution", "The texture resolution was not changed.",
+                    &FakeDaemon::textureResolution, &FakeDaemon::reportsSceneQuality, &ApplyController::textureResolutionState,
+                    {{"high_quality", "High Quality"}, {"high_performance", "High Performance"}, {"automatic", "Automatic"}},
+                    namesIn(kTextureResolutions)});
+
+    // GOAL: P4.432, P4.435 -- the preset shown is the one the frame rate and the post-processing in force come to, "None of
+    //       these" for any other pair; picking one sends its name.
+    // WHY-THIS-SHAPE: the pairs are put in force at the daemon and written out here. Two of them differ from a preset in the
+    //       rate alone and two in the post-processing alone.
+    // CONTROL: control_batch.sh 2026-12-14 (T50b), each alone, reverted: presetOf() comparing the rate alone
+    //       (shared/scene_quality_setting.h, app-preset-by-rate) -> "P4.432: the presets shown are [...]"; setPreset() always
+    //       sending low (app/daemon/daemon_client.cpp, app-preset-sent) -> "P4.432: picking Medium ... sent [SetPreset low] ...".
+    const auto inForce = [&](int rate, const char* postProcessing) {
+        fake.frameRate = rate;
+        fake.postProcessing = QString::fromLatin1(postProcessing);
+        bool read = false;
+        const auto c = QObject::connect(&s.daemon, &DaemonClient::statusRead, [&] { read = true; });
+        s.daemon.refresh();
+        const bool ok = waitFor([&] { return read; }, kWaitMs) && settle(w.window);
+        QObject::disconnect(c);
+        return ok;
+    };
+    QQuickItem* const presets = otherAppSelector(root, "Preset:");
+    const auto shows = [](QQuickItem* box) { return box->property("displayText").toString(); };
+    QStringList got;
+    for (const auto& [rate, glow] : {std::pair{15, "disabled"}, {15, "enabled"}, {25, "enabled"}, {30, "ultra"}, {25, "ultra"}, {15, "ultra"},
+                                     {30, "enabled"}, {60, "ultra"}}) {
+        got.append(inForce(rate, glow) ? shows(presets) : QStringLiteral("(not read)"));
+    }
+    expect(got == QStringList{QStringLiteral("Low"), QStringLiteral("Medium"), QStringLiteral("High"), QStringLiteral("Ultra"),
+                              QStringLiteral("None of these"), QStringLiteral("None of these"), QStringLiteral("None of these"),
+                              QStringLiteral("None of these")},
+           QStringLiteral("P4.432: the presets shown are [%1]").arg(got.join(u',')));
+    const qsizetype mark = fake.calls.size();
+    choosePause(presets, 1);
+    const bool set = waitFor([&] { return s.applier.presetState() == Progress::Done; }, kWaitMs) && settle(w.window);
+    QStringList sent;
+    for (const FakeCall& c : fake.calls.mid(mark)) {
+        if (c.member.startsWith(u"Set")) {
+            sent.append(c.member + u' ' + c.args.value(0).toString());
+        }
+    }
+    expect(set && sent == QStringList{QStringLiteral("SetPreset medium")} && shows(presets) == u"Medium",
+           QStringLiteral("P4.432: picking Medium (done %1) sent [%2] and shows \"%3\"").arg(set).arg(sent.join(u','), shows(presets)));
+
+    // GOAL: P4.435 -- a change that fails while the settings are open says so there, once, and no more after they are closed;
+    //       one answered after they were closed says so in the main window, and once only when they are opened again.
+    // WHY-THIS-SHAPE: every shown text holding the reason is counted over the whole window, so the same sentence in both
+    //       places at once, or left behind, shows. The late answer is held until the settings are closed.
+    // CONTROL: control_batch.sh 2026-12-14 (T50b), each alone, reverted: in app/qml/EveryScreenSettings.qml, onAboutToHide
+    //       dropped (app-not-forgotten) -> "... after closing them 1", and the message given to another setting's row
+    //       (app-other-row) -> "... at its setting 0, ..."; in app/qml/Main.qml, the label shown with the settings open too
+    //       (app-told-twice) -> "... with the settings open is shown 2 time(s) ...", and without this setting's message
+    //       (app-late-untold) -> "... that came with the settings closed is shown 0 time(s) ...".
+    QQuickItem* const glow = otherAppSelector(root, "Post-processing:");
+    const auto failed = [&] { return waitFor([&] { return s.applier.postProcessingState() == Progress::Failed; }, kWaitMs) && settle(w.window); };
+    fake.refuse.insert(QStringLiteral("SetPostProcessing"), {QStringLiteral("io.wallpaperx.Daemon.Error.RenderFailed"), QStringLiteral("first reason")});
+    choosePause(glow, 0);
+    const bool failedOpen = failed();
+    const int whileOpen = shown("first reason");
+    // Up to the row of the setting, which has its title.
+    QQuickItem* row = glow;
+    while (row != nullptr && row->property("title").toString() != u"Post-processing:") {
+        row = row->parentItem();
+    }
+    const bool atItsSetting = row != nullptr && labelStarting(row, QStringLiteral("Post-processing was not changed.")) != nullptr;
+    everyScreenSettings(w.window, false);
+    const int onceClosed = shown("first reason");
+    fake.refuse.clear();
+    fake.hold = {QStringLiteral("SetPostProcessing")};
+    everyScreenSettings(w.window, true);
+    choosePause(glow, 0);
+    const bool held = waitFor([&] { return fake.held.size() == 1; }, kWaitMs);
+    everyScreenSettings(w.window, false);
+    fake.refuseAt(0, QStringLiteral("io.wallpaperx.Daemon.Error.RenderFailed"), QStringLiteral("second reason"));
+    fake.hold.clear();
+    const bool failedLate = held && failed();
+    const int inWindow = shown("second reason");
+    everyScreenSettings(w.window, true);
+    const int openedAgain = shown("second reason");
+    everyScreenSettings(w.window, false);
+    const int inTheEnd = shown("second reason");
+    expect(failedOpen && whileOpen == 1 && atItsSetting && onceClosed == 0,
+           QStringLiteral("P4.435: a failure (%1) with the settings open is shown %2 time(s), at its setting %3, after closing them %4")
+               .arg(failedOpen).arg(whileOpen).arg(atItsSetting).arg(onceClosed));
+    expect(failedLate && inWindow == 1 && openedAgain == 1 && inTheEnd == 0,
+           QStringLiteral("P4.435: a failure (%1) that came with the settings closed is shown %2 time(s), once opened %3, closed again %4")
+               .arg(failedLate).arg(inWindow).arg(openedAgain).arg(inTheEnd));
+
+    // GOAL: P4.435 -- a texture change not answered in time says so without saying it was not changed, and the selector can
+    //       be used and shows the daemon's value; the answer, when it comes, replaces that: the new value, or the reason.
+    // WHY-THIS-SHAPE: the app's wait is its own setting (DaemonTimeouts::texturesMs), longer here than the usual answer takes
+    //       and shorter than a test's patience. Nothing reads the daemon's status while the answer is out.
+    // CONTROL: control_batch.sh 2026-12-14 (T50b), each alone, reverted, in app/daemon/apply_controller.cpp: the timer never
+    //       started (app-no-limit) -> "P4.435: a texture change unanswered in time (0) ..."; its sentence "was not changed"
+    //       (app-late-says-not) -> "... in time (1) says so 0 ..."; an answer after it passed over (app-late-ignored) -> "P4.435: a
+    //       late yes (0) ...".
+    everyScreenSettings(w.window, true);
+    QQuickItem* const textures = otherAppSelector(root, "Texture resolution:");
+    const char* const kLate = "The WallpaperX service has not finished changing the texture resolution: it is still at it, or it does not answer.";
+    const auto late = [&](int choice) {
+        fake.hold = {QStringLiteral("SetTextureResolution")};
+        choosePause(textures, choice);
+        return waitFor([&] { return fake.held.size() == 1 && s.applier.textureResolutionState() == Progress::Failed; }, kWaitMs) && settle(w.window);
+    };
+    fake.textureResolution = QStringLiteral("automatic");
+    if (!inForce(25, "ultra") || shows(textures) != u"Automatic") {
+        testing::harnessFailure("P4.435: automatic never reached the window");
+        return;
+    }
+    const bool late1 = late(1);
+    const bool said = shown(kLate) == 1 && shown("The texture resolution was not changed") == 0;
+    const bool usableAgain = textures->isEnabled() && shows(textures) == u"Automatic";
+    fake.hold.clear();
+    fake.release();
+    const bool yes = waitFor([&] { return s.applier.textureResolutionState() == Progress::Done; }, kWaitMs) && settle(w.window);
+    const bool replaced = shown(kLate) == 0 && shows(textures) == u"High Performance";
+    const bool late2 = late(0);
+    fake.refuseAt(0, QStringLiteral("io.wallpaperx.Daemon.Error.RenderFailed"), QStringLiteral("monitor 1 has no room"));
+    fake.hold.clear();
+    const bool no = waitFor([&] { return shown("monitor 1 has no room") == 1; }, kWaitMs);
+    const bool reason = shown("The texture resolution was not changed.") == 1 && shown(kLate) == 0;
+    expect(late1 && said && usableAgain,
+           QStringLiteral("P4.435: a texture change unanswered in time (%1) says so %2; the selector is usable and shows the old value %3")
+               .arg(late1).arg(said).arg(usableAgain));
+    expect(yes && replaced && late2 && no && reason,
+           QStringLiteral("P4.435: a late yes (%1) replaces the sentence with the new value %2; a late no (%3, %4) with its reason %5")
+               .arg(yes).arg(replaced).arg(late2).arg(no).arg(reason));
+    fake.textureResolution = QStringLiteral("automatic");
+    static_cast<void>(inForce(25, "ultra"));
+
+    // GOAL: P4.436 -- the wheel over a selector of these settings scrolls them and changes nothing, and sideways neither.
+    // WHY-THIS-SHAPE: a selector of this style takes the wheel only where it is told to, so it is told, and is given the same
+    //       event itself first: it must change then, or its keeping still under the page's says nothing. LIMIT: this is Qt's
+    //       own handling of the wheel, not that of KDE's style, whose selectors and sliders take it unasked.
+    // CONTROL: control_batch.sh 2026-12-14 (T50b), each alone, reverted, in app/qml/WheelScroll.qml: the wheel's area put under the
+    //       controls -> "P4.436: the wheel over a selector ..." and "P4.436: the sideways wheel over a selector ...". LIMIT: its
+    //       second WheelHandler, for the sideways wheel, taken away alone stays green: offscreen that wheel ends at the area above
+    //       the controls with or without it, so what it is for is seen only in KDE's own style.
+    w.window.resize(800, 420);
+    const bool small = waitFor([&] { return w.window.height() == 420; }, kWaitMs) && settle(w.window);
+    QQuickItem* const view = scrolledBy(textures);
+    const double room = view != nullptr ? view->property("contentHeight").toDouble() - view->height() : 0;
+    if (!small || room < 130 || !bringIntoView(view, textures)) {
+        notVerified("P4.436 in the settings", QStringLiteral("the settings do not scroll in a small window (room %1)").arg(room).toStdString());
+    } else {
+        const auto scrolled = [&] { return view->property("contentY").toDouble(); };
+        const auto index = [&] { return textures->property("currentIndex").toInt(); };
+        const auto landed = [&] {
+            return waitFor([&] { return s.applier.textureResolutionState() != Progress::Working; }, kWaitMs) && settle(w.window);
+        };
+        textures->setProperty("wheelEnabled", true);
+        wheelInto(textures, QPoint(0, 120));
+        const bool takes = landed() && index() == 1;
+        wheelInto(textures, QPoint(120, 0));
+        const bool takesSideways = landed() && index() != 1;
+        choosePause(textures, 1);
+        landed();
+        // From the end of the settings or near it, so the page is wheeled up.
+        const qsizetype before = fake.calls.size();
+        const double from = scrolled();
+        wheelOver(w.window, textures, QPoint(0, 120));
+        const double moved = from - scrolled();
+        const bool kept = landed() && index() == 1;
+        const bool nothing = std::ranges::none_of(fake.calls.mid(before), [](const FakeCall& c) { return c.member.startsWith(u"Set"); });
+        // Whatever the first wheel did to it, from the same value again.
+        choosePause(textures, 1);
+        const bool back = landed() && bringIntoView(view, textures) && index() == 1;
+        const double still = scrolled();
+        wheelOver(w.window, textures, QPoint(120, 0));
+        const bool keptSideways = landed() && back && index() == 1 && scrolled() == still;
+        textures->setProperty("wheelEnabled", false);
+        if (!takes || !takesSideways) {
+            testing::harnessFailure("P4.436: the selector does not take the wheel given to it, so nothing was graded");
+        } else {
+            expect(moved > 20 && kept && nothing,
+                   QStringLiteral("P4.436: the wheel over a selector scrolls the settings %1 px, keeps its value %2 and sends nothing %3").arg(moved).arg(kept).arg(nothing));
+            expect(keptSideways, QStringLiteral("P4.436: the sideways wheel over a selector changes nothing %1").arg(keptSideways));
+        }
+    }
+    everyScreenSettings(w.window, false);
+    library.clearSelection();
+
+    // GOAL: P4.436 -- at 1280x800 with two monitors, one selected, the wallpaper list is at least one whole row high.
+    // WHY-THIS-SHAPE: the pair whose shape asks for the most room, and the row height is the list's own.
+    // CONTROL: app/qml/Main.qml's `window.height * 0.45` made `* 0.6` (control_batch.sh 2026-12-14, T50b, app-list-low, reverted)
+    //       -> "P4.436: the list is ... px high and a row of it 183".
+    if (w.show("P4.436", layoutOf({{"DP-1", 1, 0, 0, 2560, 1440}, {"DP-2", 2, 2560, 0, 1440, 2560}}), QSize(1280, 800)) &&
+        w.client.select(QStringLiteral("DP-1")) && settle(w.window)) {
+        const QList<QQuickItem*> grids = allInheriting(root, "QQuickGridView");
+        const double high = grids.size() == 1 && grids[0]->isVisible() ? grids[0]->height() : -1;
+        const double row = grids.size() == 1 ? grids[0]->property("cellHeight").toDouble() : 0;
+        expect(row > 0 && high >= row, QStringLiteral("P4.436: the list is %1 px high and a row of it %2").arg(high).arg(row));
+    } else {
+        testing::harnessFailure("P4.436: the two monitors were not shown with one selected");
+    }
 }
 
 // P4.419, P4.420: the line that asks to restart Plasma. No systemd is on this bus, so a restart fails at once.
@@ -1382,7 +1675,13 @@ int main(int argc, char* argv[]) {
     fake->edidMode = FakeKScreen::Mode::Hold;
     auto client = std::make_unique<KScreenClient>(dbusSource(fake->service()));
     const QString libraryDirectory = scratch.path() + QStringLiteral("/wallpaperx");
-    auto library = std::make_unique<LibraryManager>(wallpapersDirectory(libraryDirectory), 30);
+    const QString steam = scratch.path() + QStringLiteral("/steam");
+    if (!QDir().mkpath(steamItemFolder(steam)) || !writeSteamRoot(steam, {steam}).isEmpty()) {
+        notVerified(kGoals, "the fake Steam folder could not be written");
+        return wallpaperx::testing::reportNotVerifiedOrPassed();
+    }
+    auto library = std::make_unique<LibraryManager>(wallpapersDirectory(libraryDirectory), 30, 200, LibraryManager::Watching::Inotify, 2000,
+                                                    QStringList{steam});
     auto importer = std::make_unique<Importer>(libraryDirectory, wallpapersDirectory(libraryDirectory), 30);
     // Stand-ins for the daemon and plasmashell under test-only names (fake_wallpaperx.h).
     CallLog log;
@@ -1394,7 +1693,7 @@ int main(int argc, char* argv[]) {
         notVerified(kGoals, "the daemon and plasmashell stand-ins could not stand up: " + fault.toStdString());
         return wallpaperx::testing::reportNotVerifiedOrPassed();
     }
-    auto daemon = std::make_unique<DaemonClient>(QDBusConnection::sessionBus(), daemonFake->service(), DaemonTimeouts{2000});
+    auto daemon = std::make_unique<DaemonClient>(QDBusConnection::sessionBus(), daemonFake->service(), DaemonTimeouts{2000, 1500});
     auto plasma = std::make_unique<PlasmaController>(QDBusConnection::sessionBus(), shellFake->service(), 2000);
     auto applier = std::make_unique<ApplyController>(*client, *library, *daemon, *plasma,
                                                      scratch.path() + QStringLiteral("/screen-settings.json"));
@@ -1444,6 +1743,7 @@ int main(int argc, char* argv[]) {
                         "What another application's audio does was not changed.", &FakeDaemon::otherAudio, &FakeDaemon::reportsOtherAudio,
                         &ApplyController::otherAppAudioState,
                         {{"keep_running", "Keep running"}, {"mute", "Mute"}, {"pause", "Pause"}}, namesIn(kOtherAudioActions)});
+        sceneSettings(w, window->contentItem(), *library, services, steam);
     }
 
     root.reset();

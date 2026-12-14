@@ -6,12 +6,13 @@ set(qml_dir ${WALLPAPERX_APP_TESTS_DIR}/../qml)
 qt_add_executable(wallpaperx-library-view-test ${WALLPAPERX_APP_TESTS_DIR}/library_view_test.cpp)
 set_source_files_properties(${qml_dir}/LibraryView.qml PROPERTIES QT_RESOURCE_ALIAS LibraryView.qml)
 set_source_files_properties(${qml_dir}/WallpaperDetail.qml PROPERTIES QT_RESOURCE_ALIAS WallpaperDetail.qml)
+set_source_files_properties(${qml_dir}/WheelScroll.qml PROPERTIES QT_RESOURCE_ALIAS WheelScroll.qml)
 qt_add_qml_module(wallpaperx-library-view-test
     URI WallpaperX
     VERSION 1.0
     SOURCES ${WALLPAPERX_APP_LIBRARY_SOURCES} ${WALLPAPERX_APP_PREVIEW_SOURCES} ${WALLPAPERX_APP_KDE_SOURCES}
             ${WALLPAPERX_APP_APPLY_SOURCES}
-    QML_FILES ${qml_dir}/LibraryView.qml ${qml_dir}/WallpaperDetail.qml
+    QML_FILES ${qml_dir}/LibraryView.qml ${qml_dir}/WallpaperDetail.qml ${qml_dir}/WheelScroll.qml
 )
 wallpaperx_app_test_target(wallpaperx-library-view-test)
 wallpaperx_app_library_test_target(wallpaperx-library-view-test)

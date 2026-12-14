@@ -7,6 +7,7 @@
 #include <QHash>
 #include <QObject>
 #include <QString>
+#include <QTimer>
 #include <QVariant>
 #include <QVariantMap>
 #include <QtQml/qqmlregistration.h>
@@ -25,7 +26,7 @@ class PlasmaController;
 // Puts the wallpaper open in the library on the monitor selected in the picker, keeps the selected
 // monitor's copy of its settings in step while that monitor shows it, and sets the selected monitor's
 // pause mode, sound and frame rate, and for every screen sound, frame rate and what another application
-// being fullscreen or playing audio does.
+// being fullscreen or playing audio does, and how Wallpaper Engine scenes are drawn.
 //
 // Apply asks the daemon first, which is what decides the picture, then Plasma, which only switches
 // the desktop to the plugin that draws it. Every failure ends in a state with a sentence saying
@@ -76,6 +77,16 @@ class ApplyController : public QObject {
     Q_PROPERTY(Progress otherAppAudioState READ otherAppAudioState NOTIFY otherAppAudioChanged)
     Q_PROPERTY(QString otherAppAudioMessage READ otherAppAudioMessage NOTIFY otherAppAudioChanged)
     Q_PROPERTY(QVariant pendingOtherAppAudio READ pendingOtherAppAudio NOTIFY otherAppAudioChanged)
+    // And for how Wallpaper Engine scenes are drawn, and a preset of that and the frame rate.
+    Q_PROPERTY(Progress postProcessingState READ postProcessingState NOTIFY postProcessingChanged)
+    Q_PROPERTY(QString postProcessingMessage READ postProcessingMessage NOTIFY postProcessingChanged)
+    Q_PROPERTY(QVariant pendingPostProcessing READ pendingPostProcessing NOTIFY postProcessingChanged)
+    Q_PROPERTY(Progress textureResolutionState READ textureResolutionState NOTIFY textureResolutionChanged)
+    Q_PROPERTY(QString textureResolutionMessage READ textureResolutionMessage NOTIFY textureResolutionChanged)
+    Q_PROPERTY(QVariant pendingTextureResolution READ pendingTextureResolution NOTIFY textureResolutionChanged)
+    Q_PROPERTY(Progress presetState READ presetState NOTIFY presetChanged)
+    Q_PROPERTY(QString presetMessage READ presetMessage NOTIFY presetChanged)
+    Q_PROPERTY(QVariant pendingPreset READ pendingPreset NOTIFY presetChanged)
     // While the selected screen shows the wallpaper open in the library and the daemon decodes parts or all of it on
     // the processor, a sentence saying so; else empty.
     Q_PROPERTY(QString processorNotice READ processorNotice NOTIFY processorNoticeChanged)
@@ -124,6 +135,15 @@ public:
     Progress otherAppAudioState() const { return m_otherAppAudio.state; }
     QString otherAppAudioMessage() const { return messageOf(m_otherAppAudio); }
     QVariant pendingOtherAppAudio() const { return pendingOf(m_otherAppAudio); }
+    Progress postProcessingState() const { return m_postProcessing.state; }
+    QString postProcessingMessage() const { return messageOf(m_postProcessing); }
+    QVariant pendingPostProcessing() const { return pendingOf(m_postProcessing); }
+    Progress textureResolutionState() const { return m_textureResolution.state; }
+    QString textureResolutionMessage() const { return messageOf(m_textureResolution); }
+    QVariant pendingTextureResolution() const { return pendingOf(m_textureResolution); }
+    Progress presetState() const { return m_preset.state; }
+    QString presetMessage() const { return messageOf(m_preset); }
+    QVariant pendingPreset() const { return pendingOf(m_preset); }
     QString processorNotice() const;
     QString partlySupportedNotice() const;
     QString settingsNotAppliedNotice() const;
@@ -150,6 +170,13 @@ public:
     Q_INVOKABLE void setOtherAppFullscreen(const QString& action);
     // The same while another application plays audio, an OtherAudioAction name.
     Q_INVOKABLE void setOtherAppAudio(const QString& action);
+    // The same for how Wallpaper Engine scenes are drawn, a PostProcessing name and a TextureResolution one.
+    Q_INVOKABLE void setPostProcessing(const QString& action);
+    Q_INVOKABLE void setTextureResolution(const QString& action);
+    // Sets the frame rate on every screen and the post-processing, as the Preset of this name has them.
+    Q_INVOKABLE void setPreset(const QString& name);
+    // Forgets why the last change of each setting for every screen failed, as read. One still running keeps its own.
+    Q_INVOKABLE void forgetEveryScreenFailures();
 
 signals:
     void applyChanged();
@@ -162,6 +189,9 @@ signals:
     void screenFrameRateChanged();
     void otherAppFullscreenChanged();
     void otherAppAudioChanged();
+    void postProcessingChanged();
+    void textureResolutionChanged();
+    void presetChanged();
     void processorNoticeChanged();
     void shownNoticeChanged();
 
@@ -174,6 +204,8 @@ private:
         QString message;
         QString output;
         QVariant value;
+        // Counts a global setting's changes: only the answer to the latest settles it.
+        quint64 attempt = 0;
     };
     using ChangeSignal = void (ApplyController::*)();
 
@@ -188,6 +220,10 @@ private:
     // Sends a setting for every screen; `what` is the failure sentence's start.
     void changeGlobalSetting(Change& change, ChangeSignal changed, const QVariant& value, const QString& what,
                              std::function<void(std::function<void(std::expected<void, QString>)>)> send);
+    // The same for one that is an action's name, which does nothing for any other name; `set` is its setter.
+    template <class Action>
+    void changeChoice(Change& change, ChangeSignal changed, const QString& action, const QString& what,
+                      void (DaemonClient::*set)(QObject*, const QString&, std::function<void(std::expected<void, QString>)>));
     // Binds the selected monitor and hands its id to `send`; `what` names the setting in a failure.
     void changeScreenSetting(Change& change, ChangeSignal changed, const QVariant& value, const QString& what,
                              std::function<void(int monitorId, std::function<void(std::expected<void, QString>)>)> send);
@@ -279,6 +315,11 @@ private:
     Change m_screenFrameRate;
     Change m_otherAppFullscreen{true};
     Change m_otherAppAudio{true};
+    Change m_postProcessing{true};
+    Change m_textureResolution{true};
+    // Runs out when the daemon has not answered a texture change in time.
+    QTimer m_texturesLate;
+    Change m_preset{true};
 };
 
 } // namespace wallpaperx

@@ -174,6 +174,10 @@ Wallpaper readWorkshopItem(int parent, const QByteArray& name, const QString& pa
     const auto broken = [&](QString problem) {
         Wallpaper item = brokenItem(path, std::move(problem), stamp);
         item.title = QString::fromStdString(project->title);
+        // For LibraryManager::holdsScenes(); whether it can be used is usable()'s to say.
+        if (project->kind == we::Project::Kind::Scene) {
+            item.type = QStringLiteral("scene");
+        }
         for (const std::string& tag : project->tags) {
             item.tags.append(QString::fromStdString(tag));
         }

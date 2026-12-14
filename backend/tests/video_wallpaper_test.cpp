@@ -13844,7 +13844,7 @@ void runSceneGrowthShortfallChecks(const WallpaperManager::Config& base) {
     std::printf("video_wallpaper_test: sceneGrowthShortfall: %d clock frame(s), %d growth attempt(s) among them\n", shown, clockAttempts);
     // GOAL: P4.285 -- the clock round's growth (DrawSmaller) that fails keeps the screen drawn: frames shown, no
     //       last_error. False if the clock round's prepare() throws the shortage.
-    // CONTROL: control_batch.sh, --phase '^sceneGrowthShortfall$', NVIDIA, T37b, re-run T40b, restored green:
+    // CONTROL: control_batch.sh, --phase '^sceneGrowthShortfall$', NVIDIA, T37b, re-run T40b and T50a, restored green:
     //       backend/daemon/wallpaper_manager_scenes.cpp advanceScenesLocked(), its prepareSceneViewLocked() given
     //       CanvasShortfall::Throw -> this line (and the two below it, the failed screen being rebuilt).
     const std::optional<wallpaperx::MonitorStatus> clocked = monitorStatus(manager, 0);
@@ -13909,7 +13909,7 @@ void runSceneWordsClockChecks(const WallpaperManager::Config& base) {
     //       itself, so a made-up one cannot replace the wait.
     // CONTROL: control_batch.sh, --phase '^sceneWordsClock$', NVIDIA, T40b, each restored green:
     //       backend/daemon/wallpaper_manager_scenes.cpp prepareSceneViewLocked() setting the time after prepare()
-    //       -> "words that change at the last frame ..."; advanceScenesLocked()'s `session.run(now)` made
+    //       (again T50a) -> "words that change at the last frame ..."; advanceScenesLocked()'s `session.run(now)` made
     //       `session.stop(now)` -> "the words start clear of the middle and the clock draws ...".
     // COVERAGE-ASSERT: the animation seen to end, not a stretch of time passed.
     {
@@ -14620,6 +14620,7 @@ void runSceneBlameChecks(const WallpaperManager::Config& base, const std::string
     //       gives it to; the request's own read of the item is on the child's main thread and is passed over.
     // CONTROL: backend/daemon/wallpaper_manager_scenes.cpp, control_batch.sh, --phase '^sceneBlame$', 2026-12-08
     //       (T32e), NVIDIA, restored: findOrBuildSceneSessionLocked()'s `if (shownHere)` made `if (true)` -> this line;
+    //       again 2026-12-14 (T50a), now SceneBuild::Named's `if (build.shownHere)` in backend/daemon/scene_sessions.h;
     //       again 2026-12-13 (T43a, scene_build_shown), with the fault on the helper thread, as is
     //       backend/daemon/pass_breaks.cpp's helper without its BlameScope (scene_helper_blame) -> this line.
     {
@@ -14641,7 +14642,8 @@ void runSceneBlameChecks(const WallpaperManager::Config& base, const std::string
     //       then is not rebuilt and the child reports that it never died: not verified, never a pass.
     // CONTROL: backend/daemon/wallpaper_manager_scenes.cpp, control_batch.sh, --phase '^sceneBlame$', 2026-12-08
     //       (T32e), NVIDIA, restored: findOrBuildSceneSessionLocked()'s `if (shownHere)` made `if (false)` -> this line;
-    //       again 2026-12-13 (T43a, scene_build_never).
+    //       again 2026-12-13 (T43a, scene_build_never); again 2026-12-14 (T50b), now SceneBuild::Named's
+    //       `if (build.shownHere)` in backend/daemon/scene_sessions.h.
     {
         const std::filesystem::path dir = library.scratch.path() / "rebuild";
         writeConfig(dir / "config.json", {{kMonitorBlamed, "scene", blamed}});

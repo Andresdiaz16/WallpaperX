@@ -228,6 +228,10 @@ public:
     // The same of `other_app_audio`.
     bool reportsOtherAudio = true;
     QJsonValue otherAudio = QStringLiteral("keep_running");
+    // The same of `post_processing` and `texture_resolution`, which a daemon has both of or neither.
+    bool reportsSceneQuality = true;
+    QJsonValue postProcessing = QStringLiteral("ultra");
+    QJsonValue textureResolution = QStringLiteral("high_quality");
     // What GetPlasmaPlugin answers.
     QString plasmaPlugin = QStringLiteral("none");
     // Monitor id -> the processor_decoding state GetStatus reports for its video ("parts" with a reason, any
@@ -340,6 +344,10 @@ public:
                                                                        {QStringLiteral("reported"), false},
                                                                        {QStringLiteral("playing"), false}});
         }
+        if (reportsSceneQuality) {
+            root.insert(QStringLiteral("post_processing"), QJsonObject{{QStringLiteral("action"), postProcessing}});
+            root.insert(QStringLiteral("texture_resolution"), QJsonObject{{QStringLiteral("action"), textureResolution}});
+        }
         return QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact));
     }
 
@@ -348,7 +356,7 @@ protected:
         // The settings whose change the daemon announces with ConfigChanged, and a wallpaper set, which it
         // announces always.
         const auto settings = [this] {
-            return std::tuple(pause, sound, screenSound, frameRate, screenFrameRate, otherApp, otherAudio);
+            return std::tuple(pause, sound, screenSound, frameRate, screenFrameRate, otherApp, otherAudio, postProcessing, textureResolution);
         };
         const auto before = settings();
         Refusal refusal = take(call);
@@ -395,6 +403,15 @@ protected:
             otherApp = call.args.value(0).toString();
         } else if (call.member == u"SetOtherAppAudio") {
             otherAudio = call.args.value(0).toString();
+        } else if (call.member == u"SetPostProcessing") {
+            postProcessing = call.args.value(0).toString();
+        } else if (call.member == u"SetTextureResolution") {
+            textureResolution = call.args.value(0).toString();
+        } else if (call.member == u"SetPreset") {
+            // Written out, for reportedRate()'s reason.
+            const QString name = call.args.value(0).toString();
+            frameRate = name == u"high" ? 25 : name == u"ultra" ? 30 : 15;
+            postProcessing = name == u"low" ? QStringLiteral("disabled") : name == u"ultra" ? QStringLiteral("ultra") : QStringLiteral("enabled");
         } else if (call.member == u"SetFrameRate") {
             frameRate = reportedRate(call.args.value(0).toInt());
         } else if (call.member == u"SetMonitorFrameRate") {

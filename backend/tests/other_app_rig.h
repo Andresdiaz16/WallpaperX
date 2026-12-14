@@ -3,8 +3,9 @@
 #pragma once
 
 // A manager and its render worker, told what other applications do as DbusService tells it, for the tests of what
-// the wallpapers do meanwhile (other_app_fullscreen_test, other_app_audio_test). It defines vkCreateImage and
-// vkDestroyImage, to count the daemon's own images, so one source file of a binary includes it.
+// the wallpapers do meanwhile (other_app_fullscreen_test, other_app_audio_test, texture_change_test). It defines
+// vkCreateImage and vkDestroyImage, to count the daemon's own images and refuse some, so one source file of a
+// binary includes it.
 
 #include "daemon/render_worker.h"
 #include "daemon/wallpaper_manager.h"
@@ -51,12 +52,29 @@ inline std::map<VkImage, VkExtent3D> g_images;
 inline std::atomic<int> g_made{0};
 inline std::atomic<int> g_destroyed{0};
 
+// Asked of each image the daemon is about to make, on the thread that makes it and with no lock held; false
+// answers the daemon that the card has no memory for it.
+using ImageGate = std::function<bool(const VkImageCreateInfo&)>;
+inline std::shared_ptr<const ImageGate> g_gate;  // under g_imagesMutex
+
+inline void gate(ImageGate asked) {
+    auto next = asked ? std::make_shared<const ImageGate>(std::move(asked)) : nullptr;
+    std::lock_guard<std::mutex> lock(g_imagesMutex);
+    g_gate = std::move(next);
+}
+
 }  // namespace wallpaperx::testing::other_app
 
 extern "C" VkResult vkCreateImage(VkDevice device, const VkImageCreateInfo* info, const VkAllocationCallbacks* allocator,
                                   VkImage* image) {
     static const auto real = reinterpret_cast<PFN_vkCreateImage>(::dlsym(RTLD_NEXT, "vkCreateImage"));
     if (real == nullptr) return VK_ERROR_INITIALIZATION_FAILED;
+    std::shared_ptr<const wallpaperx::testing::other_app::ImageGate> gate;
+    {
+        std::lock_guard<std::mutex> lock(wallpaperx::testing::other_app::g_imagesMutex);
+        gate = wallpaperx::testing::other_app::g_gate;
+    }
+    if (gate && !(*gate)(*info)) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     const VkResult result = real(device, info, allocator, image);
     if (result == VK_SUCCESS) {
         std::lock_guard<std::mutex> lock(wallpaperx::testing::other_app::g_imagesMutex);

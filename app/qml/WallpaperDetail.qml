@@ -156,408 +156,386 @@ Item {
                     }
                 }
 
-                ScrollView {
-                    id: settingsView
-
+                WheelScroll {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
-                    contentWidth: availableWidth
 
-                    ColumnLayout {
-                        width: parent.width
-                        spacing: 8
+                    Label {
+                        // Beside an author's labels or headings too: they are not settings.
+                        visible: !Array.prototype.some.call(root.page, entry => entry.kind === "setting")
+                        textFormat: Text.PlainText
+                        color: palette.placeholderText
+                        text: root.chosen.declaresSettings ? qsTr("WallpaperX cannot offer this wallpaper's settings.")
+                                                           : qsTr("This wallpaper has no settings of its own.")
+                    }
 
-                        // The wheel moves the settings at once, as a desktop list does. Left to the view,
-                        // each notch sets them gliding, and a press while they glide only stops them: the
-                        // first click on a control just scrolled to (Frame as Cover, at the bottom) was lost.
-                        WheelHandler {
-                            onWheel: event => {
-                                const view = settingsView.contentItem;
-                                const step = event.pixelDelta.y !== 0
-                                    ? event.pixelDelta.y
-                                    : event.angleDelta.y / 120 * Qt.styleHints.wheelScrollLines * 20;
-                                view.contentY = Math.max(0, Math.min(view.contentHeight - view.height, view.contentY - step));
-                                event.accepted = true;
-                            }
-                        }
+                    // The page as its author laid it out: each entry a group's heading, a label, or a
+                    // setting's row, shown while its condition holds and its group is open.
+                    Repeater {
+                        model: root.page
 
-                        Label {
-                            // Beside an author's labels or headings too: they are not settings.
-                            visible: !Array.prototype.some.call(root.page, entry => entry.kind === "setting")
-                            textFormat: Text.PlainText
-                            color: palette.placeholderText
-                            text: root.chosen.declaresSettings ? qsTr("WallpaperX cannot offer this wallpaper's settings.")
-                                                               : qsTr("This wallpaper has no settings of its own.")
-                        }
+                        delegate: ColumnLayout {
+                            id: entry
 
-                        // The page as its author laid it out: each entry a group's heading, a label, or a
-                        // setting's row, shown while its condition holds and its group is open.
-                        Repeater {
-                            model: root.page
+                            required property settingsEntry modelData
+                            required property int index
 
-                            delegate: ColumnLayout {
-                                id: entry
+                            Layout.fillWidth: true
+                            spacing: 4
+                            visible: root.shownEntries[entry.index] !== false
+                                     && !(entry.modelData.group >= 0 && root.closedGroups[entry.modelData.group] === true)
 
-                                required property settingsEntry modelData
-                                required property int index
+                            // A click opens or closes the entries after it, up to the next heading.
+                            Button {
+                                id: heading
+
+                                readonly property bool open: root.closedGroups[entry.index] !== true
 
                                 Layout.fillWidth: true
-                                spacing: 4
-                                visible: root.shownEntries[entry.index] !== false
-                                         && !(entry.modelData.group >= 0 && root.closedGroups[entry.modelData.group] === true)
+                                visible: entry.modelData.kind === "group"
+                                flat: true
+                                onClicked: root.toggleGroup(entry.index)
+                                // A Label of its own, so the author's text is shown plain. A heading
+                                // with no text of its own still says what it opens and closes.
+                                contentItem: Label {
+                                    elide: Text.ElideRight
+                                    textFormat: Text.PlainText
+                                    font.bold: true
+                                    text: (heading.open ? "▾ " : "▸ ")
+                                          + (entry.modelData.lines.length > 0 ? entry.modelData.lines[0].text : qsTr("Settings"))
+                                }
+                            }
 
-                                // A click opens or closes the entries after it, up to the next heading.
-                                Button {
-                                    id: heading
+                            // An author's label, plain text: nothing in it is fetched or followed.
+                            Repeater {
+                                model: entry.modelData.kind === "label" ? entry.modelData.lines : []
 
-                                    readonly property bool open: root.closedGroups[entry.index] !== true
+                                delegate: Item {
+                                    id: line
+
+                                    required property var modelData
 
                                     Layout.fillWidth: true
-                                    visible: entry.modelData.kind === "group"
-                                    flat: true
-                                    onClicked: root.toggleGroup(entry.index)
-                                    // A Label of its own, so the author's text is shown plain. A heading
-                                    // with no text of its own still says what it opens and closes.
-                                    contentItem: Label {
+                                    implicitHeight: line.modelData.rule ? 9 : lineText.implicitHeight
+
+                                    Rectangle {
+                                        visible: line.modelData.rule
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        width: parent.width
+                                        height: 1
+                                        color: palette.mid
+                                    }
+                                    Label {
+                                        id: lineText
+
+                                        visible: !line.modelData.rule
+                                        width: parent.width
+                                        wrapMode: Text.Wrap
+                                        textFormat: Text.PlainText
+                                        font.bold: line.modelData.bold
+                                        // A blank line keeps its height.
+                                        text: line.modelData.text === "" ? " " : line.modelData.text
+                                    }
+                                }
+                            }
+
+                            Repeater {
+                                model: entry.modelData.kind === "setting" ? [entry.modelData.setting] : []
+
+                                delegate: RowLayout {
+                                    id: row
+
+                                    required property wallpaperProperty modelData
+                                    readonly property var current: root.values[row.modelData.key]
+                                    // A video's own sound, shown as sound on and a percentage whatever
+                                    // wallpaper.json calls them.
+                                    readonly property bool isMute: row.modelData.key === "mute"
+                                    readonly property bool isVolume: row.modelData.key === "volume"
+                                    // A float that takes only a few values, the speed: one button for each.
+                                    readonly property bool isChoice: row.modelData.choices.length > 0
+                                    readonly property bool isSlider: row.modelData.type === "float" && !row.isChoice
+                                    // As many as the author asks for, trailing zeros kept.
+                                    readonly property bool authorDecimals: entry.modelData.decimals >= 0
+                                    // Otherwise from the value held, not the step: a default or a value set
+                                    // elsewhere need not lie on the step's grid.
+                                    readonly property int decimals: row.authorDecimals ? entry.modelData.decimals
+                                                                                       : row.decimalsOf(Number(row.current))
+
+                                    // Up to six; a binary rounding error such as 0.30000000000000004's is not a decimal.
+                                    function decimalsOf(x) {
+                                        for (let d = 0; d < 6; ++d) {
+                                            const scaled = Math.abs(x) * Math.pow(10, d)
+                                            if (Math.abs(scaled - Math.round(scaled)) < 1e-9 * Math.max(1, scaled))
+                                                return d
+                                        }
+                                        return 6
+                                    }
+
+                                    Layout.fillWidth: true
+
+                                    Label {
+                                        Layout.preferredWidth: 120
                                         elide: Text.ElideRight
                                         textFormat: Text.PlainText
-                                        font.bold: true
-                                        text: (heading.open ? "▾ " : "▸ ")
-                                              + (entry.modelData.lines.length > 0 ? entry.modelData.lines[0].text : qsTr("Settings"))
+                                        text: row.isMute ? qsTr("Sound") : row.isVolume ? qsTr("Volume") : row.modelData.label
                                     }
-                                }
-
-                                // An author's label, plain text: nothing in it is fetched or followed.
-                                Repeater {
-                                    model: entry.modelData.kind === "label" ? entry.modelData.lines : []
-
-                                    delegate: Item {
-                                        id: line
-
-                                        required property var modelData
+                                    Slider {
+                                        Layout.fillWidth: true
+                                        visible: row.isSlider
+                                        from: row.modelData.minimum
+                                        to: row.modelData.maximum
+                                        stepSize: row.modelData.step
+                                        snapMode: row.modelData.step > 0 ? Slider.SnapAlways : Slider.NoSnap
+                                        value: row.isSlider ? row.current : 0
+                                        onMoved: root.library.setPropertyValue(row.modelData.key, value)
+                                    }
+                                    Label {
+                                        visible: row.isSlider
+                                        textFormat: Text.PlainText
+                                        // The value held with its decimals, up to six, and every digit before
+                                        // the point.
+                                        text: !row.isSlider ? ""
+                                            : row.isVolume ? qsTr("%1 %").arg(Math.round(Number(row.current) * 100))
+                                            : row.authorDecimals ? Number(row.current).toFixed(row.decimals)
+                                            : String(Number(Number(row.current).toFixed(row.decimals)))
+                                    }
+                                    // A scene's choice: one of its options, by value.
+                                    ComboBox {
+                                        id: choice
 
                                         Layout.fillWidth: true
-                                        implicitHeight: line.modelData.rule ? 9 : lineText.implicitHeight
+                                        visible: row.modelData.type === "choice"
+                                        model: row.modelData.options
+                                        textRole: "label"
+                                        valueRole: "value"
+                                        currentIndex: row.modelData.options.findIndex(option => option.value === row.current)
+                                        onActivated: root.library.setPropertyValue(row.modelData.key, currentValue)
 
-                                        Rectangle {
-                                            visible: line.modelData.rule
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            width: parent.width
-                                            height: 1
-                                            color: palette.mid
-                                        }
-                                        Label {
-                                            id: lineText
+                                        // A style's own entry may read its text as markup (KDE's desktop
+                                        // style's does), so the author's is drawn plain here; wrapped, so
+                                        // never cut short into a tooltip. The closed box's text is plain
+                                        // in every style: a TextField, or drawn natively.
+                                        delegate: ItemDelegate {
+                                            id: option
 
-                                            visible: !line.modelData.rule
-                                            width: parent.width
-                                            wrapMode: Text.Wrap
-                                            textFormat: Text.PlainText
-                                            font.bold: line.modelData.bold
-                                            // A blank line keeps its height.
-                                            text: line.modelData.text === "" ? " " : line.modelData.text
-                                        }
-                                    }
-                                }
+                                            required property var modelData
+                                            required property int index
 
-                                Repeater {
-                                    model: entry.modelData.kind === "setting" ? [entry.modelData.setting] : []
-
-                                    delegate: RowLayout {
-                                        id: row
-
-                                        required property wallpaperProperty modelData
-                                        readonly property var current: root.values[row.modelData.key]
-                                        // A video's own sound, shown as sound on and a percentage whatever
-                                        // wallpaper.json calls them.
-                                        readonly property bool isMute: row.modelData.key === "mute"
-                                        readonly property bool isVolume: row.modelData.key === "volume"
-                                        // A float that takes only a few values, the speed: one button for each.
-                                        readonly property bool isChoice: row.modelData.choices.length > 0
-                                        readonly property bool isSlider: row.modelData.type === "float" && !row.isChoice
-                                        // As many as the author asks for, trailing zeros kept.
-                                        readonly property bool authorDecimals: entry.modelData.decimals >= 0
-                                        // Otherwise from the value held, not the step: a default or a value set
-                                        // elsewhere need not lie on the step's grid.
-                                        readonly property int decimals: row.authorDecimals ? entry.modelData.decimals
-                                                                                           : row.decimalsOf(Number(row.current))
-
-                                        // Up to six; a binary rounding error such as 0.30000000000000004's is not a decimal.
-                                        function decimalsOf(x) {
-                                            for (let d = 0; d < 6; ++d) {
-                                                const scaled = Math.abs(x) * Math.pow(10, d)
-                                                if (Math.abs(scaled - Math.round(scaled)) < 1e-9 * Math.max(1, scaled))
-                                                    return d
-                                            }
-                                            return 6
-                                        }
-
-                                        Layout.fillWidth: true
-
-                                        Label {
-                                            Layout.preferredWidth: 120
-                                            elide: Text.ElideRight
-                                            textFormat: Text.PlainText
-                                            text: row.isMute ? qsTr("Sound") : row.isVolume ? qsTr("Volume") : row.modelData.label
-                                        }
-                                        Slider {
-                                            Layout.fillWidth: true
-                                            visible: row.isSlider
-                                            from: row.modelData.minimum
-                                            to: row.modelData.maximum
-                                            stepSize: row.modelData.step
-                                            snapMode: row.modelData.step > 0 ? Slider.SnapAlways : Slider.NoSnap
-                                            value: row.isSlider ? row.current : 0
-                                            onMoved: root.library.setPropertyValue(row.modelData.key, value)
-                                        }
-                                        Label {
-                                            visible: row.isSlider
-                                            textFormat: Text.PlainText
-                                            // The value held with its decimals, up to six, and every digit before
-                                            // the point.
-                                            text: !row.isSlider ? ""
-                                                : row.isVolume ? qsTr("%1 %").arg(Math.round(Number(row.current) * 100))
-                                                : row.authorDecimals ? Number(row.current).toFixed(row.decimals)
-                                                : String(Number(Number(row.current).toFixed(row.decimals)))
-                                        }
-                                        // A scene's choice: one of its options, by value.
-                                        ComboBox {
-                                            id: choice
-
-                                            Layout.fillWidth: true
-                                            visible: row.modelData.type === "choice"
-                                            model: row.modelData.options
-                                            textRole: "label"
-                                            valueRole: "value"
-                                            currentIndex: row.modelData.options.findIndex(option => option.value === row.current)
-                                            onActivated: root.library.setPropertyValue(row.modelData.key, currentValue)
-
-                                            // A style's own entry may read its text as markup (KDE's desktop
-                                            // style's does), so the author's is drawn plain here; wrapped, so
-                                            // never cut short into a tooltip. The closed box's text is plain
-                                            // in every style: a TextField, or drawn natively.
-                                            delegate: ItemDelegate {
-                                                id: option
-
-                                                required property var modelData
-                                                required property int index
-
-                                                width: ListView.view.width
-                                                highlighted: choice.highlightedIndex === option.index
-                                                Accessible.name: option.modelData.label
-                                                contentItem: Label {
-                                                    wrapMode: Text.Wrap
-                                                    textFormat: Text.PlainText
-                                                    // The chosen option, which a style's own entry marks.
-                                                    font.bold: choice.currentIndex === option.index
-                                                    color: option.highlighted ? option.palette.highlightedText : option.palette.text
-                                                    text: option.modelData.label
-                                                }
-                                            }
-                                        }
-                                        // A scene's text, sent once editing ends. Text it cannot take stays in the
-                                        // field, unsent, with why under it.
-                                        ColumnLayout {
-                                            Layout.fillWidth: true
-                                            visible: row.modelData.type === "text"
-                                            spacing: 2
-
-                                            TextField {
-                                                id: textValue
-
-                                                readonly property string held: row.modelData.type === "text" ? row.current : ""
-                                                readonly property string refusal: row.modelData.type === "text"
-                                                    ? row.modelData.textRefusal(text) : ""
-
-                                                Layout.fillWidth: true
-                                                text: held
-                                                onHeldChanged: text = held
-                                                onEditingFinished: {
-                                                    if (refusal === "")
-                                                        root.library.setPropertyValue(row.modelData.key, text);
-                                                }
-
-                                                // Reset puts back unsent text too, which `held` changing alone would not.
-                                                Connections {
-                                                    target: root.library
-                                                    function onPropertyValuesReset() { textValue.text = textValue.held; }
-                                                }
-                                            }
-                                            Label {
-                                                Layout.fillWidth: true
-                                                visible: text !== ""
+                                            width: ListView.view.width
+                                            highlighted: choice.highlightedIndex === option.index
+                                            Accessible.name: option.modelData.label
+                                            contentItem: Label {
                                                 wrapMode: Text.Wrap
                                                 textFormat: Text.PlainText
-                                                color: palette.placeholderText
-                                                text: textValue.refusal
+                                                // The chosen option, which a style's own entry marks.
+                                                font.bold: choice.currentIndex === option.index
+                                                color: option.highlighted ? option.palette.highlightedText : option.palette.text
+                                                text: option.modelData.label
                                             }
                                         }
-                                        RowLayout {
+                                    }
+                                    // A scene's text, sent once editing ends. Text it cannot take stays in the
+                                    // field, unsent, with why under it.
+                                    ColumnLayout {
+                                        Layout.fillWidth: true
+                                        visible: row.modelData.type === "text"
+                                        spacing: 2
+
+                                        TextField {
+                                            id: textValue
+
+                                            readonly property string held: row.modelData.type === "text" ? row.current : ""
+                                            readonly property string refusal: row.modelData.type === "text"
+                                                ? row.modelData.textRefusal(text) : ""
+
                                             Layout.fillWidth: true
-                                            visible: row.isChoice
+                                            text: held
+                                            onHeldChanged: text = held
+                                            onEditingFinished: {
+                                                if (refusal === "")
+                                                    root.library.setPropertyValue(row.modelData.key, text);
+                                            }
 
-                                            Repeater {
-                                                model: row.modelData.choices
-
-                                                delegate: Button {
-                                                    required property real modelData
-
-                                                    text: qsTr("%1×").arg(modelData)
-                                                    checkable: true
-                                                    // Exclusive, so a click on the speed already chosen leaves it chosen.
-                                                    autoExclusive: true
-                                                    checked: row.isChoice && Number(row.current) === modelData
-                                                    onClicked: root.library.setPropertyValue(row.modelData.key, modelData)
-                                                }
+                                            // Reset puts back unsent text too, which `held` changing alone would not.
+                                            Connections {
+                                                target: root.library
+                                                function onPropertyValuesReset() { textValue.text = textValue.held; }
                                             }
                                         }
-                                        Switch {
-                                            visible: row.modelData.type === "bool"
-                                            checked: row.modelData.type === "bool" && (row.current === true) !== row.isMute
-                                            onToggled: root.library.setPropertyValue(row.modelData.key, checked !== row.isMute)
+                                        Label {
+                                            Layout.fillWidth: true
+                                            visible: text !== ""
+                                            wrapMode: Text.Wrap
+                                            textFormat: Text.PlainText
+                                            color: palette.placeholderText
+                                            text: textValue.refusal
                                         }
-                                        Rectangle {
-                                            visible: row.modelData.type === "color"
-                                            implicitWidth: 32
-                                            implicitHeight: 20
-                                            color: row.modelData.type === "color" ? row.current : "transparent"
-                                            border.width: 1
-                                            border.color: palette.mid
-                                        }
-                                        Button {
-                                            visible: row.modelData.type === "color"
-                                            text: qsTr("Change…")
-                                            onClicked: {
-                                                colorDialog.key = row.modelData.key;
-                                                colorDialog.selectedColor = row.current;
-                                                colorDialog.open();
+                                    }
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        visible: row.isChoice
+
+                                        Repeater {
+                                            model: row.modelData.choices
+
+                                            delegate: Button {
+                                                required property real modelData
+
+                                                text: qsTr("%1×").arg(modelData)
+                                                checkable: true
+                                                // Exclusive, so a click on the speed already chosen leaves it chosen.
+                                                autoExclusive: true
+                                                checked: row.isChoice && Number(row.current) === modelData
+                                                onClicked: root.library.setPropertyValue(row.modelData.key, modelData)
                                             }
                                         }
-                                        Item {
-                                            Layout.fillWidth: !row.isSlider && !row.isChoice && row.modelData.type !== "choice"
-                                                              && row.modelData.type !== "text"
+                                    }
+                                    Switch {
+                                        visible: row.modelData.type === "bool"
+                                        checked: row.modelData.type === "bool" && (row.current === true) !== row.isMute
+                                        onToggled: root.library.setPropertyValue(row.modelData.key, checked !== row.isMute)
+                                    }
+                                    Rectangle {
+                                        visible: row.modelData.type === "color"
+                                        implicitWidth: 32
+                                        implicitHeight: 20
+                                        color: row.modelData.type === "color" ? row.current : "transparent"
+                                        border.width: 1
+                                        border.color: palette.mid
+                                    }
+                                    Button {
+                                        visible: row.modelData.type === "color"
+                                        text: qsTr("Change…")
+                                        onClicked: {
+                                            colorDialog.key = row.modelData.key;
+                                            colorDialog.selectedColor = row.current;
+                                            colorDialog.open();
                                         }
+                                    }
+                                    Item {
+                                        Layout.fillWidth: !row.isSlider && !row.isChoice && row.modelData.type !== "choice"
+                                                          && row.modelData.type !== "text"
                                     }
                                 }
                             }
                         }
+                    }
 
-                        // Holds the video or scene on its picture on the selected screen, whatever that screen's pause mode.
-                        RowLayout {
-                            Layout.fillWidth: true
-                            visible: root.chosen.type === "video" || root.chosen.type === "scene"
+                    // Holds the video or scene on its picture on the selected screen, whatever that screen's pause mode.
+                    RowLayout {
+                        Layout.fillWidth: true
+                        visible: root.chosen.type === "video" || root.chosen.type === "scene"
 
-                            Label {
-                                Layout.preferredWidth: 120
-                                elide: Text.ElideRight
-                                textFormat: Text.PlainText
-                                text: qsTr("Paused")
-                            }
-                            Switch {
-                                checked: root.values["paused"] === true
-                                onToggled: root.library.setPropertyValue("paused", checked)
-                            }
-                            Item {
-                                Layout.fillWidth: true
-                            }
+                        Label {
+                            Layout.preferredWidth: 120
+                            elide: Text.ElideRight
+                            textFormat: Text.PlainText
+                            text: qsTr("Paused")
                         }
-
-                        // Where the picture sits on the chosen screen, one button per mode, as the speed.
-                        RowLayout {
+                        Switch {
+                            checked: root.values["paused"] === true
+                            onToggled: root.library.setPropertyValue("paused", checked)
+                        }
+                        Item {
                             Layout.fillWidth: true
+                        }
+                    }
 
-                            Label {
-                                Layout.preferredWidth: 120
-                                Layout.alignment: Qt.AlignTop
-                                elide: Text.ElideRight
-                                textFormat: Text.PlainText
-                                text: qsTr("Position")
-                            }
-                            Flow {
-                                Layout.fillWidth: true
-                                spacing: 4
+                    // Where the picture sits on the chosen screen, one button per mode, as the speed.
+                    RowLayout {
+                        Layout.fillWidth: true
 
-                                Repeater {
-                                    model: root.chosen.positionModes
+                        Label {
+                            Layout.preferredWidth: 120
+                            Layout.alignment: Qt.AlignTop
+                            elide: Text.ElideRight
+                            textFormat: Text.PlainText
+                            text: qsTr("Position")
+                        }
+                        Flow {
+                            Layout.fillWidth: true
+                            spacing: 4
 
-                                    delegate: Button {
-                                        required property string modelData
+                            Repeater {
+                                model: root.chosen.positionModes
 
-                                        text: root.modeNames[modelData] ?? modelData
-                                        checkable: true
-                                        autoExclusive: true
-                                        checked: root.positionMode === modelData
-                                        onClicked: root.library.setPropertyValue(Positioning.modeKey, modelData)
-                                    }
+                                delegate: Button {
+                                    required property string modelData
+
+                                    text: root.modeNames[modelData] ?? modelData
+                                    checkable: true
+                                    autoExclusive: true
+                                    checked: root.positionMode === modelData
+                                    onClicked: root.library.setPropertyValue(Positioning.modeKey, modelData)
                                 }
                             }
                         }
-                        RowLayout {
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        visible: root.positionMode === "free"
+
+                        Label {
+                            Layout.preferredWidth: 120
+                            textFormat: Text.PlainText
+                            text: qsTr("Zoom")
+                        }
+                        // On a log scale, so 1, Cover's size, sits halfway between 0.1 and 10.
+                        Slider {
+                            Layout.fillWidth: true
+                            from: Math.log10(Positioning.minimumZoom)
+                            to: Math.log10(Positioning.maximumZoom)
+                            value: Math.log10(root.zoom)
+                            onMoved: root.setZoom(Math.pow(10, value))
+                        }
+                        Label {
+                            textFormat: Text.PlainText
+                            text: qsTr("%1×").arg(root.zoom.toFixed(2))
+                        }
+                    }
+                    Repeater {
+                        model: [
+                            { key: Positioning.xKey, label: qsTr("Horizontal") },
+                            { key: Positioning.yKey, label: qsTr("Vertical") }
+                        ]
+
+                        // Fractions of the screen's width or height, shown as percentages.
+                        delegate: RowLayout {
+                            id: offsetRow
+
+                            required property var modelData
+                            readonly property real offset: Number(root.values[offsetRow.modelData.key] ?? 0)
+
                             Layout.fillWidth: true
                             visible: root.positionMode === "free"
 
                             Label {
                                 Layout.preferredWidth: 120
                                 textFormat: Text.PlainText
-                                text: qsTr("Zoom")
+                                text: offsetRow.modelData.label
                             }
-                            // On a log scale, so 1, Cover's size, sits halfway between 0.1 and 10.
                             Slider {
                                 Layout.fillWidth: true
-                                from: Math.log10(Positioning.minimumZoom)
-                                to: Math.log10(Positioning.maximumZoom)
-                                value: Math.log10(root.zoom)
-                                onMoved: root.setZoom(Math.pow(10, value))
+                                from: -root.offsetReach(root.zoom)
+                                to: root.offsetReach(root.zoom)
+                                value: offsetRow.offset
+                                onMoved: root.library.setPropertyValue(offsetRow.modelData.key, value)
                             }
                             Label {
                                 textFormat: Text.PlainText
-                                text: qsTr("%1×").arg(root.zoom.toFixed(2))
+                                text: qsTr("%1 %").arg(Math.round(offsetRow.offset * 100))
                             }
                         }
-                        Repeater {
-                            model: [
-                                { key: Positioning.xKey, label: qsTr("Horizontal") },
-                                { key: Positioning.yKey, label: qsTr("Vertical") }
-                            ]
-
-                            // Fractions of the screen's width or height, shown as percentages.
-                            delegate: RowLayout {
-                                id: offsetRow
-
-                                required property var modelData
-                                readonly property real offset: Number(root.values[offsetRow.modelData.key] ?? 0)
-
-                                Layout.fillWidth: true
-                                visible: root.positionMode === "free"
-
-                                Label {
-                                    Layout.preferredWidth: 120
-                                    textFormat: Text.PlainText
-                                    text: offsetRow.modelData.label
-                                }
-                                Slider {
-                                    Layout.fillWidth: true
-                                    from: -root.offsetReach(root.zoom)
-                                    to: root.offsetReach(root.zoom)
-                                    value: offsetRow.offset
-                                    onMoved: root.library.setPropertyValue(offsetRow.modelData.key, value)
-                                }
-                                Label {
-                                    textFormat: Text.PlainText
-                                    text: qsTr("%1 %").arg(Math.round(offsetRow.offset * 100))
-                                }
-                            }
-                        }
-                        Button {
-                            Layout.leftMargin: 120
-                            visible: root.positionMode === "free"
-                            text: qsTr("Frame as Cover")
-                            onClicked: root.library.setPropertyValues({
-                                [Positioning.zoomKey]: 1.0,
-                                [Positioning.xKey]: 0.0,
-                                [Positioning.yKey]: 0.0
-                            })
-                        }
+                    }
+                    Button {
+                        Layout.leftMargin: 120
+                        visible: root.positionMode === "free"
+                        text: qsTr("Frame as Cover")
+                        onClicked: root.library.setPropertyValues({
+                            [Positioning.zoomKey]: 1.0,
+                            [Positioning.xKey]: 0.0,
+                            [Positioning.yKey]: 0.0
+                        })
                     }
                 }
 

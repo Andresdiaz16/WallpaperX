@@ -20,9 +20,7 @@ ApplicationWindow {
     visible: true
     title: qsTr("WallpaperX")
 
-    // Sound on every screen, as being set or else as the daemon has it.
-    readonly property bool shownSound: window.applier.pendingSound !== undefined ? window.applier.pendingSound
-                                                                                  : window.daemon.sound
+    // Every screen's, as being set or else as the daemon has it.
     readonly property int shownFrameRate: window.applier.pendingFrameRate !== undefined ? window.applier.pendingFrameRate
                                                                                         : window.daemon.frameRate
 
@@ -77,103 +75,25 @@ ApplicationWindow {
             Layout.fillWidth: true
 
             Label {
-                textFormat: Text.PlainText
-                font.bold: true
-                text: qsTr("General")
-            }
-            Switch {
-                id: sound
-
-                text: qsTr("Sound on every screen")
-                enabled: window.daemon.state === DaemonClient.Ready && window.applier.soundState !== ApplyController.Working
-                checked: window.shownSound
-                onToggled: {
-                    window.applier.setSound(sound.checked);
-                    sound.checked = Qt.binding(() => window.shownSound);
-                }
-            }
-            BusyIndicator {
-                Layout.preferredHeight: sound.implicitHeight
-                Layout.preferredWidth: sound.implicitHeight
-                visible: window.applier.soundState === ApplyController.Working
-                running: visible
-            }
-            Label {
-                textFormat: Text.PlainText
-                text: qsTr("Frame rate on every screen:")
-            }
-            FrameRateChoice {
-                id: frameRate
-
-                daemon: window.daemon
-                enabled: window.daemon.state === DaemonClient.Ready && window.applier.frameRateState !== ApplyController.Working
-                everyScreen: window.shownFrameRate
-                onChosen: rate => window.applier.setFrameRate(rate)
-            }
-            BusyIndicator {
-                Layout.preferredHeight: frameRate.implicitHeight
-                Layout.preferredWidth: frameRate.implicitHeight
-                visible: window.applier.frameRateState === ApplyController.Working
-                running: visible
-            }
-            Label {
                 Layout.fillWidth: true
-                wrapMode: Text.Wrap
-                textFormat: Text.PlainText
-                text: frameRate.videosNote
+                elide: Text.ElideRight
+                text: qsTr("Choose a monitor")
+                font.pointSize: 16
+            }
+            Button {
+                text: qsTr("Settings")
+                onClicked: everyScreenSettings.open()
             }
         }
+        // Why a change made in those settings failed, where they were closed before the daemon answered.
         Label {
             Layout.fillWidth: true
             wrapMode: Text.Wrap
             textFormat: Text.PlainText
-            visible: text !== ""
-            text: window.applier.soundState === ApplyController.Failed ? window.applier.soundMessage : ""
-        }
-        Label {
-            Layout.fillWidth: true
-            wrapMode: Text.Wrap
-            textFormat: Text.PlainText
-            visible: text !== ""
-            text: window.applier.frameRateState === ApplyController.Failed ? window.applier.frameRateMessage : ""
-        }
-
-        OtherAppChoice {
-            Layout.fillWidth: true
-            title: qsTr("Other application fullscreen:")
-            actions: window.daemon.otherAppActions
-            labels: ({
-                keep_running: qsTr("Keep running"),
-                mute: qsTr("Mute"),
-                pause_per_monitor: qsTr("Pause per monitor"),
-                pause_all: qsTr("Pause all"),
-                stop: qsTr("Stop (free memory)")
-            })
-            shown: window.applier.pendingOtherAppFullscreen ?? window.daemon.otherAppFullscreen
-            known: window.daemon.knowsOtherAppFullscreen
-            progress: window.applier.otherAppFullscreenState
-            message: window.applier.otherAppFullscreenMessage
-            onChosen: action => window.applier.setOtherAppFullscreen(action)
-        }
-        OtherAppChoice {
-            Layout.fillWidth: true
-            title: qsTr("Other application playing audio:")
-            actions: window.daemon.otherAudioActions
-            labels: ({
-                keep_running: qsTr("Keep running"),
-                mute: qsTr("Mute"),
-                pause: qsTr("Pause")
-            })
-            shown: window.applier.pendingOtherAppAudio ?? window.daemon.otherAppAudio
-            known: window.daemon.knowsOtherAppAudio
-            progress: window.applier.otherAppAudioState
-            message: window.applier.otherAppAudioMessage
-            onChosen: action => window.applier.setOtherAppAudio(action)
-        }
-
-        Label {
-            text: qsTr("Choose a monitor")
-            font.pointSize: 16
+            visible: text !== "" && !everyScreenSettings.visible
+            text: [window.applier.soundMessage, window.applier.frameRateMessage, window.applier.otherAppFullscreenMessage,
+                   window.applier.otherAppAudioMessage, window.applier.presetMessage, window.applier.postProcessingMessage,
+                   window.applier.textureResolutionMessage].filter(message => message !== "").join("\n")
         }
         MonitorPicker {
             id: picker
@@ -212,5 +132,14 @@ ApplicationWindow {
                 applier: window.applier
             }
         }
+    }
+
+    EveryScreenSettings {
+        id: everyScreenSettings
+
+        library: window.library
+        daemon: window.daemon
+        applier: window.applier
+        everyScreenFrameRate: window.shownFrameRate
     }
 }

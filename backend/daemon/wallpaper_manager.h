@@ -12,6 +12,7 @@
 #include "other_app_setting.h"
 #include "pause_mode.h"
 #include "processor_check.h"
+#include "scene_quality_setting.h"
 #include "screen_focus.h"
 #include "sound_setting.h"
 // kTargetDepth and the two numbers behind it: separate because the KDE plugin sizes its import
@@ -55,6 +56,7 @@ class StillImage;
 class VideoPipeline;
 namespace we {
 enum class CanvasShortfall;
+enum class GlowKind;
 }
 
 // A request that was malformed rather than one that failed to render. Its own type so the
@@ -149,7 +151,7 @@ struct SceneStatus {
     uint64_t timeShaders = 0;
     // A screen's own, and empty in a session's: why the picture does not show this screen's setting
     // values, in the daemon's words and escaped as lastError is. Set while the screen is drawn by a
-    // session other screens are in because one holding its own values could not be built; empty
+    // session other screens are in because it could not be given one holding its own; empty
     // when its values are the ones drawn. Not a failure: the screen has its frame and no error.
     std::string settingsNotApplied;
 
@@ -230,6 +232,13 @@ struct PauseStatus {
     bool windowMaximized = false;
     // Whether another application is fullscreen there, as far as anyone has reported.
     bool fullscreen = false;
+};
+
+// How Wallpaper Engine scenes are drawn on every screen. Each is nothing for a setting a newer build wrote, which
+// this one keeps and applies as the default.
+struct SceneQualityStatus {
+    std::optional<PostProcessing> postProcessing = kDefaultPostProcessing;
+    std::optional<TextureResolution> textureResolution = kDefaultTextureResolution;
 };
 
 // What the wallpapers do while another application is fullscreen, and where that stands.
@@ -862,6 +871,31 @@ public:
     // is neither 0 nor a setting setFrameRate() takes.
     bool setMonitorFrameRate(int monitorId, int rate);
 
+    // The glow of Wallpaper Engine scenes on every screen, by PostProcessing name. Throws InvalidRequest for
+    // an unknown one. Persisted, saved and waited on as setSound() is. `redraw` gets every monitor whose scene
+    // the change shows in, owed a pass that only draws again, for the caller to post. Returns whether the
+    // setting changed.
+    bool setPostProcessing(const std::string& action, std::vector<int>& redraw);
+    // Throws InvalidRequest for one setTextureResolution() would. Any thread.
+    static void requireTextureResolution(const std::string& action);
+    // How large the pictures of scenes are held, by TextureResolution name: changed only where every scene on
+    // screen can be drawn with it, which are built here, so it takes as long as they do. Otherwise throws why,
+    // the setting and every picture as they were. A scene on screen is one whose picture is up, its screen
+    // hidden or not. While the wallpapers are stopped for a fullscreen application none is built, and the
+    // setting changes at once, unless a picture still up is of a scene past its limit with it. Whatever is not
+    // built here is when next needed, and fails then like any. The save is queued and not waited on, as drawing
+    // would wait too.
+    // Larger pictures are built beside the old ones, with all their first frame needs, and take over once all
+    // are there. For smaller ones the old are given back first, once everything but the memory is known to do,
+    // and built again should the new fail after all; a moving scene stands still meanwhile.
+    // `redraw` as above, also where it throws, with the scenes that had failed for themselves or for memory.
+    // On the render thread and outside any pass, giving way through `other` as renderPending() does.
+    bool setTextureResolution(const std::string& action, std::vector<int>& redraw, OtherWork* other = nullptr);
+    // The frame rate of every screen and the post-processing of a Preset, by its name: one change, saved whole
+    // or not at all. A monitor's own frame rate stays. Otherwise as setPostProcessing(); the caller wakes the
+    // render worker.
+    bool setPreset(const std::string& name, std::vector<int>& redraw);
+
     // Records how many times a second the screen named `outputName` refreshes, 0 for not known. Not
     // persisted: a rate left from another session would cap a screen that has since changed below what
     // it shows. Until the plugin or the app reports one, a video and kScreenFrameRate take it as
@@ -1140,6 +1174,7 @@ public:
 
         OtherAppFullscreenStatus otherAppFullscreen;
         OtherAppAudioStatus otherAppAudio;
+        SceneQualityStatus sceneQuality;
 
         // The global sound setting; nothing for a value a newer build wrote, applied as on.
         std::optional<bool> sound = true;
@@ -1409,6 +1444,9 @@ private:
         struct SceneBuilt {
             uint64_t forSeq = 0;
             SceneStatus status;
+            // Its renderer's glowKind() and texturesUnder(), known also once that is given back.
+            we::GlowKind glow{};
+            std::array<std::optional<uint64_t>, std::size(kTextureResolutions)> texturesUnder;
         };
         SceneBuilt sceneBuilt;
 
@@ -1647,6 +1685,17 @@ private:
     OtherAppAction otherAppFullscreenLocked() const;
     // Likewise for m_otherAppAudio.
     OtherAudioAction otherAppAudioLocked() const;
+    // Likewise for m_postProcessing and m_textureResolution.
+    PostProcessing postProcessingLocked() const;
+    TextureResolution textureResolutionLocked() const;
+    // Runs `commit`, a commitLocked() that may change the post-processing, with m_stateMutex held, and waits
+    // for the save; `redraw` as setPostProcessing() gives it. Returns whether anything changed. Caller must not
+    // hold m_stateMutex.
+    template <class Commit>
+    bool commitGlow(Commit commit, std::vector<int>& redraw);
+    // Has every scene drawn again whose glow is drawn otherwise than with `before`: asks for its pass and adds
+    // it to `redraw`, which must have room for every monitor. Caller must hold m_stateMutex.
+    void requestGlowLocked(PostProcessing before, std::vector<int>& redraw) noexcept;
     bool anyFullscreenLocked(Fullscreen which) const;
     bool fullscreenOnLocked(int monitorId, Fullscreen which) const;
     // Runs `change`, which may move what yieldLocked() or screenDrawnLocked() answers, and tells
@@ -1919,11 +1968,11 @@ private:
     // The writer's bounded wait for what was last queued, throwing unless it is known to be on disk:
     // SavePending while the write has not come back, std::runtime_error when it failed, with the
     // write's own reason, sanitized, or `unsaved` when it gives none. Parks the calling thread for
-    // up to the writer's deadline, so never under m_stateMutex -- and never at startup, which is
-    // why restoreSaved()'s repair is only queued.
+    // up to the writer's deadline, so never under m_stateMutex or on the render thread -- and never at
+    // startup, which is why restoreSaved()'s repair is only queued.
     void requirePersisted(const char* unsaved);
     // The same wait with no answer, for a caller that has already committed its change and so
-    // must not throw.
+    // must not throw, under the same rules.
     void awaitPersisted() noexcept;
 
     // Folds the writer's answer, and the losses outliving it, into a health copy rather
@@ -2230,18 +2279,18 @@ private:
     // monitor's properties give: the one it is in when that already does; else another showing the
     // same item with those values, which it joins; else its own given them, when no other screen is
     // in it -- nothing is rebuilt; else one built for it, which carries on from the time of the one
-    // it shared or last had. It leaves the session it is in only for another. Building reads the
-    // item, compiles and uploads: under the crash record until a pass has shown the scene on this
-    // screen, and counted as a death while playing after that. Reading and building are each tried
+    // it shared or last had. It leaves the session it is in only for another that has all its first frame needs.
+    // Building reads the item, compiles and uploads: under the crash record until a pass has shown the
+    // scene on this screen, and counted as a death while playing after that. Reading and building are each tried
     // again after a shortage, as retryOnShortageLocked() does; kMaxSceneSessions is not one. Throws
     // what openSceneItem() and SceneRenderer's constructor throw, ResourceExhausted at that limit,
     // and std::runtime_error when the shader compiler cannot be started. `own` is told what was
     // wanted of a session of the screen's own, and when none was attempted (SceneOwnBuild). One built
     // makes its effects' canvases for `drawnOn`, the pass's target and layout, as far as there is room.
     // It is refused as the item's own fault, shown before or not, where covering the largest of that
-    // target and every screen named with a size takes it past we::sceneMemoryLimit(). Building gives way
-    // through `breaks`, so what the caller knows of other sessions may no longer hold after it.
-    // Preconditions as below.
+    // target and every screen named with a size takes it past we::sceneMemoryLimit(), as the texture
+    // resolution allows. Building gives way through `breaks`, so what the caller knows of other sessions
+    // may no longer hold after it. Preconditions as below.
     struct SceneOwnBuild;
     struct SceneTarget {
         OutputSize size;
@@ -2268,6 +2317,36 @@ private:
     SceneSession& sceneSessionLocked(int monitorId, const std::string& path, uint64_t wallpaperSeq,
                                      const SceneTarget& drawnOn, std::string& notApplied, PassBreaks& breaks);
 
+    // The steps of building a scene. Caller must hold m_gpuMutex and not m_stateMutex, and no pointer to a
+    // scene session; all but the first relieve a shortage, and all give way through `breaks`.
+    struct SceneBuild;
+    void startSceneCompilerLocked(PassBreaks& breaks);
+    // Opens `build`'s item, its settings at the values `properties` gives.
+    void openSceneLocked(SceneBuild& build, const WallpaperProperties& properties, PassBreaks& breaks);
+    // Reads the description of `build`'s scene, opened.
+    void readSceneLocked(SceneBuild& build, PassBreaks& breaks);
+    // A session for `build`, opened, in no screen's hands yet and its clock at 0. `ready` runs on it as part of
+    // each attempt, so that a shortage in there is relieved too.
+    SceneSession buildSceneLocked(SceneBuild& build, const SceneTarget& drawnOn, PassBreaks& breaks,
+                                  const std::function<void(SceneSession&)>& ready = {});
+
+    // setTextureResolution() with m_gpuMutex held. Every session held has the textures of the resolution in
+    // force before and after it; those it makes meanwhile are held apart, and not counted against kMaxSceneSessions, which those taking the place of given-back ones can pass until
+    // they are idle again.
+    SettingCommit changeTexturesLocked(TextureResolution to, OtherWork* other, std::vector<int>& redraw);
+    // The scenes on screen whose textures the two hold differently. Throws WallpaperContentError where one would
+    // be refused with `to`, while the wallpapers are stopped too: its picture can stay only with `from`. Takes
+    // m_stateMutex.
+    struct SceneOnScreen;
+    std::vector<SceneOnScreen> scenesToChangeLocked(TextureResolution from, TextureResolution to);
+    // Adds to `made` a session for `scene`, opened, or its screens to one there that shows the same.
+    void rebuildSceneLocked(SceneOnScreen& scene, TextureResolution textures, std::map<uint64_t, SceneSession>& made,
+                            PassBreaks& breaks);
+    // Builds what the next frame of every screen in `session` needs. Takes m_stateMutex.
+    void prepareScreensLocked(SceneSession& session);
+    // Where the scene's clock stands, or stood when its session was given back. Takes m_stateMutex.
+    double sceneTimeLocked(const SceneOnScreen& scene);
+
     // Why a session's renderer was given back, as logSceneGivenBack() words it.
     enum class SceneGivenBack {
         Idle,            // "idle": nothing wanted it for idleReleaseAt()'s wait
@@ -2277,6 +2356,7 @@ private:
         LastScreenLeft,  // "last screen left"
         Stopped,         // "stopped": OtherAppAction::Stop in force
         Failed,          // "failed": its draw, its device, or the last screen in it failing
+        Textures,        // "texture resolution": for one with the textures of another
     };
     // The one line saying a session's renderer is given back: the screens whose scene it was, why,
     // how long after its last draw, and the item. Every path that frees a session writes it, once.
@@ -2326,14 +2406,15 @@ private:
     // until that moves would be tried without end. Caller must hold m_gpuMutex and not m_stateMutex.
     bool dropRetiredScenePartsLocked();
 
-    // Puts the session's renderer at the moment `now` and builds what drawSceneLocked() needs for `target`
-    // laid out as `drawnWith`, unless it holds it already, growing its effects' canvases and laying out
-    // its text first (SceneRenderer::prepare()).
+    // Puts the session's renderer at the moment `now` and builds what drawSceneLocked() needs for a target of `size`
+    // laid out as `drawnWith`, its glow as `postProcessing` says, unless it holds it already, growing its
+    // effects' canvases and laying out its text first (SceneRenderer::prepare()).
     // Allocates, never waits for the GPU, so may run under m_stateMutex; `shortfall` is DrawSmaller
     // there, where no shortage can be relieved. A throw is this screen's alone: the renderer draws the
     // others as before. Caller must hold m_gpuMutex.
-    void prepareSceneViewLocked(SceneSession& session, const OffscreenTarget& target, const Placement& drawnWith,
-                                std::chrono::steady_clock::time_point now, we::CanvasShortfall shortfall);
+    void prepareSceneViewLocked(SceneSession& session, OutputSize size, const Placement& drawnWith,
+                                std::chrono::steady_clock::time_point now, PostProcessing postProcessing,
+                                we::CanvasShortfall shortfall);
     // Draws the scene into `target`, for the screen `monitorId`, which must be in `session`, as the last
     // prepareSceneViewLocked() left it: that must have been for this target, `drawnWith` and `now`. Does
     // not wait for the GPU. `slot` is what the screen's
@@ -2486,6 +2567,11 @@ private:
     // Guarded by m_stateMutex.
     std::string m_frameRate;
     std::map<int, std::string> m_frameRateSettings;
+
+    // How scenes are drawn, as the config root carries it: JSON text kept as read for pause's reason, empty for
+    // never chosen (scene_quality_setting.h). Guarded by m_stateMutex.
+    std::string m_postProcessing;
+    std::string m_textureResolution;
 
     // Connector name -> how many times a second that screen refreshes, as last reported; absent is not
     // known. By name, and pruned, as m_outputSizes is. Guarded by m_stateMutex.

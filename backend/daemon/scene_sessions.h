@@ -6,6 +6,7 @@
 
 #include "daemon/we_compat/shader_compiler.h"
 #include "daemon/we_render/scene_renderer.h"
+#include "crash_record.h"
 #include "scene_wallpaper.h"
 #include "wallpaper_manager.h"
 
@@ -31,8 +32,7 @@ struct WallpaperManager::SceneSession {
         uint64_t wallpaperSeq = 0;
         // Its frame on screen; nothing until a pass has drawn one.
         struct Drawn {
-            // What the renderer keeps built for it, and how the canvas was laid on it.
-            we::SceneRenderer::View view;
+            // How the canvas was laid on it.
             Placement placement;
             // The scene's time in that frame, and when the picture next differs from it: nothing
             // for never, as SceneRenderer::nextChange() answers.
@@ -45,9 +45,9 @@ struct WallpaperManager::SceneSession {
         };
         std::optional<Drawn> drawn;
 
-        // Set while it stays here drawn with the session's values, a session holding its own not
-        // having been built: the values that one was to hold, what SceneStatus::settingsNotApplied
-        // says of it, and m_givenBack as the build failed. Not built again for those values until
+        // Set while it stays here drawn with the session's values, not having been given one
+        // holding its own, built or joined: the values that one was to hold, what SceneStatus::settingsNotApplied
+        // says of it, and m_givenBack as that failed. Not built again for those values until
         // that count has moved. Gone once its values are the ones drawn.
         struct Kept {
             // Nothing when the failure came before they were known; the next pass then tries again.
@@ -56,6 +56,10 @@ struct WallpaperManager::SceneSession {
             uint64_t givenBack = 0;
         };
         std::optional<Kept> kept;
+
+        // What the renderer keeps built for it: the view it was last drawn at, or the one made ready for its
+        // first frame here.
+        std::optional<we::SceneRenderer::View> view;
 
         // Whether the clock has a frame to draw for it, some time.
         bool changes() const { return drawn && drawn->next; }
@@ -80,11 +84,11 @@ struct WallpaperManager::SceneSession {
     SceneItemFiles opened;
     std::vector<we::Setting> declared;
     // What the renderer was last given: with `path` and `opened`, what another screen must ask for
-    // to share this session.
+    // to share this session. Its textures are always those of the texture resolution in force.
     std::vector<we::Setting> settings;
     std::unique_ptr<we::SceneRenderer> renderer;
     // What settleSceneStatusLocked() last found, and whether it is to look again: the renderer was given
-    // other values since, or had no memory for the text they ask for.
+    // other values or other post-processing since, or had no memory for the text they ask for.
     SceneStatus status;
     bool statusOwed = true;
 
@@ -125,10 +129,68 @@ struct WallpaperManager::SceneSession {
 // What findOrBuildSceneSessionLocked() tells sceneSessionLocked() of a screen in a session other
 // screens are in, whose own setting values are not the ones it holds.
 struct WallpaperManager::SceneOwnBuild {
-    // The values a session of its own is to hold: set before any attempt to build one.
+    // The values it is to be drawn with: set before any attempt to join a session holding them or build one.
     std::optional<std::vector<we::Setting>> wanted;
     // The answer is the session it is in with nothing attempted: its Member::kept stands.
     bool notTried = false;
+};
+
+// One scene to build: what buildSceneLocked() is given, and what it has read of it.
+struct WallpaperManager::SceneBuild {
+    // The screen it is built for, which the log, the crash record and the blame name.
+    int monitorId = 0;
+    std::string path;
+    // A pass of this run has shown this scene on that screen.
+    bool shownHere = false;
+    TextureResolution textures = kDefaultTextureResolution;
+    // Set by openSceneLocked(), but where the caller knows the values.
+    std::optional<SceneItem> item;
+    std::vector<we::Setting> settings;
+    int ignored = 0;
+    // Set by readSceneLocked().
+    std::optional<we::Scene> scene;
+    std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
+
+    // Names the item across the spans in which its content is what runs -- reading it, then compiling
+    // its shaders, decoding and uploading its textures -- and not while something else is freed to
+    // make room, which is not this item's doing. Under the crash record until a pass has shown the
+    // scene on this screen; after that a death in a build is counted against the scene as one while
+    // it plays is. Per attempt, as a video's open is and for its reason.
+    class Named {
+    public:
+        Named(const std::filesystem::path& stateDir, const SceneBuild& build) {
+            if (build.shownHere) {
+                m_line = playingBlameLine(build.monitorId, build.path);
+                m_playing.emplace(m_line);
+            } else {
+                m_applying.emplace(stateDir, build.monitorId, "scene", build.path);
+            }
+        }
+
+        Named(const Named&) = delete;
+        Named& operator=(const Named&) = delete;
+
+    private:
+        std::optional<ApplyingRecord> m_applying;
+        // Before m_playing, which points to it until destroyed.
+        std::string m_line;
+        std::optional<PlayingBlame> m_playing;
+    };
+};
+
+// A scene on screen that a change of the texture resolution builds again.
+struct WallpaperManager::SceneOnScreen {
+    SceneBuild build;
+    // The screens it is for, as its session had them. One given another wallpaper meanwhile is dropped.
+    std::vector<SceneSession::Member> members;
+    // The session it takes the place of; nothing where that had been given back before, and the values are
+    // then those `properties` give.
+    std::optional<uint64_t> session;
+    WallpaperProperties properties;
+    // It takes less memory than that session.
+    bool smaller = false;
+    // That session was given back by the change, to make room.
+    bool gaveBack = false;
 };
 
 struct WallpaperManager::SceneState {

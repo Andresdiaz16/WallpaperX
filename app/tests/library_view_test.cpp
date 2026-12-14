@@ -979,8 +979,8 @@ void positionControls(QQmlEngine& engine, QQuickWindow& window, const QString& s
     // WHY-THIS-SHAPE: the page is shortened so the settings overflow and Frame as Cover is reached by wheeling, as on
     //       the desktop. The click goes the moment the button is on screen, with no settle, which is when a gliding
     //       view swallowed it. Real QWheelEvent and mouse events through the window, not contentY set by the test.
-    // CONTROL: control_batch.sh 2026-10-28, each alone, reverted, app/qml/WallpaperDetail.qml: the WheelHandler
-    //       deleted (re-run 2026-10-28 with the Flickable-clip visibility test) -> "S15.1000: a notch scrolled 0 px" and
+    // CONTROL: control_batch.sh 2026-12-14 (T50b), each alone, reverted, app/qml/WheelScroll.qml: the first WheelHandler
+    //       disabled -> "S15.1000: a notch scrolled 0 px" and
     //       "... (on screen 0, view moving 0) reads "free zoom 2 x 0.3 y 0""; its `* 20` made `* 10` -> "S15.1000: a notch scrolled 30 px". LIMIT: offscreen, the view without the
     //       handler did not move on these wheel events at all, so the glide that swallowed a click is not reproduced
     //       here; the click half is graded only as "the wheel brings the button on screen and one click takes".
@@ -1031,6 +1031,47 @@ void positionControls(QQmlEngine& engine, QQuickWindow& window, const QString& s
             expect(onScreen && framing() == u"free zoom 1 x 0 y 0",
                    QStringLiteral("S15.1000: Frame as Cover clicked as soon as the wheel showed it (on screen %1, view moving %2) reads \"%3\" after one click")
                        .arg(onScreen).arg(moving).arg(framing()));
+        }
+        // GOAL: P4.436 -- the wheel over a slider of the wallpaper's settings scrolls them and leaves its value, and sideways
+        //       it changes nothing.
+        // WHY-THIS-SHAPE: a slider of this style takes the wheel only where it is told to, so it is told, and is given the
+        //       same event itself first: the zoom must change then. LIMIT: Qt's own handling, not the KDE style's.
+        // CONTROL: control_batch.sh 2026-12-14 (T50b), each alone, reverted, in app/qml/WheelScroll.qml: the wheel's area put
+        //       under the controls -> "P4.436: a notch over the zoom slider ..." and "P4.436: the sideways wheel over the zoom
+        //       slider ...". LIMIT: its second WheelHandler taken away alone stays green, as main_window_test says.
+        const auto zoom = [&] { return value("position.zoom").toDouble(); };
+        if (!flick || room < 130 || !bringIntoView(flick, zoomSlider)) {
+            notVerified("P4.436 on the wallpaper page", "the zoom slider could not be scrolled to");
+        } else {
+            zoomSlider->setProperty("wheelEnabled", true);
+            wheelInto(zoomSlider, QPoint(0, 120));
+            const double upright = zoom();
+            wheelInto(zoomSlider, QPoint(120, 0));
+            const double sideways = zoom();
+            library.setPropertyValue(QStringLiteral("position.zoom"), 2.0);
+            settleEvents(window);
+            bringIntoView(flick, zoomSlider);
+            const double start = flick->property("contentY").toDouble();
+            const bool down = room - start > 70;
+            wheelOver(window, zoomSlider, QPoint(0, down ? -120 : 120));
+            const double moved = std::abs(flick->property("contentY").toDouble() - start);
+            const double kept = zoom();
+            // Whatever the first wheel did to it, from the same value again.
+            library.setPropertyValue(QStringLiteral("position.zoom"), 2.0);
+            settleEvents(window);
+            bringIntoView(flick, zoomSlider);
+            const double still = flick->property("contentY").toDouble();
+            wheelOver(window, zoomSlider, QPoint(120, 0));
+            settleEvents(window);
+            const bool unmoved = flick->property("contentY").toDouble() == still;
+            zoomSlider->setProperty("wheelEnabled", false);
+            if (upright == 1.0 || sideways == upright) {
+                harnessFailure("P4.436: the zoom slider does not take the wheel given to it, so nothing was graded");
+            } else {
+                expect(std::abs(moved - 60) < 0.5 && kept == 2.0,
+                       QStringLiteral("P4.436: a notch over the zoom slider scrolled %1 px and left the zoom at %2; expected 60 and 2").arg(moved).arg(kept));
+                expect(unmoved && zoom() == 2.0, QStringLiteral("P4.436: the sideways wheel over the zoom slider left the zoom at %1; expected 2").arg(zoom()));
+            }
         }
         QGuiApplication::styleHints()->setWheelScrollLines(wheelLines);
         view->setSize(fullSize);

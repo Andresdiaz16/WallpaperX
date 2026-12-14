@@ -100,6 +100,16 @@ ApplyController::ApplyController(KScreenClient& kscreen, LibraryManager& library
     connect(&m_daemon, &DaemonClient::statusChanged, this, &ApplyController::processorNoticeChanged);
     connect(&m_daemon, &DaemonClient::statusChanged, this, &ApplyController::shownNoticeChanged);
     connect(&m_daemon, &DaemonClient::statusRead, this, &ApplyController::followStatus);
+    m_texturesLate.setSingleShot(true);
+    m_texturesLate.setInterval(m_daemon.texturesMs());
+    connect(&m_texturesLate, &QTimer::timeout, this, [this] {
+        // Another can be asked for from here on. The answer to this one, if it comes, replaces the sentence.
+        if (m_textureResolution.state == Progress::Working) {
+            settle(m_textureResolution, &ApplyController::textureResolutionChanged, Progress::Failed,
+                   tr("The WallpaperX service has not finished changing the texture resolution: it is still at it, or it "
+                      "does not answer."));
+        }
+    });
 }
 
 QString ApplyController::applyMessage() const
@@ -224,28 +234,76 @@ void ApplyController::setFrameRate(int rate)
                         [this, rate](DaemonClient::Done done) { m_daemon.setFrameRate(this, rate, std::move(done)); });
 }
 
-void ApplyController::setOtherAppFullscreen(const QString& action)
+template <class Action>
+void ApplyController::changeChoice(Change& change, ChangeSignal changed, const QString& action, const QString& what,
+                                   void (DaemonClient::*set)(QObject*, const QString&,
+                                                             std::function<void(std::expected<void, QString>)>))
 {
-    if (!actionFrom<OtherAppAction>(action.toStdString())) {
+    if (!actionFrom<Action>(action.toStdString())) {
         return;
     }
-    changeGlobalSetting(m_otherAppFullscreen, &ApplyController::otherAppFullscreenChanged, action,
-                        tr("What a fullscreen application does was not changed."),
-                        [this, action](DaemonClient::Done done) {
-                            m_daemon.setOtherAppFullscreen(this, action, std::move(done));
-                        });
+    changeGlobalSetting(change, changed, action, what,
+                        [this, action, set](DaemonClient::Done done) { (m_daemon.*set)(this, action, std::move(done)); });
+}
+
+void ApplyController::setOtherAppFullscreen(const QString& action)
+{
+    changeChoice<OtherAppAction>(m_otherAppFullscreen, &ApplyController::otherAppFullscreenChanged, action,
+                                 tr("What a fullscreen application does was not changed."),
+                                 &DaemonClient::setOtherAppFullscreen);
 }
 
 void ApplyController::setOtherAppAudio(const QString& action)
 {
-    if (!actionFrom<OtherAudioAction>(action.toStdString())) {
+    changeChoice<OtherAudioAction>(m_otherAppAudio, &ApplyController::otherAppAudioChanged, action,
+                                   tr("What another application's audio does was not changed."),
+                                   &DaemonClient::setOtherAppAudio);
+}
+
+void ApplyController::setPostProcessing(const QString& action)
+{
+    changeChoice<PostProcessing>(m_postProcessing, &ApplyController::postProcessingChanged, action,
+                                 tr("Post-processing was not changed."), &DaemonClient::setPostProcessing);
+}
+
+void ApplyController::setTextureResolution(const QString& action)
+{
+    if (m_textureResolution.state == Progress::Working) {
         return;
     }
-    changeGlobalSetting(m_otherAppAudio, &ApplyController::otherAppAudioChanged, action,
-                        tr("What another application's audio does was not changed."),
-                        [this, action](DaemonClient::Done done) {
-                            m_daemon.setOtherAppAudio(this, action, std::move(done));
-                        });
+    changeChoice<TextureResolution>(m_textureResolution, &ApplyController::textureResolutionChanged, action,
+                                    tr("The texture resolution was not changed."), &DaemonClient::setTextureResolution);
+    if (m_textureResolution.state == Progress::Working) {
+        m_texturesLate.start();
+    }
+}
+
+void ApplyController::setPreset(const QString& name)
+{
+    const Preset* preset = presetNamed(name.toStdString());
+    if (!preset) {
+        return;
+    }
+    changeGlobalSetting(m_preset, &ApplyController::presetChanged, name, tr("The preset was not set."),
+                        [this, preset](DaemonClient::Done done) { m_daemon.setPreset(this, *preset, std::move(done)); });
+}
+
+void ApplyController::forgetEveryScreenFailures()
+{
+    const std::pair<Change*, ChangeSignal> settings[] = {
+        {&m_sound, &ApplyController::soundChanged},
+        {&m_frameRate, &ApplyController::frameRateChanged},
+        {&m_otherAppFullscreen, &ApplyController::otherAppFullscreenChanged},
+        {&m_otherAppAudio, &ApplyController::otherAppAudioChanged},
+        {&m_preset, &ApplyController::presetChanged},
+        {&m_postProcessing, &ApplyController::postProcessingChanged},
+        {&m_textureResolution, &ApplyController::textureResolutionChanged},
+    };
+    for (const auto& [change, changed] : settings) {
+        if (change->state == Progress::Failed) {
+            settle(*change, changed, Progress::Idle, {});
+        }
+    }
 }
 
 void ApplyController::setScreenFrameRate(int rate)
@@ -347,9 +405,13 @@ void ApplyController::changeGlobalSetting(Change& change, ChangeSignal changed, 
         return;
     }
     change.value = value;
+    const quint64 attempt = ++change.attempt;
     settle(change, changed, Progress::Working, {});
     // `change` is a member, as in changeScreenSetting.
-    send([this, &change, changed, what](std::expected<void, QString> set) {
+    send([this, &change, changed, what, attempt](std::expected<void, QString> set) {
+        if (attempt != change.attempt) {
+            return;
+        }
         if (!set) {
             settle(change, changed, Progress::Failed, QStringLiteral("%1 %2").arg(what, set.error()));
             return;

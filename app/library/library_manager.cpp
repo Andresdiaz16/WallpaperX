@@ -434,6 +434,11 @@ void LibraryManager::settle(std::optional<Problems> problems, QString scanFailur
     }
 }
 
+bool LibraryManager::holdsScenes() const
+{
+    return std::ranges::any_of(m_model.wallpapers(), [](const Wallpaper& w) { return w.type == u"scene"; });
+}
+
 template <typename Change>
 void LibraryManager::changeSelection(Change change)
 {

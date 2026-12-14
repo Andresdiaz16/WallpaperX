@@ -4,7 +4,8 @@
 
 // Draws a Wallpaper Engine scene onto offscreen targets (docs/phase4/spec_*.md): its image layers
 // back to front, each material pass with its own compiled program, then the scene-wide glow over them
-// with the install's built-in glow materials, the scene's canvas laid onto the target as place() says, as the scene stands at the time setTime() gave and with the settings
+// with the install's built-in glow materials, as setPostProcessing() says, the scene's canvas laid onto the
+// target as place() says, as the scene stands at the time setTime() gave and with the settings
 // apply() gave: keyframe animations, sprite sheets and the shaders' g_Time move with the time, bound
 // values with the settings. What it does not draw yet -- particles, text a script writes, sound,
 // scripts, puppet warps -- is skipped and listed by notDrawn(), and so is a layer or an effect this
@@ -49,11 +50,13 @@
 #include "vulkan/memory.h"
 
 #include "give_way.h"
+#include "scene_quality_setting.h"
 #include "wallpaper_position.h"
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <span>
@@ -76,14 +79,23 @@ namespace wallpaperx::we {
 // and tries again a second of scene time later, or after a keep() or an apply() that changes a value.
 enum class CanvasShortfall { Throw, DrawSmaller };
 
+// A scene's scene-wide glow, as far as post-processing changes it. Hdr: Ultra draws it another way than
+// Enabled does, or may with other settings or at another time.
+enum class GlowKind { None, Normal, Hdr };
+
+// By TextureResolution, the bytes a scene's textures take with it; nothing where it is refused for the limit.
+using TexturesUnder = std::array<std::optional<std::uint64_t>, std::size(kTextureResolutions)>;
+
 // The one place the limit of a scene drawn on this device comes from: sceneMemoryLimit() of its largest
 // device-local heap on a discrete card, of graphics sharing the computer's memory on anything else.
 std::uint64_t sceneMemoryLimit(const Device& device);
 
 // How a scene is fitted into the graphics memory.
 struct SceneMemory {
-    // What its textures, effect canvases and text pictures may take together.
-    std::uint64_t limit = 0;
+    // What its textures, effect canvases and text pictures may take together, but for what HighQuality lets
+    // the textures take past it. Nothing: sceneMemoryLimit() of the device.
+    std::optional<std::uint64_t> limit;
+    TextureResolution textures = kDefaultTextureResolution;
 };
 
 // The most a scene's text pictures take together, out of SceneMemory::limit: past it they are
@@ -95,7 +107,7 @@ struct TextLayout;
 
 class SceneRenderer final : public IRenderer {
 public:
-    // A texture halved to fit the limit.
+    // A texture held halved.
     struct Shrunk {
         // Its file, sanitised for a log.
         std::string file;
@@ -139,19 +151,22 @@ public:
     // Reads, compiles and uploads everything a frame can draw, blocking on the shader compiler and the
     // uploads: every layer but one hidden by a value no setting changes, so that a setting shows a
     // layer without building anything. The textures, the text pictures and the effects' canvases share
-    // memory.limit (sceneMemoryLimit(device) unless given): past it the largest textures are halved, each
-    // once, until all of it fits. The canvases and the text pictures are counted at the size the largest of
+    // memory.limit: past it the largest textures are halved, each once, until all of it fits. That is
+    // Automatic: for HighPerformance every texture a halving makes smaller is halved, and for HighQuality none,
+    // which may then take more than the canvases and the text leave of the limit. The canvases and the text
+    // pictures are counted at the size the largest of
     // `first`'s target and screens needs to be covered, whatever the placement, or at the layers' own without
     // it, a canvas kept from frame to frame always at its layer's; what the textures leave of the limit
     // bounds both for every view, this first one included, one needing more getting fewer pixels than it
     // covers. Throws WallpaperContentError for a scene it cannot draw at all -- no canvas size, or still past
-    // the limit with every texture halved that can be -- and what the Device and memory throw. `settings`
+    // the limit with every texture halved that can be, or for HighQuality with the canvases and text alone --
+    // and what the Device and memory throw. `settings`
     // are the item's settings at their current values, which bound values take; the scene starts at time 0.
     // `scene` is not kept. Reading and unpacking a texture and compiling a program run under `giveWay`'s await(),
     // with a step() between any two pieces of the rest; what those throw passes through.
     SceneRenderer(Device& device, const Scene& scene, const SceneFiles& files, const ShaderCompiler& compiler,
                   std::span<const Setting> settings, std::optional<FirstTarget> first = std::nullopt, GiveWay& giveWay = GiveWay::inPlace(),
-                  std::optional<SceneMemory> memory = std::nullopt);
+                  const SceneMemory& memory = {});
     ~SceneRenderer() override;
 
     SceneRenderer(const SceneRenderer&) = delete;
@@ -165,6 +180,17 @@ public:
     // font size, alignment and limits are shown from the next prepare() on; a font the system has nothing
     // for either leaves the one it has.
     bool apply(std::span<const Setting> settings);
+
+    // How the scene-wide glow is drawn from the next prepare() on, Ultra until called: not at all, as the
+    // scene's normal one, or in an HDR scene from its HDR threshold. Nothing is rebuilt but a view's
+    // (viewFor()), which holds neither the glow's pictures nor the frame copy while only the glow would read that.
+    // Returns whether that is another than before: motion() may then answer otherwise.
+    bool setPostProcessing(PostProcessing setting);
+    // Whatever post-processing says, and though its settings may have it off.
+    GlowKind glowKind() const;
+    // What the textures would take with each resolution, under the limit and for the screens given at
+    // construction. Each halving takes less, and they come in one order, so equal bytes are the same textures.
+    const TexturesUnder& texturesUnder() const { return m_texturesUnder; }
 
     // The scene's own clock for every later prepare() and record(), in seconds since it started; the
     // caller keeps it, so stopping it pauses the scene. Set before the prepare() of the frame it is for,
@@ -191,8 +217,8 @@ public:
     void place(const Placement& placement);
 
     // What is built for a screen showing the scene and outlives its frames (uniforms, descriptor
-    // sets, the frame copy), named by all it depends on: the target's size and, when a layer reads
-    // the frame drawn so far, the size of the copy it reads -- the part of the target the placed
+    // sets, the frame copy), named by all it depends on: the target's size and, when a layer or the glow
+    // as drawn reads the frame drawn so far, the size of the copy it reads -- the part of the target the placed
     // canvas covers, 0 by 0 otherwise. Not the placement: where the canvas lies is each frame's own,
     // so moving it, or zooming it while it still covers the target, builds nothing.
     //
@@ -409,6 +435,7 @@ private:
     Device& m_device;
     std::vector<NotDrawn> m_notDrawn;
     TextureMemory m_textureMemory;
+    TexturesUnder m_texturesUnder;
     std::uint32_t m_canvasWidth = 0;
     std::uint32_t m_canvasHeight = 0;
     // Nothing: the scene does not clear, which draws as black.
@@ -430,6 +457,7 @@ private:
     std::vector<EffectLayer> m_effectLayers;
     // The scene-wide glow, drawn over the finished frame; nothing without one.
     std::unique_ptr<Glow> m_glow;
+    PostProcessing m_postProcessing = PostProcessing::Ultra;
     std::unique_ptr<TextFonts> m_fonts;
     // Where a font a setting names is found; nothing when no text layer's font follows one.
     std::optional<SceneFiles> m_files;
@@ -448,7 +476,8 @@ private:
     // What the canvases not kept were last made for, View::canvasScale's units, as far as the room
     // left allowed; a text layer's may be smaller (textCanvasSizes()).
     std::array<std::int16_t, 2> m_canvasScale{};
-    // What the textures leave of SceneMemory::limit. All that is held against it -- canvases, text
+    // What the textures leave of SceneMemory::limit, or what the budget counted for the rest where HighQuality
+    // lets them take more than that leaves. All that is held against it -- canvases, text
     // pictures, m_retired -- is counted as the budget counts canvases, not at what the driver pads it to.
     // What m_retired holds counts only against growing every canvas (canvasRoomLeft()): the GPU is done
     // with it within a few frames, where text's pictures and canvases keep their size for longer. The
@@ -473,7 +502,11 @@ private:
     // record()'s: the effects with kept canvases it ran, by layer and effect, whose step submit()
     // takes as done once the frame is the GPU's.
     std::vector<std::pair<std::size_t, std::size_t>> m_stepped;
-    bool m_readsFrame = false;
+    // A layer's draw, shown or not, reads the frame drawn so far.
+    bool m_layersReadFrame = false;
+    // Post-processing lets the glow be drawn; its own settings may still have it off.
+    bool glowDrawn() const { return m_glow && m_postProcessing != PostProcessing::Disabled; }
+    bool readsFrame() const { return m_layersReadFrame || glowDrawn(); }
     // One frame's uniforms, every draw's block in turn.
     VkDeviceSize m_frameUniformBytes = 0;
     std::uint32_t m_descriptorSets = 0;

@@ -78,10 +78,14 @@ public:
     //
     // `screen` is the monitor whose picture the task is about. Jobs run in the order posted, with one
     // exception: while a render gives way, the tasks about other screens run, those behind a queued render
-    // of their own screen excepted. So what is about one screen never changes places. A number no screen has
-    // is kNoScreen's equal: such a task waits for no render that gives way.
+    // of their own screen excepted. So what is about one screen never changes places. A number past the
+    // last screen is kNoScreen's equal: such a task waits for no render that gives way. Negative ones are the
+    // markers below, so a client's is never passed as it came.
     static constexpr int kNoScreen = -1;
+    // A task that gives way itself, through otherWork(): it runs inside no render, as a render does not.
+    static constexpr int kEveryScreen = -2;
     void postTask(Task task, int screen);
+    OtherWork* otherWork() { return this; }
 
     // Stops accepting work, joins, then cancels every task still queued. Idempotent, and safe
     // mid-dispatch: post() becomes a no-op rather than touching a half-destroyed object.

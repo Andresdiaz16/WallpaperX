@@ -18,6 +18,7 @@
 #include <sdbus-c++/sdbus-c++.h>
 
 #include "other_app_setting.h"
+#include "scene_quality_setting.h"
 
 #include <nlohmann/json.hpp>
 #include <vulkan/vulkan.h>
@@ -25,7 +26,9 @@
 #include <atomic>
 #include <format>
 #include <cerrno>
+#include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <chrono>
 #include <cstdio>
@@ -996,7 +999,7 @@ void fullscreen(Session& session) {
     // WHY-THIS-SHAPE: the names are written out, not read from shared/other_app_setting.h, so two rows
     //       exchanged there are seen. The default comes last: first, a command that sent nothing would pass it.
     // CONTROL: control_batch.sh, 2026-12-13 (T48b), each alone, reverted (bytes restored, green again), in
-    //       backend/wpxctl/main.cpp: runOtherApp() sending "mute" for every choice -> "wpxctl fullscreen run
+    //       backend/wpxctl/main.cpp: runChoice() sending "mute" for every choice (again T50b) -> "wpxctl fullscreen run
     //       has the daemon hold keep_running (it holds mute)" red; runStatus() printing the daemon's name for
     //       the choice -> "wpxctl status shows pause-all and ..." red.
     // COVERAGE-ASSERT: five choices graded, as many as the shared table has.
@@ -1015,7 +1018,7 @@ void fullscreen(Session& session) {
     // GOAL: P4.400 -- any other word is refused (exit 2) with the five names, and nothing is sent: the daemon's
     //       own name for a choice, another letter case, none and two.
     // CONTROL: control_batch.sh, 2026-12-13 (T48b), each alone, reverted (bytes restored, green again), in
-    //       runOtherApp() (backend/wpxctl/main.cpp): "pause_all" taken -> "a refused choice sends nothing"
+    //       runChoice() (backend/wpxctl/main.cpp, both again T50b): "pause_all" taken -> "a refused choice sends nothing"
     //       red; the refusal listing the daemon's names -> "... is refused with the five names" red.
     expectExit({"fullscreen", "mute"}, 0);
     for (const char* wrong : {"pause_all", "Stop", "off", ""}) {
@@ -1096,7 +1099,7 @@ void otherAudio(Session& session) {
     // GOAL: P4.416 -- any other word is refused (exit 2) with the three names, and nothing is sent: the daemon's own
     //       name for a choice, another letter case, a choice only the fullscreen setting has, none and two.
     // CONTROL: control_batch.sh, 2026-12-13 (T48b), each alone, reverted (bytes restored, green again), --phase
-    //       otherAudio, in runOtherApp() (backend/wpxctl/main.cpp): the daemon's names taken too -> "a refused
+    //       otherAudio, in runChoice() (backend/wpxctl/main.cpp, both again T50b): the daemon's names taken too -> "a refused
     //       other-audio choice sends nothing" red; the refusal listing them -> "... is refused with the three
     //       names" red.
     expectExit({"other-audio", "mute"}, 0);
@@ -1108,6 +1111,87 @@ void otherAudio(Session& session) {
     expectExit({"other-audio", "pause", "DP-3"}, 2);
     check(action() == "mute", "a refused other-audio choice sends nothing");
     expectExit({"other-audio", "run"}, 0);
+}
+
+std::string scenesLine(const Run& run) { return lineAfter(run, "Wallpaper Engine scenes: "); }
+
+void sceneQuality(Session& session) {
+    if (session.client() == nullptr) return notVerified("wpxctl's settings for scenes", "the daemon did not start");
+    // What the daemon holds: post-processing, textures, the frame rate of every screen.
+    const auto held = [&] {
+        const json status = session.status();
+        const auto action = [&](const char* key) {
+            const auto found = status.find(key);
+            return found != status.end() && found->is_object() ? found->value("action", "") : std::string("(none)");
+        };
+        const auto rate = status.find("frame_rate");
+        return std::format("{} {} {}", action("post_processing"), action("texture_resolution"),
+                           rate != status.end() && rate->is_object() ? rate->value("rate", json()).dump() : "(none)");
+    };
+    // GOAL: P4.434 -- `post-processing`, `textures` and `preset` take each of their names, have the daemon hold what that
+    //       name stands for and nothing else changed, and `status` then shows the two settings and the preset they come to.
+    // WHY-THIS-SHAPE: as the fullscreen phase: every name and value written out. Each line of the table is compared whole
+    //       with all three settings, so one sent as another, or a preset that also sets the textures, shows. None of the
+    //       three is at its default when the table ends on it, and "quality", the default, follows another choice.
+    // CONTROL: control_batch.sh, T50b, each restored green, --phase sceneQuality, backend/wpxctl/main.cpp: runChoice()
+    //       sending the table's second name for every choice (ctl-one-choice) -> "FAIL: wpxctl textures quality has the daemon
+    //       hold ..."; runPreset() always sending low (ctl-one-preset) -> "FAIL: wpxctl preset medium has the daemon hold ...";
+    //       runStatus() finding the preset by the frame rate alone (ctl-status-preset) -> "FAIL: wpxctl status after textures
+    //       quality: ...". T50c: runChoice() sending nothing for "quality" (ctl-quality-unsent) -> "FAIL: wpxctl textures quality has
+    //       the daemon hold ...".
+    // COVERAGE-ASSERT: as many choices graded as the shared tables have.
+    struct Row {
+        const char* command;
+        const char* given;
+        const char* holds;
+        const char* shows;
+    };
+    const Row rows[] = {
+        {"textures", "auto", "ultra automatic 25", "post-processing ultra, textures auto, preset none"},
+        {"textures", "quality", "ultra high_quality 25", "post-processing ultra, textures quality, preset none"},
+        {"textures", "performance", "ultra high_performance 25", "post-processing ultra, textures performance, preset none"},
+        {"post-processing", "disabled", "disabled high_performance 25", "post-processing disabled, textures performance, preset none"},
+        {"post-processing", "ultra", "ultra high_performance 25", "post-processing ultra, textures performance, preset none"},
+        {"post-processing", "enabled", "enabled high_performance 25", "post-processing enabled, textures performance, preset high"},
+        {"preset", "low", "disabled high_performance 15", "post-processing disabled, textures performance, preset low"},
+        {"preset", "medium", "enabled high_performance 15", "post-processing enabled, textures performance, preset medium"},
+        {"preset", "ultra", "ultra high_performance 30", "post-processing ultra, textures performance, preset ultra"},
+        {"preset", "high", "enabled high_performance 25", "post-processing enabled, textures performance, preset high"},
+    };
+    expectExit({"fps", "25"}, 0);
+    for (const Row& row : rows) {
+        expectExit({row.command, row.given}, 0);
+        const std::string now = held();
+        check(now == row.holds, std::format("wpxctl {} {} has the daemon hold \"{}\" (it holds \"{}\")", row.command, row.given, row.holds, now).c_str());
+        const std::string line = scenesLine(expectExit({"status"}, 0));
+        check(line == row.shows, std::format("wpxctl status after {} {}: \"{}\"", row.command, row.given, line).c_str());
+    }
+    check(std::size(rows) == std::size(wallpaperx::kTextureResolutions) + std::size(wallpaperx::kPostProcessing) + std::size(wallpaperx::kPresets),
+          "every choice for scenes of the shared tables is graded");
+
+    // GOAL: P4.434 -- any other word is refused by each (exit 2) with its names, and nothing is sent.
+    // CONTROL: as above: the daemon's names taken too (ctl-long-names) -> "FAIL: wpxctl textures high_quality exits 2 ..."; the
+    //       refusal listing them (ctl-refusal-names) -> "FAIL: wpxctl textures "Auto" is refused with the names it takes"; a
+    //       preset's naming none (ctl-preset-refusal) -> "FAIL: wpxctl preset "Low" is refused with ..."; an unknown preset
+    //       sent as low before it is refused (ctl-preset-unchecked) -> "FAIL: a word refused sends nothing ...".
+    struct Refusal {
+        const char* command;
+        const char* names;
+        std::vector<const char*> wrong;
+    };
+    const Refusal refusals[] = {{"textures", "quality, performance or auto", {"high_quality", "Auto", ""}},
+                                {"post-processing", "disabled, enabled or ultra", {"off", "Ultra", ""}},
+                                {"preset", "low, medium, high or ultra", {"Low", "none", ""}}};
+    const std::string before = held();
+    for (const Refusal& refusal : refusals) {
+        for (const char* word : refusal.wrong) {
+            const Run run = expectExit({refusal.command, word}, 2);
+            expectText(run, false, refusal.names, std::format("wpxctl {} \"{}\" is refused with the names it takes", refusal.command, word));
+        }
+        expectExit({refusal.command}, 2);
+    }
+    const std::string after = held();
+    check(after == before, std::format("a word refused sends nothing (\"{}\", then \"{}\")", before, after).c_str());
 }
 
 void refused(Session& session, const fs::path& root) {
@@ -1455,6 +1539,87 @@ void statusWords(NameWatcher& names) {
     }
 }
 
+// GOAL: P4.434 -- `status` says "not known" of a choice this wpxctl does not know, and then names no preset; and nothing of
+//       scenes for a daemon that has neither setting.
+// WHY-THIS-SHAPE: a stand-in daemon, as the real one reports no such choice; each line compared whole.
+// CONTROL: control_batch.sh, T50b, each restored green, --phase sceneQualityWords, backend/wpxctl/main.cpp runStatus(): an unknown
+//       post-processing worded as ultra (ctl-unknown-glow), an unknown resolution as auto (ctl-unknown-textures), the line
+//       printed whatever the daemon has (ctl-older-daemon) -> each the FAIL line of its own row.
+void sceneQualityWords(NameWatcher& names) {
+    struct Row {
+        const char* what;
+        const char* settings;
+        const char* says;
+    };
+    const Row rows[] = {
+        {"a new post-processing", R"(, "frame_rate": {"rate": 15}, "post_processing": {"action": "cinematic"}, "texture_resolution": {"action": "automatic"})",
+         "post-processing not known to this wpxctl, textures auto, preset none"},
+        {"no texture resolution known", R"(, "frame_rate": {"rate": 30}, "post_processing": {"action": "ultra"}, "texture_resolution": {"action": null})",
+         "post-processing ultra, textures not known to this wpxctl, preset ultra"},
+        {"a daemon older than both", R"(, "frame_rate": {"rate": 30})", ""},
+    };
+    for (const Row& row : rows) {
+        std::unique_ptr<DaemonStandIn> standIn;
+        try {
+            standIn = std::make_unique<DaemonStandIn>(std::nullopt, std::vector<uint64_t>{}, row.settings);
+        } catch (const std::exception& e) {
+            return harnessFailure(std::string("the stand-in daemon could not take the daemon's name: ") + e.what());
+        }
+        const std::string line = scenesLine(expectExit({"status"}, 0));
+        standIn.reset();
+        if (!names.waitFor(false)) return harnessFailure("the stand-in daemon's name is still owned after it was stopped");
+        check(line == row.says, std::format("wpxctl status on scenes, {}: \"{}\"", row.what, line).c_str());
+    }
+}
+
+// GOAL: P4.434 -- a texture change the daemon has not answered within two minutes ends wpxctl with exit 3 and the sentence
+//       that it is still at it or does not answer, and where to look.
+// WHY-THIS-SHAPE: nobody waits two minutes: bus_wait_shim.cpp cuts a limit of exactly that to 300 ms inside wpxctl and leaves
+//       every other alone. The stand-in holds its answer until wpxctl has gone, or 10 s: with another limit wpxctl is
+//       still waiting then, gets a yes, and exits 0. LIMIT: that the bus itself ends a wait of two minutes is taken as given.
+// CONTROL: control_batch.sh, T50b, each restored green, --phase texturesLate, backend/wpxctl/main.cpp: runTextures() giving one
+//       minute (ctl-one-minute) -> "FAIL: a texture change unanswered for two minutes ends wpxctl with exit 3 (got 0)";
+//       callWithin() with no sentence of its own (ctl-late-sentence) -> "FAIL: ... is told as one the daemon may still be at".
+void texturesLate(NameWatcher& names) {
+    std::mutex mutex;
+    std::condition_variable gone;
+    bool over = false;
+    std::atomic<int> asked{0};
+    auto connection = sdbus::createBusConnection(sdbus::ServiceName{wallpaperx::kDaemonBusName});
+    auto object = sdbus::createObject(*connection, sdbus::ObjectPath{wallpaperx::kDaemonObjectPath});
+    object
+        ->addVTable(sdbus::registerMethod("SetTextureResolution").implementedAs([&](const std::string&) {
+            ++asked;
+            std::unique_lock<std::mutex> lock(mutex);
+            gone.wait_for(lock, std::chrono::seconds(10), [&] { return over; });
+        }))
+        .forInterface(wallpaperx::kDaemonInterface);
+    connection->enterEventLoopAsync();
+    const char* const inherited = std::getenv("LD_PRELOAD");
+    const std::string before = inherited != nullptr ? inherited : "";
+    ::setenv("LD_PRELOAD", (before.empty() ? std::string(WALLPAPERX_BUS_WAIT_SHIM) : before + ":" + WALLPAPERX_BUS_WAIT_SHIM).c_str(), 1);
+    const Run run = wpxctl({"textures", "quality"});
+    if (before.empty()) {
+        ::unsetenv("LD_PRELOAD");
+    } else {
+        ::setenv("LD_PRELOAD", before.c_str(), 1);
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        over = true;
+    }
+    gone.notify_all();
+    object.reset();
+    connection->leaveEventLoop();
+    connection.reset();
+    if (!names.waitFor(false)) harnessFailure("the stand-in daemon's name is still owned after it was stopped");
+    if (asked != 1) return harnessFailure(std::format("the stand-in was asked for {} texture changes, not one", asked.load()));
+    check(run.status == 3, std::format("a texture change unanswered for two minutes ends wpxctl with exit 3 (got {})", run.status).c_str());
+    const std::string sentence = "The WallpaperX daemon has not finished SetTextureResolution: it is still at it, or it does not answer. "
+                                 "wpxctl status shows the setting it has.";
+    expectText(run, false, sentence, "a texture change unanswered for two minutes is told as one the daemon may still be at");
+}
+
 }  // namespace
 
 int main() {
@@ -1481,12 +1646,15 @@ int main() {
         if (phaseSelected("settings")) guardedPhase("settings", [&] { settings(session); });
         if (phaseSelected("fullscreen")) guardedPhase("fullscreen", [&] { fullscreen(session); });
         if (phaseSelected("otherAudio")) guardedPhase("otherAudio", [&] { otherAudio(session); });
+        if (phaseSelected("sceneQuality")) guardedPhase("sceneQuality", [&] { sceneQuality(session); });
         if (phaseSelected("refused")) guardedPhase("refused", [&] { refused(session, root.path()); });
         if (phaseSelected("activate")) guardedPhase("activate", [&] { activate(session); });
         session.stop();
         // After the daemon has gone: the stand-in takes its name.
         if (phaseSelected("waitStandIn")) guardedPhase("waitStandIn", [&] { waitStandIn(names, root.path()); });
         if (phaseSelected("statusWords")) guardedPhase("statusWords", [&] { statusWords(names); });
+        if (phaseSelected("sceneQualityWords")) guardedPhase("sceneQualityWords", [&] { sceneQualityWords(names); });
+        if (phaseSelected("texturesLate")) guardedPhase("texturesLate", [&] { texturesLate(names); });
     } catch (const std::exception& e) {
         check(false, (std::string("unexpected exception: ") + e.what()).c_str());
     }

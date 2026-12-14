@@ -7,6 +7,7 @@
 #include "plasma_activation.h"
 #include "frame_rate_setting.h"
 #include "other_app_setting.h"
+#include "scene_quality_setting.h"
 #include "setting_text.h"
 #include "playback_speed.h"
 #include "wallpaper_manifest.h"
@@ -79,13 +80,16 @@ Commands:
   fps <n>|screen|off [<screen>]    the most pictures a second a moving scene is drawn at
   fullscreen <choice>              what every screen does while another application is fullscreen
   other-audio <choice>             what every screen does while another application plays audio
+  post-processing <choice>         the glow over a whole Wallpaper Engine scene
+  textures <choice>                how large a Wallpaper Engine scene's pictures are held
+  preset <name>                    the frame rate of every screen and the post-processing in one
   activate <screen>                make WallpaperX the Plasma wallpaper of a screen
 
 A screen is its connector name (DP-3) or the daemon's monitor number (0).
 "wpxctl <command> --help" describes one command.
 
 Exit status: 0 done, 1 the daemon (or Plasma) refused, 2 a usage error, 3 the daemon (or Plasma's
-desktop shell) is not running, 4 set --wait saw no picture in time, or the daemon cannot say when it
+desktop shell) is not running or does not answer, 4 set --wait saw no picture in time, or the daemon cannot say when it
 is drawn.
 )";
 
@@ -97,29 +101,27 @@ std::string pauseHelp() {
     return text;
 }
 
-std::string fullscreenHelp() {
-    std::string text = "Usage: wpxctl fullscreen <choice>\n\n"
-                       "What every screen does while another application is fullscreen on any of them:\n\n";
-    for (const wallpaperx::OtherAppActionNames& row : wallpaperx::kOtherAppActions) {
+constexpr const char* kVideosNotAffected = "Videos are not affected: they play at their own speed.";
+
+template <wallpaperx::NamedChoice Action>
+std::string choiceHelp(const char* command, const char* what, Action byDefault, const char* note) {
+    std::string text = std::format("Usage: wpxctl {} <choice>\n\n{}:\n\n", command, what);
+    for (const wallpaperx::ChoiceNames<Action>& row : tableOf(Action{})) {
         text += std::format("  {:<12}{}\n", row.shortName, row.description);
     }
-    text += std::format("\nIt is {} until it is set. A screen that pauses for a reason of its own (wpxctl pause) stays "
-                        "paused.\nOnly the Plasma wallpaper plugin tells the daemon what is fullscreen; on another desktop "
-                        "this does nothing.\n",
-                        wallpaperx::namesOf(wallpaperx::kDefaultOtherAppFullscreen).shortName);
+    text += std::format("\nIt is {} until it is set. {}\n", wallpaperx::namesOf(byDefault).shortName, note);
     return text;
 }
 
-std::string otherAudioHelp() {
-    std::string text = "Usage: wpxctl other-audio <choice>\n\n"
-                       "What every screen does while another application plays audio:\n\n";
-    for (const wallpaperx::OtherAudioActionNames& row : wallpaperx::kOtherAudioActions) {
-        text += std::format("  {:<12}{}\n", row.shortName, row.description);
+std::string presetHelp() {
+    std::string text = "Usage: wpxctl preset <name>\n\n"
+                       "Sets the frame rate of every screen and the post-processing in one, and nothing else:\n\n";
+    for (const wallpaperx::Preset& preset : wallpaperx::kPresets) {
+        text += std::format("  {:<12}{} a second, post-processing {}\n", preset.name, preset.frameRate,
+                            wallpaperx::namesOf(preset.postProcessing).shortName);
     }
-    text += std::format("\nIt is {} until it is set. It begins and ends once the other sound has played, or been silent, "
-                        "for two\nseconds, so a notification changes nothing. An application that keeps its sound open "
-                        "counts as\nplaying even while it is quiet, as a call does.\n",
-                        wallpaperx::namesOf(wallpaperx::kDefaultOtherAudio).shortName);
+    text += std::format("\nA screen with a frame rate of its own keeps it. Either setting can be changed afterwards.\n{}\n",
+                        kVideosNotAffected);
     return text;
 }
 
@@ -128,9 +130,9 @@ const std::map<std::string_view, std::string> kCommandHelp = {
 
 Prints, for every screen the daemon knows: its connector, the wallpaper and its properties, whether
 the screen is shown, its pause mode, sound and frame-rate settings, whether an application is
-fullscreen there, and the last error. For a Wallpaper
-Engine scene, whether it moves, what of it is not drawn yet, and why the screen's own settings are not
-the ones drawn when they are not. --json prints the daemon's own status document instead, for scripts.
+fullscreen there, and the last error. For a Wallpaper Engine scene, whether it moves, what of it is
+not drawn yet, and why the screen's own settings are not the ones drawn when they are not. --json
+prints the daemon's own status document instead, for scripts.
 )"},
     {"monitors", R"(Usage: wpxctl monitors
 
@@ -175,8 +177,26 @@ and the rates above {} are heavier on the PC. The rate for every screen is {} un
 drawn faster than its screen refreshes, where the daemon knows that rate. "off" drops a screen's own
 setting so it follows the one for every screen.
 )", wallpaperx::frameRateChoices(), wallpaperx::kHighestNormalFrameRate, wallpaperx::kDefaultFrameRate)},
-    {"fullscreen", fullscreenHelp()},
-    {"other-audio", otherAudioHelp()},
+    {"fullscreen", choiceHelp("fullscreen", "What every screen does while another application is fullscreen on any of them",
+                              wallpaperx::kDefaultOtherAppFullscreen,
+                              "A screen that pauses for a reason of its own (wpxctl pause) stays paused.\n"
+                              "Only the Plasma wallpaper plugin tells the daemon what is fullscreen; on another\n"
+                              "desktop this does nothing.")},
+    {"other-audio", choiceHelp("other-audio", "What every screen does while another application plays audio",
+                               wallpaperx::kDefaultOtherAudio,
+                               "It begins and ends once the other sound has played, or been silent, for two\n"
+                               "seconds, so a notification changes nothing. An application that keeps its sound open "
+                               "counts as\nplaying even while it is quiet, as a call does.")},
+    {"post-processing", choiceHelp("post-processing",
+                                   "The glow over the whole picture of a Wallpaper Engine scene that has one, on every screen",
+                                   wallpaperx::kDefaultPostProcessing, "No other effect is changed.")},
+    {"textures", choiceHelp("textures",
+                            "How large the pictures of a Wallpaper Engine scene are held in graphics memory, on every screen",
+                            wallpaperx::kDefaultTextureResolution,
+                            "A scene on screen whose pictures change is\n"
+                            "loaded again, which this waits for. Where one cannot be, the setting and every screen stay\n"
+                            "as they were.")},
+    {"preset", presetHelp()},
     {"activate", R"(Usage: wpxctl activate <screen>
 
 Makes WallpaperX the Plasma wallpaper of a screen, on every activity, through Plasma's desktop shell.
@@ -292,13 +312,24 @@ public:
 
     sdbus::IProxy& proxy() { return *m_proxy; }
 
+    // Within the bus's own limit.
     template <class... Args>
     sdbus::MethodReply call(const std::string& method, const Args&... args) {
+        return callWithin(std::chrono::microseconds(0), method, args...);
+    }
+
+    // `limit` of 0 is the bus's own. One given is for work the daemon may go on with past it.
+    template <class... Args>
+    sdbus::MethodReply callWithin(std::chrono::microseconds limit, const std::string& method, const Args&... args) {
         try {
             sdbus::MethodCall message = m_proxy->createMethodCall(sdbus::InterfaceName{wallpaperx::kDaemonInterface}, sdbus::MethodName{method});
             (message << ... << args);
-            return m_proxy->callMethod(message);
+            return m_proxy->callMethod(message, limit);
         } catch (const sdbus::Error& e) {
+            if (limit.count() != 0 && noAnswer(e.getName())) {
+                fail(kNotRunning, "The WallpaperX daemon has not finished " + method +
+                                      ": it is still at it, or it does not answer. wpxctl status shows the setting it has.");
+            }
             daemonFailed(method, e);
         }
     }
@@ -431,8 +462,8 @@ std::string onOff(const json& value, std::string_view unknown) {
     return value.is_boolean() ? (value.get<bool>() ? "on" : "off") : std::string(unknown);
 }
 
-// The choice a setting about other applications reports; nothing for one this wpxctl does not know.
-template <wallpaperx::OtherAppChoice Action>
+// The choice a setting reports as its `action`; nothing for one this wpxctl does not know.
+template <wallpaperx::NamedChoice Action>
 std::optional<Action> actionIn(const json& setting) {
     const auto action = setting.find("action");
     if (action == setting.end() || !action->is_string()) return std::nullopt;
@@ -525,6 +556,17 @@ int runStatus(std::span<char*> args) {
                     audio.value("playing", false)              ? ", in force now"
                     : asked && !audio.value("reported", false) ? ", but the daemon is not connected to the sound server"
                                                                : "");
+    }
+    const json& glow = objectAt(status, "post_processing");
+    const json& textures = objectAt(status, "texture_resolution");
+    if (!glow.empty() && !textures.empty()) {
+        const auto postProcessing = actionIn<wallpaperx::PostProcessing>(glow);
+        const auto resolution = actionIn<wallpaperx::TextureResolution>(textures);
+        const wallpaperx::Preset* preset = wallpaperx::presetOf(
+            rate.is_number_integer() ? std::optional<int>(rate.get<int>()) : std::nullopt, postProcessing);
+        std::printf("Wallpaper Engine scenes: post-processing %s, textures %s, preset %s\n",
+                    postProcessing ? wallpaperx::namesOf(*postProcessing).shortName : kNotKnown,
+                    resolution ? wallpaperx::namesOf(*resolution).shortName : kNotKnown, preset ? preset->name : "none");
     }
     const json& gpu = objectAt(status, "gpu");
     if (gpu.value("initialized", false)) {
@@ -1136,39 +1178,66 @@ int runFps(std::span<char*> args) {
             std::printf("Frame rate %s on %s.\n", frameRateText(*rate).c_str(), where.c_str());
         }
     }
-    std::printf("Videos are not affected: they play at their own speed.\n");
+    std::printf("%s\n", kVideosNotAffected);
     if (wallpaperx::isHeavierFrameRate(*rate)) {
         std::printf("This is heavier on the PC than %d a second or less.\n", wallpaperx::kHighestNormalFrameRate);
     }
     return kDone;
 }
 
-// A setting about other applications: `when` is when it acts, as the sentence that confirms it begins.
-template <wallpaperx::OtherAppChoice Action>
-int runOtherApp(const char* command, const char* method, const char* when, std::span<char*> args) {
+// A setting of one of a few choices for every screen: `what` is how the sentence that confirms it begins, `limit`
+// Daemon::callWithin()'s.
+template <wallpaperx::NamedChoice Action>
+int runChoice(const char* command, const char* method, const char* what, std::span<char*> args,
+              std::chrono::microseconds limit = std::chrono::microseconds(0)) {
     const Arguments parsed = parseArguments(command, args, {}, {});
     expectPositional(command, parsed, 1, 1);
     const std::string& given = parsed.positional[0];
-    constexpr auto kShortName = &wallpaperx::OtherAppNames<Action>::shortName;
+    constexpr auto kShortName = &wallpaperx::ChoiceNames<Action>::shortName;
     const std::optional<Action> action = wallpaperx::actionFrom<Action>(given, kShortName);
     if (!action) {
         fail(kUsage, "\"" + given + "\" is not a choice: " + wallpaperx::actionsText<Action>(kShortName) + ".");
     }
-    const wallpaperx::OtherAppNames<Action>& names = wallpaperx::namesOf(*action);
+    const wallpaperx::ChoiceNames<Action>& names = wallpaperx::namesOf(*action);
     Daemon daemon;
-    daemon.call(method, std::string(names.name));
-    std::printf("%s: %s.\n", when, names.description);
+    daemon.callWithin(limit, method, std::string(names.name));
+    std::printf("%s: %s.\n", what, names.description);
     return kDone;
 }
 
 int runFullscreen(std::span<char*> args) {
-    return runOtherApp<wallpaperx::OtherAppAction>("fullscreen", "SetOtherAppFullscreen",
-                                                   "While an application is fullscreen", args);
+    return runChoice<wallpaperx::OtherAppAction>("fullscreen", "SetOtherAppFullscreen",
+                                                 "While an application is fullscreen", args);
 }
 
 int runOtherAudio(std::span<char*> args) {
-    return runOtherApp<wallpaperx::OtherAudioAction>("other-audio", "SetOtherAppAudio",
-                                                     "While another application plays audio", args);
+    return runChoice<wallpaperx::OtherAudioAction>("other-audio", "SetOtherAppAudio",
+                                                   "While another application plays audio", args);
+}
+
+int runPostProcessing(std::span<char*> args) {
+    return runChoice<wallpaperx::PostProcessing>("post-processing", "SetPostProcessing",
+                                                 "In Wallpaper Engine scenes, on every screen", args);
+}
+
+int runTextures(std::span<char*> args) {
+    // Answered once every scene on screen has been loaded again.
+    return runChoice<wallpaperx::TextureResolution>("textures", "SetTextureResolution",
+                                                    "In Wallpaper Engine scenes, on every screen", args, std::chrono::minutes(2));
+}
+
+int runPreset(std::span<char*> args) {
+    const Arguments parsed = parseArguments("preset", args, {}, {});
+    expectPositional("preset", parsed, 1, 1);
+    const std::string& given = parsed.positional[0];
+    const wallpaperx::Preset* preset = wallpaperx::presetNamed(given);
+    if (preset == nullptr) fail(kUsage, "\"" + given + "\" is not a preset: " + wallpaperx::presetChoices() + ".");
+    Daemon daemon;
+    daemon.call("SetPreset", given);
+    std::printf("Frame rate %s for every screen without its own, post-processing %s.\n", frameRateText(preset->frameRate).c_str(),
+                wallpaperx::namesOf(preset->postProcessing).shortName);
+    std::printf("%s\n", kVideosNotAffected);
+    return kDone;
 }
 
 // ---- activate --------------------------------------------------------------------------------------
@@ -1231,6 +1300,7 @@ int main(int argc, char** argv) {
         {"status", runStatus}, {"monitors", runMonitors}, {"set", runSet},       {"props", runProps},
         {"pause", runPause},   {"sound", runSound},       {"fps", runFps},       {"activate", runActivate},
         {"fullscreen", runFullscreen}, {"other-audio", runOtherAudio},
+        {"post-processing", runPostProcessing}, {"textures", runTextures}, {"preset", runPreset},
     };
     try {
         if (all.size() < 2) fail(kUsage, std::string(kOverview));

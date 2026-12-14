@@ -44,7 +44,7 @@ QString wallpaperEngineInstallOf(const QString& library);
 // "scene", set by its folder, with its settings as we::sceneProperties() offers them. A malformed or
 // left-out setting is only logged, and not logged again when `lastRead` is the stamp of the
 // project.json it was logged for. An item that cannot be used, any other kind included, is listed with
-// why; once its project.json is read, with its title, tags and preview too.
+// why; once its project.json is read, with its title, tags and preview too, and a scene with its type.
 Wallpaper readWorkshopItem(int parent, const QByteArray& name, const QString& path, const KnownAudio& known = {},
                            std::optional<FileStamp> lastRead = std::nullopt);
 struct WorkshopScan {

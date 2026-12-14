@@ -398,7 +398,7 @@ void compileHeld(NameWatcher& names, const Wallpapers& w) {
 // WHY-THIS-SHAPE: the read itself is held, where nothing can interrupt it, so this is the helper thread's
 //       share and not the compiler's. A still's opening and its decoding are two pieces of work, each held.
 // CONTROL: control_batch.sh, --phase readHeld, each restored green. backend/daemon/wallpaper_manager_scenes.cpp
-//       the item opened in place (open_in_place) -> "FAIL: the other screen gets new pictures while a scene's
+//       the item opened in place (open_in_place, again T50a) -> "FAIL: the other screen gets new pictures while a scene's
 //       package is read". renderer/renderers/static_renderer.cpp load() opening the image in place
 //       (still_in_place) -> "FAIL: the other screen gets new pictures while a still is read"; decoding it in
 //       place (decode_in_place) -> "FAIL: the other screen gets new pictures while a still is decoded".

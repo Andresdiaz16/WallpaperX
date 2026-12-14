@@ -12,6 +12,7 @@
 #include "display_text.h"
 #include "resource_shortage.h"
 #include "tests/block_font.h"
+#include "tests/glow_assets.h"
 #include "tests/started_compiler.h"
 #include "tests/system_fonts.h"
 #include "tests/test_phase.h"
@@ -89,6 +90,7 @@ using wallpaperx::Placement;
 using wallpaperx::PositionMode;
 using wallpaperx::UniqueFd;
 using wallpaperx::testing::blockFont;
+using wallpaperx::testing::glowAssets;
 using wallpaperx::testing::check;
 using wallpaperx::testing::guardedPhase;
 using wallpaperx::testing::harnessFailure;
@@ -2252,7 +2254,8 @@ struct Live {
     }
 };
 
-// The limit live() gives a scene on any device, which the room phases below are worked out for.
+// The limit live() gives a scene on any device, which the room phases below are worked out for, with the texture
+// resolution that counts the pictures in it too.
 constexpr std::uint64_t kLiveLimit = 384ull << 20;
 
 // CONTROL (test side, by hand): a second live() made in shaderTime while the first was alive ->
@@ -2260,7 +2263,7 @@ constexpr std::uint64_t kLiveLimit = 384ull << 20;
 std::unique_ptr<Live> live(const std::string& scene, const Files& extra = {}, std::span<const Setting> settings = {},
                            const Files& assets = {}, std::optional<SceneRenderer::FirstTarget> first = std::nullopt,
                            std::uint32_t width = 200, std::uint32_t height = 100,
-                           std::optional<wallpaperx::we::SceneMemory> memory = wallpaperx::we::SceneMemory{kLiveLimit})
+                           const wallpaperx::we::SceneMemory& memory = {kLiveLimit, wallpaperx::TextureResolution::Automatic})
 {
     Gpu* g = gpu();
     if (g == nullptr) return nullptr;
@@ -4548,58 +4551,6 @@ void effectConditions()
     }
 }
 
-// The glow's built-in materials with stand-in shaders written here: the first pass keeps what is over
-// the threshold, times the strength; the blurs copy; the last adds the result to the frame.
-Files glowAssets()
-{
-    constexpr const char* clipVertex = R"(
-attribute vec3 a_Position;
-attribute vec2 a_TexCoord;
-varying vec2 v_TexCoord;
-void main() {
-    gl_Position = vec4(a_Position, 1.0);
-    v_TexCoord = a_TexCoord;
-}
-)";
-    constexpr const char* bright = R"(
-uniform sampler2D g_Texture0;
-uniform float g_BloomStrength; // {"material":"bloomstrength","default":1}
-uniform float g_BloomThreshold; // {"material":"bloomthreshold","default":0.5}
-varying vec2 v_TexCoord;
-void main() {
-    vec3 c = texSample2D(g_Texture0, v_TexCoord).rgb;
-    gl_FragColor = vec4(max(c - vec3(g_BloomThreshold, g_BloomThreshold, g_BloomThreshold), vec3(0.0, 0.0, 0.0)) * g_BloomStrength, 1.0);
-}
-)";
-    constexpr const char* add = R"(
-uniform sampler2D g_Texture0;
-uniform sampler2D g_Texture1;
-varying vec2 v_TexCoord;
-void main() {
-    gl_FragColor = vec4(texSample2D(g_Texture0, v_TexCoord).rgb + texSample2D(g_Texture1, v_TexCoord).rgb, 1.0);
-}
-)";
-    constexpr const char* copy = R"(
-uniform sampler2D g_Texture0;
-varying vec2 v_TexCoord;
-void main() {
-    gl_FragColor = texSample2D(g_Texture0, v_TexCoord);
-}
-)";
-    Files files = {{"shaders/glowbright.vert", clipVertex}, {"shaders/glowbright.frag", bright},
-                   {"shaders/glowcopy.vert", clipVertex},   {"shaders/glowcopy.frag", copy},
-                   {"shaders/glowadd.vert", clipVertex},    {"shaders/glowadd.frag", add}};
-    const std::pair<const char*, const char*> passes[] = {{"glowbright", R"("_rt_FullFrameBuffer")"},
-                                                          {"glowcopy", R"("_rt_4FrameBuffer")"},
-                                                          {"glowcopy", R"("_rt_8FrameBuffer")"},
-                                                          {"glowadd", R"("_rt_FullFrameBuffer", "_rt_Bloom")"}};
-    for (std::size_t i = 0; i < kGlowMaterials.size(); ++i) {
-        files.emplace_back(std::string(kGlowMaterials[i]),
-                           std::format(R"({{"passes": [{{"shader": "{}", "textures": [{}]}}]}})", passes[i].first, passes[i].second));
-    }
-    return files;
-}
-
 // A 100 x 50 scene whose general block also holds `general`, its left half a grey (128) layer, the right
 // its clear colour, every channel of which is under 0.3.
 std::string glowScene(const std::string& general)
@@ -4735,7 +4686,7 @@ void sceneGlow()
     //       thing that makes its pictures; the pixel is the constant the stand-ins carry (0.2 0.4 0.6).
     //       Validation is graded by the harness after every phase.
     // CONTROL: control_batch.sh, we_render --phase sceneGlow, backend/daemon/we_render/scene_renderer.cpp
-    //       (T39a, restored green): the builder's `r.m_readsFrame = true;` removed -> the validation layer
+    //       (T39a; again T50b, restored green, now readsFrame() in scene_renderer.h without glowDrawn()) -> the validation layer
     //       stops the run at "[vulkan] vkCmdPipelineBarrier(): pImageMemoryBarriers[1].image is
     //       VK_NULL_HANDLE" before the pixel is read; so the forced flag is not redundant.
     {
@@ -5271,7 +5222,8 @@ void textRoom()
 //       any other kind of device; a renderer given no limit takes its device's.
 // WHY-THIS-SHAPE: the card is made up, by the entry points at the end of this file: this one's 12 GiB gives the
 //       most there is, 768 MiB, which a fixed number would give too. The small heap first stands for the
-//       window the processor sees of a card's memory, the largest heap of all for the computer's.
+//       window the processor sees of a card's memory, the largest heap of all for the computer's. Automatic is named:
+//       at the 8 GiB card's limit the canvases alone fit, and high quality leaves the picture out of the count.
 // CONTROL: (control_batch.sh, T46a, each restored green, we_render --phase cardLimit) in backend/daemon/we_render/scene_renderer.cpp:
 //       sceneMemoryLimit() not asking the device's kind -> "FAIL: graphics in the processor gives ..."; taking the last
 //       heap -> "... its largest heap first gives ..."; taking any heap -> "FAIL: a discrete card of 8 GiB gives ...";
@@ -5303,7 +5255,7 @@ void cardLimit()
         // 512 MiB of canvases and one small picture, so past every limit here.
         std::string refused;
         try {
-            if (!live(scene, files, {}, kComposeAssets, std::nullopt, 200, 100, std::nullopt)) return;
+            if (!live(scene, files, {}, kComposeAssets, std::nullopt, 200, 100, {std::nullopt, wallpaperx::TextureResolution::Automatic})) return;
         } catch (const wallpaperx::WallpaperContentError& e) {
             refused = e.what();
         }
@@ -5335,7 +5287,7 @@ std::string halvedIn(const SceneRenderer& renderer)
     return out;
 }
 
-// GOAL (P4.392, P4.393, P4.140): to the byte, a scene over its limit has only as many pictures halved as it takes, the
+// GOAL (P4.392, P4.393, P4.140): to the byte, a scene over its limit, with the automatic resolution, has only as many pictures halved as it takes, the
 //       largest first; every effect is still drawn; with all of them halved and one byte short it is refused
 //       with what it needs and the limit, and no picture was sent to the card.
 // WHY-THIS-SHAPE: without a first target the canvases are of the layer's own 40 x 20, twice, so what the scene
@@ -5356,7 +5308,7 @@ void fitted()
     constexpr std::uint64_t kMiB = 1ull << 20;
     constexpr std::uint64_t canvases = 2 * 40 * 20 * 4, big = 4 * kMiB, mid = kMiB;
     const auto built = [&](std::uint64_t limit) {
-        return live(scene, files, {}, kComposeAssets, std::nullopt, 200, 100, wallpaperx::we::SceneMemory{limit});
+        return live(scene, files, {}, kComposeAssets, std::nullopt, 200, 100, wallpaperx::we::SceneMemory{limit, wallpaperx::TextureResolution::Automatic});
     };
     const std::tuple<std::uint64_t, const char*, std::uint64_t> limits[] = {{big + mid + canvases, "", big + mid},
                                                                             {big + mid + canvases - 1, "big", big / 4 + mid},
@@ -5448,7 +5400,7 @@ void sameVerdict()
         try {
             const auto made = live(scene, files, {}, kTextAssets,
                                    SceneRenderer::FirstTarget{screens[screen][0], screens[screen][1], placement, {screens.begin(), screens.end()}}, 200,
-                                   100, wallpaperx::we::SceneMemory{std::uint64_t(limitMib * kMiB)});
+                                   100, wallpaperx::we::SceneMemory{std::uint64_t(limitMib * kMiB), wallpaperx::TextureResolution::Automatic});
             if (!made) return std::nullopt;
             const SceneRenderer& renderer = *made->renderer;
             return Built{"halved: " + halvedIn(renderer), double(renderer.textureMemory().held) / kMiB, double((drawnOnto() - before) * 4) / kMiB,
@@ -5515,7 +5467,7 @@ void runningPastLimit()
     const auto settings = [](const char* words, double size) {
         return std::array{setting("words", Setting::Type::TextInput, std::string(words)), setting("size", Setting::Type::Slider, size)};
     };
-    constexpr wallpaperx::we::SceneMemory kMemory{24ull << 20};
+    constexpr wallpaperx::we::SceneMemory kMemory{24ull << 20, wallpaperx::TextureResolution::Automatic};
     {
         const auto start = settings("A", 1);
         auto made = live(scene, files, start, kTextAssets, std::nullopt, 200, 100, kMemory);
@@ -5745,7 +5697,7 @@ void main() { vec4 c = texSample2D(g_Texture0, v_TexCoord); gl_FragColor = vec4(
 //       "the glow takes from full brightness ..."; its knee not held to 2f -> "the glow is never stronger ...";
 //       an unreadable hdr keeping its thresholds -> "an hdr that does not read leaves ..."; the same taken as off
 //       -> "... is listed". backend/daemon/we_render/scene_renderer.cpp fillUniforms(): the HDR threshold never
-//       used -> "an HDR scene's glow leaves ..."; used whatever hdr says -> "the same scene with HDR off ...".
+//       used -> "an HDR scene's glow leaves ..."; used whatever hdr says -> "the same scene with HDR off ..." (both again T50b).
 void hdrGlow()
 {
     check(std::abs(wallpaperx::we::hdrGlowThreshold(1.0, 0.1) - 0.975) < 1e-12 && wallpaperx::we::hdrGlowThreshold(0.8, 0) == 0.8,
@@ -6916,7 +6868,8 @@ std::uint64_t contentOfAssets(const fs::path& assets)
     return hash;
 }
 
-// What one scene's counted frames do, and what it holds after them. Throws as drawing it does.
+// What one scene's counted frames do, and what it holds after them, at the automatic texture resolution, which the
+// baseline was counted with. Throws as drawing it does.
 Counts countScene(Device& device, OffscreenTargetManager& targets, const OffscreenTarget& target, ShaderCompiler& compiler,
                   const RealScene& real, VkQueryPool pool)
 {
@@ -6928,7 +6881,8 @@ Counts countScene(Device& device, OffscreenTargetManager& targets, const Offscre
     const std::uint64_t before = allocated();
     const Placement cover;
     SceneRenderer renderer(device, *real.scene, *real.files, compiler, real.settings,
-                           SceneRenderer::FirstTarget{kCostWidth, kCostHeight, cover, {{kCostWidth, kCostHeight}}});
+                           SceneRenderer::FirstTarget{kCostWidth, kCostHeight, cover, {{kCostWidth, kCostHeight}}}, wallpaperx::GiveWay::inPlace(),
+                           {std::nullopt, wallpaperx::TextureResolution::Automatic});
     CountedScene counted(renderer, pool);
     const auto frame = [&](double seconds) {
         renderer.setTime(seconds);

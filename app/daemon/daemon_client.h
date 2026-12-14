@@ -4,6 +4,7 @@
 
 #include "frame_rate_setting.h"
 #include "other_app_setting.h"
+#include "scene_quality_setting.h"
 
 #include <QDBusConnection>
 #include <QHash>
@@ -96,6 +97,9 @@ struct DaemonStatus {
     std::optional<QString> otherAppFullscreen;
     // The same while another application plays audio, by OtherAudioAction name.
     std::optional<QString> otherAppAudio;
+    // How Wallpaper Engine scenes are drawn on every screen, by PostProcessing and by TextureResolution name.
+    std::optional<QString> postProcessing;
+    std::optional<QString> textureResolution;
     QString persistenceStatus;
     // readableFromDaemon().
     QString persistenceDetail;
@@ -119,6 +123,9 @@ struct DaemonTimeouts {
     // settings wait for the config file to be written, and a GetStatus can queue behind one of them:
     // given less, a healthy daemon mid-write would be shown as unavailable.
     int callMs = 25000;
+    // How long SetTextureResolution, answered once every scene on screen has been loaded again, may take before
+    // the user is told it has not been. The call itself has no limit: the answer still says how it went.
+    int texturesMs = 120000;
 };
 
 // The WallpaperX daemon (io.wallpaperx.Daemon) as the app uses it, and its last GetStatus.
@@ -160,6 +167,17 @@ class DaemonClient : public QObject {
     Q_PROPERTY(QString otherAppAudio READ otherAppAudio NOTIFY statusChanged)
     Q_PROPERTY(bool knowsOtherAppAudio READ knowsOtherAppAudio NOTIFY statusChanged)
     Q_PROPERTY(QStringList otherAudioActions READ otherAudioActions CONSTANT)
+    // And for how Wallpaper Engine scenes are drawn, of PostProcessing and of TextureResolution.
+    Q_PROPERTY(QString postProcessing READ postProcessing NOTIFY statusChanged)
+    Q_PROPERTY(bool knowsPostProcessing READ knowsPostProcessing NOTIFY statusChanged)
+    Q_PROPERTY(QStringList postProcessingChoices READ postProcessingChoices CONSTANT)
+    Q_PROPERTY(QString textureResolution READ textureResolution NOTIFY statusChanged)
+    Q_PROPERTY(bool knowsTextureResolution READ knowsTextureResolution NOTIFY statusChanged)
+    Q_PROPERTY(QStringList textureResolutionChoices READ textureResolutionChoices CONSTANT)
+    // The name of the Preset that frameRate and postProcessing amount to, or "" for none; and every name,
+    // lightest first. A daemon that knows post-processing knows presets.
+    Q_PROPERTY(QString preset READ preset NOTIFY statusChanged)
+    Q_PROPERTY(QStringList presets READ presets CONSTANT)
     // Why the daemon's settings may not be on disk, or empty.
     Q_PROPERTY(QString persistenceProblem READ persistenceProblem NOTIFY statusChanged)
 
@@ -191,9 +209,18 @@ public:
     QString otherAppAudio() const { return m_status.otherAppAudio.value_or(QString()); }
     bool knowsOtherAppAudio() const { return m_status.otherAppAudio.has_value(); }
     QStringList otherAudioActions() const;
+    QString postProcessing() const { return m_status.postProcessing.value_or(QString()); }
+    bool knowsPostProcessing() const { return m_status.postProcessing.has_value(); }
+    QStringList postProcessingChoices() const;
+    QString textureResolution() const { return m_status.textureResolution.value_or(QString()); }
+    bool knowsTextureResolution() const { return m_status.textureResolution.has_value(); }
+    QStringList textureResolutionChoices() const;
+    QString preset() const;
+    QStringList presets() const;
     QString persistenceProblem() const;
     // The last GetStatus answer as shown, empty while not Ready.
     const DaemonStatus& status() const { return m_status; }
+    int texturesMs() const { return m_timeouts.texturesMs; }
 
 public slots:
     // Reads GetStatus again; a reply to an earlier read is then discarded. Also run on the daemon's
@@ -217,6 +244,10 @@ public:
     void setOtherAppFullscreen(QObject* context, const QString& action, Done done);
     // `action` is an OtherAudioAction name.
     void setOtherAppAudio(QObject* context, const QString& action, Done done);
+    // `action` is a PostProcessing name, and a TextureResolution one.
+    void setPostProcessing(QObject* context, const QString& action, Done done);
+    void setTextureResolution(QObject* context, const QString& action, Done done);
+    void setPreset(QObject* context, const Preset& preset, Done done);
     // `rate` 0 has the monitor follow the frame rate on every screen.
     void setScreenFrameRate(QObject* context, int monitorId, int rate, Done done);
     // `rate` is above 0. The daemon refuses a connector no monitor answers to.
@@ -246,11 +277,16 @@ private:
     void send(QObject* context, const QDBusMessage& message, int timeoutMs,
               std::function<void(std::expected<QDBusMessage, QString>)> onReply, int attempt = 1);
     // A change is read back on the daemon's ConfigChanged, which it sends after recording any change a
-    // call makes, and its save, and before replying; so none of these reads the status again itself.
+    // call makes, and its save (but for SetTextureResolution, saved after the reply), and before replying; so none
+    // of these reads the status again itself.
     // SetWallpaperProperties announces nothing, and its caller reads again when it needs to.
     void sendCall(QObject* context, const QDBusMessage& message, Done done);
-    // Sends a setting change; on success `record` writes it into the status shown.
-    void sendSetting(QObject* context, const QDBusMessage& message, std::function<void()> record, Done done);
+    // Sends a setting change; on success `record` writes it into the status shown. `timeoutMs`: callMs unless given.
+    void sendSetting(QObject* context, const QDBusMessage& message, std::function<void()> record, Done done,
+                     std::optional<int> timeoutMs = {});
+    // A setting that is one action, by its setter's name on the bus and where the status holds it.
+    void setChoice(QObject* context, const char* setter, std::optional<QString> DaemonStatus::*setting, const QString& action,
+                   Done done, std::optional<int> timeoutMs = {});
     void bindNext();
     void finishBind(std::expected<int, QString> result);
     void settle(State state, QString reason, DaemonStatus status);

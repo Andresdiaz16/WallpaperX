@@ -6,15 +6,19 @@
 
 #include "tests/test_report.h"
 
+#include <QCoreApplication>
 #include <QList>
 #include <QQmlComponent>
 #include <QQmlEngine>
 #include <QQmlError>
 #include <QQuickItem>
+#include <QQuickWindow>
 #include <QRegularExpression>
 #include <QStringList>
 #include <QVariantMap>
+#include <QWheelEvent>
 
+#include <algorithm>
 #include <memory>
 
 namespace wallpaperx::apptest {
@@ -30,6 +34,35 @@ inline QList<QQuickItem*> allInheriting(QQuickItem* item, const char* className)
         out += allInheriting(child, className);
     }
     return out;
+}
+
+// One wheel event as a desktop mouse sends it, in the middle of `item`: `angle` is 120 a notch, its x sideways.
+inline void wheelOver(QQuickWindow& window, QQuickItem* item, QPoint angle) {
+    const QPointF at = item->mapToScene(QPointF(item->width() / 2, item->height() / 2));
+    QWheelEvent wheel(at, window.mapToGlobal(at), QPoint(), angle, Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+    QCoreApplication::sendEvent(&window, &wheel);
+}
+
+// The same given to `item` itself, whatever lies over it: what it does with a wheel that reaches it.
+inline void wheelInto(QQuickItem* item, QPoint angle) {
+    const QPointF at(item->width() / 2, item->height() / 2);
+    QWheelEvent wheel(at, item->mapToGlobal(at), QPoint(), angle, Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+    QCoreApplication::sendEvent(item, &wheel);
+}
+
+// The view `item` is scrolled by, or null.
+inline QQuickItem* scrolledBy(QQuickItem* item) {
+    while (item != nullptr && !item->inherits("QQuickFlickable")) item = item->parentItem();
+    return item;
+}
+
+// Scrolls `view` so that `item` is in its middle, as far as it goes; whether `item`'s middle is then in the view.
+inline bool bringIntoView(QQuickItem* view, QQuickItem* item) {
+    const double room = view->property("contentHeight").toDouble() - view->height();
+    const double now = item->mapToItem(view, QPointF(0, item->height() / 2)).y() + view->property("contentY").toDouble();
+    view->setProperty("contentY", std::clamp(now - view->height() / 2, 0.0, std::max(0.0, room)));
+    const double then = item->mapToItem(view, QPointF(0, item->height() / 2)).y();
+    return then > 0 && then < view->height();
 }
 
 // A Qt module missing from this install is the environment's fault and an initial property the

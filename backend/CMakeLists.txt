@@ -2255,6 +2255,24 @@ if(WALLPAPERX_DBUS_RUN_SESSION)
     wallpaperx_add_phase_tests(BASE other_app_fullscreen TARGET wallpaperx-other-app-fullscreen-test
         SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/tests/other_app_fullscreen_test.cpp)
 
+    # A change of the texture resolution, a screen leaving a scene it shares, the post-processing and the presets.
+    add_executable(wallpaperx-texture-change-test tests/texture_change_test.cpp)
+    target_link_libraries(wallpaperx-texture-change-test PRIVATE wallpaperx-daemon-lib ${CMAKE_DL_LIBS})
+    target_include_directories(wallpaperx-texture-change-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../renderer/tests)
+    target_compile_definitions(wallpaperx-texture-change-test PRIVATE
+        WALLPAPERX_DAEMON_BINARY="$<TARGET_FILE:wallpaperx-daemon>"
+        WALLPAPERX_CARD_MEMORY_SHIM="$<TARGET_FILE:wallpaperx-test-card-memory-shim>"
+        WALLPAPERX_SHADER_COMPILER_PATH="$<TARGET_FILE:wallpaperx-shader-compiler>"
+        WALLPAPERX_VIDEO_ASSET_DIR="${WALLPAPERX_BACKEND_VIDEO_ASSET_DIR}")
+    add_dependencies(wallpaperx-texture-change-test wallpaperx-daemon wallpaperx-shader-compiler wallpaperx-test-card-memory-shim)
+    set_target_properties(wallpaperx-texture-change-test PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+    if(WALLPAPERX_HAVE_FRAME_IMPORT)
+        target_link_libraries(wallpaperx-texture-change-test PRIVATE wallpaperx-frame-import)
+        target_compile_definitions(wallpaperx-texture-change-test PRIVATE WALLPAPERX_HAVE_FRAME_IMPORT=1)
+    endif()
+    wallpaperx_add_phase_tests(BASE texture_change TARGET wallpaperx-texture-change-test
+        SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/tests/texture_change_test.cpp)
+
     # What they do while another application plays audio, against a private PipeWire of each phase's own.
     add_executable(wallpaperx-other-app-audio-test tests/other_app_audio_test.cpp)
     target_link_libraries(wallpaperx-other-app-audio-test PRIVATE wallpaperx-daemon-lib
@@ -3161,11 +3179,15 @@ if(WALLPAPERX_BUILD_KDE_PLUGIN)
         target_link_libraries(wallpaperx-wpxctl-test PRIVATE wallpaperx-daemon-lib)
         target_include_directories(wallpaperx-wpxctl-test PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/../renderer/tests ${CMAKE_CURRENT_SOURCE_DIR}/../shared)
-        set_target_properties(wallpaperx-wpxctl-test PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+        # Shortens wpxctl's two-minute wait for a texture change.
+        add_library(wallpaperx-test-bus-wait-shim SHARED tests/bus_wait_shim.cpp)
+        target_link_libraries(wallpaperx-test-bus-wait-shim PRIVATE ${CMAKE_DL_LIBS})
+        set_target_properties(wallpaperx-wpxctl-test wallpaperx-test-bus-wait-shim PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
         target_compile_definitions(wallpaperx-wpxctl-test PRIVATE
             WALLPAPERX_DAEMON_BINARY="$<TARGET_FILE:wallpaperx-daemon>"
-            WALLPAPERX_WPXCTL_BINARY="$<TARGET_FILE:wpxctl>")
-        add_dependencies(wallpaperx-wpxctl-test wallpaperx-daemon wpxctl)
+            WALLPAPERX_WPXCTL_BINARY="$<TARGET_FILE:wpxctl>"
+            WALLPAPERX_BUS_WAIT_SHIM="$<TARGET_FILE:wallpaperx-test-bus-wait-shim>")
+        add_dependencies(wallpaperx-wpxctl-test wallpaperx-daemon wpxctl wallpaperx-test-bus-wait-shim)
         wallpaperx_add_phase_tests(BASE wpxctl TARGET wallpaperx-wpxctl-test
             SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/tests/wpxctl_test.cpp)
     endif()

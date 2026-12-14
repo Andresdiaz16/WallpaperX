@@ -256,10 +256,11 @@ void DbusService::registerVTable() {
                         call.returnError(sdbus::Error(sdbus::Error::Name{kErrorInvalidArgs}, e.what()));
                         return;
                     }
-                    postCall(monitorId, std::move(call), [this, monitorId, knownBuffers = std::move(knownBuffers),
-                                                          onTimeline](FrameCall&& queued, const std::string& client) {
-                        completeFrame(std::move(queued), monitorId, client, onTimeline, knownBuffers);
-                    });
+                    postCall(monitorId < 0 ? RenderWorker::kNoScreen : monitorId, std::move(call),
+                             [this, monitorId, knownBuffers = std::move(knownBuffers),
+                              onTimeline](FrameCall&& queued, const std::string& client) {
+                                 completeFrame(std::move(queued), monitorId, client, onTimeline, knownBuffers);
+                             });
                 })
                 .withInputParamNames("monitor_id", "known_buffer_ids", "on_timeline")
                 .withOutputParamNames("memory_fd", "width", "height", "memory_size", "handle_type", "sync_fds",
@@ -330,6 +331,17 @@ void DbusService::registerVTable() {
             sdbus::registerMethod("SetMonitorFrameRate")
                 .implementedAs([this](int32_t monitorId, int32_t rate) { setMonitorFrameRate(monitorId, rate); })
                 .withInputParamNames("monitor_id", "rate"),
+            sdbus::registerMethod("SetPostProcessing")
+                .implementedAs([this](const std::string& action) { setPostProcessing(action); })
+                .withInputParamNames("action"),
+            sdbus::registerMethod("SetTextureResolution")
+                .implementedAs([this](SettingCall&& call, const std::string& action) {
+                    setTextureResolution(std::move(call), action);
+                })
+                .withInputParamNames("action"),
+            sdbus::registerMethod("SetPreset")
+                .implementedAs([this](const std::string& preset) { setPreset(preset); })
+                .withInputParamNames("preset"),
             sdbus::registerMethod("SetOutputRefreshRate")
                 .implementedAs([this](const std::string& outputName, double rate) {
                     setOutputRefreshRate(outputName, rate);
@@ -377,8 +389,8 @@ void DbusService::registerVTable() {
             sdbus::registerSignal("ImportModifiersChanged"),
             // No parameters, for the same reason: a consumer reads /config again, and that answer
             // is the whole of what changed. Sent for a wallpaper set, a screen named, a pause, sound,
-            // frame-rate, fullscreen or other-audio setting changed, a screen's `scene` status first built or changed, a
-            // screen's last_error appearing, changing or clearing, whatever recorded it, and every screen
+            // frame-rate, fullscreen, other-audio, post-processing or texture setting changed, a screen's `scene` status
+            // first built or changed, a screen's last_error appearing, changing or clearing, whatever recorded it, and every screen
             // stopping for a fullscreen application or starting again.
             sdbus::registerSignal("ConfigChanged"),
             // No parameters: GetStatus's `persistence` may have changed, because a config write
@@ -725,6 +737,70 @@ void DbusService::setOtherAppAudio(const std::string& action) {
         announceConfigChanged();
         m_worker.wake();
     }
+}
+
+void DbusService::setGlow(const char* method, const char* argument, const std::string& value,
+                          bool (WallpaperManager::*set)(const std::string&, std::vector<int>&)) {
+    std::vector<int> redraw;
+    bool changed = false;
+    try {
+        changed = (m_manager.*set)(value, redraw);
+    } catch (const InvalidRequest& e) {
+        std::fprintf(stderr, "wallpaperx-daemon: %s rejected: %s\n", method, e.what());
+        throw sdbus::Error(sdbus::Error::Name{kErrorInvalidArgs}, e.what());
+    } catch (const std::exception& e) {
+        // No redraw: a change whose save could not be queued was undone.
+        std::fprintf(stderr, "wallpaperx-daemon: %s failed: %s\n", method, e.what());
+        throw sdbus::Error(sdbus::Error::Name{kErrorRenderFailed}, e.what());
+    }
+    if (!changed) return;
+    std::printf("wallpaperx-daemon: %s(%s=%s)\n", method, argument, sanitizeForLog(value).c_str());
+    std::fflush(stdout);
+    announceConfigChanged();
+    for (const int id : redraw) m_worker.post(id);
+    // A preset's frame rate, which the clock draws at from its next round.
+    m_worker.wake();
+}
+
+void DbusService::setPostProcessing(const std::string& action) {
+    setGlow("SetPostProcessing", "action", action, &WallpaperManager::setPostProcessing);
+}
+
+void DbusService::setTextureResolution(SettingCall call, const std::string& action) {
+    try {
+        WallpaperManager::requireTextureResolution(action);
+    } catch (const InvalidRequest& e) {
+        std::fprintf(stderr, "wallpaperx-daemon: SetTextureResolution rejected: %s\n", e.what());
+        call.returnError(sdbus::Error(sdbus::Error::Name{kErrorInvalidArgs}, e.what()));
+        return;
+    }
+    postCall(RenderWorker::kEveryScreen, std::move(call), [this, action](SettingCall&& queued, const std::string&) {
+        std::vector<int> redraw;
+        bool changed = false;
+        std::string failed;
+        try {
+            changed = m_manager.setTextureResolution(action, redraw, m_worker.otherWork());
+        } catch (const std::exception& e) {
+            failed = sanitizeForLog(e.what(), 1024, LogFraming::Bare);
+            if (failed.empty()) failed = "for no reason given";
+            std::fprintf(stderr, "wallpaperx-daemon: SetTextureResolution failed: %s\n", failed.c_str());
+        }
+        if (changed) {
+            std::printf("wallpaperx-daemon: SetTextureResolution(action=%s)\n", sanitizeForLog(action).c_str());
+            std::fflush(stdout);
+            announceConfigChanged();
+        }
+        for (const int id : redraw) m_worker.post(id);
+        if (failed.empty()) {
+            queued.returnResults();
+        } else {
+            queued.returnError(sdbus::Error(sdbus::Error::Name{kErrorRenderFailed}, failed));
+        }
+    });
+}
+
+void DbusService::setPreset(const std::string& preset) {
+    setGlow("SetPreset", "preset", preset, &WallpaperManager::setPreset);
 }
 
 void DbusService::setSound(bool on) {
@@ -1230,6 +1306,14 @@ std::string DbusService::getStatus() {
         {"action", audio.action ? nlohmann::json(namesOf(*audio.action).name) : nlohmann::json(nullptr)},
         {"reported", audio.reported},
         {"playing", audio.playing}};
+
+    // `action` as above. A preset is neither stored nor reported: these and `frame_rate` say which one is in force.
+    const SceneQualityStatus& quality = snap.sceneQuality;
+    const auto action = [](const auto& choice) {
+        return nlohmann::json{{"action", choice ? nlohmann::json(namesOf(*choice).name) : nlohmann::json(nullptr)}};
+    };
+    status["post_processing"] = action(quality.postProcessing);
+    status["texture_resolution"] = action(quality.textureResolution);
 
     // `enabled` is null for a setting a newer build wrote, which this one keeps and treats as on.
     // `heard` is what the three levels and the screen's focus report come to now; it does not say

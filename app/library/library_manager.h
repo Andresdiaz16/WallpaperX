@@ -73,6 +73,8 @@ class LibraryManager : public QObject {
     Q_PROPERTY(QList<wallpaperx::Wallpaper> wallpapers READ wallpapers NOTIFY wallpapersChanged)
     // The same list as a model, for a view that should keep its place when one row changes.
     Q_PROPERTY(QAbstractItemModel* wallpaperModel READ wallpaperModel CONSTANT)
+    // Whether a Wallpaper Engine scene is listed, usable or not: one whose project.json can be read.
+    Q_PROPERTY(bool holdsScenes READ holdsScenes NOTIFY wallpapersChanged)
     Q_PROPERTY(QString selectedPath READ selectedPath NOTIFY selectionChanged)
     Q_PROPERTY(wallpaperx::Wallpaper selectedWallpaper READ selectedWallpaper NOTIFY selectionChanged)
     Q_PROPERTY(QVariantMap propertyValues READ propertyValues NOTIFY propertyValuesChanged)
@@ -110,6 +112,7 @@ public:
     QString directory() const { return m_directory; }
     QList<Wallpaper> wallpapers() const { return m_model.wallpapers(); }
     QAbstractItemModel* wallpaperModel() { return &m_model; }
+    bool holdsScenes() const;
     // Empty, or a usable wallpaper in `wallpapers`.
     QString selectedPath() const { return m_selection; }
     Wallpaper selectedWallpaper() const;

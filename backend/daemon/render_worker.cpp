@@ -152,6 +152,7 @@ std::deque<RenderWorker::Job>::iterator RenderWorker::firstToGoAheadLocked() {
             return false;
         }
         const int screen = std::get<Posted>(job).screen;
+        if (screen == kEveryScreen) return false;
         return !(tracked(screen) && waiting.test(static_cast<size_t>(screen)));
     });
 }

@@ -323,6 +323,8 @@ WallpaperManager::WallpaperManager(Config config)
     }
     m_otherAppAudio = loaded.otherAppAudioJson;
     if (otherAppAudioLocked() != OtherAudioAction::KeepRunning) m_otherAudio.inForce = true;
+    m_postProcessing = loaded.postProcessingJson;
+    m_textureResolution = loaded.textureResolutionJson;
     m_loadPreservable = loaded.preservable;
     m_loadMalformed = loaded.malformedEntries;
     m_loadError = loaded.error;
@@ -570,7 +572,8 @@ LiveWallpapers WallpaperManager::liveWallpapers() const {
 }
 
 PersistedConfig WallpaperManager::configToWriteLocked() const {
-    return PersistedConfig{m_kept.rowsToWrite(liveWallpapers()), m_sound, m_frameRate, m_otherAppFullscreen, m_otherAppAudio};
+    return PersistedConfig{m_kept.rowsToWrite(liveWallpapers()), m_sound,          m_frameRate,        m_otherAppFullscreen,
+                           m_otherAppAudio,                      m_postProcessing, m_textureResolution};
 }
 
 std::string WallpaperManager::keptDetail(const std::string& base) const {
@@ -1538,7 +1541,8 @@ bool WallpaperManager::setWallpaperProperties(int monitorId, const WallpaperProp
     // change, and one edited since, or read half-written, is shown. Never after the daemon's or the
     // device's own failure, which no file change answers.
     if ((!relaid && !resettled) || !isRenderableType(state.type) || state.quarantined) return false;
-    if (!state.lastError.empty() &&
+    // A scene's pass still owed may have read the values before, whatever the last one came to.
+    if (!state.lastError.empty() && !(resettled && state.requestSeq != state.servicedSeq) &&
         (failedStill.empty() || state.path != failedStill || drawableType(state.type) != Drawable::Still ||
          state.lastErrorFault != Fault::File || stillFile == state.failedStillFile)) {
         return false;
@@ -1808,22 +1812,26 @@ bool WallpaperManager::forgetOutputFullscreen(const std::string& client) {
     return changed;
 }
 
-bool WallpaperManager::setOtherAppFullscreen(const std::string& action) {
-    const std::optional<OtherAppAction> parsed = actionFrom<OtherAppAction>(action);
+namespace {
+
+template <NamedChoice Action>
+Action requireAction(const std::string& action) {
+    const std::optional<Action> parsed = actionFrom<Action>(action);
     if (!parsed) {
         throw InvalidRequest("unknown action " + sanitizeForLog(action) + " (expected " +
-                             actionsText<OtherAppAction>(&OtherAppActionNames::name) + ")");
+                             actionsText<Action>(&ChoiceNames<Action>::name) + ")");
     }
-    return commitOtherAppSetting(m_otherAppFullscreen, toJsonText(*parsed));
+    return *parsed;
+}
+
+}  // namespace
+
+bool WallpaperManager::setOtherAppFullscreen(const std::string& action) {
+    return commitOtherAppSetting(m_otherAppFullscreen, toJsonText(requireAction<OtherAppAction>(action)));
 }
 
 bool WallpaperManager::setOtherAppAudio(const std::string& action) {
-    const std::optional<OtherAudioAction> parsed = actionFrom<OtherAudioAction>(action);
-    if (!parsed) {
-        throw InvalidRequest("unknown action " + sanitizeForLog(action) + " (expected " +
-                             actionsText<OtherAudioAction>(&OtherAudioActionNames::name) + ")");
-    }
-    return commitOtherAppSetting(m_otherAppAudio, toJsonText(*parsed));
+    return commitOtherAppSetting(m_otherAppAudio, toJsonText(requireAction<OtherAudioAction>(action)));
 }
 
 bool WallpaperManager::commitOtherAppSetting(std::string& setting, std::string json) {
@@ -1925,6 +1933,75 @@ bool WallpaperManager::setMonitorFrameRate(int monitorId, int rate) {
     if (commit == SettingCommit::Skipped) return false;
     awaitPersisted();
     return commit == SettingCommit::Changed;
+}
+
+void WallpaperManager::requestGlowLocked(PostProcessing before, std::vector<int>& redraw) noexcept {
+    const PostProcessing now = postProcessingLocked();
+    if (now == before) return;
+    const bool hdrOnly = now != PostProcessing::Disabled && before != PostProcessing::Disabled;
+    for (auto& [monitorId, state] : m_monitors) {
+        if (drawableType(state.type) != Drawable::Scene || state.quarantined) continue;
+        // A pass still owed may have read the value before, whatever the last one came to.
+        if (state.requestSeq == state.servicedSeq && !state.lastError.empty()) continue;
+        const MonitorState::SceneBuilt& built = state.sceneBuilt;
+        if (built.forSeq == state.wallpaperSeq &&
+            (hdrOnly ? built.glow != we::GlowKind::Hdr : built.glow == we::GlowKind::None)) {
+            continue;
+        }
+        ++state.requestSeq;
+        redraw.push_back(monitorId);
+    }
+}
+
+template <class Commit>
+bool WallpaperManager::commitGlow(Commit commit, std::vector<int>& redraw) {
+    redraw.reserve(redraw.size() + kMaxMonitors);
+    SettingCommit committed = SettingCommit::Skipped;
+    {
+        std::lock_guard<std::mutex> stateLock(m_stateMutex);
+        const PostProcessing before = postProcessingLocked();
+        committed = commit();
+        requestGlowLocked(before, redraw);
+    }
+    if (committed == SettingCommit::Skipped) return false;
+    awaitPersisted();
+    return committed == SettingCommit::Changed;
+}
+
+bool WallpaperManager::setPostProcessing(const std::string& action, std::vector<int>& redraw) {
+    const PostProcessing chosen = requireAction<PostProcessing>(action);
+    return commitGlow([&] { return commitSettingLocked(m_postProcessing, toJsonText(chosen)); }, redraw);
+}
+
+void WallpaperManager::requireTextureResolution(const std::string& action) { requireAction<TextureResolution>(action); }
+
+bool WallpaperManager::setTextureResolution(const std::string& action, std::vector<int>& redraw, OtherWork* other) {
+    const TextureResolution chosen = requireAction<TextureResolution>(action);
+    redraw.reserve(redraw.size() + kMaxMonitors);
+    SettingCommit committed = SettingCommit::Skipped;
+    {
+        std::lock_guard<std::mutex> gpuLock(m_gpuMutex);
+        const PictureReportAtExit report{*this};
+        committed = changeTexturesLocked(chosen, other, redraw);
+    }
+    return committed == SettingCommit::Changed;
+}
+
+bool WallpaperManager::setPreset(const std::string& name, std::vector<int>& redraw) {
+    const Preset* preset = presetNamed(name);
+    if (preset == nullptr) {
+        throw InvalidRequest("unknown preset " + sanitizeForLog(name) + " (expected " + presetChoices() + ")");
+    }
+    std::string rate = frameRateJsonText(preset->frameRate);
+    std::string postProcessing = toJsonText(preset->postProcessing);
+    return commitGlow(
+        [&] {
+            return commitLocked(m_frameRate != rate || m_postProcessing != postProcessing, [&]() noexcept {
+                m_frameRate.swap(rate);
+                m_postProcessing.swap(postProcessing);
+            });
+        },
+        redraw);
 }
 
 bool WallpaperManager::setOutputRefreshRate(const std::string& outputName, double rate) {
@@ -2856,6 +2933,14 @@ OtherAppAction WallpaperManager::otherAppFullscreenLocked() const {
 
 OtherAudioAction WallpaperManager::otherAppAudioLocked() const {
     return actionFromJson<OtherAudioAction>(m_otherAppAudio).value_or(kDefaultOtherAudio);
+}
+
+PostProcessing WallpaperManager::postProcessingLocked() const {
+    return actionFromJson<PostProcessing>(m_postProcessing).value_or(kDefaultPostProcessing);
+}
+
+TextureResolution WallpaperManager::textureResolutionLocked() const {
+    return actionFromJson<TextureResolution>(m_textureResolution).value_or(kDefaultTextureResolution);
 }
 
 bool WallpaperManager::anyFullscreenLocked(Fullscreen which) const {
@@ -4570,6 +4655,8 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
     // With it: a scene is built for this layout and its view prepared for it, so a pass that builds
     // one draws first at the size its canvases were made for.
     Placement laid;
+    // With it too, for a scene: a change of it overtakes this pass where it shows.
+    PostProcessing postProcessing = kDefaultPostProcessing;
     {
         std::lock_guard<std::mutex> stateLock(m_stateMutex);
         auto it = m_monitors.find(monitorId);
@@ -4598,6 +4685,7 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
         wallpaperSeq = it->second.wallpaperSeq;
         size = targetSizeLocked(monitorId);
         laid = placement(it->second.properties);
+        postProcessing = postProcessingLocked();
     }
 
     const std::optional<Drawable> kind = drawableType(type);
@@ -4808,14 +4896,18 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
                         // Past what relief frees, drawn with the canvases as they are; a shortage that
                         // leaves nothing to draw with throws again.
                         sceneAt = std::chrono::steady_clock::now();
+                        const OutputSize drawnAt{target->width, target->height};
                         try {
                             retryOnShortageLocked(Relief::KeptStills, [&] {
-                                prepareSceneViewLocked(*scene, *target, laid, sceneAt, we::CanvasShortfall::Throw);
+                                prepareSceneViewLocked(*scene, drawnAt, laid, sceneAt, postProcessing,
+                                                       we::CanvasShortfall::Throw);
                             });
                         } catch (const ResourceExhausted&) {
-                            prepareSceneViewLocked(*scene, *target, laid, sceneAt, we::CanvasShortfall::DrawSmaller);
+                            prepareSceneViewLocked(*scene, drawnAt, laid, sceneAt, postProcessing,
+                                                   we::CanvasShortfall::DrawSmaller);
                         } catch (const std::bad_alloc&) {
-                            prepareSceneViewLocked(*scene, *target, laid, sceneAt, we::CanvasShortfall::DrawSmaller);
+                            prepareSceneViewLocked(*scene, drawnAt, laid, sceneAt, postProcessing,
+                                                   we::CanvasShortfall::DrawSmaller);
                         }
                         sceneViewFor = laid;
                         // With the text laid out, which the report names the fonts of.
@@ -4824,7 +4916,8 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
                             settleSceneStatusLocked(*scene);
                         }
                         // Copied here, so recording it at the commit cannot throw.
-                        sceneBuilt = MonitorState::SceneBuilt{wallpaperSeq, scene->status};
+                        sceneBuilt = MonitorState::SceneBuilt{wallpaperSeq, scene->status, scene->renderer->glowKind(),
+                                                              scene->renderer->texturesUnder()};
                         sceneBuilt.status.settingsNotApplied = std::move(sceneNotApplied);
                     }
                 }
@@ -4950,7 +5043,8 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
                     // Built above unless the layout has changed since; a failure here is still this
                     // screen's alone, and no relief runs under the state lock.
                     if (sceneViewFor != drawnWith) {
-                        prepareSceneViewLocked(*scene, *target, drawnWith, sceneAt, we::CanvasShortfall::DrawSmaller);
+                        prepareSceneViewLocked(*scene, {target->width, target->height}, drawnWith, sceneAt, postProcessing,
+                                               we::CanvasShortfall::DrawSmaller);
                     }
                     sceneBroken = true;
                     drawSceneLocked(*scene, monitorId, *target, drawnWith, sceneAt, sceneAt);
@@ -5322,6 +5416,11 @@ WallpaperManager::Snapshot WallpaperManager::snapshot() const {
     if (otherAppAudioLocked() != OtherAudioAction::KeepRunning) {
         out.otherAppAudio.reported = m_otherSound != nullptr && m_otherSound->connected();
         out.otherAppAudio.playing = m_otherAudio.inForce;
+    }
+
+    if (!m_postProcessing.empty()) out.sceneQuality.postProcessing = actionFromJson<PostProcessing>(m_postProcessing);
+    if (!m_textureResolution.empty()) {
+        out.sceneQuality.textureResolution = actionFromJson<TextureResolution>(m_textureResolution);
     }
 
     out.sound = soundFromJson(m_sound);
