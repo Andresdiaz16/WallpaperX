@@ -46,15 +46,12 @@ endif()
 # wallpaperx-renderer (subproject)
 # --------------------------------------------------------------------------- #
 
+# Off, neither this project nor the renderer builds a test, a probe or a test's tool: what is installed
+# and bundled is the same.
+option(BUILD_TESTING "Build the tests and everything only they use" ON)
+
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../renderer
                  ${CMAKE_CURRENT_BINARY_DIR}/renderer)
-
-# Every ctest entry here is registered through wallpaperx_add_test() or
-# wallpaperx_add_display_test(), never add_test(): they run it with a private HOME and XDG
-# directories, a network of its own, no live display and a private bus that can start no service. Run from a desktop
-# session, a bare entry inherits that session -- and a bus that can activate services starts real
-# desktop daemons as the user. test_isolation and test_isolation_registry check both halves.
-include(${CMAKE_CURRENT_SOURCE_DIR}/../renderer/tests/support/isolated_test.cmake)
 
 # --------------------------------------------------------------------------- #
 # Dependencies
@@ -159,6 +156,12 @@ add_library(wallpaperx-we-program STATIC
 target_include_directories(wallpaperx-we-program PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../shared)
 target_link_libraries(wallpaperx-we-program PRIVATE nlohmann_json::nlohmann_json)
 
+# shared/'s wallpaper.json and project.json rules, for the daemon and wpxctl.
+add_library(wallpaperx-manifest STATIC ../shared/wallpaper_manifest.cpp ../shared/we_project.cpp)
+target_include_directories(wallpaperx-manifest PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../shared)
+target_link_libraries(wallpaperx-manifest PUBLIC wallpaperx-we-program PRIVATE nlohmann_json::nlohmann_json)
+set_target_properties(wallpaperx-manifest PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+
 # Wallpaper Engine scene packages, textures and scene descriptions (docs/phase4): bytes in, CPU-side
 # descriptions out. Its own library with no Vulkan and no bus, so its tests run anywhere. shared/'s
 # JSON reader and folder-confined opener come with it.
@@ -174,13 +177,11 @@ add_library(wallpaperx-we-compat STATIC
     daemon/we_compat/shader_compiler.cpp
     daemon/we_compat/texture.cpp
     daemon/we_compat/texture_plan.cpp
-    ../shared/wallpaper_manifest.cpp
-    ../shared/we_project.cpp
 )
 target_include_directories(wallpaperx-we-compat
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../shared
     PRIVATE ${STB_INCLUDE_DIR})
-target_link_libraries(wallpaperx-we-compat PUBLIC wallpaperx-we-program PRIVATE PkgConfig::LZ4 nlohmann_json::nlohmann_json)
+target_link_libraries(wallpaperx-we-compat PUBLIC wallpaperx-manifest wallpaperx-we-program PRIVATE PkgConfig::LZ4 nlohmann_json::nlohmann_json)
 
 # Shader translation runs shaderc on untrusted text, so it lives in a process of its own,
 # wallpaperx-shader-compiler, which the daemon starts and which forks a child per program
@@ -338,6 +339,7 @@ target_link_libraries(wallpaperx-we-render PUBLIC wallpaperx-we-compat wallpaper
 set_target_properties(wallpaperx-we-text wallpaperx-we-render PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 # The Wallpaper Engine targets check their enums by exhaustive switches; this makes a missed enumerator a build error.
 target_compile_options(wallpaperx-we-program PRIVATE -Werror=switch)
+target_compile_options(wallpaperx-manifest PRIVATE -Werror=switch)
 target_compile_options(wallpaperx-we-compat PRIVATE -Werror=switch)
 target_compile_options(wallpaperx-we-shader-translate PRIVATE -Werror=switch)
 target_compile_options(wallpaperx-we-compiler-server PRIVATE -Werror=switch)
@@ -358,14 +360,16 @@ find_package(Threads REQUIRED)
 # texture. Its own library, with no Qt in it, so a probe can drive it against a real daemon with
 # no scene graph, no window and no Plasma -- the import is where the driver-specific failures
 # live, and mixing it into the QQuickItem would make those reachable only through plasmashell.
+#
+# buffer_claims.cpp apart from it: which of the daemon's images this process still has a live import
+# of is decided with no Qt, no EGL and no GPU, so it is graded without them.
+add_library(wallpaperx-buffer-claims STATIC kde/buffer_claims.cpp)
+# This and the importer end up inside the QML plugin's shared object.
+set_target_properties(wallpaperx-buffer-claims PROPERTIES POSITION_INDEPENDENT_CODE ON AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 pkg_check_modules(EGL QUIET IMPORTED_TARGET egl)
 find_package(OpenGL QUIET COMPONENTS OpenGL)
 if(EGL_FOUND AND OpenGL_OpenGL_FOUND)
-    # buffer_claims.cpp rides along for the same reason: which of the daemon's images this
-    # process still has a live import of is decided with no Qt and no GPU, so it can be graded
-    # without either.
-    add_library(wallpaperx-frame-import STATIC kde/frame_import.cpp kde/buffer_claims.cpp)
-    # Same reason as wallpaperxplugin: this ends up inside the QML plugin's shared object.
+    add_library(wallpaperx-frame-import STATIC kde/frame_import.cpp)
     set_target_properties(wallpaperx-frame-import PROPERTIES POSITION_INDEPENDENT_CODE ON)
     # The renderer's directory is on the path for vulkan/drm_formats.h alone -- fourcc constants
     # with no Vulkan in them, shared so the exporter and this importer cannot drift apart.
@@ -373,89 +377,8 @@ if(EGL_FOUND AND OpenGL_OpenGL_FOUND)
                                ${CMAKE_CURRENT_SOURCE_DIR}/../renderer)
     # The imported target carries EGL's include dirs, library dir and -lEGL together; PUBLIC
     # hands all three to the probe and the plugin, which include <EGL/egl.h> themselves.
-    target_link_libraries(wallpaperx-frame-import PUBLIC PkgConfig::EGL OpenGL::GL)
+    target_link_libraries(wallpaperx-frame-import PUBLIC wallpaperx-buffer-claims PkgConfig::EGL OpenGL::GL)
     set(WALLPAPERX_HAVE_FRAME_IMPORT ON)
-
-    # The probe lives here rather than beside the renderer's, because it is the importer that is
-    # under test and the importer is this repo's. It borrows the renderer's shader and asset
-    # directories through the cache variables that module exports.
-    add_executable(wallpaperx-frame-import-probe tests/frame_import_probe.cpp)
-    target_link_libraries(wallpaperx-frame-import-probe PRIVATE
-        wallpaperx-frame-import wallpaperx-renderer)
-    add_dependencies(wallpaperx-frame-import-probe wallpaperx-shaders)
-    target_include_directories(wallpaperx-frame-import-probe PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../renderer/tests)
-    # Generated fixtures go to tests/test_image_dir.h's folder, private to each ctest entry.
-    target_compile_definitions(wallpaperx-frame-import-probe PRIVATE
-        WALLPAPERX_SHADER_DIR="${WALLPAPERX_SHADER_OUTPUT_DIR}")
-
-    # Registered even though it currently skips on this host: an unregistered probe is one
-    # nobody runs, and the pairing it needs (a GL context on the same driver the Vulkan device
-    # used) is a property of the machine that can change without this file changing. It reports
-    # 77 with the reason when it cannot import, which ctest reads as a skip; the probe itself
-    # needs no Qt.
-    # One entry per import path, each PINNING the one it covers rather than letting the device
-    # decide -- a host that resolves to one vendor would otherwise leave the other path covered by
-    # nothing. Both are registered unconditionally so the gap is a named skip rather than an
-    # absent entry; the lavapipe twin below only adds a second device for the dma_buf path.
-    # no-tsan on both: the label says "needs no lavapipe ICD", not "opens no driver" -- these two
-    # take whichever GL and Vulkan drivers the host resolves to, which here is the proprietary
-    # one. Under TSan its OpenGL library takes a SEGV inside libtsan's own calloc interceptor on
-    # a thread that library started, and the runtime aborts with "nested bug in the same thread"
-    # before any check runs. A crash inside the sanitizer is not a report, so no suppression can
-    # reach it. What that costs: under TSan the lavapipe twin below is the only import path left,
-    # so the opaque one is graded in the unsanitized trees only.
-    wallpaperx_add_test(NAME frame_import_probe COMMAND wallpaperx-frame-import-probe)
-    set_tests_properties(frame_import_probe PROPERTIES
-        ENVIRONMENT "WALLPAPERX_FORCE_HANDLE_TYPE=opaque"
-        LABELS "novulkan;no-tsan"
-        SKIP_RETURN_CODE 77)
-
-    wallpaperx_add_test(NAME frame_import_probe_dmabuf COMMAND wallpaperx-frame-import-probe)
-    set_tests_properties(frame_import_probe_dmabuf PROPERTIES
-        ENVIRONMENT "WALLPAPERX_FORCE_HANDLE_TYPE=dmabuf"
-        LABELS "novulkan;no-tsan"
-        SKIP_RETURN_CODE 77)
-
-    # Descriptor growth across hundreds of imports, successful and refused. It opens the host's Vulkan
-    # driver, so no `novulkan`; unlabelled, the TSan block disables it, which the proprietary GL
-    # library's crash under TSan (above) requires anyway. The lavapipe twin below covers the dma_buf
-    # branch in CI.
-    add_executable(wallpaperx-frame-import-fd-test tests/frame_import_fd_test.cpp)
-    target_link_libraries(wallpaperx-frame-import-fd-test PRIVATE wallpaperx-frame-import wallpaperx-renderer)
-    add_dependencies(wallpaperx-frame-import-fd-test wallpaperx-shaders)
-    target_include_directories(wallpaperx-frame-import-fd-test PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../renderer/tests)
-    target_compile_definitions(wallpaperx-frame-import-fd-test PRIVATE
-        WALLPAPERX_SHADER_DIR="${WALLPAPERX_SHADER_OUTPUT_DIR}")
-    wallpaperx_add_test(NAME frame_import_fds COMMAND wallpaperx-frame-import-fd-test)
-    set_tests_properties(frame_import_fds PROPERTIES
-        ENVIRONMENT "WALLPAPERX_FORCE_HANDLE_TYPE=opaque"
-        SKIP_RETURN_CODE 77)
-
-    # The generation rules are pure functions, so this needs no GPU and no daemon -- but it does
-    # need the item, hence the KDE plugin guard.
-    if(WALLPAPERX_BUILD_KDE_PLUGIN)
-        add_executable(wallpaperx-frame-generation-test tests/frame_generation_test.cpp)
-        target_link_libraries(wallpaperx-frame-generation-test PRIVATE
-            wallpaperxplugin Qt6::Core Qt6::Quick Qt6::Qml)
-        target_include_directories(wallpaperx-frame-generation-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-        wallpaperx_add_test(NAME frame_generation COMMAND wallpaperx-frame-generation-test)
-        set_tests_properties(frame_generation PROPERTIES LABELS "novulkan" SKIP_RETURN_CODE 77)
-    endif()
-
-    if(WALLPAPERX_LAVAPIPE_ICD)
-        wallpaperx_add_test(NAME frame_import_probe_lavapipe COMMAND wallpaperx-frame-import-probe)
-        set_tests_properties(frame_import_probe_lavapipe PROPERTIES
-            ENVIRONMENT "VK_ICD_FILENAMES=${WALLPAPERX_LAVAPIPE_ICD};WALLPAPERX_FORCE_HANDLE_TYPE=dmabuf"
-            LABELS "lavapipe"
-            SKIP_RETURN_CODE 77)
-        wallpaperx_add_test(NAME frame_import_fds_lavapipe COMMAND wallpaperx-frame-import-fd-test)
-        set_tests_properties(frame_import_fds_lavapipe PROPERTIES
-            ENVIRONMENT "VK_ICD_FILENAMES=${WALLPAPERX_LAVAPIPE_ICD};WALLPAPERX_FORCE_HANDLE_TYPE=dmabuf"
-            LABELS "lavapipe"
-            SKIP_RETURN_CODE 77)
-    endif()
 else()
     # Named rather than silently skipped: without this the plugin cannot display anything, so a
     # build missing it is not a smaller build, it is one that cannot do the step's whole job.
@@ -514,6 +437,8 @@ add_dependencies(wallpaperx-daemon-lib wallpaperx-shader-compiler)
 # Qt is reserved for the separate WallpaperX KDE plugin .so below.
 add_executable(wallpaperx-daemon daemon/main.cpp)
 target_link_libraries(wallpaperx-daemon PRIVATE wallpaperx-daemon-lib)
+# No Qt here, and qt_standard_project_setup() turned AUTOMOC on for every target.
+set_target_properties(wallpaperx-we-compat wallpaperx-daemon-lib wallpaperx-daemon PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 
 # `cmake --install <build> --prefix ~/.local --component daemon` yields a runnable daemon.
 
@@ -657,10 +582,220 @@ add_custom_command(OUTPUT ${WALLPAPERX_BUNDLE_DIR}/daemon.stamp
 add_custom_target(wallpaperx-daemon-bundle ALL DEPENDS ${WALLPAPERX_BUNDLE_DIR}/daemon.stamp)
 
 # --------------------------------------------------------------------------- #
+# KDE plugin — wpxctl, the wallpaperxplugin QML module, KDE package install
+# --------------------------------------------------------------------------- #
+
+if(WALLPAPERX_BUILD_KDE_PLUGIN)
+    add_executable(wpxctl
+        wpxctl/main.cpp
+        ../shared/property_rules.h
+    )
+    # The daemon's header-only bus names and setting tables, and shared/: the wallpaper.json and
+    # project.json rules the app uses.
+    target_include_directories(wpxctl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../shared)
+    # Qt Core for its MIME database only: what a plain file holds, image or video.
+    target_link_libraries(wpxctl PRIVATE
+        wallpaperx-manifest
+        Qt6::Core
+        SDBusCpp::sdbus-c++
+        nlohmann_json::nlohmann_json
+    )
+    set_target_properties(wpxctl PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+
+    plasma_install_package(kde/kpackage com.wallpaperx.wallpaper wallpapers wallpaper)
+
+    # The renderer module, which the package's WallpaperSurface.qml and ConfigWatch.qml import by
+    # relative directory, so it travels inside the package and Plasma needs no import path for it.
+    # Its name must never be one an older install left on Qt's import path (com.wallpaperx did).
+    #
+    # qt_add_qml_module rather than a hand-written qmldir beside a QQmlExtensionPlugin: it
+    # generates the qmldir and, the part that matters, the type information. qmllint resolves a
+    # module's types only from that -- with a hand-written qmldir it reported WallpaperXRenderer
+    # as "not found" even with the module on its import path, which left the file that draws the
+    # wallpaper unlintable and the lint suite's own completeness check red.
+    if(WALLPAPERX_HAVE_FRAME_IMPORT)
+        file(GLOB_RECURSE _wx_package_sources CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/kde/kpackage/*)
+        # Built into the module: kde/package_id.cpp says why. The script ignores PACKAGE_FILES: a file added or
+        # deleted changes the command, and so runs it, where no time stamp says that it must.
+        set(_wx_package_id ${CMAKE_CURRENT_BINARY_DIR}/generated/package_id.h)
+        add_custom_command(OUTPUT ${_wx_package_id}
+            COMMAND ${CMAKE_COMMAND}
+                -DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/kde/kpackage
+                -DHEADER=${_wx_package_id}
+                "-DPACKAGE_FILES=${_wx_package_sources}"
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/packaging/write_package_id.cmake
+            DEPENDS ${_wx_package_sources}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/packaging/write_package_id.cmake
+                    ${CMAKE_CURRENT_SOURCE_DIR}/packaging/content_id.cmake
+            VERBATIM)
+        set_source_files_properties(${_wx_package_id} PROPERTIES SKIP_AUTOGEN ON)
+
+        qt_add_qml_module(wallpaperxplugin
+            URI ${WALLPAPERX_PLUGIN_MODULE}
+            VERSION 1.0
+            PLUGIN_TARGET wallpaperxplugin
+            # Without this the generated qmldir says `optional plugin`, and Qt then declines to
+            # load it: the type information alone looks sufficient, so the import resolves but
+            # WallpaperXRenderer never gets registered and nothing instantiates.
+            NO_PLUGIN_OPTIONAL
+            SOURCES kde/wallpaperx_item.cpp kde/wallpaperx_item.h kde/config_read.cpp kde/config_read.h
+                    kde/buffer_claims.h kde/package_id.cpp ${_wx_package_id}
+            OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/qml/${WALLPAPERX_PLUGIN_MODULE})
+        target_include_directories(wallpaperxplugin PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/../shared ${CMAKE_CURRENT_BINARY_DIR}/generated)
+        target_link_libraries(wallpaperxplugin PRIVATE
+            wallpaperx-frame-import wallpaperx-log-escape Qt6::Core Qt6::DBus Qt6::Network Qt6::Quick Qt6::Qml)
+
+        # What the daemon tells one build of the plugin from another by; not every compiler asks for one.
+        target_link_options(wallpaperxplugin PRIVATE -Wl,--build-id=sha1)
+
+        # The QML engine looks for lib<plugin>.so, and this target builds as
+        # wallpaperxplugin.so without it -- so the module resolves, the type information is read,
+        # and the plugin is never loaded.
+        set_target_properties(wallpaperxplugin PROPERTIES PREFIX "lib")
+
+        set(_wx_installed_module_dir
+            ${KDE_INSTALL_DATADIR}/${PLASMA_RELATIVE_DATA_INSTALL_DIR}/wallpapers/com.wallpaperx.wallpaper/contents/ui/${WALLPAPERX_PLUGIN_MODULE})
+        install(TARGETS wallpaperxplugin LIBRARY DESTINATION ${_wx_installed_module_dir})
+        install(FILES
+            ${CMAKE_CURRENT_BINARY_DIR}/qml/${WALLPAPERX_PLUGIN_MODULE}/qmldir
+            ${CMAKE_CURRENT_BINARY_DIR}/qml/${WALLPAPERX_PLUGIN_MODULE}/wallpaperxplugin.qmltypes
+            DESTINATION ${_wx_installed_module_dir})
+
+        # The package as the app's first-run setup installs it, module inside: the bundle's half
+        # beside the daemon's, and what the tests that load the package's QML load.
+        add_custom_command(OUTPUT ${WALLPAPERX_BUNDLE_DIR}/package.stamp
+            COMMAND ${CMAKE_COMMAND}
+                -DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/kde/kpackage
+                -DMODULE_DIR=${CMAKE_CURRENT_BINARY_DIR}/qml/${WALLPAPERX_PLUGIN_MODULE}
+                -DPLUGIN_FILE=$<TARGET_FILE:wallpaperxplugin>
+                -DMODULE_NAME=${WALLPAPERX_PLUGIN_MODULE}
+                -DPACKAGE_DIR=${WALLPAPERX_PACKAGE_BUILD_DIR}
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/packaging/assemble_package.cmake
+            COMMAND ${CMAKE_COMMAND} -E touch ${WALLPAPERX_BUNDLE_DIR}/package.stamp
+            DEPENDS wallpaperxplugin ${_wx_package_sources}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/packaging/assemble_package.cmake
+                    ${CMAKE_CURRENT_SOURCE_DIR}/packaging/content_id.cmake
+            VERBATIM)
+        add_custom_target(wallpaperx-plasma-package ALL DEPENDS ${WALLPAPERX_BUNDLE_DIR}/package.stamp)
+    else()
+        message(WARNING
+            "The frame importer is not built, so the QML module that draws wallpapers is not "
+            "installed either -- the package will load and report itself, but show nothing.")
+    endif()
+endif()
+
+message(STATUS "wallpaperx-backend configured")
+if(WALLPAPERX_BUILD_KDE_PLUGIN)
+    message(STATUS "  Qt6:     ${Qt6_VERSION}")
+    message(STATUS "  ECM:     ${ECM_VERSION}")
+else()
+    message(STATUS "  KDE plugin: disabled (WALLPAPERX_BUILD_KDE_PLUGIN=OFF) -- daemon only")
+endif()
+message(STATUS "  sdbus:   ${SDBusCpp_VERSION}")
+
+# --------------------------------------------------------------------------- #
 # Tests
 # --------------------------------------------------------------------------- #
 
+# Nothing a build without tests needs may come below this line.
+if(NOT BUILD_TESTING)
+    return()
+endif()
+
 enable_testing()
+
+# Every ctest entry here is registered through wallpaperx_add_test() or
+# wallpaperx_add_display_test(), never add_test(): they run it with a private HOME and XDG
+# directories, a network of its own, no live display and a private bus that can start no service. Run from a desktop
+# session, a bare entry inherits that session -- and a bus that can activate services starts real
+# desktop daemons as the user. test_isolation and test_isolation_registry check both halves.
+include(${CMAKE_CURRENT_SOURCE_DIR}/../renderer/tests/support/isolated_test.cmake)
+
+if(WALLPAPERX_HAVE_FRAME_IMPORT)
+    # The probe lives here rather than beside the renderer's, because it is the importer that is
+    # under test and the importer is this repo's. It borrows the renderer's shader and asset
+    # directories through the cache variables that module exports.
+    add_executable(wallpaperx-frame-import-probe tests/frame_import_probe.cpp)
+    target_link_libraries(wallpaperx-frame-import-probe PRIVATE
+        wallpaperx-frame-import wallpaperx-renderer)
+    add_dependencies(wallpaperx-frame-import-probe wallpaperx-shaders)
+    target_include_directories(wallpaperx-frame-import-probe PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../renderer/tests)
+    # Generated fixtures go to tests/test_image_dir.h's folder, private to each ctest entry.
+    target_compile_definitions(wallpaperx-frame-import-probe PRIVATE
+        WALLPAPERX_SHADER_DIR="${WALLPAPERX_SHADER_OUTPUT_DIR}")
+
+    # Registered even though it currently skips on this host: an unregistered probe is one
+    # nobody runs, and the pairing it needs (a GL context on the same driver the Vulkan device
+    # used) is a property of the machine that can change without this file changing. It reports
+    # 77 with the reason when it cannot import, which ctest reads as a skip; the probe itself
+    # needs no Qt.
+    # One entry per import path, each PINNING the one it covers rather than letting the device
+    # decide -- a host that resolves to one vendor would otherwise leave the other path covered by
+    # nothing. Both are registered unconditionally so the gap is a named skip rather than an
+    # absent entry; the lavapipe twin below only adds a second device for the dma_buf path.
+    # no-tsan on both: the label says "needs no lavapipe ICD", not "opens no driver" -- these two
+    # take whichever GL and Vulkan drivers the host resolves to, which here is the proprietary
+    # one. Under TSan its OpenGL library takes a SEGV inside libtsan's own calloc interceptor on
+    # a thread that library started, and the runtime aborts with "nested bug in the same thread"
+    # before any check runs. A crash inside the sanitizer is not a report, so no suppression can
+    # reach it. What that costs: under TSan the lavapipe twin below is the only import path left,
+    # so the opaque one is graded in the unsanitized trees only.
+    wallpaperx_add_test(NAME frame_import_probe COMMAND wallpaperx-frame-import-probe)
+    set_tests_properties(frame_import_probe PROPERTIES
+        ENVIRONMENT "WALLPAPERX_FORCE_HANDLE_TYPE=opaque"
+        LABELS "novulkan;no-tsan"
+        SKIP_RETURN_CODE 77)
+
+    wallpaperx_add_test(NAME frame_import_probe_dmabuf COMMAND wallpaperx-frame-import-probe)
+    set_tests_properties(frame_import_probe_dmabuf PROPERTIES
+        ENVIRONMENT "WALLPAPERX_FORCE_HANDLE_TYPE=dmabuf"
+        LABELS "novulkan;no-tsan"
+        SKIP_RETURN_CODE 77)
+
+    # Descriptor growth across hundreds of imports, successful and refused. It opens the host's Vulkan
+    # driver, so no `novulkan`; unlabelled, the TSan block disables it, which the proprietary GL
+    # library's crash under TSan (above) requires anyway. The lavapipe twin below covers the dma_buf
+    # branch in CI.
+    add_executable(wallpaperx-frame-import-fd-test tests/frame_import_fd_test.cpp)
+    target_link_libraries(wallpaperx-frame-import-fd-test PRIVATE wallpaperx-frame-import wallpaperx-renderer)
+    add_dependencies(wallpaperx-frame-import-fd-test wallpaperx-shaders)
+    target_include_directories(wallpaperx-frame-import-fd-test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../renderer/tests)
+    target_compile_definitions(wallpaperx-frame-import-fd-test PRIVATE
+        WALLPAPERX_SHADER_DIR="${WALLPAPERX_SHADER_OUTPUT_DIR}")
+    wallpaperx_add_test(NAME frame_import_fds COMMAND wallpaperx-frame-import-fd-test)
+    set_tests_properties(frame_import_fds PROPERTIES
+        ENVIRONMENT "WALLPAPERX_FORCE_HANDLE_TYPE=opaque"
+        SKIP_RETURN_CODE 77)
+
+    # The generation rules are pure functions, so this needs no GPU and no daemon -- but it does
+    # need the item, hence the KDE plugin guard.
+    if(WALLPAPERX_BUILD_KDE_PLUGIN)
+        add_executable(wallpaperx-frame-generation-test tests/frame_generation_test.cpp)
+        # By its file: CMake links no target to a module library.
+        target_link_libraries(wallpaperx-frame-generation-test PRIVATE
+            $<TARGET_FILE:wallpaperxplugin> Qt6::Core Qt6::Quick Qt6::Qml)
+        add_dependencies(wallpaperx-frame-generation-test wallpaperxplugin)
+        target_include_directories(wallpaperx-frame-generation-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+        wallpaperx_add_test(NAME frame_generation COMMAND wallpaperx-frame-generation-test)
+        set_tests_properties(frame_generation PROPERTIES LABELS "novulkan" SKIP_RETURN_CODE 77)
+    endif()
+
+    if(WALLPAPERX_LAVAPIPE_ICD)
+        wallpaperx_add_test(NAME frame_import_probe_lavapipe COMMAND wallpaperx-frame-import-probe)
+        set_tests_properties(frame_import_probe_lavapipe PROPERTIES
+            ENVIRONMENT "VK_ICD_FILENAMES=${WALLPAPERX_LAVAPIPE_ICD};WALLPAPERX_FORCE_HANDLE_TYPE=dmabuf"
+            LABELS "lavapipe"
+            SKIP_RETURN_CODE 77)
+        wallpaperx_add_test(NAME frame_import_fds_lavapipe COMMAND wallpaperx-frame-import-fd-test)
+        set_tests_properties(frame_import_fds_lavapipe PROPERTIES
+            ENVIRONMENT "VK_ICD_FILENAMES=${WALLPAPERX_LAVAPIPE_ICD};WALLPAPERX_FORCE_HANDLE_TYPE=dmabuf"
+            LABELS "lavapipe"
+            SKIP_RETURN_CODE 77)
+    endif()
+endif()
 
 add_executable(wallpaperx-dbus-service-test tests/dbus_service_test.cpp)
 target_link_libraries(wallpaperx-dbus-service-test PRIVATE wallpaperx-daemon-lib)
@@ -886,10 +1021,14 @@ find_package(Qt6 QUIET COMPONENTS QuickTest Qml Network DBus)
 if(Qt6QuickTest_FOUND AND Qt6Network_FOUND AND Qt6DBus_FOUND)
     # main.qml's reads go through the plugin's own ConfigRead, compiled in rather than loaded as the
     # module, because this harness keeps the renderer module unloadable on purpose. It needs no plugin
-    # build, so every tree with this entry drives the shipped read.
-    add_executable(wallpaperx-qml-states-test tests/qml_states_test.cpp kde/config_read.cpp kde/config_read.h
-                   kde/buffer_claims.cpp)
+    # build, so every tree with this entry drives the shipped read. AUTOMOC: as for the test below.
+    add_library(wallpaperx-test-config-read OBJECT kde/config_read.cpp kde/config_read.h)
+    target_link_libraries(wallpaperx-test-config-read PRIVATE Qt6::Qml Qt6::Network Qt6::DBus wallpaperx-log-escape)
+    target_include_directories(wallpaperx-test-config-read PRIVATE ${HTTPLIB_INCLUDE_DIR} ${CMAKE_CURRENT_SOURCE_DIR})
+    set_target_properties(wallpaperx-test-config-read PROPERTIES AUTOMOC ON)
+    add_executable(wallpaperx-qml-states-test tests/qml_states_test.cpp)
     target_link_libraries(wallpaperx-qml-states-test PRIVATE
+        wallpaperx-test-config-read wallpaperx-buffer-claims
         Qt6::QuickTest Qt6::Qml Qt6::Network Qt6::DBus wallpaperx-log-escape Threads::Threads)
     # The stub daemon in that file answers on the daemon's port, where the plugin's read asks.
     target_include_directories(wallpaperx-qml-states-test PRIVATE ${HTTPLIB_INCLUDE_DIR} ${CMAKE_CURRENT_SOURCE_DIR})
@@ -903,9 +1042,9 @@ if(Qt6QuickTest_FOUND AND Qt6Network_FOUND AND Qt6DBus_FOUND)
         QUICK_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/qml")
     # ConfigRead::ending() called directly: inputs a network case reaches only when Qt happens to
     # report them. No server, no bus, no window.
-    add_executable(wallpaperx-config-read-ending-test tests/config_read_ending_test.cpp kde/config_read.cpp
-                   kde/config_read.h kde/buffer_claims.cpp)
+    add_executable(wallpaperx-config-read-ending-test tests/config_read_ending_test.cpp)
     target_link_libraries(wallpaperx-config-read-ending-test PRIVATE
+        wallpaperx-test-config-read wallpaperx-buffer-claims
         Qt6::Qml Qt6::Network Qt6::DBus wallpaperx-log-escape Threads::Threads)
     target_include_directories(wallpaperx-config-read-ending-test PRIVATE ${HTTPLIB_INCLUDE_DIR} ${CMAKE_CURRENT_SOURCE_DIR})
     set_target_properties(wallpaperx-config-read-ending-test PROPERTIES AUTOMOC ON)
@@ -1616,7 +1755,7 @@ endif()
 # These targets have no Q_OBJECT / Qt usage; AUTOMOC is on globally via
 # qt_standard_project_setup(), so turn it off here to skip a pointless moc step.
 if(WALLPAPERX_BUILD_KDE_PLUGIN)
-    set_target_properties(wallpaperx-we-compat wallpaperx-daemon-lib wallpaperx-daemon wallpaperx-dbus-service-test
+    set_target_properties(wallpaperx-dbus-service-test
                           wallpaperx-daemon-system-test wallpaperx-http-server-test
                           wallpaperx-log-escape-test wallpaperx-decode-load-test wallpaperx-config-store-test wallpaperx-request-share-test
                           wallpaperx-kpackage-metadata-test wallpaperx-qml-lint-test
@@ -1624,10 +1763,10 @@ if(WALLPAPERX_BUILD_KDE_PLUGIN)
         PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 endif()
 
-# buffer_claims.cpp is compiled straight in rather than linked from wallpaperx-frame-import:
-# that library carries EGL and OpenGL, and this decides which images the process still holds
-# with neither. Building it here is what keeps the entry registered on a host that has no EGL.
-add_executable(wallpaperx-buffer-claims-test tests/buffer_claims_test.cpp kde/buffer_claims.cpp)
+# Not through wallpaperx-frame-import, which carries EGL and OpenGL: this decides which images the
+# process still holds with neither, and stays registered on a host that has no EGL.
+add_executable(wallpaperx-buffer-claims-test tests/buffer_claims_test.cpp)
+target_link_libraries(wallpaperx-buffer-claims-test PRIVATE wallpaperx-buffer-claims)
 target_include_directories(wallpaperx-buffer-claims-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 set_target_properties(wallpaperx-buffer-claims-test PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 
@@ -3147,31 +3286,10 @@ elseif(WALLPAPERX_SANITIZE STREQUAL "thread")
 endif()
 
 # --------------------------------------------------------------------------- #
-# KDE plugin — wpxctl, the wallpaperxplugin QML module, KDE package install
+# wpxctl and the wallpaper package
 # --------------------------------------------------------------------------- #
 
 if(WALLPAPERX_BUILD_KDE_PLUGIN)
-    add_executable(wpxctl
-        wpxctl/main.cpp
-        ../shared/property_rules.h
-        ../shared/json_document.cpp
-        ../shared/json_document.h
-        ../shared/wallpaper_manifest.cpp
-        ../shared/wallpaper_manifest.h
-        ../shared/we_project.cpp
-        ../shared/we_project.h
-    )
-    # The daemon's header-only bus names and setting tables, and shared/: the wallpaper.json and
-    # project.json rules the app uses.
-    target_include_directories(wpxctl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../shared)
-    # Qt Core for its MIME database only: what a plain file holds, image or video.
-    target_link_libraries(wpxctl PRIVATE
-        Qt6::Core
-        SDBusCpp::sdbus-c++
-        nlohmann_json::nlohmann_json
-    )
-    set_target_properties(wpxctl PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
-
     # wpxctl run as its own process against the real daemon on the entry's private bus, and against a
     # stand-in for Plasma's desktop shell the test owns there.
     if(WALLPAPERX_DBUS_RUN_SESSION)
@@ -3192,82 +3310,7 @@ if(WALLPAPERX_BUILD_KDE_PLUGIN)
             SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/tests/wpxctl_test.cpp)
     endif()
 
-    plasma_install_package(kde/kpackage com.wallpaperx.wallpaper wallpapers wallpaper)
-
-    # The renderer module, which the package's WallpaperSurface.qml and ConfigWatch.qml import by
-    # relative directory, so it travels inside the package and Plasma needs no import path for it.
-    # Its name must never be one an older install left on Qt's import path (com.wallpaperx did).
-    #
-    # qt_add_qml_module rather than a hand-written qmldir beside a QQmlExtensionPlugin: it
-    # generates the qmldir and, the part that matters, the type information. qmllint resolves a
-    # module's types only from that -- with a hand-written qmldir it reported WallpaperXRenderer
-    # as "not found" even with the module on its import path, which left the file that draws the
-    # wallpaper unlintable and the lint suite's own completeness check red.
     if(WALLPAPERX_HAVE_FRAME_IMPORT)
-        file(GLOB_RECURSE _wx_package_sources CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/kde/kpackage/*)
-        # Built into the module: kde/package_id.cpp says why. The script ignores PACKAGE_FILES: a file added or
-        # deleted changes the command, and so runs it, where no time stamp says that it must.
-        set(_wx_package_id ${CMAKE_CURRENT_BINARY_DIR}/generated/package_id.h)
-        add_custom_command(OUTPUT ${_wx_package_id}
-            COMMAND ${CMAKE_COMMAND}
-                -DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/kde/kpackage
-                -DHEADER=${_wx_package_id}
-                "-DPACKAGE_FILES=${_wx_package_sources}"
-                -P ${CMAKE_CURRENT_SOURCE_DIR}/packaging/write_package_id.cmake
-            DEPENDS ${_wx_package_sources}
-                    ${CMAKE_CURRENT_SOURCE_DIR}/packaging/write_package_id.cmake
-                    ${CMAKE_CURRENT_SOURCE_DIR}/packaging/content_id.cmake
-            VERBATIM)
-        set_source_files_properties(${_wx_package_id} PROPERTIES SKIP_AUTOGEN ON)
-
-        qt_add_qml_module(wallpaperxplugin
-            URI ${WALLPAPERX_PLUGIN_MODULE}
-            VERSION 1.0
-            PLUGIN_TARGET wallpaperxplugin
-            # Without this the generated qmldir says `optional plugin`, and Qt then declines to
-            # load it: the type information alone looks sufficient, so the import resolves but
-            # WallpaperXRenderer never gets registered and nothing instantiates.
-            NO_PLUGIN_OPTIONAL
-            SOURCES kde/wallpaperx_item.cpp kde/wallpaperx_item.h kde/config_read.cpp kde/config_read.h
-                    kde/buffer_claims.h kde/package_id.cpp ${_wx_package_id}
-            OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/qml/${WALLPAPERX_PLUGIN_MODULE})
-        target_include_directories(wallpaperxplugin PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR}/../shared ${CMAKE_CURRENT_BINARY_DIR}/generated)
-        target_link_libraries(wallpaperxplugin PRIVATE
-            wallpaperx-frame-import wallpaperx-log-escape Qt6::Core Qt6::DBus Qt6::Network Qt6::Quick Qt6::Qml)
-
-        # What the daemon tells one build of the plugin from another by; not every compiler asks for one.
-        target_link_options(wallpaperxplugin PRIVATE -Wl,--build-id=sha1)
-
-        # The QML engine looks for lib<plugin>.so, and this target builds as
-        # wallpaperxplugin.so without it -- so the module resolves, the type information is read,
-        # and the plugin is never loaded.
-        set_target_properties(wallpaperxplugin PROPERTIES PREFIX "lib")
-
-        set(_wx_installed_module_dir
-            ${KDE_INSTALL_DATADIR}/${PLASMA_RELATIVE_DATA_INSTALL_DIR}/wallpapers/com.wallpaperx.wallpaper/contents/ui/${WALLPAPERX_PLUGIN_MODULE})
-        install(TARGETS wallpaperxplugin LIBRARY DESTINATION ${_wx_installed_module_dir})
-        install(FILES
-            ${CMAKE_CURRENT_BINARY_DIR}/qml/${WALLPAPERX_PLUGIN_MODULE}/qmldir
-            ${CMAKE_CURRENT_BINARY_DIR}/qml/${WALLPAPERX_PLUGIN_MODULE}/wallpaperxplugin.qmltypes
-            DESTINATION ${_wx_installed_module_dir})
-
-        # The package as the app's first-run setup installs it, module inside: the bundle's half
-        # beside the daemon's, and what the tests that load the package's QML load.
-        add_custom_command(OUTPUT ${WALLPAPERX_BUNDLE_DIR}/package.stamp
-            COMMAND ${CMAKE_COMMAND}
-                -DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/kde/kpackage
-                -DMODULE_DIR=${CMAKE_CURRENT_BINARY_DIR}/qml/${WALLPAPERX_PLUGIN_MODULE}
-                -DPLUGIN_FILE=$<TARGET_FILE:wallpaperxplugin>
-                -DMODULE_NAME=${WALLPAPERX_PLUGIN_MODULE}
-                -DPACKAGE_DIR=${WALLPAPERX_PACKAGE_BUILD_DIR}
-                -P ${CMAKE_CURRENT_SOURCE_DIR}/packaging/assemble_package.cmake
-            COMMAND ${CMAKE_COMMAND} -E touch ${WALLPAPERX_BUNDLE_DIR}/package.stamp
-            DEPENDS wallpaperxplugin ${_wx_package_sources}
-                    ${CMAKE_CURRENT_SOURCE_DIR}/packaging/assemble_package.cmake
-                    ${CMAKE_CURRENT_SOURCE_DIR}/packaging/content_id.cmake
-            VERBATIM)
-        add_custom_target(wallpaperx-plasma-package ALL DEPENDS ${WALLPAPERX_BUNDLE_DIR}/package.stamp)
         # S16.21: the packaged plugin carries no run path.
         wallpaperx_add_test(NAME package_no_runpath
             COMMAND ${CMAKE_COMMAND} -DPACKAGE_DIR=${WALLPAPERX_PACKAGE_BUILD_DIR} -DMODULE_NAME=${WALLPAPERX_PLUGIN_MODULE}
@@ -3280,18 +3323,5 @@ if(WALLPAPERX_BUILD_KDE_PLUGIN)
                     -DPLUGIN=$<TARGET_FILE:wallpaperxplugin> -DSCRATCH=${CMAKE_CURRENT_BINARY_DIR}
                     -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/package_id_test.cmake)
         set_tests_properties(package_id PROPERTIES LABELS "novulkan" TIMEOUT 60 SKIP_REGULAR_EXPRESSION "NOT VERIFIED:")
-    else()
-        message(WARNING
-            "The frame importer is not built, so the QML module that draws wallpapers is not "
-            "installed either -- the package will load and report itself, but show nothing.")
     endif()
 endif()
-
-message(STATUS "wallpaperx-backend configured")
-if(WALLPAPERX_BUILD_KDE_PLUGIN)
-    message(STATUS "  Qt6:     ${Qt6_VERSION}")
-    message(STATUS "  ECM:     ${ECM_VERSION}")
-else()
-    message(STATUS "  KDE plugin: disabled (WALLPAPERX_BUILD_KDE_PLUGIN=OFF) -- daemon + tests only")
-endif()
-message(STATUS "  sdbus:   ${SDBusCpp_VERSION}")

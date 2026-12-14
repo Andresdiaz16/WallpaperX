@@ -4,8 +4,7 @@
 # selector against stand-ins for the daemon and plasmashell; daemon_rules.cpp supplies the daemon's
 # own pause mode names.
 set(qml_dir ${WALLPAPERX_APP_TESTS_DIR}/../qml)
-qt_add_executable(wallpaperx-main-window-test ${WALLPAPERX_APP_TESTS_DIR}/main_window_test.cpp
-                  ${WALLPAPERX_APP_TESTS_DIR}/daemon_rules.cpp ${WALLPAPERX_APP_TESTS_DIR}/../../backend/daemon/wallpaper_properties.cpp)
+qt_add_executable(wallpaperx-main-window-test ${WALLPAPERX_APP_TESTS_DIR}/main_window_test.cpp)
 foreach(view Main MonitorPicker LibraryView WallpaperDetail ScreenSettings FrameRateChoice SettingRow SettingChoice
              EveryScreenSettings WheelScroll)
     set_source_files_properties(${qml_dir}/${view}.qml PROPERTIES QT_RESOURCE_ALIAS ${view}.qml)
@@ -13,15 +12,16 @@ endforeach()
 qt_add_qml_module(wallpaperx-main-window-test
     URI WallpaperX
     VERSION 1.0
-    SOURCES ${WALLPAPERX_APP_KDE_SOURCES} ${WALLPAPERX_APP_LIBRARY_SOURCES} ${WALLPAPERX_APP_PREVIEW_SOURCES}
-            ${WALLPAPERX_APP_APPLY_SOURCES}
+    SOURCES ${WALLPAPERX_APP_KDE_HEADERS} ${WALLPAPERX_APP_LIBRARY_HEADERS} ${WALLPAPERX_APP_PREVIEW_HEADERS}
+            ${WALLPAPERX_APP_APPLY_HEADERS}
     QML_FILES ${qml_dir}/Main.qml ${qml_dir}/MonitorPicker.qml ${qml_dir}/LibraryView.qml ${qml_dir}/WallpaperDetail.qml
               ${qml_dir}/ScreenSettings.qml ${qml_dir}/FrameRateChoice.qml ${qml_dir}/SettingChoice.qml
               ${qml_dir}/EveryScreenSettings.qml ${qml_dir}/SettingRow.qml ${qml_dir}/WheelScroll.qml
 )
 wallpaperx_app_test_target(wallpaperx-main-window-test)
 wallpaperx_app_library_test_target(wallpaperx-main-window-test)
-target_link_libraries(wallpaperx-main-window-test PRIVATE Qt6::Quick Qt6::Test Qt6::QuickTest)
+target_link_libraries(wallpaperx-main-window-test PRIVATE wallpaperx-test-daemon-rules wallpaperx-app-control
+                      wallpaperx-app-preview wallpaperx-app-library wallpaperx-app-kde Qt6::Quick Qt6::Test Qt6::QuickTest)
 wallpaperx_add_test(NAME app_main_window COMMAND wallpaperx-main-window-test)
 set_tests_properties(app_main_window PROPERTIES LABELS "novulkan" SKIP_RETURN_CODE 77 TIMEOUT 60
                      ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

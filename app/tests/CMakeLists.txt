@@ -2,73 +2,14 @@
 # CI does not run them: .github/workflows/ci.yml builds only renderer/ and backend/, and the app
 # needs Qt 6.8 or newer, which the hosted runner's packages do not provide. They run locally only.
 #
-# The sources under test are compiled into each test binary rather than linked from a library:
-# the app has no library target, and adding one only for tests would reshape the production build.
+# The code under test comes from the app's own static libraries (../CMakeLists.txt), whose headers each
+# test lists for moc. The sanitized tests compile it themselves, and app_pause_mode_link_* does, whose
+# subject is the order its objects are linked in.
 
 # Every entry is registered through wallpaperx_add_test (isolated_run.sh): a private HOME, XDG
 # directories and TMPDIR, a network of its own, no live display, and a private bus that cannot
 # start services. test_isolation_registry at the end fails for any entry that is not.
 include(${CMAKE_CURRENT_SOURCE_DIR}/../../renderer/tests/support/isolated_test.cmake)
-
-set(WALLPAPERX_APP_KDE_SOURCES
-    ${CMAKE_CURRENT_SOURCE_DIR}/../kde/kscreen_config.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../kde/kscreen_config.h
-    ${CMAKE_CURRENT_SOURCE_DIR}/../kde/kscreen_client.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../kde/kscreen_client.h
-    ${CMAKE_CURRENT_SOURCE_DIR}/../kde/kscreen_source.h
-    ${CMAKE_CURRENT_SOURCE_DIR}/../kde/kscreen_dbus_source.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../kde/kscreen_dbus_source.h
-)
-
-# Applying: the daemon and Plasma clients, and what drives them from the picker and the library.
-set(WALLPAPERX_APP_APPLY_SOURCES
-    ${CMAKE_CURRENT_SOURCE_DIR}/../daemon/daemon_client.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../daemon/daemon_client.h
-    ${CMAKE_CURRENT_SOURCE_DIR}/../daemon/apply_controller.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../daemon/apply_controller.h
-    ${CMAKE_CURRENT_SOURCE_DIR}/../daemon/refresh_rate_reporter.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../daemon/refresh_rate_reporter.h
-    ${CMAKE_CURRENT_SOURCE_DIR}/../daemon/remembered_settings.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../daemon/remembered_settings.h
-    ${CMAKE_CURRENT_SOURCE_DIR}/../kde/plasma_controller.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../kde/plasma_controller.h
-    ${CMAKE_CURRENT_SOURCE_DIR}/../kde/plasma_update.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../kde/plasma_update.h
-)
-
-# The library: reading .wpx archives and watching the folder. The preview provider is separate
-# because it needs Qt Quick.
-set(WALLPAPERX_APP_LIBRARY_SOURCES
-    ${CMAKE_CURRENT_SOURCE_DIR}/../library/audio_probe.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../library/audio_probe.h
-    ${CMAKE_CURRENT_SOURCE_DIR}/../library/wpx_package.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../library/wpx_package.h
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../shared/json_document.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../shared/json_document.h
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../shared/wallpaper_manifest.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../shared/wallpaper_manifest.h
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../shared/steam_libraries.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../shared/steam_libraries.h
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../shared/we_project.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../shared/we_project.h
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../shared/we_settings_page.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../shared/we_settings_page.h
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../shared/we_numbers.h
-    ${CMAKE_CURRENT_SOURCE_DIR}/../library/wallpaper_engine.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../library/wallpaper_engine.h
-    ${CMAKE_CURRENT_SOURCE_DIR}/../library/folder_watcher.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../library/folder_watcher.h
-    ${CMAKE_CURRENT_SOURCE_DIR}/../library/library_manager.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../library/library_manager.h
-    ${CMAKE_CURRENT_SOURCE_DIR}/../library/importer.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../library/importer.h
-)
-set(WALLPAPERX_APP_PREVIEW_SOURCES
-    ${CMAKE_CURRENT_SOURCE_DIR}/../library/preview_image_provider.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../library/preview_image_provider.h
-    ${CMAKE_CURRENT_SOURCE_DIR}/../library/animated_preview.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../library/animated_preview.h
-)
 
 # This folder, for the functions below: CMAKE_CURRENT_SOURCE_DIR inside a function is the
 # caller's, and library_view/ calls them too.
@@ -94,6 +35,17 @@ function(wallpaperx_app_test_target target)
     target_link_libraries(${target} PRIVATE Qt6::Core Qt6::DBus Qt6::Qml)
 endfunction()
 
+# What several tests link beside the code under test: objects and not archives, so that a stand-in for a
+# libc call is always linked in. daemon_rules: the validator's rules as the daemon's own code has them.
+add_library(wallpaperx-test-openat2-shim OBJECT openat2_shim.cpp)
+add_library(wallpaperx-test-open-counter OBJECT open_counter.cpp)
+add_library(wallpaperx-test-daemon-rules OBJECT daemon_rules.cpp
+            ${WALLPAPERX_APP_TESTS_DIR}/../../backend/daemon/wallpaper_properties.cpp)
+foreach(shared openat2-shim open-counter daemon-rules)
+    wallpaperx_app_test_target(wallpaperx-test-${shared})
+    set_target_properties(wallpaperx-test-${shared} PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+endforeach()
+
 # S15.970: kscreen_client.h declares no D-Bus constructor and does not pull in the D-Bus source.
 # Compiled by its test entry, not by the build, so a header that breaks it fails one entry; and by
 # the compiler directly, syntax only, from a response file, so the entry never builds -- and so never
@@ -112,7 +64,7 @@ wallpaperx_add_test(NAME app_kscreen_client_header
 set_tests_properties(app_kscreen_client_header PROPERTIES LABELS "novulkan" TIMEOUT 120)
 
 # S15.1-S15.5, S15.21, S15.22, S15.25: the reply parser and the EDID reader. Uses no bus.
-qt_add_executable(wallpaperx-kscreen-config-test kscreen_config_test.cpp ${WALLPAPERX_APP_KDE_SOURCES})
+qt_add_executable(wallpaperx-kscreen-config-test kscreen_config_test.cpp ${WALLPAPERX_APP_KDE_SOURCES} ${WALLPAPERX_APP_KDE_HEADERS})
 wallpaperx_app_test_target(wallpaperx-kscreen-config-test)
 # S15.335: a double converted out of int's range ends the run with the sanitizer's report.
 target_compile_options(wallpaperx-kscreen-config-test PRIVATE -fsanitize=float-cast-overflow -fno-sanitize-recover=float-cast-overflow)
@@ -143,12 +95,12 @@ find_package(Qt6 COMPONENTS Test Quick QuickTest)
 # daemon_rules.cpp and the daemon's wallpaper_properties.cpp grade the validator against the daemon.
 # No bus and no event loop. TIMEOUT backs up the test's own bound on a scan blocked by a FIFO.
 if(Qt6Quick_FOUND)
-    qt_add_executable(wallpaperx-wpx-package-test wpx_package_test.cpp openat2_shim.cpp daemon_rules.cpp
-                      ${WALLPAPERX_APP_TESTS_DIR}/../../backend/daemon/wallpaper_properties.cpp
-                      ${WALLPAPERX_APP_LIBRARY_SOURCES} ${WALLPAPERX_APP_PREVIEW_SOURCES})
+    qt_add_executable(wallpaperx-wpx-package-test wpx_package_test.cpp
+                      ${WALLPAPERX_APP_LIBRARY_HEADERS} ${WALLPAPERX_APP_PREVIEW_HEADERS})
     wallpaperx_app_test_target(wallpaperx-wpx-package-test)
     wallpaperx_app_library_test_target(wallpaperx-wpx-package-test)
-    target_link_libraries(wallpaperx-wpx-package-test PRIVATE Qt6::Quick)
+    target_link_libraries(wallpaperx-wpx-package-test PRIVATE wallpaperx-test-openat2-shim wallpaperx-test-daemon-rules
+                          wallpaperx-app-preview wallpaperx-app-library Qt6::Quick)
     wallpaperx_add_test(NAME app_wpx_package COMMAND wallpaperx-wpx-package-test)
     set_tests_properties(app_wpx_package PROPERTIES LABELS "novulkan" SKIP_RETURN_CODE 77 TIMEOUT 60)
 else()
@@ -160,9 +112,10 @@ endif()
 # wallpaper folders, watched through inotify. No bus.
 # openat2_shim.cpp counts the wallpaper files read (each through openat2), so an idle library is
 # shown to read none.
-qt_add_executable(wallpaperx-library-manager-test library_manager_test.cpp open_counter.cpp openat2_shim.cpp ${WALLPAPERX_APP_LIBRARY_SOURCES})
+qt_add_executable(wallpaperx-library-manager-test library_manager_test.cpp ${WALLPAPERX_APP_LIBRARY_HEADERS})
 wallpaperx_app_test_target(wallpaperx-library-manager-test)
 wallpaperx_app_library_test_target(wallpaperx-library-manager-test)
+target_link_libraries(wallpaperx-library-manager-test PRIVATE wallpaperx-test-open-counter wallpaperx-test-openat2-shim wallpaperx-app-library)
 wallpaperx_add_test(NAME app_library_manager COMMAND wallpaperx-library-manager-test)
 set_tests_properties(app_library_manager PROPERTIES LABELS "novulkan" SKIP_RETURN_CODE 77 TIMEOUT 90)
 
@@ -171,10 +124,11 @@ set_tests_properties(app_library_manager PROPERTIES LABELS "novulkan" SKIP_RETUR
 # an overflowing event queue, the watch limit and a file system where a lease says nothing (each in
 # a user namespace of its own, through unshare) -- and its list model under Qt's model tester. No bus.
 if(Qt6Test_FOUND)
-    qt_add_executable(wallpaperx-library-changes-test library_changes_test.cpp open_counter.cpp openat2_shim.cpp ${WALLPAPERX_APP_LIBRARY_SOURCES})
+    qt_add_executable(wallpaperx-library-changes-test library_changes_test.cpp ${WALLPAPERX_APP_LIBRARY_HEADERS})
     wallpaperx_app_test_target(wallpaperx-library-changes-test)
     wallpaperx_app_library_test_target(wallpaperx-library-changes-test)
-    target_link_libraries(wallpaperx-library-changes-test PRIVATE Qt6::Test)
+    target_link_libraries(wallpaperx-library-changes-test PRIVATE wallpaperx-test-open-counter wallpaperx-test-openat2-shim
+                          wallpaperx-app-library Qt6::Test)
     wallpaperx_add_test(NAME app_library_changes COMMAND wallpaperx-library-changes-test)
     # Six namespace children, each bounded at 10 s (kNamespaceChildMs), plus about 16 s for the
     # rest: every verdict prints before this TIMEOUT, even with all six hung.
@@ -185,9 +139,10 @@ endif()
 
 # Wallpaper Engine's Workshop items: Steam's library list, project.json, and LibraryManager listing
 # and watching a fake Steam folder in the test's scratch folder. No bus.
-qt_add_executable(wallpaperx-wallpaper-engine-test wallpaper_engine_test.cpp ${WALLPAPERX_APP_LIBRARY_SOURCES})
+qt_add_executable(wallpaperx-wallpaper-engine-test wallpaper_engine_test.cpp ${WALLPAPERX_APP_LIBRARY_HEADERS})
 wallpaperx_app_test_target(wallpaperx-wallpaper-engine-test)
 wallpaperx_app_library_test_target(wallpaperx-wallpaper-engine-test)
+target_link_libraries(wallpaperx-wallpaper-engine-test PRIVATE wallpaperx-app-library)
 wallpaperx_add_test(NAME app_wallpaper_engine COMMAND wallpaperx-wallpaper-engine-test)
 set_tests_properties(app_wallpaper_engine PROPERTIES LABELS "novulkan" SKIP_RETURN_CODE 77 TIMEOUT 90)
 # Every condition in the user's own items (read only) through the real parser; skips without them.
@@ -199,9 +154,10 @@ set_tests_properties(app_wallpaper_engine_real_items PROPERTIES LABELS "novulkan
 # S15.58, S15.75-S15.81, S15.89-S15.93: unpacking a .wpx into a wallpaper folder, and the Importer's
 # drop folder (links in it included) and explicit imports. The free-space case runs in a user and
 # mount namespace of its own, through unshare. No bus.
-qt_add_executable(wallpaperx-importer-test importer_test.cpp open_counter.cpp ${WALLPAPERX_APP_LIBRARY_SOURCES})
+qt_add_executable(wallpaperx-importer-test importer_test.cpp ${WALLPAPERX_APP_LIBRARY_HEADERS})
 wallpaperx_app_test_target(wallpaperx-importer-test)
 wallpaperx_app_library_test_target(wallpaperx-importer-test)
+target_link_libraries(wallpaperx-importer-test PRIVATE wallpaperx-test-open-counter wallpaperx-app-library)
 wallpaperx_add_test(NAME app_importer COMMAND wallpaperx-importer-test)
 # One namespace child, bounded at 10 s (kNamespaceChildMs), plus about 30 s for the rest.
 set_tests_properties(app_importer PROPERTIES LABELS "novulkan" SKIP_RETURN_CODE 77 TIMEOUT 120)
@@ -215,8 +171,9 @@ set_tests_properties(app_importer PROPERTIES LABELS "novulkan" SKIP_RETURN_CODE 
 if(WALLPAPERX_DBUS_RUN_SESSION)
     # S15.6-S15.12, S15.14, S15.16, S15.18-S15.20, S15.23, S15.25, S15.26, S15.28: KScreenClient
     # against a fake KScreen.
-    qt_add_executable(wallpaperx-kscreen-client-test kscreen_client_test.cpp ${WALLPAPERX_APP_KDE_SOURCES})
+    qt_add_executable(wallpaperx-kscreen-client-test kscreen_client_test.cpp ${WALLPAPERX_APP_KDE_HEADERS})
     wallpaperx_app_test_target(wallpaperx-kscreen-client-test)
+    target_link_libraries(wallpaperx-kscreen-client-test PRIVATE wallpaperx-app-kde)
     wallpaperx_add_test(NAME app_kscreen_client COMMAND wallpaperx-kscreen-client-test)
     set_tests_properties(app_kscreen_client PROPERTIES LABELS "novulkan" SKIP_RETURN_CODE 77 TIMEOUT 60)
 
@@ -228,7 +185,7 @@ if(WALLPAPERX_DBUS_RUN_SESSION)
                             StaysUp:healthy LaterReady:healthy Destroyed:healthy Probe:healthy)
     set(WALLPAPERX_APP_TEST_SERVICE_DIR ${CMAKE_CURRENT_BINARY_DIR}/launcher_services)
     file(REMOVE_RECURSE ${WALLPAPERX_APP_TEST_SERVICE_DIR})
-    qt_add_executable(wallpaperx-kscreen-launcher-test kscreen_launcher_test.cpp ${WALLPAPERX_APP_KDE_SOURCES})
+    qt_add_executable(wallpaperx-kscreen-launcher-test kscreen_launcher_test.cpp ${WALLPAPERX_APP_KDE_SOURCES} ${WALLPAPERX_APP_KDE_HEADERS})
     wallpaperx_app_test_target(wallpaperx-kscreen-launcher-test)
     target_compile_options(wallpaperx-kscreen-launcher-test PRIVATE -fsanitize=address -fno-omit-frame-pointer)
     target_link_options(wallpaperx-kscreen-launcher-test PRIVATE -fsanitize=address)
@@ -277,12 +234,12 @@ if(WALLPAPERX_DBUS_RUN_SESSION)
 
     # S15.83, S15.84, S15.93-S15.95: the app this tree built, run as separate processes on the private bus -- a
     # second launch hands its files to the first over org.freedesktop.Application and exits.
-    qt_add_executable(wallpaperx-single-instance-test single_instance_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../single_instance.cpp
-                      ${CMAKE_CURRENT_SOURCE_DIR}/../single_instance.h ${CMAKE_CURRENT_SOURCE_DIR}/../daemon/daemon_client.cpp
-                      ${CMAKE_CURRENT_SOURCE_DIR}/../daemon/daemon_client.h ${CMAKE_CURRENT_SOURCE_DIR}/../kde/kscreen_config.cpp
-                      ${WALLPAPERX_APP_LIBRARY_SOURCES})
+    qt_add_executable(wallpaperx-single-instance-test single_instance_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../single_instance.h
+                      ${CMAKE_CURRENT_SOURCE_DIR}/../daemon/daemon_client.h ${CMAKE_CURRENT_SOURCE_DIR}/../kde/kscreen_config.h
+                      ${WALLPAPERX_APP_LIBRARY_HEADERS})
     wallpaperx_app_test_target(wallpaperx-single-instance-test)
     wallpaperx_app_library_test_target(wallpaperx-single-instance-test)
+    target_link_libraries(wallpaperx-single-instance-test PRIVATE wallpaperx-app-control wallpaperx-app-library wallpaperx-app-kde)
     target_include_directories(wallpaperx-single-instance-test PRIVATE ${WALLPAPERX_APP_TESTS_DIR}/..)
     target_compile_definitions(wallpaperx-single-instance-test PRIVATE WALLPAPERX_APP_BINARY="$<TARGET_FILE:wallpaperx>"
         WALLPAPERX_APP_HAS_BUNDLE=$<BOOL:${WALLPAPERX_BACKEND_BUILD_DIR}>)
@@ -296,7 +253,8 @@ if(WALLPAPERX_DBUS_RUN_SESSION)
     # pause_mode.h. AddressSanitizer, so a reply reaching a destroyed caller aborts the run (S15.247).
     qt_add_executable(wallpaperx-apply-test apply_test.cpp daemon_rules.cpp
                       ${WALLPAPERX_APP_TESTS_DIR}/../../backend/daemon/wallpaper_properties.cpp
-                      ${WALLPAPERX_APP_KDE_SOURCES} ${WALLPAPERX_APP_APPLY_SOURCES} ${WALLPAPERX_APP_LIBRARY_SOURCES})
+                      ${WALLPAPERX_APP_KDE_SOURCES} ${WALLPAPERX_APP_APPLY_SOURCES} ${WALLPAPERX_APP_LIBRARY_SOURCES}
+                      ${WALLPAPERX_APP_KDE_HEADERS} ${WALLPAPERX_APP_APPLY_HEADERS} ${WALLPAPERX_APP_LIBRARY_HEADERS})
     wallpaperx_app_test_target(wallpaperx-apply-test)
     wallpaperx_app_library_test_target(wallpaperx-apply-test)
     target_compile_definitions(wallpaperx-apply-test PRIVATE
@@ -310,16 +268,17 @@ if(WALLPAPERX_DBUS_RUN_SESSION)
     # P4.419-P4.421: whether Plasma still runs the plugin of before an update, and its restart, against
     # stand-ins for the daemon, plasmashell and systemd.
     qt_add_executable(wallpaperx-plasma-update-test plasma_update_test.cpp
-                      ${WALLPAPERX_APP_KDE_SOURCES} ${WALLPAPERX_APP_APPLY_SOURCES} ${WALLPAPERX_APP_LIBRARY_SOURCES})
+                      ${WALLPAPERX_APP_KDE_HEADERS} ${WALLPAPERX_APP_APPLY_HEADERS} ${WALLPAPERX_APP_LIBRARY_HEADERS})
     wallpaperx_app_test_target(wallpaperx-plasma-update-test)
     wallpaperx_app_library_test_target(wallpaperx-plasma-update-test)
+    target_link_libraries(wallpaperx-plasma-update-test PRIVATE wallpaperx-app-control wallpaperx-app-library wallpaperx-app-kde)
     wallpaperx_add_test(NAME app_plasma_update COMMAND wallpaperx-plasma-update-test)
     set_tests_properties(app_plasma_update PROPERTIES LABELS "novulkan" SKIP_RETURN_CODE 77 TIMEOUT 90)
 
     # S15.959-S15.964, S15.967: the monitor list read through libKF6Screen in this process, and the
     # run-time choice of source. Only where the app builds that source; AddressSanitizer for S15.964.
     if(WALLPAPERX_KSCREEN_LIBRARY)
-        qt_add_executable(wallpaperx-kscreen-library-test kscreen_library_test.cpp ${WALLPAPERX_APP_KDE_SOURCES}
+        qt_add_executable(wallpaperx-kscreen-library-test kscreen_library_test.cpp ${WALLPAPERX_APP_KDE_SOURCES} ${WALLPAPERX_APP_KDE_HEADERS}
                           ${CMAKE_CURRENT_SOURCE_DIR}/../kde/kscreen_source.cpp
                           ${CMAKE_CURRENT_SOURCE_DIR}/../kde/kscreen_library_source.cpp
                           ${CMAKE_CURRENT_SOURCE_DIR}/../kde/kscreen_library_source.h)
@@ -389,11 +348,11 @@ if(WALLPAPERX_DBUS_RUN_SESSION)
         qt_add_qml_module(wallpaperx-monitor-picker-test
             URI WallpaperX
             VERSION 1.0
-            SOURCES ${WALLPAPERX_APP_KDE_SOURCES}
+            SOURCES ${WALLPAPERX_APP_KDE_HEADERS}
             QML_FILES ${CMAKE_CURRENT_SOURCE_DIR}/../qml/MonitorPicker.qml
         )
         wallpaperx_app_test_target(wallpaperx-monitor-picker-test)
-        target_link_libraries(wallpaperx-monitor-picker-test PRIVATE Qt6::Quick Qt6::Test)
+        target_link_libraries(wallpaperx-monitor-picker-test PRIVATE wallpaperx-app-kde Qt6::Quick Qt6::Test)
         wallpaperx_add_test(NAME app_monitor_picker COMMAND wallpaperx-monitor-picker-test)
         set_tests_properties(app_monitor_picker PROPERTIES LABELS "novulkan" SKIP_RETURN_CODE 77 TIMEOUT 60
                              ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
@@ -455,10 +414,10 @@ endif()
 # First-run setup end to end in a private home, against a stand-in systemd that owns its name on the
 # private bus (which can start nothing). Takes the unit template from the backend, as the app does.
 qt_add_executable(wallpaperx-first-run-setup-test first_run_setup_test.cpp
-                  ${CMAKE_CURRENT_SOURCE_DIR}/../setup/first_run_setup.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../setup/first_run_setup.h
-                  ${WALLPAPERX_APP_LIBRARY_SOURCES})
+                  ${CMAKE_CURRENT_SOURCE_DIR}/../setup/first_run_setup.h ${WALLPAPERX_APP_LIBRARY_HEADERS})
 wallpaperx_app_test_target(wallpaperx-first-run-setup-test)
 wallpaperx_app_library_test_target(wallpaperx-first-run-setup-test)
+target_link_libraries(wallpaperx-first-run-setup-test PRIVATE wallpaperx-app-control wallpaperx-app-library)
 target_include_directories(wallpaperx-first-run-setup-test PRIVATE ${WALLPAPERX_APP_TESTS_DIR}/.. ${WALLPAPERX_APP_TESTS_DIR}/../setup)
 wallpaperx_add_setup_template(wallpaperx-first-run-setup-test)
 wallpaperx_add_test(NAME app_first_run_setup COMMAND wallpaperx-first-run-setup-test)

@@ -5,6 +5,8 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+option(BUILD_TESTING "Build the tests and everything only they use" ON)
+
 # --------------------------------------------------------------------------- #
 # Dependencies
 # --------------------------------------------------------------------------- #
@@ -38,68 +40,124 @@ else()
 endif()
 
 # --------------------------------------------------------------------------- #
+# The app's code, shared with its tests
+# --------------------------------------------------------------------------- #
+
+# Each source is compiled once, into a static library the app and the tests link. The headers go to
+# each executable instead, as its own sources: QML registers the types moc finds there, in the one
+# module that executable holds. A test with a compile of its own, under a sanitizer, takes _SOURCES.
+
+# Monitors, as KScreen lists them.
+set(WALLPAPERX_APP_KDE_SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/kde/kscreen_config.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/kde/kscreen_client.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/kde/kscreen_dbus_source.cpp
+)
+set(WALLPAPERX_APP_KDE_HEADERS
+    ${CMAKE_CURRENT_SOURCE_DIR}/kde/kscreen_config.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/kde/kscreen_client.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/kde/kscreen_dbus_source.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/kde/kscreen_source.h
+)
+
+# The library: wallpaper folders, .wpx archives, Steam's items, and watching them.
+set(WALLPAPERX_APP_LIBRARY_SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/library/audio_probe.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/library/wpx_package.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../shared/json_document.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../shared/wallpaper_manifest.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../shared/steam_libraries.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../shared/we_project.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../shared/we_settings_page.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/library/wallpaper_engine.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/library/folder_watcher.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/library/library_manager.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/library/importer.cpp
+)
+set(WALLPAPERX_APP_LIBRARY_HEADERS
+    ${CMAKE_CURRENT_SOURCE_DIR}/library/audio_probe.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/library/wpx_package.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../shared/json_document.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../shared/wallpaper_manifest.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../shared/steam_libraries.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../shared/we_project.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../shared/we_settings_page.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/library/wallpaper_engine.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/library/folder_watcher.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/library/library_manager.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/library/importer.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../shared/we_numbers.h
+)
+
+# The library's previews, apart because they need Qt Quick.
+set(WALLPAPERX_APP_PREVIEW_SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/library/preview_image_provider.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/library/animated_preview.cpp
+)
+set(WALLPAPERX_APP_PREVIEW_HEADERS
+    ${CMAKE_CURRENT_SOURCE_DIR}/library/preview_image_provider.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/library/animated_preview.h
+)
+
+# Applying: the daemon and Plasma clients, and what drives them from the picker and the library.
+set(WALLPAPERX_APP_APPLY_SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/daemon/daemon_client.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/daemon/apply_controller.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/daemon/refresh_rate_reporter.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/daemon/remembered_settings.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/kde/plasma_controller.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/kde/plasma_update.cpp
+)
+set(WALLPAPERX_APP_APPLY_HEADERS
+    ${CMAKE_CURRENT_SOURCE_DIR}/daemon/daemon_client.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/daemon/apply_controller.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/daemon/refresh_rate_reporter.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/daemon/remembered_settings.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/kde/plasma_controller.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/kde/plasma_update.h
+)
+
+add_library(wallpaperx-app-kde STATIC ${WALLPAPERX_APP_KDE_SOURCES})
+target_link_libraries(wallpaperx-app-kde PRIVATE Qt6::Core Qt6::DBus Qt6::Qml)
+
+add_library(wallpaperx-app-library STATIC ${WALLPAPERX_APP_LIBRARY_SOURCES})
+target_link_libraries(wallpaperx-app-library PRIVATE
+    Qt6::Core Qt6::Concurrent Qt6::Gui Qt6::Qml nlohmann_json::nlohmann_json PkgConfig::LIBZIP PkgConfig::LIBAV)
+
+add_library(wallpaperx-app-preview STATIC ${WALLPAPERX_APP_PREVIEW_SOURCES})
+target_link_libraries(wallpaperx-app-preview PRIVATE wallpaperx-app-library Qt6::Quick)
+
+add_library(wallpaperx-app-control STATIC ${WALLPAPERX_APP_APPLY_SOURCES} single_instance.cpp setup/first_run_setup.cpp)
+target_link_libraries(wallpaperx-app-control PRIVATE
+    wallpaperx-app-kde wallpaperx-app-library Qt6::Core Qt6::Concurrent Qt6::Gui Qt6::DBus Qt6::Qml)
+
+foreach(library kde library preview control)
+    target_include_directories(wallpaperx-app-${library} PRIVATE . kde library daemon setup ../shared)
+    set_target_properties(wallpaperx-app-${library} PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+endforeach()
+
+# --------------------------------------------------------------------------- #
 # wallpaperx GUI
 # --------------------------------------------------------------------------- #
 
 qt_add_executable(wallpaperx
     main.cpp
-    single_instance.cpp
     single_instance.h
     kde/dbus_reply.h
-    kde/kscreen_config.cpp
-    kde/kscreen_config.h
-    kde/kscreen_client.cpp
-    kde/kscreen_client.h
+    # Not in a library: which sources of the monitor list it holds is this build's choice (below).
     kde/kscreen_source.cpp
-    kde/kscreen_source.h
-    kde/kscreen_dbus_source.cpp
-    kde/kscreen_dbus_source.h
-    kde/plasma_controller.cpp
-    kde/plasma_controller.h
-    kde/plasma_update.cpp
-    kde/plasma_update.h
-    daemon/daemon_client.cpp
-    daemon/daemon_client.h
-    daemon/apply_controller.cpp
-    daemon/apply_controller.h
-    daemon/refresh_rate_reporter.cpp
-    daemon/refresh_rate_reporter.h
-    daemon/remembered_settings.cpp
-    daemon/remembered_settings.h
-    library/audio_probe.cpp
-    library/audio_probe.h
+    setup/first_run_setup.h
     library/current_exception.h
     ../shared/unique_fd.h
     ../shared/audio_streams.h
     ../shared/property_rules.h
-    ../shared/json_document.cpp
-    ../shared/json_document.h
-    ../shared/wallpaper_manifest.cpp
-    ../shared/wallpaper_manifest.h
-    ../shared/steam_libraries.cpp
-    ../shared/steam_libraries.h
-    ../shared/we_project.cpp
-    ../shared/we_project.h
-    ../shared/we_settings_page.cpp
-    ../shared/we_settings_page.h
-    ../shared/we_numbers.h
-    library/wpx_package.cpp
-    library/wpx_package.h
-    library/wallpaper_engine.cpp
-    library/wallpaper_engine.h
-    library/folder_watcher.cpp
-    library/folder_watcher.h
-    library/library_manager.cpp
-    library/library_manager.h
-    library/importer.cpp
-    library/importer.h
-    library/preview_image_provider.cpp
-    library/preview_image_provider.h
-    library/animated_preview.cpp
-    library/animated_preview.h
-    setup/first_run_setup.cpp
-    setup/first_run_setup.h
+    ${WALLPAPERX_APP_KDE_HEADERS}
+    ${WALLPAPERX_APP_LIBRARY_HEADERS}
+    ${WALLPAPERX_APP_PREVIEW_HEADERS}
+    ${WALLPAPERX_APP_APPLY_HEADERS}
 )
+target_link_libraries(wallpaperx PRIVATE
+    wallpaperx-app-control wallpaperx-app-preview wallpaperx-app-library wallpaperx-app-kde)
 
 if(WALLPAPERX_KSCREEN_LIBRARY)
     target_sources(wallpaperx PRIVATE kde/kscreen_library_source.cpp kde/kscreen_library_source.h)
@@ -182,8 +240,10 @@ install(FILES com.wallpaperx.app.desktop
 install(FILES com.wallpaperx.app.xml
         DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/mime/packages)
 
-enable_testing()
-add_subdirectory(tests)
+if(BUILD_TESTING)
+    enable_testing()
+    add_subdirectory(tests)
+endif()
 
 message(STATUS "wallpaperx configured")
 message(STATUS "  Qt6: ${Qt6_VERSION}")

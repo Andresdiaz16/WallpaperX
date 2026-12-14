@@ -11,6 +11,9 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# Off, only the library and its shaders are built.
+option(BUILD_TESTING "Build the tests and everything only they use" ON)
+
 # --------------------------------------------------------------------------- #
 # Dependencies
 # --------------------------------------------------------------------------- #
@@ -145,7 +148,9 @@ message(STATUS "  PipeWire: ${PIPEWIRE_VERSION}")
 message(STATUS "  FFTW3:    ${FFTW3_VERSION}")
 message(STATUS "  shaderc:  ${SHADERC_VERSION}")
 message(STATUS "  VMA:      vendored (third_party/vk_mem_alloc.h)")
-if(WALLPAPERX_LAVAPIPE_ICD)
+if(NOT BUILD_TESTING)
+    message(STATUS "  Tests:    not built (BUILD_TESTING=OFF)")
+elseif(WALLPAPERX_LAVAPIPE_ICD)
     message(STATUS "  Lavapipe: found (${WALLPAPERX_LAVAPIPE_ICD}) -- lavapipe ctest pass enabled")
 else()
     message(STATUS "  Lavapipe: not found -- lavapipe ctest pass skipped (optional; pacman -S vulkan-swrast to enable)")
@@ -179,6 +184,11 @@ add_custom_target(wallpaperx-shaders DEPENDS ${SHADER_SPV_FILES})
 # For the backend's daemon bundle, which copies them: a target dependency orders a build but never
 # re-runs a rule when a file changes.
 set(WALLPAPERX_SHADER_SPV_FILES ${SHADER_SPV_FILES} CACHE INTERNAL "The renderer's compiled SPIR-V files")
+
+# Nothing a build without tests needs may come below this line.
+if(NOT BUILD_TESTING)
+    return()
+endif()
 
 # Where every probe that writes a PNG fixture puts it. Captured once, and used inside
 # wallpaperx_add_shader_probe() below instead of ${CMAKE_CURRENT_BINARY_DIR}: the function
