@@ -584,7 +584,7 @@ void keptCanvases(NameWatcher& names, const we_item::Library& library) {
 //       "no frame is drawn while the wallpaper is paused" (dropping only the clock round's own
 //       `motion != Motion::Playing` test was not red: playingSeqLocked() stops the draw as well);
 //       backend/daemon/wallpaper_manager.cpp setOutputVisible() recording every report as shown ->
-//       "no frame is drawn while the screen is hidden" (the pause break never reaches that path).
+//       "no frame is drawn while the screen is hidden" (the pause break never reaches that path; re-run 2026-12-13).
 //       Not controlled: the lower bound of 15 frames, the unwatched stop.
 // COVERAGE-ASSERT: each clock comparison requires a reading of at least 20 before the stop, so a
 //       clock set back to nothing cannot pass as one that stood.

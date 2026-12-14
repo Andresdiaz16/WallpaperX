@@ -5,6 +5,7 @@
 #include "drm_formats.h"
 #include "memory.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <unordered_map>
 #include <vector>
@@ -120,9 +121,20 @@ public:
     void destroy(int monitorId);
     bool has(int monitorId) const;
 
-    // The slot holding the frame this monitor last published. Stable until destroy(): the
-    // slots are allocated once at create() and never grow, so a reference outlives any
-    // number of renders.
+    // Frees every image of this monitor but the one get() answers, under destroy()'s rule: false when the GPU
+    // has not finished within the bound and nothing was freed. What is left cannot be drawn into while a
+    // consumer reads it; refill() makes a full set again. A reference to a freed image is dead, and one to
+    // the image kept is too.
+    bool keepCurrentOnly(int monitorId);
+    // Makes this monitor's images `depth` again, the new ones at the size of those it has, which stay as they
+    // are, the published one included. Waits for nothing. On a throw it has the images it had. Every
+    // reference to one of them is dead afterwards, on a throw too.
+    void refill(int monitorId, uint32_t depth);
+    // How many images this monitor has; 0 for none.
+    std::size_t depth(int monitorId) const;
+
+    // The slot holding the frame this monitor last published. Stable until destroy(), keepCurrentOnly()
+    // or refill(): nothing else moves the slots, so a reference outlives any number of renders.
     const OffscreenTarget& get(int monitorId) const;
 
     // Rotates to the next slot and returns it. With depth 1 this returns the same target,
@@ -195,9 +207,12 @@ private:
     // built and never submitted against, or one destroyTargets() has just drained for.
     void dropTarget(OffscreenTarget& target);
     OffscreenTarget makeTarget(uint32_t width, uint32_t height);
+    // All of them, or none and a throw.
+    std::vector<OffscreenTarget> makeTargets(std::size_t count, uint32_t width, uint32_t height);
 
-    // One monitor's images and which of them holds the published frame. A vector sized once
-    // at create() and never grown, so the references get() hands out stay valid.
+    // One monitor's images and which of them holds the published frame. A vector sized
+    // at create() and changed only by keepCurrentOnly() and refill(), so the references get() hands out stay
+    // valid between those.
     //
     // NOT named `slots`: Qt defines that as an empty macro, and this header is included from
     // the plugin's Qt translation units, where the member would silently disappear.

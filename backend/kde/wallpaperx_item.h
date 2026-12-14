@@ -23,6 +23,8 @@ class QDBusMessage;
 
 namespace wallpaperx {
 
+class FullscreenReports;
+
 // The item that puts a daemon-rendered frame on the desktop.
 //
 // Three threads meet here and the split is the whole design:
@@ -69,19 +71,23 @@ class WallpaperXItem : public QQuickItem {
     // The connector name main.qml resolved monitorId from. This item's pixel size is reported to
     // the daemon under it; empty reports nothing.
     Q_PROPERTY(QString output READ output WRITE setOutput NOTIFY outputChanged)
-    // Whether a window has the focus on this screen, and whether one on it is maximized or
-    // fullscreen. Set from QML, which can see the windows; reported to the daemon under `output`.
+    // Whether a window has the focus on this screen, and whether one on it is maximized. Set from QML, which can see the windows; reported to the daemon under `output`.
     Q_PROPERTY(bool windowFocused READ windowFocused WRITE setWindowFocused NOTIFY windowFocusedChanged)
     // Whether this screen's desktop window -- the one this item is drawn in -- has the focus.
     Q_PROPERTY(bool desktopFocused READ desktopFocused WRITE setDesktopFocused NOTIFY desktopFocusedChanged)
     Q_PROPERTY(bool windowMaximized READ windowMaximized WRITE setWindowMaximized NOTIFY windowMaximizedChanged)
     // Whether a fullscreen window covers this screen, desktop and all. Set from QML like the three
-    // above; a covered screen is reported not visible whatever the compositor goes on drawing,
+    // above, and reported to the daemon, which decides what every screen does about it. For a daemon older
+    // than that report, a covered screen is reported not visible whatever the compositor goes on drawing,
     // unless pauseMode is "play".
     Q_PROPERTY(bool desktopCovered READ desktopCovered WRITE setDesktopCovered NOTIFY desktopCoveredChanged)
-    // This screen's pause mode as /config names it, set by main.qml. Empty while unknown, which a
-    // fullscreen window hides as it does every mode but "play".
+    // This screen's pause mode as /config names it, set by main.qml, for such an older daemon alone. Empty
+    // while unknown, which a fullscreen window hides as it does every mode but "play".
     Q_PROPERTY(QString pauseMode READ pauseMode WRITE setPauseMode NOTIFY pauseModeChanged)
+    // Whether the daemon has every wallpaper stopped for a fullscreen application, as /config says it, set by
+    // main.qml. Becoming so, this item lets go of every import but the one it shows: the daemon has freed
+    // those images, and an import would keep their graphics memory.
+    Q_PROPERTY(bool stopped READ stopped WRITE setStopped NOTIFY stoppedChanged)
     // Why nothing is being drawn, when nothing is. Empty while the wallpaper is showing, so QML
     // can fall back to the message states main.qml already derives rather than inventing its own.
     Q_PROPERTY(QString unavailableReason READ unavailableReason NOTIFY unavailableReasonChanged)
@@ -159,6 +165,8 @@ public:
     void setDesktopCovered(bool covered);
     QString pauseMode() const { return m_pauseMode; }
     void setPauseMode(const QString& mode);
+    bool stopped() const { return m_stopped; }
+    void setStopped(bool stopped);
 
     QString unavailableReason() const { return m_unavailableReason; }
     bool frameShown() const { return m_frameShown; }
@@ -191,6 +199,7 @@ signals:
     void windowMaximizedChanged();
     void desktopCoveredChanged();
     void pauseModeChanged();
+    void stoppedChanged();
     void unavailableReasonChanged();
     void frameShownChanged();
     void importCountsChanged();
@@ -358,9 +367,17 @@ private:
     // GUI thread.
     void reportVisible();
 
-    // Whether something other than the compositor's drawing says nobody can see this screen: a
-    // fullscreen window over it, unless the screen never pauses, or the session's screen locker. A
-    // paused wallpaper hands nothing over, so its paint watch never runs, and KWin goes on drawing a
+    // See FullscreenReports: the answer and its retries are the process's, not this item's.
+    friend class FullscreenReports;
+    static void reportFullscreen(const QString& output);
+    // Whether the daemon there now answered that it knows no such report.
+    static bool daemonLacksFullscreen();
+    // Takes the desktop to be drawing this item until a pass, or the want of one, says otherwise.
+    void assumeDrawn();
+
+    // Whether something other than the compositor's drawing says nobody can see this screen: the
+    // session's screen locker or, for a daemon that cannot be told of it, a fullscreen window over a
+    // screen that pauses. A paused wallpaper hands nothing over, so its paint watch never runs, and KWin goes on drawing a
     // desktop under a fullscreen window; neither would ever be reported from the drawing alone.
     // Never in the lock screen's own process.
     bool hiddenByState() const;
@@ -436,6 +453,7 @@ private:
     bool m_onScreen = false;
     bool m_painting = true;
     bool m_covered = false;  // as QML last set it
+    bool m_stopped = false;  // as main.qml last set it
     QString m_pauseMode;     // as main.qml last set it
     // The focus window's screenChanged, followed while it is focused: Wayland names a popup's
     // screen only once the surface has entered an output, which can come after the focus.

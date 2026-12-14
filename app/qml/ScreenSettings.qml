@@ -59,7 +59,7 @@ ColumnLayout {
                 { mode: "play", text: qsTr("Never") },
                 { mode: "always_paused", text: qsTr("Always") },
                 { mode: "paused_while_focused", text: qsTr("While a window has the focus") },
-                { mode: "paused_while_maximized", text: qsTr("While a window is maximized or fullscreen") }
+                { mode: "paused_while_maximized", text: qsTr("While a window is maximized") }
             ]
             enabled: root.daemon.state === DaemonClient.Ready && root.applier.pauseState !== ApplyController.Working
             currentIndex: pause.indexOfValue(root.shownMode)

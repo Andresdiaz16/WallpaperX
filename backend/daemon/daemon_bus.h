@@ -26,6 +26,10 @@ inline constexpr const char* kErrorUnsupported = "io.wallpaperx.Daemon.Error.Uns
 // one. Retryable like NoFrame, and the daemon says when -- a FrameReady follows every release and
 // every commit, so a consumer that waits for one is not polling.
 inline constexpr const char* kErrorNoFreeImage = "io.wallpaperx.Daemon.Error.NoFreeImage";
+// Also in answer to GetFrame: no picture yet, and none until no application is fullscreen any more, as the
+// user has the wallpapers stopped meanwhile. A FrameReady follows then. One that shows this screen's last
+// picture goes on showing it.
+inline constexpr const char* kErrorStopped = "io.wallpaperx.Daemon.Error.Stopped";
 // The fifth, and the only one that is the caller's own doing: it has been sent as many descriptors
 // as it may hold without giving any back. Nothing announces the cure, since only the caller can
 // apply it -- a release, or leaving the bus.

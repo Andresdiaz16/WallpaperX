@@ -217,7 +217,8 @@ struct AudioTrackState {
     std::atomic<pw_stream*> callbackStream{nullptr};
 
     // Callback -> output thread: where the segment it plays starts, the silent segment it has
-    // faded down to, a stream error, and that it has run a cycle on this stream, so its loop runs.
+    // faded down to, a stream error, and that it has run a cycle on this stream, so its loop runs --
+    // which the owner reads too.
     std::atomic<uint64_t> playingStart{0};
     std::atomic<uint64_t> quietSerial{0};
     std::atomic<bool> streamFailed{false};
@@ -621,6 +622,8 @@ void AudioTrack::rename(std::string name, std::string tag) {
 
 AudioTrack::Content AudioTrack::content() const noexcept { return m_state->content.load(std::memory_order_acquire); }
 
+bool AudioTrack::served() const noexcept { return m_state->cycled.load(std::memory_order_acquire); }
+
 std::optional<AudioTrack::Clock> AudioTrack::clock(std::chrono::steady_clock::time_point now) const noexcept {
     if (!m_anchor) return std::nullopt;
     const AudioTrackState& s = *m_state;
@@ -718,7 +721,11 @@ void AudioOutput::closeAfterFailure(AudioTrackState& t) noexcept {
 }
 
 void AudioOutput::setContent(AudioTrackState& t, AudioTrack::Content content) noexcept {
-    if (t.content.exchange(content, std::memory_order_acq_rel) == content || !m_changed) return;
+    if (t.content.exchange(content, std::memory_order_acq_rel) != content) tellChanged();
+}
+
+void AudioOutput::tellChanged() noexcept {
+    if (!m_changed) return;
     try {
         m_changed();
     } catch (...) {
@@ -1320,11 +1327,13 @@ void AudioOutput::destroyStream(AudioTrackState& t) noexcept {
 }
 
 void AudioOutput::dropStream(AudioTrackState& t, TimePoint retryAt) noexcept {
+    const bool wasServed = t.cycled.load(std::memory_order_acquire);
     destroyStream(t);
     t.feed = Feed::Stopped;
     t.stopping = false;
     // Whatever the request: one that ended the sound is acted on again harmlessly.
     t.retryAt = retryAt;
+    if (wasServed) tellChanged();
 }
 
 }  // namespace wallpaperx

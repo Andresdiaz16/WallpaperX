@@ -71,10 +71,9 @@ Item {
             if (!placed || placed.width <= 0 || placed.height <= 0) {
                 continue;
             }
-            const full = tasks.data(index, TaskManager.AbstractTasksModel.IsFullScreen) === true;
             active = active || tasks.data(index, TaskManager.AbstractTasksModel.IsActive) === true;
-            maximized = maximized || full || tasks.data(index, TaskManager.AbstractTasksModel.IsMaximized) === true;
-            fullScreen = fullScreen || full;
+            maximized = maximized || tasks.data(index, TaskManager.AbstractTasksModel.IsMaximized) === true;
+            fullScreen = fullScreen || tasks.data(index, TaskManager.AbstractTasksModel.IsFullScreen) === true;
         }
         root.anyActive = active;
         root.anyMaximized = maximized;

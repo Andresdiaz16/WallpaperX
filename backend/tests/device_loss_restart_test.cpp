@@ -2624,7 +2624,7 @@ void checkPlannedRestart(NameWatcher& names) {
         }
         std::this_thread::sleep_until(started + kRestartAfter + std::chrono::seconds(3));
         // CONTROL: anyScreenSeenLocked() made to return false (backend/daemon/wallpaper_manager.cpp) -> this
-        //       line red: the daemon left at its restart time with the picture held.
+        //       line red: the daemon left at its restart time with the picture held. Re-run 2026-12-13.
         check(!hasEnded(daemon.pid()), "planned restart: a daemon past its restart time keeps running while a screen is seen");
 
         // The next picture is held before the last is given back, as the plugin does, so the monitor is never
@@ -2646,7 +2646,7 @@ void checkPlannedRestart(NameWatcher& names) {
         const Clock::time_point hidden = Clock::now();
         const std::optional<Clock::duration> ended = endedWithin(daemon.pid(), hidden, std::chrono::seconds(15));
         // CONTROL: planRestart's `if (now < due) return due;` made `return due;` (backend/daemon/
-        //       wallpaper_manager.cpp), so it is never due -> this line red after the 15 s bound.
+        //       wallpaper_manager.cpp), so it is never due -> this line red after the 15 s bound. Re-run 2026-12-13.
         check(ended.has_value(), "planned restart: the daemon exits once no screen is seen");
         if (!ended) return;
         std::printf("device_loss_restart_test: planned restart %lld ms after the screen was hidden\n",

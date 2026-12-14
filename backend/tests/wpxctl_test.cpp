@@ -17,6 +17,8 @@
 
 #include <sdbus-c++/sdbus-c++.h>
 
+#include "other_app_setting.h"
+
 #include <nlohmann/json.hpp>
 #include <vulkan/vulkan.h>
 
@@ -971,6 +973,98 @@ void settings(Session& session) {
     check(status["frame_rate"]["monitors"]["0"]["follows_global"] == true, "wpxctl fps off DP-3 drops monitor 0's rate");
 }
 
+// `status`'s line on what a fullscreen application does, without its first words; empty when there is none.
+std::string fullscreenLine(const Run& run) {
+    const std::string start = "While an application is fullscreen: ";
+    const std::size_t at = run.out.find(start);
+    if (at == std::string::npos) return {};
+    const std::size_t from = at + start.size();
+    return run.out.substr(from, run.out.find('\n', from) - from);
+}
+
+void fullscreen(Session& session) {
+    if (session.client() == nullptr) return notVerified("wpxctl's fullscreen choice", "the daemon did not start");
+    const auto action = [&] {
+        const json status = session.status();
+        const auto found = status.find("other_app_fullscreen");
+        return found != status.end() && found->is_object() ? found->value("action", "") : std::string("(none)");
+    };
+    // GOAL: P4.400 -- `fullscreen` takes each of the five short names, has the daemon hold that choice, and
+    //       `status` then shows the same name.
+    // WHY-THIS-SHAPE: the names are written out, not read from shared/other_app_setting.h, so two rows
+    //       exchanged there are seen. The default comes last: first, a command that sent nothing would pass it.
+    // CONTROL: control_batch.sh, 2026-12-13 (T47a), each alone, reverted (bytes restored, green again), in
+    //       backend/wpxctl/main.cpp: runFullscreen() sending "mute" for every choice -> "wpxctl fullscreen run
+    //       has the daemon hold keep_running (it holds mute)" red; runStatus() printing the daemon's name for
+    //       the choice -> "wpxctl status shows pause-all and ..." red.
+    // COVERAGE-ASSERT: five choices graded, as many as the shared table has.
+    const std::vector<std::pair<std::string, std::string>> choices = {
+        {"run", "keep_running"}, {"mute", "mute"}, {"pause-all", "pause_all"}, {"stop", "stop"}, {"pause", "pause_per_monitor"}};
+    for (const auto& [given, name] : choices) {
+        expectExit({"fullscreen", given}, 0);
+        const std::string held = action();
+        check(held == name, std::format("wpxctl fullscreen {} has the daemon hold {} (it holds {})", given, name, held).c_str());
+        const std::string line = fullscreenLine(expectExit({"status"}, 0));
+        check(line == given + ", but nothing tells the daemon when one is",
+              std::format("wpxctl status shows {} and that nobody reports (\"{}\")", given, line).c_str());
+    }
+    check(choices.size() == std::size(wallpaperx::kOtherAppActions), "every choice of the shared table is graded");
+
+    // GOAL: P4.400 -- any other word is refused (exit 2) with the five names, and nothing is sent: the daemon's
+    //       own name for a choice, another letter case, none and two.
+    // CONTROL: control_batch.sh, 2026-12-13 (T47a), each alone, reverted (bytes restored, green again), in
+    //       runFullscreen() (backend/wpxctl/main.cpp): "pause_all" taken -> "a refused choice sends nothing"
+    //       red; the refusal listing the daemon's names -> "... is refused with the five names" red.
+    expectExit({"fullscreen", "mute"}, 0);
+    for (const char* wrong : {"pause_all", "Stop", "off", ""}) {
+        const Run refusal = expectExit({"fullscreen", wrong}, 2);
+        expectText(refusal, false, "run, mute, pause, pause-all or stop", std::format("\"{}\" is refused with the five names", wrong));
+    }
+    expectExit({"fullscreen"}, 2);
+    expectExit({"fullscreen", "stop", "DP-3"}, 2);
+    check(action() == "mute", "a refused choice sends nothing");
+
+    // GOAL: P4.400 -- `status` says on which screen an application is fullscreen, drops "nothing tells the
+    //       daemon" once somebody does, and says when the wallpapers are stopped.
+    // WHY-THIS-SHAPE: the report is made from this test's own connection, as the plugin makes it, for DP-3
+    //       alone, and the two screens' blocks are read apart.
+    // CONTROL: control_batch.sh, 2026-12-13 (T47a), each alone, reverted (bytes restored, green again), in
+    //       runStatus() (backend/wpxctl/main.cpp): the per-screen line printed whatever `fullscreen` says ->
+    //       "... on DP-3 and not on HDMI-A-1" red; "nothing tells the daemon" printed whatever `reported` says
+    //       -> "... no more than the choice ..." red; `stopped` printing nothing -> "... the wallpapers are
+    //       stopped" red.
+    const auto report = [&](bool covered) {
+        session.client()->callMethod("SetOutputFullscreen").onInterface(wallpaperx::kDaemonInterface).withArguments(std::string("DP-3"), covered);
+    };
+    expectExit({"pause", "DP-3", "focused"}, 0);
+    expectExit({"pause", "HDMI-A-1", "focused"}, 0);
+    report(true);
+    const Run covered = expectExit({"status"}, 0);
+    const std::size_t dp3 = covered.out.find("DP-3 (monitor 0)");
+    const std::size_t hdmi = covered.out.find("HDMI-A-1 (monitor 1)");
+    const std::size_t said = covered.out.find("an application is fullscreen here");
+    check(dp3 < hdmi && hdmi != std::string::npos && said > dp3 && said < hdmi &&
+              covered.out.find("an application is fullscreen here", said + 1) == std::string::npos,
+          "wpxctl status says an application is fullscreen on DP-3 and not on HDMI-A-1");
+    check(fullscreenLine(covered) == "mute", ("wpxctl status says no more than the choice once somebody reports (\"" +
+                                              fullscreenLine(covered) + "\")").c_str());
+    expectExit({"fullscreen", "stop"}, 0);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    bool stopped = false;
+    while (!stopped && std::chrono::steady_clock::now() < deadline) {
+        stopped = session.status()["other_app_fullscreen"].value("stopped", false);
+        if (!stopped) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    if (!stopped) {
+        harnessFailure("the daemon never reported the wallpapers stopped, so how status shows it was not graded");
+    } else {
+        const std::string line = fullscreenLine(expectExit({"status"}, 0));
+        check(line == "stop, stopped now", ("wpxctl status says the wallpapers are stopped (\"" + line + "\")").c_str());
+    }
+    report(false);
+    expectExit({"fullscreen", "pause"}, 0);
+}
+
 void refused(Session& session, const fs::path& root) {
     if (session.client() == nullptr) return notVerified("wpxctl's refusals", "the daemon did not start");
     // GOAL: S17.2 -- a daemon refusal exits 1 and prints the daemon's error name and message; an
@@ -1283,6 +1377,7 @@ int main() {
         if (phaseSelected("props")) guardedPhase("props", [&] { props(session, root.path()); });
         if (phaseSelected("scenes")) guardedPhase("scenes", [&] { scenes(session, root.path()); });
         if (phaseSelected("settings")) guardedPhase("settings", [&] { settings(session); });
+        if (phaseSelected("fullscreen")) guardedPhase("fullscreen", [&] { fullscreen(session); });
         if (phaseSelected("refused")) guardedPhase("refused", [&] { refused(session, root.path()); });
         if (phaseSelected("activate")) guardedPhase("activate", [&] { activate(session); });
         session.stop();

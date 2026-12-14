@@ -6,6 +6,8 @@
 #include "daemon/pause_mode.h"
 #include "plasma_activation.h"
 #include "frame_rate_setting.h"
+#include "other_app_setting.h"
+#include "setting_text.h"
 #include "playback_speed.h"
 #include "wallpaper_manifest.h"
 #include "wallpaper_position.h"
@@ -75,6 +77,7 @@ Commands:
   pause <screen> <mode>            when a screen's video pauses
   sound on|off [<screen>]          sound for every screen, or for one
   fps <n>|screen|off [<screen>]    the most pictures a second a moving scene is drawn at
+  fullscreen <choice>              what every screen does while another application is fullscreen
   activate <screen>                make WallpaperX the Plasma wallpaper of a screen
 
 A screen is its connector name (DP-3) or the daemon's monitor number (0).
@@ -93,11 +96,25 @@ std::string pauseHelp() {
     return text;
 }
 
+std::string fullscreenHelp() {
+    std::string text = "Usage: wpxctl fullscreen <choice>\n\n"
+                       "What every screen does while another application is fullscreen on any of them:\n\n";
+    for (const wallpaperx::OtherAppActionNames& row : wallpaperx::kOtherAppActions) {
+        text += std::format("  {:<12}{}\n", row.shortName, row.description);
+    }
+    text += std::format("\nIt is {} until it is set. A screen that pauses for a reason of its own (wpxctl pause) stays "
+                        "paused.\nOnly the Plasma wallpaper plugin tells the daemon what is fullscreen; on another desktop "
+                        "this does nothing.\n",
+                        wallpaperx::namesOf(wallpaperx::kDefaultOtherAppFullscreen).shortName);
+    return text;
+}
+
 const std::map<std::string_view, std::string> kCommandHelp = {
     {"status", R"(Usage: wpxctl status [--json]
 
 Prints, for every screen the daemon knows: its connector, the wallpaper and its properties, whether
-the screen is shown, its pause mode, sound and frame-rate settings, and the last error. For a Wallpaper
+the screen is shown, its pause mode, sound and frame-rate settings, whether an application is
+fullscreen there, and the last error. For a Wallpaper
 Engine scene, whether it moves, what of it is not drawn yet, and why the screen's own settings are not
 the ones drawn when they are not. --json prints the daemon's own status document instead, for scripts.
 )"},
@@ -144,6 +161,7 @@ and the rates above {} are heavier on the PC. The rate for every screen is {} un
 drawn faster than its screen refreshes, where the daemon knows that rate. "off" drops a screen's own
 setting so it follows the one for every screen.
 )", wallpaperx::frameRateChoices(), wallpaperx::kHighestNormalFrameRate, wallpaperx::kDefaultFrameRate)},
+    {"fullscreen", fullscreenHelp()},
     {"activate", R"(Usage: wpxctl activate <screen>
 
 Makes WallpaperX the Plasma wallpaper of a screen, on every activity, through Plasma's desktop shell.
@@ -444,6 +462,7 @@ int runStatus(std::span<char*> args) {
         }
         if (const json& pause = objectAt(objectAt(status, "pause"), key); !pause.empty()) {
             std::printf("  pause: %s\n", pauseText(pause).c_str());
+            if (pause.value("fullscreen", false)) std::printf("  an application is fullscreen here\n");
         }
         if (const json& own = objectAt(objectAt(sound, "monitors"), key); !own.empty()) {
             std::printf("  sound: %s%s\n", onOff(own.contains("enabled") ? own["enabled"] : json(), "on").c_str(),
@@ -463,6 +482,17 @@ int runStatus(std::span<char*> args) {
     std::printf("Every screen: sound %s, frame rate %s (videos at their own)\n",
                 onOff(sound.contains("enabled") ? sound["enabled"] : json(), "on").c_str(),
                 reportedFrameRateText(rate).value_or("not known").c_str());
+    // Nothing from a daemon older than the setting.
+    if (const json& fullscreen = objectAt(status, "other_app_fullscreen"); !fullscreen.empty()) {
+        const json& action = fullscreen.contains("action") ? fullscreen["action"] : json();
+        const std::optional<wallpaperx::OtherAppAction> known =
+            action.is_string() ? wallpaperx::otherAppActionFrom(action.get<std::string>()) : std::nullopt;
+        std::printf("While an application is fullscreen: %s%s\n",
+                    known ? wallpaperx::namesOf(*known).shortName : "not known to this wpxctl",
+                    fullscreen.value("stopped", false)     ? ", stopped now"
+                    : !fullscreen.value("reported", false) ? ", but nothing tells the daemon when one is"
+                                                           : "");
+    }
     const json& gpu = objectAt(status, "gpu");
     if (gpu.value("initialized", false)) {
         std::printf("GPU: %s (%s)\n", gpu.value("name", std::string()).c_str(),
@@ -619,12 +649,7 @@ std::optional<Library> libraryOfAsset(const std::string& asset) {
 }
 
 std::string listed(const std::vector<double>& numbers) {
-    std::string text;
-    for (std::size_t i = 0; i < numbers.size(); ++i) {
-        if (i > 0) text += i + 1 < numbers.size() ? ", " : " or ";
-        text += std::format("{}", numbers[i]);
-    }
-    return text;
+    return wallpaperx::choicesText(numbers, [](double number) { return std::format("{}", number); });
 }
 
 bool soundOrSpeed(std::string_view key) {
@@ -903,6 +928,9 @@ int runSet(std::span<char*> args) {
     sdbus::MethodReply reply =
         daemon.call("SetWallpaperWithProperties", type, asset, static_cast<int32_t>(monitor), toWire(values));
     std::printf("Set %s on %s.\n", asset.c_str(), screenText.c_str());
+    if (objectAt(status, "other_app_fullscreen").value("stopped", false)) {
+        fail(watch ? kTimedOut : kDone, "It is drawn once no application is fullscreen: the wallpapers are stopped until then.\n");
+    }
     if (!watch) return kDone;
     std::fflush(stdout);
     const std::optional<uint64_t> accepted = acceptedGeneration(reply);
@@ -1082,6 +1110,22 @@ int runFps(std::span<char*> args) {
     return kDone;
 }
 
+int runFullscreen(std::span<char*> args) {
+    const Arguments parsed = parseArguments("fullscreen", args, {}, {});
+    expectPositional("fullscreen", parsed, 1, 1);
+    const std::string& given = parsed.positional[0];
+    const auto action = wallpaperx::otherAppActionFrom(given, &wallpaperx::OtherAppActionNames::shortName);
+    if (!action) {
+        fail(kUsage, "\"" + given + "\" is not a choice: " +
+                         wallpaperx::otherAppActionsText(&wallpaperx::OtherAppActionNames::shortName) + ".");
+    }
+    const wallpaperx::OtherAppActionNames& names = wallpaperx::namesOf(*action);
+    Daemon daemon;
+    daemon.call("SetOtherAppFullscreen", std::string(names.name));
+    std::printf("While an application is fullscreen: %s.\n", names.description);
+    return kDone;
+}
+
 // ---- activate --------------------------------------------------------------------------------------
 
 std::string firstLine(const std::string& text) { return text.substr(0, text.find('\n')); }
@@ -1141,6 +1185,7 @@ int main(int argc, char** argv) {
     const std::map<std::string_view, std::function<int(std::span<char*>)>> commands = {
         {"status", runStatus}, {"monitors", runMonitors}, {"set", runSet},       {"props", runProps},
         {"pause", runPause},   {"sound", runSound},       {"fps", runFps},       {"activate", runActivate},
+        {"fullscreen", runFullscreen},
     };
     try {
         if (all.size() < 2) fail(kUsage, std::string(kOverview));

@@ -139,10 +139,10 @@ TestCase {
             { tag: "no window", rows: [], focused: false, maximized: false },
             { tag: "a focused window", rows: [{ active: true }], focused: true, maximized: false },
             { tag: "a maximized window, not focused", rows: [{ maximized: true }], focused: false, maximized: true },
-            { tag: "a fullscreen window counts as maximized", rows: [{ fullScreen: true }], focused: false,
-              maximized: true },
+            { tag: "a fullscreen window is not a maximized one", rows: [{ fullScreen: true }], focused: false,
+              maximized: false },
             { tag: "focused and maximized", rows: [{ active: true, maximized: true }], focused: true, maximized: true },
-            { tag: "any row decides", rows: [{}, { active: true }, { fullScreen: true }], focused: true,
+            { tag: "any row decides", rows: [{}, { active: true }, { maximized: true }], focused: true,
               maximized: true },
             { tag: "a window not placed yet counts nowhere",
               rows: [{ active: true, maximized: true, fullScreen: true, geometry: Qt.rect(0, 0, 0, 0) }],
@@ -150,15 +150,18 @@ TestCase {
         ];
     }
 
-    // GOAL: focused is "some counted row is active"; maximized is "some counted row is maximized or
-    //       fullscreen"; and a row the model cannot place yet -- empty geometry, which Plasma's model
+    // GOAL: focused is "some counted row is active"; maximized is "some counted row is maximized",
+    //       which a fullscreen one is not; and a row the model cannot place yet -- empty geometry, which Plasma's model
     //       lets through on every screen for a new window's first milliseconds -- counts for neither.
     // WHY-THIS-SHAPE: each row through the file's own recount, read on the renderer it writes to;
     //       data-driven so a row that should count and one that must not are graded by the same code.
-    // CONTROL: in ScreenWindows.qml, the `IsFullScreen` term dropped from the maximized expression
-    //       -> rows "a fullscreen window counts as maximized" and "any row decides" red; the
-    //       `placed` test deleted from recount() -> "a window not placed yet counts nowhere" red;
-    //       IsActive and IsMaximized swapped in recount() -> four rows red.
+    // CONTROL: control_batch.sh, 2026-12-13 (T47a), each alone, reverted (bytes restored, green again), in
+    //       recount() of backend/kde/kpackage/contents/ui/ScreenWindows.qml: `|| tasks.data(index,
+    //       TaskManager.AbstractTasksModel.IsFullScreen) === true` added to the maximized expression -> rows "a
+    //       fullscreen window is not a maximized one" and, of test_each_counted_role_recounts, "IsFullScreen"
+    //       red; the `placed` test deleted -> "a window not placed yet counts nowhere" red; IsActive and
+    //       IsMaximized swapped -> rows "a focused window" and "a maximized window, not focused" red, with
+    //       three rows of test_each_counted_role_recounts.
     function test_the_rows_decide_both_facts(row) {
         const p = loaded();
         p.tasks.resetWindows(row.rows);
@@ -232,7 +235,7 @@ TestCase {
             { tag: "IsMaximized", role: TaskManager.AbstractTasksModel.IsMaximized,
               from: {}, to: { maximized: true }, focused: false, maximized: true },
             { tag: "IsFullScreen", role: TaskManager.AbstractTasksModel.IsFullScreen,
-              from: {}, to: { fullScreen: true }, focused: false, maximized: true },
+              from: {}, to: { fullScreen: true }, focused: false, maximized: false, covered: true },
         ];
     }
 
@@ -242,6 +245,7 @@ TestCase {
         compareFacts(p.renderer, false, false, row.tag + ": before the change");
         p.tasks.changeWindowRoles(0, row.to, [Qt.DisplayRole, row.role]);
         compareFacts(p.renderer, row.focused, row.maximized, row.tag + ": a change announced under it");
+        compare(p.renderer.desktopCovered, row.covered === true, row.tag + ": covered");
     }
 
     // GOAL: a watcher states its answer as it starts, even when the answer is "no window", so a

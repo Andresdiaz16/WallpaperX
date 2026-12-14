@@ -221,6 +221,10 @@ public:
     QJsonValue frameRate = kDefaultFrameRate;
     QMap<int, QJsonValue> screenFrameRate;
     QMap<QString, double> refreshRates;
+    // GetStatus's `other_app_fullscreen`: the choice by name, null for one a newer daemon wrote. With
+    // reportsOtherApp false there is no such key, as a daemon older than the setting answers.
+    bool reportsOtherApp = true;
+    QJsonValue otherApp = QStringLiteral("pause_per_monitor");
     // Monitor id -> the processor_decoding state GetStatus reports for its video ("parts" with a reason, any
     // other state with none). The file it names is the monitor's `screens` entry's.
     QMap<int, QString> processorDecoding;
@@ -321,6 +325,11 @@ public:
             root.insert(QStringLiteral("frame_rate"), QJsonObject{{QStringLiteral("rate"), frameRate},
                                                                   {QStringLiteral("monitors"), monitors}});
         }
+        if (reportsOtherApp) {
+            root.insert(QStringLiteral("other_app_fullscreen"), QJsonObject{{QStringLiteral("action"), otherApp},
+                                                                            {QStringLiteral("reported"), true},
+                                                                            {QStringLiteral("stopped"), false}});
+        }
         return QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact));
     }
 
@@ -329,7 +338,7 @@ protected:
         // The settings whose change the daemon announces with ConfigChanged, and a wallpaper set, which it
         // announces always.
         const auto settings = [this] {
-            return std::tuple(pause, sound, screenSound, frameRate, screenFrameRate);
+            return std::tuple(pause, sound, screenSound, frameRate, screenFrameRate, otherApp);
         };
         const auto before = settings();
         Refusal refusal = take(call);
@@ -372,6 +381,8 @@ protected:
             } else {
                 screenSound.insert(id, false);
             }
+        } else if (call.member == u"SetOtherAppFullscreen") {
+            otherApp = call.args.value(0).toString();
         } else if (call.member == u"SetFrameRate") {
             frameRate = reportedRate(call.args.value(0).toInt());
         } else if (call.member == u"SetMonitorFrameRate") {

@@ -4,7 +4,9 @@
 // focus, maximized), sent from the item's windowFocused, desktopFocused and windowMaximized properties
 // (which ScreenWindows.qml sets), falling back to SetOutputFocus(name, focused, maximized) for a daemon
 // that does not know the newer method, and when it is sent again. Also the two reports chunk 3d made immediate:
-// setting `output` sends visibility and focus at once rather than after the size report's settle.
+// setting `output` sends visibility and focus at once rather than after the size report's settle. And the report
+// of a fullscreen window, SetOutputFullscreen(name, yes), with the hiding that stands in for it beside a daemon
+// from before it; every phase but the fullscreen-* ones runs against such an older daemon.
 //
 // A stub on this run's private bus stands in for the daemon (tests/report_stub.h) and records every
 // report with its arrival time. The item is the plugin's own registered type in a QQuickWindow on
@@ -27,7 +29,9 @@
 #include <QDBusVirtualObject>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QFileInfo>
 #include <QGuiApplication>
+#include <QProcess>
 #include <QQmlComponent>
 #include <QQmlEngine>
 #include <QQmlError>
@@ -64,6 +68,7 @@ const QString kVisible = QStringLiteral("SetOutputVisible");
 const QString kFocus = QStringLiteral("SetOutputFocusState");
 // The same report as a daemon older than SetOutputFocusState takes it.
 const QString kLegacyFocus = QStringLiteral("SetOutputFocus");
+const QString kFullscreen = QStringLiteral("SetOutputFullscreen");
 const QString kUnknownMethod = QStringLiteral("org.freedesktop.DBus.Error.UnknownMethod");
 const QString kUnknownOutput = QStringLiteral("io.wallpaperx.Daemon.Error.UnknownOutput");
 const QString kRenderFailed = QStringLiteral("io.wallpaperx.Daemon.Error.RenderFailed");
@@ -336,9 +341,69 @@ int noBusRun(int argc, char** argv) {
 
 }  // namespace
 
+// GOAL: P4.397 -- the lock screen's process never reports a fullscreen window: it draws above every window.
+// WHY-THIS-SHAPE: the item decides by its program's name, so this binary runs again as a copy under that name;
+//       a symbolic link would still read as the test's own. It must be seen to report at all, or the silence
+//       would be an item that sends nothing.
+// CONTROL: control_batch.sh, 2026-12-13 (T47a), each alone, reverted (bytes restored, green again), entry
+//       item_window_report_locker, in FullscreenReports::report() (backend/kde/wallpaperx_item.cpp):
+//       `!inScreenLocker() &&` dropped -> "and never says that one is" red; returning at once in the lock
+//       screen's process -> "the lock screen's item reports whether ..." red.
+int lockerRun(int argc, char** argv) {
+    if (const std::optional<int> refused = wallpaperx::testing::refuseOffPrivateTestBus()) return *refused;
+    const QString kName = QStringLiteral("kscreenlocker_greet");
+    if (!phaseSelected("locker")) return wallpaperx::testing::reportNotVerifiedOrPassed();
+    QGuiApplication app(argc, argv);
+    if (QFileInfo(QCoreApplication::applicationFilePath()).fileName() != kName) {
+        QTemporaryDir dir;
+        const QString copy = dir.path() + QLatin1Char('/') + kName;
+        QProcess child;
+        child.setProcessChannelMode(QProcess::ForwardedChannels);
+        if (dir.isValid() && QFile::copy(QCoreApplication::applicationFilePath(), copy)) child.start(copy, {QStringLiteral("locker")});
+        if (!child.waitForStarted(5000)) {
+            wallpaperx::testing::harnessFailure("this test could not be run under the lock screen's name");
+        } else if (!child.waitForFinished(60000)) {
+            child.kill();
+            child.waitForFinished(5000);
+            wallpaperx::testing::harnessFailure("the run under the lock screen's name did not end in 60 s");
+        } else if (child.exitStatus() != QProcess::NormalExit || child.exitCode() != 0) {
+            return child.exitStatus() == QProcess::NormalExit ? child.exitCode() : 1;
+        }
+        if (wallpaperx::testing::reportHarnessFaults("in this test file, not in the plugin")) return 1;
+        return wallpaperx::testing::reportNotVerifiedOrPassed();
+    }
+    QDBusConnection bus = wallpaperx::testing::stubConnection();
+    ReportStub stub;
+    stub.knowsFullscreen = true;
+    if (!wallpaperx::testing::claimDaemonName(bus, stub)) {
+        notVerified("the locker phase", "no session bus this run could own io.wallpaperx.Daemon on");
+        return wallpaperx::testing::reportNotVerifiedOrPassed();
+    }
+    QQmlEngine engine;
+    engine.addImportPath(QString::fromUtf8(WALLPAPERX_QML_MODULE_PATH));
+    QQuickWindow window;
+    window.setGeometry(0, 0, 400, 300);
+    window.show();
+    Harness harness(engine, window, stub);
+    const QString out = QStringLiteral("DP-LOCKER");
+    Scene scene = harness.settled(out);
+    if (ready(scene, "the locker phase")) {
+        scene.renderer->setProperty("desktopCovered", true);
+        pumpFor(kTurnMs * 2);
+        const std::vector<ReportStub::Call> calls = stub.calls(kFullscreen, out);
+        const bool yes = std::any_of(calls.begin(), calls.end(), [](const ReportStub::Call& call) { return call.args.value(1).toBool(); });
+        check(!calls.empty(), "the lock screen's item reports whether a fullscreen window is there");
+        check(!yes, "and never says that one is");
+        std::fprintf(stderr, "  %s: %s\n", qPrintable(out), ReportStub::describe(calls).c_str());
+    }
+    if (wallpaperx::testing::reportCheckFailures()) return 1;
+    return wallpaperx::testing::reportNotVerifiedOrPassed();
+}
+
 int main(int argc, char** argv) {
     wallpaperx::testing::g_testName = "item_window_report_test";
     if (argc > 1 && std::strcmp(argv[1], "no-bus") == 0) return noBusRun(argc, argv);
+    if (argc > 1 && std::strcmp(argv[1], "locker") == 0) return lockerRun(argc, argv);
     // X.34: nothing owned or sent off the private bus.
     if (const std::optional<int> refused = wallpaperx::testing::refuseOffPrivateTestBus()) return *refused;
     // Two screens, for the shell-focus phase; every other phase stays on the first.
@@ -1624,7 +1689,7 @@ int main(int argc, char** argv) {
             // CONTROL: two guards hold this, so each alone stays green (T6b); both broken together, via
             //       control_batch.sh 2026-10-29, --phase lock, reverted, in backend/kde/wallpaperx_item.cpp:
             //       hiddenByStateChanged's `if (!m_onScreen) return;` deleted and reportVisible's `m_onScreen &&`
-            //       dropped -> this line red.
+            //       dropped -> this line red. Re-run 2026-12-13 (T47a), still red.
             pumpFor(kTurnMs);
             check(stub.calls(kVisible, off, start).empty(), "an item off the screen sends no visibility report on a lock change");
 
@@ -1807,15 +1872,15 @@ int main(int argc, char** argv) {
             away.renderer->setVisible(false);
             pumpFor(kTurnMs);
             const std::size_t start = stub.mark();
-            // GOAL: S15.977 -- desktopCovered set true hides the screen with nothing being drawn, and false
-            //       shows it again.
+            // GOAL: S15.977, P4.398 -- beside a daemon that does not know SetOutputFullscreen, desktopCovered set
+            //       true hides the screen with nothing being drawn, and false shows it again.
             // WHY-THIS-SHAPE: waited for only within kPaintWatchFloorMs: an item that ignored the cover
             //       has its paint watch armed, and with no pass on this offscreen window the watch itself
             //       reports the screen dark about 1.25 s later -- a wait of seconds passed with the cover ignored.
-            // CONTROL: via control_batch.sh 2026-10-28, --phase cover, each alone, reverted, in
-            //       backend/kde/wallpaperx_item.cpp: the covered line deleted from hiddenByState -> "a covered
-            //       screen is reported hidden" and "and uncovering it shows it again" red; setDesktopCovered's
-            //       changeHiddenInput made a bare assignment -> the same two lines red.
+            // CONTROL: control_batch.sh, 2026-12-13 (T47a), each alone, reverted (bytes restored, green again),
+            //       --phase cover, in backend/kde/wallpaperx_item.cpp: the covered line deleted from
+            //       hiddenByState, and setDesktopCovered's changeHiddenInput made a bare assignment -> "a
+            //       covered screen is reported hidden" red each.
             scene.renderer->setProperty("desktopCovered", true);
             away.renderer->setProperty("desktopCovered", true);
             check(pumpUntil([&] { return holdsHidden(stub, out, start); }, kPaintWatchFloorMs), "a covered screen is reported hidden");
@@ -1825,14 +1890,14 @@ int main(int argc, char** argv) {
             check(pumpUntil([&] { return holdsVisible(stub, out, mark); }, kArrivalLimitMs), "and uncovering it shows it again");
             // GOAL: S15.979 -- an item off the screen sends no visibility report when its cover changes.
             // CONTROL: as the lock phase's twin (both guards broken together, --phase cover, 2026-10-29,
-            //       reverted) -> this line red.
+            //       reverted; re-run 2026-12-13, T47a) -> this line red.
             pumpFor(kTurnMs);
             check(stub.calls(kVisible, off, start).empty(), "an item off the screen sends no visibility report on a cover change");
             std::fprintf(stderr, "  %s: %s\n", qPrintable(out), ReportStub::describe(stub.callsFor(out, start)).c_str());
         }
     }
 
-    // The pause mode "play" is the user's "Never": a fullscreen window does not hide such a screen.
+    // Beside an older daemon, the pause mode "play" is the user's "Never": a fullscreen window does not hide such a screen.
     if (phaseSelected("never")) {
         const QString out = QStringLiteral("DP-NEVER");
         Scene scene = harness.settled(out);
@@ -1863,8 +1928,9 @@ int main(int argc, char** argv) {
             // WHY-THIS-SHAPE: one loop over the four modes with a count, so a mode list cut short fails;
             //       each read is bounded by kPaintWatchFloorMs from the watch's last arming (see coverHides),
             //       and a mode whose window was used up by a slow visible report is reported not verified.
-            // CONTROL: via control_batch.sh 2026-10-28, --phase never, reverted: hiddenByState's covered line
-            //       (backend/kde/wallpaperx_item.cpp) given `!m_pauseMode.isEmpty() &&` -> the mode "" line red.
+            // CONTROL: control_batch.sh, 2026-12-13 (T47a), each alone, reverted (bytes restored, green again),
+            //       --phase never: hiddenByState's covered line (backend/kde/wallpaperx_item.cpp) given
+            //       `!m_pauseMode.isEmpty() &&` -> the mode "" line red.
             // COVERAGE-ASSERT: modesGraded must be 4 (each graded, or reported not verified).
             int modesGraded = 0;
             for (const QString& mode : {QStringLiteral("always_paused"), QStringLiteral("paused_while_focused"),
@@ -1884,9 +1950,9 @@ int main(int argc, char** argv) {
             // WHY-THIS-SHAPE: the uncover just before re-armed the watch with the screen visible, so no
             //       hidden report inside kPaintWatchFloorMs can be the watch's; a longer quiet span would
             //       catch the watch's own dark report on this offscreen window.
-            // CONTROL: via control_batch.sh 2026-10-28, --phase never, reverted: hiddenByState's covered line
-            //       (backend/kde/wallpaperx_item.cpp) made `if (m_covered) return true;` -> this line red, with the
-            //       two mode-change lines below.
+            // CONTROL: control_batch.sh, 2026-12-13 (T47a), each alone, reverted (bytes restored, green again),
+            //       --phase never: hiddenByState's covered line (backend/kde/wallpaperx_item.cpp) made `if
+            //       (m_covered && daemonLacksFullscreen()) return true;` -> this line red.
             item->setProperty("pauseMode", QStringLiteral("play"));
             std::size_t mark = stub.mark();
             item->setProperty("desktopCovered", true);
@@ -1904,8 +1970,9 @@ int main(int argc, char** argv) {
             // WHY-THIS-SHAPE: the hide is waited for only until kPaintWatchFloorMs after a fresh arming (the
             //       uncover below), timed from before that uncover: read after the quiet wait above, the
             //       watch's own dark report answered for a mode change the item ignored.
-            // CONTROL: via control_batch.sh 2026-10-28, --phase never, reverted: setPauseMode's
-            //       changeHiddenInput (backend/kde/wallpaperx_item.cpp) made a bare assignment -> both lines red. The
+            // CONTROL: control_batch.sh, 2026-12-13 (T47a), each alone, reverted (bytes restored, green again),
+            //       --phase never: setPauseMode's changeHiddenInput (backend/kde/wallpaperx_item.cpp) made a
+            //       bare assignment -> "a covered screen leaving "play" ..." red. The
             //       window must end before the watch's first tick (kPaintDeadlineMs, 1 s), which re-reads hiddenByState
             //       and so would report the hide the item ignored. A window under kTurnMs is reported not verified.
             // Set up by cover changes made while uncovered or under a hiding mode, never by a mode change while
@@ -1943,9 +2010,9 @@ int main(int argc, char** argv) {
             // WHY-THIS-SHAPE: graded once the watch has reported the screen dark on its own: re-arming then
             //       marks the screen painting and reports it visible, so a re-arm is visible on the wire. On
             //       a visible screen a re-arm sends nothing, and the check could not fail.
-            // CONTROL: via control_batch.sh 2026-10-28, --phase never, reverted: changeHiddenInput
-            //       (backend/kde/wallpaperx_item.cpp) made to call hiddenByStateChanged() unconditionally -> this
-            //       line red.
+            // CONTROL: control_batch.sh, 2026-12-13 (T47a), each alone, reverted (bytes restored, green again),
+            //       --phase never: changeHiddenInput (backend/kde/wallpaperx_item.cpp) made to call
+            //       hiddenByStateChanged() unconditionally -> this line red.
             const bool dark = pumpUntil([&] { return holdsHidden(stub, out, mark); }, kArrivalLimitMs);
             // GOAL: every floor-bounded hide in this file assumes the paint watch's own dark report comes later
             //       than kPaintWatchFloorMs after its arming; false if the item's deadline drops under the floor.
@@ -1971,9 +2038,9 @@ int main(int argc, char** argv) {
             }
 
             // GOAL: S15.1033 -- the lock screen still hides a "play" screen, covered or not.
-            // CONTROL: via control_batch.sh 2026-10-28, --phase never, reverted: hiddenByState
-            //       (backend/kde/wallpaperx_item.cpp) given `if (m_pauseMode == "play") return false;` before the
-            //       cover and lock terms -> both lock lines red.
+            // CONTROL: control_batch.sh, 2026-12-13 (T47a), each alone, reverted (bytes restored, green again),
+            //       --phase never: hiddenByState (backend/kde/wallpaperx_item.cpp) given `if (m_pauseMode ==
+            //       "play") return false;` before the cover and lock terms -> the covered line red.
             if (!lockerOwned) {
                 notVerified("the never phase's lock steps",
                             "the stand-in locker could not take org.freedesktop.ScreenSaver, or could not take it back after the lock phase");
@@ -2007,6 +2074,378 @@ int main(int argc, char** argv) {
             }
             std::fprintf(stderr, "  %s: %s\n", qPrintable(out), ReportStub::describe(stub.callsFor(out)).c_str());
         }
+    }
+
+    // SetOutputFullscreen, against a daemon that has it. The plugin keeps what it learned of the daemon until
+    // the name changes owner, so each of these phases begins with a restart, and the last puts the older one
+    // back for the phases that follow.
+    const auto becomeDaemon = [&](bool knowsFullscreen) {
+        stub.knowsFullscreen = knowsFullscreen;
+        stub.declinedFullscreen.clear();
+        const bool back = wallpaperx::testing::restartDaemonName(bus);
+        pumpFor(kTurnMs);
+        return back;
+    };
+    const auto fullscreenCalls = [&](const QString& out, std::size_t since) { return stub.calls(kFullscreen, out, since); };
+    // The values sent for `out` since `since`, as "TFT".
+    const auto sentSince = [&](const QString& out, std::size_t since) {
+        std::string values;
+        for (const ReportStub::Call& call : fullscreenCalls(out, since)) values += call.args.value(1).toBool() ? 'T' : 'F';
+        return values;
+    };
+    // Waits until the last value accepted for `out` since `since` is `want`.
+    const auto settlesFullscreen = [&](const QString& out, std::size_t since, bool want, int limitMs) {
+        return pumpUntil(
+            [&] {
+                const std::optional<ReportStub::Call> held = heldSince(stub, kFullscreen, out, since);
+                return held && held->args.value(1).toBool() == want;
+            },
+            limitMs);
+    };
+    const auto checkSent = [&](bool ok, const char* what, const QString& out, std::size_t since) {
+        check(ok, what);
+        if (!ok) std::fprintf(stderr, "  %s saw %s\n", qPrintable(out), ReportStub::describe(fullscreenCalls(out, since)).c_str());
+    };
+
+    if (phaseSelected("fullscreen-report")) {
+        const QString out = QStringLiteral("DP-FULL");
+        const bool up = becomeDaemon(true);
+        Scene scene = harness.settled(out);
+        if (!up) {
+            notVerified("the fullscreen-report phase", "the stub could not give up and retake the bus name");
+        } else if (ready(scene, "the fullscreen-report phase")) {
+            QQuickItem* item = scene.renderer;
+            // GOAL: P4.397 -- a fullscreen window over the screen is reported as SetOutputFullscreen(name, true),
+            //       once, and its end as (name, false), once; it changes neither the maximized report nor, with
+            //       a daemon that takes this one, the screen's visibility; and a maximized window sends none.
+            // WHY-THIS-SHAPE: each change is set twice and a whole turn is given before counting, so a repeat is
+            //       seen; the visibility is read within kPaintWatchFloorMs of the scene's last arming, before the
+            //       paint watch can report the dark offscreen window by itself.
+            // CONTROL: control_batch.sh, 2026-12-13 (T47a), each alone, reverted (bytes restored, green again),
+            //       --phase fullscreen-report, in backend/kde/wallpaperx_item.cpp: reportFullscreen() deleted
+            //       from setDesktopCovered, and called twice there -> "a fullscreen window is reported once
+            //       ..." each; `setWindowMaximized(covered);` added there -> "... changes nothing in the window
+            //       report"; hiddenByState's `daemonLacksFullscreen() &&` dropped -> "... does not hide the
+            //       screen from a daemon told of it"; `setDesktopCovered(maximized);` added to
+            //       setWindowMaximized -> "a maximized window is reported as maximized and as no fullscreen
+            //       one".
+            std::size_t mark = stub.mark();
+            item->setProperty("windowMaximized", true);
+            pumpFor(kTurnMs);
+            checkSent(sentSince(out, mark).empty() && !stub.calls(kFocus, out, mark).empty(),
+                      "a maximized window is reported as maximized and as no fullscreen one", out, mark);
+            // Back, so that one reported with the cover would be a change.
+            item->setProperty("windowMaximized", false);
+            pumpFor(kTurnMs);
+            mark = stub.mark();
+            item->setProperty("desktopCovered", true);
+            item->setProperty("desktopCovered", true);
+            pumpFor(kTurnMs);
+            const std::vector<ReportStub::Call> first = fullscreenCalls(out, mark);
+            checkSent(first.size() == 1 && first[0].args.size() == 2 && first[0].args[0].typeId() == QMetaType::QString &&
+                          first[0].args[1].typeId() == QMetaType::Bool && first[0].args[1].toBool(),
+                      "a fullscreen window is reported once, as SetOutputFullscreen(name, true)", out, mark);
+            check(stub.calls(kFocus, out, mark).empty(), "a fullscreen window changes nothing in the window report");
+            check(stub.calls(kVisible, out, mark).empty(), "a fullscreen window does not hide the screen from a daemon told of it");
+            mark = stub.mark();
+            item->setProperty("desktopCovered", false);
+            item->setProperty("desktopCovered", false);
+            pumpFor(kTurnMs);
+            checkSent(sentSince(out, mark) == "F", "and its end once, as SetOutputFullscreen(name, false)", out, mark);
+
+            // GOAL: P4.397 -- a daemon that takes the name over is told of a fullscreen window that has not
+            //       changed, before its size report is even sent: one started during a game must hear it at once.
+            // WHY-THIS-SHAPE: the size report's success would send it as well, so the order against the first
+            //       SetOutputSize is what grades the report at the arrival.
+            // CONTROL: control_batch.sh, 2026-12-13 (T47a), each alone, reverted (bytes restored, green again),
+            //       --phase fullscreen-report: reportFullscreen() deleted from the DaemonWatch::replaced
+            //       handler in WallpaperXItem::connectToDaemon (backend/kde/wallpaperx_item.cpp) -> this line
+            //       red: the size report's success still sent it, too late.
+            item->setProperty("desktopCovered", true);
+            const bool told = settlesFullscreen(out, mark, true, kArrivalLimitMs);
+            mark = stub.mark();
+            const bool restarted = wallpaperx::testing::restartDaemonName(bus);
+            const bool sized = pumpUntil([&] { return !stub.calls(kSize, out, mark).empty(); }, kArrivalLimitMs);
+            const std::vector<ReportStub::Call> again = fullscreenCalls(out, mark);
+            if (!told || !restarted || !sized) {
+                notVerified("the fullscreen-report phase's new-daemon step", "the window was not reported first, the name could not be "
+                                                                             "retaken, or no size report followed");
+            } else {
+                checkSent(!again.empty() && again[0].args.value(1).toBool() && again[0].atMs <= stub.calls(kSize, out, mark)[0].atMs &&
+                              sentSince(out, mark).find('F') == std::string::npos,
+                          "a new daemon is told of the fullscreen window before the screen's size", out, mark);
+            }
+            pumpFor(kTurnMs);
+
+            // GOAL: P4.397 -- the report is withdrawn when the item leaves the screen, given again when it comes
+            //       back, moved to the new name when the screen is renamed, and withdrawn when the item goes.
+            // WHY-THIS-SHAPE: the window stays over the screen throughout, so only the item's own leaving can
+            //       send the false; each step starts from an accepted true. The item alone is deleted: deleting
+            //       the scene takes it off the screen first, which the first step already grades.
+            // CONTROL: control_batch.sh, 2026-12-13 (T47a), each alone, reverted (bytes restored, green again),
+            //       --phase fullscreen-report, in backend/kde/wallpaperx_item.cpp, reportFullscreen() deleted
+            //       from: updateOnScreen's off-screen branch -> the first line red; its on-screen branch ->
+            //       "and coming back ..."; setOutput for `left` -> "... withdrawn under the old name";
+            //       setOutput for the new name and reportSize's success branch together, since each alone
+            //       leaves the other -> "and given under the new one"; the destructor -> "an item destroyed
+            //       ...".
+            mark = stub.mark();
+            item->setVisible(false);
+            checkSent(settlesFullscreen(out, mark, false, kArrivalLimitMs), "an item leaving the screen withdraws its report", out, mark);
+            mark = stub.mark();
+            item->setVisible(true);
+            checkSent(settlesFullscreen(out, mark, true, kArrivalLimitMs), "and coming back gives it again", out, mark);
+            const QString renamed = QStringLiteral("DP-FULL-NEW");
+            mark = stub.mark();
+            item->setProperty("output", renamed);
+            const bool leftOld = settlesFullscreen(out, mark, false, kArrivalLimitMs);
+            checkSent(leftOld, "a renamed screen's report is withdrawn under the old name", out, mark);
+            checkSent(settlesFullscreen(renamed, mark, true, kArrivalLimitMs), "and given under the new one", renamed, mark);
+            pumpFor(kTurnMs);
+            mark = stub.mark();
+            delete scene.renderer;
+            checkSent(settlesFullscreen(renamed, mark, false, kArrivalLimitMs), "an item destroyed withdraws its report", renamed, mark);
+        }
+    }
+
+    if (phaseSelected("fullscreen-two-items")) {
+        // GOAL: P4.397 -- while another item on the same screen says a fullscreen window is there, one that
+        //       leaves the screen, is renamed or is destroyed withdraws nothing: no false is ever sent. Once
+        //       the other's window ends too, one is.
+        // WHY-THIS-SHAPE: the one that goes is the older item, so an answer taken from the first on the list is
+        //       seen; a false inside the burst is enough to fail, not only a false at its end, since the daemon
+        //       acts on each. The second item's end follows in each round, so the silence is of an item that
+        //       does report.
+        // CONTROL: control_batch.sh, 2026-12-13 (T47a), each alone, reverted (bytes restored, green again),
+        //       --phase fullscreen-two-items, in backend/kde/wallpaperx_item.cpp: FullscreenReports::report()
+        //       asking only the first item of g_items -> the lines for leaving the screen and for being renamed
+        //       red; the destructor's report sent as a plain false -> the line for being destroyed.
+        // COVERAGE-ASSERT: three ways of going, each graded or the phase reported not verified.
+        const bool up = becomeDaemon(true);
+        int ways = 0;
+        for (const char* way : {"leaving the screen", "being renamed", "being destroyed"}) {
+            const QString out = QStringLiteral("DP-TWO-%1").arg(ways);
+            Scene first = harness.settled(out);
+            Scene second = harness.make(out + QStringLiteral("-b"));
+            if (!up || !ready(first, "the fullscreen-two-items phase") || !ready(second, "the fullscreen-two-items phase")) break;
+            second.renderer->setProperty("output", out);
+            first.renderer->setProperty("desktopCovered", true);
+            second.renderer->setProperty("desktopCovered", true);
+            const bool covered = settlesFullscreen(out, 0, true, kArrivalLimitMs);
+            pumpFor(kTurnMs * 2);
+            std::size_t mark = stub.mark();
+            if (ways == 0) first.renderer->setVisible(false);
+            else if (ways == 1) first.renderer->setProperty("output", out + QStringLiteral("-elsewhere"));
+            else delete first.renderer;
+            pumpFor(kTurnMs * 2);
+            const std::string kept = sentSince(out, mark);
+            mark = stub.mark();
+            second.renderer->setProperty("desktopCovered", false);
+            const bool ended = settlesFullscreen(out, mark, false, kArrivalLimitMs);
+            if (!covered) {
+                notVerified("the fullscreen-two-items phase", "the two items' report was never accepted");
+                break;
+            }
+            const std::string line = std::string("an item ") + way + " withdraws nothing while another on the screen is covered";
+            check(kept.find('F') == std::string::npos, line.c_str());
+            if (kept.find('F') != std::string::npos) std::fprintf(stderr, "  it sent %s\n", kept.c_str());
+            checkSent(ended, "and the last covered item's end is reported", out, mark);
+            ++ways;
+        }
+        if (ways != 3) notVerified("the fullscreen-two-items phase", "only " + std::to_string(ways) + " of 3 ways were graded");
+    }
+
+    if (phaseSelected("fullscreen-retry")) {
+        const QString out = QStringLiteral("DP-FULL-RETRY");
+        const QString other = QStringLiteral("DP-FULL-RETRY-B");
+        const bool up = becomeDaemon(true);
+        Scene scene = harness.settled(out);
+        Scene beside = harness.settled(other);
+        if (!up) {
+            notVerified("the fullscreen-retry phase", "the stub could not give up and retake the bus name");
+        } else if (ready(scene, "the fullscreen-retry phase") && ready(beside, "the fullscreen-retry phase")) {
+            pumpFor(kTurnMs);
+            // GOAL: P4.398 -- a refused report is sent again after a wait that doubles, until it is taken, and
+            //       then no more; and another screen's refused report waits its own 2 s, not this one's 4 s.
+            // WHY-THIS-SHAPE: the other screen is refused at the start of this one's 4 s wait, so a wait shared
+            //       by the screens sends it too late (4 s) or sends this one too early (2 s). Lower bounds are what
+            //       a timer cannot beat; the one upper bound is the longer wait itself.
+            // CONTROL: control_batch.sh, 2026-12-13 (T47a), each alone, reverted (bytes restored, green again),
+            //       --phase fullscreen-retry, in FullscreenReports::answered()
+            //       (backend/kde/wallpaperx_item.cpp): the wait not doubled (`pending->refusals++` made 0), and
+            //       the repeat never sent -> the first line red each; one refusal count shared by every screen
+            //       -> "another screen's refused report ...".
+            std::size_t mark = stub.mark();
+            stub.refuseNext(kFullscreen, out, kRenderFailed);
+            stub.refuseNext(kFullscreen, out, kRenderFailed);
+            scene.renderer->setProperty("desktopCovered", true);
+            const bool second = pumpUntil([&] { return fullscreenCalls(out, mark).size() >= 2; }, kArrivalLimitMs);
+            pumpFor(kTurnMs);
+            stub.refuseNext(kFullscreen, other, kRenderFailed);
+            beside.renderer->setProperty("desktopCovered", true);
+            const bool taken = settlesFullscreen(out, mark, true, kBackoffLimitMs);
+            const std::vector<ReportStub::Call> calls = fullscreenCalls(out, mark);
+            checkSent(second && taken && calls.size() == 3 && calls[1].atMs - calls[0].atMs >= kRetryFloorMs &&
+                          calls[2].atMs - calls[1].atMs >= 2 * kRetryFloorMs && sentSince(out, mark) == "TTT",
+                      "a report refused twice is sent again after 2 s and then 4 s", out, mark);
+            const std::vector<ReportStub::Call> besides = fullscreenCalls(other, mark);
+            checkSent(besides.size() == 2 && besides[1].error.isEmpty() && besides[1].atMs - besides[0].atMs >= kRetryFloorMs &&
+                          calls.size() == 3 && besides[1].atMs < calls[2].atMs,
+                      "another screen's refused report keeps its own 2 s wait", other, mark);
+            const std::size_t settled = stub.mark();
+
+            // GOAL: P4.398 -- a newer report replaces a refused one: nothing is sent when the refused one's
+            //       wait ends.
+            // WHY-THIS-SHAPE: the withdrawal is made inside the refused report's wait and taken at once, then
+            //       two base waits pass: the old repeat would have come in the first. The other screen's silence
+            //       over the same span is the "and then no more" of the goal above.
+            // CONTROL: control_batch.sh, 2026-12-13 (T47a), each alone, reverted (bytes restored, green again),
+            //       --phase fullscreen-retry, in FullscreenReports::answered()
+            //       (backend/kde/wallpaperx_item.cpp): the repeat sent whatever the number of the last report
+            //       -> "a newer report replaces ..." red; a taken report sent again after 2 s -> "and a report
+            //       once taken ...".
+            // A turn after each answer, so the item has read it: until then the earlier refusals still count,
+            // and the wait below would be the 8 s one, past what is watched.
+            pumpFor(kTurnMs);
+            scene.renderer->setProperty("desktopCovered", false);
+            static_cast<void>(settlesFullscreen(out, settled, false, kArrivalLimitMs));
+            pumpFor(kTurnMs);
+            mark = stub.mark();
+            stub.refuseNext(kFullscreen, out, kRenderFailed);
+            scene.renderer->setProperty("desktopCovered", true);
+            const bool refused = pumpUntil([&] { return !fullscreenCalls(out, mark).empty(); }, kArrivalLimitMs);
+            pumpFor(kTurnMs);
+            scene.renderer->setProperty("desktopCovered", false);
+            pumpFor(4500);
+            checkSent(refused && sentSince(out, mark) == "TF", "a newer report replaces the refused one: its repeat never comes", out, mark);
+            checkSent(fullscreenCalls(other, settled).empty(), "and a report once taken is not sent again", other, settled);
+
+            // GOAL: P4.398 -- a withdrawal the daemon refuses is sent again although the item that owed it is
+            //       gone: left standing, the daemon would hold the screens still for a window nobody reports.
+            // WHY-THIS-SHAPE: the item is destroyed, so nothing but the process can hold the retry.
+            // CONTROL: control_batch.sh, 2026-12-13 (T47a), each alone, reverted (bytes restored, green again),
+            //       --phase fullscreen-retry: the repeat in FullscreenReports::answered()
+            //       (backend/kde/wallpaperx_item.cpp) sent only while an item still names the screen -> this
+            //       line red.
+            mark = stub.mark();
+            scene.renderer->setProperty("desktopCovered", true);
+            const bool on = settlesFullscreen(out, mark, true, kArrivalLimitMs);
+            pumpFor(kTurnMs);
+            mark = stub.mark();
+            stub.refuseNext(kFullscreen, out, kRenderFailed);
+            delete scene.renderer;
+            const bool withdrawn = settlesFullscreen(out, mark, false, kArrivalLimitMs);
+            checkSent(on && withdrawn && sentSince(out, mark) == "FF", "a destroyed item's refused withdrawal is sent again", out, mark);
+
+            // GOAL: P4.398 -- a report refused because the daemon does not know the screen's name yet is sent
+            //       again once it does.
+            // WHY-THIS-SHAPE: no timer may do it, so a span longer than the retry passes first; ConfigChanged is
+            //       how the daemon says a screen was named.
+            // CONTROL: control_batch.sh, 2026-12-13 (T47a), each alone, reverted (bytes restored, green again),
+            //       --phase fullscreen-retry: `item->forgetSizeReport();` deleted from
+            //       FullscreenReports::answered() (backend/kde/wallpaperx_item.cpp) -> this line red.
+            mark = stub.mark();
+            stub.refuseNext(kFullscreen, other, kUnknownOutput);
+            beside.renderer->setProperty("desktopCovered", false);
+            pumpFor(2500);
+            const std::string waited = sentSince(other, mark);
+            const bool announced = wallpaperx::testing::announceConfigChanged(bus);
+            const bool named = settlesFullscreen(other, mark, false, kArrivalLimitMs);
+            checkSent(waited == "F" && announced && named, "a report for a screen not named yet is sent once it is named", other, mark);
+            std::fprintf(stderr, "  %s: %s\n  %s: %s\n", qPrintable(out), ReportStub::describe(fullscreenCalls(out, 0)).c_str(),
+                         qPrintable(other), ReportStub::describe(fullscreenCalls(other, 0)).c_str());
+        }
+    }
+
+    if (phaseSelected("fullscreen-older")) {
+        const QString out = QStringLiteral("DP-FULL-OLDER");
+        const bool up = becomeDaemon(false);
+        Scene scene = harness.make(out);
+        if (!up) {
+            notVerified("the fullscreen-older phase", "the stub could not give up and retake the bus name");
+        } else if (ready(scene, "the fullscreen-older phase")) {
+            QQuickItem* item = scene.renderer;
+            // GOAL: P4.398 -- a screen already covered when the daemon answers that it does not know the call is
+            //       reported hidden there and then, as before the call existed.
+            // WHY-THIS-SHAPE: covered before the screen is named, so nothing but that answer can hide it: the
+            //       cover phase's items learn it first; and its size refused for good, since the size report's
+            //       success sends the visibility too. Within kPaintWatchFloorMs, before the paint watch's own
+            //       dark report.
+            // CONTROL: control_batch.sh, 2026-12-13 (T47a), each alone, reverted (bytes restored, green again),
+            //       --phase fullscreen-older: hiddenByStateChanged() not called for the items found shown in
+            //       FullscreenReports::answered() (backend/kde/wallpaperx_item.cpp) -> this line red.
+            const std::size_t start = stub.mark();
+            stub.refuseAlways(kSize, out, kInvalidArgs);
+            item->setProperty("desktopCovered", true);
+            item->setProperty("output", out);
+            check(pumpUntil([&] { return holdsHidden(stub, out, start); }, kPaintWatchFloorMs),
+                  "a covered screen is reported hidden once the daemon turns out to be older");
+
+            // GOAL: P4.398 -- and the older daemon is not asked again, however often windows change.
+            // WHY-THIS-SHAPE: counted from the first answer, over changes that each send a report to a daemon
+            //       that takes them; three full seconds, past the retry a refusal would have had.
+            // CONTROL: control_batch.sh, 2026-12-13 (T47a), each alone, reverted (bytes restored, green again),
+            //       --phase fullscreen-older: `|| daemonLacksIt()` deleted from FullscreenReports::report()
+            //       (backend/kde/wallpaperx_item.cpp) -> this line red.
+            pumpFor(kTurnMs);
+            const std::size_t asked = stub.declinedFullscreen.size();
+            for (const bool covered : {false, true, false, true}) {
+                item->setProperty("desktopCovered", covered);
+                pumpFor(kTurnMs);
+            }
+            pumpFor(2500);
+            check(asked >= 1 && stub.declinedFullscreen.size() == asked, "an older daemon is not asked again");
+            if (stub.declinedFullscreen.size() != asked) {
+                std::fprintf(stderr, "  asked %zu time(s) at first, %zu in the end\n", asked, stub.declinedFullscreen.size());
+            }
+
+            // GOAL: P4.398 -- the daemon that replaces it is told at once, though nothing has changed.
+            // WHY-THIS-SHAPE: within 1.5 s, under the shortest retry, and before the size report as in the
+            //       fullscreen-report phase.
+            // CONTROL: control_batch.sh, 2026-12-13 (T47a), each alone, reverted (bytes restored, green again),
+            //       --phase fullscreen-older: `m_lacking = false;` deleted from FullscreenReports' constructor
+            //       (backend/kde/wallpaperx_item.cpp) -> this line red.
+            stub.knowsFullscreen = true;
+            const std::size_t mark = stub.mark();
+            const bool replaced = wallpaperx::testing::restartDaemonName(bus);
+            if (!replaced) {
+                notVerified("the fullscreen-older phase's replacement step", "the stub could not give up and retake the bus name");
+            } else {
+                checkSent(settlesFullscreen(out, mark, true, 1500) &&
+                              (stub.calls(kSize, out, mark).empty() || fullscreenCalls(out, mark)[0].atMs <= stub.calls(kSize, out, mark)[0].atMs),
+                          "the daemon replacing an older one is told of the fullscreen window at once", out, mark);
+            }
+        }
+    }
+
+    if (phaseSelected("stopped-reason")) {
+        const QString out = QStringLiteral("DP-STOPPED");
+        // GOAL: P4.399 -- an item with no picture, refused one because the wallpapers are stopped, says so.
+        // WHY-THIS-SHAPE: the sentence is written out; the one for the stub's usual refusal is read first from
+        //       the same item, so a reason left over or never set cannot pass.
+        // CONTROL: control_batch.sh, 2026-12-13 (T47a), each alone, reverted (bytes restored, green again),
+        //       --phase stopped-reason: takeFrameReply's kErrorStopped branch (backend/kde/wallpaperx_item.cpp)
+        //       never taken -> this line red.
+        Scene scene = harness.settled(out);
+        if (ready(scene, "the stopped-reason phase")) {
+            const auto reason = [&] { return scene.renderer->property("unavailableReason").toString(); };
+            const bool usual = pumpUntil([&] { return !reason().isEmpty(); }, kArrivalLimitMs);
+            const QString before = reason();
+            stub.frameError = QStringLiteral("io.wallpaperx.Daemon.Error.Stopped");
+            const bool restarted = wallpaperx::testing::restartDaemonName(bus);
+            const QString want = QStringLiteral("This wallpaper is shown once no application is fullscreen.");
+            const bool said = pumpUntil([&] { return reason() == want; }, kArrivalLimitMs);
+            if (!usual || !restarted || before == want) {
+                notVerified("the stopped-reason phase", "the stub's usual refusal gave no reason to tell the new one from");
+            } else {
+                check(said, "an item with no picture says it is shown once no application is fullscreen");
+                if (!said) std::fprintf(stderr, "  it says \"%s\"\n", qPrintable(reason()));
+            }
+            stub.frameError = QStringLiteral("io.wallpaperx.Daemon.Error.NoFrame");
+        }
+    }
+    if (stub.knowsFullscreen && !becomeDaemon(false)) {
+        notVerified("the phases after the fullscreen ones", "the stub could not give up and retake the bus name");
     }
 
     // Last: it moves the process's focus away from the window every other phase's item is in.

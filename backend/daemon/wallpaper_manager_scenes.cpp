@@ -114,6 +114,7 @@ void WallpaperManager::logSceneGivenBack(const SceneSession& session, const std:
             case SceneGivenBack::SceneLimit: return "scene limit";
             case SceneGivenBack::Shortage: return "memory shortage";
             case SceneGivenBack::LastScreenLeft: return "last screen left";
+            case SceneGivenBack::Stopped: return "stopped";
             case SceneGivenBack::Failed: return "failed";
         }
         return "";
@@ -575,7 +576,7 @@ void WallpaperManager::advanceScenesLocked(ClockRound& round) {
                 MonitorState& state = m_monitors.at(member.monitorId);
                 const Motion motion = motionLocked(member.monitorId, member.wallpaperSeq);
                 moving = moving || motion != Motion::Stopped;
-                paused = paused || pausedLocked(member.monitorId);
+                paused = paused || pausedBySettingLocked(member.monitorId);
                 // Whatever its motion: a pass is coming that draws with this session.
                 owed = owed || state.requestSeq != state.servicedSeq;
                 // Stopped play ends the stretch the next frame's time is counted from.

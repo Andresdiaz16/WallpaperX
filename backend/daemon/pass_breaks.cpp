@@ -63,6 +63,7 @@ WallpaperManager::PassBreaks::Turn WallpaperManager::PassBreaks::takeTurn() noex
     m_givenBack += m_manager.m_givenBack - before;
     if (!running) return Turn::Stopping;
     std::lock_guard<std::mutex> stateLock(m_manager.m_stateMutex);
+    if (m_manager.m_stop.inForce) return Turn::OtherApp;
     const auto it = m_manager.m_monitors.find(m_monitorId);
     return it != m_manager.m_monitors.end() && it->second.wallpaperSeq == m_wallpaperSeq ? Turn::Wanted : Turn::Replaced;
 }
@@ -71,7 +72,8 @@ void WallpaperManager::PassBreaks::abandon(Turn turn) {
     // Nothing of the wallpaper's runs any more. Before the unwinding, which waits for the GPU: a stop cut
     // short there must not refuse the wallpaper.
     ApplyingRecord::withdraw();
-    throw BuildAbandoned{turn == Turn::Stopping ? BuildAbandoned::Why::Stopping : BuildAbandoned::Why::Replaced};
+    using Why = BuildAbandoned::Why;
+    throw BuildAbandoned{turn == Turn::Stopping ? Why::Stopping : turn == Turn::OtherApp ? Why::OtherApp : Why::Replaced};
 }
 
 void WallpaperManager::PassBreaks::step() {

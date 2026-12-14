@@ -20,6 +20,7 @@
 #include <QDBusUnixFileDescriptor>
 #include <QFileInfo>
 #include <QGuiApplication>
+#include <QHash>
 #include <QOpenGLContext>
 #include <QOpenGLFunctions>
 #include <QPointer>
@@ -40,6 +41,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -91,6 +93,9 @@ constexpr int kNoReplyTimeout = std::numeric_limits<int>::max();
 // How long an item waits for a frame before it stops waiting and says the daemon could not be
 // reached: QtDBus's default call timeout, the patience every other call on this bus gets.
 constexpr int kFetchPatienceMs = 25000;
+
+// Every item of this process, whichever screen it shows. GUI thread.
+std::vector<WallpaperXItem*> g_items;
 
 // Where a window report's retry stops doubling: the longest a pause or resume can lag a daemon that
 // has recovered, if no window changes meanwhile.
@@ -245,6 +250,121 @@ void ScreenLockWatch::onActiveChanged(bool active) {
     if (m_locked == active) return;
     m_locked = active;
     emit lockedChanged();
+}
+
+// Tells the daemon whether a fullscreen window is over a screen. The answer is that of every item of this
+// process showing the screen, worked out as it is sent: the daemon holds one per process, and Plasma swaps
+// one item for another on a screen in either order. One the daemon could not take is sent again from here,
+// since a withdrawal comes from an item that is leaving the screen or being destroyed, and left standing
+// would hold every screen's wallpaper still. GUI thread.
+class FullscreenReports : public QObject {
+public:
+    // Made on first use, on qApp. Null without one. First made before any item listens to DaemonWatch, so a
+    // new daemon has cleared the records here before the items report to it.
+    static FullscreenReports* instance();
+
+    // For any moment an item's part in the answer may have changed or the daemon may have lost it. Sent even
+    // unchanged, since each such moment is rare.
+    void report(const QString& output);
+    // Whether the daemon there now answered that it knows no such report.
+    bool daemonLacksIt() const { return m_lacking; }
+
+private:
+    explicit FullscreenReports(QObject* parent);
+    void answered(const QString& output, quint64 number, const QDBusPendingCallWatcher& reply);
+
+    // All of it is about the daemon there now.
+    bool m_lacking = false;
+    // A screen whose last report the daemon has not taken yet.
+    struct Pending {
+        // The number of that report, so the answer to one before it, or its repeat, changes nothing.
+        quint64 number = 0;
+        // Refusals in a row, which double the wait before it is sent again.
+        int refusals = 0;
+    };
+    QHash<QString, Pending> m_pending;
+    quint64 m_sent = 0;
+};
+
+FullscreenReports* FullscreenReports::instance() {
+    static QPointer<FullscreenReports> reports;
+    if (reports) return reports;
+    QCoreApplication* app = QCoreApplication::instance();
+    if (app == nullptr) return nullptr;
+    reports = new FullscreenReports(app);
+    return reports;
+}
+
+FullscreenReports::FullscreenReports(QObject* parent) : QObject(parent) {
+    // Not on `named`, which is the same daemon before the bus said who it is. A new one holds no report to take
+    // back, and every item on a screen reports to it.
+    if (DaemonWatch* watch = DaemonWatch::instance()) {
+        connect(watch, &DaemonWatch::replaced, this, [this] {
+            m_lacking = false;
+            m_pending.clear();
+        });
+    }
+}
+
+void FullscreenReports::report(const QString& output) {
+    if (output.isEmpty() || daemonLacksIt()) return;
+    QDBusConnection bus = QDBusConnection::sessionBus();
+    if (!bus.isConnected()) return;
+    const bool fullscreen =
+        !inScreenLocker() && std::any_of(g_items.begin(), g_items.end(), [&output](const WallpaperXItem* item) {
+            return item->m_onScreen && item->m_covered && item->m_output == output;
+        });
+    QDBusMessage request = QDBusMessage::createMethodCall(QString::fromUtf8(kDaemonBusName), QString::fromUtf8(kDaemonObjectPath),
+                                                          QString::fromUtf8(kDaemonInterface),
+                                                          QStringLiteral("SetOutputFullscreen"));
+    request.setArguments({output, fullscreen});
+    const quint64 number = ++m_sent;
+    m_pending[output].number = number;
+    auto* watcher = new QDBusPendingCallWatcher(bus.asyncCall(request), this);
+    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, output, number](QDBusPendingCallWatcher* done) {
+        done->deleteLater();
+        answered(output, number, *done);
+    });
+}
+
+void FullscreenReports::answered(const QString& output, quint64 number, const QDBusPendingCallWatcher& reply) {
+    const auto pending = m_pending.find(output);
+    if (pending == m_pending.end() || pending->number != number) return;
+    if (!reply.isError()) {
+        m_pending.erase(pending);
+        return;
+    }
+    const QString name = reply.error().name();
+    const Refusal refusal = classifyRefusal(name);
+    if (refusal == Refusal::Retried) {
+        if (pending->refusals == 0) {
+            std::fprintf(stderr, "wallpaperx: the daemon could not take whether an application is fullscreen on a screen -- %s\n",
+                         sanitizeForLog(reply.error().message().toStdString()).c_str());
+        }
+        QTimer::singleShot(doubledWait(kRefusedRetryMs, pending->refusals++, kWindowRetryMaxMs), this, [this, output, number] {
+            if (m_pending.value(output).number == number) report(output);
+        });
+        return;
+    }
+    m_pending.erase(pending);
+    if (name == QLatin1String("org.freedesktop.DBus.Error.UnknownMethod")) {
+        // Which hides the screens hiddenByState() says so of.
+        std::vector<WallpaperXItem*> shown;
+        std::copy_if(g_items.begin(), g_items.end(), std::back_inserter(shown),
+                     [](const WallpaperXItem* item) { return !item->hiddenByState(); });
+        m_lacking = true;
+        for (WallpaperXItem* item : shown) {
+            if (item->hiddenByState()) item->hiddenByStateChanged();
+        }
+        return;
+    }
+    if (refusal == Refusal::Unnamed) {
+        // Sent again once the daemon knows the name, as visibility is. Unbinding the name dropped what was
+        // reported under it, so nothing is left to take back.
+        for (WallpaperXItem* item : g_items) {
+            if (item->m_output == output) item->forgetSizeReport();
+        }
+    }
 }
 
 namespace {
@@ -1037,6 +1157,7 @@ WallpaperXItem::WallpaperXItem(QQuickItem* parent)
     connect(&m_noImageRetryTimer, &QTimer::timeout, this, [this] {
         if (!m_frameShown) fetchFrame(0);
     });
+    g_items.push_back(this);
     if (auto* gui = qobject_cast<QGuiApplication*>(QCoreApplication::instance())) {
         connect(gui, &QGuiApplication::focusWindowChanged, this, &WallpaperXItem::updateShellFocus);
     }
@@ -1048,7 +1169,11 @@ WallpaperXItem::WallpaperXItem(QQuickItem* parent)
 
 // A QML item can be destroyed while still parented and visible, and nothing else would ever tell
 // the daemon what it was holding.
-WallpaperXItem::~WallpaperXItem() { releaseHeldImages(); }
+WallpaperXItem::~WallpaperXItem() {
+    releaseHeldImages();
+    std::erase(g_items, this);
+    if (m_onScreen && m_covered) reportFullscreen(m_output);
+}
 
 void WallpaperXItem::setMonitorId(int monitorId) {
     if (m_monitorId == monitorId) return;
@@ -1069,6 +1194,7 @@ void WallpaperXItem::setMonitorId(int monitorId) {
     scheduleSizeReport();
     reportVisible();
     reportWindows();
+    if (m_onScreen) reportFullscreen(m_output);
 
     emit monitorIdChanged();
     // A busy image ring was the old monitor's; a descriptor back-off is the whole process's and
@@ -1081,7 +1207,7 @@ void WallpaperXItem::setMonitorId(int monitorId) {
 
 void WallpaperXItem::setOutput(const QString& output) {
     if (m_output == output) return;
-    m_output = output;
+    const QString left = std::exchange(m_output, output);
     // Every report is filed under the screen's name, so none says anything about the new one. The
     // window record carries the name, so it never matches a report for the new one.
     forgetSizeReport();
@@ -1094,6 +1220,10 @@ void WallpaperXItem::setOutput(const QString& output) {
     reportVisible();
     restartWindowRetry();
     reportWindows();
+    if (m_onScreen) {
+        reportFullscreen(left);
+        reportFullscreen(m_output);
+    }
 }
 
 void WallpaperXItem::setWindowFocused(bool focused) {
@@ -1127,7 +1257,37 @@ void WallpaperXItem::changeHiddenInput(Change&& change) {
 void WallpaperXItem::setDesktopCovered(bool covered) {
     if (m_covered == covered) return;
     changeHiddenInput([&] { m_covered = covered; });
+    if (m_onScreen) {
+        reportFullscreen(m_output);
+        // A screen found dark is probed ever more slowly, which would hold the wallpaper still for seconds.
+        if (!covered && !m_painting && !daemonLacksFullscreen() && !hiddenByState()) {
+            assumeDrawn();
+            reportVisible();
+        }
+    }
     emit desktopCoveredChanged();
+}
+
+bool WallpaperXItem::daemonLacksFullscreen() {
+    FullscreenReports* reports = FullscreenReports::instance();
+    return reports != nullptr && reports->daemonLacksIt();
+}
+
+void WallpaperXItem::reportFullscreen(const QString& output) {
+    if (FullscreenReports* reports = FullscreenReports::instance()) reports->report(output);
+}
+
+void WallpaperXItem::setStopped(bool stopped) {
+    if (m_stopped == stopped) return;
+    m_stopped = stopped;
+    if (stopped) {
+        {
+            std::lock_guard<std::mutex> lock(m_importedMutex);
+            if (m_nodeRequest == NodeRequest::None) m_nodeRequest = NodeRequest::ForgetStaleImports;
+        }
+        update();
+    }
+    emit stoppedChanged();
 }
 
 void WallpaperXItem::setPauseMode(const QString& mode) {
@@ -1138,8 +1298,9 @@ void WallpaperXItem::setPauseMode(const QString& mode) {
 
 bool WallpaperXItem::hiddenByState() const {
     if (inScreenLocker()) return false;
-    // "play" is the user's "Never": such a screen keeps playing behind a fullscreen window.
-    if (m_covered && m_pauseMode != QLatin1String("play")) return true;
+    // Only for a daemon that cannot be told of the window: any other decides what to do about it. There,
+    // "play" keeps playing behind it.
+    if (m_covered && daemonLacksFullscreen() && m_pauseMode != QLatin1String("play")) return true;
     const ScreenLockWatch* lock = ScreenLockWatch::instance();
     return lock != nullptr && lock->locked();
 }
@@ -1147,15 +1308,17 @@ bool WallpaperXItem::hiddenByState() const {
 void WallpaperXItem::hiddenByStateChanged() {
     // Off the screen it does not speak for the screen: another copy may be showing it.
     if (!m_onScreen) return;
-    if (!hiddenByState()) {
-        // Assumed drawn again until a pass says otherwise, as on coming back on the screen: the
-        // probe a dark screen had slowed down would otherwise hold the wallpaper still for seconds.
-        m_painting = true;
-        m_paintUnconfirmed = false;
-        m_paintWatch.stop();
-        armPaintWatch();
-    }
+    // As on coming back on the screen: the probe a dark screen had slowed down would otherwise hold the
+    // wallpaper still for seconds.
+    if (!hiddenByState()) assumeDrawn();
     reportVisible();
+}
+
+void WallpaperXItem::assumeDrawn() {
+    m_painting = true;
+    m_paintUnconfirmed = false;
+    m_paintWatch.stop();
+    armPaintWatch();
 }
 
 // A panel's popup is a window of its own, and showing it takes the activation from the desktop's.
@@ -1223,6 +1386,7 @@ void WallpaperXItem::updateOnScreen() {
         releaseHeldImages();
         dropShownFrame();
         reportVisible();
+        reportFullscreen(m_output);
         // Off the screen it stops speaking for the screen's windows, so another item for the name
         // may report over this one meanwhile; coming back sends the state even if it is unchanged.
         m_windowsReported.reset();
@@ -1239,6 +1403,7 @@ void WallpaperXItem::updateOnScreen() {
     m_paintUnconfirmed = false;
     reportVisible();
     reportWindows();
+    reportFullscreen(m_output);
     fetchFrame(0);
     // Not left to the dirty mark set on the way out: a window teardown between the two would drop
     // it, and nothing else asks for the pass that frees the node.
@@ -1455,6 +1620,7 @@ void WallpaperXItem::reportSize() {
             // daemon could not place is sent again.
             reportVisible();
             reportWindows();
+            if (m_onScreen) reportFullscreen(m_output);
             reportRefreshRate();
             return;
         }
@@ -1654,6 +1820,8 @@ void WallpaperXItem::connectToDaemon() {
     // daemon arriving or leaving, and the watcher below is the only thing that can retry.
     if (!m_subscribed) publishReason();
 
+    // Connected to DaemonWatch before this item is, as FullscreenReports asks.
+    FullscreenReports::instance();
     // The item is created with the desktop, so the daemon may not own its name yet.
     if (DaemonWatch* watch = DaemonWatch::instance()) {
         // The first owner known. Nothing has been asked before it -- fetchFrame() waits for it. The
@@ -1701,7 +1869,12 @@ void WallpaperXItem::connectToDaemon() {
             // ConfigChanged says it has been named.
             // Visibility only from the screen, as reportWindows() gates itself: an item off it
             // still holds the name, and its "not visible" would override a copy showing it.
-            if (m_onScreen) reportVisible();
+            if (m_onScreen) {
+                reportVisible();
+                // First among what a daemon started during a game has to know: with the wallpapers set to
+                // stop, it loads them unless it hears this within its settling time.
+                reportFullscreen(m_output);
+            }
             reportWindows();
             // Gated: QtDBus refuses a repeat of a connection already held, and that false would
             // clear m_subscribed and put the "could not subscribe" message over a working wallpaper.
@@ -2100,6 +2273,12 @@ void WallpaperXItem::takeFrameReply(int monitorId, const QDBusMessage& call, con
                 setFetchReason(tr("WallpaperX has no image free for this screen yet."));
                 retryWhileNothingIsShown();
             }
+            return;
+        }
+        // The last picture stays, whichever daemon it came from. With none to show, a FrameReady brings the
+        // first once the wallpapers are loaded again.
+        if (name == QLatin1String(kErrorStopped)) {
+            setFetchReason(m_frameShown ? QString() : tr("This wallpaper is shown once no application is fullscreen."));
             return;
         }
         // Nothing is armed here: fetchFrame()'s latch stays shut for the backoff and retries the

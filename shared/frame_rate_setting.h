@@ -5,6 +5,8 @@
 // The frame-rate settings and what each comes to, shared by the daemon, the Plasma plugin, wpxctl and the
 // app. Header-only: the app does not link the daemon.
 
+#include "setting_text.h"
+
 #include <algorithm>
 #include <cmath>
 #include <optional>
@@ -50,12 +52,7 @@ inline double videoRate(std::optional<double> refresh) {
 
 // "15, 25, 30, 60 or 120", for a refusal.
 inline std::string frameRateChoices() {
-    std::string text;
-    for (size_t i = 0; i < std::size(kFrameRates); ++i) {
-        if (i != 0) text += i + 1 == std::size(kFrameRates) ? " or " : ", ";
-        text += std::to_string(kFrameRates[i]);
-    }
-    return text;
+    return choicesText(kFrameRates, [](int rate) { return std::to_string(rate); });
 }
 
 // The `frame_rate` field as config.json carries it: JSON text, empty when absent. At the root, absent means

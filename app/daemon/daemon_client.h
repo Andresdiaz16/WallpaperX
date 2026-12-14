@@ -3,6 +3,7 @@
 #pragma once
 
 #include "frame_rate_setting.h"
+#include "other_app_setting.h"
 
 #include <QDBusConnection>
 #include <QHash>
@@ -90,6 +91,9 @@ struct DaemonStatus {
     QHash<int, bool> screenSound;
     // nullopt from a daemon older than frame-rate settings, which knows no refresh rates either.
     std::optional<FrameRates> frameRates;
+    // What every screen does while another application is fullscreen, by OtherAppAction name; empty for one
+    // a newer daemon wrote, and nullopt from a daemon older than the setting, which cannot be given one.
+    std::optional<QString> otherAppFullscreen;
     QString persistenceStatus;
     // readableFromDaemon().
     QString persistenceDetail;
@@ -144,6 +148,12 @@ class DaemonClient : public QObject {
     // Every setting isFrameRate() takes, each {rate, heavier}, lightest first; kScreenFrameRate, the
     // only one below 0, is last.
     Q_PROPERTY(QVariantList frameRateChoices READ frameRateChoices CONSTANT)
+    // What every screen does while another application is fullscreen, by OtherAppAction name; "" for a choice
+    // this app does not know. knowsOtherAppFullscreen is false for a daemon that has no such setting.
+    Q_PROPERTY(QString otherAppFullscreen READ otherAppFullscreen NOTIFY statusChanged)
+    Q_PROPERTY(bool knowsOtherAppFullscreen READ knowsOtherAppFullscreen NOTIFY statusChanged)
+    // Every OtherAppAction name, weakest first.
+    Q_PROPERTY(QStringList otherAppActions READ otherAppActions CONSTANT)
     // Why the daemon's settings may not be on disk, or empty.
     Q_PROPERTY(QString persistenceProblem READ persistenceProblem NOTIFY statusChanged)
 
@@ -169,6 +179,9 @@ public:
     int frameRate() const;
     QVariantMap screenFrameRates() const;
     QVariantList frameRateChoices() const;
+    QString otherAppFullscreen() const { return m_status.otherAppFullscreen.value_or(QString()); }
+    bool knowsOtherAppFullscreen() const { return m_status.otherAppFullscreen.has_value(); }
+    QStringList otherAppActions() const;
     QString persistenceProblem() const;
     // The last GetStatus answer as shown, empty while not Ready.
     const DaemonStatus& status() const { return m_status; }
@@ -191,6 +204,8 @@ public:
     void setSound(QObject* context, bool on, Done done);
     void setScreenSound(QObject* context, int monitorId, bool on, Done done);
     void setFrameRate(QObject* context, int rate, Done done);
+    // `action` is an OtherAppAction name.
+    void setOtherAppFullscreen(QObject* context, const QString& action, Done done);
     // `rate` 0 has the monitor follow the frame rate on every screen.
     void setScreenFrameRate(QObject* context, int monitorId, int rate, Done done);
     // `rate` is above 0. The daemon refuses a connector no monitor answers to.

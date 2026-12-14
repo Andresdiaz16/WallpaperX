@@ -153,6 +153,8 @@ std::string text(const Facts& f) { return "(" + f.focus.toStdString() + "," + (f
 
 int main(int argc, char** argv) {
     if (argc > 1 && QByteArray(argv[1]) == "client") return runClient(argc, argv);
+    // `older`: the daemon does not know SetOutputFullscreen, and the item hides a covered screen instead.
+    const bool olderDaemon = argc > 1 && QByteArray(argv[1]) == "older";
     wallpaperx::testing::g_testName = "screen_windows_kwin_test";
     const char* kGoals = "the window reports against Plasma's real task manager model on a nested KWin";
 
@@ -170,6 +172,7 @@ int main(int argc, char** argv) {
 
     QDBusConnection bus = wallpaperx::testing::stubConnection();
     ReportStub stub;
+    stub.knowsFullscreen = !olderDaemon;
     if (!wallpaperx::testing::claimDaemonName(bus, stub)) {
         notVerified(kGoals, "no session bus this run could own io.wallpaperx.Daemon on");
         return wallpaperx::testing::reportNotVerifiedOrPassed();
@@ -218,19 +221,22 @@ Window {
         QObject* loader = surface->findChild<QObject*>(QStringLiteral("wallpaperxWindows"));
         return loader != nullptr ? loader->property("item").value<QObject*>() : nullptr;
     };
-    // The visibility the stub last accepted for this screen. Every uncover arms the item's paint watch, which
-    // reports the screen hidden if no scene-graph pass runs for this window within about 1.25 s, so a hide
-    // here can come from the cover or from a compositor that stopped drawing the wallpaper; a failed
-    // visibility check prints the watcher's anyFullScreen to tell the two apart.
-    const auto shown = [&]() -> std::optional<bool> {
-        const std::vector<ReportStub::Call> calls = stub.calls(kVisible, kOutput);
+    // Whether the daemon last heard that a fullscreen window is over this screen: SetOutputFullscreen's answer,
+    // or, from the item beside an older daemon, the screen reported hidden. There, every uncover arms the
+    // item's paint watch, which reports the screen hidden if no scene-graph pass runs for this window within
+    // about 1.25 s, so a hide can also come from a compositor that stopped drawing the wallpaper; a failed
+    // check prints the watcher's anyFullScreen to tell the two apart.
+    const auto saysCovered = [&](const ReportStub::Call& call) { return call.args.value(1).toBool() != olderDaemon; };
+    const QString kCover = olderDaemon ? kVisible : QStringLiteral("SetOutputFullscreen");
+    const auto covered = [&]() -> std::optional<bool> {
+        const std::vector<ReportStub::Call> calls = stub.calls(kCover, kOutput);
         if (calls.empty()) return std::nullopt;
-        return calls.back().args.value(1).toBool();
+        return saysCovered(calls.back());
     };
-    const auto visibleCheck = [&](bool want, const char* what) {
-        const bool settled = pumpUntil([&] { return shown() == want; }, kSettleLimitMs);
+    const auto coverCheck = [&](bool want, const char* what) {
+        const bool settled = pumpUntil([&] { return covered() == want; }, kSettleLimitMs);
         check(settled, what);
-        if (!settled) std::fprintf(stderr, "  visibility: %s\n", ReportStub::describe(stub.calls(kVisible, kOutput)).c_str());
+        if (!settled) std::fprintf(stderr, "  reports: %s\n", ReportStub::describe(stub.calls(kCover, kOutput)).c_str());
         if (!settled && watcherOf()) {
             std::fprintf(stderr, "  the watcher's anyFullScreen is %s\n", watcherOf()->property("anyFullScreen").toBool() ? "true" : "false");
         }
@@ -313,15 +319,17 @@ Window {
         if (send(command)) settleCheck(mark, want, what);
     };
 
-    // GOAL: a window opened on this screen is reported focused; maximized and fullscreen windows are
-    //       reported maximized, a normal one not; Plasma's model, as the file configures it, sees all
+    // GOAL: a window opened on this screen is reported focused; a maximized window is reported
+    //       maximized, a normal or fullscreen one not; Plasma's model, as the file configures it, sees all
     //       of it through KWin.
     // WHY-THIS-SHAPE: the open step asks where KWin put the window before grading it, so a window
     //       placed on the other output is the skip the file header promises, not a FAIL against the
     //       plugin; asked after the placement wait, since a window not yet mapped reports Qt's guess.
-    // CONTROL: the IsFullScreen term (`full ||`) dropped from the maximized expression in ScreenWindows.qml's
-    //       recount (backend/kde/kpackage/contents/ui/ScreenWindows.qml) -> "making it fullscreen reports a
-    //       maximized window" red; re-run 2026-10-27 and 2026-11-05 via control_batch.sh, reverted. This file's controls observed 2026-10-01 through control_batch.sh,
+    // CONTROL: control_batch.sh, 2026-12-13 (T47a), each alone, reverted (bytes restored, green again), on both
+    //       entries: `|| tasks.data(index, TaskManager.AbstractTasksModel.IsFullScreen) === true` added to the
+    //       maximized expression in recount() (backend/kde/kpackage/contents/ui/ScreenWindows.qml) -> "making
+    //       it fullscreen reports a window that is not maximized" red.
+    //       This file's other controls observed 2026-10-01 through control_batch.sh,
     //       each under its own nested KWin, and reverted. The placement order observed by hand: the
     //       client made to put its window fullscreen on the second output at "open" -> NOT VERIFIED,
     //       "KWin put the client's window on 'Virtual-1'", Skipped, no FAIL line.
@@ -347,10 +355,12 @@ Window {
         settleCheck(mark, focusedWindow(false), "a window opened on this screen is reported focused");
     }
     step("max", focusedWindow(true), "maximizing it reports a maximized window");
-    // GOAL: S15.977 -- a maximized window does not hide the screen; only a fullscreen one does.
-    // CONTROL: via control_batch.sh 2026-10-27 and 2026-11-05, `root.anyFullScreen = fullScreen;` changed to `= maximized;`
-    //       in ScreenWindows.qml's recount (backend/kde/kpackage/contents/ui/ScreenWindows.qml) -> this line red.
-    visibleCheck(true, "a maximized window does not hide the screen");
+    // GOAL: P4.397, S15.977 -- a maximized window is not reported as a fullscreen one, and does not hide the
+    //       screen from an older daemon.
+    // CONTROL: control_batch.sh, 2026-12-13 (T47a), each alone, reverted (bytes restored, green again), on both
+    //       entries: `root.anyFullScreen = fullScreen;` made `= maximized;` in recount()
+    //       (backend/kde/kpackage/contents/ui/ScreenWindows.qml) -> this line red.
+    coverCheck(false, "a maximized window does not count as covering the screen");
 
     // GOAL: "show desktop" turns both facts off while it is on: windows are hidden, not minimized.
     // CONTROL: `!KWindowSystem.showingDesktop &&` dropped from both bindings in ScreenWindows.qml ->
@@ -369,32 +379,41 @@ Window {
     }
 
     step("normal", focusedWindow(false), "restoring it reports a window that is not maximized");
-    step("full", focusedWindow(true), "making it fullscreen reports a maximized window");
-    // GOAL: S15.977 -- a fullscreen window on this screen reports it hidden, with nothing being drawn;
-    //       "show desktop" shows it while on; restoring the window shows it.
-    // CONTROL: via control_batch.sh 2026-10-27 and 2026-11-05, in backend/kde/kpackage/contents/ui/ScreenWindows.qml:
-    //       `fullScreen = fullScreen || full;` made `fullScreen = false;` -> the first line red;
-    //       `!KWindowSystem.showingDesktop &&` dropped from `covered` -> the show-desktop line red;
-    //       `root.anyFullScreen = fullScreen;` made `= fullScreen || root.anyFullScreen;` -> the restore,
-    //       minimize and close lines red. Reverted.
-    visibleCheck(false, "making a window fullscreen on this screen hides the screen");
+    // GOAL: P4.397, S15.977 -- a fullscreen window on this screen is reported as covering it (to an older
+    //       daemon, as the screen hidden); "show desktop" ends that while on; so does restoring the window.
+    // CONTROL: control_batch.sh, 2026-12-13 (T47a), each alone, reverted (bytes restored, green again), on both
+    //       entries, in backend/kde/kpackage/contents/ui/ScreenWindows.qml: `fullScreen = fullScreen ||
+    //       tasks.data(index, TaskManager.AbstractTasksModel.IsFullScreen) === true;` made `fullScreen =
+    //       false;` -> the first line red; `!KWindowSystem.showingDesktop &&` dropped from `covered` -> the
+    //       show-desktop line red; `root.anyFullScreen = fullScreen;` made `= fullScreen ||
+    //       root.anyFullScreen;` -> the close line red.
+    {
+        const std::size_t mark = stub.mark();
+        if (send("full")) {
+            coverCheck(true, "making a window fullscreen on this screen covers the screen");
+            // Read once the cover has arrived, and a turn later: the restore above left the same answer, which
+            // a wait for it would take for this step's.
+            pumpFor(300);
+            settleCheck(mark, focusedWindow(false), "making it fullscreen reports a window that is not maximized");
+        }
+    }
     if (desktop != nullptr) {
         QMetaObject::invokeMethod(desktop.get(), "show", Q_ARG(QVariant, true));
-        visibleCheck(true, "showing the desktop over a fullscreen window shows the screen");
+        coverCheck(false, "showing the desktop over a fullscreen window uncovers the screen");
         QMetaObject::invokeMethod(desktop.get(), "show", Q_ARG(QVariant, false));
-        visibleCheck(false, "and leaving it hides the screen again");
+        coverCheck(true, "and leaving it covers the screen again");
     }
     step("normal", focusedWindow(false), "restoring it from fullscreen reports a window that is not maximized");
-    visibleCheck(true, "restoring the fullscreen window shows the screen");
+    coverCheck(false, "restoring the fullscreen window uncovers the screen");
     step("max", focusedWindow(true), "maximizing it again");
     // GOAL: a minimized window counts nowhere, though it is still maximized.
     // CONTROL: `filterMinimized: false` in ScreenWindows.qml -> this line red (2026-11-05), and the other-output
     //       line below with it (the minimized maximized window still counts here).
     step("min", {}, "minimizing a maximized window reports no window");
-    step("full", focusedWindow(true), "making the minimized window fullscreen again");
-    visibleCheck(false, "fullscreen again, the screen is hidden");
+    step("full", focusedWindow(false), "making the minimized window fullscreen again");
+    coverCheck(true, "fullscreen again, the screen is covered");
     step("min", {}, "minimizing the fullscreen window reports no window");
-    visibleCheck(true, "minimizing the fullscreen window shows the screen");
+    coverCheck(false, "minimizing the fullscreen window uncovers the screen");
 
     // GOAL: a window confirmed fullscreen and focused on the other output does not count on this
     //       one: this screen settles on no window, and once settled no report claims one.
@@ -425,16 +444,17 @@ Window {
                 }
                 check(settled && !claimed && last() == Facts{},
                       "a fullscreen window on the other output does not count here");
-                // GOAL: S15.977 -- a fullscreen window on the other output leaves this screen visible.
-                // CONTROL: via control_batch.sh 2026-10-27 and 2026-11-05, `filterByScreen: false` in ScreenWindows.qml
-                //       (backend/kde/kpackage/contents/ui/ScreenWindows.qml) -> this line red. Reverted.
+                // GOAL: P4.397, S15.977 -- a fullscreen window on the other output does not cover this screen.
+                // CONTROL: control_batch.sh, 2026-12-13 (T47a), each alone, reverted (bytes restored, green
+                //       again), on both entries: `filterByScreen: false`
+                //       (backend/kde/kpackage/contents/ui/ScreenWindows.qml) -> this line red.
                 bool hid = false;
-                for (const ReportStub::Call& call : stub.calls(kVisible, kOutput, mark)) {
-                    if (!call.args.value(1).toBool()) hid = true;
+                for (const ReportStub::Call& call : stub.calls(kCover, kOutput, mark)) {
+                    if (saysCovered(call)) hid = true;
                 }
-                check(!hid && shown() == true, "a fullscreen window on the other output leaves this screen visible");
-                if ((hid || shown() != true) && watcherOf()) {
-                    std::fprintf(stderr, "  the watcher's anyFullScreen is %s (false: the hide was the paint watch's)\n",
+                check(!hid && covered() == false, "a fullscreen window on the other output leaves this screen uncovered");
+                if ((hid || covered() != false) && watcherOf()) {
+                    std::fprintf(stderr, "  the watcher's anyFullScreen is %s (false, with an older daemon: the paint watch's hide)\n",
                                  watcherOf()->property("anyFullScreen").toBool() ? "true" : "false");
                 }
                 if (!settled || claimed) std::fprintf(stderr, "  this screen saw %s\n", history(before).c_str());
@@ -446,11 +466,11 @@ Window {
     // and blame the steps below for the placement.
     // CONTROL: by hand 2026-10-28, test-side, reverted: full-second's setScreen made output 0 ->
     //       other-output step NOT VERIFIED, entry Skipped; with this send also removed -> "FAIL: closing the
-    //       fullscreen window shows the screen".
+    //       fullscreen window uncovers the screen" (then worded "shows").
     send("close-second");
-    step("full", focusedWindow(true), "the first window fullscreen once more");
-    visibleCheck(false, "which hides the screen");
-    if (send("close")) visibleCheck(true, "closing the fullscreen window shows the screen");
+    step("full", focusedWindow(false), "the first window fullscreen once more");
+    coverCheck(true, "which covers the screen");
+    if (send("close")) coverCheck(false, "closing the fullscreen window uncovers the screen");
 
     send("quit");
     client.closeWriteChannel();

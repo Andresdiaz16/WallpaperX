@@ -254,6 +254,8 @@ WallpaperManager::Config withCheckedTiming(WallpaperManager::Config config) {
     check(config.unwatchedAfter, "unwatchedAfter");
     check(config.idleSessionRelease, "idleSessionRelease");
     check(config.pausedSessionRelease, "pausedSessionRelease");
+    check(config.stopSettle, "stopSettle");
+    check(config.stopUnansweredFor, "stopUnansweredFor");
     check(config.refusalLogInterval, "refusalLogInterval");
     check(config.cleanPlayAfter, "cleanPlayAfter");
     check(config.stillKeptFor, "stillKeptFor");
@@ -290,7 +292,8 @@ WallpaperManager::WallpaperManager(Config config)
               const PlayingBlame decoding(blame);
               work();
           },
-          // A parked session's lifetime rests on its sound being there, which only a round reads.
+          // A parked session's lifetime and the planned restart rest on the sound being there, which only a
+          // round reads.
           [this] { wakeClock(); })),
       m_scenes(std::make_unique<SceneState>()),
       m_processorCheck([this](int monitorId, uint64_t wallpaperSeq, ProcessorCheck::Found found) {
@@ -312,6 +315,8 @@ WallpaperManager::WallpaperManager(Config config)
     // An explicit on is no setting at all, as play is for pause.
     if (soundFromJson(loaded.soundJson) != true) m_sound = loaded.soundJson;
     m_frameRate = loaded.frameRateJson;
+    m_otherAppFullscreen = loaded.otherAppFullscreenJson;
+    if (otherAppFullscreenLocked() == OtherAppAction::Stop) m_stop = Stop{true, std::chrono::steady_clock::now(), {}};
     m_loadPreservable = loaded.preservable;
     m_loadMalformed = loaded.malformedEntries;
     m_loadError = loaded.error;
@@ -424,24 +429,37 @@ bool WallpaperManager::anyScreenSeenLocked() const {
     // Holds, not a frame or a wallpaper: a monitor nobody has collected from, like one whose screen has
     // gone with its consumer, is in front of nobody and must not hold the restart off for ever.
     for (const auto& [monitorId, state] : m_monitors) {
-        if (!state.holds.empty() && screenDrawnLocked(monitorId)) return true;
+        if (!state.holds.empty() && screenDrawnLocked(monitorId) && !fullscreenOnLocked(monitorId, Fullscreen::Covering)) {
+            return true;
+        }
     }
     return false;
+}
+
+bool WallpaperManager::restartNoticedLocked() const {
+    // The track's own word, not MonitorSoundStatus::heard, which holds for a wallpaper with no sound too.
+    // Unknown is a file still being opened to find out.
+    const auto sounds = [](const auto& entry) {
+        const AudioTrack* track = entry.second.audio.get();
+        return track != nullptr && track->anchor() &&
+               (track->content() == AudioTrack::Content::Unknown ||
+                (track->content() == AudioTrack::Content::Sound && track->served()));
+    };
+    return anyScreenSeenLocked() || std::any_of(m_videoSessions.begin(), m_videoSessions.end(), sounds);
 }
 
 std::optional<SteadyTime> WallpaperManager::planRestart(SteadyTime now) noexcept {
     if (!m_plannedRestart) return std::nullopt;
     try {
         {
+            // Settles nearly every round without the lock the frame hand-overs wait for. A scope of its own:
+            // m_gpuMutex is never taken inside m_stateMutex.
             std::lock_guard<std::mutex> stateLock(m_stateMutex);
             if (anyScreenSeenLocked()) {
                 m_plannedRestart->unseenSince.reset();
                 return std::nullopt;
             }
         }
-        if (!m_plannedRestart->unseenSince) m_plannedRestart->unseenSince = now;
-        const SteadyTime due = std::max(m_plannedRestart->at, *m_plannedRestart->unseenSince + m_config.restartQuiet);
-        if (now < due) return due;
 
         // Where each screen's video stands: the picture its session shows there, or the one it was
         // released at, each with the identity of the bytes it was decoded from, which the path may no
@@ -459,11 +477,13 @@ std::optional<SteadyTime> WallpaperManager::planRestart(SteadyTime now) noexcept
         {
             std::lock_guard<std::mutex> gpuLock(m_gpuMutex);
             std::lock_guard<std::mutex> stateLock(m_stateMutex);
-            // Asked again under both locks: a hand-over between the two acquisitions would otherwise go unseen.
-            if (anyScreenSeenLocked()) {
+            if (restartNoticedLocked()) {
                 m_plannedRestart->unseenSince.reset();
                 return std::nullopt;
             }
+            if (!m_plannedRestart->unseenSince) m_plannedRestart->unseenSince = now;
+            const SteadyTime due = std::max(m_plannedRestart->at, *m_plannedRestart->unseenSince + m_config.restartQuiet);
+            if (now < due) return due;
             for (const auto& [monitorId, state] : m_monitors) {
                 if (drawableType(state.type) != Drawable::Clip) continue;
                 if (const VideoSessionRef ref = videoSessionOfLocked(monitorId); ref.session != nullptr) {
@@ -544,7 +564,7 @@ LiveWallpapers WallpaperManager::liveWallpapers() const {
 }
 
 PersistedConfig WallpaperManager::configToWriteLocked() const {
-    return PersistedConfig{m_kept.rowsToWrite(liveWallpapers()), m_sound, m_frameRate};
+    return PersistedConfig{m_kept.rowsToWrite(liveWallpapers()), m_sound, m_frameRate, m_otherAppFullscreen};
 }
 
 std::string WallpaperManager::keptDetail(const std::string& base) const {
@@ -693,7 +713,7 @@ bool WallpaperManager::stopsForLostDevice() const {
     return m_device && m_device->lost();
 }
 
-bool WallpaperManager::targetsFit(int monitorId, OutputSize size) const {
+bool WallpaperManager::targetsSized(int monitorId, OutputSize size) const {
     // Keyed on the dimensions, not on mere existence: create() replaces and waits for idle, so
     // reuse is worth it, and a screen that reported a new size is not drawn at the old one.
     return m_targets->has(monitorId) && m_targets->get(monitorId).width == size.width &&
@@ -701,7 +721,11 @@ bool WallpaperManager::targetsFit(int monitorId, OutputSize size) const {
 }
 
 bool WallpaperManager::ensureTargets(int monitorId, OutputSize size) {
-    if (targetsFit(monitorId, size)) return false;
+    if (targetsSized(monitorId, size)) {
+        // settleStopLocked() leaves a monitor the one it shows, which stays up and in its readers' hands.
+        if (m_targets->depth(monitorId) < kTargetDepth) m_targets->refill(monitorId, kTargetDepth);
+        return false;
+    }
 
     m_targets->create(monitorId, size.width, size.height, kTargetDepth);
     forgetImages(monitorId);
@@ -780,6 +804,7 @@ void WallpaperManager::pruneOutputReportsLocked() {
     prune(m_outputSizes, key);
     prune(m_outputRefreshRates, key);
     prune(m_outputsDrawn, key);
+    prune(m_outputsFullscreen, key);
 }
 
 OutputSize WallpaperManager::targetSizeLocked(int monitorId) const {
@@ -1549,9 +1574,11 @@ bool WallpaperManager::setMonitorOutput(int monitorId, const std::string& output
         // retry look unchanged and on disk. Both maps are bounded by the monitor limit.
         std::map<std::string, int> outputsBefore = m_outputs;
         auto drawnBefore = m_outputsDrawn;
+        auto fullscreenBefore = m_outputsFullscreen;
+        auto unansweredBefore = m_stop.unanswered;
         std::map<std::string, FocusReport> focusBefore = m_outputFocus;
         try {
-            bound = bindOutputLocked(monitorId, outputName);
+            changeStandstillLocked([&] { bound = bindOutputLocked(monitorId, outputName); });
             if (bound == BindResult::Unchanged && m_writer.outcome().onDisk()) return false;
             // Before the kept name below is cleared, which changes nothing here: a name bound
             // live already wins over a kept row carrying it.
@@ -1559,6 +1586,8 @@ bool WallpaperManager::setMonitorOutput(int monitorId, const std::string& output
         } catch (...) {
             m_outputs.swap(outputsBefore);
             m_outputsDrawn.swap(drawnBefore);
+            m_outputsFullscreen.swap(fullscreenBefore);
+            m_stop.unanswered.swap(unansweredBefore);
             m_outputFocus.swap(focusBefore);
             throw;
         }
@@ -1639,13 +1668,18 @@ bool WallpaperManager::setOutputVisible(const std::string& outputName, bool visi
     }
     // Not persisted: what a screen was doing when the daemon last ran says nothing about what it
     // is doing now.
-    const bool wasDrawn = outputDrawnLocked(outputName);
-    m_outputsDrawn[outputName].insert_or_assign(reporter, visible);
+    const ScreenAnswer before = screenAnswerLocked(outputName);
+    changeStandstillLocked([&] { m_outputsDrawn[outputName].insert_or_assign(reporter, visible); });
     pruneOutputReportsLocked();
-    const bool drawn = outputDrawnLocked(outputName);
+    const ScreenAnswer after = screenAnswerLocked(outputName);
     // Every hidden answer, a repeat too, as a hide report always has.
-    if (!drawn || !wasDrawn) noteDrawnChangeLocked(bound->second, drawn);
-    return drawn != wasDrawn;
+    if (!after.drawn) noteDrawnChangeLocked(bound->second, false);
+    return after != before;
+}
+
+WallpaperManager::ScreenAnswer WallpaperManager::screenAnswerLocked(const std::string& outputName) const {
+    return ScreenAnswer{outputDrawnLocked(outputName), outputFullscreenLocked(outputName, Fullscreen::Reported),
+                        outputFullscreenLocked(outputName, Fullscreen::Covering)};
 }
 
 bool WallpaperManager::outputDrawnLocked(const std::string& outputName) const {
@@ -1679,16 +1713,103 @@ void WallpaperManager::noteDrawnChangeLocked(int monitorId, bool drawn) {
 bool WallpaperManager::forgetOutputVisibility(const std::string& client) {
     std::lock_guard<std::mutex> stateLock(m_stateMutex);
     bool changed = false;
-    for (auto& [name, reports] : m_outputsDrawn) {
-        const bool wasDrawn = outputDrawnLocked(name);
-        if (reports.erase(client) == 0 || outputDrawnLocked(name) == wasDrawn) continue;
-        changed = true;
-        if (const auto bound = m_outputs.find(name); bound != m_outputs.end()) {
-            noteDrawnChangeLocked(bound->second, !wasDrawn);
+    changeStandstillLocked([&] {
+        for (auto& [name, reports] : m_outputsDrawn) {
+            const ScreenAnswer before = screenAnswerLocked(name);
+            if (reports.erase(client) != 0 && screenAnswerLocked(name) != before) changed = true;
         }
-    }
-    std::erase_if(m_outputsDrawn, [](const auto& entry) { return entry.second.empty(); });
+        std::erase_if(m_outputsDrawn, [](const auto& entry) { return entry.second.empty(); });
+    });
     return changed;
+}
+
+bool WallpaperManager::outputFullscreenLocked(const std::string& outputName, Fullscreen which) const {
+    const auto reports = m_outputsFullscreen.find(outputName);
+    if (reports == m_outputsFullscreen.end()) return false;
+    const auto drawn = m_outputsDrawn.find(outputName);
+    const auto behindLockScreen = [&](const std::string& reporter) {
+        if (drawn == m_outputsDrawn.end()) return false;
+        const auto own = drawn->second.find(reporter);
+        if (own == drawn->second.end() || own->second) return false;
+        // A lock screen sees no windows, so one that reports a fullscreen window is a second desktop under it.
+        // Whether the other is drawn does not matter: a lock screen on a dark display is still over the window.
+        return std::any_of(drawn->second.begin(), drawn->second.end(), [&](const auto& other) {
+            if (other.first == reporter) return false;
+            const auto said = reports->second.find(other.first);
+            return said == reports->second.end() || !said->second;
+        });
+    };
+    return std::any_of(reports->second.begin(), reports->second.end(), [&](const auto& report) {
+        return report.second && (which == Fullscreen::Reported || !behindLockScreen(report.first));
+    });
+}
+
+template <class Change>
+void WallpaperManager::changeStandstillLocked(Change&& change) {
+    const auto standing = [this] {
+        std::bitset<kMaxMonitors> monitors;
+        for (const auto& [monitorId, state] : m_monitors) {
+            if (!screenDrawnLocked(monitorId) || yieldLocked(monitorId) >= Yield::Pause) {
+                monitors.set(static_cast<size_t>(monitorId));
+            }
+        }
+        return monitors;
+    };
+    const std::bitset<kMaxMonitors> before = standing();
+    change();
+    const std::bitset<kMaxMonitors> after = standing();
+    for (size_t id = 0; id < after.size(); ++id) {
+        if (after.test(id) != before.test(id)) noteDrawnChangeLocked(static_cast<int>(id), !after.test(id));
+    }
+}
+
+bool WallpaperManager::setOutputFullscreen(const std::string& outputName, bool fullscreen, const std::string& reporter) {
+    requireValidOutputName(outputName);
+
+    std::lock_guard<std::mutex> stateLock(m_stateMutex);
+    if (m_outputs.count(outputName) == 0) {
+        throw UnknownOutput("no monitor answers to output " + sanitizeForLog(outputName) +
+                            "; it must be named with SetMonitorOutput first");
+    }
+    const ScreenAnswer before = screenAnswerLocked(outputName);
+    changeStandstillLocked([&] { m_outputsFullscreen[outputName].insert_or_assign(reporter, fullscreen); });
+    // A no ends nothing: plasmashell starting says it before it has listed the windows.
+    if (fullscreen) m_stop.unanswered.erase(outputName);
+    pruneOutputReportsLocked();
+    return screenAnswerLocked(outputName) != before;
+}
+
+bool WallpaperManager::forgetOutputFullscreen(const std::string& client) {
+    std::lock_guard<std::mutex> stateLock(m_stateMutex);
+    bool changed = false;
+    const SteadyTime giveUpAt = std::chrono::steady_clock::now() + m_config.stopUnansweredFor;
+    changeStandstillLocked([&] {
+        for (auto& [name, reports] : m_outputsFullscreen) {
+            const ScreenAnswer before = screenAnswerLocked(name);
+            if (reports.erase(client) == 0) continue;
+            const ScreenAnswer after = screenAnswerLocked(name);
+            if (after != before) changed = true;
+            if (m_stop.inForce && before.covering && !after.reported) m_stop.unanswered.insert_or_assign(name, giveUpAt);
+        }
+        std::erase_if(m_outputsFullscreen, [](const auto& entry) { return entry.second.empty(); });
+    });
+    return changed;
+}
+
+bool WallpaperManager::setOtherAppFullscreen(const std::string& action) {
+    const std::optional<OtherAppAction> parsed = otherAppActionFrom(action);
+    if (!parsed) {
+        throw InvalidRequest("unknown action " + sanitizeForLog(action) + " (expected " +
+                             otherAppActionsText(&OtherAppActionNames::name) + ")");
+    }
+    SettingCommit commit = SettingCommit::Skipped;
+    {
+        std::lock_guard<std::mutex> stateLock(m_stateMutex);
+        changeStandstillLocked([&] { commit = commitSettingLocked(m_otherAppFullscreen, toJsonText(*parsed)); });
+    }
+    if (commit == SettingCommit::Skipped) return false;
+    awaitPersisted();
+    return commit == SettingCommit::Changed;
 }
 
 bool WallpaperManager::setMonitorPause(int monitorId, const std::string& mode) {
@@ -1889,20 +2010,24 @@ bool WallpaperManager::forgetOutputFocus(const std::string& client) {
 
 WallpaperManager::BindResult WallpaperManager::bindOutputLocked(int monitorId,
                                                                 const std::string& outputName) {
+    // What a name reported about being drawn, and about its windows, goes with the binding: no consumer has
+    // said anything about the monitor taking it over, and an unreported screen is taken to be drawn with
+    // nothing focused. Left behind, a screen that was dark before its name moved would stop the new
+    // monitor's video with nothing able to correct it.
+    const auto release = [this](std::map<std::string, int>::iterator binding) {
+        m_outputsDrawn.erase(binding->first);
+        m_outputsFullscreen.erase(binding->first);
+        m_stop.unanswered.erase(binding->first);
+        m_outputFocus.erase(binding->first);
+        return m_outputs.erase(binding);
+    };
     bool displaced = false;
     const auto existing = m_outputs.find(outputName);
     if (existing != m_outputs.end()) {
         if (existing->second == monitorId) return BindResult::Unchanged;
         // Erased, not left: a name on two monitors is two plugin instances answering to one
         // screen, and whichever came back first would decide who shows the wrong picture.
-        //
-        // What that name reported about being drawn, and about its windows, goes with the binding:
-        // no consumer has said anything about the monitor taking it over, and an unreported screen
-        // is taken to be drawn with nothing focused. Left behind, a screen that was dark before its
-        // name moved would stop the new monitor's video with nothing able to correct it.
-        m_outputsDrawn.erase(existing->first);
-        m_outputFocus.erase(existing->first);
-        m_outputs.erase(existing);
+        release(existing);
         displaced = true;
     }
 
@@ -1913,9 +2038,7 @@ WallpaperManager::BindResult WallpaperManager::bindOutputLocked(int monitorId,
             ++it;
             continue;
         }
-        m_outputsDrawn.erase(it->first);
-        m_outputFocus.erase(it->first);
-        it = m_outputs.erase(it);
+        it = release(it);
         displaced = true;
     }
 
@@ -2702,7 +2825,45 @@ const WallpaperManager::FocusReport* WallpaperManager::focusReportLocked(int mon
     return nullptr;
 }
 
+OtherAppAction WallpaperManager::otherAppFullscreenLocked() const {
+    return otherAppActionFromJson(m_otherAppFullscreen).value_or(kDefaultOtherAppFullscreen);
+}
+
+bool WallpaperManager::anyFullscreenLocked(Fullscreen which) const {
+    return std::any_of(m_outputsFullscreen.begin(), m_outputsFullscreen.end(),
+                       [this, which](const auto& entry) { return outputFullscreenLocked(entry.first, which); });
+}
+
+bool WallpaperManager::fullscreenOnLocked(int monitorId, Fullscreen which) const {
+    // A scan for reportedSizeLocked()'s reason.
+    for (const auto& [name, boundId] : m_outputs) {
+        if (boundId == monitorId) return outputFullscreenLocked(name, which);
+    }
+    return false;
+}
+
+WallpaperManager::Yield WallpaperManager::yieldToFullscreenLocked(int monitorId, Fullscreen which) const {
+    if (m_stop.inForce) return Yield::Stop;
+    if (!anyFullscreenLocked(which)) return Yield::Nothing;
+    switch (otherAppFullscreenLocked()) {
+        case OtherAppAction::KeepRunning: return Yield::Nothing;
+        case OtherAppAction::Mute: return Yield::Mute;
+        case OtherAppAction::PausePerMonitor: return fullscreenOnLocked(monitorId, which) ? Yield::Pause : Yield::Nothing;
+        case OtherAppAction::PauseAll: return Yield::Pause;
+        case OtherAppAction::Stop: return Yield::Stop;
+    }
+    return Yield::Nothing;
+}
+
+WallpaperManager::Yield WallpaperManager::yieldLocked(int monitorId, Fullscreen which) const {
+    return yieldToFullscreenLocked(monitorId, which);
+}
+
 bool WallpaperManager::pausedLocked(int monitorId) const {
+    return yieldLocked(monitorId) >= Yield::Pause || pausedBySettingLocked(monitorId);
+}
+
+bool WallpaperManager::pausedBySettingLocked(int monitorId) const {
     if (const auto monitor = m_monitors.find(monitorId);
         monitor != m_monitors.end() && wallpaperPaused(monitor->second.properties)) {
         return true;
@@ -2722,7 +2883,8 @@ bool WallpaperManager::pausedLocked(int monitorId) const {
 }
 
 bool WallpaperManager::soundAllowedLocked(int monitorId) const {
-    if (!soundOn(m_sound)) return false;
+    // Every window reported: locking the screen over a game must not start a wallpaper's sound.
+    if (!soundOn(m_sound) || yieldLocked(monitorId, Fullscreen::Reported) >= Yield::Mute) return false;
     if (const auto setting = m_soundSettings.find(monitorId); setting != m_soundSettings.end() && !soundOn(setting->second)) {
         return false;
     }
@@ -2843,9 +3005,11 @@ bool WallpaperManager::evictIdleVideoSessionLocked() {
             // Not the clock's own test: a screen showing a current picture never loses its decoder
             // for another screen's sake, and nobody having fetched for a couple of seconds is a
             // guess about the consumer, not evidence that the screen is gone. A screen that has
-            // said it is not being drawn is evidence, and is taken at once.
+            // said it is not being drawn is evidence, and is taken at once, as is one standing still for
+            // another application.
             const bool showing = std::any_of(session.members.begin(), session.members.end(), [this](const auto& m) {
-                return currentSeqLocked(m.monitorId, m.wallpaperSeq) && screenDrawnLocked(m.monitorId);
+                return currentSeqLocked(m.monitorId, m.wallpaperSeq) && screenDrawnLocked(m.monitorId) &&
+                       yieldLocked(m.monitorId) < Yield::Pause;
             });
             if (showing) continue;
             if (victim != nullptr && victim->lastUsed <= session.lastUsed) continue;
@@ -3568,7 +3732,8 @@ ClockRound WallpaperManager::advanceVideo(SteadyTime now) {
     // announcement, or between a failure and the render it leaves owed.
     // A monitor is in at most one session, so it is shown at most once a round.
     round.shown.reserve(kMaxMonitors);
-    round.retry.reserve(2 * kMaxMonitors);
+    round.retry.reserve(3 * kMaxMonitors);
+    settleStopLocked(round);
     const size_t sessionsBefore = m_videoSessions.size();
     mergeSharedSessionsLocked();
     const SteadyTime catchUpUntil = std::chrono::steady_clock::now() + kCatchUpSlice;
@@ -3596,6 +3761,75 @@ ClockRound WallpaperManager::advanceVideo(SteadyTime now) {
     return round;
 }
 
+void WallpaperManager::settleStopLocked(ClockRound& round) {
+    bool inForce = false;
+    const char* changed = nullptr;
+    {
+        std::lock_guard<std::mutex> stateLock(m_stateMutex);
+        const SteadyTime now = std::chrono::steady_clock::now();
+        std::erase_if(m_stop.unanswered, [now](const auto& entry) { return entry.second <= now; });
+        for (const auto& [name, giveUpAt] : m_stop.unanswered) {
+            if (!round.nextDue || giveUpAt < *round.nextDue) round.nextDue = giveUpAt;
+        }
+        const bool wanted = otherAppFullscreenLocked() == OtherAppAction::Stop &&
+                            (anyFullscreenLocked(Fullscreen::Covering) || !m_stop.unanswered.empty());
+        if (wanted == m_stop.inForce) {
+            m_stop.differsSince.reset();
+        } else {
+            if (!m_stop.differsSince) m_stop.differsSince = now;
+            const SteadyTime settled = *m_stop.differsSince + m_config.stopSettle;
+            if (now < settled) {
+                if (!round.nextDue || settled < *round.nextDue) round.nextDue = settled;
+            } else {
+                changeStandstillLocked([&]() noexcept { m_stop = Stop{wanted, std::nullopt, {}}; });
+                m_pictureReportOwed = true;
+                changed = wanted ? "stopped, their graphics memory given back: an application is fullscreen"
+                                 : "started again: no application is fullscreen";
+                // What a pass held back for, whatever asked for it. A video or scene that was showing is
+                // posted by the rest of this round, as one released for any other reason is.
+                for (const auto& [monitorId, state] : m_monitors) {
+                    if (!wanted && state.requestSeq != state.servicedSeq) round.retry.push_back(monitorId);
+                }
+            }
+        }
+        inForce = m_stop.inForce;
+    }
+    // Every round, so one that failed part way is made good by the next.
+    if (inForce) giveBackEverythingLocked();
+    if (changed == nullptr) return;
+    std::printf("wallpaperx-daemon: the wallpapers are %s\n", changed);
+    std::fflush(stdout);
+}
+
+void WallpaperManager::giveBackEverythingLocked() {
+    while (!m_videoSessions.empty()) releaseVideoSessionLocked(m_videoSessions.begin()->first);
+    while (!m_scenes->sessions.empty()) releaseSceneSessionLocked(m_scenes->sessions.begin()->first, SceneGivenBack::Stopped);
+    dropKeptStillsLocked();
+    if (!m_targets) return;
+
+    std::vector<std::pair<int, bool>> monitors;
+    {
+        std::lock_guard<std::mutex> stateLock(m_stateMutex);
+        for (const auto& [monitorId, state] : m_monitors) monitors.emplace_back(monitorId, state.hasFrame);
+    }
+    for (const auto& [monitorId, hasFrame] : monitors) {
+        if (!hasFrame) {
+            releaseTarget(monitorId);
+            continue;
+        }
+        // The picture on screen stays, for a consumer that comes to ask for it; a consumer reading another
+        // of them has its own hold on that memory.
+        if (m_targets->depth(monitorId) < 2 || !m_targets->keepCurrentOnly(monitorId)) continue;
+        const uint64_t kept = m_targets->get(monitorId).bufferId;
+        std::lock_guard<std::mutex> stateLock(m_stateMutex);
+        std::vector<BufferHold>& holds = m_monitors.at(monitorId).holds;
+        for (BufferHold& hold : holds) {
+            std::erase_if(hold.buffers, [kept](const HeldBuffer& buffer) { return buffer.id != kept; });
+        }
+        std::erase_if(holds, [](const BufferHold& hold) { return hold.buffers.empty(); });
+    }
+}
+
 void WallpaperManager::reopenVideosLocked(SteadyTime now, bool freedSession, ClockRound& round) {
     // A budget, not a test: every render posted below will want a slot of its own, and posting
     // more than there are free would send the losers into videoSessionLocked() with a full map --
@@ -3604,6 +3838,7 @@ void WallpaperManager::reopenVideosLocked(SteadyTime now, bool freedSession, Clo
     size_t free = kMaxVideoSessions - m_videoSessions.size();
 
     std::lock_guard<std::mutex> stateLock(m_stateMutex);
+    if (m_stop.inForce) return;
     // A resume credit that has not come due yet is a round owed at that moment. Nothing else would
     // wake the worker then -- what it knows about is an idle session's release, or nothing at all
     // -- and the screen that said it was being drawn again would wait that long for its picture.
@@ -3746,7 +3981,7 @@ std::optional<SteadyTime> WallpaperManager::advanceSessionLocked(uint64_t sessio
             Screen screen{member.monitorId, member.wallpaperSeq, motionLocked(member.monitorId, member.wallpaperSeq),
                           playingSeqLocked(member.monitorId, member.wallpaperSeq),
                           showSpacing(targetRateLocked(member.monitorId), speed)};
-            paused = paused || pausedLocked(member.monitorId);
+            paused = paused || pausedBySettingLocked(member.monitorId);
             if (const std::optional<SteadyTime> at = unwatchedAtLocked(state); at && (!unwatchedAt || *at < *unwatchedAt)) {
                 unwatchedAt = at;
             }
@@ -4232,6 +4467,8 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
         if (it->second.servicedSeq == it->second.requestSeq) {
             return {};
         }
+        // Left owing: settleStopLocked() posts it when the stop ends.
+        if (m_stop.inForce) return {};
         // Re-posted for some other reason -- an import-modifier report, a freed image -- but
         // still the request the last run died applying. Serviced without being decoded.
         if (it->second.quarantined) {
@@ -4323,8 +4560,9 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
         applyImportModifiersLocked();
 
         // A pass that cannot draw anywhere is refused before the decode, so it costs nothing.
-        // Only images that are kept can all be held: a rebuild clears every hold.
-        if (targetsFit(monitorId, size)) {
+        // Only images that are kept can all be held: a rebuild clears every hold, and what
+        // settleStopLocked() left is added to below.
+        if (targetsSized(monitorId, size) && m_targets->depth(monitorId) == kTargetDepth) {
             std::lock_guard<std::mutex> stateLock(m_stateMutex);
             deferred = m_targets->nextUnheld(monitorId, heldBuffersLocked(monitorId)) == nullptr;
         }
@@ -4405,7 +4643,7 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
                 if (std::holds_alternative<VideoSession::CatchingUp>(clip->clock)) {
                     // While the GPU lock is held only a new request can drop the frame, and that
                     // supersedes this pass, so a frame found here is the one in place at the commit.
-                    if (targetsFit(monitorId, size)) {
+                    if (targetsSized(monitorId, size)) {
                         std::lock_guard<std::mutex> stateLock(m_stateMutex);
                         const auto it = m_monitors.find(monitorId);
                         keepsFrame = it != m_monitors.end() && it->second.hasFrame &&
@@ -4418,12 +4656,12 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
                 }
             }
 
+            // For a kept picture too, whose images may be one, which the clock could not draw the next into.
+            // Kept stills only: `clip` may be the session an eviction would choose.
+            retryOnShortageLocked(Relief::KeptStills, [&] {
+                if (ensureTargets(monitorId, size)) rebuilt = true;
+            });
             if (!keepsFrame) {
-                // Kept stills only: `clip` may be the session an eviction would choose.
-                retryOnShortageLocked(Relief::KeptStills, [&] {
-                    if (ensureTargets(monitorId, size)) rebuilt = true;
-                });
-
                 // Nothing can claim an image between here and the submit: a hand-over needs
                 // m_gpuMutex, which this pass holds, and a release only ever frees one.
                 {
@@ -4479,8 +4717,11 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
         // Only a build gives way, so this pass has published nothing, replaced no image and left nothing
         // of its own behind; what the screen was in or showed is the next pass's to drop.
         const bool replaced = abandoned.why == BuildAbandoned::Why::Replaced;
+        const char* why = replaced                                         ? "another wallpaper was set"
+                          : abandoned.why == BuildAbandoned::Why::OtherApp ? "an application is fullscreen"
+                                                                           : "the daemon is stopping";
         std::printf("wallpaperx-daemon: monitor %d %s given up while it was built: %s, item %s\n", monitorId, type.c_str(),
-                    replaced ? "another wallpaper was set" : "the daemon is stopping", sanitizeForLog(path).c_str());
+                    why, sanitizeForLog(path).c_str());
         std::fflush(stdout);
         return RenderPass{{}, replaced};
     } catch (const std::exception&) {
@@ -4761,6 +5002,8 @@ FrameExport WallpaperManager::exportCurrentFrame(int monitorId, const std::strin
             if (!it->second.lastError.empty()) {
                 out.reason = NoFrameReason::RenderFailed;
                 out.lastError = it->second.lastError;
+            } else if (m_stop.inForce) {
+                out.reason = NoFrameReason::Stopped;
             } else {
                 out.reason = NoFrameReason::NotRendered;
             }
@@ -4798,7 +5041,8 @@ FrameExport WallpaperManager::exportCurrentFrame(int monitorId, const std::strin
     // One image stays out of consumers' hands so a render always has somewhere to draw. Asked
     // of nextUnheld(), which is the same question the render itself asks, so the two cannot
     // come to different answers about what is free. Only a named caller is charged with a
-    // claim, so only a named caller can be refused one.
+    // claim, so only a named caller can be refused one. Not where settleStopLocked() has left one image:
+    // a render makes new ones first.
     //
     // Admitting and recording are one act under one acquisition: the claims that pass the test
     // are the claims written back, so a ReleaseBuffer landing later cannot restore a claim the
@@ -4826,7 +5070,8 @@ FrameExport WallpaperManager::exportCurrentFrame(int monitorId, const std::strin
             const uint64_t number = m_lastHandover + 1;
             Handover next = withHandover(it->second.holds, client, target.bufferId, number, descriptors);
             if (next.outcome == Handover::Outcome::Refused ||
-                m_targets->nextUnheld(monitorId, flattenHolds(next.holds)) == nullptr) {
+                (m_targets->depth(monitorId) > 1 &&
+                 m_targets->nextUnheld(monitorId, flattenHolds(next.holds)) == nullptr)) {
                 ++it->second.refusedHandovers;
                 // Periodic: a consumer stuck being refused is worth saying again, unlike one that is
                 // reading normally.
@@ -4945,12 +5190,17 @@ WallpaperManager::Snapshot WallpaperManager::snapshot() const {
             status.focus = report->focus;
             status.windowMaximized = report->windowMaximized;
         }
+        status.fullscreen = fullscreenOnLocked(monitorId, Fullscreen::Reported);
         return status;
     };
     for (const auto& [monitorId, state] : m_monitors) out.pause.emplace(monitorId, pauseStatus(monitorId));
     for (const auto& [monitorId, setting] : m_pauseSettings) {
         if (!out.pause.contains(monitorId)) out.pause.emplace(monitorId, pauseStatus(monitorId));
     }
+
+    if (!m_otherAppFullscreen.empty()) out.otherAppFullscreen.action = otherAppActionFromJson(m_otherAppFullscreen);
+    out.otherAppFullscreen.reported = !m_outputsFullscreen.empty();
+    out.otherAppFullscreen.stopped = m_stop.inForce;
 
     out.sound = soundFromJson(m_sound);
     const auto soundStatus = [this](int monitorId) {

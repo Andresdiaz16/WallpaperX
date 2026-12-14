@@ -62,6 +62,7 @@ TestCase {
             property string output: ""
             property string unavailableReason: ""
             property string pauseMode: "unset by main.qml"
+            property bool stopped: false
             // The real item reports this only once a frame is on screen. The stand-in draws
             // nothing, so a check that wants the backdrop hidden must set it.
             property bool frameShown: false
@@ -1744,6 +1745,35 @@ TestCase {
         item.apply(200, '{"output":"DP-3","known":true,"path":"/w.png","monitor_id":0,"pause":"play"}');
         item.apply(200, '{"output":"DP-3","known":true,"path":"/w.png","monitor_id":0}');
         compare(surface.item.pauseMode, "", "a reply with no pause field reaches the renderer as an empty mode");
+    }
+
+    // GOAL: P4.399 -- main.qml hands the reply's `stopped` to the renderer, on and off again, and false when the
+    //       field is missing or not a boolean.
+    // WHY-THIS-SHAPE: the stand-in starts false, so the loading reply says true.
+    // CONTROL: control_batch.sh, 2026-12-13 (T47a), each alone, reverted (bytes restored, green again), in
+    //       backend/kde/kpackage/contents/ui/main.qml: onStoppedChanged's assignment deleted -> "the renderer
+    //       is told of a stop when it loads" red; `=== true` dropped from `stopped` -> "a stopped field that is
+    //       not a boolean is no stop" red. onLoaded's assignment is not controlled here, as with pauseMode
+    //       above: the reply that loads the renderer also changes `stopped`.
+    function test_the_renderer_is_told_of_a_stop() {
+        const item = loadPlugin(suite.namedScreen);
+        const surface = childNamed(item, "wallpaperxSurface");
+        verify(surface !== null, "the plugin has a surface");
+        surface.sourceComponent = standInRenderer;
+        const reply = extra => item.apply(200, '{"output":"DP-3","known":true,"path":"/w.png","monitor_id":0' + extra + '}');
+
+        reply(',"stopped":true');
+        compare(surface.status, Loader.Ready, "the stand-in renderer loaded, which is what lets this check fail");
+        compare(surface.item.stopped, true, "the renderer is told of a stop when it loads");
+        reply(',"stopped":false');
+        compare(surface.item.stopped, false, "the end of a stop reaches the loaded renderer");
+        reply(',"stopped":true');
+        compare(surface.item.stopped, true, "a stop reaches the loaded renderer");
+        reply(',"stopped":1');
+        compare(surface.item.stopped, false, "a stopped field that is not a boolean is no stop");
+        reply(',"stopped":true');
+        reply('');
+        compare(surface.item.stopped, false, "a reply with no stopped field, an older daemon's, is no stop");
     }
 
     // The one configuration where main.qml hides the backdrop: a stand-in renderer loaded on a

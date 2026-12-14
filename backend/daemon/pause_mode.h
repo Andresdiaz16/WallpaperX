@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include "setting_text.h"
+
 #include <cstddef>
 #include <iterator>
 #include <optional>
@@ -11,7 +13,8 @@
 namespace wallpaperx {
 
 // When a monitor's video stops on the picture it shows. A setting of the screen, not of the
-// wallpaper on it: it outlives every SetWallpaper.
+// wallpaper on it: it outlives every SetWallpaper. What a fullscreen application does is not decided
+// here but by one setting for every screen (other_app_setting.h).
 enum class PauseMode { Play, Always, WhileWindowFocused, WhileWindowMaximized };
 
 struct PauseModeNames {
@@ -29,7 +32,7 @@ inline constexpr PauseModeNames kPauseModes[] = {
     {PauseMode::WhileWindowFocused, "paused_while_focused", "focused",
      "paused while a window has the focus on that screen"},
     {PauseMode::WhileWindowMaximized, "paused_while_maximized", "maximized",
-     "paused while a window on that screen is maximized or fullscreen"},
+     "paused while a window on that screen is maximized"},
 };
 
 // Whether `mode` is one of the enum's values. The switch names every one, and the diagnostic made an
@@ -63,12 +66,7 @@ inline const char* toShortName(PauseMode mode) { return namesOf(mode).shortName;
 
 // One column of the table as a sentence's list: "a, b, c or d".
 inline std::string pauseModesText(const char* PauseModeNames::*column) {
-    std::string text;
-    for (std::size_t i = 0; i < std::size(kPauseModes); ++i) {
-        if (i > 0) text += i + 1 < std::size(kPauseModes) ? ", " : " or ";
-        text += kPauseModes[i].*column;
-    }
-    return text;
+    return choicesText(kPauseModes, [column](const PauseModeNames& row) { return row.*column; });
 }
 
 inline std::optional<PauseMode> pauseModeFromName(std::string_view name) {
@@ -93,8 +91,8 @@ inline std::string toJsonText(PauseMode mode) { return std::string("\"") + toStr
 // Nothing for a value this build does not know, which a newer build may have written: the row
 // carries it as read and the monitor plays.
 inline std::optional<PauseMode> pauseModeFromJson(std::string_view text) {
-    if (text.size() < 2 || text.front() != '"' || text.back() != '"') return std::nullopt;
-    return pauseModeFromName(text.substr(1, text.size() - 2));
+    const std::optional<std::string_view> name = quotedName(text);
+    return name ? pauseModeFromName(*name) : std::nullopt;
 }
 
 }  // namespace wallpaperx

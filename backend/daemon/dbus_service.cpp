@@ -136,8 +136,10 @@ void DbusService::forgetClient(const std::string& client) {
     // And what it said about its screens' windows: with nobody left to say a window is focused
     // there, a pause that rested on it ends.
     // So do its visibility reports, the lock screen's among them once it exits.
+    // And what it said of fullscreen applications: nobody else would ever take it back.
     const bool focusGone = m_manager.forgetOutputFocus(client);
-    if (m_manager.forgetOutputVisibility(client) || focusGone) m_worker.wake();
+    const bool fullscreenGone = m_manager.forgetOutputFullscreen(client);
+    if (m_manager.forgetOutputVisibility(client) || focusGone || fullscreenGone) m_worker.wake();
 
     // Likewise its claim on the images it was reading. A consumer that crashed holding a frame --
     // plasmashell restarts are routine, this daemon does not -- would otherwise keep those images
@@ -298,6 +300,16 @@ void DbusService::registerVTable() {
                     setOutputVisible(sender ? sender : "", outputName, visible);
                 })
                 .withInputParamNames("output_name", "visible"),
+            sdbus::registerMethod("SetOutputFullscreen")
+                .implementedAs([this](const std::string& outputName, bool fullscreen) {
+                    // By sender, as SetOutputVisible.
+                    const char* sender = m_object->getCurrentlyProcessedMessage().getSender();
+                    setOutputFullscreen(sender ? sender : "", outputName, fullscreen);
+                })
+                .withInputParamNames("output_name", "fullscreen"),
+            sdbus::registerMethod("SetOtherAppFullscreen")
+                .implementedAs([this](const std::string& action) { setOtherAppFullscreen(action); })
+                .withInputParamNames("action"),
             sdbus::registerMethod("SetMonitorPause")
                 .implementedAs([this](int32_t monitorId, const std::string& mode) { setMonitorPause(monitorId, mode); })
                 .withInputParamNames("monitor_id", "mode"),
@@ -354,9 +366,10 @@ void DbusService::registerVTable() {
             // schedule would have to poll. This says "the answer may have changed", once.
             sdbus::registerSignal("ImportModifiersChanged"),
             // No parameters, for the same reason: a consumer reads /config again, and that answer
-            // is the whole of what changed. Sent for a wallpaper set, a screen named, a pause, sound
-            // or frame-rate setting changed, a screen's `scene` status first built or changed, and a
-            // screen's last_error appearing, changing or clearing, whatever recorded it.
+            // is the whole of what changed. Sent for a wallpaper set, a screen named, a pause, sound,
+            // frame-rate or fullscreen setting changed, a screen's `scene` status first built or changed, a
+            // screen's last_error appearing, changing or clearing, whatever recorded it, and every screen
+            // stopping for a fullscreen application or starting again.
             sdbus::registerSignal("ConfigChanged"),
             // No parameters: GetStatus's `persistence` may have changed, because a config write
             // returned. Apart from ConfigChanged, which has every consumer read /config again and
@@ -612,7 +625,7 @@ void DbusService::setMonitorPause(int32_t monitorId, const std::string& mode) {
             std::printf("wallpaperx-daemon: SetMonitorPause(monitor=%d, mode=%s)\n", monitorId,
                         sanitizeForLog(mode).c_str());
             std::fflush(stdout);
-            // /config carries the mode: whether a fullscreen window hides the screen follows it.
+            // /config carries the mode, which the app shows and an older plugin follows.
             announceConfigChanged();
         }
     } catch (const InvalidRequest& e) {
@@ -625,6 +638,41 @@ void DbusService::setMonitorPause(int32_t monitorId, const std::string& mode) {
 
     // No render: a paused video keeps the picture it is showing, and one resumed goes on from it.
     m_worker.wake();
+}
+
+void DbusService::setOutputFullscreen(const std::string& client, const std::string& outputName, bool fullscreen) {
+    try {
+        if (!m_manager.setOutputFullscreen(outputName, fullscreen, client)) return;
+        std::printf("wallpaperx-daemon: SetOutputFullscreen(output=%s, fullscreen=%s)\n",
+                    sanitizeForLog(outputName).c_str(), fullscreen ? "true" : "false");
+        std::fflush(stdout);
+    } catch (const UnknownOutput& e) {
+        std::fprintf(stderr, "wallpaperx-daemon: SetOutputFullscreen rejected: %s\n", e.what());
+        throw sdbus::Error(sdbus::Error::Name{kErrorUnknownOutput}, e.what());
+    } catch (const InvalidRequest& e) {
+        std::fprintf(stderr, "wallpaperx-daemon: SetOutputFullscreen rejected: %s\n", e.what());
+        throw sdbus::Error(sdbus::Error::Name{kErrorInvalidArgs}, e.what());
+    }
+    m_worker.wake();
+}
+
+void DbusService::setOtherAppFullscreen(const std::string& action) {
+    bool changed = false;
+    try {
+        changed = m_manager.setOtherAppFullscreen(action);
+    } catch (const InvalidRequest& e) {
+        std::fprintf(stderr, "wallpaperx-daemon: SetOtherAppFullscreen rejected: %s\n", e.what());
+        throw sdbus::Error(sdbus::Error::Name{kErrorInvalidArgs}, e.what());
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "wallpaperx-daemon: SetOtherAppFullscreen failed: %s\n", e.what());
+        throw sdbus::Error(sdbus::Error::Name{kErrorRenderFailed}, e.what());
+    }
+    if (changed) {
+        std::printf("wallpaperx-daemon: SetOtherAppFullscreen(action=%s)\n", sanitizeForLog(action).c_str());
+        std::fflush(stdout);
+        announceConfigChanged();
+        m_worker.wake();
+    }
 }
 
 void DbusService::setSound(bool on) {
@@ -829,6 +877,12 @@ void DbusService::completeFrame(FrameCall call, int32_t monitorId, const std::st
                 logDescriptorRefusal(std::string(method) + "(monitor=" + std::to_string(monitorId) + ")", client);
             }
             call.returnError(sdbus::Error(sdbus::Error::Name{kErrorTooManyDescriptors}, descriptorRefusal(client)));
+            return;
+        }
+        if (exported.reason == NoFrameReason::Stopped) {
+            call.returnError(sdbus::Error(sdbus::Error::Name{kErrorStopped},
+                                          "the wallpapers are stopped while an application is fullscreen; this one is "
+                                          "loaded once none is"));
             return;
         }
         if (exported.reason == NoFrameReason::Unsupported) {
@@ -1103,9 +1157,19 @@ std::string DbusService::getStatus() {
             {"paused", monitor.paused},
             {"focus", toString(monitor.focus)},
             {"window_focused", monitor.focus == ScreenFocus::Window},
-            {"window_maximized", monitor.windowMaximized}};
+            {"window_maximized", monitor.windowMaximized},
+            {"fullscreen", monitor.fullscreen}};
     }
     status["pause"] = std::move(pause);
+
+    // `action` is null for a setting a newer build wrote, which this one keeps and applies as the default.
+    // `reported` false: nobody connected says what is fullscreen, so the setting does nothing. `stopped`:
+    // no screen draws or loads anything now, and a request waits.
+    const OtherAppFullscreenStatus& fullscreen = snap.otherAppFullscreen;
+    status["other_app_fullscreen"] = {
+        {"action", fullscreen.action ? nlohmann::json(namesOf(*fullscreen.action).name) : nlohmann::json(nullptr)},
+        {"reported", fullscreen.reported},
+        {"stopped", fullscreen.stopped}};
 
     // `enabled` is null for a setting a newer build wrote, which this one keeps and treats as on.
     // `heard` is what the three levels and the screen's focus report come to now; it does not say

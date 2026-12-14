@@ -10,7 +10,7 @@
 // monitor never gets again, and every later hand-over on it is refused for the life of the
 // session. That reads on the desktop as a wallpaper that freezes and never recovers.
 //
-// Two phases, each in a process of its own (argv[1]), because the plugin's release ledger and its
+// Three phases, each in a process of its own (argv[1]), because the plugin's release ledger and its
 // record of which daemon it is talking to are process-wide singletons with no reset:
 //
 //   hidden  -- an item taken off the screen gives back every image it holds, keeps nothing
@@ -25,6 +25,9 @@
 //              scene-graph passes this item asked for arrive. A window that stops running passes
 //              is what a lock screen, a fullscreen window or another session look like from inside
 //              plasmashell.
+//
+//   painted-newer -- the same against a daemon that takes SetOutputFullscreen, where a cover hides nothing
+//              and its end is seen on another path.
 //
 // Like the other importing item tests, this needs a frame the importer ACCEPTS, so it reports NOT
 // VERIFIED when this host cannot pair a GL context with the Vulkan device that produced the
@@ -85,7 +88,7 @@ using wallpaperx::testing::notVerified;
 using wallpaperx::testing::publishOneFrame;
 using wallpaperx::testing::vulkanDeviceUuid;
 
-enum class Phase { Hidden, Painted };
+enum class Phase { Hidden, Painted, PaintedNewer };
 
 const char* goalFor(Phase phase) {
     switch (phase) {
@@ -94,6 +97,7 @@ const char* goalFor(Phase phase) {
                    "importable, asks for nothing while it is away, draws again when it comes back, and a reader "
                    "from before the hide cannot free the image it has since been re-handed)";
         case Phase::Painted:
+        case Phase::PaintedNewer:
             return "S13.167 (the item tells the daemon when the desktop has stopped drawing what it hands over, and "
                    "when it starts again)";
     }
@@ -133,6 +137,11 @@ public:
                 message.member() == QLatin1String("SetOutputFocusState")) {
                 return connection.send(message.createReply());
             }
+            // Left to Qt's unknown-method error otherwise, as a daemon from before the call answers.
+            if (knowsFullscreen && message.member() == QLatin1String("SetOutputFullscreen")) {
+                ++m_fullscreenReports;
+                return connection.send(message.createReply());
+            }
             if (message.member() == QLatin1String("SetOutputVisible")) {
                 const QList<QVariant> args = message.arguments();
                 if (args.size() >= 2) {
@@ -146,8 +155,11 @@ public:
 
     const std::vector<VisibilityReport>& visibility() const { return m_visibility; }
     int sizeReports() const { return m_sizeReports; }
+    int fullscreenReports() const { return m_fullscreenReports; }
+    bool knowsFullscreen = false;
 
 private:
+    int m_fullscreenReports = 0;
     std::vector<VisibilityReport> m_visibility;
     int m_sizeReports = 0;
 };
@@ -282,6 +294,7 @@ bool runPhase(Phase phase) {
         // does NOT treat as a hand-over, so the watch that answers "is this desktop drawing" would
         // stop being armed and the phase would grade a plugin that had simply gone quiet.
         DesktopStub stub(device, std::vector<const wallpaperx::OffscreenTarget*>(400, &target));
+        stub.knowsFullscreen = phase == Phase::PaintedNewer;
         if (!bus.isConnected() || !bus.registerService(QString::fromUtf8(kService)) ||
             !bus.registerVirtualObject(QString::fromUtf8(kPath), &stub)) {
             notVerified(kGoal, "no session bus this run could own io.wallpaperx.Daemon on: " +
@@ -397,7 +410,7 @@ bool runPhase(Phase phase) {
         check(claimsFrameShown(scene.item), "the item is showing a frame before anything is hidden");
         check(stub.releases().empty(), "and it has released nothing while it is showing it");
 
-        if (phase == Phase::Painted) {
+        if (phase != Phase::Hidden) {
             // GOAL: S13.167 -- the item tells the daemon that this screen is NOT being drawn once
             //       the passes it asks for stop arriving, and tells it the screen is drawn again
             //       when they come back. Qt goes on calling an occluded window's item visible and
@@ -522,11 +535,17 @@ bool runPhase(Phase phase) {
 
             // GOAL: S15.980 -- when a cover ends on a screen the paint watch had found dark, the item reports
             //       visible at once, without waiting for a pass its slowed probe would ask for.
+            //       Against an older daemon (painted) that is the hide ending; against a newer one
+            //       (painted-newer), where the cover hid nothing, setDesktopCovered's own step.
             // WHY-THIS-SHAPE: no pass runs from the uncover on, so the only way to "visible" is the item's own
             //       assumption; a plugin that left it to the probe never gets there without a pass, whatever
             //       the timing. The dark state is reached afresh, so this does not ride on the step above.
-            // CONTROL: via control_batch.sh 2026-10-27, `m_painting = true;` deleted from hiddenByStateChanged
-            //       (backend/kde/wallpaperx_item.cpp) -> this line red. Reverted.
+            // CONTROL: control_batch.sh, 2026-12-13 (T47a), each alone, reverted (bytes restored, green again),
+            //       in backend/kde/wallpaperx_item.cpp: `m_painting = true;` deleted from assumeDrawn() -> this
+            //       line red in item_offscreen_painted and in item_offscreen_painted-newer; `assumeDrawn();`
+            //       deleted from setDesktopCovered -> red in painted-newer; FullscreenReports::report()
+            //       returning at once -> "and the stub took the cover ..." red in painted-newer.
+            // COVERAGE-ASSERT: the stub must have taken a fullscreen report in painted-newer and none in painted.
             if (reportedBack) {
                 const size_t beforeDarkAgain = stub.visibility().size();
                 sinceAnnounce.restart();
@@ -559,6 +578,8 @@ bool runPhase(Phase phase) {
                         },
                         2000);
                     check(shownAtOnce, "a cover ending on a dark screen reports it visible with no pass having run");
+                    check((stub.fullscreenReports() > 0) == stub.knowsFullscreen,
+                          "and the stub took the cover as the daemon this phase stands for");
                     if (!shownAtOnce) std::fprintf(stderr, "  reports: %s\n", describeVisibility(stub).c_str());
                 }
             }
@@ -770,6 +791,7 @@ Phase phaseFromArgs(int argc, char** argv, bool& recognised) {
     recognised = true;
     if (argc > 1 && std::strcmp(argv[1], "hidden") == 0) return Phase::Hidden;
     if (argc > 1 && std::strcmp(argv[1], "painted") == 0) return Phase::Painted;
+    if (argc > 1 && std::strcmp(argv[1], "painted-newer") == 0) return Phase::PaintedNewer;
     recognised = false;
     return Phase::Hidden;
 }
@@ -793,7 +815,7 @@ int main(int argc, char** argv) {
     if (!recognised) {
         // A harness fault, not a skip: an entry naming a phase this binary does not have would
         // otherwise run the first one twice and report both as covered.
-        wallpaperx::testing::harnessFailure("no phase was named on the command line; expected one of hidden, painted");
+        wallpaperx::testing::harnessFailure("no phase was named on the command line; expected one of hidden, painted, painted-newer");
         (void)wallpaperx::testing::reportHarnessFaults("in this test file, not in the plugin");
         return 1;
     }

@@ -249,6 +249,15 @@ std::expected<DaemonStatus, QString> parseDaemonStatus(const QByteArray& json)
         }
     }
 
+    const QJsonValue fullscreen = root.value(QStringLiteral("other_app_fullscreen"));
+    if (!fullscreen.isUndefined()) {
+        if (!fullscreen.isObject()) {
+            return refuse("has a fullscreen setting that is not an object");
+        }
+        const QString action = fullscreen.toObject().value(QStringLiteral("action")).toString();
+        status.otherAppFullscreen = otherAppActionFrom(action.toStdString()) ? action : QString();
+    }
+
     const QJsonObject persistence = root.value(QStringLiteral("persistence")).toObject();
     status.persistenceStatus = persistence.value(QStringLiteral("status")).toString();
     status.persistenceDetail = readableFromDaemon(persistence.value(QStringLiteral("detail")).toString());
@@ -349,6 +358,15 @@ QVariantList DaemonClient::frameRateChoices() const
     }
     add(kScreenFrameRate);
     return choices;
+}
+
+QStringList DaemonClient::otherAppActions() const
+{
+    QStringList names;
+    for (const OtherAppActionNames& row : kOtherAppActions) {
+        names.append(QString::fromLatin1(row.name));
+    }
+    return names;
 }
 
 QString DaemonClient::persistenceProblem() const
@@ -527,6 +545,13 @@ void DaemonClient::setFrameRate(QObject* context, int rate, Done done)
     QDBusMessage message = method("SetFrameRate");
     message.setArguments({rate});
     sendSetting(context, message, [this, rate] { written(m_status.frameRates).rate = rate; }, std::move(done));
+}
+
+void DaemonClient::setOtherAppFullscreen(QObject* context, const QString& action, Done done)
+{
+    QDBusMessage message = method("SetOtherAppFullscreen");
+    message.setArguments({action});
+    sendSetting(context, message, [this, action] { m_status.otherAppFullscreen = action; }, std::move(done));
 }
 
 void DaemonClient::setScreenFrameRate(QObject* context, int monitorId, int rate, Done done)

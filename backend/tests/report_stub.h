@@ -3,8 +3,8 @@
 #pragma once
 
 // A stand-in daemon for the plugin's screen reports -- SetOutputSize, SetOutputVisible, SetOutputRefreshRate,
-// and the focus report as SetOutputFocusState or an older daemon's SetOutputFocus -- for tests that run the
-// item with no GPU. Every report is recorded in arrival
+// SetOutputFullscreen, and the focus report as SetOutputFocusState or an older daemon's SetOutputFocus -- for
+// tests that run the item with no GPU. Every report is recorded in arrival
 // order and answered with success unless a test told it otherwise. GetFrame is refused with
 // NoFrame, so the item never imports anything and never arms its paint watch; GetAcquireTimeline is
 // answered as a daemon from before it existed.
@@ -56,6 +56,15 @@ public:
 
     ReportStub() { m_clock.start(); }
 
+    // Whether this daemon has SetOutputFullscreen, as today's does. Without it the call is answered as by a
+    // daemon from before it, and the item then hides a screen a fullscreen window covers. An item learns
+    // which it has from the answer and forgets it only when the name changes owner.
+    bool knowsFullscreen = false;
+    // The screen each declined SetOutputFullscreen named.
+    std::vector<QString> declinedFullscreen;
+    // What GetFrame is refused with.
+    QString frameError = QStringLiteral("io.wallpaperx.Daemon.Error.NoFrame");
+
     QString introspect(const QString&) const override { return QString(); }
 
     // The clock every Call::atMs is read on, for a test that times something against a report.
@@ -65,19 +74,24 @@ public:
         if (message.interface() != QLatin1String(kInterface)) return false;
         const QString member = message.member();
         if (member == QLatin1String("GetFrame")) {
-            return connection.send(message.createErrorReply(QStringLiteral("io.wallpaperx.Daemon.Error.NoFrame"),
-                                                            QStringLiteral("this stub has no frames")));
+            return connection.send(message.createErrorReply(frameError, QStringLiteral("this stub has no frames")));
         }
         if (member == QLatin1String("GetAcquireTimeline")) {
             return connection.send(message.createErrorReply(QStringLiteral("org.freedesktop.DBus.Error.UnknownMethod"),
                                                             QStringLiteral("no method GetAcquireTimeline here")));
+        }
+        // Kept apart from the reports a daemon has, since an older one has no such report.
+        if (member == QLatin1String("SetOutputFullscreen") && !knowsFullscreen) {
+            declinedFullscreen.push_back(message.arguments().value(0).toString());
+            return connection.send(message.createErrorReply(QStringLiteral("org.freedesktop.DBus.Error.UnknownMethod"),
+                                                            QStringLiteral("no method SetOutputFullscreen here")));
         }
         if (member == QLatin1String("ReleaseBuffer") || member == QLatin1String("SetImportModifiers")) {
             return connection.send(message.createReply());
         }
         if (member != QLatin1String("SetOutputSize") && member != QLatin1String("SetOutputVisible") &&
             member != QLatin1String("SetOutputFocus") && member != QLatin1String("SetOutputFocusState") &&
-            member != QLatin1String("SetOutputRefreshRate")) {
+            member != QLatin1String("SetOutputRefreshRate") && member != QLatin1String("SetOutputFullscreen")) {
             return false;
         }
 

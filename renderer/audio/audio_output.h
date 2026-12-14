@@ -104,6 +104,11 @@ public:
     enum class Content { Unknown, Sound, None, Failed };
     Content content() const noexcept;
 
+    // Whether the sound server has asked this track's stream for sound, a looping one's included, as opposed
+    // to play() having asked for it to be heard. Holds through a stop(), until the stream is lost, which is told
+    // to the output's `changed`.
+    bool served() const noexcept;
+
 private:
     friend class AudioOutput;
     AudioTrack(std::shared_ptr<AudioTrackState> state, AudioOutput& output);
@@ -136,8 +141,8 @@ public:
 
     // `log` receives one line per event worth a line, on this output's thread. Its text can carry
     // a file path as given. `changed` is called on this output's thread, never the stream's realtime
-    // one, after a track's content() changes; it must only signal its owner and throw nothing, as
-    // the owner may be calling into a track meanwhile under its own locks.
+    // one, after a track's content() changes or its served() ends; it must only signal its owner and throw
+    // nothing, as the owner may be calling into a track meanwhile under its own locks.
     AudioOutput(std::function<void(const std::string&)> log, ContentScope scope, std::function<void()> changed = {});
     ~AudioOutput();
 
@@ -195,6 +200,7 @@ private:
     void closeDecoder(AudioTrackState& track) noexcept;
     void closeAfterFailure(AudioTrackState& track) noexcept;
     void setContent(AudioTrackState& track, AudioTrack::Content content) noexcept;
+    void tellChanged() noexcept;
 
     std::function<void(const std::string&)> m_log;
     ContentScope m_scope;

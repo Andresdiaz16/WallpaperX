@@ -224,6 +224,18 @@ void ApplyController::setFrameRate(int rate)
                         [this, rate](DaemonClient::Done done) { m_daemon.setFrameRate(this, rate, std::move(done)); });
 }
 
+void ApplyController::setOtherAppFullscreen(const QString& action)
+{
+    if (!otherAppActionFrom(action.toStdString())) {
+        return;
+    }
+    changeGlobalSetting(m_otherAppFullscreen, &ApplyController::otherAppFullscreenChanged, action,
+                        tr("What a fullscreen application does was not changed."),
+                        [this, action](DaemonClient::Done done) {
+                            m_daemon.setOtherAppFullscreen(this, action, std::move(done));
+                        });
+}
+
 void ApplyController::setScreenFrameRate(int rate)
 {
     if (rate != 0 && !isFrameRate(rate)) {

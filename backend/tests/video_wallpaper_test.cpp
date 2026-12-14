@@ -1465,8 +1465,8 @@ void runBusChecks(sdbus::IProxy& proxy, FrameReadyLog& signals, const std::strin
     // CONTROL: in backend/daemon/wallpaper_manager.cpp, the render pass's `ensureTargets(monitorId, size)`
     //       given the size with its axes swapped when the pass draws a video -> "FAIL: the video frame is
     //       served at the monitor's target size, not the clip's", alone (the pixel check below reads the
-    //       frame at its own size and stays green). Via control_batch.sh, --phase '^bus$', 2026-10-14,
-    //       NVIDIA. Reverted.
+    //       frame at its own size and stays green). Via control_batch.sh, --phase '^bus$', re-run
+    //       2026-12-13, NVIDIA. Reverted.
     const bool sized = frame.width == kTargetWidth && frame.height == kTargetHeight;
     check(sized, "the video frame is served at the monitor's target size, not the clip's");
     if (!sized) {
@@ -4168,10 +4168,10 @@ void runVisibilityChecks(sdbus::IProxy& proxy, const PictureLog& pictures, const
     //       announced can satisfy.
     // CONTROL: in backend/daemon/dbus_service.cpp, the `m_worker.wake();` line deleted from
     //       setOutputVisible() -> "FAIL: a screen reporting that it is drawn again starts its video,
-    //       with nothing else asked for", after the 30 s limit. In
-    //       backend/daemon/wallpaper_manager.cpp, the `if (!visible || wasDrawn) return;` guard in
-    //       setOutputVisible() changed to `return;` -- so the covered-to-drawn edge credits nothing
-    //       -- reddens the same line. Both observed 2026-09-20. Reverted.
+    //       with nothing else asked for", after the 30 s limit (2026-09-20). In
+    //       backend/daemon/wallpaper_manager.cpp, setOutputVisible() recording the report without
+    //       changeStandstillLocked() -- so the covered-to-drawn edge credits nothing -- reddens the same
+    //       line (control_batch.sh 2026-12-13, NVIDIA). Reverted.
     // COVERAGE-ASSERT: both preconditions are asserted rather than assumed -- the monitor is
     //       required to read as unwatched with its screen drawn, and the session is required to
     //       have been closed. A run that reached neither could not fail this check.
@@ -4859,9 +4859,9 @@ void runWatchEvidenceChecks(const WallpaperManager::Config& config, const std::s
     //       the whole claim; reading it on the monitor that lost the name would be satisfied by a
     //       daemon that simply forgot both. The still is there so the new monitor has a status
     //       entry to read at all -- GetStatus lists wallpapers.
-    // CONTROL: in backend/daemon/wallpaper_manager.cpp, the `m_outputsDrawn.erase(existing->first);` line
+    // CONTROL: in backend/daemon/wallpaper_manager.cpp, the `m_outputsDrawn.erase(binding->first);` line
     //       deleted from bindOutputLocked() -> "FAIL: a screen name rebound to another monitor does not carry its
-    //       old not-drawn verdict", printing screen_visible false. control_batch.sh 2026-10-29, --phase watchEvidence.
+    //       old not-drawn verdict", printing screen_visible false. control_batch.sh 2026-12-13, --phase watchEvidence.
     {
         const std::string name = screenOf(kMonitorEvidence);
         manager.setOutputVisible(name, false, "test");
@@ -4883,7 +4883,8 @@ void runWatchEvidenceChecks(const WallpaperManager::Config& config, const std::s
         //       line, and one that ignores the reporter on leaving is red on the second.
         // CONTROL: control_batch.sh 2026-10-29, --phase watchEvidence, each alone, reverted, in
         //       backend/daemon/wallpaper_manager.cpp: outputDrawnLocked's any_of made all_of -> the first line;
-        //       forgetOutputVisibility's `reports.erase(client)` made `0` -> the second line.
+        //       forgetOutputVisibility's `reports.erase(client)` made `0` -> the second line; made
+        //       `reports.count(client)`, 2026-12-13 -> the same.
         auto status = [&] { return monitorStatus(manager, kMonitorRebound); };
         manager.setOutputVisible(name, false, ":1.greeter");
         manager.setOutputVisible(name, true, ":1.shell");
@@ -7078,7 +7079,7 @@ void runEvictionWatchChecks(const WallpaperManager::Config& config, const std::v
     //       deleted from evictIdleVideoSessionLocked() -> "FAIL: a screen that says it is not being
     //       drawn gives its session up for the ninth video", because nothing is then evictable and
     //       the ninth is refused again. Re-run via control_batch.sh, --phase '^evictionWatch$',
-    //       2026-10-18, NVIDIA. Reverted.
+    //       2026-12-13, NVIDIA. Reverted.
     manager.setOutputVisible(screenOf(kEvictionWatchMonitors[2]), false, "test");
     // Asked for again, not merely re-rendered: a pass that failed marks the request serviced, so
     // renderPending() on its own would answer "nothing to do" and this check would read a no-op.
@@ -12219,8 +12220,8 @@ void runSharedReleaseChecks(const WallpaperManager::Config& base, const std::str
     // CONTROL: control_batch.sh 2026-10-18, phase sharedRelease, both entries, each alone, reverted
     //       (backend/daemon/wallpaper_manager.cpp): advanceSessionLocked's `playing` made
     //       `anyIn(Playing) && !anyIn(Stopped)` -> "...not released while one of its screens plays";
-    //       `paused = paused || pausedLocked(...)` made `paused = pausedLocked(...)` -> "...kept past the idle
-    //       delay"; releaseVideoSessionLocked() recording only the first member -> "...every screen" (re-run
+    //       `paused = paused || pausedBySettingLocked(...)` made `paused = pausedBySettingLocked(...)` -> "...kept
+    //       past the idle delay" (re-run 2026-12-13, NVIDIA); releaseVideoSessionLocked() recording only the first member -> "...every screen" (re-run
     //       2026-10-24 on NVIDIA and Lavapipe, alone).
     if (!share(released, kPlays, kHidden)) {
         check(false, "two screens share a decoder before the release checks");

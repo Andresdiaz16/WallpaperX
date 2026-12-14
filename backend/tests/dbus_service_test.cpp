@@ -658,6 +658,8 @@ void runHostChecks(sdbus::IProxy& proxy, const std::string& imagePath, const Che
         {"method", "SetMonitorOutput", ArgList{{"in", "i:monitor_id"}, {"in", "s:output_name"}}},
         {"method", "SetOutputSize", ArgList{{"in", "s:output_name"}, {"in", "u:width"}, {"in", "u:height"}}},
         {"method", "SetOutputVisible", ArgList{{"in", "s:output_name"}, {"in", "b:visible"}}},
+        {"method", "SetOutputFullscreen", ArgList{{"in", "s:output_name"}, {"in", "b:fullscreen"}}},
+        {"method", "SetOtherAppFullscreen", ArgList{{"in", "s:action"}}},
         {"method", "SetMonitorPause", ArgList{{"in", "i:monitor_id"}, {"in", "s:mode"}}},
         {"method", "SetOutputFocus",
          ArgList{{"in", "s:output_name"}, {"in", "b:window_focused"}, {"in", "b:window_maximized"}}},
@@ -982,7 +984,7 @@ void runOutputNameChecks(sdbus::IProxy& proxy, const Check& check) {
     // CONTROL: the release loop deleted from WallpaperManager::bindOutputLocked (backend/daemon/
     //       wallpaper_manager.cpp) -> "FAIL: naming a monitor releases the name it answered to
     //       before" and "FAIL: naming a monitor with the name it already has leaves exactly one
-    //       binding".
+    //       binding". Re-run 2026-12-13, the loop stepping over the name (`++it`) for `it = release(it)`.
     check(errorNameFrom([&] { setMonitorOutput(proxy, kMonitorOutputA, "DP-FIRST"); }).empty(),
           "naming monitor A 'DP-FIRST' is accepted");
     check(errorNameFrom([&] { setMonitorOutput(proxy, kMonitorOutputA, "DP-SECOND"); }).empty(),
@@ -3880,7 +3882,8 @@ void runPauseWireChecks(const wallpaperx::WallpaperManager::Config& base, const 
                                                                  {"paused", false},
                                                                  {"focus", "none"},
                                                                  {"window_focused", false},
-                                                                 {"window_maximized", false}});
+                                                                 {"window_maximized", false},
+                                                                 {"fullscreen", false}});
         };
         const bool plays = unreported(focused, "paused_while_focused") && unreported(maximized, "paused_while_maximized");
         check(plays, "before any focus report, both window modes play");
@@ -3983,12 +3986,10 @@ void runPauseWireChecks(const wallpaperx::WallpaperManager::Config& base, const 
     // WHY-THIS-SHAPE: the monitor taking the name is in the same focused mode, so a report that
     //       travelled with the name pauses it. The second half renames monitor 1 away from DP-PM and
     //       back: a report left on the unbound name is invisible until the name is bound again.
-    // CONTROL: via control_batch.sh, --phase '^pauseWire$', 2026-09-30, in bindOutputLocked()
-    //       (backend/daemon/wallpaper_manager.cpp), each alone: `m_outputFocus.erase(existing->first);`
-    //       deleted -> "FAIL: a screen name moved to another monitor takes no focus report with it",
-    //       monitor 4 reading "paused":true; the loop's `m_outputFocus.erase(it->first);` deleted -> "FAIL: a
-    //       name a monitor gave up brings no old report back when bound again", monitor 1 paused. Each alone.
-    //       Reverted.
+    // CONTROL: via control_batch.sh, --phase '^pauseWire$', 2026-12-13, in bindOutputLocked()
+    //       (backend/daemon/wallpaper_manager.cpp): `m_outputFocus.erase(binding->first);` deleted from what both
+    //       ways of losing a name share -> "FAIL: a screen name moved to another monitor takes no focus report
+    //       with it" and "FAIL: a name a monitor gave up brings no old report back when bound again". Restored.
     {
         const std::string moved = errorNameFrom([&] {
             setOutputFocus(proxy, "DP-PF", true, false);
@@ -4080,7 +4081,8 @@ void runPauseWireChecks(const wallpaperx::WallpaperManager::Config& base, const 
                                                       {"paused", true},
                                                       {"focus", "none"},
                                                       {"window_focused", false},
-                                                      {"window_maximized", false}});
+                                                      {"window_maximized", false},
+                                                      {"fullscreen", false}});
         check(listed, "a monitor with a pause setting and no wallpaper is listed in GetStatus's pause object");
         if (!listed) std::fprintf(stderr, "  answered '%s'; status: %s\n", answered.c_str(), status.json().dump().c_str());
     }
@@ -5117,8 +5119,8 @@ void runFocusStateWireChecks(const wallpaperx::WallpaperManager::Config& base, c
     //       throughout, the state in which sound is meant to play; one level is switched off at a time and
     //       back, so a rule ignoring any one of them shows on its own line.
     // CONTROL: via control_batch.sh, --phase '^focusStateWire$', re-run 2026-10-16, each alone, reverted, one term
-    //       of soundHeardLocked (backend/daemon/wallpaper_manager.cpp) dropped: the `soundOn(m_sound)` test ->
-    //       "FAIL: switching off sound on every screen alone silences the screen"; the screen setting's ->
+    //       of soundHeardLocked (backend/daemon/wallpaper_manager.cpp) dropped: the `soundOn(m_sound)` test, now in
+    //       soundAllowedLocked() and re-run 2026-12-13 -> "FAIL: switching off sound on every screen alone silences the screen"; the screen setting's ->
     //       "... the screen's sound ..."; `wallpaperMuted(...)` -> "... its wallpaper's mute ...". Each alone.
     {
         const std::string premiseError = errorNameFrom([&] { setOutputFocusState(proxy, "DP-HEARD", "desktop", false); });
@@ -5511,7 +5513,8 @@ void runBufferHoldChecks(const wallpaperx::WallpaperManager::Config& config, con
     //       of the refusal in WallpaperManager::exportCurrentFrame (backend/daemon/
     //       wallpaper_manager.cpp) deleted, leaving only the cap and holder-limit half -> "FAIL:
     //       a hand-over that would take the producer's last free image is refused", printing the
-    //       id the third consumer was handed instead, among eight lines.
+    //       id the third consumer was handed instead, among eight lines. Re-run 2026-12-13, that half never
+    //       reached; its line and the one of the reserve's note below both red.
     const Handover refusedForCarol = fetchHandover(manager, kMonitorHoldRing, carol);
     check(refusedForCarol.refused(), "a hand-over that would take the producer's last free image is refused");
     if (!refusedForCarol.refused()) {

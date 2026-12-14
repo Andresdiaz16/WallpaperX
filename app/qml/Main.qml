@@ -24,6 +24,8 @@ ApplicationWindow {
                                                                                   : window.daemon.sound
     readonly property int shownFrameRate: window.applier.pendingFrameRate !== undefined ? window.applier.pendingFrameRate
                                                                                         : window.daemon.frameRate
+    readonly property string shownOtherAppFullscreen: window.applier.pendingOtherAppFullscreen !== undefined
+                                                      ? window.applier.pendingOtherAppFullscreen : window.daemon.otherAppFullscreen
 
     ColumnLayout {
         anchors.fill: parent
@@ -93,6 +95,62 @@ ApplicationWindow {
             textFormat: Text.PlainText
             visible: text !== ""
             text: window.applier.frameRateState === ApplyController.Failed ? window.applier.frameRateMessage : ""
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
+
+            Label {
+                textFormat: Text.PlainText
+                text: qsTr("Other application fullscreen:")
+            }
+            ComboBox {
+                id: fullscreen
+
+                // One the app has no words for yet is offered under its own name.
+                readonly property var labels: ({
+                    keep_running: qsTr("Keep running"),
+                    mute: qsTr("Mute"),
+                    pause_per_monitor: qsTr("Pause per monitor"),
+                    pause_all: qsTr("Pause all"),
+                    stop: qsTr("Stop (free memory)")
+                })
+
+                Layout.preferredWidth: 340
+                textRole: "text"
+                valueRole: "action"
+                model: window.daemon.otherAppActions.map(action => ({ action: action, text: fullscreen.labels[action] ?? action }))
+                enabled: window.daemon.state === DaemonClient.Ready && window.daemon.knowsOtherAppFullscreen
+                         && window.applier.otherAppFullscreenState !== ApplyController.Working
+                // Not indexOfValue(), which finds nothing until the box is complete and is then not asked again.
+                function shownIndex(): int {
+                    return fullscreen.model.findIndex(choice => choice.action === window.shownOtherAppFullscreen);
+                }
+                currentIndex: fullscreen.shownIndex()
+                displayText: fullscreen.currentIndex >= 0 ? fullscreen.currentText
+                             : window.daemon.knowsOtherAppFullscreen ? qsTr("Set by a newer WallpaperX") : ""
+                onActivated: {
+                    window.applier.setOtherAppFullscreen(fullscreen.currentValue);
+                    // The choice shows only once the daemon has it, through the binding.
+                    fullscreen.currentIndex = Qt.binding(() => fullscreen.shownIndex());
+                }
+            }
+            BusyIndicator {
+                Layout.preferredHeight: fullscreen.implicitHeight
+                Layout.preferredWidth: fullscreen.implicitHeight
+                visible: window.applier.otherAppFullscreenState === ApplyController.Working
+                running: visible
+            }
+            Item {
+                Layout.fillWidth: true
+            }
+        }
+        Label {
+            Layout.fillWidth: true
+            wrapMode: Text.Wrap
+            textFormat: Text.PlainText
+            visible: text !== ""
+            text: window.applier.otherAppFullscreenState === ApplyController.Failed ? window.applier.otherAppFullscreenMessage : ""
         }
 
         Label {

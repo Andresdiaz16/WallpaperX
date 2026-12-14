@@ -230,15 +230,7 @@ const OffscreenTarget& OffscreenTargetManager::create(int monitorId, uint32_t wi
     // it already had. Nothing built here has been submitted against, so on either exit that
     // undoes the build the new images are dropped without a drain.
     Ring ring;
-    ring.images.reserve(depth);
-    try {
-        for (uint32_t slot = 0; slot < depth; ++slot) {
-            ring.images.push_back(makeTarget(width, height));
-        }
-    } catch (...) {
-        for (OffscreenTarget& image : ring.images) dropTarget(image);
-        throw;
-    }
+    ring.images = makeTargets(depth, width, height);
 
     if (auto existing = m_targets.find(monitorId); existing != m_targets.end()) {
         std::vector<OffscreenTarget*> old;
@@ -254,6 +246,18 @@ const OffscreenTarget& OffscreenTargetManager::create(int monitorId, uint32_t wi
 
     auto [it, inserted] = m_targets.insert_or_assign(monitorId, std::move(ring));
     return it->second.images[it->second.current];
+}
+
+std::vector<OffscreenTarget> OffscreenTargetManager::makeTargets(std::size_t count, uint32_t width, uint32_t height) {
+    std::vector<OffscreenTarget> made;
+    made.reserve(count);
+    try {
+        while (made.size() < count) made.push_back(makeTarget(width, height));
+    } catch (...) {
+        for (OffscreenTarget& image : made) dropTarget(image);
+        throw;
+    }
+    return made;
 }
 
 OffscreenTarget OffscreenTargetManager::makeTarget(uint32_t width, uint32_t height) {
@@ -354,6 +358,38 @@ void OffscreenTargetManager::dropTarget(OffscreenTarget& target) {
     vkDestroyFramebuffer(m_device.device(), target.framebuffer, nullptr);
     vkDestroyImageView(m_device.device(), target.view, nullptr);
     m_device.memory().destroyImage(target.image);
+}
+
+bool OffscreenTargetManager::keepCurrentOnly(int monitorId) {
+    Ring& ring = m_targets.at(monitorId);
+    std::vector<OffscreenTarget*> others;
+    for (std::size_t slot = 0; slot < ring.images.size(); ++slot) {
+        if (slot != ring.current) others.push_back(&ring.images[slot]);
+    }
+    if (others.empty()) return true;
+    if (!destroyTargets(others)) return false;
+    if (ring.current != 0) ring.images.front() = std::move(ring.images[ring.current]);
+    ring.images.resize(1);
+    ring.current = 0;
+    return true;
+}
+
+void OffscreenTargetManager::refill(int monitorId, uint32_t depth) {
+    m_device.assertGpuThread("OffscreenTargetManager::refill");
+    Ring& ring = m_targets.at(monitorId);
+    if (ring.images.size() >= depth) return;
+    const uint32_t width = ring.images[ring.current].width;
+    const uint32_t height = ring.images[ring.current].height;
+    // Before the images are made, which nothing would free if adding them threw.
+    ring.images.reserve(depth);
+    for (OffscreenTarget& image : makeTargets(depth - ring.images.size(), width, height)) {
+        ring.images.push_back(std::move(image));
+    }
+}
+
+std::size_t OffscreenTargetManager::depth(int monitorId) const {
+    const auto ring = m_targets.find(monitorId);
+    return ring == m_targets.end() ? 0 : ring->second.images.size();
 }
 
 bool OffscreenTargetManager::has(int monitorId) const {

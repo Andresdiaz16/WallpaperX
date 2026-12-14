@@ -75,8 +75,11 @@ WallpaperItem {
     readonly property int monitorId:
         (root.reply && typeof root.reply.monitor_id === "number") ? root.reply.monitor_id : -1
 
-    // This screen's pause mode, which decides whether a fullscreen window hides it. Empty from a
-    // daemon that does not say.
+    // Whether the daemon has every wallpaper stopped for a fullscreen application.
+    readonly property bool stopped: root.reply !== null && root.reply.stopped === true
+
+    // This screen's pause mode, by which a fullscreen window hides it from a daemon older than the report
+    // of one. Empty from a daemon that does not say.
     readonly property string pauseMode:
         (root.reply && typeof root.reply.pause === "string") ? root.reply.pause : ""
 
@@ -279,6 +282,7 @@ WallpaperItem {
             // under the same screen.
             root.rendererItem.output = root.connector;
             root.rendererItem.pauseMode = root.pauseMode;
+            root.rendererItem.stopped = root.stopped;
         }
         // State from an item that is going away would otherwise outlive it.
         onStatusChanged: {
@@ -301,6 +305,9 @@ WallpaperItem {
             }
             function onPauseModeChanged() {
                 if (root.rendererItem !== null) root.rendererItem.pauseMode = root.pauseMode;
+            }
+            function onStoppedChanged() {
+                if (root.rendererItem !== null) root.rendererItem.stopped = root.stopped;
             }
         }
 

@@ -170,6 +170,7 @@ enum class Phase {
     LateAcquire,
     NewerReply,
     NewerFailure,
+    Stopped,
 };
 
 struct PhaseName {
@@ -218,6 +219,7 @@ constexpr PhaseName kPhases[] = {
     {Phase::NewerReply, "newer-reply", "S15.351 (a lost import with a newer reply already in asks nothing more)"},
     {Phase::NewerFailure, "newer-failure",
      "S15.351 (a failed hand-over with a newer reply already in asks nothing more)"},
+    {Phase::Stopped, "stopped", "P4.399 (during a stop the picture stays and every other import goes)"},
 };
 
 // The private bus seen from outside, for the whole run, so the end of main can say whether any frame
@@ -451,7 +453,7 @@ bool runPhase(const PhaseName& which) {
         // image is the point.
         size_t imageCount = 1;
         if (phase == Phase::Counts || phase == Phase::StaleDaemon || phase == Phase::StaleMonitor ||
-            phase == Phase::Offscreen || phase == Phase::Declare) {
+            phase == Phase::Offscreen || phase == Phase::Declare || phase == Phase::Stopped) {
             imageCount = wallpaperx::kTargetDepth;
         } else if (phase == Phase::Pixels || phase == Phase::HandOverModifier || phase == Phase::DeclareMonitor ||
                    phase == Phase::DeclareDaemon || phase == Phase::RestartPending) {
@@ -1333,6 +1335,58 @@ bool runPhase(const PhaseName& which) {
                     stub.refuseFurtherWith(QStringLiteral("io.wallpaperx.Error.NoFrame"));
                     stub.sendHeldReply();
                 }
+                return true;
+            }
+
+            case Phase::Stopped: {
+                TextureWatch watch(&scene.window);
+                if (!importWholeRing(scene, stub, bus, watch, imageCount)) return true;
+                QSGTexture* drawn = itemTexture(scene.item);
+                const size_t before = watch.destroyed();
+
+                // GOAL: P4.399 -- told that the daemon has stopped every wallpaper, the item frees every import
+                //       but the one it shows, without a new picture, and goes on showing that one.
+                // WHY-THIS-SHAPE: as the stale-daemon phase: the whole ring is drawn first, each import watched
+                //       by its texture, and only passes follow. The daemon stays and announces nothing until the
+                //       imports are counted, so nothing but the stop can have freed them.
+                // CONTROL: control_batch.sh, 2026-12-13 (T47a), each alone, reverted (bytes restored, green
+                //       again), entry item_cache_stopped, in WallpaperXItem::setStopped
+                //       (backend/kde/wallpaperx_item.cpp): the ForgetStaleImports request deleted, and
+                //       `update();` deleted -> this line red each, none freed; the request made Destroy -> this
+                //       line red, "the shown one freed".
+                stub.refuseFurtherWith(QStringLiteral("io.wallpaperx.Daemon.Error.Stopped"));
+                scene.item->setProperty("stopped", true);
+                for (int pass = 0; pass < 5; ++pass) {
+                    scene.renderPass();
+                    pumpFor(20);
+                }
+                check(before == 0 && watch.destroyed() == imageCount - 1 && !watch.isDestroyed(drawn),
+                      "a stop frees every import but the one shown (" + std::to_string(watch.destroyed()) + " of " +
+                          std::to_string(imageCount - 1) + ", the shown one " +
+                          (watch.isDestroyed(drawn) ? "freed" : "kept") + ")");
+
+                // GOAL: P4.399 -- a frame asked for during the stop is answered Stopped, and the picture stays
+                //       with no message over it.
+                // WHY-THIS-SHAPE: the stub's request count says the item asked and was answered; a reason hides
+                //       the wallpaper behind main.qml's message, so an empty one is part of "the picture stays".
+                // CONTROL: control_batch.sh, 2026-12-13 (T47a), each alone, reverted (bytes restored, green
+                //       again), entry item_cache_stopped: takeFrameReply's kErrorStopped branch
+                //       (backend/kde/wallpaperx_item.cpp) setting its sentence whether or not a frame is shown
+                //       -> this line red.
+                const int asked = stub.requests();
+                announce(bus, stub.nextGeneration());
+                const bool answered = pumpUntil([&] { return stub.requests() > asked; }, 3000);
+                for (int pass = 0; pass < 5; ++pass) {
+                    scene.renderPass();
+                    pumpFor(20);
+                }
+                if (!answered) {
+                    wallpaperx::testing::harnessFailure("the item asked for nothing after an announcement, so no Stopped answer was graded");
+                    return true;
+                }
+                check(claimsFrameShown(scene.item) && itemTexture(scene.item) == drawn && scene.reason().isEmpty(),
+                      "and the picture stays with no message when a frame is refused as Stopped (reason [" +
+                          scene.reason().toStdString() + "])");
                 return true;
             }
 

@@ -2227,6 +2227,26 @@ if(WALLPAPERX_DBUS_RUN_SESSION)
             LABELS "lavapipe")
     endif()
 
+    # What the wallpapers do while another application is fullscreen.
+    add_executable(wallpaperx-other-app-fullscreen-test tests/other_app_fullscreen_test.cpp)
+    target_link_libraries(wallpaperx-other-app-fullscreen-test PRIVATE wallpaperx-daemon-lib ${CMAKE_DL_LIBS})
+    target_include_directories(wallpaperx-other-app-fullscreen-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../renderer/tests)
+    target_compile_definitions(wallpaperx-other-app-fullscreen-test PRIVATE
+        WALLPAPERX_DAEMON_BINARY="$<TARGET_FILE:wallpaperx-daemon>"
+        WALLPAPERX_SHADER_COMPILER_PATH="$<TARGET_FILE:wallpaperx-shader-compiler>"
+        WALLPAPERX_VIDEO_ASSET_DIR="${WALLPAPERX_BACKEND_VIDEO_ASSET_DIR}")
+    add_dependencies(wallpaperx-other-app-fullscreen-test wallpaperx-daemon wallpaperx-shader-compiler)
+    if(WALLPAPERX_FFMPEG_EXECUTABLE)
+        add_dependencies(wallpaperx-other-app-fullscreen-test wallpaperx-backend-video-fixtures)
+    endif()
+    set_target_properties(wallpaperx-other-app-fullscreen-test PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+    if(WALLPAPERX_HAVE_FRAME_IMPORT)
+        target_link_libraries(wallpaperx-other-app-fullscreen-test PRIVATE wallpaperx-frame-import)
+        target_compile_definitions(wallpaperx-other-app-fullscreen-test PRIVATE WALLPAPERX_HAVE_FRAME_IMPORT=1)
+    endif()
+    wallpaperx_add_phase_tests(BASE other_app_fullscreen TARGET wallpaperx-other-app-fullscreen-test
+        SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/tests/other_app_fullscreen_test.cpp)
+
     # A video's sound. SKIP_RETURN_CODE for a host with no ffmpeg command line, no pipewire binary
     # or no Vulkan stack. The lavapipe twin is the one CI and the controls run: the sound logic does
     # not depend on the driver, and a software decode keeps the GPU free.
@@ -2439,7 +2459,10 @@ if(WALLPAPERX_DBUS_RUN_SESSION)
         # The same binary with no session bus, a process of its own: QtDBus connects once per process.
         wallpaperx_add_test(NAME item_window_report_no_bus
                  COMMAND $<TARGET_FILE:wallpaperx-item-window-report-test> no-bus)
-        set_tests_properties(item_window_report item_window_report_no_bus PROPERTIES
+        # Again under the lock screen's program name, which the item reads from its own executable.
+        wallpaperx_add_test(NAME item_window_report_locker
+                 COMMAND $<TARGET_FILE:wallpaperx-item-window-report-test> locker)
+        set_tests_properties(item_window_report item_window_report_no_bus item_window_report_locker PROPERTIES
             ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_NO_XDG_DESKTOP_PORTAL=1"
             LABELS "novulkan"
             SKIP_RETURN_CODE 77)
@@ -2482,7 +2505,10 @@ if(WALLPAPERX_DBUS_RUN_SESSION)
             WALLPAPERX_PACKAGE_BUILD_DIR="${WALLPAPERX_PACKAGE_BUILD_DIR}")
         add_dependencies(wallpaperx-screen-windows-kwin-test wallpaperxplugin wallpaperx-plasma-package)
         wallpaperx_add_display_test(NAME screen_windows_kwin COMMAND $<TARGET_FILE:wallpaperx-screen-windows-kwin-test>)
-        set_tests_properties(screen_windows_kwin PROPERTIES
+        # The same windows reported to a daemon from before SetOutputFullscreen.
+        wallpaperx_add_display_test(NAME screen_windows_kwin_older
+                 COMMAND $<TARGET_FILE:wallpaperx-screen-windows-kwin-test> older)
+        set_tests_properties(screen_windows_kwin screen_windows_kwin_older PROPERTIES
             ENVIRONMENT "QT_QPA_PLATFORM=wayland;KWIN_WAYLAND_NO_PERMISSION_CHECKS=1;WALLPAPERX_TEST_KWIN_OUTPUTS=2;QT_NO_XDG_DESKTOP_PORTAL=1"
             LABELS "novulkan"
             SKIP_RETURN_CODE 77)
@@ -2647,7 +2673,8 @@ if(WALLPAPERX_DBUS_RUN_SESSION)
                                 stale-daemon stale-monitor offscreen publish not-opengl descriptor-backoff
                                 declare declare-refused declare-monitor declare-daemon unique-name lost-import
                                 protocol restart-pending pending-monitor pending-offscreen no-owner no-item
-                                asking-monitor startup-no-daemon late-acquire newer-reply newer-failure)
+                                asking-monitor startup-no-daemon late-acquire newer-reply newer-failure
+                                stopped)
                 set(cache_environment "QT_QPA_PLATFORM=wayland\;xcb\;offscreen;QT_NO_XDG_DESKTOP_PORTAL=1")
                 if(cache_phase STREQUAL "handover-modifier")
                     set(cache_environment "${cache_environment};WALLPAPERX_FORCE_HANDLE_TYPE=dmabuf")
@@ -2702,7 +2729,7 @@ if(WALLPAPERX_DBUS_RUN_SESSION)
                 ENVIRONMENT "QT_QPA_PLATFORM=wayland\;xcb\;offscreen;QT_NO_XDG_DESKTOP_PORTAL=1;WALLPAPERX_FORCE_HANDLE_TYPE=dmabuf"
                 SKIP_RETURN_CODE 77)
 
-            foreach(offscreen_phase hidden painted)
+            foreach(offscreen_phase hidden painted painted-newer)
                 wallpaperx_add_display_test(NAME item_offscreen_${offscreen_phase}
                          COMMAND $<TARGET_FILE:wallpaperx-item-offscreen-test> ${offscreen_phase})
                 set_tests_properties(item_offscreen_${offscreen_phase} PROPERTIES

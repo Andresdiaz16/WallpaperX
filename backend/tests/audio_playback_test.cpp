@@ -10377,6 +10377,54 @@ void runParkedSoundFailsChecks() {
           fmt("%.0f descriptors", open));
 }
 
+// GOAL (P4.406): the planned restart waits while the sound server is fetching a wallpaper's sound, every screen
+//       covered by a fullscreen window and the choice on keep running, and happens once that server is lost.
+// WHY-THIS-SHAPE: a one-picture file, whose screen asks for no round after its picture: only the lost stream
+//       itself can bring the one that plans the restart. No consumer holds the picture, so no screen is seen
+//       and the sound alone can put the restart off; it is watched for three quiet times past its moment.
+// CONTROL: control_batch.sh 2026-12-13, NVIDIA, --phase coveredSound, each alone, restored green:
+//       backend/daemon/wallpaper_manager.cpp restartNoticedLocked() not counting a sound alone -> "FAIL: covered
+//       sound rule: no restart while the sound server fetches a wallpaper's sound"; renderer/audio/audio_output.cpp
+//       dropStream() not telling of a stream that was served -> "FAIL: covered sound rule: the restart happens once
+//       the sound server is lost".
+void runCoveredSoundChecks() {
+    const char* kGoals = "P4.406 (a restart and a sound being played)";
+    constexpr std::chrono::milliseconds kQuiet{500}, kAfter{6000};
+    SoundServer sound(kGoals);
+    if (!sound.ready) return;
+    std::atomic<int> restarts{0};
+    WallpaperManager::Config config = smallConfig();
+    config.restartAfter = kAfter;
+    config.restartQuiet = kQuiet;
+    config.onPlannedRestart = [&restarts] {
+        ++restarts;
+        return false;
+    };
+    const auto began = Clock::now();
+    Daemon d(config);
+    const int64_t started = probe::nowNs();
+    d.play(asset("wallpaper_one_picture_tone.mp4"), ScreenFocus::Desktop);
+    d.manager.setOtherAppFullscreen("keep_running");
+    d.manager.setOutputFullscreen("DP-1", true, ":1.5");
+    d.worker.wake();
+    if (!d.waitForCommits(1, 5s) || !waitFor(5s, [&] { return probe::g_lastLoudQueuedAt.load() > started; }) ||
+        Clock::now() - began >= kAfter) {
+        notVerified(kGoals, "the one-picture tone file was not heard before the restart was due");
+        return;
+    }
+    std::this_thread::sleep_until(began + kAfter + 3 * kQuiet);
+    const int64_t now = probe::nowNs();
+    check(restarts.load() == 0, "covered sound rule: no restart while the sound server fetches a wallpaper's sound");
+    if (restarts.load() != 0) return;
+    if (!waitFor(5s, [&] { return probe::g_lastLoudQueuedAt.load() > now; })) {
+        harnessFailure("covered sound rule: the sound had ended by itself, so nothing held the restart off");
+        return;
+    }
+    sound.linker.stop();
+    sound.server.stop();
+    check(waitFor(5s, [&] { return restarts.load() == 1; }), "covered sound rule: the restart happens once the sound server is lost");
+}
+
 // GOAL: S15.544 -- a one-picture file with sound, released while paused, is opened again and heard
 //       within 4 s of play resuming, from the picture on screen. False if a released parked session is
 //       reopened only by a new wallpaper, or reopened without its picture decoded, which loses its sound.
@@ -13490,6 +13538,7 @@ int main(int argc, char** argv) {
         {"convertDropped", &runConvertDroppedChecks},
         {"graderSelfTest", &runGraderSelfTestChecks},
         {"parkedSoundFails", &runParkedSoundFailsChecks},
+        {"coveredSound", &runCoveredSoundChecks},
         {"parkedReopen", &runParkedReopenChecks},
         {"parkedSilentStays", &runParkedSilentStaysChecks},
         {"sharedNoSound", &runSharedNoSoundChecks},
