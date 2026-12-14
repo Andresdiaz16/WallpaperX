@@ -12220,8 +12220,9 @@ void runSharedReleaseChecks(const WallpaperManager::Config& base, const std::str
     // CONTROL: control_batch.sh 2026-10-18, phase sharedRelease, both entries, each alone, reverted
     //       (backend/daemon/wallpaper_manager.cpp): advanceSessionLocked's `playing` made
     //       `anyIn(Playing) && !anyIn(Stopped)` -> "...not released while one of its screens plays";
-    //       `paused = paused || pausedBySettingLocked(...)` made `paused = pausedBySettingLocked(...)` -> "...kept
-    //       past the idle delay" (re-run 2026-12-13, NVIDIA); releaseVideoSessionLocked() recording only the first member -> "...every screen" (re-run
+    //       `paused = paused || pausedInSightLocked(...)` made `paused = pausedInSightLocked(...)` -> "...kept
+    //       past the idle delay" (re-run 2026-12-13 after that function took the place of
+    //       pausedBySettingLocked(), NVIDIA); releaseVideoSessionLocked() recording only the first member -> "...every screen" (re-run
     //       2026-10-24 on NVIDIA and Lavapipe, alone).
     if (!share(released, kPlays, kHidden)) {
         check(false, "two screens share a decoder before the release checks");

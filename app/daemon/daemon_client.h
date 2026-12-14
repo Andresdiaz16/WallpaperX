@@ -94,6 +94,8 @@ struct DaemonStatus {
     // What every screen does while another application is fullscreen, by OtherAppAction name; empty for one
     // a newer daemon wrote, and nullopt from a daemon older than the setting, which cannot be given one.
     std::optional<QString> otherAppFullscreen;
+    // The same while another application plays audio, by OtherAudioAction name.
+    std::optional<QString> otherAppAudio;
     QString persistenceStatus;
     // readableFromDaemon().
     QString persistenceDetail;
@@ -154,6 +156,10 @@ class DaemonClient : public QObject {
     Q_PROPERTY(bool knowsOtherAppFullscreen READ knowsOtherAppFullscreen NOTIFY statusChanged)
     // Every OtherAppAction name, weakest first.
     Q_PROPERTY(QStringList otherAppActions READ otherAppActions CONSTANT)
+    // The same three while another application plays audio, of OtherAudioAction.
+    Q_PROPERTY(QString otherAppAudio READ otherAppAudio NOTIFY statusChanged)
+    Q_PROPERTY(bool knowsOtherAppAudio READ knowsOtherAppAudio NOTIFY statusChanged)
+    Q_PROPERTY(QStringList otherAudioActions READ otherAudioActions CONSTANT)
     // Why the daemon's settings may not be on disk, or empty.
     Q_PROPERTY(QString persistenceProblem READ persistenceProblem NOTIFY statusChanged)
 
@@ -182,6 +188,9 @@ public:
     QString otherAppFullscreen() const { return m_status.otherAppFullscreen.value_or(QString()); }
     bool knowsOtherAppFullscreen() const { return m_status.otherAppFullscreen.has_value(); }
     QStringList otherAppActions() const;
+    QString otherAppAudio() const { return m_status.otherAppAudio.value_or(QString()); }
+    bool knowsOtherAppAudio() const { return m_status.otherAppAudio.has_value(); }
+    QStringList otherAudioActions() const;
     QString persistenceProblem() const;
     // The last GetStatus answer as shown, empty while not Ready.
     const DaemonStatus& status() const { return m_status; }
@@ -206,6 +215,8 @@ public:
     void setFrameRate(QObject* context, int rate, Done done);
     // `action` is an OtherAppAction name.
     void setOtherAppFullscreen(QObject* context, const QString& action, Done done);
+    // `action` is an OtherAudioAction name.
+    void setOtherAppAudio(QObject* context, const QString& action, Done done);
     // `rate` 0 has the monitor follow the frame rate on every screen.
     void setScreenFrameRate(QObject* context, int monitorId, int rate, Done done);
     // `rate` is above 0. The daemon refuses a connector no monitor answers to.

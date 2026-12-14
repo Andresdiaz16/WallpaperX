@@ -241,15 +241,17 @@ endif()
 #       renderer/tests/support/isolated_run.sh deleted -> "FAIL: the caller's sound-server variables do not
 #       reach the entry (PIPEWIRE_RUNTIME_DIR=...".
 # The names are the wrapper's own `unset` statement under its sound-server comment, read from the script,
-# so the list has one source; audio_playback_test's kSoundServerVariables must hold the same names.
+# so the list has one source; private_sound_server.h's kSoundServerVariables must hold the same names.
 # GOAL: S15.541 -- the sound-server variables this case decoys, the ones the wrapper unsets and the ones
-#       audio_playback_test refuses to run with are one list. False if a name is added to one copy only.
+#       the tests that start a sound server refuse to run with are one list. False if a name is added to one copy only.
 # WHY-THIS-SHAPE: parsed, not written out a third time; a parse that finds nothing fails, so a moved
 #       comment or reshaped statement cannot empty the loop below and leave this case vacuous.
 # CONTROL: via control_run.sh 2026-10-11, reverted, in renderer/tests/support/isolated_run.sh: PIPEWIRE_LATENCY
-#       added to the unset -> "FAIL: audio_playback_test's kSoundServerVariables is isolated_run.sh's
+#       added to the unset -> "FAIL: private_sound_server.h's kSoundServerVariables is isolated_run.sh's
 #       sound-server unset list"; the comment above the unset reworded -> "FAIL: the sound-server variables
 #       read from ...'s unset statement include PIPEWIRE_RUNTIME_DIR (found '')", and each other required name.
+#       The first line again, control_batch.sh 2026-12-13, reverted: PIPEWIRE_RUNTIME_DIR taken out of
+#       backend/tests/private_sound_server.h's array.
 file(READ "${WRAPPER}" wrapper_text)
 string(REGEX MATCH "# What leads a sound client[^\n]*\n(#[^\n]*\n)*unset ([^\n]*\\\\\n)*[^\n]*" sound_unset "${wrapper_text}")
 string(REGEX REPLACE "^.*\nunset " "" sound_unset "${sound_unset}")
@@ -267,7 +269,7 @@ foreach(required PIPEWIRE_RUNTIME_DIR PIPEWIRE_REMOTE PIPEWIRE_CORE PULSE_SERVER
     endif()
 endforeach()
 if(NOT DEFINED SOUND_TEST_SOURCE OR NOT EXISTS "${SOUND_TEST_SOURCE}")
-    fail("audio_playback_test's source is given to this check (-DSOUND_TEST_SOURCE='${SOUND_TEST_SOURCE}')")
+    fail("private_sound_server.h is given to this check (-DSOUND_TEST_SOURCE='${SOUND_TEST_SOURCE}')")
 else()
     file(READ "${SOUND_TEST_SOURCE}" sound_test_text)
     string(REGEX MATCH "kSoundServerVariables\\[\\] = {[^}]*}" sound_array "${sound_test_text}")
@@ -277,7 +279,7 @@ else()
     list(SORT script_sorted)
     list(SORT test_vars)
     if(NOT script_sorted STREQUAL test_vars)
-        fail("audio_playback_test's kSoundServerVariables is isolated_run.sh's sound-server unset list (script: "
+        fail("private_sound_server.h's kSoundServerVariables is isolated_run.sh's sound-server unset list (script: "
              "'${script_sorted}'; test: '${test_vars}')")
     endif()
 endif()

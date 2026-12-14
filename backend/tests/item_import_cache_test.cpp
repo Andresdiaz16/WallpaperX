@@ -219,7 +219,7 @@ constexpr PhaseName kPhases[] = {
     {Phase::NewerReply, "newer-reply", "S15.351 (a lost import with a newer reply already in asks nothing more)"},
     {Phase::NewerFailure, "newer-failure",
      "S15.351 (a failed hand-over with a newer reply already in asks nothing more)"},
-    {Phase::Stopped, "stopped", "P4.399 (during a stop the picture stays and every other import goes)"},
+    {Phase::Stopped, "stopped", "P4.399, P4.415 (during a stop and over a restart the picture stays; every other import goes)"},
 };
 
 // The private bus seen from outside, for the whole run, so the end of main can say whether any frame
@@ -1372,7 +1372,7 @@ bool runPhase(const PhaseName& which) {
                 // CONTROL: control_batch.sh, 2026-12-13 (T47a), each alone, reverted (bytes restored, green
                 //       again), entry item_cache_stopped: takeFrameReply's kErrorStopped branch
                 //       (backend/kde/wallpaperx_item.cpp) setting its sentence whether or not a frame is shown
-                //       -> this line red.
+                //       -> this line red. Run again for T48b.
                 const int asked = stub.requests();
                 announce(bus, stub.nextGeneration());
                 const bool answered = pumpUntil([&] { return stub.requests() > asked; }, 3000);
@@ -1387,6 +1387,30 @@ bool runPhase(const PhaseName& which) {
                 check(claimsFrameShown(scene.item) && itemTexture(scene.item) == drawn && scene.reason().isEmpty(),
                       "and the picture stays with no message when a frame is refused as Stopped (reason [" +
                           scene.reason().toStdString() + "])");
+
+                // GOAL: P4.415 -- the picture stays, with no message over it, when the daemon is replaced by one that is
+                //       starting: it answers Stopped while nothing says that the wallpapers are stopped.
+                // WHY-THIS-SHAPE: a real change of the name's owner, and the new daemon's answer awaited, since the picture
+                //       also stays, under a message, while nobody owns the name.
+                // CONTROL: control_batch.sh, 2026-12-13 (T48b), reverted (bytes restored, green again), entry
+                //       item_cache_stopped: takeFrameReply's kErrorStopped branch (backend/kde/wallpaperx_item.cpp)
+                //       setting a sentence over a shown frame unless `m_stopped` -> this line red alone.
+                scene.item->setProperty("stopped", false);
+                const int askedBefore = stub.requests();
+                const bool gone = bus.unregisterService(QString::fromUtf8(kService));
+                pumpFor(100);
+                const bool back = gone && bus.registerService(QString::fromUtf8(kService));
+                const bool askedAgain = back && pumpUntil([&] { return stub.requests() > askedBefore; }, 3000);
+                for (int pass = 0; pass < 5; ++pass) {
+                    scene.renderPass();
+                    pumpFor(20);
+                }
+                if (!askedAgain) {
+                    wallpaperx::testing::harnessFailure("the item asked the new daemon for nothing, so its answer was not graded");
+                    return true;
+                }
+                check(claimsFrameShown(scene.item) && itemTexture(scene.item) == drawn && scene.reason().isEmpty(),
+                      "and the picture stays with no message over a daemon restart (reason [" + scene.reason().toStdString() + "])");
                 return true;
             }
 

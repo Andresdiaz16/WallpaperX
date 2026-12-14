@@ -101,6 +101,8 @@ add_library(wallpaperx-renderer STATIC
     video/video_pipeline.cpp
     audio/audio_decoder.cpp
     audio/audio_output.cpp
+    audio/other_sound.cpp
+    audio/sound_server.cpp
 )
 
 target_include_directories(wallpaperx-renderer

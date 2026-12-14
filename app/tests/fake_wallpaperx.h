@@ -224,7 +224,10 @@ public:
     // GetStatus's `other_app_fullscreen`: the choice by name, null for one a newer daemon wrote. With
     // reportsOtherApp false there is no such key, as a daemon older than the setting answers.
     bool reportsOtherApp = true;
-    QJsonValue otherApp = QStringLiteral("pause_per_monitor");
+    QJsonValue otherApp = QStringLiteral("stop");
+    // The same of `other_app_audio`.
+    bool reportsOtherAudio = true;
+    QJsonValue otherAudio = QStringLiteral("keep_running");
     // Monitor id -> the processor_decoding state GetStatus reports for its video ("parts" with a reason, any
     // other state with none). The file it names is the monitor's `screens` entry's.
     QMap<int, QString> processorDecoding;
@@ -330,6 +333,11 @@ public:
                                                                             {QStringLiteral("reported"), true},
                                                                             {QStringLiteral("stopped"), false}});
         }
+        if (reportsOtherAudio) {
+            root.insert(QStringLiteral("other_app_audio"), QJsonObject{{QStringLiteral("action"), otherAudio},
+                                                                       {QStringLiteral("reported"), false},
+                                                                       {QStringLiteral("playing"), false}});
+        }
         return QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact));
     }
 
@@ -338,7 +346,7 @@ protected:
         // The settings whose change the daemon announces with ConfigChanged, and a wallpaper set, which it
         // announces always.
         const auto settings = [this] {
-            return std::tuple(pause, sound, screenSound, frameRate, screenFrameRate, otherApp);
+            return std::tuple(pause, sound, screenSound, frameRate, screenFrameRate, otherApp, otherAudio);
         };
         const auto before = settings();
         Refusal refusal = take(call);
@@ -383,6 +391,8 @@ protected:
             }
         } else if (call.member == u"SetOtherAppFullscreen") {
             otherApp = call.args.value(0).toString();
+        } else if (call.member == u"SetOtherAppAudio") {
+            otherAudio = call.args.value(0).toString();
         } else if (call.member == u"SetFrameRate") {
             frameRate = reportedRate(call.args.value(0).toInt());
         } else if (call.member == u"SetMonitorFrameRate") {

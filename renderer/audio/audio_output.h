@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include "sound_server.h"
+
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -189,8 +191,6 @@ private:
     void shutdown() noexcept;
     // Sets when the server may be asked again after it could not be reached.
     void holdOffServer();
-    // Takes the events of the server's socket directory.
-    void watchServer() noexcept;
     // Every stream goes with the connection; the tracks wait for the next one.
     void loseOutput(const std::vector<std::shared_ptr<AudioTrackState>>& tracks, const std::string& why);
 
@@ -206,10 +206,8 @@ private:
     ContentScope m_scope;
     std::function<void()> m_changed;
     int m_wakeFd = -1;
-    // An inotify descriptor on the directory the server's socket is made in, or -1.
-    int m_serverWatch = -1;
-    std::string m_serverSocket;
-    std::string m_serverSocketName;
+    // Before the thread, which is its only user.
+    SoundServerSocket m_serverSocket;
 
     std::mutex m_tracksMutex;
     std::vector<std::shared_ptr<AudioTrackState>> m_tracks;

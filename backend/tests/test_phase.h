@@ -182,6 +182,21 @@ inline bool offer(std::string_view name, std::initializer_list<std::string_view>
 
 }  // namespace phase_detail
 
+// Whether this run only asks for the phases' names (phase_entry.sh, test_phases.sh), with the filter that can match
+// none of them. No phase runs then, so a main() may pass over what its phases need, such as a private bus, and
+// must connect to nothing itself.
+// GOAL: a phase with no ctest entry of its own turns the listing entry red. False if that entry skips instead, as it
+//       did for every binary that refuses a bus dbus-run-session did not give it directly: phase_entry.sh stands
+//       between the two.
+// CONTROL: control_batch.sh 2026-12-13, each alone, each restored green:
+//       backend/tests/other_app_fullscreen_test.cpp's nameMoves and load_gives_way_test.cpp's turns each offered
+//       under a name CMake cannot read from the source -> the entry named after the binary, "FAIL: phase(s) the
+//       program offers with no ctest entry of their own".
+inline bool listingPhasesOnly() {
+    const char* value = std::getenv("WALLPAPERX_TEST_PHASE");
+    return value != nullptr && std::string_view(value) == "(?!)";
+}
+
 // Whether the phase `name` runs. Always true when WALLPAPERX_TEST_PHASE is unset. Names must be
 // unique within a binary; a repeated name fails the run, filtered or not.
 inline bool phaseSelected(std::string_view name) { return phase_detail::offer(name, {}); }

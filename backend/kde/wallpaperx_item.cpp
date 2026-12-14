@@ -1287,6 +1287,8 @@ void WallpaperXItem::setStopped(bool stopped) {
         }
         update();
     }
+    // For the reason to show in place of a picture, if the last answer came before this.
+    if (!m_frameShown) fetchFrame(0);
     emit stoppedChanged();
 }
 
@@ -1891,6 +1893,10 @@ void WallpaperXItem::connectToDaemon() {
 void WallpaperXItem::onConfigChanged() {
     if (!m_sizeReportTimer.isActive()) reportSize();
     reportRefreshRate();
+    // A load that failed is announced here and by no FrameReady, so a refusal on show may be out of date.
+    // With none on show, 1 asks only if no picture has been fetched: one that could not be imported is
+    // retried where that failed, not at every notice.
+    if (!m_frameShown) fetchFrame(m_fetchReason.isEmpty() ? 1 : 0);
 }
 
 void WallpaperXItem::onFrameReady(int monitorId, qulonglong generation) {
@@ -2278,7 +2284,10 @@ void WallpaperXItem::takeFrameReply(int monitorId, const QDBusMessage& call, con
         // The last picture stays, whichever daemon it came from. With none to show, a FrameReady brings the
         // first once the wallpapers are loaded again.
         if (name == QLatin1String(kErrorStopped)) {
-            setFetchReason(m_frameShown ? QString() : tr("This wallpaper is shown once no application is fullscreen."));
+            // A daemon still starting answers so too, and whether an application is fullscreen is not known yet.
+            setFetchReason(m_frameShown ? QString()
+                           : m_stopped  ? tr("This wallpaper is shown once no application is fullscreen.")
+                                        : tr("WallpaperX has no frame for this screen yet."));
             return;
         }
         // Nothing is armed here: fetchFrame()'s latch stays shut for the backoff and retries the

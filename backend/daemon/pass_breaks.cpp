@@ -63,7 +63,7 @@ WallpaperManager::PassBreaks::Turn WallpaperManager::PassBreaks::takeTurn() noex
     m_givenBack += m_manager.m_givenBack - before;
     if (!running) return Turn::Stopping;
     std::lock_guard<std::mutex> stateLock(m_manager.m_stateMutex);
-    if (m_manager.m_stop.inForce) return Turn::OtherApp;
+    if (m_manager.m_stop.inForce()) return Turn::OtherApp;
     const auto it = m_manager.m_monitors.find(m_monitorId);
     return it != m_manager.m_monitors.end() && it->second.wallpaperSeq == m_wallpaperSeq ? Turn::Wanted : Turn::Replaced;
 }

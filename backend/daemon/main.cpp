@@ -24,6 +24,7 @@
 #include <exception>
 #include <mutex>
 #include <optional>
+#include <ranges>
 #include <set>
 #include <string_view>
 #include <system_error>
@@ -231,6 +232,16 @@ struct Options {
 
 constexpr long long kMaxTimingSeconds = std::chrono::seconds(wallpaperx::WallpaperManager::kMaxTiming).count();
 
+// By the session, not by whether plasmashell is on the bus: it may be starting again as this daemon does.
+bool sessionIsPlasma() {
+    const char* desktops = std::getenv("XDG_CURRENT_DESKTOP");
+    if (desktops == nullptr) return false;
+    for (const auto desktop : std::views::split(std::string_view(desktops), ':')) {
+        if (std::string_view(desktop) == "KDE") return true;
+    }
+    return false;
+}
+
 // Strict: an option this daemon does not know is refused, never ignored, so a mistyped one cannot
 // start a daemon that silently does something else.
 std::optional<Options> parseArguments(int argc, char** argv, bool& help) {
@@ -333,6 +344,7 @@ int serve(int argc, char** argv) {
             std::fprintf(stderr, "wallpaperx-daemon: no usable XDG_CONFIG_HOME or HOME; "
                                  "wallpapers will not survive a restart\n");
         }
+        config.awaitFullscreenReports = sessionIsPlasma();
         config.restartAfter = options->restartAfter;
         config.restartQuiet = options->restartQuiet;
         config.stateDir = wallpaperx::defaultStateDir();

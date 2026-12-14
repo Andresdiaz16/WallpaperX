@@ -123,7 +123,7 @@ endfunction()
 # is a dbus-run-session, what its private-bus runs leave in /tmp and the paths they accept
 # (test_isolation_wrapper_tmp). Needs the wallpaperx-wrapper-probe target (renderer/CMakeLists.txt).
 function(wallpaperx_add_isolation_wrapper_tests)
-    get_filename_component(_wx_sound_test "${WALLPAPERX_ISOLATION_SUPPORT_DIR}/../../../backend/tests/audio_playback_test.cpp"
+    get_filename_component(_wx_sound_test "${WALLPAPERX_ISOLATION_SUPPORT_DIR}/../../../backend/tests/private_sound_server.h"
                            ABSOLUTE)
     wallpaperx_add_test(NAME test_isolation_wrapper
                         COMMAND ${CMAKE_COMMAND} -DWRAPPER=${WALLPAPERX_ISOLATED_RUN}

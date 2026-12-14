@@ -2420,28 +2420,53 @@ int main(int argc, char** argv) {
 
     if (phaseSelected("stopped-reason")) {
         const QString out = QStringLiteral("DP-STOPPED");
-        // GOAL: P4.399 -- an item with no picture, refused one because the wallpapers are stopped, says so.
-        // WHY-THIS-SHAPE: the sentence is written out; the one for the stub's usual refusal is read first from
-        //       the same item, so a reason left over or never set cannot pass.
-        // CONTROL: control_batch.sh, 2026-12-13 (T47a), each alone, reverted (bytes restored, green again),
-        //       --phase stopped-reason: takeFrameReply's kErrorStopped branch (backend/kde/wallpaperx_item.cpp)
-        //       never taken -> this line red.
+        // GOAL: P4.415, P4.399 -- an item with no picture says what the daemon answers now: only that there is none
+        //       yet while a daemon is starting, that an application is fullscreen once the daemon reports the stop,
+        //       the daemon's own words once the stop has ended, and a failed load's error when that is announced.
+        // WHY-THIS-SHAPE: one item through all of them, each text awaited before the next step, so every one has
+        //       to replace the one before. Nothing announces a picture, which would have the item ask anyway: each
+        //       change of answer is followed by the one thing the item is to ask again at, and by nothing else.
+        // CONTROL: control_batch.sh, 2026-12-13 (T48b), each alone, reverted (bytes restored, green again),
+        //       --phase stopped-reason, in backend/kde/wallpaperx_item.cpp: takeFrameReply naming a fullscreen
+        //       application whatever `m_stopped` says -> "blames no application while the daemon is starting" red;
+        //       the fetch deleted from setStopped -> "says it is shown once no application is fullscreen" red;
+        //       made only where a stop begins -> "says what the daemon says now once the stop has ended" red; the
+        //       fetch deleted from onConfigChanged -> "says why a load failed once that is announced" red.
         Scene scene = harness.settled(out);
         if (ready(scene, "the stopped-reason phase")) {
             const auto reason = [&] { return scene.renderer->property("unavailableReason").toString(); };
-            const bool usual = pumpUntil([&] { return !reason().isEmpty(); }, kArrivalLimitMs);
-            const QString before = reason();
-            stub.frameError = QStringLiteral("io.wallpaperx.Daemon.Error.Stopped");
-            const bool restarted = wallpaperx::testing::restartDaemonName(bus);
-            const QString want = QStringLiteral("This wallpaper is shown once no application is fullscreen.");
-            const bool said = pumpUntil([&] { return reason() == want; }, kArrivalLimitMs);
-            if (!usual || !restarted || before == want) {
-                notVerified("the stopped-reason phase", "the stub's usual refusal gave no reason to tell the new one from");
-            } else {
-                check(said, "an item with no picture says it is shown once no application is fullscreen");
+            const auto says = [&](const QString& want, const char* what) {
+                const bool said = pumpUntil([&] { return reason() == want; }, kArrivalLimitMs);
+                check(said, what);
                 if (!said) std::fprintf(stderr, "  it says \"%s\"\n", qPrintable(reason()));
+                return said;
+            };
+            const QString usual = stub.frameMessage;
+            const QString stopped = QStringLiteral("io.wallpaperx.Daemon.Error.Stopped");
+            const QString usualError = stub.frameError;
+            const bool first = pumpUntil([&] { return reason() == usual; }, kArrivalLimitMs);
+            stub.frameError = stopped;
+            if (!first || !wallpaperx::testing::restartDaemonName(bus)) {
+                notVerified("the stopped-reason phase", "the stub's usual refusal never showed, or its name could not be retaken");
+            } else if (says(QStringLiteral("WallpaperX has no frame for this screen yet."),
+                            "an item with no picture blames no application while the daemon is starting")) {
+                // As main.qml sets it from /config.
+                scene.renderer->setProperty("stopped", true);
+                says(QStringLiteral("This wallpaper is shown once no application is fullscreen."),
+                     "an item with no picture says it is shown once no application is fullscreen");
+                stub.frameError = usualError;
+                scene.renderer->setProperty("stopped", false);
+                says(usual, "and says what the daemon says now once the stop has ended");
+                stub.frameError = kRenderFailed;
+                stub.frameMessage = QStringLiteral("this stub could not load the file");
+                if (!wallpaperx::testing::announceConfigChanged(bus)) {
+                    notVerified("the stopped-reason phase's failed load", "the stub could not send ConfigChanged");
+                } else {
+                    says(stub.frameMessage, "and says why a load failed once that is announced");
+                }
             }
-            stub.frameError = QStringLiteral("io.wallpaperx.Daemon.Error.NoFrame");
+            stub.frameError = usualError;
+            stub.frameMessage = usual;
         }
     }
     if (stub.knowsFullscreen && !becomeDaemon(false)) {

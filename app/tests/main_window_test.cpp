@@ -1119,29 +1119,64 @@ void frameRateQuestion(Window& w, QQuickItem* root, Services& s) {
                .arg(RateBoxes::shows(r.every), RateBoxes::shows(r.own)));
 }
 
-// The selector for what every screen does while another application is fullscreen.
-QQuickItem* fullscreenSelector(QQuickItem* root) {
+// One of the two settings about other applications: its row in the window, its method, where the stand-in daemon
+// holds it, and its choices.
+struct OtherAppSetting {
+    struct Choice {
+        const char* action;
+        const char* words;
+    };
+    const char* goal;
+    const char* title;
+    const char* method;
+    const char* notChanged;
+    QJsonValue FakeDaemon::*held;
+    bool FakeDaemon::*reported;
+    ApplyController::Progress (ApplyController::*state)() const;
+    QList<Choice> choices;
+    QStringList sharedNames;
+};
+
+template <class Table>
+QStringList namesIn(const Table& table) {
+    QStringList names;
+    for (const auto& row : table) {
+        names.append(QString::fromLatin1(row.name));
+    }
+    return names;
+}
+
+// The selector beside `title`: the two settings' differ in nothing else.
+QQuickItem* otherAppSelector(QQuickItem* root, const char* title) {
     for (QQuickItem* item : allInheriting(root, "QQuickComboBox")) {
-        if (item->isVisible() && item->property("valueRole").toString() == u"action") {
-            return item;
+        if (!item->isVisible() || item->property("valueRole").toString() != u"action" || item->parentItem() == nullptr) {
+            continue;
+        }
+        for (const QQuickItem* beside : item->parentItem()->childItems()) {
+            if (beside->property("text").toString() == QLatin1StringView(title)) {
+                return item;
+            }
         }
     }
     return nullptr;
 }
 
-void fullscreenChoice(Window& w, QQuickItem* root, Services& s) {
+void otherAppChoice(Window& w, QQuickItem* root, Services& s, const OtherAppSetting& setting) {
     using Progress = ApplyController::Progress;
     FakeDaemon& fake = s.daemonFake;
-    QQuickItem* box = fullscreenSelector(root);
+    const QString goal = QLatin1StringView(setting.goal) + QStringLiteral(": ");
+    const QString method = QString::fromLatin1(setting.method);
+    const auto state = [&] { return (s.applier.*setting.state)(); };
+    QQuickItem* box = otherAppSelector(root, setting.title);
     if (box == nullptr) {
-        expect(false, QStringLiteral("P4.400: Main shows no selector for another application being fullscreen"));
+        expect(false, goal + QStringLiteral("Main shows no selector beside \"%1\"").arg(QLatin1StringView(setting.title)));
         return;
     }
     const auto shows = [&] { return box->property("displayText").toString(); };
     // The daemon's setting changed by somebody else, and read by the app.
     const auto inForce = [&](const QJsonValue& action, bool reported) {
-        fake.otherApp = action;
-        fake.reportsOtherApp = reported;
+        fake.*setting.held = action;
+        fake.*setting.reported = reported;
         bool read = false;
         const auto c = QObject::connect(&s.daemon, &DaemonClient::statusRead, [&] { read = true; });
         s.daemon.refresh();
@@ -1152,33 +1187,26 @@ void fullscreenChoice(Window& w, QQuickItem* root, Services& s) {
     const auto sent = [&](qsizetype since) {
         QStringList out;
         for (const FakeCall& c : fake.calls.mid(since)) {
-            if (c.member == u"SetOtherAppFullscreen") {
+            if (c.member == method) {
                 out.append(c.args.value(0).toString());
             }
         }
         return out.join(QLatin1Char(','));
     };
 
-    // GOAL: P4.400 -- the selector offers the five choices of the shared list, in its order, in these words,
+    // GOAL: P4.400, P4.416 -- the selector offers the choices of its shared list, in its order, in these words,
     //       and shows the one in force, by whoever it was set.
     // WHY-THIS-SHAPE: names and words are written out, and the names are compared with the shared table too, so
     //       neither a choice missing from the selector nor one added to the table alone passes. Each choice is
     //       put in force at the daemon, so what the selector shows cannot be its own last choice.
-    // CONTROL: control_batch.sh, 2026-12-13 (T47a), each alone, reverted (bytes restored, green again): the words of
-    //       "mute" and "pause_per_monitor" exchanged (app/qml/Main.qml) -> "P4.400: entry 1 is mute ..." red;
-    //       otherAppActions() without its last name -> "P4.400: 5 choices graded, the selector has 4" red;
-    //       parseDaemonStatus() reading every known choice as "mute" -> "P4.400: entry 0 is keep_running ..." red (both
-    //       app/daemon/daemon_client.cpp).
-    // COVERAGE-ASSERT: five choices put in force, as many as the shared table has.
-    struct Choice {
-        const char* action;
-        const char* words;
-    };
-    const QList<Choice> choices{{"keep_running", "Keep running"},
-                                {"mute", "Mute"},
-                                {"pause_per_monitor", "Pause per monitor"},
-                                {"pause_all", "Pause all"},
-                                {"stop", "Stop (free memory)"}};
+    // CONTROL: control_batch.sh, 2026-12-13 (T48b), each alone, reverted (bytes restored, green again): the words of
+    //       "mute" and "pause" exchanged for audio (app/qml/Main.qml) -> "P4.416: entry 1 is mute ..." red; the
+    //       audio selector given the other's list (the same file) -> "P4.416: 3 choices graded, the selector has 5"
+    //       red; in app/daemon/daemon_client.cpp, actionNames() without its last name -> "P4.400: 5 choices graded,
+    //       the selector has 4" red, and actionIn() reading every known choice as "mute" -> "P4.400: entry 0 is
+    //       keep_running ..." red.
+    // COVERAGE-ASSERT: the choices put in force are as many as the shared table has.
+    const QList<OtherAppSetting::Choice>& choices = setting.choices;
     int graded = 0;
     for (qsizetype i = 0; i < choices.size(); ++i) {
         const QString action = QString::fromLatin1(choices[i].action);
@@ -1188,52 +1216,54 @@ void fullscreenChoice(Window& w, QQuickItem* root, Services& s) {
         QString text;
         QMetaObject::invokeMethod(box, "textAt", Q_RETURN_ARG(QString, text), Q_ARG(int, int(i)));
         const bool read = inForce(action, true);
-        const bool inTable = i < qsizetype(std::size(kOtherAppActions)) && action == QLatin1StringView(kOtherAppActions[i].name);
+        const bool inTable = setting.sharedNames.value(i) == action;
         expect(read && inTable && value.toString() == action && text == QLatin1StringView(choices[i].words) && shows() == text,
-               QStringLiteral("P4.400: entry %1 is %2 \"%3\" (shared list agrees %4); with %5 in force (read %6) the selector shows \"%7\"")
+               goal + QStringLiteral("entry %1 is %2 \"%3\" (shared list agrees %4); with %5 in force (read %6) the selector shows \"%7\"")
                    .arg(i).arg(value.toString(), text).arg(inTable).arg(action).arg(read).arg(shows()));
         ++graded;
     }
-    expect(graded == 5 && std::size(kOtherAppActions) == 5 && box->property("count").toInt() == 5,
-           QStringLiteral("P4.400: %1 choices graded, the selector has %2").arg(graded).arg(box->property("count").toInt()));
+    expect(graded == setting.sharedNames.size() && box->property("count").toInt() == graded,
+           goal + QStringLiteral("%1 choices graded, the selector has %2").arg(graded).arg(box->property("count").toInt()));
 
-    // GOAL: P4.400 -- picking a choice sends it once, the selector shows it while the daemon has not answered
+    // GOAL: P4.400, P4.416 -- picking a choice sends it once, the selector shows it while the daemon has not answered
     //       and is greyed out meanwhile, and shows it once the daemon has it.
     // WHY-THIS-SHAPE: the setter is held, so "while" is a state and not a race; one pick per choice, each from
     //       another one in force, so a pick that sent a fixed name is seen.
-    // CONTROL: control_batch.sh, 2026-12-13 (T47a), each alone, reverted (bytes restored, green again):
-    //       setOtherAppFullscreen() sending "stop" (app/daemon/daemon_client.cpp) -> "P4.400: picking keep_running sent
-    //       [stop] ..." red; in app/qml/Main.qml, the selector not showing the pending choice, and not greyed while one
-    //       is sent -> the same line red, the second with "greyed 0".
+    // CONTROL: control_batch.sh, 2026-12-13, each alone, reverted (bytes restored, green again):
+    //       setOtherAppFullscreen() sending "stop" (app/daemon/daemon_client.cpp, T47a) -> "P4.400: picking
+    //       keep_running sent [stop] ..." red; for T48b, the first selector not showing the pending choice
+    //       (app/qml/Main.qml) -> the same line red; none greyed while a choice is sent (app/qml/OtherAppChoice.qml)
+    //       -> the same with "greyed 0"; the audio selector setting the other setting (app/qml/Main.qml) ->
+    //       "P4.416: picking keep_running sent [] ..." red.
     for (int i = 0; i < int(choices.size()); ++i) {
         const QString action = QString::fromLatin1(choices[i].action);
         if (!inForce(QString::fromLatin1(choices[(i + 1) % choices.size()].action), true)) {
-            testing::harnessFailure("P4.400: the stand-in's setting never reached the window");
+            testing::harnessFailure((goal + QStringLiteral("the stand-in's setting never reached the window")).toStdString());
             return;
         }
         const qsizetype mark = fake.calls.size();
-        fake.hold = {QStringLiteral("SetOtherAppFullscreen")};
+        fake.hold = {method};
         choosePause(box, i);
         const bool held = waitFor([&] { return fake.held.size() == 1; }, kWaitMs) && settle(w.window);
         const QString during = shows();
         const bool greyed = !box->isEnabled();
         fake.hold.clear();
         fake.release();
-        const bool done = waitFor([&] { return s.applier.otherAppFullscreenState() == Progress::Done; }, kWaitMs) && settle(w.window);
+        const bool done = waitFor([&] { return state() == Progress::Done; }, kWaitMs) && settle(w.window);
         expect(held && sent(mark) == action && during == QLatin1StringView(choices[i].words) && greyed && done && box->isEnabled() &&
-                   shows() == during && fake.otherApp == QJsonValue(action),
-               QStringLiteral("P4.400: picking %1 sent [%2] (held %3), showed \"%4\" greyed %5 meanwhile; done %6, then \"%7\" usable %8")
+                   shows() == during && fake.*setting.held == QJsonValue(action),
+               goal + QStringLiteral("picking %1 sent [%2] (held %3), showed \"%4\" greyed %5 meanwhile; done %6, then \"%7\" usable %8")
                    .arg(action, sent(mark)).arg(held).arg(during).arg(greyed).arg(done).arg(shows()).arg(box->isEnabled()));
     }
 
-    // GOAL: P4.400 -- the selector is greyed out without a daemon, and with one that has no such setting, where
+    // GOAL: P4.400, P4.416 -- the selector is greyed out without a daemon, and with one that has no such setting, where
     //       it shows nothing; a choice this app does not know is said to be a newer one's, and can be replaced.
     // WHY-THIS-SHAPE: usable before and after each, so a selector that is always greyed fails.
-    // CONTROL: control_batch.sh, 2026-12-13 (T47a), each alone, reverted (bytes restored, green again), in
-    //       app/qml/Main.qml: `knowsOtherAppFullscreen` dropped from the selector's `enabled:` -> "an older daemon
-    //       (read 1): greyed 0" red; the daemon-state test dropped with it -> "no daemon (gone 1): greyed 0" (not tried
-    //       alone: without a daemon the setting is not known either); "Set by a newer WallpaperX" made empty -> "usable
-    //       1 showing """ red.
+    // CONTROL: control_batch.sh, 2026-12-13 (T48b), each alone, reverted (bytes restored, green again): in
+    //       app/qml/OtherAppChoice.qml, `root.known` dropped from `enabled:` -> "an older daemon (read 1): greyed 0"
+    //       and "no daemon (gone 1): greyed 0" in the one red line; "Set by a newer WallpaperX" made empty -> "usable
+    //       1 showing """ red; the audio selector asking whether the other setting is known (app/qml/Main.qml) ->
+    //       the "P4.416: usable ..." line red.
     {
         const bool before = inForce(QStringLiteral("mute"), true) && box->isEnabled();
         const bool older = inForce(QStringLiteral("mute"), false);
@@ -1250,26 +1280,27 @@ void fullscreenChoice(Window& w, QQuickItem* root, Services& s) {
                           inForce(QStringLiteral("mute"), true) && box->isEnabled();
         expect(before && older && olderGreyed && olderShows.isEmpty() && newer && newerUsable &&
                    newerShows == u"Set by a newer WallpaperX" && gone && goneGreyed && back,
-               QStringLiteral("P4.400: usable %1; an older daemon (read %2): greyed %3 showing \"%4\"; a newer choice (read %5): usable %6 "
+               goal + QStringLiteral("usable %1; an older daemon (read %2): greyed %3 showing \"%4\"; a newer choice (read %5): usable %6 "
                               "showing \"%7\"; no daemon (gone %8): greyed %9; back and usable %10")
                    .arg(before).arg(older).arg(olderGreyed).arg(olderShows).arg(newer).arg(newerUsable).arg(newerShows)
                    .arg(gone).arg(goneGreyed).arg(back));
     }
 
-    // GOAL: P4.400 -- a refused change says so in the window, and the selector goes back to the choice in force.
-    // CONTROL: control_batch.sh, 2026-12-13 (T47a), each alone, reverted (bytes restored, green again), in
-    //       app/qml/Main.qml: the message label given `text: ""` -> "a refused choice (failed 1) says """ red;
-    //       ApplyController keeping the refused choice as the pending one (app/daemon/apply_controller.h) -> "leaves
-    //       the selector on "Stop (free memory)"" red. onActivated not restoring the binding stays green: the pending
+    // GOAL: P4.400, P4.416 -- a refused change says so in the window, and the selector goes back to the choice in force.
+    // CONTROL: control_batch.sh, 2026-12-13, each alone, reverted (bytes restored, green again): the message label
+    //       given `text: ""` (app/qml/OtherAppChoice.qml, T48b) -> "a refused choice (failed 1) says """ red; the
+    //       audio selector given the other's message (app/qml/Main.qml, T48b) -> the same for P4.416; ApplyController
+    //       keeping the refused choice as the pending one (app/daemon/apply_controller.h, T47a) -> "leaves the
+    //       selector on "Stop (free memory)"" red. onActivated not restoring the binding stays green: the pending
     //       choice coming and going moves the selector anyway.
-    fake.refuse.insert(QStringLiteral("SetOtherAppFullscreen"),
+    fake.refuse.insert(method,
                        {QStringLiteral("io.wallpaperx.Daemon.Error.RenderFailed"), QStringLiteral("disk full")});
-    choosePause(box, 4);
-    const bool failed = waitFor([&] { return s.applier.otherAppFullscreenState() == Progress::Failed; }, kWaitMs) && settle(w.window);
-    const QQuickItem* label = labelStarting(root, QStringLiteral("What a fullscreen application does was not changed."));
+    choosePause(box, int(choices.size()) - 1);
+    const bool failed = waitFor([&] { return state() == Progress::Failed; }, kWaitMs) && settle(w.window);
+    const QQuickItem* label = labelStarting(root, QString::fromLatin1(setting.notChanged));
     const QString said = label != nullptr ? label->property("text").toString() : QString();
     expect(failed && said.endsWith(u"disk full") && shows() == u"Mute" && box->isEnabled(),
-           QStringLiteral("P4.400: a refused choice (failed %1) says \"%2\" and leaves the selector on \"%3\", usable %4")
+           goal + QStringLiteral("a refused choice (failed %1) says \"%2\" and leaves the selector on \"%3\", usable %4")
                .arg(failed).arg(said, shows()).arg(box->isEnabled()));
     fake.refuse.clear();
 }
@@ -1353,7 +1384,18 @@ int main(int argc, char* argv[]) {
         soundSwitches(w, window->contentItem(), services);
         frameRateControls(w, window->contentItem(), services);
         frameRateQuestion(w, window->contentItem(), services);
-        fullscreenChoice(w, window->contentItem(), services);
+        otherAppChoice(w, window->contentItem(), services,
+                       {"P4.400", "Other application fullscreen:", "SetOtherAppFullscreen",
+                        "What a fullscreen application does was not changed.", &FakeDaemon::otherApp, &FakeDaemon::reportsOtherApp,
+                        &ApplyController::otherAppFullscreenState,
+                        {{"keep_running", "Keep running"}, {"mute", "Mute"}, {"pause_per_monitor", "Pause per monitor"},
+                         {"pause_all", "Pause all"}, {"stop", "Stop (free memory)"}},
+                        namesIn(kOtherAppActions)});
+        otherAppChoice(w, window->contentItem(), services,
+                       {"P4.416", "Other application playing audio:", "SetOtherAppAudio",
+                        "What another application's audio does was not changed.", &FakeDaemon::otherAudio, &FakeDaemon::reportsOtherAudio,
+                        &ApplyController::otherAppAudioState,
+                        {{"keep_running", "Keep running"}, {"mute", "Mute"}, {"pause", "Pause"}}, namesIn(kOtherAudioActions)});
     }
 
     root.reset();

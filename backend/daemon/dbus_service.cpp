@@ -310,6 +310,9 @@ void DbusService::registerVTable() {
             sdbus::registerMethod("SetOtherAppFullscreen")
                 .implementedAs([this](const std::string& action) { setOtherAppFullscreen(action); })
                 .withInputParamNames("action"),
+            sdbus::registerMethod("SetOtherAppAudio")
+                .implementedAs([this](const std::string& action) { setOtherAppAudio(action); })
+                .withInputParamNames("action"),
             sdbus::registerMethod("SetMonitorPause")
                 .implementedAs([this](int32_t monitorId, const std::string& mode) { setMonitorPause(monitorId, mode); })
                 .withInputParamNames("monitor_id", "mode"),
@@ -367,7 +370,7 @@ void DbusService::registerVTable() {
             sdbus::registerSignal("ImportModifiersChanged"),
             // No parameters, for the same reason: a consumer reads /config again, and that answer
             // is the whole of what changed. Sent for a wallpaper set, a screen named, a pause, sound,
-            // frame-rate or fullscreen setting changed, a screen's `scene` status first built or changed, a
+            // frame-rate, fullscreen or other-audio setting changed, a screen's `scene` status first built or changed, a
             // screen's last_error appearing, changing or clearing, whatever recorded it, and every screen
             // stopping for a fullscreen application or starting again.
             sdbus::registerSignal("ConfigChanged"),
@@ -388,6 +391,8 @@ void DbusService::startRestoredScans() { m_manager.startRestoredScans(m_restored
 void DbusService::renderRestored() {
     for (const int monitorId : m_restored) m_worker.post(monitorId);
     m_restored.clear();
+    // With nothing to restore too: what a start takes to be in force, only a clock round settles.
+    m_worker.wake();
 }
 
 void DbusService::applyImportModifierUpdate(const ImportModifierUpdate& update) {
@@ -675,6 +680,25 @@ void DbusService::setOtherAppFullscreen(const std::string& action) {
     }
 }
 
+void DbusService::setOtherAppAudio(const std::string& action) {
+    bool changed = false;
+    try {
+        changed = m_manager.setOtherAppAudio(action);
+    } catch (const InvalidRequest& e) {
+        std::fprintf(stderr, "wallpaperx-daemon: SetOtherAppAudio rejected: %s\n", e.what());
+        throw sdbus::Error(sdbus::Error::Name{kErrorInvalidArgs}, e.what());
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "wallpaperx-daemon: SetOtherAppAudio failed: %s\n", e.what());
+        throw sdbus::Error(sdbus::Error::Name{kErrorRenderFailed}, e.what());
+    }
+    if (changed) {
+        std::printf("wallpaperx-daemon: SetOtherAppAudio(action=%s)\n", sanitizeForLog(action).c_str());
+        std::fflush(stdout);
+        announceConfigChanged();
+        m_worker.wake();
+    }
+}
+
 void DbusService::setSound(bool on) {
     bool changed = false;
     try {
@@ -881,8 +905,8 @@ void DbusService::completeFrame(FrameCall call, int32_t monitorId, const std::st
         }
         if (exported.reason == NoFrameReason::Stopped) {
             call.returnError(sdbus::Error(sdbus::Error::Name{kErrorStopped},
-                                          "the wallpapers are stopped while an application is fullscreen; this one is "
-                                          "loaded once none is"));
+                                          "no wallpaper is loaded while an application is fullscreen, nor by a daemon "
+                                          "that has just started until it knows that none is"));
             return;
         }
         if (exported.reason == NoFrameReason::Unsupported) {
@@ -1170,6 +1194,14 @@ std::string DbusService::getStatus() {
         {"action", fullscreen.action ? nlohmann::json(namesOf(*fullscreen.action).name) : nlohmann::json(nullptr)},
         {"reported", fullscreen.reported},
         {"stopped", fullscreen.stopped}};
+
+    // `action` as above. `reported` false: the sound server is not connected to say who plays, or is not
+    // asked, `action` being keep_running. `playing`: `action` is in force now.
+    const OtherAppAudioStatus& audio = snap.otherAppAudio;
+    status["other_app_audio"] = {
+        {"action", audio.action ? nlohmann::json(namesOf(*audio.action).name) : nlohmann::json(nullptr)},
+        {"reported", audio.reported},
+        {"playing", audio.playing}};
 
     // `enabled` is null for a setting a newer build wrote, which this one keeps and treats as on.
     // `heard` is what the three levels and the screen's focus report come to now; it does not say

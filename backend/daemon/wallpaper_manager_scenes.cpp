@@ -576,7 +576,7 @@ void WallpaperManager::advanceScenesLocked(ClockRound& round) {
                 MonitorState& state = m_monitors.at(member.monitorId);
                 const Motion motion = motionLocked(member.monitorId, member.wallpaperSeq);
                 moving = moving || motion != Motion::Stopped;
-                paused = paused || pausedBySettingLocked(member.monitorId);
+                paused = paused || pausedInSightLocked(member.monitorId);
                 // Whatever its motion: a pass is coming that draws with this session.
                 owed = owed || state.requestSeq != state.servicedSeq;
                 // Stopped play ends the stretch the next frame's time is counted from.

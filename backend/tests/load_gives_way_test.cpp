@@ -873,8 +873,13 @@ void turns(NameWatcher&, const Wallpapers& w) {
 
 int main() {
     g_testName = "load_gives_way_test";
-    if (const std::optional<int> refused = refuseUnlessPrivateBus()) return *refused;
-    NameWatcher names;
+    if (!listingPhasesOnly()) {
+        if (const std::optional<int> refused = refuseUnlessPrivateBus()) return *refused;
+    }
+    // Connects to the bus, which a run that only lists the phases has not been given.
+    std::optional<NameWatcher> watcher;
+    if (!listingPhasesOnly()) watcher.emplace();
+    NameWatcher& names = *watcher;
     ScratchDir scratch("load-gives-way");
     const Wallpapers w(scratch.path());
     if (!scratch.ok() || !w.ok) {

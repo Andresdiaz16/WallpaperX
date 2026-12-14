@@ -10,8 +10,6 @@
 
 #include <poll.h>
 #include <sys/eventfd.h>
-#include <sys/inotify.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -47,9 +45,6 @@ constexpr std::chrono::nanoseconds kBeginAhead{kFillFrames * 1'000'000'000 / Aud
 constexpr float kRampFrames = 240.0f;
 constexpr int64_t kRampNs = 5'000'000;
 static_assert(kRampNs == 240LL * 1'000'000'000 / AudioDecoder::kRate);
-// How soon a track whose stream failed, or a server that refused while its socket was there, is
-// asked again.
-constexpr std::chrono::seconds kRetryAfter{5};
 // How late past its expected next cycle a stream's clock still counts as live: scheduling jitter,
 // not a stall.
 constexpr int64_t kClockSlackNs = 20'000'000;
@@ -82,39 +77,6 @@ int pollTimeout(std::optional<TimePoint> at) {
     if (!at || *at == TimePoint::max()) return -1;
     const int64_t left = std::chrono::ceil<std::chrono::milliseconds>(*at - SteadyClock::now()).count();
     return static_cast<int>(std::clamp<int64_t>(left, 0, INT_MAX));
-}
-
-void pwInitOnce() {
-    static std::once_flag once;
-    std::call_once(once, [] { pw_init(nullptr, nullptr); });
-}
-
-// pw_context_new fills in the user name through getpwuid and the host name through a static buffer,
-// neither safe on two threads at once, and each screen with sound connects from its own thread.
-// Nothing else this file calls into reaches them; the loop is not running yet, so nothing is waited on.
-pw_context* newContext(pw_loop* loop, pw_properties* properties) {
-    static std::mutex mutex;
-    std::lock_guard<std::mutex> lock(mutex);
-    return pw_context_new(loop, properties, 0);
-}
-
-// The socket libpipewire connects to: PIPEWIRE_REMOTE, a name or an absolute path, else pipewire-0,
-// in PIPEWIRE_RUNTIME_DIR, else XDG_RUNTIME_DIR, else USERPROFILE. Nothing when no directory is set.
-std::optional<std::pair<std::string, std::string>> serverSocket() {
-    const auto variable = [](const char* name) -> std::string {
-        const char* value = std::getenv(name);
-        return value != nullptr ? value : "";
-    };
-    std::string remote = variable("PIPEWIRE_REMOTE");
-    if (remote.empty()) remote = "pipewire-0";
-    if (remote.front() == '/') {
-        const size_t slash = remote.rfind('/');
-        return std::pair{slash == 0 ? std::string("/") : remote.substr(0, slash), remote.substr(slash + 1)};
-    }
-    for (const char* name : {"PIPEWIRE_RUNTIME_DIR", "XDG_RUNTIME_DIR", "USERPROFILE"}) {
-        if (std::string directory = variable(name); !directory.empty()) return std::pair{directory, remote};
-    }
-    return std::nullopt;
 }
 
 }  // namespace
@@ -669,16 +631,6 @@ AudioOutput::AudioOutput(std::function<void(const std::string&)> log, ContentSco
               std::strerror(errno) + ")");
         return;
     }
-    // Before the thread: a socket made before the watch would otherwise go unseen.
-    if (const auto socket = serverSocket()) {
-        m_serverSocket = socket->first + "/" + socket->second;
-        m_serverSocketName = socket->second;
-        m_serverWatch = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-        if (m_serverWatch >= 0 && ::inotify_add_watch(m_serverWatch, socket->first.c_str(), IN_CREATE | IN_MOVED_TO) < 0) {
-            ::close(m_serverWatch);
-            m_serverWatch = -1;
-        }
-    }
     try {
         m_thread = std::thread([this] { run(); });
     } catch (const std::exception& e) {
@@ -691,7 +643,6 @@ AudioOutput::~AudioOutput() {
     m_stopping.store(true, std::memory_order_release);
     wake();
     if (m_thread.joinable()) m_thread.join();
-    if (m_serverWatch >= 0) ::close(m_serverWatch);
     if (m_wakeFd >= 0) ::close(m_wakeFd);
 }
 
@@ -756,14 +707,15 @@ void AudioOutput::run() {
     std::vector<std::shared_ptr<AudioTrackState>> tracks;
     std::optional<TimePoint> nextPass;
     for (;;) {
-        pollfd events[2] = {{m_wakeFd, POLLIN, 0}, {m_serverWatch, POLLIN, 0}};
-        if (::poll(events, m_serverWatch >= 0 ? 2 : 1, pollTimeout(nextPass)) < 0 && errno != EINTR) {
+        // poll() passes over a watch given up, which is -1.
+        pollfd events[2] = {{m_wakeFd, POLLIN, 0}, {m_serverSocket.fd(), POLLIN, 0}};
+        if (::poll(events, 2, pollTimeout(nextPass)) < 0 && errno != EINTR) {
             m_log(std::string("AudioOutput: stopped: cannot wait for work (") + std::strerror(errno) + ")");
             break;
         }
         uint64_t count = 0;
         [[maybe_unused]] const ssize_t got = ::read(m_wakeFd, &count, sizeof count);
-        if (m_serverWatch >= 0 && events[1].revents != 0) watchServer();
+        if (events[1].revents != 0 && m_serverSocket.takeEvents()) m_retryConnectAt.reset();
         if (m_stopping.load(std::memory_order_acquire)) break;
 
         const TimePoint now = SteadyClock::now();
@@ -789,7 +741,7 @@ void AudioOutput::run() {
                 try {
                     // One stream's fault, not the connection's: only this track waits.
                     if (t->streamFailed.exchange(false, std::memory_order_acq_rel) && t->stream != nullptr) {
-                        dropStream(*t, now + kRetryAfter);
+                        dropStream(*t, now + kSoundRetryAfter);
                         if (!t->streamFailureLogged) {
                             t->streamFailureLogged = true;
                             m_log("AudioOutput: the sound server failed a wallpaper's stream; it is asked for again "
@@ -799,10 +751,10 @@ void AudioOutput::run() {
                     service(*t, now);
                 } catch (const std::exception& e) {
                     // Not the file's doing: what its content throws is caught where it is worked on.
-                    dropStream(*t, now + kRetryAfter);
+                    dropStream(*t, now + kSoundRetryAfter);
                     m_log(std::string("AudioOutput: a wallpaper's sound stopped for now: ") + e.what());
                 } catch (...) {
-                    dropStream(*t, now + kRetryAfter);
+                    dropStream(*t, now + kSoundRetryAfter);
                     m_log("AudioOutput: a wallpaper's sound stopped for now");
                 }
             }
@@ -817,7 +769,7 @@ void AudioOutput::run() {
             }
             m_passFailed = true;
         }
-        if (m_passFailed) nextPass = earlier(nextPass, SteadyClock::now() + kRetryAfter);
+        if (m_passFailed) nextPass = earlier(nextPass, SteadyClock::now() + kSoundRetryAfter);
     }
     {
         std::lock_guard<std::mutex> lock(m_tracksMutex);
@@ -831,35 +783,6 @@ void AudioOutput::run() {
         setContent(*t, AudioTrack::Content::Failed);
     }
     shutdown();
-}
-
-void AudioOutput::watchServer() noexcept {
-    alignas(inotify_event) char buffer[4096];
-    for (;;) {
-        const ssize_t got = ::read(m_serverWatch, buffer, sizeof buffer);
-        if (got < 0 && errno == EINTR) continue;
-        if (got < 0 && errno == EAGAIN) return;
-        if (got <= 0) {
-            // A watch that cannot be read is given up for the timer, rather than polled in a spin.
-            ::close(m_serverWatch);
-            m_serverWatch = -1;
-            m_retryConnectAt.reset();
-            return;
-        }
-        for (const char* at = buffer; at < buffer + got;) {
-            const auto* event = reinterpret_cast<const inotify_event*>(at);
-            // An overflow may have hidden the socket; a directory gone ends the watch.
-            if ((event->mask & (IN_Q_OVERFLOW | IN_IGNORED)) != 0 || (event->len > 0 && m_serverSocketName == event->name)) {
-                m_retryConnectAt.reset();
-            }
-            if ((event->mask & IN_IGNORED) != 0) {
-                ::close(m_serverWatch);
-                m_serverWatch = -1;
-                return;
-            }
-            at += sizeof(inotify_event) + event->len;
-        }
-    }
 }
 
 void AudioOutput::loseOutput(const std::vector<std::shared_ptr<AudioTrackState>>& tracks, const std::string& why) {
@@ -1155,18 +1078,11 @@ void AudioOutput::markRate(AudioTrackState& t, uint64_t at, std::chrono::nanosec
 bool AudioOutput::connect() {
     if (m_core != nullptr) return true;
     if (!mayConnect(SteadyClock::now())) return false;
-    pwInitOnce();
+    initPipeWire();
     std::string why;
     if (m_context == nullptr) {
         m_loop = pw_thread_loop_new("wallpaperx-audio", nullptr);
-        if (m_loop != nullptr) {
-            // No realtime module and no D-Bus support: the module asks RTKit or the desktop portal for
-            // thread priority over D-Bus, which nothing else here uses. The cost is a stream callback at
-            // ordinary priority, which a loaded machine can make late.
-            pw_properties* properties = pw_properties_new("module.rt", "false", "support.dbus", "false",
-                                                          PW_KEY_APP_NAME, "WallpaperX", nullptr);
-            if (properties != nullptr) m_context = newContext(pw_thread_loop_get_loop(m_loop), properties);
-        }
+        if (m_loop != nullptr) m_context = newSoundContext(pw_thread_loop_get_loop(m_loop));
         if (m_context == nullptr || pw_thread_loop_start(m_loop) != 0) {
             why = std::strerror(errno);
             shutdown();
@@ -1210,10 +1126,8 @@ bool AudioOutput::connect() {
 }
 
 void AudioOutput::holdOffServer() {
-    struct stat info {};
-    const bool awaited = m_context != nullptr && m_serverWatch >= 0 && ::stat(m_serverSocket.c_str(), &info) != 0 &&
-                         errno == ENOENT;
-    m_retryConnectAt = awaited ? TimePoint::max() : SteadyClock::now() + kRetryAfter;
+    const bool awaited = m_context != nullptr && m_serverSocket.awaited();
+    m_retryConnectAt = awaited ? TimePoint::max() : SteadyClock::now() + kSoundRetryAfter;
 }
 
 void AudioOutput::disconnect() noexcept {
@@ -1250,7 +1164,7 @@ bool AudioOutput::ensureStream(AudioTrackState& t) {
     pw_thread_loop_lock(m_loop);
     pw_properties* properties =
         pw_properties_new(PW_KEY_MEDIA_TYPE, "Audio", PW_KEY_MEDIA_CATEGORY, "Playback", PW_KEY_MEDIA_ROLE, "Music",
-                          PW_KEY_NODE_NAME, "wallpaperx", PW_KEY_NODE_DESCRIPTION, name->c_str(), PW_KEY_MEDIA_NAME,
+                          PW_KEY_NODE_NAME, kSoundNodeName, PW_KEY_NODE_DESCRIPTION, name->c_str(), PW_KEY_MEDIA_NAME,
                           name->c_str(), nullptr);
     // Takes the properties, even when it fails.
     pw_stream* stream = properties != nullptr ? pw_stream_new(m_core, name->c_str(), properties) : nullptr;
@@ -1282,7 +1196,7 @@ bool AudioOutput::ensureStream(AudioTrackState& t) {
     pw_thread_loop_unlock(m_loop);
     if (stream == nullptr) {
         // The server's doing, not the file's.
-        dropStream(t, SteadyClock::now() + kRetryAfter);
+        dropStream(t, SteadyClock::now() + kSoundRetryAfter);
         if (!t.streamFailureLogged) {
             t.streamFailureLogged = true;
             m_log(std::string("AudioOutput: no stream could be made for a wallpaper's sound (") + std::strerror(-err) +

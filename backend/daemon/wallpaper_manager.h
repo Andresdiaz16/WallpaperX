@@ -46,6 +46,7 @@
 namespace wallpaperx {
 
 class AudioOutput;
+class OtherSound;
 class AudioTrack;
 class Device;
 class OffscreenTargetManager;
@@ -238,8 +239,20 @@ struct OtherAppFullscreenStatus {
     // Whether anyone connected has said of any screen that an application is, or is not, fullscreen there.
     // With nobody to say so the setting does nothing.
     bool reported = false;
-    // Every screen is stopped with its graphics memory given back, and nothing is drawn.
+    // Every screen is stopped for one, its graphics memory given back, and nothing is drawn. Not while a
+    // daemon that has just started waits to hear of one.
     bool stopped = false;
+};
+
+// What the wallpapers do while another application plays audio, and where that stands.
+struct OtherAppAudioStatus {
+    // Nothing for a setting a newer build wrote, which this one keeps and applies as the default.
+    std::optional<OtherAudioAction> action = kDefaultOtherAudio;
+    // Whether the sound server is connected to say so. Never while the action is KeepRunning, when it is not
+    // asked.
+    bool reported = false;
+    // The action is being carried out. False for KeepRunning.
+    bool playing = false;
 };
 
 // A monitor's sound setting and what the three levels come to on it now.
@@ -247,7 +260,7 @@ struct MonitorSoundStatus {
     // Nothing for a setting a newer build wrote, which this one keeps and treats as on.
     std::optional<bool> enabled = true;
     // Sound is on globally, on this screen and for its wallpaper, a window or the desktop on this
-    // screen has the focus, no window on it is maximized, and no other application has it muted or
+    // screen has the focus, no window on it is maximized, and no other application has it muted, paused or
     // stopped. Says nothing about whether the wallpaper has sound to play.
     bool heard = false;
 };
@@ -379,7 +392,8 @@ enum class NoFrameReason {
                          // descriptors it has not given back. Its own doing, and temporary: a
                          // release or leaving the bus ends them.
     Stopped,         // no frame, and none until no application is fullscreen any more: the user has
-                     // every wallpaper stopped meanwhile
+                     // every wallpaper stopped meanwhile. Also while a daemon that has just started
+                     // waits to hear whether one is (Config::awaitFullscreenReports)
 };
 
 // The result of asking for a monitor's current frame: the frame, or the reason it was not
@@ -574,10 +588,16 @@ public:
     // video's fullscreen button and a look at the desktop each change the answer more than once within
     // a second or so, and every change acted on costs a scene's whole load.
     static constexpr std::chrono::seconds kStopSettle{2};
+    // How long another application must have played audio, or have been silent, before the wallpapers follow:
+    // longer than a notification's sound, or the gap between two songs.
+    static constexpr std::chrono::seconds kOtherAudioSettle{2};
     // How long OtherAppAction::Stop outlasts whoever reported the fullscreen application leaving the bus, with
     // none reported on that screen since: longer than plasmashell takes to start again and list the windows,
     // and bounded for an application that ended meanwhile.
     static constexpr std::chrono::seconds kStopUnansweredFor{30};
+    // How long a starting daemon goes on waiting once every screen with a wallpaper has been heard of: the plugin
+    // may say no for one a few milliseconds before it has listed the windows.
+    static constexpr std::chrono::milliseconds kStartHeardSettle{250};
 
     // How often one consumer's refusal on one monitor is worth a line. A consumer that holds its
     // fill of a playing video is refused for every picture it does not release in time, so this is
@@ -680,7 +700,14 @@ public:
         std::chrono::steady_clock::duration idleSessionRelease = kIdleSessionRelease;
         std::chrono::steady_clock::duration pausedSessionRelease = kPausedSessionRelease;
         std::chrono::steady_clock::duration stopSettle = kStopSettle;
+        std::chrono::steady_clock::duration otherAudioSettle = kOtherAudioSettle;
         std::chrono::steady_clock::duration stopUnansweredFor = kStopUnansweredFor;
+
+        // Whether somebody will say what is fullscreen, so that a start with OtherAppAction::Stop waits to hear
+        // it. Off by default for configFile's reason: the daemon opts in under Plasma, whose wallpaper plugin
+        // alone says it.
+        bool awaitFullscreenReports = false;
+
         std::chrono::steady_clock::duration refusalLogInterval = kRefusalLogInterval;
         std::chrono::steady_clock::duration cleanPlayAfter = kCleanPlayAfter;
         std::chrono::steady_clock::duration stillKeptFor = kStillKeptFor;
@@ -800,8 +827,8 @@ public:
     // latest word stands until it leaves the bus or the name moves to another monitor, and one saying yes is
     // enough: the lock screen sees no windows. A screen nobody speaks for has none, though one whose reporter left
     // the bus keeps a Stop in force until one is reported there again, for kStopUnansweredFor at most. Not
-    // persisted. Throws as setOutputVisible() does. Returns whether the screen's answer changed, when the caller
-    // wakes the render worker.
+    // persisted. Throws as setOutputVisible() does. Returns whether the screen's answer changed, or it was the last
+    // one a daemon still starting waited for, when the caller wakes the render worker.
     bool setOutputFullscreen(const std::string& outputName, bool fullscreen, const std::string& reporter);
     // Drops every such report `client` made. Returns whether a screen's answer changed. Before
     // forgetOutputVisibility() for the same client, whose reports say whether the window was covering.
@@ -811,6 +838,9 @@ public:
     // name. Throws InvalidRequest for an unknown one. Persisted, saved and waited on as setSound() is. The
     // caller wakes the render worker. Returns whether the setting changed.
     bool setOtherAppFullscreen(const std::string& action);
+    // The same of what every screen does while another application plays audio, by OtherAudioAction name. The
+    // sound server is connected to, and left, on the clock round the caller's wake brings.
+    bool setOtherAppAudio(const std::string& action);
 
     // Switches sound on or off for every screen, above each screen's own setting. Persisted, saved
     // and waited on as setMonitorPause() does, all or nothing up to the queued save. Returns whether
@@ -1109,6 +1139,7 @@ public:
         std::map<int, PauseStatus> pause;
 
         OtherAppFullscreenStatus otherAppFullscreen;
+        OtherAppAudioStatus otherAppAudio;
 
         // The global sound setting; nothing for a value a newer build wrote, applied as on.
         std::optional<bool> sound = true;
@@ -1591,6 +1622,9 @@ private:
     // Whether this monitor's wallpaper is set "paused", or its pause setting, against what its screen
     // last reported, stops its video now. Caller must hold m_stateMutex.
     bool pausedBySettingLocked(int monitorId) const;
+    // That, seen or not, or another application's audio has it paused in plain sight: drawn, and neither under a
+    // fullscreen application nor stopped for one. Caller must hold m_stateMutex.
+    bool pausedInSightLocked(int monitorId) const;
     // That, or other applications have it paused or stopped. Caller must hold m_stateMutex.
     bool pausedLocked(int monitorId) const;
 
@@ -1603,10 +1637,16 @@ private:
     // The strongest any setting about other applications comes to on this monitor: a further one is another
     // term of it. Caller must hold m_stateMutex.
     Yield yieldLocked(int monitorId, Fullscreen which = Fullscreen::Covering) const;
-    // The same of the setting about fullscreen ones alone. Caller must hold m_stateMutex.
+    // The same of each setting alone. Caller must hold m_stateMutex.
     Yield yieldToFullscreenLocked(int monitorId, Fullscreen which) const;
+    Yield yieldToAudioLocked() const;
+    // Saves a setting about other applications, `setting` being its member, and waits for the save. Returns
+    // whether it changed. Caller must not hold m_stateMutex.
+    bool commitOtherAppSetting(std::string& setting, std::string json);
     // The action in force for m_otherAppFullscreen. Caller must hold m_stateMutex.
     OtherAppAction otherAppFullscreenLocked() const;
+    // Likewise for m_otherAppAudio.
+    OtherAudioAction otherAppAudioLocked() const;
     bool anyFullscreenLocked(Fullscreen which) const;
     bool fullscreenOnLocked(int monitorId, Fullscreen which) const;
     // Runs `change`, which may move what yieldLocked() or screenDrawnLocked() answers, and tells
@@ -1616,7 +1656,7 @@ private:
     template <class Change>
     void changeStandstillLocked(Change&& change);
 
-    // OtherAppAction::Stop, settled. `inForce`: nothing is loaded or drawn, and each monitor keeps no more
+    // OtherAppAction::Stop, settled. inForce(): nothing is loaded or drawn, and each monitor keeps no more
     // than the picture it shows. `differsSince`: since when that has not been what the setting and the
     // reports ask for; nothing while it is. Every screen stands still from the moment Stop is asked for
     // until it is no longer in force. `unanswered`: screens a fullscreen application covered when its reporter
@@ -1624,11 +1664,16 @@ private:
     // plasmashell starting again during a game must not load everything under it, and says there is none until
     // it has listed the windows.
     //
-    // `inForce` is moved only by settleStopLocked() and the constructor, so a pass finds it changed only across its own
-    // breaks. A daemon starting with the setting on Stop starts in force, its reporters having had no time
-    // to speak: one restarted during a game would otherwise load everything only to free it.
+    // `phase` is moved only by settleStopLocked() and the constructor, so a pass finds it changed only across its own
+    // breaks. A daemon starting with the setting on Stop is Starting until its reporters have had time to
+    // speak (Config::awaitFullscreenReports): one restarted during a game would otherwise load everything only
+    // to free it. That ends as any stop does, so a screen nobody speaks for, such as an unplugged one, holds it
+    // no longer than that; setOutputFullscreen() moves `differsSince` so that it ends kStartHeardSettle after
+    // the last screen with a wallpaper is heard of.
     struct Stop {
-        bool inForce = false;
+        enum class Phase { Ended, Starting, InForce };
+        Phase phase = Phase::Ended;
+        bool inForce() const { return phase != Phase::Ended; }
         std::optional<std::chrono::steady_clock::time_point> differsSince;
         std::map<std::string, std::chrono::steady_clock::time_point> unanswered;
     };
@@ -1636,6 +1681,21 @@ private:
     // and while it is in force gives back all it can. Caller must hold m_gpuMutex and not m_stateMutex.
     void settleStopLocked(ClockRound& round);
     void giveBackEverythingLocked();
+
+    // Another application playing audio, settled; the rest as in Stop. A daemon starting with Mute or Pause
+    // chosen starts with it in force, or a wallpaper's sound would be heard over the other's meanwhile.
+    struct OtherAudio {
+        bool inForce = false;
+        std::optional<std::chrono::steady_clock::time_point> differsSince;
+    };
+    // Listens to the sound server while the setting asks for it and only then, and follows what it says once
+    // that has stood long enough. Caller must hold m_gpuMutex and not m_stateMutex.
+    void settleOtherAudioLocked(ClockRound& round);
+    // Whether a state that is not what is asked for has been so for `settle`, when it is to change;
+    // `differs` is whether it is not. Until then, asks for a round at that time.
+    static bool settled(std::optional<std::chrono::steady_clock::time_point>& differsSince, bool differs,
+                        std::chrono::steady_clock::time_point now, std::chrono::steady_clock::duration settle,
+                        ClockRound& round);
 
     // MonitorSoundStatus::heard for this monitor. Caller must hold m_stateMutex.
     bool soundHeardLocked(int monitorId) const;
@@ -1696,7 +1756,7 @@ private:
 
     // When a video or scene session that stopped being wanted at `idleSince` -- set to `now` when
     // it only just did -- gives back what it holds: the paused wait while one of its screens is
-    // paused by a setting of its own, else the idle one, which a fullscreen application gets as any other
+    // paused in plain sight, else the idle one, which a fullscreen application gets as any other
     // screen hidden does. Caller must hold m_gpuMutex.
     std::chrono::steady_clock::time_point idleReleaseAt(std::optional<std::chrono::steady_clock::time_point>& idleSince,
                                                         std::chrono::steady_clock::time_point now, bool paused) const;
@@ -2126,6 +2186,13 @@ private:
     void wakeClock();
     // Before the sessions, whose tracks it must outlive.
     std::unique_ptr<AudioOutput> m_audio;
+    // Made and ended by settleOtherAudioLocked(); null while the setting is KeepRunning. Written under
+    // m_gpuMutex and m_stateMutex, read under either.
+    std::unique_ptr<OtherSound> m_otherSound;
+    // Not made again before this, once making it failed. Guarded by m_gpuMutex.
+    std::chrono::steady_clock::time_point m_otherSoundNotBefore{};
+    // Where one no longer wanted ends. Guarded by m_gpuMutex.
+    std::jthread m_otherSoundEnding;
     // By a number of their own, since a session outlives any one of its screens.
     std::map<uint64_t, VideoSession> m_videoSessions;
     uint64_t m_lastVideoSessionId = 0;
@@ -2397,8 +2464,11 @@ private:
     // What to do about it, as the config root carries it: JSON text, kept as read for pause's reason, empty for
     // never chosen (other_app_setting.h). Guarded by m_stateMutex.
     std::string m_otherAppFullscreen;
-    // Guarded by m_stateMutex; `inForce` is written under m_gpuMutex too.
+    // Guarded by m_stateMutex; `phase` is written under m_gpuMutex too.
     Stop m_stop;
+    // The same two for another application playing audio.
+    std::string m_otherAppAudio;
+    OtherAudio m_otherAudio;
 
     // Monitor id -> its pause setting as the config row carries it, JSON text; absent means play.
     // Text so a setting a newer build wrote is kept as read -- pauseModeFromJson() says which mode
@@ -2495,7 +2565,7 @@ private:
     // onPictureReportChanged()'s callback.
     ChangeNotice m_pictureReportNotice;
     // Set, under m_stateMutex, by whatever changes a monitor's last_error, its reported SceneStatus or
-    // m_stop.inForce off a request; announcePictureReport() sends it.
+    // m_stop.phase off a request; announcePictureReport() sends it.
     bool m_pictureReportOwed = false;
     // Calls m_pictureReportNotice once if a change is owed. Takes m_stateMutex, so the caller holds
     // m_gpuMutex and not m_stateMutex.

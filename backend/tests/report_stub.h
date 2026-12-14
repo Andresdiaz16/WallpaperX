@@ -64,6 +64,7 @@ public:
     std::vector<QString> declinedFullscreen;
     // What GetFrame is refused with.
     QString frameError = QStringLiteral("io.wallpaperx.Daemon.Error.NoFrame");
+    QString frameMessage = QStringLiteral("this stub has no frames");
 
     QString introspect(const QString&) const override { return QString(); }
 
@@ -74,7 +75,7 @@ public:
         if (message.interface() != QLatin1String(kInterface)) return false;
         const QString member = message.member();
         if (member == QLatin1String("GetFrame")) {
-            return connection.send(message.createErrorReply(frameError, QStringLiteral("this stub has no frames")));
+            return connection.send(message.createErrorReply(frameError, frameMessage));
         }
         if (member == QLatin1String("GetAcquireTimeline")) {
             return connection.send(message.createErrorReply(QStringLiteral("org.freedesktop.DBus.Error.UnknownMethod"),

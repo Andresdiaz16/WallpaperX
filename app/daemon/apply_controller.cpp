@@ -226,13 +226,25 @@ void ApplyController::setFrameRate(int rate)
 
 void ApplyController::setOtherAppFullscreen(const QString& action)
 {
-    if (!otherAppActionFrom(action.toStdString())) {
+    if (!actionFrom<OtherAppAction>(action.toStdString())) {
         return;
     }
     changeGlobalSetting(m_otherAppFullscreen, &ApplyController::otherAppFullscreenChanged, action,
                         tr("What a fullscreen application does was not changed."),
                         [this, action](DaemonClient::Done done) {
                             m_daemon.setOtherAppFullscreen(this, action, std::move(done));
+                        });
+}
+
+void ApplyController::setOtherAppAudio(const QString& action)
+{
+    if (!actionFrom<OtherAudioAction>(action.toStdString())) {
+        return;
+    }
+    changeGlobalSetting(m_otherAppAudio, &ApplyController::otherAppAudioChanged, action,
+                        tr("What another application's audio does was not changed."),
+                        [this, action](DaemonClient::Done done) {
+                            m_daemon.setOtherAppAudio(this, action, std::move(done));
                         });
 }
 

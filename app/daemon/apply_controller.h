@@ -25,7 +25,7 @@ class PlasmaController;
 // Puts the wallpaper open in the library on the monitor selected in the picker, keeps the selected
 // monitor's copy of its settings in step while that monitor shows it, and sets the selected monitor's
 // pause mode, sound and frame rate, and for every screen sound, frame rate and what another application
-// being fullscreen does.
+// being fullscreen or playing audio does.
 //
 // Apply asks the daemon first, which is what decides the picture, then Plasma, which only switches
 // the desktop to the plugin that draws it. Every failure ends in a state with a sentence saying
@@ -72,6 +72,10 @@ class ApplyController : public QObject {
     Q_PROPERTY(Progress otherAppFullscreenState READ otherAppFullscreenState NOTIFY otherAppFullscreenChanged)
     Q_PROPERTY(QString otherAppFullscreenMessage READ otherAppFullscreenMessage NOTIFY otherAppFullscreenChanged)
     Q_PROPERTY(QVariant pendingOtherAppFullscreen READ pendingOtherAppFullscreen NOTIFY otherAppFullscreenChanged)
+    // And while another application plays audio.
+    Q_PROPERTY(Progress otherAppAudioState READ otherAppAudioState NOTIFY otherAppAudioChanged)
+    Q_PROPERTY(QString otherAppAudioMessage READ otherAppAudioMessage NOTIFY otherAppAudioChanged)
+    Q_PROPERTY(QVariant pendingOtherAppAudio READ pendingOtherAppAudio NOTIFY otherAppAudioChanged)
     // While the selected screen shows the wallpaper open in the library and the daemon decodes parts or all of it on
     // the processor, a sentence saying so; else empty.
     Q_PROPERTY(QString processorNotice READ processorNotice NOTIFY processorNoticeChanged)
@@ -117,6 +121,9 @@ public:
     Progress otherAppFullscreenState() const { return m_otherAppFullscreen.state; }
     QString otherAppFullscreenMessage() const { return messageOf(m_otherAppFullscreen); }
     QVariant pendingOtherAppFullscreen() const { return pendingOf(m_otherAppFullscreen); }
+    Progress otherAppAudioState() const { return m_otherAppAudio.state; }
+    QString otherAppAudioMessage() const { return messageOf(m_otherAppAudio); }
+    QVariant pendingOtherAppAudio() const { return pendingOf(m_otherAppAudio); }
     QString processorNotice() const;
     QString partlySupportedNotice() const;
     QString settingsNotAppliedNotice() const;
@@ -141,6 +148,8 @@ public:
     // Sets what every screen does while another application is fullscreen, an OtherAppAction name. Does
     // nothing while a change is running, or for any other name.
     Q_INVOKABLE void setOtherAppFullscreen(const QString& action);
+    // The same while another application plays audio, an OtherAudioAction name.
+    Q_INVOKABLE void setOtherAppAudio(const QString& action);
 
 signals:
     void applyChanged();
@@ -152,6 +161,7 @@ signals:
     void frameRateChanged();
     void screenFrameRateChanged();
     void otherAppFullscreenChanged();
+    void otherAppAudioChanged();
     void processorNoticeChanged();
     void shownNoticeChanged();
 
@@ -268,6 +278,7 @@ private:
     Change m_frameRate{true};
     Change m_screenFrameRate;
     Change m_otherAppFullscreen{true};
+    Change m_otherAppAudio{true};
 };
 
 } // namespace wallpaperx

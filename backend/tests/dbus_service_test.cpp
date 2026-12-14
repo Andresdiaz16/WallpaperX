@@ -660,6 +660,7 @@ void runHostChecks(sdbus::IProxy& proxy, const std::string& imagePath, const Che
         {"method", "SetOutputVisible", ArgList{{"in", "s:output_name"}, {"in", "b:visible"}}},
         {"method", "SetOutputFullscreen", ArgList{{"in", "s:output_name"}, {"in", "b:fullscreen"}}},
         {"method", "SetOtherAppFullscreen", ArgList{{"in", "s:action"}}},
+        {"method", "SetOtherAppAudio", ArgList{{"in", "s:action"}}},
         {"method", "SetMonitorPause", ArgList{{"in", "i:monitor_id"}, {"in", "s:mode"}}},
         {"method", "SetOutputFocus",
          ArgList{{"in", "s:output_name"}, {"in", "b:window_focused"}, {"in", "b:window_maximized"}}},

@@ -55,12 +55,14 @@ constexpr const char* kKeyPause = "pause";
 constexpr const char* kKeySound = "sound";
 constexpr const char* kKeyFrameRate = "frame_rate";
 constexpr const char* kKeyOtherAppFullscreen = "other_app_fullscreen";
+constexpr const char* kKeyOtherAppAudio = "other_app_audio";
 
 // The settings at the root, each carried as text and written only when set.
 constexpr std::pair<const char*, std::string PersistedConfig::*> kRootSettings[] = {
     {kKeySound, &PersistedConfig::soundJson},
     {kKeyFrameRate, &PersistedConfig::frameRateJson},
-    {kKeyOtherAppFullscreen, &PersistedConfig::otherAppFullscreenJson}};
+    {kKeyOtherAppFullscreen, &PersistedConfig::otherAppFullscreenJson},
+    {kKeyOtherAppAudio, &PersistedConfig::otherAppAudioJson}};
 
 // load() returns from a dozen places; this is what keeps the descriptor from leaking out
 // of any of them.
@@ -492,17 +494,20 @@ LoadResult ConfigStore::load() const {
         result.soundJson = std::move(loaded.soundJson);
         result.frameRateJson = std::move(loaded.frameRateJson);
         result.otherAppFullscreenJson = std::move(loaded.otherAppFullscreenJson);
+        result.otherAppAudioJson = std::move(loaded.otherAppAudioJson);
     } catch (const std::exception& e) {
         result.entries.clear();
         result.soundJson.clear();
         result.frameRateJson.clear();
         result.otherAppFullscreenJson.clear();
+        result.otherAppAudioJson.clear();
         result.error = describe(m_file, std::string("could not be read: ") + e.what());
     } catch (...) {
         result.entries.clear();
         result.soundJson.clear();
         result.frameRateJson.clear();
         result.otherAppFullscreenJson.clear();
+        result.otherAppAudioJson.clear();
         result.error = describe(m_file, "could not be read");
     }
     return result;

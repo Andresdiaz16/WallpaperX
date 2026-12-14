@@ -2247,6 +2247,29 @@ if(WALLPAPERX_DBUS_RUN_SESSION)
     wallpaperx_add_phase_tests(BASE other_app_fullscreen TARGET wallpaperx-other-app-fullscreen-test
         SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/tests/other_app_fullscreen_test.cpp)
 
+    # What they do while another application plays audio, against a private PipeWire of each phase's own.
+    add_executable(wallpaperx-other-app-audio-test tests/other_app_audio_test.cpp)
+    target_link_libraries(wallpaperx-other-app-audio-test PRIVATE wallpaperx-daemon-lib
+        PkgConfig::WALLPAPERX_TEST_PIPEWIRE ${CMAKE_DL_LIBS})
+    target_include_directories(wallpaperx-other-app-audio-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../renderer/tests)
+    target_compile_definitions(wallpaperx-other-app-audio-test PRIVATE
+        WALLPAPERX_DAEMON_BINARY="$<TARGET_FILE:wallpaperx-daemon>"
+        WALLPAPERX_SHADER_COMPILER_PATH="$<TARGET_FILE:wallpaperx-shader-compiler>"
+        WALLPAPERX_VIDEO_ASSET_DIR="${WALLPAPERX_BACKEND_VIDEO_ASSET_DIR}"
+        WALLPAPERX_PIPEWIRE_BINARY="${_wx_pipewire}"
+        WALLPAPERX_PRIVATE_PIPEWIRE_CONF="${CMAKE_CURRENT_SOURCE_DIR}/tests/private_pipewire.conf")
+    add_dependencies(wallpaperx-other-app-audio-test wallpaperx-daemon wallpaperx-shader-compiler)
+    if(WALLPAPERX_FFMPEG_EXECUTABLE)
+        add_dependencies(wallpaperx-other-app-audio-test wallpaperx-backend-video-fixtures)
+    endif()
+    set_target_properties(wallpaperx-other-app-audio-test PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+    if(WALLPAPERX_HAVE_FRAME_IMPORT)
+        target_link_libraries(wallpaperx-other-app-audio-test PRIVATE wallpaperx-frame-import)
+        target_compile_definitions(wallpaperx-other-app-audio-test PRIVATE WALLPAPERX_HAVE_FRAME_IMPORT=1)
+    endif()
+    wallpaperx_add_phase_tests(BASE other_app_audio TARGET wallpaperx-other-app-audio-test
+        SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/tests/other_app_audio_test.cpp)
+
     # A video's sound. SKIP_RETURN_CODE for a host with no ffmpeg command line, no pipewire binary
     # or no Vulkan stack. The lavapipe twin is the one CI and the controls run: the sound logic does
     # not depend on the driver, and a software decode keeps the GPU free.

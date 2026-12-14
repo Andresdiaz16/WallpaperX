@@ -973,14 +973,16 @@ void settings(Session& session) {
     check(status["frame_rate"]["monitors"]["0"]["follows_global"] == true, "wpxctl fps off DP-3 drops monitor 0's rate");
 }
 
-// `status`'s line on what a fullscreen application does, without its first words; empty when there is none.
-std::string fullscreenLine(const Run& run) {
-    const std::string start = "While an application is fullscreen: ";
+// The rest of `status`'s line that begins with `start`; empty when there is none.
+std::string lineAfter(const Run& run, const std::string& start) {
     const std::size_t at = run.out.find(start);
     if (at == std::string::npos) return {};
     const std::size_t from = at + start.size();
     return run.out.substr(from, run.out.find('\n', from) - from);
 }
+// `status`'s lines on what a fullscreen application and another one's audio do, without their first words.
+std::string fullscreenLine(const Run& run) { return lineAfter(run, "While an application is fullscreen: "); }
+std::string otherAudioLine(const Run& run) { return lineAfter(run, "While another application plays audio: "); }
 
 void fullscreen(Session& session) {
     if (session.client() == nullptr) return notVerified("wpxctl's fullscreen choice", "the daemon did not start");
@@ -993,13 +995,13 @@ void fullscreen(Session& session) {
     //       `status` then shows the same name.
     // WHY-THIS-SHAPE: the names are written out, not read from shared/other_app_setting.h, so two rows
     //       exchanged there are seen. The default comes last: first, a command that sent nothing would pass it.
-    // CONTROL: control_batch.sh, 2026-12-13 (T47a), each alone, reverted (bytes restored, green again), in
-    //       backend/wpxctl/main.cpp: runFullscreen() sending "mute" for every choice -> "wpxctl fullscreen run
+    // CONTROL: control_batch.sh, 2026-12-13 (T48b), each alone, reverted (bytes restored, green again), in
+    //       backend/wpxctl/main.cpp: runOtherApp() sending "mute" for every choice -> "wpxctl fullscreen run
     //       has the daemon hold keep_running (it holds mute)" red; runStatus() printing the daemon's name for
     //       the choice -> "wpxctl status shows pause-all and ..." red.
     // COVERAGE-ASSERT: five choices graded, as many as the shared table has.
     const std::vector<std::pair<std::string, std::string>> choices = {
-        {"run", "keep_running"}, {"mute", "mute"}, {"pause-all", "pause_all"}, {"stop", "stop"}, {"pause", "pause_per_monitor"}};
+        {"run", "keep_running"}, {"mute", "mute"}, {"pause", "pause_per_monitor"}, {"pause-all", "pause_all"}, {"stop", "stop"}};
     for (const auto& [given, name] : choices) {
         expectExit({"fullscreen", given}, 0);
         const std::string held = action();
@@ -1012,8 +1014,8 @@ void fullscreen(Session& session) {
 
     // GOAL: P4.400 -- any other word is refused (exit 2) with the five names, and nothing is sent: the daemon's
     //       own name for a choice, another letter case, none and two.
-    // CONTROL: control_batch.sh, 2026-12-13 (T47a), each alone, reverted (bytes restored, green again), in
-    //       runFullscreen() (backend/wpxctl/main.cpp): "pause_all" taken -> "a refused choice sends nothing"
+    // CONTROL: control_batch.sh, 2026-12-13 (T48b), each alone, reverted (bytes restored, green again), in
+    //       runOtherApp() (backend/wpxctl/main.cpp): "pause_all" taken -> "a refused choice sends nothing"
     //       red; the refusal listing the daemon's names -> "... is refused with the five names" red.
     expectExit({"fullscreen", "mute"}, 0);
     for (const char* wrong : {"pause_all", "Stop", "off", ""}) {
@@ -1063,6 +1065,49 @@ void fullscreen(Session& session) {
     }
     report(false);
     expectExit({"fullscreen", "pause"}, 0);
+}
+
+void otherAudio(Session& session) {
+    if (session.client() == nullptr) return notVerified("wpxctl's other-audio choice", "the daemon did not start");
+    const auto action = [&] {
+        const json status = session.status();
+        const auto found = status.find("other_app_audio");
+        return found != status.end() && found->is_object() ? found->value("action", "") : std::string("(none)");
+    };
+    // GOAL: P4.416 -- `other-audio` takes each of the three short names, has the daemon hold that choice, and
+    //       `status` then shows the same name, and that no sound server is connected where one is needed.
+    // WHY-THIS-SHAPE: as the fullscreen phase: names written out, the default last. No sound server runs here.
+    // CONTROL: control_batch.sh, 2026-12-13 (T48b), each alone, reverted (bytes restored, green again), --phase
+    //       otherAudio, in backend/wpxctl/main.cpp: runOtherAudio() calling SetOtherAppFullscreen -> "wpxctl
+    //       other-audio mute has the daemon hold mute ..." red; runStatus() naming the sound server under every
+    //       choice -> "wpxctl status shows run for another application's audio ..." red.
+    // COVERAGE-ASSERT: three choices graded, as many as the shared table has.
+    const std::vector<std::pair<std::string, std::string>> choices = {{"mute", "mute"}, {"pause", "pause"}, {"run", "keep_running"}};
+    for (const auto& [given, name] : choices) {
+        expectExit({"other-audio", given}, 0);
+        const std::string held = action();
+        check(held == name, std::format("wpxctl other-audio {} has the daemon hold {} (it holds {})", given, name, held).c_str());
+        const std::string line = otherAudioLine(expectExit({"status"}, 0));
+        check(line == given + (given == "run" ? "" : ", but the daemon is not connected to the sound server"),
+              std::format("wpxctl status shows {} for another application's audio (\"{}\")", given, line).c_str());
+    }
+    check(choices.size() == std::size(wallpaperx::kOtherAudioActions), "every other-audio choice of the shared table is graded");
+
+    // GOAL: P4.416 -- any other word is refused (exit 2) with the three names, and nothing is sent: the daemon's own
+    //       name for a choice, another letter case, a choice only the fullscreen setting has, none and two.
+    // CONTROL: control_batch.sh, 2026-12-13 (T48b), each alone, reverted (bytes restored, green again), --phase
+    //       otherAudio, in runOtherApp() (backend/wpxctl/main.cpp): the daemon's names taken too -> "a refused
+    //       other-audio choice sends nothing" red; the refusal listing them -> "... is refused with the three
+    //       names" red.
+    expectExit({"other-audio", "mute"}, 0);
+    for (const char* wrong : {"keep_running", "Pause", "stop", ""}) {
+        const Run refusal = expectExit({"other-audio", wrong}, 2);
+        expectText(refusal, false, "run, mute or pause", std::format("\"{}\" is refused with the three names", wrong));
+    }
+    expectExit({"other-audio"}, 2);
+    expectExit({"other-audio", "pause", "DP-3"}, 2);
+    check(action() == "mute", "a refused other-audio choice sends nothing");
+    expectExit({"other-audio", "run"}, 0);
 }
 
 void refused(Session& session, const fs::path& root) {
@@ -1237,13 +1282,14 @@ void activate(Session& session) {
 // `accepted` -- or with nothing, as a daemon older than the frame number does.
 class DaemonStandIn {
 public:
-    DaemonStandIn(std::optional<uint64_t> accepted, std::vector<uint64_t> announced)
+    // `settings` is more of GetStatus's object, a comma before each key.
+    DaemonStandIn(std::optional<uint64_t> accepted, std::vector<uint64_t> announced, const std::string& settings = {})
         : m_accepted(accepted), m_announced(std::move(announced)) {
         m_connection = sdbus::createBusConnection(sdbus::ServiceName{wallpaperx::kDaemonBusName});
         m_object = sdbus::createObject(*m_connection, sdbus::ObjectPath{wallpaperx::kDaemonObjectPath});
         auto status = sdbus::registerMethod("GetStatus")
-                          .implementedAs([] {
-                              return std::string(R"({"outputs": {"DP-3": 0}, "outputs_literal": {"DP-3": 0}, "wallpapers": {}})");
+                          .implementedAs([settings] {
+                              return R"({"outputs": {"DP-3": 0}, "outputs_literal": {"DP-3": 0}, "wallpapers": {})" + settings + "}";
                           })
                           .withOutputParamNames("status");
         auto frame = sdbus::registerSignal("FrameReady").withParameters<int32_t, uint64_t>("monitor_id", "frame_generation");
@@ -1353,6 +1399,62 @@ void waitStandIn(NameWatcher& names, const fs::path& root) {
     }
 }
 
+void statusWords(NameWatcher& names) {
+    // GOAL: P4.416 -- `status` words both settings for what is in force, for nobody to tell the daemon, and for an
+    //       action this wpxctl does not know, be it a new name, none, or no text; and says nothing of a setting the
+    //       daemon does not have.
+    // WHY-THIS-SHAPE: a stand-in daemon, since the real one reports no action it does not know and hears no other
+    //       application's audio here. Each line is compared whole, so a word too many shows.
+    // CONTROL: control_batch.sh, 2026-12-13 (T48b), each alone, reverted (bytes restored, green again), --phase
+    //       statusWords, in backend/wpxctl/main.cpp: runStatus() printing nothing for `playing`, and for `stopped`
+    //       -> "... on other audio, in force" and "... on fullscreen applications, in force" red; nobody telling the
+    //       daemon printed whatever `reported` says, for each setting -> the "not in force" lines red; actionIn()
+    //       taking an unknown action for the first one -> "..., a new action" red, and a missing one or one that is
+    //       no text -> "..., no action" red; the audio line printed for a daemon without the setting -> "..., a
+    //       daemon older than both settings" red.
+    struct Row {
+        const char* what;
+        const char* fullscreen;  // the setting's object; null for a daemon without it
+        const char* fullscreenSays;
+        const char* audio;
+        const char* audioSays;
+    };
+    const char* const kUnknown = "not known to this wpxctl";
+    const Row rows[] = {
+        {"in force", R"({"action": "stop", "reported": true, "stopped": true})", "stop, stopped now",
+         R"({"action": "pause", "reported": true, "playing": true})", "pause, in force now"},
+        {"not in force", R"({"action": "pause_all", "reported": true, "stopped": false})", "pause-all",
+         R"({"action": "mute", "reported": true, "playing": false})", "mute"},
+        {"nobody to tell the daemon", R"({"action": "mute", "reported": false, "stopped": false})",
+         "mute, but nothing tells the daemon when one is", R"({"action": "pause", "reported": false, "playing": false})",
+         "pause, but the daemon is not connected to the sound server"},
+        {"a new action", R"({"action": "dim", "reported": true, "stopped": false})", kUnknown,
+         R"({"action": "dim", "reported": true, "playing": false})", kUnknown},
+        {"no action", R"({"reported": true, "stopped": false})", kUnknown, R"({"reported": true, "playing": false})", kUnknown},
+        {"an action that is no text", R"({"action": 3, "reported": true, "stopped": false})", kUnknown,
+         R"({"action": null, "reported": true, "playing": false})", kUnknown},
+        {"a daemon older than both settings", nullptr, "", nullptr, ""},
+    };
+    for (const Row& row : rows) {
+        std::string settings;
+        if (row.fullscreen != nullptr) settings += std::string(R"(, "other_app_fullscreen": )") + row.fullscreen;
+        if (row.audio != nullptr) settings += std::string(R"(, "other_app_audio": )") + row.audio;
+        std::unique_ptr<DaemonStandIn> standIn;
+        try {
+            standIn = std::make_unique<DaemonStandIn>(std::nullopt, std::vector<uint64_t>{}, settings);
+        } catch (const std::exception& e) {
+            return harnessFailure(std::string("the stand-in daemon could not take the daemon's name: ") + e.what());
+        }
+        const Run run = expectExit({"status"}, 0);
+        standIn.reset();
+        if (!names.waitFor(false)) return harnessFailure("the stand-in daemon's name is still owned after it was stopped");
+        check(fullscreenLine(run) == row.fullscreenSays,
+              std::format("wpxctl status on fullscreen applications, {}: \"{}\"", row.what, fullscreenLine(run)).c_str());
+        check(otherAudioLine(run) == row.audioSays,
+              std::format("wpxctl status on other audio, {}: \"{}\"", row.what, otherAudioLine(run)).c_str());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1378,11 +1480,13 @@ int main() {
         if (phaseSelected("scenes")) guardedPhase("scenes", [&] { scenes(session, root.path()); });
         if (phaseSelected("settings")) guardedPhase("settings", [&] { settings(session); });
         if (phaseSelected("fullscreen")) guardedPhase("fullscreen", [&] { fullscreen(session); });
+        if (phaseSelected("otherAudio")) guardedPhase("otherAudio", [&] { otherAudio(session); });
         if (phaseSelected("refused")) guardedPhase("refused", [&] { refused(session, root.path()); });
         if (phaseSelected("activate")) guardedPhase("activate", [&] { activate(session); });
         session.stop();
         // After the daemon has gone: the stand-in takes its name.
         if (phaseSelected("waitStandIn")) guardedPhase("waitStandIn", [&] { waitStandIn(names, root.path()); });
+        if (phaseSelected("statusWords")) guardedPhase("statusWords", [&] { statusWords(names); });
     } catch (const std::exception& e) {
         check(false, (std::string("unexpected exception: ") + e.what()).c_str());
     }

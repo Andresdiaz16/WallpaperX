@@ -110,6 +110,8 @@ private:
     // What every screen does meanwhile, by OtherAppAction name. Saved, waited on and announced like
     // SetMonitorPause.
     void setOtherAppFullscreen(const std::string& action);
+    // The same for another application playing audio, by OtherAudioAction name.
+    void setOtherAppAudio(const std::string& action);
 
     // Sound on or off for every screen, and for one monitor. Saved, waited on and announced like
     // SetMonitorPause.

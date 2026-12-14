@@ -88,6 +88,24 @@ std::optional<int> frameRateOf(const QJsonValue& value)
     return rate > 0 && isFrameRate(rate) ? std::optional<int>(rate) : std::nullopt;
 }
 
+// The action `setting` names; empty for one this app does not know, as a newer daemon may report.
+template <OtherAppChoice Action>
+QString actionIn(const QJsonObject& setting)
+{
+    const QString action = setting.value(QStringLiteral("action")).toString();
+    return actionFrom<Action>(action.toStdString()) ? action : QString();
+}
+
+template <OtherAppChoice Action>
+QStringList actionNames()
+{
+    QStringList names;
+    for (const OtherAppNames<Action>& row : tableOf(Action{})) {
+        names.append(QString::fromLatin1(row.name));
+    }
+    return names;
+}
+
 std::expected<DaemonStatus, QString> statusOf(const QDBusMessage& reply)
 {
     const QVariantList args = reply.arguments();
@@ -254,8 +272,15 @@ std::expected<DaemonStatus, QString> parseDaemonStatus(const QByteArray& json)
         if (!fullscreen.isObject()) {
             return refuse("has a fullscreen setting that is not an object");
         }
-        const QString action = fullscreen.toObject().value(QStringLiteral("action")).toString();
-        status.otherAppFullscreen = otherAppActionFrom(action.toStdString()) ? action : QString();
+        status.otherAppFullscreen = actionIn<OtherAppAction>(fullscreen.toObject());
+    }
+
+    const QJsonValue audio = root.value(QStringLiteral("other_app_audio"));
+    if (!audio.isUndefined()) {
+        if (!audio.isObject()) {
+            return refuse("has an other-audio setting that is not an object");
+        }
+        status.otherAppAudio = actionIn<OtherAudioAction>(audio.toObject());
     }
 
     const QJsonObject persistence = root.value(QStringLiteral("persistence")).toObject();
@@ -362,11 +387,12 @@ QVariantList DaemonClient::frameRateChoices() const
 
 QStringList DaemonClient::otherAppActions() const
 {
-    QStringList names;
-    for (const OtherAppActionNames& row : kOtherAppActions) {
-        names.append(QString::fromLatin1(row.name));
-    }
-    return names;
+    return actionNames<OtherAppAction>();
+}
+
+QStringList DaemonClient::otherAudioActions() const
+{
+    return actionNames<OtherAudioAction>();
 }
 
 QString DaemonClient::persistenceProblem() const
@@ -552,6 +578,13 @@ void DaemonClient::setOtherAppFullscreen(QObject* context, const QString& action
     QDBusMessage message = method("SetOtherAppFullscreen");
     message.setArguments({action});
     sendSetting(context, message, [this, action] { m_status.otherAppFullscreen = action; }, std::move(done));
+}
+
+void DaemonClient::setOtherAppAudio(QObject* context, const QString& action, Done done)
+{
+    QDBusMessage message = method("SetOtherAppAudio");
+    message.setArguments({action});
+    sendSetting(context, message, [this, action] { m_status.otherAppAudio = action; }, std::move(done));
 }
 
 void DaemonClient::setScreenFrameRate(QObject* context, int monitorId, int rate, Done done)

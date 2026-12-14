@@ -71,8 +71,10 @@ struct PersistedConfig {
     // The root `frame_rate` field as JSON text, empty when absent (frame_rate_setting.h).
     std::string frameRateJson;
 
-    // The root `other_app_fullscreen` field as JSON text, empty when absent (other_app_setting.h).
+    // The root `other_app_fullscreen` and `other_app_audio` fields as JSON text, empty when absent
+    // (other_app_setting.h).
     std::string otherAppFullscreenJson;
+    std::string otherAppAudioJson;
 };
 
 // Not a fit -- real names run under a dozen bytes -- but a finite bound on a string a
@@ -122,10 +124,11 @@ OutputSize outputSizeFromJson(const std::string& text);
 struct LoadResult {
     std::vector<PersistedWallpaper> entries;
 
-    // The root `sound`, `frame_rate` and `other_app_fullscreen` fields as JSON text, empty when absent.
+    // The settings at the root, as PersistedConfig carries them.
     std::string soundJson;
     std::string frameRateJson;
     std::string otherAppFullscreenJson;
+    std::string otherAppAudioJson;
 
     // Empty when nothing was wrong, including the ordinary case of no file at all.
     std::string error;
