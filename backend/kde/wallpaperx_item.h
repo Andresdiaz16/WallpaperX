@@ -202,6 +202,8 @@ signals:
     void stoppedChanged();
     void unavailableReasonChanged();
     void frameShownChanged();
+    // The daemon answered that this screen's wallpaper failed, or is a type it cannot draw.
+    void pictureFailed();
     void importCountsChanged();
 
 protected:

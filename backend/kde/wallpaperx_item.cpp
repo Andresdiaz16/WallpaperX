@@ -2301,6 +2301,10 @@ void WallpaperXItem::takeFrameReply(int monitorId, const QDBusMessage& call, con
         // chosen a wallpaper, and the daemon says which case it is.
         setFetchReason(call.errorMessage().isEmpty() ? tr("WallpaperX has no frame for this screen yet.")
                                                            : call.errorMessage());
+        if (name == QLatin1String(kErrorRenderFailed) || name == QLatin1String(kErrorUnsupported) ||
+            name == QLatin1String(kErrorExportFailed)) {
+            emit pictureFailed();
+        }
         return;
     }
 

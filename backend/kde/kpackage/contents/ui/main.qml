@@ -108,6 +108,28 @@ WallpaperItem {
     // hiding the backdrop then leaves the desktop showing neither a wallpaper nor a message.
     property bool rendererDrawing: false
 
+    // Plasma keeps its login splash up while this is true. Derived from a timer nothing starts twice, so
+    // once let go it stays so for this item.
+    loading: splashHold.running
+
+    // The first picture is up, or none will come until something changes. Not running yet is neither: at
+    // login the daemon may start after this. A refused read is asked again only once the hold is over.
+    readonly property bool splashDone:
+        root.rendererDrawing || notice.status === Loader.Error || surface.status === Loader.Error
+        || (root.screenState !== "set" && root.screenState !== "unreachable" && root.screenState !== "unnamed")
+    onSplashDoneChanged: {
+        if (root.splashDone) splashHold.stop();
+    }
+    Component.onCompleted: {
+        if (!root.splashDone) splashHold.start();
+    }
+
+    Timer {
+        id: splashHold
+
+        interval: 2000
+    }
+
     function describe(): string {
         if (root.screenState === "unnamed") {
             return qsTr("This screen has not reported a connector name.\nWallpaperX identifies screens by that name.");
@@ -225,7 +247,6 @@ WallpaperItem {
             root.reply = null;
             return;
         }
-        root.answered = true;
 
         let parsed = null;
         try {
@@ -246,10 +267,14 @@ WallpaperItem {
             // Clamped: this comes from whatever holds the port, and it lands on the desktop.
             root.refusalReason = why.substring(0, 256);
             root.reply = null;
+            root.answered = true;
             return;
         }
         root.refusalReason = "";
         root.reply = object;
+        // Last, here and above: set before the reply, a first answer passes through "unreadable", which
+        // lets go of the splash.
+        root.answered = true;
     }
 
     // The wallpaper itself, loaded rather than imported. A module that fails to load leaves this
@@ -319,6 +344,9 @@ WallpaperItem {
             }
             function onFrameShownChanged() {
                 root.rendererDrawing = root.rendererItem.frameShown;
+            }
+            function onPictureFailed() {
+                splashHold.stop();
             }
         }
     }

@@ -21,6 +21,8 @@
 //   config-supersede    -- notices during a slow read cause one more read after it, never two at once;
 //   config-rename       -- an answer about a name the screen no longer has is never applied;
 //   config-stream       -- answers are applied while notices keep arriving faster than reads end;
+//   splash-hold         -- main.qml's `loading`, which keeps Plasma's login splash up: held until the first
+//                          picture and never again, for about 2 s at most, and not where nothing is set;
 //   config-named        -- run as `plasma_surface_test config-named`, a process of its own (the entry
 //                          plasma_surface_named): a daemon already named when the first change watch
 //                          is created causes one more read, from the watch's first owner lookup;
@@ -43,6 +45,7 @@
 #include <QByteArray>
 #include <QCoreApplication>
 #include <QDBusConnection>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QGuiApplication>
 #include <QMetaMethod>
@@ -50,6 +53,7 @@
 #include <QPointer>
 #include <QQmlAbstractUrlInterceptor>
 #include <QQmlComponent>
+#include <QQmlContext>
 #include <QQmlEngine>
 #include <QQmlError>
 #include <QQuickItem>
@@ -106,8 +110,10 @@ public:
         m_server.Get("/config", [this](const httplib::Request& req, httplib::Response& res) {
             const std::string output = req.get_param_value("output");
             int id = 0;
+            std::string path;
             {
                 std::unique_lock<std::mutex> lock(m_mutex);
+                path = m_path;
                 const auto named = m_idFor.find(output);
                 id = named != m_idFor.end() ? named->second : monitorId.load();
                 m_asked.push_back(output);
@@ -132,7 +138,8 @@ public:
                     }
                 }
             }
-            res.set_content(R"({"output":"DP-ACTIVITY","known":true,"path":"/w.png","monitor_id":)" + std::to_string(id) + "}",
+            res.set_content(R"({"output":"DP-ACTIVITY","known":true,"path":")" + path + R"(","monitor_id":)" +
+                                std::to_string(id) + "}",
                             "application/json");
             // Before the reply is written, so a read main.qml sends only after this answer is never
             // counted as overlapping it.
@@ -168,6 +175,12 @@ public:
     void setIdFor(const QString& output, int id) {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_idFor[output.toStdString()] = id;
+    }
+
+    // The wallpaper every screen has from now on; empty for none set.
+    void setPath(const std::string& path) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_path = path;
     }
 
     // Most requests unanswered at once since resetPeak().
@@ -218,6 +231,7 @@ private:
     std::condition_variable m_changed;
     std::vector<std::string> m_asked;
     std::map<std::string, int> m_idFor;
+    std::string m_path = "/w.png";
     int m_inFlight = 0;
     int m_peak = 0;
     bool m_holding = false;
@@ -325,6 +339,8 @@ Copy makeCopy(QQmlEngine& engine, QQuickWindow& window, bool shown) {
     copy.plugin()->setProperty("connectorOverride", kOutput);
     return copy;
 }
+
+bool loadingOf(const Copy& copy) { return copy.plugin()->property("loading").toBool(); }
 
 int monitorIdOf(const Copy& copy) { return copy.plugin()->property("monitorId").toInt(); }
 
@@ -545,18 +561,11 @@ std::string gapsOf(const std::vector<qint64>& at) {
 
 QString stateOf(const Copy& copy) { return copy.plugin()->property("screenState").toString(); }
 
-// main.qml's retry Timer, its only one. Null when there is not exactly one, so a check that reads it
-// cannot read the wrong timer.
+// main.qml's retry Timer, by its id there: main.qml has another Timer, the login splash's. Null when that id
+// names nothing, so a check that reads it is not verified rather than graded on the wrong timer.
 QObject* retryTimerOf(const Copy& copy) {
-    QObject* found = nullptr;
-    int timers = 0;
-    for (QObject* child : copy.plugin()->findChildren<QObject*>(Qt::FindDirectChildrenOnly)) {
-        if (std::strcmp(child->metaObject()->className(), "QQmlTimer") == 0) {
-            found = child;
-            ++timers;
-        }
-    }
-    return timers == 1 ? found : nullptr;
+    const QQmlContext* context = QQmlEngine::contextForObject(copy.surfaceLoader());
+    return context != nullptr ? context->objectForName(QStringLiteral("retry")) : nullptr;
 }
 
 // A copy shown, on a screen name of the phase's own, holding a good answer with nothing scheduled.
@@ -775,7 +784,7 @@ void retryCancelPhase(QDBusConnection& bus, QQmlEngine& engine, QQuickWindow& wi
     // WHY-THIS-SHAPE: the second notice is sent only once the retry Timer is seen running, and well
     //       before its 2 s are up, so a stray retry is due inside the 12 s counted.
     // CONTROL: `retry.stop();` deleted from refresh() (backend/kde/kpackage/contents/ui/main.qml) ->
-    //       this line red, 3 reads. Via control_batch.sh 2026-10-08, --phase '^config-retry-cancel$'.
+    //       this line red, 3 reads. Via control_batch.sh 2026-12-15, --phase '^config-retry-cancel$'.
     //       Reverted.
     // COVERAGE-ASSERT: the retry Timer must be found and running when the second notice is sent, or not
     //       verified: without a retry pending there is nothing to cancel.
@@ -791,7 +800,7 @@ void retryCancelPhase(QDBusConnection& bus, QQmlEngine& engine, QQuickWindow& wi
                        pumpUntil([&] { return stateOf(a) == QLatin1String("refused") && timer->property("running").toBool(); },
                                  kArrivalLimitMs);
     if (!armed) {
-        notVerified(kPhase, timer == nullptr ? "main.qml's retry Timer was not found as its one Timer"
+        notVerified(kPhase, timer == nullptr ? "main.qml has no Timer with the id retry"
                                              : "the 500 never left a retry pending");
         return;
     }
@@ -813,7 +822,7 @@ void retryBoundPhase(QDBusConnection& bus, QQmlEngine& engine, QQuickWindow& win
     // CONTROL: in main.qml (backend/kde/kpackage/contents/ui/main.qml), `retry.stop();` deleted from
     //       refresh() and the Timer's handler made `{ root.pending = null; root.read(); }` -> this line
     //       red, 2 out at once. Each half alone stayed green (1 out at once). Via control_batch.sh
-    //       2026-10-08, --phase '^config-retry-bound$'. Reverted.
+    //       2026-10-08, --phase '^config-retry-bound$'; both together again 2026-12-15. Reverted.
     // COVERAGE-ASSERT: the retry Timer must be running when the notice is sent, and the notice's read
     //       held, or not verified.
     constexpr const char* kPhase = "the config-retry-bound phase";
@@ -946,6 +955,127 @@ int configRetryNoBusRun(int argc, char** argv) {
     return wallpaperx::testing::reportNotVerifiedOrPassed();
 }
 
+// Plasma keeps its login splash over a desktop whose wallpaper says it is loading.
+void splashHoldPhase(QDBusConnection& bus, QQmlEngine& engine, QQuickWindow& window, ConfigStub& config) {
+    // Less than the 2 s hold by enough that "still loading" is never the hold having run out.
+    constexpr qint64 kWithinHoldMs = 1500;
+    const auto hasState = [](const Copy& copy, const char* state) {
+        return copy.plugin()->property("screenState").toString() == QLatin1String(state);
+    };
+
+    {
+        // GOAL: P4.454 -- the wallpaper says it is loading from its creation until its first picture is
+        //       shown, and never again: not for another wallpaper, a daemon restart or a resize.
+        // WHY-THIS-SHAPE: graded on every value `loading` takes, not on its value at the end, which a
+        //       second hold that had run out would pass. Nothing renders offscreen, so a stand-in renderer
+        //       says when a picture is up, through the Loader main.qml reads the real one through. The
+        //       picture is down again during all three later events, the case a second hold would start in.
+        // CONTROL: `else splashHold.start();` added to onSplashDoneChanged (backend/kde/kpackage/contents/ui/main.qml)
+        //       -> "FAIL: the wallpaper is loading from its creation to its first picture, and never again",
+        //       changes "0, 1". This phase's three via control_batch.sh 2026-12-15, reverted.
+        // COVERAGE-ASSERT: each event must have reached main.qml, or the phase is not verified.
+        constexpr const char* kPhase = "P4.454 (splash-hold)";
+        QQmlComponent standIn(&engine);
+        standIn.setData("import QtQuick\nItem { property int monitorId: -1; property string output; property string pauseMode\n"
+                        "  property string unavailableReason; property bool stopped; property bool frameShown: false }\n",
+                        QUrl());
+        QElapsedTimer clock;
+        clock.start();
+        Copy a = makeCopy(engine, window, true);
+        if (!a.holder) {
+            notVerified(kPhase, "main.qml could not be loaded");
+        } else {
+            const bool atCreation = loadingOf(a);
+            PropertyTrail trail(a.plugin(), "loading");
+            a.surfaceLoader()->setProperty("sourceComponent", QVariant::fromValue(&standIn));
+            const bool up = pumpUntil([&] { return hasState(a, "set") && a.renderer() != nullptr; }, kArrivalLimitMs);
+            pumpFor(200);
+            const qint64 pictureAt = clock.elapsed();
+            if (!up || !trail.connected() || pictureAt > kWithinHoldMs) {
+                notVerified(kPhase, "no stand-in renderer was up within the hold, or `loading` announces no changes");
+            } else {
+                const bool untilPicture = loadingOf(a) && trail.values.empty();
+                a.renderer()->setProperty("frameShown", true);
+                const bool letGo = !loadingOf(a);
+
+                a.renderer()->setProperty("frameShown", false);
+                config.setPath("/another.png");
+                const bool another =
+                    wallpaperx::testing::announceConfigChanged(bus) &&
+                    pumpUntil([&] { return a.plugin()->property("wallpaperPath").toString() == QLatin1String("/another.png"); },
+                              kArrivalLimitMs);
+                const int asked = config.requests();
+                const bool restarted = wallpaperx::testing::restartDaemonName(bus) &&
+                                       pumpUntil([&] { return config.requests() > asked && hasState(a, "set"); }, kArrivalLimitMs);
+                a.parentItem()->setSize(QSizeF(320, 200));
+                const bool resized = qobject_cast<QQuickItem*>(a.plugin())->width() == 320;
+                pumpFor(300);
+                if (!another || !restarted || !resized) {
+                    notVerified(kPhase, "another wallpaper, the daemon's restart or the resize never reached main.qml");
+                } else {
+                    check(atCreation && untilPicture && letGo && trail.values == std::vector<int>{0},
+                          "the wallpaper is loading from its creation to its first picture, and never again");
+                }
+                std::fprintf(stderr, "  loading: at creation %d, held to the picture at %lld ms %d, let go there %d; changes: %s\n",
+                             atCreation, static_cast<long long>(pictureAt), untilPicture, letGo, joined(trail.values).c_str());
+            }
+        }
+        config.setPath("/w.png");
+    }
+
+    {
+        // GOAL: P4.455 -- the wallpaper stops saying it is loading about 2 s after its creation whatever
+        //       the daemon does: one that answers but never has a picture, and one that never answers.
+        // WHY-THIS-SHAPE: the wait ends at 3.5 s and running out of it is the failure. Both copies must
+        //       still be loading once the daemon has done its part, or something other than the limit ended it.
+        // CONTROL: the splashHold timer's `interval: 2000` made 20000 (backend/kde/kpackage/contents/ui/main.qml) ->
+        //       "FAIL: the wallpaper stops saying it is loading after about 2 s, with no picture and with no
+        //       answer", both copies still loading at 3501 ms.
+        constexpr const char* kPhase = "P4.455, the limit (splash-hold)";
+        Copy pictureless = makeCopy(engine, window, true);
+        const bool set = pictureless.holder && pumpUntil([&] { return hasState(pictureless, "set"); }, kArrivalLimitMs);
+        const bool setHeld = set && loadingOf(pictureless);
+        config.hold();
+        QElapsedTimer clock;
+        clock.start();
+        Copy unanswered = makeCopy(engine, window, true);
+        const bool asked = unanswered.holder && pumpUntil([&] { return config.held() >= 1; }, kArrivalLimitMs);
+        if (!setHeld || !asked || !loadingOf(unanswered)) {
+            notVerified(kPhase, "a copy was not loading once its daemon had answered, or had left it unanswered");
+        } else {
+            const bool letGo = pumpUntil([&] { return !loadingOf(pictureless) && !loadingOf(unanswered); },
+                                         static_cast<int>(3500 - clock.elapsed()));
+            check(letGo, "the wallpaper stops saying it is loading after about 2 s, with no picture and with no answer");
+            std::fprintf(stderr, "  after %lld ms: loading %d with no picture, %d with no answer\n",
+                         static_cast<long long>(clock.elapsed()), loadingOf(pictureless), loadingOf(unanswered));
+        }
+        config.unhold();
+    }
+
+    {
+        // GOAL: P4.455 -- where no wallpaper is set for the screen, the hold ends with the answer saying so.
+        // WHY-THIS-SHAPE: read at the moment the answer is applied, and only well inside the 2 s: a wait
+        //       for `loading` to turn false would pass on the limit.
+        // CONTROL: `&& root.screenState !== "unset"` added to splashDone (backend/kde/kpackage/contents/ui/main.qml) ->
+        //       "FAIL: where no wallpaper is set the wallpaper stops saying it is loading at once".
+        constexpr const char* kPhase = "P4.455, nothing set (splash-hold)";
+        config.setPath("");
+        QElapsedTimer clock;
+        clock.start();
+        Copy a = makeCopy(engine, window, true);
+        const bool began = a.holder && loadingOf(a);
+        const bool unset = began && pumpUntil([&] { return hasState(a, "unset"); }, kArrivalLimitMs);
+        const qint64 answeredAt = clock.elapsed();
+        if (!unset || answeredAt > kWithinHoldMs) {
+            notVerified(kPhase, "the copy was not loading at first, or the answer did not arrive within the hold");
+        } else {
+            check(!loadingOf(a), "where no wallpaper is set the wallpaper stops saying it is loading at once");
+            std::fprintf(stderr, "  answered at %lld ms: loading %d\n", static_cast<long long>(answeredAt), loadingOf(a));
+        }
+        config.setPath("/w.png");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1045,8 +1175,9 @@ int main(int argc, char** argv) {
     const bool copiesSelected = phaseSelected("copies-switch");
     const bool restartSelected = phaseSelected("copies-restart");
     const bool unloadedSelected = phaseSelected("unloaded-renderer");
+    const bool splashSelected = phaseSelected("splash-hold");
     const bool configPhases = anyConfigPhase && lookupSpent;
-    const bool anyMainPhase = copiesSelected || restartSelected || unloadedSelected || configPhases;
+    const bool anyMainPhase = copiesSelected || restartSelected || unloadedSelected || splashSelected || configPhases;
     if (anyMainPhase && !config.start(why)) {
         notVerified("the main.qml phases", why);
     } else if (anyMainPhase) {
@@ -1192,6 +1323,8 @@ int main(int argc, char** argv) {
             }
             config.monitorId = 0;
         }
+
+        if (splashSelected) splashHoldPhase(bus, engine, window, config);
 
         // A copy shown, named, and holding its first answer: the start every config phase counts from.
         // Earlier phases asked about the same screen, so the first answer is counted from here.
