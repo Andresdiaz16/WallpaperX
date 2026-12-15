@@ -301,6 +301,8 @@ VkFormat vkFormat(TextureFormat format)
     return VK_FORMAT_R8G8B8A8_UNORM;
 }
 
+VkFormat heldFormat(const TextureShape& shape) { return shape.copied ? VK_FORMAT_BC7_UNORM_BLOCK : vkFormat(shape.format); }
+
 std::string shown(std::string_view name) { return sanitizeForLog(name, 256); }
 
 // `call` names the image in the error, as "SceneRenderer: vkCreateImageView (...)".
@@ -963,12 +965,19 @@ struct SceneRenderer::Retired {
 class SceneRenderer::Builder {
 public:
     Builder(SceneRenderer& r, const Scene& scene, const SceneFiles& files, const ShaderCompiler& compiler,
-            const std::optional<FirstTarget>& first, GiveWay& giveWay, std::uint64_t memoryLimit, TextureResolution textures)
-        : r(r), m_scene(scene), m_files(files), m_compiler(compiler), m_first(first), m_memoryLimit(memoryLimit),
+            const std::optional<FirstTarget>& first, GiveWay& giveWay, std::uint64_t memoryLimit, TextureResolution textures,
+            const PictureCopies* copies = nullptr)
+        : r(r), m_scene(scene), m_files(files), m_compiler(compiler), m_copies(copies), m_first(first), m_memoryLimit(memoryLimit),
           m_resolution(textures), m_giveWay(giveWay)
     {
+        if (r.m_device == nullptr) {
+            constexpr std::uint32_t kAny = std::numeric_limits<std::uint32_t>::max();
+            m_limits.maxVertexOutputComponents = m_limits.maxFragmentInputComponents = kAny;
+            m_limits.maxUniformBufferRange = m_limits.maxVertexInputAttributes = m_limits.maxImageDimension2D = kAny;
+            return;
+        }
         VkPhysicalDeviceProperties properties{};
-        vkGetPhysicalDeviceProperties(r.m_device.physicalDevice(), &properties);
+        vkGetPhysicalDeviceProperties(r.m_device->physicalDevice(), &properties);
         m_limits = properties.limits;
     }
 
@@ -987,6 +996,7 @@ public:
         }
         glow();
         m_giveWay.step();
+        if (r.m_device == nullptr) return;
         const BudgetPlan plan = budget();
         flatten();
         upload(plan);
@@ -1001,6 +1011,8 @@ public:
 private:
     struct Parsed {
         std::optional<TextureFile> file;
+        // Its compressed copy, where it is held as one.
+        std::optional<PictureCopy> copy;
         std::string error;
     };
     // Where a pass's slot is filled from. Canvas: a layer plan's own canvas, by parity until flatten()
@@ -1205,6 +1217,9 @@ private:
                 parsed.error = std::format("{} is not a texture it can read: {}", shown(*file), texture.error());
             } else {
                 parsed.file = std::move(*texture);
+                if (m_copies != nullptr && bytes->origin == SceneFiles::Origin::Package && r.m_device->textureCompressionBC()) {
+                    parsed.copy = m_copies->copyOf(*file, parsed.file->texture());
+                }
             }
         });
         m_parsed.push_back(std::move(parsed));
@@ -1344,6 +1359,8 @@ private:
     // planned as an image layer whose picture they are.
     void textLayer(const SceneObject& object, const TextObject& text)
     {
+        // Its words are drawn on the device as they are planned.
+        if (r.m_device == nullptr) return;
         if (lookOf(object) == nullptr || !canShow(object)) return;
         const auto list = [&](NotDrawn::Kind kind, std::string what) { r.m_notDrawn.push_back({kind, object.id, std::move(what)}); };
         if (!r.m_fonts) r.m_fonts = std::make_unique<TextFonts>();
@@ -1949,6 +1966,8 @@ private:
             }
         });
         std::expected<Compiled*, std::string> result;
+        ++m_compiledAhead.programs;
+        if (!program && program.error().kind == CompileFailure::Kind::Compiler) ++m_compiledAhead.compilerFailures;
         if (!program) {
             // More than shown() gives, as the reason follows the shader's name and its file's. It comes before
             // the errors the shader has as written, which are what the cut takes.
@@ -2023,6 +2042,7 @@ private:
     {
         // Every texture sampled, once each, in the order first sampled.
         std::vector<const we::Texture*> textures;
+        std::vector<bool> copied;
         // The most any layer's shared canvases take, and every kept one's two pictures.
         std::uint64_t shared = 0;
         std::uint64_t kept = 0;
@@ -2032,6 +2052,7 @@ private:
                     if (source.kind != Source::Kind::Texture || std::ranges::contains(m_used, source.parsed)) continue;
                     m_used.push_back(source.parsed);
                     textures.push_back(&m_parsed[source.parsed].file->texture());
+                    copied.push_back(m_parsed[source.parsed].copy.has_value());
                 }
             });
             const CanvasBytes canvases = plan.bytes();
@@ -2046,7 +2067,7 @@ private:
             const std::uint64_t halvedTo = row.action == TextureResolution::HighQuality       ? std::numeric_limits<std::uint64_t>::max()
                                            : row.action == TextureResolution::HighPerformance ? 0
                                                                                               : m_textureRoom;
-            BudgetPlan under = planBudget(textures, r.m_device.textureCompressionBC(), halvedTo);
+            BudgetPlan under = planBudget(textures, r.m_device->textureCompressionBC(), halvedTo, copied);
             const std::uint64_t bytes = under.bytes;
             // Before a refusal is passed over: the refusal's text tells of its size.
             if (row.action == m_resolution) plan = std::move(under);
@@ -2152,12 +2173,13 @@ private:
         const std::vector<std::size_t>& used = m_used;
         std::vector<const we::Texture*> textures;
         for (std::size_t index : used) textures.push_back(&m_parsed[index].file->texture());
-        const bool blocks = r.m_device.textureCompressionBC();
+        const bool blocks = r.m_device->textureCompressionBC();
         r.m_textureMemory.before = plan.bytesBefore;
         r.m_textureMemory.held = plan.bytes;
         for (std::size_t i = 0; i < used.size(); ++i) {
             if (plan.shapes[i].halved) {
-                r.m_textureMemory.shrunk.push_back({shown(m_parsedName[used[i]]), textureShape(*textures[i], blocks, false).bytes,
+                r.m_textureMemory.shrunk.push_back({shown(m_parsedName[used[i]]),
+                                                    textureShape(*textures[i], blocks, false, plan.shapes[i].copied).bytes,
                                                     plan.shapes[i].bytes});
             }
         }
@@ -2179,7 +2201,8 @@ private:
 
         std::unordered_map<std::size_t, std::size_t> uploadedIndex;
         for (std::size_t i = 0; i < used.size(); ++i) {
-            uploadTexture(*m_parsed[used[i]].file, plan.shapes[i], m_parsedName[used[i]]);
+            const Parsed& parsed = m_parsed[used[i]];
+            uploadTexture(*parsed.file, parsed.copy ? &*parsed.copy : nullptr, plan.shapes[i], m_parsedName[used[i]]);
             uploadedIndex.emplace(used[i], r.m_textures.size() - 1);
             m_giveWay.step();
         }
@@ -2252,7 +2275,7 @@ private:
         held.stored.push_back({1, 1});
         held.sampler = r.m_samplers[1];
         held.images.push_back(createImage(held.shape, 0));
-        copyLevels(held.images[0].image, held.name, held.shape.format, held.shape.images[0].levels,
+        copyLevels(held.images[0].image, held.name, held.shape, held.shape.images[0].levels,
                    [](std::size_t) { return std::vector<std::uint8_t>(4, 0xff); });
         held.views.push_back(createView(held.images[0].image, vkFormat(TextureFormat::Rgba8), 1));
     }
@@ -2283,7 +2306,7 @@ private:
         const auto& levels = shape.images[image].levels;
         VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         info.imageType = VK_IMAGE_TYPE_2D;
-        info.format = vkFormat(shape.format);
+        info.format = heldFormat(shape);
         info.extent = {levels.front().width, levels.front().height, 1};
         info.mipLevels = std::uint32_t(levels.size());
         info.arrayLayers = 1;
@@ -2292,12 +2315,12 @@ private:
         info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
         info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        return r.m_device.memory().createImage(info, "scene-texture");
+        return r.m_device->memory().createImage(info, "scene-texture");
     }
 
     VkImageView createView(VkImage image, VkFormat format, std::uint32_t levels)
     {
-        return createImageView(r.m_device.device(), image, format, levels, "SceneRenderer: vkCreateImageView");
+        return createImageView(r.m_device->device(), image, format, levels, "SceneRenderer: vkCreateImageView");
     }
 
     // Every level of `image` through one staging buffer, left ready to sample. `level(i)` gives level i
@@ -2305,7 +2328,7 @@ private:
     // dropped before the next. The
     // buffer is made only once level 0, the largest, is decoded, so the buffer and that decode's own
     // working memory (a whole picture, or a level before halving) are never held together.
-    void copyLevels(VkImage image, std::string_view name, TextureFormat format, const std::vector<HeldLevel>& sizes,
+    void copyLevels(VkImage image, std::string_view name, const TextureShape& shape, const std::vector<HeldLevel>& sizes,
                     const std::function<std::vector<std::uint8_t>(std::size_t)>& level)
     {
         std::vector<VkBufferImageCopy> copies;
@@ -2317,13 +2340,13 @@ private:
             copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, std::uint32_t(i), 0, 1};
             copy.imageExtent = {sizes[i].width, sizes[i].height, 1};
             copies.push_back(copy);
-            total += textureLevelBytes(format, sizes[i].width, sizes[i].height);
+            total += heldLevelBytes(shape, sizes[i].width, sizes[i].height);
         }
         std::vector<std::uint8_t> first;
         m_giveWay.await([&](std::stop_token) { first = level(0); });
-        AllocatedBuffer staging = r.m_device.memory().createBuffer(total, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, HostAccess::Write,
+        AllocatedBuffer staging = r.m_device->memory().createBuffer(total, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, HostAccess::Write,
                                                                    "scene-texture-staging");
-        StagingGuard guard(r.m_device, staging, "a scene texture's staging buffer");
+        StagingGuard guard(*r.m_device, staging, "a scene texture's staging buffer");
         m_giveWay.await([&](std::stop_token stop) {
             for (std::size_t i = 0; i < sizes.size() && !stop.stop_requested(); ++i) {
                 const std::vector<std::uint8_t> bytes = i == 0 ? std::move(first) : level(i);
@@ -2335,10 +2358,10 @@ private:
                 std::memcpy(static_cast<std::uint8_t*>(staging.mapped) + copies[i].bufferOffset, bytes.data(), bytes.size());
             }
         });
-        r.m_device.memory().flushForHostWrite(staging);
+        r.m_device->memory().flushForHostWrite(staging);
         const auto count = std::uint32_t(sizes.size());
         guard.read = true;
-        r.m_device.immediateSubmit([&](VkCommandBuffer cmd) {
+        r.m_device->immediateSubmit([&](VkCommandBuffer cmd) {
             VkImageMemoryBarrier toCopy = imageLayoutBarrier(image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                                              0, VK_ACCESS_TRANSFER_WRITE_BIT);
             toCopy.subresourceRange.levelCount = count;
@@ -2354,7 +2377,8 @@ private:
         });
     }
 
-    void uploadTexture(const TextureFile& file, const TextureShape& shape, const std::string& name)
+    // `copy`, when the shape is copied, is what it is held as.
+    void uploadTexture(const TextureFile& file, const PictureCopy* copy, const TextureShape& shape, const std::string& name)
     {
         const we::Texture& texture = file.texture();
         Uploaded& held = emplaceTexture(name, shape);
@@ -2372,7 +2396,15 @@ private:
         for (std::size_t i = 0; i < texture.images.size(); ++i) {
             const auto& levels = shape.images[i].levels;
             held.images.push_back(createImage(shape, i));
-            copyLevels(held.images.back().image, name, shape.format, levels, [&](std::size_t level) {
+            copyLevels(held.images.back().image, name, shape, levels, [&](std::size_t level) {
+                if (shape.copied) {
+                    auto blocks = copy->level(texture, i, shape.images[i].firstLevel + level);
+                    if (!blocks) {
+                        throw PictureCopyUnreadable(
+                            std::format("SceneRenderer: the compressed copy of the texture {} {}", shown(name), blocks.error()));
+                    }
+                    return std::move(*blocks);
+                }
                 auto decoded = heldLevel(file, shape, i, level);
                 if (!decoded) {
                     throw WallpaperContentError(
@@ -2380,7 +2412,7 @@ private:
                 }
                 return std::move(*decoded);
             });
-            held.views.push_back(createView(held.images.back().image, vkFormat(shape.format), std::uint32_t(levels.size())));
+            held.views.push_back(createView(held.images.back().image, heldFormat(shape), std::uint32_t(levels.size())));
         }
     }
 
@@ -2466,9 +2498,9 @@ private:
         }
         if (vertices.empty()) return;
         const VkDeviceSize bytes = vertices.size() * sizeof(Vertex);
-        r.m_vertices = r.m_device.memory().createBuffer(bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, HostAccess::Write, "scene-quads");
+        r.m_vertices = r.m_device->memory().createBuffer(bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, HostAccess::Write, "scene-quads");
         std::memcpy(r.m_vertices.mapped, vertices.data(), bytes);
-        r.m_device.memory().flushForHostWrite(r.m_vertices);
+        r.m_device->memory().flushForHostWrite(r.m_vertices);
     }
 
     // A picture draw of a layer that has plain ones, whose values are theirs again.
@@ -2513,6 +2545,7 @@ private:
     const Scene& m_scene;
     const SceneFiles& m_files;
     const ShaderCompiler& m_compiler;
+    const PictureCopies* m_copies;
     VkPhysicalDeviceLimits m_limits{};
     std::unordered_map<std::int64_t, const SceneObject*> m_byId;
     // Each object's place in the renderer's nodes.
@@ -2540,6 +2573,9 @@ private:
     GiveWay& m_giveWay;
     // View::canvasScale's units: what the budget counts the canvases at (firstScale()).
     std::array<std::int16_t, 2> m_budgetScale{};
+
+public:
+    CompiledAhead m_compiledAhead;
 };
 
 std::uint64_t sceneMemoryLimit(const Device& device)
@@ -2560,32 +2596,50 @@ std::uint64_t sceneMemoryLimit(const Device& device)
 SceneRenderer::SceneRenderer(Device& device, const Scene& scene, const SceneFiles& files, const ShaderCompiler& compiler,
                              std::span<const Setting> settings, std::optional<FirstTarget> first, GiveWay& giveWay,
                              const SceneMemory& memory)
-    : m_device(device), m_notDrawn(we::notDrawn(scene)), m_settings(settings)
+    : m_device(&device), m_notDrawn(we::notDrawn(scene)), m_settings(settings)
 {
-    m_device.assertGpuThread("SceneRenderer::SceneRenderer");
+    m_device->assertGpuThread("SceneRenderer::SceneRenderer");
     VkPhysicalDeviceProperties properties{};
-    vkGetPhysicalDeviceProperties(m_device.physicalDevice(), &properties);
+    vkGetPhysicalDeviceProperties(m_device->physicalDevice(), &properties);
     m_uniformAlignment = std::max<VkDeviceSize>(properties.limits.minUniformBufferOffsetAlignment, 16);
     m_maxImageSide = properties.limits.maxImageDimension2D;
     try {
         createLayouts();
-        Builder(*this, scene, files, compiler, first, giveWay, memory.limit ? *memory.limit : sceneMemoryLimit(device), memory.textures)
+        Builder(*this, scene, files, compiler, first, giveWay, memory.limit ? *memory.limit : sceneMemoryLimit(device), memory.textures,
+                memory.copies)
             .build();
     } catch (...) {
         // Of this renderer's only uploads were submitted, and each was waited for.
-        if (m_device.safeToFree("a scene's textures, pipelines and layouts, built part way")) releaseObjects();
+        if (m_device->safeToFree("a scene's textures, pipelines and layouts, built part way")) releaseObjects();
         throw;
     }
 }
 
+SceneRenderer::SceneRenderer(NoDevice, const Scene& scene, std::span<const Setting> settings)
+    : m_device(nullptr), m_notDrawn(we::notDrawn(scene)), m_settings(settings)
+{
+    // Only what effects' canvases are planned at: none is made.
+    m_maxImageSide = kMaxTextureDimension;
+}
+
+SceneRenderer::CompiledAhead SceneRenderer::compileAhead(const Scene& scene, const SceneFiles& files, const ShaderCompiler& compiler,
+                                                         std::span<const Setting> settings, GiveWay& giveWay)
+{
+    SceneRenderer r(NoDevice{}, scene, settings);
+    Builder builder(r, scene, files, compiler, std::nullopt, giveWay, 0, kDefaultTextureResolution);
+    builder.build();
+    return builder.m_compiledAhead;
+}
+
 SceneRenderer::~SceneRenderer()
 {
-    if (m_device.safeToFree("a scene's textures, pipelines, quads, uniforms and frame copies")) releaseObjects();
+    if (m_device == nullptr) return;
+    if (m_device->safeToFree("a scene's textures, pipelines, quads, uniforms and frame copies")) releaseObjects();
 }
 
 void SceneRenderer::releaseObjects() noexcept
 {
-    const VkDevice vk = m_device.device();
+    const VkDevice vk = m_device->device();
     for (auto& framing : m_framings) releaseFraming(*framing);
     m_framings.clear();
     for (Retired& retired : m_retired) releaseRetired(retired);
@@ -2594,7 +2648,7 @@ void SceneRenderer::releaseObjects() noexcept
         for (VkImageView view : texture->views) {
             if (view) vkDestroyImageView(vk, view, nullptr);
         }
-        for (AllocatedImage& image : texture->images) m_device.memory().destroyImage(image);
+        for (AllocatedImage& image : texture->images) m_device->memory().destroyImage(image);
     }
     m_textures.clear();
     for (TextLayer& text : m_texts) releaseText(text.picture);
@@ -2610,7 +2664,7 @@ void SceneRenderer::releaseObjects() noexcept
     m_nodes.clear();
     releaseCanvases(m_canvases, m_canvasMemory);
     m_canvases.clear();
-    m_device.memory().destroyBuffer(m_vertices);
+    m_device->memory().destroyBuffer(m_vertices);
     for (VkRenderPass& pass : m_renderPasses) {
         if (pass) vkDestroyRenderPass(vk, pass, nullptr);
         pass = VK_NULL_HANDLE;
@@ -2631,7 +2685,7 @@ void SceneRenderer::releaseObjects() noexcept
 
 void SceneRenderer::finishCanvas(CanvasImage& canvas, std::uint32_t width, std::uint32_t height)
 {
-    const VkDevice vk = m_device.device();
+    const VkDevice vk = m_device->device();
     canvas.view = createImageView(vk, canvas.image, OffscreenTargetManager::kFormat, 1, "SceneRenderer: vkCreateImageView (effect canvas)");
     VkFramebufferCreateInfo framebuffer{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
     framebuffer.renderPass = canvasPass(true);
@@ -2648,7 +2702,7 @@ void SceneRenderer::finishCanvas(CanvasImage& canvas, std::uint32_t width, std::
 // The view and framebuffer; the image is its owner's to free.
 void SceneRenderer::releaseCanvas(CanvasImage& canvas) noexcept
 {
-    const VkDevice vk = m_device.device();
+    const VkDevice vk = m_device->device();
     if (canvas.framebuffer) vkDestroyFramebuffer(vk, canvas.framebuffer, nullptr);
     if (canvas.view) vkDestroyImageView(vk, canvas.view, nullptr);
     canvas.framebuffer = VK_NULL_HANDLE;
@@ -2658,7 +2712,7 @@ void SceneRenderer::releaseCanvas(CanvasImage& canvas) noexcept
 void SceneRenderer::releaseShared(CanvasImage& canvas) noexcept
 {
     releaseCanvas(canvas);
-    if (canvas.image) vkDestroyImage(m_device.device(), canvas.image, nullptr);
+    if (canvas.image) vkDestroyImage(m_device->device(), canvas.image, nullptr);
     canvas.image = VK_NULL_HANDLE;
 }
 
@@ -2670,10 +2724,10 @@ void SceneRenderer::releaseCanvases(std::vector<Canvas>& canvases, AllocatedMemo
         for (std::size_t p = 0; p < 2; ++p) {
             releaseCanvas(canvas.pictures[p]);
             canvas.pictures[p].image = VK_NULL_HANDLE;
-            m_device.memory().destroyImage(canvas.owned[p]);
+            m_device->memory().destroyImage(canvas.owned[p]);
         }
     }
-    m_device.memory().freeMemory(memory);
+    m_device->memory().freeMemory(memory);
 }
 
 void SceneRenderer::releaseRetired(Retired& retired) noexcept
@@ -2682,21 +2736,21 @@ void SceneRenderer::releaseRetired(Retired& retired) noexcept
     retired.images.clear();
     for (auto& [memory, image] : retired.kept) {
         releaseCanvas(image);
-        m_device.memory().destroyImage(memory);
+        m_device->memory().destroyImage(memory);
     }
     retired.kept.clear();
     for (TextImage& text : retired.texts) releaseText(text);
     retired.texts.clear();
-    m_device.memory().freeMemory(retired.memory);
+    m_device->memory().freeMemory(retired.memory);
     retired.bytes = 0;
-    for (VkDescriptorPool pool : retired.pools) vkDestroyDescriptorPool(m_device.device(), pool, nullptr);
+    for (VkDescriptorPool pool : retired.pools) vkDestroyDescriptorPool(m_device->device(), pool, nullptr);
     retired.pools.clear();
 }
 
 void SceneRenderer::freeRetired() noexcept
 {
     std::erase_if(m_retired, [&](Retired& retired) {
-        if (!std::ranges::all_of(retired.readBy, [&](Device::SubmitTicket use) { return m_device.hasCompleted(use); })) {
+        if (!std::ranges::all_of(retired.readBy, [&](Device::SubmitTicket use) { return m_device->hasCompleted(use); })) {
             return false;
         }
         releaseRetired(retired);
@@ -2708,7 +2762,7 @@ void SceneRenderer::dropRetired()
 {
     for (const Retired& retired : m_retired) {
         for (const Device::SubmitTicket use : retired.readBy) {
-            if (!m_device.hasCompleted(use)) m_device.wait(use);
+            if (!m_device->hasCompleted(use)) m_device->wait(use);
         }
     }
     freeRetired();
@@ -2863,9 +2917,9 @@ std::int16_t SceneRenderer::textStep(const TextLayer& text, std::array<std::int1
 
 void SceneRenderer::releaseText(TextImage& image) noexcept
 {
-    if (image.view) vkDestroyImageView(m_device.device(), image.view, nullptr);
-    m_device.memory().destroyImage(image.image);
-    m_device.memory().destroyBuffer(image.staging);
+    if (image.view) vkDestroyImageView(m_device->device(), image.view, nullptr);
+    m_device->memory().destroyImage(image.image);
+    m_device->memory().destroyBuffer(image.staging);
     image = {};
 }
 
@@ -2893,10 +2947,10 @@ SceneRenderer::TextImage SceneRenderer::makeText(const TextLayout& layout, std::
             if (!done) r.releaseText(made);
         }
     } partial{*this, made};
-    made.staging = m_device.memory().createBuffer(drawn.coverage.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, HostAccess::Write,
+    made.staging = m_device->memory().createBuffer(drawn.coverage.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, HostAccess::Write,
                                                   "scene-text-staging");
     std::memcpy(made.staging.mapped, drawn.coverage.data(), drawn.coverage.size());
-    m_device.memory().flushForHostWrite(made.staging);
+    m_device->memory().flushForHostWrite(made.staging);
     VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     info.imageType = VK_IMAGE_TYPE_2D;
     info.format = VK_FORMAT_R8_UNORM;
@@ -2908,9 +2962,9 @@ SceneRenderer::TextImage SceneRenderer::makeText(const TextLayout& layout, std::
     info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    made.image = m_device.memory().createImage(info, "scene-text");
+    made.image = m_device->memory().createImage(info, "scene-text");
     // White of the words' coverage, as an image layer's picture would hold them.
-    made.view = createImageView(m_device.device(), made.image.image, info.format, 1, "SceneRenderer: vkCreateImageView (text)",
+    made.view = createImageView(m_device->device(), made.image.image, info.format, 1, "SceneRenderer: vkCreateImageView (text)",
                                 {VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_R});
     made.width = drawn.width;
     made.height = drawn.height;
@@ -3139,7 +3193,7 @@ void SceneRenderer::makeKept(Canvas& canvas)
     VkImageCreateInfo info = canvasImageInfo();
     info.extent = {canvas.width, canvas.height, 1};
     for (std::size_t p = 0; p < 2; ++p) {
-        canvas.owned[p] = m_device.memory().createImage(info, "scene-effect-canvas-kept");
+        canvas.owned[p] = m_device->memory().createImage(info, "scene-effect-canvas-kept");
         canvas.pictures[p].image = canvas.owned[p].image;
         finishCanvas(canvas.pictures[p], canvas.width, canvas.height);
     }
@@ -3208,7 +3262,7 @@ void SceneRenderer::growCanvases(std::array<std::int16_t, 2> need, CanvasShortfa
 // record() keeps to).
 VkDeviceSize SceneRenderer::makeSharedCanvases(std::vector<Canvas>& canvases, AllocatedMemory& memory)
 {
-    const VkDevice vk = m_device.device();
+    const VkDevice vk = m_device->device();
     VkImageCreateInfo info = canvasImageInfo();
     VkMemoryRequirements block{0, 1, ~0u};
     const auto align = [](VkDeviceSize at, VkDeviceSize alignment) { return (at + alignment - 1) / alignment * alignment; };
@@ -3237,11 +3291,11 @@ VkDeviceSize SceneRenderer::makeSharedCanvases(std::vector<Canvas>& canvases, Al
     }
     if (block.size > 0) {
         if (block.memoryTypeBits == 0) throw std::runtime_error("SceneRenderer: no memory type holds every effect canvas");
-        memory = m_device.memory().allocateMemory(block, "scene-effect-canvases");
+        memory = m_device->memory().allocateMemory(block, "scene-effect-canvases");
     }
     for (Canvas& canvas : canvases) {
         if (canvas.kept) continue;
-        m_device.memory().bindImage(memory, canvas.shared.image, canvas.offset);
+        m_device->memory().bindImage(memory, canvas.shared.image, canvas.offset);
         finishCanvas(canvas.shared, canvas.width, canvas.height);
     }
     return block.size;
@@ -3295,7 +3349,7 @@ void SceneRenderer::remake(const CanvasSizes& sizes, std::vector<std::pair<std::
     Retired retired;
     for (const auto& framing : m_framings) {
         for (const Device::SubmitTicket use : framing->slotUse) {
-            if (!m_device.hasCompleted(use)) retired.readBy.push_back(use);
+            if (!m_device->hasCompleted(use)) retired.readBy.push_back(use);
         }
     }
     retired.images.reserve(made.size());
@@ -3350,7 +3404,7 @@ void SceneRenderer::remake(const CanvasSizes& sizes, std::vector<std::pair<std::
 
 void SceneRenderer::allocateSets(VkDescriptorPool& pool, std::vector<VkDescriptorSet>& sets)
 {
-    const VkDevice vk = m_device.device();
+    const VkDevice vk = m_device->device();
     const std::array<VkDescriptorPoolSize, 2> sizes{
         VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, m_descriptorSets},
         VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, m_descriptorSets * kSlots}};
@@ -3388,24 +3442,24 @@ std::size_t SceneRenderer::effectsDrawn() const
 
 void SceneRenderer::releaseFraming(Framing& framing) noexcept
 {
-    const VkDevice vk = m_device.device();
+    const VkDevice vk = m_device->device();
     if (framing.pool) vkDestroyDescriptorPool(vk, framing.pool, nullptr);
     framing.pool = VK_NULL_HANDLE;
     framing.sets.clear();
     if (framing.frameCopyView) vkDestroyImageView(vk, framing.frameCopyView, nullptr);
     framing.frameCopyView = VK_NULL_HANDLE;
-    m_device.memory().destroyImage(framing.frameCopy);
+    m_device->memory().destroyImage(framing.frameCopy);
     for (Framing::GlowPicture& picture : framing.glow) {
         releaseCanvas(picture.image);
         picture.image.image = VK_NULL_HANDLE;
-        m_device.memory().destroyImage(picture.memory);
+        m_device->memory().destroyImage(picture.memory);
     }
-    m_device.memory().destroyBuffer(framing.uniforms);
+    m_device->memory().destroyBuffer(framing.uniforms);
 }
 
 void SceneRenderer::createLayouts()
 {
-    const VkDevice vk = m_device.device();
+    const VkDevice vk = m_device->device();
     for (int i = 0; i < 4; ++i) {
         VkSamplerCreateInfo info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
         const bool nearest = i & 2;
@@ -3451,7 +3505,7 @@ VkRenderPass SceneRenderer::renderPass(bool first, bool last)
     // A pass that loads follows the copy's barrier, which makes the copy's read and the earlier
     // writes available to the load.
     if (!pass) {
-        pass = createOffscreenRenderPass(m_device.device(), first ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
+        pass = createOffscreenRenderPass(m_device->device(), first ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
                                          first ? VK_IMAGE_LAYOUT_UNDEFINED : kAttachment, last ? kRenderedLayout : kAttachment,
                                          kComponent);
     }
@@ -3464,7 +3518,7 @@ VkRenderPass SceneRenderer::canvasPass(bool clear)
 {
     VkRenderPass& pass = m_canvasPasses[clear ? 1 : 0];
     if (!pass) {
-        pass = createOffscreenRenderPass(m_device.device(), clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
+        pass = createOffscreenRenderPass(m_device->device(), clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
                                          clear ? VK_IMAGE_LAYOUT_UNDEFINED : kSampled, kSampled, kComponent);
     }
     return pass;
@@ -3476,7 +3530,7 @@ VkPipeline SceneRenderer::pipelineFor(Compiled& compiled, Blend blend, Attachmen
         if (made == std::pair{blend, target}) return pipeline;
     }
     const we::Program& program = compiled.program;
-    const VkDevice vk = m_device.device();
+    const VkDevice vk = m_device->device();
     const ShaderModule vertex(vk, program.vertex, kComponent);
     const ShaderModule fragment(vk, program.fragment, kComponent);
 
@@ -3593,7 +3647,7 @@ bool SceneRenderer::kept(const Framing& framing) const { return std::ranges::con
 
 void SceneRenderer::prepare(std::uint32_t width, std::uint32_t height, CanvasShortfall shortfall)
 {
-    m_device.assertGpuThread("SceneRenderer::prepare");
+    m_device->assertGpuThread("SceneRenderer::prepare");
     // First, so what it frees makes room for a growth.
     freeRetired();
     const View view = viewFor(width, height, m_placement);
@@ -3617,14 +3671,14 @@ void SceneRenderer::prepare(std::uint32_t width, std::uint32_t height, CanvasSho
 
 void SceneRenderer::keep(std::span<const View> views)
 {
-    m_device.assertGpuThread("SceneRenderer::keep");
+    m_device->assertGpuThread("SceneRenderer::keep");
     if (views.size() > kMaxViews) throw std::invalid_argument("SceneRenderer: more views than it keeps at once");
     m_kept.assign(views.begin(), views.end());
     // Waited for first, so a failed wait frees nothing the GPU may still read.
     for (const auto& framing : m_framings) {
         if (kept(*framing)) continue;
         for (const Device::SubmitTicket use : framing->slotUse) {
-            if (!m_device.hasCompleted(use)) m_device.wait(use);
+            if (!m_device->hasCompleted(use)) m_device->wait(use);
         }
     }
     std::erase_if(m_framings, [&](std::unique_ptr<Framing>& framing) {
@@ -3660,7 +3714,7 @@ SceneRenderer::Framing& SceneRenderer::framingFor(const View& view)
     // Any other not kept that the GPU has finished with goes; one a pending batch still reads stays
     // until it has.
     std::erase_if(m_framings, [&](std::unique_ptr<Framing>& framing) {
-        const auto done = [&](Device::SubmitTicket use) { return m_device.hasCompleted(use); };
+        const auto done = [&](Device::SubmitTicket use) { return m_device->hasCompleted(use); };
         if (kept(*framing) || !std::ranges::all_of(framing->slotUse, done)) return false;
         releaseFraming(*framing);
         return true;
@@ -3677,11 +3731,11 @@ SceneRenderer::Framing& SceneRenderer::framingFor(const View& view)
         }
     } partial{*this, framing};
 
-    const VkDevice vk = m_device.device();
+    const VkDevice vk = m_device->device();
     if (!m_draws.empty()) {
         const VkDeviceSize bytes = m_frameUniformBytes * kUniformSlots;
         framing->uniforms =
-            m_device.memory().createBuffer(bytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, HostAccess::Write, "scene-uniforms");
+            m_device->memory().createBuffer(bytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, HostAccess::Write, "scene-uniforms");
         std::memset(framing->uniforms.mapped, 0, bytes);
     }
     if (view.copyWidth != 0 && view.copyHeight != 0) {
@@ -3695,7 +3749,7 @@ SceneRenderer::Framing& SceneRenderer::framingFor(const View& view)
         info.tiling = VK_IMAGE_TILING_OPTIMAL;
         info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
         info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        framing->frameCopy = m_device.memory().createImage(info, "scene-frame-copy");
+        framing->frameCopy = m_device->memory().createImage(info, "scene-frame-copy");
         framing->frameCopyView =
             createImageView(vk, framing->frameCopy.image, info.format, 1, "SceneRenderer: vkCreateImageView (frame copy)");
         VkImageCreateInfo glow = canvasImageInfo();
@@ -3703,7 +3757,7 @@ SceneRenderer::Framing& SceneRenderer::framingFor(const View& view)
             Framing::GlowPicture& picture = framing->glow[p];
             const auto [width, height] = glowSize(view.copyWidth, view.copyHeight, p);
             glow.extent = {width, height, 1};
-            picture.memory = m_device.memory().createImage(glow, "scene-glow");
+            picture.memory = m_device->memory().createImage(glow, "scene-glow");
             picture.image.image = picture.memory.image;
             picture.width = width;
             picture.height = height;
@@ -3723,7 +3777,7 @@ SceneRenderer::Framing& SceneRenderer::framingFor(const View& view)
 // where in the buffer its block is.
 void SceneRenderer::writeSets(Framing& framing)
 {
-    const VkDevice vk = m_device.device();
+    const VkDevice vk = m_device->device();
     for (const Draw& draw : m_draws) {
         for (std::uint32_t image = 0; image < draw.sets(); ++image) {
             const VkDescriptorSet set = framing.sets[draw.firstSet + image];
@@ -4218,8 +4272,8 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
     Framing& framing = framingFor(viewFor(target.width, target.height, m_placement));
     // Its place written longest ago is written next. The GPU has all but always finished with it; one
     // that far behind is waited for rather than given a frame over values it is still reading.
-    if (const Device::SubmitTicket oldest = framing.slotUse[framing.nextSlot()]; !m_device.hasCompleted(oldest)) {
-        m_device.wait(oldest);
+    if (const Device::SubmitTicket oldest = framing.slotUse[framing.nextSlot()]; !m_device->hasCompleted(oldest)) {
+        m_device->wait(oldest);
     }
     m_recording = &framing;
     framing.slot = framing.nextSlot();
@@ -4227,7 +4281,7 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
     const VkDeviceSize frameOffset = framing.slot * m_frameUniformBytes;
     if (!m_draws.empty()) {
         fillUniforms(region ? &*region : nullptr, target, static_cast<std::uint8_t*>(framing.uniforms.mapped) + frameOffset);
-        m_device.memory().flushForHostWrite(framing.uniforms);
+        m_device->memory().flushForHostWrite(framing.uniforms);
     }
 
     sendTexts(cmd);

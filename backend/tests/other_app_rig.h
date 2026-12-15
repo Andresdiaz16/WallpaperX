@@ -3,7 +3,7 @@
 #pragma once
 
 // A manager and its render worker, told what other applications do as DbusService tells it, for the tests of what
-// the wallpapers do meanwhile (other_app_fullscreen_test, other_app_audio_test, texture_change_test). It defines
+// the wallpapers do meanwhile (other_app_fullscreen_test, other_app_audio_test, texture_change_test, picture_copies_test). It defines
 // vkCreateImage and vkDestroyImage, to count the daemon's own images and refuse some, so one source file of a
 // binary includes it.
 
@@ -49,6 +49,7 @@ using Millis = std::chrono::milliseconds;
 // through a table of its own, and an open video is seen by its file instead.
 inline std::mutex g_imagesMutex;
 inline std::map<VkImage, VkExtent3D> g_images;
+inline std::map<VkImage, VkFormat> g_formats;  // of the same images
 inline std::atomic<int> g_made{0};
 inline std::atomic<int> g_destroyed{0};
 
@@ -79,6 +80,7 @@ extern "C" VkResult vkCreateImage(VkDevice device, const VkImageCreateInfo* info
     if (result == VK_SUCCESS) {
         std::lock_guard<std::mutex> lock(wallpaperx::testing::other_app::g_imagesMutex);
         wallpaperx::testing::other_app::g_images[*image] = info->extent;
+        wallpaperx::testing::other_app::g_formats[*image] = info->format;
         wallpaperx::testing::other_app::g_made.fetch_add(1);
     }
     return result;
@@ -88,6 +90,7 @@ extern "C" void vkDestroyImage(VkDevice device, VkImage image, const VkAllocatio
     static const auto real = reinterpret_cast<PFN_vkDestroyImage>(::dlsym(RTLD_NEXT, "vkDestroyImage"));
     {
         std::lock_guard<std::mutex> lock(wallpaperx::testing::other_app::g_imagesMutex);
+        wallpaperx::testing::other_app::g_formats.erase(image);
         if (wallpaperx::testing::other_app::g_images.erase(image) != 0) wallpaperx::testing::other_app::g_destroyed.fetch_add(1);
     }
     if (real != nullptr) real(device, image, allocator);
@@ -103,6 +106,15 @@ inline int imagesOf(Size size) {
     std::lock_guard<std::mutex> lock(g_imagesMutex);
     int n = 0;
     for (const auto& [image, extent] : g_images) n += extent.width == size.width && extent.height == size.height ? 1 : 0;
+    return n;
+}
+
+inline int imagesOf(Size size, VkFormat format) {
+    std::lock_guard<std::mutex> lock(g_imagesMutex);
+    int n = 0;
+    for (const auto& [image, extent] : g_images) {
+        n += extent.width == size.width && extent.height == size.height && g_formats[image] == format ? 1 : 0;
+    }
     return n;
 }
 

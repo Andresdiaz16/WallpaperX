@@ -622,7 +622,8 @@ void sceneNotes() {
     rig.daemonFake->wallpaperExtras[dp1] = QJsonObject{
         {QStringLiteral("last_error"), QStringLiteral(R"(it said \"no\"\tand \\x41 \x41)")},
         {QStringLiteral("scene"), QJsonObject{{QStringLiteral("partly_supported"), QStringLiteral(R"(partly supported: 2 \"glow\" effects)")},
-                                              {QStringLiteral("settings_not_applied"), QStringLiteral(R"(1 setting\nkept)")}}}};
+                                              {QStringLiteral("settings_not_applied"), QStringLiteral(R"(1 setting\nkept)")},
+                                              {QStringLiteral("pictures_not_compressed"), QStringLiteral(R"(no\tmemory)")}}}};
     rig.daemonFake->wallpaperExtras[hdmi] =
         QJsonObject{{QStringLiteral("scene"), QJsonObject{{QStringLiteral("partly_supported"), QStringLiteral("partly supported: 1 layer")}}}};
 
@@ -663,6 +664,17 @@ void sceneNotes() {
                            u"The WallpaperX service says: 1 setting kept" &&
                failed == u"WallpaperX could not show Dusk on this screen. The WallpaperX service says: it said \"no\" and \\x41 \\x41",
            QStringLiteral("P4.241: on DP-1 the notes read [%1] [%2] [%3]").arg(partly, settings, failed));
+
+    // GOAL: P4.451 -- the same of why a scene's pictures are not compressed: said on DP-1 in the daemon's words, and nothing on
+    //       HDMI-A-1, which shows the same scene and has no such note.
+    // CONTROL: control_batch.sh 2026-12-15 (T52c), --phase ^sceneNotes, reverted: parseDaemonStatus() not reading it
+    //       (app/daemon/daemon_client.cpp, n_parse) -> "P4.451: of pictures not compressed DP-1 reads [] ...".
+    const QString uncompressed = rig.applier->picturesNotCompressedNotice();
+    const bool onHdmi = rig.kscreen->select(QStringLiteral("HDMI-A-1")) && !rig.applier->picturesNotCompressedNotice().isEmpty();
+    rig.kscreen->select(QStringLiteral("DP-1"));
+    expect(!onHdmi && uncompressed == u"This screen shows the scene's pictures uncompressed, because their compressed copies could not be used. "
+                                      u"The scene takes more graphics memory meanwhile. The WallpaperX service says: no memory",
+           QStringLiteral("P4.451: of pictures not compressed DP-1 reads [%1], and HDMI-A-1 says so too %2").arg(uncompressed).arg(onHdmi));
 
     // GOAL: P4.241 -- an error reply's message is shown without log escapes too.
     // CONTROL: app/daemon/daemon_client.cpp, 2026-12-09, control_batch --phase '^sceneNotes$', reverted: the two

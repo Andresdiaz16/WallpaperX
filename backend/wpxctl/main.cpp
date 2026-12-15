@@ -83,6 +83,7 @@ Commands:
   battery <choice>                 what every screen does while the computer runs on battery
   post-processing <choice>         the glow over a whole Wallpaper Engine scene
   textures <choice>                how large a Wallpaper Engine scene's pictures are held
+  compress on|off                  whether a Wallpaper Engine scene's pictures are compressed
   preset <name>                    the frame rate of every screen and the post-processing in one
   activate <screen>                make WallpaperX the Plasma wallpaper of a screen
 
@@ -204,6 +205,15 @@ setting so it follows the one for every screen.
                             "A scene on screen whose pictures change is\n"
                             "loaded again, which this waits for. Where one cannot be, the setting and every screen stay\n"
                             "as they were.")},
+    {"compress", choiceHelp("compress",
+                            "Whether the pictures of a Wallpaper Engine scene are drawn from copies compressed to\n"
+                            "BC7, on every screen",
+                            wallpaperx::kDefaultPictureCompression,
+                            "The copies are made once, in the background, when the app lists\n"
+                            "its library and for a scene on screen, at the lowest priority, and not while the\n"
+                            "wallpapers are stopped for a fullscreen application or paused on battery. Until they\n"
+                            "are made a scene is drawn from its pictures; a scene on screen takes them once\n"
+                            "they are. Pictures the scene's author compressed are drawn as they are either way.")},
     {"preset", presetHelp()},
     {"activate", R"(Usage: wpxctl activate <screen>
 
@@ -518,6 +528,9 @@ int runStatus(std::span<char*> args) {
                 if (const std::string note = scene.value("settings_not_applied", std::string()); !note.empty()) {
                     std::printf("  scene settings: %s\n", note.c_str());
                 }
+                if (const std::string note = scene.value("pictures_not_compressed", std::string()); !note.empty()) {
+                    std::printf("  scene pictures: %s\n", note.c_str());
+                }
             }
             std::printf("  screen shown: %s\n", entry.value("screen_visible", true) ? "yes" : "no, hidden");
             if (entry.value("unsupported", false)) std::printf("  error: this daemon cannot draw this type\n");
@@ -572,6 +585,10 @@ int runStatus(std::span<char*> args) {
                     battery.value("on_battery", false)           ? ", in force now"
                     : asked && !battery.value("reported", false) ? ", but UPower does not tell the daemon"
                                                                  : "");
+    }
+    if (const json& compression = objectAt(status, "picture_compression"); !compression.empty()) {
+        const auto known = actionIn<wallpaperx::PictureCompression>(compression);
+        std::printf("Wallpaper Engine scenes' pictures compressed: %s\n", known ? wallpaperx::namesOf(*known).shortName : kNotKnown);
     }
     const json& glow = objectAt(status, "post_processing");
     const json& textures = objectAt(status, "texture_resolution");
@@ -1246,6 +1263,11 @@ int runTextures(std::span<char*> args) {
                                                     "In Wallpaper Engine scenes, on every screen", args, std::chrono::minutes(2));
 }
 
+int runCompress(std::span<char*> args) {
+    return runChoice<wallpaperx::PictureCompression>("compress", "SetPictureCompression",
+                                                     "In Wallpaper Engine scenes, on every screen", args);
+}
+
 int runPreset(std::span<char*> args) {
     const Arguments parsed = parseArguments("preset", args, {}, {});
     expectPositional("preset", parsed, 1, 1);
@@ -1320,7 +1342,8 @@ int main(int argc, char** argv) {
         {"status", runStatus}, {"monitors", runMonitors}, {"set", runSet},       {"props", runProps},
         {"pause", runPause},   {"sound", runSound},       {"fps", runFps},       {"activate", runActivate},
         {"fullscreen", runFullscreen}, {"other-audio", runOtherAudio}, {"battery", runBattery},
-        {"post-processing", runPostProcessing}, {"textures", runTextures}, {"preset", runPreset},
+        {"post-processing", runPostProcessing}, {"textures", runTextures}, {"compress", runCompress},
+        {"preset", runPreset},
     };
     try {
         if (all.size() < 2) fail(kUsage, std::string(kOverview));

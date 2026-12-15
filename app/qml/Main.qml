@@ -93,7 +93,7 @@ ApplicationWindow {
             visible: text !== "" && !everyScreenSettings.visible
             text: [window.applier.soundMessage, window.applier.frameRateMessage, window.applier.otherAppFullscreenMessage,
                    window.applier.otherAppAudioMessage, window.applier.onBatteryMessage, window.applier.presetMessage, window.applier.postProcessingMessage,
-                   window.applier.textureResolutionMessage].filter(message => message !== "").join("\n")
+                   window.applier.textureResolutionMessage, window.applier.pictureCompressionMessage].filter(message => message !== "").join("\n")
         }
         MonitorPicker {
             id: picker

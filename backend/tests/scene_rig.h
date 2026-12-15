@@ -253,4 +253,10 @@ inline void screen(Rig& rig, int monitor, const std::string& name, uint32_t widt
     setOutputSize(rig.proxy(), name, width, height);
 }
 
+// "on" or "off". On, the default, a scene shown before its pictures are compressed is built once more, and drawn
+// once more, when they are, at a moment of the background's own: off where a phase counts builds or frames.
+inline void setPictureCompression(Rig& rig, const char* action) {
+    rig.proxy().callMethod("SetPictureCompression").onInterface(DbusService::kInterface).withTimeout(60s).withArguments(std::string(action));
+}
+
 }  // namespace wallpaperx::testing::scene_rig

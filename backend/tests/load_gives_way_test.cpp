@@ -98,6 +98,9 @@ private:
 
 // One phase's own HOME, the orders given to load_stage_shim.cpp, and the compiler the daemon starts: the
 // real one behind a script that notes its process and waits while `compiler-hold` is there.
+// The daemon starts two: the loads', and one for the background preparation of scenes, which compiles the same
+// programs into the same cache. The script tells them apart by the scheduling policy the preparation runs under
+// and passes on (SCHED_IDLE, 5; field 41 of /proc/PID/stat), and notes and holds each under its own name.
 class Stage {
 public:
     explicit Stage(const char* tag) : m_dir(tag) {
@@ -106,8 +109,10 @@ public:
         fs::create_directories(m_dir.path() / "cache", ec);
         const fs::path script = m_dir.path() / "compiler.sh";
         std::ofstream out(script);
-        out << "#!/bin/sh\necho $$ >> '" << starts().string() << "'\nwhile [ -e '" << compilerHold().string()
-            << "' ]; do sleep 0.01; done\nexec '" << WALLPAPERX_SHADER_COMPILER_PATH << "'\n";
+        out << "#!/bin/sh\ncd '" << m_dir.path().string() << "'\nread -r stat < /proc/$$/stat\nset -- $stat\n"
+            << "if [ \"${41}\" = 5 ]; then who=preparer; else who=compiler; fi\n"
+            << "echo $$ >> $who-starts\nwhile [ -e $who-hold ]; do sleep 0.01; done\nexec '"
+            << WALLPAPERX_SHADER_COMPILER_PATH << "'\n";
         out.close();
         m_ok = m_dir.ok() && !ec && out;
         fs::permissions(script, fs::perms::owner_all, ec);
@@ -154,16 +159,16 @@ public:
     }
 
     void holdCompiler() { std::ofstream(compilerHold()) << "held"; }
+    // The preparation's own, so that no program is in the cache before the load that is to be held asks for it.
+    void holdPreparer() { std::ofstream(preparerHold()) << "held"; }
     void releaseCompiler() {
         std::error_code ec;
         fs::remove(compilerHold(), ec);
+        fs::remove(preparerHold(), ec);
     }
-    std::vector<pid_t> compilers() const {
-        std::ifstream in(starts());
-        std::vector<pid_t> pids;
-        for (long pid = 0; in >> pid;) pids.push_back(pid_t(pid));
-        return pids;
-    }
+    // The loads' compilers.
+    std::vector<pid_t> compilers() const { return pidsIn("compiler-starts"); }
+    std::vector<pid_t> preparerCompilers() const { return pidsIn("preparer-starts"); }
     // Stops the running compiler process, so that a program asked of it is not answered.
     bool stopCompiler() {
         const std::vector<pid_t> pids = compilers();
@@ -171,12 +176,21 @@ public:
             harnessFailure("there is no compiler process to stop");
             return false;
         }
-        m_stopped = pids.back();
+        m_stopped.push_back(pids.back());
+        return true;
+    }
+    // The same for the preparation's, once it is there.
+    bool stopPreparerCompiler() {
+        if (!waitFor([&] { return !preparerCompilers().empty(); }, 5s) || ::kill(preparerCompilers().back(), SIGSTOP) != 0) {
+            harnessFailure("the background preparation has no compiler process to stop");
+            return false;
+        }
+        m_stopped.push_back(preparerCompilers().back());
         return true;
     }
     void resumeCompiler() {
-        if (m_stopped > 0) ::kill(m_stopped, SIGCONT);
-        m_stopped = 0;
+        for (const pid_t pid : m_stopped) ::kill(pid, SIGCONT);
+        m_stopped.clear();
     }
 
     static bool waitFor(const std::function<bool()>& holds, std::chrono::milliseconds patience) {
@@ -190,12 +204,18 @@ public:
 
 private:
     fs::path orders() const { return m_dir.path() / "orders"; }
-    fs::path starts() const { return m_dir.path() / "compiler-starts"; }
     fs::path compilerHold() const { return m_dir.path() / "compiler-hold"; }
+    fs::path preparerHold() const { return m_dir.path() / "preparer-hold"; }
+    std::vector<pid_t> pidsIn(const char* name) const {
+        std::ifstream in(m_dir.path() / name);
+        std::vector<pid_t> pids;
+        for (long pid = 0; in >> pid;) pids.push_back(pid_t(pid));
+        return pids;
+    }
 
     ScratchDir m_dir;
     bool m_ok = false;
-    pid_t m_stopped = 0;
+    std::vector<pid_t> m_stopped;
 };
 
 // Made after the daemon, so that a phase left early lets its load go before the daemon is asked to stop.
@@ -211,6 +231,13 @@ struct LetGo {
 // Whether `monitor` came to `several` pictures it did not have, each fetched as the plugin does. By the
 // daemon's own picture numbers: it announces a picture again whenever an image comes back to it.
 bool getsNewPictures(Rig& rig, int monitor, uint64_t several = kSeveral, std::chrono::milliseconds patience = 3s) {
+    // What it was last told of first, as the plugin has by now: the daemon stops drawing for a screen whose picture
+    // is left uncollected for long, and one drawn before this call is no new one to wait for.
+    try {
+        releaseFrame(rig.proxy(), monitor, getFrame(rig.proxy(), monitor));
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "  GetFrame(%d) failed: %s\n", monitor, e.what());
+    }
     const uint64_t before = rig.generation(monitor);
     const auto deadline = Clock::now() + patience;
     while (Clock::now() < deadline) {
@@ -261,13 +288,15 @@ bool otherScreenMoves(Rig& rig, const Wallpapers& w, int monitor = 1) {
 //       still starting; and the next wallpaper is compiled by that same process.
 // WHY-THIS-SHAPE: the script holds the compiler's first start, the one time a daemon waits for it, so the
 //       other screen can only show a video. One process is counted from the script's own notes: two would mean
-//       that the start was thrown away with the load that asked for it.
+//       that the start was thrown away with the load that asked for it. The background preparation's compiler is
+//       let run and not counted: it is there in every user's daemon, and is asked for at the end.
 // CONTROL: control_batch.sh, --phase startHeld, each restored green. backend/daemon/wallpaper_manager_scenes.cpp:
 //       the compiler started in place instead of under breaks.await() (start_in_place) -> "FAIL: a video on
 //       another screen gets new pictures while a scene waits for the compiler to start"; a new ShaderCompiler
 //       made while none has started (start_again) -> "FAIL: the start given up is the one the next wallpaper
 //       uses". backend/daemon/pass_breaks.cpp await() not asking the work to stop (no_stop_start) -> "FAIL: a
-//       load replaced while the compiler starts ends, the compiler still starting".
+//       load replaced while the compiler starts ends, the compiler still starting". T52d, the last two again, and
+//       the script taking both compilers for the loads' (h_told) -> "FAIL: the start given up is the one ...".
 void startHeld(NameWatcher& names, const Wallpapers& w) {
     Stage stage("lgw_start");
     if (!stage.ok()) return;
@@ -301,6 +330,9 @@ void startHeld(NameWatcher& names, const Wallpapers& w) {
     stage.releaseCompiler();
     check(comesToShow(rig, 0, Wallpapers::colour(2)), "the wallpaper set last is shown once the compiler has started");
     check(stage.compilers().size() == 1, "the start given up is the one the next wallpaper uses");
+    if (!Stage::waitFor([&] { return !stage.preparerCompilers().empty(); }, 5s)) {
+        harnessFailure("the background preparation never started a compiler of its own, so the two were not told apart");
+    }
     rig.stop();
 }
 
@@ -324,12 +356,17 @@ void startHeld(NameWatcher& names, const Wallpapers& w) {
 //       "FAIL: a new size and setting for the same wallpaper do not end its load". backend/daemon/wallpaper_manager.cpp
 //       requestWallpaper() dropping one while another is still to be drawn (later_dropped) -> "FAIL: of several wallpapers
 //       set in a row the last is the one shown".
+//       T52d, with the background preparation's compiler held from the start, again: await_in_place, no_stop_compile and
+//       order_rendering, each to its own line.
 void compileHeld(NameWatcher& names, const Wallpapers& w) {
     Stage stage("lgw_compile");
     if (!stage.ok()) return;
+    stage.holdPreparer();
     Rig rig(names, stage.env());
     const LetGo letGo{stage};
-    if (!rig.up() || !otherScreenMoves(rig, w)) return;
+    if (!rig.up()) return;
+    setPictureCompression(rig, "off");
+    if (!otherScreenMoves(rig, w)) return;
     screen(rig, 0, "LGW-0", 64, 32);
     give(rig, 0, "scene", w.plain(1));
     const bool first = comesToShow(rig, 0, Wallpapers::colour(1));
@@ -404,6 +441,8 @@ void compileHeld(NameWatcher& names, const Wallpapers& w) {
 //       place (decode_in_place) -> "FAIL: the other screen gets new pictures while a still is decoded".
 //       backend/daemon/pass_breaks.cpp takeTurn() never answering Replaced (never_replaced_still) -> "FAIL: a
 //       still set while another was read is the one shown", for want of the load given up.
+//       backend/tests/load_stage_shim.cpp taking the background preparation's reads and not the load's (T52d, h_shim) ->
+//       "FAIL (harness): the load never reached the read it was to be held at".
 void readHeld(NameWatcher& names, const Wallpapers& w) {
     Stage stage("lgw_read");
     if (!stage.ok()) return;
@@ -525,7 +564,11 @@ void endedWhileLoading(NameWatcher& names, const Wallpapers& w, const std::strin
     }
 }
 
-// The two ends that need no step to end: the compiler is stopped, and what waits for it can be given up.
+// The two ends that need no step to end: the compiler is stopped, and what waits for it can be given up. So is the
+// background preparation's, which may be waiting for an answer of its own: the daemon's end is to wait for neither.
+// CONTROL: control_batch.sh, T52d, --phase stopCompiling, restored green: backend/daemon/scene_preparer.cpp Pause::await()
+//       not passing the stop on to the compile (g_prepstop) -> "FAIL: a stop while a program is compiled ends in time";
+//       no_stop_stop again -> the same line.
 void endedWhileCompiling(NameWatcher& names, const Wallpapers& w) {
     for (const bool lost : {false, true}) {
         Stage stage("lgw_compile_stop");
@@ -535,7 +578,7 @@ void endedWhileCompiling(NameWatcher& names, const Wallpapers& w) {
             const LetGo letGo{stage};
             if (!rig.up() || !otherScreenMoves(rig, w)) return;
             screen(rig, 0, "LGW-0", 64, 32);
-            if (!stage.stopCompiler()) return;
+            if (!stage.stopCompiler() || !stage.stopPreparerCompiler()) return;
             give(rig, 0, "scene", w.plain(1));
             if (!getsNewPictures(rig, 1, 5) || rig.generation(0) != 0) {
                 harnessFailure("the load was not held at the compiler");
@@ -571,6 +614,7 @@ void endedWhileCompiling(NameWatcher& names, const Wallpapers& w) {
 //       without its BlameScope (helper_blameless) -> "FAIL: a crash while a wallpaper's file is read refuses it:
 //       scene"; takeTurn() without its BlameScope (turn_blamed) -> "FAIL: a crash in the other screen's drawing
 //       does not refuse the wallpaper being loaded".
+//       T52d, with the background preparation's reads left alone by the shim, again: helper_blameless.
 void crashes(NameWatcher& names, const Wallpapers& w) {
     for (const int which : {0, 1, 2}) {
         const bool drawing = which == 2;
@@ -622,12 +666,15 @@ void crashes(NameWatcher& names, const Wallpapers& w) {
 //       memory frees an idle scene and succeeds". backend/daemon/wallpaper_manager_scenes.cpp
 //       advanceScenesLocked() asking for a scene without a session at every round (tried_for_ever) -> "FAIL: a
 //       load that failed for want of memory is not tried for ever".
+//       T52d, pictures left uncompressed, again: no_idle_relief.
 void shortage(NameWatcher& names, const Wallpapers& w) {
     Stage stage("lgw_short");
     if (!stage.ok()) return;
     Rig rig(names, stage.env());
     const LetGo letGo{stage};
     if (!rig.up()) return;
+    // A scene built again for its compressed pictures would take the failures meant for the load.
+    setPictureCompression(rig, "off");
     screen(rig, 2, "LGW-2", 64, 32);
     give(rig, 2, "scene", w.plain(1));
     if (!comesToShow(rig, 2, Wallpapers::colour(1)) || !otherScreenMoves(rig, w)) return;
@@ -675,6 +722,7 @@ void shortage(NameWatcher& names, const Wallpapers& w) {
 //       `built.elapsed = *resumeAt` made `= 0` (copy_afresh) -> "FAIL: a screen's own copy of a scene that
 //       failed meanwhile carries on from its time"; the shared scene's time made 0 (copy_afresh_left) -> the line
 //       for one that was left.
+//       T52d, pictures left uncompressed, again: copy_afresh.
 // COVERAGE-ASSERT: the clock comparison needs a reading of at least 40 before the copy is asked for.
 void sharedEnds(NameWatcher& names, const Wallpapers& w) {
     for (const bool fails : {true, false}) {
@@ -684,6 +732,7 @@ void sharedEnds(NameWatcher& names, const Wallpapers& w) {
         Rig rig(names, stage.env());
         const LetGo letGo{stage};
         if (!rig.up()) return;
+        setPictureCompression(rig, "off");
         const std::string item = w.moving(1);
         screen(rig, 0, "LGW-0", 64, 32);
         screen(rig, 1, "LGW-1", 64, 32);

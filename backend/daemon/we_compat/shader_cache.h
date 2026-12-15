@@ -43,8 +43,9 @@ private:
     std::uint64_t m_capBytes;
 };
 
-// $XDG_CACHE_HOME/wallpaperx/shaders, else $HOME/.cache/wallpaperx/shaders; empty when neither is an
-// absolute path.
+// $XDG_CACHE_HOME/wallpaperx/`leaf`, else $HOME/.cache/wallpaperx/`leaf`; empty when neither is an absolute path.
+std::filesystem::path wallpaperxCacheFolder(std::string_view leaf);
+// wallpaperxCacheFolder("shaders").
 std::filesystem::path defaultShaderCacheFolder();
 
 } // namespace wallpaperx::we

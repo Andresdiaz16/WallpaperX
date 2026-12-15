@@ -88,6 +88,9 @@ class ApplyController : public QObject {
     Q_PROPERTY(Progress textureResolutionState READ textureResolutionState NOTIFY textureResolutionChanged)
     Q_PROPERTY(QString textureResolutionMessage READ textureResolutionMessage NOTIFY textureResolutionChanged)
     Q_PROPERTY(QVariant pendingTextureResolution READ pendingTextureResolution NOTIFY textureResolutionChanged)
+    Q_PROPERTY(Progress pictureCompressionState READ pictureCompressionState NOTIFY pictureCompressionChanged)
+    Q_PROPERTY(QString pictureCompressionMessage READ pictureCompressionMessage NOTIFY pictureCompressionChanged)
+    Q_PROPERTY(QVariant pendingPictureCompression READ pendingPictureCompression NOTIFY pictureCompressionChanged)
     Q_PROPERTY(Progress presetState READ presetState NOTIFY presetChanged)
     Q_PROPERTY(QString presetMessage READ presetMessage NOTIFY presetChanged)
     Q_PROPERTY(QVariant pendingPreset READ pendingPreset NOTIFY presetChanged)
@@ -100,6 +103,9 @@ class ApplyController : public QObject {
     // While the selected screen shows the open scene drawn with other screens' settings than its own, a
     // sentence saying so and why; else empty.
     Q_PROPERTY(QString settingsNotAppliedNotice READ settingsNotAppliedNotice NOTIFY shownNoticeChanged)
+    // While the selected screen shows the open scene from its own pictures though compressed copies are wanted, a
+    // sentence saying so and why; else empty.
+    Q_PROPERTY(QString picturesNotCompressedNotice READ picturesNotCompressedNotice NOTIFY shownNoticeChanged)
     // While the selected screen holds the open wallpaper and the daemon could not draw it there, a sentence
     // saying so with the daemon's reason; else empty.
     Q_PROPERTY(QString failedNotice READ failedNotice NOTIFY shownNoticeChanged)
@@ -148,12 +154,16 @@ public:
     Progress textureResolutionState() const { return m_textureResolution.state; }
     QString textureResolutionMessage() const { return messageOf(m_textureResolution); }
     QVariant pendingTextureResolution() const { return pendingOf(m_textureResolution); }
+    Progress pictureCompressionState() const { return m_pictureCompression.state; }
+    QString pictureCompressionMessage() const { return messageOf(m_pictureCompression); }
+    QVariant pendingPictureCompression() const { return pendingOf(m_pictureCompression); }
     Progress presetState() const { return m_preset.state; }
     QString presetMessage() const { return messageOf(m_preset); }
     QVariant pendingPreset() const { return pendingOf(m_preset); }
     QString processorNotice() const;
     QString partlySupportedNotice() const;
     QString settingsNotAppliedNotice() const;
+    QString picturesNotCompressedNotice() const;
     QString failedNotice() const;
 
     // Does nothing while blockedReason() is not empty or an Apply is running.
@@ -182,6 +192,8 @@ public:
     // The same for how Wallpaper Engine scenes are drawn, a PostProcessing name and a TextureResolution one.
     Q_INVOKABLE void setPostProcessing(const QString& action);
     Q_INVOKABLE void setTextureResolution(const QString& action);
+    // And whether their pictures are drawn compressed, a PictureCompression name.
+    Q_INVOKABLE void setPictureCompression(const QString& action);
     // Sets the frame rate on every screen and the post-processing, as the Preset of this name has them.
     Q_INVOKABLE void setPreset(const QString& name);
     // Forgets why the last change of each setting for every screen failed, as read. One still running keeps its own.
@@ -201,6 +213,7 @@ signals:
     void onBatteryChanged();
     void postProcessingChanged();
     void textureResolutionChanged();
+    void pictureCompressionChanged();
     void presetChanged();
     void processorNoticeChanged();
     void shownNoticeChanged();
@@ -328,6 +341,7 @@ private:
     Change m_onBattery{true};
     Change m_postProcessing{true};
     Change m_textureResolution{true};
+    Change m_pictureCompression{true};
     // Runs out when the daemon has not answered a texture change in time.
     QTimer m_texturesLate;
     Change m_preset{true};

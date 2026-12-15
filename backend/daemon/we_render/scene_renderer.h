@@ -42,11 +42,13 @@
 #include "daemon/we_compat/scene_values.h"
 #include "daemon/we_compat/shader_compiler.h"
 #include "daemon/we_compat/shader_program.h"
+#include "daemon/we_compat/picture_copy.h"
 #include "daemon/we_compat/texture_plan.h"
 #include "we_project.h"
 
 #include "renderers/renderer_base.h"
 #include "vulkan/device.h"
+#include "vulkan/gpu_fault.h"
 #include "vulkan/memory.h"
 
 #include "give_way.h"
@@ -96,6 +98,15 @@ struct SceneMemory {
     // the textures take past it. Nothing: sceneMemoryLimit() of the device.
     std::optional<std::uint64_t> limit;
     TextureResolution textures = kDefaultTextureResolution;
+    // The item's compressed copies, which its package's pictures are held as where one fits and the device
+    // samples block formats; read during construction only. Null: every picture as it is.
+    const PictureCopies* copies = nullptr;
+};
+
+// Thrown by the constructor when a copy SceneMemory::copies gave could not be read after all: the scene
+// itself is as drawable as before, from its own pictures.
+struct PictureCopyUnreadable : WallpaperContentError {
+    using WallpaperContentError::WallpaperContentError;
 };
 
 // The most a scene's text pictures take together, out of SceneMemory::limit: past it they are
@@ -168,6 +179,19 @@ public:
                   std::span<const Setting> settings, std::optional<FirstTarget> first = std::nullopt, GiveWay& giveWay = GiveWay::inPlace(),
                   const SceneMemory& memory = {});
     ~SceneRenderer() override;
+
+    // What compileAhead() did: the programs it asked for, and those the compiler process failed at -- crashed,
+    // ran past its limits, or the wait was stopped -- which say nothing of the shader and are not cached.
+    struct CompiledAhead {
+        std::size_t programs = 0;
+        std::size_t compilerFailures = 0;
+    };
+    // Compiles, into `compiler`'s cache, the programs a renderer built with `settings` would, but for those
+    // of text layers, and builds nothing else: no device is needed, and any thread may call it. Takes every
+    // device limit as large as can be, so it may compile a program a device would refuse. Reads and parses
+    // every texture sampled, for its format. Throws as the constructor does, but for what the device throws.
+    static CompiledAhead compileAhead(const Scene& scene, const SceneFiles& files, const ShaderCompiler& compiler,
+                                      std::span<const Setting> settings, GiveWay& giveWay);
 
     SceneRenderer(const SceneRenderer&) = delete;
     SceneRenderer& operator=(const SceneRenderer&) = delete;
@@ -344,6 +368,10 @@ private:
         std::size_t index = 0;
     };
 
+    // For compileAhead(): no device, and nothing made.
+    struct NoDevice {};
+    SceneRenderer(NoDevice, const Scene& scene, std::span<const Setting> settings);
+
     void createLayouts();
     VkPipeline pipelineFor(Compiled& compiled, Blend blend, Attachment attachment);
     VkRenderPass renderPass(bool first, bool last);
@@ -432,7 +460,8 @@ private:
     void releaseCanvases(std::vector<Canvas>& canvases, AllocatedMemory& memory) noexcept;
     void releaseObjects() noexcept;
 
-    Device& m_device;
+    // Null only for compileAhead().
+    Device* m_device;
     std::vector<NotDrawn> m_notDrawn;
     TextureMemory m_textureMemory;
     TexturesUnder m_texturesUnder;

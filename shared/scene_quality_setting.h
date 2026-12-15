@@ -41,12 +41,25 @@ inline constexpr ChoiceNames<TextureResolution> kTextureResolutions[] = {
 
 inline constexpr TextureResolution kDefaultTextureResolution = TextureResolution::HighQuality;
 
+// Whether a scene's pictures are drawn from copies compressed to BC7 once those are made, in the background. Pictures
+// a scene's author shipped compressed are drawn as they are either way.
+enum class PictureCompression { Off, On };
+
+inline constexpr ChoiceNames<PictureCompression> kPictureCompressions[] = {
+    {PictureCompression::Off, "off", "off", "every picture as the scene holds it"},
+    {PictureCompression::On, "on", "on", "pictures compressed once, in the background, to a quarter of their graphics memory"},
+};
+
+inline constexpr PictureCompression kDefaultPictureCompression = PictureCompression::On;
+
 static_assert(inEnumOrder(kPostProcessing, PostProcessing::Ultra), "one row per PostProcessing, in the enum's order");
 static_assert(inEnumOrder(kTextureResolutions, TextureResolution::Automatic),
               "one row per TextureResolution, in the enum's order");
+static_assert(inEnumOrder(kPictureCompressions, PictureCompression::On), "one row per PictureCompression, in the enum's order");
 
 constexpr const auto& tableOf(PostProcessing) { return kPostProcessing; }
 constexpr const auto& tableOf(TextureResolution) { return kTextureResolutions; }
+constexpr const auto& tableOf(PictureCompression) { return kPictureCompressions; }
 
 // Sets the frame rate of every screen and the post-processing in one action. Never stored: which one is in
 // force is what the two settings come to (presetOf()).

@@ -58,6 +58,8 @@ public:
     // sentence, when it cannot be started, or soon after `stop` asks; the compiler then goes on starting,
     // and the next call waits for that same start.
     std::expected<void, std::string> start(std::stop_token stop = {});
+    // Of the compiler last started, which every answer is cached under: CompilerClient::identity().
+    Sha256Digest identity() const { return m_client->identity(); }
 
     // Safe to call from several threads at once. On a cache miss, blocks for up to kCompileTimeLimit,
     // or a few times that when the compiler process itself hangs, or until `stop` asks: what is answered

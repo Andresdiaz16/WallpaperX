@@ -1061,7 +1061,7 @@ void preset(const fs::path& scratch) {
     check(mixed == 0, "a preset that fails sets neither of its two settings, or both");
 }
 
-// GOAL (P4.432, P4.444): over the bus a preset is announced once, whatever it changes, and one refused not at all;
+// GOAL (P4.432, P4.444, P4.452): over the bus a preset is announced once, whatever it changes, and one refused not at all;
 //       every setting of every screen that goes through the shared setter refuses an unknown choice as InvalidArgs
 //       and announces a change once.
 // WHY-THIS-SHAPE: the notices are counted up to that of another setting sent after, so a second one cannot be missed
@@ -1072,7 +1072,9 @@ void preset(const fs::path& scratch) {
 //       line); InvalidRequest answered as RenderFailed -> both "FAIL: a preset of another name is refused over the
 //       bus" and "FAIL: an unknown choice of every setting of every screen is refused as InvalidArgs: SetOtherAppFullscreen
 //       gave [...RenderFailed] ..." (likewise); getStatus() telling the default post-processing (preset-status) ->
-//       "FAIL: GetStatus tells both settings of the preset".
+//       "FAIL: GetStatus tells both settings of the preset". 2026-12-15 (T52c), likewise: setPictureCompression() telling nobody
+//       (dbus_service.cpp, b_announce) -> "... is announced once"; an unknown one taken as on (backend/daemon/wallpaper_manager.cpp,
+//       b_anyword) -> "... is refused as InvalidArgs: SetPictureCompression gave [] ...".
 void presetOverBus() {
     NameWatcher names;
     scene_rig::Rig rig(names);
@@ -1103,9 +1105,10 @@ void presetOverBus() {
     const nlohmann::json status = getStatus(rig.proxy()).json();
     check(status.at("frame_rate").value("rate", 0) == 15 && status.at("post_processing").value("action", "") == "disabled",
           "GetStatus tells both settings of the preset");
-    // COVERAGE-ASSERT: four settings beside the preset, each refused once and changed once.
+    // COVERAGE-ASSERT: five settings beside the preset, each refused once and changed once.
     const std::pair<const char*, const char*> others[] = {
-        {"SetOtherAppFullscreen", "mute"}, {"SetOtherAppAudio", "mute"}, {"SetOnBattery", "keep_running"}, {"SetPostProcessing", "enabled"}};
+        {"SetOtherAppFullscreen", "mute"}, {"SetOtherAppAudio", "mute"}, {"SetOnBattery", "keep_running"}, {"SetPostProcessing", "enabled"},
+        {"SetPictureCompression", "off"}};
     std::string misnamed;
     int changed = 0;
     for (const auto& [method, value] : others) {

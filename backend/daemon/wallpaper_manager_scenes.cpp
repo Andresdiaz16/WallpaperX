@@ -7,6 +7,7 @@
 #include "crash_record.h"
 #include "log_escape.h"
 #include "pass_breaks.h"
+#include "scene_preparer.h"
 #include "vulkan/device.h"
 #include "vulkan/offscreen.h"
 #include "wallpaper_file.h"
@@ -37,7 +38,7 @@ static_assert(WallpaperManager::kMaxMonitors <= static_cast<int>(we::SceneRender
 
 SceneStatus statusOf(const we::SceneRenderer& renderer) {
     const we::SceneRenderer::Motion motion = renderer.motion();
-    return SceneStatus{we::partlySupported(renderer.notDrawn()), motion.keyframed, motion.spriteSheets, motion.timeShaders, {}};
+    return SceneStatus{we::partlySupported(renderer.notDrawn()), motion.keyframed, motion.spriteSheets, motion.timeShaders, {}, {}};
 }
 
 std::chrono::nanoseconds seconds(double span) {
@@ -45,6 +46,18 @@ std::chrono::nanoseconds seconds(double span) {
 }
 
 }  // namespace
+
+WallpaperManager::SceneSession::CopiesFailed WallpaperManager::SceneSession::CopiesFailed::of(std::filesystem::path copies,
+                                                                                             std::optional<uint64_t> givenBack,
+                                                                                             const std::string& error) {
+    // Escaped as a failure's reason is where it is recorded; the diagnosis comes first and survives the cut.
+    std::string note = sanitizeForLog(std::string("its pictures are drawn as the item holds them, which takes more graphics "
+                                                  "memory, because they could not be taken compressed") +
+                                          (givenBack ? " (tried again once the daemon has given something back)" : "") + ": " +
+                                          error,
+                                      1024, LogFraming::Bare);
+    return CopiesFailed{std::move(copies), givenBack, std::move(note)};
+}
 
 nlohmann::json toJson(const SceneStatus& scene) {
     nlohmann::json out = {{"partly_supported", scene.partlySupported},
@@ -54,6 +67,7 @@ nlohmann::json toJson(const SceneStatus& scene) {
                           {"time_shaders", scene.timeShaders}};
     // Absent, not empty, when the screen's values are the ones drawn: a note, not a state.
     if (!scene.settingsNotApplied.empty()) out["settings_not_applied"] = scene.settingsNotApplied;
+    if (!scene.picturesNotCompressed.empty()) out["pictures_not_compressed"] = scene.picturesNotCompressed;
     return out;
 }
 
@@ -119,6 +133,7 @@ void WallpaperManager::logSceneGivenBack(const SceneSession& session, const std:
             case SceneGivenBack::Stopped: return "stopped";
             case SceneGivenBack::Failed: return "failed";
             case SceneGivenBack::Textures: return "texture resolution";
+            case SceneGivenBack::Copies: return "compressed pictures";
         }
         return "";
     };
@@ -307,7 +322,9 @@ WallpaperManager::SceneSession& WallpaperManager::findOrBuildSceneSessionLocked(
         return session;
     };
 
-    if (const SceneSessionRef in = sceneSessionOfLocked(monitorId); in.session != nullptr) {
+    SceneSessionRef in = sceneSessionOfLocked(monitorId);
+    if (in.session != nullptr) in = retakeCopiesLocked(in, monitorId, wallpaperSeq, drawnOn, breaks);
+    if (in.session != nullptr) {
         SceneSession& session = *in.session;
         std::vector<we::Setting> wanted = sceneSettings(session.declared, properties, build.ignored);
         if (wanted == session.settings) return session;
@@ -386,11 +403,193 @@ WallpaperManager::SceneSession& WallpaperManager::findOrBuildSceneSessionLocked(
     // The clock of the session it shared has run on through the build, and this one starts in step.
     if (const SceneSessionRef shared = sceneSessionOfLocked(monitorId); shared.session != nullptr) {
         built.elapsed = shared.session->time(std::chrono::steady_clock::now());
+        const bool livesOn = shared.session->members.size() > 1;
+        const uint64_t before = m_givenBack;
         leaveSceneSessionLocked(monitorId, SceneGivenBack::LastScreenLeft);
+        // That closes none of its files, which is what reading the copies was short of.
+        if (livesOn && built.copiesFailed && built.copiesFailed->givenBack) *built.copiesFailed->givenBack += m_givenBack - before;
     }
     SceneSession& made = scenes.sessions.emplace(++scenes.lastSessionId, std::move(built)).first->second;
     joinedSceneSessionLocked(monitorId);
     return made;
+}
+
+std::optional<std::filesystem::path> WallpaperManager::wantedCopiesLocked(const SceneItemFiles& item) {
+    const std::filesystem::path none;
+    if (!m_preparer || !m_device || !m_device->textureCompressionBC()) return none;
+    {
+        std::lock_guard<std::mutex> stateLock(m_stateMutex);
+        if (pictureCompressionLocked() != PictureCompression::On) return none;
+    }
+    return m_preparer->copiesOf(item.package);
+}
+
+bool WallpaperManager::owesCopiesLocked(SceneSession& session, const std::filesystem::path& wanted) {
+    std::optional<SceneSession::CopiesFailed>& failed = session.copiesFailed;
+    if (failed && failed->copies != wanted) {
+        failed.reset();
+        std::lock_guard<std::mutex> stateLock(m_stateMutex);
+        tellCopiesFailedLocked(session);
+    }
+    if (wanted == session.copies) return false;
+    return !failed || (failed->givenBack && *failed->givenBack != m_givenBack);
+}
+
+void WallpaperManager::tellCopiesFailedLocked(const SceneSession& session) noexcept {
+    const std::string_view note = session.copiesNote();
+    for (const SceneSession::Member& member : session.members) {
+        const auto it = m_monitors.find(member.monitorId);
+        if (it == m_monitors.end() || it->second.sceneBuilt.forSeq != member.wallpaperSeq) continue;
+        std::string& told = it->second.sceneBuilt.status.picturesNotCompressed;
+        if (told == note) continue;
+        try {
+            told = note;
+        } catch (const std::bad_alloc&) {
+            // Said by the screen's next pass instead.
+            told.clear();
+        }
+        m_pictureReportOwed = true;
+    }
+}
+
+void WallpaperManager::followPreparationLocked(ClockRound& round) {
+    if (!m_preparer) return;
+    bool held = false;
+    std::optional<std::vector<std::string>> onScreen;
+    {
+        std::lock_guard<std::mutex> stateLock(m_stateMutex);
+        held = preparationHeldLocked();
+        // Every request moves its monitor's wallpaperSeq, so this differs whenever what is on screen may have.
+        const bool same = m_preparerTold && std::ranges::equal(m_monitors, *m_preparerTold, [](const auto& monitor, const auto& told) {
+            return monitor.first == told.first && monitor.second.wallpaperSeq == told.second;
+        });
+        if (!same) {
+            m_preparerTold.emplace();
+            onScreen.emplace();
+            for (const auto& [monitorId, state] : m_monitors) {
+                m_preparerTold->emplace_back(monitorId, state.wallpaperSeq);
+                if (drawableType(state.type) == Drawable::Scene && !std::ranges::contains(*onScreen, state.path)) {
+                    onScreen->push_back(state.path);
+                }
+            }
+        }
+    }
+    // The list first: once released, the preparer may clean by it at once.
+    if (onScreen) m_preparer->setOnScreen(std::move(*onScreen));
+    m_preparer->hold(held);
+    const CopiesSeen now{m_copiesMoved.load(), m_givenBack};
+    // Looked at again once not held, as the end of a hold moves nothing.
+    if (held || (now.moved == m_copiesSeen.moved && now.givenBack == m_copiesSeen.givenBack)) return;
+    m_copiesSeen = now;
+    for (auto& [id, session] : m_scenes->sessions) {
+        const std::optional<std::filesystem::path> wanted = wantedCopiesLocked(session.opened);
+        if (!wanted || !owesCopiesLocked(session, *wanted)) continue;
+        std::lock_guard<std::mutex> stateLock(m_stateMutex);
+        for (const SceneSession::Member& member : session.members) {
+            const auto it = m_monitors.find(member.monitorId);
+            if (it == m_monitors.end() || it->second.wallpaperSeq != member.wallpaperSeq) continue;
+            ++it->second.requestSeq;
+            round.retry.push_back(member.monitorId);
+        }
+    }
+}
+
+WallpaperManager::SceneSessionRef WallpaperManager::retakeCopiesLocked(SceneSessionRef in, int monitorId, uint64_t wallpaperSeq,
+                                                                       const SceneTarget& drawnOn, PassBreaks& breaks) {
+    {
+        std::lock_guard<std::mutex> stateLock(m_stateMutex);
+        if (preparationHeldLocked()) {
+            // So that followPreparationLocked() looks again once the hold ends.
+            ++m_copiesMoved;
+            return in;
+        }
+    }
+    const std::optional<std::filesystem::path> found = wantedCopiesLocked(in.session->opened);
+    if (!found || !owesCopiesLocked(*in.session, *found)) return in;
+    const std::filesystem::path& wanted = *found;
+    // Found again after every break, in which a round may have given it back.
+    const uint64_t replaced = in.id;
+    const auto current = [&]() -> SceneSession* {
+        const auto it = m_scenes->sessions.find(replaced);
+        return it == m_scenes->sessions.end() ? nullptr : &it->second;
+    };
+    SceneBuild build;
+    build.monitorId = monitorId;
+    build.path = in.session->path;
+    build.copies = wanted;
+    {
+        std::lock_guard<std::mutex> stateLock(m_stateMutex);
+        build.textures = textureResolutionLocked();
+        if (const auto it = m_monitors.find(monitorId); it != m_monitors.end()) {
+            build.shownHere = it->second.sceneBuilt.forSeq == wallpaperSeq;
+        }
+    }
+    const SceneItemFiles opened = in.session->opened;
+    std::vector<we::Setting> settings = in.session->settings;
+    try {
+        startSceneCompilerLocked(breaks);
+        openSceneLocked(build, {}, breaks);
+        build.settings = std::move(settings);
+        // Changed on disk since: what it is now is built when its screens are next given it.
+        if (build.item->opened != opened) throw WallpaperContentError("its files changed while it was being built again");
+        // Its screens go on as they were, their frames on screen and the scene's clock included: the new
+        // renderer draws the same scene, so the clock goes on drawing them with it and no pass is owed.
+        const auto carryOn = [](SceneSession& made, const SceneSession& old) {
+            made.elapsed = old.elapsed;
+            made.runningSince = old.runningSince;
+            made.idleSince = old.idleSince;
+            made.lastDrawn = old.lastDrawn;
+        };
+        SceneSession built = buildSceneLocked(build, drawnOn, breaks, [&](SceneSession& made) {
+            if (const SceneSession* old = current()) {
+                made.members = old->members;
+                carryOn(made, *old);
+            } else {
+                made.members = {SceneSession::Member{monitorId, wallpaperSeq}};
+            }
+            prepareScreensLocked(made);
+        });
+        if (SceneSession* old = current()) {
+            // As they stand after the build, whose breaks the clock may have drawn in; the views stay the new
+            // renderer's.
+            carryOn(built, *old);
+            for (SceneSession::Member& member : built.members) {
+                if (const SceneSession::Member* had = old->member(member.monitorId)) member.drawn = had->drawn;
+            }
+            releaseSceneSessionLocked(replaced, SceneGivenBack::Copies);
+        }
+        {
+            // Those given another wallpaper meanwhile, or another session, keep what they have now.
+            std::lock_guard<std::mutex> stateLock(m_stateMutex);
+            std::erase_if(built.members, [&](const SceneSession::Member& member) {
+                const auto it = m_monitors.find(member.monitorId);
+                return it == m_monitors.end() || it->second.wallpaperSeq != member.wallpaperSeq ||
+                       sceneSessionOfLocked(member.monitorId).session != nullptr;
+            });
+        }
+        if (built.members.empty()) return sceneSessionOfLocked(monitorId);
+        SceneSession& made = m_scenes->sessions.emplace(++m_scenes->lastSessionId, std::move(built)).first->second;
+        blameFirstMember(made);
+        for (const SceneSession::Member& member : made.members) joinedSceneSessionLocked(member.monitorId);
+        std::lock_guard<std::mutex> stateLock(m_stateMutex);
+        tellCopiesFailedLocked(made);
+    } catch (const std::exception&) {
+        const RenderFailure failure = classifyFailure();
+        if (failure.gpuFault) throw;
+        // The screen keeps a picture drawn right, so this is not its failure: tried again once something is given
+        // back, or for the item never with these copies.
+        const bool item = failure.fault() == Fault::File;
+        std::fprintf(stderr, "wallpaperx-daemon: monitor %d keeps its scene's pictures as they are, %s: %s\n", monitorId,
+                     item ? "for these pictures" : "until the daemon has given something back",
+                     sanitizeForLog(failure.error, 1024).c_str());
+        if (SceneSession* old = current()) {
+            old->copiesFailed = SceneSession::CopiesFailed::of(
+                wanted, item ? std::nullopt : std::optional<uint64_t>(m_givenBack), failure.error);
+            std::lock_guard<std::mutex> stateLock(m_stateMutex);
+            tellCopiesFailedLocked(*old);
+        }
+    }
+    return sceneSessionOfLocked(monitorId);
 }
 
 void WallpaperManager::startSceneCompilerLocked(PassBreaks& breaks) {
@@ -452,27 +651,56 @@ WallpaperManager::SceneSession WallpaperManager::buildSceneLocked(SceneBuild& bu
     built.opened = build.item->opened;
     built.declared = build.item->declared;
     built.settings = build.settings;
+    built.copies = build.copies ? *build.copies : wantedCopiesLocked(build.item->opened).value_or(std::filesystem::path());
+    std::optional<we::PictureCopies> copies;
+    if (!built.copies.empty()) copies.emplace(built.copies);
     if (!build.scene) readSceneLocked(build, breaks);
-    retryOnShortageLocked(Relief::KeptStillsThenIdleSession, [&] {
-        const SceneBuild::Named named(m_config.stateDir, build);
-        // What a try before this one built goes first.
-        built.renderer.reset();
-        built.renderer = std::make_unique<we::SceneRenderer>(
-            *m_device, *build.scene, build.item->files, *m_scenes->compiler, build.settings, first, breaks,
-            we::SceneMemory{.limit = std::nullopt, .textures = build.textures});
-        built.renderer->setPostProcessing(postProcessing);
-        if (ready) ready(built);
-        // For the line below. The screens are told by the pass that first draws with it, if it is put to use.
-        built.status = statusOf(*built.renderer);
-    });
+    const auto make = [&] {
+        retryOnShortageLocked(Relief::KeptStillsThenIdleSession, [&] {
+            const SceneBuild::Named named(m_config.stateDir, build);
+            // What a try before this one built goes first.
+            built.renderer.reset();
+            built.renderer = std::make_unique<we::SceneRenderer>(
+                *m_device, *build.scene, build.item->files, *m_scenes->compiler, build.settings, first, breaks,
+                we::SceneMemory{.limit = std::nullopt, .textures = build.textures, .copies = copies ? &*copies : nullptr});
+            built.renderer->setPostProcessing(postProcessing);
+            if (ready) ready(built);
+            // For the line below. The screens are told by the pass that first draws with it, if it is put to use.
+            built.status = statusOf(*built.renderer);
+        });
+    };
+    try {
+        make();
+    } catch (const we::PictureCopyUnreadable& e) {
+        // Built again from its own pictures; and the copies are put out of every build's reach, so none fails so.
+        std::fprintf(stderr, "wallpaperx-daemon: monitor %d scene built from its own pictures, as their compressed copies "
+                             "could not be read: %s\n",
+                     build.monitorId, sanitizeForLog(e.what(), 1024).c_str());
+        if (m_preparer) m_preparer->discard(built.copies);
+        built.copies.clear();
+        copies.reset();
+        make();
+    } catch (const we::PictureCopyShort& e) {
+        // After every relief. The copies stay, and are taken once something is given back. A build made only to
+        // take them (build.copies) gains nothing from the item's own pictures, which its scene draws already.
+        if (build.copies) throw;
+        std::fprintf(stderr, "wallpaperx-daemon: monitor %d scene built from its own pictures, as the daemon is short of "
+                             "what reading their compressed copies takes: %s\n",
+                     build.monitorId, sanitizeForLog(e.what(), 1024).c_str());
+        built.copiesFailed = SceneSession::CopiesFailed::of(built.copies, m_givenBack, e.what());
+        built.copies.clear();
+        copies.reset();
+        make();
+    }
 
     const we::SceneRenderer::TextureMemory& textures = built.renderer->textureMemory();
     const double buildMs =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - build.started).count();
     std::printf("wallpaperx-daemon: monitor %d scene built in %.0f ms: canvas %ux%u, textures %.1f MiB (%zu at half "
-                "size), %s%s%s%s\n",
+                "size%s), %s%s%s%s\n",
                 build.monitorId, buildMs, built.renderer->canvasWidth(), built.renderer->canvasHeight(),
                 static_cast<double>(textures.held) / (1 << 20), textures.shrunk.size(),
+                built.copies.empty() ? "" : ", pictures compressed where there is a copy",
                 built.status.moving() ? "moving" : "still", built.status.partlySupported.empty() ? "" : "; ",
                 built.status.partlySupported.c_str(),
                 build.ignored == 0 ? "" : "; some property values are not of their setting's kind and were left at the item's own");
@@ -816,6 +1044,7 @@ void WallpaperManager::settleSceneStatusLocked(SceneSession& session) noexcept {
             SceneStatus& told = it->second.sceneBuilt.status;
             SceneStatus now = session.status;
             now.settingsNotApplied = told.settingsNotApplied;
+            now.picturesNotCompressed = session.copiesNote();
             if (now == told) continue;
             told = std::move(now);
             m_pictureReportOwed = true;

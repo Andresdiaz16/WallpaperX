@@ -12,6 +12,7 @@
 
 #include <cstdio>
 #include <exception>
+#include <format>
 #include <memory>
 #include <new>
 #include <optional>
@@ -342,6 +343,12 @@ void DbusService::registerVTable() {
                     setTextureResolution(std::move(call), action);
                 })
                 .withInputParamNames("action"),
+            sdbus::registerMethod("SetPictureCompression")
+                .implementedAs([this](const std::string& action) { setPictureCompression(action); })
+                .withInputParamNames("action"),
+            sdbus::registerMethod("PrepareScenes")
+                .implementedAs([this](const std::vector<std::string>& folders, bool whole) { prepareScenes(folders, whole); })
+                .withInputParamNames("folders", "whole"),
             sdbus::registerMethod("SetPreset")
                 .implementedAs([this](const std::string& preset) { setPreset(preset); })
                 .withInputParamNames("preset"),
@@ -777,6 +784,30 @@ void DbusService::setTextureResolution(SettingCall call, const std::string& acti
             queued.returnError(sdbus::Error(sdbus::Error::Name{kErrorRenderFailed}, failed));
         }
     });
+}
+
+void DbusService::setPictureCompression(const std::string& action) {
+    setEveryScreen("SetPictureCompression", "action", action,
+                   [&](std::vector<int>&) { return m_manager.setPictureCompression(action); });
+}
+
+void DbusService::prepareScenes(const std::vector<std::string>& folders, bool whole) {
+    if (folders.size() > kMaxPreparedScenes) {
+        const std::string why = std::format("at most {} scene folders are taken, not {}", kMaxPreparedScenes, folders.size());
+        std::fprintf(stderr, "wallpaperx-daemon: PrepareScenes rejected: %s\n", why.c_str());
+        throw sdbus::Error(sdbus::Error::Name{kErrorInvalidArgs}, why);
+    }
+    for (const std::string& folder : folders) {
+        if (folder.empty() || folder.front() != '/' || folder.size() > kMaxPreparedFolderBytes || folder.find('\0') != std::string::npos) {
+            const std::string why = "a scene folder must be an absolute path of at most " +
+                                    std::to_string(kMaxPreparedFolderBytes) + " bytes: " + sanitizeForLog(folder);
+            std::fprintf(stderr, "wallpaperx-daemon: PrepareScenes rejected: %s\n", why.c_str());
+            throw sdbus::Error(sdbus::Error::Name{kErrorInvalidArgs}, why);
+        }
+    }
+    std::printf("wallpaperx-daemon: PrepareScenes(%zu folders%s)\n", folders.size(), whole ? ", the whole library" : "");
+    std::fflush(stdout);
+    m_manager.prepareScenes(folders, whole);
 }
 
 void DbusService::setPreset(const std::string& preset) {
@@ -1233,7 +1264,9 @@ std::string DbusService::getStatus() {
         // A scene's only, once built: what of it is not drawn yet, a sentence of the daemon's own
         // words, and what in it moves. And settings_not_applied, present only while this
         // screen's setting values are not the ones its picture shows: why, escaped like last_error,
-        // and beside a frame, which last_error never is.
+        // and beside a frame, which last_error never is. And pictures_not_compressed, the same kind
+        // of note, while the screen's scene is drawn from the item's own pictures though compressed
+        // copies are wanted.
         if (monitor.scene) entry["scene"] = toJson(*monitor.scene);
         wallpapers[std::to_string(monitorId)] = std::move(entry);
     }
@@ -1304,6 +1337,7 @@ std::string DbusService::getStatus() {
     };
     status["post_processing"] = action(quality.postProcessing);
     status["texture_resolution"] = action(quality.textureResolution);
+    status["picture_compression"] = action(quality.pictureCompression);
 
     // `enabled` is null for a setting a newer build wrote, which this one keeps and treats as on.
     // `heard` is what the three levels and the screen's focus report come to now; it does not say

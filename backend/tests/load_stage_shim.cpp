@@ -15,6 +15,9 @@
 //   fail-images  as many image creations as the file has bytes return VK_ERROR_OUT_OF_DEVICE_MEMORY; each
 //                adds a byte to "failed-images".
 //
+// Reads by the daemon's background preparation of scenes are not touched: it goes over the package being loaded
+// too, and would take a hold or a crash meant for the load. Its thread is the one that runs under SCHED_IDLE.
+//
 // The renders' submissions and image creations are all on one thread, so those counts need no lock.
 // ffmpeg's go through a table of its own and are not seen. Not linked into anything shipped.
 
@@ -24,6 +27,7 @@
 #include <vulkan/vulkan.h>
 
 #include <fcntl.h>
+#include <sched.h>
 #include <stdio.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -76,6 +80,7 @@ void holdAt(const char* name, int fd) {
 }
 
 void readingWallpaper(int fd) {
+    if (::sched_getscheduler(0) == SCHED_IDLE) return;
     Path file;
     if (ordered("crash-read", file) && names(file, fd)) {
         ::unlink(file.text);

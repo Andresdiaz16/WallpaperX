@@ -19,6 +19,7 @@ Dialog {
 
     // Sound on every screen, as being set or else as the daemon has it.
     readonly property bool shownSound: root.applier.pendingSound ?? root.daemon.sound
+    readonly property bool shownCompression: (root.applier.pendingPictureCompression ?? root.daemon.pictureCompression) === "on"
 
     parent: Overlay.overlay
     anchors.centerIn: parent
@@ -183,6 +184,28 @@ Dialog {
                 progress: root.applier.textureResolutionState
                 message: root.applier.textureResolutionMessage
                 onChosen: action => root.applier.setTextureResolution(action)
+            }
+            SettingRow {
+                Layout.fillWidth: true
+                title: ""
+                progress: root.applier.pictureCompressionState
+                message: root.applier.pictureCompressionMessage
+                note: qsTr("Pictures take a quarter of the graphics memory once compressed, which is done once, in the "
+                           + "background. Off, they are drawn as the scene holds them. Pictures the scene's author "
+                           + "compressed are drawn as they are either way.")
+
+                Switch {
+                    id: compress
+
+                    text: qsTr("Compress pictures")
+                    enabled: root.daemon.knowsPictureCompression && root.applier.pictureCompressionState !== ApplyController.Working
+                    checked: root.shownCompression
+                    onToggled: {
+                        root.applier.setPictureCompression(compress.checked ? "on" : "off");
+                        // The value shows only once the daemon has it, through the binding.
+                        compress.checked = Qt.binding(() => root.shownCompression);
+                    }
+                }
             }
         }
     }

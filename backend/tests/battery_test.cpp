@@ -6,6 +6,7 @@
 // UPower is asked, and when, is read from the stand-in, never from the code under test.
 
 #include "daemon/render_worker.h"
+#include "daemon/scene_preparer.h"
 #include "daemon/wallpaper_manager.h"
 #include "tests/client/daemon_client.h"
 #include "tests/client/scratch_dir.h"
@@ -678,6 +679,107 @@ void statusOverBus(const fs::path& dir) {
 
 }  // namespace
 
+// The finished copies folders in `pictures`.
+std::size_t preparedIn(const fs::path& pictures) {
+    std::error_code ec;
+    std::size_t n = 0;
+    for (const auto& entry : fs::directory_iterator(pictures, ec)) {
+        const std::string name = entry.path().filename().string();
+        n += entry.is_directory() && name.size() == 40 ? 1 : 0;
+    }
+    return n;
+}
+std::size_t entriesIn(const fs::path& folder) {
+    std::error_code ec;
+    return static_cast<std::size_t>(std::distance(fs::directory_iterator(folder, ec), fs::directory_iterator()));
+}
+
+// GOAL (P4.445): no scene is got ready in the background while the wallpapers are stopped for a fullscreen application
+//       or paused on battery, and the work goes on after. scene_preparer_test shows a held preparer does nothing; this
+//       is that the manager holds it.
+// WHY-THIS-SHAPE: a preparer of the test, over a folder of its own and not held, gets the same item ready meanwhile: its
+//       end is the later event. A wait of a guessed length could pass before a wrongly working preparer was done.
+// CONTROL: control_batch.sh 2026-12-15, NVIDIA, battery --phase preparing, each alone held red and restored
+//       green; in backend/daemon/wallpaper_manager.cpp preparationHeldLocked(): without the stop -> "FAIL: no scene
+//       is got ready while the wallpapers are stopped"; without the battery -> "FAIL: no scene is got ready while
+//       paused on battery"; holding for good after a stop -> "FAIL: the scene is got ready once they are not"; after
+//       battery power -> "FAIL: the scene is got ready back on mains power".
+void preparing(const Wallpapers& w, const fs::path& dir) {
+    SystemBus bus(dir, WALLPAPERX_ISOLATED_SESSION_CONF);
+    if (!bus.ok) return;
+    Peer upower(bus.address(), true, false);
+    if (!upower.ok) return;
+    if (!we_item::addClockItem(w.library, "102")) return harnessFailure("a third item could not be written");
+    const std::vector<std::string> items = {w.extra(), w.moving(), w.library.item("102").string()};
+    WallpaperManager::Config c = fast();
+    const fs::path pictures = c.pictureCacheDir = dir / "pictures";
+    Desk d(c);
+    if (!d.settle() || !waitFor(10s, [&] { return status(d).reported && !paused(d); })) return check(false, "UPower's mains power is followed");
+    d.choose("stop");
+    d.screen(0, "DP-1", kSizes[0]);
+    d.manager.startPreparing();
+    d.manager.prepareScenes({items[0]}, false);
+    if (!waitFor(30s, [&] { return preparedIn(pictures) == 1; })) return check(false, "a listed scene is got ready in the background");
+
+    // `next`, listed while held, is left alone until `release`.
+    const auto held = [&](std::size_t next, const char* leftAlone, const char* after, const std::function<void()>& release) {
+        if (!d.settle()) return;
+        const std::size_t entries = entriesIn(pictures);
+        d.manager.prepareScenes({items.begin(), items.begin() + std::ptrdiff_t(next) + 1}, false);
+        const fs::path other = dir / ("other" + std::to_string(next));
+        {
+            wallpaperx::ScenePreparer free(wallpaperx::ScenePreparer::Config{other, {}, {}, {}});
+            free.setLibrary({items[next]}, false);
+            free.start();
+            free.hold(false);
+            if (!waitFor(30s, [&] { return preparedIn(other) == 1; })) return harnessFailure("a preparer that is not held did not get a scene ready");
+        }
+        check(entriesIn(pictures) == entries && preparedIn(pictures) == next, leftAlone);
+        release();
+        check(waitFor(30s, [&] { return preparedIn(pictures) == next + 1; }), after);
+    };
+    d.fullscreen("DP-1", true);
+    if (!d.awaitStopped(true)) return check(false, "a fullscreen application stops the wallpapers");
+    held(1, "no scene is got ready while the wallpapers are stopped", "the scene is got ready once they are not", [&] { d.fullscreen("DP-1", false); });
+    if (!d.awaitStopped(false) || !upower.signal(kPath, "org.freedesktop.UPower", true) || !awaitPaused(d, true)) {
+        return check(false, "UPower's battery is followed");
+    }
+    held(2, "no scene is got ready while paused on battery", "the scene is got ready back on mains power",
+         [&] { upower.signal(kPath, "org.freedesktop.UPower", false); });
+}
+
+// GOAL (P4.450): a scene is not built again for its pictures while paused on battery, and is once back on mains power.
+// WHY-THIS-SHAPE: battery and not a fullscreen application, whose stop gives the scene back, so that it is built anew after.
+//       The half second is for a wrong build, of some 10 ms, to show: the render thread runs tasks while it builds, so none
+//       can tell that it is over. A right daemon cannot fail it.
+// CONTROL: control_batch.sh, T52b, NVIDIA, each restored green, battery --phase copiesHeld, in
+//       backend/daemon/wallpaper_manager_scenes.cpp: what is owed taken as looked at while held (b_held) -> "FAIL: what
+//       was owed on battery ..."; the hold not asked about (b_early) -> "FAIL: a scene is not built again ...".
+void copiesHeld(const Wallpapers& w, const fs::path& dir) {
+    SystemBus bus(dir, WALLPAPERX_ISOLATED_SESSION_CONF);
+    if (!bus.ok) return;
+    Peer upower(bus.address(), true, false);
+    if (!upower.ok) return;
+    WallpaperManager::Config c = fast();
+    c.pictureCacheDir = dir / "pictures";
+    Desk d(c);
+    if (!d.settle() || !waitFor(10s, [&] { return status(d).reported && !paused(d); })) return check(false, "UPower's mains power is followed");
+    d.screen(0, "DP-1", kSizes[0]);
+    d.wallpaper(0, "scene", w.extra());
+    if (!drawn(d, {0}, "P4.450")) return;
+    // The scene's one picture is 1 x 1; only a copy of it is BC7.
+    const auto copies = [] { return imagesOf({1, 1}, VK_FORMAT_BC7_UNORM_BLOCK); };
+    d.manager.startPreparing();
+    if (!waitFor(30s, [&] { return copies() == 1; })) return check(false, "a scene shown takes its copies");
+    if (!upower.signal(kPath, "org.freedesktop.UPower", true) || !awaitPaused(d, true)) return check(false, "UPower's battery is followed");
+    d.manager.setPictureCompression("off");
+    d.worker.wake();
+    if (!d.settle()) return;
+    check(!waitFor(500ms, [&] { return copies() == 0; }) && d.manager.snapshot().monitors.at(0).hasFrame, "a scene is not built again for its pictures while paused on battery");
+    upower.signal(kPath, "org.freedesktop.UPower", false);
+    check(waitFor(20s, [&] { return copies() == 0; }) && d.moves(0), "what was owed on battery is done back on mains power");
+}
+
 int main() {
     g_testName = "battery_test";
     if (!listingPhasesOnly()) {
@@ -705,6 +807,8 @@ int main() {
         if (phaseSelected("noStart")) guardedPhase("noStart", [&] { noStart(dir); });
         if (phaseSelected("hold")) guardedPhase("hold", [&] { hold(dir); });
         if (phaseSelected("noWait")) guardedPhase("noWait", [&] { noWait(dir); });
+        if (phaseSelected("preparing")) guardedPhase("preparing", [&] { preparing(w, dir); });
+        if (phaseSelected("copiesHeld")) guardedPhase("copiesHeld", [&] { copiesHeld(w, dir); });
         if (phaseSelected("saved")) guardedPhase("saved", [&] { saved(dir); });
         if (phaseSelected("statusOverBus")) guardedPhase("statusOverBus", [&] { statusOverBus(dir); });
     }

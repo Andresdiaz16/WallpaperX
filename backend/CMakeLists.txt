@@ -137,6 +137,7 @@ add_library(wallpaperx-daemon-lib STATIC
     daemon/render_worker.cpp
     daemon/resume_record.cpp
     daemon/scan_record.cpp
+    daemon/scene_preparer.cpp
     daemon/scene_wallpaper.cpp
     daemon/wallpaper_manager.cpp
     daemon/wallpaper_manager_scenes.cpp
@@ -169,9 +170,11 @@ set_target_properties(wallpaperx-manifest PROPERTIES AUTOMOC OFF AUTOUIC OFF AUT
 # descriptions out. Its own library with no Vulkan and no bus, so its tests run anywhere. shared/'s
 # JSON reader and folder-confined opener come with it.
 pkg_check_modules(LZ4 REQUIRED IMPORTED_TARGET liblz4)
+include(${CMAKE_CURRENT_SOURCE_DIR}/third_party/bc7enc.cmake)
 add_library(wallpaperx-we-compat STATIC
     daemon/we_compat/compiler_client.cpp
     daemon/we_compat/package.cpp
+    daemon/we_compat/picture_copy.cpp
     daemon/we_compat/scene.cpp
     daemon/we_compat/scene_files.cpp
     daemon/we_compat/scene_values.cpp
@@ -184,7 +187,11 @@ add_library(wallpaperx-we-compat STATIC
 target_include_directories(wallpaperx-we-compat
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../shared
     PRIVATE ${STB_INCLUDE_DIR})
-target_link_libraries(wallpaperx-we-compat PUBLIC wallpaperx-manifest wallpaperx-we-program PRIVATE PkgConfig::LZ4 nlohmann_json::nlohmann_json)
+target_link_libraries(wallpaperx-we-compat PUBLIC wallpaperx-manifest wallpaperx-we-program
+                      PRIVATE PkgConfig::LZ4 nlohmann_json::nlohmann_json wallpaperx-bc7enc Threads::Threads)
+# Part of every compressed copy's key, so another encoder's copies are made again.
+set_source_files_properties(daemon/we_compat/picture_copy.cpp PROPERTIES
+    COMPILE_DEFINITIONS "WALLPAPERX_BC7ENC_SHA256=\"${WALLPAPERX_BC7ENC_SHA256}\"")
 
 # Shader translation runs shaderc on untrusted text, so it lives in a process of its own,
 # wallpaperx-shader-compiler, which the daemon starts and which forks a child per program
@@ -564,6 +571,10 @@ install(TARGETS wallpaperx-daemon wallpaperx-shader-compiler RUNTIME DESTINATION
         COMPONENT daemon)
 install(DIRECTORY ${WALLPAPERX_SHADER_OUTPUT_DIR}/ DESTINATION ${WALLPAPERX_INSTALL_SHADER_DIR}
         COMPONENT daemon FILES_MATCHING PATTERN "*.spv")
+# The notices of what is built into the daemon.
+set(WALLPAPERX_INSTALL_LICENSE_DIR "${CMAKE_INSTALL_DATADIR}/licenses/wallpaperx")
+install(FILES ${WALLPAPERX_BC7ENC_LICENSE}
+        DESTINATION ${WALLPAPERX_INSTALL_LICENSE_DIR}/bc7enc COMPONENT daemon)
 
 # What the app's first-run setup copies, laid out as it expects beside the app (app/CMakeLists.txt
 # stages it there): daemon/bin and the shaders where the daemon looks from bin, and the wallpaper
@@ -576,12 +587,14 @@ add_custom_command(OUTPUT ${WALLPAPERX_BUNDLE_DIR}/daemon.stamp
         -DSHADER_DIR=${WALLPAPERX_SHADER_OUTPUT_DIR}
         -DSHADER_DIR_FROM_BINDIR=${WALLPAPERX_SHADER_DIR_FROM_BINDIR}
         -DOUT_DIR=${WALLPAPERX_BUNDLE_DIR}/daemon
+        -DBC7ENC_LICENSE=${WALLPAPERX_BC7ENC_LICENSE}
         -P ${CMAKE_CURRENT_SOURCE_DIR}/packaging/assemble_daemon.cmake
     COMMAND ${CMAKE_COMMAND} -E touch ${WALLPAPERX_BUNDLE_DIR}/daemon.stamp
     # The target orders the shaders' build; only the files make a changed shader re-run this.
     DEPENDS wallpaperx-daemon wallpaperx-shader-compiler wallpaperx-shaders ${WALLPAPERX_SHADER_SPV_FILES}
             ${CMAKE_CURRENT_SOURCE_DIR}/packaging/assemble_daemon.cmake
             ${CMAKE_CURRENT_SOURCE_DIR}/packaging/content_id.cmake
+            ${WALLPAPERX_BC7ENC_LICENSE}
     VERBATIM)
 add_custom_target(wallpaperx-daemon-bundle ALL DEPENDS ${WALLPAPERX_BUNDLE_DIR}/daemon.stamp)
 
@@ -1730,6 +1743,11 @@ find_program(SYSTEMD_ANALYZE_EXECUTABLE systemd-analyze)
 if(NOT SYSTEMD_ANALYZE_EXECUTABLE)
     set(SYSTEMD_ANALYZE_EXECUTABLE "")
 endif()
+# The encoder's archive this tree was built from, so that no test needs the network for it.
+set(WALLPAPERX_TEST_BC7ENC_ARCHIVE "${WALLPAPERX_BC7ENC_ARCHIVE}")
+if(NOT WALLPAPERX_TEST_BC7ENC_ARCHIVE)
+    set(WALLPAPERX_TEST_BC7ENC_ARCHIVE "${CMAKE_CURRENT_BINARY_DIR}/bc7enc/bc7enc_rdo-${WALLPAPERX_BC7ENC_VERSION}.tar.gz")
+endif()
 add_executable(wallpaperx-daemon-install-test tests/daemon_install_test.cpp)
 target_link_libraries(wallpaperx-daemon-install-test PRIVATE wallpaperx-daemon-lib)
 target_include_directories(wallpaperx-daemon-install-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../renderer/tests)
@@ -1742,13 +1760,24 @@ target_compile_definitions(wallpaperx-daemon-install-test PRIVATE
     WALLPAPERX_TEST_UNIT_DIR="${WALLPAPERX_SYSTEMD_USER_UNIT_DIR}"
     WALLPAPERX_TEST_BINDIR="${CMAKE_INSTALL_BINDIR}"
     WALLPAPERX_TEST_SHADER_DIR="${WALLPAPERX_INSTALL_SHADER_DIR}"
+    WALLPAPERX_TEST_LICENSE_DIR="${WALLPAPERX_INSTALL_LICENSE_DIR}"
+    WALLPAPERX_TEST_BC7ENC_LICENSE="${WALLPAPERX_BC7ENC_LICENSE}"
+    WALLPAPERX_TEST_BC7ENC_ARCHIVE="${WALLPAPERX_TEST_BC7ENC_ARCHIVE}"
+    WALLPAPERX_TEST_BUNDLE_DIR="${WALLPAPERX_BUNDLE_DIR}"
     WALLPAPERX_SYSTEMD_ANALYZE="${SYSTEMD_ANALYZE_EXECUTABLE}"
     WALLPAPERX_VIDEO_ASSET_DIR="${WALLPAPERX_BACKEND_VIDEO_ASSET_DIR}"
     # For a scratch configure of this project, which must succeed on whatever host built this one.
     WALLPAPERX_BACKEND_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
     WALLPAPERX_CMAKE_GENERATOR="${CMAKE_GENERATOR}"
     WALLPAPERX_BUILD_KDE_PLUGIN_SETTING="${WALLPAPERX_BUILD_KDE_PLUGIN}")
-add_dependencies(wallpaperx-daemon-install-test wallpaperx-daemon)
+add_dependencies(wallpaperx-daemon-install-test wallpaperx-daemon wallpaperx-daemon-bundle)
+# P4.453: the encoder's archive is refused unless it is the one named.
+wallpaperx_add_test(NAME encoder_archive COMMAND ${CMAKE_COMMAND}
+    -DMODULE=${CMAKE_CURRENT_SOURCE_DIR}/third_party/bc7enc.cmake
+    -DARCHIVE=${WALLPAPERX_TEST_BC7ENC_ARCHIVE}
+    -DSCRATCH=${CMAKE_CURRENT_BINARY_DIR}
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/encoder_archive_test.cmake)
+set_tests_properties(encoder_archive PROPERTIES LABELS "novulkan" TIMEOUT 60 SKIP_REGULAR_EXPRESSION "NOT VERIFIED:")
 
 if(WALLPAPERX_FFMPEG_EXECUTABLE)
     add_dependencies(wallpaperx-daemon-system-test wallpaperx-backend-video-fixtures)
@@ -1886,11 +1915,13 @@ add_dependencies(wallpaperx-we-shader-test wallpaperx-shader-compiler wallpaperx
                  wallpaperx-test-compiler-other-digest)
 wallpaperx_add_test(NAME translation_digest COMMAND ${CMAKE_COMMAND}
     -DARGUMENTS=${CMAKE_CURRENT_BINARY_DIR}/translation_digest/$<CONFIG>/arguments.cmake
+    -DBC7ENC_ARCHIVE=${WALLPAPERX_TEST_BC7ENC_ARCHIVE}
     -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/translation_digest_test.cmake)
 set_tests_properties(translation_digest PROPERTIES LABELS "novulkan")
 # An entry of its own: it needs ninja, and an entry that skips hides what else it checked.
 wallpaperx_add_test(NAME translation_digest_multi_config COMMAND ${CMAKE_COMMAND}
     -DARGUMENTS=${CMAKE_CURRENT_BINARY_DIR}/translation_digest/$<CONFIG>/arguments.cmake -DMULTI_CONFIG=ON
+    -DBC7ENC_ARCHIVE=${WALLPAPERX_TEST_BC7ENC_ARCHIVE}
     -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/translation_digest_test.cmake)
 set_tests_properties(translation_digest_multi_config PROPERTIES LABELS "novulkan" SKIP_REGULAR_EXPRESSION "NOT VERIFIED:")
 set_target_properties(wallpaperx-we-shader-test PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
@@ -2438,6 +2469,40 @@ if(WALLPAPERX_DBUS_RUN_SESSION)
     endif()
     wallpaperx_add_phase_tests(BASE other_app_audio TARGET wallpaperx-other-app-audio-test
         SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/tests/other_app_audio_test.cpp)
+
+    # Scenes got ready in the background, in process; compiledAhead builds one on the default device, and
+    # secondDaemon spawns the daemon.
+    add_executable(wallpaperx-scene-preparer-test tests/scene_preparer_test.cpp)
+    target_link_libraries(wallpaperx-scene-preparer-test PRIVATE wallpaperx-daemon-lib ${CMAKE_DL_LIBS})
+    target_include_directories(wallpaperx-scene-preparer-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../renderer/tests)
+    target_compile_definitions(wallpaperx-scene-preparer-test PRIVATE
+        WALLPAPERX_DAEMON_BINARY="$<TARGET_FILE:wallpaperx-daemon>"
+        WALLPAPERX_SHADER_COMPILER_PATH="$<TARGET_FILE:wallpaperx-shader-compiler>")
+    add_dependencies(wallpaperx-scene-preparer-test wallpaperx-daemon wallpaperx-shader-compiler)
+    set_target_properties(wallpaperx-scene-preparer-test PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+    if(WALLPAPERX_HAVE_FRAME_IMPORT)
+        target_link_libraries(wallpaperx-scene-preparer-test PRIVATE wallpaperx-frame-import)
+        target_compile_definitions(wallpaperx-scene-preparer-test PRIVATE WALLPAPERX_HAVE_FRAME_IMPORT=1)
+    endif()
+    wallpaperx_add_phase_tests(BASE scene_preparer TARGET wallpaperx-scene-preparer-test
+        SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/tests/scene_preparer_test.cpp TIMEOUT 120)
+
+    # Scenes drawn from the compressed copies of their pictures, in process; overBus spawns the daemon.
+    add_executable(wallpaperx-picture-copies-test tests/picture_copies_test.cpp)
+    target_link_libraries(wallpaperx-picture-copies-test PRIVATE wallpaperx-daemon-lib ${CMAKE_DL_LIBS})
+    target_include_directories(wallpaperx-picture-copies-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../renderer/tests)
+    target_compile_definitions(wallpaperx-picture-copies-test PRIVATE
+        WALLPAPERX_DAEMON_BINARY="$<TARGET_FILE:wallpaperx-daemon>"
+        WALLPAPERX_SHADER_COMPILER_PATH="$<TARGET_FILE:wallpaperx-shader-compiler>"
+        WALLPAPERX_VIDEO_ASSET_DIR="${WALLPAPERX_BACKEND_VIDEO_ASSET_DIR}")
+    add_dependencies(wallpaperx-picture-copies-test wallpaperx-daemon wallpaperx-shader-compiler)
+    set_target_properties(wallpaperx-picture-copies-test PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+    if(WALLPAPERX_HAVE_FRAME_IMPORT)
+        target_link_libraries(wallpaperx-picture-copies-test PRIVATE wallpaperx-frame-import)
+        target_compile_definitions(wallpaperx-picture-copies-test PRIVATE WALLPAPERX_HAVE_FRAME_IMPORT=1)
+    endif()
+    wallpaperx_add_phase_tests(BASE picture_copies TARGET wallpaperx-picture-copies-test
+        SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/tests/picture_copies_test.cpp TIMEOUT 240)
 
     # What they do while on battery, against a system bus and a UPower stand-in of each phase's own. noStart's bus
     # may start services, from one build-tree directory holding a stand-in that only counts its starts.

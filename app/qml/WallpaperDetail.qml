@@ -614,6 +614,13 @@ Item {
                     wrapMode: Text.Wrap
                     textFormat: Text.PlainText
                     visible: text !== ""
+                    text: root.applier.picturesNotCompressedNotice
+                }
+                Label {
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    textFormat: Text.PlainText
+                    visible: text !== ""
                     text: root.applier.failedNotice
                 }
             }

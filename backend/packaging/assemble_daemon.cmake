@@ -2,9 +2,9 @@
 #
 # The daemon's half of the bundle the app's first-run setup copies: bin/wallpaperx-daemon, the scene
 # shader compiler it starts from beside itself, the shaders where the daemon looks for them from bin/,
-# and build-id. Run at build time by wallpaperx-daemon-bundle.
+# the notices of what is built into it under share/licenses, and build-id. Run at build time by wallpaperx-daemon-bundle.
 
-foreach(var DAEMON_FILE COMPILER_FILE SHADER_DIR SHADER_DIR_FROM_BINDIR OUT_DIR)
+foreach(var DAEMON_FILE COMPILER_FILE SHADER_DIR SHADER_DIR_FROM_BINDIR OUT_DIR BC7ENC_LICENSE)
     if(NOT DEFINED ${var} OR "${${var}}" STREQUAL "")
         message(FATAL_ERROR "assemble_daemon.cmake: ${var} is not set")
     endif()
@@ -33,6 +33,8 @@ if(NOT spv)
     message(FATAL_ERROR "assemble_daemon.cmake: no compiled shaders in ${SHADER_DIR}")
 endif()
 file(COPY ${spv} DESTINATION "${shaders}")
+file(COPY "${BC7ENC_LICENSE}"
+     DESTINATION "${OUT_DIR}/share/licenses/wallpaperx/bc7enc")
 
 # A source build of the app names the daemon's copy by this id.
 include("${CMAKE_CURRENT_LIST_DIR}/content_id.cmake")

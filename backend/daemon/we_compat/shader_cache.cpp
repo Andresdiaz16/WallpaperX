@@ -145,17 +145,19 @@ void ShaderCache::evict() const
     }
 }
 
-std::filesystem::path defaultShaderCacheFolder()
+std::filesystem::path wallpaperxCacheFolder(std::string_view leaf)
 {
     if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg != nullptr && *xdg != '\0') {
         const std::filesystem::path base(xdg);
-        if (base.is_absolute()) return base / "wallpaperx" / "shaders";
+        if (base.is_absolute()) return base / "wallpaperx" / leaf;
     }
     if (const char* home = std::getenv("HOME"); home != nullptr && *home != '\0') {
         const std::filesystem::path base(home);
-        if (base.is_absolute()) return base / ".cache" / "wallpaperx" / "shaders";
+        if (base.is_absolute()) return base / ".cache" / "wallpaperx" / leaf;
     }
     return {};
 }
+
+std::filesystem::path defaultShaderCacheFolder() { return wallpaperxCacheFolder("shaders"); }
 
 } // namespace wallpaperx::we

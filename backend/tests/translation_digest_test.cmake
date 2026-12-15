@@ -3,7 +3,8 @@
 # The compiled-shader cache key's sources part (daemon/we_compat/translation_digest.cmake), run on copies
 # of the sources it is made from.
 #
-#   cmake -DARGUMENTS=<the build's arguments.cmake> [-DMULTI_CONFIG=ON] -P translation_digest_test.cmake
+#   cmake -DARGUMENTS=<the build's arguments.cmake> -DBC7ENC_ARCHIVE=<the encoder's, so that configuring the
+#         project here downloads nothing> [-DMULTI_CONFIG=ON] -P translation_digest_test.cmake
 #
 # MULTI_CONFIG runs the check of a generator of several build types alone, which needs ninja.
 #
@@ -183,7 +184,8 @@ endif()
 #       flags not counted -> the three "counted" lines; the link flags, the compile flags and the targets'
 #       not searched for code -> the three "stops the build" lines; one folder for every build type, and
 #       every type given each type's flags -> "FAIL: each build type of a generator of several". Each
-#       restored (T42a).
+#       restored (T42a). One of each kind again with the encoder's archive given (T52d): the build type's flags not
+#       counted, no flag searched for code, every type given each type's flags.
 cmake_path(GET built PARENT_PATH tree)
 cmake_path(GET tree PARENT_PATH tree)
 cmake_path(GET tree PARENT_PATH tree)
@@ -202,7 +204,8 @@ function(configured out)
     set(configures ${configure} PARENT_SCOPE)
     set(folder "${scratch}/configured ${configure}")
     execute_process(COMMAND "${CMAKE_COMMAND}" -C "${scratch}/locations.cmake" -S "${ROOT}backend" -B "${folder}"
-                            "-DCMAKE_CXX_COMPILER=${COMPILER}" -DWALLPAPERX_BUILD_KDE_PLUGIN=OFF ${ARGN}
+                            "-DCMAKE_CXX_COMPILER=${COMPILER}" -DWALLPAPERX_BUILD_KDE_PLUGIN=OFF
+                            "-DWALLPAPERX_BC7ENC_ARCHIVE=${BC7ENC_ARCHIVE}" ${ARGN}
                     RESULT_VARIABLE result OUTPUT_QUIET ERROR_VARIABLE error)
     if(result EQUAL 0)
         set(error "")

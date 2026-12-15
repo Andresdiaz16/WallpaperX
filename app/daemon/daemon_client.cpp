@@ -204,7 +204,8 @@ std::expected<DaemonStatus, QString> parseDaemonStatus(const QByteArray& json)
                 status.wallpapers.insert(*id, DaemonStatus::Shown{wallpaper.value(QStringLiteral("type")).toString(),
                                                                   path.toString(), properties, text(wallpaper, "last_error"),
                                                                   text(scene, "partly_supported"),
-                                                                  text(scene, "settings_not_applied")});
+                                                                  text(scene, "settings_not_applied"),
+                                                                  text(scene, "pictures_not_compressed")});
                 const QString decoding =
                     wallpaper.value(QStringLiteral("processor_decoding")).toObject().value(QStringLiteral("state")).toString();
                 // Any other state, a later daemon's included, shows nothing.
@@ -290,6 +291,9 @@ std::expected<DaemonStatus, QString> parseDaemonStatus(const QByteArray& json)
     }
     if (!readAction<TextureResolution>(root.value(QStringLiteral("texture_resolution")), status.textureResolution)) {
         return refuse("has a texture-resolution setting that is not an object");
+    }
+    if (!readAction<PictureCompression>(root.value(QStringLiteral("picture_compression")), status.pictureCompression)) {
+        return refuse("has a picture-compression setting that is not an object");
     }
 
     const QJsonObject persistence = root.value(QStringLiteral("persistence")).toObject();
@@ -644,6 +648,18 @@ void DaemonClient::setTextureResolution(QObject* context, const QString& action,
 {
     setChoice(context, "SetTextureResolution", &DaemonStatus::textureResolution, action, std::move(done),
               std::numeric_limits<int>::max());
+}
+
+void DaemonClient::setPictureCompression(QObject* context, const QString& action, Done done)
+{
+    setChoice(context, "SetPictureCompression", &DaemonStatus::pictureCompression, action, std::move(done));
+}
+
+void DaemonClient::prepareScenes(QObject* context, const QStringList& folders, bool whole, Done done)
+{
+    QDBusMessage message = method("PrepareScenes");
+    message.setArguments({folders, whole});
+    sendCall(context, message, std::move(done));
 }
 
 void DaemonClient::setPreset(QObject* context, const Preset& preset, Done done)

@@ -1141,10 +1141,15 @@ void checkOneStreamStalled(NameWatcher& names, const std::string& blue, OneStall
                 exitCode, daemon.termSignal());
 }
 
-// A phase's daemon on a shared destination, up with its bus name and its startup lines read.
-// False (reported) if it never came up.
+// A phase's daemon on a shared destination, up with its bus name and its startup lines read, the last being the
+// battery watch's: it comes from a thread of its own at any moment, and the C library writes a stderr line in
+// pieces, so landing in the first marker line it would cut that in two (T52d: a thread of backend/daemon/main.cpp
+// printing throughout gave "0 out, partial, 1 out", as a full run had). False (reported) if it never came up.
 bool cameUp(NameWatcher& names, const SpawnedDaemon& daemon, const char* goals, const std::string& phase) {
-    if (names.waitFor(true) && daemon.waitForOutput("config server on", kWait)) return true;
+    if (names.waitFor(true) && daemon.waitForOutput("config server on", kWait) &&
+        daemon.waitForOutput("the computer runs on ", kWait)) {
+        return true;
+    }
     setupFailed(daemon, goals, phase + ": the daemon never came up serving");
     return false;
 }
@@ -1308,6 +1313,7 @@ void checkServesWhileStalled(NameWatcher& names, const std::string& blue, const 
 //       long-stall lines. (b) The note's count printed one too high -> the "add up" line, alone.
 //       Also red under the blocking-destination, one-queue-per-stream, split-line and unbounded
 //       controls.
+//       (a) again T52d, on the pipe, the startup lines waited out first (cameUp()).
 // COVERAGE-ASSERT: k >= 1 and N >= 1 are part of the check, so it is never arithmetic over a stall
 //       that dropped nothing or kept nothing.
 void checkLongStall(NameWatcher& names, Destination dest) {

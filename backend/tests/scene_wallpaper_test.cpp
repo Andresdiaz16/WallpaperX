@@ -265,9 +265,11 @@ const Pixel kRed{255, 0, 0}, kGreen{0, 255, 0}, kYellow{255, 255, 0};
 //       backend/daemon/dbus_service.cpp's reading of the call (either alone refuses it, and that
 //       break alone was not red) -> "text under a key ...". The size, /config, wrong-kind, slider
 //       and text checks and upper-case hex have blocks of their own below.
+//       With pictures left uncompressed (T52d), the single-member branch again -> "... build the scene once".
 void settings(NameWatcher& names, const we_item::Library& library) {
     Rig rig(names);
     if (!rig.up()) return;
+    setPictureCompression(rig, "off");
     const std::string item = library.item(kTintItem).string();
     screen(rig, 0, "SCN-A", 200, 100);
     wallpaperx::testing::setWallpaperWithProperties(rig.proxy(), "scene", item, 0, {});
@@ -447,6 +449,7 @@ void settings(NameWatcher& names, const we_item::Library& library) {
 void sharing(NameWatcher& names, const we_item::Library& library) {
     Rig rig(names);
     if (!rig.up()) return;
+    setPictureCompression(rig, "off");
     const std::string item = library.item(kTintItem).string();
     screen(rig, 0, "SCN-A", 200, 100);
     screen(rig, 1, "SCN-B", 100, 100);
@@ -533,6 +536,7 @@ void sharing(NameWatcher& names, const we_item::Library& library) {
 void keptCanvases(NameWatcher& names, const we_item::Library& library) {
     Rig rig(names);
     if (!rig.up()) return;
+    setPictureCompression(rig, "off");
     const std::string item = library.item(kTrailItem).string();
     screen(rig, 0, "SCN-K0", 64, 32);
     screen(rig, 1, "SCN-K1", 64, 32);
@@ -591,6 +595,7 @@ void keptCanvases(NameWatcher& names, const we_item::Library& library) {
 void pausing(NameWatcher& names, const we_item::Library& library) {
     Rig rig(names);
     if (!rig.up()) return;
+    setPictureCompression(rig, "off");
     screen(rig, 0, "SCN-P", 64, 32);
     wallpaperx::testing::setWallpaperWithProperties(rig.proxy(), "scene", library.item(kClockItem).string(), 0, {});
     check(rig.awaitFrame(0, 0), "a moving scene produces a frame");
@@ -742,6 +747,7 @@ private:
 void frameRates(NameWatcher& names, const we_item::Library& library) {
     Rig rig(names, {}, false);
     if (!rig.up()) return;
+    setPictureCompression(rig, "off");
     const std::string item = library.item(kClockItem).string();
     screen(rig, 0, "SCN-R0", 64, 32);
     screen(rig, 1, "SCN-R1", 64, 32);
@@ -812,6 +818,7 @@ void frameRates(NameWatcher& names, const we_item::Library& library) {
 void release(NameWatcher& names, const we_item::Library& library) {
     Rig rig(names);
     if (!rig.up()) return;
+    setPictureCompression(rig, "off");
     screen(rig, 0, "SCN-M", 64, 32);
     screen(rig, 1, "SCN-S", 200, 100);
     wallpaperx::testing::setWallpaperWithProperties(rig.proxy(), "scene", library.item(kClockItem).string(), 0, {});
@@ -899,6 +906,7 @@ void release(NameWatcher& names, const we_item::Library& library) {
 void ninthScene(NameWatcher& names, const we_item::Library& library) {
     Rig rig(names);
     if (!rig.up()) return;
+    setPictureCompression(rig, "off");
     const std::string item = library.item(kTintItem).string();
     const char* const tints[8] = {"#ff0000", "#00ff00", "#0000ff", "#ffff00", "#ff00ff", "#00ffff", "#ffffff", "#000000"};
     const Pixel shown[8] = {{255, 0, 0}, {0, 255, 0}, {0, 0, 255}, {255, 255, 0}, {255, 0, 255}, {0, 255, 255}, {255, 255, 255}, {0, 0, 0}};
@@ -959,6 +967,7 @@ void ninthScene(NameWatcher& names, const we_item::Library& library) {
 void scenesInUse(NameWatcher& names, const we_item::Library& library) {
     Rig rig(names);
     if (!rig.up()) return;
+    setPictureCompression(rig, "off");
     // Takes and gives back the newest frame of the first `n` screens, as their consumers do.
     const auto watch = [&](int n) {
         for (int i = 0; i < n; ++i) {
@@ -1107,10 +1116,13 @@ void scenesInUse(NameWatcher& names, const we_item::Library& library) {
 //       "a screen kept a second time is logged a second time". Not controlled: the other screen
 //       having no note (a break giving every member the note was NOT red: the other screen is not
 //       drawn by a pass of its own while kept), the pictures, and the remaining later counts.
+//       T52d: backend/daemon/wallpaper_manager.cpp setPictureCompression() choosing on whatever was asked -> "FAIL:
+//       eight scenes, one shared by two screens, are all being drawn ...", a scene built again for its copies.
 // COVERAGE-ASSERT: the hand-over count requires at least 50 frames drawn for the first screen.
 void keptScreen(NameWatcher& names, const we_item::Library& library) {
     Rig rig(names);
     if (!rig.up()) return;
+    setPictureCompression(rig, "off");
     std::atomic<int> notices{0};
     const std::unique_ptr<sdbus::IProxy> listener =
         sdbus::createProxy(sdbus::ServiceName{DbusService::kBusName}, sdbus::ObjectPath{DbusService::kObjectPath});
@@ -1600,6 +1612,20 @@ private:
     int m_fd;
 };
 
+// Has `item`'s background preparation over before anything is shown, so that from then on only a build opens its
+// package; with its pictures left as they are, so that it is never built again for compressed ones. False, a harness
+// fault, when the daemon does not say so: `rig`'s needs a cache folder of its own, where the item is new.
+bool preparedOnce(Rig& rig, const std::string& item) {
+    setPictureCompression(rig, "off");
+    rig.proxy().callMethod("PrepareScenes").onInterface(DbusService::kInterface).withTimeout(60s).withArguments(std::vector<std::string>{item}, false);
+    const std::regex said("scene got ready in [^\n]*" + fs::path(item).filename().string());
+    for (const auto deadline = Clock::now() + 30s; Clock::now() < deadline; std::this_thread::sleep_for(10ms)) {
+        if (std::regex_search(rig.daemon().output(), said)) return true;
+    }
+    harnessFailure("the item was never got ready in the background");
+    return false;
+}
+
 // As high quality, in force with nothing chosen, says it: it counts no picture.
 // CONTROL: control_batch.sh, T50c, each restored green, backend/daemon/we_render/scene_renderer.cpp budget() refusing nothing at high
 //       quality: --phase refusedRebuild -> "FAIL: a scene given back is judged as a new one ..."; refusedCopy -> "FAIL: a screen
@@ -1630,13 +1656,16 @@ bool refusedForMemory(const std::string& error) {
 //       new values to apply -> "FAIL: ... is drawn with a setting changed". In backend/daemon/wallpaper_manager.cpp:
 //       recordFailureLocked() taking every screen's picture -> "FAIL: another screen's scene plays on ...";
 //       classifyFailure() blaming the daemon for an item -> "FAIL: a scene past the limit is the item's fault ...".
+//       T52d, the background preparation over first, so that it opens nothing later: findOrBuildSceneSessionLocked()'s
+//       `alone` made false -> "FAIL: none of it builds the running scene again"; backend/daemon/we_render/scene_renderer.cpp
+//       giving every scene a 4 GiB limit -> "FAIL: nothing was built after the larger screen was connected".
 void refusedRebuild(NameWatcher& names, const we_item::Library& library) {
     wallpaperx::testing::ScratchDir home("scene-refused");
     if (!home.ok()) {
         harnessFailure("no scratch directory for the refused rebuild phase");
         return;
     }
-    const std::vector<std::string> env = {home.env(), home.stateEnv()};
+    const std::vector<std::string> env = {home.env(), home.stateEnv(), "XDG_CACHE_HOME=" + (home.path() / "cache").string()};
     const std::string item = library.item(kLargeItem).string();
     const auto healthOf = [] {
         httplib::Client http = wallpaperx::testing::makeClient(wallpaperx::HttpServer::kDefaultPort);
@@ -1645,7 +1674,7 @@ void refusedRebuild(NameWatcher& names, const we_item::Library& library) {
     };
     {
         Rig rig(names, env);
-        if (!rig.up()) return;
+        if (!rig.up() || !preparedOnce(rig, item)) return;
         PackageOpens opens(library.item(kLargeItem));
         screen(rig, 0, "SCN-R0", 64, 32);
         screen(rig, 1, "SCN-R1", 64, 32);
@@ -1729,10 +1758,16 @@ void refusedRebuild(NameWatcher& names, const we_item::Library& library) {
 //       whose own copy is refused says ..."; findOrBuildSceneSessionLocked() building again for values that failed
 //       -> "FAIL: a screen's own copy that was refused is not tried again"; a 4 GiB limit for a scene shown before,
 //       but not for the copy -> "FAIL: both screens of a shared scene given back are refused ...".
+//       T52d, the background preparation over first, again: building again for values that failed.
 void refusedCopy(NameWatcher& names, const we_item::Library& library) {
-    Rig rig(names);
-    if (!rig.up()) return;
+    wallpaperx::testing::ScratchDir home("scene-copy-refused");
+    if (!home.ok()) {
+        harnessFailure("no scratch directory for the refused copy phase");
+        return;
+    }
+    Rig rig(names, {"XDG_CACHE_HOME=" + (home.path() / "cache").string()});
     const std::string item = library.item(kLargeItem).string();
+    if (!rig.up() || !preparedOnce(rig, item)) return;
     PackageOpens opens(library.item(kLargeItem));
     screen(rig, 0, "SCN-C0", 64, 32);
     screen(rig, 1, "SCN-C1", 64, 32);
@@ -1875,7 +1910,36 @@ void realItems(NameWatcher& names) {
                 std::fprintf(stderr, "  last_error: %s\n", rig.wallpaper(0).value("last_error", "").c_str());
                 break;
             }
-            if (run == 0) continue;  // the second start finds the shaders compiled
+            if (run == 0) {
+                // GOAL: the background preparation costs a still scene on screen one more picture, when its compressed
+                //       pictures come, and no more; started again, it is drawn from them at once.
+                // WHY-THIS-SHAPE: the first start is waited out until the preparation says it is done, so the second, which
+                //       finds shaders and copies made, has nothing to change: its "never again" stays exactly that.
+                // CONTROL: control_batch.sh, T52d, NVIDIA, restored green, phase realItems: backend/daemon/wallpaper_manager_scenes.cpp
+                //       drawSceneLocked() recording the frame's own time as the next change (r_ever) -> "FAIL: a real still scene is
+                //       drawn once more ..., and never again" and "... drawn once and never again"; backend/daemon/scene_preparer.cpp
+                //       not telling of the copies, with the first build not taking them (r_noswap) -> "FAIL: ... is got ready while
+                //       it is shown, and takes its compressed pictures" and "... started again is drawn from its compressed pictures".
+                const auto said = [&](const char* what) { return rig.daemon().output().find(what) != std::string::npos; };
+                const auto comes = [&](const char* what) {
+                    for (const auto deadline = Clock::now() + 60s; Clock::now() < deadline;) {
+                        if (said(what)) return true;
+                        rig.collectFor(0, 50ms);
+                    }
+                    return false;
+                };
+                const bool ready = comes("scene got ready in");
+                const bool copied = ready && !said(", 0 pictures compressed");
+                const bool swapped = copied && comes("scene given back: compressed pictures");
+                check(ready && swapped == copied, (std::string("the real ") + item.kind + " scene is got ready while it is shown, and takes its compressed pictures").c_str());
+                if (!item.moves) {
+                    rig.collectFor(0, 3s);
+                    const bool once = copied && rig.generation(0) == 2 && rig.built(0) == 2;
+                    check(once, "a real still scene is drawn once more for its compressed pictures, and never again");
+                    if (!once) std::fprintf(stderr, "  picture %llu, %zu builds\n", static_cast<unsigned long long>(rig.generation(0)), rig.built(0));
+                }
+                continue;
+            }
 
             const nlohmann::json entry = rig.wallpaper(0);
             const pid_t pid = rig.daemon().pid();
@@ -1908,6 +1972,8 @@ void realItems(NameWatcher& names) {
                 //       from the rebuild owed a scene with no session -> only "...keeps its one frame after
                 //       its textures were given back", the item built a third time after "still kept".
                 check(frames == 0, "a real still scene is drawn once and never again");
+                check(count(rig.daemon().output(), "pictures compressed where there is a copy") == 1 && rig.built(0) == 1,
+                      "a real still scene started again is drawn from its compressed pictures, built once");
                 // Thirty seconds after its one frame its textures go back; the picture stays.
                 std::this_thread::sleep_for(22s);
                 const Usage freed = usageOf(rig.daemon().pid());

@@ -2,6 +2,8 @@
 
 #include "texture_plan.h"
 
+#include "picture_copy.h"
+
 #include <algorithm>
 #include <array>
 #include <functional>
@@ -79,9 +81,25 @@ std::array<std::array<std::uint8_t, 4>, 4> colourPalette(const std::uint8_t* blo
 
 } // namespace
 
-TextureShape textureShape(const Texture& texture, bool blocksSampled, bool halved)
+TextureShape textureShape(const Texture& texture, bool blocksSampled, bool halved, bool copied)
 {
     TextureShape shape;
+    shape.copied = copied;
+    if (copied) {
+        // Halved only where a lower level is stored: halving one on the processor would mean encoding again.
+        shape.format = texture.format;
+        shape.halved = halved && std::ranges::all_of(texture.images, [](const TextureImage& i) { return i.levels.size() > 1; });
+        for (const TextureImage& image : texture.images) {
+            TextureShape::Image held;
+            held.firstLevel = shape.halved ? 1 : 0;
+            for (std::uint32_t i = held.firstLevel; i < image.levels.size(); ++i) {
+                held.levels.push_back({image.levels[i].width, image.levels[i].height});
+                shape.bytes += heldLevelBytes(shape, image.levels[i].width, image.levels[i].height);
+            }
+            shape.images.push_back(std::move(held));
+        }
+        return shape;
+    }
     shape.halved = halved;
     bool processorHalved = false;
     for (const TextureImage& image : texture.images) {
@@ -108,6 +126,11 @@ TextureShape textureShape(const Texture& texture, bool blocksSampled, bool halve
     return shape;
 }
 
+std::uint64_t heldLevelBytes(const TextureShape& shape, std::uint32_t width, std::uint32_t height)
+{
+    return shape.copied ? bc7LevelBytes(width, height) : textureLevelBytes(shape.format, width, height);
+}
+
 std::expected<std::vector<std::uint8_t>, std::string> heldLevel(const TextureFile& file, const TextureShape& shape,
                                                                 std::size_t image, std::size_t level)
 {
@@ -125,11 +148,13 @@ std::expected<std::vector<std::uint8_t>, std::string> heldLevel(const TextureFil
     return bytes;
 }
 
-BudgetPlan planBudget(std::span<const Texture* const> textures, bool blocksSampled, std::uint64_t budget)
+BudgetPlan planBudget(std::span<const Texture* const> textures, bool blocksSampled, std::uint64_t budget,
+                      const std::vector<bool>& copied)
 {
+    const auto isCopied = [&](std::size_t i) { return i < copied.size() && copied[i]; };
     BudgetPlan plan;
-    for (const Texture* texture : textures) {
-        plan.shapes.push_back(textureShape(*texture, blocksSampled, false));
+    for (std::size_t i = 0; i < textures.size(); ++i) {
+        plan.shapes.push_back(textureShape(*textures[i], blocksSampled, false, isCopied(i)));
         plan.bytesBefore += plan.shapes.back().bytes;
     }
     plan.bytes = plan.bytesBefore;
@@ -138,7 +163,7 @@ BudgetPlan planBudget(std::span<const Texture* const> textures, bool blocksSampl
     std::ranges::stable_sort(largestFirst, std::ranges::greater{}, [&](std::size_t i) { return plan.shapes[i].bytes; });
     for (const std::size_t i : largestFirst) {
         if (plan.bytes <= budget) break;
-        TextureShape half = textureShape(*textures[i], blocksSampled, true);
+        TextureShape half = textureShape(*textures[i], blocksSampled, true, isCopied(i));
         if (half.bytes >= plan.shapes[i].bytes) continue;
         plan.bytes -= plan.shapes[i].bytes - half.bytes;
         plan.shapes[i] = std::move(half);

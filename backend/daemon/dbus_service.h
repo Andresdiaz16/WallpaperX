@@ -133,6 +133,16 @@ private:
     // the change shows on.
     void setPostProcessing(const std::string& action);
     void setPreset(const std::string& preset);
+    // Whether scenes' pictures are drawn from their compressed copies, by PictureCompression name; as
+    // setPostProcessing().
+    void setPictureCompression(const std::string& action);
+
+    // The folders of Wallpaper Engine scene items of the library, to be got ready in the background, and whether
+    // they are all of it (WallpaperManager::prepareScenes()). Not saved: the app sends them after each scan of its
+    // library.
+    static constexpr std::size_t kMaxPreparedScenes = 65536;
+    static constexpr std::size_t kMaxPreparedFolderBytes = 4096;
+    void prepareScenes(const std::vector<std::string>& folders, bool whole);
 
     // What the every-screen setters above share: `set` makes the change, filling the screens to post, and says
     // whether there was one. `method` and `argument` name the call and `value` in the log.

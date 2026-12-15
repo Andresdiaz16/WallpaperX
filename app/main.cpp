@@ -19,6 +19,7 @@
 #include <QPointer>
 #include <QQmlApplicationEngine>
 #include <QSocketNotifier>
+#include <QTimer>
 #include <QUrl>
 #include <QWindow>
 
@@ -29,6 +30,7 @@
 #include <cstdio>
 #include <cstring>
 #include <optional>
+#include <utility>
 #include <variant>
 
 #include <sys/socket.h>
@@ -192,6 +194,41 @@ int main(int argc, char* argv[])
     wallpaperx::PlasmaController plasma(QDBusConnection::sessionBus());
     wallpaperx::ApplyController applier(kscreen, library, daemon, plasma, wallpaperx::defaultRememberedSettingsFile());
     wallpaperx::RefreshRateReporter refreshRates(kscreen, daemon);
+    // The daemon gets the library's scenes ready in the background: told after every scan, and when it starts.
+    // Each telling has it go over every scene again, so the signals of one turn of the event loop -- a scan
+    // emits two -- are told once, and a change of state alone tells only a list that differs from the last.
+    struct ScenesTold {
+        QStringList folders;
+        bool whole = false;
+        bool operator==(const ScenesTold&) const = default;
+    };
+    std::optional<ScenesTold> scenesTold;
+    bool scenesQueued = false;
+    const auto tellScenes = [&library, &daemon, &scenesTold, &scenesQueued] {
+        scenesQueued = false;
+        if (library.state() != LibraryManager::State::Ready) return;
+        ScenesTold now{{}, library.problems().isEmpty()};
+        for (const wallpaperx::Wallpaper& wallpaper : library.wallpapers()) {
+            if (wallpaper.type == u"scene" && wallpaper.usable()) now.folders.append(wallpaper.filePath);
+        }
+        if (now == scenesTold) return;
+        scenesTold = now;
+        daemon.prepareScenes(&daemon, now.folders, now.whole, [&scenesTold, sent = now](std::expected<void, QString> done) {
+            if (done) return;
+            qWarning("wallpaperx: the daemon was not given the library's scenes: %s", qUtf8Printable(done.error()));
+            // So the next signal tells it again, unless another list was sent since.
+            if (scenesTold == sent) scenesTold.reset();
+        });
+    };
+    // `anew`: told even when the list is the same, as its scenes or the daemon may not be.
+    const auto queueScenes = [&daemon, &scenesTold, &scenesQueued, tellScenes](bool anew) {
+        if (anew) scenesTold.reset();
+        if (std::exchange(scenesQueued, true)) return;
+        QTimer::singleShot(0, &daemon, tellScenes);
+    };
+    QObject::connect(&library, &LibraryManager::wallpapersChanged, &daemon, [queueScenes] { queueScenes(true); });
+    QObject::connect(&library, &LibraryManager::stateChanged, &daemon, [queueScenes] { queueScenes(false); });
+    QObject::connect(&daemon, &wallpaperx::DaemonClient::serviceStarted, &library, [queueScenes] { queueScenes(true); });
     wallpaperx::PlasmaUpdate plasmaUpdate(QDBusConnection::sessionBus(), daemon);
 
     const wallpaperx::SetupPaths setupPaths = wallpaperx::SetupPaths::forThisApp();

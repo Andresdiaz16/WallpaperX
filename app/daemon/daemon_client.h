@@ -62,9 +62,9 @@ struct DaemonStatus {
     QSet<int> occupied;
     // Ids holding a wallpaper, with what GetStatus says it is: its type, the file it opens (empty when
     // that is not valid UTF-8), and the properties it was last given. Why its last render failed. For a
-    // scene the daemon has built: its sentence saying what of it is not drawn yet, and why this screen's
-    // own settings are not the ones drawn. Each text in the daemon's words, as readableFromDaemon()
-    // gives them; empty when there is nothing to say.
+    // scene the daemon has built: its sentence saying what of it is not drawn yet, why this screen's
+    // own settings are not the ones drawn, and why its pictures are not compressed. Each text in the
+    // daemon's words, as readableFromDaemon() gives them; empty when there is nothing to say.
     struct Shown {
         QString type;
         QString path;
@@ -72,6 +72,7 @@ struct DaemonStatus {
         QString lastError;
         QString partlySupported;
         QString settingsNotApplied;
+        QString picturesNotCompressed;
         bool operator==(const Shown&) const = default;
     };
     QHash<int, Shown> wallpapers;
@@ -102,6 +103,8 @@ struct DaemonStatus {
     // How Wallpaper Engine scenes are drawn on every screen, by PostProcessing and by TextureResolution name.
     std::optional<QString> postProcessing;
     std::optional<QString> textureResolution;
+    // Whether scenes' pictures are drawn from compressed copies, by PictureCompression name.
+    std::optional<QString> pictureCompression;
     QString persistenceStatus;
     // readableFromDaemon().
     QString persistenceDetail;
@@ -180,6 +183,9 @@ class DaemonClient : public QObject {
     Q_PROPERTY(QString textureResolution READ textureResolution NOTIFY statusChanged)
     Q_PROPERTY(bool knowsTextureResolution READ knowsTextureResolution NOTIFY statusChanged)
     Q_PROPERTY(QStringList textureResolutionChoices READ textureResolutionChoices CONSTANT)
+    // Whether their pictures are drawn compressed, "on" or "off" ("" for a choice this app does not know).
+    Q_PROPERTY(QString pictureCompression READ pictureCompression NOTIFY statusChanged)
+    Q_PROPERTY(bool knowsPictureCompression READ knowsPictureCompression NOTIFY statusChanged)
     // The name of the Preset that frameRate and postProcessing amount to, or "" for none; and every name,
     // lightest first. A daemon that knows post-processing knows presets.
     Q_PROPERTY(QString preset READ preset NOTIFY statusChanged)
@@ -224,6 +230,8 @@ public:
     QString textureResolution() const { return m_status.textureResolution.value_or(QString()); }
     bool knowsTextureResolution() const { return m_status.textureResolution.has_value(); }
     QStringList textureResolutionChoices() const;
+    QString pictureCompression() const { return m_status.pictureCompression.value_or(QString()); }
+    bool knowsPictureCompression() const { return m_status.pictureCompression.has_value(); }
     QString preset() const;
     QStringList presets() const;
     QString persistenceProblem() const;
@@ -258,6 +266,11 @@ public:
     // `action` is a PostProcessing name, and a TextureResolution one.
     void setPostProcessing(QObject* context, const QString& action, Done done);
     void setTextureResolution(QObject* context, const QString& action, Done done);
+    // `action` is a PictureCompression name.
+    void setPictureCompression(QObject* context, const QString& action, Done done);
+    // The folders of Wallpaper Engine scenes of the library, for the daemon to get ready in the background; `whole`
+    // when they are every one, so that it may remove what it kept for others. A daemon too old to take them refuses.
+    void prepareScenes(QObject* context, const QStringList& folders, bool whole, Done done);
     void setPreset(QObject* context, const Preset& preset, Done done);
     // `rate` 0 has the monitor follow the frame rate on every screen.
     void setScreenFrameRate(QObject* context, int monitorId, int rate, Done done);

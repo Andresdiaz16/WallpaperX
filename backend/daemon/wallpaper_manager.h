@@ -46,6 +46,9 @@
 
 namespace wallpaperx {
 
+class ScenePreparer;
+struct SceneItemFiles;
+
 class AudioOutput;
 class BatteryWatch;
 class OtherSound;
@@ -155,6 +158,10 @@ struct SceneStatus {
     // session other screens are in because it could not be given one holding its own; empty
     // when its values are the ones drawn. Not a failure: the screen has its frame and no error.
     std::string settingsNotApplied;
+    // Why the screen's scene is drawn from the item's own pictures while compressed copies of them are
+    // wanted, escaped as lastError is; empty when it is not. Its session's (SceneSession::copiesFailed),
+    // told to every screen in it. Not a failure either.
+    std::string picturesNotCompressed;
 
     bool moving() const { return keyframed != 0 || spriteSheets != 0 || timeShaders != 0; }
     bool operator==(const SceneStatus&) const = default;
@@ -219,7 +226,7 @@ struct MonitorStatus {
 };
 
 // The object GetStatus and /config carry as a wallpaper's "scene": "partly_supported", "moving", the
-// three counts, and "settings_not_applied" only while there is something to say.
+// three counts, and "settings_not_applied" and "pictures_not_compressed" only while there is something to say.
 nlohmann::json toJson(const SceneStatus& scene);
 
 // A monitor's pause setting and what it comes to now. Apart from MonitorStatus because a screen can
@@ -240,6 +247,7 @@ struct PauseStatus {
 struct SceneQualityStatus {
     std::optional<PostProcessing> postProcessing = kDefaultPostProcessing;
     std::optional<TextureResolution> textureResolution = kDefaultTextureResolution;
+    std::optional<PictureCompression> pictureCompression = kDefaultPictureCompression;
 };
 
 // What the wallpapers do while another application is fullscreen, and where that stands.
@@ -699,6 +707,11 @@ public:
         // we::defaultShaderCacheFolder().
         std::filesystem::path shaderCacheDir;
 
+        // Where scenes got ready ahead of being applied keep their compressed pictures, and what says which are
+        // ready (ScenePreparer); empty gets none ready and compresses none. Empty is the default for configFile's
+        // reason: production opts in via we::defaultPictureCacheFolder().
+        std::filesystem::path pictureCacheDir;
+
         // Where wallpaper choices are persisted; empty disables persistence. Empty is the
         // default and production opts in via defaultConfigPath(), so a test that says nothing
         // about config cannot read or overwrite the developer's own.
@@ -910,6 +923,20 @@ public:
     // or not at all. A monitor's own frame rate stays. Otherwise as setPostProcessing(); the caller wakes the
     // render worker.
     bool setPreset(const std::string& name, std::vector<int>& redraw);
+
+    // Whether scenes' pictures are drawn from their compressed copies, by PictureCompression name. Throws
+    // InvalidRequest for an unknown one. Persisted, saved and waited on as setSound() is. A scene on screen takes
+    // the change at the clock's next round, built again beside what it shows; the caller wakes the render worker.
+    // Returns whether the setting changed.
+    bool setPictureCompression(const std::string& action);
+    // The folders of Wallpaper Engine scene items of the library, to be got ready in the background: shaders
+    // compiled and pictures compressed (ScenePreparer). Replaces the list given before. `whole`: they are every
+    // one, so what is kept for any other may be removed; a list read while part of the library could not be is
+    // not. Nothing without Config::pictureCacheDir. Any thread.
+    void prepareScenes(std::vector<std::string> folders, bool whole);
+    // Has the preparer begin (ScenePreparer::start()). Call once, after the bus name is held: it counts the last
+    // run's death in records a running daemon owns. Without a thread for it, nothing is got ready.
+    void startPreparing();
 
     // Records how many times a second the screen named `outputName` refreshes, 0 for not known. Not
     // persisted: a rate left from another session would cap a screen that has since changed below what
@@ -1695,6 +1722,11 @@ private:
     Yield yieldToFullscreenLocked(int monitorId, Fullscreen which) const;
     Yield yieldToAudioLocked() const;
     Yield yieldToBatteryLocked() const;
+    // Whether scenes are not got ready, nor take their copies: while every wallpaper is stopped for a fullscreen
+    // application, or paused on battery. Caller must hold m_stateMutex.
+    bool preparationHeldLocked() const;
+    // Likewise for m_pictureCompression.
+    PictureCompression pictureCompressionLocked() const;
     // The strongest of those that hold for every screen alike. Caller must hold m_stateMutex.
     Yield yieldEverywhereLocked() const;
     // Saves a setting about other applications, `setting` being its member, and waits for the save. Returns
@@ -2309,6 +2341,23 @@ private:
     struct SceneState;
     std::unique_ptr<SceneState> m_scenes;
 
+    // Gets scenes ready in the background, from startPreparing() on; null without Config::pictureCacheDir. Its
+    // thread wakes the clock, so it is ended first.
+    std::unique_ptr<ScenePreparer> m_preparer;
+    // Moves whenever what a scene would take as its copies may have: a set finished or removed, the setting
+    // changed, or a session's switch to them put off while preparation was held. Any thread.
+    std::atomic<uint64_t> m_copiesMoved{0};
+    // m_copiesMoved and m_givenBack as they were when the sessions were last compared with what they would
+    // take. Guarded by m_gpuMutex.
+    struct CopiesSeen {
+        uint64_t moved = 0;
+        uint64_t givenBack = 0;
+    };
+    CopiesSeen m_copiesSeen;
+    // Every monitor's id and wallpaperSeq as they were when the preparer was last told what is on screen.
+    // Guarded by m_gpuMutex.
+    std::optional<std::vector<std::pair<int, uint64_t>>> m_preparerTold;
+
     // Counts what the daemon gave back that a build may have failed for want of: a scene session
     // freed, closed or losing a screen (but see leaveSceneSessionLocked()), a video session closed,
     // a kept still dropped. Only compared for having moved. Guarded by m_gpuMutex.
@@ -2343,6 +2392,26 @@ private:
     };
     SceneSession& findOrBuildSceneSessionLocked(int monitorId, const std::string& path, uint64_t wallpaperSeq,
                                                 const SceneTarget& drawnOn, SceneOwnBuild& own, PassBreaks& breaks);
+    // The copies folder a scene of this item is to be built with now: none while the setting is off, the device
+    // samples no block format, or they are not finished. Nothing while that is being settled
+    // (ScenePreparer::copiesOf()): m_copiesMoved moves after. Caller must hold m_gpuMutex and not m_stateMutex.
+    std::optional<std::filesystem::path> wantedCopiesLocked(const SceneItemFiles& item);
+    // Whether `session` is to be built again to take `wanted`: they are not its copies, and no build with them
+    // failed that is not to be tried again yet. Forgets a failure with other copies, and tells its screens so.
+    // Caller must hold m_gpuMutex and not m_stateMutex.
+    bool owesCopiesLocked(SceneSession& session, const std::filesystem::path& wanted);
+    // Gives every screen `session` has drawn its SceneStatus::picturesNotCompressed as `session.copiesFailed` has it.
+    // Caller must hold m_gpuMutex and m_stateMutex.
+    void tellCopiesFailedLocked(const SceneSession& session) noexcept;
+    // Tells the preparer whether it is held and what is on screen, and has every session whose copies are not
+    // those wanted owed a pass to take them (findOrBuildSceneSessionLocked()). Caller must hold m_gpuMutex and not
+    // m_stateMutex.
+    void followPreparationLocked(ClockRound& round);
+    // Builds the scene of `in`, which `monitorId` is in, again with the copies wanted, beside it, and puts that in
+    // its place for every screen of it, each going on from where it was. Where that fails but for the device, the
+    // session stays as it is (SceneSession::copiesFailed). Returns the session `monitorId` is now in.
+    SceneSessionRef retakeCopiesLocked(SceneSessionRef in, int monitorId, uint64_t wallpaperSeq, const SceneTarget& drawnOn,
+                                       PassBreaks& breaks);
     // The same, for a pass to draw with. Where that throws for a screen still in a session other
     // screens are in, and the device has not failed, this logs why (once per reason) and answers
     // that session: the screen goes on being drawn with the others' setting values, in step with
@@ -2402,6 +2471,7 @@ private:
         Stopped,         // "stopped": OtherAppAction::Stop in force
         Failed,          // "failed": its draw, its device, or the last screen in it failing
         Textures,        // "texture resolution": for one with the textures of another
+        Copies,          // "compressed pictures": for one with its pictures compressed, or no longer
     };
     // The one line saying a session's renderer is given back: the screens whose scene it was, why,
     // how long after its last draw, and the item. Every path that frees a session writes it, once.
@@ -2621,6 +2691,7 @@ private:
     // never chosen (scene_quality_setting.h). Guarded by m_stateMutex.
     std::string m_postProcessing;
     std::string m_textureResolution;
+    std::string m_pictureCompression;
 
     // Connector name -> how many times a second that screen refreshes, as last reported; absent is not
     // known. By name, and pruned, as m_outputSizes is. Guarded by m_stateMutex.

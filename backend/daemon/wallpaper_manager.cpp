@@ -13,6 +13,7 @@
 #include "renderers/static_renderer.h"
 #include "resume_record.h"
 #include "scan_record.h"
+#include "scene_preparer.h"
 #include "scene_sessions.h"
 #include "video/video_pipeline.h"
 #include "vulkan/device.h"
@@ -302,6 +303,13 @@ WallpaperManager::WallpaperManager(Config config)
       m_processorCheck([this](int monitorId, uint64_t wallpaperSeq, ProcessorCheck::Found found) {
           recordScan(monitorId, wallpaperSeq, std::move(found));
       }) {
+    if (!m_config.pictureCacheDir.empty()) {
+        m_preparer = std::make_unique<ScenePreparer>(ScenePreparer::Config{
+            m_config.pictureCacheDir, m_config.shaderCompiler, m_config.shaderCacheDir, [this] {
+                ++m_copiesMoved;
+                wakeClock();
+            }});
+    }
     if (!m_store.enabled()) {
         // Ok, not Fail: this feeds a worst-wins aggregate, so Fail would make every daemon
         // that never opted in report itself broken.
@@ -328,6 +336,8 @@ WallpaperManager::WallpaperManager(Config config)
     if (onBatteryLocked() != BatteryAction::KeepRunning) m_onBattery = Condition::Held;
     m_postProcessing = loaded.postProcessingJson;
     m_textureResolution = loaded.textureResolutionJson;
+    m_pictureCompression = loaded.pictureCompressionJson;
+    if (m_preparer) m_preparer->setCompress(pictureCompressionLocked() == PictureCompression::On);
     m_loadPreservable = loaded.preservable;
     m_loadMalformed = loaded.malformedEntries;
     m_loadError = loaded.error;
@@ -582,7 +592,8 @@ PersistedConfig WallpaperManager::configToWriteLocked() const {
                            m_otherAppAudio,
                            m_onBatterySetting,
                            m_postProcessing,
-                           m_textureResolution};
+                           m_textureResolution,
+                           m_pictureCompression};
 }
 
 std::string WallpaperManager::keptDetail(const std::string& base) const {
@@ -595,6 +606,8 @@ std::string WallpaperManager::keptDetail(const std::string& base) const {
 WallpaperManager::~WallpaperManager() {
     // First, before the sessions are torn down: a death in that teardown is counted for nobody.
     m_playing.end();
+    // Its thread works on no wallpaper shown, and wakes the clock.
+    m_preparer.reset();
 
     // The Device was created on the render thread but destroyed on the owner's, which is
     // GPU work on the wrong thread. Legitimate only because the worker is joined first
@@ -2000,6 +2013,36 @@ bool WallpaperManager::setTextureResolution(const std::string& action, std::vect
     return committed == SettingCommit::Changed;
 }
 
+bool WallpaperManager::setPictureCompression(const std::string& action) {
+    const PictureCompression chosen = requireAction<PictureCompression>(action);
+    SettingCommit commit = SettingCommit::Skipped;
+    {
+        std::lock_guard<std::mutex> stateLock(m_stateMutex);
+        commit = commitSettingLocked(m_pictureCompression, toJsonText(chosen));
+    }
+    if (commit == SettingCommit::Skipped) return false;
+    if (m_preparer) m_preparer->setCompress(chosen == PictureCompression::On);
+    ++m_copiesMoved;
+    awaitPersisted();
+    return commit == SettingCommit::Changed;
+}
+
+void WallpaperManager::prepareScenes(std::vector<std::string> folders, bool whole) {
+    if (m_preparer) m_preparer->setLibrary(std::move(folders), whole);
+}
+
+void WallpaperManager::startPreparing() {
+    if (!m_preparer) return;
+    // std::bad_alloc comes here as well as the std::system_error of a thread that cannot start.
+    try {
+        m_preparer->start();
+    } catch (const std::exception& e) {
+        std::fprintf(stderr,
+                     "wallpaperx-daemon: scenes are not got ready in the background, nor their pictures compressed: %s\n",
+                     sanitizeForLog(e.what(), 1024).c_str());
+    }
+}
+
 bool WallpaperManager::setPreset(const std::string& name, std::vector<int>& redraw) {
     const Preset* preset = presetNamed(name);
     if (preset == nullptr) {
@@ -2956,6 +2999,14 @@ PostProcessing WallpaperManager::postProcessingLocked() const {
     return actionFromJson<PostProcessing>(m_postProcessing).value_or(kDefaultPostProcessing);
 }
 
+PictureCompression WallpaperManager::pictureCompressionLocked() const {
+    return actionFromJson<PictureCompression>(m_pictureCompression).value_or(kDefaultPictureCompression);
+}
+
+bool WallpaperManager::preparationHeldLocked() const {
+    return m_stop.inForce() || yieldToBatteryLocked() >= Yield::Pause;
+}
+
 TextureResolution WallpaperManager::textureResolutionLocked() const {
     return actionFromJson<TextureResolution>(m_textureResolution).value_or(kDefaultTextureResolution);
 }
@@ -3850,16 +3901,18 @@ void WallpaperManager::recordFailureLocked(MonitorState& state, const std::strin
     // describeRejection() puts the diagnosis before the path -- truncation keeps the head.
     std::string why = sanitizeForLog(error, 1024, LogFraming::Bare);
     // The note is reported only for the wallpaper it was built for.
-    if (why != state.lastError ||
-        (state.sceneBuilt.forSeq == state.wallpaperSeq && !state.sceneBuilt.status.settingsNotApplied.empty())) {
+    SceneStatus& scene = state.sceneBuilt.status;
+    if (why != state.lastError || (state.sceneBuilt.forSeq == state.wallpaperSeq &&
+                                   (!scene.settingsNotApplied.empty() || !scene.picturesNotCompressed.empty()))) {
         m_pictureReportOwed = true;
     }
     state.lastError = std::move(why);
     state.lastErrorFault = fault;
     state.failedStillFile = stillFile;
     state.cleanPlay.lastShown.reset();
-    // It spoke of the picture this takes.
-    state.sceneBuilt.status.settingsNotApplied.clear();
+    // They spoke of the picture this takes.
+    scene.settingsNotApplied.clear();
+    scene.picturesNotCompressed.clear();
     // Before the target is freed, which happens after this lock is dropped: a reader in between
     // would otherwise see a frame beside the error that says there is none.
     state.hasFrame = false;
@@ -3897,6 +3950,7 @@ ClockRound WallpaperManager::advanceVideo(SteadyTime now) {
     settleStopLocked(round);
     settleOtherAudioLocked(round);
     settleBatteryLocked(round);
+    followPreparationLocked(round);
     const size_t sessionsBefore = m_videoSessions.size();
     mergeSharedSessionsLocked();
     const SteadyTime catchUpUntil = std::chrono::steady_clock::now() + kCatchUpSlice;
@@ -5009,6 +5063,7 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
                         sceneBuilt = MonitorState::SceneBuilt{wallpaperSeq, scene->status, scene->renderer->glowKind(),
                                                               scene->renderer->texturesUnder()};
                         sceneBuilt.status.settingsNotApplied = std::move(sceneNotApplied);
+                        sceneBuilt.status.picturesNotCompressed = scene->copiesNote();
                     }
                 }
             }
@@ -5516,6 +5571,9 @@ WallpaperManager::Snapshot WallpaperManager::snapshot() const {
     if (!m_postProcessing.empty()) out.sceneQuality.postProcessing = actionFromJson<PostProcessing>(m_postProcessing);
     if (!m_textureResolution.empty()) {
         out.sceneQuality.textureResolution = actionFromJson<TextureResolution>(m_textureResolution);
+    }
+    if (!m_pictureCompression.empty()) {
+        out.sceneQuality.pictureCompression = actionFromJson<PictureCompression>(m_pictureCompression);
     }
 
     out.sound = soundFromJson(m_sound);

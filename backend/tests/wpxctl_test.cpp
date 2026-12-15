@@ -1157,6 +1157,41 @@ void onBattery(Session& session) {
     check(action() == "pause", "a refused battery choice sends nothing");
 }
 
+std::string compressLine(const Run& run) { return lineAfter(run, "Wallpaper Engine scenes' pictures compressed: "); }
+
+void compression(Session& session) {
+    if (session.client() == nullptr) return notVerified("wpxctl's picture compression", "the daemon did not start");
+    const auto action = [&] {
+        const json status = session.status();
+        const auto found = status.find("picture_compression");
+        return found != status.end() && found->is_object() ? found->value("action", "") : std::string("(none)");
+    };
+    // GOAL: P4.452 -- `compress on` and `compress off` have the daemon hold that choice, which GetStatus tells, and `status` then
+    //       shows it; any other word is refused (exit 2) with the two, and nothing is sent.
+    // WHY-THIS-SHAPE: as the battery phase; on, the default, last, so it is seen set and not only left.
+    // CONTROL: control_batch.sh 2026-12-15 (T52c), each alone, restored green, --phase compression; in backend/wpxctl/main.cpp:
+    //       runCompress() calling SetOtherAppAudio (c_other) -> "wpxctl compress off has the daemon hold it ..."; runStatus() showing on
+    //       for any (c_shown) -> "wpxctl status shows off ..."; in runChoice(), the refusal without the words (c_words) -> "compress
+    //       "Off" is refused with the two words", and off sent before refusing (c_sends) -> "a refused picture compression sends
+    //       nothing". backend/daemon/dbus_service.cpp getStatus() telling the post-processing (c_status) -> "wpxctl compress on has
+    //       the daemon hold it ..." red.
+    // COVERAGE-ASSERT: two choices graded, as many as the shared table has.
+    const std::vector<std::string> choices = {"off", "on"};
+    for (const std::string& given : choices) {
+        expectExit({"compress", given}, 0);
+        const std::string held = action();
+        check(held == given, std::format("wpxctl compress {} has the daemon hold it (it holds {})", given, held).c_str());
+        const std::string line = compressLine(expectExit({"status"}, 0));
+        check(line == given, std::format("wpxctl status shows {} for picture compression (\"{}\")", given, line).c_str());
+    }
+    check(choices.size() == std::size(wallpaperx::kPictureCompressions), "every picture compression of the shared table is graded");
+    for (const char* wrong : {"Off", "yes", ""}) {
+        expectText(expectExit({"compress", wrong}, 2), false, "off or on", std::format("compress \"{}\" is refused with the two words", wrong));
+    }
+    expectExit({"compress"}, 2);
+    check(action() == "on", "a refused picture compression sends nothing");
+}
+
 std::string scenesLine(const Run& run) { return lineAfter(run, "Wallpaper Engine scenes: "); }
 
 void sceneQuality(Session& session) {
@@ -1616,6 +1651,49 @@ void sceneQualityWords(NameWatcher& names) {
     }
 }
 
+// GOAL: P4.451, P4.452 -- `status` gives the daemon's reason why a scene's pictures are not compressed under the screen that has one,
+//       and no such line for one that has none; it says "not known" of a compression this wpxctl does not know, and nothing of it
+//       for a daemon older than the setting.
+// WHY-THIS-SHAPE: a stand-in daemon with two screens on scenes, the first with the note: the line is looked for after its own
+//       screen's heading and counted over the whole output.
+// CONTROL: control_batch.sh 2026-12-15 (T52c), each alone, restored green, --phase compressionWords, backend/wpxctl/main.cpp runStatus():
+//       the note not printed (w_note), an unknown compression shown as on (w_unknown), the line printed whatever the daemon has
+//       (w_older) -> each the FAIL line of its own row.
+void compressionWords(NameWatcher& names) {
+    const std::string note = "its pictures are drawn as the item holds them: no memory";
+    const std::string screens = R"(, "outputs": {"DP-3": 0, "DP-4": 1}, "outputs_literal": {"DP-3": 0, "DP-4": 1}, "wallpapers": {
+        "0": {"type": "scene", "path_literal": "/s", "has_frame": true, "scene": {"moving": true, "pictures_not_compressed": ")" + note + R"("}},
+        "1": {"type": "scene", "path_literal": "/s", "has_frame": true, "scene": {"moving": true}}})";
+    struct Row {
+        const char* what;
+        std::string settings;
+        const char* says;
+        std::size_t notes;
+    };
+    const Row rows[] = {
+        {"a screen with the note and one without", screens + R"(, "picture_compression": {"action": "on"})", "on", 1},
+        {"a new compression", R"(, "picture_compression": {"action": "half"})", "not known to this wpxctl", 0},
+        {"a daemon older than the setting", "", "", 0},
+    };
+    for (const Row& row : rows) {
+        std::unique_ptr<DaemonStandIn> standIn;
+        try {
+            standIn = std::make_unique<DaemonStandIn>(std::nullopt, std::vector<uint64_t>{}, row.settings);
+        } catch (const std::exception& e) {
+            return harnessFailure(std::string("the stand-in daemon could not take the daemon's name: ") + e.what());
+        }
+        const Run run = expectExit({"status"}, 0);
+        standIn.reset();
+        if (!names.waitFor(false)) return harnessFailure("the stand-in daemon's name is still owned after it was stopped");
+        check(compressLine(run) == row.says, std::format("wpxctl status on picture compression, {}: \"{}\"", row.what, compressLine(run)).c_str());
+        std::size_t lines = 0;
+        for (std::size_t at = run.out.find("scene pictures: "); at != std::string::npos; at = run.out.find("scene pictures: ", at + 1)) ++lines;
+        const std::size_t at = run.out.find("  scene pictures: " + note + "\n"), second = run.out.find("DP-4");
+        check(lines == row.notes && (row.notes == 0 || at < second),
+              std::format("wpxctl status on pictures not compressed, {}: {} lines, in:\n{}", row.what, lines, run.out).c_str());
+    }
+}
+
 // GOAL: P4.434 -- a texture change the daemon has not answered within two minutes ends wpxctl with exit 3 and the sentence
 //       that it is still at it or does not answer, and where to look.
 // WHY-THIS-SHAPE: nobody waits two minutes: bus_wait_shim.cpp cuts a limit of exactly that to 300 ms inside wpxctl and leaves
@@ -1692,6 +1770,7 @@ int main() {
         if (phaseSelected("otherAudio")) guardedPhase("otherAudio", [&] { otherAudio(session); });
         if (phaseSelected("onBattery")) guardedPhase("onBattery", [&] { onBattery(session); });
         if (phaseSelected("sceneQuality")) guardedPhase("sceneQuality", [&] { sceneQuality(session); });
+        if (phaseSelected("compression")) guardedPhase("compression", [&] { compression(session); });
         if (phaseSelected("refused")) guardedPhase("refused", [&] { refused(session, root.path()); });
         if (phaseSelected("activate")) guardedPhase("activate", [&] { activate(session); });
         session.stop();
@@ -1699,6 +1778,7 @@ int main() {
         if (phaseSelected("waitStandIn")) guardedPhase("waitStandIn", [&] { waitStandIn(names, root.path()); });
         if (phaseSelected("statusWords")) guardedPhase("statusWords", [&] { statusWords(names); });
         if (phaseSelected("sceneQualityWords")) guardedPhase("sceneQualityWords", [&] { sceneQualityWords(names); });
+        if (phaseSelected("compressionWords")) guardedPhase("compressionWords", [&] { compressionWords(names); });
         if (phaseSelected("texturesLate")) guardedPhase("texturesLate", [&] { texturesLate(names); });
     } catch (const std::exception& e) {
         check(false, (std::string("unexpected exception: ") + e.what()).c_str());

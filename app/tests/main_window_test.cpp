@@ -1391,6 +1391,123 @@ void batteryAfterAudio(Window& w, QQuickItem* root) {
                           "%3 selectors between)").arg(to).arg(from).arg(between));
 }
 
+// P4.451, P4.452: the "Compress pictures" switch, and the note at the wallpaper of a screen. `scene` is listed and usable.
+void pictureCompression(Window& w, QQuickItem* root, LibraryManager& library, Services& s, const QString& scene) {
+    using Progress = ApplyController::Progress;
+    FakeDaemon& fake = s.daemonFake;
+    const QString method = QStringLiteral("SetPictureCompression");
+    everyScreenSettings(w.window, true);
+    QQuickItem* const box = buttonNamed(root, QStringLiteral("Compress pictures"));
+    if (box == nullptr || scrolledBy(box) == nullptr || !bringIntoView(scrolledBy(box), box)) {
+        expect(false, QStringLiteral("P4.452: the settings for every screen show no \"Compress pictures\" switch"));
+        return;
+    }
+    const auto read = [&] {
+        bool done = false;
+        const auto c = QObject::connect(&s.daemon, &DaemonClient::statusRead, [&] { done = true; });
+        s.daemon.refresh();
+        const bool ok = waitFor([&] { return done; }, kWaitMs) && settle(w.window);
+        QObject::disconnect(c);
+        return ok;
+    };
+    // The switch as it is seen: its value, and whether it can be used.
+    const auto shows = [&](const QJsonValue& value, bool reported) {
+        fake.pictureCompression = value;
+        fake.reportsPictureCompression = reported;
+        return read() ? QStringLiteral("%1%2").arg(box->property("checked").toBool() ? u"on" : u"off", box->isEnabled() ? u"" : u" greyed")
+                      : QStringLiteral("(not read)");
+    };
+    const auto ended = [&](Progress want) {
+        return waitFor([&] { return s.applier.pictureCompressionState() == want; }, kWaitMs) && settle(w.window);
+    };
+
+    // GOAL: P4.452 -- the switch shows what the daemon has, whoever set it, and cannot be used with a daemon that has no such setting.
+    // CONTROL: control_batch.sh 2026-12-15 (T52c), reverted: the switch not asking whether the setting is known
+    //       (app/qml/EveryScreenSettings.qml, q_known) -> "P4.452: with off, on, no such setting and on in force ..." red.
+    const QStringList seen{shows(QStringLiteral("off"), true), shows(QStringLiteral("on"), true), shows({}, false), shows(QStringLiteral("on"), true)};
+    expect(seen == QStringList{QStringLiteral("off"), QStringLiteral("on"), QStringLiteral("off greyed"), QStringLiteral("on")},
+           QStringLiteral("P4.452: with off, on, no such setting and on in force the switch shows [%1]").arg(seen.join(u',')));
+
+    // GOAL: P4.452 -- a click sends the other value once; until the daemon answers the switch shows it and cannot be used, and after
+    //       it shows what the daemon has.
+    // WHY-THIS-SHAPE: the setter is held, so "until" is a state and not a race; from each value, so a fixed one is seen.
+    // CONTROL: control_batch.sh 2026-12-15 (T52c), each alone, reverted: "on" always sent (app/daemon/daemon_client.cpp, q_fixed), the
+    //       switch not showing the pending value (app/qml/EveryScreenSettings.qml, q_pending) -> "P4.452: a click with on in force ...".
+    for (const bool on : {true, false}) {
+        static_cast<void>(shows(on ? QStringLiteral("on") : QStringLiteral("off"), true));
+        const qsizetype mark = fake.calls.size();
+        fake.hold = {method};
+        clickOn(w.window, box);
+        const bool held = waitFor([&] { return fake.held.size() == 1; }, kWaitMs) && settle(w.window);
+        const bool during = box->property("checked").toBool() == !on && !box->isEnabled();
+        fake.hold.clear();
+        fake.release();
+        const bool done = ended(Progress::Done) && box->isEnabled() && box->property("checked").toBool() == !on;
+        QStringList sent;
+        for (const FakeCall& c : fake.calls.mid(mark)) {
+            if (c.member == method) sent.append(c.args.value(0).toString());
+        }
+        expect(held && during && done && sent == QStringList{on ? QStringLiteral("off") : QStringLiteral("on")},
+               QStringLiteral("P4.452: a click with %1 in force sent [%2] (held %3), shown and greyed meanwhile %4, kept after %5")
+                   .arg(on ? u"on" : u"off", sent.join(u',')).arg(held).arg(during).arg(done));
+    }
+
+    // GOAL: P4.452 -- a change refused says why at the switch, which shows the daemon's value again; one refused after the settings were
+    //       closed says so in the main window.
+    // CONTROL: control_batch.sh 2026-12-15 (T52c), each alone, reverted: the row given no message (app/qml/EveryScreenSettings.qml,
+    //       q_untold) -> "P4.452: a refused change ..."; the main window's label without this one (app/qml/Main.qml, q_late) ->
+    //       "P4.452: a change refused (1) with the settings closed says "" ...".
+    const auto told = [&] {
+        const QQuickItem* label = labelStarting(root, QStringLiteral("Picture compression was not changed."));
+        return label != nullptr ? label->property("text").toString() : QString();
+    };
+    static_cast<void>(shows(QStringLiteral("on"), true));
+    const auto refusal = QPair{QStringLiteral("io.wallpaperx.Daemon.Error.RenderFailed"), QStringLiteral("disk full")};
+    fake.refuse.insert(method, refusal);
+    clickOn(w.window, box);
+    const bool failed = ended(Progress::Failed);
+    expect(failed && told().endsWith(u"disk full") && box->property("checked").toBool() && box->isEnabled(),
+           QStringLiteral("P4.452: a refused change (failed %1) says \"%2\", the switch on %3").arg(failed).arg(told()).arg(box->property("checked").toBool()));
+    fake.refuse.clear();
+    fake.hold = {method};
+    clickOn(w.window, box);
+    const bool late = waitFor([&] { return fake.held.size() == 1; }, kWaitMs);
+    everyScreenSettings(w.window, false);
+    const QString before = told();
+    fake.refuseAt(0, refusal.first, refusal.second);
+    fake.hold.clear();
+    const bool failedLate = late && ended(Progress::Failed);
+    expect(failedLate && before.isEmpty() && told().endsWith(u"disk full"),
+           QStringLiteral("P4.452: a change refused (%1) with the settings closed says \"%2\", before it \"%3\"").arg(failedLate).arg(told(), before));
+
+    // GOAL: P4.451 -- the note why a scene's pictures are not compressed stands at that scene, open in the library, while the selected
+    //       screen shows it and the daemon gives one; not once it gives none.
+    // CONTROL: control_batch.sh 2026-12-15 (T52c), reverted: the label given no text (app/qml/WallpaperDetail.qml, n_atscene) ->
+    //       "P4.451: at the scene the note reads [] ...".
+    const int dp1 = fake.outputs.value(QStringLiteral("DP-1"), -1);
+    if (dp1 < 0 || !w.client.select(QStringLiteral("DP-1")) || !library.select(scene)) {
+        testing::harnessFailure("P4.451: the scene could not be opened with DP-1 selected");
+        return;
+    }
+    const auto wallpapers = fake.wallpapers;
+    const auto screens = fake.screens;
+    fake.wallpapers.insert(dp1);
+    fake.screens.insert(dp1, FakeDaemon::Shown{QStringLiteral("scene"), library.selectedWallpaper().assetPath, {}});
+    const auto noted = [&](const QJsonObject& says) {
+        fake.wallpaperExtras.insert(dp1, QJsonObject{{QStringLiteral("scene"), says}});
+        const QQuickItem* label = read() ? labelStarting(root, QStringLiteral("This screen shows the scene's pictures uncompressed")) : nullptr;
+        return label != nullptr ? label->property("text").toString() : QString();
+    };
+    const QString given = noted({{QStringLiteral("pictures_not_compressed"), QStringLiteral("no memory")}});
+    const QString gone = noted({});
+    expect(given.endsWith(u"no memory") && gone.isEmpty(), QStringLiteral("P4.451: at the scene the note reads [%1], and after [%2]").arg(given, gone));
+    fake.wallpaperExtras.remove(dp1);
+    fake.wallpapers = wallpapers;
+    fake.screens = screens;
+    static_cast<void>(read());
+    library.clearSelection();
+}
+
 // P4.435, P4.436: the settings for scenes, why a change failed, and the wheel over them. `steam` holds no item yet.
 void sceneSettings(Window& w, QQuickItem* root, LibraryManager& library, Services& s, const QString& steam) {
     using Progress = ApplyController::Progress;
@@ -1447,6 +1564,8 @@ void sceneSettings(Window& w, QQuickItem* root, LibraryManager& library, Service
                     &FakeDaemon::textureResolution, &FakeDaemon::reportsSceneQuality, &ApplyController::textureResolutionState,
                     {{"high_quality", "High Quality"}, {"high_performance", "High Performance"}, {"automatic", "Automatic"}},
                     namesIn(kTextureResolutions)});
+    pictureCompression(w, root, library, s, steamItemFolder(steam) + QStringLiteral("/3001"));
+    everyScreenSettings(w.window, true);
 
     // GOAL: P4.432, P4.435 -- the preset shown is the one the frame rate and the post-processing in force come to, "None of
     //       these" for any other pair; picking one sends its name.

@@ -12,10 +12,12 @@
 
 #include <bitset>
 #include <chrono>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace wallpaperx {
@@ -87,6 +89,21 @@ struct WallpaperManager::SceneSession {
     // to share this session. Its textures are always those of the texture resolution in force.
     std::vector<we::Setting> settings;
     std::unique_ptr<we::SceneRenderer> renderer;
+    // The compressed copies its renderer was built with; empty: every picture as the item holds it.
+    std::filesystem::path copies;
+    // Copies a build of it with them failed with, and m_givenBack as that failed: not tried again while they are
+    // what wantedCopiesLocked() answers, until that count moves -- never, where the item is what failed (nothing). Switching the setting off and on tries them
+    // again. `note`: what SceneStatus::picturesNotCompressed says of it.
+    struct CopiesFailed {
+        std::filesystem::path copies;
+        std::optional<uint64_t> givenBack;
+        std::string note;
+
+        // With its note, saying `error`, why the build failed.
+        static CopiesFailed of(std::filesystem::path copies, std::optional<uint64_t> givenBack, const std::string& error);
+    };
+    std::optional<CopiesFailed> copiesFailed;
+    std::string_view copiesNote() const { return copiesFailed ? std::string_view(copiesFailed->note) : std::string_view(); }
     // What settleSceneStatusLocked() last found, and whether it is to look again: the renderer was given
     // other values or other post-processing since, or had no memory for the text they ask for.
     SceneStatus status;
@@ -149,6 +166,8 @@ struct WallpaperManager::SceneBuild {
     int ignored = 0;
     // Set by readSceneLocked().
     std::optional<we::Scene> scene;
+    // The copies to build with, as the caller found them; nothing: wantedCopiesLocked() at the build.
+    std::optional<std::filesystem::path> copies;
     std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
 
     // Names the item across the spans in which its content is what runs -- reading it, then compiling

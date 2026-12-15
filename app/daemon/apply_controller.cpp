@@ -56,6 +56,19 @@ std::optional<int> showing(const DaemonStatus& status, const QString& connector,
     return *id;
 }
 
+// What the daemon says in `note` of the selected screen, while it shows the scene open in the library; else empty.
+QString selectedSceneNote(const LibraryManager& library, const DaemonClient& daemon, const KScreenClient& kscreen,
+                          QString DaemonStatus::Shown::* note)
+{
+    const Wallpaper open = library.selectedWallpaper();
+    const DaemonStatus& status = daemon.status();
+    if (daemon.state() != DaemonClient::State::Ready || !open.usable() || open.type != u"scene") {
+        return {};
+    }
+    const auto id = showing(status, kscreen.selectedOutput(), open.type, open.assetPath);
+    return id ? clamped(status.wallpapers.value(*id).*note) : QString();
+}
+
 } // namespace
 
 ApplyController::ApplyController(KScreenClient& kscreen, LibraryManager& library, DaemonClient& daemon,
@@ -284,6 +297,12 @@ void ApplyController::setTextureResolution(const QString& action)
     }
 }
 
+void ApplyController::setPictureCompression(const QString& action)
+{
+    changeChoice<PictureCompression>(m_pictureCompression, &ApplyController::pictureCompressionChanged, action,
+                                     tr("Picture compression was not changed."), &DaemonClient::setPictureCompression);
+}
+
 void ApplyController::setPreset(const QString& name)
 {
     const Preset* preset = presetNamed(name.toStdString());
@@ -305,6 +324,7 @@ void ApplyController::forgetEveryScreenFailures()
         {&m_preset, &ApplyController::presetChanged},
         {&m_postProcessing, &ApplyController::postProcessingChanged},
         {&m_textureResolution, &ApplyController::textureResolutionChanged},
+        {&m_pictureCompression, &ApplyController::pictureCompressionChanged},
     };
     for (const auto& [change, changed] : settings) {
         if (change->state == Progress::Failed) {
@@ -374,18 +394,23 @@ QString ApplyController::partlySupportedNotice() const
 
 QString ApplyController::settingsNotAppliedNotice() const
 {
-    const Wallpaper open = m_library.selectedWallpaper();
-    const DaemonStatus& status = m_daemon.status();
-    if (m_daemon.state() != DaemonClient::State::Ready || !open.usable() || open.type != u"scene") {
-        return {};
-    }
-    const auto id = showing(status, m_kscreen.selectedOutput(), open.type, open.assetPath);
-    const QString note = id ? clamped(status.wallpapers.value(*id).settingsNotApplied) : QString();
+    const QString note = selectedSceneNote(m_library, m_daemon, m_kscreen, &DaemonStatus::Shown::settingsNotApplied);
     if (note.isEmpty()) {
         return {};
     }
     return tr("This screen shows the scene with the settings of the other screens showing it, not with its own. "
               "The WallpaperX service says: %1")
+        .arg(note);
+}
+
+QString ApplyController::picturesNotCompressedNotice() const
+{
+    const QString note = selectedSceneNote(m_library, m_daemon, m_kscreen, &DaemonStatus::Shown::picturesNotCompressed);
+    if (note.isEmpty()) {
+        return {};
+    }
+    return tr("This screen shows the scene's pictures uncompressed, because their compressed copies could not be "
+              "used. The scene takes more graphics memory meanwhile. The WallpaperX service says: %1")
         .arg(note);
 }
 

@@ -59,6 +59,7 @@ constexpr const char* kKeyOtherAppAudio = "other_app_audio";
 constexpr const char* kKeyOnBattery = "on_battery";
 constexpr const char* kKeyPostProcessing = "post_processing";
 constexpr const char* kKeyTextureResolution = "texture_resolution";
+constexpr const char* kKeyPictureCompression = "picture_compression";
 
 // The settings at the root, each carried as text and written only when set.
 constexpr std::pair<const char*, std::string PersistedConfig::*> kRootSettings[] = {
@@ -68,7 +69,8 @@ constexpr std::pair<const char*, std::string PersistedConfig::*> kRootSettings[]
     {kKeyOtherAppAudio, &PersistedConfig::otherAppAudioJson},
     {kKeyOnBattery, &PersistedConfig::onBatteryJson},
     {kKeyPostProcessing, &PersistedConfig::postProcessingJson},
-    {kKeyTextureResolution, &PersistedConfig::textureResolutionJson}};
+    {kKeyTextureResolution, &PersistedConfig::textureResolutionJson},
+    {kKeyPictureCompression, &PersistedConfig::pictureCompressionJson}};
 
 // load() returns from a dozen places; this is what keeps the descriptor from leaking out
 // of any of them.
@@ -504,6 +506,7 @@ LoadResult ConfigStore::load() const {
         result.onBatteryJson = std::move(loaded.onBatteryJson);
         result.postProcessingJson = std::move(loaded.postProcessingJson);
         result.textureResolutionJson = std::move(loaded.textureResolutionJson);
+        result.pictureCompressionJson = std::move(loaded.pictureCompressionJson);
     } catch (const std::exception& e) {
         result.entries.clear();
         result.soundJson.clear();
@@ -513,6 +516,7 @@ LoadResult ConfigStore::load() const {
         result.onBatteryJson.clear();
         result.postProcessingJson.clear();
         result.textureResolutionJson.clear();
+        result.pictureCompressionJson.clear();
         result.error = describe(m_file, std::string("could not be read: ") + e.what());
     } catch (...) {
         result.entries.clear();
@@ -523,6 +527,7 @@ LoadResult ConfigStore::load() const {
         result.onBatteryJson.clear();
         result.postProcessingJson.clear();
         result.textureResolutionJson.clear();
+        result.pictureCompressionJson.clear();
         result.error = describe(m_file, "could not be read");
     }
     return result;

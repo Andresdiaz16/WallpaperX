@@ -7,6 +7,7 @@
 #include "fake_kscreen.h"
 #include "fake_wallpaperx.h"
 #include "single_instance.h"
+#include "we_fixtures.h"
 #include "wpx_fixtures.h"
 #include "wpx_package.h"
 
@@ -644,6 +645,85 @@ void asksAboutPlasma(const QString& root) {
     if (!WALLPAPERX_APP_HAS_BUNDLE) notVerified("P4.419 (after setup)", "this app was built without a bundle, so it runs no setup");
 }
 
+// P4.452: what app/main.cpp tells the daemon of the library's scenes.
+void tellsScenes(const QString& scratch) {
+    const QString root = scratch + QStringLiteral("/tells");
+    const QString steam = root + QStringLiteral("/xdg/XDG_DATA_HOME/Steam");
+    const QString one = root + QStringLiteral("/one"), two = root + QStringLiteral("/two");
+    Entries unusable = sceneItem(QStringLiteral("No package"));
+    unusable.removeLast();
+    if (!QDir().mkpath(steamItemFolder(steam)) || !QDir().mkpath(steamItemFolder(one)) || !QDir().mkpath(steamItemFolder(two)) ||
+        !writeSteamRoot(steam, {steam}).isEmpty() || !writeItem(steam, QStringLiteral("11"), sceneItem(QStringLiteral("Night"))).isEmpty() ||
+        !writeItem(steam, QStringLiteral("12"), sceneItem(QStringLiteral("Day"))).isEmpty() ||
+        !writeItem(steam, QStringLiteral("13"), unusable).isEmpty() || !writeItem(steam, QStringLiteral("14"), webItem(QStringLiteral("Page"))).isEmpty()) {
+        harnessFailure("P4.452: the Steam library could not be written");
+        return;
+    }
+    // Folders that cannot be read, each a problem of the library once Steam lists it.
+    struct Closed {
+        QStringList folders;
+        Closed(QStringList given) : folders(std::move(given)) { set({}); }
+        ~Closed() { set(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner); }
+        void set(QFile::Permissions to) { for (const QString& f : folders) QFile::setPermissions(f, to); }
+    } closed({steamItemFolder(one), steamItemFolder(two)});
+    FakeDaemon daemon(QStringLiteral("io.wallpaperx.Daemon"), nullptr);
+    if (const QString why = daemon.start(); !why.isEmpty()) {
+        notVerified("P4.452 (what the app tells of scenes)", why.toStdString());
+        return;
+    }
+    // GOAL: P4.452 -- the app gives the daemon the folders of the usable scenes of its library, once per scan, and that they are all
+    //       of it, unless part of the library could not be read; again when the daemon starts; and again after a call that failed, at
+    //       the next change of the library that leaves the list as it was.
+    // WHY-THIS-SHAPE: the real app, since app/main.cpp alone does this. No wait looks for a call too many: each step's call is the sign the
+    //       one before is over, and all are compared at the end. For the last, a second unreadable folder changes what is wrong
+    //       with the library and neither the list nor whether it is whole, so only the failure before can bring that call; it is made once
+    //       the app has said that one failed.
+    // CONTROL: control_batch.sh 2026-12-15 (T52c), --phase ^tellsScenes, each alone, reverted, app/main.cpp, each the FAIL line of its
+    //       own check: unusable scenes told too (d_unusable), a whole library told as a part (d_whole), nothing told when the daemon
+    //       starts (d_start), a failed call not forgotten (d_retry), each signal of a scan told at once (d_twice).
+    QProcess app;
+    QString said;
+    const auto called = [&](qsizetype times) {
+        return waitFor([&] {
+            said += QString::fromLocal8Bit(app.readAll());
+            return daemon.named(QStringLiteral("PrepareScenes")).size() >= times || app.state() == QProcess::NotRunning;
+        }, kStartMs) && app.state() == QProcess::Running;
+    };
+    startApp(app, root, scratch, QStringLiteral("exec \"$0\""));
+    const bool scanned = called(1);
+    daemon.stop();
+    const QString again = scanned ? daemon.start() : QString();
+    const bool restarted = scanned && again.isEmpty() && called(2);
+    daemon.refuse.insert(QStringLiteral("PrepareScenes"), {QStringLiteral("org.freedesktop.DBus.Error.InvalidArgs"), QStringLiteral("not now")});
+    const bool partly = restarted && writeSteamRoot(steam, {steam, one}).isEmpty() && called(3) &&
+                        waitFor([&] { return (said += QString::fromLocal8Bit(app.readAll())).contains(u"not given the library's scenes"); }, kStartMs);
+    daemon.refuse.clear();
+    const bool retried = partly && writeSteamRoot(steam, {steam, one, two}).isEmpty() && called(4);
+    stop(app);
+    if (!again.isEmpty()) {
+        harnessFailure("P4.452: the stand-in daemon could not start again");
+        return;
+    }
+    QStringList folders{steamItemFolder(steam) + QStringLiteral("/11"), steamItemFolder(steam) + QStringLiteral("/12")};
+    QStringList got;
+    bool same = true;
+    for (const FakeCall& call : daemon.named(QStringLiteral("PrepareScenes"))) {
+        QStringList list = call.args.value(0).toStringList();
+        list.sort();
+        same = same && list == folders;
+        got.append(call.args.value(1).toBool() ? QStringLiteral("whole") : QStringLiteral("part"));
+    }
+    expect(scanned && same, QStringLiteral("P4.452: the app gives the daemon the folders of its usable scenes (%1, the same %2); it said: %3")
+                                .arg(scanned).arg(same).arg(said.trimmed().left(300)));
+    expect(got.value(0) == u"whole" && (!partly || got.last() == u"part"),
+           QStringLiteral("P4.452: the list is told as the whole library only while all of it was read: [%1]").arg(got.join(u',')));
+    expect(restarted, QStringLiteral("P4.452: the daemon is given the scenes again when it starts: [%1]").arg(got.join(u',')));
+    expect(!restarted || (partly && retried), QStringLiteral("P4.452: after a failed call (%1) the same list is told again (%2): [%3]")
+                                                  .arg(partly).arg(retried).arg(got.join(u',')));
+    expect(got.count(u"whole") <= 2 && got.count(u"part") <= 2,
+           QStringLiteral("P4.452: the scenes are told once each time, twice as the whole library and twice as a part: [%1]").arg(got.join(u',')));
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -676,6 +756,7 @@ int main(int argc, char* argv[]) {
     runPhase("handOver", [&] { handOver(root); });
     runPhase("quitSignals", [&] { quitSignals(root); });
     runPhase("asksAboutPlasma", [&] { asksAboutPlasma(root); });
+    runPhase("tellsScenes", [&] { tellsScenes(root); });
 
     const bool failed = wallpaperx::testing::reportCheckFailures();
     const bool faulted = wallpaperx::testing::reportHarnessFaults("in this test file or its fixtures, not in the app");

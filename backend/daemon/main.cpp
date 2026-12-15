@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "crash_record.h"
+#include "daemon/we_compat/picture_copy.h"
 #include "daemon/we_compat/shader_cache.h"
 #include "dbus_service.h"
 #include "ffmpeg_log.h"
@@ -355,6 +356,8 @@ int serve(int argc, char** argv) {
         // Opted into here for the config file's reason. Without one every scene compiles its
         // shaders again each time it is built, which is slower and nothing worse.
         config.shaderCacheDir = wallpaperx::we::defaultShaderCacheFolder();
+        // The same for getting scenes ready ahead: without it they are, every time, when applied.
+        config.pictureCacheDir = wallpaperx::we::defaultPictureCacheFolder();
         // As WALLPAPERX_SHADER_DIR is for the shaders: for an install that keeps the compiler
         // somewhere other than beside the daemon.
         if (const char* compiler = std::getenv("WALLPAPERX_SHADER_COMPILER"); compiler != nullptr && *compiler != '\0') {
@@ -587,6 +590,7 @@ int serve(int argc, char** argv) {
             manager.recordStartingVideos();
             // Read by restoreSaved() already; a start after this run must not resume from it.
             manager.forgetResumeRecord();
+            manager.startPreparing();
             // Only now: a scan rewrites the running daemon's scan record. Before the renders, so the first
             // picture each draws is the one the check records.
             service.startRestoredScans();

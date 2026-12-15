@@ -646,6 +646,7 @@ void checkAbsoluteBindir(const fs::path& root) {
     const int status =
         runCaptured({WALLPAPERX_CMAKE_COMMAND, "-S", WALLPAPERX_BACKEND_SOURCE_DIR, "-B", build.string(), "-G",
                      WALLPAPERX_CMAKE_GENERATOR, "-DWALLPAPERX_BUILD_KDE_PLUGIN=" WALLPAPERX_BUILD_KDE_PLUGIN_SETTING,
+                     "-DWALLPAPERX_BC7ENC_ARCHIVE=" WALLPAPERX_TEST_BC7ENC_ARCHIVE,
                      "-DCMAKE_INSTALL_PREFIX=" + configured.string(), "-DCMAKE_INSTALL_BINDIR=" + bindir.string()},
                     {}, output);
     if (status == kCouldNotRun) {
@@ -879,6 +880,21 @@ void checkPlainInstall(const fs::path& root) {
     check(fs::is_regular_file(binary) && ::access(binary.c_str(), X_OK) == 0,
           "the install puts an executable wallpaperx-daemon in <prefix>/" WALLPAPERX_TEST_BINDIR);
     checkShaders(shaderDir(prefix));
+
+    // GOAL: P4.453 -- the licence of the picture encoder built into the daemon goes with it, whole, into the install and into the
+    //       bundle the app's first-run setup copies.
+    // WHY-THIS-SHAPE: compared with the text unpacked from the encoder's own archive, which must hold something.
+    // CONTROL: control_batch.sh 2026-12-15 (T52c), each alone, restored green: the install(FILES) of it deleted (i_install,
+    //       backend/CMakeLists.txt) -> "FAIL: the install has ..."; its file(COPY) deleted (i_bundle,
+    //       backend/packaging/assemble_daemon.cmake) -> "FAIL: the daemon's bundle has ...".
+    const std::string licence = readFile(WALLPAPERX_TEST_BC7ENC_LICENSE);
+    if (licence.empty()) {
+        harnessFailure("the encoder's licence could not be read at " WALLPAPERX_TEST_BC7ENC_LICENSE);
+    } else {
+        check(readFile(prefix / WALLPAPERX_TEST_LICENSE_DIR / "bc7enc/LICENSE") == licence, "the install has the picture encoder's licence");
+        check(readFile(fs::path(WALLPAPERX_TEST_BUNDLE_DIR) / "daemon/share/licenses/wallpaperx/bc7enc/LICENSE") == licence,
+              "the daemon's bundle has the picture encoder's licence");
+    }
     const fs::path unit = unitPath(prefix);
     const bool haveUnit = fs::is_regular_file(unit);
     check(haveUnit, "the install puts the systemd user unit in <prefix>/" WALLPAPERX_TEST_UNIT_DIR);

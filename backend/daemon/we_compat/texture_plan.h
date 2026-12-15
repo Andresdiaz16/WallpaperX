@@ -39,6 +39,9 @@ struct TextureShape {
     // Rgba8 where block formats are decoded: when the device cannot sample them, or the processor halves
     // an image.
     TextureFormat format = TextureFormat::Rgba8;
+    // Held as its compressed copy (picture_copy.h), in BC7 blocks, where `format` is the picture's own. Halved
+    // only by dropping its top stored level: one with a single level is held whole.
+    bool copied = false;
     bool halved = false;
     // Per image: the stored level the upload starts from, and whether the processor halves it, the only
     // one stored.
@@ -51,9 +54,13 @@ struct TextureShape {
     std::uint64_t bytes = 0;
 };
 
-TextureShape textureShape(const Texture& texture, bool blocksSampled, bool halved);
+// `copied` only for a compressible() texture on a device that samples block formats.
+TextureShape textureShape(const Texture& texture, bool blocksSampled, bool halved, bool copied = false);
 
-// One level of one image as `shape` holds it, in shape.format, tightly packed.
+// The bytes one level of this size takes as `shape` holds it.
+std::uint64_t heldLevelBytes(const TextureShape& shape, std::uint32_t width, std::uint32_t height);
+
+// One level of one image as `shape` holds it, in shape.format, tightly packed. Not for a copied shape.
 std::expected<std::vector<std::uint8_t>, std::string> heldLevel(const TextureFile& file, const TextureShape& shape,
                                                                 std::size_t image, std::size_t level);
 
@@ -66,8 +73,9 @@ struct BudgetPlan {
 
 // Halves the largest textures, each once, until the total is within `budget` or none is left: the caller
 // asks whether it is. A block texture with a single stored level is left whole: its half, decoded, takes
-// no fewer bytes than its blocks.
-BudgetPlan planBudget(std::span<const Texture* const> textures, bool blocksSampled, std::uint64_t budget);
+// no fewer bytes than its blocks. `copied`, empty or one per texture, says which are held as their copies.
+BudgetPlan planBudget(std::span<const Texture* const> textures, bool blocksSampled, std::uint64_t budget,
+                      const std::vector<bool>& copied = {});
 
 // 4x4-block pictures to R, G, B, A bytes, `width` x `height`. `blocks` must hold every block.
 std::vector<std::uint8_t> decodeBlocks(TextureFormat format, std::span<const std::uint8_t> blocks, std::uint32_t width,
