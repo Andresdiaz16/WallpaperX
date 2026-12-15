@@ -4,6 +4,7 @@
 
 #include "audio/audio_output.h"
 #include "audio/other_sound.h"
+#include "battery_watch.h"
 #include "config_preserve.h"
 #include "crash_record.h"
 #include "kept_rows.h"
@@ -322,7 +323,9 @@ WallpaperManager::WallpaperManager(Config config)
         m_stop = Stop{Stop::Phase::Starting, std::chrono::steady_clock::now(), {}};
     }
     m_otherAppAudio = loaded.otherAppAudioJson;
-    if (otherAppAudioLocked() != OtherAudioAction::KeepRunning) m_otherAudio.inForce = true;
+    if (otherAppAudioLocked() != OtherAudioAction::KeepRunning) m_otherAudio.heard = Condition::Held;
+    m_onBatterySetting = loaded.onBatteryJson;
+    if (onBatteryLocked() != BatteryAction::KeepRunning) m_onBattery = Condition::Held;
     m_postProcessing = loaded.postProcessingJson;
     m_textureResolution = loaded.textureResolutionJson;
     m_loadPreservable = loaded.preservable;
@@ -572,8 +575,14 @@ LiveWallpapers WallpaperManager::liveWallpapers() const {
 }
 
 PersistedConfig WallpaperManager::configToWriteLocked() const {
-    return PersistedConfig{m_kept.rowsToWrite(liveWallpapers()), m_sound,          m_frameRate,        m_otherAppFullscreen,
-                           m_otherAppAudio,                      m_postProcessing, m_textureResolution};
+    return PersistedConfig{m_kept.rowsToWrite(liveWallpapers()),
+                           m_sound,
+                           m_frameRate,
+                           m_otherAppFullscreen,
+                           m_otherAppAudio,
+                           m_onBatterySetting,
+                           m_postProcessing,
+                           m_textureResolution};
 }
 
 std::string WallpaperManager::keptDetail(const std::string& base) const {
@@ -1834,6 +1843,10 @@ bool WallpaperManager::setOtherAppAudio(const std::string& action) {
     return commitOtherAppSetting(m_otherAppAudio, toJsonText(requireAction<OtherAudioAction>(action)));
 }
 
+bool WallpaperManager::setOnBattery(const std::string& action) {
+    return commitOtherAppSetting(m_onBatterySetting, toJsonText(requireAction<BatteryAction>(action)));
+}
+
 bool WallpaperManager::commitOtherAppSetting(std::string& setting, std::string json) {
     SettingCommit commit = SettingCommit::Skipped;
     {
@@ -2935,6 +2948,10 @@ OtherAudioAction WallpaperManager::otherAppAudioLocked() const {
     return actionFromJson<OtherAudioAction>(m_otherAppAudio).value_or(kDefaultOtherAudio);
 }
 
+BatteryAction WallpaperManager::onBatteryLocked() const {
+    return actionFromJson<BatteryAction>(m_onBatterySetting).value_or(kDefaultBattery);
+}
+
 PostProcessing WallpaperManager::postProcessingLocked() const {
     return actionFromJson<PostProcessing>(m_postProcessing).value_or(kDefaultPostProcessing);
 }
@@ -2970,11 +2987,24 @@ WallpaperManager::Yield WallpaperManager::yieldToFullscreenLocked(int monitorId,
 }
 
 WallpaperManager::Yield WallpaperManager::yieldLocked(int monitorId, Fullscreen which) const {
-    return std::max(yieldToFullscreenLocked(monitorId, which), yieldToAudioLocked());
+    return std::max(yieldToFullscreenLocked(monitorId, which), yieldEverywhereLocked());
+}
+
+WallpaperManager::Yield WallpaperManager::yieldEverywhereLocked() const {
+    return std::max(yieldToAudioLocked(), yieldToBatteryLocked());
+}
+
+WallpaperManager::Yield WallpaperManager::yieldToBatteryLocked() const {
+    if (m_onBattery == Condition::Absent) return Yield::Nothing;
+    switch (onBatteryLocked()) {
+        case BatteryAction::KeepRunning: return Yield::Nothing;
+        case BatteryAction::Pause: return Yield::Pause;
+    }
+    return Yield::Nothing;
 }
 
 WallpaperManager::Yield WallpaperManager::yieldToAudioLocked() const {
-    if (!m_otherAudio.inForce) return Yield::Nothing;
+    if (m_otherAudio.heard == Condition::Absent) return Yield::Nothing;
     switch (otherAppAudioLocked()) {
         case OtherAudioAction::KeepRunning: return Yield::Nothing;
         case OtherAudioAction::Mute: return Yield::Mute;
@@ -2989,7 +3019,7 @@ bool WallpaperManager::pausedLocked(int monitorId) const {
 
 bool WallpaperManager::pausedInSightLocked(int monitorId) const {
     if (pausedBySettingLocked(monitorId)) return true;
-    return yieldToAudioLocked() >= Yield::Pause && screenDrawnLocked(monitorId) &&
+    return yieldEverywhereLocked() >= Yield::Pause && screenDrawnLocked(monitorId) &&
            !fullscreenOnLocked(monitorId, Fullscreen::Covering) &&
            yieldToFullscreenLocked(monitorId, Fullscreen::Covering) < Yield::Pause;
 }
@@ -3866,6 +3896,7 @@ ClockRound WallpaperManager::advanceVideo(SteadyTime now) {
     round.retry.reserve(3 * kMaxMonitors);
     settleStopLocked(round);
     settleOtherAudioLocked(round);
+    settleBatteryLocked(round);
     const size_t sessionsBefore = m_videoSessions.size();
     mergeSharedSessionsLocked();
     const SteadyTime catchUpUntil = std::chrono::steady_clock::now() + kCatchUpSlice;
@@ -3906,64 +3937,123 @@ bool WallpaperManager::settled(std::optional<SteadyTime>& differsSince, bool dif
     return false;
 }
 
-void WallpaperManager::settleOtherAudioLocked(ClockRound& round) {
+namespace {
+
+// Elsewhere: the end waits for the watcher's thread, which may be connecting, and every wallpaper waits for the
+// caller. The new thread waits for an earlier end too: assigning over a running thread would wait here. Where no
+// thread can be had, both end here.
+template <class Watcher>
+void endElsewhere(std::jthread& ending, std::unique_ptr<Watcher> ended) {
+    try {
+        ending = std::jthread([earlier = std::move(ending), ended = std::move(ended)]() mutable {
+            ended.reset();
+            if (earlier.joinable()) earlier.join();
+        });
+    } catch (const std::exception&) {
+    }
+}
+
+}  // namespace
+
+template <class Watcher, class Wanted, class Follow>
+void WallpaperManager::keepWatcherLocked(Watched<Watcher>& watched, const char* what, Wanted wanted, Follow follow,
+                                         ClockRound& round) {
     // Made, or handed over to be ended, outside m_stateMutex.
-    std::unique_ptr<OtherSound> swapped;
+    std::unique_ptr<Watcher> swapped;
     bool listen = false;
     {
         std::lock_guard<std::mutex> stateLock(m_stateMutex);
-        listen = otherAppAudioLocked() != OtherAudioAction::KeepRunning;
-        if (!listen) {
-            m_otherSound.swap(swapped);
-            m_otherAudio = {};
-        }
+        listen = wanted();
+        if (!listen) watched.watcher.swap(swapped);
     }
     if (!listen) {
-        m_otherSoundNotBefore = {};
-        if (!swapped) return;
-        // Elsewhere: the end waits for its thread, which may be connecting, and every wallpaper waits for this
-        // one. The new thread waits for an earlier end too: assigning over a running thread would wait here.
-        // Where no thread can be had, both end here.
-        try {
-            m_otherSoundEnding = std::jthread(
-                [earlier = std::move(m_otherSoundEnding), ended = std::move(swapped)]() mutable {
-                    ended.reset();
-                    if (earlier.joinable()) earlier.join();
-                });
-        } catch (const std::exception&) {
-        }
+        watched.notBefore = {};
+        if (swapped) endElsewhere(watched.ending, std::move(swapped));
         return;
     }
     const SteadyTime now = std::chrono::steady_clock::now();
-    if (m_otherSound == nullptr && now >= m_otherSoundNotBefore) {
+    if (watched.watcher == nullptr && now >= watched.notBefore) {
         try {
-            swapped = std::make_unique<OtherSound>(
+            swapped = std::make_unique<Watcher>(
                 [](const std::string& line) {
                     std::fprintf(stderr, "wallpaperx-daemon: %s\n", sanitizeForLog(line, 1024, LogFraming::Bare).c_str());
                 },
                 [this] { wakeClock(); });
         } catch (const std::exception& e) {
-            std::fprintf(stderr, "wallpaperx-daemon: cannot listen for other applications' audio, tried again shortly: %s\n",
+            std::fprintf(stderr, "wallpaperx-daemon: cannot %s, tried again shortly: %s\n", what,
                          sanitizeForLog(e.what(), 1024).c_str());
-            m_otherSoundNotBefore = now + std::chrono::seconds(30);
+            watched.notBefore = now + std::chrono::seconds(30);
         }
     }
     const char* changed = nullptr;
     {
         std::lock_guard<std::mutex> stateLock(m_stateMutex);
-        if (swapped) m_otherSound.swap(swapped);
-        if (m_otherSound == nullptr && (!round.nextDue || m_otherSoundNotBefore < *round.nextDue)) {
-            round.nextDue = m_otherSoundNotBefore;
+        if (swapped) watched.watcher.swap(swapped);
+        if (watched.watcher == nullptr && (!round.nextDue || watched.notBefore < *round.nextDue)) {
+            round.nextDue = watched.notBefore;
         }
-        const bool playing = m_otherSound != nullptr && m_otherSound->playing();
-        if (settled(m_otherAudio.differsSince, playing != m_otherAudio.inForce, now, m_config.otherAudioSettle, round)) {
-            changeStandstillLocked([&]() noexcept { m_otherAudio = OtherAudio{playing, std::nullopt}; });
-            changed = playing ? "another application plays audio" : "no other application plays audio any more";
-        }
+        changed = follow(static_cast<const Watcher*>(watched.watcher.get()), now);
     }
     if (changed == nullptr) return;
     std::printf("wallpaperx-daemon: %s\n", changed);
     std::fflush(stdout);
+}
+
+void WallpaperManager::settleOtherAudioLocked(ClockRound& round) {
+    keepWatcherLocked(
+        m_otherSound, "listen for other applications' audio",
+        [this] {
+            if (otherAppAudioLocked() != OtherAudioAction::KeepRunning) return true;
+            m_otherAudio = {};
+            return false;
+        },
+        [this, &round](const OtherSound* sound, SteadyTime now) -> const char* {
+            const bool playing = sound != nullptr && sound->playing();
+            const Condition heard = playing ? Condition::Present : Condition::Absent;
+            // A hold found true is no change: Held yields as Present does.
+            if (m_otherAudio.heard == Condition::Held && heard == Condition::Present) {
+                m_otherAudio = OtherAudio{Condition::Present, std::nullopt};
+                return nullptr;
+            }
+            if (!settled(m_otherAudio.differsSince, heard != m_otherAudio.heard, now, m_config.otherAudioSettle,
+                         round)) {
+                return nullptr;
+            }
+            const Condition before = m_otherAudio.heard;
+            changeStandstillLocked([&]() noexcept { m_otherAudio = OtherAudio{heard, std::nullopt}; });
+            if (playing) return "another application plays audio";
+            return before == Condition::Held ? "no other application plays audio"
+                                             : "no other application plays audio any more";
+        },
+        round);
+}
+
+void WallpaperManager::settleBatteryLocked(ClockRound& round) {
+    keepWatcherLocked(
+        m_batteryWatch, "watch for the battery",
+        [this] {
+            if (onBatteryLocked() != BatteryAction::KeepRunning) return true;
+            m_onBattery = Condition::Absent;
+            return false;
+        },
+        [this](const BatteryWatch* watch, SteadyTime) -> const char* {
+            // Left as it is until the first look has ended: Held from the start, Absent after a switch to Pause.
+            if (watch != nullptr && !watch->looked()) return nullptr;
+            const bool onBattery = watch != nullptr && watch->onBattery();
+            const Condition next = onBattery ? Condition::Present : Condition::Absent;
+            if (next == m_onBattery) return nullptr;
+            // A hold found true is no change: Held yields as Present does.
+            if (m_onBattery == Condition::Held && next == Condition::Present) {
+                m_onBattery = Condition::Present;
+                return nullptr;
+            }
+            const Condition before = m_onBattery;
+            changeStandstillLocked([&]() noexcept { m_onBattery = next; });
+            if (onBattery) return "the computer runs on battery";
+            return before == Condition::Held ? "the computer runs on mains power"
+                                             : "the computer runs on mains power again";
+        },
+        round);
 }
 
 void WallpaperManager::settleStopLocked(ClockRound& round) {
@@ -5414,8 +5504,13 @@ WallpaperManager::Snapshot WallpaperManager::snapshot() const {
     out.otherAppFullscreen.stopped = m_stop.phase == Stop::Phase::InForce;
     if (!m_otherAppAudio.empty()) out.otherAppAudio.action = actionFromJson<OtherAudioAction>(m_otherAppAudio);
     if (otherAppAudioLocked() != OtherAudioAction::KeepRunning) {
-        out.otherAppAudio.reported = m_otherSound != nullptr && m_otherSound->connected();
-        out.otherAppAudio.playing = m_otherAudio.inForce;
+        out.otherAppAudio.reported = m_otherSound.watcher != nullptr && m_otherSound.watcher->connected();
+        out.otherAppAudio.playing = m_otherAudio.heard != Condition::Absent;
+    }
+    if (!m_onBatterySetting.empty()) out.onBattery.action = actionFromJson<BatteryAction>(m_onBatterySetting);
+    if (onBatteryLocked() != BatteryAction::KeepRunning) {
+        out.onBattery.reported = m_batteryWatch.watcher != nullptr && m_batteryWatch.watcher->answered();
+        out.onBattery.onBattery = m_onBattery != Condition::Absent;
     }
 
     if (!m_postProcessing.empty()) out.sceneQuality.postProcessing = actionFromJson<PostProcessing>(m_postProcessing);

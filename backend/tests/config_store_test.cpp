@@ -11514,7 +11514,9 @@ void runPauseOnlyStoreChecks() {
 //       "FAIL: a saved explicit play loads as play and is dropped at the next save", printing "row 6
 //       pause: \"play\""; (d) the pause applied only to a row of a known type (`&& isKnownType(entry.type)`
 //       on the apply) -> "FAIL: a known pause value on a row kept for its wallpaper type applies to that
-//       monitor", alone.
+//       monitor", alone. Re-run 2026-12-14 (T51d), control_batch.sh, after the config gained on_battery:
+//       pausedBySettingLocked() taking an unknown mode as paused -> "FAIL: a monitor whose pause value this build
+//       does not know plays, reporting mode null". Reverted.
 void runPauseUnknownValueChecks() {
     constexpr const char* kGoals = "S15.134 (pause values a newer build wrote are kept, and that monitor plays)";
     const ScratchDir scratch("pauseunknown");
@@ -11534,7 +11536,12 @@ void runPauseUnknownValueChecks() {
     nlohmann::json six = configRow(6, "static", wp, "");
     six["pause"] = "play";
     const nlohmann::json monitors = nlohmann::json::array({one, forty, five, six});
-    if (!writeFile(file, nlohmann::json({{"version", 1}, {"monitors", monitors}}).dump())) {
+    // Keep running on battery: the default, Pause, holds every screen paused until a clock round ends the start-up
+    // look at the battery, and this manager runs none, so "plays" would read the hold, not the pause value.
+    // CONTROL: control_batch.sh 2026-12-14, NVIDIA, --phase '^pause values this build does not know$', red and
+    //       restored green; backend/daemon/wallpaper_manager.cpp holding at start and pausing under keep_running too
+    //       -> "FAIL: a monitor whose pause value this build does not know plays, reporting mode null".
+    if (!writeFile(file, nlohmann::json({{"version", 1}, {"on_battery", "keep_running"}, {"monitors", monitors}}).dump())) {
         notVerified(kGoals, "the config file this phase reads could not be written");
         return;
     }
@@ -11973,6 +11980,8 @@ void runSoundStoreChecks() {
 //       (backend/daemon/config_store.cpp) gained the frame-rate root fields: the constructor break -> the null line
 //       and the written-back line; `if (!soundTravels)` made unconditional -> the written-back line alone. The other
 //       three not re-run (their lines untouched).
+//       Re-run 2026-12-14 (T51d), control_batch.sh, after the config gained on_battery: soundAllowedLocked()
+//       reading the root as `soundFromJson(m_sound) != true` -> the heard line, alone. Reverted.
 void runSoundUnknownValueChecks() {
     constexpr const char* kGoals = "S15.462 (sound values a newer build wrote are kept, and treated as on)";
     const ScratchDir scratch("soundunknown");
@@ -11988,7 +11997,12 @@ void runSoundUnknownValueChecks() {
     nlohmann::json six = configRow(6, "static", wp, "");
     six["sound"] = true;
     const nlohmann::json monitors = nlohmann::json::array({one, soundRow(40, false), six});
-    if (!writeFile(file, nlohmann::json({{"version", 1}, {"sound", unknownRoot}, {"monitors", monitors}}).dump())) {
+    // Keep running on battery, for the reason runPauseUnknownValueChecks() gives: the start-up hold mutes too.
+    // CONTROL: control_batch.sh 2026-12-14, NVIDIA, --phase '^sound values this build does not know$', red and
+    //       restored green; backend/daemon/wallpaper_manager.cpp holding at start and pausing under keep_running too
+    //       -> "FAIL: a focused screen whose sound values are unknown at both levels is heard".
+    if (!writeFile(file, nlohmann::json({{"version", 1}, {"sound", unknownRoot}, {"on_battery", "keep_running"},
+                                         {"monitors", monitors}}).dump())) {
         notVerified(kGoals, "the config file this phase reads could not be written");
         return;
     }

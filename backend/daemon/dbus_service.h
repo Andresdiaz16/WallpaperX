@@ -10,6 +10,7 @@
 #include <sdbus-c++/sdbus-c++.h>
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -113,6 +114,8 @@ private:
     void setOtherAppFullscreen(const std::string& action);
     // The same for another application playing audio, by OtherAudioAction name.
     void setOtherAppAudio(const std::string& action);
+    // The same while the computer runs on battery, by BatteryAction name.
+    void setOnBattery(const std::string& action);
 
     // Sound on or off for every screen, and for one monitor. Saved, waited on and announced like
     // SetMonitorPause.
@@ -130,8 +133,11 @@ private:
     // the change shows on.
     void setPostProcessing(const std::string& action);
     void setPreset(const std::string& preset);
-    void setGlow(const char* method, const char* argument, const std::string& value,
-                 bool (WallpaperManager::*set)(const std::string&, std::vector<int>&));
+
+    // What the every-screen setters above share: `set` makes the change, filling the screens to post, and says
+    // whether there was one. `method` and `argument` name the call and `value` in the log.
+    void setEveryScreen(const char* method, const char* argument, const std::string& value,
+                        const std::function<bool(std::vector<int>& redraw)>& set);
 
     // How large the pictures of scenes are held, by TextureResolution name. Answered from the render worker
     // once every scene on screen is built with it, or with why it stays as it was; a change is announced.

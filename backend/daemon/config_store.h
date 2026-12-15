@@ -71,10 +71,11 @@ struct PersistedConfig {
     // The root `frame_rate` field as JSON text, empty when absent (frame_rate_setting.h).
     std::string frameRateJson;
 
-    // The root `other_app_fullscreen` and `other_app_audio` fields as JSON text, empty when absent
-    // (other_app_setting.h).
+    // The root `other_app_fullscreen`, `other_app_audio` and `on_battery` fields as JSON text, empty when
+    // absent (other_app_setting.h).
     std::string otherAppFullscreenJson;
     std::string otherAppAudioJson;
+    std::string onBatteryJson;
 
     // The root `post_processing` and `texture_resolution` fields as JSON text, empty when absent
     // (scene_quality_setting.h).
@@ -134,6 +135,7 @@ struct LoadResult {
     std::string frameRateJson;
     std::string otherAppFullscreenJson;
     std::string otherAppAudioJson;
+    std::string onBatteryJson;
     std::string postProcessingJson;
     std::string textureResolutionJson;
 

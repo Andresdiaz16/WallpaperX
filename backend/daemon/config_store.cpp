@@ -56,6 +56,7 @@ constexpr const char* kKeySound = "sound";
 constexpr const char* kKeyFrameRate = "frame_rate";
 constexpr const char* kKeyOtherAppFullscreen = "other_app_fullscreen";
 constexpr const char* kKeyOtherAppAudio = "other_app_audio";
+constexpr const char* kKeyOnBattery = "on_battery";
 constexpr const char* kKeyPostProcessing = "post_processing";
 constexpr const char* kKeyTextureResolution = "texture_resolution";
 
@@ -65,6 +66,7 @@ constexpr std::pair<const char*, std::string PersistedConfig::*> kRootSettings[]
     {kKeyFrameRate, &PersistedConfig::frameRateJson},
     {kKeyOtherAppFullscreen, &PersistedConfig::otherAppFullscreenJson},
     {kKeyOtherAppAudio, &PersistedConfig::otherAppAudioJson},
+    {kKeyOnBattery, &PersistedConfig::onBatteryJson},
     {kKeyPostProcessing, &PersistedConfig::postProcessingJson},
     {kKeyTextureResolution, &PersistedConfig::textureResolutionJson}};
 
@@ -499,6 +501,7 @@ LoadResult ConfigStore::load() const {
         result.frameRateJson = std::move(loaded.frameRateJson);
         result.otherAppFullscreenJson = std::move(loaded.otherAppFullscreenJson);
         result.otherAppAudioJson = std::move(loaded.otherAppAudioJson);
+        result.onBatteryJson = std::move(loaded.onBatteryJson);
         result.postProcessingJson = std::move(loaded.postProcessingJson);
         result.textureResolutionJson = std::move(loaded.textureResolutionJson);
     } catch (const std::exception& e) {
@@ -507,6 +510,7 @@ LoadResult ConfigStore::load() const {
         result.frameRateJson.clear();
         result.otherAppFullscreenJson.clear();
         result.otherAppAudioJson.clear();
+        result.onBatteryJson.clear();
         result.postProcessingJson.clear();
         result.textureResolutionJson.clear();
         result.error = describe(m_file, std::string("could not be read: ") + e.what());
@@ -516,6 +520,7 @@ LoadResult ConfigStore::load() const {
         result.frameRateJson.clear();
         result.otherAppFullscreenJson.clear();
         result.otherAppAudioJson.clear();
+        result.onBatteryJson.clear();
         result.postProcessingJson.clear();
         result.textureResolutionJson.clear();
         result.error = describe(m_file, "could not be read");

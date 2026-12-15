@@ -97,6 +97,8 @@ struct DaemonStatus {
     std::optional<QString> otherAppFullscreen;
     // The same while another application plays audio, by OtherAudioAction name.
     std::optional<QString> otherAppAudio;
+    // The same while the computer runs on battery, by BatteryAction name.
+    std::optional<QString> onBattery;
     // How Wallpaper Engine scenes are drawn on every screen, by PostProcessing and by TextureResolution name.
     std::optional<QString> postProcessing;
     std::optional<QString> textureResolution;
@@ -167,6 +169,10 @@ class DaemonClient : public QObject {
     Q_PROPERTY(QString otherAppAudio READ otherAppAudio NOTIFY statusChanged)
     Q_PROPERTY(bool knowsOtherAppAudio READ knowsOtherAppAudio NOTIFY statusChanged)
     Q_PROPERTY(QStringList otherAudioActions READ otherAudioActions CONSTANT)
+    // And while the computer runs on battery, of BatteryAction.
+    Q_PROPERTY(QString onBattery READ onBattery NOTIFY statusChanged)
+    Q_PROPERTY(bool knowsOnBattery READ knowsOnBattery NOTIFY statusChanged)
+    Q_PROPERTY(QStringList batteryActions READ batteryActions CONSTANT)
     // And for how Wallpaper Engine scenes are drawn, of PostProcessing and of TextureResolution.
     Q_PROPERTY(QString postProcessing READ postProcessing NOTIFY statusChanged)
     Q_PROPERTY(bool knowsPostProcessing READ knowsPostProcessing NOTIFY statusChanged)
@@ -209,6 +215,9 @@ public:
     QString otherAppAudio() const { return m_status.otherAppAudio.value_or(QString()); }
     bool knowsOtherAppAudio() const { return m_status.otherAppAudio.has_value(); }
     QStringList otherAudioActions() const;
+    QString onBattery() const { return m_status.onBattery.value_or(QString()); }
+    bool knowsOnBattery() const { return m_status.onBattery.has_value(); }
+    QStringList batteryActions() const;
     QString postProcessing() const { return m_status.postProcessing.value_or(QString()); }
     bool knowsPostProcessing() const { return m_status.postProcessing.has_value(); }
     QStringList postProcessingChoices() const;
@@ -244,6 +253,8 @@ public:
     void setOtherAppFullscreen(QObject* context, const QString& action, Done done);
     // `action` is an OtherAudioAction name.
     void setOtherAppAudio(QObject* context, const QString& action, Done done);
+    // `action` is a BatteryAction name.
+    void setOnBattery(QObject* context, const QString& action, Done done);
     // `action` is a PostProcessing name, and a TextureResolution one.
     void setPostProcessing(QObject* context, const QString& action, Done done);
     void setTextureResolution(QObject* context, const QString& action, Done done);

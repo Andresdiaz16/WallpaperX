@@ -1233,7 +1233,7 @@ void otherAppChoice(Window& w, QQuickItem* root, Services& s, const OtherAppSett
         return out.join(QLatin1Char(','));
     };
 
-    // GOAL: P4.400, P4.416, P4.435 -- the selector offers the choices of its shared list, in its order, in these words,
+    // GOAL: P4.400, P4.416, P4.435, P4.443 -- the selector offers the choices of its shared list, in its order, in these words,
     //       and shows the one in force, by whoever it was set.
     // WHY-THIS-SHAPE: names and words are written out, and the names are compared with the shared table too, so
     //       neither a choice missing from the selector nor one added to the table alone passes. Each choice is
@@ -1247,6 +1247,8 @@ void otherAppChoice(Window& w, QQuickItem* root, Services& s, const OtherAppSett
     //       For the two settings of scenes (2026-12-14, T50b, each alone, reverted, app/qml/EveryScreenSettings.qml): "disabled"
     //       worded "Enabled" -> "P4.435: entry 0 is disabled ..."; the textures' selector setting the post-processing ->
     //       "P4.435: picking high_quality sent [] ...", from the check of what a pick sends.
+    //       For the battery (2026-12-14, T51b, alone, reverted, app/qml/EveryScreenSettings.qml): its two words exchanged ->
+    //       "P4.443: entry 0 is keep_running "Pause" ...".
     // COVERAGE-ASSERT: the choices put in force are as many as the shared table has.
     const QList<OtherAppSetting::Choice>& choices = setting.choices;
     const QString another = QString::fromLatin1(choices[1].action);
@@ -1268,7 +1270,7 @@ void otherAppChoice(Window& w, QQuickItem* root, Services& s, const OtherAppSett
     expect(graded == setting.sharedNames.size() && box->property("count").toInt() == graded,
            goal + QStringLiteral("%1 choices graded, the selector has %2").arg(graded).arg(box->property("count").toInt()));
 
-    // GOAL: P4.400, P4.416, P4.435 -- picking a choice sends it once, the selector shows it while the daemon has not answered
+    // GOAL: P4.400, P4.416, P4.435, P4.443 -- picking a choice sends it once, the selector shows it while the daemon has not answered
     //       and is greyed out meanwhile, and shows it once the daemon has it.
     // WHY-THIS-SHAPE: the setter is held, so "while" is a state and not a race; one pick per choice, each from
     //       another one in force, so a pick that sent a fixed name is seen.
@@ -1277,7 +1279,8 @@ void otherAppChoice(Window& w, QQuickItem* root, Services& s, const OtherAppSett
     //       keep_running sent [stop] ..." red; for T50b, the first selector not showing the pending choice
     //       (app/qml/EveryScreenSettings.qml) -> the same line red; none greyed while a choice is sent (app/qml/SettingChoice.qml, T48b)
     //       -> the same with "greyed 0"; the audio selector setting the other setting (app/qml/EveryScreenSettings.qml, T50b) ->
-    //       "P4.416: picking keep_running sent [] ..." red.
+    //       "P4.416: picking keep_running sent [] ..." red; the battery selector calling setOtherAppAudio (the same file,
+    //       2026-12-14, T51b) -> "P4.443: picking keep_running sent [] (held 0) ..." red.
     for (int i = 0; i < int(choices.size()); ++i) {
         const QString action = QString::fromLatin1(choices[i].action);
         if (!inForce(QString::fromLatin1(choices[(i + 1) % choices.size()].action), true)) {
@@ -1299,7 +1302,7 @@ void otherAppChoice(Window& w, QQuickItem* root, Services& s, const OtherAppSett
                    .arg(action, sent(mark)).arg(held).arg(during).arg(greyed).arg(done).arg(shows()).arg(box->isEnabled()));
     }
 
-    // GOAL: P4.400, P4.416, P4.435 -- the selector is greyed out without a daemon, and with one that has no such setting, where
+    // GOAL: P4.400, P4.416, P4.435, P4.443 -- the selector is greyed out without a daemon, and with one that has no such setting, where
     //       it shows nothing; a choice this app does not know is said to be a newer one's, and can be replaced.
     // WHY-THIS-SHAPE: usable before and after each, so a selector that is always greyed fails.
     // CONTROL: control_batch.sh, 2026-12-13 (T48b), each alone, reverted (bytes restored, green again): in
@@ -1307,7 +1310,8 @@ void otherAppChoice(Window& w, QQuickItem* root, Services& s, const OtherAppSett
     //       and "no daemon (gone 1): greyed 0" in the one red line; "Set by a newer WallpaperX" made empty -> "usable
     //       1 showing """ red; the audio selector asking whether the other setting is known
     //       (app/qml/EveryScreenSettings.qml, 2026-12-14, T50b) ->
-    //       the "P4.416: usable ..." line red.
+    //       the "P4.416: usable ..." line red; the battery selector asking whether the audio setting is known (the same file,
+    //       2026-12-14, T51b) -> "P4.443: usable 1; an older daemon (read 1): greyed 0 ..." red.
     {
         const bool before = inForce(another, true) && box->isEnabled();
         const bool older = inForce(another, false);
@@ -1330,12 +1334,13 @@ void otherAppChoice(Window& w, QQuickItem* root, Services& s, const OtherAppSett
                    .arg(gone).arg(goneGreyed).arg(back));
     }
 
-    // GOAL: P4.400, P4.416, P4.435 -- a refused change says so in the window, and the selector goes back to the choice in force.
+    // GOAL: P4.400, P4.416, P4.435, P4.443 -- a refused change says so in the window, and the selector goes back to the choice in force.
     // CONTROL: control_batch.sh, 2026-12-13, each alone, reverted (bytes restored, green again): the message label
     //       given `text: ""` (app/qml/SettingRow.qml, T50b) -> "a refused choice (failed 1) says """ red; the
     //       audio selector given the other's message (app/qml/EveryScreenSettings.qml, T50b) -> the same for P4.416; ApplyController
     //       keeping the refused choice as the pending one (app/daemon/apply_controller.h, T47a) -> "leaves the
-    //       selector on "Stop (free memory)"" red. onActivated not restoring the binding stays green: the pending
+    //       selector on "Stop (free memory)"" red; the battery selector given the audio one's message
+    //       (app/qml/EveryScreenSettings.qml, 2026-12-14, T51b) -> "P4.443: a refused choice (failed 1) says """ red. onActivated not restoring the binding stays green: the pending
     //       choice coming and going moves the selector anyway.
     fake.refuse.insert(method,
                        {QStringLiteral("io.wallpaperx.Daemon.Error.RenderFailed"), QStringLiteral("disk full")});
@@ -1347,6 +1352,43 @@ void otherAppChoice(Window& w, QQuickItem* root, Services& s, const OtherAppSett
            goal + QStringLiteral("a refused choice (failed %1) says \"%2\" and leaves the selector on \"%3\", usable %4")
                .arg(failed).arg(said, shows()).arg(box->isEnabled()));
     fake.refuse.clear();
+}
+
+// GOAL: P4.443 -- "While on battery" comes straight after "Other application playing audio", and before the settings
+//       for scenes.
+// WHY-THIS-SHAPE: the two selectors' places in the window, not their order in the file, which a layout could show in
+//       another order; "straight after" is no visible selector between the two.
+// CONTROL: control_batch.sh 2026-12-14 (T51b), each alone, reverted: the battery setting moved before the audio one
+//       (app/qml/EveryScreenSettings.qml) -> "P4.443: "While on battery:" is shown straight after ... (at 432, after
+//       526, 0 selectors between)" red.
+void batteryAfterAudio(Window& w, QQuickItem* root) {
+    everyScreenSettings(w.window, true);
+    QQuickItem* audio = otherAppSelector(root, "Other application playing audio:");
+    QQuickItem* battery = otherAppSelector(root, "While on battery:");
+    if (audio == nullptr || battery == nullptr) {
+        expect(false, QStringLiteral("P4.443: the audio selector (%1) or the battery one (%2) is not shown").arg(audio != nullptr).arg(battery != nullptr));
+        return;
+    }
+    const qreal from = audio->mapToScene({0, 0}).y();
+    const qreal to = battery->mapToScene({0, 0}).y();
+    // The settings' own layout: combo boxes of the main window lie at the same heights behind the dialog.
+    QQuickItem* setting = audio;
+    while (setting != nullptr && setting->property("title").toString() != u"Other application playing audio:") {
+        setting = setting->parentItem();
+    }
+    QQuickItem* settings = setting != nullptr ? setting->parentItem() : nullptr;
+    if (settings == nullptr) {
+        testing::harnessFailure("P4.443: the audio selector's setting has no layout around it");
+        return;
+    }
+    int between = 0;
+    for (QQuickItem* box : allInheriting(settings, "QQuickComboBox")) {
+        const qreal y = box->mapToScene({0, 0}).y();
+        between += box->isVisible() && box != audio && box != battery && y > from && y < to ? 1 : 0;
+    }
+    expect(to > from && between == 0,
+           QStringLiteral("P4.443: \"While on battery:\" is shown straight after \"Other application playing audio:\" (at %1, after %2, "
+                          "%3 selectors between)").arg(to).arg(from).arg(between));
 }
 
 // P4.435, P4.436: the settings for scenes, why a change failed, and the wheel over them. `steam` holds no item yet.
@@ -1743,6 +1785,11 @@ int main(int argc, char* argv[]) {
                         "What another application's audio does was not changed.", &FakeDaemon::otherAudio, &FakeDaemon::reportsOtherAudio,
                         &ApplyController::otherAppAudioState,
                         {{"keep_running", "Keep running"}, {"mute", "Mute"}, {"pause", "Pause"}}, namesIn(kOtherAudioActions)});
+        otherAppChoice(w, window->contentItem(), services,
+                       {"P4.443", "While on battery:", "SetOnBattery", "What the wallpapers do on battery was not changed.",
+                        &FakeDaemon::onBattery, &FakeDaemon::reportsOnBattery, &ApplyController::onBatteryState,
+                        {{"keep_running", "Keep running"}, {"pause", "Pause"}}, namesIn(kBatteryActions)});
+        batteryAfterAudio(w, window->contentItem());
         sceneSettings(w, window->contentItem(), *library, services, steam);
     }
 

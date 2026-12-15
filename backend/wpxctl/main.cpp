@@ -80,6 +80,7 @@ Commands:
   fps <n>|screen|off [<screen>]    the most pictures a second a moving scene is drawn at
   fullscreen <choice>              what every screen does while another application is fullscreen
   other-audio <choice>             what every screen does while another application plays audio
+  battery <choice>                 what every screen does while the computer runs on battery
   post-processing <choice>         the glow over a whole Wallpaper Engine scene
   textures <choice>                how large a Wallpaper Engine scene's pictures are held
   preset <name>                    the frame rate of every screen and the post-processing in one
@@ -187,6 +188,13 @@ setting so it follows the one for every screen.
                                "It begins and ends once the other sound has played, or been silent, for two\n"
                                "seconds, so a notification changes nothing. An application that keeps its sound open "
                                "counts as\nplaying even while it is quiet, as a call does.")},
+    {"battery", choiceHelp("battery", "What every screen does while the computer runs on battery",
+                           wallpaperx::kDefaultBattery,
+                           "UPower tells the daemon, and what it last said stands while it is away. A daemon\n"
+                           "starting with Pause chosen keeps it in force until UPower first answers, or for\n"
+                           "about three seconds if it is slow. Until UPower has said anything, or once the\n"
+                           "system bus is lost, the computer is taken to be on mains power. A headset's or a\n"
+                           "mouse's battery changes nothing.")},
     {"post-processing", choiceHelp("post-processing",
                                    "The glow over the whole picture of a Wallpaper Engine scene that has one, on every screen",
                                    wallpaperx::kDefaultPostProcessing, "No other effect is changed.")},
@@ -556,6 +564,14 @@ int runStatus(std::span<char*> args) {
                     audio.value("playing", false)              ? ", in force now"
                     : asked && !audio.value("reported", false) ? ", but the daemon is not connected to the sound server"
                                                                : "");
+    }
+    if (const json& battery = objectAt(status, "on_battery"); !battery.empty()) {
+        const auto known = actionIn<wallpaperx::BatteryAction>(battery);
+        const bool asked = known && *known != wallpaperx::BatteryAction::KeepRunning;
+        std::printf("While on battery: %s%s\n", known ? wallpaperx::namesOf(*known).shortName : kNotKnown,
+                    battery.value("on_battery", false)           ? ", in force now"
+                    : asked && !battery.value("reported", false) ? ", but UPower does not tell the daemon"
+                                                                 : "");
     }
     const json& glow = objectAt(status, "post_processing");
     const json& textures = objectAt(status, "texture_resolution");
@@ -1215,6 +1231,10 @@ int runOtherAudio(std::span<char*> args) {
                                                    "While another application plays audio", args);
 }
 
+int runBattery(std::span<char*> args) {
+    return runChoice<wallpaperx::BatteryAction>("battery", "SetOnBattery", "While on battery", args);
+}
+
 int runPostProcessing(std::span<char*> args) {
     return runChoice<wallpaperx::PostProcessing>("post-processing", "SetPostProcessing",
                                                  "In Wallpaper Engine scenes, on every screen", args);
@@ -1299,7 +1319,7 @@ int main(int argc, char** argv) {
     const std::map<std::string_view, std::function<int(std::span<char*>)>> commands = {
         {"status", runStatus}, {"monitors", runMonitors}, {"set", runSet},       {"props", runProps},
         {"pause", runPause},   {"sound", runSound},       {"fps", runFps},       {"activate", runActivate},
-        {"fullscreen", runFullscreen}, {"other-audio", runOtherAudio},
+        {"fullscreen", runFullscreen}, {"other-audio", runOtherAudio}, {"battery", runBattery},
         {"post-processing", runPostProcessing}, {"textures", runTextures}, {"preset", runPreset},
     };
     try {

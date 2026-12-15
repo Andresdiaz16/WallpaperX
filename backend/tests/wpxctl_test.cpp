@@ -1113,6 +1113,50 @@ void otherAudio(Session& session) {
     expectExit({"other-audio", "run"}, 0);
 }
 
+std::string batteryLine(const Run& run) { return lineAfter(run, "While on battery: "); }
+
+void onBattery(Session& session) {
+    if (session.client() == nullptr) return notVerified("wpxctl's battery choice", "the daemon did not start");
+    const auto action = [&] {
+        const json status = session.status();
+        const auto found = status.find("on_battery");
+        return found != status.end() && found->is_object() ? found->value("action", "") : std::string("(none)");
+    };
+    // GOAL: P4.443 -- `battery` takes each of the two short names, has the daemon hold that choice, and `status`
+    //       then shows the same name, and that UPower does not tell the daemon where it is asked.
+    // WHY-THIS-SHAPE: as the other-audio phase: names written out, the default (pause) last. The entry's system bus
+    //       is a dead address, so UPower never answers here and Pause shows the "does not tell" words.
+    // CONTROL: control_batch.sh 2026-12-14 (T51b), NVIDIA, --phase onBattery, each alone, held red and restored
+    //       green, in backend/wpxctl/main.cpp: runBattery() calling SetOtherAppAudio -> "wpxctl battery run has the
+    //       daemon hold keep_running" red; runStatus() printing the UPower words under every choice -> "wpxctl
+    //       status shows run while on battery" red.
+    // COVERAGE-ASSERT: two choices graded, as many as the shared table has.
+    const std::vector<std::pair<std::string, std::string>> choices = {{"run", "keep_running"}, {"pause", "pause"}};
+    for (const auto& [given, name] : choices) {
+        expectExit({"battery", given}, 0);
+        const std::string held = action();
+        check(held == name, std::format("wpxctl battery {} has the daemon hold {} (it holds {})", given, name, held).c_str());
+        const std::string line = batteryLine(expectExit({"status"}, 0));
+        check(line == given + (given == "run" ? "" : ", but UPower does not tell the daemon"),
+              std::format("wpxctl status shows {} while on battery (\"{}\")", given, line).c_str());
+    }
+    check(choices.size() == std::size(wallpaperx::kBatteryActions), "every battery choice of the shared table is graded");
+
+    // GOAL: P4.443 -- any other word is refused (exit 2) with the two names, and nothing is sent: the daemon's own
+    //       name for a choice, another letter case, a choice only another setting has, none and two.
+    // CONTROL: control_batch.sh 2026-12-14 (T51b), NVIDIA, --phase onBattery, each alone, held red and restored
+    //       green, in runChoice() (backend/wpxctl/main.cpp): the daemon's names taken too -> "a refused battery
+    //       choice sends nothing" red; the refusal listing the daemon's names -> "... is refused with the two
+    //       names" red.
+    for (const char* wrong : {"keep_running", "Pause", "mute", ""}) {
+        const Run refusal = expectExit({"battery", wrong}, 2);
+        expectText(refusal, false, "run or pause", std::format("\"{}\" is refused with the two names", wrong));
+    }
+    expectExit({"battery"}, 2);
+    expectExit({"battery", "run", "DP-3"}, 2);
+    check(action() == "pause", "a refused battery choice sends nothing");
+}
+
 std::string scenesLine(const Run& run) { return lineAfter(run, "Wallpaper Engine scenes: "); }
 
 void sceneQuality(Session& session) {
@@ -1646,6 +1690,7 @@ int main() {
         if (phaseSelected("settings")) guardedPhase("settings", [&] { settings(session); });
         if (phaseSelected("fullscreen")) guardedPhase("fullscreen", [&] { fullscreen(session); });
         if (phaseSelected("otherAudio")) guardedPhase("otherAudio", [&] { otherAudio(session); });
+        if (phaseSelected("onBattery")) guardedPhase("onBattery", [&] { onBattery(session); });
         if (phaseSelected("sceneQuality")) guardedPhase("sceneQuality", [&] { sceneQuality(session); });
         if (phaseSelected("refused")) guardedPhase("refused", [&] { refused(session, root.path()); });
         if (phaseSelected("activate")) guardedPhase("activate", [&] { activate(session); });

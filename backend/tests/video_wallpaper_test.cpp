@@ -14394,6 +14394,24 @@ void runSceneCleanPlayChecks(const WallpaperManager::Config& base) {
     const std::string path = library.slowItem();
     const std::filesystem::path dir = library.scratch.path() / "earned";
     writeConfig(dir / "config.json", {{0, "scene", path}});
+    // The staged death runs under Keep running on battery and the starts below under the default, Pause: so the
+    // start-up battery hold is the starts' alone, and a break holding them cannot stop the death being staged.
+    const auto setOnBattery = [](const std::filesystem::path& file, const char* action) {
+        nlohmann::json root;
+        try {
+            root = nlohmann::json::parse(std::ifstream(file));
+        } catch (const std::exception&) {
+            return false;
+        }
+        if (action != nullptr) root["on_battery"] = action;
+        else root.erase("on_battery");
+        std::ofstream(file, std::ios::trunc) << root.dump();
+        return true;
+    };
+    if (!setOnBattery(dir / "config.json", "keep_running")) {
+        notVerified(kGoals, "the config the staged death starts on could not be written");
+        return;
+    }
     if (!stageDeath("P4.390", dir / "config.json", dir / "state", {"scene-draw", "0", path}).died) return;
     constexpr std::chrono::milliseconds kCleanAfter{1000};
 
@@ -14404,6 +14422,10 @@ void runSceneCleanPlayChecks(const WallpaperManager::Config& base) {
         const std::filesystem::path copy = library.scratch.path() / name;
         std::error_code ec;
         std::filesystem::copy(dir, copy, std::filesystem::copy_options::recursive, ec);
+        if (!ec && !setOnBattery(copy / "config.json", nullptr)) {
+            notVerified(kGoals, std::string(name) + ": the config this start reads could not be written");
+            return;
+        }
         WallpaperManager::Config config = library.config(base);
         config.configFile = copy / "config.json";
         config.stateDir = copy / "state";
@@ -14413,6 +14435,25 @@ void runSceneCleanPlayChecks(const WallpaperManager::Config& base) {
         CaptureGradeOnExit captureGrade{grade, manager};
         manager.restoreSaved();
         manager.recordStartingVideos();
+        // GOAL: the start-up battery hold (Pause is the default) ends, so the rounds below time play and not a hold.
+        // WHY-THIS-SHAPE: these rounds are the test's, and no render worker hears the battery watch's wake; a held
+        //       round names a due 30 s out, past every wait below. Rounds are run until the hold is seen to end, not
+        //       for a fixed time, and a hold outliving the watch's 3 s limit by far is red here, not a slow scene.
+        // CONTROL: control_batch.sh 2026-12-14, NVIDIA, --phase '^sceneCleanPlay$', red and restored green;
+        //       backend/daemon/wallpaper_manager.cpp settleBatteryLocked() never following the watch -> this line;
+        //       yieldToBatteryLocked() pausing under Pause with the hold ended -> "FAIL: a scene that changes less
+        //       often than its frame rate has an old crash forgiven by clean play", so that line grades the release.
+        bool held = true;
+        for (const Clock::time_point until = Clock::now() + std::chrono::seconds(10); held && Clock::now() < until;) {
+            manager.advanceVideo(Clock::now());
+            held = manager.snapshot().onBattery.onBattery;
+            if (held) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        if (held) {
+            grade.expectNoDevice();
+            check(false, std::string(name) + ": the start-up battery hold ends on mains power");
+            return;
+        }
         const auto deaths = [&] {
             const std::optional<wallpaperx::PlayingHistory> record = wallpaperx::readPlayingRecord(copy / "state");
             if (!record) return -1;

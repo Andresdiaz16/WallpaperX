@@ -318,6 +318,9 @@ void DbusService::registerVTable() {
             sdbus::registerMethod("SetOtherAppAudio")
                 .implementedAs([this](const std::string& action) { setOtherAppAudio(action); })
                 .withInputParamNames("action"),
+            sdbus::registerMethod("SetOnBattery")
+                .implementedAs([this](const std::string& action) { setOnBattery(action); })
+                .withInputParamNames("action"),
             sdbus::registerMethod("SetMonitorPause")
                 .implementedAs([this](int32_t monitorId, const std::string& mode) { setMonitorPause(monitorId, mode); })
                 .withInputParamNames("monitor_id", "mode"),
@@ -702,49 +705,25 @@ void DbusService::setOutputFullscreen(const std::string& client, const std::stri
 }
 
 void DbusService::setOtherAppFullscreen(const std::string& action) {
-    bool changed = false;
-    try {
-        changed = m_manager.setOtherAppFullscreen(action);
-    } catch (const InvalidRequest& e) {
-        std::fprintf(stderr, "wallpaperx-daemon: SetOtherAppFullscreen rejected: %s\n", e.what());
-        throw sdbus::Error(sdbus::Error::Name{kErrorInvalidArgs}, e.what());
-    } catch (const std::exception& e) {
-        std::fprintf(stderr, "wallpaperx-daemon: SetOtherAppFullscreen failed: %s\n", e.what());
-        throw sdbus::Error(sdbus::Error::Name{kErrorRenderFailed}, e.what());
-    }
-    if (changed) {
-        std::printf("wallpaperx-daemon: SetOtherAppFullscreen(action=%s)\n", sanitizeForLog(action).c_str());
-        std::fflush(stdout);
-        announceConfigChanged();
-        m_worker.wake();
-    }
+    setEveryScreen("SetOtherAppFullscreen", "action", action,
+                   [&](std::vector<int>&) { return m_manager.setOtherAppFullscreen(action); });
 }
 
 void DbusService::setOtherAppAudio(const std::string& action) {
-    bool changed = false;
-    try {
-        changed = m_manager.setOtherAppAudio(action);
-    } catch (const InvalidRequest& e) {
-        std::fprintf(stderr, "wallpaperx-daemon: SetOtherAppAudio rejected: %s\n", e.what());
-        throw sdbus::Error(sdbus::Error::Name{kErrorInvalidArgs}, e.what());
-    } catch (const std::exception& e) {
-        std::fprintf(stderr, "wallpaperx-daemon: SetOtherAppAudio failed: %s\n", e.what());
-        throw sdbus::Error(sdbus::Error::Name{kErrorRenderFailed}, e.what());
-    }
-    if (changed) {
-        std::printf("wallpaperx-daemon: SetOtherAppAudio(action=%s)\n", sanitizeForLog(action).c_str());
-        std::fflush(stdout);
-        announceConfigChanged();
-        m_worker.wake();
-    }
+    setEveryScreen("SetOtherAppAudio", "action", action,
+                   [&](std::vector<int>&) { return m_manager.setOtherAppAudio(action); });
 }
 
-void DbusService::setGlow(const char* method, const char* argument, const std::string& value,
-                          bool (WallpaperManager::*set)(const std::string&, std::vector<int>&)) {
+void DbusService::setOnBattery(const std::string& action) {
+    setEveryScreen("SetOnBattery", "action", action, [&](std::vector<int>&) { return m_manager.setOnBattery(action); });
+}
+
+void DbusService::setEveryScreen(const char* method, const char* argument, const std::string& value,
+                                 const std::function<bool(std::vector<int>& redraw)>& set) {
     std::vector<int> redraw;
     bool changed = false;
     try {
-        changed = (m_manager.*set)(value, redraw);
+        changed = set(redraw);
     } catch (const InvalidRequest& e) {
         std::fprintf(stderr, "wallpaperx-daemon: %s rejected: %s\n", method, e.what());
         throw sdbus::Error(sdbus::Error::Name{kErrorInvalidArgs}, e.what());
@@ -758,12 +737,13 @@ void DbusService::setGlow(const char* method, const char* argument, const std::s
     std::fflush(stdout);
     announceConfigChanged();
     for (const int id : redraw) m_worker.post(id);
-    // A preset's frame rate, which the clock draws at from its next round.
+    // Every clock-driven setting, and a preset's frame rate, take effect from the clock's next round.
     m_worker.wake();
 }
 
 void DbusService::setPostProcessing(const std::string& action) {
-    setGlow("SetPostProcessing", "action", action, &WallpaperManager::setPostProcessing);
+    setEveryScreen("SetPostProcessing", "action", action,
+                   [&](std::vector<int>& redraw) { return m_manager.setPostProcessing(action, redraw); });
 }
 
 void DbusService::setTextureResolution(SettingCall call, const std::string& action) {
@@ -800,7 +780,8 @@ void DbusService::setTextureResolution(SettingCall call, const std::string& acti
 }
 
 void DbusService::setPreset(const std::string& preset) {
-    setGlow("SetPreset", "preset", preset, &WallpaperManager::setPreset);
+    setEveryScreen("SetPreset", "preset", preset,
+                   [&](std::vector<int>& redraw) { return m_manager.setPreset(preset, redraw); });
 }
 
 void DbusService::setSound(bool on) {
@@ -1306,6 +1287,15 @@ std::string DbusService::getStatus() {
         {"action", audio.action ? nlohmann::json(namesOf(*audio.action).name) : nlohmann::json(nullptr)},
         {"reported", audio.reported},
         {"playing", audio.playing}};
+
+    // `action` as above. `reported` false: nothing UPower said stands, as it has not said or the system bus is
+    // lost, or it is not asked, `action` being keep_running. `on_battery`: `action` is in force now, which it is
+    // from the start until the first look has ended.
+    const OnBatteryStatus& battery = snap.onBattery;
+    status["on_battery"] = {
+        {"action", battery.action ? nlohmann::json(namesOf(*battery.action).name) : nlohmann::json(nullptr)},
+        {"reported", battery.reported},
+        {"on_battery", battery.onBattery}};
 
     // `action` as above. A preset is neither stored nor reported: these and `frame_rate` say which one is in force.
     const SceneQualityStatus& quality = snap.sceneQuality;

@@ -114,6 +114,20 @@ Dialog {
             message: root.applier.otherAppAudioMessage
             onChosen: action => root.applier.setOtherAppAudio(action)
         }
+        SettingChoice {
+            Layout.fillWidth: true
+            title: qsTr("While on battery:")
+            actions: root.daemon.batteryActions
+            labels: ({
+                keep_running: qsTr("Keep running"),
+                pause: qsTr("Pause")
+            })
+            shown: root.applier.pendingOnBattery ?? root.daemon.onBattery
+            known: root.daemon.knowsOnBattery
+            progress: root.applier.onBatteryState
+            message: root.applier.onBatteryMessage
+            onChosen: action => root.applier.setOnBattery(action)
+        }
 
         ColumnLayout {
             Layout.fillWidth: true

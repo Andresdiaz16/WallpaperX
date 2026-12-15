@@ -87,6 +87,8 @@ endif()
 
 # sdbus-c++
 find_package(sdbus-c++ REQUIRED CONFIG)
+# libsystemd: the battery watch drives its system bus handshake itself (sdbus-c++ would block on it).
+pkg_check_modules(WALLPAPERX_LIBSYSTEMD REQUIRED IMPORTED_TARGET libsystemd)
 
 # nlohmann/json
 find_package(nlohmann_json REQUIRED)
@@ -117,6 +119,7 @@ target_include_directories(wallpaperx-log-escape INTERFACE ${CMAKE_CURRENT_SOURC
 # Daemon logic lives in a static lib so both the executable and the tests link it
 # (mirrors the renderer lib + probes layout).
 add_library(wallpaperx-daemon-lib STATIC
+    daemon/battery_watch.cpp
     daemon/config_preserve.cpp
     daemon/config_store.cpp
     daemon/config_writer.cpp
@@ -398,6 +401,7 @@ target_link_libraries(wallpaperx-daemon-lib PUBLIC
     Threads::Threads
     ${LIBZIP_LIBRARIES}
 )
+target_link_libraries(wallpaperx-daemon-lib PRIVATE PkgConfig::WALLPAPERX_LIBSYSTEMD)
 
 include(GNUInstallDirs)
 # The renderer module's URI, and the folder inside the wallpaper package its QML imports it from.
@@ -2434,6 +2438,41 @@ if(WALLPAPERX_DBUS_RUN_SESSION)
     endif()
     wallpaperx_add_phase_tests(BASE other_app_audio TARGET wallpaperx-other-app-audio-test
         SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/tests/other_app_audio_test.cpp)
+
+    # What they do while on battery, against a system bus and a UPower stand-in of each phase's own. noStart's bus
+    # may start services, from one build-tree directory holding a stand-in that only counts its starts.
+    if(DBUS_DAEMON_EXECUTABLE)
+        set(_wx_battery_services ${CMAKE_CURRENT_BINARY_DIR}/battery_services)
+        file(GENERATE OUTPUT ${_wx_battery_services}/org.freedesktop.UPower.service
+             CONTENT "[D-BUS Service]\nName=org.freedesktop.UPower\nExec=/bin/sh ${CMAKE_CURRENT_BINARY_DIR}/battery_upower_start.sh\n")
+        file(GENERATE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/battery_upower_start.sh
+             CONTENT "echo started >> \"$WALLPAPERX_BATTERY_STARTS\"\n")
+        wallpaperx_xml_text(WALLPAPERX_APP_TEST_SERVICE_DIR_XML "${_wx_battery_services}")
+        wallpaperx_xml_text(WALLPAPERX_ISOLATED_SESSION_CONF_XML "${WALLPAPERX_ISOLATED_SESSION_CONF}")
+        configure_file(${CMAKE_CURRENT_SOURCE_DIR}/../app/tests/activating_session.conf.in
+                       ${CMAKE_CURRENT_BINARY_DIR}/battery_activating.conf @ONLY)
+        add_executable(wallpaperx-battery-test tests/battery_test.cpp)
+        target_link_libraries(wallpaperx-battery-test PRIVATE wallpaperx-daemon-lib PkgConfig::WALLPAPERX_LIBSYSTEMD ${CMAKE_DL_LIBS})
+        target_include_directories(wallpaperx-battery-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../renderer/tests)
+        target_compile_definitions(wallpaperx-battery-test PRIVATE
+            WALLPAPERX_DAEMON_BINARY="$<TARGET_FILE:wallpaperx-daemon>"
+            WALLPAPERX_SHADER_COMPILER_PATH="$<TARGET_FILE:wallpaperx-shader-compiler>"
+            WALLPAPERX_VIDEO_ASSET_DIR="${WALLPAPERX_BACKEND_VIDEO_ASSET_DIR}"
+            WALLPAPERX_DBUS_DAEMON="${DBUS_DAEMON_EXECUTABLE}"
+            WALLPAPERX_ISOLATED_SESSION_CONF="${WALLPAPERX_ISOLATED_SESSION_CONF}"
+            WALLPAPERX_BATTERY_ACTIVATING_CONF="${CMAKE_CURRENT_BINARY_DIR}/battery_activating.conf")
+        add_dependencies(wallpaperx-battery-test wallpaperx-daemon wallpaperx-shader-compiler)
+        if(WALLPAPERX_FFMPEG_EXECUTABLE)
+            add_dependencies(wallpaperx-battery-test wallpaperx-backend-video-fixtures)
+        endif()
+        set_target_properties(wallpaperx-battery-test PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+        if(WALLPAPERX_HAVE_FRAME_IMPORT)
+            target_link_libraries(wallpaperx-battery-test PRIVATE wallpaperx-frame-import)
+            target_compile_definitions(wallpaperx-battery-test PRIVATE WALLPAPERX_HAVE_FRAME_IMPORT=1)
+        endif()
+        wallpaperx_add_phase_tests(BASE battery TARGET wallpaperx-battery-test
+            SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/tests/battery_test.cpp TIMEOUT 120)
+    endif()
 
     # A video's sound. SKIP_RETURN_CODE for a host with no ffmpeg command line, no pipewire binary
     # or no Vulkan stack. The lavapipe twin is the one CI and the controls run: the sound logic does

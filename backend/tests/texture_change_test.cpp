@@ -1061,13 +1061,18 @@ void preset(const fs::path& scratch) {
     check(mixed == 0, "a preset that fails sets neither of its two settings, or both");
 }
 
-// GOAL (P4.432): over the bus a preset is announced once, whatever it changes, and one refused not at all.
+// GOAL (P4.432, P4.444): over the bus a preset is announced once, whatever it changes, and one refused not at all;
+//       every setting of every screen that goes through the shared setter refuses an unknown choice as InvalidArgs
+//       and announces a change once.
 // WHY-THIS-SHAPE: the notices are counted up to that of another setting sent after, so a second one cannot be missed
-//       by looking too soon.
-// CONTROL: control_batch.sh, T50b, each restored green, --phase presetOverBus, backend/daemon/dbus_service.cpp: setGlow()
-//       announcing twice (preset-told-twice) -> "FAIL: a preset is announced once, ..."; its refusal as RenderFailed
-//       (preset-refusal-name) -> "FAIL: a preset of another name is refused over the bus"; getStatus() telling the default
-//       (preset-status) -> "FAIL: GetStatus tells both settings of the preset".
+//       by looking too soon. Each setting is sent a value other than the one in force, so each is a change.
+// CONTROL: control_batch.sh 2026-12-14 (T51b), NVIDIA, each alone, held red and restored green, --phase presetOverBus,
+//       backend/daemon/dbus_service.cpp setEveryScreen(): announcing twice -> both "FAIL: a preset is announced once,
+//       ..." and "FAIL: a change of every setting of every screen is announced once" (run twice, once per expected
+//       line); InvalidRequest answered as RenderFailed -> both "FAIL: a preset of another name is refused over the
+//       bus" and "FAIL: an unknown choice of every setting of every screen is refused as InvalidArgs: SetOtherAppFullscreen
+//       gave [...RenderFailed] ..." (likewise); getStatus() telling the default post-processing (preset-status) ->
+//       "FAIL: GetStatus tells both settings of the preset".
 void presetOverBus() {
     NameWatcher names;
     scene_rig::Rig rig(names);
@@ -1098,6 +1103,22 @@ void presetOverBus() {
     const nlohmann::json status = getStatus(rig.proxy()).json();
     check(status.at("frame_rate").value("rate", 0) == 15 && status.at("post_processing").value("action", "") == "disabled",
           "GetStatus tells both settings of the preset");
+    // COVERAGE-ASSERT: four settings beside the preset, each refused once and changed once.
+    const std::pair<const char*, const char*> others[] = {
+        {"SetOtherAppFullscreen", "mute"}, {"SetOtherAppAudio", "mute"}, {"SetOnBattery", "keep_running"}, {"SetPostProcessing", "enabled"}};
+    std::string misnamed;
+    int changed = 0;
+    for (const auto& [method, value] : others) {
+        if (const std::string name = ask(method, std::string("nonsense")); name != "org.freedesktop.DBus.Error.InvalidArgs") {
+            misnamed += std::string(" ") + method + " gave [" + name + "]";
+        }
+        changed += ask(method, std::string(value)).empty() ? 1 : 0;
+    }
+    check(misnamed.empty(), ("an unknown choice of every setting of every screen is refused as InvalidArgs:" + misnamed).c_str());
+    if (changed != int(std::size(others)) || !ask("SetSound", false).empty()) return harnessFailure("a setting of every screen was not taken");
+    const bool each = countTo(3 + changed + 1);
+    check(each, "a change of every setting of every screen is announced once");
+    if (!each) std::fprintf(stderr, "  %d notices, for %d changes\n", notices.load(), 3 + changed + 1);
     rig.stop();
 }
 

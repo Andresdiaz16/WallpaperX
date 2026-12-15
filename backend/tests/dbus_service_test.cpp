@@ -661,6 +661,11 @@ void runHostChecks(sdbus::IProxy& proxy, const std::string& imagePath, const Che
         {"method", "SetOutputFullscreen", ArgList{{"in", "s:output_name"}, {"in", "b:fullscreen"}}},
         {"method", "SetOtherAppFullscreen", ArgList{{"in", "s:action"}}},
         {"method", "SetOtherAppAudio", ArgList{{"in", "s:action"}}},
+        // GOAL: SetOnBattery is exported taking one string, the action, as the other every-screen setters do.
+        // CONTROL: control_batch.sh 2026-12-14, NVIDIA, --phase '^host$', red and restored green; in
+        //       DbusService::registerVTable (backend/daemon/dbus_service.cpp) its "action" renamed "choice" ->
+        //       "FAIL: wire signature of method SetOnBattery is unchanged".
+        {"method", "SetOnBattery", ArgList{{"in", "s:action"}}},
         {"method", "SetPostProcessing", ArgList{{"in", "s:action"}}},
         {"method", "SetTextureResolution", ArgList{{"in", "s:action"}}},
         {"method", "SetPreset", ArgList{{"in", "s:preset"}}},

@@ -2,8 +2,8 @@
 
 #pragma once
 
-// What the wallpapers do while another application is doing something, shared by the daemon, wpxctl and the
-// app. Header-only: the app does not link the daemon.
+// What the wallpapers do while another application is doing something, or while the computer runs on battery,
+// shared by the daemon, wpxctl and the app. Header-only: the app does not link the daemon.
 
 #include "setting_choices.h"
 
@@ -36,10 +36,23 @@ inline constexpr OtherAudioActionNames kOtherAudioActions[] = {
 
 inline constexpr OtherAudioAction kDefaultOtherAudio = OtherAudioAction::KeepRunning;
 
+// While the computer runs on battery, as UPower says.
+enum class BatteryAction { KeepRunning, Pause };
+using BatteryActionNames = ChoiceNames<BatteryAction>;
+
+inline constexpr BatteryActionNames kBatteryActions[] = {
+    {BatteryAction::KeepRunning, "keep_running", "run", "nothing changes"},
+    {BatteryAction::Pause, "pause", "pause", "every screen pauses until the computer is on mains power again"},
+};
+
+inline constexpr BatteryAction kDefaultBattery = BatteryAction::Pause;
+
 static_assert(inEnumOrder(kOtherAppActions, OtherAppAction::Stop), "one row per OtherAppAction, in the enum's order");
 static_assert(inEnumOrder(kOtherAudioActions, OtherAudioAction::Pause), "one row per OtherAudioAction, in the enum's order");
+static_assert(inEnumOrder(kBatteryActions, BatteryAction::Pause), "one row per BatteryAction, in the enum's order");
 
 constexpr const auto& tableOf(OtherAppAction) { return kOtherAppActions; }
 constexpr const auto& tableOf(OtherAudioAction) { return kOtherAudioActions; }
+constexpr const auto& tableOf(BatteryAction) { return kBatteryActions; }
 
 }  // namespace wallpaperx

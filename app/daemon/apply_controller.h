@@ -77,6 +77,10 @@ class ApplyController : public QObject {
     Q_PROPERTY(Progress otherAppAudioState READ otherAppAudioState NOTIFY otherAppAudioChanged)
     Q_PROPERTY(QString otherAppAudioMessage READ otherAppAudioMessage NOTIFY otherAppAudioChanged)
     Q_PROPERTY(QVariant pendingOtherAppAudio READ pendingOtherAppAudio NOTIFY otherAppAudioChanged)
+    // And while the computer runs on battery.
+    Q_PROPERTY(Progress onBatteryState READ onBatteryState NOTIFY onBatteryChanged)
+    Q_PROPERTY(QString onBatteryMessage READ onBatteryMessage NOTIFY onBatteryChanged)
+    Q_PROPERTY(QVariant pendingOnBattery READ pendingOnBattery NOTIFY onBatteryChanged)
     // And for how Wallpaper Engine scenes are drawn, and a preset of that and the frame rate.
     Q_PROPERTY(Progress postProcessingState READ postProcessingState NOTIFY postProcessingChanged)
     Q_PROPERTY(QString postProcessingMessage READ postProcessingMessage NOTIFY postProcessingChanged)
@@ -135,6 +139,9 @@ public:
     Progress otherAppAudioState() const { return m_otherAppAudio.state; }
     QString otherAppAudioMessage() const { return messageOf(m_otherAppAudio); }
     QVariant pendingOtherAppAudio() const { return pendingOf(m_otherAppAudio); }
+    Progress onBatteryState() const { return m_onBattery.state; }
+    QString onBatteryMessage() const { return messageOf(m_onBattery); }
+    QVariant pendingOnBattery() const { return pendingOf(m_onBattery); }
     Progress postProcessingState() const { return m_postProcessing.state; }
     QString postProcessingMessage() const { return messageOf(m_postProcessing); }
     QVariant pendingPostProcessing() const { return pendingOf(m_postProcessing); }
@@ -170,6 +177,8 @@ public:
     Q_INVOKABLE void setOtherAppFullscreen(const QString& action);
     // The same while another application plays audio, an OtherAudioAction name.
     Q_INVOKABLE void setOtherAppAudio(const QString& action);
+    // The same while the computer runs on battery, a BatteryAction name.
+    Q_INVOKABLE void setOnBattery(const QString& action);
     // The same for how Wallpaper Engine scenes are drawn, a PostProcessing name and a TextureResolution one.
     Q_INVOKABLE void setPostProcessing(const QString& action);
     Q_INVOKABLE void setTextureResolution(const QString& action);
@@ -189,6 +198,7 @@ signals:
     void screenFrameRateChanged();
     void otherAppFullscreenChanged();
     void otherAppAudioChanged();
+    void onBatteryChanged();
     void postProcessingChanged();
     void textureResolutionChanged();
     void presetChanged();
@@ -315,6 +325,7 @@ private:
     Change m_screenFrameRate;
     Change m_otherAppFullscreen{true};
     Change m_otherAppAudio{true};
+    Change m_onBattery{true};
     Change m_postProcessing{true};
     Change m_textureResolution{true};
     // Runs out when the daemon has not answered a texture change in time.

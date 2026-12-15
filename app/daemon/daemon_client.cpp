@@ -282,6 +282,9 @@ std::expected<DaemonStatus, QString> parseDaemonStatus(const QByteArray& json)
     if (!readAction<OtherAudioAction>(root.value(QStringLiteral("other_app_audio")), status.otherAppAudio)) {
         return refuse("has an other-audio setting that is not an object");
     }
+    if (!readAction<BatteryAction>(root.value(QStringLiteral("on_battery")), status.onBattery)) {
+        return refuse("has an on-battery setting that is not an object");
+    }
     if (!readAction<PostProcessing>(root.value(QStringLiteral("post_processing")), status.postProcessing)) {
         return refuse("has a post-processing setting that is not an object");
     }
@@ -399,6 +402,11 @@ QStringList DaemonClient::otherAppActions() const
 QStringList DaemonClient::otherAudioActions() const
 {
     return actionNames<OtherAudioAction>();
+}
+
+QStringList DaemonClient::batteryActions() const
+{
+    return actionNames<BatteryAction>();
 }
 
 QStringList DaemonClient::postProcessingChoices() const
@@ -620,6 +628,11 @@ void DaemonClient::setOtherAppFullscreen(QObject* context, const QString& action
 void DaemonClient::setOtherAppAudio(QObject* context, const QString& action, Done done)
 {
     setChoice(context, "SetOtherAppAudio", &DaemonStatus::otherAppAudio, action, std::move(done));
+}
+
+void DaemonClient::setOnBattery(QObject* context, const QString& action, Done done)
+{
+    setChoice(context, "SetOnBattery", &DaemonStatus::onBattery, action, std::move(done));
 }
 
 void DaemonClient::setPostProcessing(QObject* context, const QString& action, Done done)

@@ -213,6 +213,8 @@ unset WAYLAND_DISPLAY WAYLAND_SOCKET DISPLAY XAUTHORITY SESSION_MANAGER DBUS_SES
       DBUS_STARTER_ADDRESS DBUS_STARTER_BUS_TYPE XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP DESKTOP_SESSION \
       XDG_SESSION_TYPE XDG_SESSION_ID XDG_SESSION_PATH XDG_SEAT XDG_SEAT_PATH XDG_VTNR KDE_FULL_SESSION \
       KDE_SESSION_VERSION KDE_SESSION_UID QT_QPA_PLATFORMTHEME SSH_AUTH_SOCK
+# The system bus is a socket by path, which no network namespace hides: an entry that wants one starts its own.
+export DBUS_SYSTEM_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/no-system-bus"
 # What leads a sound client to an audio server, or loads its code, other than the runtime directory:
 # with these gone a PipeWire or PulseAudio client finds only a server the entry starts itself in the
 # private XDG_RUNTIME_DIR. USERPROFILE is PipeWire's last fallback for that directory.

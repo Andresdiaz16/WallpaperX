@@ -47,6 +47,7 @@
 namespace wallpaperx {
 
 class AudioOutput;
+class BatteryWatch;
 class OtherSound;
 class AudioTrack;
 class Device;
@@ -262,6 +263,17 @@ struct OtherAppAudioStatus {
     bool reported = false;
     // The action is being carried out. False for KeepRunning.
     bool playing = false;
+};
+
+// What the wallpapers do while the computer runs on battery, and where that stands.
+struct OnBatteryStatus {
+    // Nothing for a setting a newer build wrote, which this one keeps and applies as the default.
+    std::optional<BatteryAction> action = kDefaultBattery;
+    // Whether what UPower last said stands; it does while UPower is away, not once the system bus is lost.
+    // Never while the action is KeepRunning, when it is not asked.
+    bool reported = false;
+    // The action is being carried out. False for KeepRunning.
+    bool onBattery = false;
 };
 
 // A monitor's sound setting and what the three levels come to on it now.
@@ -850,6 +862,9 @@ public:
     // The same of what every screen does while another application plays audio, by OtherAudioAction name. The
     // sound server is connected to, and left, on the clock round the caller's wake brings.
     bool setOtherAppAudio(const std::string& action);
+    // The same of what every screen does while the computer runs on battery, by BatteryAction name, and the
+    // system bus for UPower.
+    bool setOnBattery(const std::string& action);
 
     // Switches sound on or off for every screen, above each screen's own setting. Persisted, saved
     // and waited on as setMonitorPause() does, all or nothing up to the queued save. Returns whether
@@ -1174,6 +1189,7 @@ public:
 
         OtherAppFullscreenStatus otherAppFullscreen;
         OtherAppAudioStatus otherAppAudio;
+        OnBatteryStatus onBattery;
         SceneQualityStatus sceneQuality;
 
         // The global sound setting; nothing for a value a newer build wrote, applied as on.
@@ -1660,8 +1676,8 @@ private:
     // Whether this monitor's wallpaper is set "paused", or its pause setting, against what its screen
     // last reported, stops its video now. Caller must hold m_stateMutex.
     bool pausedBySettingLocked(int monitorId) const;
-    // That, seen or not, or another application's audio has it paused in plain sight: drawn, and neither under a
-    // fullscreen application nor stopped for one. Caller must hold m_stateMutex.
+    // That, seen or not, or another application's audio or the battery has it paused in plain sight: drawn, and
+    // neither under a fullscreen application nor stopped for one. Caller must hold m_stateMutex.
     bool pausedInSightLocked(int monitorId) const;
     // That, or other applications have it paused or stopped. Caller must hold m_stateMutex.
     bool pausedLocked(int monitorId) const;
@@ -1672,19 +1688,23 @@ private:
     enum class Fullscreen { Reported, Covering };
     // What other applications have a monitor's wallpaper do now, weakest first.
     enum class Yield { Nothing, Mute, Pause, Stop };
-    // The strongest any setting about other applications comes to on this monitor: a further one is another
-    // term of it. Caller must hold m_stateMutex.
+    // The strongest any setting about other applications or the battery comes to on this monitor: a further one
+    // is another term of it. Caller must hold m_stateMutex.
     Yield yieldLocked(int monitorId, Fullscreen which = Fullscreen::Covering) const;
     // The same of each setting alone. Caller must hold m_stateMutex.
     Yield yieldToFullscreenLocked(int monitorId, Fullscreen which) const;
     Yield yieldToAudioLocked() const;
+    Yield yieldToBatteryLocked() const;
+    // The strongest of those that hold for every screen alike. Caller must hold m_stateMutex.
+    Yield yieldEverywhereLocked() const;
     // Saves a setting about other applications, `setting` being its member, and waits for the save. Returns
     // whether it changed. Caller must not hold m_stateMutex.
     bool commitOtherAppSetting(std::string& setting, std::string json);
     // The action in force for m_otherAppFullscreen. Caller must hold m_stateMutex.
     OtherAppAction otherAppFullscreenLocked() const;
-    // Likewise for m_otherAppAudio.
+    // Likewise for m_otherAppAudio and m_onBatterySetting.
     OtherAudioAction otherAppAudioLocked() const;
+    BatteryAction onBatteryLocked() const;
     // Likewise for m_postProcessing and m_textureResolution.
     PostProcessing postProcessingLocked() const;
     TextureResolution textureResolutionLocked() const;
@@ -1731,15 +1751,44 @@ private:
     void settleStopLocked(ClockRound& round);
     void giveBackEverythingLocked();
 
+    // A condition the wallpapers give way to, as last followed. Held: in force from the start, before anything
+    // was read, so that it being found true is no change and its end is not told as the condition ending. In
+    // force unless Absent.
+    enum class Condition : unsigned char { Absent, Present, Held };
+
     // Another application playing audio, settled; the rest as in Stop. A daemon starting with Mute or Pause
-    // chosen starts with it in force, or a wallpaper's sound would be heard over the other's meanwhile.
+    // chosen starts with it Held, or a wallpaper's sound would be heard over the other's meanwhile.
     struct OtherAudio {
-        bool inForce = false;
+        Condition heard = Condition::Absent;
         std::optional<std::chrono::steady_clock::time_point> differsSince;
     };
     // Listens to the sound server while the setting asks for it and only then, and follows what it says once
     // that has stood long enough. Caller must hold m_gpuMutex and not m_stateMutex.
     void settleOtherAudioLocked(ClockRound& round);
+    // Watches for the battery while the setting asks for it and only then, and follows what UPower says at
+    // once: unlike sound, a change of power source does not come and go within seconds. A daemon starting with
+    // Pause chosen starts with it in force until the watch's first look has ended. Caller must hold m_gpuMutex
+    // and not m_stateMutex.
+    void settleBatteryLocked(ClockRound& round);
+
+    // A watcher a setting needs, made and ended by keepWatcherLocked().
+    template <class Watcher>
+    struct Watched {
+        // Null while the setting does not ask for it. Written under m_gpuMutex and m_stateMutex, read under either.
+        std::unique_ptr<Watcher> watcher;
+        // Not made again before this, once making it failed. Guarded by m_gpuMutex.
+        std::chrono::steady_clock::time_point notBefore{};
+        // Where one no longer wanted ends. Guarded by m_gpuMutex.
+        std::jthread ending;
+    };
+    // Keeps `watched` while `wanted()` says the setting asks for it, and ends it elsewhere, with `wanted()` having
+    // cleared what it fed, once not. Then gives `follow(watcher, now)` the watcher, null where it could not be
+    // made, to follow; it returns what changed, for the log, or null. `what` names the failure to make one.
+    // `wanted` and `follow` run under m_stateMutex, the making outside it as its thread may start connecting.
+    // Caller must hold m_gpuMutex and not m_stateMutex.
+    template <class Watcher, class Wanted, class Follow>
+    void keepWatcherLocked(Watched<Watcher>& watched, const char* what, Wanted wanted, Follow follow,
+                           ClockRound& round);
     // Whether a state that is not what is asked for has been so for `settle`, when it is to change;
     // `differs` is whether it is not. Until then, asks for a round at that time.
     static bool settled(std::optional<std::chrono::steady_clock::time_point>& differsSince, bool differs,
@@ -2235,13 +2284,9 @@ private:
     void wakeClock();
     // Before the sessions, whose tracks it must outlive.
     std::unique_ptr<AudioOutput> m_audio;
-    // Made and ended by settleOtherAudioLocked(); null while the setting is KeepRunning. Written under
-    // m_gpuMutex and m_stateMutex, read under either.
-    std::unique_ptr<OtherSound> m_otherSound;
-    // Not made again before this, once making it failed. Guarded by m_gpuMutex.
-    std::chrono::steady_clock::time_point m_otherSoundNotBefore{};
-    // Where one no longer wanted ends. Guarded by m_gpuMutex.
-    std::jthread m_otherSoundEnding;
+    // By settleOtherAudioLocked() and settleBatteryLocked().
+    Watched<OtherSound> m_otherSound;
+    Watched<BatteryWatch> m_batteryWatch;
     // By a number of their own, since a session outlives any one of its screens.
     std::map<uint64_t, VideoSession> m_videoSessions;
     uint64_t m_lastVideoSessionId = 0;
@@ -2550,6 +2595,10 @@ private:
     // The same two for another application playing audio.
     std::string m_otherAppAudio;
     OtherAudio m_otherAudio;
+    // And for the battery: the setting, and whether the computer was on battery as of the last clock round,
+    // Absent while nobody asks; Held from the start with Pause chosen, until the first look has ended.
+    std::string m_onBatterySetting;
+    Condition m_onBattery = Condition::Absent;
 
     // Monitor id -> its pause setting as the config row carries it, JSON text; absent means play.
     // Text so a setting a newer build wrote is kept as read -- pauseModeFromJson() says which mode

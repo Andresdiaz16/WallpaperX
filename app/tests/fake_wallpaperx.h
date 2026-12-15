@@ -228,6 +228,9 @@ public:
     // The same of `other_app_audio`.
     bool reportsOtherAudio = true;
     QJsonValue otherAudio = QStringLiteral("keep_running");
+    // The same of `on_battery`.
+    bool reportsOnBattery = true;
+    QJsonValue onBattery = QStringLiteral("pause");
     // The same of `post_processing` and `texture_resolution`, which a daemon has both of or neither.
     bool reportsSceneQuality = true;
     QJsonValue postProcessing = QStringLiteral("ultra");
@@ -344,6 +347,11 @@ public:
                                                                        {QStringLiteral("reported"), false},
                                                                        {QStringLiteral("playing"), false}});
         }
+        if (reportsOnBattery) {
+            root.insert(QStringLiteral("on_battery"), QJsonObject{{QStringLiteral("action"), onBattery},
+                                                                  {QStringLiteral("reported"), false},
+                                                                  {QStringLiteral("on_battery"), false}});
+        }
         if (reportsSceneQuality) {
             root.insert(QStringLiteral("post_processing"), QJsonObject{{QStringLiteral("action"), postProcessing}});
             root.insert(QStringLiteral("texture_resolution"), QJsonObject{{QStringLiteral("action"), textureResolution}});
@@ -356,7 +364,7 @@ protected:
         // The settings whose change the daemon announces with ConfigChanged, and a wallpaper set, which it
         // announces always.
         const auto settings = [this] {
-            return std::tuple(pause, sound, screenSound, frameRate, screenFrameRate, otherApp, otherAudio, postProcessing, textureResolution);
+            return std::tuple(pause, sound, screenSound, frameRate, screenFrameRate, otherApp, otherAudio, onBattery, postProcessing, textureResolution);
         };
         const auto before = settings();
         Refusal refusal = take(call);
@@ -403,6 +411,8 @@ protected:
             otherApp = call.args.value(0).toString();
         } else if (call.member == u"SetOtherAppAudio") {
             otherAudio = call.args.value(0).toString();
+        } else if (call.member == u"SetOnBattery") {
+            onBattery = call.args.value(0).toString();
         } else if (call.member == u"SetPostProcessing") {
             postProcessing = call.args.value(0).toString();
         } else if (call.member == u"SetTextureResolution") {

@@ -260,6 +260,12 @@ void ApplyController::setOtherAppAudio(const QString& action)
                                    &DaemonClient::setOtherAppAudio);
 }
 
+void ApplyController::setOnBattery(const QString& action)
+{
+    changeChoice<BatteryAction>(m_onBattery, &ApplyController::onBatteryChanged, action,
+                                tr("What the wallpapers do on battery was not changed."), &DaemonClient::setOnBattery);
+}
+
 void ApplyController::setPostProcessing(const QString& action)
 {
     changeChoice<PostProcessing>(m_postProcessing, &ApplyController::postProcessingChanged, action,
@@ -295,6 +301,7 @@ void ApplyController::forgetEveryScreenFailures()
         {&m_frameRate, &ApplyController::frameRateChanged},
         {&m_otherAppFullscreen, &ApplyController::otherAppFullscreenChanged},
         {&m_otherAppAudio, &ApplyController::otherAppAudioChanged},
+        {&m_onBattery, &ApplyController::onBatteryChanged},
         {&m_preset, &ApplyController::presetChanged},
         {&m_postProcessing, &ApplyController::postProcessingChanged},
         {&m_textureResolution, &ApplyController::textureResolutionChanged},
