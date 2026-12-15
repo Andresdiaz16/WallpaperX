@@ -27,10 +27,6 @@ file(REMOVE_RECURSE "${PACKAGE_DIR}")
 file(COPY "${SOURCE_DIR}/" DESTINATION "${PACKAGE_DIR}")
 file(GLOB qmltypes "${MODULE_DIR}/*.qmltypes")
 file(COPY "${PLUGIN_FILE}" "${MODULE_DIR}/qmldir" ${qmltypes} DESTINATION "${PACKAGE_DIR}/contents/ui/${MODULE_NAME}")
-# The build tree's run path is padding for an install to rewrite, and glibc reads each empty entry in
-# it as plasmashell's working directory. The plugin needs only system libraries, so it gets none.
-get_filename_component(plugin_name "${PLUGIN_FILE}" NAME)
-file(RPATH_REMOVE FILE "${PACKAGE_DIR}/contents/ui/${MODULE_NAME}/${plugin_name}")
 
 # Setup reinstalls the package whenever this differs from the installed package's own.
 include("${CMAKE_CURRENT_LIST_DIR}/content_id.cmake")

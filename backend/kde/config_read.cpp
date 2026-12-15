@@ -15,11 +15,16 @@
 #include <QDBusPendingCallWatcher>
 #include <QDBusServiceWatcher>
 #include <QDateTime>
+#include <QDir>
+#include <QFileInfo>
 #include <QJSEngine>
 #include <QNetworkAccessManager>
 #include <QNetworkProxy>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QQmlComponent>
+#include <QQmlContext>
+#include <QQmlEngine>
 #include <QTimer>
 #include <QUrl>
 #include <QVariant>
@@ -112,6 +117,24 @@ ConfigWatch::ConfigWatch(QObject* parent) : QObject(parent) {
         connect(watch, &DaemonWatch::named, this, [this](const QString& owner) {
             if (!owner.isEmpty()) emit configChanged();
         });
+    }
+}
+
+// The engine drops a file no item uses and reads it again when one does. After an update that would be
+// the new package's, in a Plasma that keeps this library until it restarts: a component held here is never
+// read twice. Not config.qml, which uses nothing of this library.
+void ConfigWatch::componentComplete() {
+    QQmlEngine* const engine = qmlEngine(this);
+    const QQmlContext* const context = qmlContext(this);
+    if (engine == nullptr || context == nullptr || !context->baseUrl().isLocalFile()) return;
+    const QDir package = QFileInfo(context->baseUrl().toLocalFile()).dir();
+    // By folder: a package installed for the user hides the system one while Plasma runs.
+    const QString name = QStringLiteral("wallpaperxKeptPackage:") + package.absolutePath();
+    if (engine->findChild<QObject*>(name, Qt::FindDirectChildrenOnly) != nullptr) return;
+    auto* const kept = new QObject(engine);
+    kept->setObjectName(name);
+    for (const QString& file : package.entryList({QStringLiteral("*.qml")}, QDir::Files)) {
+        if (file != QLatin1String("config.qml")) new QQmlComponent(engine, context->resolvedUrl(QUrl(file)), kept);
     }
 }
 
@@ -256,3 +279,5 @@ void ConfigRead::finish(const Ending& ending) {
 }
 
 }  // namespace wallpaperx
+
+#include "moc_config_read.cpp"

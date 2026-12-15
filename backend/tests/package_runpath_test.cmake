@@ -15,9 +15,9 @@ file(GLOB plugins "${PACKAGE_DIR}/contents/ui/${MODULE_NAME}/*.so")
 # WHY-THIS-SHAPE: readelf's dynamic section, not `ldd`: ldd resolves through system paths too and
 #   says nothing about which entry it used. A glob that found nothing would pass vacuously, so the
 #   count of plugins read is asserted.
-# CONTROL: 2026-11-05, backend/packaging/assemble_package.cmake without its file(RPATH_REMOVE): red,
-#   "FAIL: the packaged plugin .../libwallpaperxplugin.so has no run path: (RUNPATH) Library runpath:
-#   [::::::::::::::::::::::]".
+# CONTROL: control_batch.sh 2026-12-15, reverted: SKIP_BUILD_RPATH, INSTALL_RPATH and INSTALL_RPATH_USE_LINK_PATH taken off
+#   wallpaperxplugin (backend/CMakeLists.txt) -> "FAIL: the packaged plugin .../libwallpaperxplugin-1.so has no run path:
+#   (RUNPATH) Library runpath: [::::::::::::::::::::::]". SKIP_BUILD_RPATH alone made OFF stays green: no run path results.
 list(LENGTH plugins count)
 if(count EQUAL 0)
     message(FATAL_ERROR "FAIL: the package holds a plugin to read: nothing matches ${PACKAGE_DIR}/contents/ui/${MODULE_NAME}/*.so")

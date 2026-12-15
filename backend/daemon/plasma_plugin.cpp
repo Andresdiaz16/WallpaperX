@@ -3,18 +3,14 @@
 #include "plasma_plugin.h"
 
 #include "../../shared/plasma_activation.h"
-#include "../../shared/unique_fd.h"
+#include "../../shared/plugin_compatibility.h"
 
-#include <array>
-#include <cerrno>
-#include <climits>
-#include <cstdint>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
-#include <expected>
 #include <filesystem>
-#include <optional>
+#include <fstream>
 #include <ranges>
 #include <string>
 #include <string_view>
@@ -22,47 +18,23 @@
 #include <utility>
 #include <vector>
 
-#include <fcntl.h>
-#include <linux/fs.h>
-#include <linux/types.h>
-#include <sys/ioctl.h>
-#include <sys/mman.h>
-#include <unistd.h>
-
-#ifndef PROCMAP_QUERY
-// As Linux 6.11 added them, for building against older headers.
-struct procmap_query {
-    __u64 size;
-    __u64 query_flags;
-    __u64 query_addr;
-    __u64 vma_start;
-    __u64 vma_end;
-    __u64 vma_flags;
-    __u64 vma_page_size;
-    __u64 vma_offset;
-    __u64 inode;
-    __u32 dev_major;
-    __u32 dev_minor;
-    __u32 vma_name_size;
-    __u32 build_id_size;
-    __u64 vma_name_addr;
-    __u64 build_id_addr;
-};
-#define PROCMAP_QUERY _IOWR(0x66, 17, struct procmap_query)
-inline constexpr __u64 PROCMAP_QUERY_VMA_EXECUTABLE = 0x04;
-inline constexpr __u64 PROCMAP_QUERY_COVERING_OR_NEXT_VMA = 0x10;
-inline constexpr __u64 PROCMAP_QUERY_FILE_BACKED_VMA = 0x20;
-#endif
-
 namespace wallpaperx {
 
 namespace {
 
 namespace fs = std::filesystem;
 
-constexpr std::string_view kModule = "contents/ui/WallpaperXPlugin/libwallpaperxplugin.so";
+// Where a package holds its plugin, and how the name of every plugin's file starts.
+constexpr std::string_view kModuleFolder = "/contents/ui/WallpaperXPlugin/";
+constexpr std::string_view kModulePrefix = "libwallpaperxplugin";
 // What the kernel adds to the path of a mapped file that has been deleted or replaced.
 constexpr std::string_view kDeleted = " (deleted)";
+
+// The file name backend/CMakeLists.txt gives a plugin that works with this daemon.
+const std::string& workingModule() {
+    static const std::string name = std::string(kModulePrefix) + '-' + std::to_string(kPluginCompatibility) + ".so";
+    return name;
+}
 
 std::string environment(const char* name) {
     const char* value = std::getenv(name);
@@ -84,71 +56,32 @@ std::vector<fs::path> dataDirectories() {
     return directories;
 }
 
-std::optional<fs::path> installedModule() {
+// What to say of a loaded plugin that does not work. Mismatched takes the app's message away, so only a whole
+// package that names another plugin gives it: one half there, gone or unreadable may be an install under way.
+PlasmaPlugin judgeByInstalled() {
     std::error_code ec;
+    bool passedOver = false;
     for (const fs::path& directory : dataDirectories()) {
         const fs::path package = directory / "plasma/wallpapers" / kWallpaperPluginId;
-        if (!fs::is_regular_file(package / "metadata.json", ec)) continue;
-        // A package without the module still hides every later one from Plasma.
-        const fs::path module = package / kModule;
-        return fs::is_regular_file(module, ec) ? std::optional(module) : std::nullopt;
+        if (!fs::is_regular_file(package / "metadata.json", ec)) {
+            // Plasma looks on in the next directory, but what is here may yet become the one it loads.
+            passedOver |= fs::status(package, ec).type() != fs::file_type::not_found;
+            continue;
+        }
+        // Whatever it holds, it hides every later one from Plasma. Its qmldir names the plugin Plasma loads:
+        // a file of another number may lie beside it, as `cmake --install` removes none.
+        const fs::path folder = package.string() + std::string(kModuleFolder);
+        std::ifstream qmldir(folder / "qmldir");
+        std::string plugin;
+        for (std::string word; plugin.empty() && qmldir >> word;) {
+            if (word == "plugin") qmldir >> plugin;
+        }
+        const std::string module = "lib" + plugin + ".so";
+        if (qmldir.bad() || plugin.empty() || !fs::is_regular_file(folder / module, ec)) return PlasmaPlugin::Unknown;
+        if (module == workingModule()) return PlasmaPlugin::Outdated;
+        return passedOver ? PlasmaPlugin::Unknown : PlasmaPlugin::Mismatched;
     }
-    return std::nullopt;
-}
-
-struct MappedFile {
-    uint64_t end;      // of the mapping
-    std::string path;  // empty when too long for the kernel to give
-};
-
-// The first executable mapping of a file at or after `address`, or the errno: ENOENT when there is none.
-// `maps` is a process's /proc/<pid>/maps, as below.
-std::expected<MappedFile, int> executableFrom(int maps, uint64_t address) {
-    std::array<char, PATH_MAX> path;
-    procmap_query query{};
-    query.size = sizeof query;
-    query.query_flags = PROCMAP_QUERY_COVERING_OR_NEXT_VMA | PROCMAP_QUERY_FILE_BACKED_VMA | PROCMAP_QUERY_VMA_EXECUTABLE;
-    query.query_addr = address;
-    query.vma_name_size = path.size();
-    query.vma_name_addr = reinterpret_cast<uintptr_t>(path.data());
-    bool answered = ::ioctl(maps, PROCMAP_QUERY, &query) == 0;
-    if (!answered && errno == ENAMETOOLONG) {
-        query.vma_name_size = 0;
-        query.vma_name_addr = 0;
-        answered = ::ioctl(maps, PROCMAP_QUERY, &query) == 0;
-    }
-    if (!answered) return std::unexpected(errno);
-    // The name's size counts its closing zero.
-    return MappedFile{query.vma_end, std::string(path.data(), query.vma_name_size > 0 ? query.vma_name_size - 1 : 0)};
-}
-
-// The linker's build id of the file mapped at `address`, empty when it has none; nothing when no file is
-// mapped there or the process is gone. The kernel reads it from the file, also when that has been deleted.
-std::optional<std::string> buildIdAt(int maps, uint64_t address) {
-    std::array<char, 64> buildId;
-    procmap_query query{};
-    query.size = sizeof query;
-    query.query_flags = PROCMAP_QUERY_FILE_BACKED_VMA;
-    query.query_addr = address;
-    query.build_id_size = buildId.size();
-    query.build_id_addr = reinterpret_cast<uintptr_t>(buildId.data());
-    if (::ioctl(maps, PROCMAP_QUERY, &query) != 0) return std::nullopt;
-    return std::string(buildId.data(), query.build_id_size);
-}
-
-// The file's build id, read as a running process's is: through a mapping, here one of our own. Empty
-// when it has none or cannot be read.
-std::string buildIdOf(const fs::path& path) {
-    const UniqueFd file(::open(path.c_str(), O_RDONLY | O_CLOEXEC));
-    const UniqueFd maps(::open("/proc/self/maps", O_RDONLY | O_CLOEXEC));
-    // Read once, as the oldest kernels with the query only look at what is in memory already.
-    char first;
-    if (!file || !maps || ::read(file.get(), &first, 1) != 1) return {};
-    void* const at = ::mmap(nullptr, 1, PROT_READ, MAP_PRIVATE, file.get(), 0);
-    if (at == MAP_FAILED) return {};
-    const std::optional<std::string> buildId = buildIdAt(maps.get(), reinterpret_cast<uintptr_t>(at));
-    ::munmap(at, 1);
-    return buildId.value_or(std::string());
+    return PlasmaPlugin::Unknown;
 }
 
 }  // namespace
@@ -158,34 +91,31 @@ const char* plasmaPluginName(PlasmaPlugin plugin) {
         case PlasmaPlugin::None: return "none";
         case PlasmaPlugin::Current: return "current";
         case PlasmaPlugin::Outdated: return "outdated";
+        case PlasmaPlugin::Mismatched: return "mismatched";
         case PlasmaPlugin::Unknown: break;
     }
     return "unknown";
 }
 
 PlasmaPlugin plasmaPluginIn(pid_t pid) {
-    const UniqueFd maps(::open(("/proc/" + std::to_string(pid) + "/maps").c_str(), O_RDONLY | O_CLOEXEC));
-    if (!maps) return PlasmaPlugin::Unknown;
-    const std::string tail = "/" + std::string(kModule);
-    PlasmaPlugin found = PlasmaPlugin::None;
-    for (uint64_t address = 0;;) {
-        const auto mapped = executableFrom(maps.get(), address);
-        if (!mapped) return mapped.error() == ENOENT ? found : PlasmaPlugin::Unknown;
-        address = mapped->end;
-        std::string_view path = mapped->path;
-        // It may be the plugin, so "none" can no longer be said.
-        if (path.empty() && found == PlasmaPlugin::None) found = PlasmaPlugin::Unknown;
-        if (path.ends_with(kDeleted)) path.remove_suffix(kDeleted.size());
-        if (!path.ends_with(tail)) continue;
-        // Before the loaded one's, which may be the same file: reading it puts it in memory (buildIdOf).
-        const std::optional<fs::path> module = installedModule();
-        const std::string installed = module ? buildIdOf(*module) : std::string();
-        const std::optional<std::string> loaded = buildIdAt(maps.get(), mapped->end - 1);
-        if (installed.empty() || !loaded) return PlasmaPlugin::Unknown;
-        // A loaded one without an id is another build too: the installed one has one.
-        if (*loaded != installed) return PlasmaPlugin::Outdated;
-        found = PlasmaPlugin::Current;
+    std::ifstream maps("/proc/" + std::to_string(pid) + "/maps");
+    bool read = false;
+    bool works = false;
+    bool fails = false;
+    for (std::string line; std::getline(maps, line); read = true) {
+        // <addresses> <permissions> <offset> <device> <inode> <path>
+        const std::size_t permissions = line.find(' ') + 1;
+        const std::size_t path = line.find('/');
+        if (path == std::string::npos || line.size() < permissions + 3 || line[permissions + 2] != 'x') continue;
+        std::string_view file = std::string_view(line).substr(path);
+        if (file.ends_with(kDeleted)) file.remove_suffix(kDeleted.size());
+        const std::size_t name = file.rfind('/') + 1;
+        if (!file.substr(0, name).ends_with(kModuleFolder) || !file.substr(name).starts_with(kModulePrefix)) continue;
+        (file.substr(name) == workingModule() ? works : fails) = true;
     }
+    if (!read || maps.bad()) return PlasmaPlugin::Unknown;
+    if (fails) return judgeByInstalled();
+    return works ? PlasmaPlugin::Current : PlasmaPlugin::None;
 }
 
 void PlasmaPluginReader::read(pid_t pid, std::function<void(PlasmaPlugin)> done) {

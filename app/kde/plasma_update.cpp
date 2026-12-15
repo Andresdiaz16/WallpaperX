@@ -89,7 +89,8 @@ void PlasmaUpdate::check()
         if (turn != m_turn || !loaded) {
             return;
         }
-        if (*loaded == u"current") {
+        // "unknown", like no answer, leaves what was said before: the daemon could not find out.
+        if (*loaded == u"current" || *loaded == u"mismatched") {
             setState(State::UpToDate);
         } else if (m_state == State::Failed) {
             // A restart that left no plasmashell running has "none" loaded, and still failed.

@@ -23,6 +23,8 @@
 //   config-stream       -- answers are applied while notices keep arriving faster than reads end;
 //   splash-hold         -- main.qml's `loading`, which keeps Plasma's login splash up: held until the first
 //                          picture and never again, for about 2 s at most, and not where nothing is set;
+//   package-replaced    -- after the package's files are replaced, a wallpaper made again in the same engine is the
+//                          old one;
 //   config-named        -- run as `plasma_surface_test config-named`, a process of its own (the entry
 //                          plasma_surface_named): a daemon already named when the first change watch
 //                          is created causes one more read, from the watch's first owner lookup;
@@ -72,6 +74,9 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <memory>
@@ -319,13 +324,13 @@ struct Copy {
     }
 };
 
-Copy makeCopy(QQmlEngine& engine, QQuickWindow& window, bool shown) {
+Copy makeCopy(QQmlEngine& engine, QQuickWindow& window, bool shown, const QString& uiDir = kUiDir) {
     Copy copy;
     copy.component = std::make_unique<QQmlComponent>(&engine);
     const QByteArray qml = "import QtQuick\nItem { width: 400; height: 300\n"
                            "  property alias plugin: loader.item\n"
                            "  Loader { id: loader; anchors.fill: parent; source: \"" +
-                           QUrl::fromLocalFile(kUiDir + QStringLiteral("/main.qml")).toString().toUtf8() + "\" } }\n";
+                           QUrl::fromLocalFile(uiDir + QStringLiteral("/main.qml")).toString().toUtf8() + "\" } }\n";
     copy.component->setData(qml, QUrl::fromLocalFile(QCoreApplication::applicationDirPath() + QStringLiteral("/copy.qml")));
     copy.holder.reset(copy.component->create());
     if (copy.holder == nullptr || copy.plugin() == nullptr) {
@@ -1076,6 +1081,91 @@ void splashHoldPhase(QDBusConnection& bus, QQmlEngine& engine, QQuickWindow& win
     }
 }
 
+// GOAL: P4.458 -- after an update has replaced the package's folder while Plasma runs, a wallpaper made again in the same
+//       engine is all the old QML: main.qml, the change watch, the renderer's file and the window watcher. False if any
+//       of them is the new package's, which would then run with the old library.
+// WHY-THIS-SHAPE: the engine is told to drop what nothing uses. It does so on its own only past some number of types,
+//       so without that call a small test keeps the old files whatever the plugin does. The new files differ by a
+//       property, read from the objects themselves.
+// CONTROL: control_batch.sh 2026-12-15, reverted: ConfigWatch::componentComplete() keeping no file
+//       (backend/kde/config_read.cpp) -> "FAIL: a wallpaper made again after an update, in the same engine, is the old one
+//       throughout", all four "new".
+// COVERAGE-ASSERT: another engine must find all four new files in the folder, or the phase is not verified.
+void packageReplacedPhase(ConfigStub& config) {
+    namespace fs = std::filesystem;
+    constexpr const char* kPhase = "P4.458 (package-replaced)";
+    constexpr const char* kNames[] = {"main.qml", "ConfigWatch.qml", "WallpaperSurface.qml", "ScreenWindows.qml"};
+    const QTemporaryDir scratch;
+    const fs::path root = scratch.path().toStdString();
+    const fs::path installed = root / "com.wallpaperx.wallpaper";
+    const fs::path update = root / "update";
+    try {
+        if (!scratch.isValid()) throw std::runtime_error("no temporary folder");
+        fs::copy(WALLPAPERX_PACKAGE_BUILD_DIR, installed, fs::copy_options::recursive);
+        fs::copy(WALLPAPERX_PACKAGE_BUILD_DIR, update, fs::copy_options::recursive);
+        for (const char* name : kNames) {
+            const fs::path file = update / "contents/ui" / name;
+            std::ifstream in(file);
+            std::string text{std::istreambuf_iterator<char>(in), {}};
+            const std::size_t end = text.rfind('}');
+            if (end == std::string::npos) throw std::runtime_error(std::string("no closing brace in ") + name);
+            text.insert(end, "\n    property bool fromUpdate: true\n");
+            std::ofstream out(file);
+            out << text;
+            if (!out.flush()) throw std::runtime_error(std::string("could not write ") + name);
+        }
+    } catch (const std::exception& e) {
+        notVerified(kPhase, std::string("the two packages could not be made: ") + e.what());
+        return;
+    }
+
+    const QString ui = QString::fromStdString((installed / "contents/ui").string());
+    const auto parts = [](const Copy& copy) -> std::vector<QObject*> {
+        if (!copy.holder) return std::vector<QObject*>(4);
+        QObject* const renderer = copy.renderer();
+        QObject* const windows = renderer != nullptr ? renderer->findChild<QObject*>(QStringLiteral("wallpaperxWindows")) : nullptr;
+        return {copy.plugin(), copy.configWatch(), renderer,
+                windows != nullptr ? qvariant_cast<QObject*>(windows->property("item")) : nullptr};
+    };
+    // Which of kNames the copy runs: "old", "new" or "none" for each.
+    const auto running = [&](const Copy& copy) {
+        pumpUntil([&] { const auto all = parts(copy); return std::find(all.begin(), all.end(), nullptr) == all.end(); },
+                  copy.holder ? kArrivalLimitMs : 0);
+        std::string out;
+        for (const QObject* part : parts(copy)) {
+            out += part == nullptr ? "none " : part->property("fromUpdate").isValid() ? "new " : "old ";
+        }
+        return out;
+    };
+    config.setPath("/w.png");
+    QQuickWindow window;
+    window.setGeometry(0, 0, 400, 300);
+    window.show();
+    QQmlEngine engine;
+    addImportPaths(engine);
+    const std::string before = running(makeCopy(engine, window, true, ui));
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    engine.collectGarbage();
+    pumpFor(100);
+
+    // As setup installs: the whole folder swapped, its old files gone.
+    std::error_code failed;
+    fs::rename(installed, root / "old", failed);
+    if (!failed) fs::rename(update, installed, failed);
+    if (!failed) fs::remove_all(root / "old", failed);
+    engine.trimComponentCache();
+    const std::string again = running(makeCopy(engine, window, true, ui));
+    QQmlEngine restarted;
+    addImportPaths(restarted);
+    const std::string afterRestart = running(makeCopy(restarted, window, true, ui));
+    if (failed || before != "old old old old " || afterRestart != "new new new new ") {
+        notVerified(kPhase, "the package was not whole before, or not replaced after: " + before + "/ " + afterRestart + failed.message());
+        return;
+    }
+    check(again == "old old old old ", "a wallpaper made again after an update, in the same engine, is the old one throughout");
+    std::fprintf(stderr, "  main, watch, renderer, windows: %s; in another engine %s\n", again.c_str(), afterRestart.c_str());
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1176,8 +1266,10 @@ int main(int argc, char** argv) {
     const bool restartSelected = phaseSelected("copies-restart");
     const bool unloadedSelected = phaseSelected("unloaded-renderer");
     const bool splashSelected = phaseSelected("splash-hold");
+    const bool replacedSelected = phaseSelected("package-replaced");
     const bool configPhases = anyConfigPhase && lookupSpent;
-    const bool anyMainPhase = copiesSelected || restartSelected || unloadedSelected || splashSelected || configPhases;
+    const bool anyMainPhase =
+        copiesSelected || restartSelected || unloadedSelected || splashSelected || replacedSelected || configPhases;
     if (anyMainPhase && !config.start(why)) {
         notVerified("the main.qml phases", why);
     } else if (anyMainPhase) {
@@ -1325,6 +1417,7 @@ int main(int argc, char** argv) {
         }
 
         if (splashSelected) splashHoldPhase(bus, engine, window, config);
+        if (replacedSelected) packageReplacedPhase(config);
 
         // A copy shown, named, and holding its first answer: the start every config phase counts from.
         // Earlier phases asked about the same screen, so the first answer is counted from here.

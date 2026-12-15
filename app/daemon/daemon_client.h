@@ -276,8 +276,9 @@ public:
     void setScreenFrameRate(QObject* context, int monitorId, int rate, Done done);
     // `rate` is above 0. The daemon refuses a connector no monitor answers to.
     void setOutputRefreshRate(QObject* context, const QString& connector, double rate, Done done);
-    // The WallpaperX plugin the running plasmashell has loaded: "none", "current", "outdated" or "unknown".
-    // The error covers a daemon too old to say.
+    // The WallpaperX plugin the running plasmashell has loaded: "none", "current", "outdated" (restarting Plasma
+    // helps), "mismatched" (it would not) or "unknown" (could not be found out). The error covers a daemon too
+    // old to say.
     void readPlasmaPlugin(QObject* context, std::function<void(std::expected<QString, QString>)> done);
 
 signals:

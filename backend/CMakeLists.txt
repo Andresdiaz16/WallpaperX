@@ -632,20 +632,23 @@ if(WALLPAPERX_BUILD_KDE_PLUGIN)
     # wallpaper unlintable and the lint suite's own completeness check red.
     if(WALLPAPERX_HAVE_FRAME_IMPORT)
         file(GLOB_RECURSE _wx_package_sources CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/kde/kpackage/*)
-        # Built into the module: kde/package_id.cpp says why. The script ignores PACKAGE_FILES: a file added or
-        # deleted changes the command, and so runs it, where no time stamp says that it must.
-        set(_wx_package_id ${CMAKE_CURRENT_BINARY_DIR}/generated/package_id.h)
-        add_custom_command(OUTPUT ${_wx_package_id}
-            COMMAND ${CMAKE_COMMAND}
-                -DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/kde/kpackage
-                -DHEADER=${_wx_package_id}
-                "-DPACKAGE_FILES=${_wx_package_sources}"
-                -P ${CMAKE_CURRENT_SOURCE_DIR}/packaging/write_package_id.cmake
-            DEPENDS ${_wx_package_sources}
-                    ${CMAKE_CURRENT_SOURCE_DIR}/packaging/write_package_id.cmake
-                    ${CMAKE_CURRENT_SOURCE_DIR}/packaging/content_id.cmake
-            VERBATIM)
-        set_source_files_properties(${_wx_package_id} PROPERTIES SKIP_AUTOGEN ON)
+
+        # The plugin's file name carries the number shared/plugin_compatibility.h explains.
+        set(_wx_compatibility_header ${CMAKE_CURRENT_SOURCE_DIR}/../shared/plugin_compatibility.h)
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_wx_compatibility_header})
+        file(READ ${_wx_compatibility_header} _wx_compatibility)
+        if(NOT _wx_compatibility MATCHES "kPluginCompatibility = ([0-9]+);")
+            message(FATAL_ERROR "${_wx_compatibility_header} does not set kPluginCompatibility to a number")
+        endif()
+        set(_wx_compatibility ${CMAKE_MATCH_1})
+        set(_wx_plugin_module_dir ${CMAKE_CURRENT_BINARY_DIR}/qml/${WALLPAPERX_PLUGIN_MODULE})
+        # Made before its module, which writes the name into the qmldir. The QML engine loads only
+        # lib<that name>.so, and without the prefix the import resolves but the plugin is never loaded.
+        qt_add_qml_plugin(wallpaperxplugin
+            URI ${WALLPAPERX_PLUGIN_MODULE}
+            OUTPUT_DIRECTORY ${_wx_plugin_module_dir})
+        set_target_properties(wallpaperxplugin PROPERTIES
+            PREFIX "lib" OUTPUT_NAME wallpaperxplugin-${_wx_compatibility})
 
         qt_add_qml_module(wallpaperxplugin
             URI ${WALLPAPERX_PLUGIN_MODULE}
@@ -656,27 +659,37 @@ if(WALLPAPERX_BUILD_KDE_PLUGIN)
             # WallpaperXRenderer never gets registered and nothing instantiates.
             NO_PLUGIN_OPTIONAL
             SOURCES kde/wallpaperx_item.cpp kde/wallpaperx_item.h kde/config_read.cpp kde/config_read.h
-                    kde/buffer_claims.h kde/package_id.cpp ${_wx_package_id}
-            OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/qml/${WALLPAPERX_PLUGIN_MODULE})
-        target_include_directories(wallpaperxplugin PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR}/../shared ${CMAKE_CURRENT_BINARY_DIR}/generated)
+                    kde/buffer_claims.h
+            OUTPUT_DIRECTORY ${_wx_plugin_module_dir})
+        target_include_directories(wallpaperxplugin PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../shared)
         target_link_libraries(wallpaperxplugin PRIVATE
             wallpaperx-frame-import wallpaperx-log-escape Qt6::Core Qt6::DBus Qt6::Network Qt6::Quick Qt6::Qml)
 
-        # What the daemon tells one build of the plugin from another by; not every compiler asks for one.
-        target_link_options(wallpaperxplugin PRIVATE -Wl,--build-id=sha1)
-
-        # The QML engine looks for lib<plugin>.so, and this target builds as
-        # wallpaperxplugin.so without it -- so the module resolves, the type information is read,
-        # and the plugin is never loaded.
-        set_target_properties(wallpaperxplugin PROPERTIES PREFIX "lib")
+        # The same sources give the same plugin, byte for byte, in whatever folder they are built: setup
+        # tells by its bytes whether there is anything to install. Hence the path maps, on every library
+        # compiled here that is linked into it (the build tree may lie in the source tree, and the last match
+        # is the one applied; in gdb: set substitute-path /wallpaperx <the source folder>),
+        # SOURCE_DATE_EPOCH, as rcc writes the qmldir's time into the plugin otherwise (it ignores 0), and no
+        # run path, whose padding follows the build and install folders. The plugin needs only system
+        # libraries, and glibc reads an empty entry in a run path as plasmashell's working directory.
+        cmake_path(GET CMAKE_CURRENT_SOURCE_DIR PARENT_PATH _wx_source_root)
+        foreach(_wx_target wallpaperxplugin wallpaperx-frame-import wallpaperx-buffer-claims)
+            target_compile_options(${_wx_target} PRIVATE
+                -ffile-prefix-map=${_wx_source_root}=/wallpaperx
+                -ffile-prefix-map=${CMAKE_CURRENT_BINARY_DIR}=/wallpaperx-build)
+        endforeach()
+        set_target_properties(wallpaperxplugin PROPERTIES
+            RULE_LAUNCH_CUSTOM "${CMAKE_COMMAND} -E env SOURCE_DATE_EPOCH=1"
+            SKIP_BUILD_RPATH ON
+            INSTALL_RPATH ""
+            INSTALL_RPATH_USE_LINK_PATH OFF)
 
         set(_wx_installed_module_dir
             ${KDE_INSTALL_DATADIR}/${PLASMA_RELATIVE_DATA_INSTALL_DIR}/wallpapers/com.wallpaperx.wallpaper/contents/ui/${WALLPAPERX_PLUGIN_MODULE})
         install(TARGETS wallpaperxplugin LIBRARY DESTINATION ${_wx_installed_module_dir})
         install(FILES
-            ${CMAKE_CURRENT_BINARY_DIR}/qml/${WALLPAPERX_PLUGIN_MODULE}/qmldir
-            ${CMAKE_CURRENT_BINARY_DIR}/qml/${WALLPAPERX_PLUGIN_MODULE}/wallpaperxplugin.qmltypes
+            ${_wx_plugin_module_dir}/qmldir
+            ${_wx_plugin_module_dir}/wallpaperxplugin.qmltypes
             DESTINATION ${_wx_installed_module_dir})
 
         # The package as the app's first-run setup installs it, module inside: the bundle's half
@@ -684,7 +697,7 @@ if(WALLPAPERX_BUILD_KDE_PLUGIN)
         add_custom_command(OUTPUT ${WALLPAPERX_BUNDLE_DIR}/package.stamp
             COMMAND ${CMAKE_COMMAND}
                 -DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/kde/kpackage
-                -DMODULE_DIR=${CMAKE_CURRENT_BINARY_DIR}/qml/${WALLPAPERX_PLUGIN_MODULE}
+                -DMODULE_DIR=${_wx_plugin_module_dir}
                 -DPLUGIN_FILE=$<TARGET_FILE:wallpaperxplugin>
                 -DMODULE_NAME=${WALLPAPERX_PLUGIN_MODULE}
                 -DPACKAGE_DIR=${WALLPAPERX_PACKAGE_BUILD_DIR}
@@ -3420,12 +3433,5 @@ if(WALLPAPERX_BUILD_KDE_PLUGIN)
             COMMAND ${CMAKE_COMMAND} -DPACKAGE_DIR=${WALLPAPERX_PACKAGE_BUILD_DIR} -DMODULE_NAME=${WALLPAPERX_PLUGIN_MODULE}
                     -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/package_runpath_test.cmake)
         set_tests_properties(package_no_runpath PROPERTIES LABELS "novulkan" TIMEOUT 60 SKIP_REGULAR_EXPRESSION "NOT VERIFIED:")
-        # P4.423: the plugin carries a hash of its package's files.
-        wallpaperx_add_test(NAME package_id
-            COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/kde/kpackage
-                    -DSCRIPT=${CMAKE_CURRENT_SOURCE_DIR}/packaging/write_package_id.cmake
-                    -DPLUGIN=$<TARGET_FILE:wallpaperxplugin> -DSCRATCH=${CMAKE_CURRENT_BINARY_DIR}
-                    -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/package_id_test.cmake)
-        set_tests_properties(package_id PROPERTIES LABELS "novulkan" TIMEOUT 60 SKIP_REGULAR_EXPRESSION "NOT VERIFIED:")
     endif()
 endif()

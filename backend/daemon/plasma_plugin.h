@@ -13,22 +13,22 @@
 
 namespace wallpaperx {
 
-// The WallpaperX plugin a plasmashell has loaded, against the one it would load if started now. A
-// process keeps the module it loaded first until it ends, whatever is installed over it.
+// Whether the WallpaperX plugin a plasmashell has loaded works with this daemon: kPluginCompatibility is the
+// same in both. A process keeps the plugin it loaded first until it ends, whatever is installed over it.
 enum class PlasmaPlugin {
-    None,      // no WallpaperX plugin loaded
-    Current,   // the same build as the installed one, wherever it was loaded from
-    Outdated,  // another build, one without a build id included
-    Unknown,   // the process cannot be read, or the installed plugin is missing or has no build id
+    None,        // no WallpaperX plugin loaded
+    Current,     // one that works with this daemon, of whatever build
+    Outdated,    // one that does not, and a plasmashell started now would load one that does
+    Mismatched,  // one that does not, and neither does the one a whole installed package names
+    Unknown,     // could not be found out, or no whole package is installed: says nothing against an earlier answer
 };
 
 // As GetPlasmaPlugin answers it.
 const char* plasmaPluginName(PlasmaPlugin plugin);
 
-// Compares the modules' build ids, so it works for every version of the plugin already loaded. Unknown on
-// a kernel before Linux 6.11, which does not say what a deleted file's is. Only from outside any
-// container: the kernel refuses a process in a user namespace of its own, as Steam runs the app in,
-// another process's memory map.
+// Read from the plugin's file name, so nothing is asked of plasmashell, and a plugin from before the name
+// carried a number is told too. Only from outside any container: the kernel refuses a process in a user
+// namespace of its own, as Steam runs the app in, another process's memory map.
 PlasmaPlugin plasmaPluginIn(pid_t pid);
 
 // plasmaPluginIn() on a thread of its own, made when first needed: it looks through the data

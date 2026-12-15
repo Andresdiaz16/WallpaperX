@@ -19,8 +19,9 @@ namespace wallpaperx {
 
 class DaemonClient;
 
-// Whether the running plasmashell still has the WallpaperX plugin of before an update loaded, and
-// restarting it, which only restart() does. The daemon says what is loaded (GetPlasmaPlugin).
+// Whether the running plasmashell has a WallpaperX plugin loaded that does not work with the daemon
+// since an update, and restarting it, which only restart() does. The daemon says so (GetPlasmaPlugin);
+// shared/plugin_compatibility.h says when. An older plugin that still works waits for the next login.
 //
 // Read when something may have changed it, never on a timer: the caller calls check() at its start,
 // after installing the plugin and when the user comes back to the window; a daemon or a plasmashell
@@ -35,7 +36,7 @@ class PlasmaUpdate : public QObject {
 
 public:
     // UpToDate: nothing to do, or nothing known. Failed: the restart failed, until another plasmashell
-    // starts or the plugin loaded is the installed one.
+    // starts, the plugin loaded works with the daemon, or a restart would no longer help.
     enum class State { UpToDate, OutOfDate, Restarting, Failed };
     Q_ENUM(State)
 

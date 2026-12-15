@@ -2,7 +2,7 @@
 
 // app/kde/plasma_update.cpp with the real DaemonClient, against stand-ins for the daemon, for
 // plasmashell and for systemd's user manager, each on a connection of its own on the private bus, which can
-// start nothing. No plasmashell and no systemd is reached. Goals P4.419 to P4.421.
+// start nothing. No plasmashell and no systemd is reached. Goals P4.419 to P4.421 and P4.457.
 
 #include "daemon_client.h"
 #include "fake_kscreen.h"
@@ -238,6 +238,36 @@ void follows() {
            QStringLiteral("P4.419: \"unknown\" gave the state %1, an older daemon %2, of %3 questions").arg(int(unknown)).arg(int(older)).arg(s.asked()));
 }
 
+void messageGoes() {
+    // GOAL: P4.457 -- a message already shown stays while the daemon says "unknown" or does not answer, and goes at
+    //       "mismatched", when a restart would no longer help; so does the one of a restart that failed.
+    // WHY-THIS-SHAPE: started from "outdated": from no message, as above, an answer that takes it away looks the same as
+    //       one that leaves it.
+    // CONTROL: control_batch.sh 2026-12-15, each alone, reverted (bytes restored, green again), PlasmaUpdate::check()
+    //       (app/kde/plasma_update.cpp): "mismatched" no longer taking the message away -> "... gave the states 1 1 1 1" and
+    //       "after a failed restart (1), mismatched gave the state 3"; "unknown" taking it away -> "... the states 1 0 0 0".
+    {
+        Scene shown;
+        const State asks = shown.after(QStringLiteral("outdated"));
+        const State cannotTell = shown.after(QStringLiteral("unknown"));
+        shown.daemonFake.refuse.insert(QStringLiteral("GetPlasmaPlugin"),
+                                       {QStringLiteral("org.freedesktop.DBus.Error.NoReply"), QStringLiteral("no reply")});
+        const State noAnswer = shown.after(QStringLiteral("outdated"));
+        shown.daemonFake.refuse.clear();
+        const State noHelp = shown.after(QStringLiteral("mismatched"));
+        expect(asks == State::OutOfDate && cannotTell == State::OutOfDate && noAnswer == State::OutOfDate && noHelp == State::UpToDate,
+               QStringLiteral("P4.457: outdated, unknown, no answer, mismatched gave the states %1 %2 %3 %4")
+                   .arg(int(asks)).arg(int(cannotTell)).arg(int(noAnswer)).arg(int(noHelp)));
+    }
+    Scene failed;
+    failed.systemd.jobResult = QStringLiteral("failed");
+    static_cast<void>(failed.after(QStringLiteral("outdated")));
+    const bool ended = failed.restarted() && failed.update.state() == State::Failed;
+    const State after = failed.after(QStringLiteral("mismatched"));
+    expect(ended && after == State::UpToDate,
+           QStringLiteral("P4.457: after a failed restart (%1), mismatched gave the state %2").arg(ended).arg(int(after)));
+}
+
 void asksAgain() {
     // GOAL: P4.419 -- the app asks again when plasmashell goes, when one comes and when a daemon comes, and nothing
     //       restarts plasmashell meanwhile, though the plugin is outdated all along.
@@ -431,6 +461,7 @@ int main(int argc, char* argv[]) {
     QCoreApplication app(argc, argv);
     if (const auto refused = refuseUnlessPrivateBus()) return *refused;
     runPhase("follows", follows);
+    runPhase("message_goes", messageGoes);
     runPhase("asks_again", asksAgain);
     runPhase("restarts", restarts);
     runPhase("failures", failures);

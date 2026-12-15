@@ -2,12 +2,13 @@
 
 // GetPlasmaPlugin (daemon/plasma_plugin.cpp): the real DbusService on the private bus, asked about a
 // stand-in plasmashell. This process is the stand-in: it owns org.kde.plasmashell and maps the files a
-// plasmashell would have loaded, small ELF files written here with the build ids each case needs.
-// Draws nothing and opens no GPU driver. Goals P4.417 and P4.418.
+// plasmashell would have loaded, under the names a plugin has had and may get.
+// Draws nothing and opens no GPU driver. Goals P4.417, P4.418, P4.456 and P4.457.
 
 #include "daemon/dbus_service.h"
 #include "daemon/plasma_plugin.h"
 #include "daemon/wallpaper_manager.h"
+#include "../shared/plugin_compatibility.h"
 #include "tests/client/scratch_dir.h"
 #include "tests/test_phase.h"
 #include "tests/test_report.h"
@@ -20,7 +21,6 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -33,11 +33,9 @@
 #include <thread>
 #include <vector>
 
-#include <elf.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <sys/utsname.h>
 #include <unistd.h>
 
 namespace {
@@ -51,39 +49,16 @@ using namespace std::chrono_literals;
 
 // Written out, not read from the daemon: these are what Plasma and the installed package use.
 constexpr const char* kPackage = "plasma/wallpapers/com.wallpaperx.wallpaper";
-constexpr const char* kModule = "contents/ui/WallpaperXPlugin/libwallpaperxplugin.so";
+constexpr const char* kModuleFolder = "contents/ui/WallpaperXPlugin";
 constexpr const char* kShellName = "org.kde.plasmashell";
 constexpr size_t kMapped = 4096;
 
-// The smallest file the kernel reads a build id from: an ELF header and one note. `id` 0 gives none.
-std::string elfBytes(unsigned char id) {
-    struct {
-        Elf64_Ehdr header;
-        Elf64_Phdr segment;
-        Elf64_Nhdr note;
-        char owner[4];
-        unsigned char value[20];
-    } file{};
-    std::memcpy(file.header.e_ident, ELFMAG, SELFMAG);
-    file.header.e_ident[EI_CLASS] = ELFCLASS64;
-    file.header.e_ident[EI_DATA] = ELFDATA2LSB;
-    file.header.e_ident[EI_VERSION] = EV_CURRENT;
-    file.header.e_type = ET_DYN;
-    file.header.e_version = EV_CURRENT;
-    file.header.e_phoff = offsetof(decltype(file), segment);
-    file.header.e_ehsize = sizeof(Elf64_Ehdr);
-    file.header.e_phentsize = sizeof(Elf64_Phdr);
-    file.header.e_phnum = 1;
-    file.segment.p_type = id != 0 ? PT_NOTE : PT_NULL;
-    file.segment.p_offset = offsetof(decltype(file), note);
-    file.segment.p_filesz = file.segment.p_memsz = sizeof file.note + sizeof file.owner + sizeof file.value;
-    file.segment.p_align = 4;
-    file.note = {4, sizeof file.value, NT_GNU_BUILD_ID};
-    std::memcpy(file.owner, "GNU", 4);
-    std::memset(file.value, id, sizeof file.value);
-    std::string bytes(reinterpret_cast<const char*>(&file), sizeof file);
-    bytes.resize(kMapped);
-    return bytes;
+// The plugin's file name with that compatibility number, or with none, as before there was one.
+constexpr int kOurs = wallpaperx::kPluginCompatibility;
+constexpr int kOther = kOurs + 1;
+constexpr int kNone = -1;
+std::string moduleName(int number) {
+    return "libwallpaperxplugin" + (number == kNone ? std::string() : "-" + std::to_string(number)) + ".so";
 }
 
 void writeFile(const fs::path& path, const std::string& bytes) {
@@ -108,20 +83,27 @@ public:
     Desktop(const Desktop&) = delete;
     Desktop& operator=(const Desktop&) = delete;
 
-    static fs::path module(const fs::path& directory) { return directory / kPackage / kModule; }
-    // A package with a module of that build id. A file already there is replaced, not written over.
-    fs::path install(const fs::path& directory, unsigned char id) {
-        writeFile(directory / kPackage / "metadata.json", "{}");
-        fs::remove(module(directory));
-        writeFile(module(directory), elfBytes(id));
-        return module(directory);
+    // A package holding a plugin with that number, which its qmldir names, and nothing else. What is there already is
+    // replaced, not written over.
+    fs::path install(const fs::path& directory, int number, char content = 'a') {
+        const fs::path package = directory / kPackage;
+        fs::remove_all(package);
+        writeFile(package / "metadata.json", "{}");
+        const fs::path module = package / kModuleFolder / moduleName(number);
+        writeFile(module, std::string(kMapped, content));
+        writeFile(package / kModuleFolder / "qmldir", "module WallpaperXPlugin\nplugin " + module.stem().string().substr(3) + "\n");
+        return module;
+    }
+    // Takes one file out of the package in that directory, as an install under way may not have written it yet.
+    static void takeOut(const fs::path& directory, const fs::path& file) {
+        if (!fs::remove(directory / kPackage / file)) throw std::runtime_error("no " + file.string() + " to take out");
     }
     void load(const fs::path& path) {
         const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
         map(fd, path.string());
     }
-    // Loads a plugin whose path is longer than the 4096 bytes the kernel can give.
-    void loadBeyondPathLimit(unsigned char id) {
+    // Loads a plugin whose path is longer than the 4096 bytes a path given to the kernel may have.
+    void loadBeyondPathLimit(int number) {
         const fs::path deep = m_root / "deep";
         fs::create_directories(deep);
         int at = ::open(deep.c_str(), O_DIRECTORY | O_CLOEXEC);
@@ -132,11 +114,10 @@ public:
             at = next;
         };
         for (int i = 0; i < 25; ++i) into(std::string(200, static_cast<char>(97 + i)));
-        const fs::path tail(kModule);
-        for (const fs::path& part : tail.parent_path()) into(part.string());
-        const int fd = at >= 0 ? ::openat(at, tail.filename().c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600) : -1;
+        for (const fs::path& part : fs::path(kModuleFolder)) into(part.string());
+        const int fd = at >= 0 ? ::openat(at, moduleName(number).c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600) : -1;
         if (at >= 0) ::close(at);
-        const std::string bytes = elfBytes(id);
+        const std::string bytes(kMapped, 'a');
         if (fd >= 0 && ::write(fd, bytes.data(), bytes.size()) != static_cast<ssize_t>(bytes.size())) {
             ::close(fd);
             throw std::runtime_error("the file beyond the path limit could not be written");
@@ -216,19 +197,6 @@ std::string ask(sdbus::IProxy& proxy) {
     return loaded;
 }
 
-// The query is Linux 6.11 or newer; before it every answer is "unknown" by design.
-bool kernelAnswers() {
-    utsname host{};
-    int major = 0;
-    int minor = 0;
-    if (::uname(&host) != 0 || std::sscanf(host.release, "%d.%d", &major, &minor) != 2) return false;
-    return major > 6 || (major == 6 && minor >= 11);
-}
-
-constexpr unsigned char kOurs = 0xa1;
-constexpr unsigned char kOther = 0xb2;
-constexpr unsigned char kNoId = 0;
-
 void answers(const fs::path& scratch) {
     Daemon daemon;
     const auto proxy = client();
@@ -237,27 +205,25 @@ void answers(const fs::path& scratch) {
     };
     // CONTROL: control_batch.sh 2026-12-14, each alone, reverted (bytes restored, green again): NameHasNoOwner answered as unknown
     //       (backend/daemon/dbus_service.cpp) -> "no plasmashell runs: answered unknown, not none"; a maps file that cannot
-    //       be opened answered as none (backend/daemon/plasma_plugin.cpp) -> "a process that is gone: the answer is not unknown".
+    //       be opened answered as none (backend/daemon/plasma_plugin.cpp, run again 2026-12-15) -> "a process that is gone: the
+    //       answer is not unknown".
     grade("no plasmashell runs", ask(*proxy), "none");
     check(wallpaperx::plasmaPluginIn(0x7ffffff0) == PlasmaPlugin::Unknown, "P4.417: a process that is gone: the answer is not unknown");
 
-    // GOAL: P4.417 -- GetPlasmaPlugin compares builds, not files: "current" for the installed build wherever its
-    //       file lies and also deleted, "outdated" for another build or one without an id, "none" without a
-    //       plugin or a plasmashell, "unknown" when it cannot tell.
+    // GOAL: P4.417, P4.456, P4.457 -- GetPlasmaPlugin says whether the loaded plugin works with this daemon: "current" for this
+    //       daemon's compatibility number, of whatever build, wherever its file lies and also replaced; "outdated"
+    //       for another number or none while the installed plugin has this one, "mismatched" while a whole installed
+    //       package names another, so that a restart of Plasma would not help; "none" without a plugin or a
+    //       plasmashell; "unknown" when it cannot tell, as with a package half there, gone or unreadable.
     // WHY-THIS-SHAPE: each row asks the real daemon over the bus about files really mapped executable here. Giving
-    //       plasmaPluginIn() a faked maps file is simpler, but the kernel query on a deleted file, and on one
-    //       whose path it cannot give, is exactly what can be got wrong.
-    // CONTROL: control_batch.sh 2026-12-14, each alone, reverted (bytes restored, green again), backend/daemon/plasma_plugin.cpp:
-    //       `found` starting as unknown -> "plasmashell without the plugin: answered unknown"; a match left at none ->
-    //       "the installed file loaded: answered none"; another path taken for another build -> "loaded from another
-    //       folder: answered outdated"; " (deleted)" not cut off -> "the same build installed again ...: answered none"; the
-    //       comparison of ids dropped -> "another build ...: answered current"; an empty loaded id as unknown -> "a loaded
-    //       plugin without a build id: answered unknown"; an empty installed id let through -> "neither plugin ...: answered
-    //       current"; the data directories reversed -> "the package in the home folder ...: answered current"; the search going
-    //       on past a package without the module -> "a package without the module ...: answered current"; an empty path
-    //       passed over -> "only a file with a path too long ...: answered none"; no second query without the path -> "such a
-    //       file and another build: answered unknown"; a match not settling that unknown -> "such a file and the installed
-    //       build: answered unknown".
+    //       plasmaPluginIn() a faked maps file is simpler, but what the kernel writes for a replaced file, and for
+    //       one with a very long path, is exactly what can be got wrong.
+    // CONTROL: control_batch.sh 2026-12-15, each alone, reverted (bytes restored, green again), backend/daemon/plasma_plugin.cpp:
+    //       every number taken as working -> eleven rows, "another number, and ours installed over it: answered current"
+    //       first; none taken as working -> the four "current" rows answered outdated; the installed package judged by
+    //       our library lying in it, not by its qmldir -> "another number installed, with ours left beside it: answered
+    //       outdated"; judgeByInstalled() answering Mismatched for a package half there -> the three rows of a package without
+    //       its library, its qmldir or its metadata.json answered mismatched.
     // COVERAGE-ASSERT: the number of rows asked is asserted.
     struct Row {
         const char* what;
@@ -267,52 +233,74 @@ void answers(const fs::path& scratch) {
     const Row rows[] = {
         {"plasmashell without the plugin", "none", [](Desktop& d) { d.install(d.home, kOurs); }},
         {"the installed file loaded", "current", [](Desktop& d) { d.load(d.install(d.home, kOurs)); }},
-        {"the installed build loaded from another folder", "current",
+        {"the same number loaded from another folder", "current",
          [](Desktop& d) {
              d.install(d.home, kOurs);
              d.load(d.install(d.shared, kOurs));
          }},
-        {"the same build installed again over the loaded one", "current",
+        {"another build with the same number installed over the loaded one", "current",
          [](Desktop& d) {
-             d.load(d.install(d.home, kOurs));
-             d.install(d.home, kOurs);
+             d.load(d.install(d.home, kOurs, 'a'));
+             d.install(d.home, kOurs, 'b');
          }},
-        {"another build installed over the loaded one", "outdated",
+        {"another number, and ours installed over it", "outdated",
          [](Desktop& d) {
              d.load(d.install(d.home, kOther));
              d.install(d.home, kOurs);
          }},
-        {"a loaded plugin without a build id", "outdated",
+        {"a plugin from before there was a number", "outdated",
          [](Desktop& d) {
-             d.load(d.install(d.home, kNoId));
+             d.load(d.install(d.home, kNone));
              d.install(d.home, kOurs);
          }},
-        {"neither plugin with a build id", "unknown", [](Desktop& d) { d.load(d.install(d.home, kNoId)); }},
-        {"the package in the home folder hides the shared one", "outdated",
+        {"another number, also installed", "mismatched", [](Desktop& d) { d.load(d.install(d.home, kOther)); }},
+        {"the package in the home folder hides the shared one", "mismatched",
+         [](Desktop& d) {
+             d.load(d.install(d.home, kOther));
+             d.install(d.shared, kOurs);
+         }},
+        {"a package in the home folder that works hides the shared one", "outdated",
          [](Desktop& d) {
              d.install(d.home, kOurs);
              d.load(d.install(d.shared, kOther));
          }},
-        {"a package without the module hides the shared one", "unknown",
-         [](Desktop& d) {
-             fs::remove(d.install(d.home, kOurs));
-             d.load(d.install(d.shared, kOurs));
-         }},
-        {"only a file with a path too long to give", "unknown",
+        {"a plugin with a very long path", "current",
          [](Desktop& d) {
              d.install(d.home, kOurs);
              d.loadBeyondPathLimit(kOurs);
          }},
-        {"such a file and another build", "outdated",
-         [](Desktop& d) {
-             d.install(d.home, kOurs);
-             d.load(d.install(d.shared, kOther));
-             d.loadBeyondPathLimit(kOurs);
-         }},
-        {"such a file and the installed build", "current",
+        {"another number with a very long path, beside ours", "outdated",
          [](Desktop& d) {
              d.load(d.install(d.home, kOurs));
-             d.loadBeyondPathLimit(kOurs);
+             d.loadBeyondPathLimit(kOther);
+         }},
+        {"ours installed, with another number left beside it", "outdated",
+         [](Desktop& d) {
+             const fs::path left = d.install(d.home, kOurs).replace_filename(moduleName(kOther));
+             writeFile(left, std::string(kMapped, 'a'));
+             d.load(left);
+         }},
+        {"another number installed, with ours left beside it", "mismatched",
+         [](Desktop& d) {
+             fs::path module = d.install(d.home, kOther);
+             d.load(module);
+             writeFile(module.replace_filename(moduleName(kOurs)), std::string(kMapped, 'a'));
+         }},
+        {"a package without the library its qmldir names", "unknown",
+         [](Desktop& d) {
+             d.load(d.install(d.home, kOther));
+             d.takeOut(d.home, fs::path(kModuleFolder) / moduleName(kOther));
+         }},
+        {"a package without its qmldir", "unknown",
+         [](Desktop& d) {
+             d.load(d.install(d.home, kOther));
+             d.takeOut(d.home, fs::path(kModuleFolder) / "qmldir");
+         }},
+        {"a package without metadata.json, before a whole one of another number", "unknown",
+         [](Desktop& d) {
+             d.load(d.install(d.shared, kOther));
+             d.install(d.home, kOther);
+             d.takeOut(d.home, "metadata.json");
          }},
     };
     Shell shell;
@@ -323,13 +311,13 @@ void answers(const fs::path& scratch) {
         grade(row.what, ask(*proxy), row.want);
         ++asked;
     }
-    check(asked == 12, "P4.417: not all twelve cases were asked");
+    check(asked == 16, "P4.417: not all sixteen cases were asked");
 
     // GOAL: P4.417 -- the daemon asks plasmashell nothing to answer.
     // WHY-THIS-SHAPE: a filter on the stand-in sees every call, whatever object or interface it names; the one call
     //       made here comes after the daemon's on the bus and shows that the filter counts.
-    // CONTROL: control_batch.sh 2026-12-14, reverted: completeGetPlasmaPlugin() sending plasmashell a Ping
-    //       (backend/daemon/dbus_service.cpp) -> "plasmashell was called 12 times by the daemon".
+    // CONTROL: control_batch.sh 2026-12-15, reverted: completeGetPlasmaPlugin() sending plasmashell a Ping
+    //       (backend/daemon/dbus_service.cpp) -> "plasmashell was called 16 times by the daemon".
     auto own = sdbus::createProxy(sdbus::ServiceName{kShellName}, sdbus::ObjectPath{"/"});
     own->callMethod("Ping").onInterface("org.freedesktop.DBus.Peer").withTimeout(10s);
     check(shell.calls() == 1, ("P4.417: plasmashell was called " + std::to_string(shell.calls() - 1) + " times by the daemon").c_str());
@@ -456,26 +444,13 @@ int main() {
     using wallpaperx::testing::phaseSelected;
     const wallpaperx::testing::ScratchStateHome stateHome;
     const wallpaperx::testing::ScratchDir scratch("plasmaplugin");
-    const bool kernel = kernelAnswers();
     if (!stateHome.ok() || !scratch.ok()) {
         notVerified("P4.417, P4.418", "no scratch directory could be made");
         return wallpaperx::testing::reportNotVerifiedOrPassed();
     }
-    if (phaseSelected("answers")) {
-        if (kernel) {
-            guardedPhase("answers", [&] { answers(scratch.path()); });
-        } else {
-            notVerified("P4.417", "this kernel is older than 6.11 and does not say what build a process has loaded");
-        }
-    }
+    if (phaseSelected("answers")) guardedPhase("answers", [&] { answers(scratch.path()); });
     if (phaseSelected("lockOrder")) guardedPhase("lockOrder", lockOrder);
-    if (phaseSelected("questions")) {
-        if (kernel) {
-            guardedPhase("questions", [&] { questions(scratch.path()); });
-        } else {
-            notVerified("P4.418 (many questions)", "this kernel is older than 6.11, so no answer can be current");
-        }
-    }
+    if (phaseSelected("questions")) guardedPhase("questions", [&] { questions(scratch.path()); });
     if (wallpaperx::testing::reportCheckFailures()) return 1;
     return wallpaperx::testing::reportNotVerifiedOrPassed();
 }

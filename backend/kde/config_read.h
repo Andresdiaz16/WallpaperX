@@ -6,6 +6,7 @@
 #include <QNetworkReply>
 #include <QObject>
 #include <QPointer>
+#include <QQmlParserStatus>
 #include <QString>
 #include <QtQml/qqmlregistration.h>
 
@@ -140,8 +141,9 @@ private:
 // only to retry a failed read: the daemon announced a change, the first lookup of its bus name found
 // an owner, or the name changed owner -- a daemon arriving, leaving or replaced. main.qml asks once
 // this watch has loaded; this reports what comes after its creation, and makes the reads. GUI thread.
-class ConfigWatch : public QObject {
+class ConfigWatch : public QObject, public QQmlParserStatus {
     Q_OBJECT
+    Q_INTERFACES(QQmlParserStatus)
     QML_NAMED_ELEMENT(WallpaperXConfigWatch)
 
 public:
@@ -156,6 +158,10 @@ public:
     // finished() handlers have run; unanswered, it goes with this watch. Read its properties inside
     // the handler, never after.
     Q_INVOKABLE wallpaperx::ConfigRead* fetch(const QString& output);
+
+    void classBegin() override {}
+    // Keeps the QML files beside the one this was made in loaded for as long as the engine lives.
+    void componentComplete() override;
 
 signals:
     void configChanged();

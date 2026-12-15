@@ -2867,4 +2867,5 @@ void WallpaperXItem::releaseResources() {
 
 }  // namespace wallpaperx
 
+#include "moc_wallpaperx_item.cpp"
 #include "wallpaperx_item.moc"
