@@ -7,9 +7,12 @@
 // with the install's built-in glow materials, as setPostProcessing() says, the scene's canvas laid onto the
 // target as place() says, as the scene stands at the time setTime() gave and with the settings
 // apply() gave: keyframe animations, sprite sheets and the shaders' g_Time move with the time, bound
-// values with the settings. What it does not draw yet -- particles, text a script writes, sound,
-// scripts, puppet warps -- is skipped and listed by notDrawn(), and so is a layer or an effect this
-// renderer refuses; neither fails the scene.
+// values with the settings, and what the scene's scripts gave a value stands before either. What it does not
+// draw yet -- particles, sound, puppet warps -- is skipped and listed by notDrawn(), and so is a layer or an
+// effect this renderer refuses; neither fails the scene.
+//
+// It starts the scripts (SceneScripting) and draws what they gave; scripts() is for the scene's clock to run
+// them by. Words a script writes are not drawn before it has run, as until then they are a placeholder.
 //
 // A text layer is an image layer whose picture is its words' coverage (text_picture.h), drawn on the
 // processor at the size it covers on the largest target its views place it on: again by prepare() when
@@ -44,6 +47,7 @@
 #include "daemon/we_compat/shader_program.h"
 #include "daemon/we_compat/picture_copy.h"
 #include "daemon/we_compat/texture_plan.h"
+#include "daemon/we_scripts/scene_scripts.h"
 #include "we_project.h"
 
 #include "renderers/renderer_base.h"
@@ -57,7 +61,9 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -101,6 +107,24 @@ struct SceneMemory {
     // The item's compressed copies, which its package's pictures are held as where one fits and the device
     // samples block formats; read during construction only. Null: every picture as it is.
     const PictureCopies* copies = nullptr;
+};
+
+// The longest a scene being built waits for its scripts' first answer, which takes a few milliseconds. Past it the
+// scene is drawn without, and what they give is taken once it comes.
+inline constexpr std::chrono::milliseconds kFirstScriptsWait{500};
+
+// How a scene's scripts are run.
+struct SceneScripting {
+    // As SceneScripts::Setup's.
+    std::filesystem::path program;
+    std::string language = "en-us";
+    // The scene's time they start at.
+    double seconds = 0;
+    std::chrono::milliseconds wait = kFirstScriptsWait;
+    // Those to go on with, of the same scene: another renderer may be drawing with them still, and nothing is waited
+    // for. Null, or of another scene: the constructor starts new ones and puts them here, as soon as they are made, so
+    // that a constructor that throws leaves them to the next. They stay null for a scene without any.
+    std::shared_ptr<SceneScripts> scripts;
 };
 
 // Thrown by the constructor when a copy SceneMemory::copies gave could not be read after all: the scene
@@ -173,11 +197,12 @@ public:
     // the limit with every texture halved that can be, or for HighQuality with the canvases and text alone --
     // and what the Device and memory throw. `settings`
     // are the item's settings at their current values, which bound values take; the scene starts at time 0.
-    // `scene` is not kept. Reading and unpacking a texture and compiling a program run under `giveWay`'s await(),
+    // `scene` is not kept. Null `scripting`: its scripts are not run, which notDrawn() says. Their screen is
+    // `first`'s target. Reading and unpacking a texture and compiling a program run under `giveWay`'s await(),
     // with a step() between any two pieces of the rest; what those throw passes through.
     SceneRenderer(Device& device, const Scene& scene, const SceneFiles& files, const ShaderCompiler& compiler,
                   std::span<const Setting> settings, std::optional<FirstTarget> first = std::nullopt, GiveWay& giveWay = GiveWay::inPlace(),
-                  const SceneMemory& memory = {});
+                  const SceneMemory& memory = {}, SceneScripting* scripting = nullptr);
     ~SceneRenderer() override;
 
     // What compileAhead() did: the programs it asked for, and those the compiler process failed at -- crashed,
@@ -205,6 +230,16 @@ public:
     // for either leaves the one it has.
     bool apply(std::span<const Setting> settings);
 
+    // The scene's scripts, whose values it draws with; null for a scene without any, or not given the means to run
+    // them. Whoever keeps the scene's clock runs them, for the time given to setTime(): a frame is due when
+    // scriptRevision() is no longer the one the last was drawn with, whatever nextChange() says.
+    SceneScripts* scripts() const { return m_scripts.get(); }
+    // To hand on to another renderer of the scene (SceneScripting::scripts).
+    const std::shared_ptr<SceneScripts>& sharedScripts() const { return m_scripts; }
+    // Moves with what the scripts change of the picture: not with what nobody sees, a hidden layer's place or a field not
+    // drawn.
+    std::uint64_t scriptRevision() const;
+
     // How the scene-wide glow is drawn from the next prepare() on, Ultra until called: not at all, as the
     // scene's normal one, or in an HDR scene from its HDR threshold. Nothing is rebuilt but a view's
     // (viewFor()), which holds neither the glow's pictures nor the frame copy while only the glow would read that.
@@ -227,8 +262,8 @@ public:
     // Keyframes and sprite sheets follow time() itself.
     static constexpr double kShaderTimeWrap = 86400;
 
-    // When the picture next differs from one drawn at time(), with the settings as they stand; ask
-    // again after apply(). Nothing: never, so no frame is due until a setting, the placement or the
+    // When the picture next differs from one drawn at time(), with the settings and the scripts' values as they
+    // stand; ask again after apply(). Nothing: never, so no frame is due until a setting, the placement or the
     // target changes. A time after time(): a keyframe animation's next whole frame on its own fps,
     // until which its values hold, or a sprite sheet's next frame. time() itself: a shader moves with
     // g_Time, an effect shown carries its picture over from frame to frame (or kKeyframeTiming is
@@ -312,7 +347,8 @@ public:
     // next of this many places in turn.
     static constexpr std::uint32_t kUniformSlots = 3;
 
-    // notDrawn(scene), then the layers and effects refused here, then the fonts standing in for others and
+    // notDrawn(scene), then the layers and effects refused here, then what the scripts could not do and those that
+    // stopped, then the fonts standing in for others and
     // the system fonts taken for characters a font lacks, in the text as last laid out: ask after the
     // prepare() that follows a change. Reads no font.
     std::vector<NotDrawn> notDrawn() const;
@@ -433,6 +469,8 @@ private:
     // Sets each plan's step, so that the pictures take no more than `share` bytes together: what each
     // needs where there is room, whatever the others took before.
     void fitTexts(std::vector<TextPlan>& plans, std::uint64_t share, bool reclaim) const;
+    // The layer's words as they stand; none while they are a script's placeholder.
+    std::string_view wordsOf(const TextLayer& text) const;
     // TextFonts' number of the font the layer's values ask for.
     std::size_t fontOf(const TextLayer& text);
     void sendTexts(VkCommandBuffer cmd);
@@ -452,6 +490,8 @@ private:
     Moment now() const { return {m_settings, m_seconds}; }
     void showNodes() const;
     bool drawn(const Draw& draw) const;
+    // Of every field there is, seen or not.
+    std::uint64_t allScriptsRevision() const { return m_scripts ? m_scripts->revision() : 0; }
     // Every node's transform and visibility and every sprite sheet's frame, unless m_posed.
     void pose();
     template <class OnField, class OnSheet, class OnTime> void eachSource(OnField&& field, OnSheet&& sheet, OnTime&& time) const;
@@ -471,10 +511,16 @@ private:
     std::optional<Resolved<Vec3>> m_clearColor;
     Placement m_placement;
     SettingValues m_settings;
+    std::shared_ptr<SceneScripts> m_scripts;
     double m_seconds = 0;
-    // pose() has run for all it depends on as it stands: the nodes and draws, m_settings, m_seconds and
-    // which texts are empty. Whatever changes one of them clears this.
+    // pose() has run for all it depends on as it stands: the nodes and draws, m_settings, m_seconds,
+    // which texts are empty, and the scripts' values. Whatever changes one of them clears this, but for the last:
+    // they stood at m_posedRevision.
     bool m_posed = false;
+    std::uint64_t m_posedRevision = 0;
+    // scriptRevision(), and the allScriptsRevision() it was worked out at.
+    mutable std::uint64_t m_shownRevision = 0;
+    mutable std::uint64_t m_shownRevisionAt = 0;
 
     // The first is a 1x1 white placeholder, for a slot nothing else fills.
     std::vector<std::unique_ptr<Uploaded>> m_textures;

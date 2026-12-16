@@ -69,5 +69,7 @@ bool sceneSettingsDiffer(const WallpaperProperties& a, const WallpaperProperties
 // wallpaperx-shader-compiler beside this executable, which is where both the build and the install
 // put it; empty when the executable cannot be named.
 std::filesystem::path defaultShaderCompilerPath();
+// wallpaperx-scene-scripts, the same way.
+std::filesystem::path defaultSceneScriptsPath();
 
 }  // namespace wallpaperx

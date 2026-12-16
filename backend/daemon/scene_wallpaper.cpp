@@ -25,6 +25,7 @@ namespace {
 
 constexpr const char* kComponent = "SceneWallpaper";
 constexpr const char* kCompilerName = "wallpaperx-shader-compiler";
+constexpr const char* kScriptsName = "wallpaperx-scene-scripts";
 
 [[noreturn]] void refuse(const std::string& reason, const std::string& file) {
     throw WallpaperContentError(describeRejection(kComponent, reason, file));
@@ -116,6 +117,12 @@ std::optional<we::Setting::Value> valueFor(const we::Setting& setting, const Pro
     return std::nullopt;
 }
 
+std::filesystem::path besideThisProgram(const char* name) {
+    std::error_code ec;
+    const std::filesystem::path exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+    return ec ? std::filesystem::path() : exe.parent_path() / name;
+}
+
 std::string inFolder(const std::string& folder, std::string_view name) {
     std::string file = folder;
     if (!file.ends_with('/')) file += '/';
@@ -190,10 +197,8 @@ bool sceneSettingsDiffer(const WallpaperProperties& a, const WallpaperProperties
     return differs(a, b) || differs(b, a);
 }
 
-std::filesystem::path defaultShaderCompilerPath() {
-    std::error_code ec;
-    const std::filesystem::path exe = std::filesystem::read_symlink("/proc/self/exe", ec);
-    return ec ? std::filesystem::path() : exe.parent_path() / kCompilerName;
-}
+std::filesystem::path defaultShaderCompilerPath() { return besideThisProgram(kCompilerName); }
+
+std::filesystem::path defaultSceneScriptsPath() { return besideThisProgram(kScriptsName); }
 
 }  // namespace wallpaperx

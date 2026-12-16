@@ -3,8 +3,8 @@
 # The compiled-shader cache key's sources part (daemon/we_compat/translation_digest.cmake), run on copies
 # of the sources it is made from.
 #
-#   cmake -DARGUMENTS=<the build's arguments.cmake> -DBC7ENC_ARCHIVE=<the encoder's, so that configuring the
-#         project here downloads nothing> [-DMULTI_CONFIG=ON] -P translation_digest_test.cmake
+#   cmake -DARGUMENTS=<the build's arguments.cmake> -DBC7ENC_ARCHIVE=<the encoder's> -DQUICKJS_ARCHIVE=<the script engine's:
+#         so that configuring the project here downloads nothing> [-DMULTI_CONFIG=ON] -P translation_digest_test.cmake
 #
 # MULTI_CONFIG runs the check of a generator of several build types alone, which needs ninja.
 #
@@ -87,7 +87,7 @@ endfunction()
 if(NOT MULTI_CONFIG)
 
 list(TRANSFORM SOURCES REPLACE ".*/" "" OUTPUT_VARIABLE names)
-foreach(source shader_translate.cpp shader_conversions.cpp shader_program.cpp json_document.cpp compiler_server.cpp)
+foreach(source shader_translate.cpp shader_conversions.cpp shader_annotations.cpp shader_program.cpp json_document.cpp compiler_server.cpp confinement.cpp)
     check("the build counts ${source}" source IN_LIST names)
 endforeach()
 check("the build does not count the scene reader" NOT scene.cpp IN_LIST names)
@@ -205,7 +205,8 @@ function(configured out)
     set(folder "${scratch}/configured ${configure}")
     execute_process(COMMAND "${CMAKE_COMMAND}" -C "${scratch}/locations.cmake" -S "${ROOT}backend" -B "${folder}"
                             "-DCMAKE_CXX_COMPILER=${COMPILER}" -DWALLPAPERX_BUILD_KDE_PLUGIN=OFF
-                            "-DWALLPAPERX_BC7ENC_ARCHIVE=${BC7ENC_ARCHIVE}" ${ARGN}
+                            "-DWALLPAPERX_BC7ENC_ARCHIVE=${BC7ENC_ARCHIVE}"
+                            "-DWALLPAPERX_QUICKJS_ARCHIVE=${QUICKJS_ARCHIVE}" ${ARGN}
                     RESULT_VARIABLE result OUTPUT_QUIET ERROR_VARIABLE error)
     if(result EQUAL 0)
         set(error "")

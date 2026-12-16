@@ -16,6 +16,7 @@
 #include <expected>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -112,6 +113,8 @@ struct FieldLayer {
     // outside 0.001 to 1000". Unless the field is text, `source` is then Fixed, whatever binding was
     // written beside it, and so is that of every layer inside this one. Empty when none was left out.
     std::string ignoredAnimation;
+    // The settings the scene gives the script's own, its "scriptproperties" object as JSON; empty for none.
+    std::string scriptProperties;
 };
 
 // A value the format lets be fixed, bound to a setting, keyframe-animated or both, and in any of those
@@ -121,12 +124,13 @@ template <class T> struct Field {
     // value at rest. With layers `within`, the innermost one's.
     T value{};
     Source source;
-    // SceneScript (JavaScript) source; empty for none. Not run before stage 5.
+    // SceneScript (JavaScript) source; empty for none. Run by we_scripts/scene_scripts.h, not here.
     std::string script;
     // The fields written as this one's value, each inside the one before; empty for a plain value.
     std::vector<FieldLayer> within;
-    // As FieldLayer's, for the animation written on the field itself.
+    // As FieldLayer's, for what is written on the field itself.
     std::string ignoredAnimation;
+    std::string scriptProperties;
 };
 
 enum class Alignment { Center, Left, Right, Top, Bottom, TopLeft, TopRight, BottomLeft, BottomRight };
@@ -235,6 +239,11 @@ struct Effect {
 struct EffectPassValues {
     std::map<std::string, std::int64_t> combos;
     std::map<std::string, Field<Constant>> constants;
+    // What `constants` leaves out, as a script finds it (shader_settings.h). Drawn with only once one has set it: until then the
+    // program draws with what it has itself, which may be another value for each of several inputs of one name.
+    std::map<std::string, Field<Constant>> unset;
+    // Which of both the drawing counts as shares of the layer's own (shader_settings.h): a number one lacks is 1, and 0 in any other.
+    std::set<std::string> shares;
     TextureSlots textures;
     std::vector<UserTexture> userTextures;
 };
@@ -246,6 +255,14 @@ struct EffectInstance {
     std::vector<EffectPassValues> passes;
     // Why the entry itself is not read, a sentence; empty when it is. Such an effect is not drawn.
     std::string error;
+    // What scripts find it by; empty for none.
+    std::string name;
+};
+
+// One of a layer's puppet-warp animations: what a script may be bound to or turn off. Not drawn.
+struct AnimationLayer {
+    std::string name;
+    Field<bool> visible{true};
 };
 
 struct ImageObject {
@@ -264,11 +281,15 @@ struct ImageObject {
     std::optional<Instance> instance;
     // In the order they apply.
     std::vector<EffectInstance> effects;
+    // An entry that does not read is left at its defaults, so the others keep their places.
+    std::vector<AnimationLayer> animationLayers;
 };
 
 // The kinds below are recognised and kept, with the file each names, but not drawn in stage 2.
 struct ParticleObject {
     std::string file;
+    // Its "instanceoverride" members that hold numbers, by name: "rate", "alpha", "colorn" ...
+    std::map<std::string, Field<Constant>> overrides;
 };
 // A text layer. Its stored box (`size`) is the editor's own measure of the words, so it is not kept.
 struct TextObject {
@@ -280,7 +301,7 @@ struct TextObject {
     // A file in the package or the assets, or "systemfont_<name>": the system's font of that name. Empty
     // when the layer names none. A setting's is not checked (usableName()).
     Field<std::string> font;
-    // With a script the value is only a placeholder, which must never be shown: writtenByScript().
+    // With a script the value is only a placeholder, not to be shown before the script has run: writtenByScript().
     Field<std::string> words;
     // Of 300 to the inch, one pixel a canvas unit (INFERRED: the boxes the editor stores).
     Field<double> pointSize{32.0};
@@ -307,12 +328,16 @@ struct TextObject {
     ImageObject look;
 
     bool writtenByScript() const;
+    // By one that takes them from the music playing on the computer.
+    bool writtenFromMedia() const;
     // Nothing for any other word.
     static std::optional<Edge> horizontalEdge(std::string_view word);
     static std::optional<Edge> verticalEdge(std::string_view word);
 };
 struct SoundObject {
     std::vector<std::string> files;
+    // Waits for a script to start it.
+    bool startSilent = false;
 };
 // A 3D model object; none of the user's scenes has one.
 struct MeshObject {
@@ -327,6 +352,9 @@ struct UnknownObject {
     std::string member;
 };
 
+// As scene.json names it: "center", "topleft".
+std::string_view alignmentName(Alignment alignment);
+
 struct SceneObject {
     std::int64_t id = 0;
     std::string name;
@@ -338,14 +366,14 @@ struct SceneObject {
     // Radians about x, y and z.
     Field<Vec3> angles;
     Field<bool> visible{true};
-    Vec2 parallaxDepth{1.0, 1.0};
+    Field<Vec2> parallaxDepth{{1.0, 1.0}};
     std::variant<ImageObject, ParticleObject, TextObject, SoundObject, MeshObject, GroupObject, UnknownObject> content;
 };
 
 // "image", "particle", "text", "sound", "model", "group" or "unknown".
 std::string_view kindName(const SceneObject& object);
 // What the object is drawn with as a layer: an image layer itself, or the look of a text layer that is
-// read and whose words no script writes; null for any other.
+// read; null for any other.
 const ImageObject* lookOf(const SceneObject& object);
 
 // The install's built-in materials the scene-wide glow is drawn with, one pass each, in drawing order
@@ -418,15 +446,16 @@ struct NotDrawn {
     // notDrawn() never lists; only a renderer does.
     // Bloom, Hdr: the scene's own, listed unless written plainly off, as a setting may turn them on; a
     // renderer that draws the glow takes Bloom out and makes Hdr HdrGlow, the glow drawn without HDR.
-    // Animation: one left out (ignoredAnimation), once a field, after the field's script if it has
-    // one. A material constant's is listed once, under the first layer using the material.
-    // Media, SoundReactive: what shows the music playing on the computer, and what moves with its
-    // sound. A script's is listed beside its Script entry, with the same object and field.
-    // Text: a text layer that cannot be read, or that a renderer has no font for. ScriptedText: one
-    // whose words a script writes, hidden rather than shown with its placeholder. Font: text drawn, but
+    // Animation: one left out (ignoredAnimation), once a field. A material constant's is listed once,
+    // under the first layer using the material.
+    // Script: a script that is not run, on a field scripts have no name for, or what one asked for that is not there
+    // yet. ScriptsStopped: what was stopped, past a limit or with its process, or all of them (an empty
+    // `what`); one its own errors end is not listed. Only a renderer lists either of the last two.
+    // Media, SoundReactive: what shows the music playing on the computer, and what moves with its sound.
+    // Text: a text layer that cannot be read, or that a renderer has no font for. Font: text drawn, but
     // in another font than its own; only a renderer lists it.
     enum class Kind {
-        Particles, Text, ScriptedText, Sound, Mesh, Effect, Script, Puppet, Unknown, Layer, Bloom, Hdr, HdrGlow, Animation,
+        Particles, Text, Sound, Mesh, Effect, Script, ScriptsStopped, Puppet, Unknown, Layer, Bloom, Hdr, HdrGlow, Animation,
         Media, SoundReactive, Font
     };
     Kind kind = Kind::Particles;
@@ -445,7 +474,7 @@ std::vector<NotDrawn> notDrawn(const Scene& scene);
 std::string_view kindName(NotDrawn::Kind kind);
 // For a person, in words a user of the scene recognises and without counts: "partly supported, not
 // drawn yet: glow and some effects, the music player and other scripted parts, sound-reactive parts,
-// clocks, dates and other scripted text, particles; some animations are left out; some text is shown in
+// text, particles; some animations are left out; some of its scripts stopped working; some text is shown in
 // another font (Cambria in Caladea)", in a fixed order, each part left out when it has nothing; empty
 // when the list is. Effects are drawn, so those listed are only "some". Bloom, with HDR
 // or not, is "glow"; HdrGlow "HDR glow", the glow drawn but not as an HDR scene draws it; Hdr alone,

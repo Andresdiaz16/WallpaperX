@@ -33,12 +33,16 @@ using SteadyTime = std::chrono::steady_clock::time_point;
 // The longest what a frame replaced is left for the next frame to free, rather than waiting for the GPU.
 constexpr std::chrono::seconds kRetiredHeld{5};
 
+// How long after a frame of a scene with scripts another is taken for coming.
+constexpr std::chrono::seconds kScriptedFrameSoon{1};
+
 static_assert(WallpaperManager::kMaxMonitors <= static_cast<int>(we::SceneRenderer::kMaxViews),
               "the view of every screen sharing a scene can be kept at once");
 
 SceneStatus statusOf(const we::SceneRenderer& renderer) {
     const we::SceneRenderer::Motion motion = renderer.motion();
-    return SceneStatus{we::partlySupported(renderer.notDrawn()), motion.keyframed, motion.spriteSheets, motion.timeShaders, {}, {}};
+    return SceneStatus{we::partlySupported(renderer.notDrawn()), motion.keyframed, motion.spriteSheets, motion.timeShaders,
+                       renderer.scripts() != nullptr && renderer.scripts()->goesOn(), {}, {}};
 }
 
 std::chrono::nanoseconds seconds(double span) {
@@ -64,8 +68,9 @@ nlohmann::json toJson(const SceneStatus& scene) {
                           {"moving", scene.moving()},
                           {"keyframed", scene.keyframed},
                           {"sprite_sheets", scene.spriteSheets},
-                          {"time_shaders", scene.timeShaders}};
-    // Absent, not empty, when the screen's values are the ones drawn: a note, not a state.
+                          {"time_shaders", scene.timeShaders},
+                          {"scripted", scene.scripted}};
+    // Absent, not empty, when the screen is drawn as its own: a note, not a state.
     if (!scene.settingsNotApplied.empty()) out["settings_not_applied"] = scene.settingsNotApplied;
     if (!scene.picturesNotCompressed.empty()) out["pictures_not_compressed"] = scene.picturesNotCompressed;
     return out;
@@ -161,6 +166,7 @@ void WallpaperManager::leaveSceneSessionLocked(int monitorId, SceneGivenBack ifL
     if (ref.session == nullptr) return;
     SceneSession& session = *ref.session;
     const SceneSession::Member left = *session.member(monitorId);
+    const bool moves = session.moves(left);
     std::erase_if(session.members, [monitorId](const SceneSession::Member& m) { return m.monitorId == monitorId; });
     // Not a screen kept here going its own way while the session stays: that gives back nothing
     // another kept screen was short of.
@@ -169,7 +175,7 @@ void WallpaperManager::leaveSceneSessionLocked(int monitorId, SceneGivenBack ifL
     {
         const double at = session.time(now);
         std::lock_guard<std::mutex> stateLock(m_stateMutex);
-        if (const auto it = m_monitors.find(monitorId); it != m_monitors.end()) left.rememberTimeLocked(it->second, at);
+        if (const auto it = m_monitors.find(monitorId); it != m_monitors.end()) left.rememberTimeLocked(it->second, at, moves);
     }
     if (session.members.empty()) {
         std::bitset<kMaxMonitors> last;
@@ -198,6 +204,8 @@ std::bitset<WallpaperManager::kMaxMonitors> WallpaperManager::closeFailedSceneSe
     ++m_givenBack;
     const SteadyTime now = std::chrono::steady_clock::now();
     const double at = session.time(now);
+    std::bitset<kMaxMonitors> moving;
+    for (const SceneSession::Member& member : session.members) moving.set(static_cast<size_t>(member.monitorId), session.moves(member));
     {
         // Named only when the item is what failed, for closeFailedVideoSessionLocked()'s reason.
         std::optional<PlayingBlame> freeing;
@@ -218,7 +226,7 @@ std::bitset<WallpaperManager::kMaxMonitors> WallpaperManager::closeFailedSceneSe
                 lost.set(static_cast<size_t>(member.monitorId));
                 continue;
             }
-            member.rememberTimeLocked(state->second, at);
+            member.rememberTimeLocked(state->second, at, moving.test(static_cast<size_t>(member.monitorId)));
         }
     }
     for (const SceneSession::Member& member : session.members) {
@@ -252,14 +260,18 @@ WallpaperManager::SceneSession& WallpaperManager::sceneSessionLocked(int monitor
         SceneSession::Member& self = *session->member(monitorId);
         // The reason embeds the client's path, so it is escaped here as a failure's is where it
         // is recorded; the diagnosis comes first and survives the cut.
-        std::string note = sanitizeForLog("this screen's setting values are not applied -- it is drawn with those of the "
-                                          "screens sharing its scene -- because it could not be given a scene with its own: " +
-                                              failure.error,
-                                          1024, LogFraming::Bare);
+        const bool forSize = own.wanted && *own.wanted == session->settings;
+        std::string note = sanitizeForLog(
+            (forSize ? "this screen's scene is laid out for the size of another screen sharing it, because it could not be given a "
+                       "scene of its own: "
+                     : "this screen's setting values are not applied -- it is drawn with those of the "
+                       "screens sharing its scene -- because it could not be given a scene with its own: ") +
+                failure.error,
+            1024, LogFraming::Bare);
         if (!self.kept || self.kept->note != note) {
             std::fprintf(stderr,
                          "wallpaperx-daemon: monitor %d keeps its scene as the screens it shares it with show it: it "
-                         "could not be given a session holding its own setting values: %s\n",
+                         "could not be given a session of its own: %s\n",
                          monitorId, sanitizeForLog(failure.error, 1024).c_str());
         }
         // The count as it stands after the attempt, as what its own relief freed is no news to it; but
@@ -295,7 +307,7 @@ WallpaperManager::SceneSession& WallpaperManager::findOrBuildSceneSessionLocked(
                              bool joinable) {
         for (auto& [id, session] : scenes.sessions) {
             if (id != except && session.path == path && session.opened == opened && session.settings == wanted &&
-                (!joinable || !session.renderer->keepsCanvases())) {
+                (!joinable || (!session.renderer->keepsCanvases() && session.suits(drawnOn.size)))) {
                 return &session;
             }
         }
@@ -327,8 +339,9 @@ WallpaperManager::SceneSession& WallpaperManager::findOrBuildSceneSessionLocked(
     if (in.session != nullptr) {
         SceneSession& session = *in.session;
         std::vector<we::Setting> wanted = sceneSettings(session.declared, properties, build.ignored);
-        if (wanted == session.settings) return session;
         const bool alone = session.members.size() == 1;
+        if (alone) session.fit(drawnOn.size);
+        if (wanted == session.settings && session.suits(drawnOn.size)) return session;
         if (!alone) own.wanted = wanted;
         if (SceneSession* other = sharing(session.opened, wanted, in.id)) {
             try {
@@ -346,7 +359,7 @@ WallpaperManager::SceneSession& WallpaperManager::findOrBuildSceneSessionLocked(
             session.settings = std::move(wanted);
             return session;
         }
-        // Other screens keep these values, so this one is drawn by a session of its own from here on.
+        // Other screens keep these values, or the scripts' for another size, so this one is drawn by a session of its own from here on.
         // It stays in theirs until that one is built, and while it cannot be: the caller sees to
         // that, and a build that failed for these values with nothing given back since is not
         // run again.
@@ -369,6 +382,16 @@ WallpaperManager::SceneSession& WallpaperManager::findOrBuildSceneSessionLocked(
                                 " scenes at once and every one of them is in use; stop one to draw " + path);
     }
 
+    // A screen carries on from its own place in the scene, the one it shows or left, rather than jump to another's.
+    // One new to it starts in step with a session showing it with these values -- one keeping canvases, or it
+    // would have joined it. Asked again after the build, for which time has passed and sessions may have gone.
+    // Pausing or hiding either can still part their clocks.
+    const auto placeInScene = [&]() -> double {
+        if (const auto own = placeInSceneLocked(monitorId, wallpaperSeq)) return *own;
+        const SceneSession* peer = showing(build.item->opened, build.settings, 0, false);
+        return peer != nullptr ? peer->time(std::chrono::steady_clock::now()) : 0;
+    };
+    build.scripting.seconds = placeInScene();
     SceneSession built = buildSceneLocked(build, drawnOn, breaks, [&](SceneSession& made) {
         made.members = {SceneSession::Member{monitorId, wallpaperSeq}};
         // All its first frame needs, while the session it shared can still draw it. Looked up on each attempt,
@@ -376,33 +399,12 @@ WallpaperManager::SceneSession& WallpaperManager::findOrBuildSceneSessionLocked(
         const SceneSession* shared = sceneSessionOfLocked(monitorId).session;
         if (shared == nullptr) return;
         const SteadyTime now = std::chrono::steady_clock::now();
-        made.elapsed = shared->time(now);
+        made.startAt(shared->time(now));
         prepareSceneViewLocked(made, drawnOn.size, drawnOn.placement, now, postProcessing, we::CanvasShortfall::DrawSmaller);
         made.members.front().view = made.renderer->viewFor(drawnOn.size.width, drawnOn.size.height, drawnOn.placement);
     });
-    // A screen carries on from its own place in the scene, the one it shows (taken below) or left,
-    // rather than jump to another's. One new to it starts in step with a session showing it with
-    // these values -- one keeping canvases, or it would have joined it -- and looked for after the
-    // build, which may have freed it. Pausing or hiding either can still part their clocks.
-    std::optional<double> resumeAt;
-    {
-        std::lock_guard<std::mutex> stateLock(m_stateMutex);
-        // Where it stood when this screen was last drawn by a session: read here, as the one it shared may
-        // have ended during the build.
-        if (const auto it = m_monitors.find(monitorId); it != m_monitors.end()) {
-            const auto& left = it->second.sceneLeftAt;
-            if (left && left->forSeq == wallpaperSeq) resumeAt = left->seconds;
-        }
-    }
-    if (resumeAt) {
-        built.elapsed = *resumeAt;
-    } else if (const SceneSession* peer = showing(built.opened, built.settings, 0, false)) {
-        built.elapsed = peer->time(std::chrono::steady_clock::now());
-    }
-
-    // The clock of the session it shared has run on through the build, and this one starts in step.
+    built.startAt(placeInScene());
     if (const SceneSessionRef shared = sceneSessionOfLocked(monitorId); shared.session != nullptr) {
-        built.elapsed = shared.session->time(std::chrono::steady_clock::now());
         const bool livesOn = shared.session->members.size() > 1;
         const uint64_t before = m_givenBack;
         leaveSceneSessionLocked(monitorId, SceneGivenBack::LastScreenLeft);
@@ -517,6 +519,7 @@ WallpaperManager::SceneSessionRef WallpaperManager::retakeCopiesLocked(SceneSess
     build.monitorId = monitorId;
     build.path = in.session->path;
     build.copies = wanted;
+    build.scripting.scripts = in.session->renderer->sharedScripts();
     {
         std::lock_guard<std::mutex> stateLock(m_stateMutex);
         build.textures = textureResolutionLocked();
@@ -539,6 +542,7 @@ WallpaperManager::SceneSessionRef WallpaperManager::retakeCopiesLocked(SceneSess
             made.runningSince = old.runningSince;
             made.idleSince = old.idleSince;
             made.lastDrawn = old.lastDrawn;
+            made.scriptsRan = old.scriptsRan;
         };
         SceneSession built = buildSceneLocked(build, drawnOn, breaks, [&](SceneSession& made) {
             if (const SceneSession* old = current()) {
@@ -546,6 +550,7 @@ WallpaperManager::SceneSessionRef WallpaperManager::retakeCopiesLocked(SceneSess
                 carryOn(made, *old);
             } else {
                 made.members = {SceneSession::Member{monitorId, wallpaperSeq}};
+                made.startAt(placeInSceneLocked(monitorId, wallpaperSeq).value_or(0));
             }
             prepareScreensLocked(made);
         });
@@ -655,6 +660,8 @@ WallpaperManager::SceneSession WallpaperManager::buildSceneLocked(SceneBuild& bu
     std::optional<we::PictureCopies> copies;
     if (!built.copies.empty()) copies.emplace(built.copies);
     if (!build.scene) readSceneLocked(build, breaks);
+    build.scripting.program = m_config.sceneScripts.empty() ? defaultSceneScriptsPath() : m_config.sceneScripts;
+    build.scripting.language = we::userLanguage();
     const auto make = [&] {
         retryOnShortageLocked(Relief::KeptStillsThenIdleSession, [&] {
             const SceneBuild::Named named(m_config.stateDir, build);
@@ -662,7 +669,8 @@ WallpaperManager::SceneSession WallpaperManager::buildSceneLocked(SceneBuild& bu
             built.renderer.reset();
             built.renderer = std::make_unique<we::SceneRenderer>(
                 *m_device, *build.scene, build.item->files, *m_scenes->compiler, build.settings, first, breaks,
-                we::SceneMemory{.limit = std::nullopt, .textures = build.textures, .copies = copies ? &*copies : nullptr});
+                we::SceneMemory{.limit = std::nullopt, .textures = build.textures, .copies = copies ? &*copies : nullptr},
+                &build.scripting);
             built.renderer->setPostProcessing(postProcessing);
             if (ready) ready(built);
             // For the line below. The screens are told by the pass that first draws with it, if it is put to use.
@@ -790,9 +798,14 @@ void WallpaperManager::prepareScreensLocked(SceneSession& session) {
 
 void WallpaperManager::rebuildSceneLocked(SceneOnScreen& scene, TextureResolution textures,
                                           std::map<uint64_t, SceneSession>& made, PassBreaks& breaks) {
+    const auto sizeOf = [this](int monitorId) {
+        std::lock_guard<std::mutex> stateLock(m_stateMutex);
+        return targetSizeLocked(monitorId);
+    };
     for (auto& [id, session] : made) {
         if (session.path != scene.build.path || session.opened != scene.build.item->opened ||
-            session.settings != scene.build.settings || session.renderer->keepsCanvases()) {
+            session.settings != scene.build.settings || session.renderer->keepsCanvases() ||
+            !session.suits(sizeOf(scene.build.monitorId))) {
             continue;
         }
         const std::size_t before = session.members.size();
@@ -813,27 +826,30 @@ void WallpaperManager::rebuildSceneLocked(SceneOnScreen& scene, TextureResolutio
     }
     scene.build.textures = textures;
     scene.build.started = std::chrono::steady_clock::now();
+    const auto place = [&] {
+        for (const SceneSession::Member& member : scene.members) {
+            if (const auto at = placeInSceneLocked(member.monitorId, member.wallpaperSeq)) return *at;
+        }
+        return 0.0;
+    };
+    scene.build.scripting.seconds = place();
     made.emplace(++m_scenes->lastSessionId, buildSceneLocked(scene.build, drawnOn, breaks, [&](SceneSession& built) {
                      built.members = scene.members;
-                     built.elapsed = sceneTimeLocked(scene);
+                     built.startAt(place());
                      prepareScreensLocked(built);
                  }));
 }
 
-double WallpaperManager::sceneTimeLocked(const SceneOnScreen& scene) {
-    if (scene.session) {
-        if (const auto it = m_scenes->sessions.find(*scene.session); it != m_scenes->sessions.end()) {
-            return it->second.time(std::chrono::steady_clock::now());
-        }
+std::optional<double> WallpaperManager::placeInSceneLocked(int monitorId, uint64_t wallpaperSeq) {
+    if (SceneSession* session = sceneSessionOfLocked(monitorId).session;
+        session != nullptr && session->member(monitorId)->wallpaperSeq == wallpaperSeq) {
+        return session->time(std::chrono::steady_clock::now());
     }
     std::lock_guard<std::mutex> stateLock(m_stateMutex);
-    for (const SceneSession::Member& member : scene.members) {
-        const auto it = m_monitors.find(member.monitorId);
-        if (it == m_monitors.end()) continue;
-        const auto& left = it->second.sceneLeftAt;
-        if (left && left->forSeq == member.wallpaperSeq) return left->seconds;
-    }
-    return 0;
+    const auto it = m_monitors.find(monitorId);
+    if (it == m_monitors.end()) return std::nullopt;
+    const auto& left = it->second.sceneLeftAt;
+    return left && left->forSeq == wallpaperSeq ? std::optional(left->seconds) : std::nullopt;
 }
 
 WallpaperManager::SettingCommit WallpaperManager::changeTexturesLocked(TextureResolution to, OtherWork* other,
@@ -883,7 +899,7 @@ WallpaperManager::SettingCommit WallpaperManager::changeTexturesLocked(TextureRe
                 for (const SceneSession::Member& member : session.members) {
                     const auto& left = m_monitors.at(member.monitorId).sceneLeftAt;
                     if (!left || left->forSeq != member.wallpaperSeq) continue;
-                    session.elapsed = left->seconds;
+                    session.startAt(left->seconds);
                     break;
                 }
             }
@@ -920,6 +936,12 @@ WallpaperManager::SettingCommit WallpaperManager::changeTexturesLocked(TextureRe
                             openSceneLocked(scene.build, scene.properties, breaks);
                         }
                         readSceneLocked(scene.build, breaks);
+                        // Held from here on, as the session may be given back before it is built again.
+                        if (!scene.session) return;
+                        const auto it = m_scenes->sessions.find(*scene.session);
+                        if (it != m_scenes->sessions.end() && it->second.opened == scene.build.item->opened) {
+                            scene.build.scripting.scripts = it->second.renderer->sharedScripts();
+                        }
                     });
                 }
                 for (SceneOnScreen& scene : scenes) {
@@ -1003,7 +1025,7 @@ void WallpaperManager::releaseSceneSessionLocked(uint64_t sessionId, SceneGivenB
         std::lock_guard<std::mutex> stateLock(m_stateMutex);
         for (const SceneSession::Member& member : it->second.members) {
             if (const auto state = m_monitors.find(member.monitorId); state != m_monitors.end()) {
-                member.rememberTimeLocked(state->second, at);
+                member.rememberTimeLocked(state->second, at, it->second.moves(member));
             }
         }
     }
@@ -1076,6 +1098,30 @@ void WallpaperManager::prepareSceneViewLocked(SceneSession& session, OutputSize 
     session.renderer->prepare(size.width, size.height, shortfall);
 }
 
+void WallpaperManager::runSceneScriptsLocked(SceneSession& session, SteadyTime now) {
+    we::SceneScripts* const scripts = session.renderer->scripts();
+    if (scripts == nullptr) return;
+    const PlayingBlame running(session.blame);
+    // What is late already is not waited for again; what is asked anew is, or every answer after a late one would be late.
+    scripts->collect();
+    if (!scripts->pending()) scripts->update(session.time(now), kScriptsWait);
+    session.statusOwed = session.statusOwed || scripts->goesOn() != session.status.scripted;
+    for (const we::ScriptNote& note : scripts->takeNotes()) {
+        using Kind = we::ScriptNote::Kind;
+        // What they ran into is told of the screens too.
+        session.statusOwed = session.statusOwed || note.kind != Kind::Console;
+        const bool stopped = note.kind == Kind::Stopped || note.kind == Kind::Broken;
+        const char* what = stopped                      ? " is stopped: "
+                           : note.kind == Kind::Failed  ? " failed, and goes on: "
+                           : note.kind == Kind::Missing ? " asks for what is not there yet: "
+                           : note.kind == Kind::Console ? " says: "
+                                                        : "";
+        const std::string who = note.target ? "the script of " + scripts->nameOf(*note.target) : note.kind == Kind::Process ? "" : "a script";
+        std::fprintf(stderr, "wallpaperx-daemon: scene scripts: %s%s%s, item %s\n", sanitizeForLog(who, 256, LogFraming::Bare).c_str(),
+                     what, note.text.c_str(), sanitizeForLog(session.path).c_str());
+    }
+}
+
 void WallpaperManager::drawSceneLocked(SceneSession& session, int monitorId, const OffscreenTarget& target,
                                        const Placement& drawnWith, SteadyTime now, SteadyTime slot) {
     SceneSession::Member& member = *session.member(monitorId);
@@ -1085,7 +1131,8 @@ void WallpaperManager::drawSceneLocked(SceneSession& session, int monitorId, con
     m_targets->render(renderer, target);
     session.lastDrawn = now;
     member.view = renderer.viewFor(target.width, target.height, drawnWith);
-    member.drawn = SceneSession::Member::Drawn{drawnWith, at, renderer.nextChange(), slot};
+    const uint64_t awaits = renderer.scripts() != nullptr ? renderer.scripts()->answerOwed() : 0;
+    member.drawn = SceneSession::Member::Drawn{drawnWith, at, renderer.nextChange(), renderer.scriptRevision(), awaits, slot};
 }
 
 void WallpaperManager::advanceScenesLocked(ClockRound& round) {
@@ -1093,9 +1140,11 @@ void WallpaperManager::advanceScenesLocked(ClockRound& round) {
     const auto sooner = [&round](SteadyTime at) {
         if (!round.nextDue || at < *round.nextDue) round.nextDue = at;
     };
+    // One the round may draw on: playing, or standing still with a frame the scripts' answer was late for.
     struct Screen {
         SceneSession::Member* member = nullptr;
-        uint64_t playing = 0;
+        bool plays = false;
+        uint64_t requestSeq = 0;
         std::chrono::nanoseconds interval{};
     };
     struct Drawing {
@@ -1109,6 +1158,7 @@ void WallpaperManager::advanceScenesLocked(ClockRound& round) {
 
         // What each screen lets the session do, for the whole round, as a video's round takes it.
         std::array<Screen, kMaxMonitors> screens;
+        std::size_t drawable = 0;
         std::size_t playing = 0;
         bool moving = false;
         bool paused = false;
@@ -1131,11 +1181,16 @@ void WallpaperManager::advanceScenesLocked(ClockRound& round) {
                 // Whatever its motion: a pass is coming that draws with this session.
                 owed = owed || state.requestSeq != state.servicedSeq;
                 // Stopped play ends the stretch the next frame's time is counted from.
-                if (motion != Motion::Playing) state.cleanPlay.lastShown.reset();
-                if (motion != Motion::Playing || playing == screens.size()) continue;
-                screens[playing++] =
-                    Screen{&member, state.requestSeq, seconds(1.0 / targetRateLocked(member.monitorId))};
+                const bool plays = motion == Motion::Playing;
+                if (!plays) state.cleanPlay.lastShown.reset();
+                const bool late = member.drawn && member.drawn->awaits != 0 && currentSeqLocked(member.monitorId, member.wallpaperSeq);
+                if ((!plays && !late) || drawable == screens.size()) continue;
+                if (plays) ++playing;
+                screens[drawable++] =
+                    Screen{&member, plays, state.requestSeq, seconds(1.0 / targetRateLocked(member.monitorId))};
             }
+            // A pass owed tells them itself, with the images it draws on.
+            if (session.members.size() == 1 && !owed) session.fit(targetSizeLocked(session.members.front().monitorId));
         }
         const bool left = gone.any();
         if (left) ++m_givenBack;
@@ -1160,8 +1215,19 @@ void WallpaperManager::advanceScenesLocked(ClockRound& round) {
         // When the picture changes, or once the cap allows it if that is later; past when that is past.
         const auto dueOf = [&](const Screen& screen) {
             const SceneSession::Member::Drawn& drawn = *screen.member->drawn;
-            return std::max(drawn.slot + screen.interval, now + seconds(*drawn.next - sceneNow));
+            const SteadyTime changed = session.outdated(*screen.member) ? session.scriptsRan : now + seconds(*drawn.next - sceneNow);
+            return std::max(drawn.slot + screen.interval, changed);
         };
+        // A frame more than its interval late takes the place nearest to now among those an interval apart from
+        // when it was due, so the next comes no sooner than half an interval from now. Any other keeps its own
+        // place: moved on, a screen always a little late would miss every other frame.
+        const auto slotOf = [now](SteadyTime due, std::chrono::nanoseconds interval) {
+            const std::chrono::nanoseconds late = now - due;
+            return late <= interval ? due : due + (late + interval / 2) / interval * interval;
+        };
+
+        std::chrono::nanoseconds shortest = std::chrono::nanoseconds::max();
+        for (std::size_t i = 0; i < drawable; ++i) shortest = std::min(shortest, screens[i].interval);
 
         bool changes = false;
         // Whose frame a failure costs, and whether the renderer was drawing when it came: one that
@@ -1173,10 +1239,41 @@ void WallpaperManager::advanceScenesLocked(ClockRound& round) {
         try {
             // Inside the try, so it is withdrawn before the failure path frees the session it names.
             const PlayingBlame working(session.blame);
-            for (std::size_t i = 0; i < playing; ++i) {
+            // The scripts first, at most once in the shortest interval any of its screens is drawn at, whatever their
+            // number: one that moves something at each call moves it at that pace. The same spacing as a frame's, so
+            // that the frame they change is drawn in the round they ran in. With no screen playing, only to have the
+            // answer a screen is owed.
+            const auto awaited = [&] {
+                return std::any_of(screens.begin(), screens.begin() + static_cast<std::ptrdiff_t>(drawable),
+                                   [&](const Screen& s) { return session.awaiting(*s.member); });
+            };
+            // For that answer alone there is no frame to keep up with: each look comes after as long again as it has been awaited,
+            // up to what one look counts of that wait.
+            const auto spacing = [&]() -> std::chrono::nanoseconds {
+                if (playing > 0) return shortest;
+                return std::max(shortest, std::min<std::chrono::nanoseconds>(session.renderer->scripts()->waited(), we::kScriptUnlooked));
+            };
+            const auto scriptsDue = [&]() -> std::optional<SteadyTime> {
+                const std::optional<double> wanted = session.scriptsNext();
+                if (!wanted || (playing == 0 && !awaited())) return std::nullopt;
+                return std::max(session.scriptsRan + spacing(), now + seconds(*wanted - sceneNow));
+            };
+            if (const auto due = scriptsDue(); due && *due <= now) {
+                session.scriptsRan = slotOf(*due, spacing());
+                runSceneScriptsLocked(session, now);
+            }
+            if (const auto due = scriptsDue()) {
+                changes = true;
+                sooner(*due);
+            }
+            for (std::size_t i = 0; i < drawable; ++i) {
                 const Screen& screen = screens[i];
                 SceneSession::Member& member = *screen.member;
-                if (!member.changes()) continue;
+                if (!screen.plays) {
+                    if (session.awaiting(member)) continue;
+                    if (!session.outdated(member)) member.drawn->awaits = 0;
+                }
+                if (screen.plays ? !session.changes(member) : member.drawn->awaits == 0) continue;
                 changes = true;
                 const SteadyTime due = dueOf(screen);
                 if (due > now) {
@@ -1187,7 +1284,8 @@ void WallpaperManager::advanceScenesLocked(ClockRound& round) {
                 // Checked and drawn under one acquisition, as a render's commit is.
                 std::lock_guard<std::mutex> stateLock(m_stateMutex);
                 const auto state = m_monitors.find(member.monitorId);
-                if (state == m_monitors.end() || playingSeqLocked(member.monitorId, member.wallpaperSeq) != screen.playing) {
+                if (state == m_monitors.end() || (screen.plays ? playingSeqLocked(member.monitorId, member.wallpaperSeq)
+                                                               : currentSeqLocked(member.monitorId, member.wallpaperSeq)) != screen.requestSeq) {
                     if (state != m_monitors.end()) state->second.cleanPlay.lastShown.reset();
                     drawing.reset();
                     continue;
@@ -1207,24 +1305,30 @@ void WallpaperManager::advanceScenesLocked(ClockRound& round) {
                                        we::CanvasShortfall::DrawSmaller);
                 // The text a pass had no memory for is there now, and the note a pass could not give.
                 if (session.statusOwed && !session.renderer->textShort()) settleSceneStatusLocked(session);
-                // A frame drawn more than its interval late is not clean play, and takes the place nearest to
-                // now among those an interval apart from when it was due, so the next comes no sooner than
-                // half an interval from now. Any other keeps its own place: moved on, a screen always a
-                // little late would miss every other frame.
-                const std::chrono::nanoseconds late = now - due;
-                const bool onTime = late <= screen.interval;
-                const SteadyTime slot =
-                    onTime ? due : due + (late + screen.interval / 2) / screen.interval * screen.interval;
+                // One late past its interval is not clean play.
+                const bool onTime = now - due <= screen.interval;
                 broken = true;
-                drawSceneLocked(session, member.monitorId, *target, drawnWith, now, slot);
+                drawSceneLocked(session, member.monitorId, *target, drawnWith, now, slotOf(due, screen.interval));
                 broken = false;
                 round.shown.push_back(
                     ClockRound::Shown{member.monitorId, commitFrameLocked(state->second, *target, drawnWith)});
                 // A frame shown is the scene working, so the retries start again from here.
                 playbackBudgetLocked(state->second) = {state->second.wallpaperSeq};
-                if (creditCleanPlayLocked(state->second, now, onTime)) playedClean.add(member.monitorId);
+                if (screen.plays && creditCleanPlayLocked(state->second, now, onTime)) playedClean.add(member.monitorId);
                 drawing.reset();
-                if (member.changes()) sooner(dueOf(screen));
+                // Once only: scripts beside a screen that plays owe an answer at any time.
+                if (!screen.plays) member.drawn->awaits = 0;
+                if (screen.plays && session.changes(member)) {
+                    sooner(dueOf(screen));
+                } else if (!scriptsDue()) {
+                    // For this round not to be the last, which left it as one something is wanted of.
+                    sooner(now);
+                }
+            }
+            // What the scripts ran into, where no frame came of it.
+            if (session.statusOwed && session.renderer->scripts() != nullptr && !session.renderer->textShort()) {
+                std::lock_guard<std::mutex> stateLock(m_stateMutex);
+                settleSceneStatusLocked(session);
             }
         } catch (const std::exception&) {
             const RenderFailure failure = classifyFailure();
@@ -1250,10 +1354,28 @@ void WallpaperManager::advanceScenesLocked(ClockRound& round) {
             continue;
         }
         // What this turn's frames replaced -- canvases, text pictures -- is held until they are done. The
-        // next frame's prepare frees it without a wait; with none coming soon, this does, waiting for them.
-        const bool frameSoon = std::any_of(screens.begin(), screens.begin() + static_cast<std::ptrdiff_t>(playing),
-                                           [&](const Screen& s) { return s.member->changes() && dueOf(s) < now + kRetiredHeld; });
+        // next frame's prepare frees it without a wait; with none coming soon, this does, waiting for them. What
+        // scripts will change is not known, so where they run a frame is taken for coming until none has for a while.
+        const bool frameSoon = std::any_of(screens.begin(), screens.begin() + static_cast<std::ptrdiff_t>(drawable),
+                                           [&](const Screen& s) { return s.plays && session.changes(*s.member) && dueOf(s) < now + kRetiredHeld; }) ||
+                               (changes && session.scriptsNext() && session.lastDrawn && now - *session.lastDrawn < kScriptedFrameSoon);
         if (!frameSoon && session.renderer->holdsRetired()) keepSceneViewsLocked(session);
+
+        // Asked after the scripts ran, as nothing need bring another round.
+        if (session.members.size() > 1 && session.renderer->scripts() != nullptr && session.renderer->scripts()->screenRead()) {
+            // A script has read the size of the screen since they came together: each of another size is given its own,
+            // once for each time that can have changed.
+            std::lock_guard<std::mutex> stateLock(m_stateMutex);
+            for (const SceneSession::Member& member : session.members) {
+                const auto found = m_monitors.find(member.monitorId);
+                if (found == m_monitors.end() || found->second.wallpaperSeq != member.wallpaperSeq) continue;
+                MonitorState& state = found->second;
+                if (member.kept || state.requestSeq != state.servicedSeq || session.suits(targetSizeLocked(member.monitorId))) continue;
+                ++state.requestSeq;
+                round.retry.push_back(member.monitorId);
+                owed = true;
+            }
+        }
 
         if (changes || owed) {
             session.idleSince.reset();

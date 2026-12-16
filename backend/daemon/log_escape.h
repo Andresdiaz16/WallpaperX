@@ -36,14 +36,9 @@ inline std::string sanitizeForLog(std::string_view text, std::size_t maxBytes = 
                                   LogFraming framing = LogFraming::Quoted) {
     const bool truncated = text.size() > maxBytes;
 
-    // Back off to a sequence boundary: continuation bytes are 10xxxxxx, at most three
-    // steps. Not needed for validity (the decoder would escape a severed tail) but it stops
-    // an ordinary truncation turning a legitimate last character into `\xNN` escapes.
-    std::size_t cut = maxBytes;
-    while (truncated && cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) {
-        --cut;
-    }
-    const std::string_view head = truncated ? text.substr(0, cut) : text;
+    // Not needed for validity (the decoder would escape a severed tail), but an ordinary truncation must not
+    // turn a legitimate last character into `\xNN` escapes.
+    const std::string_view head = utf8::cut(text, maxBytes);
 
     // Truncation forces the frame back on even in Bare mode -- see FRAMING above.
     const bool quoted = framing == LogFraming::Quoted || truncated;

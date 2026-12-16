@@ -10,6 +10,7 @@
 #include "scene_wallpaper.h"
 #include "wallpaper_manager.h"
 
+#include <algorithm>
 #include <bitset>
 #include <chrono>
 #include <filesystem>
@@ -22,8 +23,14 @@
 
 namespace wallpaperx {
 
+// The longest anything that draws waits for a scene's scripts, which take well under a millisecond: every other screen
+// waits with it. Past it the frame goes without what they change, and another follows once they have answered
+// (Drawn::awaits).
+inline constexpr std::chrono::milliseconds kScriptsWait{4};
+
 // One scene built, and the screens showing it with one set of setting values: its textures, its
-// programs and its clock. Only one screen when its renderer keepsCanvases(). Each screen is drawn
+// programs, its scripts' process and its clock. Only one screen when its renderer keepsCanvases(), and only screens of
+// one size once a script has read the size (suits()). Each screen is drawn
 // at its own size and placement, when its own frame-rate cap allows, into its own images. Guarded
 // by m_gpuMutex, as a video session is and for its reason.
 struct WallpaperManager::SceneSession {
@@ -40,6 +47,10 @@ struct WallpaperManager::SceneSession {
             // for never, as SceneRenderer::nextChange() answers.
             double shown = 0;
             std::optional<double> next;
+            // SceneRenderer::scriptRevision() in that frame, and SceneScripts::answerOwed(): of that answer the screen gets
+            // one more frame, though it stands still. 0 once it has.
+            uint64_t scripts = 0;
+            uint64_t awaits = 0;
             // What the cap spaces the next frame from, so waking late is not charged to it: when a pass drew
             // this one, or for the clock when it was due; drawn more than an interval after that, the time
             // nearest to its drawing among those whole intervals after it was due.
@@ -47,10 +58,10 @@ struct WallpaperManager::SceneSession {
         };
         std::optional<Drawn> drawn;
 
-        // Set while it stays here drawn with the session's values, not having been given one
-        // holding its own, built or joined: the values that one was to hold, what SceneStatus::settingsNotApplied
-        // says of it, and m_givenBack as that failed. Not built again for those values until
-        // that count has moved. Gone once its values are the ones drawn.
+        // Set while it stays here drawn with the session's values, or its scripts' for another size of screen, not
+        // having been given one of its own, built or joined: the values that one was to hold, what
+        // SceneStatus::settingsNotApplied says of it, and m_givenBack as that failed. Not built again for those values
+        // until that count has moved. Gone once its values are the ones drawn, for its size.
         struct Kept {
             // Nothing when the failure came before they were known; the next pass then tries again.
             std::optional<std::vector<we::Setting>> wanted;
@@ -63,16 +74,13 @@ struct WallpaperManager::SceneSession {
         // first frame here.
         std::optional<we::SceneRenderer::View> view;
 
-        // Whether the clock has a frame to draw for it, some time.
-        bool changes() const { return drawn && drawn->next; }
-
         // Records `at`, the scene's time as a session stops drawing this screen, as `state`'s
         // sceneLeftAt: while it still holds the wallpaper, and only once a pass has shown the scene
-        // on it -- a screen never drawn on has no place in the scene to carry on from. Caller must
-        // hold m_stateMutex.
-        void rememberTimeLocked(MonitorState& state, double at) const {
+        // on it -- a screen never drawn on has no place in the scene to carry on from. `moves` is the session's
+        // moves() of it. Caller must hold m_stateMutex.
+        void rememberTimeLocked(MonitorState& state, double at, bool moves) const {
             if (state.wallpaperSeq != wallpaperSeq || state.sceneBuilt.forSeq != wallpaperSeq) return;
-            state.sceneLeftAt = MonitorState::SceneLeftAt{wallpaperSeq, at, changes()};
+            state.sceneLeftAt = MonitorState::SceneLeftAt{wallpaperSeq, at, moves};
         }
     };
     // Never empty while the session is held.
@@ -105,7 +113,8 @@ struct WallpaperManager::SceneSession {
     std::optional<CopiesFailed> copiesFailed;
     std::string_view copiesNote() const { return copiesFailed ? std::string_view(copiesFailed->note) : std::string_view(); }
     // What settleSceneStatusLocked() last found, and whether it is to look again: the renderer was given
-    // other values or other post-processing since, or had no memory for the text they ask for.
+    // other values or other post-processing since, or had no memory for the text they ask for; or the scripts have
+    // something to say, or began or ceased to go on by themselves.
     SceneStatus status;
     bool statusOwed = true;
 
@@ -113,6 +122,8 @@ struct WallpaperManager::SceneSession {
     // while one of its screens moves.
     double elapsed = 0;
     std::optional<Clock::time_point> runningSince;
+    // When its scripts last ran, or for the clock when they were due to: what their next run is spaced from.
+    Clock::time_point scriptsRan{};
     // When a round first found nothing wanting it: no frame due for any screen, now or ever as things
     // stand, and no pass owed that would draw with it. Nothing while something does. What it holds
     // may be given back while this is set, and only then.
@@ -120,16 +131,51 @@ struct WallpaperManager::SceneSession {
     // When it last drew a frame, for any screen, those that have left it included.
     std::optional<Clock::time_point> lastDrawn;
 
+    // Puts the clock of a session not running yet at `seconds`, but never before what its scripts were run for, whose
+    // timers and animations would stand still until it got there: the session that time was taken from may be gone.
+    void startAt(double seconds) {
+        const we::SceneScripts* scripts = renderer->scripts();
+        elapsed = std::max(seconds, scripts != nullptr ? scripts->time() : 0.0);
+    }
     double time(Clock::time_point now) const {
         return elapsed + (runningSince ? std::chrono::duration<double>(now - *runningSince).count() : 0.0);
     }
     void run(Clock::time_point now) {
-        if (!runningSince) runningSince = now;
+        if (runningSince) return;
+        runningSince = now;
+        if (we::SceneScripts* scripts = renderer->scripts()) scripts->resume();
     }
     void stop(Clock::time_point now) {
         elapsed = time(now);
         runningSince.reset();
     }
+    // When its scripts next have something to do, in the scene's time; nothing for never as things stand.
+    std::optional<double> scriptsNext() const {
+        const we::SceneScripts* scripts = renderer->scripts();
+        return scripts != nullptr ? scripts->nextChange() : std::nullopt;
+    }
+    // The scripts changed something since the frame on that screen was drawn.
+    bool outdated(const Member& m) const { return m.drawn && m.drawn->scripts != renderer->scriptRevision(); }
+    // The answer its frame was drawn without is still to come.
+    bool awaiting(const Member& m) const {
+        const we::SceneScripts* scripts = renderer->scripts();
+        // Where the process was lost meanwhile, one answer of the next does for two.
+        return m.drawn && scripts != nullptr && scripts->answerOwed() != 0 && scripts->answers() < m.drawn->awaits;
+    }
+    // Whether the clock has a frame to draw for it, some time.
+    bool changes(const Member& m) const { return m.drawn && (m.drawn->next || outdated(m)); }
+    // The same, or may have once the scripts have run.
+    bool moves(const Member& m) const { return m.drawn && (changes(m) || scriptsNext()); }
+    // Whether a screen of this size can be drawn with the scripts' values.
+    bool suits(OutputSize size) const {
+        const we::SceneScripts* scripts = renderer->scripts();
+        return scripts == nullptr || !scripts->screenRead() || scripts->screen() == pixels(size);
+    }
+    // Tells the scripts the size of the only screen here. They may have been started for another's, gone since.
+    void fit(OutputSize size) {
+        if (we::SceneScripts* scripts = renderer->scripts()) scripts->resize(pixels(size));
+    }
+    static we::Vec2 pixels(OutputSize size) { return {static_cast<double>(size.width), static_cast<double>(size.height)}; }
     Member* member(int monitorId) {
         for (Member& m : members) {
             if (m.monitorId == monitorId) return &m;
@@ -168,6 +214,9 @@ struct WallpaperManager::SceneBuild {
     std::optional<we::Scene> scene;
     // The copies to build with, as the caller found them; nothing: wantedCopiesLocked() at the build.
     std::optional<std::filesystem::path> copies;
+    // How its scripts are run: the time they start at, or those of the session this one takes the place of, which
+    // then go on as if nothing had happened. buildSceneLocked() fills in the rest.
+    we::SceneScripting scripting;
     std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
 
     // Names the item across the spans in which its content is what runs -- reading it, then compiling

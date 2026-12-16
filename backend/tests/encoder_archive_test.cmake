@@ -27,7 +27,7 @@ endmacro()
 #   nothing of it is unpacked.
 # WHY-THIS-SHAPE: one byte is changed, in the gzip header, so the archive still unpacks whole: only the fingerprint can refuse it. The
 #   same configure with the archive unchanged goes through, so nothing else of this small project stops it.
-# CONTROL: control_batch.sh 2026-12-15 (T52c), each alone, restored green, backend/third_party/bc7enc.cmake: the comparison made
+# CONTROL: control_batch.sh 2026-12-16 (T55a), each alone, restored green, backend/third_party/unpack_archive.cmake: the comparison made
 #   if(FALSE) (a_taken) -> "FAIL: ... an archive with one byte changed is taken"; its message without the fingerprints (a_unnamed) ->
 #   "FAIL: ... is refused without naming why ...".
 configure_with("${ARCHIVE}" good)

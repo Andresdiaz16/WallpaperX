@@ -3,7 +3,8 @@
 #pragma once
 
 // A manager and its render worker, told what other applications do as DbusService tells it, for the tests of what
-// the wallpapers do meanwhile (other_app_fullscreen_test, other_app_audio_test, texture_change_test, picture_copies_test). It defines
+// the wallpapers do meanwhile (other_app_fullscreen_test, other_app_audio_test, texture_change_test, picture_copies_test) and
+// of scene_scripts_test. It defines
 // vkCreateImage and vkDestroyImage, to count the daemon's own images and refuse some, so one source file of a
 // binary includes it.
 
@@ -302,6 +303,7 @@ public:
         uint64_t generation = 0;
         Size size{};
         std::optional<scene_rig::Pixel> centre;
+        std::vector<unsigned char> bgra;  // all of it, rows of size.width
         std::string unread;
     };
     Handed hand(int monitor, const char* client, bool pixels = false) {
@@ -338,6 +340,7 @@ private:
         if (bgra.empty()) return;
         const unsigned char* p = bgra.data() + (std::size_t(frame.height / 2) * frame.width + frame.width / 2) * 4;
         out.centre = scene_rig::Pixel{p[2], p[1], p[0]};
+        out.bgra = bgra;
     }
 
     mutable std::mutex m_mutex;

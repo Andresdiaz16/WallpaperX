@@ -526,7 +526,7 @@ int runStatus(std::span<char*> args) {
                 std::printf("  scene: %s, %s\n", scene.value("moving", false) ? "moving" : "still",
                             partly.empty() ? "everything in it drawn" : partly.c_str());
                 if (const std::string note = scene.value("settings_not_applied", std::string()); !note.empty()) {
-                    std::printf("  scene settings: %s\n", note.c_str());
+                    std::printf("  scene shared: %s\n", note.c_str());
                 }
                 if (const std::string note = scene.value("pictures_not_compressed", std::string()); !note.empty()) {
                     std::printf("  scene pictures: %s\n", note.c_str());

@@ -20,6 +20,28 @@ namespace wallpaperx::we {
 inline bool identifierStart(char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'; }
 inline bool identifierPart(char c) { return identifierStart(c) || (c >= '0' && c <= '9'); }
 
+inline bool isIdentifier(std::string_view s)
+{
+    return !s.empty() && identifierStart(s[0]) && std::all_of(s.begin(), s.end(), identifierPart);
+}
+
+inline std::string_view trimLeft(std::string_view s)
+{
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
+    return s;
+}
+
+// Each line without its end.
+template <class Each> void forEachLine(std::string_view text, Each&& each)
+{
+    while (!text.empty()) {
+        const std::size_t end = text.find('\n');
+        each(text.substr(0, end));
+        if (end == std::string_view::npos) break;
+        text.remove_prefix(end + 1);
+    }
+}
+
 struct Token {
     enum class Kind { Directive, Identifier, Number, Punct };
     Kind kind;

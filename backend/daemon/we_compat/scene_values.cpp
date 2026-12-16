@@ -10,9 +10,7 @@
 
 namespace wallpaperx::we {
 
-namespace {
-
-Numbers numbers(std::span<const double> from)
+Numbers numbersOf(std::span<const double> from)
 {
     Numbers out;
     out.count = std::uint8_t(std::min(from.size(), out.values.size()));
@@ -20,17 +18,19 @@ Numbers numbers(std::span<const double> from)
     return out;
 }
 
-Numbers written(double value) { return numbers({&value, 1}); }
+namespace {
+
+Numbers written(double value) { return numbersOf({&value, 1}); }
 Numbers written(bool value) { return written(value ? 1.0 : 0.0); }
-Numbers written(const Vec2& value) { return numbers(value); }
-Numbers written(const Vec3& value) { return numbers(value); }
-Numbers written(const Constant& value) { return numbers(value); }
+Numbers written(const Vec2& value) { return numbersOf(value); }
+Numbers written(const Vec3& value) { return numbersOf(value); }
+Numbers written(const Constant& value) { return numbersOf(value); }
 
 std::optional<Numbers> settingNumbers(const Setting::Value& value)
 {
     if (const bool* on = std::get_if<bool>(&value)) return written(*on);
     if (const double* number = std::get_if<double>(&value)) return written(*number);
-    if (const Setting::Rgb* rgb = std::get_if<Setting::Rgb>(&value)) return numbers(*rgb);
+    if (const Setting::Rgb* rgb = std::get_if<Setting::Rgb>(&value)) return numbersOf(*rgb);
     if (const std::string* text = std::get_if<std::string>(&value)) {
         Numbers out;
         if (const auto count = readNumbers(*text, out.values)) {
@@ -42,7 +42,7 @@ std::optional<Numbers> settingNumbers(const Setting::Value& value)
 }
 
 // A combo's chosen option against the condition; a number or checkbox against the number it names,
-// and a checkbox also against "true" or "false".
+// and a checkbox also against "true" or "false". script_library.js's holds() does the same for a script's options.
 std::optional<Numbers> conditionHolds(const SettingValues::Held& setting, const std::string& condition)
 {
     if (const std::string* text = std::get_if<std::string>(&setting.value)) return written(*text == condition);
@@ -82,11 +82,15 @@ struct Chain {
     // A shader constant, which takes as many numbers as the setting gives, unless one fills every
     // component it is written with.
     bool anyCount = false;
+    // A script's; null for none.
+    const Numbers* given = nullptr;
 };
 
 template <class T> Chain chain(const Resolved<T>& field)
 {
-    return {field.field().source, field.field().within, field.settings(), written(field.field().value), std::is_same_v<T, Constant>};
+    const ScriptValue* given = field.given();
+    return {field.field().source, field.field().within, field.settings(), written(field.field().value), std::is_same_v<T, Constant>,
+            given != nullptr ? std::get_if<Numbers>(given) : nullptr};
 }
 
 // What decides a field's value: an animation, a setting's numbers, or neither (the written value).
@@ -225,6 +229,7 @@ double clock(const Moment& at) { return at.seconds > 0 ? at.seconds : 0; }
 
 Numbers value(const Chain& chain, const Moment& at)
 {
+    if (chain.given != nullptr) return *chain.given;
     const Ruling rules = ruling(chain, at.settings);
     if (rules.animation == nullptr) return rules.bound.value_or(chain.written);
     return animated(*rules.animation, chain.written, playhead(*rules.animation, clock(at), at.timing).frame);
@@ -240,6 +245,7 @@ bool varies(const std::vector<Keyframe>& keys)
 
 std::optional<Change> change(const Chain& chain, const Moment& at)
 {
+    if (chain.given != nullptr) return std::nullopt;
     const Animation* animation = ruling(chain, at.settings).animation;
     const double seconds = clock(at);
     if (animation == nullptr || !playhead(*animation, seconds, at.timing).moving) return std::nullopt;
@@ -289,7 +295,11 @@ std::vector<std::size_t> settingIndices(const Source& source, const std::vector<
 
 double valueAt(const Resolved<double>& field, const Moment& at) { return value(chain(field), at).values[0]; }
 
-bool valueAt(const Resolved<bool>& field, const Moment& at) { return value(chain(field), at).values[0] != 0.0; }
+bool valueAt(const Resolved<bool>& field, const Moment& at)
+{
+    if (const ScriptValue* given = field.given()) return std::get<bool>(*given);
+    return value(chain(field), at).values[0] != 0.0;
+}
 
 Vec2 valueAt(const Resolved<Vec2>& field, const Moment& at)
 {
@@ -307,6 +317,7 @@ Numbers valueAt(const Resolved<Constant>& field, const Moment& at) { return valu
 
 std::string_view valueAt(const Resolved<std::string>& field, const Moment& at)
 {
+    if (const ScriptValue* given = field.given()) return std::get<std::string>(*given);
     const Source* source = &field.field().source;
     for (std::size_t i = 0;; ++i) {
         if (const auto* binding = std::get_if<Binding>(source); binding != nullptr && !binding->condition) {
@@ -318,7 +329,10 @@ std::string_view valueAt(const Resolved<std::string>& field, const Moment& at)
 }
 
 std::optional<Change> nextChange(const Resolved<double>& field, const Moment& at) { return change(chain(field), at); }
-std::optional<Change> nextChange(const Resolved<bool>& field, const Moment& at) { return change(chain(field), at); }
+std::optional<Change> nextChange(const Resolved<bool>& field, const Moment& at)
+{
+    return field.given() != nullptr ? std::nullopt : change(chain(field), at);
+}
 std::optional<Change> nextChange(const Resolved<Vec2>& field, const Moment& at) { return change(chain(field), at); }
 std::optional<Change> nextChange(const Resolved<Vec3>& field, const Moment& at) { return change(chain(field), at); }
 std::optional<Change> nextChange(const Resolved<Constant>& field, const Moment& at) { return change(chain(field), at); }

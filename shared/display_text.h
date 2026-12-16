@@ -64,6 +64,13 @@ inline Utf8Scalar decodeUtf8(std::string_view text, std::size_t i) {
     return {code, length, true};
 }
 
+// `text` cut to at most `most` bytes, between two characters: continuation bytes are 10xxxxxx.
+inline std::string_view cut(std::string_view text, std::size_t most) {
+    if (text.size() <= most) return text;
+    while (most > 0 && (static_cast<unsigned char>(text[most]) & 0xC0) == 0x80) --most;
+    return text.substr(0, most);
+}
+
 // Code points that choose how the line *renders* rather than what it says. None contains a
 // control byte, so a byte-classifying filter passes every one through.
 inline bool isDisplayControl(std::uint32_t code) {

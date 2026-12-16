@@ -5040,6 +5040,8 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
                         // Past what relief frees, drawn with the canvases as they are; a shortage that
                         // leaves nothing to draw with throws again.
                         sceneAt = std::chrono::steady_clock::now();
+                        scene->scriptsRan = sceneAt;
+                        runSceneScriptsLocked(*scene, sceneAt);
                         const OutputSize drawnAt{target->width, target->height};
                         try {
                             retryOnShortageLocked(Relief::KeptStills, [&] {

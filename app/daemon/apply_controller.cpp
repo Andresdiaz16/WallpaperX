@@ -398,8 +398,7 @@ QString ApplyController::settingsNotAppliedNotice() const
     if (note.isEmpty()) {
         return {};
     }
-    return tr("This screen shows the scene with the settings of the other screens showing it, not with its own. "
-              "The WallpaperX service says: %1")
+    return tr("This screen shows the scene as the other screens showing it do. The WallpaperX service says: %1")
         .arg(note);
 }
 

@@ -154,6 +154,7 @@ target_include_directories(wallpaperx-daemon-lib PUBLIC
 # What the daemon and the shader compiler program both hold of a compiled Wallpaper Engine program. Apart
 # from the rest, as every source here retires the cached shaders when it changes (below).
 add_library(wallpaperx-we-program STATIC
+    daemon/we_compat/shader_annotations.cpp
     daemon/we_compat/shader_program.cpp
     ../shared/json_document.cpp
 )
@@ -173,6 +174,7 @@ pkg_check_modules(LZ4 REQUIRED IMPORTED_TARGET liblz4)
 include(${CMAKE_CURRENT_SOURCE_DIR}/third_party/bc7enc.cmake)
 add_library(wallpaperx-we-compat STATIC
     daemon/we_compat/compiler_client.cpp
+    daemon/we_compat/helper_process.cpp
     daemon/we_compat/package.cpp
     daemon/we_compat/picture_copy.cpp
     daemon/we_compat/scene.cpp
@@ -181,6 +183,7 @@ add_library(wallpaperx-we-compat STATIC
     daemon/we_compat/sha256.cpp
     daemon/we_compat/shader_cache.cpp
     daemon/we_compat/shader_compiler.cpp
+    daemon/we_compat/shader_settings.cpp
     daemon/we_compat/texture.cpp
     daemon/we_compat/texture_plan.cpp
 )
@@ -208,12 +211,31 @@ add_library(wallpaperx-we-shader-translate STATIC
 target_link_libraries(wallpaperx-we-shader-translate
     PUBLIC wallpaperx-we-program
     PRIVATE PkgConfig::WX_SHADERC Threads::Threads nlohmann_json::nlohmann_json)
-add_library(wallpaperx-we-compiler-server STATIC daemon/we_compat/compiler_server.cpp daemon/we_compat/sha256.cpp)
+add_library(wallpaperx-we-compiler-server STATIC daemon/we_compat/compiler_server.cpp daemon/we_compat/confinement.cpp
+            daemon/we_compat/sha256.cpp)
 target_link_libraries(wallpaperx-we-compiler-server PUBLIC wallpaperx-we-program)
 add_executable(wallpaperx-shader-compiler daemon/we_compat/shader_compiler_main.cpp)
 target_link_libraries(wallpaperx-shader-compiler PRIVATE wallpaperx-we-shader-translate wallpaperx-we-compiler-server)
 set_target_properties(wallpaperx-we-program wallpaperx-we-shader-translate wallpaperx-we-compiler-server wallpaperx-shader-compiler
                       PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+
+# Scene scripts are strangers' programs, so they run in a process of their own, wallpaperx-scene-scripts, one for
+# a scene (script_protocol.h); nothing else links the engine. we-scripts is the daemon's side of it.
+include(${CMAKE_CURRENT_SOURCE_DIR}/third_party/quickjs.cmake)
+add_library(wallpaperx-we-scripts STATIC daemon/we_scripts/scene_scripts.cpp)
+target_link_libraries(wallpaperx-we-scripts PUBLIC wallpaperx-we-compat PRIVATE nlohmann_json::nlohmann_json)
+set(_wx_script_library "${CMAKE_CURRENT_BINARY_DIR}/we_scripts/script_library.h")
+add_custom_command(OUTPUT "${_wx_script_library}"
+    COMMAND ${CMAKE_COMMAND} -DIN=${CMAKE_CURRENT_SOURCE_DIR}/daemon/we_scripts/script_library.js
+            -DOUT=${_wx_script_library} -P ${CMAKE_CURRENT_SOURCE_DIR}/daemon/we_scripts/embed_library.cmake
+    DEPENDS daemon/we_scripts/script_library.js daemon/we_scripts/embed_library.cmake
+    VERBATIM)
+add_executable(wallpaperx-scene-scripts daemon/we_scripts/script_host.cpp daemon/we_compat/confinement.cpp "${_wx_script_library}")
+target_include_directories(wallpaperx-scene-scripts PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} "${CMAKE_CURRENT_BINARY_DIR}/we_scripts")
+target_link_libraries(wallpaperx-scene-scripts PRIVATE wallpaperx-quickjs)
+set_target_properties(wallpaperx-we-scripts wallpaperx-scene-scripts PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+target_compile_options(wallpaperx-we-scripts PRIVATE -Werror=switch)
+target_compile_options(wallpaperx-scene-scripts PRIVATE -Werror=switch)
 
 # translation_digest.h, this build's part of the key, from whatever the compiler program turns out to
 # link. Run once this file has been read, so that a library linked or a source added further down counts.
@@ -345,7 +367,7 @@ target_link_libraries(wallpaperx-we-text
     PRIVATE PkgConfig::FREETYPE PkgConfig::HARFBUZZ PkgConfig::FONTCONFIG PkgConfig::FRIBIDI)
 # Drawing a scene: the one part of the Wallpaper Engine support that needs a device.
 add_library(wallpaperx-we-render STATIC daemon/we_render/scene_renderer.cpp)
-target_link_libraries(wallpaperx-we-render PUBLIC wallpaperx-we-compat wallpaperx-we-text wallpaperx-renderer)
+target_link_libraries(wallpaperx-we-render PUBLIC wallpaperx-we-compat wallpaperx-we-scripts wallpaperx-we-text wallpaperx-renderer)
 set_target_properties(wallpaperx-we-text wallpaperx-we-render PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 # The Wallpaper Engine targets check their enums by exhaustive switches; this makes a missed enumerator a build error.
 target_compile_options(wallpaperx-we-program PRIVATE -Werror=switch)
@@ -403,6 +425,7 @@ target_link_libraries(wallpaperx-daemon-lib PUBLIC
     wallpaperx-log-escape
     wallpaperx-we-compat
     wallpaperx-we-render
+    wallpaperx-we-scripts
     SDBusCpp::sdbus-c++
     nlohmann_json::nlohmann_json
     Threads::Threads
@@ -443,6 +466,8 @@ add_dependencies(wallpaperx-daemon-lib wallpaperx-shaders)
 # Started by the daemon to compile a scene's shaders (shader_compiler.h) and looked for beside
 # whatever executable holds the daemon library, so it is built wherever that library is.
 add_dependencies(wallpaperx-daemon-lib wallpaperx-shader-compiler)
+# And to run a scene's scripts (scene_scripts.h).
+add_dependencies(wallpaperx-daemon-lib wallpaperx-scene-scripts)
 
 # The daemon talks DBus through sdbus-c++ (via wallpaperx-daemon-lib), not Qt --
 # Qt is reserved for the separate WallpaperX KDE plugin .so below.
@@ -567,7 +592,7 @@ install(CODE [[
     file(CHMOD "${_wx_staged_unit}" PERMISSIONS OWNER_READ OWNER_WRITE GROUP_READ WORLD_READ)
     list(APPEND CMAKE_INSTALL_MANIFEST_FILES "${_wx_unit}")
 ]] COMPONENT daemon)
-install(TARGETS wallpaperx-daemon wallpaperx-shader-compiler RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+install(TARGETS wallpaperx-daemon wallpaperx-shader-compiler wallpaperx-scene-scripts RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
         COMPONENT daemon)
 install(DIRECTORY ${WALLPAPERX_SHADER_OUTPUT_DIR}/ DESTINATION ${WALLPAPERX_INSTALL_SHADER_DIR}
         COMPONENT daemon FILES_MATCHING PATTERN "*.spv")
@@ -575,6 +600,8 @@ install(DIRECTORY ${WALLPAPERX_SHADER_OUTPUT_DIR}/ DESTINATION ${WALLPAPERX_INST
 set(WALLPAPERX_INSTALL_LICENSE_DIR "${CMAKE_INSTALL_DATADIR}/licenses/wallpaperx")
 install(FILES ${WALLPAPERX_BC7ENC_LICENSE}
         DESTINATION ${WALLPAPERX_INSTALL_LICENSE_DIR}/bc7enc COMPONENT daemon)
+install(FILES ${WALLPAPERX_QUICKJS_LICENSE}
+        DESTINATION ${WALLPAPERX_INSTALL_LICENSE_DIR}/quickjs-ng COMPONENT daemon)
 
 # What the app's first-run setup copies, laid out as it expects beside the app (app/CMakeLists.txt
 # stages it there): daemon/bin and the shaders where the daemon looks from bin, and the wallpaper
@@ -584,17 +611,19 @@ add_custom_command(OUTPUT ${WALLPAPERX_BUNDLE_DIR}/daemon.stamp
     COMMAND ${CMAKE_COMMAND}
         -DDAEMON_FILE=$<TARGET_FILE:wallpaperx-daemon>
         -DCOMPILER_FILE=$<TARGET_FILE:wallpaperx-shader-compiler>
+        -DSCRIPTS_FILE=$<TARGET_FILE:wallpaperx-scene-scripts>
         -DSHADER_DIR=${WALLPAPERX_SHADER_OUTPUT_DIR}
         -DSHADER_DIR_FROM_BINDIR=${WALLPAPERX_SHADER_DIR_FROM_BINDIR}
         -DOUT_DIR=${WALLPAPERX_BUNDLE_DIR}/daemon
         -DBC7ENC_LICENSE=${WALLPAPERX_BC7ENC_LICENSE}
+        -DQUICKJS_LICENSE=${WALLPAPERX_QUICKJS_LICENSE}
         -P ${CMAKE_CURRENT_SOURCE_DIR}/packaging/assemble_daemon.cmake
     COMMAND ${CMAKE_COMMAND} -E touch ${WALLPAPERX_BUNDLE_DIR}/daemon.stamp
     # The target orders the shaders' build; only the files make a changed shader re-run this.
-    DEPENDS wallpaperx-daemon wallpaperx-shader-compiler wallpaperx-shaders ${WALLPAPERX_SHADER_SPV_FILES}
+    DEPENDS wallpaperx-daemon wallpaperx-shader-compiler wallpaperx-scene-scripts wallpaperx-shaders ${WALLPAPERX_SHADER_SPV_FILES}
             ${CMAKE_CURRENT_SOURCE_DIR}/packaging/assemble_daemon.cmake
             ${CMAKE_CURRENT_SOURCE_DIR}/packaging/content_id.cmake
-            ${WALLPAPERX_BC7ENC_LICENSE}
+            ${WALLPAPERX_BC7ENC_LICENSE} ${WALLPAPERX_QUICKJS_LICENSE}
     VERBATIM)
 add_custom_target(wallpaperx-daemon-bundle ALL DEPENDS ${WALLPAPERX_BUNDLE_DIR}/daemon.stamp)
 
@@ -1756,11 +1785,6 @@ find_program(SYSTEMD_ANALYZE_EXECUTABLE systemd-analyze)
 if(NOT SYSTEMD_ANALYZE_EXECUTABLE)
     set(SYSTEMD_ANALYZE_EXECUTABLE "")
 endif()
-# The encoder's archive this tree was built from, so that no test needs the network for it.
-set(WALLPAPERX_TEST_BC7ENC_ARCHIVE "${WALLPAPERX_BC7ENC_ARCHIVE}")
-if(NOT WALLPAPERX_TEST_BC7ENC_ARCHIVE)
-    set(WALLPAPERX_TEST_BC7ENC_ARCHIVE "${CMAKE_CURRENT_BINARY_DIR}/bc7enc/bc7enc_rdo-${WALLPAPERX_BC7ENC_VERSION}.tar.gz")
-endif()
 add_executable(wallpaperx-daemon-install-test tests/daemon_install_test.cpp)
 target_link_libraries(wallpaperx-daemon-install-test PRIVATE wallpaperx-daemon-lib)
 target_include_directories(wallpaperx-daemon-install-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../renderer/tests)
@@ -1774,8 +1798,11 @@ target_compile_definitions(wallpaperx-daemon-install-test PRIVATE
     WALLPAPERX_TEST_BINDIR="${CMAKE_INSTALL_BINDIR}"
     WALLPAPERX_TEST_SHADER_DIR="${WALLPAPERX_INSTALL_SHADER_DIR}"
     WALLPAPERX_TEST_LICENSE_DIR="${WALLPAPERX_INSTALL_LICENSE_DIR}"
+    # Both archives as this tree keeps them, so that no test needs the network for one.
     WALLPAPERX_TEST_BC7ENC_LICENSE="${WALLPAPERX_BC7ENC_LICENSE}"
-    WALLPAPERX_TEST_BC7ENC_ARCHIVE="${WALLPAPERX_TEST_BC7ENC_ARCHIVE}"
+    WALLPAPERX_TEST_BC7ENC_ARCHIVE="${WALLPAPERX_BC7ENC_KEPT_ARCHIVE}"
+    WALLPAPERX_TEST_QUICKJS_LICENSE="${WALLPAPERX_QUICKJS_LICENSE}"
+    WALLPAPERX_TEST_QUICKJS_ARCHIVE="${WALLPAPERX_QUICKJS_KEPT_ARCHIVE}"
     WALLPAPERX_TEST_BUNDLE_DIR="${WALLPAPERX_BUNDLE_DIR}"
     WALLPAPERX_SYSTEMD_ANALYZE="${SYSTEMD_ANALYZE_EXECUTABLE}"
     WALLPAPERX_VIDEO_ASSET_DIR="${WALLPAPERX_BACKEND_VIDEO_ASSET_DIR}"
@@ -1787,7 +1814,7 @@ add_dependencies(wallpaperx-daemon-install-test wallpaperx-daemon wallpaperx-dae
 # P4.453: the encoder's archive is refused unless it is the one named.
 wallpaperx_add_test(NAME encoder_archive COMMAND ${CMAKE_COMMAND}
     -DMODULE=${CMAKE_CURRENT_SOURCE_DIR}/third_party/bc7enc.cmake
-    -DARCHIVE=${WALLPAPERX_TEST_BC7ENC_ARCHIVE}
+    -DARCHIVE=${WALLPAPERX_BC7ENC_KEPT_ARCHIVE}
     -DSCRATCH=${CMAKE_CURRENT_BINARY_DIR}
     -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/encoder_archive_test.cmake)
 set_tests_properties(encoder_archive PROPERTIES LABELS "novulkan" TIMEOUT 60 SKIP_REGULAR_EXPRESSION "NOT VERIFIED:")
@@ -1928,13 +1955,15 @@ add_dependencies(wallpaperx-we-shader-test wallpaperx-shader-compiler wallpaperx
                  wallpaperx-test-compiler-other-digest)
 wallpaperx_add_test(NAME translation_digest COMMAND ${CMAKE_COMMAND}
     -DARGUMENTS=${CMAKE_CURRENT_BINARY_DIR}/translation_digest/$<CONFIG>/arguments.cmake
-    -DBC7ENC_ARCHIVE=${WALLPAPERX_TEST_BC7ENC_ARCHIVE}
+    -DBC7ENC_ARCHIVE=${WALLPAPERX_BC7ENC_KEPT_ARCHIVE}
+    -DQUICKJS_ARCHIVE=${WALLPAPERX_QUICKJS_KEPT_ARCHIVE}
     -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/translation_digest_test.cmake)
 set_tests_properties(translation_digest PROPERTIES LABELS "novulkan")
 # An entry of its own: it needs ninja, and an entry that skips hides what else it checked.
 wallpaperx_add_test(NAME translation_digest_multi_config COMMAND ${CMAKE_COMMAND}
     -DARGUMENTS=${CMAKE_CURRENT_BINARY_DIR}/translation_digest/$<CONFIG>/arguments.cmake -DMULTI_CONFIG=ON
-    -DBC7ENC_ARCHIVE=${WALLPAPERX_TEST_BC7ENC_ARCHIVE}
+    -DBC7ENC_ARCHIVE=${WALLPAPERX_BC7ENC_KEPT_ARCHIVE}
+    -DQUICKJS_ARCHIVE=${WALLPAPERX_QUICKJS_KEPT_ARCHIVE}
     -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/translation_digest_test.cmake)
 set_tests_properties(translation_digest_multi_config PROPERTIES LABELS "novulkan" SKIP_REGULAR_EXPRESSION "NOT VERIFIED:")
 set_target_properties(wallpaperx-we-shader-test PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
@@ -2516,6 +2545,24 @@ if(WALLPAPERX_DBUS_RUN_SESSION)
     endif()
     wallpaperx_add_phase_tests(BASE picture_copies TARGET wallpaperx-picture-copies-test
         SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/tests/picture_copies_test.cpp TIMEOUT 240)
+
+    # Scenes with scripts on screen, in process, judged by their pictures.
+    add_executable(wallpaperx-scene-scripts-test tests/scene_scripts_test.cpp)
+    target_link_libraries(wallpaperx-scene-scripts-test PRIVATE wallpaperx-daemon-lib ${CMAKE_DL_LIBS})
+    target_include_directories(wallpaperx-scene-scripts-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../renderer/tests)
+    target_compile_definitions(wallpaperx-scene-scripts-test PRIVATE
+        WALLPAPERX_DAEMON_BINARY="$<TARGET_FILE:wallpaperx-daemon>"
+        WALLPAPERX_SHADER_COMPILER_PATH="$<TARGET_FILE:wallpaperx-shader-compiler>"
+        WALLPAPERX_SCENE_SCRIPTS_PATH="$<TARGET_FILE:wallpaperx-scene-scripts>"
+        WALLPAPERX_VIDEO_ASSET_DIR="${WALLPAPERX_BACKEND_VIDEO_ASSET_DIR}")
+    add_dependencies(wallpaperx-scene-scripts-test wallpaperx-daemon wallpaperx-shader-compiler wallpaperx-scene-scripts)
+    set_target_properties(wallpaperx-scene-scripts-test PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+    if(WALLPAPERX_HAVE_FRAME_IMPORT)
+        target_link_libraries(wallpaperx-scene-scripts-test PRIVATE wallpaperx-frame-import)
+        target_compile_definitions(wallpaperx-scene-scripts-test PRIVATE WALLPAPERX_HAVE_FRAME_IMPORT=1)
+    endif()
+    wallpaperx_add_phase_tests(BASE scene_scripts TARGET wallpaperx-scene-scripts-test
+        SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/tests/scene_scripts_test.cpp TIMEOUT 240)
 
     # What they do while on battery, against a system bus and a UPower stand-in of each phase's own. noStart's bus
     # may start services, from one build-tree directory holding a stand-in that only counts its starts.

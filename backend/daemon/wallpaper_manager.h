@@ -153,17 +153,19 @@ struct SceneStatus {
     uint64_t keyframed = 0;
     uint64_t spriteSheets = 0;
     uint64_t timeShaders = 0;
+    // Its scripts have something to do some time: the scene may move by them.
+    bool scripted = false;
     // A screen's own, and empty in a session's: why the picture does not show this screen's setting
-    // values, in the daemon's words and escaped as lastError is. Set while the screen is drawn by a
-    // session other screens are in because it could not be given one holding its own; empty
-    // when its values are the ones drawn. Not a failure: the screen has its frame and no error.
+    // values, or is laid out for another screen's size, in the daemon's words and escaped as lastError is. Set while
+    // the screen is drawn by a session other screens are in because it could not be given one of its own; empty
+    // when its values are the ones drawn, for its size. Not a failure: the screen has its frame and no error.
     std::string settingsNotApplied;
     // Why the screen's scene is drawn from the item's own pictures while compressed copies of them are
     // wanted, escaped as lastError is; empty when it is not. Its session's (SceneSession::copiesFailed),
     // told to every screen in it. Not a failure either.
     std::string picturesNotCompressed;
 
-    bool moving() const { return keyframed != 0 || spriteSheets != 0 || timeShaders != 0; }
+    bool moving() const { return keyframed != 0 || spriteSheets != 0 || timeShaders != 0 || scripted; }
     bool operator==(const SceneStatus&) const = default;
 };
 
@@ -701,6 +703,10 @@ public:
         // The wallpaperx-shader-compiler a scene's shaders are compiled by; empty means the one beside
         // this executable (defaultShaderCompilerPath()).
         std::filesystem::path shaderCompiler;
+
+        // The wallpaperx-scene-scripts a scene's scripts run in; empty means the one beside this executable
+        // (defaultSceneScriptsPath()).
+        std::filesystem::path sceneScripts;
 
         // Where compiled scene shaders are kept between runs; empty keeps none, so every scene built
         // compiles again. Empty is the default for configFile's reason: production opts in via
@@ -2414,8 +2420,8 @@ private:
                                        PassBreaks& breaks);
     // The same, for a pass to draw with. Where that throws for a screen still in a session other
     // screens are in, and the device has not failed, this logs why (once per reason) and answers
-    // that session: the screen goes on being drawn with the others' setting values, in step with
-    // them, and reports a frame and no error, though its properties hold values the picture does
+    // that session: the screen goes on being drawn with the others' setting values and for their size, in step with
+    // them, and reports a frame and no error, though its properties may hold values the picture does
     // not show. `notApplied` is then given what SceneStatus::settingsNotApplied is to say, and is
     // left alone otherwise.
     //
@@ -2458,8 +2464,9 @@ private:
                             PassBreaks& breaks);
     // Builds what the next frame of every screen in `session` needs. Takes m_stateMutex.
     void prepareScreensLocked(SceneSession& session);
-    // Where the scene's clock stands, or stood when its session was given back. Takes m_stateMutex.
-    double sceneTimeLocked(const SceneOnScreen& scene);
+    // Where the scene's clock stands for the screen with that wallpaper, or stood when its session was given back; nothing
+    // for one that has not shown it. Takes m_stateMutex.
+    std::optional<double> placeInSceneLocked(int monitorId, uint64_t wallpaperSeq);
 
     // Why a session's renderer was given back, as logSceneGivenBack() words it.
     enum class SceneGivenBack {
@@ -2530,6 +2537,10 @@ private:
     void prepareSceneViewLocked(SceneSession& session, OutputSize size, const Placement& drawnWith,
                                 std::chrono::steady_clock::time_point now, PostProcessing postProcessing,
                                 we::CanvasShortfall shortfall);
+    // Runs the scene's scripts for the moment `now` if they have something to do by then, waiting kScriptsWait for them
+    // at most, and not at all for an answer already late: what comes later is taken by the next call. Logs what they have
+    // to say. Not under m_stateMutex, which the wait would hold up. Caller must hold m_gpuMutex.
+    void runSceneScriptsLocked(SceneSession& session, std::chrono::steady_clock::time_point now);
     // Draws the scene into `target`, for the screen `monitorId`, which must be in `session`, as the last
     // prepareSceneViewLocked() left it: that must have been for this target, `drawnWith` and `now`. Does
     // not wait for the GPU. `slot` is what the screen's
@@ -2545,9 +2556,11 @@ private:
     // call; a lost device fails the next draw.
     void keepSceneViewsLocked(SceneSession& session) noexcept;
 
-    // advanceVideo() for scenes: runs each session's clock while one of its screens moves, draws each
+    // advanceVideo() for scenes: runs each session's clock while one of its screens moves, its scripts as often as
+    // the highest of those screens' frame-rate caps, draws each
     // moving screen whose next frame is due -- when the picture next differs, never more often than its
-    // frame-rate cap allows, pictures missed not made up for -- and frees a session nothing wants once it
+    // frame-rate cap allows, pictures missed not made up for --, and once more a screen standing still whose last frame the
+    // scripts' answer was late for, and frees a session nothing wants once it
     // has been so for the wait its state calls for. A scene nothing changes in asks for no round at all. A
     // frame that fails costs its own screen its picture and leaves a render owed, as a video's does.
     // Appends to `round` what it showed, the monitors owed a session again or, kept in a shared one,

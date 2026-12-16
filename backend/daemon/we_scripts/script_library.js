@@ -1,0 +1,1274 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// What a scene's scripts find around them, written from Wallpaper Engine's published script reference, and
+// the running of them. Evaluated once in the scripts' process (script_host.cpp), as a function given:
+//
+//   native.load(script, source)      the module's exports; on failure as call()
+//   native.call(script, fn, value)   fn(value), within a script's limits. On failure native.failed is the
+//                                    reason, and native.ranAway whether it was the time limit
+//   native.change(field, ...value)   a field's value, into this turn's answer, or none for one that is the scene's again;
+//                                    false when the answer holds no more
+//   native.note(kind, script, text)  for the daemon's log: kind as ScriptNote::Kind, script -1 for none
+//   native.zoneOffset(zone, seconds) what the time zone of that name, in capitals or not, adds to UTC then, in seconds;
+//                                    undefined for no such zone, null when none were loaded
+//   native.numberOf(text)            the one finite number `text` is, as the daemon reads numbers, else undefined
+//   native.locale                    how the user's language writes dates: `name` as "de_AT", its words, and its
+//                                    strftime formats of a date, a time and a 12-hour time
+//
+// and answering { turn, stop, modules, screenRead }. It shares its realm with the scripts, as they do with each other,
+// and they are not guarded from one another: they are one author's. What means harm is for the process to hold.
+
+(function (native) {
+    'use strict';
+
+    // What is used here of the language, held from before any script runs, so that one replacing a global or a function of these
+    // four does not reach in. What it does to the methods of every list or text does.
+    const { create, getOwnPropertyDescriptors } = globalThis.Object;
+    const held = (given) => create(null, getOwnPropertyDescriptors(given));
+    const Object = held(globalThis.Object), Array = held(globalThis.Array), Math = held(globalThis.Math), JSON = held(globalThis.JSON);
+    const { Boolean, Date, Error, Float32Array, Map, Number, RangeError, Set, String, Symbol } = globalThis;
+
+    const NOTE = { stopped: 0, failed: 1, missing: 2, console: 3, broken: 4 };
+    // In a row, so that a script reading what another has not yet put into `shared` is not lost for it.
+    const MAX_THROWS = 10;
+    const MAX_CONSOLE_LINES = 20;
+    const RUNTIME_WRAP = 5 * 86400;
+    // Of the values' JSON text, as the reference counts them.
+    const STORAGE_BYTES = 100000;
+    // kSceneEnd (we_compat/scene_values.h), in seconds.
+    const SCENE_END = 1e9;
+
+    const DEG = Math.PI / 180;
+    const EPSILON = 0.00001;
+
+    // ---- vectors ------------------------------------------------------------------------------------------
+
+    // On each vector class's prototype: its components' names.
+    const AXES = Symbol('axes');
+
+    const each = (v, f) => {
+        const out = Object.create(Object.getPrototypeOf(v));
+        for (const a of v[AXES]) out[a] = f(v[a], a);
+        return out;
+    };
+    // The component `a` of `other`, a number standing for every one; `missing` where it has none.
+    const part = (other, a, missing) => (typeof other === 'number' ? other : other?.[a] ?? missing);
+    const sum = (v, f) => {
+        let out = 0;
+        for (const a of v[AXES]) out += f(v[a], a);
+        return out;
+    };
+    const smooth = (min, max, value) => {
+        const t = Math.min(Math.max((value - min) / (max - min), 0), 1);
+        return t * t * (3 - 2 * t);
+    };
+
+    class Vector {
+        constructor(args) {
+            const [first, ...rest] = args;
+            const axes = this[AXES];
+            if (args.length === 1 && typeof first === 'string') {
+                const numbers = first.trim().split(/\s+/);
+                axes.forEach((a, i) => { this[a] = Number(numbers[i]); });
+            } else if (first !== null && typeof first === 'object') {
+                let next = 0;
+                for (const a of axes) this[a] = first[a] ?? rest[next++] ?? 0;
+            } else if (args.length === 1) {
+                for (const a of axes) this[a] = Number(first ?? 0);
+            } else {
+                axes.forEach((a, i) => { this[a] = Number(args[i] ?? 0); });
+            }
+        }
+        length() { return Math.sqrt(this.lengthSqr()); }
+        lengthSqr() { return sum(this, (c) => c * c); }
+        distance(other) { return Math.sqrt(this.distanceSqr(other)); }
+        distanceSqr(other) { return sum(this, (c, a) => (c - part(other, a, NaN)) ** 2); }
+        normalize() { const length = this.length(); return each(this, (c) => c / length); }
+        copy() { return each(this, (c) => c); }
+        equals(other) { return other?.constructor === this.constructor && this[AXES].every((a) => Math.abs(this[a] - other[a]) < EPSILON); }
+        isFinite() { return this[AXES].every((a) => Number.isFinite(this[a])); }
+        negate() { return each(this, (c) => -c); }
+        add(value) { return each(this, (c, a) => c + part(value, a, 0)); }
+        subtract(value) { return each(this, (c, a) => c - part(value, a, 0)); }
+        multiply(value) { return each(this, (c, a) => c * part(value, a, 1)); }
+        divide(value) { return each(this, (c, a) => c / part(value, a, 1)); }
+        dot(value) { return sum(this, (c, a) => c * part(value, a, NaN)); }
+        reflect(normal) { const twice = 2 * this.dot(normal); return each(this, (c, a) => c - twice * normal[a]); }
+        project(other) {
+            const square = sum(this, (c, a) => other[a] * other[a]);
+            const scale = square === 0 ? 0 : this.dot(other) / square;
+            return each(this, (c, a) => (square === 0 ? 0 : other[a] * scale));
+        }
+        mix(other, amount) { return each(this, (c, a) => c + (other[a] - c) * part(amount, a, 0)); }
+        min(value) { return each(this, (c, a) => Math.min(c, part(value, a, c))); }
+        max(value) { return each(this, (c, a) => Math.max(c, part(value, a, c))); }
+        clamp(min, max) { return this.max(min).min(max); }
+        abs() { return each(this, Math.abs); }
+        sign() { return each(this, Math.sign); }
+        round() { return each(this, Math.round); }
+        floor() { return each(this, Math.floor); }
+        ceil() { return each(this, Math.ceil); }
+        fract() { return each(this, (c) => c - Math.floor(c)); }
+        mod(value) { return each(this, (c, a) => { const by = part(value, a, NaN); return c - by * Math.floor(c / by); }); }
+        step(edge) { return each(this, (c, a) => (c < part(edge, a, NaN) ? 0 : 1)); }
+        smoothStep(min, max) { return each(this, (c, a) => smooth(part(min, a, NaN), part(max, a, NaN), c)); }
+        toString() { return this[AXES].map((a) => this[a]).join(' '); }
+    }
+
+    class Vec2 extends Vector {
+        constructor(...args) { super(args); }
+        perpendicular() { return new Vec2(this.y, -this.x); }
+        angle() { return Math.atan2(this.y, this.x) / DEG; }
+        angleBetween(other) { return Math.atan2(this.x * other.y - this.y * other.x, this.dot(other)) / DEG; }
+        rotate(angle) {
+            const c = Math.cos(angle * DEG), s = Math.sin(angle * DEG);
+            return new Vec2(this.x * c - this.y * s, this.x * s + this.y * c);
+        }
+    }
+
+    class Vec3 extends Vector {
+        constructor(...args) { super(args); }
+        static fromSpherical(r, theta, phi) {
+            const flat = r * Math.sin(theta * DEG);
+            return new Vec3(flat * Math.cos(phi * DEG), r * Math.cos(theta * DEG), flat * Math.sin(phi * DEG));
+        }
+        toSpherical() {
+            const r = this.length();
+            if (r === 0) return new Vec3();
+            return new Vec3(r, Math.acos(Math.min(Math.max(this.y / r, -1), 1)) / DEG, Math.atan2(this.z, this.x) / DEG);
+        }
+        refract(normal, eta) {
+            const along = this.dot(normal);
+            const k = 1 - eta * eta * (1 - along * along);
+            if (k < 0) return new Vec3();
+            return each(this, (c, a) => eta * c - (eta * along + Math.sqrt(k)) * normal[a]);
+        }
+        angleBetween(value) {
+            const lengths = this.length() * Math.hypot(value.x, value.y, value.z);
+            return lengths === 0 ? 0 : Math.acos(Math.min(Math.max(this.dot(value) / lengths, -1), 1)) / DEG;
+        }
+        cross(v) { return new Vec3(this.y * v.z - this.z * v.y, this.z * v.x - this.x * v.z, this.x * v.y - this.y * v.x); }
+    }
+
+    class Vec4 extends Vector {
+        constructor(...args) { super(args); }
+    }
+
+    Vec2.prototype[AXES] = ['x', 'y'];
+    Vec3.prototype[AXES] = ['x', 'y', 'z'];
+    Vec4.prototype[AXES] = ['x', 'y', 'z', 'w'];
+    const VECTORS = [null, null, Vec2, Vec3, Vec4];
+
+    // ---- matrices, column by column -----------------------------------------------------------------------
+
+    const SIDE = Symbol('side');
+    const APPLY = Symbol('apply');
+    const COLUMN = Symbol('column');
+    const PLACES = ['x', 'y', 'z', 'w'];
+
+    // What is left of the square `m` without one column and one row.
+    const without = (m, side, column, row) => m.filter((_, i) => Math.floor(i / side) !== column && i % side !== row);
+    const determinantOf = (m, side) => {
+        if (side === 1) return m[0];
+        let out = 0;
+        for (let c = 0; c < side; ++c) out += (c % 2 ? -1 : 1) * m[c * side] * determinantOf(without(m, side, c, 0), side - 1);
+        return out;
+    };
+
+    class Matrix {
+        constructor(value) {
+            const side = this[SIDE];
+            const numbers = typeof value === 'string' ? value.trim().split(/\s+/).map(Number) : value instanceof Matrix ? value.m : value;
+            this.m = Array.isArray(numbers) && numbers.length === side * side
+                ? numbers.slice() : Array.from({ length: side * side }, (_, i) => (i % (side + 1) === 0 ? 1 : 0));
+        }
+        static identity() { return new this(); }
+        add(other) { return new this.constructor(this.m.map((n, i) => n + other.m[i])); }
+        subtract(other) { return new this.constructor(this.m.map((n, i) => n - other.m[i])); }
+        multiply(value) {
+            const side = this[SIDE];
+            if (typeof value === 'number') return new this.constructor(this.m.map((n) => n * value));
+            if (value?.constructor === this.constructor) {
+                return new this.constructor(this.m.map((_, i) => {
+                    let out = 0;
+                    for (let k = 0; k < side; ++k) out += this.m[k * side + (i % side)] * value.m[Math.floor(i / side) * side + k];
+                    return out;
+                }));
+            }
+            return value instanceof VECTORS[side] ? this[APPLY](value, 0) : undefined;
+        }
+        // `v` transformed; the component it has no place for, if any, counts as `last`.
+        [APPLY](v, last) {
+            const side = this[SIDE];
+            const out = new v.constructor();
+            v[AXES].forEach((a, row) => {
+                for (let c = 0; c < side; ++c) out[a] += this.m[c * side + row] * (v[PLACES[c]] ?? last);
+            });
+            return out;
+        }
+        transformPoint(v) { return this[APPLY](new VECTORS[this[SIDE] - 1](v), 1); }
+        transformDirection(v) { return this[APPLY](new VECTORS[this[SIDE] - 1](v), 0); }
+        transpose() { const side = this[SIDE]; return new this.constructor(this.m.map((_, i) => this.m[(i % side) * side + Math.floor(i / side)])); }
+        determinant() { return determinantOf(this.m, this[SIDE]); }
+        inverse() {
+            const side = this[SIDE], by = this.determinant();
+            return new this.constructor(this.m.map((_, i) => {
+                const c = Math.floor(i / side), r = i % side;
+                return (((c + r) % 2 ? -1 : 1) * determinantOf(without(this.m, side, r, c), side - 1)) / by;
+            }));
+        }
+        copy() { return new this.constructor(this); }
+        equals(other) { return other?.constructor === this.constructor && this.m.every((n, i) => Math.abs(n - other.m[i]) < EPSILON); }
+        toString() { return this.m.join(' '); }
+        right() { return this[COLUMN](0); }
+        up() { return this[COLUMN](1); }
+        forward() { return this[COLUMN](2); }
+        [COLUMN](c) { const at = c * this[SIDE]; return new Vec3(this.m[at], this.m[at + 1], this.m[at + 2]); }
+        translation(position) {
+            const side = this[SIDE], at = side * (side - 1), Own = VECTORS[side - 1];
+            if (!(position instanceof Own) && !(side === 4 && position instanceof Vec2)) return new Own(...this.m.slice(at, at + side - 1));
+            for (let i = 0; i < side - 1; ++i) this.m[at + i] = position[PLACES[i]] ?? 0;
+            return this;
+        }
+        static fromTranslation(v) { const out = new this(); out.translation(new VECTORS[out[SIDE] - 1](v)); return out; }
+        static fromScale(v) {
+            const out = new this(), side = out[SIDE];
+            for (let i = 0; i < side - 1; ++i) out.m[i * (side + 1)] = part(v, PLACES[i], 1);
+            return out;
+        }
+        translate(v) { return this.multiply(this.constructor.fromTranslation(v)); }
+        rotate(angle, axis) { return this.multiply(this.constructor.fromRotation(angle, axis)); }
+        scale(v) { return this.multiply(this.constructor.fromScale(v)); }
+    }
+
+    class Mat3 extends Matrix {
+        static fromRotation(angle) {
+            const c = Math.cos(angle * DEG), s = Math.sin(angle * DEG);
+            return new Mat3([c, s, 0, -s, c, 0, 0, 0, 1]);
+        }
+        static fromBasis(right, up) { return new Mat3([right.x, right.y, 0, up.x, up.y, 0, 0, 0, 1]); }
+        static fromMat4({ m }) { return new Mat3([m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]]); }
+        static compose(translation, rotation, scale) { return Mat3.fromTranslation(translation).rotate(rotation).scale(scale); }
+        angle() {
+            const angle = Math.atan2(this.m[1], this.m[0]) / DEG + 90;
+            return angle > 180 ? angle - 360 : angle;
+        }
+        decompose() {
+            const { m } = this;
+            const scale = new Vec2(Math.hypot(m[0], m[1]), Math.hypot(m[3], m[4]));
+            if (m[0] * m[4] - m[1] * m[3] < 0) scale.x = -scale.x;
+            return { translation: this.translation(), rotation: Math.atan2(m[1] / scale.x, m[0] / scale.x) / DEG, scale };
+        }
+    }
+
+    class Mat4 extends Matrix {
+        static fromRotation(angle, axis) {
+            const { x, y, z } = new Vec3(axis).normalize();
+            const c = Math.cos(angle * DEG), s = Math.sin(angle * DEG), t = 1 - c;
+            return new Mat4([
+                t * x * x + c, t * x * y + s * z, t * x * z - s * y, 0,
+                t * x * y - s * z, t * y * y + c, t * y * z + s * x, 0,
+                t * x * z + s * y, t * y * z - s * x, t * z * z + c, 0,
+                0, 0, 0, 1]);
+        }
+        static fromEuler(x, y, z) {
+            const angles = typeof x === 'object' ? x : { x, y, z };
+            return Mat4.fromRotation(angles.z, { x: 0, y: 0, z: 1 })
+                .rotate(angles.y, { x: 0, y: 1, z: 0 }).rotate(angles.x, { x: 1, y: 0, z: 0 });
+        }
+        static fromBasis(right, up, forward) {
+            return new Mat4([right.x, right.y, right.z, 0, up.x, up.y, up.z, 0, forward.x, forward.y, forward.z, 0, 0, 0, 0, 1]);
+        }
+        static lookAt(eye, center, up) {
+            const at = new Vec3(eye);
+            const back = at.subtract(center).normalize();
+            const right = new Vec3(up).cross(back).normalize();
+            return Mat4.fromBasis(right, back.cross(right), back).transpose().translate(at.negate());
+        }
+        static compose(translation, rotation, scale) {
+            return Mat4.fromTranslation(translation).multiply(Mat4.fromEuler(rotation)).scale(scale);
+        }
+        extractEuler() {
+            const right = this.right().normalize(), up = this.up().normalize(), forward = this.forward().normalize();
+            return new Vec3(Math.atan2(up.z, forward.z), Math.asin(Math.min(Math.max(-right.z, -1), 1)), Math.atan2(right.y, right.x)).divide(DEG);
+        }
+        normalMatrix() { return Mat3.fromMat4(this).inverse().transpose(); }
+        decompose() {
+            const scale = new Vec3(this.right().length(), this.up().length(), this.forward().length());
+            if (Mat3.fromMat4(this).determinant() < 0) scale.x = -scale.x;
+            return { translation: this.translation(), rotation: this.scale(new Vec3(1).divide(scale)).extractEuler(), scale };
+        }
+    }
+
+    Mat3.prototype[SIDE] = 3;
+    Mat4.prototype[SIDE] = 4;
+
+    // ---- the modules scripts import -----------------------------------------------------------------------
+
+    const modules = {
+        WEMath: {
+            deg2rad: DEG,
+            rad2deg: 1 / DEG,
+            smoothStep: smooth,
+            mix: (a, b, value) => a + (b - a) * value,
+        },
+        WEVector: {
+            angleVector2: (angle) => new Vec2(Math.cos(angle * DEG), Math.sin(angle * DEG)),
+            vectorAngle2: (direction) => Math.atan2(direction.y, direction.x) / DEG,
+        },
+        WEColor: {
+            rgb2hsv: ({ x, y, z }) => {
+                const most = Math.max(x, y, z), range = most - Math.min(x, y, z);
+                let hue = 0;
+                if (range > 0) {
+                    if (most === x) hue = ((y - z) / range + 6) % 6;
+                    else if (most === y) hue = (z - x) / range + 2;
+                    else hue = (x - y) / range + 4;
+                }
+                return new Vec3(hue / 6, most === 0 ? 0 : range / most, most);
+            },
+            hsv2rgb: ({ x, y, z }) => {
+                const turn = (x - Math.floor(x)) * 6;
+                const channel = (offset) => {
+                    const k = (offset + turn) % 6;
+                    return z - z * y * Math.max(0, Math.min(k, 4 - k, 1));
+                };
+                return new Vec3(channel(5), channel(3), channel(1));
+            },
+            normalizeColor: ({ x, y, z }) => new Vec3(x / 255, y / 255, z / 255),
+            expandColor: ({ x, y, z }) => new Vec3(x * 255, y * 255, z * 255),
+        },
+    };
+
+    // ---- what is running ----------------------------------------------------------------------------------
+
+    // The script whose code runs now; null while none does.
+    let current = null;
+    // Its module is being evaluated: what the reference keeps from a script's top level is out of reach.
+    let loading = false;
+    let seconds = 0;
+    let frametime = 0;
+    let started = 0;
+    let screen = new Vec2();
+    let canvas = new Vec2();
+    // By name; a colour as an array of three.
+    const settings = Object.create(null);
+    const scripts = [];
+    // In the order of the scene, and what each stands for.
+    const layers = [];
+    const fields = [];
+    // Written since the last answer.
+    let dirty = [];
+    const timers = new Set();
+    // What engine.animate() started.
+    const tweens = new Set();
+    const answer = { turn, stop, modules, screenRead: false };
+
+    const told = new Set();
+    let consoleLines = 0;
+    const missing = (what) => {
+        if (told.has(what)) return;
+        told.add(what);
+        native.note(NOTE.missing, current ? current.index : -1, what);
+    };
+    const insideOnly = (what) => {
+        if (loading) throw new Error(`${what} cannot be used at the top level of a script`);
+    };
+
+    // ---- fields: the values of the scene's objects --------------------------------------------------------
+
+    // `type` is a ScriptType (script_protocol.h): 0 true or false, 1 a number, 2 to 4 a vector of that many, 5 text; the
+    // daemon never changes it, nor sends a value of another. `value` is a primitive, or for a vector an array, so that no
+    // script holds a reference into it. `id` is -1 for what the daemon does not draw.
+    // `given`: the daemon draws it with a value from here, and is to be told when that changes.
+    // `follows`: a setting or an animation of its own may change it, and `base` is what they make it now. `writer`: the
+    // script whose value it has; null while it is the scene's, as it is again from any change of `base` on. `unset`: until
+    // given a value it is drawn as the shader has it, which need not be this one.
+    class Field {
+        constructor(id, name, type, value, follows = false, unset = false) {
+            this.id = id;
+            this.name = name;
+            this.type = type;
+            this.value = value;
+            this.base = value;
+            this.follows = follows;
+            this.unset = unset;
+            this.writer = null;
+            this.given = false;
+            this.dirty = false;
+            this.timeline = null;
+        }
+        read() { return this.type >= 2 && this.type <= 4 ? new VECTORS[this.type](...this.value) : this.value; }
+        mark() {
+            if (this.dirty || this.id < 0) return;
+            // In this order: a script stopped between the two must not leave a field marked and not listed.
+            dirty.push(this);
+            this.dirty = true;
+        }
+        // Keeps its value for anything that cannot be one of its kind.
+        write(value) {
+            const next = this.converted(value);
+            if (next === undefined) return;
+            const same = Array.isArray(next) ? next.every((n, i) => n === this.value[i]) : next === this.value;
+            if (same && (this.given || !this.unset)) {
+                if (this.writer !== null) this.writer = current;
+                return;
+            }
+            this.value = next;
+            this.writer = current;
+            this.mark();
+        }
+        // The scene's again, with this value.
+        follow(base) {
+            this.base = this.value = base;
+            this.writer = null;
+            if (this.given) this.mark();
+        }
+        // This turn's answer holds how it is now; false when there was no room.
+        answer() {
+            const own = this.follows && this.writer === null;
+            if (own ? this.given && !native.change(this.id) : !native.change(this.id, ...(Array.isArray(this.value) ? this.value : [this.value]))) return false;
+            this.given = !own;
+            this.dirty = false;
+            return true;
+        }
+        converted(value) {
+            if (value === undefined || value === null) return undefined;
+            if (this.type === 0) return Boolean(value);
+            if (this.type === 5) return String(value);
+            if (this.type === 1) {
+                const number = Number(value);
+                return Number.isFinite(number) ? number : undefined;
+            }
+            let from = value;
+            if (typeof from === 'string') from = from.trim().split(/\s+/).map(Number);
+            const at = (i) => (Array.isArray(from) ? from[i] : typeof from === 'object' ? from[PLACES[i]] : Number(from));
+            const next = this.value.map((held, i) => at(i) ?? held);
+            return next.every((n) => typeof n === 'number' && Number.isFinite(n)) ? next : undefined;
+        }
+    }
+
+    const FIELDS = Symbol('fields');
+    // Everything of the scene a script can hold: layers, effects, materials and the like.
+    class SceneItem {
+        constructor(name) {
+            Object.defineProperty(this, FIELDS, { value: new Map() });
+            if (name !== undefined) this.name = name;
+        }
+        getAnimation(name) {
+            if (name === undefined) return timelineOf(current && this[FIELDS].get(current.field.name) === current.field ? current.field : null);
+            for (const field of this[FIELDS].values()) {
+                if (field.timeline && (field.timeline.name === name || field.name === name)) return timelineOf(field);
+            }
+            return null;
+        }
+    }
+    const hold = (item, field) => {
+        item[FIELDS].set(field.name, field);
+        Object.defineProperty(item, field.name, {
+            configurable: true, enumerable: true, get: () => field.read(), set: (value) => field.write(value),
+        });
+    };
+
+    // ---- animations, videos and sounds: they answer, and nothing moves ------------------------------------
+
+    class Playback {
+        #playing;
+        #frame = 0;
+        constructor({ name = '', fps = 30, frameCount = 1, playing = true } = {}) {
+            this.name = name;
+            this.rate = 1;
+            this.#playing = playing;
+            for (const [key, value] of Object.entries({ fps, frameCount, duration: frameCount / fps })) {
+                Object.defineProperty(this, key, { value, enumerable: true });
+            }
+        }
+        play() { this.#playing = true; }
+        pause() { this.#playing = false; }
+        stop() { this.#playing = false; this.#frame = 0; }
+        isPlaying() { return this.#playing; }
+        getFrame() { return this.#frame; }
+        setFrame(frame) { this.#frame = Number(frame) || 0; }
+        addEndedCallback() {}
+        join() {}
+        getCurrentTime() { return this.#frame / this.fps; }
+        setCurrentTime(time) { this.#frame = (Number(time) || 0) * this.fps; }
+        getAnimation() { return null; }
+        requestTarget() { return false; }
+        getTarget() { return ''; }
+        getState() { return ''; }
+        getAvailableTargetRequests() { return []; }
+        setBlendParameter() { return false; }
+        resetBlendParameter() { return false; }
+        resetBlendParameters() { return false; }
+        getBlendParameter(name) { throw new Error(`no blend parameter ${name}`); }
+    }
+    const timelineOf = (field) => {
+        if (!field?.timeline) return null;
+        missing('timeline animations');
+        field.playback ??= new Playback(field.timeline);
+        return field.playback;
+    };
+
+    // ---- the scene's objects ------------------------------------------------------------------------------
+
+    class Material extends SceneItem {}
+
+    class Effect extends SceneItem {
+        constructor({ name, materials }) {
+            super(name);
+            Object.defineProperty(this, 'materials', { value: Array.from({ length: materials }, () => new Material()) });
+        }
+        // Materials are known here by their place alone, so a path gives the first.
+        getMaterial(index) { return this.materials[typeof index === 'number' ? index : 0] ?? null; }
+        getMaterialCount() { return this.materials.length; }
+        // One of another type leaves the setting as it is.
+        setMaterialProperty(name, value) {
+            const type = typeof value === 'number' ? 1 : value?.[AXES]?.length;
+            for (const material of this.materials) {
+                const field = material[FIELDS].get(name);
+                if (field?.type === type) field.write(value);
+            }
+        }
+        executeMaterialFunction() { missing('effect functions'); }
+    }
+
+    // A member scripts may set that changes nothing yet, which is told as `what`.
+    const unheard = (item, name, value, what) => Object.defineProperty(item, name, {
+        configurable: true, enumerable: true, get: () => value, set: (next) => { if (next !== value) missing(what); value = next; },
+    });
+
+    const WORLD = Symbol('world');
+    class Layer extends SceneItem {
+        constructor(info) {
+            super(info.name);
+            this.solid = true;
+            unheard(this, 'perspective', false, 'perspective set by a script');
+            unheard(this, 'copybackground', false, 'copybackground set by a script');
+            Object.defineProperty(this, 'info', { value: info });
+        }
+        getParent() { return layers[this.info.parent] ?? null; }
+        getChildren() { return layers.filter((layer) => layer.getParent() === this); }
+        setParent() { missing('setParent'); }
+        rotateObjectSpace(angles) {
+            this.angles = Mat4.fromEuler(this.angles).multiply(Mat4.fromEuler(new Vec3(angles).divide(DEG))).extractEuler();
+        }
+        [WORLD]() {
+            const own = Mat4.compose(this.origin, this.angles, this.scale);
+            const parent = this.getParent();
+            return parent ? parent[WORLD]().multiply(own) : own;
+        }
+        getAttachmentIndex() { return -1; }
+        getAttachmentMatrix() { return this[WORLD](); }
+        getAttachmentOrigin() { return this[WORLD]().translation(); }
+        getAttachmentAngles() { return this[WORLD]().extractEuler(); }
+    }
+
+    class EffectLayer extends Layer {
+        constructor(info) {
+            super(info);
+            Object.defineProperty(this, 'effects', { value: info.effects.map((effect) => new Effect(effect)) });
+        }
+        get size() { return new Vec2(...(this.info.size ?? [0, 0])); }
+        getEffect(name) { return (typeof name === 'number' ? this.effects[name] : this.effects.find((effect) => effect.name === name)) ?? null; }
+        getEffectCount() { return this.effects.length; }
+        transformAttachmentToTexture() { missing('attachments'); return new Mat3(); }
+    }
+
+    class TextLayer extends EffectLayer {}
+
+    class ImageLayer extends EffectLayer {
+        constructor(info) {
+            super(info);
+            this.alignment = info.alignment;
+            Object.defineProperty(this, 'animationLayers', { value: info.animationLayers.map((name) => new AnimationLayer(name)) });
+            Object.defineProperty(this, 'texture', { value: new Playback() });
+        }
+        getTextureAnimation() { missing('picture animations'); return this.texture; }
+        getVideoTexture() { missing('videos in scenes'); return this.texture; }
+        getAnimationLayerCount() { return this.animationLayers.length; }
+        getAnimationLayer(name) {
+            return (typeof name === 'number' ? this.animationLayers[name] : this.animationLayers.find((layer) => layer.name === name)) ?? null;
+        }
+        createAnimationLayer(animation) { missing('puppet animations'); return new AnimationLayer(String(animation?.name ?? animation)); }
+        playSingleAnimation(animation) { return this.createAnimationLayer(animation); }
+        destroyAnimationLayer() { return false; }
+        getBoneCount() { return 0; }
+        getBoneIndex() { return -1; }
+        getBoneParentIndex() { return -1; }
+        getBoneTransform() { return new Mat4(); }
+        getLocalBoneTransform() { return new Mat4(); }
+        getLocalBoneAngles() { return new Vec3(); }
+        getLocalBoneOrigin() { return new Vec3(); }
+        setBoneTransform() { missing('puppet bones'); }
+        setLocalBoneTransform() { missing('puppet bones'); }
+        setLocalBoneAngles() { missing('puppet bones'); }
+        setLocalBoneOrigin() { missing('puppet bones'); }
+        applyBonePhysicsImpulse() { missing('puppet bones'); }
+        resetBonePhysicsSimulation() {}
+        getBlendShapeIndex() { return -1; }
+        getBlendShapeWeight() { return 0; }
+        setBlendShapeWeight() { missing('puppet bones'); }
+    }
+
+    class AnimationLayer extends Playback {
+        constructor(name) {
+            super({ name });
+            this.blend = 1;
+            Object.defineProperty(this, FIELDS, { value: new Map() });
+        }
+        getAnimation(name) { return SceneItem.prototype.getAnimation.call(this, name); }
+    }
+
+    // A layer to start and stop, of a kind that does nothing yet: `what`.
+    class SwitchedLayer extends Layer {
+        #playing;
+        #what;
+        constructor(info, what) {
+            super(info);
+            this.#playing = !info.silent;
+            this.#what = what;
+        }
+        isPlaying() { return this.#playing; }
+        play() { missing(this.#what); this.#playing = true; }
+        pause() { this.#playing = false; }
+        stop() { this.#playing = false; }
+    }
+
+    class SoundLayer extends SwitchedLayer {
+        constructor(info) {
+            super(info, 'sounds in scenes');
+            unheard(this, 'volume', 1, 'sounds in scenes');
+        }
+    }
+
+    class ParticleLayer extends SwitchedLayer {
+        constructor(info) {
+            super(info, 'particles');
+            const instance = new SceneItem();
+            for (const name of ['alpha', 'brightness', 'size', 'count', 'speed', 'lifetime', 'rate']) instance[name] = 1;
+            Object.defineProperty(this, 'instance', { value: instance, enumerable: true });
+        }
+        emitParticles() { missing('particles'); }
+    }
+
+    const KINDS = { image: ImageLayer, text: TextLayer, sound: SoundLayer, particle: ParticleLayer };
+
+    // A layer a script makes: it answers as one, and is not drawn.
+    const SOURCE = Symbol('source');
+    const detached = (configuration) => {
+        missing('layers made by scripts');
+        const given = configuration !== null && typeof configuration === 'object' ? configuration : {};
+        const kind = Object.keys(KINDS).find((key) => given[key] !== undefined) ?? 'image';
+        const info = given[SOURCE]?.info ?? { effects: [], animationLayers: [], kind };
+        const initial = Object.entries(given).filter(([name]) => name !== 'name');
+        const layer = new (KINDS[info.kind] ?? Layer)({ ...info, initial, name: given.name ?? '', parent: -1 });
+        const held = new Map([['origin', [0, 0, 0]], ['angles', [0, 0, 0]], ['scale', [1, 1, 1]], ['color', [1, 1, 1]],
+            ['parallaxDepth', [1, 1]], ['visible', true], ['alpha', 1], ['brightness', 1], ['text', '']]);
+        for (const field of given[SOURCE]?.[FIELDS].values() ?? []) held.set(field.name, field.read());
+        for (const [name, value] of held) {
+            const list = typeof value === 'object' ? PLACES.map((a, i) => value[a] ?? value[i]).filter((n) => n !== undefined) : null;
+            const type = list ? list.length : typeof value === 'boolean' ? 0 : typeof value === 'number' ? 1 : 5;
+            const field = new Field(-1, name, type, list ?? value);
+            field.write(given[name]);
+            hold(layer, field);
+        }
+        return layer;
+    };
+
+    const find = (which) => {
+        if (which instanceof Layer) return which;
+        if (typeof which === 'number') return layers[which] ?? null;
+        return layers.find((layer) => layer.name === which) ?? thisScene.getLayerByID(which);
+    };
+
+    const thisScene = new SceneItem();
+    Object.setPrototypeOf(thisScene, {
+        __proto__: SceneItem.prototype,
+        getLayer: find,
+        getLayerByID: (id) => layers.find((layer) => String(layer.info.id) === String(id)) ?? null,
+        getLayerCount: () => layers.length,
+        enumerateLayers: () => layers.slice(),
+        getLayerIndex: (which) => layers.indexOf(find(which)),
+        getAnimation(name) {
+            if (name === undefined) return super.getAnimation();
+            const named = fields.find((field) => field.timeline?.name === name) ?? fields.find((field) => field.timeline && field.name === name);
+            return timelineOf(named);
+        },
+        createLayer: detached,
+        duplicateLayer: (which) => { const layer = find(which); return layer ? detached(thisScene.getInitialLayerConfig(layer)) : null; },
+        getInitialLayerConfig: (which) => {
+            const layer = find(which);
+            if (!layer) return null;
+            const out = { name: layer.name, [SOURCE]: layer };
+            for (const [name, written] of layer.info.initial) out[name] = Array.isArray(written) ? written.join(' ') : written;
+            return out;
+        },
+        destroyLayer: () => { missing('destroyLayer'); return false; },
+        sortLayer: () => { missing('sortLayer'); return false; },
+        getActiveCamera: () => null,
+        setActiveCamera: () => false,
+        getCameraTransforms: () => ({ eye: new Vec3(0, 0, 1), center: new Vec3(), up: new Vec3(0, 1, 0), zoom: 1 }),
+        setCameraTransforms: () => { missing('setCameraTransforms'); return false; },
+        createModelData: () => { missing('createModelData'); return null; },
+        destroyModelData: () => {},
+    });
+
+    // ---- engine -------------------------------------------------------------------------------------------
+
+    const shown = (value) => (Array.isArray(value) ? new Vec3(...value) : value);
+    const userProperties = () => Object.fromEntries(Object.entries(settings).map(([name, value]) => [name, shown(value)]));
+    const readScreen = (what) => {
+        insideOnly(what);
+        answer.screenRead = true;
+        return screen;
+    };
+
+    const startTimer = (callback, delay, every) => {
+        const timer = { script: current, callback, due: seconds + delay / 1000, every: every ? delay / 1000 : 0 };
+        timers.add(timer);
+        return () => { timers.delete(timer); };
+    };
+
+    const EASING = {
+        linear: (t) => t,
+        easein: (t) => t * t,
+        easeout: (t) => t * (2 - t),
+        easeinout: (t) => (t < 0.5 ? 2 * t * t : 1 - 2 * (1 - t) * (1 - t)),
+    };
+    const animate = (object, property, ...rest) => {
+        insideOnly('engine.animate');
+        const options = rest.pop();
+        const read = typeof object === 'function' ? object : () => object[property];
+        const write = typeof object === 'function' ? property : (value) => { object[property] = value; };
+        const copy = (value) => (value !== null && typeof value === 'object' ? value.copy() : value);
+        const from = copy(rest.length > 1 ? rest[0] : read());
+        const to = rest[rest.length - 1];
+        const length = options.seconds ?? options.milliseconds / 1000;
+        if (!(length >= 0)) throw new Error('engine.animate needs seconds or milliseconds');
+        const delay = Number(options.delayseconds ?? (options.delaymilliseconds ?? 0) / 1000) || 0;
+        // One that would still be at its start when the scene ends never begins, and so has no frame asked for.
+        const begin = length < SCENE_END ? seconds + delay : Infinity;
+        const ease = EASING[options.easing] ?? EASING.linear;
+        const end = (tween, callback) => {
+            if (tweens.delete(tween)) callback?.();
+        };
+        const tween = {
+            script: current, object, property, begin,
+            step: () => {
+                if (seconds < begin) return;
+                const t = length === 0 ? 1 : Math.min((seconds - begin) / length, 1), eased = ease(t);
+                write(typeof from === 'object' && from !== null ? from.mix(new from.constructor(to), eased) : from + (to - from) * eased);
+                if (t >= 1) end(tween, options.onComplete);
+            },
+            cancel: () => end(tween, options.onCancelled),
+        };
+        const others = () => [...tweens].filter((other) => other.object === object && other.property === property);
+        for (const other of others()) other.cancel();
+        // And what being cancelled made them start. What that starts in turn goes unsaid, or one that starts itself again would never end.
+        for (const other of others()) other.cancel();
+        for (const other of others()) tweens.delete(other);
+        tweens.add(tween);
+        return tween.cancel;
+    };
+
+    const engine = {
+        AUDIO_RESOLUTION_16: 16,
+        AUDIO_RESOLUTION_32: 32,
+        AUDIO_RESOLUTION_64: 64,
+        get screenResolution() { return readScreen('engine.screenResolution').copy(); },
+        get canvasSize() { insideOnly('engine.canvasSize'); return canvas.copy(); },
+        get userProperties() { insideOnly('engine.userProperties'); return userProperties(); },
+        get timeOfDay() {
+            insideOnly('engine.timeOfDay');
+            const now = new Date();
+            return (now.getHours() * 3600 + now.getMinutes() * 60 + now.getSeconds() + now.getMilliseconds() / 1000) / 86400;
+        },
+        get frametime() { insideOnly('engine.frametime'); return frametime; },
+        get runtime() { insideOnly('engine.runtime'); return (seconds - started) % RUNTIME_WRAP; },
+        isDesktopDevice: () => true,
+        isMobileDevice: () => false,
+        isWallpaper: () => true,
+        isScreensaver: () => false,
+        isRunningInEditor: () => false,
+        isPortrait: () => { const { x, y } = readScreen('engine.isPortrait'); return y > x; },
+        isLandscape: () => { const { x, y } = readScreen('engine.isLandscape'); return x >= y; },
+        openUserShortcut: () => false,
+        registerAudioBuffers: (resolution) => {
+            if (![16, 32, 64].includes(resolution)) throw new Error(`no audio buffers of ${resolution} bands`);
+            return { left: new Float32Array(resolution), right: new Float32Array(resolution), average: new Float32Array(resolution) };
+        },
+        registerAsset: (file) => ({ file: String(file), toString() { return this.file; } }),
+        setTimeout: (callback, delay) => { insideOnly('engine.setTimeout'); return startTimer(callback, Math.max(Number(delay) || 0, 0), false); },
+        setInterval: (callback, delay) => {
+            insideOnly('engine.setInterval');
+            return Number(delay) > 0 ? startTimer(callback, Number(delay), true) : null;
+        },
+        animate,
+        isObjectValid: (object) => object instanceof SceneItem || object instanceof Playback,
+    };
+
+    // Nothing points at anything: the middle of the scene, where what follows the cursor rests straight.
+    const input = {
+        get cursorWorldPosition() { insideOnly('input.cursorWorldPosition'); return new Vec3(canvas.divide(2)); },
+        get cursorScreenPosition() { return readScreen('input.cursorScreenPosition').divide(2); },
+        get cursorLeftDown() { insideOnly('input.cursorLeftDown'); return false; },
+    };
+
+    // `bytes`: of every text held.
+    const stores = { global: { held: new Map(), bytes: 0 }, screen: { held: new Map(), bytes: 0 } };
+    const drop = (from, key) => {
+        from.bytes -= from.held.get(key)?.bytes ?? 0;
+        return from.held.delete(key);
+    };
+    const utf8Bytes = (text) => {
+        let bytes = text.length;
+        // A character past U+FFFF is two units of the text and four bytes.
+        for (const [character] of text.matchAll(/[^\x00-\x7f]/gu)) bytes += character > '\u07ff' ? 2 : 1;
+        return bytes;
+    };
+    const store = (location) => {
+        insideOnly('localStorage');
+        return stores[location ?? 'screen'] ?? stores.screen;
+    };
+    const localStorage = {
+        LOCATION_GLOBAL: 'global',
+        LOCATION_SCREEN: 'screen',
+        get: (key, location) => { const one = store(location).held.get(String(key)); return one === undefined ? undefined : JSON.parse(one.text); },
+        set: (key, value, location) => {
+            const into = store(location), name = String(key), text = JSON.stringify(value) ?? 'null', bytes = utf8Bytes(text);
+            if (into.bytes - (into.held.get(name)?.bytes ?? 0) + bytes > STORAGE_BYTES) throw new Error('localStorage is full');
+            drop(into, name);
+            into.held.set(name, { text, bytes });
+            into.bytes += bytes;
+        },
+        delete: (key, location) => drop(store(location), String(key)),
+        clear: (location) => { const from = store(location); from.held.clear(); from.bytes = 0; return true; },
+    };
+
+    const say = (...args) => {
+        if (consoleLines++ < MAX_CONSOLE_LINES) native.note(NOTE.console, current ? current.index : -1, args.map(String).join(' '));
+    };
+
+    // ---- script properties --------------------------------------------------------------------------------
+
+    // Whether the setting's `value` is the one `condition` names; undefined where the two cannot be compared. As
+    // conditionHolds() (we_compat/scene_values.cpp), so that an option and a field bound alike agree.
+    const holds = (value, condition) => {
+        if (typeof value === 'string') return value === condition;
+        if (typeof value === 'boolean' && (condition === 'true' || condition === 'false')) return value === (condition === 'true');
+        const wanted = native.numberOf(condition);
+        return (typeof value === 'boolean' || typeof value === 'number') && wanted !== undefined ? Number(value) === wanted : undefined;
+    };
+    // What `written`, a value of scene.json's "scriptproperties", is now.
+    const bound = (written) => {
+        if (written === null || typeof written !== 'object' || Array.isArray(written)) return written;
+        const name = typeof written.user === 'object' ? written.user?.name : written.user;
+        const value = name === undefined || name === null ? undefined : settings[name];
+        if (value === undefined) return bound(written.value);
+        const condition = written.user?.condition ?? null;
+        return condition === null ? value : holds(value, String(condition)) ?? bound(written.value);
+    };
+    const createScriptProperties = () => {
+        const given = current?.given ?? {};
+        const values = {};
+        const adder = (convert, fallback) => (option) => {
+            let own;
+            Object.defineProperty(values, option.name, {
+                configurable: true, enumerable: true,
+                get: () => convert(own ?? bound(given[option.name]) ?? option.value ?? fallback(option)),
+                set: (value) => { own = value; },
+            });
+            return builder;
+        };
+        const builder = {
+            addSlider: adder(Number, () => 0),
+            addCheckbox: adder(Boolean, () => false),
+            addText: adder(String, () => ''),
+            addCombo: adder((value) => value, (option) => option.options?.[0]?.value),
+            addColor: adder((value) => (Array.isArray(value) ? new Vec3(...value) : new Vec3(value)), () => new Vec3()),
+            finish: () => values,
+        };
+        return builder;
+    };
+
+    // ---- dates in the user's language ---------------------------------------------------------------------
+
+    // A date is written from a pattern: W the weekday, D the day, M the month (N its number), Y the year, and after each
+    // its own text, then past a "|" what only joins it to the next. A date all in numbers follows the system's own format
+    // whole; for one with its month in words the system has the words and no pattern, so those are here, by language. A
+    // language not here has its parts in its own order with spaces.
+    const WORDED = {
+        ar: 'W، D M Y', be: 'W, D M Y г.|', bg: 'W, D M Y г.|', bs: 'W, D. M Y.|', ca: 'W, D M de Y', cs: 'W D. M Y',
+        da: 'W D. M Y', de: 'W, D. M Y', el: 'W D M Y', es: 'W, D de M de Y', et: 'W, D. M Y', fi: 'W D. M Y',
+        fil: 'W, M D, Y', fr: 'W D M Y', gl: 'W, D de M de Y', he: 'W, D בM Y', hr: 'W, D. M Y.|', hu: 'Y.| M D.|, W',
+        id: 'W, D M Y', is: 'W, D. M Y', it: 'W D M Y', ja: 'Y年|N月|D日|W', ko: 'Y년| N월| D일| W', lt: 'Y m.| M D d.|, W',
+        mk: 'W, D M Y', ms: 'W, D M Y', nb: 'W D. M Y', nl: 'W D M Y', nn: 'W D. M Y', pl: 'W, D M Y', pt: 'W, D de M de Y',
+        ro: 'W, D M Y', ru: 'W, D M Y г.|', sk: 'W D. M Y', sl: 'W, D. M Y', sr: 'W, D. M Y.|', sv: 'W D M Y', th: 'W D M Y',
+        tr: 'D M Y| W', uk: 'W, D M Y р.|', vi: 'W, D M, Y', zh: 'Y年|N月|D日|W',
+    };
+    // With the month short, where that is another: "15 de diciembre de 2026" is "15 dic 2026".
+    const WORDED_SHORT = { es: 'W, D M Y' };
+    // Those whose system has its months as a heading has them, with a capital that a whole date has not.
+    const MONTHS_AS_HEADINGS = ['gl', 'vi'];
+    // Those that write a time after a date with no comma between.
+    const SPACED = ['cs', 'da', 'fi', 'fr', 'hu', 'ja', 'ko', 'sk', 'sv', 'tr', 'zh'];
+    // [{ key, own, join }], in order.
+    const patternOf = (text) => [...text.matchAll(/([WDMNY])([^WDMNY]*)/g)].map(([, key, after]) => {
+        const at = after.indexOf('|');
+        return at < 0 ? { key, own: '', join: after } : { key, own: after.slice(0, at), join: after.slice(at + 1) };
+    });
+
+    // Anything but ASCII's blanks, digits and marks.
+    const LETTERS = /^[^\s\x21-\x40\x5b-\x60\x7b-\x7e]+/;
+
+    // A strftime format as { before, parts: [{ kind, padded, after }] }.
+    const formatOf = (format) => {
+        const whole = format.replaceAll('%D', '%m/%d/%y').replaceAll('%F', '%Y-%m-%d').replaceAll('%r', '%I:%M:%S %p')
+            .replaceAll('%T', '%H:%M:%S').replaceAll('%R', '%H:%M');
+        const parts = [...whole.matchAll(/%([-_0^#EO]*)([A-Za-z])([^%]*)/g)]
+            .map(([, flags, kind, after]) => ({ kind, padded: !flags.includes('-') && kind !== 'e', after }));
+        return { before: whole.slice(0, Math.max(whole.indexOf('%'), 0)), parts };
+    };
+    const DATE_KINDS = { d: 'D', e: 'D', m: 'M', b: 'M', B: 'M', h: 'M', y: 'Y', Y: 'Y' };
+
+    const languageOf = ({ name, date, clock, clock12, ...words }) => {
+        const language = name.toLowerCase().split(/[-_.@]/)[0];
+        const key = { no: 'nb', tl: 'fil' }[language] ?? language;
+        const day = formatOf(date), time = formatOf(clock), half = formatOf(clock12).parts;
+        const parts = day.parts.filter(({ kind }) => DATE_KINDS[kind]);
+        // All in numbers, each with the letters that belong to it ("年") and what joins it to the next.
+        const inNumbers = parts.length === 3 && !parts.some(({ kind }) => 'bBh'.includes(kind));
+        const order = parts.length === 3 ? parts.map(({ kind }) => DATE_KINDS[kind]) : ['Y', 'M', 'D'];
+        const separator = date.match(/%[de]([./-])/)?.[1] ?? '/';
+        const numbers = order.map((of, i) => {
+            const after = inNumbers ? parts[i].after : i < 2 ? separator : '';
+            const own = after.match(LETTERS)?.[0] ?? '';
+            return { key: of, own, join: after.slice(own.length), padded: inNumbers && parts[i].padded };
+        });
+        const ordered = { D: 'W, D M Y', M: 'W, M D, Y', Y: 'Y M D|, W' }[order[0]];
+        const hours = time.parts.find(({ kind }) => 'HIkl'.includes(kind));
+        const first = half.findIndex(({ kind }) => kind === 'p' || kind === 'P');
+        const worded = key === 'en' ? (order[0] === 'D' ? 'W D M Y' : 'W, M D, Y') : WORDED[key] ?? ordered;
+        const inDate = (months) => (MONTHS_AS_HEADINGS.includes(key) ? months.map((month) => month.toLowerCase()) : months);
+        return {
+            ...words, numbers,
+            before: inNumbers ? day.before : '',
+            worded: patternOf(worded),
+            wordedShort: patternOf(WORDED_SHORT[key] ?? worded),
+            months: inDate(words.months),
+            shortMonths: inDate(words.shortMonths),
+            // A month without a day, where the language has another word for that.
+            monthsAlone: words.monthsAlone ?? words.months,
+            shortMonthsAlone: words.shortMonthsAlone ?? words.shortMonths,
+            join: SPACED.includes(key) ? ' ' : ', ',
+            colon: /^[.:]$/.test(hours?.after) ? hours.after : ':',
+            twelve: 'Il'.includes(hours?.kind ?? 'H') && words.halves[0] !== '',
+            // What stands between the half of the day and the hour, where the half comes first.
+            halfFirst: first === 0 && half.length > 1 && words.halves[0] !== '' ? half[0].after : null,
+            halves: words.halves[0] === '' ? ENGLISH_WORDS.halves : words.halves,
+        };
+    };
+    const ENGLISH_WORDS = {
+        days: ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'],
+        shortDays: ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'],
+        months: ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'],
+        shortMonths: ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'],
+        halves: ['AM', 'PM'],
+    };
+    // Each worked out when a script first writes a date.
+    const once = (make) => { let made; return () => (made ??= make()); };
+    const american = once(() => languageOf({ ...ENGLISH_WORDS, name: 'en_US', date: '%-m/%-d/%Y', clock: '%r', clock12: '%r' }));
+    const british = once(() => languageOf({ ...ENGLISH_WORDS, name: 'en_GB', date: '%d/%m/%Y', clock: '%T', clock12: '%r' }));
+    // The "C" locale is a computer with no language set: English words on a 24-hour clock.
+    const users = once(() => (/^en_US\b/.test(native.locale.name) ? american()
+        : /^(C|POSIX)\b/.test(native.locale.name) ? { ...american(), twelve: false } : languageOf(native.locale)));
+    // Only English and the user's own language have their words here, so any other asked for gets the user's.
+    const languageFor = (asked) => {
+        const name = String(Array.isArray(asked) ? asked[0] ?? '' : asked ?? '').toLowerCase();
+        if (!/^en\b/.test(name)) return users();
+        return name === 'en' || name === 'en-us' ? american() : british();
+    };
+
+    // In seconds; `zone` as the standard's timeZone, a name or "+05:30", undefined for the computer's own.
+    const offsetAt = (zone, date) => {
+        if (zone !== undefined) {
+            if (/^(etc\/)?(utc|gmt)$/i.test(zone)) return 0;
+            const [, sign, hours, minutes] = /^([-+])([01]\d|2[0-3])(?::?([0-5]\d))?$/.exec(zone) ?? [];
+            if (sign) return Number(sign + 1) * (hours * 3600 + (minutes ?? 0) * 60);
+            const offset = native.zoneOffset(String(zone), date.getTime() / 1000);
+            if (offset === undefined) throw new RangeError(`there is no time zone ${zone}`);
+            if (offset !== null) return offset;
+            missing('time zones in dates');
+        }
+        return -date.getTimezoneOffset() * 60;
+    };
+
+    const two = (number) => String(number).padStart(2, '0');
+    const numeral = (style, number) => (style === '2-digit' ? two(number % 100) : String(number));
+    const named = (style, long, short) => (style === 'long' ? long : style === 'narrow' ? [...short][0] ?? '' : short).trim();
+    const DAY = { year: 'numeric', month: 'numeric', day: 'numeric' };
+    const CLOCK = { hour: 'numeric', minute: '2-digit', second: '2-digit' };
+    const STYLES = {
+        dateStyle: {
+            full: { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' }, long: { year: 'numeric', month: 'long', day: 'numeric' },
+            medium: { year: 'numeric', month: 'short', day: 'numeric' }, short: { year: '2-digit', month: 'numeric', day: 'numeric' },
+        },
+        timeStyle: { full: CLOCK, long: CLOCK, medium: CLOCK, short: { hour: 'numeric', minute: '2-digit' } },
+    };
+    const DATE_KEYS = ['weekday', 'year', 'month', 'day'], TIME_KEYS = ['hour', 'minute', 'second', 'fractionalSecondDigits'];
+    // What is shown: the styles' parts, else those named, with `defaults` when none of `needed` is.
+    const partsShown = (options, needed, defaults) => {
+        if (options.dateStyle || options.timeStyle) {
+            return { ...STYLES.dateStyle[options.dateStyle], ...STYLES.timeStyle[options.timeStyle] };
+        }
+        const out = Object.fromEntries([...DATE_KEYS, ...TIME_KEYS].filter((key) => options[key]).map((key) => [key, options[key]]));
+        return needed.some((key) => out[key]) ? out : { ...out, ...defaults };
+    };
+
+    const dayText = (names, want, at) => {
+        const style = { Y: want.year, M: want.month, D: want.day };
+        const shown = Object.keys(style).filter((key) => style[key]);
+        const month = at.getUTCMonth();
+        const inWords = ['long', 'short', 'narrow'].includes(want.month);
+        // Written as `pattern` has them, without the parts not asked for; a part alone keeps only letters of its own.
+        const join = (pattern, textOf) => pattern.map(({ key, own: unit, join: next, padded }, i) => {
+            const kept = shown.length > 1 || LETTERS.test(unit) ? unit : '';
+            return textOf(key, padded) + kept + (i + 1 < pattern.length ? next : '');
+        }).join('');
+        const asks = ({ key }) => style[key === 'N' ? 'M' : key];
+        const year = numeral(want.year, at.getUTCFullYear());
+
+        let date = '';
+        if (inWords) {
+            const short = want.month !== 'long';
+            const inDate = want.day && want.month !== 'narrow';
+            const words = short ? (inDate ? names.shortMonths : names.shortMonthsAlone) : inDate ? names.months : names.monthsAlone;
+            // A month alone is its own word, where others number it ("12月").
+            const pattern = (short ? names.wordedShort : names.worded).filter(asks);
+            date = shown.length === 1 ? named(want.month, words[month], words[month])
+                : join(pattern, (key) => (key === 'Y' ? year : key === 'D' ? numeral(want.day, at.getUTCDate())
+                    : key === 'N' ? String(month + 1) : named(want.month, words[month], words[month])));
+        } else if (shown.length > 0) {
+            const whole = shown.length === 3;
+            const several = shown.length > 1;
+            const text = join(names.numbers.filter(asks), (key, padded) => (key === 'Y' ? year
+                : numeral(padded && several ? '2-digit' : style[key], key === 'D' ? at.getUTCDate() : month + 1)));
+            // The format whole: with what it begins and ends in.
+            date = whole ? (names.before + text + names.numbers[2].join).trim() : text;
+        }
+        if (!want.weekday) return date;
+        const day = at.getUTCDay(), weekday = named(want.weekday, names.days[day], names.shortDays[day]);
+        if (date === '') return weekday;
+        const place = names.worded.findIndex(({ key }) => key === 'W');
+        return place === 0 ? weekday + names.worded[0].join + date : date + names.worded[place - 1].join + weekday;
+    };
+
+    const clockText = (names, want, options, at) => {
+        const cycle = options.hour12 ?? (options.hourCycle ? /^h1[12]$/.test(options.hourCycle) : names.twelve);
+        const twelve = Boolean(cycle), hours = at.getUTCHours();
+        const nought = twelve ? (options.hourCycle === 'h11' && options.hour12 === undefined ? 0 : 12) : options.hourCycle === 'h24' ? 24 : 0;
+        const hour = (twelve ? hours % 12 : hours) || nought;
+        const fraction = want.fractionalSecondDigits ? `.${String(at.getUTCMilliseconds()).padStart(3, '0').slice(0, want.fractionalSecondDigits)}` : '';
+        const clock = [want.hour && (twelve && want.hour !== '2-digit' ? String(hour) : two(hour)),
+            want.minute && two(at.getUTCMinutes()), want.second && two(at.getUTCSeconds())].filter(Boolean).join(names.colon) + fraction;
+        if (!want.hour || !twelve) return clock;
+        const half = names.halves[hours < 12 ? 0 : 1];
+        return names.halfFirst === null ? `${clock} ${half}` : half + names.halfFirst + clock;
+    };
+
+    for (const [name, needed, defaults] of [
+        ['toLocaleDateString', DATE_KEYS, DAY], ['toLocaleTimeString', TIME_KEYS, CLOCK],
+        ['toLocaleString', [...DATE_KEYS, ...TIME_KEYS], { ...DAY, ...CLOCK }],
+    ]) {
+        Object.defineProperty(Date.prototype, name, {
+            configurable: true, writable: true,
+            value(asked, options) {
+                if (Number.isNaN(this.getTime())) return 'Invalid Date';
+                const given = options ?? {};
+                for (const key of ['era', 'dayPeriod', 'timeZoneName']) if (given[key]) missing(`${key} in dates`);
+                const names = languageFor(asked), want = partsShown(given, needed, defaults);
+                // Read as UTC from here on, whatever the zone.
+                const at = new Date(this.getTime() + offsetAt(given.timeZone, this) * 1000);
+                return [dayText(names, want, at), TIME_KEYS.some((key) => want[key]) ? clockText(names, want, given, at) : '']
+                    .filter(Boolean).join(names.join);
+            },
+        });
+    }
+
+    // ---- globals ------------------------------------------------------------------------------------------
+
+    const globals = {
+        Vec2, Vec3, Vec4, Mat3, Mat4, engine, input, localStorage, createScriptProperties,
+        shared: {},
+        console: { log: say, error: say, warn: say, info: say },
+        IScene: { BEFORE: 'before', AFTER: 'after' },
+        IImageLayer: {
+            ALIGN_CENTER: 'center', ALIGN_TOP: 'top', ALIGN_TOP_RIGHT: 'topright', ALIGN_RIGHT: 'right', ALIGN_BOTTOM_RIGHT: 'bottomright',
+            ALIGN_BOTTOM: 'bottom', ALIGN_BOTTOM_LEFT: 'bottomleft', ALIGN_LEFT: 'left', ALIGN_TOP_LEFT: 'topleft',
+        },
+        ISoundLayer: { PLAYBACK_LOOP: 'loop', PLAYBACK_RANDOM: 'random', PLAYBACK_SINGLE: 'single' },
+        IAnimationLayer: { REQUEST_POLICY_QUEUE: 'queue', REQUEST_POLICY_FORCE: 'force' },
+        IEngineAnimationOptions: { EASING_LINEAR: 'linear', EASING_EASE_IN: 'easein', EASING_EASE_OUT: 'easeout', EASING_EASE_IN_OUT: 'easeinout' },
+        IModelData: { POSITION: 'position', NORMAL: 'normal', TANGENT_SIGNED: 'tangentsigned', UV: 'uv', UV_VEC4: 'uvvec4', COLOR: 'color' },
+        // The reference gives the states no numbers; items compare with these.
+        MediaPlaybackEvent: { PLAYBACK_STOPPED: 0, PLAYBACK_PLAYING: 1, PLAYBACK_PAUSED: 2 },
+        MediaPropertiesEvent: { CONTENT_TYPE_MUSIC: 'music', CONTENT_TYPE_VIDEO: 'video', CONTENT_TYPE_IMAGE: 'image', CONTENT_TYPE_UNKNOWN: '' },
+    };
+    // Its callbacks would run as whichever script is running when the engine collects.
+    delete globalThis.FinalizationRegistry;
+
+    for (const [name, value] of Object.entries(globals)) Object.defineProperty(globalThis, name, { value, writable: true, configurable: true });
+    for (const [name, get] of [
+        ['thisLayer', () => (loading || !current ? null : current.layer)],
+        ['thisObject', () => (loading || !current ? null : current.object)],
+        ['thisScene', () => { insideOnly('thisScene'); return thisScene; }],
+    ]) Object.defineProperty(globalThis, name, { get, configurable: true });
+
+    // ---- running the scripts ------------------------------------------------------------------------------
+
+    // `kind` is NOTE.broken for one its own errors end, NOTE.stopped for one past a limit.
+    function stop(index, why, kind = NOTE.stopped) {
+        const script = scripts.find((other) => other.index === index);
+        if (!script || script.stopped) return;
+        script.stopped = true;
+        script.exports = {};
+        for (const running of [timers, tweens]) {
+            for (const one of running) if (one.script === script) running.delete(one);
+        }
+        // Where the scene has nothing to say, what it gave stands.
+        for (const field of fields) if (field.follows && field.writer === script) field.follow(field.base);
+        native.note(kind, index, why);
+    }
+
+    // What `work` gives; undefined when it failed, which is told, and may stop the script.
+    const guarded = (script, work) => {
+        current = script;
+        const out = work();
+        current = null;
+        if (native.failed === null) {
+            script.throws = 0;
+            return out;
+        }
+        const why = native.failed;
+        native.failed = null;
+        if (native.ranAway) {
+            stop(script.index, why);
+        } else if (++script.throws >= MAX_THROWS) {
+            stop(script.index, why, NOTE.broken);
+        } else if (script.told !== why) {
+            script.told = why;
+            native.note(NOTE.failed, script.index, why);
+        }
+        return undefined;
+    };
+    const call = (script, fn, value) => (typeof fn === 'function' ? guarded(script, () => native.call(script.index, fn, value)) : undefined);
+    // Every script that has the event, in the scene's order, each given a value of its own.
+    const tell = (event, value) => {
+        for (const script of scripts) {
+            if (typeof script.exports[event] === 'function') call(script, script.exports[event], value());
+        }
+    };
+    // A function whose parameter and result are the value the script is bound to. What it gives is taken within its call:
+    // turning that into the field's kind may run the script's own code.
+    const drive = (script, event) => {
+        const fn = script.exports[event];
+        if (typeof fn === 'function') call(script, (value) => script.field.write(fn(value)), script.field.read());
+    };
+
+    const build = (scene) => {
+        started = seconds;
+        canvas = new Vec2(...scene.canvas);
+        for (const info of scene.layers) {
+            info.initial = [];
+            layers.push(new (KINDS[info.kind] ?? Layer)(info));
+        }
+        // By the field's owner, ScriptTarget::Owner.
+        const owners = [
+            () => thisScene,
+            ({ layer }) => layers[layer],
+            ({ layer, item }) => layers[layer].effects[item],
+            ({ layer, item, pass }) => layers[layer].effects[item].materials[pass],
+            ({ layer, item }) => layers[layer].animationLayers[item],
+            ({ layer }) => layers[layer].instance,
+        ];
+        scene.fields.forEach((from, id) => {
+            const field = new Field(id, from.name, from.type, from.value, from.follows === true, from.unset === true);
+            field.timeline = from.timeline ?? null;
+            fields.push(field);
+            const object = owners[from.owner](from);
+            hold(object, field);
+            if (from.owner === 1) layers[from.layer].info.initial.push([field.name, field.value]);
+            if (from.script !== undefined) {
+                scripts.push({
+                    index: id, field, object, layer: layers[from.layer] ?? null, source: from.script, given: from.properties ?? {},
+                    exports: {}, throws: 0, told: null, stopped: false,
+                });
+            }
+        });
+        for (const id of scene.given) {
+            fields[id].given = true;
+            fields[id].mark();
+        }
+    };
+
+    const load = () => {
+        for (const script of scripts) {
+            loading = true;
+            const exports = guarded(script, () => native.load(script.index, script.source));
+            loading = false;
+            delete script.source;
+            // Nothing of it can run, whatever the count of throws.
+            if (exports === undefined) stop(script.index, 'it did not load', NOTE.broken);
+            else script.exports = exports;
+            // It would give other values on a screen of another size, though it only waits to be told of one.
+            if (typeof script.exports.resizeScreen === 'function') answer.screenRead = true;
+        }
+    };
+
+    // One frame, `message` being what happened since the last one. Answers when the scripts next have something to
+    // do: now for at every frame, a later time, or -1 for not before something happens.
+    function turn(now, message) {
+        const first = message?.scene !== undefined;
+        frametime = first ? 0 : Math.max(now - seconds, 0);
+        seconds = now;
+        if (message?.screen) screen = new Vec2(...message.screen);
+        if (message?.settings) Object.assign(settings, message.settings);
+        if (first) build(message.scene);
+        for (const [id, value] of message?.values ?? []) fields[id].follow(value);
+        if (first) {
+            load();
+            for (const script of scripts) drive(script, 'init');
+            tell('applyUserProperties', userProperties);
+            tell('applyGeneralSettings', () => ({ language: message.language }));
+            tell('mediaStatusChanged', () => ({ enabled: true }));
+        } else {
+            if (message?.screen) tell('resizeScreen', () => new Vec2(screen.x, screen.y));
+            if (message?.settings) {
+                const changed = Object.entries(message.settings);
+                tell('applyUserProperties', () => Object.fromEntries(changed.map(([name, value]) => [name, shown(value)])));
+            }
+        }
+        // Either may end another of its kind, which then runs no more.
+        for (const timer of [...timers].filter((other) => other.due <= seconds).sort((a, b) => a.due - b.due)) {
+            if (!timers.has(timer)) continue;
+            if (timer.every) timer.due = Math.max(timer.due + timer.every, seconds);
+            else timers.delete(timer);
+            call(timer.script, timer.callback);
+        }
+        for (const tween of [...tweens]) if (tweens.has(tween)) call(tween.script, tween.step);
+        for (const script of scripts) drive(script, 'update');
+
+        // What the answer has no room for waits for the next one, first in line.
+        let sent = 0;
+        while (sent < dirty.length && dirty[sent].answer()) ++sent;
+        dirty = dirty.slice(sent);
+        if (dirty.length > 0 || scripts.some((script) => typeof script.exports.update === 'function')) return seconds;
+        let next = Infinity;
+        for (const timer of timers) next = Math.min(next, timer.due);
+        for (const tween of tweens) next = Math.min(next, Math.max(tween.begin, seconds));
+        return next === Infinity ? -1 : next;
+    }
+
+    return answer;
+})

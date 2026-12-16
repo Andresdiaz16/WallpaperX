@@ -279,8 +279,8 @@ void runValidityChecks(Sweep& sweep) {
 //       the exact result, so the whole string is compared rather than scanned for escapes.
 //       Both framings, because truncation is specified to force the quotes back on even in
 //       Bare mode, and asserting the exact text is what makes that testable at all.
-// CONTROL: the `while (truncated && cut > 0 && ...)` back-off loop deleted from
-//       sanitizeForLog -> "FAIL: truncating valid UTF-8 cuts at a character boundary rather
+// CONTROL: shared/display_text.h utf8::cut(), its back-off loop deleted (T55a,
+//       2026-12-16, control_batch.sh) -> "FAIL: truncating valid UTF-8 cuts at a character boundary rather
 //       than severing a character into escapes", first mangling reported as
 //       `got "aaaaaaaa\xc3"...` against the expected `"aaaaaaaa"...`. Reverted.
 // COVERAGE-ASSERT: the straddle count is asserted. Every offset inside every character

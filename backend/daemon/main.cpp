@@ -363,6 +363,9 @@ int serve(int argc, char** argv) {
         if (const char* compiler = std::getenv("WALLPAPERX_SHADER_COMPILER"); compiler != nullptr && *compiler != '\0') {
             config.shaderCompiler = compiler;
         }
+        if (const char* scripts = std::getenv("WALLPAPERX_SCENE_SCRIPTS"); scripts != nullptr && *scripts != '\0') {
+            config.sceneScripts = scripts;
+        }
         // One too long to fit is one the record could not have been written at either.
         if (const std::string record = wallpaperx::resumeRecordPath(config.stateDir).string();
             record.size() < sizeof(g_resumeRecord)) {

@@ -1818,10 +1818,10 @@ void conversionBounds()
 //       on a mat4; a compile error after a multi-line declaration names the line its author wrote.
 // WHY-THIS-SHAPE: the error line is matched as "file:line:" so an off-by-the-moved-lines number fails;
 //       the inverse cases compile, since what breaks is a missing forwarder or a forwarder clash.
-// CONTROL: backend/daemon/we_compat/shader_translate.cpp: scanAnnotations taking the first ';' not the
-//       last (two_decl) -> "FAIL: the annotation goes to the second declaration on a line"; the
-//       definesFunction test dropped so a call counts as an own inverse (inverse_call) -> "FAIL: a
-//       file-scope inverse(mat3) initializer compiles"; the forwarders left out (inverse_fwd) -> "FAIL:
+// CONTROL: backend/daemon/we_compat/shader_annotations.cpp scanAnnotations() taking the first ';' not the
+//       last (two_decl) -> "FAIL: the annotation goes to the second declaration on a line".
+//       backend/daemon/we_compat/shader_translate.cpp: the definesFunction test dropped so a call counts
+//       as an own inverse (inverse_call) -> "FAIL: a file-scope inverse(mat3) initializer compiles"; the forwarders left out (inverse_fwd) -> "FAIL:
 //       an own mat3 inverse leaves the built-in mat4 one reachable"; a moved declaration keeping no line
 //       breaks (lines) -> "FAIL: a compile error names its author's line". Each restored; all four held
 //       again in T41a.
@@ -1896,7 +1896,7 @@ void defaults()
 // WHY-THIS-SHAPE: the material's name and the value are compared; each text is refused by JSON, so one
 //       read without the rule gives neither.
 // CONTROL: T41a, control_batch.sh, --phase leadingZeros, each restored.
-//       backend/daemon/we_compat/shader_translate.cpp withoutLeadingZeros() not knowing strings, ending a string
+//       backend/daemon/we_compat/shader_annotations.cpp withoutLeadingZeros() not knowing strings, ending a string
 //       at an escaped quote, taking a digit after a point or an exponent for a number's first, or dropping a
 //       lone 0 -> "FAIL: read past its leading zeros: "; annotation() not trying it -> "FAIL: a switch's default
 //       is read past its leading zeros"; giving an unread one a material -> "FAIL: left unread: ".
@@ -2693,7 +2693,8 @@ private:
 //       for the filter, the last of them, and its running out fails. A build with AddressSanitizer or
 //       ThreadSanitizer, which the C++ compiler alone says it is, can have no limit on address space and is
 //       checked to have none; every other build must have it.
-// CONTROL: backend/daemon/we_compat/compiler_server.cpp, each alone: the filter, then the descriptors'
+// CONTROL: backend/daemon/we_compat/compiler_server.cpp, which calls the limits of
+//       backend/daemon/we_compat/confinement.cpp, each alone: the filter, then the descriptors'
 //       limit, moved after the read of the request -> the two "before it reads" lines; no address-space
 //       limit, 12 s, a 1-byte file, a 0-byte core -> that limit's line; the address space, and the others,
 //       limited in the child only -> "FAIL: the compiler process ..." for address space, processor time
@@ -2881,9 +2882,9 @@ void hostileEnds()
 //       killed it. It is ended with SIGTERM, which nothing in production sends, and after one more program, by
 //       when the server has done all it does about the attack. A signal that did arrive would be SIGCONT. Each name is matched whole: "kill=1" is also the
 //       end of "tgkill=1".
-// CONTROL: backend/daemon/we_compat/compiler_server.cpp, each alone: one refused call allowed by the
-//       filter -> its own line, and kill's for killgroup too; close_range() removed -> "FAIL: a program's
-//       child holds no descriptor"; every child killed when one ends -> "FAIL: the other program's child
+// CONTROL: each alone, backend/daemon/we_compat/confinement.cpp allowOnlyComputing(): one refused call allowed
+//       -> its own line, and kill's for killgroup too; backend/daemon/we_compat/compiler_server.cpp:
+//       close_range() removed -> "FAIL: a program's child holds no descriptor"; every child killed when one ends -> "FAIL: the other program's child
 //       is still at work". Each restored (T42a). Aimed at the server, ptrace and readmemory stayed green
 //       with the filter open, as the host refuses them by itself; hence the call that names no process.
 void hostileReach()
@@ -3142,7 +3143,7 @@ void daemonKilled()
 //       ignored one, even when the calling thread blocks SIGUSR1 and SIGTERM and ignores SIGUSR2.
 // WHY-THIS-SHAPE: a script started as the compiler reports its own /proc state before it says who it is;
 //       only the bits the test set are graded, as the shell blocks SIGCHLD of its own while it runs grep.
-// CONTROL: backend/daemon/we_compat/compiler_client.cpp launch(), each alone: no closing of descriptors,
+// CONTROL: backend/daemon/we_compat/helper_process.cpp startHelper(), each alone: no closing of descriptors,
 //       POSIX_SPAWN_SETSIGMASK and POSIX_SPAWN_SETSIGDEF left out -> "FAIL: the compiler process inherits
 //       no descriptor", "... no signal blocked", "... an ignored signal back at its default". Each
 //       restored (T42a).

@@ -2013,27 +2013,21 @@ void notDrawnText()
         check(got == want, what);
         if (got != want) std::fprintf(stderr, "  got: %s\n", got.c_str());
     };
-    // GOAL (P4.312): text that does not read is "text" and text a script writes "clocks, dates and other
-    //       scripted text"; stand-in fonts are named once each, three at most, then "and others", in a
-    //       clause after the animations'.
+    // GOAL (P4.312): text that does not read is "text"; stand-in fonts are named once each, three at most,
+    //       then "and others", in a clause after the animations'.
     // WHY-THIS-SHAPE: three fonts and four, as either alone lets the limit be off by one.
     // CONTROL: control_batch.sh, we_render_cpu --phase notDrawnText, backend/daemon/we_compat/scene.cpp
-    //       partlySupported() (T40a, each restored green): words(Text) always "text" -> "FAIL: text its scripts
-    //       write is named as such"; scripted whenever any is -> "FAIL: text that does not read beside a
-    //       script's is text"; a font repeated -> "FAIL: a font stood in for is named once"; "and others" from
+    //       partlySupported() (T40a, each restored green): a font repeated -> "FAIL: a font stood in for is
+    //       named once"; "and others" from
     //       three on -> "FAIL: up to three fonts are all named"; never given, and (apart) the fonts' clause
     //       put before the animations' -> "FAIL: past three fonts the rest are others ...".
     check(partlySupported({}).empty(), "nothing left out gives no sentence");
     sentence({Kind::Particles, Kind::Text, Kind::SoundReactive, Kind::Script, Kind::Effect, Kind::Bloom, Kind::Particles},
              "partly supported, not drawn yet: glow and some effects, scripted parts, sound-reactive parts, text, particles",
              "kinds are named in their fixed order, once each, without counts");
-    sentence({Kind::ScriptedText, Kind::Particles},
-             "partly supported, not drawn yet: clocks, dates and other scripted text, particles",
-             "text its scripts write is named as such");
     check(partlySupported({{Kind::Font, 1, "Cambria in Caladea"}, {Kind::Font, 2, "Cambria in Caladea"}}) ==
               "partly supported: some text is shown in another font (Cambria in Caladea)",
           "a font stood in for is named once");
-    sentence({Kind::ScriptedText, Kind::Text}, "partly supported, not drawn yet: text", "text that does not read beside a script's is text");
     const auto font = [](const char* name) { return NotDrawn{Kind::Font, std::nullopt, name}; };
     check(partlySupported({font("a"), font("b"), font("c")}) == "partly supported: some text is shown in another font (a, b, c)",
           "up to three fonts are all named");
@@ -3323,12 +3317,12 @@ std::string listText(const std::vector<NotDrawn>& items, bool animations = true)
 }
 
 // GOAL: notDrawn() lists a script that registers audio buffers as sound-reactive and one using a
-//       media hook as media, each beside its script with the same object and field, and project.json's
+//       media hook as media, each with its object and field and not as a script, which is run, and project.json's
 //       sound flag (Scene::reactsToSound) as sound-reactive for the whole scene.
 // CONTROL: control_run.sh, we_render_cpu --phase musicAndSound, backend/daemon/we_compat/scene.cpp
-//       notDrawn(): listens()'s media push removed (T40a) -> "FAIL: a sound script and a media script are
-//       listed beside their scripts"; the `scene.reactsToSound` push removed (T34a, 2026-12-10) -> "FAIL:
-//       project.json's sound flag is listed for the whole scene".
+//       notDrawn() (T55a, 2026-12-16, each restored green): listens()'s media push removed -> "FAIL: a sound
+//       script and a media script are listed as what they listen to"; the `scene.reactsToSound` push removed ->
+//       "FAIL: project.json's sound flag is listed for the whole scene".
 void musicAndSound()
 {
     auto scene = sceneOf(kPlainGeneral, R"(
@@ -3338,15 +3332,14 @@ void musicAndSound()
          "origin": {"script": "export function mediaPropertiesChanged(event) {}", "value": "50 25 0"}})");
     check(scene.has_value(), "a scene with a sound and a media script loads");
     if (!scene) return;
-    const std::string want = "script 1 alpha\nsound-reactive 1 alpha\nscript 2 origin\nmedia 2 origin\n";
-    check(listText(notDrawn(*scene)) == want, "a sound script and a media script are listed beside their scripts");
+    const std::string want = "sound-reactive 1 alpha\nmedia 2 origin\n";
+    check(listText(notDrawn(*scene)) == want, "a sound script and a media script are listed as what they listen to");
     if (listText(notDrawn(*scene)) != want) std::fprintf(stderr, "  got:\n%s", listText(notDrawn(*scene)).c_str());
     scene->reactsToSound = true;
     check(listText(notDrawn(*scene)).starts_with("sound-reactive - supportsaudioprocessing\n"),
           "project.json's sound flag is listed for the whole scene");
-    check(partlySupported(notDrawn(*scene)) == "partly supported, not drawn yet: the music player and other scripted parts, "
-                                               "sound-reactive parts",
-          "the sentence names the music player, the other script and the sound-reactive parts");
+    check(partlySupported(notDrawn(*scene)) == "partly supported, not drawn yet: the music player, sound-reactive parts",
+          "the sentence names the music player and the sound-reactive parts");
 
     // GOAL: a layer's AUDIOPROCESSING switch makes it sound-reactive in whatever letter case it is
     //       written, the layer's own switch overriding its material's (the renderer's rule, addCombos),
@@ -3530,12 +3523,11 @@ void ignoredAnimations()
 
     // CONTROL: notDrawn() putting an animation entry at the front of the list, and taking the
     //       innermost reason -> each "FAIL: notDrawn() lists one animation entry per field whose
-    //       animation is ignored, as field: reason, after the field's script"; its `listed` made false
-    //       -> "FAIL: a material constant's ignored animation is listed once, under the first layer,
+    //       animation is ignored, as field: reason"; unrun() not asking `listed`
+    //       (T55a, 2026-12-16) -> "FAIL: a material constant's ignored animation is listed once, under the first layer,
     //       though three layers over two models share the material"; readLayer() keeping the binding
     //       beside an ignored animation -> "FAIL: bloom written off, bound, with an ignored animation
-    //       is not listed as bloom"; a field with an ignored animation not listing its script ->
-    //       "FAIL: ignored animations leave every other entry of notDrawn() in its place".
+    //       is not listed as bloom".
     const auto animated = [](const std::string& animation, const char* value) {
         return R"({"animation": )" + animation + R"(, "value": )" + value + "}";
     };
@@ -3563,12 +3555,12 @@ void ignoredAnimations()
         const std::vector<NotDrawn> list = notDrawn(*scene);
         const std::string want = std::format("animation - clearcolor: {0}\nanimation - bloom: {0}\nanimation - hdr: {1}\n"
                                              "animation 7 origin: {0}\nanimation 7 scale: {0}\nanimation 7 angles: {0}\n"
-                                             "animation 7 visible: {0}\nanimation 7 size: {0}\nscript 7 alpha\nanimation 7 alpha: {2}\n"
-                                             "animation 7 color: {0}\nscript 7 brightness\nanimation 7 brightness: {0}\n"
+                                             "animation 7 visible: {0}\nanimation 7 size: {0}\nanimation 7 alpha: {2}\n"
+                                             "animation 7 color: {0}\nanimation 7 brightness: {0}\n"
                                              "animation 7 constant speed: {0}\n",
                                              kFpsReason, kLengthReason, kFrameReason);
         check(listText(list) == want,
-              "notDrawn() lists one animation entry per field whose animation is ignored, as field: reason, after the field's script");
+              "notDrawn() lists one animation entry per field whose animation is ignored, as field: reason");
         if (listText(list) != want) std::fprintf(stderr, "  got:\n%s", listText(list).c_str());
         const auto constants = std::ranges::count_if(list, [](const NotDrawn& item) { return item.what.starts_with("constant "); });
         const auto first = std::ranges::find_if(list, [](const NotDrawn& item) { return item.what.starts_with("constant "); });
@@ -3577,18 +3569,20 @@ void ignoredAnimations()
         check(!lists(list, Kind::Bloom) && !lists(list, Kind::Hdr) && listText(list).find("animation - bloom: ") != std::string::npos,
               "bloom written off, bound, with an ignored animation is not listed as bloom");
         const std::string sentence = partlySupported(list);
-        const char* wantSentence = "partly supported, not drawn yet: scripted parts; some animations are left out";
-        check(sentence == wantSentence, "the sentence for a real list names its ignored animations apart");
+        const char* wantSentence = "partly supported: some animations are left out";
+        check(sentence == wantSentence, "the sentence for a real list names its ignored animations");
         if (sentence != wantSentence) std::fprintf(stderr, "  got: %s\n", sentence.c_str());
     }
 
     const auto others = [&](bool withAnimations) {
         const auto maybe = [&](const char* value) { return withAnimations ? animated(bad, value) : std::string(value); };
+        // Beside each of the three scripts: none may take the other's entry out.
+        const std::string beside = withAnimations ? R"("animation": )" + bad + ", " : std::string();
         return sceneOf(R"("bloom": true, "clearcolor": )" + maybe(R"("0.1 0.2 0.3")"),
-                       R"({"id": 7, "image": "models/white.json", "origin": "50 25 0", "alpha": {"script": "s", )" +
-                           (withAnimations ? R"("animation": )" + bad + ", " : std::string()) +
-                           R"("value": 0.5}, "brightness": {"script": "s", "value": 1}},
-                          {"id": 8, "image": "models/white.json", "visible": {"script": "s", "value": true}, "color": )" +
+                       R"({"id": 7, "image": "models/white.json", "origin": "50 25 0", "alpha": {"script": "registerAudioBuffers", )" + beside +
+                           R"("value": 0.5}, "size": {"script": "s", )" + beside + R"("value": "20 20"}},
+                          {"id": 8, "image": "models/white.json", "visible": {"script": "mediaStatusChanged", )" + beside +
+                           R"("value": true}, "color": )" +
                            maybe(R"("1 1 1")") + "}");
     };
     const auto plain = others(false);
@@ -3596,8 +3590,8 @@ void ignoredAnimations()
     check(plain && with, "the same scene with and without ignored animations loads");
     if (plain && with) {
         const std::string base = listText(notDrawn(*plain));
-        check(base == "bloom - bloom\nscript 7 alpha\nscript 7 brightness\nscript 8 visible\n" && listText(notDrawn(*with), false) == base &&
-                  std::ranges::count(notDrawn(*with), Kind::Animation, &NotDrawn::kind) == 3,
+        check(base == "bloom - bloom\nscript 7 size\nsound-reactive 7 alpha\nmedia 8 visible\n" && listText(notDrawn(*with), false) == base &&
+                  std::ranges::count(notDrawn(*with), Kind::Animation, &NotDrawn::kind) == 5,
               "ignored animations leave every other entry of notDrawn() in its place");
         if (listText(notDrawn(*with), false) != base) std::fprintf(stderr, "  without:\n%s  with:\n%s", base.c_str(), listText(notDrawn(*with)).c_str());
     }
@@ -4784,15 +4778,14 @@ const Files kTextAssets = {{"shaders/genericimage2.vert", kVertex}, {"shaders/ge
 //       inch, its alignment's edge on its origin; a colour, opacity or visibility setting changes it
 //       with no new picture, new words from the next prepare() on; a picture is drawn larger for a view
 //       zoomed in and smaller again when keep() finds it far too large. Words a script writes are
-//       never drawn and are listed.
+//       not drawn where scripts are not run, which is listed.
 // WHY-THIS-SHAPE: a font made here whose "A" is a full square, so each expected pixel is worked out:
 //       point size 2.4 is an em of 10 units, 20 of this target's pixels. "No new picture" is counted in
 //       images, which a picture of words is: shader modules and pipelines are never made for one. That the
 //       first prepare() and new words do raise the count shows the zero between them is not a deaf counter.
 // CONTROL: control_batch.sh, we_render --phase textLayer, backend/daemon/we_render/scene_renderer.cpp unless
-//       named (T40a, each restored green), the FAIL line its check's own text. textLayer() taking a scripted
-//       text -> "the text layers no script writes are drawn", "a scripted text's placeholder ...";
-//       backend/daemon/we_compat/scene.cpp not listing it -> "only the text a script writes ..."; kTextPass
+//       named (T40a, each restored green), the FAIL line its check's own text. wordsOf() giving a scripted text
+//       its written words where no scripts run (T55a, 2026-12-16) -> "a scripted text's placeholder ..."; kTextPass
 //       without VERSION -> "... in its setting's colour"; styleAt() not reading horizontalalign -> "padding is
 //       kept clear"; backend/daemon/we_render/text_picture.cpp lay(): rows moved by the padding -> "an "A"
 //       fills its square ...", "a row ends ..."; its box too wide -> "an opaque background ends ...";
@@ -4821,9 +4814,9 @@ void textLayer()
                       extra, settings, kTextAssets);
     if (!scene) return;
     SceneRenderer& renderer = *scene->renderer;
-    checkCount(int(renderer.textsDrawn()), 2, "the text layers no script writes are drawn");
-    check(listsKind(renderer.notDrawn(), NotDrawn::Kind::ScriptedText) && !listsKind(renderer.notDrawn(), NotDrawn::Kind::Text),
-          "only the text a script writes is listed as not drawn");
+    checkCount(int(renderer.textsDrawn()), 3, "every text layer is built, one a script writes included");
+    check(listsKind(renderer.notDrawn(), NotDrawn::Kind::ScriptsStopped) && !listsKind(renderer.notDrawn(), NotDrawn::Kind::Text),
+          "scripts that are not run are listed, and no text is");
     const Frame first = scene->at(0);
     checkPixel(first, 50, 50, kRed, "a text layer draws its setting's words in its setting's colour");
     checkPixel(first, 42, 42, kRed, "an \"A\" fills its square from the origin's left and half its row above it");

@@ -6,6 +6,7 @@
 
 #include "daemon/log_escape.h"
 #include "daemon/we_compat/scene_values.h"
+#include "daemon/we_compat/shader_settings.h"
 
 #include "renderers/cover_crop.h"
 #include "vulkan/gpu_fault.h"
@@ -136,6 +137,11 @@ Transform scaling(double x, double y, double z)
 // About axis 0 (x), 1 (y) or 2 (z), counter-clockwise looking down the axis.
 Transform rotation(int axis, double radians) { return {rotationMatrix(axis, radians), rotationMatrix(axis, -radians)}; }
 
+// A layer further than this from the scene's plane is not drawn. INFERRED: the reference says a 2D scene does not use
+// its camera's farz, yet "Steam Summer Sale 2023" hides its player by moving it to z 6000; no item places
+// anything past 90 to be seen.
+constexpr double kFarthest = 5000;
+
 // What one uniform is given: at most a mat4's numbers, held in place.
 struct Values {
     std::array<double, 16> numbers{};
@@ -234,10 +240,13 @@ Role roleOf(std::string_view name)
     if (name == "g_Screen") return Role::Screen;
     if (name == "g_PointerPosition" || name == "g_ParallaxPosition") return Role::Pointer;
     if (name == "g_Time") return Role::Time;
-    if (name == "g_Color4") return Role::Color4;
-    if (name == "g_Color") return Role::Color;
-    if (name == "g_UserAlpha" || name == "g_Alpha") return Role::Alpha;
-    if (name == "g_Brightness") return Role::Brightness;
+    switch (layersOwn(name)) {
+    case LayersOwn::None: break;
+    case LayersOwn::Color4: return Role::Color4;
+    case LayersOwn::Color: return Role::Color;
+    case LayersOwn::Alpha: return Role::Alpha;
+    case LayersOwn::Brightness: return Role::Brightness;
+    }
     return Role::Material;
 }
 
@@ -610,7 +619,7 @@ struct SceneRenderer::Uploaded {
     std::optional<double> nextFrame(double seconds) const
     {
         if (frameEnds.empty()) return std::nullopt;
-        return seconds + std::max(showing(seconds).left, 1e-6);
+        return sceneMoment(seconds + std::max(showing(seconds).left, 1e-6));
     }
 };
 
@@ -638,8 +647,13 @@ struct SceneRenderer::Node {
     std::optional<std::size_t> parent;
     // As pose() left it: its transform with its ancestors'.
     Transform world;
-    // As showNodes() left it: whether it and its ancestors are all visible.
+    // As showNodes() left it: whether it and its ancestors are all visible; how far from the scene's plane it lies (its
+    // ancestors' turns and scales not counted); whether it is drawn, being visible and near enough itself; and whether it or
+    // one that descends from it is, so that where it stands matters.
+    mutable bool visibleHere = true;
+    mutable double z = 0;
     mutable bool shown = true;
+    mutable bool carries = true;
 };
 
 // A text layer's picture.
@@ -677,6 +691,11 @@ struct SceneRenderer::TextLayer {
     Resolved<bool> filled;
     Resolved<Vec3> backgroundColor;
     Resolved<double> backgroundBrightness;
+    // A script writes its words: which of the scripts' fields they are, where the scripts are run; and whether it
+    // takes them from the music playing.
+    bool scripted = false;
+    std::optional<std::size_t> writer;
+    bool fromMedia = false;
 
     // What `layout` was laid out from: the font is TextFonts' number.
     std::size_t font = 0;
@@ -790,8 +809,10 @@ struct SceneRenderer::Draw {
     Resolved<double> alpha;
     Resolved<double> brightness;
     Resolved<Vec3> color;
-    // Per parameter of the program: which of `constants` the pass sets it by, or -1.
+    // Per parameter of the program: which of `constants` the pass sets it by, or -1; and which stands before that once a
+    // script has given it a value (EffectPassValues::unset).
     std::vector<std::int32_t> constantOf;
+    std::vector<std::int32_t> unsetOf;
     std::vector<Resolved<Constant>> constants;
     // Its block within one frame's uniforms, and its first descriptor set: a sprite sheet has one per
     // image of the sheet, in order.
@@ -808,6 +829,10 @@ struct SceneRenderer::Draw {
     // The parameter's value from the pass or the shader's default; `at` for a bound or animated one.
     Values written(std::size_t parameter, const Moment& at) const
     {
+        if (unsetOf[parameter] >= 0 && constants[std::size_t(unsetOf[parameter])].given() != nullptr) {
+            const Numbers set = valueAt(constants[std::size_t(unsetOf[parameter])], at);
+            return set.span();
+        }
         if (constantOf[parameter] >= 0) {
             const Numbers set = valueAt(constants[std::size_t(constantOf[parameter])], at);
             return set.span();
@@ -966,9 +991,10 @@ class SceneRenderer::Builder {
 public:
     Builder(SceneRenderer& r, const Scene& scene, const SceneFiles& files, const ShaderCompiler& compiler,
             const std::optional<FirstTarget>& first, GiveWay& giveWay, std::uint64_t memoryLimit, TextureResolution textures,
-            const PictureCopies* copies = nullptr)
-        : r(r), m_scene(scene), m_files(files), m_compiler(compiler), m_copies(copies), m_first(first), m_memoryLimit(memoryLimit),
-          m_resolution(textures), m_giveWay(giveWay)
+            const PictureCopies* copies = nullptr, std::span<const Setting> settings = {}, SceneScripting* scripting = nullptr)
+        : r(r), m_files(files), m_giveWay(giveWay), m_scripts(SceneScripts::scriptsOf(scene)), m_reached(reachedBy(m_scripts)),
+          m_scene(asScriptsSee(scene)), m_compiler(compiler), m_copies(copies), m_first(first),
+          m_memoryLimit(memoryLimit), m_resolution(textures), m_givenSettings(settings), m_scripting(scripting)
     {
         if (r.m_device == nullptr) {
             constexpr std::uint32_t kAny = std::numeric_limits<std::uint32_t>::max();
@@ -986,6 +1012,7 @@ public:
         resolveObjects();
         canvas();
         firstScale();
+        startScripts();
         for (const SceneObject& object : m_scene.objects) {
             if (const auto* text = std::get_if<TextObject>(&object.content)) {
                 textLayer(object, *text);
@@ -1033,6 +1060,8 @@ private:
         const MaterialPass* pass = nullptr;
         // An effect's own values for its pass, which outrank the material's.
         const std::map<std::string, Field<Constant>>* constants = nullptr;
+        // EffectPassValues::unset.
+        const std::map<std::string, Field<Constant>>* unset = nullptr;
         Compiled* compiled = nullptr;
         Blend blend = Blend::Replace;
         Attachment attachment = Attachment::Target;
@@ -1176,23 +1205,171 @@ private:
     // The settings as constructed, at the scene's start: for what is decided once.
     Moment start() const { return {r.m_settings, 0}; }
 
+    // `field` as the renderer reads it from here on. It must be the scene's own, not a copy: its address says which
+    // of the scripts' fields it is.
+    template <class T> Resolved<T> live(const Field<T>& field) const
+    {
+        const auto place = m_places.find(&field);
+        return {field, r.m_settings, place == m_places.end() ? nullptr : r.m_scripts->given(place->second)};
+    }
+
+    // Whether some script has `word` anywhere in its text or properties. Looked for once, as it is asked for every layer.
+    bool scriptsMention(const std::string& word) const
+    {
+        const auto [held, fresh] = m_mentioned.try_emplace(word);
+        if (fresh) held->second = std::ranges::any_of(m_scripts, [&](const auto& script) { return script.script.contains(word) || script.properties.contains(word); });
+        return held->second;
+    }
+
+    // The layers scripts can take hold of, told from their text, as compileAhead() runs none: those with a script of their own,
+    // which it may hand to another; and those looked up by a name or id written out in quotes, or all, where one script of
+    // the scene reaches layers in any other way.
+    struct Reached {
+        bool all = false;
+        std::set<std::size_t> own;
+        std::set<std::string> names;
+    };
+    static Reached reachedBy(const std::vector<SceneScripts::Written>& scripts)
+    {
+        Reached out;
+        for (const SceneScripts::Written& script : scripts) {
+            if (script.target.owner != ScriptTarget::Owner::Scene) out.own.insert(script.target.object);
+            const std::string_view text = script.script;
+            for (const std::string_view way : {"enumerateLayers", "getChildren", "getParent"}) out.all = out.all || text.contains(way);
+            constexpr std::string_view kLookup = "getLayer";
+            for (std::size_t at = text.find(kLookup); at != text.npos && !out.all; at = text.find(kLookup, at + 1)) {
+                std::string_view rest = text.substr(at + kLookup.size());
+                // These give numbers.
+                if (rest.starts_with("Count") || rest.starts_with("Index")) continue;
+                if (rest.starts_with("ByID")) rest.remove_prefix(4);
+                const auto next = [&rest] {
+                    rest.remove_prefix(std::min(rest.find_first_not_of(" \t\r\n"), rest.size()));
+                    const char c = rest.empty() ? '\0' : rest.front();
+                    if (!rest.empty()) rest.remove_prefix(1);
+                    return c;
+                };
+                const bool called = next() == '(';
+                const char quote = next();
+                const std::size_t end = rest.find_first_of("\"'\\\n");
+                if (!called || (quote != '"' && quote != '\'') || end == rest.npos || rest[end] != quote) {
+                    out.all = true;
+                    break;
+                }
+                const std::string_view name = rest.substr(0, end);
+                rest.remove_prefix(end + 1);
+                if (next() == ')') out.names.emplace(name);
+                else out.all = true;
+            }
+        }
+        return out;
+    }
+    bool scriptsReach(const SceneObject& object) const
+    {
+        return m_reached.all || m_reached.own.contains(placeOf(object)) || m_reached.names.contains(object.name) || m_reached.names.contains(std::to_string(object.id));
+    }
+    std::size_t placeOf(const SceneObject& object) const { return std::size_t(&object - m_scene.objects.data()); }
+    // Whether a script may change the layer's scale or angles, `name`. One that is missed is drawn blurred once enlarged, and
+    // one taken for changing costs canvases of the layer's full size.
+    bool scriptMayMove(const SceneObject& object, const std::string& name) const
+    {
+        if (scriptsReach(object) && (scriptsMention(name) || (name == "angles" && scriptsMention("rotateObjectSpace")))) return true;
+        return std::ranges::any_of(m_scripts, [&, place = placeOf(object)](const SceneScripts::Written& script) {
+            return script.target.owner == ScriptTarget::Owner::Layer && script.target.object == place && script.target.name == name;
+        });
+    }
+
+    // Runs the scripts for the first time, so that what is planned below is planned with their values; or goes on
+    // with those given.
+    void startScripts()
+    {
+        if (r.m_device == nullptr || m_scripts.empty()) return;
+        if (m_scripting == nullptr) {
+            r.m_notDrawn.push_back({NotDrawn::Kind::ScriptsStopped, std::nullopt, {}});
+            return;
+        }
+        std::shared_ptr<SceneScripts>& scripts = m_scripting->scripts;
+        std::optional<SceneScripts::Places> places;
+        if (scripts) places = scripts->places(m_scene);
+        if (!places) {
+            SceneScripts::Setup setup{.program = m_scripting->program, .language = m_scripting->language, .sizes = scriptSizes()};
+            setup.canvas = {double(r.m_canvasWidth), double(r.m_canvasHeight)};
+            setup.screen = m_first ? Vec2{double(m_first->width), double(m_first->height)} : setup.canvas;
+            scripts = std::make_shared<SceneScripts>(m_scene, m_givenSettings, std::move(setup));
+            places = scripts->places(m_scene);
+            m_giveWay.await([&](std::stop_token stop) {
+                using Clock = std::chrono::steady_clock;
+                for (const Clock::time_point until = Clock::now() + m_scripting->wait; !scripts->ready() && !stop.stop_requested();) {
+                    const auto left = std::chrono::ceil<std::chrono::milliseconds>(until - Clock::now());
+                    if (left.count() <= 0) return;
+                    scripts->update(m_scripting->seconds, std::min(left, std::chrono::milliseconds(50)));
+                }
+            });
+        }
+        r.m_scripts = scripts;
+        if (places) m_places = std::move(*places);
+    }
+
+    // SceneScripts::Setup::sizes: of the layers only their picture or their words give a size, if a script reads one.
+    std::vector<std::optional<Vec2>> scriptSizes()
+    {
+        std::vector<std::optional<Vec2>> out;
+        if (!scriptsMention("size")) return out;
+        for (const SceneObject& object : m_scene.objects) {
+            auto& size = out.emplace_back();
+            if (const auto* image = std::get_if<ImageObject>(&object.content)) {
+                const Model* model = modelOf(*image);
+                if (model != nullptr && !image->size && !model->size && !model->fullscreen && !model->projectLayer) size = layerSize(*image);
+            } else if (const auto* text = std::get_if<TextObject>(&object.content); text != nullptr && text->error.empty()) {
+                if (!r.m_fonts) r.m_fonts = std::make_unique<TextFonts>();
+                const TextLayer layer = fieldsOf(*text);
+                const auto font = r.m_fonts->font(m_files, layer.fontNameAt(start()));
+                if (!font) continue;
+                const TextBox box = r.m_fonts->lay(*font, layer.styleAt(start()), valueAt(layer.words, start())).box;
+                size = Vec2{box.x1 - box.x0, box.y1 - box.y0};
+            }
+        }
+        return out;
+    }
+
+    TextLayer fieldsOf(const TextObject& text) const
+    {
+        TextLayer out;
+        out.fontName = live(text.font);
+        out.horizontal = live(text.horizontal);
+        out.vertical = live(text.vertical);
+        out.words = live(text.words);
+        out.pointSize = live(text.pointSize);
+        out.padding = live(text.padding);
+        out.limitWidth = live(text.limitWidth);
+        out.maxWidth = live(text.maxWidth);
+        out.limitRows = live(text.limitRows);
+        out.maxRows = live(text.maxRows);
+        out.ellipsis = live(text.ellipsis);
+        out.filled = live(text.opaqueBackground);
+        out.backgroundColor = live(text.backgroundColor);
+        out.backgroundBrightness = live(text.backgroundBrightness);
+        out.scripted = text.writtenByScript();
+        if (const auto place = m_places.find(&text.words); place != m_places.end()) out.writer = place->second;
+        out.fromMedia = text.writtenFromMedia();
+        return out;
+    }
+
     // Parents first; the scene reader refuses loops.
     std::size_t node(const SceneObject& object)
     {
         if (const auto known = m_node.find(object.id); known != m_node.end()) return known->second;
         std::optional<std::size_t> parent;
         if (object.parent) parent = node(*m_byId.at(*object.parent));
-        r.m_nodes.push_back({{object.origin, r.m_settings}, {object.scale, r.m_settings}, {object.angles, r.m_settings},
-                             {object.visible, r.m_settings}, parent, {}, true});
+        r.m_nodes.push_back({live(object.origin), live(object.scale), live(object.angles), live(object.visible), parent, {}});
         r.m_posed = false;
         return m_node.emplace(object.id, r.m_nodes.size() - 1).first->second;
     }
 
-    // Whether any setting or moment shows the object: it and its ancestors are not plainly hidden.
+    // Whether any setting, moment or script shows the object: it and its ancestors are not plainly hidden.
     bool canShow(const SceneObject& object)
     {
         for (const SceneObject* at = &object; at != nullptr; at = at->parent ? m_byId.at(*at->parent) : nullptr) {
-            if (fixed(at->visible) && !at->visible.value) return false;
+            if (fixed(at->visible) && !at->visible.value && !scriptsReach(*at)) return false;
         }
         return true;
     }
@@ -1256,7 +1433,6 @@ private:
                     "SceneRenderer: the scene takes its size from its picture, and its first image layer has none");
             }
         }
-        if (m_scene.clearEnabled) r.m_clearColor.emplace(m_scene.clearColor, r.m_settings);
     }
 
     // The scale the canvases are made for, the first target's as laid out, the least where the scene lies
@@ -1286,7 +1462,7 @@ private:
     }
 
     // Where one unit of the object's layer lands on the scene canvas, through its own and its
-    // ancestors' scales and angles; nothing when a setting or the time can change a scale. Angles
+    // ancestors' scales and angles; nothing when a setting, the time or a script can change a scale. Angles
     // that may change are taken at whatever turn lengthens an axis most, which no turn makes longer
     // than the largest of the scales.
     std::optional<Axes> axesOf(const SceneObject& object) const
@@ -1294,12 +1470,15 @@ private:
         Mat4 world = identity();
         double longest = 1;
         bool turning = false;
+        const auto moves = [this](const SceneObject& of, const Field<Vec3>& field, const char* name) {
+            return !fixed(field) || live(field).given() != nullptr || scriptMayMove(of, name);
+        };
         for (const SceneObject* at = &object; at != nullptr; at = at->parent ? m_byId.at(*at->parent) : nullptr) {
-            if (!fixed(at->scale)) return std::nullopt;
+            if (moves(*at, at->scale, "scale")) return std::nullopt;
             const Vec3& s = at->scale.value;
             const Vec3& a = at->angles.value;
             longest *= std::max({std::abs(s[0]), std::abs(s[1]), std::abs(s[2])});
-            turning = turning || !fixed(at->angles);
+            turning = turning || moves(*at, at->angles, "angles");
             world = rotationMatrix(2, a[2]) * rotationMatrix(1, a[1]) * rotationMatrix(0, a[0]) * scalingMatrix(s[0], s[1], s[2]) * world;
         }
         if (turning) return Axes{longest, 0, 0, longest};
@@ -1364,12 +1543,11 @@ private:
         if (lookOf(object) == nullptr || !canShow(object)) return;
         const auto list = [&](NotDrawn::Kind kind, std::string what) { r.m_notDrawn.push_back({kind, object.id, std::move(what)}); };
         if (!r.m_fonts) r.m_fonts = std::make_unique<TextFonts>();
-        // A setting may name another font while the scene runs.
-        if (!fixed(text.font) && !r.m_files) r.m_files = m_files.duplicate();
+        // A setting or a script may name another font while the scene runs.
+        if ((!fixed(text.font) || scriptsMention("font")) && !r.m_files) r.m_files = m_files.duplicate();
 
         const std::size_t index = r.m_texts.size();
-        TextLayer& made = r.m_texts.emplace_back();
-        made.fontName = {text.font, r.m_settings};
+        TextLayer& made = r.m_texts.emplace_back(fieldsOf(text));
         const auto font = r.m_fonts->font(m_files, made.fontNameAt(start()));
         if (!font) {
             r.m_texts.pop_back();
@@ -1378,20 +1556,7 @@ private:
         made.node = node(object);
         made.object = object.id;
         made.font = *font;
-        made.horizontal = {text.horizontal, r.m_settings};
-        made.vertical = {text.vertical, r.m_settings};
-        made.words = {text.words, r.m_settings};
-        made.pointSize = {text.pointSize, r.m_settings};
-        made.padding = {text.padding, r.m_settings};
-        made.limitWidth = {text.limitWidth, r.m_settings};
-        made.maxWidth = {text.maxWidth, r.m_settings};
-        made.limitRows = {text.limitRows, r.m_settings};
-        made.maxRows = {text.maxRows, r.m_settings};
-        made.ellipsis = {text.ellipsis, r.m_settings};
-        made.filled = {text.opaqueBackground, r.m_settings};
-        made.backgroundColor = {text.backgroundColor, r.m_settings};
-        made.backgroundBrightness = {text.backgroundBrightness, r.m_settings};
-        made.laidWords = valueAt(made.words, start());
+        made.laidWords = r.wordsOf(made);
         made.laidStyle = made.styleAt(start());
         made.layout = r.m_fonts->lay(made.font, made.laidStyle, made.laidWords);
         r.pose();
@@ -1407,7 +1572,7 @@ private:
         const std::uint64_t reserve = made.layout.empty() ? 0 : std::uint64_t(largest.width) * largest.height;
 
         Subject subject{.image = text.look, .rect = effectRect(made.layout), .text = index};
-        const bool canFill = !fixed(text.opaqueBackground) || text.opaqueBackground.value;
+        const bool canFill = !fixed(text.opaqueBackground) || text.opaqueBackground.value || scriptsMention("opaquebackground");
         if (canFill) subject.passes.push_back(&kTextPass);
         subject.passes.push_back(&kTextPass);
         subject.pass = [&, index](std::size_t i, std::int64_t blendMode) {
@@ -1800,6 +1965,7 @@ private:
             pending->image = &image;
             pending->pass = &material;
             pending->constants = values ? &values->constants : nullptr;
+            pending->unset = values ? &values->unset : nullptr;
             pending->part = Draw::Part::Effect;
             pending->space = Draw::Space::Clip;
             pending->fullScreen = fullScreen;
@@ -1955,14 +2121,15 @@ private:
         if (const auto known = m_compiled.find(key); known != m_compiled.end()) return known->second;
 
         // Gathered here, not by the compiler, for the files the program was read from.
-        std::expected<ProgramInput, CompileFailure> input;
+        std::expected<ProgramInput, CompileFailure>* input = nullptr;
         std::expected<we::Program, CompileFailure> program;
         m_giveWay.await([&](std::stop_token stop) {
-            input = we::gatherProgramInput(m_files, request);
-            if (input) {
-                program = m_compiler.compile(*input, std::move(stop));
+            input = &filesOf(request.shader);
+            if (*input) {
+                (*input)->request = request;
+                program = m_compiler.compile(**input, std::move(stop));
             } else {
-                program = std::unexpected(input.error());
+                program = std::unexpected(input->error());
             }
         });
         std::expected<Compiled*, std::string> result;
@@ -1985,8 +2152,8 @@ private:
                 spriteSheet && std::ranges::find(compiled->roles, Role::FrameRotation) != compiled->roles.end();
             const auto installed = [&](const std::string& file) { return m_files.locate(file) == SceneFiles::Origin::Assets; };
             const bool builtIn =
-                request.shader == kScrollShader && installed(input->vertex.name) && installed(input->fragment.name) &&
-                std::ranges::all_of(input->includes, [&](const ProgramInput::File& include) { return installed(includeFile(include.name)); });
+                request.shader == kScrollShader && installed((*input)->vertex.name) && installed((*input)->fragment.name) &&
+                std::ranges::all_of((*input)->includes, [&](const ProgramInput::File& include) { return installed(includeFile(include.name)); });
             std::vector<std::uint32_t> scrolls;
             for (std::uint32_t i = 0; builtIn && i < parameters.size(); ++i) {
                 if (std::ranges::find(kScrollParameters, parameters[i].name) != std::end(kScrollParameters)) scrolls.push_back(i);
@@ -2131,8 +2298,7 @@ private:
             for (Pending& pending : plan.picture) tagged(std::move(pending));
             out.pictureEnd = m_flat.size();
             for (AppliedPlan& applied : plan.effects) {
-                EffectLayer::Applied run{
-                    {applied.instance->visible, r.m_settings}, {}, applied.flips, applied.readsFrame, applied.feedback};
+                EffectLayer::Applied run{live(applied.instance->visible), {}, applied.flips, applied.readsFrame, applied.feedback};
                 run.keeps = std::ranges::any_of(plan.canvases, [&](const CanvasPlan& c) { return c.kept && c.effect == out.effects.size(); });
                 std::vector<std::size_t> draws;
                 for (Pending& pending : applied.draws) {
@@ -2155,8 +2321,9 @@ private:
             r.m_effectLayers.push_back(std::move(out));
         }
         m_plans.clear();
+        if (m_scene.clearEnabled) r.m_clearColor = live(m_scene.clearColor);
         if (m_glow.empty()) return;
-        r.m_glow = std::make_unique<Glow>(Glow{.on = {m_scene.bloom, r.m_settings},
+        r.m_glow = std::make_unique<Glow>(Glow{.on = live(m_scene.bloom),
                                                .hdr = {m_scene.hdr, r.m_settings},
                                                .hdrThreshold = std::nullopt,
                                                .hdrFeather = {m_scene.bloomHdrFeather.value_or(Field<double>{}), r.m_settings},
@@ -2478,17 +2645,26 @@ private:
 
             if (ofLayer) draw.node = node(*pending.object);
             // An effect's passes and the laying-in are neither tinted nor faded: the picture was.
-            draw.alpha = {ownValues ? pending.image->alpha : Field<double>{1.0}, r.m_settings};
-            draw.brightness = {ownValues ? pending.image->brightness : Field<double>{1.0}, r.m_settings};
-            draw.color = {ownValues ? pending.image->color : Field<Vec3>{{1.0, 1.0, 1.0}}, r.m_settings};
+            const Resolved<double> whole({1.0}, r.m_settings);
+            draw.alpha = ownValues ? live(pending.image->alpha) : whole;
+            draw.brightness = ownValues ? live(pending.image->brightness) : whole;
+            draw.color = ownValues ? live(pending.image->color) : Resolved<Vec3>({{1.0, 1.0, 1.0}}, r.m_settings);
             for (const Parameter& parameter : pending.compiled->program.parameters) {
                 const Field<Constant>* set = nullptr;
                 for (const auto* constants : {pending.constants, &pending.pass->constants}) {
                     if (set != nullptr || constants == nullptr || parameter.material.empty()) continue;
                     if (const auto found = constants->find(parameter.material); found != constants->end()) set = &found->second;
                 }
-                draw.constantOf.push_back(set == nullptr ? -1 : std::int32_t(draw.constants.size()));
-                if (set != nullptr) draw.constants.emplace_back(*set, r.m_settings);
+                const Field<Constant>* unset = nullptr;
+                if (pending.unset != nullptr && !parameter.material.empty()) {
+                    if (const auto found = pending.unset->find(parameter.material); found != pending.unset->end()) unset = &found->second;
+                }
+                // The material's own, which a script may set there.
+                if (set != nullptr && unset != nullptr) set = std::exchange(unset, nullptr);
+                for (const auto& [of, from] : {std::pair{&draw.constantOf, set}, std::pair{&draw.unsetOf, unset}}) {
+                    of->push_back(from == nullptr ? -1 : std::int32_t(draw.constants.size()));
+                    if (from != nullptr) draw.constants.push_back(live(*from));
+                }
             }
 
             draw.uniformOffset = r.m_frameUniformBytes;
@@ -2541,9 +2717,45 @@ private:
         }
     }
 
+    // `scene` itself, unless one of its scripts asks for an effect's settings: then a copy with all of them written out.
+    // Called while the members after m_scene are not there yet.
+    const Scene& asScriptsSee(const Scene& scene)
+    {
+        if (r.m_device == nullptr) return scene;
+        const bool asks = scriptsMention("getMaterial") || scriptsMention("setMaterialProperty") ||
+                          std::ranges::any_of(m_scripts, [](const auto& script) { return script.target.owner == ScriptTarget::Owner::Material; });
+        if (!asks) return scene;
+        m_writtenOut.emplace(scene);
+        m_giveWay.await([&](std::stop_token) {
+            writeOutSettings(*m_writtenOut, [this](const std::string& shader) {
+                const auto& files = filesOf(shader);
+                return files ? &*files : nullptr;
+            });
+        });
+        return *m_writtenOut;
+    }
+
+    // The shader's files, read once however many of its programs are asked for. Their `request` is the last of those.
+    std::expected<ProgramInput, CompileFailure>& filesOf(const std::string& shader)
+    {
+        const auto known = m_shaderFiles.find(shader);
+        if (known != m_shaderFiles.end()) return known->second;
+        ProgramRequest request;
+        request.shader = shader;
+        return m_shaderFiles.emplace(shader, we::gatherProgramInput(m_files, request)).first->second;
+    }
+
     SceneRenderer& r;
-    const Scene& m_scene;
     const SceneFiles& m_files;
+    // No frame of this renderer is drawn in its breaks, so nothing here changes across one.
+    GiveWay& m_giveWay;
+    const std::vector<SceneScripts::Written> m_scripts;
+    const Reached m_reached;
+    // scriptsMention()'s answers.
+    mutable std::map<std::string, bool> m_mentioned;
+    std::map<std::string, std::expected<ProgramInput, CompileFailure>> m_shaderFiles;
+    std::optional<Scene> m_writtenOut;
+    const Scene& m_scene;
     const ShaderCompiler& m_compiler;
     const PictureCopies* m_copies;
     VkPhysicalDeviceLimits m_limits{};
@@ -2569,10 +2781,12 @@ private:
     TextureResolution m_resolution;
     // Set by budget(): what the canvases and the text leave of the limit for the textures.
     std::uint64_t m_textureRoom = 0;
-    // No frame of this renderer is drawn in its breaks, so nothing here changes across one.
-    GiveWay& m_giveWay;
     // View::canvasScale's units: what the budget counts the canvases at (firstScale()).
     std::array<std::int16_t, 2> m_budgetScale{};
+    std::span<const Setting> m_givenSettings;
+    SceneScripting* m_scripting;
+    // Of r.m_scripts; empty without.
+    SceneScripts::Places m_places;
 
 public:
     CompiledAhead m_compiledAhead;
@@ -2595,7 +2809,7 @@ std::uint64_t sceneMemoryLimit(const Device& device)
 
 SceneRenderer::SceneRenderer(Device& device, const Scene& scene, const SceneFiles& files, const ShaderCompiler& compiler,
                              std::span<const Setting> settings, std::optional<FirstTarget> first, GiveWay& giveWay,
-                             const SceneMemory& memory)
+                             const SceneMemory& memory, SceneScripting* scripting)
     : m_device(&device), m_notDrawn(we::notDrawn(scene)), m_settings(settings)
 {
     m_device->assertGpuThread("SceneRenderer::SceneRenderer");
@@ -2606,7 +2820,7 @@ SceneRenderer::SceneRenderer(Device& device, const Scene& scene, const SceneFile
     try {
         createLayouts();
         Builder(*this, scene, files, compiler, first, giveWay, memory.limit ? *memory.limit : sceneMemoryLimit(device), memory.textures,
-                memory.copies)
+                memory.copies, settings, scripting)
             .build();
     } catch (...) {
         // Of this renderer's only uploads were submitted, and each was waited for.
@@ -2976,6 +3190,11 @@ SceneRenderer::TextImage SceneRenderer::makeText(const TextLayout& layout, std::
 std::vector<NotDrawn> SceneRenderer::notDrawn() const
 {
     std::vector<NotDrawn> out = m_notDrawn;
+    if (m_scripts) {
+        for (const std::string& what : m_scripts->missing()) out.push_back({NotDrawn::Kind::Script, std::nullopt, what});
+        for (const std::string& what : m_scripts->stopped()) out.push_back({NotDrawn::Kind::ScriptsStopped, std::nullopt, what});
+        if (m_scripts->ended()) out.push_back({NotDrawn::Kind::ScriptsStopped, std::nullopt, {}});
+    }
     std::set<std::string> families;
     for (const TextLayer& text : m_texts) {
         if (const std::string& standIn = m_fonts->standIn(text.font); !standIn.empty()) {
@@ -3014,7 +3233,7 @@ void SceneRenderer::refreshTexts(std::optional<std::array<std::int16_t, 2>> scal
         // One hidden keeps its old words until it shows, which a prepare() comes before.
         if (!plan.shown) continue;
         const std::size_t font = fontOf(text);
-        const std::string_view words = valueAt(text.words, at);
+        const std::string_view words = wordsOf(text);
         const TextStyle style = text.styleAt(at);
         if (font == text.font && words == text.laidWords && style == text.laidStyle) continue;
         TextLayout laid = m_fonts->lay(font, style, words);
@@ -3087,9 +3306,19 @@ void SceneRenderer::refreshTexts(std::optional<std::array<std::int16_t, 2>> scal
     resized.layers.clear();
 }
 
+std::string_view SceneRenderer::wordsOf(const TextLayer& text) const
+{
+    if (text.scripted) {
+        if (!m_scripts || !text.writer || !m_scripts->spoke(*text.writer)) return {};
+        // Until the music reaches scripts, one waiting for it leaves the words its author wrote.
+        if (text.fromMedia && text.words.given() == nullptr) return {};
+    }
+    return valueAt(text.words, now());
+}
+
 std::size_t SceneRenderer::fontOf(const TextLayer& text)
 {
-    if (!m_files || fixed(text.fontName.field())) return text.font;
+    if (!m_files || (fixed(text.fontName.field()) && text.fontName.given() == nullptr)) return text.font;
     return m_fonts->font(*m_files, text.fontNameAt(now())).value_or(text.font);
 }
 
@@ -3858,6 +4087,7 @@ bool SceneRenderer::apply(std::span<const Setting> settings)
 {
     bool changed = false;
     for (const Setting& setting : settings) changed = m_settings.set(setting) || changed;
+    if (m_scripts) m_scripts->apply(settings);
     if (changed) {
         m_textShortAt.reset();
         m_posed = false;
@@ -3890,7 +4120,15 @@ void SceneRenderer::setTime(double seconds)
 void SceneRenderer::showNodes() const
 {
     const Moment at = now();
-    for (const Node& node : m_nodes) node.shown = valueAt(node.visible, at) && (!node.parent || m_nodes[*node.parent].shown);
+    for (const Node& node : m_nodes) {
+        const Node* parent = node.parent ? &m_nodes[*node.parent] : nullptr;
+        node.visibleHere = valueAt(node.visible, at) && (parent == nullptr || parent->visibleHere);
+        node.z = valueAt(node.origin, at)[2] + (parent != nullptr ? parent->z : 0);
+        node.carries = node.shown = node.visibleHere && std::abs(node.z) <= kFarthest;
+    }
+    for (std::size_t i = m_nodes.size(); i-- > 0;) {
+        if (m_nodes[i].carries && m_nodes[i].parent) m_nodes[*m_nodes[i].parent].carries = true;
+    }
     for (const EffectLayer& layer : m_effectLayers) {
         layer.active = false;
         for (const EffectLayer::Applied& effect : layer.effects) {
@@ -3937,7 +4175,8 @@ template <class OnField, class OnSheet, class OnTime>
 void SceneRenderer::eachSource(OnField&& field, OnSheet&& sheet, OnTime&& time) const
 {
     const Moment at = now();
-    showNodes();
+    // pose() left them so, unless something moved since.
+    if (!m_posed || m_posedRevision != allScriptsRevision()) showNodes();
     if (m_clearColor) field(*m_clearColor);
     if (glowDrawn()) {
         field(m_glow->on);
@@ -3949,6 +4188,10 @@ void SceneRenderer::eachSource(OnField&& field, OnSheet&& sheet, OnTime&& time) 
     }
     for (const TextLayer& text : m_texts) {
         if (!m_nodes[text.node].shown) continue;
+        field(text.words);
+        field(text.fontName);
+        field(text.horizontal);
+        field(text.vertical);
         field(text.pointSize);
         field(text.padding);
         field(text.limitWidth);
@@ -3962,10 +4205,11 @@ void SceneRenderer::eachSource(OnField&& field, OnSheet&& sheet, OnTime&& time) 
         field(text.backgroundBrightness);
     }
     for (const Node& node : m_nodes) {
-        if (node.parent && !m_nodes[*node.parent].shown) continue;
+        if (node.parent && !m_nodes[*node.parent].visibleHere) continue;
         field(node.visible);
-        if (!node.shown) continue;
-        field(node.origin);
+        // Which may bring it near enough.
+        if (node.visibleHere) field(node.origin);
+        if (!node.carries) continue;
         field(node.scale);
         field(node.angles);
     }
@@ -4023,9 +4267,19 @@ SceneRenderer::Motion SceneRenderer::motion() const
     return motion;
 }
 
+std::uint64_t SceneRenderer::scriptRevision() const
+{
+    if (std::exchange(m_shownRevisionAt, allScriptsRevision()) != allScriptsRevision()) {
+        // Where a change hid or showed something, that change is the latest of all, and is among these.
+        m_shownRevision = 0;
+        eachSource([&](const auto& field) { m_shownRevision = std::max(m_shownRevision, field.moved()); }, [](const Uploaded&) {}, [] {});
+    }
+    return m_shownRevision;
+}
+
 void SceneRenderer::pose()
 {
-    if (m_posed) return;
+    if (m_posed && m_posedRevision == allScriptsRevision()) return;
     const Moment at = now();
     showNodes();
     for (Node& node : m_nodes) {
@@ -4038,6 +4292,7 @@ void SceneRenderer::pose()
     }
     for (Draw& draw : m_draws) draw.frame = draw.sheet ? draw.sheet->frameAt(m_seconds) : 0;
     m_posed = true;
+    m_posedRevision = allScriptsRevision();
 }
 
 // One frame's uniforms into `blocks`, for the draws pose() left shown.

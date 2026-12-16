@@ -279,8 +279,8 @@ void naming()
 }
 
 // GOAL: a text layer's fields are read; one that does not read costs only itself, listed with why; one
-//       whose words a script writes, outright or inside its binding, is listed as scripted text and not
-//       also as a script, its other fields' scripts, sound and ignored animations beside it. A member only
+//       whose words a script writes, outright or inside its binding, is drawn, so only what its scripts listen
+//       to and its ignored animations are listed. A member only
 //       an image layer has cannot cost a text layer; every field, font and alignment too, keeps the setting
 //       it is bound to; an animation on text is listed and takes no setting away, beside it or inside it;
 //       one on a padding written as one number is for both sides; the effects of a text a script writes are
@@ -298,9 +298,8 @@ void naming()
 //       other names -> "... words, font, size, alignment and padding", "... limits and background are read",
 //       "... switches are read inside what wraps them"; limitWidth's source made Fixed -> "... limits,
 //       background and padding follow ..."; imageFields() asked of it too -> "a text layer's look ...".
-//       lookOf() not asking writtenByScript() -> "only text that reads ...". notDrawn() without the words'
-//       ignored animation, without the font's script, or with ScriptedText listed as Script, and scene() not
-//       reading a scripted text's effects -> each "text not drawn is listed with why".
+//       notDrawn() without the words' ignored animation, and lookOf() giving no look for a text a script writes ->
+//       each "text not drawn is listed with why" (both T55a, 2026-12-16).
 void textFields()
 {
     using wallpaperx::we::TextObject;
@@ -374,17 +373,17 @@ void textFields()
     check(text.look.alpha.value == 0.25 && text.look.color.value == Vec3{1, 0, 0} && text.look.blendMode == 31 && !text.look.size,
           "a text layer's look is read as an image layer's, and what only those have cannot refuse it");
     check(wallpaperx::we::lookOf(read->objects[first]) == &text.look && !wallpaperx::we::lookOf(read->objects[first + 1]) &&
-              !wallpaperx::we::lookOf(read->objects[first + 2]) && !wallpaperx::we::lookOf(read->objects[first + 3]),
-          "only text that reads and that no script writes has a look to draw");
+              wallpaperx::we::lookOf(read->objects[first + 2]) && wallpaperx::we::lookOf(read->objects[first + 3]),
+          "only text that reads has a look to draw, its words a script's or not");
     std::string what;
     for (const NotDrawn& item : notDrawn(*read)) {
         if (item.object && *item.object > 900) what += std::format("{} {}:{};", *item.object, kindName(item.kind), item.what);
     }
-    check(what == "902 text:object 902: padding is not one or two numbers from 0 up;903 scripted-text:fonts/a.ttf;"
-                  "904 scripted-text:fonts/a.ttf;904 media:text;905 animation:text: keyframes cannot give text;"
-                  "906 animation:text: keyframes cannot give text;907 animation:alpha: fps is outside 0.001 to 1000;907 script:color;"
-                  "907 sound-reactive:color;907 scripted-text:fonts/a.ttf;908 script:font;"
-                  "908 animation:horizontalalign: keyframes cannot give text;908 script:verticalalign;911 scripted-text:;"
+    check(what == "902 text:object 902: padding is not one or two numbers from 0 up;"
+                  "904 media:text;905 animation:text: keyframes cannot give text;"
+                  "906 animation:text: keyframes cannot give text;907 animation:alpha: fps is outside 0.001 to 1000;"
+                  "907 sound-reactive:color;"
+                  "908 animation:horizontalalign: keyframes cannot give text;"
                   "911 sound-reactive:AUDIOPROCESSING;912 text:object 912: horizontalalign is not one of left, center or right;",
           ("text not drawn is listed with why: " + what).c_str());
 }
@@ -392,8 +391,8 @@ void textFields()
 // GOAL: a scene reads into its canvas, camera, clear colour and objects in order, an image layer with
 //       its geometry, appearance, blend mode, model and material (shader, blending, slots with their
 //       nulls, user textures, combos, constants); every kind is recognised; and every particle,
-//       sound, 3D model, scripted field and puppet is listed by notDrawn(), not dropped (effects are
-//       listed by the renderer that does not draw them, and text that reads is drawn).
+//       sound, 3D model and puppet is listed by notDrawn(), not dropped (effects are
+//       listed by the renderer that does not draw them, text that reads is drawn, and scripts are run).
 // WHY-THIS-SHAPE: "read once" is not graded: Scene::models is a map, so its size is 1 however often
 //       the file was parsed, and nothing outside SceneFiles can count reads.
 // CONTROL: backend/daemon/we_compat/scene.cpp: the usertextures readMember deleted (user_textures) ->
@@ -482,7 +481,7 @@ void describes()
     //       (T34a, 2026-12-10): the image layer's `if (media) out.push_back` removed -> "FAIL: what is not
     //       drawn is listed". Re-run T36a as kMediaTexturePrefix made "$music": held; as first written, and
     //       with the Puppet push removed, held again (T40a), image and text layers sharing that code now.
-    check(what == "media:$mediaThumbnail;script:origin;media:$mediaThumbnail;"
+    check(what == "media:$mediaThumbnail;media:$mediaThumbnail;"
                   "particles:particles/fog.json;sound:sounds/a.mp3, sounds/b.ogg;"
                   "3D model:models/robot.mdl;puppet:models/p.mdl;media:$mediaThumbnail;",
           ("what is not drawn is listed: " + what).c_str());
@@ -524,7 +523,7 @@ void builtIns()
 
 // GOAL: a value both bound and keyframe-animated is kept as BoundAndAnimated with both parts; a
 //       binding written as another's value keeps the outer one in `source`, the inner one in
-//       within[0] and the innermost value, and an inner script is listed by notDrawn(); equal frames
+//       within[0] and the innermost value, and what an inner script listens to is listed by notDrawn(); equal frames
 //       and frames outside [0, length] are read; an object with no content key is a group when it
 //       carries only members real groups carry (null members not counting), else `unknown`, listed
 //       with that member's name sanitised.
@@ -547,7 +546,7 @@ void fieldForms()
     layer["alpha"] = fixture(R"({"user": "a", "animation": {"c0": [{"frame": 0, "value": 0}, {"frame": 10, "value": 1}],
                                   "options": {"fps": 30, "length": 60, "mode": "loop"}}, "value": 0.5})");
     layer["brightness"] = fixture(R"({"user": "outer", "value": {"user": {"name": "inner", "condition": "1"},
-                                       "script": "inner script", "value": 0.25}})");
+                                       "script": "inner registerAudioBuffers", "value": 0.25}})");
     scene["objects"].push_back(fixture(R"({"id": 7, "name": "g", "disablepropagation": true, "solid": true,
                                            "locktransforms": false, "origin": "0 0 0"})"));
     scene["objects"].push_back(fixture(R"({"id": 8, "widget": {"x": 1}})"));
@@ -574,7 +573,7 @@ void fieldForms()
     const auto* inner = image->brightness.within.size() == 1 ? std::get_if<Binding>(&image->brightness.within[0].source) : nullptr;
     check(outer && outer->setting == "outer" && image->brightness.value == 0.25,
           "a nested binding keeps the outer one in source and the innermost value");
-    check(inner && inner->setting == "inner" && inner->condition == "1" && image->brightness.within[0].script == "inner script",
+    check(inner && inner->setting == "inner" && inner->condition == "1" && image->brightness.within[0].script == "inner registerAudioBuffers",
           "a nested binding keeps the inner one in within");
     // In a scene of its own, so a reader refusing these frames fails this check and not the others.
     Json timed = baseScene();
@@ -589,7 +588,7 @@ void fieldForms()
           "equal frames and frames outside the length are read");
 
     const std::string what = listed(*read);
-    check(contains(what, "script:brightness;"), ("a script in an inner layer is listed: " + what).c_str());
+    check(contains(what, "sound-reactive:brightness;"), ("what a script in an inner layer listens to is listed: " + what).c_str());
     std::string kinds;
     for (const SceneObject& object : read->objects) kinds += std::string(kindName(object)) + ",";
     check(kindName(read->objects[1]) == "group", "an object carrying only real group members is a group");

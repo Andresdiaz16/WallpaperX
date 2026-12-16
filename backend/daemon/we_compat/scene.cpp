@@ -276,6 +276,7 @@ Read<FieldLayer> readLayer(const Json& value, bool animates)
         if (!script.is_string()) return fail("has a script that is not text");
         layer.script = script.get<std::string>();
     }
+    if (const Json& given = member(value, "scriptproperties"); given.is_object()) layer.scriptProperties = given.dump();
     return layer;
 }
 
@@ -298,6 +299,7 @@ template <class T, class Plain> Read<Field<T>> readField(const Json& value, Plai
             field.source = std::move(layer->source);
             field.script = std::move(layer->script);
             field.ignoredAnimation = std::move(layer->ignoredAnimation);
+            field.scriptProperties = std::move(layer->scriptProperties);
         } else {
             field.within.push_back(std::move(*layer));
         }
@@ -317,6 +319,31 @@ Read<Field<Vec3>> vec3Field(const Json& value) { return readField<Vec3>(value, n
 Read<Field<Constant>> constantField(const Json& value)
 {
     return readField<Constant>(value, constant, "one to four numbers");
+}
+
+// The members of an object a layer carries for what is not drawn: one that does not read is passed over.
+std::map<std::string, Field<Constant>> readableConstants(const Json& values)
+{
+    std::map<std::string, Field<Constant>> out;
+    if (!values.is_object() || values.size() > kMaxPassValues) return out;
+    for (const auto& [key, value] : values.items()) {
+        if (!usableName(key)) continue;
+        if (auto field = constantField(value)) out.insert_or_assign(key, std::move(*field));
+    }
+    return out;
+}
+
+std::vector<AnimationLayer> animationLayers(const Json& layers)
+{
+    std::vector<AnimationLayer> out;
+    if (!layers.is_array() || layers.size() > kMaxLayerEffects) return out;
+    for (const Json& layer : layers) {
+        AnimationLayer& read = out.emplace_back();
+        if (!layer.is_object()) continue;
+        if (const Json& label = member(layer, "name"); label.is_string()) read.name = label.get<std::string>();
+        (void)readMember(layer, "visible", read.visible, boolField);
+    }
+    return out;
 }
 
 Read<std::map<std::string, std::int64_t>> readCombos(const Json& combos)
@@ -414,20 +441,16 @@ Read<MaterialPass> readPass(const Json& pass)
     return out;
 }
 
+// In Alignment's order.
+constexpr std::string_view kAlignmentNames[] = {"center",   "left",       "right",      "top", "bottom", "topleft",
+                                                "topright", "bottomleft", "bottomright"};
+static_assert(std::size(kAlignmentNames) == std::size_t(Alignment::BottomRight) + 1);
+
 Read<Alignment> alignment(const Json& value)
 {
-    static constexpr std::pair<std::string_view, Alignment> kNames[] = {
-        {"center", Alignment::Center},         {"left", Alignment::Left},
-        {"right", Alignment::Right},           {"top", Alignment::Top},
-        {"bottom", Alignment::Bottom},         {"topleft", Alignment::TopLeft},
-        {"topright", Alignment::TopRight},     {"bottomleft", Alignment::BottomLeft},
-        {"bottomright", Alignment::BottomRight},
-    };
     if (value.is_string()) {
-        const std::string_view text = value.get_ref<const std::string&>();
-        for (const auto& [written, read] : kNames) {
-            if (written == text) return read;
-        }
+        const auto name = std::ranges::find(kAlignmentNames, std::string_view(value.get_ref<const std::string&>()));
+        if (name != std::end(kAlignmentNames)) return Alignment(name - std::begin(kAlignmentNames));
     }
     return fail("is not one of center, left, right, top, bottom, topleft, topright, bottomleft or bottomright");
 }
@@ -483,6 +506,7 @@ Read<std::vector<EffectInstance>> effectInstances(const Json& effects)
         EffectInstance instance = values ? std::move(*values) : EffectInstance{};
         if (!values) instance.error = std::format("its entry in the scene: {}.", values.error());
         instance.file = std::move(*file);
+        if (const Json& label = member(effect, "name"); label.is_string()) instance.name = label.get<std::string>();
         out.push_back(std::move(instance));
     }
     return out;
@@ -613,6 +637,7 @@ Read<ImageObject> imageFields(const Json& object)
         if (auto why = readMember(instance, "textures", out.textures, readTextures)) return fail("instance " + *why);
         image.instance = std::move(out);
     }
+    image.animationLayers = animationLayers(member(object, "animationlayers"));
     return image;
 }
 
@@ -707,7 +732,7 @@ Read<SceneObject> objectFields(const Json& object)
         if (auto why = readMember(object, key, *into, vec3Field)) return fail(std::move(*why));
     }
     if (auto why = readMember(object, "visible", out.visible, boolField)) return fail(std::move(*why));
-    if (auto why = readMember(object, "parallaxDepth", out.parallaxDepth, vec2)) return fail(std::move(*why));
+    if (auto why = readMember(object, "parallaxDepth", out.parallaxDepth, vec2Field)) return fail(std::move(*why));
     return out;
 }
 
@@ -799,12 +824,6 @@ public:
         } else if (!plainlyOff(scene.bloom)) {
             scene.glowPasses = glowPasses();
         }
-        // Last, as none of these is drawn: only notDrawn() looks into a scripted text's effects.
-        for (const SceneObject& object : scene.objects) {
-            const auto* text = std::get_if<TextObject>(&object.content);
-            if (text == nullptr || !text->error.empty()) continue;
-            for (const EffectInstance& instance : text->look.effects) effect(instance.file, scene);
-        }
         return scene;
     }
 
@@ -858,6 +877,7 @@ private:
         } else if (key == "sound") {
             SoundObject sound;
             if (auto why = readMember(object, "sound", sound.files, soundFiles)) return refuse(*why);
+            sound.startSilent = member(object, "startsilent") == true;
             out->content = std::move(sound);
         } else if (key == "text") {
             auto text = textFields(object);
@@ -867,7 +887,7 @@ private:
             std::string file;
             if (auto why = readMember(object, kind, file, name)) return refuse(*why);
             if (key == "particle") {
-                out->content = ParticleObject{std::move(file)};
+                out->content = ParticleObject{std::move(file), readableConstants(member(object, "instanceoverride"))};
             } else if (key == "model") {
                 out->content = MeshObject{std::move(file)};
             } else {
@@ -1025,6 +1045,8 @@ private:
 
 } // namespace
 
+std::string_view alignmentName(Alignment alignment) { return kAlignmentNames[std::size_t(alignment)]; }
+
 std::string_view kindName(const SceneObject& object)
 {
     static constexpr std::string_view kNames[] = {"image", "particle", "text", "sound", "model", "group", "unknown"};
@@ -1057,7 +1079,7 @@ const ImageObject* lookOf(const SceneObject& object)
 {
     if (const auto* image = std::get_if<ImageObject>(&object.content)) return image;
     const auto* text = std::get_if<TextObject>(&object.content);
-    return text != nullptr && text->error.empty() && !text->writtenByScript() ? &text->look : nullptr;
+    return text != nullptr && text->error.empty() ? &text->look : nullptr;
 }
 
 double hdrGlowThreshold(double threshold, double feather)
@@ -1081,8 +1103,6 @@ std::string_view kindName(NotDrawn::Kind kind)
         return "particles";
     case NotDrawn::Kind::Text:
         return "text";
-    case NotDrawn::Kind::ScriptedText:
-        return "scripted-text";
     case NotDrawn::Kind::Font:
         return "font";
     case NotDrawn::Kind::Sound:
@@ -1093,6 +1113,8 @@ std::string_view kindName(NotDrawn::Kind kind)
         return "effect";
     case NotDrawn::Kind::Script:
         return "script";
+    case NotDrawn::Kind::ScriptsStopped:
+        return "scripts-stopped";
     case NotDrawn::Kind::Puppet:
         return "puppet";
     case NotDrawn::Kind::Unknown:
@@ -1131,9 +1153,15 @@ bool callsMedia(std::string_view script)
     return std::ranges::any_of(kMediaHooks, [script](std::string_view hook) { return script.contains(hook); });
 }
 
+} // namespace
+
+bool TextObject::writtenFromMedia() const { return anyScript(words, callsMedia); }
+
+namespace {
+
 // The places of partlySupported()'s sentence, in its order: what is not drawn yet, then from LeftOut on
 // what stays otherwise than its author made it, each a clause of its own.
-enum class Part { Effects, Scripts, SoundReactive, Text, Particles, Sound, Puppet, Mesh, Layer, Unknown, LeftOut, Fonts };
+enum class Part { Effects, Scripts, SoundReactive, Text, Particles, Sound, Puppet, Mesh, Layer, Unknown, LeftOut, Stopped, Fonts };
 constexpr std::size_t kParts = std::size_t(Part::Fonts) + 1;
 // Fonts the sentence names at most.
 constexpr std::size_t kNamedFonts = 3;
@@ -1153,8 +1181,9 @@ Part partOf(NotDrawn::Kind kind)
         return Part::Scripts;
     case SoundReactive:
         return Part::SoundReactive;
+    case ScriptsStopped:
+        return Part::Stopped;
     case Text:
-    case ScriptedText:
         return Part::Text;
     case Font:
         return Part::Fonts;
@@ -1213,7 +1242,7 @@ std::string partlySupported(const std::vector<NotDrawn>& items)
             if (!has(Kind::Media)) return "scripted parts";
             return otherScript() ? "the music player and other scripted parts" : "the music player";
         case Part::SoundReactive: return "sound-reactive parts";
-        case Part::Text: return has(Kind::Text) ? "text" : "clocks, dates and other scripted text";
+        case Part::Text: return "text";
         case Part::Particles: return "particles";
         case Part::Sound: return "its own sound";
         case Part::Puppet: return "puppet animation";
@@ -1221,6 +1250,10 @@ std::string partlySupported(const std::vector<NotDrawn>& items)
         case Part::Layer: return "some pictures";
         case Part::Unknown: return "parts of a kind WallpaperX does not know";
         case Part::LeftOut: return "some animations are left out";
+        case Part::Stopped: {
+            const bool all = std::ranges::any_of(items, [](const NotDrawn& i) { return i.kind == Kind::ScriptsStopped && i.what.empty(); });
+            return all ? "its scripts stopped working" : "some of its scripts stopped working";
+        }
         case Part::Fonts: return fonts();
         }
         return {};
@@ -1236,7 +1269,7 @@ std::string partlySupported(const std::vector<NotDrawn>& items)
         text += words(Part(part));
     }
     // These stay this way for good, so they are not among what is "not drawn yet".
-    for (const Part part : {Part::LeftOut, Part::Fonts}) {
+    for (const Part part : {Part::LeftOut, Part::Stopped, Part::Fonts}) {
         if (!present[std::size_t(part)]) continue;
         text += text.empty() ? "partly supported: " : "; ";
         text += words(part);
@@ -1262,8 +1295,13 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
         }
         if (!why->empty()) out.push_back({NotDrawn::Kind::Animation, object, std::move(what) + ": " + *why});
     };
-    // A field's script, with what it listens to, then, unless `listed` elsewhere, its ignored animation.
-    const auto scripted = [&](const auto& field, std::optional<std::int64_t> object, std::string what, bool listed = false) {
+    // What a field's script listens to, then its ignored animation.
+    const auto scripted = [&](const auto& field, std::optional<std::int64_t> object, std::string what) {
+        listens(field, object, what);
+        leftOut(field, object, std::move(what));
+    };
+    // The same of a field SceneScripts does not know, so whose script is not run; `listed`: its animation is already.
+    const auto unrun = [&](const auto& field, std::optional<std::int64_t> object, std::string what, bool listed = false) {
         if (anyScript(field, nonEmpty)) out.push_back({NotDrawn::Kind::Script, object, what});
         listens(field, object, what);
         if (!listed) leftOut(field, object, std::move(what));
@@ -1272,12 +1310,10 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
     // many layers use it.
     std::set<const Material*> seen;
     scripted(scene.clearColor, std::nullopt, "clearcolor");
-    const auto sceneWide = [&](const Field<bool>& field, NotDrawn::Kind kind, std::string member) {
-        scripted(field, std::nullopt, member);
-        if (!plainlyOff(field)) out.push_back({kind, std::nullopt, std::move(member)});
-    };
-    sceneWide(scene.bloom, NotDrawn::Kind::Bloom, "bloom");
-    sceneWide(scene.hdr, NotDrawn::Kind::Hdr, "hdr");
+    scripted(scene.bloom, std::nullopt, "bloom");
+    if (!plainlyOff(scene.bloom)) out.push_back({NotDrawn::Kind::Bloom, std::nullopt, "bloom"});
+    unrun(scene.hdr, std::nullopt, "hdr");
+    if (!plainlyOff(scene.hdr)) out.push_back({NotDrawn::Kind::Hdr, std::nullopt, "hdr"});
     if (scene.reactsToSound) out.push_back({NotDrawn::Kind::SoundReactive, std::nullopt, "supportsaudioprocessing"});
     for (const SceneObject& object : scene.objects) {
         const std::int64_t id = object.id;
@@ -1286,18 +1322,14 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
         scripted(object.angles, id, "angles");
         scripted(object.visible, id, "visible");
         const auto* text = std::get_if<TextObject>(&object.content);
-        // A text layer's fields are listed whenever they read, though its words' script leaves it undrawn.
-        const ImageObject* look = text != nullptr && text->error.empty() ? &text->look : lookOf(object);
+        const ImageObject* look = lookOf(object);
         if (look != nullptr) {
-            if (look->size) scripted(*look->size, id, "size");
+            if (look->size) unrun(*look->size, id, "size");
             scripted(look->alpha, id, "alpha");
             scripted(look->color, id, "color");
             scripted(look->brightness, id, "brightness");
             if (text != nullptr) {
-                // Its words' script is what hides it, so it is listed as this and not as a Script too.
-                if (text->writtenByScript()) out.push_back({NotDrawn::Kind::ScriptedText, id, text->font.value});
-                listens(text->words, id, "text");
-                leftOut(text->words, id, "text");
+                scripted(text->words, id, "text");
                 scripted(text->font, id, "font");
                 scripted(text->horizontal, id, "horizontalalign");
                 scripted(text->vertical, id, "verticalalign");
@@ -1336,7 +1368,7 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
                 const Material& material = scene.materials.at(model.material);
                 const bool listed = !seen.insert(&material).second;
                 for (const MaterialPass& pass : material.passes) {
-                    for (const auto& [name, constant] : pass.constants) scripted(constant, id, "constant " + name, listed);
+                    for (const auto& [name, constant] : pass.constants) unrun(constant, id, "constant " + name, listed);
                     mediaOf(pass.userTextures);
                     audioOf(pass.combos, look->instance ? &look->instance->combos : nullptr);
                 }
@@ -1363,7 +1395,7 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
                     const bool listedDrawn = !seen.insert(&drawn).second;
                     for (const MaterialPass& materialPass : drawn.passes) {
                         for (const auto& [name, constant] : materialPass.constants) {
-                            scripted(constant, id, "effect constant " + name, listedDrawn);
+                            unrun(constant, id, "effect constant " + name, listedDrawn);
                         }
                         mediaOf(materialPass.userTextures);
                         audioOf(materialPass.combos, values ? &values->combos : nullptr);

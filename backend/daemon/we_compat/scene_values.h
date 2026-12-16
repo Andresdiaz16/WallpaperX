@@ -2,8 +2,8 @@
 
 #pragma once
 
-// The values a scene's fields take at a moment of its run: every setting at the value last given, its
-// keyframe animations that far along, and no script run.
+// The values a scene's fields take at a moment of its run: what a script last gave one, else every setting at the
+// value last given and its keyframe animations that far along. No script is run here (we_scripts/scene_scripts.h).
 
 #include "scene.h"
 #include "we_project.h"
@@ -16,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace wallpaperx::we {
@@ -29,6 +30,27 @@ struct Numbers {
     std::span<const double> span() const& { return {values.data(), count}; }
     std::span<const double> span() const&& = delete;
 };
+// No more than four are kept.
+Numbers numbersOf(std::span<const double> from);
+
+// What a script gives a field, in scene.json's units: angles in radians. A number is one Numbers.
+using ScriptValue = std::variant<bool, Numbers, std::string>;
+
+// Where a field's value is held while it is a script's.
+struct ScriptGiven {
+    // Nothing: the field is the settings' and its own animation's.
+    std::optional<ScriptValue> value;
+    // Moves whenever what the field shows may have changed by the scripts; never twice to one number, for any field.
+    std::uint64_t moved = 0;
+};
+
+// Some 30 years. An author may write any number, and the clocks count in nanoseconds: what is not due by then never is.
+inline constexpr double kSceneEnd = 1e9;
+// When something of a scene is due, in its seconds; nothing for never.
+inline std::optional<double> sceneMoment(double seconds)
+{
+    return seconds >= 0 && seconds < kSceneEnd ? std::optional(seconds) : std::nullopt;
+}
 
 // A wallpaper's settings as fields read them. A text or combo value's numbers are parsed when it is
 // set, and a field finds its settings once (Resolved), so reading a bound field neither allocates nor
@@ -53,6 +75,8 @@ public:
     // valid, whatever set() does later.
     std::size_t index(std::string_view name);
     const Held& at(std::size_t index) const { return m_held[index]; }
+    // By that index. Not past a later set() or index().
+    std::span<const Held> all() const { return m_held; }
 
 private:
     std::vector<Held> m_held;
@@ -78,24 +102,29 @@ struct Moment {
 std::vector<std::size_t> settingIndices(const Source& source, const std::vector<FieldLayer>& within, SettingValues& settings);
 
 // A field with the settings it is bound to found once. Read it only with the SettingValues it was
-// made with, or a copy of them.
+// made with, or a copy of them. `given` is where a script's value for it is held, of the field's own kind and with
+// as many numbers as it is written with; it must outlive the field. Null: no script can give it one.
 template <class T> class Resolved {
 public:
     Resolved() = default;
-    Resolved(Field<T> field, SettingValues& values)
-        : m_field(std::move(field)), m_settings(settingIndices(m_field.source, m_field.within, values))
+    Resolved(Field<T> field, SettingValues& values, const ScriptGiven* given = nullptr)
+        : m_field(std::move(field)), m_settings(settingIndices(m_field.source, m_field.within, values)), m_given(given)
     {
     }
 
     const Field<T>& field() const { return m_field; }
     std::span<const std::size_t> settings() const { return m_settings; }
+    // What a script gave it; null for nothing.
+    const ScriptValue* given() const { return m_given != nullptr && m_given->value ? &*m_given->value : nullptr; }
+    std::uint64_t moved() const { return m_given != nullptr ? m_given->moved : 0; }
 
 private:
     Field<T> m_field;
     std::vector<std::size_t> m_settings;
+    const ScriptGiven* m_given = nullptr;
 };
 
-// Outermost first: a binding to a setting there is, whose value suits the field, gives that value; one
+// What a script gave stands before everything. Otherwise, outermost first: a binding to a setting there is, whose value suits the field, gives that value; one
 // to a setting there is not, or whose value does not suit the field, passes to the field written
 // inside it. A keyframe animation gives its curves' values, bound or not (a value both bound and
 // animated follows its animation; the setting is ignored), added to the written value when relative,
@@ -127,7 +156,7 @@ Vec2 valueAt(const Resolved<Vec2>& field, const Moment& at);
 Vec3 valueAt(const Resolved<Vec3>& field, const Moment& at);
 Numbers valueAt(const Resolved<Constant>& field, const Moment& at);
 // A text setting's words as given, empty ones too; the reader takes no animation on words. Valid until
-// the settings or the field change.
+// the settings, the field or what a script gave it change.
 std::string_view valueAt(const Resolved<std::string>& field, const Moment& at);
 
 // How a field goes on changing after `at`, by the keyframe animation it follows.
@@ -139,7 +168,8 @@ struct Change {
     // The animation's own.
     double fps = 0;
 };
-// Nothing when the value never changes again while the settings stand: no animation rules it, the
+// Nothing when the value never changes again while the settings and the scripts' values stand: a script gave it, no
+// animation rules it, the
 // animation starts paused, has run out, is a loop that never leaves frame 0, or has no channel whose
 // keyframes differ.
 std::optional<Change> nextChange(const Resolved<double>& field, const Moment& at);
@@ -147,6 +177,8 @@ std::optional<Change> nextChange(const Resolved<bool>& field, const Moment& at);
 std::optional<Change> nextChange(const Resolved<Vec2>& field, const Moment& at);
 std::optional<Change> nextChange(const Resolved<Vec3>& field, const Moment& at);
 std::optional<Change> nextChange(const Resolved<Constant>& field, const Moment& at);
+// Words have no animation.
+inline std::optional<Change> nextChange(const Resolved<std::string>&, const Moment&) { return std::nullopt; }
 
 // Whether no setting and no passing of time changes the field: it is written plainly.
 template <class T> bool fixed(const Field<T>& field)

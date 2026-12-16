@@ -660,8 +660,7 @@ void sceneNotes() {
     const QString settings = rig.applier->settingsNotAppliedNotice();
     const QString failed = rig.applier->failedNotice();
     expect(partly == u"Partly supported: 2 \"glow\" effects." &&
-               settings == u"This screen shows the scene with the settings of the other screens showing it, not with its own. "
-                           u"The WallpaperX service says: 1 setting kept" &&
+               settings == u"This screen shows the scene as the other screens showing it do. The WallpaperX service says: 1 setting kept" &&
                failed == u"WallpaperX could not show Dusk on this screen. The WallpaperX service says: it said \"no\" and \\x41 \\x41",
            QStringLiteral("P4.241: on DP-1 the notes read [%1] [%2] [%3]").arg(partly, settings, failed));
 

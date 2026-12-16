@@ -48,6 +48,10 @@ constexpr const char* kServiceInterface = "org.freedesktop.systemd1.Service";
 constexpr const char* kDaemonExecutable = "bin/wallpaperx-daemon";
 // Started by the daemon from beside itself for every scene's shaders; without it every scene fails.
 constexpr const char* kShaderCompilerExecutable = "bin/wallpaperx-shader-compiler";
+// Started likewise for a scene with scripts, which stand still without it.
+constexpr const char* kSceneScriptsExecutable = "bin/wallpaperx-scene-scripts";
+// All a bundle and a copy of it must hold. A build older than one of them never had it: isCompleteCopy().
+constexpr const char* kExecutables[] = {kDaemonExecutable, kShaderCompilerExecutable, kSceneScriptsExecutable};
 constexpr const char* kUnitTemplate = ":/wallpaperx/setup/wallpaperx-daemon.service.in";
 // The daemon takes its bus name once its GPU and settings are up, a few seconds on a slow first start.
 constexpr int kDaemonStartMs = 30000;
@@ -123,11 +127,12 @@ std::optional<QString> buildIdIn(const fs::path& dir) {
 bool isCompleteCopy(const fs::path& copy) { return buildIdIn(copy) && isExecutableFile(copy / kDaemonExecutable); }
 
 // A runtime copy of the bundle's daemon as it is now: a folder name alone says nothing of a damaged copy.
-// The compiler is asked of this copy only: a build older than scenes, which a failed run may go back
-// to, never had one.
+// The daemon's helpers are asked of this copy only: a build older than scenes, which a failed run may go back
+// to, never had them.
 bool isIntactCopy(const fs::path& copy, const fs::path& bundleDaemon) {
     const std::optional<QString> bundled = buildIdIn(bundleDaemon);
-    return bundled && buildIdIn(copy) == bundled && isCompleteCopy(copy) && isExecutableFile(copy / kShaderCompilerExecutable);
+    return bundled && buildIdIn(copy) == bundled &&
+           std::ranges::all_of(kExecutables, [&copy](const char* executable) { return isExecutableFile(copy / executable); });
 }
 
 QString incomplete(const fs::path& missing) {
@@ -143,7 +148,7 @@ QString noBuildId(const fs::path& dir) {
 // Both halves, checked before anything is changed: a half that is missing would otherwise be found
 // only after the daemon had been switched and restarted.
 std::expected<void, QString> checkBundle(const Layout& layout) {
-    for (const char* executable : {kDaemonExecutable, kShaderCompilerExecutable}) {
+    for (const char* executable : kExecutables) {
         if (!isExecutableFile(layout.bundleDaemon / executable)) return std::unexpected(incomplete(layout.bundleDaemon / executable));
     }
     // Without them the next start could not tell what is installed, and would install it again.

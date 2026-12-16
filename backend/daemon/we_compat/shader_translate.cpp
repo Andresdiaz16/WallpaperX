@@ -2,15 +2,13 @@
 
 #include "shader_translate.h"
 
-#include "json_document.h"
+#include "shader_annotations.h"
 #include "shader_conversions.h"
 #include "shader_text.h"
-#include "we_numbers.h"
 
 #include <shaderc/shaderc.h>
 
 #include <algorithm>
-#include <cmath>
 #include <cstring>
 #include <format>
 #include <functional>
@@ -28,27 +26,6 @@ using Json = nlohmann::ordered_json;
 // Symbols one program may be compiled with, declared combos and the player's own together.
 constexpr std::size_t kMaxDefines = 1024;
 constexpr std::size_t kMaxShownError = 2048;
-
-bool isIdentifier(std::string_view s)
-{
-    return !s.empty() && identifierStart(s[0]) && std::all_of(s.begin(), s.end(), identifierPart);
-}
-
-std::string_view trimLeft(std::string_view s)
-{
-    while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
-    return s;
-}
-
-template <class Each> void forEachLine(std::string_view text, Each&& each)
-{
-    while (!text.empty()) {
-        const std::size_t end = text.find('\n');
-        each(text.substr(0, end));
-        if (end == std::string_view::npos) break;
-        text.remove_prefix(end + 1);
-    }
-}
 
 // A name the preprocessor accepts as a macro: GL_ and double underscores are reserved.
 bool definable(std::string_view name)
@@ -86,97 +63,6 @@ std::optional<std::uint32_t> textureSlot(std::string_view name)
     for (char c : digits) slot = slot * 10 + std::uint32_t(c - '0');
     if (slot >= shader_layout::kTextureSlots) return std::nullopt;
     return slot;
-}
-
-// `json` with the zeros before a number's first other digit left out, as in "[0,01]", which JSON does
-// not allow. Numbers in strings, fractions and exponents stay as they are.
-std::string withoutLeadingZeros(std::string_view json)
-{
-    const auto digit = [&](std::size_t i) { return i < json.size() && json[i] >= '0' && json[i] <= '9'; };
-    std::string out;
-    out.reserve(json.size());
-    bool inString = false;
-    for (std::size_t i = 0; i < json.size(); ++i) {
-        const char c = json[i];
-        if (inString) {
-            out += c;
-            if (c == '\\' && i + 1 < json.size()) out += json[++i];
-            inString = c != '"';
-        } else if (digit(i)) {
-            while (json[i] == '0' && digit(i + 1)) ++i;
-            // The rest of the number at once, so that no digit after its first is taken for the start of one.
-            for (; i < json.size() && (identifierPart(json[i]) || json[i] == '.' || json[i] == '+' || json[i] == '-'); ++i) out += json[i];
-            --i;
-        } else {
-            out += c;
-            inString = c == '"';
-        }
-    }
-    return out;
-}
-
-std::optional<Json> annotation(std::string_view text)
-{
-    auto parsed = parseJsonDocument(text, "a shader annotation");
-    if (!parsed) parsed = parseJsonDocument(withoutLeadingZeros(text), "a shader annotation");
-    if (!parsed || !parsed->is_object()) return std::nullopt;
-    return std::move(*parsed);
-}
-
-struct Annotations {
-    // Declared combos in the order met, each name once: the first declaration's default stands.
-    std::vector<std::pair<std::string, std::int64_t>> combos;
-    // Uniform annotations by uniform name, the first met.
-    std::map<std::string, Json> uniforms;
-};
-
-std::int64_t integerOf(const Json& value)
-{
-    if (value.is_number_integer()) return value.get<std::int64_t>();
-    if (value.is_boolean()) return value.get<bool>() ? 1 : 0;
-    return 0;
-}
-
-// `// [COMBO] {...}` lines, and `uniform ... name; // {...}` lines.
-void scanAnnotations(std::string_view text, Annotations& out)
-{
-    forEachLine(text, [&](std::string_view line) {
-        line = trimLeft(line);
-        if (line.starts_with("//")) {
-            const std::string_view rest = trimLeft(line.substr(2));
-            for (std::string_view tag : {"[COMBO]", "[COMBO_OFF]"}) {
-                if (!rest.starts_with(tag)) continue;
-                const auto json = annotation(rest.substr(tag.size()));
-                if (!json || !json->contains("combo") || !(*json)["combo"].is_string()) return;
-                const std::string name = comboSymbol((*json)["combo"].get<std::string>());
-                const bool known = std::any_of(out.combos.begin(), out.combos.end(),
-                                               [&](const auto& combo) { return combo.first == name; });
-                if (!known) out.combos.emplace_back(name, json->contains("default") ? integerOf((*json)["default"]) : 0);
-            }
-            return;
-        }
-        // The comment belongs to the statement it follows, the last one before it on the line.
-        const std::size_t comment = line.find("//");
-        if (comment == std::string_view::npos) return;
-        std::string_view declaration = line.substr(0, comment);
-        const std::size_t semicolon = declaration.rfind(';');
-        if (semicolon == std::string_view::npos) return;
-        declaration = declaration.substr(0, semicolon);
-        if (const std::size_t previous = declaration.rfind(';'); previous != std::string_view::npos) {
-            declaration.remove_prefix(previous + 1);
-        }
-        declaration = trimLeft(declaration);
-        if (!declaration.starts_with("uniform") || declaration.size() == 7 || identifierPart(declaration[7])) return;
-        if (const std::size_t bracket = declaration.find('['); bracket != std::string_view::npos) {
-            declaration = declaration.substr(0, bracket);
-        }
-        while (!declaration.empty() && !identifierPart(declaration.back())) declaration.remove_suffix(1);
-        std::size_t start = declaration.size();
-        while (start > 0 && identifierPart(declaration[start - 1])) --start;
-        const std::string name(declaration.substr(start));
-        if (!isIdentifier(name) || out.uniforms.contains(name)) return;
-        if (auto json = annotation(line.substr(comment + 2))) out.uniforms.emplace(name, std::move(*json));
-    });
 }
 
 bool isDirective(std::string_view rest, std::string_view word)
@@ -656,7 +542,8 @@ std::map<std::string, std::int64_t> defines(const ProgramInput& input, const Ann
         if (definable(name)) out[name] = value;
     }
     const ProgramRequest& request = input.request;
-    for (const auto& [name, json] : annotations.uniforms) {
+    for (const auto& [name, uniform] : annotations.uniforms) {
+        const Json& json = uniform.json;
         const auto slot = textureSlot(name);
         if (!slot || !json.contains("combo") || !json["combo"].is_string()) continue;
         if (!request.boundTextures[*slot]) continue;
@@ -689,24 +576,14 @@ std::map<std::string, std::int64_t> defines(const ProgramInput& input, const Ann
 
 std::vector<double> defaultOf(std::string_view name, const Json& json)
 {
-    if (!json.contains("default")) return {};
-    const Json& value = json["default"];
-    if (value.is_number() && std::isfinite(value.get<double>())) return {value.get<double>()};
-    if (value.is_boolean()) return {value.get<bool>() ? 1.0 : 0.0};
-    if (!value.is_string() && !value.is_number()) return {};
+    auto numbers = annotatedDefault(json);
     // Rather than a parameter silently zero.
-    auto numbers = value.is_string() ? numberList(value.get_ref<const std::string&>(), 16) : std::nullopt;
     if (!numbers) {
-        std::string shown = value.dump(-1, ' ', false, Json::error_handler_t::replace);
+        std::string shown = json["default"].dump(-1, ' ', false, Json::error_handler_t::replace);
         if (shown.size() > 64) shown = shown.substr(0, 64) + "...";
         throw Refusal{std::format("gives {} the default {}, which is not a list of up to 16 numbers", name, shown)};
     }
     return std::move(*numbers);
-}
-
-std::string stringOf(const Json& json, const char* key)
-{
-    return json.contains(key) && json[key].is_string() ? json[key].get<std::string>() : std::string();
 }
 
 std::uint32_t locationsOf(const GlslType& type, std::uint32_t arraySize)
@@ -754,10 +631,7 @@ std::expected<Program, std::string> translateProgram(const ProgramInput& input)
 {
     const std::string shader = input.request.shader;
     try {
-        Annotations annotations;
-        scanAnnotations(input.vertex.bytes, annotations);
-        scanAnnotations(input.fragment.bytes, annotations);
-        for (const auto& include : input.includes) scanAnnotations(include.bytes, annotations);
+        const Annotations annotations = annotationsOf(input);
 
         Program program;
         program.defines = defines(input, annotations);
@@ -828,7 +702,7 @@ std::expected<Program, std::string> translateProgram(const ProgramInput& input)
                     if (d.arraySize != 0) throw Refusal{std::format("declares the sampler {} as an array", d.name)};
                     Sampler sampler{*slot, d.type.sampler, {}};
                     if (const auto a = annotations.uniforms.find(d.name); a != annotations.uniforms.end()) {
-                        sampler.defaultTexture = stringOf(a->second, "default");
+                        sampler.defaultTexture = stringOf(a->second.json, "default");
                     }
                     const auto [at, added] = samplers.emplace(*slot, sampler);
                     if (!added && at->second.kind != sampler.kind) {
@@ -855,8 +729,8 @@ std::expected<Program, std::string> translateProgram(const ProgramInput& input)
                 }
                 uniformEnd = std::uint32_t(end);
                 if (const auto a = annotations.uniforms.find(d.name); a != annotations.uniforms.end()) {
-                    p.material = stringOf(a->second, "material");
-                    p.defaultValue = defaultOf(d.name, a->second);
+                    p.material = stringOf(a->second.json, "material");
+                    p.defaultValue = defaultOf(d.name, a->second.json);
                 }
                 valueIndex.emplace(d.name, program.parameters.size());
                 program.parameters.push_back(std::move(p));

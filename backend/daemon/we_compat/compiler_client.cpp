@@ -3,14 +3,13 @@
 #include "compiler_client.h"
 
 #include "compiler_server.h"
+#include "helper_process.h"
 #include "system_error.h"
 #include "unique_fd.h"
 #include "wallpaper_manifest.h"
 
-#include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
-#include <spawn.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
@@ -65,16 +64,6 @@ private:
     std::stop_callback<Write> m_onStop;
 };
 
-// Both ends close on exec; false with errno set.
-bool socketPair(int type, UniqueFd& ours, UniqueFd& theirs)
-{
-    int pair[2];
-    if (::socketpair(AF_UNIX, type | SOCK_CLOEXEC, 0, pair) != 0) return false;
-    ours = UniqueFd(pair[0]);
-    theirs = UniqueFd(pair[1]);
-    return true;
-}
-
 // What a server was given up for, as seen on its sockets.
 enum class GaveUp {
     Silent,     // no answer within kCompilerServerLimit
@@ -112,9 +101,7 @@ std::string endedHow(int status)
     if (WIFSIGNALED(status)) {
         // Never this process's own SIGKILL: whoever sends one knows why, and says so instead.
         if (WTERMSIG(status) == SIGKILL) return "was killed (signal 9) from outside, or by the system for its processor time or for want of memory";
-        const char* name = sigabbrev_np(WTERMSIG(status));
-        return std::format("stopped on signal {} ({}): it crashed, passed its memory limit or was stopped from outside", WTERMSIG(status),
-                           name ? name : "?");
+        return stoppedOnSignal(WTERMSIG(status)) + ": it crashed, passed its memory limit or was stopped from outside";
     }
     const char* why = "";
     switch (CompilerExit(WEXITSTATUS(status))) {
@@ -239,10 +226,7 @@ struct CompilerClient::Server {
     // Its children die with it.
     ~Server()
     {
-        if (pid <= 0) return;
-        ::kill(pid, SIGKILL);
-        while (::waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {
-        }
+        if (pid > 0) endHelper(pid);
     }
     // Ends it, if it still runs, and gives why it ended in words that follow "it ". Any thread holding it
     // may ask: it stays this process's child, so its pid names no other, until the destructor reaps it.
@@ -402,44 +386,9 @@ std::expected<void, std::string> CompilerClient::launch(Server& server, const st
     };
     UniqueFd theirs;
     if (!socketPair(SOCK_SEQPACKET, server.control, theirs)) return broken("no socket pair", errno);
-    // dup2 onto itself would keep close-on-exec, and the server would start with no control socket.
-    if (theirs.get() <= STDERR_FILENO) {
-        theirs = UniqueFd(::fcntl(theirs.get(), F_DUPFD_CLOEXEC, STDERR_FILENO + 1));
-        if (!theirs) return broken("no descriptor", errno);
-    }
-
-    posix_spawn_file_actions_t actions;
-    posix_spawnattr_t attributes;
-    if (posix_spawn_file_actions_init(&actions) != 0) return broken("no spawn actions", ENOMEM);
-    if (posix_spawnattr_init(&attributes) != 0) {
-        posix_spawn_file_actions_destroy(&actions);
-        return broken("no spawn attributes", ENOMEM);
-    }
-    sigset_t none;
-    sigset_t all;
-    sigemptyset(&none);
-    sigfillset(&all);
-    int setup = posix_spawn_file_actions_adddup2(&actions, theirs.get(), STDIN_FILENO);
-    setup = setup ? setup : posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
-    setup = setup ? setup : posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
-    setup = setup ? setup : posix_spawn_file_actions_addclosefrom_np(&actions, STDERR_FILENO + 1);
-    setup = setup ? setup : posix_spawn_file_actions_addchdir_np(&actions, "/");
-    // The daemon blocks its stop signals for a sigwait thread; the server must not inherit that.
-    setup = setup ? setup : posix_spawnattr_setsigmask(&attributes, &none);
-    setup = setup ? setup : posix_spawnattr_setsigdefault(&attributes, &all);
-    setup = setup ? setup : posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
-    if (setup == 0) {
-        char name[] = "wallpaperx-shader-compiler";
-        char* argv[] = {name, nullptr};
-        char* envp[] = {nullptr};
-        pid_t pid = -1;
-        setup = posix_spawn(&pid, m_compiler.c_str(), &actions, &attributes, argv, envp);
-        if (setup == 0) server.pid = pid;
-    }
-    posix_spawn_file_actions_destroy(&actions);
-    posix_spawnattr_destroy(&attributes);
-    if (setup != 0) return broken("no process", setup);
-    theirs.reset();
+    const auto started = startHelper(m_compiler, "wallpaperx-shader-compiler", std::move(theirs));
+    if (!started) return broken(started.error().what, started.error().error);
+    server.pid = *started;
 
     const Clock::time_point deadline = Clock::now() + kCompilerServerLimit;
     const StopEvent given(stop);

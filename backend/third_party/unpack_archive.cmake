@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# wallpaperx_unpack_archive(TITLE <name> VERSION <version> URL <url> SHA256 <fingerprint> OPTION <cache variable>
+#                           DIR <folder> TOP <folder inside the archive> FILES <file>...)
+#
+# Unpacks FILES, each relative to TOP, of somebody else's source archive into DIR, once. The archive is the one the
+# cache variable OPTION names, else downloaded, and is refused unless its SHA-256 is the one given. It is kept in DIR,
+# and WALLPAPERX_UNPACKED_ARCHIVE names it there, in the caller's scope.
+
+function(wallpaperx_unpack_archive)
+    cmake_parse_arguments(PARSE_ARGV 0 arg "" "TITLE;VERSION;URL;SHA256;OPTION;DIR;TOP" "FILES")
+    list(TRANSFORM arg_FILES PREPEND "${arg_TOP}/")
+    set(stamp "${arg_DIR}/unpacked-${arg_SHA256}")
+    set(kept "${arg_DIR}/${arg_TOP}.tar.gz")
+    set(WALLPAPERX_UNPACKED_ARCHIVE "${kept}" PARENT_SCOPE)
+    # The stamp says only that the archive was unpacked, not that every file asked for now was then.
+    set(here TRUE)
+    foreach(file IN LISTS arg_FILES ITEMS "${arg_TOP}.tar.gz")
+        if(NOT EXISTS "${arg_DIR}/${file}")
+            set(here FALSE)
+        endif()
+    endforeach()
+    if(here AND EXISTS "${stamp}")
+        return()
+    endif()
+    if(${arg_OPTION})
+        set(archive "${${arg_OPTION}}")
+        if(NOT EXISTS "${archive}")
+            message(FATAL_ERROR "${arg_OPTION} names ${archive}, which does not exist")
+        endif()
+    else()
+        set(archive "${kept}")
+        set(found "")
+        if(EXISTS "${kept}")
+            file(SHA256 "${kept}" found)
+        endif()
+        if(NOT found STREQUAL arg_SHA256)
+            message(STATUS "Downloading ${arg_TITLE} ${arg_VERSION} from ${arg_URL}")
+            file(DOWNLOAD "${arg_URL}" "${archive}" STATUS status TLS_VERIFY ON)
+            list(GET status 0 code)
+            if(NOT code EQUAL 0)
+                file(REMOVE "${archive}")
+                message(FATAL_ERROR "${arg_TITLE} ${arg_VERSION} could not be downloaded (${status}); "
+                                    "give a saved copy of ${arg_URL} as ${arg_OPTION}")
+            endif()
+        endif()
+    endif()
+    file(SHA256 "${archive}" found)
+    if(NOT found STREQUAL arg_SHA256)
+        message(FATAL_ERROR "${archive} is not ${arg_TITLE} at ${arg_VERSION}: its SHA-256 is ${found}, not ${arg_SHA256}")
+    endif()
+    # Only now that it is known for what it is: the same file, when it is the kept one that was given.
+    file(MAKE_DIRECTORY "${arg_DIR}")
+    file(COPY_FILE "${archive}" "${kept}" ONLY_IF_DIFFERENT)
+    file(REMOVE_RECURSE "${arg_DIR}/${arg_TOP}")
+    file(ARCHIVE_EXTRACT INPUT "${archive}" DESTINATION "${arg_DIR}" PATTERNS ${arg_FILES})
+    foreach(file IN LISTS arg_FILES)
+        if(NOT EXISTS "${arg_DIR}/${file}")
+            message(FATAL_ERROR "${arg_TITLE}'s archive holds no ${file}")
+        endif()
+    endforeach()
+    file(TOUCH "${stamp}")
+endfunction()
