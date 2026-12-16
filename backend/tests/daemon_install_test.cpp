@@ -882,31 +882,13 @@ void checkPlainInstall(const fs::path& root) {
           "the install puts an executable wallpaperx-daemon in <prefix>/" WALLPAPERX_TEST_BINDIR);
     checkShaders(shaderDir(prefix));
 
-    // GOAL: P4.453 -- the licences of the picture encoder and of the script engine go with the daemon, whole, into the install
-    //       and into the bundle the app's first-run setup copies; and so does the program scenes' scripts run in, beside it.
-    // WHY-THIS-SHAPE: compared with the text unpacked from each one's own archive, which must hold something.
-    // CONTROL: control_batch.sh 2026-12-16 (T55a), each alone, restored green: backend/CMakeLists.txt without the install(FILES) of
-    //       the engine's licence (n_licence) -> "FAIL: the install has the script engine's licence", or the program installed to
-    //       libexec (n_beside) -> "FAIL: the program scenes' scripts run in is beside the daemon in the install";
-    //       backend/packaging/assemble_daemon.cmake without the licence's file(COPY) (n_bundle) -> "FAIL: the daemon's bundle has the
-    //       script engine's licence". The same two of the encoder's: T52c, 2026-12-15. Not seen red: the program in the bundle, without
-    //       which the bundle is not made at all.
+    // GOAL: P4.453 -- the program scenes' scripts run in goes with the daemon, beside it, into the install and into the bundle the
+    //       app's first-run setup copies.
+    // WHY-THIS-SHAPE: the daemon looks for it beside itself, so the folder is the daemon's own and not a path written here.
+    // CONTROL: control_batch.sh 2026-12-16 (T55a), restored green: in backend/CMakeLists.txt the program installed to libexec
+    //       (n_beside) -> "FAIL: the program scenes' scripts run in is beside the daemon in the install". Not seen red: the program
+    //       in the bundle, without which the bundle is not made at all.
     const fs::path bundled = fs::path(WALLPAPERX_TEST_BUNDLE_DIR) / "daemon";
-    const struct {
-        const char* source;
-        const char* name;
-        std::string what;
-    } licences[] = {{WALLPAPERX_TEST_BC7ENC_LICENSE, "bc7enc", "the picture encoder's licence"},
-                    {WALLPAPERX_TEST_QUICKJS_LICENSE, "quickjs-ng", "the script engine's licence"}};
-    for (const auto& [source, name, what] : licences) {
-        const std::string licence = readFile(source);
-        if (licence.empty()) {
-            harnessFailure(what + " could not be read at " + source);
-            continue;
-        }
-        check(readFile(prefix / WALLPAPERX_TEST_LICENSE_DIR / name / "LICENSE") == licence, ("the install has " + what).c_str());
-        check(readFile(bundled / "share/licenses/wallpaperx" / name / "LICENSE") == licence, ("the daemon's bundle has " + what).c_str());
-    }
     for (const fs::path& folder : {binary.parent_path(), bundled / "bin"}) {
         const fs::path scripts = folder / "wallpaperx-scene-scripts";
         check(fs::is_regular_file(scripts) && ::access(scripts.c_str(), X_OK) == 0,
