@@ -23,7 +23,7 @@ struct BuildAbandoned {
     enum class Why {
         Replaced,  // the screen has been given another wallpaper
         Stopping,  // the daemon stops, or its device is lost
-        OtherApp,  // another application has every wallpaper stopped; the request stays owed
+        Stopped,   // every wallpaper is stopped; the request stays owed
     };
     Why why;
 };
@@ -74,7 +74,7 @@ private:
         std::jthread m_thread;
     };
 
-    enum class Turn { Wanted, Replaced, Stopping, OtherApp };
+    enum class Turn { Wanted, Replaced, Stopping, Stopped };
     // noexcept: await() holds what the helper is using across it.
     Turn takeTurn() noexcept;
     [[noreturn]] static void abandon(Turn turn);

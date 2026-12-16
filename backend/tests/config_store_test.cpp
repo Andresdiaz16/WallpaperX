@@ -808,7 +808,7 @@ void runLocationChecks() {
     const SaveResult saved = disabled.save(PersistedConfig{{PersistedWallpaper{0, "static", "/tmp/x.png"}}});
     check(saved.error.empty(), "saving through a disabled store is not an error");
     const LoadResult loaded = disabled.load();
-    check(loaded.entries.empty() && loaded.error.empty() && !loaded.fileExisted,
+    check(loaded.config.monitors.empty() && loaded.error.empty() && !loaded.fileExisted,
           "loading through a disabled store reports nothing, not an error");
 
     std::vector<std::string> left;
@@ -976,13 +976,13 @@ void runLoadCorpusChecks() {
             continue;
         }
         const LoadResult result = store.load();
-        const bool shaped = static_cast<int>(result.entries.size()) == c.expectedEntries &&
+        const bool shaped = static_cast<int>(result.config.monitors.size()) == c.expectedEntries &&
                             result.malformedEntries == c.expectedMalformed &&
                             result.error.empty() == !c.expectError && result.fileExisted;
         check(shaped, c.what);
         if (!shaped) {
             std::fprintf(stderr, "  %s: %zu entries (expected %d), %d malformed (expected %d), error '%s'\n", c.what,
-                         result.entries.size(), c.expectedEntries, result.malformedEntries, c.expectedMalformed,
+                         result.config.monitors.size(), c.expectedEntries, result.malformedEntries, c.expectedMalformed,
                          result.error.c_str());
         }
         ++exercised;
@@ -994,7 +994,7 @@ void runLoadCorpusChecks() {
     std::error_code ec;
     std::filesystem::remove(file, ec);
     const LoadResult missing = store.load();
-    check(missing.entries.empty() && missing.error.empty() && !missing.fileExisted,
+    check(missing.config.monitors.empty() && missing.error.empty() && !missing.fileExisted,
           "no config file at all is the first-run case, not an error");
 }
 
@@ -1050,7 +1050,7 @@ void runRoundTripChecks() {
     const SaveResult saved = store.save(PersistedConfig{entries});
     check(saved.error.empty() && saved.skippedNonUtf8 == 0, "the adversarial paths are all saved (they are UTF-8)");
     const LoadResult loaded = store.load();
-    check(loaded.entries.size() == cases.size(), "every saved entry comes back");
+    check(loaded.config.monitors.size() == cases.size(), "every saved entry comes back");
 
     // Matched by monitor id, not by position: the store promises which monitor a path
     // belongs to, not what order the array comes back in. Indexing would report a store that
@@ -1058,7 +1058,7 @@ void runRoundTripChecks() {
     // byte sequence that in fact survived -- and a short result would silently run fewer
     // comparisons instead of failing.
     std::map<int, std::string> byId;
-    for (const PersistedWallpaper& entry : loaded.entries) byId[entry.monitorId] = entry.path;
+    for (const PersistedWallpaper& entry : loaded.config.monitors) byId[entry.monitorId] = entry.path;
     for (size_t i = 0; i < cases.size(); ++i) {
         const auto it = byId.find(static_cast<int>(i));
         const bool identical = it != byId.end() && it->second == cases[i].second;
@@ -1174,11 +1174,11 @@ void runNonUtf8Checks() {
     // loses the name one restart later instead of now.
     const LoadResult namedBack = namedStore.load();
     const bool readsBack = namedBack.error.empty() && namedBack.malformedEntries == 0 &&
-                           namedBack.entries.size() == 1 && namedBack.entries.front().output == "DP-KEEP";
+                           namedBack.config.monitors.size() == 1 && namedBack.config.monitors.front().output == "DP-KEEP";
     check(readsBack, "the row that kept only its screen name is read back cleanly at the next start");
     if (!readsBack) {
         std::fprintf(stderr, "  load error '%s', %d malformed, %zu entries\n", namedBack.error.c_str(),
-                     namedBack.malformedEntries, namedBack.entries.size());
+                     namedBack.malformedEntries, namedBack.config.monitors.size());
     }
 
     // GOAL: the daemon's notice says what was lost and what survived -- N WALLPAPERS dropped,
@@ -1299,8 +1299,8 @@ void runMalformedEntryChecks() {
     //       and the SURVIVING ids are asserted, not just the count. A count-only assertion
     //       passes for a loader that dropped entry 2 and kept a duplicate of entry 1, and
     //       the id is what decides which monitor a wallpaper lands on.
-    // CONTROL: the `continue` in load()'s element loop replaced by `result.entries.clear();
-    //       return result;` -- the "one bad line costs everything" implementation -> "FAIL:
+    // CONTROL: the `continue` after the first `++result.malformedEntries` of the monitors loop in load()
+    //       (backend/daemon/config_store.cpp) replaced by `return result;` (control_batch.sh 2026-12-16, T56a) -- the "one bad line costs everything" implementation -> "FAIL:
     //       a monitor entry that is not an object costs only itself" and "FAIL: a monitor
     //       entry with no path costs only itself", both printing "0 entries (1 malformed),
     //       ids:", plus the corpus phase's "monitor entries that are not objects" row, which
@@ -1324,11 +1324,11 @@ void runMalformedEntryChecks() {
         }
         const LoadResult loaded = store.load();
         std::vector<int> ids;
-        for (const PersistedWallpaper& entry : loaded.entries) ids.push_back(entry.monitorId);
+        for (const PersistedWallpaper& entry : loaded.config.monitors) ids.push_back(entry.monitorId);
         const bool kept = ids == std::vector<int>{0, 2, 3} && loaded.malformedEntries == 1 && loaded.error.empty();
         check(kept, what);
         if (!kept) {
-            std::fprintf(stderr, "  %zu entries (%d malformed), ids:", loaded.entries.size(),
+            std::fprintf(stderr, "  %zu entries (%d malformed), ids:", loaded.config.monitors.size(),
                          loaded.malformedEntries);
             for (const int id : ids) std::fprintf(stderr, " %d", id);
             std::fprintf(stderr, "; error '%s'\n", loaded.error.c_str());
@@ -3245,8 +3245,8 @@ void runOutputFieldChecks() {
 
     const LoadResult loaded = store.load();
     std::map<int, PersistedWallpaper> byId;
-    for (const PersistedWallpaper& entry : loaded.entries) byId[entry.monitorId] = entry;
-    check(loaded.entries.size() == entries.size() && loaded.malformedEntries == 0,
+    for (const PersistedWallpaper& entry : loaded.config.monitors) byId[entry.monitorId] = entry;
+    check(loaded.config.monitors.size() == entries.size() && loaded.malformedEntries == 0,
           "every saved row comes back, and none of them reads as malformed");
     check(byId.count(0) == 1 && byId[0].output == "DP-1", "an ordinary connector name survives the round trip");
     const bool hostileKept = byId.count(1) == 1 && byId[1].output == hostileName;
@@ -3297,14 +3297,14 @@ void runOutputFieldChecks() {
         notVerified(kGoals, "the old-format config file could not be written");
     } else {
         const LoadResult old = store.load();
-        const bool clean = old.entries.size() == 2 && old.malformedEntries == 0 && old.error.empty();
+        const bool clean = old.config.monitors.size() == 2 && old.malformedEntries == 0 && old.error.empty();
         check(clean, "a config written before connector names existed loads with no malformed entries");
         if (!clean) {
-            std::fprintf(stderr, "  %zu entries, %d malformed, error '%s'\n", old.entries.size(),
+            std::fprintf(stderr, "  %zu entries, %d malformed, error '%s'\n", old.config.monitors.size(),
                          old.malformedEntries, old.error.c_str());
         }
         bool anyOutput = false;
-        for (const PersistedWallpaper& entry : old.entries) anyOutput = anyOutput || !entry.output.empty();
+        for (const PersistedWallpaper& entry : old.config.monitors) anyOutput = anyOutput || !entry.output.empty();
         check(!anyOutput, "a config with no output keys yields rows with no connector name");
     }
 
@@ -3329,11 +3329,11 @@ void runOutputFieldChecks() {
     } else {
         const LoadResult mixed = store.load();
         std::vector<int> ids;
-        for (const PersistedWallpaper& entry : mixed.entries) ids.push_back(entry.monitorId);
+        for (const PersistedWallpaper& entry : mixed.config.monitors) ids.push_back(entry.monitorId);
         const bool asExpected = ids == std::vector<int>{0, 2} && mixed.malformedEntries == 1 && mixed.error.empty();
         check(asExpected, "an output that is not a string costs its own entry and no other");
         if (!asExpected) {
-            std::fprintf(stderr, "  %zu entries (%d malformed), ids:", mixed.entries.size(), mixed.malformedEntries);
+            std::fprintf(stderr, "  %zu entries (%d malformed), ids:", mixed.config.monitors.size(), mixed.malformedEntries);
             for (const int id : ids) std::fprintf(stderr, " %d", id);
             std::fprintf(stderr, "; error '%s'\n", mixed.error.c_str());
         }
@@ -8667,7 +8667,7 @@ void runOutputSizeFieldChecks() {
     //       none", and red in the phases below that restore a size. Reverted.
     const LoadResult loaded = store.load();
     std::map<int, PersistedWallpaper> byId;
-    for (const PersistedWallpaper& entry : loaded.entries) byId[entry.monitorId] = entry;
+    for (const PersistedWallpaper& entry : loaded.config.monitors) byId[entry.monitorId] = entry;
     check(byId.count(0) == 1 && wallpaperx::outputSizeFromJson(byId[0].outputSizeJson) == wallpaperx::OutputSize{2560, 1440} &&
               byId.count(2) == 1 && byId[2].outputSizeJson.empty(),
           "a written size is read back, and a row without one reads as having none");
@@ -10066,12 +10066,12 @@ void runDeepCarriedFieldChecks() {
         }
         const LoadResult result = store.load();
         ++loaded;
-        const bool shaped = result.error.empty() && static_cast<int>(result.entries.size()) == c.entries &&
+        const bool shaped = result.error.empty() && static_cast<int>(result.config.monitors.size()) == c.entries &&
                             result.malformedEntries == c.malformed;
         check(shaped, c.what.c_str());
         if (!shaped) {
             std::fprintf(stderr, "  %s: %zu entries (expected %d), %d malformed (expected %d), error '%s'\n",
-                         c.what.c_str(), result.entries.size(), c.entries, result.malformedEntries, c.malformed,
+                         c.what.c_str(), result.config.monitors.size(), c.entries, result.malformedEntries, c.malformed,
                          result.error.c_str());
         }
     }
@@ -10135,10 +10135,10 @@ void runOverflowingNumberChecks() {
     //       string is left as written".
     const LoadResult result = store.load();
     std::map<int, PersistedWallpaper> byId;
-    for (const PersistedWallpaper& entry : result.entries) byId[entry.monitorId] = entry;
+    for (const PersistedWallpaper& entry : result.config.monitors) byId[entry.monitorId] = entry;
     const bool kept = result.error.empty() && byId.size() == 2 && result.malformedEntries == 1;
     check(kept, "a config holding 1e999 still loads, losing only the row whose monitor id it was");
-    if (!kept) std::fprintf(stderr, "  %zu entries, %d malformed, error '%s'\n", result.entries.size(), result.malformedEntries, result.error.c_str());
+    if (!kept) std::fprintf(stderr, "  %zu entries, %d malformed, error '%s'\n", result.config.monitors.size(), result.malformedEntries, result.error.c_str());
     if (byId.count(0) == 1 && byId.count(1) == 1) {
         check(byId[0].path == "/a/1e999", "1e999 inside a string is left as written");
         check(byId[0].propertiesJson.find("1e+300") != std::string::npos || byId[0].propertiesJson.find("1e300") != std::string::npos,
@@ -10182,10 +10182,10 @@ void runCompactSaveChecks() {
     const SaveResult saved = store.save(fits);
     const LoadResult loaded = store.load();
     const std::string text = readFile(file);
-    const bool whole = saved.error.empty() && loaded.error.empty() && loaded.entries.size() == fits.monitors.size() &&
-                       !loaded.entries.empty() && loaded.entries.back().propertiesJson == fits.monitors.back().propertiesJson;
+    const bool whole = saved.error.empty() && loaded.error.empty() && loaded.config.monitors.size() == fits.monitors.size() &&
+                       !loaded.config.monitors.empty() && loaded.config.monitors.back().propertiesJson == fits.monitors.back().propertiesJson;
     check(whole, "a config of 3600 rows is saved and read back whole");
-    if (!whole) std::fprintf(stderr, "  save '%s', load '%s', %zu bytes, %zu rows\n", saved.error.c_str(), loaded.error.c_str(), text.size(), loaded.entries.size());
+    if (!whole) std::fprintf(stderr, "  save '%s', load '%s', %zu bytes, %zu rows\n", saved.error.c_str(), loaded.error.c_str(), text.size(), loaded.config.monitors.size());
     const nlohmann::json parsed = nlohmann::json::parse(text, nullptr, false);
     check(!parsed.is_discarded() && parsed.dump(2).size() > ConfigStore::kMaxBytes && text.size() <= ConfigStore::kMaxBytes,
           "the 3600-row config is under the limit only because it is written compactly");
@@ -10225,15 +10225,15 @@ void runCompactSaveChecks() {
         const SaveResult limitSave = store.save(limits);
         const LoadResult limitLoad = store.load();
         const std::string limitText = readFile(file);
-        const bool atLimits = limitSave.error.empty() && limitLoad.error.empty() && limitLoad.entries.size() == 32 &&
-                              limitLoad.entries.back().path == limits.monitors.back().path &&
-                              limitLoad.entries.back().output == limits.monitors.back().output &&
-                              nlohmann::json::parse(limitLoad.entries.back().propertiesJson, nullptr, false).size() == 256 &&
+        const bool atLimits = limitSave.error.empty() && limitLoad.error.empty() && limitLoad.config.monitors.size() == 32 &&
+                              limitLoad.config.monitors.back().path == limits.monitors.back().path &&
+                              limitLoad.config.monitors.back().output == limits.monitors.back().output &&
+                              nlohmann::json::parse(limitLoad.config.monitors.back().propertiesJson, nullptr, false).size() == 256 &&
                               limitText.size() > (1u << 20) && limitText.size() <= ConfigStore::kMaxBytes;
         check(atLimits, "32 monitors at every limit save and load whole under the cap");
         if (!atLimits) {
             std::fprintf(stderr, "  save '%s', load '%s', %zu bytes, %zu rows\n", limitSave.error.c_str(),
-                         limitLoad.error.c_str(), limitText.size(), limitLoad.entries.size());
+                         limitLoad.error.c_str(), limitText.size(), limitLoad.config.monitors.size());
         }
     }
 
@@ -10267,12 +10267,12 @@ void runCompactSaveChecks() {
             notVerified("S15.686", "a file under the limit on disk and over it saved could not be staged");
         } else {
             const LoadResult tooBig = store.load();
-            const bool rejected = tooBig.entries.empty() && tooBig.preservable &&
+            const bool rejected = tooBig.config.monitors.empty() && tooBig.preservable &&
                                   tooBig.error.find("when saved") != std::string::npos;
             check(rejected, "a file whose saved form is over the limit is refused at load and marked safe to copy aside");
             if (!rejected) {
                 std::fprintf(stderr, "  %zu bytes on disk, %zu saved: %zu entries, preservable %d, error '%s'\n",
-                             grows.size(), parsed.dump().size(), tooBig.entries.size(), tooBig.preservable ? 1 : 0,
+                             grows.size(), parsed.dump().size(), tooBig.config.monitors.size(), tooBig.preservable ? 1 : 0,
                              tooBig.error.c_str());
             }
         }
@@ -10281,12 +10281,12 @@ void runCompactSaveChecks() {
             notVerified("S15.686", "a file that grows but stays under the limit could not be written");
         } else {
             const LoadResult loaded = store.load();
-            const SaveResult resaved = loaded.error.empty() ? store.save(PersistedConfig{loaded.entries, loaded.soundJson})
+            const SaveResult resaved = loaded.error.empty() ? store.save(loaded.config)
                                                             : SaveResult{};
-            const bool kept = loaded.error.empty() && loaded.entries.size() == 1000 && resaved.error.empty() &&
+            const bool kept = loaded.error.empty() && loaded.config.monitors.size() == 1000 && resaved.error.empty() &&
                               readFile(file).size() > fitsGrown.size();
             check(kept, "a file that grows when saved but stays under the limit loads and saves");
-            if (!kept) std::fprintf(stderr, "  load '%s' (%zu entries), save '%s'\n", loaded.error.c_str(), loaded.entries.size(), resaved.error.c_str());
+            if (!kept) std::fprintf(stderr, "  load '%s' (%zu entries), save '%s'\n", loaded.error.c_str(), loaded.config.monitors.size(), resaved.error.c_str());
         }
     }
 }
@@ -10326,7 +10326,7 @@ void runCoalescedSaveChecks() {
         check(landed && writes >= 1 && writes <= bound, "a burst of 200 saves is coalesced");
         std::fprintf(writes <= bound ? stdout : stderr, "  %u writes over a %lld ms burst (bound %u)\n", writes,
                      static_cast<long long>(burst.count()), bound);
-        check(last.entries.size() == 1 && last.entries.front().path == "/p/199.png", "the coalesced burst leaves the last save on disk");
+        check(last.config.monitors.size() == 1 && last.config.monitors.front().path == "/p/199.png", "the coalesced burst leaves the last save on disk");
 
         // GOAL: S15.651 -- a save waited for (awaitQueued) is written at once, not after the delay.
         // WHY-THIS-SHAPE: the fastest of three waits against the 250 ms delay: without the flush every
@@ -10353,7 +10353,7 @@ void runCoalescedSaveChecks() {
         writer.queue(onePath("/stop.png"));
     }
     const LoadResult stopped = store.load();
-    check(stopped.entries.size() == 1 && stopped.entries.front().path == "/stop.png",
+    check(stopped.config.monitors.size() == 1 && stopped.config.monitors.front().path == "/stop.png",
           "a save queued just before the writer is destroyed is on disk");
 }
 
@@ -11489,9 +11489,9 @@ void runPauseOnlyStoreChecks() {
     row.pauseJson = "\"always_paused\"";
     const SaveResult saved = store.save(PersistedConfig{{row}});
     const LoadResult loaded = store.load();
-    const auto it = std::find_if(loaded.entries.begin(), loaded.entries.end(),
+    const auto it = std::find_if(loaded.config.monitors.begin(), loaded.config.monitors.end(),
                                  [](const PersistedWallpaper& e) { return e.monitorId == 7; });
-    const bool kept = saved.error.empty() && saved.skippedNonUtf8 == 1 && it != loaded.entries.end() &&
+    const bool kept = saved.error.empty() && saved.skippedNonUtf8 == 1 && it != loaded.config.monitors.end() &&
                       it->type.empty() && it->path.empty() && it->pauseJson == "\"always_paused\"";
     check(kept, "a row whose path cannot be written keeps its pause");
     if (!kept) std::fprintf(stderr, "  save error '%s'; config.json: %s\n", saved.error.c_str(), readFile(file).c_str());
@@ -11948,16 +11948,16 @@ void runSoundStoreChecks() {
     row.soundJson = "false";
     const SaveResult saved = store.save(PersistedConfig{{row}, "\"loud\""});
     const LoadResult loaded = store.load();
-    const auto it = std::find_if(loaded.entries.begin(), loaded.entries.end(),
+    const auto it = std::find_if(loaded.config.monitors.begin(), loaded.config.monitors.end(),
                                  [](const PersistedWallpaper& e) { return e.monitorId == 7; });
-    const bool kept = saved.error.empty() && saved.skippedNonUtf8 == 1 && it != loaded.entries.end() &&
+    const bool kept = saved.error.empty() && saved.skippedNonUtf8 == 1 && it != loaded.config.monitors.end() &&
                       it->type.empty() && it->path.empty() && it->soundJson == "false";
     check(kept, "a row whose path cannot be written keeps its sound setting");
-    const bool root = rootFieldIn(file, "sound") == "\"loud\"" && loaded.soundJson == "\"loud\"";
+    const bool root = rootFieldIn(file, "sound") == "\"loud\"" && loaded.config.soundJson == "\"loud\"";
     check(root, "the root's sound text is written and read back as given");
     if (!kept || !root) {
         std::fprintf(stderr, "  save error '%s'; read root '%s'; config.json: %s\n", saved.error.c_str(),
-                     loaded.soundJson.c_str(), readFile(file).c_str());
+                     loaded.config.soundJson.c_str(), readFile(file).c_str());
     }
 }
 
@@ -11981,7 +11981,8 @@ void runSoundStoreChecks() {
 //       and the written-back line; `if (!soundTravels)` made unconditional -> the written-back line alone. The other
 //       three not re-run (their lines untouched).
 //       Re-run 2026-12-14 (T51d), control_batch.sh, after the config gained on_battery: soundAllowedLocked()
-//       reading the root as `soundFromJson(m_sound) != true` -> the heard line, alone. Reverted.
+//       reading the root as `soundFromJson(m_sound) != true` -> the heard line, alone. Reverted. The constructor break
+//       run again 2026-12-16 (T56a): the null line.
 void runSoundUnknownValueChecks() {
     constexpr const char* kGoals = "S15.462 (sound values a newer build wrote are kept, and treated as on)";
     const ScratchDir scratch("soundunknown");

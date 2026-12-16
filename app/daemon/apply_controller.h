@@ -26,7 +26,8 @@ class PlasmaController;
 // Puts the wallpaper open in the library on the monitor selected in the picker, keeps the selected
 // monitor's copy of its settings in step while that monitor shows it, and sets the selected monitor's
 // pause mode, sound and frame rate, and for every screen sound, frame rate and what another application
-// being fullscreen or playing audio does, and how Wallpaper Engine scenes are drawn.
+// being fullscreen or playing audio, a display's sleep or the battery does, and how Wallpaper Engine
+// scenes are drawn.
 //
 // Apply asks the daemon first, which is what decides the picture, then Plasma, which only switches
 // the desktop to the plugin that draws it. Every failure ends in a state with a sentence saying
@@ -77,6 +78,10 @@ class ApplyController : public QObject {
     Q_PROPERTY(Progress otherAppAudioState READ otherAppAudioState NOTIFY otherAppAudioChanged)
     Q_PROPERTY(QString otherAppAudioMessage READ otherAppAudioMessage NOTIFY otherAppAudioChanged)
     Q_PROPERTY(QVariant pendingOtherAppAudio READ pendingOtherAppAudio NOTIFY otherAppAudioChanged)
+    // And while its display is asleep.
+    Q_PROPERTY(Progress displayAsleepState READ displayAsleepState NOTIFY displayAsleepChanged)
+    Q_PROPERTY(QString displayAsleepMessage READ displayAsleepMessage NOTIFY displayAsleepChanged)
+    Q_PROPERTY(QVariant pendingDisplayAsleep READ pendingDisplayAsleep NOTIFY displayAsleepChanged)
     // And while the computer runs on battery.
     Q_PROPERTY(Progress onBatteryState READ onBatteryState NOTIFY onBatteryChanged)
     Q_PROPERTY(QString onBatteryMessage READ onBatteryMessage NOTIFY onBatteryChanged)
@@ -145,6 +150,9 @@ public:
     Progress otherAppAudioState() const { return m_otherAppAudio.state; }
     QString otherAppAudioMessage() const { return messageOf(m_otherAppAudio); }
     QVariant pendingOtherAppAudio() const { return pendingOf(m_otherAppAudio); }
+    Progress displayAsleepState() const { return m_displayAsleep.state; }
+    QString displayAsleepMessage() const { return messageOf(m_displayAsleep); }
+    QVariant pendingDisplayAsleep() const { return pendingOf(m_displayAsleep); }
     Progress onBatteryState() const { return m_onBattery.state; }
     QString onBatteryMessage() const { return messageOf(m_onBattery); }
     QVariant pendingOnBattery() const { return pendingOf(m_onBattery); }
@@ -187,6 +195,8 @@ public:
     Q_INVOKABLE void setOtherAppFullscreen(const QString& action);
     // The same while another application plays audio, an OtherAudioAction name.
     Q_INVOKABLE void setOtherAppAudio(const QString& action);
+    // The same while its display is asleep, a DisplayAsleepAction name.
+    Q_INVOKABLE void setDisplayAsleep(const QString& action);
     // The same while the computer runs on battery, a BatteryAction name.
     Q_INVOKABLE void setOnBattery(const QString& action);
     // The same for how Wallpaper Engine scenes are drawn, a PostProcessing name and a TextureResolution one.
@@ -210,6 +220,7 @@ signals:
     void screenFrameRateChanged();
     void otherAppFullscreenChanged();
     void otherAppAudioChanged();
+    void displayAsleepChanged();
     void onBatteryChanged();
     void postProcessingChanged();
     void textureResolutionChanged();
@@ -338,6 +349,7 @@ private:
     Change m_screenFrameRate;
     Change m_otherAppFullscreen{true};
     Change m_otherAppAudio{true};
+    Change m_displayAsleep{true};
     Change m_onBattery{true};
     Change m_postProcessing{true};
     Change m_textureResolution{true};

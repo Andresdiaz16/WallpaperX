@@ -80,6 +80,7 @@ Commands:
   fps <n>|screen|off [<screen>]    the most pictures a second a moving scene is drawn at
   fullscreen <choice>              what every screen does while another application is fullscreen
   other-audio <choice>             what every screen does while another application plays audio
+  display-asleep <choice>          what a screen does while its display is asleep
   battery <choice>                 what every screen does while the computer runs on battery
   post-processing <choice>         the glow over a whole Wallpaper Engine scene
   textures <choice>                how large a Wallpaper Engine scene's pictures are held
@@ -189,6 +190,11 @@ setting so it follows the one for every screen.
                                "It begins and ends once the other sound has played, or been silent, for two\n"
                                "seconds, so a notification changes nothing. An application that keeps its sound open "
                                "counts as\nplaying even while it is quiet, as a call does.")},
+    {"display-asleep", choiceHelp("display-asleep", "What a screen does while its display is asleep, switched off by the power settings",
+                                  wallpaperx::kDefaultDisplayAsleep,
+                                  "It carries on by itself once the\n"
+                                  "display wakes. A locked screen is not asleep. Only the Plasma wallpaper plugin tells\n"
+                                  "the daemon that a display is asleep; on another desktop this does nothing.")},
     {"battery", choiceHelp("battery", "What every screen does while the computer runs on battery",
                            wallpaperx::kDefaultBattery,
                            "UPower tells the daemon, and what it last said stands while it is away. A daemon\n"
@@ -210,8 +216,8 @@ setting so it follows the one for every screen.
                             "BC7, on every screen",
                             wallpaperx::kDefaultPictureCompression,
                             "The copies are made once, in the background, when the app lists\n"
-                            "its library and for a scene on screen, at the lowest priority, and not while the\n"
-                            "wallpapers are stopped for a fullscreen application or paused on battery. Until they\n"
+                            "its library and for a scene on screen, at the lowest priority, and not while every\n"
+                            "wallpaper is stopped, or paused on battery or for the displays' sleep. Until they\n"
                             "are made a scene is drawn from its pictures; a scene on screen takes them once\n"
                             "they are. Pictures the scene's author compressed are drawn as they are either way.")},
     {"preset", presetHelp()},
@@ -577,6 +583,19 @@ int runStatus(std::span<char*> args) {
                     audio.value("playing", false)              ? ", in force now"
                     : asked && !audio.value("reported", false) ? ", but the daemon is not connected to the sound server"
                                                                : "");
+    }
+    if (const json& sleep = objectAt(status, "display_asleep"); !sleep.empty()) {
+        const auto known = actionIn<wallpaperx::DisplayAsleepAction>(sleep);
+        std::string asleep;
+        if (const auto names = sleep.find("asleep"); names != sleep.end() && names->is_array()) {
+            for (const json& name : *names) {
+                if (name.is_string()) asleep += (asleep.empty() ? ", asleep now: " : ", ") + name.get<std::string>();
+            }
+        }
+        std::printf("While a display is asleep: %s%s\n", known ? wallpaperx::namesOf(*known).shortName : kNotKnown,
+                    sleep.value("stopped", false)              ? ", stopped now"
+                    : known && !sleep.value("reported", false) ? ", but nothing tells the daemon when one is"
+                                                               : asleep.c_str());
     }
     if (const json& battery = objectAt(status, "on_battery"); !battery.empty()) {
         const auto known = actionIn<wallpaperx::BatteryAction>(battery);
@@ -944,12 +963,18 @@ int awaitPicture(Daemon& daemon, FrameWatch& watch, int monitor, uint64_t accept
         std::printf("Drawn on %s: picture %llu.\n", where.c_str(), static_cast<unsigned long long>(*picture));
         return kDone;
     }
-    const json entry = objectAt(objectAt(daemon.status(), "wallpapers"), std::to_string(monitor));
+    const json status = daemon.status();
+    const json entry = objectAt(objectAt(status, "wallpapers"), std::to_string(monitor));
     if (entry.contains("last_error")) {
         fail(kRefused, "The daemon could not draw it: " + entry.value("last_error", std::string()));
     }
     if (entry.value("unsupported", false)) fail(kRefused, "The daemon cannot draw a wallpaper of this type.");
-    fail(kTimedOut, std::format("No picture was drawn on {} within {} seconds.", where, seconds));
+    const char* stopped = objectAt(status, "display_asleep").value("stopped", false)
+                              ? ": the wallpapers are stopped until a display is reported awake"
+                          : objectAt(status, "other_app_fullscreen").value("stopped", false)
+                              ? ": the wallpapers are stopped until no application is fullscreen"
+                              : "";
+    fail(kTimedOut, std::format("No picture was drawn on {} within {} seconds{}.", where, seconds, stopped));
 }
 
 int runSet(std::span<char*> args) {
@@ -1031,13 +1056,23 @@ int runSet(std::span<char*> args) {
     if (parsed.has("--wait")) watch.emplace(daemon.proxy());
     const json status = daemon.status();
     const int monitor = resolveScreen(status, screen);
-    const std::string screenText = screenName(screensIn(status), monitor);
+    const Screens screens = screensIn(status);
+    const std::string screenText = screenName(screens, monitor);
 
     sdbus::MethodReply reply =
         daemon.call("SetWallpaperWithProperties", type, asset, static_cast<int32_t>(monitor), toWire(values));
     std::printf("Set %s on %s.\n", asset.c_str(), screenText.c_str());
     if (objectAt(status, "other_app_fullscreen").value("stopped", false)) {
         fail(watch ? kTimedOut : kDone, "It is drawn once no application is fullscreen: the wallpapers are stopped until then.\n");
+    }
+    // Except where this screen's own display is reported awake: having a wallpaper then ends the stop.
+    const json& sleep = objectAt(status, "display_asleep");
+    const json names = sleep.value("awake", json::array());
+    const auto connector = screens.connector.find(monitor);
+    if (sleep.value("stopped", false) && (connector == screens.connector.end() ||
+                                          std::ranges::find(names, json(connector->second)) == names.end())) {
+        fail(watch ? kTimedOut : kDone,
+             "It is drawn once a display is reported awake: the wallpapers are stopped until then.\n");
     }
     if (!watch) return kDone;
     std::fflush(stdout);
@@ -1248,6 +1283,10 @@ int runOtherAudio(std::span<char*> args) {
                                                    "While another application plays audio", args);
 }
 
+int runDisplayAsleep(std::span<char*> args) {
+    return runChoice<wallpaperx::DisplayAsleepAction>("display-asleep", "SetDisplayAsleep", "While a display is asleep", args);
+}
+
 int runBattery(std::span<char*> args) {
     return runChoice<wallpaperx::BatteryAction>("battery", "SetOnBattery", "While on battery", args);
 }
@@ -1341,7 +1380,8 @@ int main(int argc, char** argv) {
     const std::map<std::string_view, std::function<int(std::span<char*>)>> commands = {
         {"status", runStatus}, {"monitors", runMonitors}, {"set", runSet},       {"props", runProps},
         {"pause", runPause},   {"sound", runSound},       {"fps", runFps},       {"activate", runActivate},
-        {"fullscreen", runFullscreen}, {"other-audio", runOtherAudio}, {"battery", runBattery},
+        {"fullscreen", runFullscreen}, {"other-audio", runOtherAudio},
+        {"display-asleep", runDisplayAsleep}, {"battery", runBattery},
         {"post-processing", runPostProcessing}, {"textures", runTextures}, {"compress", runCompress},
         {"preset", runPreset},
     };

@@ -1909,6 +1909,15 @@ int main(int argc, char* argv[]) {
                         &FakeDaemon::onBattery, &FakeDaemon::reportsOnBattery, &ApplyController::onBatteryState,
                         {{"keep_running", "Keep running"}, {"pause", "Pause"}}, namesIn(kBatteryActions)});
         batteryAfterAudio(w, window->contentItem());
+        // GOAL: P4.471 -- "Display asleep" as the settings above it: offered, sent once, shown, and a refusal said.
+        // CONTROL: control_batch.sh 2026-12-16 (T56a), each alone, each restored green, in app/qml/EveryScreenSettings.qml:
+        //       Stop worded "Pause" -> "P4.471: entry 1 is stop ..."; the selector calling setOtherAppAudio -> "P4.471:
+        //       picking pause sent [] ..."; it asking whether the battery setting is known -> "P4.471: usable 1; an older
+        //       daemon ..."; it given the battery one's message -> "P4.471: a refused choice ...".
+        otherAppChoice(w, window->contentItem(), services,
+                       {"P4.471", "Display asleep:", "SetDisplayAsleep", "What the wallpapers do while a display is asleep was not changed.",
+                        &FakeDaemon::displayAsleep, &FakeDaemon::reportsDisplayAsleep, &ApplyController::displayAsleepState,
+                        {{"pause", "Pause"}, {"stop", "Stop (free memory)"}}, namesIn(kDisplayAsleepActions)});
         sceneSettings(w, window->contentItem(), *library, services, steam);
     }
 

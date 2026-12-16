@@ -3,7 +3,7 @@
 #pragma once
 
 // A stand-in daemon for the plugin's screen reports -- SetOutputSize, SetOutputVisible, SetOutputRefreshRate,
-// SetOutputFullscreen, and the focus report as SetOutputFocusState or an older daemon's SetOutputFocus -- for
+// SetOutputFullscreen, SetOutputsAsleep, and the focus report as SetOutputFocusState or an older daemon's SetOutputFocus -- for
 // tests that run the item with no GPU. Every report is recorded in arrival
 // order and answered with success unless a test told it otherwise. GetFrame is refused with
 // NoFrame, so the item never imports anything and never arms its paint watch; GetAcquireTimeline is
@@ -18,11 +18,13 @@
 #include "tests/daemon_wire.h"
 #include "tests/pump.h"
 
+#include <QDBusArgument>
 #include <QDBusConnection>
 #include <QDBusMessage>
 #include <QDBusVirtualObject>
 #include <QElapsedTimer>
 #include <QList>
+#include <QMap>
 #include <QString>
 #include <QVariant>
 
@@ -62,6 +64,8 @@ public:
     bool knowsFullscreen = false;
     // The screen each declined SetOutputFullscreen named.
     std::vector<QString> declinedFullscreen;
+    // What each SetOutputsAsleep said.
+    std::vector<QMap<QString, bool>> sleepReports;
     // What GetFrame is refused with.
     QString frameError = QStringLiteral("io.wallpaperx.Daemon.Error.NoFrame");
     QString frameMessage = QStringLiteral("this stub has no frames");
@@ -86,6 +90,10 @@ public:
             declinedFullscreen.push_back(message.arguments().value(0).toString());
             return connection.send(message.createErrorReply(QStringLiteral("org.freedesktop.DBus.Error.UnknownMethod"),
                                                             QStringLiteral("no method SetOutputFullscreen here")));
+        }
+        if (member == QLatin1String("SetOutputsAsleep")) {
+            sleepReports.push_back(qdbus_cast<QMap<QString, bool>>(message.arguments().value(0)));
+            return connection.send(message.createReply());
         }
         if (member == QLatin1String("ReleaseBuffer") || member == QLatin1String("SetImportModifiers")) {
             return connection.send(message.createReply());

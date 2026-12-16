@@ -21,6 +21,7 @@
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QHash>
+#include <QMap>
 #include <QOpenGLContext>
 #include <QOpenGLFunctions>
 #include <QPointer>
@@ -33,6 +34,10 @@
 #include <QThread>
 #include <QTimer>
 #include <QWindow>
+
+#if WALLPAPERX_HAVE_DPMS
+#include <kscreendpms/dpms.h>
+#endif
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -365,6 +370,145 @@ void FullscreenReports::answered(const QString& output, quint64 number, const QD
             if (item->m_output == output) item->forgetSizeReport();
         }
     }
+}
+
+// Whether each display is asleep -- switched off by the power settings -- as the compositor says it, and what
+// tells the daemon. KWin announces it to every client at each change, and of each display, awake or not, to a
+// client that has just connected and as the display is, through the protocol libkscreen speaks. So only that word
+// is taken for a display being on: one that disconnects in its sleep goes on counting as asleep until it is back.
+// Every display is told of, whatever item shows on it. Where nobody can say, or no longer, all count as awake, and
+// the daemon is told that nobody can: one that is starting waits for the word. GUI thread.
+class DisplaySleep : public QObject {
+    Q_OBJECT
+public:
+    // Made on first use, on qApp. Null only without a QGuiApplication.
+    static DisplaySleep* instance();
+
+    bool asleep(const QString& output) const { return m_asleep.value(output, false); }
+
+signals:
+    void changed(const QString& output);
+
+private:
+    explicit DisplaySleep(QObject* parent);
+    void heard(const QString& output, bool asleep);
+    // Displays that change together are told of together.
+    void tellSoon() { m_tell.start(0); }
+    void tell();
+
+    // False before the compositor has offered the protocol and once it has withdrawn it, and always where it cannot
+    // be asked: not on Wayland, or built without libkscreen.
+    bool m_supported = false;
+    // By connector name, every display heard of that is connected or left asleep.
+    QMap<QString, bool> m_asleep;
+    QTimer m_tell;
+    // What the daemon there now has been sent and not refused for a reason that can pass.
+    std::optional<QMap<QString, bool>> m_told;
+    // Refusals in a row, which double the wait before it is sent again.
+    int m_refusals = 0;
+    // Numbers each send, so the answer to one before it changes nothing.
+    quint64 m_sent = 0;
+};
+
+DisplaySleep* DisplaySleep::instance() {
+    static QPointer<DisplaySleep> sleep;
+    if (sleep) return sleep;
+    auto* app = qobject_cast<QGuiApplication*>(QCoreApplication::instance());
+    if (app == nullptr) return nullptr;
+    sleep = new DisplaySleep(app);
+    return sleep;
+}
+
+DisplaySleep::DisplaySleep(QObject* parent) : QObject(parent) {
+    m_tell.setSingleShot(true);
+    connect(&m_tell, &QTimer::timeout, this, &DisplaySleep::tell);
+#if WALLPAPERX_HAVE_DPMS
+    if (QGuiApplication::platformName().startsWith(QLatin1StringView("wayland"))) {
+        auto* dpms = new KScreen::Dpms(this);
+        m_supported = dpms->isSupported();
+        connect(dpms, &KScreen::Dpms::modeChanged, this,
+                [this](KScreen::Dpms::Mode mode, QScreen* screen) { heard(screen->name(), mode != KScreen::Dpms::On); });
+        connect(dpms, &KScreen::Dpms::supportedChanged, this, [this](bool supported) {
+            m_supported = supported;
+            if (!supported) {
+                const QMap<QString, bool> before = std::exchange(m_asleep, {});
+                for (const auto& [name, asleep] : before.asKeyValueRange()) {
+                    if (asleep) emit changed(name);
+                }
+            }
+            tellSoon();
+        });
+    }
+#endif
+    connect(qGuiApp, &QGuiApplication::screenRemoved, this, [this](const QScreen* screen) {
+        if (!asleep(screen->name())) m_asleep.remove(screen->name());
+        tellSoon();
+    });
+    if (DaemonWatch* watch = DaemonWatch::instance()) {
+        connect(watch, &DaemonWatch::replaced, this, [this](const QString& owner) {
+            m_told.reset();
+            m_refusals = 0;
+            ++m_sent;
+            if (!owner.isEmpty()) tell();
+        });
+    }
+    tellSoon();
+}
+
+void DisplaySleep::heard(const QString& output, bool asleep) {
+    // Qt's stand-in while no display is connected has no name.
+    if (output.isEmpty()) return;
+    const bool before = this->asleep(output);
+    m_asleep.insert(output, asleep);
+    // Also where nothing changed: a display that is back in its sleep is told of again.
+    tellSoon();
+    if (asleep != before) emit changed(output);
+}
+
+void DisplaySleep::tell() {
+    m_tell.stop();
+    // Nothing heard yet: an empty report would say that nobody can tell.
+    if (m_supported && m_asleep.isEmpty()) return;
+    QMap<QString, bool> displays = m_asleep;
+    // One that left asleep counts only while none is on: the daemon need not hold unplugged displays for ever.
+    if (displays.values().contains(false)) {
+        displays.removeIf([](const QMap<QString, bool>::iterator& display) {
+            return std::ranges::none_of(QGuiApplication::screens(),
+                                        [&display](const QScreen* screen) { return screen->name() == display.key(); });
+        });
+    }
+    QDBusConnection bus = QDBusConnection::sessionBus();
+    if (m_told == displays || !bus.isConnected()) return;
+    m_told = displays;
+
+    QDBusArgument outputs;
+    outputs.beginMap(QMetaType::fromType<QString>(), QMetaType::fromType<bool>());
+    for (const auto& [name, asleep] : displays.asKeyValueRange()) {
+        outputs.beginMapEntry();
+        outputs << name << asleep;
+        outputs.endMapEntry();
+    }
+    outputs.endMap();
+    QDBusMessage request = QDBusMessage::createMethodCall(QString::fromUtf8(kDaemonBusName), QString::fromUtf8(kDaemonObjectPath),
+                                                          QString::fromUtf8(kDaemonInterface), QStringLiteral("SetOutputsAsleep"));
+    request.setArguments({QVariant::fromValue(outputs)});
+    auto* watcher = new QDBusPendingCallWatcher(bus.asyncCall(request), this);
+    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, number = ++m_sent](QDBusPendingCallWatcher* done) {
+        done->deleteLater();
+        if (number != m_sent) return;
+        if (!done->isError()) {
+            m_refusals = 0;
+            return;
+        }
+        // One with no daemon is sent again by its arrival, and a daemon older than the report is not asked again.
+        if (classifyRefusal(done->error().name()) != Refusal::Retried) return;
+        if (m_refusals == 0) {
+            std::fprintf(stderr, "wallpaperx: the daemon could not take which displays are asleep -- %s\n",
+                         sanitizeForLog(done->error().message().toStdString()).c_str());
+        }
+        m_told.reset();
+        m_tell.start(doubledWait(kRefusedRetryMs, m_refusals++, kWindowRetryMaxMs));
+    });
 }
 
 namespace {
@@ -1165,6 +1309,11 @@ WallpaperXItem::WallpaperXItem(QQuickItem* parent)
         connect(lock, &ScreenLockWatch::lockedChanged, this, &WallpaperXItem::hiddenByStateChanged);
     }
     connectToDaemon();
+    if (DisplaySleep* sleep = DisplaySleep::instance()) {
+        connect(sleep, &DisplaySleep::changed, this, [this](const QString& output) {
+            if (output == m_output) hiddenByStateChanged();
+        });
+    }
 }
 
 // A QML item can be destroyed while still parented and visible, and nothing else would ever tell
@@ -1207,7 +1356,10 @@ void WallpaperXItem::setMonitorId(int monitorId) {
 
 void WallpaperXItem::setOutput(const QString& output) {
     if (m_output == output) return;
+    const bool hidden = hiddenByState();
     const QString left = std::exchange(m_output, output);
+    // Its old screen was asleep and the new one is not.
+    if (hidden && !hiddenByState()) assumeDrawn();
     // Every report is filed under the screen's name, so none says anything about the new one. The
     // window record carries the name, so it never matches a report for the new one.
     forgetSizeReport();
@@ -1286,6 +1438,9 @@ void WallpaperXItem::setStopped(bool stopped) {
             if (m_nodeRequest == NodeRequest::None) m_nodeRequest = NodeRequest::ForgetStaleImports;
         }
         update();
+        // The compositor asks a window on a sleeping display for no pictures, so the pass above would wait for it
+        // to wake, and hold the memory until then. Grabbing the window runs one now; its picture is not wanted.
+        if (QQuickWindow* host = window(); host != nullptr && m_onScreen && displayAsleep()) host->grabWindow();
     }
     // For the reason to show in place of a picture, if the last answer came before this.
     if (!m_frameShown) fetchFrame(0);
@@ -1298,7 +1453,13 @@ void WallpaperXItem::setPauseMode(const QString& mode) {
     emit pauseModeChanged();
 }
 
+bool WallpaperXItem::displayAsleep() const {
+    const DisplaySleep* sleep = DisplaySleep::instance();
+    return sleep != nullptr && sleep->asleep(m_output);
+}
+
 bool WallpaperXItem::hiddenByState() const {
+    if (displayAsleep()) return true;
     if (inScreenLocker()) return false;
     // Only for a daemon that cannot be told of the window: any other decides what to do about it. There,
     // "play" keeps playing behind it.
@@ -2284,9 +2445,10 @@ void WallpaperXItem::takeFrameReply(int monitorId, const QDBusMessage& call, con
         // The last picture stays, whichever daemon it came from. With none to show, a FrameReady brings the
         // first once the wallpapers are loaded again.
         if (name == QLatin1String(kErrorStopped)) {
-            // A daemon still starting answers so too, and whether an application is fullscreen is not known yet.
+            // A daemon still starting answers so too, before anything is known to be stopped. Why they are stopped
+            // is not told here: it may be a fullscreen application or the displays' sleep.
             setFetchReason(m_frameShown ? QString()
-                           : m_stopped  ? tr("This wallpaper is shown once no application is fullscreen.")
+                           : m_stopped  ? tr("This wallpaper is stopped for now and comes back by itself.")
                                         : tr("WallpaperX has no frame for this screen yet."));
             return;
         }

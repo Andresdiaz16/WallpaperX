@@ -345,7 +345,7 @@ int serve(int argc, char** argv) {
             std::fprintf(stderr, "wallpaperx-daemon: no usable XDG_CONFIG_HOME or HOME; "
                                  "wallpapers will not survive a restart\n");
         }
-        config.awaitFullscreenReports = sessionIsPlasma();
+        config.awaitReports = sessionIsPlasma();
         config.restartAfter = options->restartAfter;
         config.restartQuiet = options->restartQuiet;
         config.stateDir = wallpaperx::defaultStateDir();

@@ -83,6 +83,9 @@ if(WALLPAPERX_BUILD_KDE_PLUGIN)
 
     find_package(Plasma REQUIRED)
     find_package(KF6 REQUIRED COMPONENTS Package)
+    # The plugin learns from it which displays are asleep; without it all count as awake. Plasma's screen locker
+    # needs the same library, so the plugin asks for nothing a Plasma desktop lacks.
+    find_package(KF6Screen CONFIG QUIET)
 endif()
 
 # sdbus-c++
@@ -693,6 +696,10 @@ if(WALLPAPERX_BUILD_KDE_PLUGIN)
         target_include_directories(wallpaperxplugin PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../shared)
         target_link_libraries(wallpaperxplugin PRIVATE
             wallpaperx-frame-import wallpaperx-log-escape Qt6::Core Qt6::DBus Qt6::Network Qt6::Quick Qt6::Qml)
+        if(TARGET KF6::ScreenDpms)
+            target_link_libraries(wallpaperxplugin PRIVATE KF6::ScreenDpms)
+            target_compile_definitions(wallpaperxplugin PRIVATE WALLPAPERX_HAVE_DPMS=1)
+        endif()
 
         # The same sources give the same plugin, byte for byte, in whatever folder they are built: setup
         # tells by its bytes whether there is anything to install. Hence the path maps, on every library
@@ -748,6 +755,11 @@ message(STATUS "wallpaperx-backend configured")
 if(WALLPAPERX_BUILD_KDE_PLUGIN)
     message(STATUS "  Qt6:     ${Qt6_VERSION}")
     message(STATUS "  ECM:     ${ECM_VERSION}")
+    if(TARGET KF6::ScreenDpms)
+        message(STATUS "  KF6Screen: ${KF6Screen_VERSION}")
+    else()
+        message(STATUS "  KF6Screen: not found -- the plugin cannot tell that a display is asleep")
+    endif()
 else()
     message(STATUS "  KDE plugin: disabled (WALLPAPERX_BUILD_KDE_PLUGIN=OFF) -- daemon only")
 endif()
@@ -2807,6 +2819,10 @@ if(WALLPAPERX_DBUS_RUN_SESSION)
         target_include_directories(wallpaperx-item-window-report-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
         target_compile_definitions(wallpaperx-item-window-report-test PRIVATE
             WALLPAPERX_QML_MODULE_PATH="${CMAKE_CURRENT_BINARY_DIR}/qml")
+        if(TARGET KF6::ScreenDpms)
+            target_link_libraries(wallpaperx-item-window-report-test PRIVATE KF6::ScreenDpms)
+            target_compile_definitions(wallpaperx-item-window-report-test PRIVATE WALLPAPERX_HAVE_DPMS=1)
+        endif()
         add_dependencies(wallpaperx-item-window-report-test wallpaperxplugin)
         wallpaperx_add_test(NAME item_window_report COMMAND $<TARGET_FILE:wallpaperx-item-window-report-test>)
         # The same binary with no session bus, a process of its own: QtDBus connects once per process.
@@ -2815,7 +2831,11 @@ if(WALLPAPERX_DBUS_RUN_SESSION)
         # Again under the lock screen's program name, which the item reads from its own executable.
         wallpaperx_add_test(NAME item_window_report_locker
                  COMMAND $<TARGET_FILE:wallpaperx-item-window-report-test> locker)
-        set_tests_properties(item_window_report item_window_report_no_bus item_window_report_locker PROPERTIES
+        # And as on Wayland, which displays are asleep being said by a stand-in for the compositor.
+        wallpaperx_add_test(NAME item_window_report_displays
+                 COMMAND $<TARGET_FILE:wallpaperx-item-window-report-test> displays)
+        set_tests_properties(item_window_report item_window_report_no_bus item_window_report_locker
+            item_window_report_displays PROPERTIES
             ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_NO_XDG_DESKTOP_PORTAL=1"
             LABELS "novulkan"
             SKIP_RETURN_CODE 77)

@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// What every screen does while another application is fullscreen (goals P4.401 to P4.407, P4.414): the five
+// What every screen does while another application is fullscreen (goals P4.401 to P4.407, P4.414, P4.467): the five
 // choices, Stop giving the graphics memory back, what a start waits for, who may end a report, the lock screen
 // over a window, the planned restart under one, and the saved choice. P4.406's half about a sound that is being played is in
-// audio_playback_test (coveredSound), which has the sound server.
+// audio_playback_test (coveredSound), which has the sound server. And what they do while displays sleep (P4.468 to
+// P4.471), by the same stop.
 //
 // In process, against the manager and its render worker, because the waits (2 s and 30 s) are set shorter in
 // the Config and several desktop processes are only names here; overTheBus and startSession drive the real
@@ -93,6 +94,14 @@ void choices() {
     d.wallpaper(1, "video", asset("wallpaper_bands.mp4"));
     if (!drawn(d, {0, 1}, kGoals)) return;
 
+    // GOAL (P4.467): with nothing chosen, a fullscreen window pauses the wallpaper of its own screen alone.
+    // WHY-THIS-SHAPE: no choice has been sent or saved here; the saved phase reads only what the status names.
+    // CONTROL: control_batch.sh 2026-12-16 (T56a), NVIDIA, --phase choices, restored green: shared/other_app_setting.h
+    //       with pause all as the default -> "FAIL: with nothing chosen the window's screen alone stands still".
+    d.fullscreen("DP-2", true);
+    check(d.still(1) && d.moves(0), "with nothing chosen the window's screen alone stands still");
+    d.fullscreen("DP-2", false);
+
     d.choose("pause_all");
     d.focus("DP-1", ScreenFocus::Window, true);
     check(d.moves(0) && d.moves(1), "a maximized window is not a fullscreen one: both screens move under pause all");
@@ -149,7 +158,7 @@ void choices() {
 //       drawn until the window has been gone"; refill() to one image fewer -> "FAIL: a screen that moves again
 //       has all its images"; offscreen.cpp keepCurrentOnly() forgetting the views of what it frees -> "FAIL: a
 //       stop and its end raise no validation message"; backend/daemon/wallpaper_manager.h kStopSettle of 1 s ->
-//       "FAIL: unless set otherwise a stop settles in 2 s".
+//       "FAIL: unless set otherwise a stop settles in 2 s". No settling at the end run again 2026-12-16 (T56a).
 // COVERAGE-ASSERT: every one of the things given back is counted present first.
 void stopGivesBack(const Wallpapers& w, bool validated) {
     const char* kGoals = "P4.402 (what a stop gives back)";
@@ -235,7 +244,7 @@ void stopGivesBack(const Wallpapers& w, bool validated) {
 // CONTROL: control_batch.sh 2026-12-13, NVIDIA, --phase briefChanges, each alone, each restored green; in
 //       backend/daemon/wallpaper_manager.cpp unless named: settled() never resetting differsSince ->
 //       "FAIL: windows fullscreen for a moment each free nothing"; settleStopLocked() not asking it while a stop in
-//       force is wanted -> "FAIL: short looks at the desktop during a stop load nothing". Both run again for T48b.
+//       force is wanted -> "FAIL: short looks at the desktop during a stop load nothing". Both run again for T48b, the second 2026-12-16 (T56a).
 void briefChanges(const Wallpapers& w) {
     const char* kGoals = "P4.402 (short changes)";
     constexpr Millis kSettle = 1500ms, kShort = 450ms;
@@ -397,9 +406,9 @@ void catchUp() {
 //       record on disk is what the next start reads.
 // CONTROL: control_batch.sh 2026-12-13, NVIDIA, --phase buildGivenUp, each alone, each restored green; in
 //       backend/daemon/wallpaper_manager.cpp unless named: backend/daemon/pass_breaks.cpp takeTurn() never
-//       answering OtherApp -> "FAIL: a stop gives up a build under way"; the pass given up marked serviced ->
+//       answering Stopped (then named OtherApp) -> "FAIL: a stop gives up a build under way"; the pass given up marked serviced ->
 //       "FAIL: a build given up by a stop is still owed"; settleStopLocked() posting nothing at the end ->
-//       "FAIL: the build given up by a stop is made after it".
+//       "FAIL: the build given up by a stop is made after it". The first run again 2026-12-16 (T56a).
 void buildGivenUp(const Wallpapers& w) {
     const char* kGoals = "P4.403 (a build given up)";
     const ScratchDir scratch("fs_build");
@@ -528,14 +537,16 @@ void stopCredit() {
 //       backend/daemon/wallpaper_manager.cpp unless named: the constructor not beginning with the wait ->
 //       "FAIL: a start with Stop saved under a fullscreen window"; exportCurrentFrame() never answering Stopped ->
 //       "FAIL: a screen not loaded yet says it is stopped"; settleStopLocked() posting nothing at the end ->
-//       "FAIL: the saved wallpapers move once the window has gone". All three run again for T48b.
+//       "FAIL: the saved wallpapers move once the window has gone". All three run again for T48b. 2026-12-16 (T56a),
+//       P4.467: backend/daemon/config_store.cpp load() not handing the choice over, and Pause for a display asleep, whose
+//       Stop would wait too -> "FAIL: a start with Stop saved under a fullscreen window".
 void startStopped(const Wallpapers& w) {
     const char* kGoals = "P4.403 (a start under a fullscreen window)";
     const ScratchDir scratch("fs_start");
     const std::string video = asset("wallpaper_tone.mp4");
     WallpaperManager::Config c = config();
     c.stopSettle = 1s;
-    c.awaitFullscreenReports = true;
+    c.awaitReports = true;
     c.configFile = scratch.path() / "config.json";
     std::ofstream(c.configFile) << nlohmann::json{
         {"version", 1},
@@ -566,7 +577,8 @@ void startStopped(const Wallpapers& w) {
 //       heard, and then soon; a yes right after the last no still keeps everything back; a screen never heard
 //       of is waited for no longer than the time set; with nobody to wait for a start loads at once. Meanwhile
 //       GetFrame answers Stopped and the status does not say the wallpapers are stopped.
-// WHY-THIS-SHAPE: no choice is saved, so the default is what waits. The time set is 6 s where a screen's word
+// WHY-THIS-SHAPE: Stop is saved, the one choice that waits, and Pause for a display asleep, whose Stop waits for
+//       word of the displays too, which nobody here gives. The time set is 6 s where a screen's word
 //       must end the wait, so the two ends cannot be mistaken for each other, and 1.5 s, as a lower bound, where
 //       it must end by itself. The screens go on repeating their no, as the plugin may, and a third one has no
 //       wallpaper and says nothing. Pictures alone would miss a file opened too early, so images and files count.
@@ -578,7 +590,9 @@ void startStopped(const Wallpapers& w) {
 //       without a wallpaper too, and a repeated no beginning the last quarter second anew -> "FAIL: a start loads
 //       once both screens with a wallpaper are heard"; no quarter second after the last no -> "FAIL: a window
 //       reported right after the last screen's no"; a wait of an hour -> "FAIL: a screen never heard of is waited
-//       for"; the constructor not looking at awaitFullscreenReports -> "FAIL: a start with nobody to wait for"
+//       for"; the constructor not looking at awaitReports -> "FAIL: a start with nobody to wait for". All but GetFrame's
+//       run again 2026-12-16 (T56a) on startHeardLocked() and hearLocked(), where the wait now ends; the one about a
+//       screen without a wallpaper without the repeated no.
 void startHeard(const Wallpapers& w) {
     const char* kGoals = "P4.414 (what a start waits for)";
     constexpr Millis kLong = 6s, kShort = 1500ms;
@@ -587,10 +601,12 @@ void startHeard(const Wallpapers& w) {
     const auto startConfig = [&](Clock::duration settle, bool waits) {
         WallpaperManager::Config c = config();
         c.stopSettle = settle;
-        c.awaitFullscreenReports = waits;
+        c.awaitReports = waits;
         c.configFile = scratch.path() / "config.json";
         std::ofstream(c.configFile, std::ios::trunc) << nlohmann::json{
             {"version", 1},
+            {"other_app_fullscreen", "stop"},
+            {"display_asleep", "pause"},
             {"monitors",
              {{{"monitor_id", 0}, {"type", "video"}, {"path", video}, {"output", "DP-1"}},
               {{"monitor_id", 1}, {"type", "static"}, {"path", w.still("green")}, {"output", "DP-2"}}}}}.dump();
@@ -677,6 +693,7 @@ void startSession(NameWatcher& names, const Wallpapers& w) {
         fs::create_directories(scratch.path() / "wallpaperx", ec);
         std::ofstream(scratch.path() / "wallpaperx" / "config.json") << nlohmann::json{
             {"version", 1},
+            {"other_app_fullscreen", "stop"},
             {"monitors", {{{"monitor_id", 0}, {"type", "static"}, {"path", w.still("green")}, {"output", "DP-1"}}}}}.dump();
         const auto began = Clock::now();
         scene_rig::Rig rig(names, {"XDG_CONFIG_HOME=" + scratch.path().string(), std::string("XDG_CURRENT_DESKTOP=") + session.desktop}, false);
@@ -717,7 +734,8 @@ void startSession(NameWatcher& names, const Wallpapers& w) {
 //       reports the window keeps the stop"; a yes not ending the grace -> "FAIL: a stop taken over by a new
 //       process ends"; the grace never expiring -> "FAIL: a stop ends in time with nobody"; the same -> "FAIL:
 //       a stop ends in time with only a no"; half the grace -> "FAIL: for the time set and the settling time
-//       with nobody"; the same -> "FAIL: for the time set and the settling time with only a no".
+//       with nobody"; the same -> "FAIL: for the time set and the settling time with only a no". The yes not stored run
+//       again 2026-12-16 (T56a).
 void reporterLeaves() {
     const char* kGoals = "P4.404";
     constexpr Millis kSettle = 300ms;
@@ -915,7 +933,7 @@ void lockScreen() {
 //       while a stop is in force -> "FAIL: two desktop processes under one window do not end a stop"; a
 //       reporter's leaving dropping every report for the screen -> "FAIL: a stop stands when the first of two";
 //       the same -> "FAIL: a stop stands when the second of two"; a no stored as a yes while a stop is in force
-//       -> "FAIL: the stop ends when the last process".
+//       -> "FAIL: the stop ends when the last process"; this one run again 2026-12-16 (T56a).
 void twoDesktops() {
     const char* kGoals = "P4.405 (two desktop processes)";
     constexpr Millis kSettle = 300ms;
@@ -960,7 +978,7 @@ void twoDesktops() {
 //       window term -> "FAIL: the restart happens while every screen is covered under stop"; a window on any
 //       screen covering all -> "FAIL: no restart while one of two screens is free under";
 //       restartNoticedLocked() without served() -> "FAIL: the restart happens while every screen is covered
-//       under keep_running".
+//       under keep_running". The window term run again 2026-12-16 (T56a).
 void restart() {
     const char* kGoals = "P4.406";
     constexpr Millis kQuiet = 300ms, kAfter = 4000ms;
@@ -996,20 +1014,21 @@ void restart() {
     }
 }
 
-// GOAL (P4.407): the choice is absent until made, and until then stop is in force; a choice, the default
+// GOAL (P4.407): the choice is absent until made, and until then pause per monitor is in force; a choice, the default
 //       included, is in the file and in force after a restart; a value this build does not know is kept as it
 //       was read, through another setting's save, with the default in force.
 // WHY-THIS-SHAPE: the file itself is read, since the status answers from memory; the unknown value is an
 //       object, so a value kept as text in quotes would show.
 // CONTROL: control_batch.sh 2026-12-13, NVIDIA, --phase saved, each alone, each restored green; in
-//       backend/daemon/wallpaper_manager.cpp unless named: shared/other_app_setting.h with pause all as the
-//       default -> "FAIL: with no choice made stop is in force"; the constructor filling in the
+//       backend/daemon/wallpaper_manager.cpp unless named: the constructor filling in the
 //       default -> "FAIL: a choice not made is not in the file"; configToWriteLocked() without the setting ->
 //       "FAIL: a choice is in the file once it has been taken"; backend/daemon/config_store.cpp load() not
 //       handing it over -> "FAIL: a choice survives a restart"; the default stored as absent -> "FAIL: a choice
 //       of the default is in the file too"; the snapshot naming the default instead -> "FAIL: a choice this
 //       build does not know is reported as unknown"; configToWriteLocked() dropping an unknown value -> "FAIL:
-//       a choice this build does not know is kept as it was read". All run again for T48b.
+//       a choice this build does not know is kept as it was read". All run again for T48b, when the default was Stop.
+//       2026-12-16 (T56a), likewise: shared/other_app_setting.h with pause all as the default -> "FAIL: with no choice made
+//       pause per monitor is in force"; and again, as the code is now, the setting not written and load() not handing it over.
 void saved() {
     const ScratchDir scratch("fs_saved");
     const fs::path file = scratch.path() / "config.json";
@@ -1024,7 +1043,7 @@ void saved() {
     using Action = wallpaperx::OtherAppAction;
     {
         WallpaperManager m(c);
-        check(action(m) == Action::Stop, "with no choice made stop is in force");
+        check(action(m) == Action::PausePerMonitor, "with no choice made pause per monitor is in force");
         m.setSound(false);
         check(onDisk().is_object() && onDisk().contains("sound") && !onDisk().contains(kKey), "a choice not made is not in the file");
         m.setOtherAppFullscreen("mute");
@@ -1033,8 +1052,8 @@ void saved() {
     {
         WallpaperManager m(c);
         check(action(m) == Action::Mute, "a choice survives a restart");
-        m.setOtherAppFullscreen("stop");
-        check(onDisk().value(kKey, "") == "stop", "a choice of the default is in the file too");
+        m.setOtherAppFullscreen("pause_per_monitor");
+        check(onDisk().value(kKey, "") == "pause_per_monitor", "a choice of the default is in the file too");
     }
     const nlohmann::json newer = {{"dim", 0.5}};
     nlohmann::json edited = onDisk();
@@ -1059,10 +1078,11 @@ void saved() {
 //       hour, so that only a pause could hold the taking monitor.
 // CONTROL: control_batch.sh 2026-12-13, NVIDIA, --phase nameMoves, each alone, each restored green; in
 //       backend/daemon/wallpaper_manager.cpp unless named: setMonitorOutput() without changeStandstillLocked()
-//       -> "FAIL: the monitor a name is taken from shows a picture again"; an unknown value applied as pause
-//       all -> "FAIL: an unknown choice stops every screen, as the default does"; bindOutputLocked() leaving
-//       the name's fullscreen reports -> "FAIL: a name's reports do not go with it"; bindOutputLocked() leaving
-//       the name's grace -> "FAIL: a stop waiting for a screen's next report ends". All run again for T48b.
+//       -> "FAIL: the monitor a name is taken from shows a picture again"; bindOutputLocked() leaving the
+//       name's fullscreen reports -> "FAIL: a name's reports do not go with it"; bindOutputLocked() leaving the
+//       name's grace -> "FAIL: a stop waiting for a screen's next report ends". All run again for T48b, when the
+//       default was Stop. 2026-12-16 (T56a), likewise: shared/other_app_setting.h with pause all as the default -> "FAIL:
+//       an unknown choice pauses the window's screen alone, as the default does".
 void nameMoves() {
     const char* kGoals = "P4.407 (a screen's name moved)";
     const ScratchDir scratch("fs_name");
@@ -1095,7 +1115,7 @@ void nameMoves() {
     d.wallpaper(1, "video", asset("wallpaper_bands.mp4"));
     if (!drawn(d, {0, 1}, kGoals)) return;
     d.fullscreen("DP-1", true);
-    check(d.awaitStopped(true) && d.still(0) && d.still(1), "an unknown choice stops every screen, as the default does");
+    check(d.still(0) && d.moves(1) && !d.stopped(), "an unknown choice pauses the window's screen alone, as the default does");
     d.rename(1, "DP-1");
     check(d.moves(0) && d.moves(1), "a name's reports do not go with it to another monitor");
     d.choose("stop");
@@ -1105,6 +1125,151 @@ void nameMoves() {
     if (!d.staysStopped(true, 600ms)) return check(false, "a stop stands after the process that reported the window has left");
     d.rename(0, "DP-1");
     check(d.awaitStopped(false) && d.moves(0), "a stop waiting for a screen's next report ends when the screen's name moves");
+}
+
+const std::map<std::string, bool> kAsleep{{"DP-1", true}, {"DP-2", true}}, kAwake{{"DP-1", false}, {"DP-2", false}};
+
+// GOAL (P4.468, P4.471): with one display of two asleep its wallpaper stands still and the other plays on, nothing
+//       stopped; with both asleep everything but each screen's last picture is given back, and a display that is on
+//       again plays by itself. Pause, chosen and saved, only pauses them after a restart.
+// WHY-THIS-SHAPE: nothing is chosen at first, so the default is graded. What is given back is counted as in
+//       stopGivesBack. The second half starts from the file the first one left, so a choice not saved, not read or
+//       not followed all show as a stop.
+// CONTROL: control_batch.sh 2026-12-16 (T56a), NVIDIA, each alone, each restored green, --phase displaysAsleep, in
+//       backend/daemon/wallpaper_manager.cpp: everyDisplayAsleepLocked() passing over a display that is on -> "FAIL: with
+//       one display of two asleep the other plays on"; stopWantedLocked() never answering Asleep -> "FAIL: with every
+//       display asleep only each screen's last picture is kept"; it answering so for as long as that stop is in force ->
+//       "FAIL: a display that wakes plays again by itself"; displayAsleepLocked() holding DP-2 asleep after a stop ->
+//       "FAIL: with both displays awake both play again"; configToWriteLocked() without the setting, and the
+//       constructor not taking it from the file -> "FAIL: Pause for a display asleep is followed after a restart" each.
+void displaysAsleep(const Wallpapers& w) {
+    const char* kGoals = "P4.468, P4.471";
+    constexpr Millis kSettle = 500ms;
+    const ScratchDir scratch("fs_asleep");
+    const std::string video = asset("wallpaper_tone.mp4");
+    WallpaperManager::Config c = config();
+    c.stopSettle = kSettle;
+    c.configFile = scratch.path() / "config.json";
+    {
+        Desk d(c);
+        d.screen(0, "DP-1", kSizes[0]);
+        d.screen(1, "DP-2", kSizes[1]);
+        d.wallpaper(0, "video", video);
+        d.wallpaper(1, "scene", w.moving());
+        if (!drawn(d, {0, 1}, kGoals)) return;
+        d.asleep({{"DP-1", true}, {"DP-2", false}});
+        check(d.still(0) && d.moves(1) && d.staysStopped(false, 3 * kSettle), "with one display of two asleep the other plays on");
+        if (descriptorsOn(video) < 1 || imagesInAll() <= 2) return harnessFailure("nothing is held before the stop, so nothing could be seen going");
+        d.asleep(kAsleep);
+        const bool stopped = d.awaitStopped(true) && d.settle();
+        std::printf("other_app_fullscreen_test: both asleep: %d descriptors, %d images\n", descriptorsOn(video), imagesInAll());
+        check(stopped && descriptorsOn(video) == 0 && imagesOf(kSizes[0]) == 1 && imagesOf(kSizes[1]) == 1 && imagesInAll() == 2,
+              "with every display asleep only each screen's last picture is kept");
+        d.asleep({{"DP-1", false}, {"DP-2", true}});
+        check(d.moves(0) && d.still(1), "a display that wakes plays again by itself, the other not yet");
+        d.asleep(kAwake);
+        check(d.moves(0) && d.moves(1), "with both displays awake both play again");
+        d.manager.setDisplayAsleep("pause");
+    }
+    Desk d(c);
+    const std::vector<int> restored = d.manager.restoreSaved();
+    for (const int id : restored) d.worker.post(id);
+    if (restored.size() != 2) return harnessFailure("the config file did not restore two wallpapers");
+    if (!drawn(d, {0, 1}, kGoals)) return;
+    d.asleep(kAsleep);
+    check(d.still(0) && d.still(1) && d.staysStopped(false, 3 * kSettle) && descriptorsOn(video) > 0,
+          "Pause for a display asleep is followed after a restart: both stand still and nothing is given back");
+}
+
+// GOAL (P4.469, P4.470): the wallpapers stay let go of when the process that reported the sleep leaves, and while
+//       the next one says the displays still sleep; a client that asks for pictures and says nothing of the displays
+//       ends that, after the time set.
+// WHY-THIS-SHAPE: watched for longer than the time set before anybody asks, so a limit running without a client
+//       shows as a stop that ends; images and files are counted too, as a stop that only reads so would not. The time
+//       is a lower bound, which a slow host cannot break.
+// CONTROL: control_batch.sh 2026-12-16 (T56a), NVIDIA, each alone, each restored green, --phase sleepReporterLeaves, in
+//       backend/daemon/wallpaper_manager.cpp: forgetOutputsAsleep() keeping nothing -> "FAIL: nothing is loaded again
+//       after the process that reported the sleep has left"; setOutputsAsleep() not storing what the next reporter says
+//       -> "FAIL: nor while the next process says"; exportCurrentFrame() not noting who asks -> "FAIL: a client that
+//       asks for pictures"; the limit made no time at all -> "FAIL: it has the time set to say something".
+void sleepReporterLeaves() {
+    const char* kGoals = "P4.469, P4.470 (the reporter leaves)";
+    constexpr Millis kSettle = 300ms, kUnanswered = 1500ms;
+    const std::string video = asset("wallpaper_tone.mp4");
+    WallpaperManager::Config c = config();
+    c.stopSettle = kSettle;
+    c.stopUnansweredFor = kUnanswered;
+    Desk d(c);
+    d.screen(0, "DP-1", kSizes[0]);
+    d.screen(1, "DP-2", kSizes[1]);
+    d.wallpaper(0, "video", video);
+    d.wallpaper(1, "video", asset("wallpaper_bands.mp4"));
+    if (!drawn(d, {0, 1}, kGoals)) return;
+    d.asleep(kAsleep);
+    if (!d.awaitStopped(true) || !d.settle()) return check(false, "two sleeping displays put the stop in force");
+    const int made = g_made.load();
+    d.leaves(kPlasma);
+    check(d.staysStopped(true, kUnanswered + 4 * kSettle) && g_made.load() == made && descriptorsOn(video) == 0,
+          "nothing is loaded again after the process that reported the sleep has left");
+    d.asleep(kAsleep, kPlasma2);
+    check(d.staysStopped(true, 4 * kSettle), "nor while the next process says the displays still sleep");
+    d.leaves(kPlasma2);
+    if (!d.staysStopped(true, 2 * kSettle)) return check(false, "nor after that one has left too");
+    const auto asked = Clock::now();
+    static_cast<void>(d.hand(0, ":1.50"));
+    const bool ended = d.awaitStopped(false);
+    const auto took = Clock::now() - asked;
+    check(ended && d.moves(0), "a client that asks for pictures and says nothing of the displays ends the stop");
+    check(!ended || took >= kUnanswered, "it has the time set to say something of them first");
+}
+
+// GOAL (P4.469, P4.470): a daemon that starts while the displays sleep loads nothing, and shows its wallpapers once
+//       they wake; one told that nobody can know their state goes on at once.
+// WHY-THIS-SHAPE: as startStopped, with nothing chosen. For the second half the wait is 6 s and seen to hold first,
+//       so the picture can only be the word's doing.
+// CONTROL: control_batch.sh 2026-12-16 (T56a), NVIDIA, each alone, each restored green, --phase startAsleep, in
+//       backend/daemon/wallpaper_manager.cpp: the constructor waiting only for the fullscreen setting's Stop -> "FAIL: a
+//       start while the displays sleep loads nothing"; stopWantedLocked() answering Asleep for as long as that stop is
+//       in force -> "FAIL: the saved wallpapers move once the displays wake"; startHeardLocked() not taking an empty
+//       report for a word -> "FAIL: a start told that nobody knows the displays' state".
+void startAsleep(const Wallpapers& w) {
+    const char* kGoals = "P4.469, P4.470 (a start)";
+    const std::string video = asset("wallpaper_tone.mp4");
+    const ScratchDir scratch("fs_start_asleep");
+    WallpaperManager::Config c = config();
+    c.awaitReports = true;
+    c.configFile = scratch.path() / "config.json";
+    std::ofstream(c.configFile) << nlohmann::json{
+        {"version", 1},
+        {"monitors",
+         {{{"monitor_id", 0}, {"type", "video"}, {"path", video}, {"output", "DP-1"}},
+          {{"monitor_id", 1}, {"type", "scene"}, {"path", w.moving()}, {"output", "DP-2"}}}}}.dump();
+    for (const bool known : {true, false}) {
+        constexpr Millis kLong = 6s;
+        c.stopSettle = known ? Millis(1s) : kLong;
+        const int made = g_made.load();
+        const auto started = Clock::now();
+        Desk d(c);
+        const std::vector<int> restored = d.manager.restoreSaved();
+        for (const int id : restored) d.worker.post(id);
+        if (restored.size() != 2) return harnessFailure("the config file did not restore two wallpapers");
+        const auto loadedWithin = [&](Millis limit) {
+            return waitFor(limit, [&] { return g_made.load() != made || descriptorsOn(video) > 0; });
+        };
+        if (known) {
+            d.asleep(kAsleep);
+            if (Clock::now() - started > 900ms) return notVerified(kGoals, "this host took the settling time to start");
+            check(!loadedWithin(2200ms) && d.stopped(), "a start while the displays sleep loads nothing");
+            d.asleep(kAwake);
+            check(d.moves(0) && d.moves(1), "the saved wallpapers move once the displays wake");
+            continue;
+        }
+        const bool early = loadedWithin(700ms);
+        d.asleep({});
+        const bool soon = loadedWithin(2s);
+        if (Clock::now() - started > kLong - 1s) return notVerified(kGoals, "this host was too slow to tell the word from the end of the wait");
+        check(!early && soon, "a start told that nobody knows the displays' state goes on at once");
+    }
 }
 
 }  // namespace
@@ -1120,7 +1285,7 @@ int main() {
     if (!scratch.ok() || !stateHome.ok() || !w.ok) {
         harnessFailure("the wallpapers could not be written; no phase was run");
     } else if (!fs::exists(asset("wallpaper_tone.mp4")) || !fs::exists(asset("wallpaper_4k_long_gop.mp4"))) {
-        notVerified("P4.401 to P4.407, P4.414", "the video fixtures were not generated");
+        notVerified("P4.401 to P4.407, P4.414, P4.467 to P4.471", "the video fixtures were not generated");
     } else {
         // ffmpeg's one known message, excused by id as video_wallpaper_test does; nothing else is.
         const fs::path settings = scratch.path() / "vk_layer_settings.txt";
@@ -1154,6 +1319,9 @@ int main() {
         if (phaseSelected("restart")) guardedPhase("restart", [&] { restart(); });
         if (phaseSelected("saved")) guardedPhase("saved", [&] { saved(); });
         if (phaseSelected("nameMoves")) guardedPhase("nameMoves", [&] { nameMoves(); });
+        if (phaseSelected("displaysAsleep")) guardedPhase("displaysAsleep", [&] { displaysAsleep(w); });
+        if (phaseSelected("sleepReporterLeaves")) guardedPhase("sleepReporterLeaves", [&] { sleepReporterLeaves(); });
+        if (phaseSelected("startAsleep")) guardedPhase("startAsleep", [&] { startAsleep(w); });
     }
     const bool failed = reportCheckFailures();
     if (reportHarnessFaults("in other_app_fullscreen_test's own staging or the host, not in the daemon")) return 1;

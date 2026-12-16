@@ -109,11 +109,17 @@ private:
     // saved; wakes the worker when the screen's answer changed.
     void setOutputFullscreen(const std::string& client, const std::string& outputName, bool fullscreen);
 
-    // What every screen does meanwhile, by OtherAppAction name. Saved, waited on and announced like
+    // Every display `client` knows and whether each is asleep, in place of what it said before. Not saved; wakes the
+    // worker when that changed anything.
+    void setOutputsAsleep(const std::string& client, const std::map<std::string, bool>& outputs);
+
+    // What every screen does while another application is fullscreen, by OtherAppAction name. Saved, waited on and announced like
     // SetMonitorPause.
     void setOtherAppFullscreen(const std::string& action);
     // The same for another application playing audio, by OtherAudioAction name.
     void setOtherAppAudio(const std::string& action);
+    // The same for a screen whose display is asleep, by DisplayAsleepAction name.
+    void setDisplayAsleep(const std::string& action);
     // The same while the computer runs on battery, by BatteryAction name.
     void setOnBattery(const std::string& action);
 

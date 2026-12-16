@@ -224,13 +224,16 @@ public:
     // GetStatus's `other_app_fullscreen`: the choice by name, null for one a newer daemon wrote. With
     // reportsOtherApp false there is no such key, as a daemon older than the setting answers.
     bool reportsOtherApp = true;
-    QJsonValue otherApp = QStringLiteral("stop");
+    QJsonValue otherApp = QStringLiteral("pause_per_monitor");
     // The same of `other_app_audio`.
     bool reportsOtherAudio = true;
     QJsonValue otherAudio = QStringLiteral("keep_running");
     // The same of `on_battery`.
     bool reportsOnBattery = true;
     QJsonValue onBattery = QStringLiteral("pause");
+    // The same of `display_asleep`.
+    bool reportsDisplayAsleep = true;
+    QJsonValue displayAsleep = QStringLiteral("stop");
     // The same of `post_processing` and `texture_resolution`, which a daemon has both of or neither.
     bool reportsSceneQuality = true;
     QJsonValue postProcessing = QStringLiteral("ultra");
@@ -355,6 +358,11 @@ public:
                                                                   {QStringLiteral("reported"), false},
                                                                   {QStringLiteral("on_battery"), false}});
         }
+        if (reportsDisplayAsleep) {
+            root.insert(QStringLiteral("display_asleep"), QJsonObject{{QStringLiteral("action"), displayAsleep},
+                                                                      {QStringLiteral("reported"), false},
+                                                                      {QStringLiteral("stopped"), false}});
+        }
         if (reportsSceneQuality) {
             root.insert(QStringLiteral("post_processing"), QJsonObject{{QStringLiteral("action"), postProcessing}});
             root.insert(QStringLiteral("texture_resolution"), QJsonObject{{QStringLiteral("action"), textureResolution}});
@@ -370,8 +378,8 @@ protected:
         // The settings whose change the daemon announces with ConfigChanged, and a wallpaper set, which it
         // announces always.
         const auto settings = [this] {
-            return std::tuple(pause, sound, screenSound, frameRate, screenFrameRate, otherApp, otherAudio, onBattery, postProcessing, textureResolution,
-                              pictureCompression);
+            return std::tuple(pause, sound, screenSound, frameRate, screenFrameRate, otherApp, otherAudio, onBattery, displayAsleep, postProcessing,
+                              textureResolution, pictureCompression);
         };
         const auto before = settings();
         Refusal refusal = take(call);
@@ -420,6 +428,8 @@ protected:
             otherAudio = call.args.value(0).toString();
         } else if (call.member == u"SetOnBattery") {
             onBattery = call.args.value(0).toString();
+        } else if (call.member == u"SetDisplayAsleep") {
+            displayAsleep = call.args.value(0).toString();
         } else if (call.member == u"SetPostProcessing") {
             postProcessing = call.args.value(0).toString();
         } else if (call.member == u"SetTextureResolution") {

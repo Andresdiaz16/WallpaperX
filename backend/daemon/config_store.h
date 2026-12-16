@@ -71,10 +71,11 @@ struct PersistedConfig {
     // The root `frame_rate` field as JSON text, empty when absent (frame_rate_setting.h).
     std::string frameRateJson;
 
-    // The root `other_app_fullscreen`, `other_app_audio` and `on_battery` fields as JSON text, empty when
-    // absent (other_app_setting.h).
+    // The root `other_app_fullscreen`, `other_app_audio`, `display_asleep` and `on_battery` fields as JSON text,
+    // empty when absent (other_app_setting.h).
     std::string otherAppFullscreenJson;
     std::string otherAppAudioJson;
+    std::string displayAsleepJson;
     std::string onBatteryJson;
 
     // The root `post_processing`, `texture_resolution` and `picture_compression` fields as JSON text, empty when absent
@@ -129,17 +130,8 @@ std::string toJsonText(const OutputSize& size);
 OutputSize outputSizeFromJson(const std::string& text);
 
 struct LoadResult {
-    std::vector<PersistedWallpaper> entries;
-
-    // The settings at the root, as PersistedConfig carries them.
-    std::string soundJson;
-    std::string frameRateJson;
-    std::string otherAppFullscreenJson;
-    std::string otherAppAudioJson;
-    std::string onBatteryJson;
-    std::string postProcessingJson;
-    std::string textureResolutionJson;
-    std::string pictureCompressionJson;
+    // Empty unless all of the file was read.
+    PersistedConfig config;
 
     // Empty when nothing was wrong, including the ordinary case of no file at all.
     std::string error;

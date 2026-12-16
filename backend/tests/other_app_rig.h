@@ -204,6 +204,10 @@ public:
     void fullscreen(const char* output, bool yes, const char* who = kPlasma) {
         if (manager.setOutputFullscreen(output, yes, who)) worker.wake();
     }
+    // All `who` says of the displays, true for one asleep; empty, that it cannot tell.
+    void asleep(const std::map<std::string, bool>& displays, const char* who = kPlasma) {
+        if (manager.setOutputsAsleep(displays, who)) worker.wake();
+    }
     void visible(const char* output, bool yes, const char* who) {
         manager.setOutputVisible(output, yes, who);
         worker.wake();
@@ -216,7 +220,8 @@ public:
     void leaves(const char* who) {
         const bool focusGone = manager.forgetOutputFocus(who);
         const bool fullscreenGone = manager.forgetOutputFullscreen(who);
-        if (manager.forgetOutputVisibility(who) || focusGone || fullscreenGone) worker.wake();
+        const bool asleepGone = manager.forgetOutputsAsleep(who);
+        if (manager.forgetOutputVisibility(who) || focusGone || fullscreenGone || asleepGone) worker.wake();
     }
 
     // Runs `work` on the render thread and waits for it; false, as a harness fault, when it never ran.
@@ -278,7 +283,8 @@ public:
         return after == before;
     }
 
-    bool stopped() const { return manager.snapshot().otherAppFullscreen.stopped; }
+    // For a fullscreen window or for the displays' sleep.
+    bool stopped() const { return manager.snapshot().stopped(); }
     bool awaitStopped(bool want, Millis limit = 10s) {
         return waitFor(limit, [&] { return stopped() == want; });
     }

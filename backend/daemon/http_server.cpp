@@ -273,9 +273,9 @@ void HttpServer::registerRoutes() {
                 sendJson(res, out);
                 return;
             }
-            // Every screen stopped for a fullscreen application: the plugin keeps the picture it shows and
-            // no other.
-            out["stopped"] = snap.otherAppFullscreen.stopped;
+            // Every screen stopped, for a fullscreen application or the displays' sleep: the plugin keeps the
+            // picture it shows and no other.
+            out["stopped"] = snap.stopped();
             // The mode as applied, so a setting a newer build wrote reads as the play it is here. For a
             // plugin older than SetOutputFullscreen, which has a fullscreen window hide a screen that pauses.
             const auto pause = snap.pause.find(monitorId);
@@ -329,9 +329,10 @@ void HttpServer::registerRoutes() {
             } else if (monitor.hasFrame) {
                 ++showing;
                 perMonitor[key] = {{"state", "showing"}, {"detail", ""}};
-            } else if (snap.otherAppFullscreen.stopped) {
+            } else if (snap.stopped()) {
                 // Held back by the user's own setting, so nothing is owed yet.
-                perMonitor[key] = {{"state", "stopped"}, {"detail", "an application is fullscreen"}};
+                perMonitor[key] = {{"state", "stopped"},
+                                   {"detail", snap.displayAsleep.stopped ? "every display is asleep" : "an application is fullscreen"}};
             } else {
                 // Every monitor here has an outstanding render, since "no frame" is only set
                 // alongside a bumped request counter. Counted rather than assumed: a fourth

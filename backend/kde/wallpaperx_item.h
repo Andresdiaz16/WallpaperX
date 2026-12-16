@@ -84,8 +84,8 @@ class WallpaperXItem : public QQuickItem {
     // This screen's pause mode as /config names it, set by main.qml, for such an older daemon alone. Empty
     // while unknown, which a fullscreen window hides as it does every mode but "play".
     Q_PROPERTY(QString pauseMode READ pauseMode WRITE setPauseMode NOTIFY pauseModeChanged)
-    // Whether the daemon has every wallpaper stopped for a fullscreen application, as /config says it, set by
-    // main.qml. Becoming so, this item lets go of every import but the one it shows: the daemon has freed
+    // Whether the daemon has every wallpaper stopped, for a fullscreen application or the displays' sleep, as
+    // /config says it, set by main.qml. Becoming so, this item lets go of every import but the one it shows: the daemon has freed
     // those images, and an import would keep their graphics memory.
     Q_PROPERTY(bool stopped READ stopped WRITE setStopped NOTIFY stoppedChanged)
     // Why nothing is being drawn, when nothing is. Empty while the wallpaper is showing, so QML
@@ -377,11 +377,13 @@ private:
     // Takes the desktop to be drawing this item until a pass, or the want of one, says otherwise.
     void assumeDrawn();
 
-    // Whether something other than the compositor's drawing says nobody can see this screen: the
-    // session's screen locker or, for a daemon that cannot be told of it, a fullscreen window over a
+    // Whether the display this item's screen names is switched off by the power settings.
+    bool displayAsleep() const;
+    // Whether something other than the compositor's drawing says nobody can see this screen: its display
+    // asleep, the session's screen locker or, for a daemon that cannot be told of it, a fullscreen window over a
     // screen that pauses. A paused wallpaper hands nothing over, so its paint watch never runs, and KWin goes on drawing a
     // desktop under a fullscreen window; neither would ever be reported from the drawing alone.
-    // Never in the lock screen's own process.
+    // In the lock screen's own process only the display's sleep does.
     bool hiddenByState() const;
     // Acts on a change of any of those facts, whether or not the answer moved. GUI thread.
     void hiddenByStateChanged();

@@ -2,8 +2,8 @@
 
 #pragma once
 
-// What the wallpapers do while another application is doing something, or while the computer runs on battery,
-// shared by the daemon, wpxctl and the app. Header-only: the app does not link the daemon.
+// What the wallpapers do while another application is doing something, while a display is asleep, or while the
+// computer runs on battery, shared by the daemon, wpxctl and the app. Header-only: the app does not link the daemon.
 
 #include "setting_choices.h"
 
@@ -22,7 +22,7 @@ inline constexpr OtherAppActionNames kOtherAppActions[] = {
      "every screen stops and its graphics memory is given back; each keeps its last picture"},
 };
 
-inline constexpr OtherAppAction kDefaultOtherAppFullscreen = OtherAppAction::Stop;
+inline constexpr OtherAppAction kDefaultOtherAppFullscreen = OtherAppAction::PausePerMonitor;
 
 // While another application plays audio.
 enum class OtherAudioAction { KeepRunning, Mute, Pause };
@@ -35,6 +35,19 @@ inline constexpr OtherAudioActionNames kOtherAudioActions[] = {
 };
 
 inline constexpr OtherAudioAction kDefaultOtherAudio = OtherAudioAction::KeepRunning;
+
+// While a display is asleep: switched off by the power settings, not merely locked or covered.
+enum class DisplayAsleepAction { Pause, Stop };
+using DisplayAsleepActionNames = ChoiceNames<DisplayAsleepAction>;
+
+inline constexpr DisplayAsleepActionNames kDisplayAsleepActions[] = {
+    {DisplayAsleepAction::Pause, "pause", "pause", "a screen pauses until its display wakes"},
+    {DisplayAsleepAction::Stop, "stop", "stop",
+     "a screen pauses until its display wakes, and once every display is asleep the graphics memory is given "
+     "back; each keeps its last picture"},
+};
+
+inline constexpr DisplayAsleepAction kDefaultDisplayAsleep = DisplayAsleepAction::Stop;
 
 // While the computer runs on battery, as UPower says.
 enum class BatteryAction { KeepRunning, Pause };
@@ -49,10 +62,13 @@ inline constexpr BatteryAction kDefaultBattery = BatteryAction::Pause;
 
 static_assert(inEnumOrder(kOtherAppActions, OtherAppAction::Stop), "one row per OtherAppAction, in the enum's order");
 static_assert(inEnumOrder(kOtherAudioActions, OtherAudioAction::Pause), "one row per OtherAudioAction, in the enum's order");
+static_assert(inEnumOrder(kDisplayAsleepActions, DisplayAsleepAction::Stop),
+              "one row per DisplayAsleepAction, in the enum's order");
 static_assert(inEnumOrder(kBatteryActions, BatteryAction::Pause), "one row per BatteryAction, in the enum's order");
 
 constexpr const auto& tableOf(OtherAppAction) { return kOtherAppActions; }
 constexpr const auto& tableOf(OtherAudioAction) { return kOtherAudioActions; }
+constexpr const auto& tableOf(DisplayAsleepAction) { return kDisplayAsleepActions; }
 constexpr const auto& tableOf(BatteryAction) { return kBatteryActions; }
 
 }  // namespace wallpaperx

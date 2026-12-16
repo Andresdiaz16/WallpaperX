@@ -1074,7 +1074,8 @@ void preset(const fs::path& scratch) {
 //       gave [...RenderFailed] ..." (likewise); getStatus() telling the default post-processing (preset-status) ->
 //       "FAIL: GetStatus tells both settings of the preset". 2026-12-15 (T52c), likewise: setPictureCompression() telling nobody
 //       (dbus_service.cpp, b_announce) -> "... is announced once"; an unknown one taken as on (backend/daemon/wallpaper_manager.cpp,
-//       b_anyword) -> "... is refused as InvalidArgs: SetPictureCompression gave [] ...".
+//       b_anyword) -> "... is refused as InvalidArgs: SetPictureCompression gave [] ...". 2026-12-16 (T56a), likewise:
+//       setDisplayAsleep() telling nobody (dbus_service.cpp) -> "... is announced once".
 void presetOverBus() {
     NameWatcher names;
     scene_rig::Rig rig(names);
@@ -1105,9 +1106,10 @@ void presetOverBus() {
     const nlohmann::json status = getStatus(rig.proxy()).json();
     check(status.at("frame_rate").value("rate", 0) == 15 && status.at("post_processing").value("action", "") == "disabled",
           "GetStatus tells both settings of the preset");
-    // COVERAGE-ASSERT: five settings beside the preset, each refused once and changed once.
+    // COVERAGE-ASSERT: six settings beside the preset, each refused once and changed once.
     const std::pair<const char*, const char*> others[] = {
-        {"SetOtherAppFullscreen", "mute"}, {"SetOtherAppAudio", "mute"}, {"SetOnBattery", "keep_running"}, {"SetPostProcessing", "enabled"},
+        {"SetOtherAppFullscreen", "mute"}, {"SetOtherAppAudio", "mute"}, {"SetOnBattery", "keep_running"}, {"SetDisplayAsleep", "pause"},
+        {"SetPostProcessing", "enabled"},
         {"SetPictureCompression", "off"}};
     std::string misnamed;
     int changed = 0;
@@ -1139,7 +1141,8 @@ void presetOverBus() {
 //       after a restart"; unknown values dropped there (saved-unknown-dropped) -> "... are kept as read ...", told as the
 //       default (saved-unknown-told) -> "... are told as not known", taken for Disabled (saved-unknown-drawn) -> "with values
 //       this version does not know a scene is drawn as with none". T50c, shared/scene_quality_setting.h:
-//       kDefaultTextureResolution put back to Automatic (saved-default-automatic) -> "with nothing chosen ...".
+//       kDefaultTextureResolution put back to Automatic (saved-default-automatic) -> "with nothing chosen ...". Not written
+//       and the two not taken from the file run again 2026-12-16 (T56a).
 void saved(const Scenes& w, const fs::path& scratch) {
     const fs::path file = scratch / "saved" / "config.json";
     const auto start = [&] {

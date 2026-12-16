@@ -75,7 +75,7 @@ WallpaperItem {
     readonly property int monitorId:
         (root.reply && typeof root.reply.monitor_id === "number") ? root.reply.monitor_id : -1
 
-    // Whether the daemon has every wallpaper stopped for a fullscreen application.
+    // Whether the daemon has every wallpaper stopped, for a fullscreen application or the displays' sleep.
     readonly property bool stopped: root.reply !== null && root.reply.stopped === true
 
     // This screen's pause mode, by which a fullscreen window hides it from a daemon older than the report

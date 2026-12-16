@@ -275,6 +275,20 @@ struct OtherAppAudioStatus {
     bool playing = false;
 };
 
+// What the wallpapers do while a display is asleep, and where that stands.
+struct DisplayAsleepStatus {
+    // Nothing for a setting a newer build wrote, which this one keeps and applies as the default.
+    std::optional<DisplayAsleepAction> action = kDefaultDisplayAsleep;
+    // Whether anything is known of the displays: from someone connected, or kept from the last of them to leave.
+    // With nothing known all are taken to be awake.
+    bool reported = false;
+    // The displays known to be asleep and those known to be awake, whatever the action, by connector name.
+    std::vector<std::string> asleep;
+    std::vector<std::string> awake;
+    // As OtherAppFullscreenStatus::stopped, for every display being asleep. At most one of the two is true.
+    bool stopped = false;
+};
+
 // What the wallpapers do while the computer runs on battery, and where that stands.
 struct OnBatteryStatus {
     // Nothing for a setting a newer build wrote, which this one keeps and applies as the default.
@@ -422,9 +436,9 @@ enum class NoFrameReason {
     TooManyDescriptors,  // there is a frame, but this consumer has kMaxDescriptorsPerClient
                          // descriptors it has not given back. Its own doing, and temporary: a
                          // release or leaving the bus ends them.
-    Stopped,         // no frame, and none until no application is fullscreen any more: the user has
-                     // every wallpaper stopped meanwhile. Also while a daemon that has just started
-                     // waits to hear whether one is (Config::awaitFullscreenReports)
+    Stopped,         // no frame, and none until no application is fullscreen any more, or a display is
+                     // awake again: the user has every wallpaper stopped meanwhile. Also while a daemon
+                     // that has just started waits to hear whether either is so (Config::awaitReports)
 };
 
 // The result of asking for a monitor's current frame: the frame, or the reason it was not
@@ -614,8 +628,9 @@ public:
     // coming back inside this carries on from the open decoder at once.
     static constexpr std::chrono::seconds kPausedSessionRelease{30};
 
-    // How long OtherAppAction::Stop must have been called for, or no longer, before the memory is given
-    // back or the wallpapers are loaded again; they stand still meanwhile. A game opening its window, a
+    // How long a stop, OtherAppAction's or DisplayAsleepAction's, must have been called for, or no longer, before
+    // the memory is given back or the wallpapers are loaded again, which a display that wakes does not wait
+    // for; they stand still meanwhile. A game opening its window, a
     // video's fullscreen button and a look at the desktop each change the answer more than once within
     // a second or so, and every change acted on costs a scene's whole load.
     static constexpr std::chrono::seconds kStopSettle{2};
@@ -624,10 +639,11 @@ public:
     static constexpr std::chrono::seconds kOtherAudioSettle{2};
     // How long OtherAppAction::Stop outlasts whoever reported the fullscreen application leaving the bus, with
     // none reported on that screen since: longer than plasmashell takes to start again and list the windows,
-    // and bounded for an application that ended meanwhile.
+    // and bounded for an application that ended meanwhile. Likewise how long displays last said to be asleep count
+    // as such once somebody shows a wallpaper and says nothing of them (LeftAsleep).
     static constexpr std::chrono::seconds kStopUnansweredFor{30};
-    // How long a starting daemon goes on waiting once every screen with a wallpaper has been heard of: the plugin
-    // may say no for one a few milliseconds before it has listed the windows.
+    // How long a starting daemon goes on waiting once it has heard whether a window is fullscreen on every screen
+    // with a wallpaper: the plugin may say no for one a few milliseconds before it has listed the windows.
     static constexpr std::chrono::milliseconds kStartHeardSettle{250};
 
     // How often one consumer's refusal on one monitor is worth a line. A consumer that holds its
@@ -743,10 +759,10 @@ public:
         std::chrono::steady_clock::duration otherAudioSettle = kOtherAudioSettle;
         std::chrono::steady_clock::duration stopUnansweredFor = kStopUnansweredFor;
 
-        // Whether somebody will say what is fullscreen, so that a start with OtherAppAction::Stop waits to hear
-        // it. Off by default for configFile's reason: the daemon opts in under Plasma, whose wallpaper plugin
-        // alone says it.
-        bool awaitFullscreenReports = false;
+        // Whether somebody will say what is fullscreen and which displays are asleep, so that a start with
+        // OtherAppAction::Stop or DisplayAsleepAction::Stop waits to hear it. Off by default for configFile's
+        // reason: the daemon opts in under Plasma, whose wallpaper plugin alone says it.
+        bool awaitReports = false;
 
         std::chrono::steady_clock::duration refusalLogInterval = kRefusalLogInterval;
         std::chrono::steady_clock::duration cleanPlayAfter = kCleanPlayAfter;
@@ -874,6 +890,20 @@ public:
     // forgetOutputVisibility() for the same client, whose reports say whether the window was covering.
     bool forgetOutputFullscreen(const std::string& client);
 
+    // Records all `reporter` knows of the displays: by connector name, whether each is asleep. One that disconnected
+    // in its sleep is among them while no other is awake. It replaces what the same reporter said before; empty,
+    // it cannot tell. Any saying a display is asleep is enough, and one nobody speaks for is awake. Not persisted,
+    // and a name may be one no monitor answers to. Throws InvalidRequest for a name the shared validator rejects and
+    // for more displays than kMaxMonitors. Returns whether any of it moved, or it was the last word a daemon still
+    // starting waited for, when the caller wakes the render worker.
+    //
+    // Apart from setOutputVisible(), which the same reporter also answers with no: that says a picture is not
+    // seen, which stops its wallpaper and soon its decoder; this says why, which the user has a setting for.
+    bool setOutputsAsleep(const std::map<std::string, bool>& outputs, const std::string& reporter);
+    // Drops what `client` said, which is kept as LeftAsleep where it was the last to speak, and that it asked for
+    // pictures. Returns whether the caller wakes the render worker.
+    bool forgetOutputsAsleep(const std::string& client);
+
     // Sets what every screen does while another application is fullscreen on any of them, by OtherAppAction
     // name. Throws InvalidRequest for an unknown one. Persisted, saved and waited on as setSound() is. The
     // caller wakes the render worker. Returns whether the setting changed.
@@ -881,6 +911,8 @@ public:
     // The same of what every screen does while another application plays audio, by OtherAudioAction name. The
     // sound server is connected to, and left, on the clock round the caller's wake brings.
     bool setOtherAppAudio(const std::string& action);
+    // The same of what a screen does while its display is asleep, by DisplayAsleepAction name.
+    bool setDisplayAsleep(const std::string& action);
     // The same of what every screen does while the computer runs on battery, by BatteryAction name, and the
     // system bus for UPower.
     bool setOnBattery(const std::string& action);
@@ -915,7 +947,7 @@ public:
     // How large the pictures of scenes are held, by TextureResolution name: changed only where every scene on
     // screen can be drawn with it, which are built here, so it takes as long as they do. Otherwise throws why,
     // the setting and every picture as they were. A scene on screen is one whose picture is up, its screen
-    // hidden or not. While the wallpapers are stopped for a fullscreen application none is built, and the
+    // hidden or not. While the wallpapers are stopped (Stop) none is built, and the
     // setting changes at once, unless a picture still up is of a scene past its limit with it. Whatever is not
     // built here is when next needed, and fails then like any. The save is queued and not waited on, as drawing
     // would wait too.
@@ -1039,7 +1071,7 @@ public:
     // Called on the render thread with m_gpuMutex held, never m_stateMutex, when a render, a playing video
     // or a scene's clock has changed what GetStatus reports of a monitor's picture: its SceneStatus, the
     // first for a wallpaper included, or its last_error appearing, changing or clearing; and when every
-    // screen stops for a fullscreen application or starts again. Once per render or
+    // screen stops, or starts again, for a fullscreen application or for the displays' sleep. Once per render or
     // clock round that changed one, never for one that changed nothing. Not for a request's own change,
     // which the request announces. Empty stops it: see ChangeNotice.
     void onPictureReportChanged(std::function<void()> changed) { m_pictureReportNotice.set(std::move(changed)); }
@@ -1222,6 +1254,9 @@ public:
 
         OtherAppFullscreenStatus otherAppFullscreen;
         OtherAppAudioStatus otherAppAudio;
+        DisplayAsleepStatus displayAsleep;
+        // Every screen is stopped, for whichever reason.
+        bool stopped() const { return otherAppFullscreen.stopped || displayAsleep.stopped; }
         OnBatteryStatus onBattery;
         SceneQualityStatus sceneQuality;
 
@@ -1710,7 +1745,7 @@ private:
     // last reported, stops its video now. Caller must hold m_stateMutex.
     bool pausedBySettingLocked(int monitorId) const;
     // That, seen or not, or another application's audio or the battery has it paused in plain sight: drawn, and
-    // neither under a fullscreen application nor stopped for one. Caller must hold m_stateMutex.
+    // neither under a fullscreen application, on a display asleep nor stopped. Caller must hold m_stateMutex.
     bool pausedInSightLocked(int monitorId) const;
     // That, or other applications have it paused or stopped. Caller must hold m_stateMutex.
     bool pausedLocked(int monitorId) const;
@@ -1719,17 +1754,21 @@ private:
     // A reporter whose own wallpaper is hidden, while another process that reports no fullscreen window speaks
     // for the screen too, is behind a lock screen, its windows with it.
     enum class Fullscreen { Reported, Covering };
-    // What other applications have a monitor's wallpaper do now, weakest first.
+    // What the settings yieldLocked() weighs have a monitor's wallpaper do now, weakest first.
     enum class Yield { Nothing, Mute, Pause, Stop };
-    // The strongest any setting about other applications or the battery comes to on this monitor: a further one
-    // is another term of it. Caller must hold m_stateMutex.
+    // The strongest any setting about other applications, its display's sleep or the battery comes to on this
+    // monitor: a further one is another term of it. Caller must hold m_stateMutex.
     Yield yieldLocked(int monitorId, Fullscreen which = Fullscreen::Covering) const;
+    // The same of what leaves the screen unseen, or its picture unmoving whoever looks: a stop in force, a
+    // fullscreen application or its display's sleep. Caller must hold m_stateMutex.
+    Yield yieldOutOfSightLocked(int monitorId, Fullscreen which) const;
     // The same of each setting alone. Caller must hold m_stateMutex.
     Yield yieldToFullscreenLocked(int monitorId, Fullscreen which) const;
+    Yield yieldToSleepLocked(int monitorId) const;
     Yield yieldToAudioLocked() const;
     Yield yieldToBatteryLocked() const;
-    // Whether scenes are not got ready, nor take their copies: while every wallpaper is stopped for a fullscreen
-    // application, or paused on battery. Caller must hold m_stateMutex.
+    // Whether scenes are not got ready, nor take their copies: while every wallpaper is stopped, or paused on
+    // battery or with every display asleep. Caller must hold m_stateMutex.
     bool preparationHeldLocked() const;
     // Likewise for m_pictureCompression.
     PictureCompression pictureCompressionLocked() const;
@@ -1740,8 +1779,9 @@ private:
     bool commitOtherAppSetting(std::string& setting, std::string json);
     // The action in force for m_otherAppFullscreen. Caller must hold m_stateMutex.
     OtherAppAction otherAppFullscreenLocked() const;
-    // Likewise for m_otherAppAudio and m_onBatterySetting.
+    // Likewise for m_otherAppAudio, m_displayAsleep and m_onBatterySetting.
     OtherAudioAction otherAppAudioLocked() const;
+    DisplayAsleepAction displayAsleepActionLocked() const;
     BatteryAction onBatteryLocked() const;
     // Likewise for m_postProcessing and m_textureResolution.
     PostProcessing postProcessingLocked() const;
@@ -1763,27 +1803,41 @@ private:
     template <class Change>
     void changeStandstillLocked(Change&& change);
 
-    // OtherAppAction::Stop, settled. inForce(): nothing is loaded or drawn, and each monitor keeps no more
-    // than the picture it shows. `differsSince`: since when that has not been what the setting and the
-    // reports ask for; nothing while it is. Every screen stands still from the moment Stop is asked for
-    // until it is no longer in force. `unanswered`: screens a fullscreen application covered when its reporter
+    // OtherAppAction::Stop or DisplayAsleepAction::Stop, settled. inForce(): nothing is loaded or drawn, and each
+    // monitor keeps no more than the picture it shows. `cause`: what last asked for it; a fullscreen application
+    // where both do, so that the displays waking under one changes nothing. `differsSince`: since when being in
+    // force or not has not been what the settings and the reports ask for; nothing while it is. Every screen
+    // stands still from the moment Stop is asked for until it is no longer in force. `unanswered`: screens a fullscreen application covered when its reporter
     // left the bus, each counted as covered until one is reported there again, or until the time given:
     // plasmashell starting again during a game must not load everything under it, and says there is none until
     // it has listed the windows.
     //
     // `phase` is moved only by settleStopLocked() and the constructor, so a pass finds it changed only across its own
-    // breaks. A daemon starting with the setting on Stop is Starting until its reporters have had time to
-    // speak (Config::awaitFullscreenReports): one restarted during a game would otherwise load everything only
-    // to free it. That ends as any stop does, so a screen nobody speaks for, such as an unplugged one, holds it
-    // no longer than that; setOutputFullscreen() moves `differsSince` so that it ends kStartHeardSettle after
-    // the last screen with a wallpaper is heard of.
+    // breaks. A daemon starting with either setting on Stop is Starting until its reporters have had time to
+    // speak (Config::awaitReports): one restarted during a game, or while the displays sleep, would otherwise load
+    // everything only to free it. That ends as any stop does, so a screen nobody speaks for, such as an unplugged
+    // one, holds it no longer than that; hearLocked() has it end sooner, once all it waits for is heard.
     struct Stop {
         enum class Phase { Ended, Starting, InForce };
+        enum class Cause { Fullscreen, Asleep };
         Phase phase = Phase::Ended;
+        Cause cause = Cause::Fullscreen;
         bool inForce() const { return phase != Phase::Ended; }
+        // What the wallpapers are stopped for; nothing while they are not, or only Starting.
+        std::optional<Cause> carriedOutFor() const { return phase == Phase::InForce ? std::optional(cause) : std::nullopt; }
         std::optional<std::chrono::steady_clock::time_point> differsSince;
         std::map<std::string, std::chrono::steady_clock::time_point> unanswered;
     };
+    // What asks for it now, if anything does. Caller must hold m_stateMutex.
+    std::optional<Stop::Cause> stopWantedLocked() const;
+    // Whether all a starting daemon waits for has been said: for the one setting on Stop, of every screen with a
+    // wallpaper whether a window is fullscreen there; for the other, anything of the displays, as one report names
+    // them all. Caller must hold m_stateMutex.
+    bool startHeardLocked() const;
+    // changeStandstillLocked() for a report, ending the wait if it was the last word waited for. Returns whether it
+    // was. Caller must hold m_stateMutex.
+    template <class Report>
+    bool hearLocked(Report&& report);
     // Puts Stop in force or ends it once that has been asked for long enough, posting what was held back,
     // and while it is in force gives back all it can. Caller must hold m_gpuMutex and not m_stateMutex.
     void settleStopLocked(ClockRound& round);
@@ -1946,6 +2000,9 @@ private:
     // The size the screen bound to this monitor reported, if it has. Caller must hold
     // m_stateMutex.
     std::optional<OutputSize> reportedSizeLocked(int monitorId) const;
+    // The name of the screen this monitor is, or null where none was given. Caller must hold m_stateMutex, for as
+    // long as it reads the name.
+    const std::string* outputNameLocked(int monitorId) const;
 
     // What this monitor is drawn at: the reported size, else the configured default. Caller
     // must hold m_stateMutex.
@@ -2475,7 +2532,7 @@ private:
         SceneLimit,      // "scene limit": to build another at kMaxSceneSessions
         Shortage,        // "memory shortage": retryOnShortageLocked()'s relief
         LastScreenLeft,  // "last screen left"
-        Stopped,         // "stopped": OtherAppAction::Stop in force
+        Stopped,         // "stopped": Stop in force
         Failed,          // "failed": its draw, its device, or the last screen in it failing
         Textures,        // "texture resolution": for one with the textures of another
         Copies,          // "compressed pictures": for one with its pictures compressed, or no longer
@@ -2678,6 +2735,30 @@ private:
     // The same two for another application playing audio.
     std::string m_otherAppAudio;
     OtherAudio m_otherAudio;
+    // What each reporter on the bus said of every display it knows, kept as setOutputsAsleep() says; empty for one
+    // that cannot tell. By reporter first, as each says everything at once and a display it names no more is gone.
+    std::map<std::string, std::map<std::string, bool>> m_outputsAsleep;
+    // What the last of them said, if a display was asleep then, until another speaks: plasmashell going wakes no
+    // display, and the next may say nothing for as long as none is connected. A display that is on ends it in the
+    // next one's first report. `until`: while somebody shows a wallpaper, how long that report is waited for.
+    // Never beside a row of m_outputsAsleep.
+    struct LeftAsleep {
+        std::map<std::string, bool> displays;
+        std::optional<std::chrono::steady_clock::time_point> until;
+    };
+    std::optional<LeftAsleep> m_leftAsleep;
+    // By client on the bus, the screens it has asked for a picture of: it shows wallpapers there, though it may say
+    // nothing of visibility. Kept from before LeftAsleep too, as one told to wait for a picture does not ask again.
+    std::map<std::string, std::bitset<kMaxMonitors>> m_askedForPictures;
+    // Whether a display is asleep; nothing for one nobody speaks for, which counts as awake.
+    std::optional<bool> displayAsleepLocked(const std::string& outputName) const;
+    // All of them at once.
+    std::map<std::string, bool> displaysLocked() const;
+    // Whether every display spoken for that has a wallpaper of ours is asleep, and there is one. A screen nobody
+    // speaks for, such as one unplugged while awake, is left out.
+    bool everyDisplayAsleepLocked() const;
+    // The setting about it, as m_otherAppFullscreen. All guarded by m_stateMutex.
+    std::string m_displayAsleep;
     // And for the battery: the setting, and whether the computer was on battery as of the last clock round,
     // Absent while nobody asks; Held from the start with Pause chosen, until the first look has ended.
     std::string m_onBatterySetting;

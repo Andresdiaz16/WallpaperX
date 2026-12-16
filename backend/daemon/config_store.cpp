@@ -56,6 +56,7 @@ constexpr const char* kKeySound = "sound";
 constexpr const char* kKeyFrameRate = "frame_rate";
 constexpr const char* kKeyOtherAppFullscreen = "other_app_fullscreen";
 constexpr const char* kKeyOtherAppAudio = "other_app_audio";
+constexpr const char* kKeyDisplayAsleep = "display_asleep";
 constexpr const char* kKeyOnBattery = "on_battery";
 constexpr const char* kKeyPostProcessing = "post_processing";
 constexpr const char* kKeyTextureResolution = "texture_resolution";
@@ -67,6 +68,7 @@ constexpr std::pair<const char*, std::string PersistedConfig::*> kRootSettings[]
     {kKeyFrameRate, &PersistedConfig::frameRateJson},
     {kKeyOtherAppFullscreen, &PersistedConfig::otherAppFullscreenJson},
     {kKeyOtherAppAudio, &PersistedConfig::otherAppAudioJson},
+    {kKeyDisplayAsleep, &PersistedConfig::displayAsleepJson},
     {kKeyOnBattery, &PersistedConfig::onBatteryJson},
     {kKeyPostProcessing, &PersistedConfig::postProcessingJson},
     {kKeyTextureResolution, &PersistedConfig::textureResolutionJson},
@@ -484,50 +486,22 @@ LoadResult ConfigStore::load() const {
                 ++result.malformedEntries;
                 continue;
             }
-            result.entries.push_back(std::move(entry));
+            loaded.monitors.push_back(std::move(entry));
         }
 
         // Judged again in the form save() writes, which can be longer than the file: 1e9 is written
         // back as 1000000000.0. A file accepted here is then one this run can save.
-        loaded.monitors = std::move(result.entries);
         SaveResult dropped;
         const std::size_t saved = serialise(loaded, dropped).size();
         if (saved > kMaxBytes) {
-            result.entries.clear();
             result.error = describe(m_file, "would be " + std::to_string(saved) + " bytes when saved, over the " +
                                                 std::to_string(kMaxBytes) + " byte limit");
             return result;
         }
-        result.entries = std::move(loaded.monitors);
-        result.soundJson = std::move(loaded.soundJson);
-        result.frameRateJson = std::move(loaded.frameRateJson);
-        result.otherAppFullscreenJson = std::move(loaded.otherAppFullscreenJson);
-        result.otherAppAudioJson = std::move(loaded.otherAppAudioJson);
-        result.onBatteryJson = std::move(loaded.onBatteryJson);
-        result.postProcessingJson = std::move(loaded.postProcessingJson);
-        result.textureResolutionJson = std::move(loaded.textureResolutionJson);
-        result.pictureCompressionJson = std::move(loaded.pictureCompressionJson);
+        result.config = std::move(loaded);
     } catch (const std::exception& e) {
-        result.entries.clear();
-        result.soundJson.clear();
-        result.frameRateJson.clear();
-        result.otherAppFullscreenJson.clear();
-        result.otherAppAudioJson.clear();
-        result.onBatteryJson.clear();
-        result.postProcessingJson.clear();
-        result.textureResolutionJson.clear();
-        result.pictureCompressionJson.clear();
         result.error = describe(m_file, std::string("could not be read: ") + e.what());
     } catch (...) {
-        result.entries.clear();
-        result.soundJson.clear();
-        result.frameRateJson.clear();
-        result.otherAppFullscreenJson.clear();
-        result.otherAppAudioJson.clear();
-        result.onBatteryJson.clear();
-        result.postProcessingJson.clear();
-        result.textureResolutionJson.clear();
-        result.pictureCompressionJson.clear();
         result.error = describe(m_file, "could not be read");
     }
     return result;

@@ -997,7 +997,7 @@ void fullscreen(Session& session) {
     // GOAL: P4.400 -- `fullscreen` takes each of the five short names, has the daemon hold that choice, and
     //       `status` then shows the same name.
     // WHY-THIS-SHAPE: the names are written out, not read from shared/other_app_setting.h, so two rows
-    //       exchanged there are seen. The default comes last: first, a command that sent nothing would pass it.
+    //       exchanged there are seen. The default is not first, where a command that sent nothing would pass it.
     // CONTROL: control_batch.sh, 2026-12-13 (T48b), each alone, reverted (bytes restored, green again), in
     //       backend/wpxctl/main.cpp: runChoice() sending "mute" for every choice (again T50b) -> "wpxctl fullscreen run
     //       has the daemon hold keep_running (it holds mute)" red; runStatus() printing the daemon's name for
@@ -1155,6 +1155,66 @@ void onBattery(Session& session) {
     expectExit({"battery"}, 2);
     expectExit({"battery", "run", "DP-3"}, 2);
     check(action() == "pause", "a refused battery choice sends nothing");
+}
+
+void displayAsleep(Session& session, const fs::path& root) {
+    if (session.client() == nullptr) return notVerified("wpxctl's display-asleep choice", "the daemon did not start");
+    const auto setting = [&] { return session.status().value("display_asleep", json::object()); };
+    const auto line = [&] { return lineAfter(expectExit({"status"}, 0), "While a display is asleep: "); };
+    // GOAL: P4.471 -- `display-asleep` has the daemon hold each choice, and `status` then shows it.
+    // WHY-THIS-SHAPE: the default (stop) last, so each is seen set and not only left.
+    // CONTROL: control_batch.sh 2026-12-16 (T56a), NVIDIA, --phase displayAsleep, restored green: runDisplayAsleep()
+    //       (backend/wpxctl/main.cpp) calling SetOnBattery -> "FAIL: wpxctl display-asleep pause is held by the daemon".
+    // COVERAGE-ASSERT: two choices graded, as many as the shared table has.
+    const std::vector<std::string> choices = {"pause", "stop"};
+    for (const std::string& given : choices) {
+        expectExit({"display-asleep", given}, 0);
+        const std::string held = setting().value("action", ""), shown = line();
+        check(held == given && shown == given + ", but nothing tells the daemon when one is",
+              std::format("wpxctl display-asleep {} is held by the daemon and shown ({}, \"{}\")", given, held, shown).c_str());
+    }
+    check(choices.size() == std::size(wallpaperx::kDisplayAsleepActions), "every display-asleep choice of the shared table is graded");
+
+    // GOAL: P4.471 -- while every display sleeps, `set` sets the wallpaper and says why it is not drawn.
+    // GOAL: P4.470 -- the daemon drops what a connection said once it has gone and the next speaks: else a plasmashell
+    //       that died with the displays asleep would keep every wallpaper stopped for good.
+    // WHY-THIS-SHAPE: the reporters are connections of their own, as plasmashell's is. The stop outlasts the first
+    //       one, so only the second one's word can end it.
+    // CONTROL: control_batch.sh 2026-12-16 (T56a), NVIDIA, --phase displayAsleep, each alone, each restored green, in
+    //       backend/wpxctl/main.cpp unless named: runStatus() never saying "stopped now" -> "FAIL: wpxctl status says the
+    //       wallpapers are stopped for the sleep"; runSet() not looking at the sleep -> "FAIL: wpxctl set says why nothing is
+    //       drawn"; backend/daemon/dbus_service.cpp forgetClient() not calling forgetOutputsAsleep() -> "FAIL: the next
+    //       connection's word that the displays are on ends the stop".
+    struct Reporter {
+        std::unique_ptr<sdbus::IConnection> bus = sdbus::createSessionBusConnection();
+        std::unique_ptr<sdbus::IProxy> proxy = sdbus::createProxy(*bus, sdbus::ServiceName{wallpaperx::kDaemonBusName},
+                                                                 sdbus::ObjectPath{wallpaperx::kDaemonObjectPath});
+        void says(bool asleep) {
+            const std::map<std::string, bool> displays{{"DP-3", asleep}, {"HDMI-A-1", asleep}};
+            proxy->callMethod("SetOutputsAsleep").onInterface(wallpaperx::kDaemonInterface).withArguments(displays);
+        }
+    };
+    const auto awaitStopped = [&](bool want) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (setting().value("stopped", !want) != want) {
+            if (std::chrono::steady_clock::now() >= deadline) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        return true;
+    };
+    const std::string png = wallpaperx::testing::writeSolidPng((root / "asleep.png").string(), 8, 8, {0, 0, 255, 255});
+    expectExit({"set", "DP-3", png}, 0);
+    expectExit({"set", "HDMI-A-1", png}, 0);
+    auto reporter = std::make_unique<Reporter>();
+    reporter->says(true);
+    if (!awaitStopped(true)) return check(false, "both displays reported asleep over the bus stop the wallpapers");
+    const std::string shown = line();
+    check(shown == "stop, stopped now", ("wpxctl status says the wallpapers are stopped for the sleep (\"" + shown + "\")").c_str());
+    const std::string why = "It is drawn once a display is reported awake: the wallpapers are stopped until then.";
+    expectText(expectExit({"set", "DP-3", png}, 0), true, why, "wpxctl set says why nothing is drawn while the displays sleep");
+    reporter = std::make_unique<Reporter>();
+    reporter->says(false);
+    check(awaitStopped(false), "the next connection's word that the displays are on ends the stop");
 }
 
 std::string compressLine(const Run& run) { return lineAfter(run, "Wallpaper Engine scenes' pictures compressed: "); }
@@ -1769,6 +1829,7 @@ int main() {
         if (phaseSelected("fullscreen")) guardedPhase("fullscreen", [&] { fullscreen(session); });
         if (phaseSelected("otherAudio")) guardedPhase("otherAudio", [&] { otherAudio(session); });
         if (phaseSelected("onBattery")) guardedPhase("onBattery", [&] { onBattery(session); });
+        if (phaseSelected("displayAsleep")) guardedPhase("displayAsleep", [&] { displayAsleep(session, root.path()); });
         if (phaseSelected("sceneQuality")) guardedPhase("sceneQuality", [&] { sceneQuality(session); });
         if (phaseSelected("compression")) guardedPhase("compression", [&] { compression(session); });
         if (phaseSelected("refused")) guardedPhase("refused", [&] { refused(session, root.path()); });

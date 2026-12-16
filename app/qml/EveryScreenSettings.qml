@@ -129,6 +129,20 @@ Dialog {
             message: root.applier.onBatteryMessage
             onChosen: action => root.applier.setOnBattery(action)
         }
+        SettingChoice {
+            Layout.fillWidth: true
+            title: qsTr("Display asleep:")
+            actions: root.daemon.displayAsleepActions
+            labels: ({
+                pause: qsTr("Pause"),
+                stop: qsTr("Stop (free memory)")
+            })
+            shown: root.applier.pendingDisplayAsleep ?? root.daemon.displayAsleep
+            known: root.daemon.knowsDisplayAsleep
+            progress: root.applier.displayAsleepState
+            message: root.applier.displayAsleepMessage
+            onChosen: action => root.applier.setDisplayAsleep(action)
+        }
 
         ColumnLayout {
             Layout.fillWidth: true

@@ -286,7 +286,7 @@ fs::path g_configFile;
 WallpaperManager::Config fast() {
     WallpaperManager::Config c = config();
     c.configFile = g_configFile;
-    c.awaitFullscreenReports = false;
+    c.awaitReports = false;
     return c;
 }
 
@@ -573,7 +573,7 @@ void noWait(const fs::path&) {
 //       restart"; setOnBattery() keeping the default as none -> "FAIL: a choice of the default is in the file
 //       too"; onBatteryLocked() applying an unknown value as Keep running -> "FAIL: a choice this build does not
 //       know is named as none"; the save leaving out an unknown value -> "FAIL: a choice this build does not know
-//       is kept".
+//       is kept". The saved choice dropped and the unknown value left out run again 2026-12-16 (T56a).
 void saved(const fs::path& dir) {
     constexpr const char* kKey = "on_battery";
     SystemBus bus(dir / "a", WALLPAPERX_ISOLATED_SESSION_CONF);

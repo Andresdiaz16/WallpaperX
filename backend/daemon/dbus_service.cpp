@@ -144,7 +144,9 @@ void DbusService::forgetClient(const std::string& client) {
     // And what it said of fullscreen applications: nobody else would ever take it back.
     const bool focusGone = m_manager.forgetOutputFocus(client);
     const bool fullscreenGone = m_manager.forgetOutputFullscreen(client);
-    if (m_manager.forgetOutputVisibility(client) || focusGone || fullscreenGone) m_worker.wake();
+    // And of the displays, though its going wakes none of them.
+    const bool asleepGone = m_manager.forgetOutputsAsleep(client);
+    if (m_manager.forgetOutputVisibility(client) || focusGone || fullscreenGone || asleepGone) m_worker.wake();
 
     // Likewise its claim on the images it was reading. A consumer that crashed holding a frame --
     // plasmashell restarts are routine, this daemon does not -- would otherwise keep those images
@@ -313,11 +315,21 @@ void DbusService::registerVTable() {
                     setOutputFullscreen(sender ? sender : "", outputName, fullscreen);
                 })
                 .withInputParamNames("output_name", "fullscreen"),
+            sdbus::registerMethod("SetOutputsAsleep")
+                .implementedAs([this](const std::map<std::string, bool>& outputs) {
+                    // By sender, as SetOutputVisible.
+                    const char* sender = m_object->getCurrentlyProcessedMessage().getSender();
+                    setOutputsAsleep(sender ? sender : "", outputs);
+                })
+                .withInputParamNames("outputs"),
             sdbus::registerMethod("SetOtherAppFullscreen")
                 .implementedAs([this](const std::string& action) { setOtherAppFullscreen(action); })
                 .withInputParamNames("action"),
             sdbus::registerMethod("SetOtherAppAudio")
                 .implementedAs([this](const std::string& action) { setOtherAppAudio(action); })
+                .withInputParamNames("action"),
+            sdbus::registerMethod("SetDisplayAsleep")
+                .implementedAs([this](const std::string& action) { setDisplayAsleep(action); })
                 .withInputParamNames("action"),
             sdbus::registerMethod("SetOnBattery")
                 .implementedAs([this](const std::string& action) { setOnBattery(action); })
@@ -399,9 +411,9 @@ void DbusService::registerVTable() {
             sdbus::registerSignal("ImportModifiersChanged"),
             // No parameters, for the same reason: a consumer reads /config again, and that answer
             // is the whole of what changed. Sent for a wallpaper set, a screen named, a pause, sound,
-            // frame-rate, fullscreen, other-audio, post-processing or texture setting changed, a screen's `scene` status
+            // frame-rate or any every-screen setting changed, a screen's `scene` status
             // first built or changed, a screen's last_error appearing, changing or clearing, whatever recorded it, and every screen
-            // stopping for a fullscreen application or starting again.
+            // stopping, for a fullscreen application or the displays' sleep, or starting again.
             sdbus::registerSignal("ConfigChanged"),
             // No parameters: GetStatus's `persistence` may have changed, because a config write
             // returned. Apart from ConfigChanged, which has every consumer read /config again and
@@ -721,6 +733,27 @@ void DbusService::setOtherAppAudio(const std::string& action) {
                    [&](std::vector<int>&) { return m_manager.setOtherAppAudio(action); });
 }
 
+void DbusService::setOutputsAsleep(const std::string& client, const std::map<std::string, bool>& outputs) {
+    try {
+        if (!m_manager.setOutputsAsleep(outputs, client)) return;
+    } catch (const InvalidRequest& e) {
+        std::fprintf(stderr, "wallpaperx-daemon: SetOutputsAsleep rejected: %s\n", e.what());
+        throw sdbus::Error(sdbus::Error::Name{kErrorInvalidArgs}, e.what());
+    }
+    std::string told;
+    for (const auto& [name, asleep] : outputs) {
+        told += (told.empty() ? "" : ", ") + sanitizeForLog(name) + (asleep ? " asleep" : " awake");
+    }
+    std::printf("wallpaperx-daemon: SetOutputsAsleep(%s)\n", told.c_str());
+    std::fflush(stdout);
+    m_worker.wake();
+}
+
+void DbusService::setDisplayAsleep(const std::string& action) {
+    setEveryScreen("SetDisplayAsleep", "action", action,
+                   [&](std::vector<int>&) { return m_manager.setDisplayAsleep(action); });
+}
+
 void DbusService::setOnBattery(const std::string& action) {
     setEveryScreen("SetOnBattery", "action", action, [&](std::vector<int>&) { return m_manager.setOnBattery(action); });
 }
@@ -1021,8 +1054,9 @@ void DbusService::completeFrame(FrameCall call, int32_t monitorId, const std::st
         }
         if (exported.reason == NoFrameReason::Stopped) {
             call.returnError(sdbus::Error(sdbus::Error::Name{kErrorStopped},
-                                          "no wallpaper is loaded while an application is fullscreen, nor by a daemon "
-                                          "that has just started until it knows that none is"));
+                                          "no wallpaper is loaded while an application is fullscreen or every display "
+                                          "asleep, nor by a daemon that has just started until it knows that "
+                                          "neither is so"));
             return;
         }
         if (exported.reason == NoFrameReason::Unsupported) {
@@ -1307,7 +1341,7 @@ std::string DbusService::getStatus() {
 
     // `action` is null for a setting a newer build wrote, which this one keeps and applies as the default.
     // `reported` false: nobody connected says what is fullscreen, so the setting does nothing. `stopped`:
-    // no screen draws or loads anything now, and a request waits.
+    // no screen draws or loads anything now for that reason, and a request waits.
     const OtherAppFullscreenStatus& fullscreen = snap.otherAppFullscreen;
     status["other_app_fullscreen"] = {
         {"action", fullscreen.action ? nlohmann::json(namesOf(*fullscreen.action).name) : nlohmann::json(nullptr)},
@@ -1321,6 +1355,22 @@ std::string DbusService::getStatus() {
         {"action", audio.action ? nlohmann::json(namesOf(*audio.action).name) : nlohmann::json(nullptr)},
         {"reported", audio.reported},
         {"playing", audio.playing}};
+
+    // `action` as above. `reported` false: nothing is known of the displays, not from a client that has left either,
+    // so the setting does nothing. `asleep` and `awake`: the displays known to be so, whatever `action` is. `stopped`
+    // as other_app_fullscreen's, for all of them being asleep.
+    const DisplayAsleepStatus& sleep = snap.displayAsleep;
+    const auto namesOfDisplays = [](const std::vector<std::string>& displays) {
+        nlohmann::json names = nlohmann::json::array();
+        for (const std::string& name : displays) names.push_back(sanitizeForLog(name, kMaxOutputNameBytes, LogFraming::Bare));
+        return names;
+    };
+    status["display_asleep"] = {
+        {"action", sleep.action ? nlohmann::json(namesOf(*sleep.action).name) : nlohmann::json(nullptr)},
+        {"reported", sleep.reported},
+        {"asleep", namesOfDisplays(sleep.asleep)},
+        {"awake", namesOfDisplays(sleep.awake)},
+        {"stopped", sleep.stopped}};
 
     // `action` as above. `reported` false: nothing UPower said stands, as it has not said or the system bus is
     // lost, or it is not asked, `action` being keep_running. `on_battery`: `action` is in force now, which it is

@@ -22,6 +22,10 @@
 #include "tests/private_test_bus.h"
 #include "tests/test_report.h"
 
+#if WALLPAPERX_HAVE_DPMS
+#include <kscreendpms/dpms.h>
+#endif
+
 #include <QByteArray>
 #include <QCoreApplication>
 #include <QDBusConnection>
@@ -51,6 +55,8 @@
 #include <optional>
 #include <string>
 #include <vector>
+
+#include <dlfcn.h>
 
 namespace {
 
@@ -339,7 +345,131 @@ int noBusRun(int argc, char** argv) {
     return wallpaperx::testing::reportNotVerifiedOrPassed();
 }
 
+// Two offscreen screens, WPX-A and WPX-B, for the QGuiApplication made next; false, with one, when they could not
+// be described.
+bool useTwoScreens(const QTemporaryDir& screensDir) {
+    const QString screensFile = screensDir.path() + QStringLiteral("/screens.json");
+    QFile json(screensFile);
+    const QByteArray text = R"({"screens":[
+        {"name":"WPX-A","x":0,"y":0,"width":1280,"height":720,"logicalDpi":96,"logicalBaseDpi":96},
+        {"name":"WPX-B","x":1280,"y":0,"width":1280,"height":720,"logicalDpi":96,"logicalBaseDpi":96}]})";
+    // Without the file only shell-focus loses its second screen, and its own guard reports that.
+    // CONTROL (test-side, 2026-10-29, reverted): `written` forced false -> this line printed, lock-retry
+    //       still passed, and shell-focus reported NOT VERIFIED (ctest: Skipped), not a FAIL.
+    const bool written = screensDir.isValid() && json.open(QIODevice::WriteOnly) && json.write(text) == text.size();
+    qputenv("QT_QPA_PLATFORM", written ? QByteArray("offscreen:configfile=") + QFile::encodeName(screensFile)
+                                       : QByteArray("offscreen"));
+    if (!written) std::fprintf(stderr, "  the two-screen configuration could not be written; one screen this run\n");
+    return written;
+}
+
+#if WALLPAPERX_HAVE_DPMS
+// The compositor's word about the displays, spoken by the displays phase: libkscreen's object without its Wayland client.
+// Defined here, these two come before the library's own for the plugin too; the rest of the class is the library's.
+bool g_waylandStandIn = false;
+KScreen::Dpms* g_dpms = nullptr;
+#endif
+
 }  // namespace
+
+#if WALLPAPERX_HAVE_DPMS
+namespace KScreen {
+class AbstractDpmsHelper {};
+Dpms::Dpms(QObject* parent) : QObject(parent) { g_dpms = this; }
+bool Dpms::isSupported() const { return true; }
+}  // namespace KScreen
+
+// "wayland" for the displays phase alone, whose platform is offscreen: the plugin asks nobody about displays elsewhere.
+QString QGuiApplication::platformName() {
+    if (g_waylandStandIn) return QStringLiteral("wayland");
+    static const auto real = reinterpret_cast<QString (*)()>(::dlsym(RTLD_NEXT, "_ZN15QGuiApplication12platformNameEv"));
+    return real != nullptr ? real() : QString();
+}
+#endif
+
+// GOAL: P4.468, P4.469 -- the plugin tells the daemon of every display as the compositor says it and hides the screen
+//       of one asleep; one that leaves in its sleep is still told of as asleep, to a daemon started since too; and
+//       one that wakes is told of and shown again.
+// WHY-THIS-SHAPE: a process of its own, as whom the plugin asks is settled with its first item. A second daemon is
+//       what makes the display that left observable: to the first its going changes nothing and nothing is sent.
+//       LIMIT: that KWin says what the stand-in does is taken as given, and the screen that leaves is only announced
+//       as gone, not taken out of Qt's list.
+// CONTROL: control_batch.sh 2026-12-16 (T56a), entry item_window_report_displays, each alone, each restored green, in
+//       DisplaySleep (backend/kde/wallpaperx_item.cpp) unless named: a first word of "on" passed over -> "FAIL: two displays
+//       that are on are reported awake"; only Standby taken for sleep -> "FAIL: one that goes to sleep is reported asleep";
+//       hiddenByState() not asking it -> "FAIL: the screen of a display asleep is reported hidden"; a second display's
+//       sleep taken for "on" -> "FAIL: both are reported asleep"; a display that leaves always forgotten -> "FAIL: a display
+//       that left in its sleep is still reported asleep"; "on" after sleep passed over -> "FAIL: displays that wake are
+//       reported awake"; only sleep announced to the items -> "FAIL: the screen of a display that wakes is shown again".
+int displaysRun(int argc, char** argv) {
+    if (const std::optional<int> refused = wallpaperx::testing::refuseOffPrivateTestBus()) return *refused;
+    const char* kGoals = "P4.468, P4.469 (what the plugin says of the displays)";
+    if (!phaseSelected("displays")) return wallpaperx::testing::reportNotVerifiedOrPassed();
+#if WALLPAPERX_HAVE_DPMS
+    QTemporaryDir screensDir;
+    useTwoScreens(screensDir);
+    QGuiApplication app(argc, argv);
+    QDBusConnection bus = wallpaperx::testing::stubConnection();
+    ReportStub stub;
+    const QList<QScreen*> screens = QGuiApplication::screens();
+    if (screens.size() != 2 || !wallpaperx::testing::claimDaemonName(bus, stub)) {
+        notVerified(kGoals, "there are not two screens, or this run could not own io.wallpaperx.Daemon");
+        return wallpaperx::testing::reportNotVerifiedOrPassed();
+    }
+    g_waylandStandIn = true;
+    QQmlEngine engine;
+    engine.addImportPath(QString::fromUtf8(WALLPAPERX_QML_MODULE_PATH));
+    QQuickWindow window;
+    window.setGeometry(0, 0, 400, 300);
+    window.show();
+    Harness harness(engine, window, stub);
+    const QString a = screens[0]->name(), b = screens[1]->name();
+    Scene scene = harness.settled(a);
+    if (g_dpms == nullptr) {
+        wallpaperx::testing::harnessFailure("the plugin did not ask the stand-in about the displays");
+    } else if (ready(scene, "the displays phase")) {
+        using Mode = KScreen::Dpms::Mode;
+        const auto told = [&](bool aAsleep, bool bAsleep, const char* what) {
+            const QMap<QString, bool> want{{a, aAsleep}, {b, bAsleep}};
+            const bool ok = pumpUntil([&] { return !stub.sleepReports.empty() && stub.sleepReports.back() == want; }, kArrivalLimitMs);
+            check(ok, what);
+            return ok;
+        };
+        emit g_dpms->modeChanged(Mode::On, screens[0]);
+        emit g_dpms->modeChanged(Mode::On, screens[1]);
+        told(false, false, "two displays that are on are reported awake");
+        std::size_t mark = stub.mark();
+        emit g_dpms->modeChanged(Mode::Off, screens[0]);
+        // Within the paint watch's floor, as in the lock phase: later the watch reports this undrawn window dark by itself.
+        check(pumpUntil([&] { return holdsHidden(stub, a, mark); }, kPaintWatchFloorMs), "the screen of a display asleep is reported hidden");
+        told(true, false, "one that goes to sleep is reported asleep, the other awake");
+        emit g_dpms->modeChanged(Mode::Off, screens[1]);
+        if (told(true, true, "both are reported asleep")) {
+            emit app.screenRemoved(screens[1]);
+            pumpFor(kTurnMs);
+            stub.sleepReports.clear();
+            mark = stub.mark();
+            // Until the new daemon has the hidden screen too: that late report would else show the screen for the wake below.
+            if (!wallpaperx::testing::restartDaemonName(bus) || !pumpUntil([&] { return holdsHidden(stub, a, mark); }, kArrivalLimitMs)) {
+                notVerified(kGoals, "the stub could not retake the bus name, or was not told of the hidden screen again");
+            } else {
+                pumpFor(kTurnMs);
+                told(true, true, "a display that left in its sleep is still reported asleep to a new daemon");
+            }
+        }
+        mark = stub.mark();
+        emit g_dpms->modeChanged(Mode::On, screens[0]);
+        emit g_dpms->modeChanged(Mode::On, screens[1]);
+        told(false, false, "displays that wake are reported awake");
+        check(pumpUntil([&] { return holdsVisible(stub, a, mark); }, kArrivalLimitMs), "the screen of a display that wakes is shown again");
+    }
+#else
+    notVerified(kGoals, "the plugin was built without libkscreen");
+#endif
+    const bool failed = wallpaperx::testing::reportCheckFailures();
+    if (wallpaperx::testing::reportHarnessFaults("in this test file, not in the plugin") || failed) return 1;
+    return wallpaperx::testing::reportNotVerifiedOrPassed();
+}
 
 // GOAL: P4.397 -- the lock screen's process never reports a fullscreen window: it draws above every window.
 // WHY-THIS-SHAPE: the item decides by its program's name, so this binary runs again as a copy under that name;
@@ -404,24 +534,12 @@ int main(int argc, char** argv) {
     wallpaperx::testing::g_testName = "item_window_report_test";
     if (argc > 1 && std::strcmp(argv[1], "no-bus") == 0) return noBusRun(argc, argv);
     if (argc > 1 && std::strcmp(argv[1], "locker") == 0) return lockerRun(argc, argv);
+    if (argc > 1 && std::strcmp(argv[1], "displays") == 0) return displaysRun(argc, argv);
     // X.34: nothing owned or sent off the private bus.
     if (const std::optional<int> refused = wallpaperx::testing::refuseOffPrivateTestBus()) return *refused;
     // Two screens, for the shell-focus phase; every other phase stays on the first.
     QTemporaryDir screensDir;
-    const QString screensFile = screensDir.path() + QStringLiteral("/screens.json");
-    {
-        QFile json(screensFile);
-        const QByteArray text = R"({"screens":[
-            {"name":"WPX-A","x":0,"y":0,"width":1280,"height":720,"logicalDpi":96,"logicalBaseDpi":96},
-            {"name":"WPX-B","x":1280,"y":0,"width":1280,"height":720,"logicalDpi":96,"logicalBaseDpi":96}]})";
-        // Without the file only shell-focus loses its second screen, and its own guard reports that.
-        // CONTROL (test-side, 2026-10-29, reverted): `written` forced false -> this line printed, lock-retry
-        //       still passed, and shell-focus reported NOT VERIFIED (ctest: Skipped), not a FAIL.
-        const bool written = screensDir.isValid() && json.open(QIODevice::WriteOnly) && json.write(text) == text.size();
-        qputenv("QT_QPA_PLATFORM", written ? QByteArray("offscreen:configfile=") + QFile::encodeName(screensFile)
-                                           : QByteArray("offscreen"));
-        if (!written) std::fprintf(stderr, "  the two-screen configuration could not be written; one screen this run\n");
-    }
+    useTwoScreens(screensDir);
     QGuiApplication app(argc, argv);
 
     QDBusConnection bus = wallpaperx::testing::stubConnection();
@@ -2418,10 +2536,27 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (phaseSelected("displays-unknown")) {
+        // GOAL: P4.470 -- a plugin that cannot know the displays' state tells each daemon so, with an empty report:
+        //       one that is starting loads no picture until it has heard.
+        // WHY-THIS-SHAPE: this process is not on Wayland, which is one of the ways it cannot know. After a change of
+        //       daemon, as the first report went out with the process's first item.
+        // CONTROL: control_batch.sh 2026-12-16 (T56a), --phase displays-unknown, restored green: DisplaySleep::tell()
+        //       (backend/kde/wallpaperx_item.cpp) sending no empty report at all -> "FAIL: a plugin that cannot know".
+        stub.sleepReports.clear();
+        Scene scene = harness.settled(QStringLiteral("DP-UNKNOWN"));
+        if (!wallpaperx::testing::restartDaemonName(bus)) {
+            notVerified("the displays-unknown phase", "the stub could not give up and retake the bus name");
+        } else if (ready(scene, "the displays-unknown phase")) {
+            check(pumpUntil([&] { return !stub.sleepReports.empty() && stub.sleepReports.back().isEmpty(); }, kArrivalLimitMs),
+                  "a plugin that cannot know the displays' state says so to a new daemon");
+        }
+    }
+
     if (phaseSelected("stopped-reason")) {
         const QString out = QStringLiteral("DP-STOPPED");
         // GOAL: P4.415, P4.399 -- an item with no picture says what the daemon answers now: only that there is none
-        //       yet while a daemon is starting, that an application is fullscreen once the daemon reports the stop,
+        //       yet while a daemon is starting, that it is stopped for now once the daemon reports the stop,
         //       the daemon's own words once the stop has ended, and a failed load's error when that is announced.
         // WHY-THIS-SHAPE: one item through all of them, each text awaited before the next step, so every one has
         //       to replace the one before. Nothing announces a picture, which would have the item ask anyway: each
@@ -2429,7 +2564,8 @@ int main(int argc, char** argv) {
         // CONTROL: control_batch.sh, 2026-12-13 (T48b), each alone, reverted (bytes restored, green again),
         //       --phase stopped-reason, in backend/kde/wallpaperx_item.cpp: takeFrameReply naming a fullscreen
         //       application whatever `m_stopped` says -> "blames no application while the daemon is starting" red;
-        //       the fetch deleted from setStopped -> "says it is shown once no application is fullscreen" red;
+        //       the fetch deleted from setStopped -> "says it is shown once no application is fullscreen" red, as
+        //       the check below was named until its text changed, and red again 2026-12-16 (T56a), as was the first;
         //       made only where a stop begins -> "says what the daemon says now once the stop has ended" red; the
         //       fetch deleted from onConfigChanged -> "says why a load failed once that is announced" red.
         Scene scene = harness.settled(out);
@@ -2452,8 +2588,8 @@ int main(int argc, char** argv) {
                             "an item with no picture blames no application while the daemon is starting")) {
                 // As main.qml sets it from /config.
                 scene.renderer->setProperty("stopped", true);
-                says(QStringLiteral("This wallpaper is shown once no application is fullscreen."),
-                     "an item with no picture says it is shown once no application is fullscreen");
+                says(QStringLiteral("This wallpaper is stopped for now and comes back by itself."),
+                     "an item with no picture says it is stopped for now");
                 stub.frameError = usualError;
                 scene.renderer->setProperty("stopped", false);
                 says(usual, "and says what the daemon says now once the stop has ended");

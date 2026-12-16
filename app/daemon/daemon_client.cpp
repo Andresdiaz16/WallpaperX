@@ -283,6 +283,9 @@ std::expected<DaemonStatus, QString> parseDaemonStatus(const QByteArray& json)
     if (!readAction<OtherAudioAction>(root.value(QStringLiteral("other_app_audio")), status.otherAppAudio)) {
         return refuse("has an other-audio setting that is not an object");
     }
+    if (!readAction<DisplayAsleepAction>(root.value(QStringLiteral("display_asleep")), status.displayAsleep)) {
+        return refuse("has a display-asleep setting that is not an object");
+    }
     if (!readAction<BatteryAction>(root.value(QStringLiteral("on_battery")), status.onBattery)) {
         return refuse("has an on-battery setting that is not an object");
     }
@@ -406,6 +409,11 @@ QStringList DaemonClient::otherAppActions() const
 QStringList DaemonClient::otherAudioActions() const
 {
     return actionNames<OtherAudioAction>();
+}
+
+QStringList DaemonClient::displayAsleepActions() const
+{
+    return actionNames<DisplayAsleepAction>();
 }
 
 QStringList DaemonClient::batteryActions() const
@@ -632,6 +640,11 @@ void DaemonClient::setOtherAppFullscreen(QObject* context, const QString& action
 void DaemonClient::setOtherAppAudio(QObject* context, const QString& action, Done done)
 {
     setChoice(context, "SetOtherAppAudio", &DaemonStatus::otherAppAudio, action, std::move(done));
+}
+
+void DaemonClient::setDisplayAsleep(QObject* context, const QString& action, Done done)
+{
+    setChoice(context, "SetDisplayAsleep", &DaemonStatus::displayAsleep, action, std::move(done));
 }
 
 void DaemonClient::setOnBattery(QObject* context, const QString& action, Done done)

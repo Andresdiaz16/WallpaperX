@@ -659,6 +659,8 @@ void runHostChecks(sdbus::IProxy& proxy, const std::string& imagePath, const Che
         {"method", "SetOutputSize", ArgList{{"in", "s:output_name"}, {"in", "u:width"}, {"in", "u:height"}}},
         {"method", "SetOutputVisible", ArgList{{"in", "s:output_name"}, {"in", "b:visible"}}},
         {"method", "SetOutputFullscreen", ArgList{{"in", "s:output_name"}, {"in", "b:fullscreen"}}},
+        {"method", "SetOutputsAsleep", ArgList{{"in", "a{sb}:outputs"}}},
+        {"method", "SetDisplayAsleep", ArgList{{"in", "s:action"}}},
         {"method", "SetOtherAppFullscreen", ArgList{{"in", "s:action"}}},
         {"method", "SetOtherAppAudio", ArgList{{"in", "s:action"}}},
         // GOAL: SetOnBattery is exported taking one string, the action, as the other every-screen setters do.
