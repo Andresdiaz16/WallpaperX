@@ -203,6 +203,9 @@ void ScenePreparer::run(std::stop_token stop) {
                 std::erase_if(m_done, [&](const std::string& done) {
                     return !std::ranges::contains(m_library, done) && !std::ranges::contains(m_onScreen, done);
                 });
+            } else {
+                // Before the work, so a list given or the switch turned on meanwhile clears it with the rest.
+                m_done.insert(folder);
             }
         }
         if (cleanNow) {
@@ -298,11 +301,12 @@ void ScenePreparer::prepare(const std::string& folder, const std::stop_token& st
     }
     std::error_code ec;
     std::filesystem::remove(working, ec);
-    {
+    if (!finished) {
         std::lock_guard lock(m_mutex);
-        if (finished) m_done.insert(folder);
+        m_done.erase(folder);
+        return;
     }
-    if (!finished || did.empty()) return;
+    if (did.empty()) return;
     std::printf("wallpaperx-daemon: scene got ready in %.1f s, %s: %s\n",
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count(),
                 sanitizeForLog(did, 1024, LogFraming::Bare).c_str(), sanitizeForLog(folder).c_str());

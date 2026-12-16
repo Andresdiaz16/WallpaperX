@@ -140,7 +140,8 @@ private:
     // A whole library list has been given since the last clean().
     bool m_cleanOwed = false;
     std::vector<std::string> m_onScreen;
-    // The folders gone over since they were last listed.
+    // The folders gone over since they were last listed, and the one being worked on unless it was listed again
+    // since it was begun.
     std::set<std::string> m_done;
     // Read without the lock, written under it, so a waiter on m_changed misses no change.
     std::atomic<bool> m_held{true};
