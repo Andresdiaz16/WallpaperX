@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // The real DbusService on a private session bus, driven through sdbus-c++ proxies on separate
 // connections of this process, so every message round-trips through the bus.

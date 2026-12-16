@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // Each caller's share of the render worker's queue, graded on WallpaperManager's own record: no bus,
 // no device, no worker. The bus-level half -- the refusal on the wire, its log line, a second caller

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // Grades the descriptor a consumer waits on before it samples a published frame --
 // exportFrameAcquireFd() in renderer/vulkan/frame_export.cpp -- and whether the capability flag

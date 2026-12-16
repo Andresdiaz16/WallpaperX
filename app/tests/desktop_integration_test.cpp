@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // app/com.wallpaperx.app.xml, app/com.wallpaperx.app.desktop and their install rules in
 // app/CMakeLists.txt: installed into a scratch prefix, and the prefix's MIME and desktop databases

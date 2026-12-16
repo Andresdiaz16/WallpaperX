@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // What the plugin does when the daemon says the layouts in force have CHANGED (S6.61, S6.62).
 //

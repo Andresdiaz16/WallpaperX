@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // The log writer (backend/daemon/log_pump.cpp) against a destination that fails a write: one that
 // refuses it, as a full disk does, and one whose reader has gone. Each case runs in a forked child,

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // S12.5: a stale frame is never shown, and a frame already in hand is never fetched twice.
 //

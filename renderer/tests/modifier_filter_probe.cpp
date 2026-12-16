@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // usableDrmModifiers()'s tiling-feature filter, and that Memory::createExportableImage applies it
 // to dma_buf exports only. An offscreen target's export code is what asks for those features.

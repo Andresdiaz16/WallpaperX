@@ -1,10 +1,12 @@
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: GPL-3.0-or-later
 #
 # The daemon's half of the bundle the app's first-run setup copies: bin/wallpaperx-daemon, the scene
 # shader compiler and the scenes' script runner it starts from beside itself, the shaders where the daemon looks for them from bin/,
-# the notices of what is built into it under share/licenses, and build-id. Run at build time by wallpaperx-daemon-bundle.
+# the licence and the notices of what is built into it under share/licenses, and build-id. Run at build time by
+# wallpaperx-daemon-bundle.
 
-foreach(var DAEMON_FILE COMPILER_FILE SCRIPTS_FILE SHADER_DIR SHADER_DIR_FROM_BINDIR OUT_DIR BC7ENC_LICENSE QUICKJS_LICENSE)
+foreach(var DAEMON_FILE COMPILER_FILE SCRIPTS_FILE SHADER_DIR SHADER_DIR_FROM_BINDIR OUT_DIR LICENSE_FILE NOTICES_DIR
+            BC7ENC_LICENSE QUICKJS_LICENSE)
     if(NOT DEFINED ${var} OR "${${var}}" STREQUAL "")
         message(FATAL_ERROR "assemble_daemon.cmake: ${var} is not set")
     endif()
@@ -35,10 +37,10 @@ if(NOT spv)
     message(FATAL_ERROR "assemble_daemon.cmake: no compiled shaders in ${SHADER_DIR}")
 endif()
 file(COPY ${spv} DESTINATION "${shaders}")
-file(COPY "${BC7ENC_LICENSE}"
-     DESTINATION "${OUT_DIR}/share/licenses/wallpaperx/bc7enc")
-file(COPY "${QUICKJS_LICENSE}"
-     DESTINATION "${OUT_DIR}/share/licenses/wallpaperx/quickjs-ng")
+file(COPY "${LICENSE_FILE}" DESTINATION "${OUT_DIR}/share/licenses/wallpaperx")
+file(COPY "${NOTICES_DIR}/" DESTINATION "${OUT_DIR}/share/licenses/wallpaperx")
+file(COPY "${BC7ENC_LICENSE}" DESTINATION "${OUT_DIR}/share/licenses/wallpaperx/bc7enc")
+file(COPY "${QUICKJS_LICENSE}" DESTINATION "${OUT_DIR}/share/licenses/wallpaperx/quickjs-ng")
 
 # A source build of the app names the daemon's copy by this id.
 include("${CMAKE_CURRENT_LIST_DIR}/content_id.cmake")

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // Entry point for tests/qml_windows/tst_screen_windows.qml, which drives the package's
 // ScreenWindows.qml -- how the plugin works out whether a window on its screen is focused or

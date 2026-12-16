@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // Scenes drawn from the compressed copies of their pictures (goals P4.449 to P4.453): the copies themselves, a scene on
 // screen taking and leaving them, and one that cannot have them.

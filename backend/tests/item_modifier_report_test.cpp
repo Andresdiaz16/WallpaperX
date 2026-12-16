@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // What the plugin does with a REFUSED import-modifier report (S6.57), and with a refused
 // withdrawal (S6.55). Two properties that pull in opposite directions, which is why they are

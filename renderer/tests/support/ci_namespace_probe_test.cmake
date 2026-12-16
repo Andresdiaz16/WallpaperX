@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
 # test_ci_namespace_probe: the continuous-integration jobs check that the runner can give tests a network
 # of their own by running isolated_run.sh's own probe, so the check cannot drift from what the wrapper
 # needs. Graded here because CI itself cannot be run from this machine.

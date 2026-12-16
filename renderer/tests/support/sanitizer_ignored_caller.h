@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
 // Test-only, for ThreadSanitizer builds. Whether a call came from a library backend/tsan.supp names
 // `called_from_lib`, for interposers that must hand such a call to libc as the sanitizer itself would.
 //

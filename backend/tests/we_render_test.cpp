@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // The Wallpaper Engine scene drawing (backend/daemon/we_render/) on scenes, shaders and textures
 // written here, drawn offscreen and read back pixel by pixel, still, over time and as settings

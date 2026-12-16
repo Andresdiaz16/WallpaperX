@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: GPL-3.0-or-later
 #
 # P4.453: an archive of the picture encoder whose fingerprint is not the one the build names stops the configure.
 #   cmake -DMODULE=<third_party/bc7enc.cmake> -DARCHIVE=<its archive> -DSCRATCH=<dir> -P encoder_archive_test.cmake

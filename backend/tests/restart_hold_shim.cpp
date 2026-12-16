@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // Preloaded into the real daemon by device_loss_restart_test's planned-restart phases, to stage what
 // no request can: a resume record that cannot be written, and a planned restart held still at a

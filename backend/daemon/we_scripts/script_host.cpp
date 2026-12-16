@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // wallpaperx-scene-scripts: the process one scene's scripts run in (script_protocol.h). Started by
 // SceneScripts, never by hand.

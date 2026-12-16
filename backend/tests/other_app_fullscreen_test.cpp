@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // What every screen does while another application is fullscreen (goals P4.401 to P4.407, P4.414, P4.467): the five
 // choices, Stop giving the graphics memory back, what a start waits for, who may end a report, the lock screen

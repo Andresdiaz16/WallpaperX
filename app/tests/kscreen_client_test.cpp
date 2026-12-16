@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // KScreenClient (app/kde/kscreen_client.cpp) against a fake KScreen on a private bus. Goals
 // S15.6-S15.12, S15.14, S15.16, S15.18-S15.20, S15.23, S15.25, S15.26 and S15.28 in GOALS.md.

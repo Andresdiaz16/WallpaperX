@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // S12.4: the GL objects WallpaperXItem imports from a daemon-exported frame are freed by the
 // SCENE GRAPH'S OWN TEARDOWN of the texture -- on the thread that ran updatePaintNode, while that

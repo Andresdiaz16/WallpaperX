@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // When the KDE plugin tells the daemon it has stopped reading an image, and when it must not.
 //

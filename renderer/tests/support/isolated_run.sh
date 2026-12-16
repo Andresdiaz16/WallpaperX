@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: GPL-3.0-or-later
 #
 # Runs one ctest entry cut off from the desktop session that ran ctest. Every entry in this project
 # is registered through isolated_test.cmake, which puts this in front of its command; the

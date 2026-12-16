@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
 # cmake -DBINARY=<path to wallpaperx-daemon> -P no_host_readback.cmake
 #
 # GOAL: S13.9 -- no code shipped in the daemon can copy a decoded picture into system memory: it names

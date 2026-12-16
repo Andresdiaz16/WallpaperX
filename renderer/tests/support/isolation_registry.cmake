@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
 # test_isolation_registry: every entry ctest would run in BUILD_DIR goes through isolated_run.sh,
 # and every entry that asks Qt for a real display platform gets the nested compositor.
 #

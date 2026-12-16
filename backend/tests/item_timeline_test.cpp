@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // The KDE plugin's side of the acquire timeline (2026-09-23): one Vulkan timeline semaphore per
 // consumer connection, imported once, with a value per picture -- and everything that must keep

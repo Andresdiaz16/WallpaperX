@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // Test-only: backend/daemon/pause_mode.h's kPauseModes as the program this is linked into reads it,
 // for pause_mode_link_test.cpp. A file of its own because the daemon's header and the app's

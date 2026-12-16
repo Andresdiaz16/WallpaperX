@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // S16.1-S16.34: app/setup/first_run_setup.cpp end to end, in this run's private home and on its
 // private bus, with a stand-in for systemd's user manager that owns org.freedesktop.systemd1 itself

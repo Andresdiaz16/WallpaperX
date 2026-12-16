@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // S15.970, compiled by the app_kscreen_client_header entry: kscreen_client.h stands on its own
 // without the D-Bus source.

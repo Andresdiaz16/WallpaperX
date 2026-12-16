@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: GPL-3.0-or-later
 #
 # The compiled-shader cache key's sources part (daemon/we_compat/translation_digest.cmake), run on copies
 # of the sources it is made from.

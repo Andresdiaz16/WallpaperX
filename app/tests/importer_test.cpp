@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // app/library/importer.cpp: unpacking a .wpx into a wallpaper folder (atomic, refusing what could
 // reach outside it, bounded, named from its bytes), and the Importer that imports what the user

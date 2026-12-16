@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: GPL-3.0-or-later
 #
 # wallpaperx_unpack_archive(TITLE <name> VERSION <version> URL <url> SHA256 <fingerprint> OPTION <cache variable>
 #                           DIR <folder> TOP <folder inside the archive> FILES <file>...)

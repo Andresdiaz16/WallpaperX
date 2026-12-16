@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // S12.1's import half: a frame the renderer exported becomes a GL texture whose pixels are the
 // ones that were rendered. The export half already has frame_export_probe, which maps the fd on

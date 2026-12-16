@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // app/library/library_manager.cpp and app/library/folder_watcher.cpp against real library
 // folders, each wallpaper a folder of its own: the library's states, its scans, the open wallpaper

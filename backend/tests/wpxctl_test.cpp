@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // wpxctl, the command-line tool, run as its own process against the real daemon on the private bus,
 // and against a stand-in for Plasma's desktop shell that owns org.kde.plasmashell there and records

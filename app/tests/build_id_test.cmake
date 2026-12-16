@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: GPL-3.0-or-later
 #
 # S16.11: wallpaperx_write_build_id (backend/packaging/content_id.cmake), which both bundle halves
 # are stamped with, is a function of the files' contents, and the staged bundle's ids are that

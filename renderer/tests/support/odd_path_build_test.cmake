@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
 # X.33: the renderer's shaders and video fixtures build from a checkout whose path holds shell syntax.
 #
 #   cmake -DSOURCE=<renderer source> -DWORK=<scratch dir> -DGENERATOR=<g> -DCXX=<compiler>

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // ScreenWindows.qml against the real thing: Plasma's own task manager model, fed by a nested
 // headless KWin with two outputs that isolated_run.sh starts for this entry alone, and real windows

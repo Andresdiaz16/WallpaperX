@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // ScreenWindows.qml, the plugin's answer to "is a window on this screen focused, or maximized?",
 // driven through its real file. Plasma's task manager model is a stand-in here

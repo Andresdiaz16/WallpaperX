@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // S15.905-S15.907: the decode-load controller (backend/daemon/decode_load.h) under the screens'
 // thinning, driven with plain values: no decoder, no GPU, no manager. A picture's cost is given in

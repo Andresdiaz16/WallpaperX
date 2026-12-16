@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 cmake_minimum_required(VERSION 3.25)
 project(wallpaperx VERSION 0.1.0 LANGUAGES CXX)
 
@@ -239,6 +241,11 @@ install(FILES com.wallpaperx.app.desktop
 # The desktop entry opens .wpx files by this type; nothing here runs update-mime-database.
 install(FILES com.wallpaperx.app.xml
         DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/mime/packages)
+# The licence, and the notices of the one library built into the app. Not the backend's folder: the two are installed and
+# removed each on its own.
+set(_wx_license_dir ${CMAKE_INSTALL_DATADIR}/licenses/wallpaperx-app)
+install(FILES ../LICENSE DESTINATION ${_wx_license_dir})
+install(DIRECTORY ../shared/licenses/nlohmann-json DESTINATION ${_wx_license_dir})
 
 if(BUILD_TESTING)
     enable_testing()

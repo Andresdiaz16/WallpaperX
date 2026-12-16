@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // The Wallpaper Engine package reader and texture decoder (backend/daemon/we_compat/) on synthetic
 // files built here, and on the real items under WALLPAPERX_TEST_STEAMAPPS when it names a folder.

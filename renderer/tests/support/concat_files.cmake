@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
 # Writes the files named after `--` to OUTPUT, byte for byte, in order:
 #   cmake -DOUTPUT=<file> -P concat_files.cmake -- <part>...
 # A script rather than `cmake -E cat ... > OUTPUT`, which needs a shell, and so a build tree whose

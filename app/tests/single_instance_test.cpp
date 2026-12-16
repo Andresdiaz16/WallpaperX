@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // app/main.cpp and app/single_instance.cpp: the app built from this tree, run as separate
 // processes on a private bus, handing a second launch's files to the first over

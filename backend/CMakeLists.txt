@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 cmake_minimum_required(VERSION 3.25)
 project(wallpaperx-backend VERSION 0.1.0 LANGUAGES CXX)
 
@@ -599,12 +601,18 @@ install(TARGETS wallpaperx-daemon wallpaperx-shader-compiler wallpaperx-scene-sc
         COMPONENT daemon)
 install(DIRECTORY ${WALLPAPERX_SHADER_OUTPUT_DIR}/ DESTINATION ${WALLPAPERX_INSTALL_SHADER_DIR}
         COMPONENT daemon FILES_MATCHING PATTERN "*.spv")
-# The notices of what is built into the daemon.
+# The licence, and the notices of what is built into the daemon and the programs beside it rather than linked as a shared
+# library: all of shared/licenses, and the two that come unpacked with their sources. pipewire is there for its SPA headers,
+# whose functions are all inline.
 set(WALLPAPERX_INSTALL_LICENSE_DIR "${CMAKE_INSTALL_DATADIR}/licenses/wallpaperx")
-install(FILES ${WALLPAPERX_BC7ENC_LICENSE}
-        DESTINATION ${WALLPAPERX_INSTALL_LICENSE_DIR}/bc7enc COMPONENT daemon)
-install(FILES ${WALLPAPERX_QUICKJS_LICENSE}
-        DESTINATION ${WALLPAPERX_INSTALL_LICENSE_DIR}/quickjs-ng COMPONENT daemon)
+set(WALLPAPERX_LICENSE_FILE ${CMAKE_CURRENT_SOURCE_DIR}/../LICENSE)
+set(WALLPAPERX_NOTICES_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../shared/licenses)
+install(FILES ${WALLPAPERX_LICENSE_FILE} DESTINATION ${WALLPAPERX_INSTALL_LICENSE_DIR} COMPONENT daemon)
+install(DIRECTORY ${WALLPAPERX_NOTICES_DIR}/ DESTINATION ${WALLPAPERX_INSTALL_LICENSE_DIR} COMPONENT daemon)
+install(FILES ${WALLPAPERX_BC7ENC_LICENSE} DESTINATION ${WALLPAPERX_INSTALL_LICENSE_DIR}/bc7enc COMPONENT daemon)
+install(FILES ${WALLPAPERX_QUICKJS_LICENSE} DESTINATION ${WALLPAPERX_INSTALL_LICENSE_DIR}/quickjs-ng COMPONENT daemon)
+# Only to make the bundle again when a notice is added or changed.
+file(GLOB_RECURSE _wx_notice_files CONFIGURE_DEPENDS ${WALLPAPERX_NOTICES_DIR}/*)
 
 # What the app's first-run setup copies, laid out as it expects beside the app (app/CMakeLists.txt
 # stages it there): daemon/bin and the shaders where the daemon looks from bin, and the wallpaper
@@ -618,6 +626,8 @@ add_custom_command(OUTPUT ${WALLPAPERX_BUNDLE_DIR}/daemon.stamp
         -DSHADER_DIR=${WALLPAPERX_SHADER_OUTPUT_DIR}
         -DSHADER_DIR_FROM_BINDIR=${WALLPAPERX_SHADER_DIR_FROM_BINDIR}
         -DOUT_DIR=${WALLPAPERX_BUNDLE_DIR}/daemon
+        -DLICENSE_FILE=${WALLPAPERX_LICENSE_FILE}
+        -DNOTICES_DIR=${WALLPAPERX_NOTICES_DIR}
         -DBC7ENC_LICENSE=${WALLPAPERX_BC7ENC_LICENSE}
         -DQUICKJS_LICENSE=${WALLPAPERX_QUICKJS_LICENSE}
         -P ${CMAKE_CURRENT_SOURCE_DIR}/packaging/assemble_daemon.cmake
@@ -626,7 +636,7 @@ add_custom_command(OUTPUT ${WALLPAPERX_BUNDLE_DIR}/daemon.stamp
     DEPENDS wallpaperx-daemon wallpaperx-shader-compiler wallpaperx-scene-scripts wallpaperx-shaders ${WALLPAPERX_SHADER_SPV_FILES}
             ${CMAKE_CURRENT_SOURCE_DIR}/packaging/assemble_daemon.cmake
             ${CMAKE_CURRENT_SOURCE_DIR}/packaging/content_id.cmake
-            ${WALLPAPERX_BC7ENC_LICENSE} ${WALLPAPERX_QUICKJS_LICENSE}
+            ${WALLPAPERX_LICENSE_FILE} ${WALLPAPERX_BC7ENC_LICENSE} ${WALLPAPERX_QUICKJS_LICENSE} ${_wx_notice_files}
     VERBATIM)
 add_custom_target(wallpaperx-daemon-bundle ALL DEPENDS ${WALLPAPERX_BUNDLE_DIR}/daemon.stamp)
 
@@ -652,6 +662,9 @@ if(WALLPAPERX_BUILD_KDE_PLUGIN)
     set_target_properties(wpxctl PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 
     plasma_install_package(kde/kpackage com.wallpaperx.wallpaper wallpapers wallpaper)
+    set(_wx_installed_package_dir
+        ${KDE_INSTALL_DATADIR}/${PLASMA_RELATIVE_DATA_INSTALL_DIR}/wallpapers/com.wallpaperx.wallpaper)
+    install(FILES ${WALLPAPERX_LICENSE_FILE} DESTINATION ${_wx_installed_package_dir})
 
     # The renderer module, which the package's WallpaperSurface.qml and ConfigWatch.qml import by
     # relative directory, so it travels inside the package and Plasma needs no import path for it.
@@ -720,8 +733,7 @@ if(WALLPAPERX_BUILD_KDE_PLUGIN)
             INSTALL_RPATH ""
             INSTALL_RPATH_USE_LINK_PATH OFF)
 
-        set(_wx_installed_module_dir
-            ${KDE_INSTALL_DATADIR}/${PLASMA_RELATIVE_DATA_INSTALL_DIR}/wallpapers/com.wallpaperx.wallpaper/contents/ui/${WALLPAPERX_PLUGIN_MODULE})
+        set(_wx_installed_module_dir ${_wx_installed_package_dir}/contents/ui/${WALLPAPERX_PLUGIN_MODULE})
         install(TARGETS wallpaperxplugin LIBRARY DESTINATION ${_wx_installed_module_dir})
         install(FILES
             ${_wx_plugin_module_dir}/qmldir
@@ -736,10 +748,11 @@ if(WALLPAPERX_BUILD_KDE_PLUGIN)
                 -DMODULE_DIR=${_wx_plugin_module_dir}
                 -DPLUGIN_FILE=$<TARGET_FILE:wallpaperxplugin>
                 -DMODULE_NAME=${WALLPAPERX_PLUGIN_MODULE}
+                -DLICENSE_FILE=${WALLPAPERX_LICENSE_FILE}
                 -DPACKAGE_DIR=${WALLPAPERX_PACKAGE_BUILD_DIR}
                 -P ${CMAKE_CURRENT_SOURCE_DIR}/packaging/assemble_package.cmake
             COMMAND ${CMAKE_COMMAND} -E touch ${WALLPAPERX_BUNDLE_DIR}/package.stamp
-            DEPENDS wallpaperxplugin ${_wx_package_sources}
+            DEPENDS wallpaperxplugin ${_wx_package_sources} ${WALLPAPERX_LICENSE_FILE}
                     ${CMAKE_CURRENT_SOURCE_DIR}/packaging/assemble_package.cmake
                     ${CMAKE_CURRENT_SOURCE_DIR}/packaging/content_id.cmake
             VERBATIM)

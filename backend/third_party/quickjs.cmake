@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: GPL-3.0-or-later
 #
 # QuickJS-ng (MIT), the JavaScript engine scene scripts run in, built into wallpaperx-scene-scripts. Only the release's
 # fingerprint is kept here: its source never enters this tree. The archive is taken from WALLPAPERX_QUICKJS_ARCHIVE

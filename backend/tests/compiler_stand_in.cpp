@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // A shader compiler that does what a request tells it, for we_shader_test: production's server and
 // child limits (compiler_server.cpp) around code that behaves as a shader which took its child over

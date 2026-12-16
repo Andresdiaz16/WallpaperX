@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // Goal S15.254: the app's pause-mode table (app/daemon/daemon_client.h) and the daemon's
 // (backend/daemon/pause_mode.h) are both wallpaperx::kPauseModes. In one program, as the app's tests

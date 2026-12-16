@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: GPL-3.0-or-later
 #
 # wallpaperx_content_id(DIR OUT): sets OUT to a hash of every file under DIR (its path, and its content
 # or link target), but for DIR/build-id. Bytes that do not change keep the id.

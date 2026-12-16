@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: GPL-3.0-or-later
 #
 # Copies a backend build tree's bundle/daemon and bundle/plasma beside the app. Both or neither:
 # first-run setup installs the two together and refuses a bundle with one missing.

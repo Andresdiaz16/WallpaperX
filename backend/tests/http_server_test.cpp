@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // Step 7's HTTP config server (backend/daemon/http_server.cpp), in process, against a
 // real WallpaperManager and a real DbusService on a private session bus.

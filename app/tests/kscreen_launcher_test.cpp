@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // KScreenClient (app/kde/kscreen_client.cpp) when KScreen's launcher leaves the bus and D-Bus
 // activation starts it again. Goals S15.14, S15.27, S15.29 and S15.30 in GOALS.md.

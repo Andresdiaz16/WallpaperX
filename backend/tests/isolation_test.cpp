@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // Whether a ctest entry is cut off from the desktop session that ran ctest, seen from inside an
 // entry registered like every other (renderer/tests/support/isolated_test.cmake), in its bus or its

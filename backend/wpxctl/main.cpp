@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // wpxctl: the WallpaperX daemon from the command line, over io.wallpaperx.Daemon on the session bus.
 

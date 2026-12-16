@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // VideoPipeline, playing once and looping, and VideoDecoder's resume after a mid-stream hardware
 // failure: S13.56 onwards.

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
 # The app's tests. Every entry is labelled `novulkan` because none opens a GPU driver, but hosted
 # CI does not run them: .github/workflows/ci.yml builds only renderer/ and backend/, and the app
 # needs Qt 6.8 or newer, which the hosted runner's packages do not provide. They run locally only.

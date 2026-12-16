@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // app/kde/plasma_update.cpp with the real DaemonClient, against stand-ins for the daemon, for
 // plasmashell and for systemd's user manager, each on a connection of its own on the private bus, which can

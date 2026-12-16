@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
 # Writes OUTPUT defining WALLPAPERX_CATCH_UP_PICTURES as SOURCE's kCatchUpPictures, so the pipeline probe
 # grades its fixtures against the decoder's own budget rather than a copy of it. The constant is private to
 # the decoder's implementation file; reading it here keeps test surface out of the production header.

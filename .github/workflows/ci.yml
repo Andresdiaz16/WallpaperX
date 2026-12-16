@@ -30,10 +30,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build pkg-config \
             libvulkan-dev vulkan-validation-layers mesa-vulkan-drivers \
-            glslc libshaderc-dev \
+            glslc \
             libavcodec-dev libavformat-dev libavutil-dev libswresample-dev libavfilter-dev \
             libswscale-dev ffmpeg \
-            libpipewire-0.3-dev libfftw3-dev \
+            libpipewire-0.3-dev \
             libstb-dev nlohmann-json3-dev \
             dbus util-linux iproute2 procps
 
@@ -101,7 +101,7 @@ jobs:
             glslc libshaderc-dev \
             libavcodec-dev libavformat-dev libavutil-dev libswresample-dev libavfilter-dev \
             libswscale-dev ffmpeg \
-            libpipewire-0.3-dev libfftw3-dev \
+            libpipewire-0.3-dev \
             libstb-dev nlohmann-json3-dev \
             libzip-dev liblz4-dev libsystemd-dev \
             libfreetype-dev libharfbuzz-dev libfontconfig-dev libfribidi-dev \

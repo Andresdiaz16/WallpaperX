@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // Step 8's persistence layer, below the bus and below the GPU: ConfigStore,
 // defaultConfigPath(), and the WallpaperManager half that drives them.

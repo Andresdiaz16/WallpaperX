@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // app/qml/LibraryView.qml and app/qml/WallpaperDetail.qml, offscreen, driven by a real
 // LibraryManager over a scratch library of wallpaper folders and a real Importer, and served

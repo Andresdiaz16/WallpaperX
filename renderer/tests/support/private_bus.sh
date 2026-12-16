@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: GPL-3.0-or-later
 #
 # Starts COMMAND on a private session bus whose socket is made inside the entry's private runtime
 # directory ($XDG_RUNTIME_DIR, which isolated_run.sh creates and removes), never in the shared /tmp:

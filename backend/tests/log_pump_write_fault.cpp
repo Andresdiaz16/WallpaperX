@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // Linked into log_pump_test only: takes libc's place for write(2) in that binary, so the log writer
 // (backend/daemon/log_pump.cpp, statically linked in) meets a destination that refuses a write as a

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 cmake_minimum_required(VERSION 3.25)
 project(wallpaperx-renderer VERSION 0.1.0 LANGUAGES CXX)
 
@@ -23,8 +25,6 @@ find_package(PkgConfig REQUIRED)
 find_package(nlohmann_json REQUIRED)
 
 pkg_check_modules(PIPEWIRE REQUIRED libpipewire-0.3)
-pkg_check_modules(FFTW3    REQUIRED fftw3)
-pkg_check_modules(SHADERC  REQUIRED shaderc)
 
 # ffmpeg — decode for the video renderer. libavcodec decodes into the Vulkan device
 # this renderer already owns (AVVulkanDeviceContext takes an existing VkDevice and
@@ -126,15 +126,11 @@ target_link_libraries(wallpaperx-renderer
         ${CMAKE_DL_LIBS}
         PkgConfig::LIBAV
         ${PIPEWIRE_LIBRARIES}
-        ${FFTW3_LIBRARIES}
-        ${SHADERC_LIBRARIES}
         nlohmann_json::nlohmann_json
 )
 
 target_compile_options(wallpaperx-renderer PRIVATE
     ${PIPEWIRE_CFLAGS_OTHER}
-    ${FFTW3_CFLAGS_OTHER}
-    ${SHADERC_CFLAGS_OTHER}
 )
 
 # --------------------------------------------------------------------------- #
@@ -145,8 +141,6 @@ message(STATUS "wallpaperx-renderer configured")
 message(STATUS "  Vulkan:   ${Vulkan_VERSION}")
 message(STATUS "  ffmpeg:   libavcodec ${LIBAV_libavcodec_VERSION}")
 message(STATUS "  PipeWire: ${PIPEWIRE_VERSION}")
-message(STATUS "  FFTW3:    ${FFTW3_VERSION}")
-message(STATUS "  shaderc:  ${SHADERC_VERSION}")
 message(STATUS "  VMA:      vendored (third_party/vk_mem_alloc.h)")
 if(NOT BUILD_TESTING)
     message(STATUS "  Tests:    not built (BUILD_TESTING=OFF)")

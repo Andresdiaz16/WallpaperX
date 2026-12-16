@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Drawing decoded video, and what it forced on the decoder: S13.44-S13.55 and S13.68, graded
 // through YcbcrRenderer and VideoPipeline, the code production draws video with.

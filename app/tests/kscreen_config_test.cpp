@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // Reading KScreen's getConfig reply and a monitor's EDID: app/kde/kscreen_config.cpp, with no bus.
 // Goals S15.1-S15.5, S15.21, S15.22 and S15.25 in GOALS.md.

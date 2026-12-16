@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // The drawing half of the plugin, kept in its own file so that main.qml never imports
 // the renderer module directly.

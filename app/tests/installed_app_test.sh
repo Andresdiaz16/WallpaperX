@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
 # S15.15: the app, installed to a fresh prefix and run from outside its build tree, loads Main.qml
 # and keeps running.
 #

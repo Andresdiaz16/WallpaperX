@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // What the wallpapers do while the computer runs on battery (goals P4.437 to P4.441). In process, as
 // other_app_audio_test, with a system bus each phase starts for itself (dbus-daemon, no service directory, except

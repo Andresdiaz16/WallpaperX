@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // Entry point for the Qt Quick Test cases in tests/qml/, which drive the Plasma wallpaper
 // plugin's main.qml through the states it can show (S10.10). The checks are QML because the

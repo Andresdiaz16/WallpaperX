@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // The processor-decoding check below the bus: processorDecoding()'s states, ProcessorCheck's reuse of an answer for
 // unchanged bytes and its forget(), and the scan record's round trip. No device, no bus. Every open() of a scratch

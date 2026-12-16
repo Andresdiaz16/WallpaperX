@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: GPL-3.0-or-later
 #
 # Writes OUT, a header holding kTranslationDigest, which the compiled-shader cache's key is made from: a
 # hash of everything in the build that could change what the shader compiler answers. That is every file

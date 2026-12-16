@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // The QML the Plasma wallpaper package ships -- backend/kde/kpackage/contents/ui/main.qml and
 // contents/ui/config.qml -- put through Qt's QML linter.

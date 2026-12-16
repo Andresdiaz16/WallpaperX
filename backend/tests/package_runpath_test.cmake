@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: GPL-3.0-or-later
 #
 # S16.21: the plugin inside the assembled package has no RPATH or RUNPATH. glibc reads each empty
 # entry of a run path as the loading process's working directory, so a build-tree run path would let

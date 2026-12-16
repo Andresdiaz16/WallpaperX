@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
 # test_isolation_wrapper_tmp: isolated_run.sh with a private bus, in a mount namespace whose /tmp is
 # an empty tmpfs of its own -- what such runs leave in /tmp, and the paths they accept.
 #

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // Preloaded into wpxctl by wpxctl_test: a call on the bus given exactly two minutes to be answered in gets 300 ms, so
 // the end of that wait can be seen without it. Every other limit is left as it is. Not linked into anything shipped.

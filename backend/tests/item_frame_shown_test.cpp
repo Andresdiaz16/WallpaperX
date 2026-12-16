@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // S12.7: what the plugin TELLS the desktop about whether a wallpaper is on screen must match what
 // is actually on screen -- in both directions, because they are opposite failures.

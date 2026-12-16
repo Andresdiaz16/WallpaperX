@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
 # S15.966: the app configured without the library path still configures, builds, and holds only
 # the D-Bus path -- twice: with KF6Screen disabled, and with KF6Screen found but wayland-client
 # hidden from pkg-config.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // What the windows on this screen are doing, read from Plasma's task manager model -- the one its
 // panels and its own image wallpaper use for the same question -- and whether the desktop has the

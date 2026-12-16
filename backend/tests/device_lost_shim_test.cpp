@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // The device-loss test library (tests/device_lost_shim.cpp) itself: what its one line does to the
 // stream it is written to. Every device-loss test reads the daemon's log through that stream, so a

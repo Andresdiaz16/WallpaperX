@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
 // Test-only preload for the ThreadSanitizer tier on the NVIDIA driver; never linked into anything.
 //
 // The driver (libnvidia-eglcore) looks up pthread_create and friends with dlvsym on libc's own

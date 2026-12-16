@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // Preloaded into the real daemon by daemon_system_test's frameAllocationFailure phase: fails one
 // chosen operator new on the thread that sends GetFrame replies, so an allocation failure on the

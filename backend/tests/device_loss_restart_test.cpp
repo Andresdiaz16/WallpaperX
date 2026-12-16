@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // The shipped daemon after its GPU device is lost (S6.41, S14.1, S14.4), from outside the process.
 //

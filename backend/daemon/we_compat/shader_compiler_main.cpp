@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // wallpaperx-shader-compiler: the compiler process (compiler_server.h). Started by CompilerClient,
 // never by hand.

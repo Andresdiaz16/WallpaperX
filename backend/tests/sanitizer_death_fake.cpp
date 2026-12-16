@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // Linked into crash_record_test in an unsanitized build only: stands in for a sanitizer runtime's
 // __sanitizer_set_death_callback, which the log writer (backend/daemon/log_pump.cpp) declares weak

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: GPL-3.0-or-later
 #
 # script_library.js as a C++ header, so that its process reads no file.
 #   cmake -DIN=<script_library.js> -DOUT=<script_library.h> -P embed_library.cmake

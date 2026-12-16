@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // A Wallpaper Engine scene as a wallpaper type, system level: the real daemon, spawned, on the
 // private bus ctest gives this entry, given item folders in a synthetic Steam library

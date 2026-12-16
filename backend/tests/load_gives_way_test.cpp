@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // What happens around a wallpaper while it loads: the other screens keep moving, a load nobody wants any
 // more ends, and a death is put down to the right wallpaper (goals P4.364 on). The spawned daemon throughout,

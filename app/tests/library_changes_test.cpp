@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // app/library/library_manager.cpp and app/library/folder_watcher.cpp following a library of
 // wallpaper folders as it changes: a folder copied in is read only once no file in it is open for

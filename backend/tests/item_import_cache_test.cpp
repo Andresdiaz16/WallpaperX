@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // Step 13 Stage F: the KDE plugin keeps what it imports. A daemon image is described to the driver
 // once and drawn again, picture after picture, through the import kept for it -- so what must hold

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // app/qml/Main.qml offscreen, as the app loads it, with a real KScreenClient reading a fake KScreen
 // on a private bus, a real LibraryManager and Importer over scratch folders, and the real

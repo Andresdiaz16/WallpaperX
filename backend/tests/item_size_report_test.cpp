@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // What the KDE plugin tells the daemon about its screen's size (S13.106): SetOutputSize, carrying
 // the item's size times its window's device pixel ratio, under the connector name main.qml handed

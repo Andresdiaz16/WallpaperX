@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
 # The entry named after a test binary whose phases are registered one ctest entry each
 # (wallpaperx_add_phase_tests in backend/CMakeLists.txt).
 #

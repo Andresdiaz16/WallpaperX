@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // The plugin's GL importer holds no descriptor per frame (S15.421, S15.422): several hundred imports
 // in the item's own shape -- import() without the acquire descriptors, then acquire() with them --

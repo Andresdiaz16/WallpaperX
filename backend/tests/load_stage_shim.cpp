@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // Preloaded into the real daemon by load_gives_way_test, to stage what no request can in the middle of a
 // wallpaper's load. WALLPAPERX_TEST_STAGE names a folder; each file in it orders one thing, and the shim

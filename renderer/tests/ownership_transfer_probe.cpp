@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // Grades the queue-family ownership transfer OffscreenTargetManager::render() performs:
 // the acquire that takes the image back from whoever held the previously published frame,

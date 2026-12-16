@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // The shared fault classifier -- renderer/vulkan/gpu_fault.cpp -- on its own.
 //

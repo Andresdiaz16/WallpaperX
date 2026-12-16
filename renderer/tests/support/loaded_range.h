@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
 // Test-only. Whether an address lies inside a loaded library, for interposers that must treat calls
 // from one library differently -- ThreadSanitizer's own runtime, or a library tsan.supp names.
 //

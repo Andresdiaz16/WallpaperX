@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // Wallpaper Engine's Workshop items in the library: shared/steam_libraries.cpp (libraryfolders.vdf),
 // shared/we_project.cpp (project.json), app/library/wallpaper_engine.cpp (finding and reading items)

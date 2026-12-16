@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // Whether the GL that display entries get under the nested compositor is on the real GPU. Every
 // import entry on an opaque-fd host skips, rather than fails, when its GL context is on another

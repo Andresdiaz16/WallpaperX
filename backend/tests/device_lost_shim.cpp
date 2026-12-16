@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // Preloaded into the real daemon to lose its GPU device on demand; a real hang would take the
 // desktop down with it.

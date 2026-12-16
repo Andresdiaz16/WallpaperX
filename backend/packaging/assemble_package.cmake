@@ -1,10 +1,10 @@
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: GPL-3.0-or-later
 #
 # The wallpaper package as shipped: kde/kpackage with the renderer module copied into
-# contents/ui/<MODULE_NAME>/, the folder its QML imports by relative path, and build-id. Run at build time by
+# contents/ui/<MODULE_NAME>/, the folder its QML imports by relative path, the licence, and build-id. Run at build time by
 # wallpaperx-plasma-package.
 
-foreach(var SOURCE_DIR MODULE_DIR PLUGIN_FILE MODULE_NAME PACKAGE_DIR)
+foreach(var SOURCE_DIR MODULE_DIR PLUGIN_FILE MODULE_NAME LICENSE_FILE PACKAGE_DIR)
     if(NOT DEFINED ${var} OR "${${var}}" STREQUAL "")
         message(FATAL_ERROR "assemble_package.cmake: ${var} is not set")
     endif()
@@ -25,6 +25,7 @@ endif()
 
 file(REMOVE_RECURSE "${PACKAGE_DIR}")
 file(COPY "${SOURCE_DIR}/" DESTINATION "${PACKAGE_DIR}")
+file(COPY "${LICENSE_FILE}" DESTINATION "${PACKAGE_DIR}")
 file(GLOB qmltypes "${MODULE_DIR}/*.qmltypes")
 file(COPY "${PLUGIN_FILE}" "${MODULE_DIR}/qmldir" ${qmltypes} DESTINATION "${PACKAGE_DIR}/contents/ui/${MODULE_NAME}")
 

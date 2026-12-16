@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // The pane Plasma shows under Wallpaper settings for a WallpaperX screen. It deliberately
 // offers no wallpaper controls: the daemon is the single source of truth and main.qml reads it,

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // S10.10: whatever has gone wrong, the plugin says something visible and says which cause it
 // is, in characters rather than in markup. The seven cases main.qml derives are driven here

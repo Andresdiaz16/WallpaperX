@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // A change of the texture resolution while scenes are on screen, a screen leaving a scene it shares, and the
 // post-processing and the presets (goals P4.424 to P4.433).

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // S7.19: sanitizeForLog (backend/daemon/log_escape.h) returns valid UTF-8 for every input.
 //

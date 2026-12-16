@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // Scenes with scripts on screen (goals P4.459 to P4.466), judged by the pictures handed to the desktop.
 //

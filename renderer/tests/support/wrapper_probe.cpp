@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // What test_isolation_wrapper runs inside and beside a nested isolated_run.sh, where a shell has no
 // portable way to do it:

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // Preloaded into the real daemon by daemon_system_test and device_loss_restart_test, to stage what
 // no request to the daemon can produce. Each is off unless its variable is set, and every other

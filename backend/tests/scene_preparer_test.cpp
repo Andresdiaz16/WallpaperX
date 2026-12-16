@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // Getting scenes ready in the background (goals P4.445 to P4.448): ScenePreparer in process, each phase over
 // folders of its own. Every step of its work ends in a rename (the record of what is worked on, each picture, the

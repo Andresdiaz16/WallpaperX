@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // Linked into crash_record_test only: a real memory fault on the log writer's own thread
 // (backend/daemon/log_pump.cpp), which is the only code in that binary that calls memrchr. The

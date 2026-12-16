@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // The plugin's ledger of which daemon images this process still has a live import of, and of which
 // daemon it is speaking to, graded on its own: no bus, no window, no GPU.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // What the KDE plugin does when the daemon REFUSES a hand-over rather than failing one.
 //

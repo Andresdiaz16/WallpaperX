@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // The on-disk half of the crash-loop breaker: the record the render thread keeps while a
 // wallpaper is being applied, the playing record that names the video a death happened in, and

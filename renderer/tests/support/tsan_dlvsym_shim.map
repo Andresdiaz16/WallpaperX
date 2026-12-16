@@ -1,1 +1,2 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 GLIBC_2.2.5 { global: dlvsym; local: *; };

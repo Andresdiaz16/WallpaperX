@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // This definition takes precedence over libc's for every call in the test binary, including the
 // library sources compiled into it; it forwards to libc's own through dlsym(RTLD_NEXT).

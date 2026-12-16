@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // S11.1, S11.2 and S11.4: the pane Plasma shows under Wallpaper settings for a WallpaperX
 // screen. Driven through the real config.qml, loaded headless the same way tst_wallpaper_states

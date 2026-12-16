@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // Grades the one rule that keeps a descriptor from being rewritten under a GPU that may
 // still be reading it: a freed slot carries the last batch that could have read it, and is

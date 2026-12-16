@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // What the wallpapers do while another application plays audio (goals P4.408 to P4.413): the three choices,
 // what counts as playing and for how long, the connection that tells it, both settings about other

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // ConfigRead::ending() -- how a /config read ended, from what Qt reported -- graded directly, with no
 // server. The qml_states cases drive the same decision through a real HTTP reply, but some inputs reach

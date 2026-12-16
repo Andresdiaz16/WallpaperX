@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // Step 9's Plasma wallpaper package: backend/kde/kpackage/, the directory Plasma reads to
 // learn that a wallpaper plugin called WallpaperX exists, what to call it in the wallpaper

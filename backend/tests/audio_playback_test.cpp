@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // A video's sound, in four tiers: AudioDecoder alone; AudioOutput against a PipeWire server this test
 // starts; the daemon's steering of it (WallpaperManager and its RenderWorker, in-process); and fatal

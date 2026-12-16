@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // The file Plasma loads for this wallpaper. It asks the daemon over loopback HTTP what this
 // screen should show, identifying itself by connector name -- the one fact both sides derive

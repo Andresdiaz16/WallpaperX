@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // Wallpaper Engine shader translation, the compiler process and the compiled-program cache
 // (backend/daemon/we_compat/shader_*), on shaders written here; and, with "real-items", every image

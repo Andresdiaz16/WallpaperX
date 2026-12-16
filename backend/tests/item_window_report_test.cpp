@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // What the KDE plugin tells the daemon about the windows on its screen: SetOutputFocusState(name,
 // focus, maximized), sent from the item's windowFocused, desktopFocused and windowMaximized properties

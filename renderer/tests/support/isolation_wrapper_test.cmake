@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
 # test_isolation_wrapper: what isolated_run.sh does with a caller's session, driven from outside with
 # a made-up caller -- its HOME, runtime directory, TMPDIR and search paths are directories this run
 # creates -- so the cases a real ctest caller rarely has (TMPDIR inside its home or runtime

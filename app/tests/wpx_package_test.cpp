@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // app/library/wpx_package.cpp and app/library/preview_image_provider.cpp, with no bus and no
 // event loop: one wallpaper.json, one .wpx archive, one wallpaper folder, one library folder, one

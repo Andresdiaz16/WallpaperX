@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // The monitor list read through libKF6Screen in this process (app/kde/kscreen_library_source.cpp),
 // and the run-time choice between it and KScreen's D-Bus service (app/kde/kscreen_source.cpp).

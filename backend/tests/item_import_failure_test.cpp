@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // G1: when the GL import of a fetched frame fails, WallpaperXItem publishes a non-empty
 // unavailableReason and QML can read it.

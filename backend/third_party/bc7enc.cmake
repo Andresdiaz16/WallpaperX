@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: GPL-3.0-or-later
 #
 # bc7enc (MIT or public domain), from the bc7enc_rdo repository, built into the daemon to compress scene pictures to
 # BC7. Only the commit's fingerprint is kept here: its source never enters this tree. The archive is taken from

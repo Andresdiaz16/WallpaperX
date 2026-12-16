@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // Applying a wallpaper from the app: app/daemon/daemon_client.cpp, app/daemon/apply_controller.cpp
 // and app/kde/plasma_controller.cpp, driven against stand-ins for the daemon and for plasmashell on

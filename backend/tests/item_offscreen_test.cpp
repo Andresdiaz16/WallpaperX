@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // What the KDE plugin does when its item STOPS BEING ON THE SCREEN, and what it tells the daemon
 // when the desktop stops drawing what it hands over.

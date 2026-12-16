@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // resetsDecoder(), packet by packet, against support/reset_point_reference.h's reading of the same
 // bitstreams. No Device: the classifier reads bytes only. Real fixtures in both NAL layouts and AV1, and

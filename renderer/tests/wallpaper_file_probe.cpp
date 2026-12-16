@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // S13.169 and S13.171's first half -- openWallpaperFile() is the one door every wallpaper file is
 // opened through, and it refuses anything that is not a regular file without ever parking the

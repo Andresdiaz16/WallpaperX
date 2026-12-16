@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // What a scene's scripts find around them, written from Wallpaper Engine's published script reference, and
 // the running of them. Evaluated once in the scripts' process (script_host.cpp), as a function given:

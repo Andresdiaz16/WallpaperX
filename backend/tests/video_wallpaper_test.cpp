@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // Step 13 Stages E1, E2 and E3: the daemon draws a `video` wallpaper's first picture, keeps a decode
 // session for it rather than building one inside every render pass -- one per file and speed, shared

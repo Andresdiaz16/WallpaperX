@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // GetPlasmaPlugin (daemon/plasma_plugin.cpp): the real DbusService on the private bus, asked about a
 // stand-in plasmashell. This process is the stand-in: it owns org.kde.plasmashell and maps the files a

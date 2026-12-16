@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
 # Registers ctest entries that run cut off from the desktop session: every entry in this project
 # goes through one of the two functions below, never through add_test() directly, and
 # test_isolation_registry fails if one does not.

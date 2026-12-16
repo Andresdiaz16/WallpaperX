@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // Preloaded into the real daemon by scene_wallpaper_test: tells it that its graphics card is a discrete one whose
 // own memory is WALLPAPERX_TEST_CARD_MIB, whatever the card really has. Does nothing without it. Not linked into

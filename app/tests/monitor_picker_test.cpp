@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 // app/qml/MonitorPicker.qml, driven offscreen by a real KScreenClient reading a fake KScreen on a
 // private bus. Goals S15.13, S15.17, S15.24, S15.26 and S15.55 in GOALS.md.
