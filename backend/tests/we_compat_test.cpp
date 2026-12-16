@@ -5,6 +5,7 @@
 
 #include "daemon/we_compat/package.h"
 #include "daemon/we_compat/texture.h"
+#include "tests/known_real_items.h"
 #include "tests/test_phase.h"
 #include "tests/test_report.h"
 
@@ -45,7 +46,9 @@ using namespace wallpaperx::we;
 using wallpaperx::testing::check;
 using wallpaperx::testing::guardedPhase;
 using wallpaperx::testing::harnessFailure;
+using wallpaperx::testing::KnownFailures;
 using wallpaperx::testing::phaseSelected;
+using wallpaperx::testing::Refused;
 
 namespace {
 
@@ -1418,11 +1421,13 @@ void listFolder(const fs::path& folder, bool recursive, const std::function<void
 
 // The user's own items, read in place: every scene package opens, and every texture in it and in the
 // install's assets folder decodes.
-// GOAL: every real package opens and every real texture decodes; a folder or file the run could not
-//       read is a harness fault, never a pass and never blamed on the decoder.
+// GOAL: every real package opens and every real texture decodes, but those known_real_items.h lists,
+//       which fail for the reason given there; a folder or file the run could not read is a harness
+//       fault, never a pass and never blamed on the decoder.
 // CONTROL: test side, on a synthetic steamapps folder holding an unlistable item folder and an unreadable
 //       assets texture: "FAIL (harness): could not list ..." and "FAIL (harness): could not read ..." and
-//       no "a built-in texture decodes" line. Removed after.
+//       no "a built-in texture decodes" line. Removed after. For the list, see known_real_items.h: with
+//       one texture's row removed, "FAIL: a packaged texture decodes" once.
 void realItems()
 {
     const char* root = std::getenv("WALLPAPERX_TEST_STEAMAPPS");
@@ -1437,6 +1442,7 @@ void realItems()
     }
     int packages = 0;
     int textures = 0;
+    KnownFailures known;
     listFolder(workshop, false, [&](const fs::directory_entry& item) {
         std::error_code isDir;
         if (!item.is_directory(isDir)) return;
@@ -1446,13 +1452,14 @@ void realItems()
             const auto pkg = openPackage(file.path());
             check(pkg.has_value(), ("package opens: " + file.path().string()).c_str());
             if (!pkg) return;
+            const std::string id = item.path().filename().string();
+            known.graded(Refused::Texture, id);
             for (const auto& entry : pkg->entries()) {
                 if (!entry.name.ends_with(".tex")) continue;
                 ++textures;
                 const auto bytes = pkg->read(entry.name, kMaxTextureFileBytes);
                 const auto tex = bytes ? decodeAll(std::move(*bytes)) : std::unexpected(bytes.error());
-                if (!tex) std::fprintf(stderr, "  %s: %s: %s\n", file.path().c_str(), entry.name.c_str(), tex.error().c_str());
-                check(tex.has_value(), "a packaged texture decodes");
+                check(tex || known.holds(Refused::Texture, id, entry.name, tex.error()), "a packaged texture decodes");
             }
         });
     });
@@ -1472,6 +1479,7 @@ void realItems()
         check(tex.has_value(), "a built-in texture decodes");
     });
     std::printf("we_compat_test: real items: %d packages, %d textures\n", packages, textures);
+    known.checkAllStillFail();
     check(packages > 0 && textures > 0, "the real-item folders held packages and textures");
 }
 

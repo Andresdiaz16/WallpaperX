@@ -13,6 +13,7 @@
 #include "daemon/we_compat/shader_conversions.h"
 #include "daemon/we_compat/shader_translate.h"
 #include "support/forked_child.h"
+#include "tests/known_real_items.h"
 #include "tests/started_compiler.h"
 #include "tests/test_phase.h"
 #include "tests/test_report.h"
@@ -66,7 +67,9 @@ using wallpaperx::UniqueFd;
 using wallpaperx::testing::check;
 using wallpaperx::testing::guardedPhase;
 using wallpaperx::testing::harnessFailure;
+using wallpaperx::testing::KnownFailures;
 using wallpaperx::testing::phaseSelected;
+using wallpaperx::testing::Refused;
 using wallpaperx::testing::startedCompiler;
 
 namespace {
@@ -3475,7 +3478,8 @@ void evicts()
     check(!ShaderCache(fs::path()).store(key('a'), payload), "a cache with no folder stores nothing");
 }
 
-// GOAL: every image layer's material pass among the user's items compiles.
+// GOAL: every image layer's material pass and every shader among the user's items compiles, but what
+//       known_real_items.h lists, which fails for the reason given there.
 void realItems()
 {
     const char* root = std::getenv("WALLPAPERX_TEST_STEAMAPPS");
@@ -3499,6 +3503,7 @@ void realItems()
     int undescribed = 0;
     int carried = 0;
     int carriedFailed = 0;
+    KnownFailures known;
     // The listing's own error, kept apart from the per-file checks so a cut-short scan is reported.
     std::error_code listing;
     for (fs::directory_iterator it(workshop, listing), end; !listing && it != end; it.increment(listing)) {
@@ -3521,11 +3526,13 @@ void realItems()
             }
             const SceneFiles files(std::move(*package), std::move(assetsFd));
             const auto scene = readScene(files, std::string(stem) + ".json");
+            const std::string id = it->path().filename().string();
+            known.graded(Refused::Scene, id);
             if (!scene) {
-                ++undescribed;
-                std::fprintf(stderr, "  %s is not described: %s\n", pkg.c_str(), scene.error().c_str());
+                undescribed += !known.holds(Refused::Scene, id, "", scene.error());
                 continue;
             }
+            known.graded(Refused::Shader, id);
             ++scenes;
             // Every shader the package carries, at its own default switches: its effects', mostly.
             for (const auto& entry : files.package().entries()) {
@@ -3538,9 +3545,12 @@ void realItems()
                 ++carried;
                 const auto program = compiler->compile(files, request);
                 if (program) continue;
-                std::fprintf(stderr, "  %s %s: %s\n", pkg.c_str(), request.shader.c_str(), program.error().reason.c_str());
                 // Passing more between its stages than a device must take is no fault of its language.
-                carriedFailed += !contains(program.error().reason, "interface locations between its stages");
+                if (contains(program.error().reason, "interface locations between its stages")) {
+                    std::fprintf(stderr, "  %s: %s: %s\n", id.c_str(), request.shader.c_str(), program.error().reason.c_str());
+                    continue;
+                }
+                carriedFailed += !known.holds(Refused::Shader, id, request.shader, program.error().reason);
             }
             for (const SceneObject& object : scene->objects) {
                 const auto* image = std::get_if<ImageObject>(&object.content);
@@ -3589,25 +3599,28 @@ void realItems()
         wallpaperx::testing::notVerified("the real-item phase", "the steamapps folder holds no scene packages");
         return;
     }
-    // GOAL: every real scene package opens and is described, and every image-layer pass, with the
-    //       layer's own combos and textures applied, compiles.
+    known.checkAllStillFail();
+    // GOAL: every real scene package opens and is described, but the scenes known_real_items.h lists, and
+    //       every image-layer pass, with the layer's own combos and textures applied, compiles.
     // WHY-THIS-SHAPE: a package the production readers refuse is counted and checked, not sent to the
     //       harness-fault channel, whose summary says the code under test is not at fault.
     // CONTROL: backend/daemon/we_compat/shader_translate.cpp, the `fits` refusal made unconditional
     //       (real_compile) -> "FAIL: every real image-layer pass compiles"; backend/daemon/we_compat/scene.cpp
     //       readScene made to refuse every scene (real_describe) -> "FAIL: every real scene package is
-    //       described". Each restored. The layer-override merge ([4], [5]) has no control: no production
-    //       change makes it matter, and whether a real item needs it depends on the user's items.
+    //       described", as with one scene's row taken out of known_real_items.h. Each restored. The
+    //       layer-override merge ([4], [5]) has no control: no production change makes it matter, and
+    //       whether a real item needs it depends on the user's items.
     check(undescribed == 0, "every real scene package is described");
     check(passes > 0, "the real scenes have image-layer passes");
     check(failed == 0, "every real image-layer pass compiles");
     // GOAL: every shader the real scene packages carry compiles at its default switches, those written
-    //       in HLSL's loose ways included.
+    //       in HLSL's loose ways included, but the ones known_real_items.h lists.
     // WHY-THIS-SHAPE: the community's own shaders are what no shader written here stands for. A library
     //       whose scenes carry none is not verified, not failed: that says nothing of the translation.
     // CONTROL: T41a: backend/daemon/we_compat/shader_translate.cpp refusing a stage at its first refusal ->
-    //       "FAIL: every shader the real scenes carry compiles". Restored. The not-verified branch has no
-    //       control: the user's items do carry shaders.
+    //       "FAIL: every shader the real scenes carry compiles", as with the shader's row taken out of
+    //       known_real_items.h. Restored. The not-verified branch has no control: the user's items do
+    //       carry shaders.
     if (carried == 0) {
         wallpaperx::testing::notVerified("the shaders real scenes carry", "no installed scene package carries a shader of its own");
         return;

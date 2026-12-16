@@ -5,6 +5,7 @@
 // items under WALLPAPERX_TEST_STEAMAPPS when it names a folder.
 
 #include "daemon/we_compat/scene.h"
+#include "tests/known_real_items.h"
 #include "tests/test_phase.h"
 #include "tests/test_report.h"
 #include "json_document.h"
@@ -34,7 +35,9 @@ using wallpaperx::UniqueFd;
 using wallpaperx::testing::check;
 using wallpaperx::testing::guardedPhase;
 using wallpaperx::testing::harnessFailure;
+using wallpaperx::testing::KnownFailures;
 using wallpaperx::testing::phaseSelected;
+using wallpaperx::testing::Refused;
 using Json = nlohmann::ordered_json;
 
 namespace {
@@ -1089,7 +1092,8 @@ void listFolder(const fs::path& folder, const std::function<void(const fs::direc
 }
 
 // GOAL: every scene package among the user's items opens and is described, every image layer with its
-//       model and material; a package the reader refuses is the reader's failure, while a file or
+//       model and material, but the scenes known_real_items.h lists, which are refused for the reason
+//       given there; any other package the reader refuses is the reader's failure, while a file or
 //       folder the run cannot open or examine is the host's (a harness fault), and a steamapps folder
 //       holding no scene packages is not verified, never a pass or a failure.
 // WHY-THIS-SHAPE: the descriptor is opened by the test first (O_NONBLOCK, so a pipe cannot park it),
@@ -1099,7 +1103,8 @@ void listFolder(const fs::path& folder, const std::function<void(const fs::direc
 //       we_scene_real_items -> "FAIL: a real scene is described". Test side, a fake steamapps under the
 //       sandbox: a scene.pkg of garbage -> "FAIL: a real scene package opens"; an item folder of mode 0
 //       -> "FAIL (harness): could not examine"; the assets folder of mode 0 -> "FAIL (harness): could not
-//       open"; no scene items -> "NOT VERIFIED -- the real-item phase" and exit 77. Each restored.
+//       open"; no scene items -> "NOT VERIFIED -- the real-item phase" and exit 77. Each restored. For
+//       the list, see known_real_items.h: with one scene's row removed, "FAIL: a real scene is described".
 // COVERAGE-ASSERT: the scene and layer counts are printed; no scenes is a skip, scenes with no image
 //       layer a failure.
 void realItems()
@@ -1120,6 +1125,7 @@ void realItems()
     }
     int scenes = 0;
     int layers = 0;
+    KnownFailures known;
     listFolder(workshop, [&](const fs::directory_entry& item) {
         // Each scene item holds scene.json or gifscene.json in a package of the same stem.
         for (const char* stem : {"scene", "gifscene"}) {
@@ -1148,8 +1154,9 @@ void realItems()
             }
             const SceneFiles files(std::move(*package), std::move(copy));
             const auto scene = readScene(files, std::string(stem) + ".json");
-            if (!scene) std::fprintf(stderr, "  %s: %s\n", pkg.c_str(), scene.error().c_str());
-            check(scene.has_value(), "a real scene is described");
+            const std::string id = item.path().filename().string();
+            known.graded(Refused::Scene, id);
+            check(scene || known.holds(Refused::Scene, id, "", scene.error()), "a real scene is described");
             if (!scene) continue;
             for (const SceneObject& object : scene->objects) {
                 const auto* image = std::get_if<ImageObject>(&object.content);
@@ -1166,6 +1173,7 @@ void realItems()
         wallpaperx::testing::notVerified("the real-item phase", "the steamapps folder holds no scene packages");
         return;
     }
+    known.checkAllStillFail();
     check(layers > 0, "the real scenes held image layers");
 }
 

@@ -13,6 +13,7 @@
 #include "resource_shortage.h"
 #include "tests/block_font.h"
 #include "tests/glow_assets.h"
+#include "tests/known_real_items.h"
 #include "tests/started_compiler.h"
 #include "tests/system_fonts.h"
 #include "tests/test_phase.h"
@@ -94,6 +95,8 @@ using wallpaperx::testing::glowAssets;
 using wallpaperx::testing::check;
 using wallpaperx::testing::guardedPhase;
 using wallpaperx::testing::harnessFailure;
+using wallpaperx::testing::KnownFailures;
+using wallpaperx::testing::Refused;
 using wallpaperx::testing::phaseSelected;
 
 namespace {
@@ -6221,6 +6224,7 @@ struct RealScene {
     std::optional<SceneFiles> files;
     std::optional<Scene> scene;
     std::vector<Setting> settings;
+    std::string refusal; // why, when it is Refused
 };
 
 // NotScene: no scene at all. Refused: a scene production would not set, with the reason printed.
@@ -6229,20 +6233,24 @@ enum class RealOpen { NotScene, Refused, Fault, Opened };
 
 RealOpen openRealScene(const fs::path& item, const RealLibrary& library, RealScene& out)
 {
+    const auto refuse = [&out](const fs::path& path, std::string why) {
+        std::fprintf(stderr, "  %s refused: %s\n", path.c_str(), why.c_str());
+        out.refusal = std::move(why);
+        return RealOpen::Refused;
+    };
     // GOAL: P4.248 -- an item holding a scene package whose project.json is missing or does not parse is
     //       counted as a refused scene: the daemon would refuse to set it.
     // WHY-THIS-SHAPE: skipping it, as an item that is no scene, would let a stricter project.json rule
     //       shrink the denominator instead of failing the "no scene refused" line.
     // CONTROL (test side): a scratch steamapps holding scene.pkg beside a project.json of "{", scene.pkg
-    //       alone, and a third item below, run by hand 2026-12-09 (T33b) -> "real items: 3 scenes, 2
-    //       refused" and "FAIL: every real scene draws".
+    //       alone, and a third item below, run by hand 2026-12-09 (T33b) -> two scenes counted
+    //       refused and "FAIL: every real scene draws".
     const auto project = projectOf(item);
     if (!project || !*project) {
         std::error_code pkgEc;
         if (fs::exists(item / "scene.pkg", pkgEc) || fs::exists(item / "gifscene.pkg", pkgEc)) {
-            std::fprintf(stderr, "  %s refused: it holds a scene package but its project.json is %s\n", item.c_str(),
-                         project ? ("not read: " + project->error()).c_str() : "missing");
-            return RealOpen::Refused;
+            return refuse(item, "it holds a scene package but its project.json is " +
+                                    (project ? "not read: " + project->error() : std::string("missing")));
         }
         if (project) {
             std::fprintf(stderr, "  %s: its project.json is not read, so it is not taken as a scene: %s\n", item.c_str(),
@@ -6254,10 +6262,7 @@ RealOpen openRealScene(const fs::path& item, const RealLibrary& library, RealSce
     // From here on the item is the user's scene and every refusal is production's: reading the
     // scene is part of drawing it.
     const auto offered = sceneWallpaper(**project);
-    if (!offered) {
-        std::fprintf(stderr, "  %s refused: %s\n", item.c_str(), offered.error().c_str());
-        return RealOpen::Refused;
-    }
+    if (!offered) return refuse(item, offered.error());
     // What a client offers of the settings, for the log: a setting left out keeps its own value.
     for (const std::string& why : offered->leftOut) std::fprintf(stderr, "  %s: %s\n", item.c_str(), why.c_str());
     out.pkg = item / offered->wallpaper.assetName;
@@ -6271,8 +6276,7 @@ RealOpen openRealScene(const fs::path& item, const RealLibrary& library, RealSce
             harnessFailure(out.pkg.string() + " could not be opened by the test: " + std::strerror(errno));
             return RealOpen::Fault;
         }
-        std::fprintf(stderr, "  %s refused: the package does not open: %s\n", out.pkg.c_str(), std::strerror(errno));
-        return RealOpen::Refused;
+        return refuse(out.pkg, std::string("the package does not open: ") + std::strerror(errno));
     }
     const int assetsCopy = ::fcntl(library.assetsFd.get(), F_DUPFD_CLOEXEC, 0);
     if (assetsCopy < 0) {
@@ -6283,15 +6287,11 @@ RealOpen openRealScene(const fs::path& item, const RealLibrary& library, RealSce
     auto package = Package::open(UniqueFd(raw));
     if (!package) {
         ::close(assetsCopy);
-        std::fprintf(stderr, "  %s refused: the package does not open: %s\n", out.pkg.c_str(), package.error().c_str());
-        return RealOpen::Refused;
+        return refuse(out.pkg, "the package does not open: " + package.error());
     }
     out.files.emplace(std::move(*package), UniqueFd(assetsCopy));
     auto scene = readScene(*out.files, (*project)->file);
-    if (!scene) {
-        std::fprintf(stderr, "  %s refused: the scene is not read: %s\n", out.pkg.c_str(), scene.error().c_str());
-        return RealOpen::Refused;
-    }
+    if (!scene) return refuse(out.pkg, "the scene is not read: " + scene.error());
     out.scene = std::move(*scene);
     for (const Setting& setting : (*project)->settings) {
         if (holdsValue(setting.type)) out.settings.push_back(setting);
@@ -6301,7 +6301,8 @@ RealOpen openRealScene(const fs::path& item, const RealLibrary& library, RealSce
 }
 
 // GOAL: every one of the user's scenes (at least the 70 the library held) is read, built with its
-//       project.json settings and drawn to a picture, with no scene and no image layer refused.
+//       project.json settings and drawn to a picture, with no scene and no image layer refused, but
+//       what known_real_items.h lists, refused for the reason given there.
 void realItems()
 {
     const auto library = realLibrary("the real-item phase");
@@ -6315,6 +6316,7 @@ void realItems()
     // Scenes due another frame at their start, and those of them whose later picture differs.
     int moving = 0;
     int movedOn = 0;
+    KnownFailures known;
     // Its own error code: a walk that ends early must not look like a walk that finished.
     std::error_code walkEc;
     for (fs::directory_iterator it(library->workshop, walkEc), end; !walkEc && it != end; it.increment(walkEc)) {
@@ -6322,8 +6324,10 @@ void realItems()
         const RealOpen opened = openRealScene(it->path(), *library, real);
         if (opened == RealOpen::NotScene) continue;
         ++scenes;
+        const std::string id = it->path().filename().string();
+        if (opened != RealOpen::Fault) known.graded(Refused::Scene, id);
         if (opened != RealOpen::Opened) {
-            refused += opened == RealOpen::Refused;
+            refused += opened == RealOpen::Refused && !known.holds(Refused::Scene, id, "", real.refusal);
             continue;
         }
         const fs::path& pkg = real.pkg;
@@ -6359,24 +6363,30 @@ void realItems()
             for (std::size_t at = 4; oneColour && at + 4 <= pixels.size(); at += 4) {
                 oneColour = std::equal(pixels.begin(), pixels.begin() + 4, pixels.begin() + std::ptrdiff_t(at));
             }
-            if (oneColour || pixels.size() != 640u * 360u * 4u) {
-                ++flat;
-                std::fprintf(stderr, "  %s: the frame is one flat colour or the wrong size (%zu bytes)\n", pkg.c_str(), pixels.size());
+            known.graded(Refused::Picture, id);
+            if (pixels.size() != 640u * 360u * 4u) {
+                flat += !known.holds(Refused::Picture, id, "", std::format("the frame is the wrong size ({} bytes)", pixels.size()));
+            } else if (oneColour) {
+                flat += !known.holds(Refused::Picture, id, "", "the frame is one flat colour");
             }
+            known.graded(Refused::Texture, id);
             for (const NotDrawn& item : renderer.notDrawn()) {
                 if (item.kind != NotDrawn::Kind::Layer) continue;
-                ++refusedLayers;
-                std::fprintf(stderr, "  %s: layer %lld refused: %s\n", pkg.c_str(), (long long)item.object.value_or(-1),
-                             item.what.c_str());
+                // A refusal over a texture opens with the file's name in quotes; any other names none.
+                const std::size_t close = item.what.starts_with('"') ? item.what.find('"', 1) : std::string::npos;
+                const std::string texture = close == std::string::npos ? "" : item.what.substr(1, close - 1);
+                refusedLayers += !known.holds(Refused::Texture, id, texture,
+                                              std::format("layer {} refused: {}", item.object.value_or(-1), item.what));
             }
         } catch (const std::exception& e) {
-            ++refused;
             std::fprintf(stderr, "  %s refused: %s\n", pkg.c_str(), e.what());
+            refused += !known.holds(Refused::Scene, id, "", e.what());
             if (g->targets.has(0)) g->targets.destroy(0);
         }
     }
-    std::printf("we_render_test: real items: %d scenes, %d refused, %d layers refused, %d drawn as one flat colour\n", scenes,
-                refused, refusedLayers, flat);
+    std::printf("we_render_test: real items: %d scenes; besides the known ones %d refused, %d layers refused, %d drawn as one flat "
+                "colour\n",
+                scenes, refused, refusedLayers, flat);
     std::fflush(stdout);
     if (walkEc) {
         harnessFailure("could not list " + library->workshop.string() + " to its end: " + walkEc.message());
@@ -6391,11 +6401,14 @@ void realItems()
     //       draws"; unsupported() refusing every program -> "no real scene's image layer is refused";
     //       record()'s vkCmdDraw removed -> "every real scene draws a picture"; and
     //       backend/daemon/we_compat/scene.cpp, readScene refusing a scene with over 40 objects ->
-    //       "every real scene draws" with "the scene is not read" lines, not a harness fault.
+    //       "every real scene draws" with "the scene is not read" lines, not a harness fault. For the list,
+    //       see known_real_items.h: with one scene's, one texture's and the picture's row removed, each of
+    //       the three checks goes red.
+    known.checkAllStillFail();
     check(refused == 0, "every real scene draws");
     check(refusedLayers == 0, "no real scene's image layer is refused");
     // WHY-THIS-SHAPE: read back, since "did not throw" is all a submitted frame says otherwise. A scene
-    //       that really is one colour would fail this; the package is named above so it can be judged.
+    //       that really is one colour would fail this; the item is named above so it can be judged.
     check(flat == 0, "every real scene draws a picture, not one flat colour");
     // The floor: this library held 70 scenes when the drawing was accepted, all drawn. Fewer found
     // means the walk or the readers lost some, which the counts above cannot show.
