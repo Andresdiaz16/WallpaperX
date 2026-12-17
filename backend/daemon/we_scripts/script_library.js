@@ -8,6 +8,9 @@
 //                                    reason, and native.ranAway whether it was the time limit
 //   native.change(field, ...value)   a field's value, into this turn's answer, or none for one that is the scene's again;
 //                                    false when the answer holds no more
+//   native.run(id, playing, from, at, rate)  how something plays (Playback, we_compat/playback.h), into the answer as change() does
+//   native.playhead(length, fps, mode, stepped, playing, from, at, rate, seconds)
+//                                    where that then is, as the drawing has it: [frame, place, since, ended] of a Playhead
 //   native.note(kind, script, text)  for the daemon's log: kind as ScriptNote::Kind, script -1 for none
 //   native.zoneOffset(zone, seconds) what the time zone of that name, in capitals or not, adds to UTC then, in seconds;
 //                                    undefined for no such zone, null when none were loaded
@@ -37,6 +40,9 @@
     const STORAGE_BYTES = 100000;
     // kSceneEnd (we_compat/scene_values.h), in seconds.
     const SCENE_END = 1e9;
+    // PlayMode and kMaxPlaybackRate (we_compat/playback.h).
+    const PLAYS_ONCE = 1, MIRRORS = 2;
+    const MAX_RATE = 1000;
 
     const DEG = Math.PI / 180;
     const EPSILON = 0.00001;
@@ -357,6 +363,9 @@
     // In the order of the scene, and what each stands for.
     const layers = [];
     const fields = [];
+    // What plays, by the daemon's numbers; and the sprite sheets' frames, as the times they end.
+    const runs = [];
+    let sheets = [];
     // Written since the last answer.
     let dirty = [];
     const timers = new Set();
@@ -383,7 +392,8 @@
     // `given`: the daemon draws it with a value from here, and is to be told when that changes.
     // `follows`: a setting or an animation of its own may change it, and `base` is what they make it now. `writer`: the
     // script whose value it has; null while it is the scene's, as it is again from any change of `base` on. `unset`: until
-    // given a value it is drawn as the shader has it, which need not be this one.
+    // given a value it is drawn as the shader has it, which need not be this one. `beside`: a writer's value was set, and is
+    // not what its init() or update() returned.
     class Field {
         constructor(id, name, type, value, follows = false, unset = false) {
             this.id = id;
@@ -394,9 +404,11 @@
             this.follows = follows;
             this.unset = unset;
             this.writer = null;
+            this.beside = false;
             this.given = false;
             this.dirty = false;
-            this.timeline = null;
+            this.run = null;
+            this.animation = null;
         }
         read() { return this.type >= 2 && this.type <= 4 ? new VECTORS[this.type](...this.value) : this.value; }
         mark() {
@@ -406,16 +418,23 @@
             this.dirty = true;
         }
         // Keeps its value for anything that cannot be one of its kind.
-        write(value) {
+        write(value, returned = false) {
             const next = this.converted(value);
             if (next === undefined) return;
             const same = Array.isArray(next) ? next.every((n, i) => n === this.value[i]) : next === this.value;
             if (same && (this.given || !this.unset)) {
-                if (this.writer !== null) this.writer = current;
+                if (this.writer !== null) {
+                    this.writer = current;
+                    // One that only returns what it was handed leaves it a set one.
+                    if (!returned) this.beside = true;
+                    // The daemon is to know it was given again, beside what is done to its animation.
+                    if (this.run !== null) this.mark();
+                }
                 return;
             }
             this.value = next;
             this.writer = current;
+            this.beside = !returned;
             this.mark();
         }
         // The scene's again, with this value.
@@ -424,6 +443,8 @@
             this.writer = null;
             if (this.given) this.mark();
         }
+        // At a turn's end, whatever the order in it: a value set gives way to an animation that plays.
+        giveWay() { if (this.writer !== null && this.beside && this.run.head().going) this.follow(this.base); }
         // This turn's answer holds how it is now; false when there was no room.
         answer() {
             const own = this.follows && this.writer === null;
@@ -448,6 +469,122 @@
         }
     }
 
+    // ---- what plays: the scene's keyframe animations and sprite sheets -------------------------------------
+
+    const between = (number, least, most) => Math.min(Math.max(number, least), most);
+
+    // `playing`, `from`, `at` and `rate` are Playback's (we_compat/playback.h): where it is at any time follows from them, here
+    // and in the drawing alike. That it has come to its end is nowhere recorded. `plays`: whether the scene itself has it
+    // playing. `writer`: the script whose word on it stands; null while it is as the scene has it.
+    class Run {
+        constructor(id, { length, fps, mode, stepped, name, plays, playing, from, at, rate, sheet }) {
+            Object.assign(this, { id, length, fps, mode, stepped, name, plays, playing, from, at, rate });
+            this.ends = sheets[sheet] ?? null;
+            this.dirty = false;
+            this.writer = null;
+            this.shown = this.ends ? new TextureAnimation(this) : new Timeline(this);
+        }
+        head() {
+            const [frame, place, since, ended] = native.playhead(
+                this.length, this.fps, this.mode, this.stepped, this.playing, this.from, this.at, this.rate, seconds);
+            return { frame, place, since, going: this.playing && !ended, ended };
+        }
+        set(playing, from, at, rate = this.rate) {
+            const when = playing ? at : 0;
+            if (this.writer !== null) this.writer = current;
+            if (playing === this.playing && from === this.from && when === this.at && rate === this.rate) return;
+            // First, as a script stopped between two of these must not leave it changed and not listed.
+            if (!this.dirty) {
+                dirty.push(this);
+                this.dirty = true;
+            }
+            this.writer = current;
+            this.playing = playing;
+            this.from = from;
+            this.at = when;
+            this.rate = rate;
+        }
+        answer() {
+            if (!native.run(this.id, this.playing, this.from, this.at, this.rate)) return false;
+            this.dirty = false;
+            return true;
+        }
+        play() {
+            const { place, going, ended } = this.head();
+            if (!going) this.set(true, ended ? (this.rate < 0 ? this.length : 0) : place, seconds);
+        }
+        pause() {
+            const { place, going } = this.head();
+            if (going) this.set(false, place, 0);
+        }
+        stop() { this.set(false, 0, 0); }
+        // As the scene has it, none of its scripts having touched it.
+        restore() { this.set(this.plays, 0, 0, 1); this.writer = null; }
+        // One played to its end stays there, for play() to start again; a mirrored one on its way back, where each frame comes a
+        // second time, goes on back.
+        seek(to) {
+            const { place: was, going } = this.head();
+            const most = this.length, period = this.mode === MIRRORS ? 2 * most : most;
+            const aim = was > most ? period - to : to;
+            const place = this.mode === PLAYS_ONCE || !(most > 0) ? between(to, 0, most) : aim - period * Math.floor(aim / period);
+            this.set(going, between(place, 0, period), seconds);
+        }
+        // From its last step on, so that one whose rate is set at every frame still gets on.
+        hurry(value) {
+            const rate = between(Number(value), -MAX_RATE, MAX_RATE);
+            if (Number.isNaN(rate) || rate === this.rate) return;
+            const { place, since, going } = this.head();
+            this.set(going, place, since, rate);
+        }
+    }
+
+    // What scripts hold of a Run, with what never changes of it.
+    class Playing {
+        #run;
+        constructor(run, fixed) {
+            this.#run = run;
+            for (const [key, value] of Object.entries(fixed)) Object.defineProperty(this, key, { value, enumerable: true });
+        }
+        get rate() { return this.#run.rate; }
+        set rate(value) { this.#run.hurry(value); }
+        play() { this.#run.play(); }
+        pause() { this.#run.pause(); }
+        stop() { this.#run.stop(); }
+        isPlaying() { return this.#run.head().going; }
+    }
+
+    // The reference's IAnimation.
+    class Timeline extends Playing {
+        #run;
+        constructor(run) {
+            super(run, { name: run.name, fps: run.fps, frameCount: run.length, duration: run.length / run.fps });
+            this.#run = run;
+        }
+        getFrame() { return this.#run.head().frame; }
+        setFrame(frame) { if (Number.isFinite(Number(frame))) this.#run.seek(Number(frame)); }
+    }
+
+    // The reference's ITextureAnimation. A sheet no script has touched goes by the scene's time alone, which is the state all
+    // layers showing it share.
+    class TextureAnimation extends Playing {
+        #run;
+        constructor(run) {
+            super(run, { frameCount: run.ends.length, duration: run.length });
+            this.#run = run;
+        }
+        // As the drawing finds it (SceneRenderer::Uploaded::showing()).
+        getFrame() {
+            const { ends } = this.#run, { place } = this.#run.head();
+            const at = ends.findIndex((end) => place < end);
+            return at < 0 ? ends.length - 1 : at;
+        }
+        setFrame(frame) {
+            const { ends } = this.#run, at = between(Math.floor(Number(frame)), 0, ends.length - 1);
+            if (!Number.isNaN(at)) this.#run.seek(at === 0 ? 0 : ends[at - 1]);
+        }
+        join() { this.#run.set(true, 0, 0, 1); }
+    }
+
     const FIELDS = Symbol('fields');
     // Everything of the scene a script can hold: layers, effects, materials and the like.
     class SceneItem {
@@ -457,10 +594,7 @@
         }
         getAnimation(name) {
             if (name === undefined) return timelineOf(current && this[FIELDS].get(current.field.name) === current.field ? current.field : null);
-            for (const field of this[FIELDS].values()) {
-                if (field.timeline && (field.timeline.name === name || field.name === name)) return timelineOf(field);
-            }
-            return null;
+            return animationNamed([...this[FIELDS].values()], name);
         }
     }
     const hold = (item, field) => {
@@ -470,16 +604,20 @@
         });
     };
 
-    // ---- animations, videos and sounds: they answer, and nothing moves ------------------------------------
+    const timelineOf = (field) => field?.run?.shown ?? null;
+    // By a name of its own, else by the property it moves.
+    const animationNamed = (list, name) => timelineOf(list.find((field) => field.run && field.animation === name)
+        ?? list.find((field) => field.run && field.name === name));
 
-    class Playback {
-        #playing;
+    // ---- puppets' animations, and videos: they answer, and nothing moves ----------------------------------
+
+    class StillPlayback {
+        #playing = true;
         #frame = 0;
-        constructor({ name = '', fps = 30, frameCount = 1, playing = true } = {}) {
+        constructor(name = '') {
             this.name = name;
             this.rate = 1;
-            this.#playing = playing;
-            for (const [key, value] of Object.entries({ fps, frameCount, duration: frameCount / fps })) {
+            for (const [key, value] of Object.entries({ fps: 30, frameCount: 1, duration: 1 / 30 })) {
                 Object.defineProperty(this, key, { value, enumerable: true });
             }
         }
@@ -503,12 +641,6 @@
         resetBlendParameters() { return false; }
         getBlendParameter(name) { throw new Error(`no blend parameter ${name}`); }
     }
-    const timelineOf = (field) => {
-        if (!field?.timeline) return null;
-        missing('timeline animations');
-        field.playback ??= new Playback(field.timeline);
-        return field.playback;
-    };
 
     // ---- the scene's objects ------------------------------------------------------------------------------
 
@@ -582,9 +714,13 @@
             super(info);
             this.alignment = info.alignment;
             Object.defineProperty(this, 'animationLayers', { value: info.animationLayers.map((name) => new AnimationLayer(name)) });
-            Object.defineProperty(this, 'texture', { value: new Playback() });
+            Object.defineProperty(this, 'texture', { value: new StillPlayback() });
         }
-        getTextureAnimation() { missing('picture animations'); return this.texture; }
+        // A still picture's stands on its one frame; so does that of a sheet there was no room for, which is told.
+        getTextureAnimation() {
+            if (this.info.sheetLeftOut) missing('picture animations');
+            return runs[this.info.run]?.shown ?? this.texture;
+        }
         getVideoTexture() { missing('videos in scenes'); return this.texture; }
         getAnimationLayerCount() { return this.animationLayers.length; }
         getAnimationLayer(name) {
@@ -611,9 +747,9 @@
         setBlendShapeWeight() { missing('puppet bones'); }
     }
 
-    class AnimationLayer extends Playback {
+    class AnimationLayer extends StillPlayback {
         constructor(name) {
-            super({ name });
+            super(name);
             this.blend = 1;
             Object.defineProperty(this, FIELDS, { value: new Map() });
         }
@@ -662,7 +798,7 @@
         const kind = Object.keys(KINDS).find((key) => given[key] !== undefined) ?? 'image';
         const info = given[SOURCE]?.info ?? { effects: [], animationLayers: [], kind };
         const initial = Object.entries(given).filter(([name]) => name !== 'name');
-        const layer = new (KINDS[info.kind] ?? Layer)({ ...info, initial, name: given.name ?? '', parent: -1 });
+        const layer = new (KINDS[info.kind] ?? Layer)({ ...info, run: undefined, initial, name: given.name ?? '', parent: -1 });
         const held = new Map([['origin', [0, 0, 0]], ['angles', [0, 0, 0]], ['scale', [1, 1, 1]], ['color', [1, 1, 1]],
             ['parallaxDepth', [1, 1]], ['visible', true], ['alpha', 1], ['brightness', 1], ['text', '']]);
         for (const field of given[SOURCE]?.[FIELDS].values() ?? []) held.set(field.name, field.read());
@@ -692,8 +828,7 @@
         getLayerIndex: (which) => layers.indexOf(find(which)),
         getAnimation(name) {
             if (name === undefined) return super.getAnimation();
-            const named = fields.find((field) => field.timeline?.name === name) ?? fields.find((field) => field.timeline && field.name === name);
-            return timelineOf(named);
+            return animationNamed(fields, name);
         },
         createLayer: detached,
         duplicateLayer: (which) => { const layer = find(which); return layer ? detached(thisScene.getInitialLayerConfig(layer)) : null; },
@@ -805,7 +940,7 @@
             return Number(delay) > 0 ? startTimer(callback, Number(delay), true) : null;
         },
         animate,
-        isObjectValid: (object) => object instanceof SceneItem || object instanceof Playback,
+        isObjectValid: (object) => [SceneItem, StillPlayback, Playing].some((kind) => object instanceof kind),
     };
 
     // Nothing points at anything: the middle of the scene, where what follows the cursor rests straight.
@@ -1138,6 +1273,7 @@
         }
         // Where the scene has nothing to say, what it gave stands.
         for (const field of fields) if (field.follows && field.writer === script) field.follow(field.base);
+        for (const run of runs) if (run.writer === script) run.restore();
         native.note(kind, index, why);
     }
 
@@ -1173,12 +1309,14 @@
     // turning that into the field's kind may run the script's own code.
     const drive = (script, event) => {
         const fn = script.exports[event];
-        if (typeof fn === 'function') call(script, (value) => script.field.write(fn(value)), script.field.read());
+        if (typeof fn === 'function') call(script, (value) => script.field.write(fn(value), true), script.field.read());
     };
 
     const build = (scene) => {
         started = seconds;
         canvas = new Vec2(...scene.canvas);
+        sheets = scene.sheets;
+        scene.runs.forEach((run, id) => { runs.push(new Run(id, run)); });
         for (const info of scene.layers) {
             info.initial = [];
             layers.push(new (KINDS[info.kind] ?? Layer)(info));
@@ -1194,7 +1332,8 @@
         ];
         scene.fields.forEach((from, id) => {
             const field = new Field(id, from.name, from.type, from.value, from.follows === true, from.unset === true);
-            field.timeline = from.timeline ?? null;
+            field.run = runs[from.run] ?? null;
+            field.animation = from.animation ?? null;
             fields.push(field);
             const object = owners[from.owner](from);
             hold(object, field);
@@ -1212,6 +1351,21 @@
         }
     };
 
+    // What plays on the computer, as far as it changed; its state before the rest, as some scripts take the rest only while
+    // it plays.
+    const tellMedia = ({ state, properties, thumbnail, timeline }) => {
+        if (state !== undefined) tell('mediaPlaybackChanged', () => ({ state }));
+        if (properties) tell('mediaPropertiesChanged', () => ({ ...properties }));
+        if (thumbnail) {
+            const { colors } = thumbnail;
+            tell('mediaThumbnailChanged', () => ({
+                hasThumbnail: thumbnail.hasThumbnail, primaryColor: new Vec3(...colors[0]), secondaryColor: new Vec3(...colors[1]),
+                tertiaryColor: new Vec3(...colors[2]), textColor: new Vec3(...colors[3]), highContrastColor: new Vec3(...colors[4]),
+            }));
+        }
+        if (timeline) tell('mediaTimelineChanged', () => ({ ...timeline }));
+    };
+
     const load = () => {
         for (const script of scripts) {
             loading = true;
@@ -1221,6 +1375,8 @@
             // Nothing of it can run, whatever the count of throws.
             if (exports === undefined) stop(script.index, 'it did not load', NOTE.broken);
             else script.exports = exports;
+            // How scene.json has an animation's events is not known.
+            if (typeof script.exports.animationEvent === 'function') missing('animation events');
             // It would give other values on a screen of another size, though it only waits to be told of one.
             if (typeof script.exports.resizeScreen === 'function') answer.screenRead = true;
         }
@@ -1241,13 +1397,17 @@
             for (const script of scripts) drive(script, 'init');
             tell('applyUserProperties', userProperties);
             tell('applyGeneralSettings', () => ({ language: message.language }));
-            tell('mediaStatusChanged', () => ({ enabled: true }));
         } else {
             if (message?.screen) tell('resizeScreen', () => new Vec2(screen.x, screen.y));
             if (message?.settings) {
                 const changed = Object.entries(message.settings);
                 tell('applyUserProperties', () => Object.fromEntries(changed.map(([name, value]) => [name, shown(value)])));
             }
+        }
+        if (message?.media) {
+            const { enabled } = message.media;
+            if (enabled !== undefined) tell('mediaStatusChanged', () => ({ enabled }));
+            tellMedia(message.media);
         }
         // Either may end another of its kind, which then runs no more.
         for (const timer of [...timers].filter((other) => other.due <= seconds).sort((a, b) => a.due - b.due)) {
@@ -1258,6 +1418,7 @@
         }
         for (const tween of [...tweens]) if (tweens.has(tween)) call(tween.script, tween.step);
         for (const script of scripts) drive(script, 'update');
+        for (const field of fields) if (field.run !== null) field.giveWay();
 
         // What the answer has no room for waits for the next one, first in line.
         let sent = 0;

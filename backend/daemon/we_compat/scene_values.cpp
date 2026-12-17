@@ -84,13 +84,15 @@ struct Chain {
     bool anyCount = false;
     // A script's; null for none.
     const Numbers* given = nullptr;
+    // Of its animation; null for as the scene has it.
+    const Playback* playback = nullptr;
 };
 
 template <class T> Chain chain(const Resolved<T>& field)
 {
     const ScriptValue* given = field.given();
     return {field.field().source, field.field().within, field.settings(), written(field.field().value), std::is_same_v<T, Constant>,
-            given != nullptr ? std::get_if<Numbers>(given) : nullptr};
+            given != nullptr ? std::get_if<Numbers>(given) : nullptr, field.playback()};
 }
 
 // What decides a field's value: an animation, a setting's numbers, or neither (the written value).
@@ -103,8 +105,7 @@ Ruling ruling(const Chain& chain, const SettingValues& settings)
 {
     const Source* source = &chain.source;
     for (std::size_t i = 0;; ++i) {
-        if (const auto* animation = std::get_if<Animation>(source)) return {animation, std::nullopt};
-        if (const auto* both = std::get_if<BoundAndAnimated>(source)) return {&both->animation, std::nullopt};
+        if (const Animation* animation = animationOf(*source)) return {animation, std::nullopt};
         if (const auto* binding = std::get_if<Binding>(source)) {
             if (const auto given = bound(*binding, settings.at(chain.settings[i]))) {
                 if (const auto value = fitted(*given, chain.written, chain.anyCount)) return {nullptr, value};
@@ -113,38 +114,6 @@ Ruling ruling(const Chain& chain, const SettingValues& settings)
         if (i == chain.within.size()) return {};
         source = &chain.within[i].source;
     }
-}
-
-// The whole frames passed after `seconds`: the last n with n / fps <= seconds, by that very division,
-// so that the moment (n + 1) / fps, which nextChange() names, is one at which the frame is n + 1.
-double framesPassed(double fps, double seconds)
-{
-    const double n = std::floor(seconds * fps);
-    if ((n + 1) / fps <= seconds) return n + 1;
-    if (n / fps > seconds) return n - 1;
-    return n;
-}
-
-// When an animation that plays once reaches its length, and stops.
-double lastSecond(const Animation& animation) { return animation.length / animation.fps; }
-
-struct Playhead {
-    double frame = 0;
-    // Whether a later moment finds it elsewhere.
-    bool moving = false;
-};
-
-Playhead playhead(const Animation& animation, double seconds, KeyframeTiming timing)
-{
-    if (animation.startPaused || !(animation.fps > 0) || !(animation.length > 0)) return {};
-    const bool once = animation.mode == Animation::Mode::Single;
-    if (once && seconds >= lastSecond(animation)) return {animation.length, false};
-    const double passed = timing == KeyframeTiming::Stepped ? framesPassed(animation.fps, seconds) : seconds * animation.fps;
-    if (once) return {std::min(passed, animation.length), true};
-    // A length one frame is a whole multiple of has every whole frame at the loop's start; exactly so,
-    // fmod being exact.
-    const bool held = timing == KeyframeTiming::Stepped && std::fmod(1.0, animation.length) == 0;
-    return {std::fmod(passed, animation.length), !held};
 }
 
 double cubic(double p0, double p1, double p2, double p3, double s)
@@ -225,14 +194,17 @@ Numbers animated(const Animation& animation, const Numbers& written, double fram
     return out;
 }
 
-double clock(const Moment& at) { return at.seconds > 0 ? at.seconds : 0; }
+Playhead playheadOf(const Animation& animation, const Playback* playback, const Moment& at)
+{
+    return playhead(trackOf(animation), playback != nullptr ? *playback : playbackOf(animation), std::max(at.seconds, 0.0), at.timing);
+}
 
 Numbers value(const Chain& chain, const Moment& at)
 {
     if (chain.given != nullptr) return *chain.given;
     const Ruling rules = ruling(chain, at.settings);
     if (rules.animation == nullptr) return rules.bound.value_or(chain.written);
-    return animated(*rules.animation, chain.written, playhead(*rules.animation, clock(at), at.timing).frame);
+    return animated(*rules.animation, chain.written, playheadOf(*rules.animation, chain.playback, at).frame);
 }
 
 bool varies(const std::vector<Keyframe>& keys)
@@ -247,15 +219,13 @@ std::optional<Change> change(const Chain& chain, const Moment& at)
 {
     if (chain.given != nullptr) return std::nullopt;
     const Animation* animation = ruling(chain, at.settings).animation;
-    const double seconds = clock(at);
-    if (animation == nullptr || !playhead(*animation, seconds, at.timing).moving) return std::nullopt;
+    if (animation == nullptr) return std::nullopt;
+    const Playhead head = playheadOf(*animation, chain.playback, at);
+    if (!head.moving) return std::nullopt;
     const auto& channels = animation->channels;
     const std::size_t components = std::min<std::size_t>(chain.written.count, channels.size());
     if (!std::any_of(channels.begin(), channels.begin() + std::ptrdiff_t(components), varies)) return std::nullopt;
-    if (at.timing == KeyframeTiming::Continuous) return Change{seconds, animation->fps};
-    double next = (framesPassed(animation->fps, seconds) + 1) / animation->fps;
-    if (animation->mode == Animation::Mode::Single) next = std::min(next, lastSecond(*animation));
-    return Change{next, animation->fps};
+    return Change{head.next, animation->fps};
 }
 
 } // namespace

@@ -241,6 +241,9 @@ public:
     // The same of `picture_compression`.
     bool reportsPictureCompression = true;
     QJsonValue pictureCompression = QStringLiteral("on");
+    // The same of `media_integration`.
+    bool reportsMediaIntegration = true;
+    QJsonValue mediaIntegration = QStringLiteral("on");
     // What GetPlasmaPlugin answers.
     QString plasmaPlugin = QStringLiteral("none");
     // Monitor id -> the processor_decoding state GetStatus reports for its video ("parts" with a reason, any
@@ -370,6 +373,9 @@ public:
         if (reportsPictureCompression) {
             root.insert(QStringLiteral("picture_compression"), QJsonObject{{QStringLiteral("action"), pictureCompression}});
         }
+        if (reportsMediaIntegration) {
+            root.insert(QStringLiteral("media_integration"), QJsonObject{{QStringLiteral("action"), mediaIntegration}});
+        }
         return QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact));
     }
 
@@ -379,7 +385,7 @@ protected:
         // announces always.
         const auto settings = [this] {
             return std::tuple(pause, sound, screenSound, frameRate, screenFrameRate, otherApp, otherAudio, onBattery, displayAsleep, postProcessing,
-                              textureResolution, pictureCompression);
+                              textureResolution, pictureCompression, mediaIntegration);
         };
         const auto before = settings();
         Refusal refusal = take(call);
@@ -436,6 +442,8 @@ protected:
             textureResolution = call.args.value(0).toString();
         } else if (call.member == u"SetPictureCompression") {
             pictureCompression = call.args.value(0).toString();
+        } else if (call.member == u"SetMediaIntegration") {
+            mediaIntegration = call.args.value(0).toString();
         } else if (call.member == u"SetPreset") {
             // Written out, for reportedRate()'s reason.
             const QString name = call.args.value(0).toString();

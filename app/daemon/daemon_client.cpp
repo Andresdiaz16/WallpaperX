@@ -298,6 +298,9 @@ std::expected<DaemonStatus, QString> parseDaemonStatus(const QByteArray& json)
     if (!readAction<PictureCompression>(root.value(QStringLiteral("picture_compression")), status.pictureCompression)) {
         return refuse("has a picture-compression setting that is not an object");
     }
+    if (!readAction<MediaIntegration>(root.value(QStringLiteral("media_integration")), status.mediaIntegration)) {
+        return refuse("has a media-integration setting that is not an object");
+    }
 
     const QJsonObject persistence = root.value(QStringLiteral("persistence")).toObject();
     status.persistenceStatus = persistence.value(QStringLiteral("status")).toString();
@@ -666,6 +669,11 @@ void DaemonClient::setTextureResolution(QObject* context, const QString& action,
 void DaemonClient::setPictureCompression(QObject* context, const QString& action, Done done)
 {
     setChoice(context, "SetPictureCompression", &DaemonStatus::pictureCompression, action, std::move(done));
+}
+
+void DaemonClient::setMediaIntegration(QObject* context, const QString& action, Done done)
+{
+    setChoice(context, "SetMediaIntegration", &DaemonStatus::mediaIntegration, action, std::move(done));
 }
 
 void DaemonClient::prepareScenes(QObject* context, const QStringList& folders, bool whole, Done done)

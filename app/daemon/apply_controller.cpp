@@ -310,6 +310,12 @@ void ApplyController::setPictureCompression(const QString& action)
                                      tr("Picture compression was not changed."), &DaemonClient::setPictureCompression);
 }
 
+void ApplyController::setMediaIntegration(const QString& action)
+{
+    changeChoice<MediaIntegration>(m_mediaIntegration, &ApplyController::mediaIntegrationChanged, action,
+                                   tr("Whether scenes show the music playing was not changed."), &DaemonClient::setMediaIntegration);
+}
+
 void ApplyController::setPreset(const QString& name)
 {
     const Preset* preset = presetNamed(name.toStdString());
@@ -333,6 +339,7 @@ void ApplyController::forgetEveryScreenFailures()
         {&m_postProcessing, &ApplyController::postProcessingChanged},
         {&m_textureResolution, &ApplyController::textureResolutionChanged},
         {&m_pictureCompression, &ApplyController::pictureCompressionChanged},
+        {&m_mediaIntegration, &ApplyController::mediaIntegrationChanged},
     };
     for (const auto& [change, changed] : settings) {
         if (change->state == Progress::Failed) {

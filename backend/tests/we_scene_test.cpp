@@ -17,6 +17,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <bit>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -383,7 +384,7 @@ void textFields()
         if (item.object && *item.object > 900) what += std::format("{} {}:{};", *item.object, kindName(item.kind), item.what);
     }
     check(what == "902 text:object 902: padding is not one or two numbers from 0 up;"
-                  "904 media:text;905 animation:text: keyframes cannot give text;"
+                  "905 animation:text: keyframes cannot give text;"
                   "906 animation:text: keyframes cannot give text;907 animation:alpha: fps is outside 0.001 to 1000;"
                   "907 sound-reactive:color;"
                   "908 animation:horizontalalign: keyframes cannot give text;"
@@ -479,14 +480,11 @@ void describes()
     check(second.parent == 5, "a parent is kept");
 
     const std::string what = listed(*read);
-    // GOAL: every layer using the material with the $mediaThumbnail slot lists it as media.
-    // CONTROL: control_run.sh, we_scene --phase describes, backend/daemon/we_compat/scene.cpp notDrawn()
-    //       (T34a, 2026-12-10): the image layer's `if (media) out.push_back` removed -> "FAIL: what is not
-    //       drawn is listed". Re-run T36a as kMediaTexturePrefix made "$music": held; as first written, and
-    //       with the Puppet push removed, held again (T40a), image and text layers sharing that code now.
-    check(what == "media:$mediaThumbnail;media:$mediaThumbnail;"
-                  "particles:particles/fog.json;sound:sounds/a.mp3, sounds/b.ogg;"
-                  "3D model:models/robot.mdl;puppet:models/p.mdl;media:$mediaThumbnail;",
+    // GOAL: what is not drawn is listed, and the album picture in the material's $mediaThumbnail slot, which is, is not.
+    // CONTROL: control_batch.sh 2026-12-16 (T60a), restored green, --phase describes, backend/daemon/we_compat/scene.cpp
+    //       notDrawn() not asking for albumPictureOf() (d_album) -> "FAIL: what is not drawn is listed".
+    check(what == "particles:particles/fog.json;sound:sounds/a.mp3, sounds/b.ogg;"
+                  "3D model:models/robot.mdl;puppet:models/p.mdl;",
           ("what is not drawn is listed: " + what).c_str());
 }
 
@@ -654,7 +652,7 @@ void refusals()
          "gap"},
         {"an animation mode unknown",
          alpha(R"({"animation": {"c0": [], "options": {"fps": 1, "length": 1, "mode": "pingpong"}}, "value": 1})"),
-         "neither loop nor single"},
+         "neither loop, single nor mirror"},
         {"a keyframe without a value",
          alpha(R"({"animation": {"c0": [{"frame": 0}], "options": {"fps": 1, "length": 1, "mode": "loop"}}, "value": 1})"),
          "without a numeric frame and value"},
@@ -1177,6 +1175,56 @@ void realItems()
     check(layers > 0, "the real scenes held image layers");
 }
 
+// A puppet's mesh (docs/phase4/spec_models.md), 1000 units a side: a grid of points, each with its place in the figure and in the
+// picture. In `pieces` the picture has the figure's left and right halves the other way round.
+std::string puppetMesh(bool pieces)
+{
+    std::string points;
+    for (int row = 0; row < 8; ++row) {
+        for (int column = 0; column < 8; ++column) {
+            const float u = (float(column) + 0.5f) / 8, v = (float(row) + 0.5f) / 8;
+            const float across = pieces ? (u < 0.5f ? u + 0.5f : u - 0.5f) : u;
+            for (const float number : {across * 1000 - 500, 500 - v * 1000, 0.0f, u, v}) u32(points, std::bit_cast<std::uint32_t>(number));
+        }
+    }
+    std::string out = "MDLV0013";
+    out += '\0';
+    for (const std::uint32_t head : {9u, 1u, 1u}) u32(out, head);
+    out += "m";
+    out += '\0';
+    u32(out, 0);
+    u32(out, std::uint32_t(points.size()));
+    return out + points;
+}
+
+// GOAL (P4.478): a scene whose figure is a puppet in pieces is refused with the reason, unless the figure begins hidden, which is
+//       then left out and listed.
+// WHY-THIS-SHAPE: the two meshes differ in the points' places alone and the scenes in one word, so a reader that refuses every
+//       puppet, or every mesh it can read, fails the second or the third.
+// CONTROL: control_batch.sh 2026-12-16 (T60a), each alone, restored green, --phase puppets: backend/daemon/we_compat/scene.cpp
+//       looseFigure() never refusing (q_shown) -> "FAIL: a scene that shows a figure in pieces is refused"; not asking whether
+//       it shows (q_hidden) -> "FAIL: one whose figure in pieces begins hidden is read ...";
+//       backend/daemon/we_compat/puppet_mesh.cpp taking every figure for one in pieces (q_whole) -> "FAIL: one whose figure is
+//       whole in its picture is read ...".
+void puppets()
+{
+    const auto scene = [](const char* visible, bool pieces) {
+        Json out = baseScene();
+        out["objects"].push_back(fixture(R"({"id": 20, "image": "models/puppet.json", "origin": "960 540 0", "size": "1000 1000", "visible": )" +
+                                         std::string(visible) + "}"));
+        return readFrom(out, {{"models/puppet.json", R"({"material": "materials/bg.json", "puppet": "models/p.mdl"})"}, {"models/p.mdl", puppetMesh(pieces)}});
+    };
+    refusedFor(scene("true", true), "object 20 is a figure in pieces, which only puppet animation puts together", "a scene that shows a figure in pieces is refused");
+    const auto hidden = scene(R"({"user": "figure", "value": false})", true);
+    const auto* left = hidden ? std::get_if<ImageObject>(&hidden->objects.back().content) : nullptr;
+    check(left && left->inPieces && contains(listed(*hidden), "puppet:models/p.mdl;"), "one whose figure in pieces begins hidden is read, and the figure left out and listed");
+    if (!hidden) std::fprintf(stderr, "  refused: %s\n", hidden.error().c_str());
+    const auto whole = scene("true", false);
+    const auto* figure = whole ? std::get_if<ImageObject>(&whole->objects.back().content) : nullptr;
+    check(figure && !figure->inPieces, "one whose figure is whole in its picture is read, and the figure shown");
+    if (!whole) std::fprintf(stderr, "  refused: %s\n", whole.error().c_str());
+}
+
 } // namespace
 
 // No argument: the synthetic phases. "real-items": the user's items alone, a separate entry so a host
@@ -1189,6 +1237,7 @@ int main(int argc, char** argv)
         {"lookup", lookup},         {"naming", naming},     {"describes", describes}, {"builtIns", builtIns},
         {"fieldForms", fieldForms}, {"refusals", refusals}, {"numberLists", numberLists},
         {"bounds", bounds},         {"openers", openers},   {"textFields", textFields},
+        {"puppets", puppets},
     };
     const std::vector<Phase> real = {{"realItems", realItems}};
     const bool realOnly = argc > 1 && std::string_view(argv[1]) == "real-items";

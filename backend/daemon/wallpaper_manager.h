@@ -9,6 +9,7 @@
 #include "frame_rate_setting.h"
 #include "kept_rows.h"
 #include "log_escape.h"
+#include "memory_return.h"
 #include "other_app_setting.h"
 #include "pause_mode.h"
 #include "processor_check.h"
@@ -51,6 +52,7 @@ struct SceneItemFiles;
 
 class AudioOutput;
 class BatteryWatch;
+class MediaWatch;
 class OtherSound;
 class AudioTrack;
 class Device;
@@ -61,6 +63,7 @@ class VideoPipeline;
 namespace we {
 enum class CanvasShortfall;
 enum class GlowKind;
+struct MediaState;
 }
 
 // A request that was malformed rather than one that failed to render. Its own type so the
@@ -148,13 +151,13 @@ struct DescriptorLimitReached : std::runtime_error {
 struct SceneStatus {
     // we::partlySupported()'s sentence; empty when everything in the scene is drawn.
     std::string partlySupported;
-    // Values following a keyframe animation still playing, layers showing a timed sprite sheet, and
-    // layers whose shader moves with the time. All zero: the scene is drawn once and stays.
-    uint64_t keyframed = 0;
-    uint64_t spriteSheets = 0;
-    uint64_t timeShaders = 0;
+    // Something moved by itself when last looked at: a keyframe animation, a timed sprite sheet or a shader that moves with
+    // the time. Only moving() is kept up with.
+    bool animated = false;
     // Its scripts have something to do some time: the scene may move by them.
     bool scripted = false;
+    // It takes notice of the music, so another song may change it.
+    bool followsMedia = false;
     // A screen's own, and empty in a session's: why the picture does not show this screen's setting
     // values, or is laid out for another screen's size, in the daemon's words and escaped as lastError is. Set while
     // the screen is drawn by a session other screens are in because it could not be given one of its own; empty
@@ -165,8 +168,12 @@ struct SceneStatus {
     // told to every screen in it. Not a failure either.
     std::string picturesNotCompressed;
 
-    bool moving() const { return keyframed != 0 || spriteSheets != 0 || timeShaders != 0 || scripted; }
-    bool operator==(const SceneStatus&) const = default;
+    bool moving() const { return animated || scripted; }
+    // Whether a client has the same to show of both.
+    bool saysAs(const SceneStatus& other) const {
+        return partlySupported == other.partlySupported && moving() == other.moving() && followsMedia == other.followsMedia &&
+               settingsNotApplied == other.settingsNotApplied && picturesNotCompressed == other.picturesNotCompressed;
+    }
 };
 
 // What a monitor was last asked to display, and what came of it. `generation` is monotonic
@@ -227,8 +234,8 @@ struct MonitorStatus {
     std::optional<SceneStatus> scene;
 };
 
-// The object GetStatus and /config carry as a wallpaper's "scene": "partly_supported", "moving", the
-// three counts, and "settings_not_applied" and "pictures_not_compressed" only while there is something to say.
+// The object GetStatus and /config carry as a wallpaper's "scene": "partly_supported", "moving",
+// "scripted", "follows_media", and "settings_not_applied" and "pictures_not_compressed" only while there is something to say.
 nlohmann::json toJson(const SceneStatus& scene);
 
 // A monitor's pause setting and what it comes to now. Apart from MonitorStatus because a screen can
@@ -244,12 +251,13 @@ struct PauseStatus {
     bool fullscreen = false;
 };
 
-// How Wallpaper Engine scenes are drawn on every screen. Each is nothing for a setting a newer build wrote, which
+// How Wallpaper Engine scenes are drawn and what they are told on every screen. Each is nothing for a setting a newer build wrote, which
 // this one keeps and applies as the default.
 struct SceneQualityStatus {
     std::optional<PostProcessing> postProcessing = kDefaultPostProcessing;
     std::optional<TextureResolution> textureResolution = kDefaultTextureResolution;
     std::optional<PictureCompression> pictureCompression = kDefaultPictureCompression;
+    std::optional<MediaIntegration> mediaIntegration = kDefaultMediaIntegration;
 };
 
 // What the wallpapers do while another application is fullscreen, and where that stands.
@@ -967,6 +975,9 @@ public:
     // the change at the clock's next round, built again beside what it shows; the caller wakes the render worker.
     // Returns whether the setting changed.
     bool setPictureCompression(const std::string& action);
+    // Whether scenes are told what plays on the computer, by MediaIntegration name. `redraw` as setPostProcessing(), with the
+    // scenes that take notice of it, so that one standing still shows no song any more either; the caller wakes the render worker.
+    bool setMediaIntegration(const std::string& action, std::vector<int>& redraw);
     // The folders of Wallpaper Engine scene items of the library, to be got ready in the background: shaders
     // compiled and pictures compressed (ScenePreparer). Replaces the list given before. `whole`: they are every
     // one, so what is kept for any other may be removed; a list read while part of the library could not be is
@@ -1537,8 +1548,8 @@ private:
         // Where the clock of the scene `forSeq` names stood when this monitor's session was freed or
         // closed, or when it left one, so the session built for it next carries on from there. Only
         // for a monitor a pass has shown that scene on (sceneBuilt). `moves`: the picture was due to
-        // change, so a session is built again as soon as this monitor plays; a scene with nothing
-        // due keeps its picture with none.
+        // change, so a session is built again as soon as this monitor plays, as one is for a scene that follows the
+        // music while it is told of it; a scene with nothing due keeps its picture with none.
         struct SceneLeftAt {
             uint64_t forSeq = 0;
             double seconds = 0;
@@ -1770,8 +1781,9 @@ private:
     // Whether scenes are not got ready, nor take their copies: while every wallpaper is stopped, or paused on
     // battery or with every display asleep. Caller must hold m_stateMutex.
     bool preparationHeldLocked() const;
-    // Likewise for m_pictureCompression.
+    // Likewise for m_pictureCompression and m_mediaIntegration.
     PictureCompression pictureCompressionLocked() const;
+    MediaIntegration mediaIntegrationLocked() const;
     // The strongest of those that hold for every screen alike. Caller must hold m_stateMutex.
     Yield yieldEverywhereLocked() const;
     // Saves a setting about other applications, `setting` being its member, and waits for the save. Returns
@@ -1794,6 +1806,9 @@ private:
     // Has every scene drawn again whose glow is drawn otherwise than with `before`: asks for its pass and adds
     // it to `redraw`, which must have room for every monitor. Caller must hold m_stateMutex.
     void requestGlowLocked(PostProcessing before, std::vector<int>& redraw) noexcept;
+    // The same of every scene but those `same` says, of their MonitorState::SceneBuilt, the change does not touch.
+    template <class Same>
+    void requestScenesLocked(std::vector<int>& redraw, Same same) noexcept;
     bool anyFullscreenLocked(Fullscreen which) const;
     bool fullscreenOnLocked(int monitorId, Fullscreen which) const;
     // Runs `change`, which may move what yieldLocked() or screenDrawnLocked() answers, and tells
@@ -1862,6 +1877,13 @@ private:
     // Pause chosen starts with it in force until the watch's first look has ended. Caller must hold m_gpuMutex
     // and not m_stateMutex.
     void settleBatteryLocked(ClockRound& round);
+    // Follows the media players while the setting lets it and a scene on screen takes notice of them, and only then. Caller
+    // must hold m_gpuMutex and not m_stateMutex.
+    void settleMediaLocked(ClockRound& round);
+    bool anySceneFollowsMediaLocked() const;
+    // What scenes are to be told of now: not enabled while the setting is off, and null until a player has said
+    // something. Caller must hold m_gpuMutex and not m_stateMutex.
+    std::shared_ptr<const we::MediaState> mediaToTellLocked();
 
     // A watcher a setting needs, made and ended by keepWatcherLocked().
     template <class Watcher>
@@ -1910,9 +1932,10 @@ private:
     std::optional<std::chrono::steady_clock::time_point> unwatchedAtLocked(const MonitorState& state) const;
 
     // Whether this monitor's resume credit is unspent and could still be spent: it holds a frame of
-    // a video that has more than one picture, or of a scene something moves in. Anything else -- a
-    // still, a one-picture file, a scene nothing changes in, a failed render -- will never publish
-    // the picture that spends it, and would read as watched for ever. Caller must hold m_stateMutex.
+    // a video that has more than one picture, or of a scene something moves in or that follows the
+    // music, which may stand still all the same: advanceScenesLocked() asks for its picture. Anything
+    // else -- a still, a one-picture file, a scene nothing changes in, a failed render -- will never
+    // publish the picture that spends it, and would read as watched for ever. Caller must hold m_stateMutex.
     static bool resumeCreditStands(const MonitorState& state);
 
     // Whether the screen bound to this monitor is being drawn, which is true of one that has never
@@ -2379,9 +2402,10 @@ private:
     void wakeClock();
     // Before the sessions, whose tracks it must outlive.
     std::unique_ptr<AudioOutput> m_audio;
-    // By settleOtherAudioLocked() and settleBatteryLocked().
+    // By settleOtherAudioLocked(), settleBatteryLocked() and settleMediaLocked().
     Watched<OtherSound> m_otherSound;
     Watched<BatteryWatch> m_batteryWatch;
+    Watched<MediaWatch> m_mediaWatch;
     // By a number of their own, since a session outlives any one of its screens.
     std::map<uint64_t, VideoSession> m_videoSessions;
     uint64_t m_lastVideoSessionId = 0;
@@ -2404,6 +2428,10 @@ private:
     struct SceneState;
     std::unique_ptr<SceneState> m_scenes;
 
+    // Asked by the clock's round after a scene was built or something given back, and once scenes were got ready. Before the
+    // preparer, whose thread asks it.
+    MemoryReturn m_memoryReturn;
+
     // Gets scenes ready in the background, from startPreparing() on; null without Config::pictureCacheDir. Its
     // thread wakes the clock, so it is ended first.
     std::unique_ptr<ScenePreparer> m_preparer;
@@ -2425,6 +2453,9 @@ private:
     // freed, closed or losing a screen (but see leaveSceneSessionLocked()), a video session closed,
     // a kept still dropped. Only compared for having moved. Guarded by m_gpuMutex.
     uint64_t m_givenBack = 0;
+    // As it was when m_memoryReturn was last asked; nothing once a scene has been built since, for what that took.
+    // Guarded by m_gpuMutex.
+    std::optional<uint64_t> m_givenBackReturned = 0;
 
     struct SceneSessionRef {
         uint64_t id = 0;
@@ -2786,6 +2817,7 @@ private:
     std::string m_postProcessing;
     std::string m_textureResolution;
     std::string m_pictureCompression;
+    std::string m_mediaIntegration;
 
     // Connector name -> how many times a second that screen refreshes, as last reported; absent is not
     // known. By name, and pruned, as m_outputSizes is. Guarded by m_stateMutex.

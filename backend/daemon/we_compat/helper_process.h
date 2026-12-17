@@ -2,8 +2,8 @@
 
 #pragma once
 
-// Starting and ending the daemon's helper programs: the shader compiler (compiler_client.h) and the scene scripts'
-// host (we_scripts/scene_scripts.h).
+// Starting and ending the daemon's helper programs: the shader compiler (compiler_client.h), the scene scripts' host
+// (we_scripts/scene_scripts.h) and the reader of album pictures (album_picture.h).
 
 #include "unique_fd.h"
 
@@ -27,8 +27,8 @@ struct HelperFailure {
 
 // `program` as a child of this process, with `input` as its standard input, `output`, or /dev/null when
 // that is empty, as its standard output, and nothing else open; `environment` its whole environment, each
-// "NAME=value"; no signal blocked or handled. `name` is its argv[0].
-std::expected<pid_t, HelperFailure> startHelper(const std::filesystem::path& program, std::string name, UniqueFd input, UniqueFd output = {},
+// "NAME=value"; no signal blocked or handled. Its argv[0] is the file's name.
+std::expected<pid_t, HelperFailure> startHelper(const std::filesystem::path& program, UniqueFd input, UniqueFd output = {},
                                                 std::span<std::string> environment = {});
 
 // Kills the helper `pid`, above 0 and not reaped yet, and gives its wait status: one already on its way out keeps the end

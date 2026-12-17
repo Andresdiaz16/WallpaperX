@@ -5528,7 +5528,7 @@ void runResumeCreditChecks(const WallpaperManager::Config& config, const std::st
     //       reverted. Its `kind == Drawable::Clip &&` term deleted -> red on the still only, "a still
     //       wallpaper: watched true at once, true an interval later". Its `parkedWallpaperSeq !=
     //       wallpaperSeq` term deleted -> red on the one-picture video only, "watched true at once".
-    //       Both re-run via control_batch.sh 2026-12-08 (T32d), phase resumeCredit, NVIDIA.
+    //       Both re-run via control_batch.sh 2026-12-16 (T60b), phase resumeCredit, NVIDIA.
     // Half an interval past the phase's unwatchedAfter, so the uncollected picture is provably stale.
     const auto pastInterval = config.unwatchedAfter + config.unwatchedAfter / 2;
     std::this_thread::sleep_for(pastInterval);

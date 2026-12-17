@@ -142,6 +142,8 @@ private:
     // Whether scenes' pictures are drawn from their compressed copies, by PictureCompression name; as
     // setPostProcessing().
     void setPictureCompression(const std::string& action);
+    // Whether scenes are told what plays on the computer, by MediaIntegration name; as setPostProcessing().
+    void setMediaIntegration(const std::string& action);
 
     // The folders of Wallpaper Engine scene items of the library, to be got ready in the background, and whether
     // they are all of it (WallpaperManager::prepareScenes()). Not saved: the app sends them after each scan of its

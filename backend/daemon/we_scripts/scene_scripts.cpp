@@ -25,6 +25,7 @@
 #include <cstring>
 #include <format>
 #include <limits>
+#include <map>
 #include <numbers>
 #include <tuple>
 #include <type_traits>
@@ -61,12 +62,6 @@ template <class T> Field<T> withoutScripts(Field<T> field)
         layer.scriptProperties.clear();
     }
     return field;
-}
-
-const Animation* animationOf(const Source& source)
-{
-    if (const auto* bound = std::get_if<BoundAndAnimated>(&source)) return &bound->animation;
-    return std::get_if<Animation>(&source);
 }
 
 ScriptType typeOf(const ScriptValue& value)
@@ -297,7 +292,7 @@ std::string SceneScripts::nameOf(std::size_t target) const
     return layer + field.name;
 }
 
-std::string SceneScripts::layersJson(const Scene& scene, const Setup& setup)
+std::string SceneScripts::layersJson(const Scene& scene) const
 {
     std::unordered_map<std::int64_t, std::int64_t> placeOf;
     for (const SceneObject& object : scene.objects) placeOf.emplace(object.id, std::int64_t(placeOf.size()));
@@ -324,21 +319,75 @@ std::string SceneScripts::layersJson(const Scene& scene, const Setup& setup)
         for (const AnimationLayer& animation : look->animationLayers) layer["animationLayers"].push_back(animation.name);
         layer["alignment"] = alignmentName(look->alignment);
 
-        std::optional<Vec2> size = i < setup.sizes.size() ? setup.sizes[i] : std::nullopt;
+        std::optional<Vec2> size = i < m_setup.sizes.size() ? m_setup.sizes[i] : std::nullopt;
         if (!size && look->size) size = look->size->value;
         if (const auto model = scene.models.find(look->model); !size && model != scene.models.end()) {
-            size = model->second.fullscreen || model->second.projectLayer ? std::optional(setup.canvas) : model->second.size;
+            size = model->second.fullscreen || model->second.projectLayer ? std::optional(m_setup.canvas) : model->second.size;
         }
         if (size) layer["size"] = *size;
+        if (const auto sheet = m_sheetRuns.find(i); sheet != m_sheetRuns.end()) layer["run"] = sheet->second;
+        if (std::ranges::contains(m_setup.sheetsLeftOut, i)) layer["sheetLeftOut"] = true;
     }
     return dumped(layers);
 }
 
-SceneScripts::SceneScripts(const Scene& scene, std::span<const Setting> settings, Setup setup)
-    : m_setup(std::move(setup)), m_layers(layersJson(scene, m_setup)), m_settings(settings)
+std::vector<std::optional<std::size_t>> SceneScripts::findRuns(const Scene& scene)
 {
-    eachField(scene, [this]<class T>(ScriptTarget target, const wallpaperx::we::Field<T>& written) {
-        Field field{.source = Resolved<T>(withoutScripts(written), m_settings)};
+    std::vector<const Animation*> animations;
+    eachField(scene, [&]<class T>(ScriptTarget target, const wallpaperx::we::Field<T>& written) {
+        // Words have no animation.
+        animations.push_back(std::is_same_v<T, std::string> ? nullptr : animationOf(written));
+        m_targets.push_back(std::move(target));
+    });
+    const auto place = [this](std::size_t i, std::string_view name) {
+        const ScriptTarget& target = m_targets[i];
+        return std::tuple(target.owner, target.object, target.item, target.pass, std::string(name));
+    };
+    std::vector<std::optional<std::size_t>> out(animations.size());
+    std::map<decltype(place(0, {})), std::size_t> roots;
+    const auto add = [&](std::size_t i) {
+        out[i] = m_runs.size();
+        const Playback made = playbackOf(*animations[i]);
+        m_runs.push_back({.track = trackOf(*animations[i]), .name = animations[i]->name, .made = made, .said = {.playback = made}});
+    };
+    for (std::size_t i = 0; i < animations.size(); ++i) {
+        if (animations[i] == nullptr || !animations[i]->parent.empty()) continue;
+        add(i);
+        roots.emplace(place(i, m_targets[i].name), i);
+    }
+    for (std::size_t i = 0; i < animations.size(); ++i) {
+        if (animations[i] == nullptr || animations[i]->parent.empty()) continue;
+        // One that runs otherwise than its parent goes on by itself, as it does with no script in the scene.
+        const auto root = roots.find(place(i, animations[i]->parent));
+        const Animation* of = root == roots.end() ? nullptr : animations[root->second];
+        if (of != nullptr && trackOf(*of) == trackOf(*animations[i]) && of->startPaused == animations[i]->startPaused) {
+            out[i] = out[root->second];
+        } else {
+            add(i);
+        }
+    }
+    for (std::size_t s = 0; s < m_setup.sheets.size(); ++s) {
+        const Setup::Sheet& sheet = m_setup.sheets[s];
+        for (const std::size_t layer : sheet.layers) {
+            m_sheetRuns.emplace(layer, m_runs.size());
+            m_runs.push_back({.track = sheetTrack(sheet.ends.back()), .timing = kSheetTiming, .sheet = s});
+        }
+    }
+    return out;
+}
+
+SceneScripts::SceneScripts(const Scene& scene, std::span<const Setting> settings, Setup setup)
+    : m_setup(std::move(setup)), m_settings(settings)
+{
+    const std::vector<std::optional<std::size_t>> runs = findRuns(scene);
+    m_layers = layersJson(scene);
+    eachField(scene, [&]<class T>(const ScriptTarget& target, const wallpaperx::we::Field<T>& written) {
+        const std::optional<std::size_t> run = runs[m_fields.size()];
+        Field field{.source = Resolved<T>(withoutScripts(written), m_settings, nullptr, run ? &m_runs[*run].said : nullptr)};
+        field.run = run;
+        if constexpr (!std::is_same_v<T, std::string>) {
+            if (run) field.animation = animationOf(written)->name;
+        }
         field.degrees = target.owner == Owner::Layer && target.name == "angles";
         field.constant = fixed(written);
         std::tie(field.script, field.properties) = scriptOf(written);
@@ -347,9 +396,17 @@ SceneScripts::SceneScripts(const Scene& scene, std::span<const Setting> settings
         if constexpr (std::is_same_v<T, Constant>) {
             if (!written.value.empty()) field.type = typeOf(numbersOf(written.value));
         }
-        m_targets.push_back(std::move(target));
         m_fields.push_back(std::move(field));
     });
+    findListeners();
+}
+
+void SceneScripts::findListeners()
+{
+    const auto some = [this](const auto& wants) { return !m_ended && std::ranges::any_of(m_fields, wants, &Field::script); };
+    m_listens = some(callsMedia);
+    m_listensToTime = some([](const std::string& script) { return script.contains("mediaTimelineChanged"); });
+    if (!m_listensToTime) m_nextSecond.reset();
 }
 
 SceneScripts::~SceneScripts() = default;
@@ -401,10 +458,22 @@ bool SceneScripts::follow(Field& field, double seconds)
     if (field.constant || (m_changedSettings.empty() && seconds < field.baseUntil)) return false;
     const auto change = std::visit([&](const auto& source) { return wallpaperx::we::nextChange(source, {m_settings, seconds}); }, field.source);
     field.baseUntil = change ? change->seconds : std::numeric_limits<double>::infinity();
+    const bool untold = std::exchange(field.untold, false);
     ScriptValue now = baseOf(field, seconds);
-    if (same(now, field.base)) return false;
+    if (same(now, field.base)) return untold;
     field.base = std::move(now);
     return true;
+}
+
+void SceneScripts::animationMoved(Field& field, bool given)
+{
+    field.baseUntil = 0;
+    ScriptValue now = baseOf(field, m_time);
+    if (same(now, field.base)) return;
+    field.base = std::move(now);
+    // What was given beside an animation that stands is the last word.
+    const bool plays = std::visit([&](const auto& source) { return wallpaperx::we::nextChange(source, {m_settings, m_time}).has_value(); }, field.source);
+    field.untold = plays || !given;
 }
 
 void SceneScripts::give(Field& field, std::optional<ScriptValue> value)
@@ -446,7 +515,10 @@ void SceneScripts::note(ScriptNote::Kind kind, std::optional<std::size_t> target
         Field& field = m_fields[*target];
         if (kind == ScriptNote::Kind::Stopped) once(m_stopped, nameOf(*target));
         if (!spoke(*target) && !std::exchange(field.failed, true)) field.given.moved = ++m_revision;
-        if (kind != ScriptNote::Kind::Failed) field.script.clear();
+        if (kind != ScriptNote::Kind::Failed) {
+            field.script.clear();
+            findListeners();
+        }
     }
     if (m_notes.size() < kMost) m_notes.push_back({kind, target, std::move(clean)});
 }
@@ -457,6 +529,7 @@ void SceneScripts::giveUp()
     for (Field& field : m_fields) {
         if (!field.constant) give(field, std::nullopt);
     }
+    findListeners();
 }
 
 // ---- the process -------------------------------------------------------------------------------------
@@ -497,12 +570,14 @@ bool SceneScripts::launch()
     if (std::ranges::any_of(m_fields, [](const Field& field) { return field.script.contains("timeZone"); })) {
         environment.push_back(std::format("{}=1", kScriptZonesVariable));
     }
-    const auto started = startHelper(m_setup.program, "wallpaperx-scene-scripts", std::move(theirs), std::move(page), environment);
+    const auto started = startHelper(m_setup.program, std::move(theirs), std::move(page), environment);
     if (!started) return broken(started.error().what, started.error().error);
     process->pid = *started;
     m_process = std::move(process);
     ++m_processes;
     m_started = false;
+    m_askedMedia.reset();
+    m_toldTime.reset();
     return true;
 }
 
@@ -513,6 +588,13 @@ void SceneScripts::lose(std::string_view why)
     const std::uint32_t running = static_cast<std::atomic<std::uint32_t>*>(m_process->page)->load(std::memory_order_relaxed);
     m_process.reset();
     m_asked.reset();
+    // Its scripts start over in the next one, if there is one, and find the scene as it was made.
+    for (Run& run : m_runs) {
+        if (run.said.playback != run.made) run.said = {run.made, ++m_revision};
+    }
+    for (Field& field : m_fields) {
+        if (field.run) field.baseUntil = 0;
+    }
 
     const bool known = running > 0 && running <= m_fields.size() && !m_fields[running - 1].script.empty();
     const std::string how = why.empty() ? endedHow(status) : std::string(why);
@@ -528,7 +610,53 @@ void SceneScripts::lose(std::string_view why)
 
 // ---- a request and its answer ------------------------------------------------------------------------
 
-std::string SceneScripts::startMessage()
+std::string SceneScripts::withMedia(std::string message, double seconds)
+{
+    m_nextSecond.reset();
+    if (!m_listens) return message;
+    static const MediaState kNothing;
+    const MediaState& now = m_media ? *m_media : kNothing;
+    const MediaState& was = m_askedMedia ? *m_askedMedia : kNothing;
+    Json out = Json::object();
+    if (!m_started || now.enabled != was.enabled) out["enabled"] = now.enabled;
+    if (now.playback != was.playback) out["state"] = int(now.playback);
+    if (now.song != was.song) {
+        out["properties"] = {{"title", now.song.title},    {"artist", now.song.artist},           {"albumTitle", now.song.album},
+                             {"subTitle", ""},             {"albumArtist", now.song.albumArtist}, {"genres", now.song.genres},
+                             {"contentType", ""}};
+    }
+    // Also when music begins without a picture; not for each further song without one, as that is no change.
+    const bool begins = was.playback == MediaState::Playback::Stopped && now.playback != MediaState::Playback::Stopped;
+    if (begins || now.picture != was.picture) {
+        static const MediaPicture kNone;
+        const MediaPicture& picture = now.picture ? *now.picture : kNone;
+        out["thumbnail"] = {{"hasThumbnail", now.picture != nullptr},
+                            {"colors", {picture.primary, picture.secondary, picture.tertiary, picture.text, picture.highContrast}}};
+    }
+    if (m_listensToTime) {
+        std::optional<std::array<std::int64_t, 2>> time;
+        if (now.timeline) {
+            const double position = now.timeline->positionAt(Clock::now());
+            const double whole = std::floor(position);
+            time = {std::int64_t(whole), std::int64_t(now.timeline->duration)};
+            // A moment past the second, or a clock's last digit would find it not there yet.
+            constexpr double kPast = 0.005;
+            if (now.timeline->rate > 0 && position < now.timeline->duration) {
+                m_nextSecond = sceneMoment(seconds + (whole + 1 - position) / now.timeline->rate + kPast);
+            }
+        } else if (m_toldTime && now.playback != MediaState::Playback::Stopped) {
+            // A song of no known length, after one whose time still shows.
+            time = {0, 0};
+        }
+        if (time && (time != m_toldTime || now.song != was.song)) out["timeline"] = {{"position", (*time)[0]}, {"duration", (*time)[1]}};
+        if (time) m_toldTime = time;
+    }
+    if (out.empty()) return message;
+    const std::string media = "{\"media\":" + dumped(out);
+    return message.empty() ? media + '}' : media + ',' + message.substr(1);
+}
+
+std::string SceneScripts::startMessage(double seconds)
 {
     Json fields = Json::array();
     Json given = Json::array();
@@ -548,9 +676,9 @@ std::string SceneScripts::startMessage()
         if (stands && field.degrees) {
             for (Json& number : written["value"]) number = number.get<double>() * kDegrees;
         }
-        const Source& source = std::visit([](const auto& resolved) -> const Source& { return resolved.field().source; }, field.source);
-        if (const Animation* animation = animationOf(source)) {
-            written["timeline"] = {{"name", animation->name}, {"fps", animation->fps}, {"frameCount", animation->length}, {"playing", !animation->startPaused}};
+        if (field.run) {
+            written["run"] = *field.run;
+            written["animation"] = field.animation;
         }
         if (!field.script.empty()) {
             written["script"] = field.script;
@@ -561,17 +689,27 @@ std::string SceneScripts::startMessage()
         fields.push_back(std::move(written));
         if (field.given.value) given.push_back(i);
     }
+    Json runs = Json::array();
+    for (const Run& run : m_runs) {
+        const Playback& said = run.said.playback;
+        Json& written = runs.emplace_back(Json{{"length", run.track.length}, {"fps", run.track.fps}, {"mode", int(run.track.mode)},
+                                               {"stepped", run.timing == KeyframeTiming::Stepped}, {"name", run.name}, {"plays", run.made.playing},
+                                               {"playing", said.playing}, {"from", said.from}, {"at", said.at}, {"rate", said.rate}});
+        if (run.sheet) written["sheet"] = *run.sheet;
+    }
+    Json sheets = Json::array();
+    for (const Setup::Sheet& sheet : m_setup.sheets) sheets.push_back(sheet.ends);
     Json settings = Json::object();
     for (const SettingValues::Held& setting : m_settings.all()) {
         // One only bound to is held without a value.
         if (!std::holds_alternative<std::monostate>(setting.value)) settings[setting.name] = jsonOf(setting.value);
     }
-    const Json rest{{"canvas", m_setup.canvas}, {"fields", std::move(fields)}, {"given", std::move(given)}};
+    const Json rest{{"canvas", m_setup.canvas}, {"fields", std::move(fields)}, {"given", std::move(given)}, {"runs", std::move(runs)}, {"sheets", std::move(sheets)}};
     const Json message{{"screen", m_setup.screen}, {"settings", std::move(settings)}, {"language", m_setup.language}, {"scene", rest}};
     // The layers are JSON already.
     std::string out = dumped(message);
     out.resize(out.size() - 2);
-    return out + ",\"layers\":" + m_layers + "}}";
+    return withMedia(out + ",\"layers\":" + m_layers + "}}", seconds);
 }
 
 std::string SceneScripts::changeMessage(double seconds)
@@ -582,7 +720,7 @@ std::string SceneScripts::changeMessage(double seconds)
     }
     if (m_resized) message["screen"] = m_setup.screen;
     for (const std::size_t index : m_changedSettings) message["settings"][m_settings.at(index).name] = jsonOf(m_settings.at(index).value);
-    return message.is_null() ? std::string() : dumped(message);
+    return withMedia(message.is_null() ? std::string() : dumped(message), seconds);
 }
 
 void SceneScripts::ask(double seconds)
@@ -590,7 +728,7 @@ void SceneScripts::ask(double seconds)
     if (!m_started) {
         for (Field& field : m_fields) follow(field, seconds);
     }
-    const std::string message = m_started ? changeMessage(seconds) : startMessage();
+    const std::string message = m_started ? changeMessage(seconds) : startMessage(seconds);
     const auto size = std::uint32_t(sizeof seconds + message.size());
     m_out.assign(reinterpret_cast<const char*>(&size), sizeof size);
     m_out.append(reinterpret_cast<const char*>(&seconds), sizeof seconds);
@@ -600,6 +738,7 @@ void SceneScripts::ask(double seconds)
     m_started = true;
     m_changedSettings.clear();
     m_resized = false;
+    m_askedMedia = m_media;
     m_asked = Asked{Clock::now()};
     m_time = seconds;
     m_timeAgain = false;
@@ -663,6 +802,9 @@ SceneScripts::Reply SceneScripts::receive(Clock::time_point deadline)
 
 bool SceneScripts::take(std::string_view answer)
 {
+    const std::uint64_t before = m_revision;
+    // Whether this answer gives it a value, for each field with an animation; empty while it gives none.
+    std::vector<bool> given;
     Reader read(answer);
     double next = 0;
     std::uint8_t screenRead = 0;
@@ -697,6 +839,24 @@ bool SceneScripts::take(std::string_view answer)
             }
         }
         give(field, std::move(value));
+        if (field.run) {
+            given.resize(m_fields.size());
+            given[index] = true;
+        }
+    }
+    if (!read.number(count)) return false;
+    for (; count > 0; --count) {
+        std::uint32_t index = 0;
+        std::uint8_t playing = 0;
+        Playback said;
+        if (!read.number(index) || !read.number(playing) || !read.number(said.from) || !read.number(said.at) || !read.number(said.rate)) return false;
+        if (index >= m_runs.size()) return false;
+        Run& run = m_runs[index];
+        said.playing = playing != 0;
+        // Written so that what is no number is refused too.
+        const bool possible = said.from >= 0 && said.from <= run.track.period() && said.at >= 0 && said.at <= m_time && std::abs(said.rate) <= kMaxPlaybackRate;
+        if (!possible) return false;
+        if (said != run.said.playback) run.said = {said, ++m_revision};
     }
     std::uint32_t notes = 0;
     if (!read.number(notes)) return false;
@@ -710,11 +870,14 @@ bool SceneScripts::take(std::string_view answer)
     }
     if (!read.atEnd()) return false;
     double soonest = next >= 0 ? next : kSceneEnd;
-    for (const Field& field : m_fields) {
+    for (std::size_t i = 0; i < m_fields.size(); ++i) {
+        Field& field = m_fields[i];
+        if (field.run && m_runs[*field.run].said.moved > before) animationMoved(field, i < given.size() && given[i]);
         if (field.given.value && !field.constant) soonest = std::min(soonest, field.baseUntil);
     }
     m_next = sceneMoment(soonest);
     m_screenRead = m_screenRead || screenRead != 0;
+    m_shownMedia = m_askedMedia;
     if (++m_answers == 1) {
         for (Field& field : m_fields) {
             if (!field.given.value && std::holds_alternative<std::string>(field.base)) field.given.moved = ++m_revision;
@@ -723,15 +886,21 @@ bool SceneScripts::take(std::string_view answer)
     return true;
 }
 
+std::optional<double> SceneScripts::nextMoment() const
+{
+    return m_next && m_nextSecond ? std::min(*m_next, *m_nextSecond) : m_next ? m_next : m_nextSecond;
+}
+
 bool SceneScripts::due(double seconds) const
 {
-    return owes() || (m_next && seconds >= *m_next && (m_timeAgain || seconds > m_time));
+    const std::optional<double> next = nextMoment();
+    return owes() || (next && seconds >= *next && (m_timeAgain || seconds > m_time));
 }
 
 std::optional<double> SceneScripts::nextChange() const
 {
     if (m_ended) return std::nullopt;
-    return pending() || owes() ? std::optional(m_time) : m_next;
+    return pending() || owes() ? std::optional(m_time) : nextMoment();
 }
 
 void SceneScripts::collect()

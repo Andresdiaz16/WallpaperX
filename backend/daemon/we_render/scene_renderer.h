@@ -65,6 +65,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -83,7 +84,7 @@ namespace wallpaperx::we {
 // logged once until they are made again -- and draw with them. A DrawSmaller prepare() tries a growth
 // that fell short again only once its view asks another size or the room left has grown; a Throw one,
 // and the first after a keep(), always. Declared outside the class so a header can name it without
-// this one. Text pictures too: a DrawSmaller prepare() that had no memory for new ones keeps those it has,
+// this one. Text and album pictures too: a DrawSmaller prepare() that had no memory for new ones keeps those it has,
 // and tries again a second of scene time later, or after a keep() or an apply() that changes a value.
 enum class CanvasShortfall { Throw, DrawSmaller };
 
@@ -121,6 +122,8 @@ struct SceneScripting {
     // The scene's time they start at.
     double seconds = 0;
     std::chrono::milliseconds wait = kFirstScriptsWait;
+    // What plays on the computer as they start.
+    std::shared_ptr<const MediaState> media;
     // Those to go on with, of the same scene: another renderer may be drawing with them still, and nothing is waited
     // for. Null, or of another scene: the constructor starts new ones and puts them here, as soon as they are made, so
     // that a constructor that throws leaves them to the next. They stay null for a scene without any.
@@ -236,9 +239,18 @@ public:
     SceneScripts* scripts() const { return m_scripts.get(); }
     // To hand on to another renderer of the scene (SceneScripting::scripts).
     const std::shared_ptr<SceneScripts>& sharedScripts() const { return m_scripts; }
-    // Moves with what the scripts change of the picture: not with what nobody sees, a hidden layer's place or a field not
-    // drawn.
-    std::uint64_t scriptRevision() const;
+    // Another one after what the scripts change of the picture, and after another album picture where one is shown: not after
+    // what nobody sees, a hidden layer's place or a field not drawn. The fields' part, and MediaState::pictureSerial.
+    using ScriptRevision = std::pair<std::uint64_t, std::uint64_t>;
+    ScriptRevision scriptRevision() const;
+
+    // What plays on the computer, for the scripts (SceneScripts::setMedia()) and for the layers that show the song's album
+    // picture or the one before it. Where there is none a layer shows its own picture, or nothing without one. The pictures
+    // change together with what the scripts make of the change, from the next prepare() on.
+    void setMedia(std::shared_ptr<const MediaState> media);
+    const std::shared_ptr<const MediaState>& media() const { return m_media; }
+    // Whether anything in the scene takes notice of it, drawn now or not: until the last script that does has ended.
+    bool followsMedia() const { return m_showsAlbums || (m_scripts && m_scripts->listens()); }
 
     // How the scene-wide glow is drawn from the next prepare() on, Ultra until called: not at all, as the
     // scene's normal one, or in an HDR scene from its HDR threshold. Nothing is rebuilt but a view's
@@ -267,8 +279,12 @@ public:
     // target changes. A time after time(): a keyframe animation's next whole frame on its own fps,
     // until which its values hold, or a sprite sheet's next frame. time() itself: a shader moves with
     // g_Time, an effect shown carries its picture over from frame to frame (or kKeyframeTiming is
-    // Continuous and an animation plays), so every frame the caller's frame-rate cap allows differs.
-    std::optional<double> nextChange() const;
+    // Continuous and an animation plays), so every frame the caller's frame-rate cap allows differs. A second on where the last
+    // prepare() had no memory for a text or an album picture, which the next one then tries again.
+    std::optional<double> nextChange() const { return orRetry(nextMove()); }
+    // Its two parts: without those second tries, so nothing where motion() is still; and that or the next such try, if sooner.
+    std::optional<double> nextMove() const;
+    std::optional<double> orRetry(std::optional<double> nextMove) const;
     Motion motion() const;
 
     // How every later record() lays the canvas on its target; Cover until called. Throws
@@ -322,8 +338,9 @@ public:
     // kept ones too: smaller than asked, for that layer alone, where the room left is short, until a later
     // prepare() finds more. Each picture is sent to the GPU by the next record().
     void prepare(std::uint32_t width, std::uint32_t height, CanvasShortfall shortfall);
-    // The last prepare() had no memory to draw the text as its values ask: what it shows, and notDrawn()
-    // tells of, are still the words before.
+    // The text may not be drawn as its values ask, so that what it shows, and notDrawn() tells of, are still the words
+    // before: the last prepare() had no memory for it, or an apply() changed a value since. Until a prepare() or keep()
+    // draws it.
     bool textShort() const { return m_textShortAt.has_value(); }
     // A canvas block or text picture made again is still held for frames that drew with it, or what a
     // text picture was sent from: the prepare() of a later frame frees it, or dropRetired() or a keep(),
@@ -386,6 +403,7 @@ private:
     struct Framing;
     struct Retired;
     struct TextImage;
+    struct AlbumImage;
     struct TextLayer;
     struct TextPlan;
     class Builder;
@@ -451,7 +469,8 @@ private:
     // size; each of `texts` put in place of the m_texts entry paired with it; and every view given
     // descriptor sets naming them. The old ones go to m_retired. A throw leaves all as it was.
     void remake(const CanvasSizes& sizes);
-    void remake(const CanvasSizes& sizes, std::vector<std::pair<std::size_t, TextImage>>& texts);
+    // `albums`, null for leaving them, become m_albums; those of the old ones not among them are retired.
+    void remake(const CanvasSizes& sizes, std::vector<std::pair<std::size_t, TextImage>>& texts, std::array<AlbumImage, 2>* albums = nullptr);
     // The text layer's picture step (View::canvasScale's units) for views needing `scale`, where pose()
     // left it.
     std::int16_t textStep(const TextLayer& text, std::array<std::int16_t, 2> scale) const;
@@ -474,6 +493,13 @@ private:
     // TextFonts' number of the font the layer's values ask for.
     std::size_t fontOf(const TextLayer& text);
     void sendTexts(VkCommandBuffer cmd);
+    // The state whose pictures are to be shown; null for none yet.
+    const MediaState* shownMedia() const;
+    // The album pictures made ready to be sent, where they are others than those held.
+    void refreshAlbums(CanvasShortfall shortfall);
+    AlbumImage makeAlbum(std::shared_ptr<const MediaPicture> picture);
+    void releaseAlbum(AlbumImage& image) noexcept;
+    void sendAlbums(VkCommandBuffer cmd);
     // Kept canvases made since the last frame, made transparent before anything reads them.
     void clearKept(VkCommandBuffer cmd);
     // Gives the layer's canvases their size in its units, for its text laid out so.
@@ -489,7 +515,12 @@ private:
     void writeSets(Framing& framing);
     Moment now() const { return {m_settings, m_seconds}; }
     void showNodes() const;
+    bool visible(const Draw& draw) const;
     bool drawn(const Draw& draw) const;
+    // Whether the album pictures there are to be are seen, those not held yet among them.
+    bool albumSeen() const;
+    // Which of m_albums there are, a bit each.
+    std::uint8_t heldAlbums() const;
     // Of every field there is, seen or not.
     std::uint64_t allScriptsRevision() const { return m_scripts ? m_scripts->revision() : 0; }
     // Every node's transform and visibility and every sprite sheet's frame, unless m_posed.
@@ -518,11 +549,13 @@ private:
     // they stood at m_posedRevision.
     bool m_posed = false;
     std::uint64_t m_posedRevision = 0;
-    // scriptRevision(), and the allScriptsRevision() it was worked out at.
-    mutable std::uint64_t m_shownRevision = 0;
-    mutable std::uint64_t m_shownRevisionAt = 0;
+    // scriptRevision(), its serial the last while an album picture was shown, and the allScriptsRevision() and serial it was
+    // worked out at.
+    mutable ScriptRevision m_shownRevision{};
+    mutable ScriptRevision m_shownRevisionAt{};
 
-    // The first is a 1x1 white placeholder, for a slot nothing else fills.
+    // The first is a 1x1 white placeholder, for a slot nothing else fills; the second a clear one, for the slot of a picture
+    // there is none of.
     std::vector<std::unique_ptr<Uploaded>> m_textures;
     std::vector<std::unique_ptr<Compiled>> m_programs;
     // The objects the draws hang from, each after its parent.
@@ -541,8 +574,21 @@ private:
     // What the budget counted for them: on the largest screen, with the words as constructed.
     std::uint64_t m_textReserve = 0;
     std::uint32_t m_maxImageSide = 0;
-    // The scene time at which a DrawSmaller prepare() last had no memory for a text picture; nothing once
-    // one had, or after a keep() or a change of a value.
+    // A draw samples an album picture. As albumPictureOf() numbers them: what is held of them, at most some 6 MiB each and not
+    // counted in the limit, and the MediaState::pictureSerial they are of.
+    bool m_showsAlbums = false;
+    std::shared_ptr<const MediaState> m_media;
+    std::unique_ptr<std::array<AlbumImage, 2>> m_albums;
+    std::uint64_t m_albumsSerial = 0;
+    // As m_textShortAt, for those of this serial.
+    struct AlbumsShort {
+        double at = 0;
+        std::uint64_t serial = 0;
+    };
+    std::optional<AlbumsShort> m_albumsShort;
+    // The scene time at which a DrawSmaller prepare() last had no memory for a text picture, or kTextUntried for the next
+    // one to try whenever it comes: after a change of a value, or a keep() that found it short. Nothing once there was.
+    static constexpr double kTextUntried = -std::numeric_limits<double>::infinity();
     std::optional<double> m_textShortAt;
     std::vector<Canvas> m_canvases;
     // The block the canvases not kept are bound into, overlapping from layer to layer.

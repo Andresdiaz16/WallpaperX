@@ -54,6 +54,9 @@ public:
         std::filesystem::path shaderCache;
         // Called on the preparer's thread whenever what copiesOf() answers may have changed. Must not block.
         std::function<void()> copiesChanged;
+        // Once the work stops for now after compiling or compressing something: no scene is left to do, or it is held, be it
+        // in the middle of one. On any of its threads, several at once too; must not block. Null for nobody to tell.
+        std::function<void()> runDone = nullptr;
     };
 
     explicit ScenePreparer(Config config);
@@ -110,7 +113,8 @@ private:
     // Moves the finished copies folder `name` where copiesOf() does not look. Caller must have put `name` in
     // m_removing, and must not hold m_copiesMutex.
     bool moveAside(const std::string& name);
-    void prepare(const std::string& folder, const std::stop_token& stop);
+    // Whether it had shaders compiled or pictures compressed, which takes much memory.
+    bool prepare(const std::string& folder, const std::stop_token& stop);
     // The marker to write once the item's shaders are compiled, or nothing when they are, or are not compiled ahead.
     std::optional<std::string> shadersOwed(const SceneItem& item, const std::string& name, std::uint64_t listing,
                                            const std::stop_token& stop);

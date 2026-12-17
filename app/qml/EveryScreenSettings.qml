@@ -17,10 +17,6 @@ Dialog {
     // The frame rate of every screen that has none of its own, as being set or else as the daemon has it.
     required property int everyScreenFrameRate
 
-    // Sound on every screen, as being set or else as the daemon has it.
-    readonly property bool shownSound: root.applier.pendingSound ?? root.daemon.sound
-    readonly property bool shownCompression: (root.applier.pendingPictureCompression ?? root.daemon.pictureCompression) === "on"
-
     parent: Overlay.overlay
     anchors.centerIn: parent
     width: Math.min(560, (parent?.width ?? 560) - 32)
@@ -39,30 +35,46 @@ Dialog {
         font.bold: true
     }
 
+    // A setting that is on or off, shown as the daemon has it.
+    component SwitchRow: SettingRow {
+        id: row
+
+        required property string text
+        required property bool known
+        required property bool shown
+
+        signal chosen(bool on)
+
+        Layout.fillWidth: true
+        title: ""
+
+        Switch {
+            id: box
+
+            text: row.text
+            enabled: row.known && row.progress !== ApplyController.Working
+            checked: row.shown
+            onToggled: {
+                row.chosen(box.checked);
+                // The value shows only once the daemon has it, through the binding.
+                box.checked = Qt.binding(() => row.shown);
+            }
+        }
+    }
+
     contentItem: WheelScroll {
         SettingRow.Line {
             text: root.daemon.state === DaemonClient.Unavailable
                 ? qsTr("These settings cannot be shown. %1").arg(root.daemon.unavailableReason) : root.daemon.persistenceProblem
         }
 
-        SettingRow {
-            Layout.fillWidth: true
-            title: ""
+        SwitchRow {
+            text: qsTr("Sound on every screen")
+            known: root.daemon.state === DaemonClient.Ready
+            shown: root.applier.pendingSound ?? root.daemon.sound
             progress: root.applier.soundState
             message: root.applier.soundMessage
-
-            Switch {
-                id: sound
-
-                text: qsTr("Sound on every screen")
-                enabled: root.daemon.state === DaemonClient.Ready && root.applier.soundState !== ApplyController.Working
-                checked: root.shownSound
-                onToggled: {
-                    root.applier.setSound(sound.checked);
-                    // The value shows only once the daemon has it, through the binding.
-                    sound.checked = Qt.binding(() => root.shownSound);
-                }
-            }
+            onChosen: on => root.applier.setSound(on)
         }
 
         SettingRow {
@@ -199,27 +211,26 @@ Dialog {
                 message: root.applier.textureResolutionMessage
                 onChosen: action => root.applier.setTextureResolution(action)
             }
-            SettingRow {
-                Layout.fillWidth: true
-                title: ""
+            SwitchRow {
+                text: qsTr("Compress pictures")
+                known: root.daemon.knowsPictureCompression
+                shown: (root.applier.pendingPictureCompression ?? root.daemon.pictureCompression) === "on"
                 progress: root.applier.pictureCompressionState
                 message: root.applier.pictureCompressionMessage
                 note: qsTr("Pictures take a quarter of the graphics memory once compressed, which is done once, in the "
                            + "background. Off, they are drawn as the scene holds them. Pictures the scene's author "
                            + "compressed are drawn as they are either way.")
-
-                Switch {
-                    id: compress
-
-                    text: qsTr("Compress pictures")
-                    enabled: root.daemon.knowsPictureCompression && root.applier.pictureCompressionState !== ApplyController.Working
-                    checked: root.shownCompression
-                    onToggled: {
-                        root.applier.setPictureCompression(compress.checked ? "on" : "off");
-                        // The value shows only once the daemon has it, through the binding.
-                        compress.checked = Qt.binding(() => root.shownCompression);
-                    }
-                }
+                onChosen: on => root.applier.setPictureCompression(on ? "on" : "off")
+            }
+            SwitchRow {
+                text: qsTr("Show the music playing")
+                known: root.daemon.knowsMediaIntegration
+                shown: (root.applier.pendingMediaIntegration ?? root.daemon.mediaIntegration) === "on"
+                progress: root.applier.mediaIntegrationState
+                message: root.applier.mediaIntegrationMessage
+                note: qsTr("Scenes made for it show the song that plays on this computer, with its album picture where the player "
+                           + "names a file on this computer. Nothing is fetched from the network.")
+                onChosen: on => root.applier.setMediaIntegration(on ? "on" : "off")
             }
         }
     }

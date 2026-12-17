@@ -49,7 +49,7 @@ struct WallpaperManager::SceneSession {
             std::optional<double> next;
             // SceneRenderer::scriptRevision() in that frame, and SceneScripts::answerOwed(): of that answer the screen gets
             // one more frame, though it stands still. 0 once it has.
-            uint64_t scripts = 0;
+            we::SceneRenderer::ScriptRevision scripts{};
             uint64_t awaits = 0;
             // What the cap spaces the next frame from, so waking late is not charged to it: when a pass drew
             // this one, or for the clock when it was due; drawn more than an interval after that, the time
@@ -114,7 +114,7 @@ struct WallpaperManager::SceneSession {
     std::string_view copiesNote() const { return copiesFailed ? std::string_view(copiesFailed->note) : std::string_view(); }
     // What settleSceneStatusLocked() last found, and whether it is to look again: the renderer was given
     // other values or other post-processing since, or had no memory for the text they ask for; or the scripts have
-    // something to say, or began or ceased to go on by themselves.
+    // something to say, or began or ceased to go on by themselves; or something in the scene began or ceased to move.
     SceneStatus status;
     bool statusOwed = true;
 

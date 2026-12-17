@@ -257,7 +257,8 @@ const Pixel kRed{255, 0, 0}, kGreen{0, 255, 0}, kYellow{255, 255, 0};
 //       backend/daemon/wallpaper_manager_scenes.cpp without `session.renderer->apply(wanted)` -> "a
 //       colour setting changed ..."; its single-member branch made `if (false)` -> "... build the
 //       scene once"; drawSceneLocked() recording `at` as the next change -> "a scene nothing moves in
-//       is not drawn again"; toJson(SceneStatus) without "keyframed" -> "GetStatus carries ...";
+//       is not drawn again"; toJson(SceneStatus) always saying it moves (T60b, 2026-12-16,
+//       NVIDIA) -> "GetStatus carries ...";
 //       shared/we_project.cpp settingValue()'s Bool case returning nothing (re-run 2026-12-09, T33b,
 //       NVIDIA) -> "a checkbox setting ..."; backend/daemon/wallpaper_properties.cpp: the 64 and 2048 comparisons moved one
 //       up and one down -> the four limit lines, `key.ends_with(kSpeed)` -> "an item setting named
@@ -287,9 +288,8 @@ void settings(NameWatcher& names, const we_item::Library& library) {
     nlohmann::json entry = rig.wallpaper(0);
     const nlohmann::json scene = entry.contains("scene") && entry["scene"].is_object() ? entry["scene"] : nlohmann::json::object();
     check(entry.value("type", "") == "scene" && scene.value("moving", true) == false &&
-              scene.value("partly_supported", "x").empty() && scene.value("keyframed", -1) == 0 &&
-              scene.value("sprite_sheets", -1) == 0 && scene.value("time_shaders", -1) == 0,
-          "GetStatus carries a still, fully drawn scene's status, all five fields");
+              scene.value("partly_supported", "x").empty(),
+          "GetStatus carries a still, fully drawn scene's status");
     {
         // GOAL: /config carries the scene status GetStatus does (P4.190).
         // CONTROL: seen red through control_batch.sh, phase settings, and green restored:
@@ -600,8 +600,7 @@ void pausing(NameWatcher& names, const we_item::Library& library) {
     wallpaperx::testing::setWallpaperWithProperties(rig.proxy(), "scene", library.item(kClockItem).string(), 0, {});
     check(rig.awaitFrame(0, 0), "a moving scene produces a frame");
     const nlohmann::json entry = rig.wallpaper(0);
-    check(entry.contains("scene") && entry["scene"].value("moving", false) && entry["scene"].value("time_shaders", 0) == 1,
-          "GetStatus says the scene moves and why");
+    check(entry.contains("scene") && entry["scene"].value("moving", false), "GetStatus says the scene moves");
 
     const uint64_t playing = rig.collectFor(0, 1000ms);
     std::printf("MEASURED scene pacing: %llu frames in 1 s at the default 25 a second cap\n",

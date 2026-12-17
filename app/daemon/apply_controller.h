@@ -96,6 +96,9 @@ class ApplyController : public QObject {
     Q_PROPERTY(Progress pictureCompressionState READ pictureCompressionState NOTIFY pictureCompressionChanged)
     Q_PROPERTY(QString pictureCompressionMessage READ pictureCompressionMessage NOTIFY pictureCompressionChanged)
     Q_PROPERTY(QVariant pendingPictureCompression READ pendingPictureCompression NOTIFY pictureCompressionChanged)
+    Q_PROPERTY(Progress mediaIntegrationState READ mediaIntegrationState NOTIFY mediaIntegrationChanged)
+    Q_PROPERTY(QString mediaIntegrationMessage READ mediaIntegrationMessage NOTIFY mediaIntegrationChanged)
+    Q_PROPERTY(QVariant pendingMediaIntegration READ pendingMediaIntegration NOTIFY mediaIntegrationChanged)
     Q_PROPERTY(Progress presetState READ presetState NOTIFY presetChanged)
     Q_PROPERTY(QString presetMessage READ presetMessage NOTIFY presetChanged)
     Q_PROPERTY(QVariant pendingPreset READ pendingPreset NOTIFY presetChanged)
@@ -165,6 +168,9 @@ public:
     Progress pictureCompressionState() const { return m_pictureCompression.state; }
     QString pictureCompressionMessage() const { return messageOf(m_pictureCompression); }
     QVariant pendingPictureCompression() const { return pendingOf(m_pictureCompression); }
+    Progress mediaIntegrationState() const { return m_mediaIntegration.state; }
+    QString mediaIntegrationMessage() const { return messageOf(m_mediaIntegration); }
+    QVariant pendingMediaIntegration() const { return pendingOf(m_mediaIntegration); }
     Progress presetState() const { return m_preset.state; }
     QString presetMessage() const { return messageOf(m_preset); }
     QVariant pendingPreset() const { return pendingOf(m_preset); }
@@ -204,6 +210,8 @@ public:
     Q_INVOKABLE void setTextureResolution(const QString& action);
     // And whether their pictures are drawn compressed, a PictureCompression name.
     Q_INVOKABLE void setPictureCompression(const QString& action);
+    // And whether they show the music playing, a MediaIntegration name.
+    Q_INVOKABLE void setMediaIntegration(const QString& action);
     // Sets the frame rate on every screen and the post-processing, as the Preset of this name has them.
     Q_INVOKABLE void setPreset(const QString& name);
     // Forgets why the last change of each setting for every screen failed, as read. One still running keeps its own.
@@ -225,6 +233,7 @@ signals:
     void postProcessingChanged();
     void textureResolutionChanged();
     void pictureCompressionChanged();
+    void mediaIntegrationChanged();
     void presetChanged();
     void processorNoticeChanged();
     void shownNoticeChanged();
@@ -354,6 +363,7 @@ private:
     Change m_postProcessing{true};
     Change m_textureResolution{true};
     Change m_pictureCompression{true};
+    Change m_mediaIntegration{true};
     // Runs out when the daemon has not answered a texture change in time.
     QTimer m_texturesLate;
     Change m_preset{true};

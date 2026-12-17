@@ -3,6 +3,7 @@
 #include "scene.h"
 
 #include "json_document.h"
+#include "puppet_mesh.h"
 #include "shader_program.h"
 #include "we_numbers.h"
 #include "daemon/log_escape.h"
@@ -224,8 +225,10 @@ Read<std::variant<Animation, OutOfRange>> readAnimation(const Json& animation)
         out.mode = Animation::Mode::Loop;
     } else if (mode == "single") {
         out.mode = Animation::Mode::Single;
+    } else if (mode == "mirror") {
+        out.mode = Animation::Mode::Mirror;
     } else {
-        return fail("has an animation whose mode is neither loop nor single");
+        return fail("has an animation whose mode is neither loop, single nor mirror");
     }
     for (const auto& [object, key, into] : {std::tuple{&options, "wraploop", &out.wrapLoop},
                                             std::tuple{&options, "startpaused", &out.startPaused},
@@ -235,6 +238,9 @@ Read<std::variant<Animation, OutOfRange>> readAnimation(const Json& animation)
     if (const Json& label = member(options, "name"); !label.is_null()) {
         if (!label.is_string()) return fail("has an animation whose name is not text");
         out.name = label.get<std::string>();
+    }
+    if (const Json& parent = member(options, "parent"); parent.is_object() && member(parent, "key").is_string()) {
+        out.parent = member(parent, "key").get<std::string>();
     }
     if (outside) return std::move(*outside);
     return out;
@@ -635,6 +641,7 @@ Read<ImageObject> imageFields(const Json& object)
         Instance out;
         if (auto why = readMember(instance, "combos", out.combos, readCombos)) return fail("instance " + *why);
         if (auto why = readMember(instance, "textures", out.textures, readTextures)) return fail("instance " + *why);
+        if (auto why = readMember(instance, "usertextures", out.userTextures, readUserTextures)) return fail("instance " + *why);
         image.instance = std::move(out);
     }
     image.animationLayers = animationLayers(member(object, "animationlayers"));
@@ -812,7 +819,9 @@ public:
             if (!read) return std::unexpected(std::move(read.error()));
             scene.objects.push_back(std::move(*read));
         }
-        if (auto why = parentsProblem(scene.objects)) return refuse(*why);
+        // Into scene.objects, which takes no more.
+        std::unordered_map<std::int64_t, const SceneObject*> byId;
+        if (auto why = parentsProblem(scene.objects, byId)) return refuse(*why);
         // After every file a layer needs, so the budget an effect spends is never one a layer needed.
         for (const SceneObject& object : scene.objects) {
             const ImageObject* look = lookOf(object);
@@ -824,21 +833,42 @@ public:
         } else if (!plainlyOff(scene.bloom)) {
             scene.glowPasses = glowPasses();
         }
+        // Last, so a mesh is read with what the files drawn from leave of the budget.
+        const auto figure = looseFigure(scene, byId);
+        if (!figure) return std::unexpected(figure.error());
+        if (*figure != nullptr) {
+            return refuse(std::format("object {} is a figure in pieces, which only puppet animation puts together, and puppet animation "
+                                      "is not drawn yet", (*figure)->id));
+        }
         return scene;
     }
 
 private:
-    // `file` parsed; `fromPackage` refuses one found only in the assets.
-    FileRead<Json> parse(const std::string& file, std::size_t limit, bool fromPackage = false)
+    // `file`, out of what is left of kMaxSceneReadBytes.
+    FileRead<SceneFiles::File> counted(const std::string& file, std::size_t limit)
     {
         auto read = m_files.read(file, limit);
         if (!read) return std::unexpected(Sentence{std::move(read.error().reason)});
-        if (fromPackage && read->origin != SceneFiles::Origin::Package) return sentence(file, "it is not in the package");
+        if (auto why = count(file, read->bytes.size())) return std::unexpected(std::move(*why));
+        return std::move(*read);
+    }
+
+    std::optional<Sentence> count(const std::string& file, std::size_t bytes)
+    {
         // A file refused costs nothing, so a smaller one after it may still fit.
-        if (read->bytes.size() > kMaxSceneReadBytes - m_read) {
-            return sentence(file, std::format("with it the scene's files come to more than {} MiB", kMaxSceneReadBytes >> 20));
+        if (bytes > kMaxSceneReadBytes - m_read) {
+            return sentence(file, std::format("with it the scene's files come to more than {} MiB", kMaxSceneReadBytes >> 20)).error();
         }
-        m_read += read->bytes.size();
+        m_read += bytes;
+        return std::nullopt;
+    }
+
+    // `file` parsed; `fromPackage` refuses one found only in the assets.
+    FileRead<Json> parse(const std::string& file, std::size_t limit, bool fromPackage = false)
+    {
+        auto read = counted(file, limit);
+        if (!read) return std::unexpected(std::move(read.error()));
+        if (fromPackage && read->origin != SceneFiles::Origin::Package) return sentence(file, "it is not in the package");
         // Wallpaper Engine's own files carry comments; packages were never seen to.
         const JsonComments comments =
             read->origin == SceneFiles::Origin::Assets ? JsonComments::Allowed : JsonComments::Refused;
@@ -1018,10 +1048,10 @@ private:
         return out;
     }
 
-    // Every parent is another object of the scene, and following parents never comes back round.
-    static std::optional<std::string> parentsProblem(const std::vector<SceneObject>& objects)
+    // Every parent is another object of the scene, and following parents never comes back round. Fills `byId`.
+    static std::optional<std::string> parentsProblem(const std::vector<SceneObject>& objects,
+                                                     std::unordered_map<std::int64_t, const SceneObject*>& byId)
     {
-        std::unordered_map<std::int64_t, const SceneObject*> byId;
         for (const SceneObject& object : objects) {
             if (!byId.emplace(object.id, &object).second) return std::format("two objects have id {}", object.id);
         }
@@ -1036,6 +1066,41 @@ private:
             }
         }
         return std::nullopt;
+    }
+
+    // A layer that shows, as the scene is written, the loose pieces of a figure (figureInPieces()) covering much of it, which is
+    // then nothing to look at; null for none. One it hides is marked to be left out, as a setting or a script may show it. A
+    // small one, as the eyes of a face are, leaves the rest worth showing. `byId` as parentsProblem() left it, with no problem.
+    FileRead<const SceneObject*> looseFigure(Scene& scene, const std::unordered_map<std::int64_t, const SceneObject*>& byId)
+    {
+        constexpr double kMuch = 0.1;
+        if (!scene.canvas) return nullptr;
+        std::map<std::string, std::optional<Vec2>> figures;
+        for (SceneObject& object : scene.objects) {
+            auto* image = std::get_if<ImageObject>(&object.content);
+            if (image == nullptr) continue;
+            const std::string& puppet = scene.models.at(image->model).puppet;
+            if (puppet.empty()) continue;
+            const auto [figure, fresh] = figures.try_emplace(puppet);
+            if (fresh) {
+                // One that cannot be read is taken for whole.
+                if (const auto mesh = m_files.read(puppet, kMaxPuppetBytes)) {
+                    if (auto why = count(puppet, mesh->bytes.size())) return std::unexpected(std::move(*why));
+                    figure->second = figureInPieces(mesh->bytes);
+                }
+            }
+            if (!figure->second) continue;
+            double area = (*figure->second)[0] * (*figure->second)[1];
+            bool shown = true;
+            for (const SceneObject* at = &object; at != nullptr; at = at->parent ? byId.at(*at->parent) : nullptr) {
+                area *= std::abs(at->scale.value[0] * at->scale.value[1]);
+                shown = shown && at->visible.value;
+            }
+            if (area < kMuch * double(scene.canvas->width) * double(scene.canvas->height)) continue;
+            if (shown) return &object;
+            image->inPieces = true;
+        }
+        return nullptr;
     }
 
     const SceneFiles& m_files;
@@ -1147,13 +1212,22 @@ constexpr std::string_view kAudioHook = "registerAudioBuffers";
 // The shader switch a layer turns its reaction to sound on with.
 constexpr std::string_view kAudioCombo = "AUDIOPROCESSING";
 constexpr std::string_view kMediaTexturePrefix = "$media";
+constexpr std::string_view kAlbumPictures[] = {"$mediaThumbnail", "$mediaPreviousThumbnail"};
+
+} // namespace
 
 bool callsMedia(std::string_view script)
 {
     return std::ranges::any_of(kMediaHooks, [script](std::string_view hook) { return script.contains(hook); });
 }
 
-} // namespace
+std::optional<std::size_t> albumPictureOf(const UserTexture& texture)
+{
+    const auto* system = std::get_if<SystemTexture>(&texture);
+    if (system == nullptr) return std::nullopt;
+    const auto found = std::ranges::find(kAlbumPictures, std::string_view(system->name));
+    return found == std::end(kAlbumPictures) ? std::nullopt : std::optional(std::size_t(found - std::begin(kAlbumPictures)));
+}
 
 bool TextObject::writtenFromMedia() const { return anyScript(words, callsMedia); }
 
@@ -1280,9 +1354,8 @@ std::string partlySupported(const std::vector<NotDrawn>& items)
 std::vector<NotDrawn> notDrawn(const Scene& scene)
 {
     std::vector<NotDrawn> out;
-    // What a field's script shows of the music and its sound.
+    // What a field's script shows of the sound.
     const auto listens = [&out](const auto& field, std::optional<std::int64_t> object, const std::string& what) {
-        if (anyScript(field, callsMedia)) out.push_back({NotDrawn::Kind::Media, object, what});
         if (anyScript(field, [](std::string_view script) { return script.contains(kAudioHook); })) {
             out.push_back({NotDrawn::Kind::SoundReactive, object, what});
         }
@@ -1303,6 +1376,7 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
     // The same of a field SceneScripts does not know, so whose script is not run; `listed`: its animation is already.
     const auto unrun = [&](const auto& field, std::optional<std::int64_t> object, std::string what, bool listed = false) {
         if (anyScript(field, nonEmpty)) out.push_back({NotDrawn::Kind::Script, object, what});
+        if (anyScript(field, callsMedia)) out.push_back({NotDrawn::Kind::Media, object, what});
         listens(field, object, what);
         if (!listed) leftOut(field, object, std::move(what));
     };
@@ -1349,7 +1423,7 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
             const auto mediaOf = [&media](const std::vector<UserTexture>& textures) {
                 for (const UserTexture& texture : textures) {
                     const auto* system = std::get_if<SystemTexture>(&texture);
-                    if (!media && system && system->name.starts_with(kMediaTexturePrefix)) media = &system->name;
+                    if (!media && system && system->name.starts_with(kMediaTexturePrefix) && !albumPictureOf(texture)) media = &system->name;
                 }
             };
             // The switches as the renderer asks the shader for them: `own` over `written`.
@@ -1366,6 +1440,7 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
                 const Model& model = scene.models.at(look->model);
                 if (!model.puppet.empty()) out.push_back({NotDrawn::Kind::Puppet, id, model.puppet});
                 const Material& material = scene.materials.at(model.material);
+                if (look->instance) mediaOf(look->instance->userTextures);
                 const bool listed = !seen.insert(&material).second;
                 for (const MaterialPass& pass : material.passes) {
                     for (const auto& [name, constant] : pass.constants) unrun(constant, id, "constant " + name, listed);

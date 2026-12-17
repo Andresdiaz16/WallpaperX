@@ -78,11 +78,12 @@ struct PersistedConfig {
     std::string displayAsleepJson;
     std::string onBatteryJson;
 
-    // The root `post_processing`, `texture_resolution` and `picture_compression` fields as JSON text, empty when absent
+    // The root `post_processing`, `texture_resolution`, `picture_compression` and `media_integration` fields as JSON text, empty when absent
     // (scene_quality_setting.h).
     std::string postProcessingJson;
     std::string textureResolutionJson;
     std::string pictureCompressionJson;
+    std::string mediaIntegrationJson;
 };
 
 // Not a fit -- real names run under a dozen bytes -- but a finite bound on a string a

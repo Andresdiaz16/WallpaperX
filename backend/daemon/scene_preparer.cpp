@@ -182,12 +182,20 @@ bool ScenePreparer::cleanDueLocked() const { return m_cleanOwed && nextLocked().
 void ScenePreparer::run(std::stop_token stop) {
     runWhenIdle();
     recoverFromDeath();
+    // Since the last call of runDone below.
+    bool loaded = false;
     for (;;) {
         std::string folder;
         bool cleanNow = false;
         std::vector<std::string> folders;
         {
             std::unique_lock lock(m_mutex);
+            if (loaded && (m_held || nextLocked().empty())) {
+                lock.unlock();
+                if (m_config.runDone) m_config.runDone();
+                loaded = false;
+                lock.lock();
+            }
             m_changed.wait(lock, stop, [&] {
                 if (m_held) return false;
                 folder = nextLocked();
@@ -213,7 +221,7 @@ void ScenePreparer::run(std::stop_token stop) {
             continue;
         }
         try {
-            prepare(folder, stop);
+            loaded = prepare(folder, stop) || loaded;
         } catch (const Stopped&) {
             break;
         }
@@ -241,10 +249,11 @@ void ScenePreparer::recoverFromDeath() {
     std::filesystem::remove(working, ec);
 }
 
-void ScenePreparer::prepare(const std::string& folder, const std::stop_token& stop) {
+bool ScenePreparer::prepare(const std::string& folder, const std::stop_token& stop) {
     const auto started = std::chrono::steady_clock::now();
     // Gone over to the end, or given up for a reason of its own: done until listed again.
     bool finished = true;
+    bool loaded = false;
     std::string name;
     std::string did;
     const std::filesystem::path working = m_config.pictures / kWorking;
@@ -273,6 +282,7 @@ void ScenePreparer::prepare(const std::string& folder, const std::stop_token& st
                 shadersFailed = e.what();
             }
             if (shaders || pictures) {
+                loaded = true;
                 if (const std::string failed = replaceRecordFile(working, name); !failed.empty()) {
                     throw std::runtime_error("its progress cannot be recorded: " + failed);
                 }
@@ -304,18 +314,20 @@ void ScenePreparer::prepare(const std::string& folder, const std::stop_token& st
     if (!finished) {
         std::lock_guard lock(m_mutex);
         m_done.erase(folder);
-        return;
+        return loaded;
     }
-    if (did.empty()) return;
+    if (did.empty()) return loaded;
     std::printf("wallpaperx-daemon: scene got ready in %.1f s, %s: %s\n",
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count(),
                 sanitizeForLog(did, 1024, LogFraming::Bare).c_str(), sanitizeForLog(folder).c_str());
     std::fflush(stdout);
+    return loaded;
 }
 
 void ScenePreparer::waitWhileHeld(const std::stop_token& stop) {
     if (stop.stop_requested()) throw Stopped{};
     if (!m_held.load()) return;
+    if (m_config.runDone) m_config.runDone();
     std::unique_lock lock(m_mutex);
     m_changed.wait(lock, stop, [&] { return !m_held; });
     if (stop.stop_requested()) throw Stopped{};

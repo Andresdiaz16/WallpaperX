@@ -50,8 +50,11 @@ constexpr const char* kDaemonExecutable = "bin/wallpaperx-daemon";
 constexpr const char* kShaderCompilerExecutable = "bin/wallpaperx-shader-compiler";
 // Started likewise for a scene with scripts, which stand still without it.
 constexpr const char* kSceneScriptsExecutable = "bin/wallpaperx-scene-scripts";
+// Started likewise for an album picture, which scenes show none of without it.
+constexpr const char* kAlbumPictureExecutable = "bin/wallpaperx-album-picture";
 // All a bundle and a copy of it must hold. A build older than one of them never had it: isCompleteCopy().
-constexpr const char* kExecutables[] = {kDaemonExecutable, kShaderCompilerExecutable, kSceneScriptsExecutable};
+constexpr const char* kExecutables[] = {kDaemonExecutable, kShaderCompilerExecutable, kSceneScriptsExecutable,
+                                        kAlbumPictureExecutable};
 constexpr const char* kUnitTemplate = ":/wallpaperx/setup/wallpaperx-daemon.service.in";
 // The daemon takes its bus name once its GPU and settings are up, a few seconds on a slow first start.
 constexpr int kDaemonStartMs = 30000;

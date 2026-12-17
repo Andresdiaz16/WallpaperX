@@ -5,9 +5,11 @@
 // The values a scene's fields take at a moment of its run: what a script last gave one, else every setting at the
 // value last given and its keyframe animations that far along. No script is run here (we_scripts/scene_scripts.h).
 
+#include "playback.h"
 #include "scene.h"
 #include "we_project.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -41,6 +43,14 @@ struct ScriptGiven {
     // Nothing: the field is the settings' and its own animation's.
     std::optional<ScriptValue> value;
     // Moves whenever what the field shows may have changed by the scripts; never twice to one number, for any field.
+    std::uint64_t moved = 0;
+};
+
+// Where a script's word on how something plays is held: a keyframe animation, for every field it is the one of, or a layer's
+// sprite sheet.
+struct ScriptRun {
+    Playback playback;
+    // As ScriptGiven's, and of the same numbers.
     std::uint64_t moved = 0;
 };
 
@@ -82,14 +92,6 @@ private:
     std::vector<Held> m_held;
 };
 
-// How a keyframe animation's playhead moves with the time. Stepped: by whole frames, the value
-// holding between them, so a value changes only on its animation's own fps. Continuous: with the time
-// itself, so a playing animation's value differs at every moment and is redrawn as often as the
-// caller draws.
-enum class KeyframeTiming { Stepped, Continuous };
-// The one switch between them: what a Moment takes unless told otherwise, which the renderer never is.
-inline constexpr KeyframeTiming kKeyframeTiming = KeyframeTiming::Stepped;
-
 struct Moment {
     const SettingValues& settings;
     // Since the scene started; a negative one reads as 0.
@@ -103,12 +105,13 @@ std::vector<std::size_t> settingIndices(const Source& source, const std::vector<
 
 // A field with the settings it is bound to found once. Read it only with the SettingValues it was
 // made with, or a copy of them. `given` is where a script's value for it is held, of the field's own kind and with
-// as many numbers as it is written with; it must outlive the field. Null: no script can give it one.
+// as many numbers as it is written with; `run` where its word on the field's animation is. Both must outlive the field.
+// Null: no script can give it one.
 template <class T> class Resolved {
 public:
     Resolved() = default;
-    Resolved(Field<T> field, SettingValues& values, const ScriptGiven* given = nullptr)
-        : m_field(std::move(field)), m_settings(settingIndices(m_field.source, m_field.within, values)), m_given(given)
+    Resolved(Field<T> field, SettingValues& values, const ScriptGiven* given = nullptr, const ScriptRun* run = nullptr)
+        : m_field(std::move(field)), m_settings(settingIndices(m_field.source, m_field.within, values)), m_given(given), m_run(run)
     {
     }
 
@@ -116,12 +119,15 @@ public:
     std::span<const std::size_t> settings() const { return m_settings; }
     // What a script gave it; null for nothing.
     const ScriptValue* given() const { return m_given != nullptr && m_given->value ? &*m_given->value : nullptr; }
-    std::uint64_t moved() const { return m_given != nullptr ? m_given->moved : 0; }
+    // How its animation plays; null for as the scene has it.
+    const Playback* playback() const { return m_run != nullptr ? &m_run->playback : nullptr; }
+    std::uint64_t moved() const { return std::max(m_given != nullptr ? m_given->moved : 0, m_run != nullptr ? m_run->moved : 0); }
 
 private:
     Field<T> m_field;
     std::vector<std::size_t> m_settings;
     const ScriptGiven* m_given = nullptr;
+    const ScriptRun* m_run = nullptr;
 };
 
 // What a script gave stands before everything. Otherwise, outermost first: a binding to a setting there is, whose value suits the field, gives that value; one
@@ -136,7 +142,9 @@ private:
 // or `seconds` times its fps (Continuous): left at 0 when it starts paused (only a script starts one);
 // when the mode is single, held at its length from `length / fps` seconds on, which it reaches
 // exactly; when it loops, taken modulo its length after stepping, so a loop starts over on a frame,
-// and a Stepped loop whose length one frame is a whole multiple of (1, 0.5, 0.25) never leaves frame 0.
+// and a Stepped loop whose length one frame is a whole multiple of (1, 0.5, 0.25) never leaves frame 0;
+// when the mode is mirror, going to its length and back to 0 (INFERRED: from the name alone). All of it
+// counts from where, when and how fast a script last had it play (playhead()).
 //
 // Between two keyframes the value follows the cubic Bezier curve from the first, through the first's
 // front handle and the second's back handle (each an offset from its keyframe, x in frames and y in
@@ -179,6 +187,23 @@ std::optional<Change> nextChange(const Resolved<Vec3>& field, const Moment& at);
 std::optional<Change> nextChange(const Resolved<Constant>& field, const Moment& at);
 // Words have no animation.
 inline std::optional<Change> nextChange(const Resolved<std::string>&, const Moment&) { return std::nullopt; }
+
+inline Track trackOf(const Animation& animation) { return {animation.length, animation.fps, animation.mode}; }
+// As the scene has it, until a script says otherwise.
+inline Playback playbackOf(const Animation& animation) { return {.playing = !animation.startPaused}; }
+
+inline const Animation* animationOf(const Source& source)
+{
+    if (const auto* bound = std::get_if<BoundAndAnimated>(&source)) return &bound->animation;
+    return std::get_if<Animation>(&source);
+}
+// The one animation that can rule the field: the outermost. Null for none.
+template <class T> const Animation* animationOf(const Field<T>& field)
+{
+    const Animation* found = animationOf(field.source);
+    for (std::size_t i = 0; found == nullptr && i < field.within.size(); ++i) found = animationOf(field.within[i].source);
+    return found;
+}
 
 // Whether no setting and no passing of time changes the field: it is written plainly.
 template <class T> bool fixed(const Field<T>& field)

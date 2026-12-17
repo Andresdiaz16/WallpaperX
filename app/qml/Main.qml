@@ -94,7 +94,8 @@ ApplicationWindow {
             text: [window.applier.soundMessage, window.applier.frameRateMessage, window.applier.otherAppFullscreenMessage,
                    window.applier.otherAppAudioMessage, window.applier.displayAsleepMessage, window.applier.onBatteryMessage, window.applier.presetMessage,
                    window.applier.postProcessingMessage,
-                   window.applier.textureResolutionMessage, window.applier.pictureCompressionMessage].filter(message => message !== "").join("\n")
+                   window.applier.textureResolutionMessage, window.applier.pictureCompressionMessage,
+                   window.applier.mediaIntegrationMessage].filter(message => message !== "").join("\n")
         }
         MonitorPicker {
             id: picker

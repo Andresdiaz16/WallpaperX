@@ -411,11 +411,14 @@ bool makeBundle(const QString& bundle, const QString& daemonFrom = {}) {
     }
     const QString compiler = bundle + QStringLiteral("/daemon/bin/wallpaperx-shader-compiler");
     const QString scripts = bundle + QStringLiteral("/daemon/bin/wallpaperx-scene-scripts");
+    const QString albums = bundle + QStringLiteral("/daemon/bin/wallpaperx-album-picture");
     ok = ok && QFile::setPermissions(exe, QFile::permissions(exe) | QFile::ExeOwner) &&
          writeFile(compiler, "#!/bin/sh\nexit 0\n") &&
          QFile::setPermissions(compiler, QFile::permissions(compiler) | QFile::ExeOwner) &&
          writeFile(scripts, "#!/bin/sh\nexit 0\n") &&
          QFile::setPermissions(scripts, QFile::permissions(scripts) | QFile::ExeOwner) &&
+         writeFile(albums, "#!/bin/sh\nexit 0\n") &&
+         QFile::setPermissions(albums, QFile::permissions(albums) | QFile::ExeOwner) &&
          writeFile(bundle + QStringLiteral("/daemon/lib/libstandin.so.1.2"), "lib") &&
          writeFile(bundle + QStringLiteral("/daemon/share/wallpaperx/shaders/a.spv"), "spv") &&
          writeFile(bundle + QStringLiteral("/daemon/build-id"), "0011223344556677\n") &&
@@ -876,7 +879,7 @@ void version() {
     expect(systemd.calls.isEmpty(), QStringLiteral("a run with no version asked systemd nothing: %1").arg(systemd.calls.join(u';')));
 }
 
-// S16.7, S16.17: a bundle with one of its six required pieces missing.
+// S16.7, S16.17: a bundle with one of its seven required pieces missing.
 void halfBundle() {
     // GOAL: S16.17, P4.241 -- a bundle missing the daemon executable, the shader compiler, the scenes' script
     //   program, the daemon's build id, the package's metadata.json or the package's build id fails the run naming that file,
@@ -889,7 +892,7 @@ void halfBundle() {
     //   tests dropped in turn: red, "FAIL: a bundle without <that piece> fails the run naming ...: state 2".
     //   2026-12-09, --phase '^half_bundle$', checkBundle() asking only for the daemon executable: red, "FAIL: a
     //   bundle without the shader compiler fails the run naming .../wallpaperx-shader-compiler: state 2 ...".
-    //   2026-12-16 (T55a), it not asking for the script program: red, "FAIL: a bundle without the scenes' script program
+    //   2026-12-16 (T55a), it not asking for the script program, or (T60a) the album picture program: red, "FAIL: a bundle without the scenes' script program
     //   fails the run naming .../wallpaperx-scene-scripts ...".
     // COVERAGE-ASSERT: the number of pieces tried is asserted.
     const struct {
@@ -898,6 +901,7 @@ void halfBundle() {
     } pieces[] = {{"the daemon executable", "daemon/bin/wallpaperx-daemon"},
                   {"the shader compiler", "daemon/bin/wallpaperx-shader-compiler"},
                   {"the scenes' script program", "daemon/bin/wallpaperx-scene-scripts"},
+                  {"the album picture program", "daemon/bin/wallpaperx-album-picture"},
                   {"the daemon's build id", "daemon/build-id"},
                   {"the package's metadata.json", "plasma/wallpapers/com.wallpaperx.wallpaper/metadata.json"},
                   {"the package's build id", "plasma/wallpapers/com.wallpaperx.wallpaper/build-id"}};
@@ -932,7 +936,7 @@ void halfBundle() {
         expect(systemd.calls.isEmpty(), QStringLiteral("a bundle without %1 asked systemd nothing: %2").arg(what, systemd.calls.join(u';')));
         ++tried;
     }
-    expect(tried == 6, QStringLiteral("six missing pieces were tried, not %1").arg(tried));
+    expect(tried == 7, QStringLiteral("seven missing pieces were tried, not %1").arg(tried));
 }
 
 // S16.4, S16.8: the daemon already runs this version's copy; only the package changed.
@@ -1243,7 +1247,7 @@ void damagedCopy() {
     //   "FAIL: with the copy's build-id edited, with an extra file the copy was rebuilt whole, ...".
     //   2026-12-09, --phase '^damaged_copy$', isIntactCopy() without its compiler test: red, "FAIL: need() is
     //   Update with the copy's shader compiler removed: 0". 2026-12-16 (T55a), the same of the script program: red,
-    //   "FAIL: need() is Update with the copy's script program removed: 0".
+    //   "FAIL: need() is Update with the copy's script program removed: 0"; and (T60a) of the album picture program, likewise.
     // COVERAGE-ASSERT: the number of damaged cases run is asserted.
     const struct {
         const char* what;
@@ -1253,7 +1257,8 @@ void damagedCopy() {
                  {"the copy's build-id removed", "build-id", nullptr},
                  {"the copy's executable removed", "bin/wallpaperx-daemon", nullptr},
                  {"the copy's shader compiler removed", "bin/wallpaperx-shader-compiler", nullptr},
-                 {"the copy's script program removed", "bin/wallpaperx-scene-scripts", nullptr}};
+                 {"the copy's script program removed", "bin/wallpaperx-scene-scripts", nullptr},
+                 {"the copy's album picture program removed", "bin/wallpaperx-album-picture", nullptr}};
     int ran = 0;
     for (const auto& c : cases) {
         const auto install = freshInstall(QStringLiteral("damaged-%1").arg(ran));
@@ -1281,7 +1286,7 @@ void damagedCopy() {
         expect(setup.need() == FirstRunSetup::Need::UpToDate, QStringLiteral("after rebuilding %1 need() is UpToDate").arg(what));
         ++ran;
     }
-    expect(ran == 5, QStringLiteral("five damaged copies were tried, not %1").arg(ran));
+    expect(ran == 6, QStringLiteral("six damaged copies were tried, not %1").arg(ran));
 
     if (dbusTestTool().isEmpty()) {
         notVerified(kGoals, "dbus-test-tool is not installed, so no daemon can run from a damaged copy");

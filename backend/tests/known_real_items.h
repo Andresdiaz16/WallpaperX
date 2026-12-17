@@ -30,8 +30,8 @@ struct KnownRealItem {
 constexpr std::string_view kVideoTexture = "bytes, where its format needs"; // an MP4 in a .tex
 
 constexpr auto kKnownRealItems = std::to_array<KnownRealItem>({
-    // AbyssGaming [岚玉]: keyframes of mode "mirror"
-    {"3653641024", Refused::Scene, "", "origin has an animation whose mode is neither loop nor single"},
+    // AbyssGaming [岚玉]: its figure is a puppet, whose picture holds its parts side by side
+    {"3653641024", Refused::Scene, "", "is a figure in pieces, which only puppet animation puts together"},
     // 实时太阳系 Live Solar System - SYKM
     {"3662790108", Refused::Scene, "", "it has no orthographic canvas, and perspective scenes are not read"},
     // 塔露拉——雪地

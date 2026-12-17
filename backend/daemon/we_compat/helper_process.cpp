@@ -26,7 +26,7 @@ bool socketPair(int type, UniqueFd& ours, UniqueFd& theirs)
     return true;
 }
 
-std::expected<pid_t, HelperFailure> startHelper(const std::filesystem::path& program, std::string name, UniqueFd input, UniqueFd output,
+std::expected<pid_t, HelperFailure> startHelper(const std::filesystem::path& program, UniqueFd input, UniqueFd output,
                                                 std::span<std::string> environment)
 {
     const auto broken = [](std::string_view what, int error) { return std::unexpected(HelperFailure{what, error}); };
@@ -62,6 +62,7 @@ std::expected<pid_t, HelperFailure> startHelper(const std::filesystem::path& pro
     setup = setup ? setup : posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
     pid_t pid = -1;
     if (setup == 0) {
+        std::string name = program.filename().string();
         char* argv[] = {name.data(), nullptr};
         std::vector<char*> envp;
         for (std::string& variable : environment) envp.push_back(variable.data());

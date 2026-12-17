@@ -2406,9 +2406,9 @@ void keyframes()
         // GOAL: between two frames of its animation a drawn value holds (P4.141, drawn).
         // WHY-THIS-SHAPE: 0.27 s is frame 5.4; a renderer following the time itself draws alpha 0.46,
         //       9 levels darker than the 0.5 held since frame 5, outside checkPixel's 3.
-        // CONTROL (control_run.sh, we_render_lavapipe --phase keyframes):
-        //       backend/daemon/we_compat/scene_values.cpp playhead() taking `seconds * fps` whatever the
-        //       timing -> "FAIL: between two frames of its animation the picture holds".
+        // CONTROL: control_batch.sh 2026-12-16 (T60a), NVIDIA, green in the run after, --phase keyframes,
+        //       backend/daemon/we_compat/playback.h playhead(): `passed` taking its Continuous branch whatever the timing
+        //       (k_holds) -> "FAIL: between two frames of its animation the picture holds".
         checkPixel(scene->at(0.27), 100, 50, kHalfWhite, "between two frames of its animation the picture holds");
         checkPixel(scene->at(0.5), 100, 50, kClear, "at its last keyframe the alpha is that keyframe's");
         checkPixel(scene->at(0.75), 100, 50, kHalfWhite, "past its last keyframe a wrapping loop heads back to its first");
@@ -2421,8 +2421,9 @@ void keyframes()
     // WHY-THIS-SHAPE: asked of the renderer, since the value rule has its own check (P4.148) and what
     //       is added is that the renderer's count and its due time follow it; the keyframes differ, so
     //       a count taken from "has keyframes that differ" would be 1.
-    // CONTROL (we_render --phase keyframes): backend/daemon/we_compat/scene_values.cpp, playhead():
-    //       `held` made false -> both lines below.
+    // CONTROL: control_batch.sh 2026-12-16 (T60a), NVIDIA, green in the run after, --phase keyframes,
+    //       backend/daemon/we_compat/playback.h playhead(): the Stepped branch of `out.moving` made true (k_moves) -> both
+    //       lines below.
     const std::string heldLoop = std::format(R"(
         {{"id": 1, "image": "models/white.json", "origin": "50 25 0", "size": "20 20",
           "alpha": {{"animation": {{"c0": [{}], "options": {{"fps": 20, "length": 1, "mode": "loop"}}}}, "value": 1}}}})",
@@ -2958,7 +2959,10 @@ void scrollShader()
 //       reads the curve there; under Stepped (`at`, the default) the same time reads the frame
 //       before, which is graded apart, so neither model can pass for the other.
 // CONTROL (control_run.sh, we_render_cpu --phase keyframeValues,
-//       backend/daemon/we_compat/scene_values.cpp, unless another file is named): see each block.
+//       backend/daemon/we_compat/scene_values.cpp, unless another file is named): see each block. playhead(), framesPassed()
+//       and kKeyframeTiming are in backend/daemon/we_compat/playback.h, and playbackOf() in scene_values.h: what a block says of
+//       those was seen red there by control_batch.sh 2026-12-16, each alone: the three breaks marked T60a, green in the run after,
+//       and the other twelve (T60b), restored green.
 void keyframeValues()
 {
     using enum KeyframeTiming;
@@ -2976,7 +2980,7 @@ void keyframeValues()
     line.mode = Animation::Mode::Single;
 
     // GOAL (P4.141): unless told otherwise a moment steps: the value holds between whole frames.
-    // CONTROL: backend/daemon/we_compat/scene_values.h kKeyframeTiming made Continuous -> "FAIL: a
+    // CONTROL: kKeyframeTiming made Continuous -> "FAIL: a
     //       moment not told otherwise reads keyframes by whole frames".
     check(Moment{none, 0}.timing == Stepped && valueAt(Field<double>{100, line}, {none, 0.25}) == 2 && at(line, 0.29) == 2 &&
               at(line, 0.3) == 3,
@@ -3114,7 +3118,7 @@ void keyframeValues()
           "a wrapping loop meets a keyframe before frame 0 one length later, without a jump where it starts over");
 
     // CONTROL: animated()'s relative sum dropped -> "FAIL: a relative animation adds to the written
-    //       value"; playhead()'s startPaused test removed -> "FAIL: an animation that starts paused
+    //       value"; playbackOf() always playing (T60a) -> "FAIL: an animation that starts paused
     //       stays on its first frame".
     Animation relative = line;
     relative.relative = true;
@@ -3141,9 +3145,9 @@ void keyframeValues()
     // WHY-THIS-SHAPE: each next moment is the one nextChange() gives, not n / fps worked out here: the
     //       contract is that the two agree, and 1/49 * 49 is under 1 in doubles. A ramp of slope 1, so
     //       frame n reads exactly n.
-    // CONTROL: framesPassed()'s `(n + 1) / fps <= seconds` line removed -> "FAIL: at the moment
+    // CONTROL: framesPassed()'s `at + (n + 1) / fps <= seconds` case removed -> "FAIL: at the moment
     //       nextChange() names, a stepped value is the next frame's (fps 24, 30, 49)"; playhead()
-    //       following the time whatever the timing -> "FAIL: between two frames of its animation a
+    //       following the time whatever the timing (T60a) -> "FAIL: between two frames of its animation a
     //       stepped value holds (fps 24, 30, 49)".
     // COVERAGE-ASSERT: the frames compared are counted, 60 at each fps; a walk that stops early fails.
     Animation ramp = line;
@@ -3174,9 +3178,9 @@ void keyframeValues()
 
     // GOAL (P4.142): an animation that plays once ends exactly at length / fps, on its last frame's
     //       value, and is due nothing from then on -- also when that moment is not a whole frame.
-    // CONTROL: playhead()'s `seconds >= lastSecond` made `>` -> "FAIL: an animation that plays once
-    //       ends exactly at length / fps, on its last frame (fps 49, length 1)"; change() not capping
-    //       the next moment at the end -> "FAIL: an animation whose length is not a whole frame ends at
+    // CONTROL: playhead()'s `seconds >= last` made `>` -> "FAIL: an animation that plays once
+    //       ends exactly at length / fps, on its last frame (fps 49, length 1)"; playhead() not capping
+    //       its next moment at the end -> "FAIL: an animation whose length is not a whole frame ends at
     //       length / fps".
     Animation brief = line;
     brief.fps = 49;
@@ -3196,9 +3200,9 @@ void keyframeValues()
     // GOAL (P4.148): a stepped loop whose length one frame is a whole multiple of (1, 0.5, 0.25) never
     //       leaves its first frame and is due nothing; other lengths, and every length under
     //       Continuous, still move.
-    // CONTROL: playhead()'s `held` made false -> "FAIL: a stepped loop whose length divides one frame
-    //       (1, 0.5, 0.25) stays on its first frame and is due nothing"; made true for every stepped
-    //       loop -> "FAIL: a stepped loop of length 2 or 0.3 still moves"; its Stepped test removed ->
+    // CONTROL: playhead()'s stepped `moving` made true (T60a) -> "FAIL: a stepped loop whose length divides one frame
+    //       (1, 0.5, 0.25) stays on its first frame and is due nothing"; made false for every
+    //       stepped loop -> "FAIL: a stepped loop of length 2 or 0.3 still moves"; its Stepped test removed ->
     //       "FAIL: under Continuous a loop of any length is due at once".
     bool heldStill = true;
     bool othersMove = true;
@@ -3233,9 +3237,9 @@ void keyframeValues()
     const Field<double> both{1.0, BoundAndAnimated{Binding{"strength", {}}, line}};
     check(about(valueAt(both, {held, 0.5}), 5) && boundAndAnimated(both), "a bound and animated value follows its animation over time");
 
-    // CONTROL: change() naming the frame after the next -> "FAIL: a playing animation's next change
+    // CONTROL: playhead() naming the frame after the next -> "FAIL: a playing animation's next change
     //       is its next frame, on its own fps"; playhead() never stopping a play-once animation ->
-    //       "FAIL: an animation that plays once changes last at its length"; change() not answering
+    //       "FAIL: an animation that plays once changes last at its length"; playhead() not answering
     //       the moment itself under Continuous -> "FAIL: under Continuous a playing animation is due at
     //       once, and nothing once it has played"; varies() always true -> "FAIL: a value whose
     //       keyframes are all alike, whose animation starts paused, or that has none never changes".
@@ -3319,13 +3323,14 @@ std::string listText(const std::vector<NotDrawn>& items, bool animations = true)
     return out;
 }
 
-// GOAL: notDrawn() lists a script that registers audio buffers as sound-reactive and one using a
-//       media hook as media, each with its object and field and not as a script, which is run, and project.json's
+// GOAL: notDrawn() lists a script that registers audio buffers as sound-reactive, with its object and field and not as a
+//       script, which is run, and one using a media hook, which is told of the music, not at all; and project.json's
 //       sound flag (Scene::reactsToSound) as sound-reactive for the whole scene.
 // CONTROL: control_run.sh, we_render_cpu --phase musicAndSound, backend/daemon/we_compat/scene.cpp
-//       notDrawn() (T55a, 2026-12-16, each restored green): listens()'s media push removed -> "FAIL: a sound
-//       script and a media script are listed as what they listen to"; the `scene.reactsToSound` push removed ->
-//       "FAIL: project.json's sound flag is listed for the whole scene".
+//       notDrawn() (T55a, 2026-12-16, restored green): the `scene.reactsToSound` push removed ->
+//       "FAIL: project.json's sound flag is listed for the whole scene"; listens() listing a media hook too (d_script, T60a,
+//       2026-12-16, restored green) -> "FAIL: a sound script is listed as what it listens to, and a media script is not", and in
+//       --phase ignoredAnimations "FAIL: ignored animations leave every other entry of notDrawn() in its place".
 void musicAndSound()
 {
     auto scene = sceneOf(kPlainGeneral, R"(
@@ -3335,18 +3340,19 @@ void musicAndSound()
          "origin": {"script": "export function mediaPropertiesChanged(event) {}", "value": "50 25 0"}})");
     check(scene.has_value(), "a scene with a sound and a media script loads");
     if (!scene) return;
-    const std::string want = "sound-reactive 1 alpha\nmedia 2 origin\n";
-    check(listText(notDrawn(*scene)) == want, "a sound script and a media script are listed as what they listen to");
+    const std::string want = "sound-reactive 1 alpha\n";
+    check(listText(notDrawn(*scene)) == want, "a sound script is listed as what it listens to, and a media script is not");
     if (listText(notDrawn(*scene)) != want) std::fprintf(stderr, "  got:\n%s", listText(notDrawn(*scene)).c_str());
     scene->reactsToSound = true;
     check(listText(notDrawn(*scene)).starts_with("sound-reactive - supportsaudioprocessing\n"),
           "project.json's sound flag is listed for the whole scene");
-    check(partlySupported(notDrawn(*scene)) == "partly supported, not drawn yet: the music player, sound-reactive parts",
-          "the sentence names the music player and the sound-reactive parts");
+    check(partlySupported(notDrawn(*scene)) == "partly supported, not drawn yet: sound-reactive parts",
+          "the sentence names the sound-reactive parts");
 
     // GOAL: a layer's AUDIOPROCESSING switch makes it sound-reactive in whatever letter case it is
     //       written, the layer's own switch overriding its material's (the renderer's rule, addCombos),
-    //       and a $media... system texture on its material lists it as media.
+    //       and a $media... system texture on its material that is no album picture lists it as media, and the album
+    //       pictures list nothing.
     // WHY-THIS-SHAPE: the material is edited in memory after loading, since the reader keeps a switch's
     //       spelling as written and the rule under test is notDrawn()'s, not the reader's. The plain
     //       layer is checked first to list neither, so the later lines are not true of any layer.
@@ -3355,7 +3361,9 @@ void musicAndSound()
     //       pass.combos -> "FAIL: a lower-case audioprocessing switch lists the layer as sound-reactive";
     //       audioOf() not given the layer's instance's switches (re-run T40a) -> "FAIL: the layer's own
     //       switch off overrides its material's"; kMediaTexturePrefix made "$music" -> "FAIL: a \$media system
-    //       texture lists the layer as media" (the last re-run T36a, held).
+    //       texture lists the layer as media" (the last re-run T36a, held);
+    //       mediaOf() not asking for albumPictureOf() (d_album, T60a, 2026-12-16) -> "FAIL: the album pictures, which are drawn,
+    //       list nothing".
     auto plain = sceneOf(kPlainGeneral, R"(
         {"id": 7, "image": "models/white.json", "origin": "50 25 0", "size": "20 20"})");
     check(plain.has_value(), "a scene with one plain layer loads");
@@ -3372,8 +3380,10 @@ void musicAndSound()
     std::get<ImageObject>(plain->objects.at(0).content).instance = Instance{{{"AUDIOPROCESSING", 0}}, {}};
     check(listText(notDrawn(*plain)).empty(), "the layer's own switch off overrides its material's");
     pass.combos.clear();
-    pass.userTextures = {std::monostate{}, SystemTexture{"$mediaThumbnail"}};
-    check(listText(notDrawn(*plain)) == "media 7 $mediaThumbnail\n", "a $media system texture lists the layer as media");
+    pass.userTextures = {std::monostate{}, SystemTexture{"$mediaLyrics"}};
+    check(listText(notDrawn(*plain)) == "media 7 $mediaLyrics\n", "a $media system texture lists the layer as media");
+    pass.userTextures = {SystemTexture{"$mediaPreviousThumbnail"}, SystemTexture{"$mediaThumbnail"}};
+    check(listText(notDrawn(*plain)).empty(), "the album pictures, which are drawn, list nothing");
 
     // GOAL (P4.263): an effect's material is read for what is not drawn as the layer's own is: its
     //       scripted constant, its $media texture and its sound switch list the layer.
@@ -3386,7 +3396,7 @@ void musicAndSound()
     Files effectParts = {{"effects/m/effect.json", R"({"passes": [{"material": "materials/effects/m.json"}]})"},
                          {"materials/effects/m.json",
                           R"({"passes": [{"shader": "plain", "constantshadervalues": {"speed": {"script": "s", "value": 1}},
-                                          "usertextures": [{"name": "$mediaThumbnail"}], "combos": {"AUDIOPROCESSING": 1}}]})"}};
+                                          "usertextures": [{"name": "$mediaLyrics"}], "combos": {"AUDIOPROCESSING": 1}}]})"}};
     std::string why;
     auto withEffect = sceneOf(kPlainGeneral, R"({"id": 3, "image": "models/white.json", "size": "20 20",
                                                  "effects": [{"file": "effects/m/effect.json"}]})", &why, effectParts);
@@ -3395,7 +3405,7 @@ void musicAndSound()
         std::fprintf(stderr, "  %s\n", why.c_str());
         return;
     }
-    const std::string wantEffect = "script 3 effect constant speed\nmedia 3 $mediaThumbnail\nsound-reactive 3 AUDIOPROCESSING\n";
+    const std::string wantEffect = "script 3 effect constant speed\nmedia 3 $mediaLyrics\nsound-reactive 3 AUDIOPROCESSING\n";
     check(listText(notDrawn(*withEffect)) == wantEffect,
           "an effect material's script, media texture and sound switch are listed under its layer");
     if (listText(notDrawn(*withEffect)) != wantEffect) std::fprintf(stderr, "  got:\n%s", listText(notDrawn(*withEffect)).c_str());
@@ -3593,7 +3603,7 @@ void ignoredAnimations()
     check(plain && with, "the same scene with and without ignored animations loads");
     if (plain && with) {
         const std::string base = listText(notDrawn(*plain));
-        check(base == "bloom - bloom\nscript 7 size\nsound-reactive 7 alpha\nmedia 8 visible\n" && listText(notDrawn(*with), false) == base &&
+        check(base == "bloom - bloom\nscript 7 size\nsound-reactive 7 alpha\n" && listText(notDrawn(*with), false) == base &&
                   std::ranges::count(notDrawn(*with), Kind::Animation, &NotDrawn::kind) == 5,
               "ignored animations leave every other entry of notDrawn() in its place");
         if (listText(notDrawn(*with), false) != base) std::fprintf(stderr, "  without:\n%s  with:\n%s", base.c_str(), listText(notDrawn(*with)).c_str());

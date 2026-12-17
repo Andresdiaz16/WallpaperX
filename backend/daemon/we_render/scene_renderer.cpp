@@ -16,6 +16,7 @@
 #include "vulkan/staging_guard.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -346,6 +347,38 @@ VkImageCreateInfo canvasImageInfo()
     return info;
 }
 
+// A picture only ever copied to and sampled.
+VkImageCreateInfo sampledImageInfo(VkFormat format, std::uint32_t width, std::uint32_t height, std::uint32_t levels)
+{
+    VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    info.imageType = VK_IMAGE_TYPE_2D;
+    info.format = format;
+    info.extent = {width, height, 1};
+    info.mipLevels = levels;
+    info.arrayLayers = 1;
+    info.samples = VK_SAMPLE_COUNT_1_BIT;
+    info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    return info;
+}
+
+// Every level of a new image, one of `copies` each, from `staging`; left ready to sample.
+void recordLevelCopies(VkCommandBuffer cmd, VkBuffer staging, VkImage image, const std::vector<VkBufferImageCopy>& copies)
+{
+    const auto levels = std::uint32_t(copies.size());
+    VkImageMemoryBarrier barrier = imageLayoutBarrier(image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+                                                      VK_ACCESS_TRANSFER_WRITE_BIT);
+    barrier.subresourceRange.levelCount = levels;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    vkCmdCopyBufferToImage(cmd, staging, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, levels, copies.data());
+    barrier = imageLayoutBarrier(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kSampled, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+    barrier.subresourceRange.levelCount = levels;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0,
+                         nullptr, 0, nullptr, 1, &barrier);
+}
+
 // View::canvasScale's units: a step is a sixteenth of a doubling (4.4%), rounded up so a canvas is never
 // short of what it covers. Coarse enough that a zoom dragged in Free mode remakes the canvases now and
 // then, not on every move.
@@ -442,11 +475,19 @@ template <class Each> CanvasBytes canvasBytesOf(Each&& each)
     return out;
 }
 
-// Whether `slot` is the user's own picture or album art.
+// Whether a picture of the user's is to fill `slot`: of a setting, or of the system as album pictures are.
 bool userTextureAt(const std::vector<UserTexture>& textures, std::uint32_t slot)
 {
     return slot < textures.size() && !std::holds_alternative<std::monostate>(textures[slot]);
 }
+
+std::optional<std::size_t> albumAt(const std::vector<UserTexture>& textures, std::uint32_t slot)
+{
+    return slot < textures.size() ? albumPictureOf(textures[slot]) : std::nullopt;
+}
+
+// What every solid layer has for a picture. In place of an album picture that is not there it is none of the author's.
+constexpr std::string_view kPlainWhite = "util/white";
 
 // The texture the layer puts in `slot`: its own, else the pass's.
 std::optional<std::string> slotTexture(const ImageObject& image, const MaterialPass& pass, std::uint32_t slot)
@@ -584,6 +625,17 @@ bool holds(const Conditions& conditions, const std::map<std::string, std::int64_
     });
 }
 
+// When each frame of a timed table of several frames ends, from the table's start; empty for any other texture. An untimed
+// table is a particle sheet's, which particles step through themselves; an image layer has nothing to time it by.
+std::vector<double> frameEndsOf(const we::Texture& texture)
+{
+    std::vector<double> out;
+    if (!texture.frames || !texture.frames->timed() || texture.frames->frames.size() < 2) return out;
+    double end = 0;
+    for (const TextureFrame& frame : texture.frames->frames) out.push_back(end += frame.seconds);
+    return out;
+}
+
 } // namespace
 
 struct SceneRenderer::Uploaded {
@@ -597,29 +649,31 @@ struct SceneRenderer::Uploaded {
     std::uint32_t pictureWidth = 1;
     std::uint32_t pictureHeight = 1;
     std::optional<TextureFrames> frames;
-    // When each frame of a timed table of several frames ends, from the table's start; empty for any
-    // other texture, which shows its first frame throughout.
+    // frameEndsOf(): empty for what shows its first frame throughout.
     std::vector<double> frameEnds;
 
-    // The frame shown at `seconds`, and how long it still is.
+    // The frame shown at a time, and how long it still is; nothing for one that stands.
     struct Showing {
         std::size_t frame = 0;
-        double left = 0;
+        std::optional<double> left;
     };
-    // Only with frameEnds.
-    Showing showing(double seconds) const
+    // `run`: a script's word on it, null for none. script_library.js's TextureAnimation finds the frame in the same way.
+    Showing showing(double seconds, const ScriptRun* run) const
     {
-        const double inLoop = std::fmod(seconds, frameEnds.back());
-        const auto next = std::ranges::upper_bound(frameEnds, inLoop);
+        if (frameEnds.empty()) return {};
+        const Playback playback = run != nullptr ? run->playback : Playback{};
+        const Playhead head = playhead(sheetTrack(frameEnds.back()), playback, seconds, kSheetTiming);
+        const auto next = std::ranges::upper_bound(frameEnds, head.place);
         const std::size_t frame = std::min(std::size_t(next - frameEnds.begin()), frameEnds.size() - 1);
-        return {frame, frameEnds[frame] - inLoop};
+        if (!head.moving) return {frame, std::nullopt};
+        const double left = playback.rate > 0 ? frameEnds[frame] - head.place : head.place - (frame > 0 ? frameEnds[frame - 1] : 0);
+        return {frame, left / std::abs(playback.rate)};
     }
-    std::size_t frameAt(double seconds) const { return frameEnds.empty() ? 0 : showing(seconds).frame; }
     // When the frame shown at `seconds` gives way to the next.
-    std::optional<double> nextFrame(double seconds) const
+    std::optional<double> nextFrame(double seconds, const ScriptRun* run) const
     {
-        if (frameEnds.empty()) return std::nullopt;
-        return sceneMoment(seconds + std::max(showing(seconds).left, 1e-6));
+        const std::optional<double> left = showing(seconds, run).left;
+        return left ? sceneMoment(seconds + std::max(*left, 1e-6)) : std::nullopt;
     }
 };
 
@@ -671,6 +725,15 @@ struct SceneRenderer::TextImage {
     AllocatedBuffer staging;
 
     std::uint64_t bytes() const { return std::uint64_t(width) * height; }
+};
+
+// An album picture as held on the GPU; `of` null for none.
+struct SceneRenderer::AlbumImage {
+    std::shared_ptr<const MediaPicture> of;
+    AllocatedImage image;
+    VkImageView view = VK_NULL_HANDLE;
+    // Its levels until a frame sends them to the image; none once one has.
+    AllocatedBuffer staging;
 };
 
 struct SceneRenderer::TextLayer {
@@ -759,8 +822,8 @@ struct SceneRenderer::Draw {
     struct Slot {
         // Texture: m_textures[index[0]], 0 the placeholder. Frame: the frame drawn so far. Canvas:
         // m_canvases[index[p]], p the parity the draw is recorded with. Glow: the view's glow picture
-        // index[0], of kGlowTargets. Text: the picture of m_texts[index[0]].
-        enum class Kind : std::uint8_t { Texture, Frame, Canvas, Glow, Text };
+        // index[0], of kGlowTargets. Text: the picture of m_texts[index[0]]. Album: m_albums' index[0].
+        enum class Kind : std::uint8_t { Texture, Frame, Canvas, Glow, Text, Album };
         Kind kind = Kind::Texture;
         std::array<std::size_t, 2> index{};
         // A kept canvas as the effect's steps this frame have left it, not as before them.
@@ -802,10 +865,16 @@ struct SceneRenderer::Draw {
     // cut to the part inside.
     std::uint32_t firstVertex = 0;
     bool quadPerFrame = false;
+    // A pass that shows album pictures is a draw for each of those being there or not, as what stands in for one is a texture of
+    // another format, a sprite sheet or a canvas; this is the one drawn while of `ofAlbums` just `albums` are, a bit each.
+    std::uint8_t ofAlbums = 0;
+    std::uint8_t albums = 0;
     bool readsFrame = false;
     std::array<Slot, kSlots> slots{};
     // The sprite sheet in slot 0, whose frame the shader is given; nothing for a plain picture.
     const Uploaded* sheet = nullptr;
+    // What a script says of how it plays; null where none can.
+    const ScriptRun* sheetRun = nullptr;
     Resolved<double> alpha;
     Resolved<double> brightness;
     Resolved<Vec3> color;
@@ -980,6 +1049,8 @@ struct SceneRenderer::Retired {
     AllocatedMemory memory;
     // Text pictures, or only the staging of ones now sent.
     std::vector<TextImage> texts;
+    // The same of album pictures.
+    std::vector<AlbumImage> albums;
     // As the budget counts them (countedBytes(), TextImage::bytes()).
     std::uint64_t bytes = 0;
     std::vector<VkDescriptorPool> pools;
@@ -1043,12 +1114,13 @@ private:
         std::string error;
     };
     // Where a pass's slot is filled from. Canvas: a layer plan's own canvas, by parity until flatten()
-    // and then m_canvases'. Glow: the glow picture canvas[0]. Text: the picture of m_texts[canvas[0]].
+    // and then m_canvases'. Glow: the glow picture canvas[0]. Text: the picture of m_texts[canvas[0]]. Album: the album
+    // picture canvas[0]. Clear: nothing, which is seen as that.
     struct Source {
-        enum class Kind { Placeholder, Texture, Frame, Canvas, Glow, Text };
+        enum class Kind { Placeholder, Texture, Frame, Canvas, Glow, Text, Album, Clear };
         Kind kind = Kind::Placeholder;
         // Texture: into m_parsed.
-        std::size_t parsed = 0;
+        std::optional<std::size_t> parsed;
         std::array<std::size_t, 2> canvas{};
         // As Draw::Slot's.
         bool stepped = false;
@@ -1074,6 +1146,8 @@ private:
         bool parities = false;
         std::size_t effect = 0;
         // As Draw's.
+        std::uint8_t ofAlbums = 0;
+        std::uint8_t albums = 0;
         std::optional<std::size_t> text;
         bool behind = false;
         // Set by flatten() for every pass of a layer with effects.
@@ -1110,9 +1184,9 @@ private:
         bool passthrough = false;
         Corners rect{0, 0, 1, 1};
         std::optional<std::size_t> text;
-        // Its material's, in order; pass(i, blendMode) is the i-th ready to draw.
+        // Its material's, in order; pass(i, blendMode) is the i-th ready to draw, as layerPass() gives one.
         std::vector<const MaterialPass*> passes;
-        std::function<std::expected<Pending, std::string>(std::size_t, std::int64_t)> pass;
+        std::function<std::expected<std::vector<Pending>, std::string>(std::size_t, std::int64_t)> pass;
     };
     struct AppliedPlan {
         const EffectInstance* instance = nullptr;
@@ -1169,6 +1243,9 @@ private:
         std::array<std::optional<Source>, kSlots> given{};
         std::array<bool, kSlots> userTexture{};
     };
+    // How many ways there are for the two album pictures (albumPictureOf()) to be there, one bit for each.
+    static constexpr std::uint8_t kAlbumSets = 1 << 2;
+    static Source albumSource(std::size_t which) { return {Source::Kind::Album, std::nullopt, {which, which}}; }
 
     void refuse(const SceneObject& object, std::string reason)
     {
@@ -1210,7 +1287,8 @@ private:
     template <class T> Resolved<T> live(const Field<T>& field) const
     {
         const auto place = m_places.find(&field);
-        return {field, r.m_settings, place == m_places.end() ? nullptr : r.m_scripts->given(place->second)};
+        if (place == m_places.end()) return {field, r.m_settings};
+        return {field, r.m_settings, r.m_scripts->given(place->second), r.m_scripts->run(place->second)};
     }
 
     // Whether some script has `word` anywhere in its text or properties. Looked for once, as it is asked for every layer.
@@ -1282,6 +1360,7 @@ private:
     // with those given.
     void startScripts()
     {
+        if (m_scripting != nullptr) r.m_media = m_scripting->media;
         if (r.m_device == nullptr || m_scripts.empty()) return;
         if (m_scripting == nullptr) {
             r.m_notDrawn.push_back({NotDrawn::Kind::ScriptsStopped, std::nullopt, {}});
@@ -1292,9 +1371,11 @@ private:
         if (scripts) places = scripts->places(m_scene);
         if (!places) {
             SceneScripts::Setup setup{.program = m_scripting->program, .language = m_scripting->language, .sizes = scriptSizes()};
+            scriptSheets(setup);
             setup.canvas = {double(r.m_canvasWidth), double(r.m_canvasHeight)};
             setup.screen = m_first ? Vec2{double(m_first->width), double(m_first->height)} : setup.canvas;
             scripts = std::make_shared<SceneScripts>(m_scene, m_givenSettings, std::move(setup));
+            scripts->setMedia(m_scripting->media);
             places = scripts->places(m_scene);
             m_giveWay.await([&](std::stop_token stop) {
                 using Clock = std::chrono::steady_clock;
@@ -1329,6 +1410,36 @@ private:
             }
         }
         return out;
+    }
+
+    // SceneScripts::Setup::sheets and sheetsLeftOut, if a script asks for one.
+    void scriptSheets(SceneScripts::Setup& setup)
+    {
+        if (!scriptsMention("getTextureAnimation")) return;
+        // Into `sheets`; kLeftOut for one there is no room for, nothing for a still picture.
+        constexpr std::size_t kLeftOut = std::numeric_limits<std::size_t>::max();
+        std::map<std::size_t, std::optional<std::size_t>> placeOfTexture;
+        // Of them all, so that the scripts' first request keeps within its bounds.
+        std::size_t room = kMaxTextureFrames;
+        for (const SceneObject& object : m_scene.objects) {
+            const auto* image = std::get_if<ImageObject>(&object.content);
+            const auto parsed = image != nullptr ? firstPicture(*image) : std::nullopt;
+            const we::Texture* picture = parsedTexture(parsed);
+            if (picture == nullptr) continue;
+            const auto [known, fresh] = placeOfTexture.try_emplace(*parsed);
+            if (fresh) {
+                std::vector<double> ends = frameEndsOf(*picture);
+                if (!ends.empty() && ends.back() > 0) {
+                    const bool fits = ends.size() <= room;
+                    known->second = fits ? setup.sheets.size() : kLeftOut;
+                    if (fits) {
+                        room -= ends.size();
+                        setup.sheets.push_back({{}, std::move(ends)});
+                    }
+                }
+            }
+            if (known->second) (*known->second == kLeftOut ? setup.sheetsLeftOut : setup.sheets[*known->second].layers).push_back(placeOf(object));
+        }
     }
 
     TextLayer fieldsOf(const TextObject& text) const
@@ -1492,18 +1603,26 @@ private:
         const Model* model = modelOf(image);
         if (model == nullptr) return std::nullopt;
         if (model->size) return model->size;
+        const we::Texture* picture = parsedTexture(firstPicture(image));
+        if (picture == nullptr) return std::nullopt;
+        return Vec2{double(picture->pictureWidth), double(picture->pictureHeight)};
+    }
+
+    // The texture the layer's first pass draws in slot 0, into m_parsed.
+    std::optional<std::size_t> firstPicture(const ImageObject& image)
+    {
+        const Model* model = modelOf(image);
+        if (model == nullptr) return std::nullopt;
         const auto material = m_scene.materials.find(model->material);
         if (material == m_scene.materials.end() || material->second.passes.empty()) return std::nullopt;
         const auto name = slotTexture(image, material->second.passes.front(), 0);
-        const we::Texture* picture = name ? parsedTexture(parse(*name)) : nullptr;
-        if (picture == nullptr) return std::nullopt;
-        return Vec2{double(picture->pictureWidth), double(picture->pictureHeight)};
+        return name ? parse(*name) : std::nullopt;
     }
 
     void layer(const SceneObject& object)
     {
         const auto* image = std::get_if<ImageObject>(&object.content);
-        if (image == nullptr || !canShow(object)) return;
+        if (image == nullptr || image->inPieces || !canShow(object)) return;
         const Model* model = modelOf(*image);
         if (model == nullptr) return;
         const auto material = m_scene.materials.find(model->material);
@@ -1512,13 +1631,15 @@ private:
         // A helper layer passes on what is behind it, which only its effects change.
         if (!model->passthrough && !model->fullscreen) {
             for (const MaterialPass& pass : material->second.passes) {
-                auto pending = layerPass(object, *image, pass, image->blendMode);
-                if (!pending) {
-                    refuse(object, std::move(pending.error()));
+                auto versions = layerPass(object, *image, pass, image->blendMode);
+                if (!versions) {
+                    refuse(object, std::move(versions.error()));
                     return;
                 }
-                pending->blend = blendFor(*pending, pass.blending);
-                plan.plain.push_back(std::move(*pending));
+                for (Pending& pending : *versions) {
+                    pending.blend = blendFor(pending, pass.blending);
+                    plan.plain.push_back(std::move(pending));
+                }
             }
         }
         if (!image->effects.empty()) {
@@ -1575,22 +1696,24 @@ private:
         const bool canFill = !fixed(text.opaqueBackground) || text.opaqueBackground.value || scriptsMention("opaquebackground");
         if (canFill) subject.passes.push_back(&kTextPass);
         subject.passes.push_back(&kTextPass);
-        subject.pass = [&, index](std::size_t i, std::int64_t blendMode) {
+        subject.pass = [&, index](std::size_t i, std::int64_t blendMode) -> std::expected<std::vector<Pending>, std::string> {
             const bool behind = canFill && i == 0;
             SlotNames slots;
-            if (!behind) slots.given[0] = Source{Source::Kind::Text, 0, {index, index}};
+            if (!behind) slots.given[0] = Source{Source::Kind::Text, std::nullopt, {index, index}};
             ProgramRequest request;
             request.shader = kTextPass.shader;
             addCombos(request.combos, kTextPass.combos, &request.spellings);
             request.symbols.blendMode = blendMode;
             auto out = preparePass(std::move(request), slots);
-            if (!out) return out;
+            if (!out) return std::unexpected(std::move(out.error()));
             out->object = &object;
             out->image = &text.look;
             out->pass = &kTextPass;
             out->text = index;
             out->behind = behind;
-            return out;
+            std::vector<Pending> one;
+            one.push_back(std::move(*out));
+            return one;
         };
         LayerPlan plan{&object};
         for (std::size_t i = 0; i < subject.passes.size(); ++i) {
@@ -1602,32 +1725,59 @@ private:
                 r.m_texts.pop_back();
                 return;
             }
-            pending->blend = blendFor(*pending, kTextPass.blending);
-            plan.plain.push_back(std::move(*pending));
+            pending->front().blend = blendFor(pending->front(), kTextPass.blending);
+            plan.plain.push_back(std::move(pending->front()));
         }
         if (!text.look.effects.empty()) effects(plan, subject);
         r.m_textReserve = std::min(r.m_textReserve + reserve, kSceneTextBudgetBytes);
         m_plans.push_back(std::move(plan));
     }
 
-    std::expected<Pending, std::string> layerPass(const SceneObject& object, const ImageObject& image, const MaterialPass& pass,
-                                                   std::int64_t blendMode)
+    // Of one that shows album pictures, a version for each of those being there or not (Draw::ofAlbums); of any other, the one.
+    std::expected<std::vector<Pending>, std::string> layerPass(const SceneObject& object, const ImageObject& image, const MaterialPass& pass,
+                                                               std::int64_t blendMode)
     {
         SlotNames slots;
+        std::array<std::optional<std::size_t>, kSlots> album{};
+        std::uint8_t ofAlbums = 0;
         for (std::uint32_t slot = 0; slot < kSlots; ++slot) {
             slots.names[slot] = slotTexture(image, pass, slot);
-            slots.userTexture[slot] = userTextureAt(pass.userTextures, slot);
+            if (image.instance) album[slot] = albumAt(image.instance->userTextures, slot);
+            if (!album[slot]) album[slot] = albumAt(pass.userTextures, slot);
+            if (album[slot]) ofAlbums |= std::uint8_t(1u << *album[slot]);
+            // One of a setting's that the layer itself names is not shown yet: the layer has no picture without, and any other
+            // slot goes as if it named none.
+            const bool own = slot == 0 && image.instance && userTextureAt(image.instance->userTextures, slot);
+            slots.userTexture[slot] = !album[slot] && (own || userTextureAt(pass.userTextures, slot));
         }
         ProgramRequest request;
         request.shader = pass.shader;
         addCombos(request.combos, pass.combos, &request.spellings);
         if (image.instance) addCombos(request.combos, image.instance->combos, &request.spellings);
         request.symbols.blendMode = blendMode;
-        auto out = preparePass(std::move(request), slots);
-        if (!out) return out;
-        out->object = &object;
-        out->image = &image;
-        out->pass = &pass;
+        std::vector<Pending> out;
+        for (std::uint8_t there = 0; there < kAlbumSets; ++there) {
+            if ((there & ~ofAlbums) != 0) continue;
+            SlotNames filled = slots;
+            for (std::uint32_t slot = 0; slot < kSlots; ++slot) {
+                if (!album[slot]) continue;
+                if ((there >> *album[slot] & 1) != 0) {
+                    filled.given[slot] = albumSource(*album[slot]);
+                } else if (!filled.names[slot] || (slot == 0 && *filled.names[slot] == kPlainWhite)) {
+                    filled.given[slot] = Source{Source::Kind::Clear, std::nullopt, {}};
+                }
+            }
+            // Without a picture at all the layer shows nothing, whatever its shader would make of a clear one.
+            if (filled.given[0] && filled.given[0]->kind == Source::Kind::Clear) continue;
+            auto made = preparePass(request, filled);
+            if (!made) return std::unexpected(std::move(made.error()));
+            made->object = &object;
+            made->image = &image;
+            made->pass = &pass;
+            made->ofAlbums = ofAlbums;
+            made->albums = there;
+            out.push_back(std::move(*made));
+        }
         return out;
     }
 
@@ -1680,7 +1830,7 @@ private:
             if (slots.names[slot]) {
                 name = *slots.names[slot];
             } else if (slots.userTexture[slot]) {
-                return std::unexpected(std::format("its texture {} is the user's own picture or album art, not shown yet", slot));
+                return std::unexpected(std::format("its texture {} is the user's own picture, not shown yet", slot));
             } else {
                 name = sampler.defaultTexture;
             }
@@ -1745,26 +1895,28 @@ private:
         // The picture as the material draws it, at the layer's own colour and opacity but without its
         // blend mode, which the laying-in applies.
         for (std::size_t i = 0; i < subject.passes.size(); ++i) {
-            auto pending = subject.pass(i, 0);
-            if (!pending) return dropEffects(plan, "the layer's own picture cannot be drawn for its effects: " + pending.error());
-            // The frame is copied once, before the layer, so it never holds the picture's earlier passes.
-            if (i > 0 && pending->readsFrame()) {
-                return dropEffects(plan, "a later pass of the layer's own picture reads the frame drawn so far, which its effects' "
-                               "canvas does not hold");
+            auto versions = subject.pass(i, 0);
+            if (!versions) return dropEffects(plan, "the layer's own picture cannot be drawn for its effects: " + versions.error());
+            for (Pending& pending : *versions) {
+                // The frame is copied once, before the layer, so it never holds the picture's earlier passes.
+                if (i > 0 && pending.readsFrame()) {
+                    return dropEffects(plan, "a later pass of the layer's own picture reads the frame drawn so far, which its effects' "
+                                             "canvas does not hold");
+                }
+                pending.part = Draw::Part::Picture;
+                pending.attachment = Attachment::Canvas;
+                // A helper reads the frame at its place on the target, which its shader works out itself.
+                pending.space = fullScreen ? Draw::Space::Clip : subject.passthrough ? Draw::Space::Scene : Draw::Space::Layer;
+                pending.fullScreen = fullScreen;
+                // Onto a cleared canvas the first pass is the picture itself, its alpha kept for the laying-in.
+                pending.blend = i == 0 ? Blend::Replace : blendFor(pending, subject.passes[i]->blending);
+                plan.picture.push_back(std::move(pending));
             }
-            pending->part = Draw::Part::Picture;
-            pending->attachment = Attachment::Canvas;
-            // A helper reads the frame at its place on the target, which its shader works out itself.
-            pending->space = fullScreen ? Draw::Space::Clip : subject.passthrough ? Draw::Space::Scene : Draw::Space::Layer;
-            pending->fullScreen = fullScreen;
-            // Onto a cleared canvas the first pass is the picture itself, its alpha kept for the laying-in.
-            pending->blend = i == 0 ? Blend::Replace : blendFor(*pending, subject.passes[i]->blending);
-            plan.picture.push_back(std::move(*pending));
         }
 
         static const MaterialPass kCompose{.shader = std::string(kComposeShader)};
         SlotNames composeSlots;
-        composeSlots.given[0] = Source{Source::Kind::Canvas, 0, {0, 1}};
+        composeSlots.given[0] = Source{Source::Kind::Canvas, std::nullopt, {0, 1}};
         ProgramRequest request;
         request.shader = kCompose.shader;
         request.symbols.blendMode = image.blendMode;
@@ -1833,9 +1985,9 @@ private:
         const std::string ownPicture = std::format("{}{}_", kLayerPicturePrefix, plan.object->id);
         const auto source = [&](const std::string& name) -> std::expected<std::optional<Source>, std::string> {
             const bool own = name == ownPicture + "a" || name == ownPicture + "b";
-            if (name == kPrevious || own) return Source{Source::Kind::Canvas, 0, previous};
-            if (const auto at = named.find(name); at != named.end()) return Source{Source::Kind::Canvas, 0, {at->second, at->second}};
-            if (name == kFrameTarget) return Source{Source::Kind::Frame, 0, {}};
+            if (name == kPrevious || own) return Source{Source::Kind::Canvas, std::nullopt, previous};
+            if (const auto at = named.find(name); at != named.end()) return Source{Source::Kind::Canvas, std::nullopt, {at->second, at->second}};
+            if (name == kFrameTarget) return Source{Source::Kind::Frame, std::nullopt, {}};
             if (name.starts_with(kTargetPrefix) || name.starts_with("_alias_")) {
                 return std::unexpected(std::format("it reads {}, which WallpaperX does not draw yet", shown(name)));
             }
@@ -1909,32 +2061,52 @@ private:
 
             const MaterialPass& material = *materials[position];
             const EffectPassValues* values = position < instance.passes.size() ? &instance.passes[position] : nullptr;
-            SlotNames slots;
-            for (std::uint32_t slot = 0; slot < kSlots; ++slot) {
-                std::optional<std::string> name;
-                for (const EffectBind& bind : pass.binds) {
-                    if (bind.slot == slot && holds(bind.conditions, combos)) name = bind.name;
+            // The album pictures its slots show, and what fills those while of these just `there` are, a bit each.
+            std::uint8_t ofAlbums = 0;
+            const auto filled = [&](std::uint8_t there) -> std::expected<SlotNames, std::string> {
+                SlotNames slots;
+                for (std::uint32_t slot = 0; slot < kSlots; ++slot) {
+                    std::optional<std::string> name;
+                    for (const EffectBind& bind : pass.binds) {
+                        if (bind.slot == slot && holds(bind.conditions, combos)) name = bind.name;
+                    }
+                    // The scene's own word on the slot stands before the material's.
+                    std::optional<std::size_t> album;
+                    if (!name && values) album = albumAt(values->userTextures, slot);
+                    if (!name && values && slot < values->textures.size()) name = values->textures[slot];
+                    if (!name && !album) album = albumAt(material.userTextures, slot);
+                    if (!name && slot < material.textures.size()) name = material.textures[slot];
+                    if (album) {
+                        ofAlbums |= std::uint8_t(1u << *album);
+                        if ((there >> *album & 1) != 0) {
+                            slots.given[slot] = albumSource(*album);
+                            continue;
+                        }
+                        if (!name && slot != 0) {
+                            slots.given[slot] = Source{Source::Kind::Clear, std::nullopt, {}};
+                            continue;
+                        }
+                    }
+                    const bool user = !album && ((values && userTextureAt(values->userTextures, slot)) || userTextureAt(material.userTextures, slot));
+                    if (!name && user) {
+                        slots.userTexture[slot] = true;
+                        continue;
+                    }
+                    if (!name) {
+                        // INFERRED: slot 0 is the picture as the passes before left it.
+                        if (slot == 0) slots.given[0] = Source{Source::Kind::Canvas, std::nullopt, current};
+                        continue;
+                    }
+                    auto given = source(*name);
+                    if (!given) return std::unexpected(given.error());
+                    if (*given) {
+                        slots.given[slot] = **given;
+                    } else {
+                        slots.names[slot] = *name;
+                    }
                 }
-                if (!name && values && slot < values->textures.size()) name = values->textures[slot];
-                if (!name && slot < material.textures.size()) name = material.textures[slot];
-                const bool user = (values && userTextureAt(values->userTextures, slot)) || userTextureAt(material.userTextures, slot);
-                if (!name && user) {
-                    slots.userTexture[slot] = true;
-                    continue;
-                }
-                if (!name) {
-                    // INFERRED: slot 0 is the picture as the passes before left it.
-                    if (slot == 0) slots.given[0] = Source{Source::Kind::Canvas, 0, current};
-                    continue;
-                }
-                auto given = source(*name);
-                if (!given) return std::unexpected(given.error());
-                if (*given) {
-                    slots.given[slot] = **given;
-                } else {
-                    slots.names[slot] = *name;
-                }
-            }
+                return slots;
+            };
 
             std::array<std::size_t, 2> target{};
             if (pass.target.empty()) {
@@ -1944,51 +2116,63 @@ private:
                 if (!to) return std::unexpected(to.error());
                 target = {*to, *to};
             }
-            for (const auto& given : slots.given) {
-                if (!given || given->kind != Source::Kind::Canvas) continue;
-                if (given->canvas[0] == target[0] || given->canvas[1] == target[1]) {
-                    return std::unexpected(std::string("one of its passes reads the picture it draws"));
-                }
-            }
-
             ProgramRequest request;
             request.shader = material.shader;
             addCombos(request.combos, material.combos, &request.spellings);
             if (values) addCombos(request.combos, values->combos, &request.spellings);
             request.symbols.blendMode = std::nullopt;
-            auto pending = preparePass(std::move(request), slots);
-            if (!pending) return std::unexpected(std::move(pending.error()));
-            if (auto why = conditionsMisread(tested, combos, pass.material, material, values, *pending->compiled)) {
-                return std::unexpected(std::move(*why));
-            }
-            pending->object = plan.object;
-            pending->image = &image;
-            pending->pass = &material;
-            pending->constants = values ? &values->constants : nullptr;
-            pending->unset = values ? &values->unset : nullptr;
-            pending->part = Draw::Part::Effect;
-            pending->space = Draw::Space::Clip;
-            pending->fullScreen = fullScreen;
-            pending->attachment = Attachment::Canvas;
-            pending->blend = blendFor(*pending, material.blending);
-            pending->target = target;
-            pending->parities = true;
-            pending->effect = index;
-            for (Source& sampled : pending->slots) {
-                if (sampled.kind != Source::Kind::Canvas) continue;
-                reads(sampled.canvas[0]);
-                sampled.stepped = keptDrawn.contains(sampled.canvas[0]);
+            // Of which a frame draws the one that fits (Draw::ofAlbums).
+            std::vector<Pending> versions;
+            for (std::uint8_t there = 0; there < kAlbumSets; ++there) {
+                if ((there & ~ofAlbums) != 0) continue;
+                const auto slots = filled(there);
+                if (!slots) return std::unexpected(slots.error());
+                for (const auto& given : slots->given) {
+                    if (!given || given->kind != Source::Kind::Canvas) continue;
+                    if (given->canvas[0] == target[0] || given->canvas[1] == target[1]) {
+                        return std::unexpected(std::string("one of its passes reads the picture it draws"));
+                    }
+                }
+                auto pending = preparePass(request, *slots);
+                if (!pending) return std::unexpected(std::move(pending.error()));
+                if (auto why = conditionsMisread(tested, combos, pass.material, material, values, *pending->compiled)) {
+                    return std::unexpected(std::move(*why));
+                }
+                pending->object = plan.object;
+                pending->image = &image;
+                pending->pass = &material;
+                pending->constants = values ? &values->constants : nullptr;
+                pending->unset = values ? &values->unset : nullptr;
+                pending->part = Draw::Part::Effect;
+                pending->space = Draw::Space::Clip;
+                pending->fullScreen = fullScreen;
+                pending->attachment = Attachment::Canvas;
+                pending->blend = blendFor(*pending, material.blending);
+                pending->target = target;
+                pending->parities = true;
+                pending->effect = index;
+                pending->albums = there;
+                for (Source& sampled : pending->slots) {
+                    if (sampled.kind != Source::Kind::Canvas) continue;
+                    reads(sampled.canvas[0]);
+                    sampled.stepped = keptDrawn.contains(sampled.canvas[0]);
+                }
+                versions.push_back(std::move(*pending));
             }
             // A first drawing of a kept canvas in a frame would start from a cleared picture: one that
             // blends onto it starts from a copy of the picture as it was before this step.
-            if (canvasAt(target[0]).kept && !keptDrawn.contains(target[0]) && pending->blend != Blend::Replace) {
+            const bool blends = std::ranges::any_of(versions, [](const Pending& version) { return version.blend != Blend::Replace; });
+            if (canvasAt(target[0]).kept && !keptDrawn.contains(target[0]) && blends) {
                 reads(target[0]);
                 out.steps.emplace_back(EffectLayer::Copy{target, target, false});
             }
             draws(target[0]);
-            out.readsFrame = out.readsFrame || pass.compose || pending->readsFrame();
-            out.steps.emplace_back(out.draws.size());
-            out.draws.push_back(std::move(*pending));
+            for (Pending& version : versions) {
+                version.ofAlbums = ofAlbums;
+                out.readsFrame = out.readsFrame || pass.compose || version.readsFrame();
+                out.steps.emplace_back(out.draws.size());
+                out.draws.push_back(std::move(version));
+            }
             if (pass.target.empty()) {
                 current = target;
                 ++flips;
@@ -2034,7 +2218,7 @@ private:
                 if (slot >= pass.textures.size() || !pass.textures[slot]) continue;
                 const std::string& name = *pass.textures[slot];
                 if (name == kFrameTarget) {
-                    slots.given[slot] = Source{Source::Kind::Frame, 0, {}};
+                    slots.given[slot] = Source{Source::Kind::Frame, std::nullopt, {}};
                     continue;
                 }
                 const auto read = std::ranges::find(kGlowTargets, std::string_view(name), &GlowTarget::name);
@@ -2042,7 +2226,7 @@ private:
                 if (read == std::end(kGlowTargets)) return refuse(std::format("it reads {}, which the glow does not draw", shown(name)));
                 // Drawn by the passes before this one only.
                 if (picture >= i) return refuse(std::format("it reads {} before it is drawn", shown(name)));
-                slots.given[slot] = Source{Source::Kind::Glow, 0, {picture, picture}};
+                slots.given[slot] = Source{Source::Kind::Glow, std::nullopt, {picture, picture}};
             }
             ProgramRequest request;
             request.shader = pass.shader;
@@ -2216,10 +2400,10 @@ private:
         for (const LayerPlan& plan : m_plans) {
             plan.eachPending([&](const Pending& pending) {
                 for (const Source& source : pending.slots) {
-                    if (source.kind != Source::Kind::Texture || std::ranges::contains(m_used, source.parsed)) continue;
-                    m_used.push_back(source.parsed);
-                    textures.push_back(&m_parsed[source.parsed].file->texture());
-                    copied.push_back(m_parsed[source.parsed].copy.has_value());
+                    if (!source.parsed || std::ranges::contains(m_used, *source.parsed)) continue;
+                    m_used.push_back(*source.parsed);
+                    textures.push_back(&m_parsed[*source.parsed].file->texture());
+                    copied.push_back(m_parsed[*source.parsed].copy.has_value());
                 }
             });
             const CanvasBytes canvases = plan.bytes();
@@ -2336,7 +2520,8 @@ private:
     // Uploads every texture a pass to be drawn samples, once each, as `plan` holds it.
     void upload(const BudgetPlan& plan)
     {
-        placeholder();
+        solid("placeholder", 0xff);
+        solid("clear", 0);
         const std::vector<std::size_t>& used = m_used;
         std::vector<const we::Texture*> textures;
         for (std::size_t index : used) textures.push_back(&m_parsed[index].file->texture());
@@ -2385,13 +2570,22 @@ private:
             draw.parities = pending.parities;
             draw.text = pending.text;
             draw.behind = pending.behind;
+            draw.ofAlbums = pending.ofAlbums;
+            draw.albums = pending.albums;
+            r.m_showsAlbums = r.m_showsAlbums || draw.ofAlbums != 0;
             for (std::uint32_t slot = 0; slot < kSlots; ++slot) {
                 const Source& source = pending.slots[slot];
                 switch (source.kind) {
                 case Source::Kind::Placeholder:
                     break;
                 case Source::Kind::Texture:
-                    draw.slots[slot].index[0] = uploadedIndex.at(source.parsed);
+                    draw.slots[slot].index[0] = uploadedIndex.at(*source.parsed);
+                    break;
+                case Source::Kind::Album:
+                    draw.slots[slot] = {Draw::Slot::Kind::Album, source.canvas, false};
+                    break;
+                case Source::Kind::Clear:
+                    draw.slots[slot].index[0] = 1;
                     break;
                 case Source::Kind::Frame:
                     draw.slots[slot].kind = Draw::Slot::Kind::Frame;
@@ -2433,17 +2627,18 @@ private:
         return held;
     }
 
-    void placeholder()
+    // One pixel, each of its bytes `value`.
+    void solid(const char* name, std::uint8_t value)
     {
         TextureShape shape;
         shape.format = TextureFormat::Rgba8;
         shape.images.push_back({0, false, {{1, 1}}});
-        Uploaded& held = emplaceTexture("placeholder", std::move(shape));
+        Uploaded& held = emplaceTexture(name, std::move(shape));
         held.stored.push_back({1, 1});
         held.sampler = r.m_samplers[1];
         held.images.push_back(createImage(held.shape, 0));
         copyLevels(held.images[0].image, held.name, held.shape, held.shape.images[0].levels,
-                   [](std::size_t) { return std::vector<std::uint8_t>(4, 0xff); });
+                   [value](std::size_t) { return std::vector<std::uint8_t>(4, value); });
         held.views.push_back(createView(held.images[0].image, vkFormat(TextureFormat::Rgba8), 1));
     }
 
@@ -2471,18 +2666,8 @@ private:
     AllocatedImage createImage(const TextureShape& shape, std::size_t image)
     {
         const auto& levels = shape.images[image].levels;
-        VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-        info.imageType = VK_IMAGE_TYPE_2D;
-        info.format = heldFormat(shape);
-        info.extent = {levels.front().width, levels.front().height, 1};
-        info.mipLevels = std::uint32_t(levels.size());
-        info.arrayLayers = 1;
-        info.samples = VK_SAMPLE_COUNT_1_BIT;
-        info.tiling = VK_IMAGE_TILING_OPTIMAL;
-        info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-        info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-        info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        return r.m_device->memory().createImage(info, "scene-texture");
+        return r.m_device->memory().createImage(
+            sampledImageInfo(heldFormat(shape), levels.front().width, levels.front().height, std::uint32_t(levels.size())), "scene-texture");
     }
 
     VkImageView createView(VkImage image, VkFormat format, std::uint32_t levels)
@@ -2526,22 +2711,8 @@ private:
             }
         });
         r.m_device->memory().flushForHostWrite(staging);
-        const auto count = std::uint32_t(sizes.size());
         guard.read = true;
-        r.m_device->immediateSubmit([&](VkCommandBuffer cmd) {
-            VkImageMemoryBarrier toCopy = imageLayoutBarrier(image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                                             0, VK_ACCESS_TRANSFER_WRITE_BIT);
-            toCopy.subresourceRange.levelCount = count;
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
-                                 nullptr, 1, &toCopy);
-            vkCmdCopyBufferToImage(cmd, staging.buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, count, copies.data());
-            VkImageMemoryBarrier toSample = imageLayoutBarrier(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kSampled,
-                                                               VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
-            toSample.subresourceRange.levelCount = count;
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                 VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0,
-                                 nullptr, 1, &toSample);
-        });
+        r.m_device->immediateSubmit([&](VkCommandBuffer cmd) { recordLevelCopies(cmd, staging.buffer, image, copies); });
     }
 
     // `copy`, when the shape is copied, is what it is held as.
@@ -2552,12 +2723,7 @@ private:
         held.pictureWidth = texture.pictureWidth;
         held.pictureHeight = texture.pictureHeight;
         held.frames = texture.frames;
-        // An untimed table is a particle sheet's, which particles step through themselves; an image
-        // layer has nothing to time it by.
-        if (texture.frames && texture.frames->timed() && texture.frames->frames.size() > 1) {
-            double end = 0;
-            for (const TextureFrame& frame : texture.frames->frames) held.frameEnds.push_back(end += frame.seconds);
-        }
+        held.frameEnds = frameEndsOf(texture);
         held.sampler = r.m_samplers[(texture.nearestFilter() ? 2 : 0) + (texture.clampToEdge() ? 1 : 0)];
         for (const TextureImage& image : texture.images) held.stored.push_back({image.levels.front().width, image.levels.front().height});
         for (std::size_t i = 0; i < texture.images.size(); ++i) {
@@ -2604,6 +2770,7 @@ private:
             const Pending::Quad shape = pending.quad();
             if (shape == Pending::Quad::Picture && hasPicture && pending.compiled->placesPicture && picture->frames) {
                 draw.sheet = picture;
+                if (r.m_scripts) draw.sheetRun = r.m_scripts->sheetRun(placeOf(*pending.object));
             }
 
             // The part `part` of the layer, its texture coordinates running to (u1, v1) over the whole.
@@ -2810,7 +2977,7 @@ std::uint64_t sceneMemoryLimit(const Device& device)
 SceneRenderer::SceneRenderer(Device& device, const Scene& scene, const SceneFiles& files, const ShaderCompiler& compiler,
                              std::span<const Setting> settings, std::optional<FirstTarget> first, GiveWay& giveWay,
                              const SceneMemory& memory, SceneScripting* scripting)
-    : m_device(&device), m_notDrawn(we::notDrawn(scene)), m_settings(settings)
+    : m_device(&device), m_notDrawn(we::notDrawn(scene)), m_settings(settings), m_albums(std::make_unique<std::array<AlbumImage, 2>>())
 {
     m_device->assertGpuThread("SceneRenderer::SceneRenderer");
     VkPhysicalDeviceProperties properties{};
@@ -2830,7 +2997,7 @@ SceneRenderer::SceneRenderer(Device& device, const Scene& scene, const SceneFile
 }
 
 SceneRenderer::SceneRenderer(NoDevice, const Scene& scene, std::span<const Setting> settings)
-    : m_device(nullptr), m_notDrawn(we::notDrawn(scene)), m_settings(settings)
+    : m_device(nullptr), m_notDrawn(we::notDrawn(scene)), m_settings(settings), m_albums(std::make_unique<std::array<AlbumImage, 2>>())
 {
     // Only what effects' canvases are planned at: none is made.
     m_maxImageSide = kMaxTextureDimension;
@@ -2867,6 +3034,7 @@ void SceneRenderer::releaseObjects() noexcept
     m_textures.clear();
     for (TextLayer& text : m_texts) releaseText(text.picture);
     m_texts.clear();
+    for (AlbumImage& image : *m_albums) releaseAlbum(image);
     for (auto& compiled : m_programs) {
         for (auto& [blend, pipeline] : compiled->pipelines) vkDestroyPipeline(vk, pipeline, nullptr);
     }
@@ -2955,6 +3123,8 @@ void SceneRenderer::releaseRetired(Retired& retired) noexcept
     retired.kept.clear();
     for (TextImage& text : retired.texts) releaseText(text);
     retired.texts.clear();
+    for (AlbumImage& image : retired.albums) releaseAlbum(image);
+    retired.albums.clear();
     m_device->memory().freeMemory(retired.memory);
     retired.bytes = 0;
     for (VkDescriptorPool pool : retired.pools) vkDestroyDescriptorPool(m_device->device(), pool, nullptr);
@@ -3165,17 +3335,7 @@ SceneRenderer::TextImage SceneRenderer::makeText(const TextLayout& layout, std::
                                                   "scene-text-staging");
     std::memcpy(made.staging.mapped, drawn.coverage.data(), drawn.coverage.size());
     m_device->memory().flushForHostWrite(made.staging);
-    VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-    info.imageType = VK_IMAGE_TYPE_2D;
-    info.format = VK_FORMAT_R8_UNORM;
-    info.extent = {drawn.width, drawn.height, 1};
-    info.mipLevels = 1;
-    info.arrayLayers = 1;
-    info.samples = VK_SAMPLE_COUNT_1_BIT;
-    info.tiling = VK_IMAGE_TILING_OPTIMAL;
-    info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    const VkImageCreateInfo info = sampledImageInfo(VK_FORMAT_R8_UNORM, drawn.width, drawn.height, 1);
     made.image = m_device->memory().createImage(info, "scene-text");
     // White of the words' coverage, as an image layer's picture would hold them.
     made.view = createImageView(m_device->device(), made.image.image, info.format, 1, "SceneRenderer: vkCreateImageView (text)",
@@ -3310,7 +3470,7 @@ std::string_view SceneRenderer::wordsOf(const TextLayer& text) const
 {
     if (text.scripted) {
         if (!m_scripts || !text.writer || !m_scripts->spoke(*text.writer)) return {};
-        // Until the music reaches scripts, one waiting for it leaves the words its author wrote.
+        // Until something plays, one waiting for it leaves the words its author wrote.
         if (text.fromMedia && text.words.given() == nullptr) return {};
     }
     return valueAt(text.words, now());
@@ -3415,6 +3575,117 @@ void SceneRenderer::sendTexts(VkCommandBuffer cmd)
     }
     all(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kSampled, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+}
+
+const MediaState* SceneRenderer::shownMedia() const { return m_scripts ? m_scripts->media().get() : m_media.get(); }
+
+void SceneRenderer::setMedia(std::shared_ptr<const MediaState> media)
+{
+    if (m_scripts) m_scripts->setMedia(media);
+    m_media = std::move(media);
+}
+
+void SceneRenderer::releaseAlbum(AlbumImage& image) noexcept
+{
+    if (image.view) vkDestroyImageView(m_device->device(), image.view, nullptr);
+    m_device->memory().destroyImage(image.image);
+    m_device->memory().destroyBuffer(image.staging);
+    image = {};
+}
+
+SceneRenderer::AlbumImage SceneRenderer::makeAlbum(std::shared_ptr<const MediaPicture> picture)
+{
+    AlbumImage made;
+    if (!picture) return made;
+    made.of = std::move(picture);
+    struct Partial {
+        SceneRenderer& r;
+        AlbumImage& made;
+        bool done = false;
+        ~Partial()
+        {
+            if (!done) r.releaseAlbum(made);
+        }
+    } partial{*this, made};
+    made.staging = m_device->memory().createBuffer(made.of->levels.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, HostAccess::Write,
+                                                  "scene-album-staging");
+    std::memcpy(made.staging.mapped, made.of->levels.data(), made.of->levels.size());
+    m_device->memory().flushForHostWrite(made.staging);
+    const VkImageCreateInfo info = sampledImageInfo(vkFormat(TextureFormat::Rgba8), made.of->width, made.of->height,
+                                                    std::uint32_t(std::bit_width(std::max(made.of->width, made.of->height))));
+    made.image = m_device->memory().createImage(info, "scene-album");
+    made.view = createImageView(m_device->device(), made.image.image, info.format, info.mipLevels, "SceneRenderer: vkCreateImageView (album)");
+    partial.done = true;
+    return made;
+}
+
+void SceneRenderer::refreshAlbums(CanvasShortfall shortfall)
+{
+    if (!m_showsAlbums) return;
+    const MediaState* media = shownMedia();
+    const std::uint64_t serial = media != nullptr ? media->pictureSerial : 0;
+    if (serial == m_albumsSerial) {
+        m_albumsShort.reset();
+        return;
+    }
+    const bool tried = m_albumsShort && m_albumsShort->serial == serial && std::abs(m_seconds - m_albumsShort->at) < 1;
+    if (tried && shortfall != CanvasShortfall::Throw) return;
+    const auto attempt = [&] {
+        struct Made {
+            SceneRenderer& r;
+            std::array<AlbumImage, 2> images;
+            ~Made()
+            {
+                // One held already is the renderer's.
+                for (AlbumImage& image : images) {
+                    if (std::ranges::none_of(*r.m_albums, [&](const AlbumImage& held) { return held.view == image.view; })) r.releaseAlbum(image);
+                }
+            }
+        } made{*this, {}};
+        const std::shared_ptr<const MediaPicture> none;
+        const std::shared_ptr<const MediaPicture>* const wanted[] = {media != nullptr ? &media->picture : &none,
+                                                                     media != nullptr ? &media->previousPicture : &none};
+        for (std::size_t i = 0; i < made.images.size(); ++i) {
+            const auto held = std::ranges::find_if(*m_albums, [&](const AlbumImage& image) { return image.of && image.of == *wanted[i]; });
+            made.images[i] = held != m_albums->end() ? *held : makeAlbum(*wanted[i]);
+        }
+        std::vector<std::pair<std::size_t, TextImage>> noTexts;
+        remake(madeSizes(), noTexts, &made.images);
+        m_albumsSerial = serial;
+        m_albumsShort.reset();
+    };
+    // Those before stay until a frame nextChange() asks for.
+    fits(shortfall, attempt, [&](const char* why) {
+        if (!m_albumsShort) std::fprintf(stderr, "SceneRenderer: no memory for the album picture, tried again: %s\n", why);
+        m_albumsShort = {m_seconds, serial};
+    });
+}
+
+// Each not yet on the GPU copied there, before anything of the frame samples it.
+void SceneRenderer::sendAlbums(VkCommandBuffer cmd)
+{
+    for (const AlbumImage& album : *m_albums) {
+        if (!album.staging.buffer) continue;
+        std::vector<VkBufferImageCopy> copies;
+        VkDeviceSize offset = 0;
+        const auto levels = std::uint32_t(std::bit_width(std::max(album.of->width, album.of->height)));
+        for (std::uint32_t level = 0; level < levels; ++level) {
+            VkBufferImageCopy copy{};
+            copy.bufferOffset = offset;
+            copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1};
+            copy.imageExtent = {std::max(album.of->width >> level, 1u), std::max(album.of->height >> level, 1u), 1};
+            offset += VkDeviceSize(copy.imageExtent.width) * copy.imageExtent.height * 4;
+            copies.push_back(copy);
+        }
+        recordLevelCopies(cmd, album.staging.buffer, album.image.image, copies);
+    }
+}
+
+std::uint8_t SceneRenderer::heldAlbums() const
+{
+    std::uint8_t held = 0;
+    for (std::size_t i = 0; i < m_albums->size(); ++i) held |= std::uint8_t(((*m_albums)[i].of != nullptr) << i);
+    return held;
 }
 
 void SceneRenderer::makeKept(Canvas& canvas)
@@ -3536,7 +3807,7 @@ void SceneRenderer::remake(const CanvasSizes& sizes)
     remake(sizes, none);
 }
 
-void SceneRenderer::remake(const CanvasSizes& sizes, std::vector<std::pair<std::size_t, TextImage>>& texts)
+void SceneRenderer::remake(const CanvasSizes& sizes, std::vector<std::pair<std::size_t, TextImage>>& texts, std::array<AlbumImage, 2>* albums)
 {
     // None at all when their sizes stand.
     std::vector<Canvas> made(sizes == madeSizes() ? 0 : m_canvases.size());
@@ -3584,6 +3855,7 @@ void SceneRenderer::remake(const CanvasSizes& sizes, std::vector<std::pair<std::
     retired.images.reserve(made.size());
     retired.kept.reserve(2 * made.size());
     retired.texts.reserve(texts.size());
+    if (albums != nullptr) retired.albums.reserve(m_albums->size());
     retired.pools.reserve(m_framings.size());
     m_retired.reserve(m_retired.size() + 1);
     const std::uint64_t before = countedBytes(madeSizes());
@@ -3619,6 +3891,14 @@ void SceneRenderer::remake(const CanvasSizes& sizes, std::vector<std::pair<std::
         m_textBytes += m_texts[text].picture.bytes() - old.bytes();
         retired.bytes += old.bytes();
         retired.texts.push_back(old);
+    }
+    if (albums != nullptr) {
+        m_albums->swap(*albums);
+        for (AlbumImage& old : *albums) {
+            const bool stands = std::ranges::any_of(*m_albums, [&old](const AlbumImage& one) { return one.view == old.view; });
+            if (old.view && !stands) retired.albums.push_back(old);
+            old = {};
+        }
     }
     for (std::size_t f = 0; f < m_framings.size(); ++f) {
         Framing& framing = *m_framings[f];
@@ -3883,7 +4163,7 @@ void SceneRenderer::prepare(std::uint32_t width, std::uint32_t height, CanvasSho
     if (view.canvasScale && !m_canvases.empty()) growCanvases(*view.canvasScale, shortfall);
     if (!m_textShortAt || shortfall == CanvasShortfall::Throw || std::abs(m_seconds - *m_textShortAt) >= 1) {
         const auto fellShort = [&](const char* why) {
-            if (!m_textShortAt) {
+            if (!m_textShortAt || *m_textShortAt == kTextUntried) {
                 std::fprintf(stderr, "SceneRenderer: no memory to draw the scene's text again; shown as it was for now: %s\n", why);
             }
             m_textShortAt = m_seconds;
@@ -3895,6 +4175,7 @@ void SceneRenderer::prepare(std::uint32_t width, std::uint32_t height, CanvasSho
         }
         if (fits(shortfall, [&] { refreshTexts(scale, false); }, fellShort)) m_textShortAt.reset();
     }
+    refreshAlbums(shortfall);
     framingFor(view);
 }
 
@@ -3928,9 +4209,12 @@ void SceneRenderer::keep(std::span<const View> views)
         fitCanvases(*need, {kLeastScale, kLeastScale});
         dropRetired();
     }
-    m_textShortAt.reset();
+    // Not forgotten: the caller is yet to be told of the words that were short.
+    if (m_textShortAt) m_textShortAt = kTextUntried;
+    m_albumsShort.reset();
     if (need) {
         refreshTexts(need, true);
+        m_textShortAt.reset();
         dropRetired();
     }
 }
@@ -3968,16 +4252,7 @@ SceneRenderer::Framing& SceneRenderer::framingFor(const View& view)
         std::memset(framing->uniforms.mapped, 0, bytes);
     }
     if (view.copyWidth != 0 && view.copyHeight != 0) {
-        VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-        info.imageType = VK_IMAGE_TYPE_2D;
-        info.format = OffscreenTargetManager::kFormat;
-        info.extent = {view.copyWidth, view.copyHeight, 1};
-        info.mipLevels = 1;
-        info.arrayLayers = 1;
-        info.samples = VK_SAMPLE_COUNT_1_BIT;
-        info.tiling = VK_IMAGE_TILING_OPTIMAL;
-        info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-        info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        const VkImageCreateInfo info = sampledImageInfo(OffscreenTargetManager::kFormat, view.copyWidth, view.copyHeight, 1);
         framing->frameCopy = m_device->memory().createImage(info, "scene-frame-copy");
         framing->frameCopyView =
             createImageView(vk, framing->frameCopy.image, info.format, 1, "SceneRenderer: vkCreateImageView (frame copy)");
@@ -4030,6 +4305,8 @@ void SceneRenderer::writeSets(Framing& framing)
                                     kSampled};
                 } else if (source.kind == Draw::Slot::Kind::Text && m_texts[source.index[0]].picture.view) {
                     images[slot] = {m_samplers[1], m_texts[source.index[0]].picture.view, kSampled};
+                } else if (source.kind == Draw::Slot::Kind::Album && (*m_albums)[source.index[0]].view) {
+                    images[slot] = {m_samplers[1], (*m_albums)[source.index[0]].view, kSampled};
                 } else if (source.kind == Draw::Slot::Kind::Texture) {
                     const Uploaded& texture = *m_textures[source.index[0]];
                     images[slot] = {texture.sampler, texture.views.at(slot == 0 && draw.sheet ? image : 0), kSampled};
@@ -4089,7 +4366,8 @@ bool SceneRenderer::apply(std::span<const Setting> settings)
     for (const Setting& setting : settings) changed = m_settings.set(setting) || changed;
     if (m_scripts) m_scripts->apply(settings);
     if (changed) {
-        m_textShortAt.reset();
+        m_textShortAt = kTextUntried;
+        m_albumsShort.reset();
         m_posed = false;
     }
     return changed;
@@ -4140,8 +4418,8 @@ void SceneRenderer::showNodes() const
     if (m_glow) m_glow->shown = glowDrawn() && valueAt(m_glow->on, at);
 }
 
-// Whether a record() with the nodes and effects as showNodes() left them draws it.
-bool SceneRenderer::drawn(const Draw& draw) const
+// Whether a record() with the nodes and effects as showNodes() left them draws it, or would with the album pictures it is for.
+bool SceneRenderer::visible(const Draw& draw) const
 {
     if (draw.part == Draw::Part::Glow) return m_glow->shown;
     if (!m_nodes[draw.node].shown) return false;
@@ -4167,8 +4445,18 @@ bool SceneRenderer::drawn(const Draw& draw) const
     return false;
 }
 
+bool SceneRenderer::drawn(const Draw& draw) const
+{
+    return visible(draw) && (heldAlbums() & draw.ofAlbums) == draw.albums;
+}
+
+bool SceneRenderer::albumSeen() const
+{
+    return std::ranges::any_of(m_draws, [this](const Draw& draw) { return draw.ofAlbums != 0 && visible(draw); });
+}
+
 // Calls `field` for every value the picture is made from as the scene stands, `sheet` for every
-// sprite sheet shown, and `time` for every draw shown whose shader moves with g_Time and every layer
+// draw of a sprite sheet shown, and `time` for every draw shown whose shader moves with g_Time and every layer
 // shown with an effect shown that carries its picture over. A hidden layer's own values are left
 // out; what could show it is not.
 template <class OnField, class OnSheet, class OnTime>
@@ -4224,12 +4512,12 @@ void SceneRenderer::eachSource(OnField&& field, OnSheet&& sheet, OnTime&& time) 
         field(draw.brightness);
         field(draw.color);
         for (const Resolved<Constant>& constant : draw.constants) field(constant);
-        if (draw.sheet) sheet(*draw.sheet);
+        if (draw.sheet) sheet(draw);
         if (draw.movesWithTime(at)) time();
     }
 }
 
-std::optional<double> SceneRenderer::nextChange() const
+std::optional<double> SceneRenderer::nextMove() const
 {
     const Moment at = now();
     std::optional<double> next;
@@ -4240,10 +4528,20 @@ std::optional<double> SceneRenderer::nextChange() const
         [&](const auto& field) {
             if (const auto change = we::nextChange(field, at)) take(change->seconds);
         },
-        [&](const Uploaded& sheet) {
-            if (const auto frame = sheet.nextFrame(m_seconds)) take(*frame);
+        [&](const Draw& draw) {
+            if (const auto frame = draw.sheet->nextFrame(m_seconds, draw.sheetRun)) take(*frame);
         },
         [&] { take(m_seconds); });
+    return next;
+}
+
+std::optional<double> SceneRenderer::orRetry(std::optional<double> next) const
+{
+    const auto take = [&](double retry) {
+        if (!next || retry < *next) next = retry;
+    };
+    if (m_textShortAt && *m_textShortAt != kTextUntried) take(*m_textShortAt + 1);
+    if (m_albumsShort && albumSeen()) take(m_albumsShort->at + 1);
     return next;
 }
 
@@ -4258,21 +4556,27 @@ SceneRenderer::Motion SceneRenderer::motion() const
             ++motion.keyframed;
             motion.keyframeFps = std::max(motion.keyframeFps, change->fps);
         },
-        [&](const Uploaded& sheet) {
-            if (sheet.frameEnds.empty()) return;
+        [&](const Draw& draw) {
+            if (!draw.sheet->showing(m_seconds, draw.sheetRun).left) return;
+            const double rate = draw.sheetRun != nullptr ? std::abs(draw.sheetRun->playback.rate) : 1;
             ++motion.spriteSheets;
-            motion.spriteFps = std::max(motion.spriteFps, double(sheet.frameEnds.size()) / sheet.frameEnds.back());
+            motion.spriteFps = std::max(motion.spriteFps, double(draw.sheet->frameEnds.size()) / draw.sheet->frameEnds.back() * rate);
         },
         [&] { ++motion.timeShaders; });
     return motion;
 }
 
-std::uint64_t SceneRenderer::scriptRevision() const
+SceneRenderer::ScriptRevision SceneRenderer::scriptRevision() const
 {
-    if (std::exchange(m_shownRevisionAt, allScriptsRevision()) != allScriptsRevision()) {
+    const MediaState* media = m_showsAlbums ? shownMedia() : nullptr;
+    const ScriptRevision now(allScriptsRevision(), media != nullptr ? media->pictureSerial : 0);
+    if (std::exchange(m_shownRevisionAt, now) != now) {
         // Where a change hid or showed something, that change is the latest of all, and is among these.
-        m_shownRevision = 0;
-        eachSource([&](const auto& field) { m_shownRevision = std::max(m_shownRevision, field.moved()); }, [](const Uploaded&) {}, [] {});
+        std::uint64_t& moved = m_shownRevision.first;
+        moved = 0;
+        eachSource([&](const auto& field) { moved = std::max(moved, field.moved()); },
+                   [&](const Draw& draw) { moved = std::max(moved, draw.sheetRun != nullptr ? draw.sheetRun->moved : 0); }, [] {});
+        if (albumSeen()) m_shownRevision.second = now.second;
     }
     return m_shownRevision;
 }
@@ -4290,7 +4594,7 @@ void SceneRenderer::pose()
                      rotation(0, angles[0]) * scaling(scale[0], scale[1], scale[2]);
         if (node.parent) node.world = m_nodes[*node.parent].world * node.world;
     }
-    for (Draw& draw : m_draws) draw.frame = draw.sheet ? draw.sheet->frameAt(m_seconds) : 0;
+    for (Draw& draw : m_draws) draw.frame = draw.sheet ? draw.sheet->showing(m_seconds, draw.sheetRun).frame : 0;
     m_posed = true;
     m_posedRevision = allScriptsRevision();
 }
@@ -4368,6 +4672,13 @@ void SceneRenderer::fillUniforms(const Region* region, const OffscreenTarget& ta
             if (source.kind == Draw::Slot::Kind::Text) {
                 const double w = text->picture.rect.x1 - text->picture.rect.x0;
                 const double h = text->picture.rect.y1 - text->picture.rect.y0;
+                return {w, h, w, h};
+            }
+            if (source.kind == Draw::Slot::Kind::Album) {
+                // There, as the draw is.
+                const MediaPicture& album = *(*m_albums)[source.index[0]].of;
+                const double w = album.width;
+                const double h = album.height;
                 return {w, h, w, h};
             }
             const Uploaded& texture = *m_textures[source.index[0]];
@@ -4506,7 +4817,11 @@ void SceneRenderer::submit(Device& device, const std::function<void(VkCommandBuf
         for (TextLayer& text : m_texts) {
             if (text.picture.staging.buffer) sent.texts.emplace_back().staging = std::exchange(text.picture.staging, {});
         }
-        if (!sent.texts.empty()) m_retired.push_back(std::move(sent));
+        sent.albums.reserve(m_albums->size());
+        for (AlbumImage& album : *m_albums) {
+            if (album.staging.buffer) sent.albums.emplace_back().staging = std::exchange(album.staging, {});
+        }
+        if (!sent.texts.empty() || !sent.albums.empty()) m_retired.push_back(std::move(sent));
     } catch (const std::bad_alloc&) {
     }
     // Only now, the frame being the GPU's: a frame not submitted has not stepped anything.
@@ -4540,6 +4855,7 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
     }
 
     sendTexts(cmd);
+    sendAlbums(cmd);
     clearKept(cmd);
 
     // Each pass but the last ends where a layer that is shown reads the frame drawn so far, or runs its
@@ -4737,6 +5053,7 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
                         continue;
                     }
                     const Draw& draw = m_draws[std::get<std::size_t>(step.what)];
+                    if (!drawn(draw)) continue;
                     for (const Draw::Slot& slot : draw.slots) {
                         if (slot.kind == Draw::Slot::Kind::Canvas) readable(slot.index[parity]);
                     }

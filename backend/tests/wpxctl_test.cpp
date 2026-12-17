@@ -1252,6 +1252,34 @@ void compression(Session& session) {
     check(action() == "on", "a refused picture compression sends nothing");
 }
 
+void media(Session& session) {
+    if (session.client() == nullptr) return notVerified("wpxctl's music in scenes", "the daemon did not start");
+    const auto action = [&] {
+        const json status = session.status();
+        const auto found = status.find("media_integration");
+        return found != status.end() && found->is_object() ? found->value("action", "") : std::string("(none)");
+    };
+    // GOAL: P4.475 -- `media off` and `media on` have the daemon hold that choice, and `status` then shows it; any other word is
+    //       refused with the two, and nothing is sent.
+    // WHY-THIS-SHAPE: as the compression phase; on, the default, last, so it is seen set and not only left.
+    // CONTROL: control_batch.sh 2026-12-16 (T60a), each alone, restored green, --phase media, backend/wpxctl/main.cpp:
+    //       runMedia() calling SetPictureCompression (w_other) -> "FAIL: wpxctl media off has the daemon hold it ...";
+    //       runStatus() showing on for any (w_shown) -> "FAIL: wpxctl status shows off ..."; runChoice()'s refusal without the
+    //       words (w_words) -> "FAIL: media "Off" is refused with the two words", and off sent before it (w_sends) -> "FAIL: a
+    //       refused choice for the music playing sends nothing".
+    const std::vector<std::string> choices = {"off", "on"};
+    for (const std::string& given : choices) {
+        expectExit({"media", given}, 0);
+        const std::string held = action();
+        check(held == given, std::format("wpxctl media {} has the daemon hold it (it holds {})", given, held).c_str());
+        const std::string line = lineAfter(expectExit({"status"}, 0), "Wallpaper Engine scenes show the music playing: ");
+        check(line == given, std::format("wpxctl status shows {} for the music playing (\"{}\")", given, line).c_str());
+    }
+    check(choices.size() == std::size(wallpaperx::kMediaIntegrations), "every choice for the music playing of the shared table is graded");
+    expectText(expectExit({"media", "Off"}, 2), false, "off or on", "media \"Off\" is refused with the two words");
+    check(action() == "on", "a refused choice for the music playing sends nothing");
+}
+
 std::string scenesLine(const Run& run) { return lineAfter(run, "Wallpaper Engine scenes: "); }
 
 void sceneQuality(Session& session) {
@@ -1832,6 +1860,7 @@ int main() {
         if (phaseSelected("displayAsleep")) guardedPhase("displayAsleep", [&] { displayAsleep(session, root.path()); });
         if (phaseSelected("sceneQuality")) guardedPhase("sceneQuality", [&] { sceneQuality(session); });
         if (phaseSelected("compression")) guardedPhase("compression", [&] { compression(session); });
+        if (phaseSelected("media")) guardedPhase("media", [&] { media(session); });
         if (phaseSelected("refused")) guardedPhase("refused", [&] { refused(session, root.path()); });
         if (phaseSelected("activate")) guardedPhase("activate", [&] { activate(session); });
         session.stop();

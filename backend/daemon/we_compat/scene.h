@@ -8,6 +8,7 @@
 // kept as text, and textures and shaders as the names the files give. The files are untrusted:
 // every count and size is bounded, and a malformed file refuses the scene with a reason.
 
+#include "playback.h"
 #include "scene_files.h"
 
 #include <array>
@@ -80,7 +81,7 @@ struct Keyframe {
 };
 
 struct Animation {
-    enum class Mode { Loop, Single };
+    using Mode = PlayMode;
     // One per component, c0 first. Each is in rising frame order, equal frames allowed (a falling one
     // refuses the scene). Frames may lie outside [0, length], as in a real item, within
     // kMaxAnimationFrames of 0.
@@ -95,6 +96,8 @@ struct Animation {
     // The keyframes add to the field's value rather than replace it.
     bool relative = false;
     std::string name;
+    // The property of the same object whose animation this one is a part of, for scripts to play as one; empty for none.
+    std::string parent;
 };
 
 struct Fixed {};
@@ -186,6 +189,7 @@ struct Model {
 struct Instance {
     std::map<std::string, std::int64_t> combos;
     TextureSlots textures;
+    std::vector<UserTexture> userTextures;
 };
 
 // One effect.json file (spec_scene_json.md, "Effect JSON"), and the bounds on it.
@@ -283,6 +287,8 @@ struct ImageObject {
     std::vector<EffectInstance> effects;
     // An entry that does not read is left at its defaults, so the others keep their places.
     std::vector<AnimationLayer> animationLayers;
+    // A large figure in pieces (puppet_mesh.h) that the scene begins with hidden: not drawn, whatever shows it later.
+    bool inPieces = false;
 };
 
 // The kinds below are recognised and kept, with the file each names, but not drawn in stage 2.
@@ -464,13 +470,17 @@ struct NotDrawn {
     // The file; for a script the field it drives; for an unknown kind its UnknownObject::member; for a
     // refused layer the reason, a sentence; for an effect not drawn its file, a colon and the reason;
     // for bloom and HDR, either kind, the member of general; for an animation
-    // the field and the outermost ignoredAnimation, "alpha: fps is outside 0.001 to 1000". For media and
-    // sound-reactive content, a script's field, the system texture's name, "AUDIOPROCESSING" for a
-    // layer's shader switch, or "supportsaudioprocessing" for project.json's flag. For text not drawn
+    // the field and the outermost ignoredAnimation, "alpha: fps is outside 0.001 to 1000". For media, the
+    // field of a script that is not run, or a system texture that is no album picture. For sound-reactive content, a
+    // script's field, "AUDIOPROCESSING" for a layer's shader switch, or "supportsaudioprocessing" for project.json's flag. For text not drawn
     // its font, or the reason; for a font "Cambria in Caladea", printable and short.
     std::string what;
 };
 std::vector<NotDrawn> notDrawn(const Scene& scene);
+// Whether a script has one of the functions that are told of the music playing.
+bool callsMedia(std::string_view script);
+// Which of the two album pictures a system texture is: 0 the song's that plays, 1 the one before it; nothing for any other.
+std::optional<std::size_t> albumPictureOf(const UserTexture& texture);
 std::string_view kindName(NotDrawn::Kind kind);
 // For a person, in words a user of the scene recognises and without counts: "partly supported, not
 // drawn yet: glow and some effects, the music player and other scripted parts, sound-reactive parts,

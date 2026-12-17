@@ -882,17 +882,22 @@ void checkPlainInstall(const fs::path& root) {
           "the install puts an executable wallpaperx-daemon in <prefix>/" WALLPAPERX_TEST_BINDIR);
     checkShaders(shaderDir(prefix));
 
-    // GOAL: P4.453 -- the program scenes' scripts run in goes with the daemon, beside it, into the install and into the bundle the
-    //       app's first-run setup copies.
-    // WHY-THIS-SHAPE: the daemon looks for it beside itself, so the folder is the daemon's own and not a path written here.
+    // GOAL: P4.453 -- the program scenes' scripts run in, and the one that reads album pictures, go with the daemon, beside it,
+    //       into the install and into the bundle the app's first-run setup copies.
+    // WHY-THIS-SHAPE: the daemon looks for them beside itself, so the folder is the daemon's own and not a path written here.
     // CONTROL: control_batch.sh 2026-12-16 (T55a), restored green: in backend/CMakeLists.txt the program installed to libexec
-    //       (n_beside) -> "FAIL: the program scenes' scripts run in is beside the daemon in the install". Not seen red: the program
-    //       in the bundle, without which the bundle is not made at all.
+    //       (n_beside) -> "FAIL: the program scenes' scripts run in is beside the daemon in the install". T60b,
+    //       the same: the album pictures' program installed to libexec (i_install) -> "... reads album pictures ... in the install"; either
+    //       left out in backend/packaging/assemble_daemon.cmake (i_scripts, i_bundle) -> its line "... in the bundle".
     const fs::path bundled = fs::path(WALLPAPERX_TEST_BUNDLE_DIR) / "daemon";
     for (const fs::path& folder : {binary.parent_path(), bundled / "bin"}) {
+        const std::string where = folder == bundled / "bin" ? "the bundle" : "the install";
         const fs::path scripts = folder / "wallpaperx-scene-scripts";
         check(fs::is_regular_file(scripts) && ::access(scripts.c_str(), X_OK) == 0,
-              ("the program scenes' scripts run in is beside the daemon in " + std::string(folder == bundled / "bin" ? "the bundle" : "the install")).c_str());
+              ("the program scenes' scripts run in is beside the daemon in " + where).c_str());
+        const fs::path albums = folder / "wallpaperx-album-picture";
+        check(fs::is_regular_file(albums) && ::access(albums.c_str(), X_OK) == 0,
+              ("the program that reads album pictures is beside the daemon in " + where).c_str());
     }
     const fs::path unit = unitPath(prefix);
     const bool haveUnit = fs::is_regular_file(unit);

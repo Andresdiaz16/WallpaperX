@@ -2,15 +2,14 @@
 
 #include "battery_watch.h"
 
-#include <poll.h>
+#include "watch_bus.h"
+
 #include <sys/eventfd.h>
-#include <systemd/sd-bus.h>
 #include <unistd.h>
 
 #include <sdbus-c++/sdbus-c++.h>
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -35,12 +34,6 @@ constexpr const char* kOnBattery = "OnBattery";
 // included, ends this soon after the watch starts. What it was waiting for is still waited for.
 constexpr std::chrono::seconds kFirstLookLimit{3};
 
-// No answer yet: from a slow peer, and from one that left before answering.
-bool unanswered(const sdbus::Error& error) {
-    const std::string& name = error.getName();
-    return name == "org.freedesktop.DBus.Error.NoReply" || name == "org.freedesktop.DBus.Error.Timeout";
-}
-
 // Asked by a unique name that has left the bus.
 bool gone(const sdbus::Error& error) {
     const std::string& name = error.getName();
@@ -54,12 +47,6 @@ constexpr const char* kOwnerRule =
 constexpr const char* kChangeRule =
     "type='signal',path='/org/freedesktop/UPower',interface='org.freedesktop.DBus.Properties',"
     "member='PropertiesChanged',arg0='org.freedesktop.UPower'";
-
-// Closed, never flushed: a flush waits for a bus that may never answer.
-struct BusClose {
-    void operator()(sd_bus* bus) const noexcept { sd_bus_close_unref(bus); }
-};
-using Bus = std::unique_ptr<sd_bus, BusClose>;
 
 }  // namespace
 
@@ -286,46 +273,20 @@ bool BatteryWatch::State::wait(sdbus::IConnection::PollData data) {
         data.timeout =
             std::min(data.timeout, std::chrono::duration_cast<std::chrono::microseconds>(lookEnds.time_since_epoch()));
     }
-    std::array<pollfd, 3> fds{{{stopFd, POLLIN, 0}, {data.fd, data.events, 0}, {data.eventFd, POLLIN, 0}}};
-    if (::poll(fds.data(), fds.size(), data.getPollTimeout()) < 0) {
-        if (errno == EINTR) return true;
-        throw std::system_error(errno, std::generic_category(), "cannot wait for the system bus");
-    }
-    if (fds[0].revents != 0) return false;
+    if (!pollBus(stopFd, data)) return false;
     if (looking && std::chrono::steady_clock::now() >= lookEnds) endLook();
-    if ((fds[2].revents & POLLIN) != 0) {
-        // sdbus-c++'s wake-up for its own loop, which is not run here: emptied, or it stays readable.
-        eventfd_t ignored = 0;
-        (void)::eventfd_read(data.eventFd, &ignored);
-    }
     return true;
 }
 
-// The bus once it has taken us in, so that sdbus-c++ has no handshake left to wait for. Null when the watch
-// is ending, or when there is no bus, which is logged.
+// Null when the watch is ending, or when there is no bus, which is logged.
 Bus BatteryWatch::State::connect() {
-    sd_bus* opened = nullptr;
-    int r = sd_bus_open_system(&opened);
-    Bus bus(opened);
-    while (r >= 0) {
-        if (sd_bus_is_ready(bus.get()) > 0) return bus;
-        if (sd_bus_is_open(bus.get()) <= 0) {
-            r = -ECONNRESET;
-            break;
-        }
-        r = sd_bus_process(bus.get(), nullptr);
-        if (r != 0) continue;
-        const int events = sd_bus_get_events(bus.get());
-        std::uint64_t until = 0;
-        r = events < 0 ? events : sd_bus_get_timeout(bus.get(), &until);
-        if (r < 0) break;
-        const std::chrono::microseconds timeout =
-            until == UINT64_MAX ? std::chrono::microseconds::max() : std::chrono::microseconds(until);
-        if (!wait({sd_bus_get_fd(bus.get()), static_cast<short>(events), timeout, -1})) return nullptr;
+    int error = 0;
+    Bus bus = joinBus(sd_bus_open_system, [this](sdbus::IConnection::PollData data) { return wait(data); }, error);
+    if (error != 0) {
+        log(std::string("the system bus cannot be reached, so the computer is taken to be on mains power until the "
+                        "daemon starts again: ") + std::strerror(-error));
     }
-    log(std::string("the system bus cannot be reached, so the computer is taken to be on mains power until the "
-                    "daemon starts again: ") + std::strerror(-r));
-    return nullptr;
+    return bus;
 }
 
 void BatteryWatch::State::run() {

@@ -107,6 +107,8 @@ struct DaemonStatus {
     std::optional<QString> textureResolution;
     // Whether scenes' pictures are drawn from compressed copies, by PictureCompression name.
     std::optional<QString> pictureCompression;
+    // Whether scenes show the music playing, by MediaIntegration name.
+    std::optional<QString> mediaIntegration;
     QString persistenceStatus;
     // readableFromDaemon().
     QString persistenceDetail;
@@ -192,6 +194,9 @@ class DaemonClient : public QObject {
     // Whether their pictures are drawn compressed, "on" or "off" ("" for a choice this app does not know).
     Q_PROPERTY(QString pictureCompression READ pictureCompression NOTIFY statusChanged)
     Q_PROPERTY(bool knowsPictureCompression READ knowsPictureCompression NOTIFY statusChanged)
+    // Whether they show the music playing, likewise.
+    Q_PROPERTY(QString mediaIntegration READ mediaIntegration NOTIFY statusChanged)
+    Q_PROPERTY(bool knowsMediaIntegration READ knowsMediaIntegration NOTIFY statusChanged)
     // The name of the Preset that frameRate and postProcessing amount to, or "" for none; and every name,
     // lightest first. A daemon that knows post-processing knows presets.
     Q_PROPERTY(QString preset READ preset NOTIFY statusChanged)
@@ -241,6 +246,8 @@ public:
     QStringList textureResolutionChoices() const;
     QString pictureCompression() const { return m_status.pictureCompression.value_or(QString()); }
     bool knowsPictureCompression() const { return m_status.pictureCompression.has_value(); }
+    QString mediaIntegration() const { return m_status.mediaIntegration.value_or(QString()); }
+    bool knowsMediaIntegration() const { return m_status.mediaIntegration.has_value(); }
     QString preset() const;
     QStringList presets() const;
     QString persistenceProblem() const;
@@ -279,6 +286,8 @@ public:
     void setTextureResolution(QObject* context, const QString& action, Done done);
     // `action` is a PictureCompression name.
     void setPictureCompression(QObject* context, const QString& action, Done done);
+    // `action` is a MediaIntegration name.
+    void setMediaIntegration(QObject* context, const QString& action, Done done);
     // The folders of Wallpaper Engine scenes of the library, for the daemon to get ready in the background; `whole`
     // when they are every one, so that it may remove what it kept for others. A daemon too old to take them refuses.
     void prepareScenes(QObject* context, const QStringList& folders, bool whole, Done done);

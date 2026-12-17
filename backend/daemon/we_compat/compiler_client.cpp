@@ -386,7 +386,7 @@ std::expected<void, std::string> CompilerClient::launch(Server& server, const st
     };
     UniqueFd theirs;
     if (!socketPair(SOCK_SEQPACKET, server.control, theirs)) return broken("no socket pair", errno);
-    const auto started = startHelper(m_compiler, "wallpaperx-shader-compiler", std::move(theirs));
+    const auto started = startHelper(m_compiler, std::move(theirs));
     if (!started) return broken(started.error().what, started.error().error);
     server.pid = *started;
 

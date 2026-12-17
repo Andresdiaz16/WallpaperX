@@ -71,5 +71,7 @@ bool sceneSettingsDiffer(const WallpaperProperties& a, const WallpaperProperties
 std::filesystem::path defaultShaderCompilerPath();
 // wallpaperx-scene-scripts, the same way.
 std::filesystem::path defaultSceneScriptsPath();
+// wallpaperx-album-picture, the same way.
+std::filesystem::path defaultAlbumPicturePath();
 
 }  // namespace wallpaperx

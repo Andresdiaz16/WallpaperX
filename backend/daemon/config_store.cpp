@@ -61,6 +61,7 @@ constexpr const char* kKeyOnBattery = "on_battery";
 constexpr const char* kKeyPostProcessing = "post_processing";
 constexpr const char* kKeyTextureResolution = "texture_resolution";
 constexpr const char* kKeyPictureCompression = "picture_compression";
+constexpr const char* kKeyMediaIntegration = "media_integration";
 
 // The settings at the root, each carried as text and written only when set.
 constexpr std::pair<const char*, std::string PersistedConfig::*> kRootSettings[] = {
@@ -72,7 +73,8 @@ constexpr std::pair<const char*, std::string PersistedConfig::*> kRootSettings[]
     {kKeyOnBattery, &PersistedConfig::onBatteryJson},
     {kKeyPostProcessing, &PersistedConfig::postProcessingJson},
     {kKeyTextureResolution, &PersistedConfig::textureResolutionJson},
-    {kKeyPictureCompression, &PersistedConfig::pictureCompressionJson}};
+    {kKeyPictureCompression, &PersistedConfig::pictureCompressionJson},
+    {kKeyMediaIntegration, &PersistedConfig::mediaIntegrationJson}};
 
 // load() returns from a dozen places; this is what keeps the descriptor from leaking out
 // of any of them.

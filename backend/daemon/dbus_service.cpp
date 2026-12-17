@@ -358,6 +358,9 @@ void DbusService::registerVTable() {
             sdbus::registerMethod("SetPictureCompression")
                 .implementedAs([this](const std::string& action) { setPictureCompression(action); })
                 .withInputParamNames("action"),
+            sdbus::registerMethod("SetMediaIntegration")
+                .implementedAs([this](const std::string& action) { setMediaIntegration(action); })
+                .withInputParamNames("action"),
             sdbus::registerMethod("PrepareScenes")
                 .implementedAs([this](const std::vector<std::string>& folders, bool whole) { prepareScenes(folders, whole); })
                 .withInputParamNames("folders", "whole"),
@@ -822,6 +825,11 @@ void DbusService::setTextureResolution(SettingCall call, const std::string& acti
 void DbusService::setPictureCompression(const std::string& action) {
     setEveryScreen("SetPictureCompression", "action", action,
                    [&](std::vector<int>&) { return m_manager.setPictureCompression(action); });
+}
+
+void DbusService::setMediaIntegration(const std::string& action) {
+    setEveryScreen("SetMediaIntegration", "action", action,
+                   [&](std::vector<int>& redraw) { return m_manager.setMediaIntegration(action, redraw); });
 }
 
 void DbusService::prepareScenes(const std::vector<std::string>& folders, bool whole) {
@@ -1389,6 +1397,7 @@ std::string DbusService::getStatus() {
     status["post_processing"] = action(quality.postProcessing);
     status["texture_resolution"] = action(quality.textureResolution);
     status["picture_compression"] = action(quality.pictureCompression);
+    status["media_integration"] = action(quality.mediaIntegration);
 
     // `enabled` is null for a setting a newer build wrote, which this one keeps and treats as on.
     // `heard` is what the three levels and the screen's focus report come to now; it does not say

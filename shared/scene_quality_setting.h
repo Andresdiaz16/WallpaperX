@@ -2,7 +2,7 @@
 
 #pragma once
 
-// How well Wallpaper Engine scenes are drawn, on every screen, shared by the daemon, wpxctl and the app.
+// How Wallpaper Engine scenes are drawn and what they are told, on every screen, shared by the daemon, wpxctl and the app.
 // Header-only: the app does not link the daemon.
 
 #include "frame_rate_setting.h"
@@ -52,14 +52,26 @@ inline constexpr ChoiceNames<PictureCompression> kPictureCompressions[] = {
 
 inline constexpr PictureCompression kDefaultPictureCompression = PictureCompression::On;
 
+// Whether scenes are told what plays on the computer: Wallpaper Engine's "Media integration support".
+enum class MediaIntegration { Off, On };
+
+inline constexpr ChoiceNames<MediaIntegration> kMediaIntegrations[] = {
+    {MediaIntegration::Off, "off", "off", "scenes are told that nothing plays, and no media player is asked"},
+    {MediaIntegration::On, "on", "on", "scenes made for it show the song, its album picture and where it stands"},
+};
+
+inline constexpr MediaIntegration kDefaultMediaIntegration = MediaIntegration::On;
+
 static_assert(inEnumOrder(kPostProcessing, PostProcessing::Ultra), "one row per PostProcessing, in the enum's order");
 static_assert(inEnumOrder(kTextureResolutions, TextureResolution::Automatic),
               "one row per TextureResolution, in the enum's order");
 static_assert(inEnumOrder(kPictureCompressions, PictureCompression::On), "one row per PictureCompression, in the enum's order");
+static_assert(inEnumOrder(kMediaIntegrations, MediaIntegration::On), "one row per MediaIntegration, in the enum's order");
 
 constexpr const auto& tableOf(PostProcessing) { return kPostProcessing; }
 constexpr const auto& tableOf(TextureResolution) { return kTextureResolutions; }
 constexpr const auto& tableOf(PictureCompression) { return kPictureCompressions; }
+constexpr const auto& tableOf(MediaIntegration) { return kMediaIntegrations; }
 
 // Sets the frame rate of every screen and the post-processing in one action. Never stored: which one is in
 // force is what the two settings come to (presetOf()).

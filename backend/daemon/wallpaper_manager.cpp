@@ -9,6 +9,7 @@
 #include "crash_record.h"
 #include "kept_rows.h"
 #include "log_escape.h"
+#include "media_watch.h"
 #include "pass_breaks.h"
 #include "renderers/static_renderer.h"
 #include "resume_record.h"
@@ -308,7 +309,8 @@ WallpaperManager::WallpaperManager(Config config)
             m_config.pictureCacheDir, m_config.shaderCompiler, m_config.shaderCacheDir, [this] {
                 ++m_copiesMoved;
                 wakeClock();
-            }});
+            },
+            [this] { m_memoryReturn.ask(); }});
     }
     if (!m_store.enabled()) {
         // Ok, not Fail: this feeds a worst-wins aggregate, so Fail would make every daemon
@@ -339,6 +341,7 @@ WallpaperManager::WallpaperManager(Config config)
     m_postProcessing = loaded.config.postProcessingJson;
     m_textureResolution = loaded.config.textureResolutionJson;
     m_pictureCompression = loaded.config.pictureCompressionJson;
+    m_mediaIntegration = loaded.config.mediaIntegrationJson;
     if (m_preparer) m_preparer->setCompress(pictureCompressionLocked() == PictureCompression::On);
     m_loadPreservable = loaded.preservable;
     m_loadMalformed = loaded.malformedEntries;
@@ -597,7 +600,8 @@ PersistedConfig WallpaperManager::configToWriteLocked() const {
                            .onBatteryJson = m_onBatterySetting,
                            .postProcessingJson = m_postProcessing,
                            .textureResolutionJson = m_textureResolution,
-                           .pictureCompressionJson = m_pictureCompression};
+                           .pictureCompressionJson = m_pictureCompression,
+                           .mediaIntegrationJson = m_mediaIntegration};
 }
 
 std::string WallpaperManager::keptDetail(const std::string& base) const {
@@ -2052,15 +2056,18 @@ void WallpaperManager::requestGlowLocked(PostProcessing before, std::vector<int>
     const PostProcessing now = postProcessingLocked();
     if (now == before) return;
     const bool hdrOnly = now != PostProcessing::Disabled && before != PostProcessing::Disabled;
+    requestScenesLocked(redraw, [hdrOnly](const MonitorState::SceneBuilt& built) {
+        return hdrOnly ? built.glow != we::GlowKind::Hdr : built.glow == we::GlowKind::None;
+    });
+}
+
+template <class Same>
+void WallpaperManager::requestScenesLocked(std::vector<int>& redraw, Same same) noexcept {
     for (auto& [monitorId, state] : m_monitors) {
         if (drawableType(state.type) != Drawable::Scene || state.quarantined) continue;
         // A pass still owed may have read the value before, whatever the last one came to.
         if (state.requestSeq == state.servicedSeq && !state.lastError.empty()) continue;
-        const MonitorState::SceneBuilt& built = state.sceneBuilt;
-        if (built.forSeq == state.wallpaperSeq &&
-            (hdrOnly ? built.glow != we::GlowKind::Hdr : built.glow == we::GlowKind::None)) {
-            continue;
-        }
+        if (state.sceneBuilt.forSeq == state.wallpaperSeq && same(state.sceneBuilt)) continue;
         ++state.requestSeq;
         redraw.push_back(monitorId);
     }
@@ -2110,6 +2117,23 @@ bool WallpaperManager::setPictureCompression(const std::string& action) {
     if (commit == SettingCommit::Skipped) return false;
     if (m_preparer) m_preparer->setCompress(chosen == PictureCompression::On);
     ++m_copiesMoved;
+    awaitPersisted();
+    return commit == SettingCommit::Changed;
+}
+
+bool WallpaperManager::setMediaIntegration(const std::string& action, std::vector<int>& redraw) {
+    const MediaIntegration chosen = requireAction<MediaIntegration>(action);
+    redraw.reserve(redraw.size() + kMaxMonitors);
+    SettingCommit commit = SettingCommit::Skipped;
+    {
+        std::lock_guard<std::mutex> stateLock(m_stateMutex);
+        const MediaIntegration before = mediaIntegrationLocked();
+        commit = commitSettingLocked(m_mediaIntegration, toJsonText(chosen));
+        if (chosen != before) {
+            requestScenesLocked(redraw, [](const MonitorState::SceneBuilt& built) { return !built.status.followsMedia; });
+        }
+    }
+    if (commit == SettingCommit::Skipped) return false;
     awaitPersisted();
     return commit == SettingCommit::Changed;
 }
@@ -3088,6 +3112,10 @@ PictureCompression WallpaperManager::pictureCompressionLocked() const {
     return actionFromJson<PictureCompression>(m_pictureCompression).value_or(kDefaultPictureCompression);
 }
 
+MediaIntegration WallpaperManager::mediaIntegrationLocked() const {
+    return actionFromJson<MediaIntegration>(m_mediaIntegration).value_or(kDefaultMediaIntegration);
+}
+
 bool WallpaperManager::preparationHeldLocked() const {
     return m_stop.inForce() || yieldToBatteryLocked() >= Yield::Pause ||
            (displayAsleepActionLocked() == DisplayAsleepAction::Pause && everyDisplayAsleepLocked());
@@ -3224,7 +3252,8 @@ bool WallpaperManager::resumeCreditStands(const MonitorState& state) {
     if (!state.resumeCredit.at || state.resumeCredit.generation != state.generation || !state.hasFrame) return false;
     const std::optional<Drawable> kind = drawableType(state.type);
     return (kind == Drawable::Clip && state.parkedWallpaperSeq != state.wallpaperSeq) ||
-           (kind == Drawable::Scene && state.sceneBuilt.forSeq == state.wallpaperSeq && state.sceneBuilt.status.moving());
+           (kind == Drawable::Scene && state.sceneBuilt.forSeq == state.wallpaperSeq &&
+            (state.sceneBuilt.status.moving() || state.sceneBuilt.status.followsMedia));
 }
 
 bool WallpaperManager::watchedLocked(int monitorId, const MonitorState& state) const {
@@ -4044,6 +4073,7 @@ ClockRound WallpaperManager::advanceVideo(SteadyTime now) {
     settleStopLocked(round);
     settleOtherAudioLocked(round);
     settleBatteryLocked(round);
+    settleMediaLocked(round);
     followPreparationLocked(round);
     const size_t sessionsBefore = m_videoSessions.size();
     mergeSharedSessionsLocked();
@@ -4069,6 +4099,8 @@ ClockRound WallpaperManager::advanceVideo(SteadyTime now) {
     // Before the scenes, which ask in this round for what m_givenBack having moved lets be tried.
     releaseExpiredStillsLocked(now, round);
     advanceScenesLocked(round);
+    // A round follows every pass, so what one gave back, or took for a scene and let go of, is seen here too.
+    if (std::exchange(m_givenBackReturned, m_givenBack) != m_givenBack) m_memoryReturn.ask();
     return round;
 }
 
@@ -4202,6 +4234,23 @@ void WallpaperManager::settleBatteryLocked(ClockRound& round) {
                                              : "the computer runs on mains power again";
         },
         round);
+}
+
+void WallpaperManager::settleMediaLocked(ClockRound& round) {
+    // What plays is not for the log.
+    keepWatcherLocked(
+        m_mediaWatch, "learn what plays",
+        [this] { return mediaIntegrationLocked() == MediaIntegration::On && anySceneFollowsMediaLocked(); },
+        [](const MediaWatch*, SteadyTime) -> const char* { return nullptr; }, round);
+}
+
+std::shared_ptr<const we::MediaState> WallpaperManager::mediaToTellLocked() {
+    static const auto off = std::make_shared<const we::MediaState>(we::MediaState{.enabled = false});
+    {
+        std::lock_guard<std::mutex> stateLock(m_stateMutex);
+        if (mediaIntegrationLocked() != MediaIntegration::On) return off;
+    }
+    return m_mediaWatch.watcher != nullptr ? m_mediaWatch.watcher->state() : nullptr;
 }
 
 std::optional<WallpaperManager::Stop::Cause> WallpaperManager::stopWantedLocked() const {
@@ -5169,6 +5218,7 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
                         // leaves nothing to draw with throws again.
                         sceneAt = std::chrono::steady_clock::now();
                         scene->scriptsRan = sceneAt;
+                        scene->renderer->setMedia(mediaToTellLocked());
                         runSceneScriptsLocked(*scene, sceneAt);
                         const OutputSize drawnAt{target->width, target->height};
                         try {
@@ -5361,7 +5411,7 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
             if (*kind == Drawable::Scene) {
                 // What GetStatus reports as "scene": nothing until this wallpaper's first build.
                 const MonitorState::SceneBuilt& was = it->second.sceneBuilt;
-                if (was.forSeq != wallpaperSeq || was.status != sceneBuilt.status) m_pictureReportOwed = true;
+                if (was.forSeq != wallpaperSeq || !was.status.saysAs(sceneBuilt.status)) m_pictureReportOwed = true;
                 it->second.sceneBuilt = std::move(sceneBuilt);
                 it->second.sceneLeftAt.reset();
             }
@@ -5713,6 +5763,7 @@ WallpaperManager::Snapshot WallpaperManager::snapshot() const {
     if (!m_pictureCompression.empty()) {
         out.sceneQuality.pictureCompression = actionFromJson<PictureCompression>(m_pictureCompression);
     }
+    if (!m_mediaIntegration.empty()) out.sceneQuality.mediaIntegration = actionFromJson<MediaIntegration>(m_mediaIntegration);
 
     out.sound = soundFromJson(m_sound);
     const auto soundStatus = [this](int monitorId) {

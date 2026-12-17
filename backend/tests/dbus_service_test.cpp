@@ -670,7 +670,10 @@ void runHostChecks(sdbus::IProxy& proxy, const std::string& imagePath, const Che
         {"method", "SetOnBattery", ArgList{{"in", "s:action"}}},
         {"method", "SetPostProcessing", ArgList{{"in", "s:action"}}},
         {"method", "SetTextureResolution", ArgList{{"in", "s:action"}}},
-        // GOAL: P4.452 -- the two are exported with these signatures.
+        // CONTROL: control_batch.sh 2026-12-16 (T60b), --phase ^host, restored green: its "action" renamed "choice" in
+        //       DbusService::registerVTable (backend/daemon/dbus_service.cpp, s_sign) -> "FAIL: wire signature of method <it> is unchanged".
+        {"method", "SetMediaIntegration", ArgList{{"in", "s:action"}}},
+        // GOAL: P4.452 -- SetPictureCompression and PrepareScenes are exported with these signatures.
         // CONTROL: control_batch.sh 2026-12-15 (T52c), --phase ^host, each alone, restored green, in DbusService::registerVTable
         //       (backend/daemon/dbus_service.cpp): "action" renamed "choice" (m_compress) and "whole" renamed "all" (m_prepare) ->
         //       "FAIL: wire signature of method <it> is unchanged".

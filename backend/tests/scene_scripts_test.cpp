@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Scenes with scripts on screen (goals P4.459 to P4.466), judged by the pictures handed to the desktop.
+// Scenes with scripts on screen (goals P4.459 to P4.466), and those that show the music playing or start animations (P4.473 to
+// P4.478), judged by the pictures handed to the desktop. The players are stand-ins on the private bus.
 //
 // In process, as texture_change_test: the manager and its worker, with the real script program. A number a script has is
 // read from the words it writes: 17 characters of block_font.h, a full square for a 1 and a lower half for a 0.
@@ -10,14 +11,17 @@
 #include "tests/block_font.h"
 #include "tests/client/scratch_dir.h"
 #include "tests/other_app_rig.h"
+#include "tests/private_test_bus.h"
 #include "tests/scene_rig.h"
 #include "tests/test_phase.h"
 #include "tests/test_report.h"
 #include "tests/we_item_fixture.h"
 
 #include <nlohmann/json.hpp>
+#include <sdbus-c++/sdbus-c++.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -29,15 +33,23 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
 
+#include <arpa/inet.h>
+#include <dlfcn.h>
 #include <locale.h>
+#include <netinet/in.h>
 #include <signal.h>
 #include <spawn.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -48,6 +60,15 @@ using scene_rig::Pixel;
 using wallpaperx::MonitorStatus;
 using wallpaperx::WallpaperManager;
 using wallpaperx::WallpaperProperties;
+
+// How often the daemon asked the allocator to give memory back.
+std::atomic<int> g_trims{0};
+extern "C" int malloc_trim(std::size_t keep) noexcept {
+    static const auto real = reinterpret_cast<int (*)(std::size_t)>(::dlsym(RTLD_NEXT, "malloc_trim"));
+    const int out = real != nullptr ? real(keep) : 0;
+    g_trims.fetch_add(1);
+    return out;
+}
 
 namespace {
 
@@ -78,11 +99,11 @@ std::string quoted(const std::string& text) { return nlohmann::json(text).dump()
 std::string scripted(const std::string& script, const std::string& value) {
     return R"({"script": )" + quoted(script) + R"(, "value": )" + value + "}";
 }
-// Words in a row from the left edge on. As its author wrote it, the layer has a 1 in every place.
-std::string number(int id, const std::string& script) {
-    return std::format(R"({{"id": {}, "text": {}, "font": "fonts/block.ttf", "pointsize": 1.2, "origin": "5 25 0", "horizontalalign": "left",
+// Words in a row from the left edge on, at that height. As its author wrote it, the layer has a 1 in every place.
+std::string number(int id, const std::string& script, int y = 25) {
+    return std::format(R"({{"id": {}, "text": {}, "font": "fonts/block.ttf", "pointsize": 1.2, "origin": "5 {} 0", "horizontalalign": "left",
                            "verticalalign": "center", "color": "1 1 1"}})",
-                       id, scripted(kBitsFunction + script, quoted(std::string(kBits, 'A'))));
+                       id, scripted(kBitsFunction + script, quoted(std::string(kBits, 'A'))), y);
 }
 std::string layer(int id, const std::string& origin, const std::string& size, const std::string& rest) {
     return std::format(R"({{"id": {}, "name": "layer{}", "image": "models/colour.json", "origin": {}, "size": "{}"{}}})", id, id, origin, size, rest);
@@ -143,6 +164,14 @@ void main() {
                                 {"fonts/block.ttf", blockFont()}};
         we_item::addLayerKind(files, "colour", R"("shader": "coloured", "blending": "translucent", "textures": ["white"])");
         we_item::addLayerKind(files, "large", R"("shader": "coloured", "blending": "translucent", "textures": ["large"])");
+        // As the items that show an album picture have it: no picture of the author's in its place.
+        we_item::addLayerKind(files, "cover", R"("shader": "coloured", "blending": "translucent", "usertextures": [{"name": "$mediaThumbnail"}])");
+        // As others have it, with a stand-in: what every solid layer has for a picture, or one of the author's.
+        files.emplace_back("materials/util/white.tex", we_item::texture({255, 255, 255, 255}));
+        files.emplace_back("materials/green.tex", we_item::texture({0, 255, 0, 255}));
+        for (const auto& [kind, standIn] : {std::pair("coverorwhite", "util/white"), std::pair("coverorgreen", "green")}) {
+            we_item::addLayerKind(files, kind, std::format(R"("shader": "coloured", "blending": "translucent", "textures": ["{}"], "usertextures": [{{"name": "$mediaThumbnail"}}])", standIn));
+        }
         constexpr const char* kProject = R"({"type": "scene", "file": "scene.json", "title": "Scripts", "general": {"properties": {
             "extra": {"type": "bool", "text": "Extra", "value": false, "order": 1}}}})";
         if (library.addItem(id, kProject, files, we_item::sceneJson(objects))) return library.item(id).string();
@@ -154,8 +183,11 @@ void main() {
     bool ok = false;
 };
 
-std::unique_ptr<Desk> desk(const fs::path& pictures = {}) {
+std::unique_ptr<Desk> desk(const fs::path& pictures = {}, const fs::path& settings = {}, Millis idle = 0ms) {
     WallpaperManager::Config c = config();
+    c.configFile = settings;
+    // How long the scene of a hidden screen is kept.
+    if (idle > 0ms) c.idleSessionRelease = idle;
     c.sceneScripts = WALLPAPERX_SCENE_SCRIPTS_PATH;
     c.pictureCacheDir = pictures;
     auto d = std::make_unique<Desk>(std::move(c));
@@ -207,13 +239,13 @@ std::optional<Picture> picture(Desk& d, int monitor) {
 }
 std::string colourOf(const std::optional<Pixel>& p) { return p ? std::format("{} {} {}", p->r, p->g, p->b) : "no picture"; }
 
-// The number number() wrote; nothing where its 17 characters are not all there.
-std::optional<long> read(const Picture& seen) {
+// The number number() wrote at that height; nothing where its 17 characters are not all there.
+std::optional<long> read(const Picture& seen, double y = 25) {
     long out = 0;
     for (int i = 0; i < kBits; ++i) {
         const double x = 7.5 + 5 * i;
-        if (seen.at(x, 23.5).r < 200) return std::nullopt;
-        out = out * 2 + (seen.at(x, 26.5).r > 200 ? 1 : 0);
+        if (seen.at(x, y - 1.5).r < 200) return std::nullopt;
+        out = out * 2 + (seen.at(x, y + 1.5).r > 200 ? 1 : 0);
     }
     return out;
 }
@@ -676,6 +708,654 @@ void kept(const Scenes& w, const fs::path& dir) {
     goesOnWith("when the texture resolution changes");
 }
 
+// ---- the music playing -----------------------------------------------------------------------------------------
+
+constexpr const char* kPlayerInterface = "org.mpris.MediaPlayer2.Player";
+using Values = std::map<std::string, sdbus::Variant>;
+
+// A song is its number: the title is it and the artist a hundred more, both as a script's bits() writes them.
+constexpr long kArtist = 100;
+std::string letters(long n) {
+    std::string out;
+    for (int i = kBits - 1; i >= 0; --i) out += (n >> i & 1) != 0 ? 'A' : 'B';
+    return out;
+}
+
+// A media player, as it is on the bus. One that does not answer owns its name and reads nothing.
+class Player {
+public:
+    Player(const std::string& name, long song, const std::string& cover, const char* status = "Playing", bool answers = true)
+        : m_bus(sdbus::createSessionBusConnection(sdbus::ServiceName{"org.mpris.MediaPlayer2." + name})),
+          m_object(sdbus::createObject(*m_bus, sdbus::ObjectPath{"/org/mpris/MediaPlayer2"})) {
+        set(song, cover);
+        m_status = status;
+        m_object->addVTable(sdbus::registerProperty("PlaybackStatus").withGetter([this] { std::lock_guard lock(m_mutex); return m_status; }),
+                            sdbus::registerProperty("Metadata").withGetter([this] { std::lock_guard lock(m_mutex); return m_metadata; }),
+                            sdbus::registerProperty("Position").withGetter([] { return std::int64_t(1'000'000); }),
+                            sdbus::registerSignal("Seeked").withParameters<std::int64_t>())
+            .forInterface(kPlayerInterface);
+        if (answers) m_bus->enterEventLoopAsync();
+    }
+    void play(long song, const std::string& cover = {}) {
+        set(song, cover);
+        tell("Metadata");
+    }
+    void is(const char* status) {
+        {
+            std::lock_guard lock(m_mutex);
+            m_status = status;
+        }
+        tell("PlaybackStatus");
+    }
+    void jump(int times) {
+        for (int i = 0; i < times; ++i) m_object->emitSignal("Seeked").onInterface(kPlayerInterface).withArguments(std::int64_t(1'000'000));
+    }
+
+private:
+    void set(long song, const std::string& cover) {
+        std::lock_guard lock(m_mutex);
+        m_metadata = {{"mpris:trackid", sdbus::Variant(sdbus::ObjectPath("/track/" + std::to_string(song)))},
+                      {"xesam:title", sdbus::Variant(letters(song))},
+                      {"xesam:artist", sdbus::Variant(std::vector<std::string>{letters(song + kArtist)})},
+                      {"mpris:length", sdbus::Variant(std::int64_t(200'000'000))}};
+        if (!cover.empty()) m_metadata.emplace("mpris:artUrl", sdbus::Variant(cover));
+    }
+    void tell(const char* property) { m_object->emitPropertiesChangedSignal(kPlayerInterface, {sdbus::PropertyName{property}}); }
+
+    std::mutex m_mutex;
+    Values m_metadata;
+    std::string m_status;
+    std::unique_ptr<sdbus::IConnection> m_bus;
+    std::unique_ptr<sdbus::IObject> m_object;
+};
+
+// The title, slow to come, the artist and the album picture. Nothing else, so nothing moves in it.
+constexpr const char* kCoverLayer = R"({"id": 3, "image": "models/cover.json", "origin": "50 8 0", "size": "10 10"})";
+std::string musicScene(const Scenes& w, const std::string& id) {
+    return w.write(id, number(1, "export function mediaPropertiesChanged(event) { const from = Date.now(); while (Date.now() - from < 60); thisLayer.text = event.title; }", 42) +
+                           "," + number(2, "export function mediaPropertiesChanged(event) { thisLayer.text = event.artist; }") + "," + kCoverLayer);
+}
+
+struct Covers {
+    explicit Covers(const fs::path& dir) : folder(dir) {
+        std::error_code ec;
+        fs::create_directories(dir, ec);
+        writeSolidPng((dir / "a red one.png").string(), 64, 64, {255, 0, 0, 255});
+        writeSolidPng((dir / "blue.png").string(), 64, 64, {0, 0, 255, 255});
+    }
+    std::string red() const { return "file://" + folder.string() + "/a%20red%20one.png"; }
+    std::string blue() const { return "file://" + folder.string() + "/blue.png"; }
+    // As the music player Elisa gives one: the picture itself in the address, a JPEG called a PNG. Green, with noise around it
+    // that makes it as long as a real one.
+    static std::string inAddress() {
+        constexpr int kSide = 1024;
+        std::vector<unsigned char> rgb(std::size_t(kSide) * kSide * 3);
+        std::uint32_t noise = 1;
+        for (int y = 0; y < kSide; ++y) {
+            for (int x = 0; x < kSide; ++x) {
+                const bool green = std::abs(x - kSide / 2) < kSide / 4 && std::abs(y - kSide / 2) < kSide / 4;
+                noise = noise * 1664525 + 1013904223;
+                for (int c = 0; c < 3; ++c) rgb[(std::size_t(y) * kSide + x) * 3 + c] = green ? (c == 1 ? 255 : 0) : static_cast<unsigned char>(noise >> (8 + 8 * c));
+            }
+        }
+        std::string jpeg;
+        stbi_write_jpg_to_func([](void* out, void* bytes, int n) { static_cast<std::string*>(out)->append(static_cast<const char*>(bytes), std::size_t(n)); },
+                               &jpeg, kSide, kSide, 3, rgb.data(), 90);
+        constexpr std::string_view kDigits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string out = "data:image/png;base64,";
+        for (std::size_t i = 0; i < jpeg.size(); i += 3) {
+            const auto byte = [&](std::size_t at) { return at < jpeg.size() ? std::uint32_t(static_cast<unsigned char>(jpeg[at])) : 0u; };
+            const std::uint32_t three = byte(i) << 16 | byte(i + 1) << 8 | byte(i + 2);
+            for (std::size_t c = 0; c < 4; ++c) out += i + c <= jpeg.size() ? kDigits[three >> (18 - 6 * c) & 63] : '=';
+        }
+        return out;
+    }
+    fs::path folder;
+};
+
+struct Music {
+    std::optional<long> title, artist;
+    std::optional<Pixel> cover;
+    bool shows(long song, Pixel picture) const { return title == song && artist == song + kArtist && scene_rig::near(cover, picture); }
+    bool none() const { return !title && !artist && scene_rig::near(cover, kClear); }
+    std::string words() const {
+        const auto of = [](const std::optional<long>& n) { return n ? std::to_string(*n) : std::string("none"); };
+        return std::format(" (title {}, artist {}, picture {})", of(title), of(artist), colourOf(cover));
+    }
+};
+Music musicOn(Desk& d, int monitor) {
+    const auto seen = picture(d, monitor);
+    return seen ? Music{read(*seen, 42), read(*seen), seen->at(50, 8)} : Music{};
+}
+// Whether the screen came to show the song with that picture, kClear for none, and still does a while after.
+void checkSong(Desk& d, int monitor, long song, Pixel cover, const std::string& what, Millis after = 0ms) {
+    Music seen;
+    bool so = waitFor(10s, [&] { return (seen = musicOn(d, monitor)).shows(song, cover); });
+    if (so && after > 0ms) {
+        std::this_thread::sleep_for(after);
+        so = (seen = musicOn(d, monitor)).shows(song, cover);
+    }
+    check(so, what + seen.words());
+}
+bool onBus(const char* goal) {
+    std::string why;
+    if (onPrivateTestBus(why)) return true;
+    notVerified(goal, why);
+    return false;
+}
+
+// GOAL (P4.473): a scene shows the title, the artist and the album picture of the song playing, together, also after the next
+//       song and when nothing else in it moves; a song without a picture shows none, and no white square; a picture sent
+//       inside its address, whatever type it names, is shown as one from a file.
+// WHY-THIS-SHAPE: every picture between two songs is looked at: the title's script takes longer than a frame waits for it, so a
+//       renderer taking the album picture before its scripts' words shows the new one beside the old title. The other way round
+//       is right for a moment, as a file may take long to read, and is not judged. The second screen has the picture alone,
+//       no script that could bring a frame along. The picture in the address has a colour no other has, and is longer than a
+//       file's address may be: a small one would pass under that limit.
+// CONTROL: control_batch.sh 2026-12-16 (T60a), each alone, restored green, NVIDIA, --phase songs:
+//       backend/daemon/we_render/scene_renderer.cpp shownMedia() giving the newest whatever the scripts know (m_early) ->
+//       "FAIL: the album picture never changes before the title"; scriptRevision() leaving the album picture out (m_still) ->
+//       "FAIL: a scene of an album picture alone shows that of ..."; a layer with no picture drawn all the same, in white
+//       (m_white, again as T60d) -> "FAIL: title, artist and album picture are those of a song without a picture";
+//       backend/daemon/media_watch.cpp take() asking for the first picture alone (m_next, again as T60b) -> "... of the next
+//       song". T60b, the same: pictureIn() reading none in an address (n_data), only one called a JPEG (n_type), or none longer
+//       than a file's address (n_long) -> "... of a song with its picture in the address".
+// COVERAGE-ASSERT: the pictures looked at are counted.
+void songs(const Scenes& w, const fs::path& dir) {
+    if (!onBus("P4.473")) return;
+    const Covers covers(dir);
+    const auto d = desk();
+    if (!begins(*d, 0, musicScene(w, "580"), "P4.473") || !begins(*d, 1, w.write("581", kCoverLayer), "P4.473")) return;
+    const struct {
+        const char* what;
+        std::string cover;
+        Pixel want;
+    } steps[] = {{"the first song", covers.red(), kRed},
+                 {"the next song", covers.blue(), kBlue},
+                 {"a song without a picture", "", kClear},
+                 {"a song with its picture in the address", Covers::inAddress(), kGreen},
+                 {"a song with one after it", covers.red(), kRed}};
+    // Longer than any address of a file may be.
+    if (steps[3].cover.size() < 100000) return harnessFailure("the picture in the address is only " + std::to_string(steps[3].cover.size()) + " characters");
+    std::unique_ptr<Player> player;
+    int looks = 0, early = 0;
+    long song = 0;
+    for (const auto& step : steps) {
+        ++song;
+        player ? player->play(song, step.cover) : void(player = std::make_unique<Player>("one", song, step.cover));
+        const Pixel before = song == 1 ? kClear : steps[song - 2].want;
+        Music seen;
+        const bool came = waitFor(10s, [&] {
+            seen = musicOn(*d, 0);
+            ++looks;
+            early += seen.title != song && seen.cover && !scene_rig::near(seen.cover, before) ? 1 : 0;
+            return seen.shows(song, step.want);
+        });
+        check(came, std::string("title, artist and album picture are those of ") + step.what + seen.words());
+        std::optional<Pixel> alone;
+        const bool follows = waitFor(10s, [&] {
+            const auto other = picture(*d, 1);
+            alone = other ? std::optional(other->at(50, 8)) : std::nullopt;
+            return scene_rig::near(alone, step.want);
+        });
+        check(follows, std::string("a scene of an album picture alone shows that of ") + step.what + " (" + colourOf(alone) + ")");
+    }
+    if (looks < 12) return harnessFailure("only " + std::to_string(looks) + " pictures were looked at over five songs");
+    check(early == 0, "the album picture never changes before the title (" + std::to_string(early) + " of " + std::to_string(looks) + " pictures)");
+}
+
+// What the script of a scene was told of album pictures, one digit for each time: 1 for none, 2 for one. And its two layers that
+// have a stand-in: plain white, and the author's own green.
+struct Told {
+    std::optional<long> log;
+    std::optional<Pixel> white, green;
+    bool is(long want, Pixel plain, Pixel own) const { return log == want && scene_rig::near(white, plain) && scene_rig::near(green, own); }
+    std::string words() const {
+        std::string digits;
+        for (long n = log.value_or(0); n > 0; n /= 4) digits.insert(0, std::to_string(n % 4));
+        return std::format(" (it was told {}, for white {}, for green {})", !log ? "nothing readable" : digits.empty() ? "nothing" : digits, colourOf(white), colourOf(green));
+    }
+};
+std::string toldScene(const Scenes& w, const std::string& id) {
+    return w.write(id, number(1, "let log = 0; export function mediaThumbnailChanged(event) { log = log * 4 + (event.hasThumbnail ? 2 : 1); } export function update() { return bits(log); }", 42) +
+                           R"(,{"id": 2, "image": "models/coverorwhite.json", "origin": "25 8 0", "size": "10 10"})"
+                           R"(,{"id": 3, "image": "models/coverorgreen.json", "origin": "75 8 0", "size": "10 10"})");
+}
+Told toldOn(Desk& d, int monitor) {
+    const auto seen = picture(d, monitor);
+    return seen ? Told{read(*seen, 42), seen->at(25, 8), seen->at(75, 8)} : Told{};
+}
+
+// GOAL (P4.473): a script hears that the song playing has no picture, when its scene starts and when the music does; one whose
+//       picture takes long to read is not first told of as one without. With no picture a layer whose stand-in is util/white
+//       shows what is behind it, and one with another stand-in shows that.
+// WHY-THIS-SHAPE: the script writes all it was told, not the last of it, so a word too many, taken back soon after, is seen. The
+//       second scene starts with the song already known, which the first one shows; else it might hear of it as a change.
+// CONTROL: control_batch.sh 2026-12-16 (T60d), each alone, restored green, NVIDIA, --phase songs:
+//       backend/daemon/we_scripts/scene_scripts.cpp withMedia() telling of a picture that changed alone (w_tell) -> "FAIL: a script
+//       hears that the song that begins has no picture"; the same for a scene's start alone (w_start) -> "FAIL: a script hears at
+//       its start ..."; backend/daemon/we_render/scene_renderer.cpp layerPass() keeping util/white (w_box) -> "FAIL: a white
+//       stand-in is not drawn ..."; dropping any stand-in (w_own) -> "FAIL: a stand-in of the author's is drawn ...";
+//       backend/daemon/media_watch.cpp tell() not waiting for the picture (w_slow) -> "FAIL: a song whose picture takes long ...".
+// COVERAGE-ASSERT: the slow picture has to come later than a change is told of, or the phase fails as the harness's fault.
+void withoutPicture(const Scenes& w, const fs::path& dir) {
+    if (!onBus("P4.473")) return;
+    const Covers covers(dir);
+    const std::string slow = (dir / "slow.png").string();
+    {
+        constexpr int kSide = 7000;
+        std::vector<unsigned char> rgb(std::size_t(kSide) * kSide * 3);
+        for (std::size_t i = 0; i < rgb.size(); i += 3) rgb[i] = 255;
+        // The PNG filter that takes the longest to undo.
+        const int usual = std::exchange(stbi_write_force_png_filter, 4);
+        const bool written = stbi_write_png(slow.c_str(), kSide, kSide, 3, rgb.data(), kSide * 3) != 0;
+        stbi_write_force_png_filter = usual;
+        if (!written) return harnessFailure("the slow picture could not be written");
+    }
+    const auto d = desk();
+    Told seen;
+    const auto comes = [&](int monitor, long log, Pixel plain, Pixel own) {
+        return waitFor(10s, [&] { return (seen = toldOn(*d, monitor)).is(log, plain, own); });
+    };
+    if (!begins(*d, 0, toldScene(w, "583"), "P4.473")) return;
+    const bool silent = comes(0, 0, kClear, kGreen);
+    check(silent, "with no music a white stand-in is not drawn, and the author's own is" + seen.words());
+
+    auto player = std::make_unique<Player>("one", 1, "");
+    const bool first = waitFor(10s, [&] { return (seen = toldOn(*d, 0)).log == 1; });
+    check(first, "a script hears that the song that begins has no picture" + seen.words());
+    check(scene_rig::near(seen.white, kClear), "a white stand-in is not drawn for a song without a picture" + seen.words());
+    check(scene_rig::near(seen.green, kGreen), "a stand-in of the author's is drawn for a song without a picture" + seen.words());
+    if (!begins(*d, 1, toldScene(w, "584"), "P4.473")) return;
+    const bool atStart = waitFor(10s, [&] { return (seen = toldOn(*d, 1)).log == 1; });
+    check(atStart, "a script hears at its start that the song playing has no picture" + seen.words());
+
+    player->play(2, covers.red());
+    const bool red = waitFor(10s, [&] { return scene_rig::near((seen = toldOn(*d, 0)).white, kRed) && scene_rig::near(seen.green, kRed); });
+    check(red, "either layer shows the picture of a song that has one" + seen.words());
+    player.reset();
+    const bool gone = waitFor(10s, [&] { return scene_rig::near((seen = toldOn(*d, 0)).white, kClear) && scene_rig::near(seen.green, kGreen); });
+    check(gone, "either layer is as before once the player quit" + seen.words());
+    if (!red || !gone || !seen.log) return notVerified("P4.473", "a slow picture was not tried, as the scene does not show what came before it");
+
+    // Past the time in which a further change would wait anyway.
+    std::this_thread::sleep_for(500ms);
+    const long before = *seen.log;
+    const auto from = Clock::now();
+    player = std::make_unique<Player>("two", 3, "file://" + slow);
+    const bool came = waitFor(10s, [&] { return scene_rig::near((seen = toldOn(*d, 0)).white, kRed); });
+    const auto took = std::chrono::duration_cast<Millis>(Clock::now() - from);
+    if (came && took < 250ms) return harnessFailure("the slow picture was there after " + std::to_string(took.count()) + " ms" + seen.words());
+    check(came && seen.log == before * 4 + 2, "a song whose picture takes long to read is not first told of as one without (" +
+                                                  std::to_string(took.count()) + " ms)" + seen.words());
+}
+
+// A listener on loopback; how many have connected.
+struct Listener {
+    Listener() : fd(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)) {
+        sockaddr_in at{};
+        at.sin_family = AF_INET;
+        at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t size = sizeof at;
+        if (fd >= 0 && ::bind(fd, reinterpret_cast<sockaddr*>(&at), size) == 0 && ::listen(fd, 8) == 0 &&
+            ::getsockname(fd, reinterpret_cast<sockaddr*>(&at), &size) == 0) {
+            port = ntohs(at.sin_port);
+        }
+    }
+    ~Listener() {
+        if (fd >= 0) ::close(fd);
+    }
+    int connections() const {
+        int n = 0;
+        for (int one; (one = ::accept(fd, nullptr, nullptr)) >= 0; ++n) ::close(one);
+        return n;
+    }
+    int fd;
+    int port = 0;
+};
+
+// GOAL (P4.474): of several players the one playing is shown, else the last one paused; one that quits, hangs, floods or names a
+//       bad picture file leaves the scene, and the daemon's stop, as they were; nothing is fetched from the network.
+// WHY-THIS-SHAPE: each song has a number of its own, so a picture names its player. What must not change is looked at again
+//       a while later than a change is told of. A bad picture file comes after a good one, which would otherwise stay. The
+//       player that answers nothing is there through all the rest, the daemon's stop included.
+// CONTROL: control_batch.sh 2026-12-16 (T60a), each alone, restored green, NVIDIA, --phase players,
+//       backend/daemon/media_watch.cpp: chosen() not asking who plays (p_rank) -> "FAIL: the one playing is shown beside one
+//       that came later, paused"; nor who was last (p_last) -> "FAIL: with none playing the last one paused is shown"; follow()
+//       telling nothing of one that quit (p_quit) -> "FAIL: no song is shown once the last player quit"; askEverything()
+//       waiting for its answer (p_hang) -> "FAIL: a player is shown beside one that does not answer"; serve() waiting for its
+//       answers at the end (p_stop) -> "FAIL: the daemon stops at once beside a player that hangs"; wait() keeping the picture
+//       before for a file that is none (p_bad) -> "FAIL: a song whose picture file is none ..."; pictureIn() connecting to a http
+//       address (p_net) -> "FAIL: nothing is fetched from the network"; kMaxSignals past reach (p_flood) -> "FAIL: one that
+//       floods the bus is left for the other". p_hang, p_bad, p_net and p_flood again as T60b, their code having changed.
+void players(const Scenes& w, const fs::path& dir) {
+    if (!onBus("P4.474")) return;
+    const Covers covers(dir);
+    const std::string text = (dir / "words.png").string(), pipe = (dir / "pipe.png").string();
+    const Listener web;
+    if (!we_item::writeFile(text, "no picture") || ::mkfifo(pipe.c_str(), 0600) != 0 || web.port == 0) return harnessFailure("the bad pictures could not be made");
+    auto d = desk();
+    if (!begins(*d, 0, musicScene(w, "582"), "P4.474")) return;
+    constexpr Millis kLater = 800ms;
+    const std::string red = covers.red(), blue = covers.blue();
+    {
+        auto one = std::make_unique<Player>("one", 1, red);
+        checkSong(*d, 0, 1, kRed, "a player that plays is shown");
+        auto two = std::make_unique<Player>("two", 2, blue, "Paused");
+        checkSong(*d, 0, 1, kRed, "the one playing is shown beside one that came later, paused", kLater);
+        two->is("Playing");
+        one->is("Paused");
+        checkSong(*d, 0, 2, kBlue, "the one that plays now is shown beside one paused", kLater);
+        two->is("Paused");
+        checkSong(*d, 0, 2, kBlue, "with none playing the last one paused is shown", kLater);
+        two.reset();
+        checkSong(*d, 0, 1, kRed, "when it quits the other one paused is shown");
+        one.reset();
+        Music seen;
+        const bool gone = waitFor(10s, [&] { return (seen = musicOn(*d, 0)).none(); });
+        check(gone, "no song is shown once the last player quit" + seen.words());
+    }
+    const Player hangs("hangs", 3, red, "Playing", false);
+    Player good("good", 4, red);
+    checkSong(*d, 0, 4, kRed, "a player is shown beside one that does not answer");
+    good.play(5, "file://" + text);
+    checkSong(*d, 0, 5, kClear, "a song whose picture file is none shows no picture", kLater);
+    good.play(6, red);
+    checkSong(*d, 0, 6, kRed, "a good picture is shown after a bad one");
+    good.play(11, "file://" + pipe);
+    checkSong(*d, 0, 11, kClear, "a song whose picture file is a pipe nobody writes to shows none", kLater);
+    good.play(7, std::format("http://127.0.0.1:{}/cover.png", web.port));
+    checkSong(*d, 0, 7, kClear, "a song whose picture is on the network shows none", kLater);
+    check(web.connections() == 0, "nothing is fetched from the network");
+    good.play(8, red);
+    checkSong(*d, 0, 8, kRed, "the song before the flood is shown");
+    Player floods("floods", 9, blue);
+    checkSong(*d, 0, 9, kBlue, "a player that began to play last is shown");
+    floods.jump(3000);
+    checkSong(*d, 0, 8, kRed, "one that floods the bus is left for the other", kLater);
+    const auto from = Clock::now();
+    d.reset();
+    const auto took = std::chrono::duration_cast<Millis>(Clock::now() - from);
+    check(took < 3s, "the daemon stops at once beside a player that hangs (" + std::to_string(took.count()) + " ms)");
+}
+
+// GOAL (P4.475): with "Show the music playing" off no song is shown, also in a paused scene, and on again it is, also in a pause
+//       for another screen's application; the choice is kept over a restart.
+// WHY-THIS-SHAPE: the song is on the paused screen when the setting goes off, and comes back when it goes on, so the pause is not
+//       what keeps it away. Both pauses are tried, as the daemon takes the second for a screen out of sight; that it is in
+//       force is asked first, since a scene that plays shows the song too. After the restart the player still plays, and the
+//       pictures are looked at for longer than a song took to come before.
+// CONTROL: control_batch.sh 2026-12-16 (T60a), each alone, restored green, NVIDIA, --phase musicOff,
+//       backend/daemon/wallpaper_manager.cpp unless named: the setting not asked by settleMediaLocked() and mediaToTellLocked()
+//       (o_off) -> "FAIL: no song is shown once the setting is off"; setMediaIntegration() asking for no pass (o_paused) ->
+//       "FAIL: ... in a paused scene once the setting is off"; backend/daemon/wallpaper_manager_scenes.cpp
+//       advanceScenesLocked() not telling a paused scene what came after its pass (o_on, again as T60b) -> "FAIL: the song is
+//       shown in a paused scene once it is on again"; telling only one paused in its own right (o_view, T60b) -> "FAIL: ... in a
+//       scene paused for another screen once it is on again", and o_paused (T60b) its line for off; the setting not read at the
+//       start (o_kept) -> "FAIL: the setting is still off after a restart".
+void musicOff(const Scenes& w, const fs::path& dir) {
+    if (!onBus("P4.475")) return;
+    const Covers covers(dir / "covers");
+    const std::string scene = musicScene(w, "583");
+    const Player player("one", 1, covers.red());
+    const auto choose = [](Desk& d, const char* action) {
+        std::vector<int> redraw;
+        d.manager.setMediaIntegration(action, redraw);
+        for (const int id : redraw) d.worker.post(id);
+        d.worker.wake();
+    };
+    const auto away = [](Desk& d, const std::string& what) {
+        Music seen;
+        const bool gone = waitFor(10s, [&] { seen = musicOn(d, 0); return seen.title != 1 && seen.artist != 1 + kArtist && scene_rig::near(seen.cover, kClear); });
+        check(gone, what + seen.words());
+    };
+    {
+        const auto d = desk({}, dir / "config.json");
+        if (!begins(*d, 0, scene, "P4.475")) return;
+        checkSong(*d, 0, 1, kRed, "the song is shown with the setting as it comes");
+        choose(*d, "off");
+        away(*d, "no song is shown once the setting is off");
+        choose(*d, "on");
+        checkSong(*d, 0, 1, kRed, "the song is shown once it is on again");
+        // Paused by its user, and not for a window that covers it: one in sight.
+        d->manager.setMonitorPause(0, "always_paused");
+        d->worker.wake();
+        if (!d->settle()) return;
+        choose(*d, "off");
+        away(*d, "no song is shown in a paused scene once the setting is off");
+        choose(*d, "on");
+        checkSong(*d, 0, 1, kRed, "the song is shown in a paused scene once it is on again");
+        // Paused for an application that fills another screen, so this one is in sight too.
+        d->manager.setMonitorPause(0, "play");
+        d->fullscreen(kScreens[1], true);
+        if (!d->settle()) return;
+        if (!d->manager.snapshot().pause[0].paused) return notVerified("P4.475", "an application filling another screen does not pause this one");
+        checkSong(*d, 0, 1, kRed, "the song stays in a scene paused for another screen");
+        // What it was told while it played between the two pauses may still be on its way, and would bring a picture of its own.
+        if (!waitFor(10s, [&] { return d->still(0); })) return notVerified("P4.475", "the paused scene did not come to rest");
+        choose(*d, "off");
+        away(*d, "no song is shown in a scene paused for another screen once the setting is off");
+        choose(*d, "on");
+        checkSong(*d, 0, 1, kRed, "the song is shown in a scene paused for another screen once it is on again");
+        choose(*d, "off");
+    }
+    const auto d = desk({}, dir / "config.json");
+    if (!begins(*d, 0, scene, "P4.475")) return;
+    int looks = 0, shown = 0;
+    waitFor(2s, [&] {
+        const Music seen = musicOn(*d, 0);
+        ++looks;
+        shown += seen.title == 1 || seen.artist == 1 + kArtist || !scene_rig::near(seen.cover, kClear) ? 1 : 0;
+        return false;
+    });
+    if (looks < 10) return harnessFailure("only " + std::to_string(looks) + " pictures were looked at in two seconds");
+    check(shown == 0 && d->manager.snapshot().sceneQuality.mediaIntegration == wallpaperx::MediaIntegration::Off,
+          std::format("the setting is still off after a restart, and no song is shown ({} of {} pictures show one)", shown, looks));
+}
+
+// GOAL (P4.477): a scene that follows the music costs no frames while nothing changes, and follows the next song after its
+//       screen was hidden and shown.
+// WHY-THIS-SHAPE: the song has a length and plays, so it has a time that moves on, which no script of the scene asks for. The
+//       screen is hidden for longer than its scene is kept, so showing it has to notice that a song was missed.
+// CONTROL: control_batch.sh 2026-12-16 (T60a), each alone, restored green, NVIDIA, --phase calm:
+//       backend/daemon/we_render/scene_renderer.cpp orRetry() asking for a frame while an album picture is seen (c_cost) ->
+//       "FAIL: a scene that shows the song is not drawn again ..."; backend/daemon/wallpaper_manager_scenes.cpp
+//       advanceScenesLocked() building no scene again for the music (c_missed) -> "FAIL: the song that began while the screen
+//       was hidden is shown"; telling a scene the first state alone (c_next) -> "FAIL: the song after that is shown too".
+void calm(const Scenes& w, const fs::path& dir) {
+    if (!onBus("P4.477")) return;
+    const Covers covers(dir);
+    const auto d = desk({}, {}, 500ms);
+    Player player("one", 1, covers.red());
+    if (!begins(*d, 0, musicScene(w, "584"), "P4.477")) return;
+    checkSong(*d, 0, 1, kRed, "the song is shown");
+    std::this_thread::sleep_for(500ms);
+    check(d->still(0, 2s), "a scene that shows the song is not drawn again while nothing changes");
+    d->visible(kScreens[0], false, kPlasma);
+    std::this_thread::sleep_for(2s);
+    player.play(2, covers.blue());
+    std::this_thread::sleep_for(1s);
+    d->visible(kScreens[0], true, kPlasma);
+    checkSong(*d, 0, 2, kBlue, "the song that began while the screen was hidden is shown");
+    player.play(3, covers.red());
+    checkSong(*d, 0, 3, kRed, "the song after that is shown too");
+    std::this_thread::sleep_for(500ms);
+    check(d->still(0, 1500ms), "nor is it drawn again after that");
+}
+
+// ---- animations that scripts start and stop ----------------------------------------------------------------------
+
+// A white layer whose transparency is an animation's at 10 frames a second, 0 at its first frame and 1 from frame `full` on.
+std::string fading(int id, int x, const std::string& options, int full = 20, int length = 20) {
+    return std::format(R"({{"id": {0}, "name": "layer{0}", "image": "models/colour.json", "origin": "{1} 42 0", "size": "8 8", "alpha": {{"animation": {{
+                           "c0": [{{"frame": 0, "value": 0}}, {{"frame": {3}, "value": 1}}],
+                           "options": {{"fps": 10, "length": {4}, {2}}}}}, "value": 0}}}})", id, x, options, full, length);
+}
+// The frame such a layer is at, by its red, with `full` at 20.
+double frameAt(const Picture& seen, int x) { return (seen.at(x, 42).r - double(kClear.r)) / (255 - kClear.r) * 20; }
+
+// GOAL (P4.476): a script that starts an animation is seen to: it plays from its start, ends, and stands, and does so again;
+//       script and drawing agree on its frame; an animation no script touches plays as before.
+// WHY-THIS-SHAPE: the layer's shade and the number the script writes are read from the same picture. They may be one frame
+//       apart while it plays, a script's answer being late by one at times, and are the same once it stands. Started later
+//       than it lasts, one counted from the scene's start would be at its end at once, so the frames in between are counted.
+// CONTROL: control_batch.sh 2026-12-16 (T60a), each alone, restored green, NVIDIA, --phase animations:
+//       backend/daemon/we_scripts/script_library.js, Run.play() counting from the scene's start (a_start), or not going back
+//       from the end (a_again) -> "FAIL: an animation plays from its start to its end the first time ...", "... the second time
+//       ..."; backend/daemon/we_render/scene_renderer.cpp not asking the scripts how it plays (a_ignored) -> "... the first
+//       time ..."; backend/daemon/we_scripts/script_host.cpp playheadAt() half a second ahead (a_agree) -> "FAIL: the script
+//       and the picture agree on its frame ..."; backend/daemon/we_compat/scene_values.h playbackOf() always playing (a_waits)
+//       -> "FAIL: one that waits for its script stands at its start", never playing (a_alone) -> "FAIL: an animation no script
+//       touches plays to its end"; backend/daemon/we_compat/playback.h playhead() never ending one (a_stands) -> "FAIL: once at
+//       its end it stands ...".
+// COVERAGE-ASSERT: at least five different frames between the first and the last are seen of each.
+void animations(const Scenes& w) {
+    const std::string script = R"(
+let fade;
+export function init() { fade = thisScene.getLayer('layer1').getAnimation('fade'); }
+export function applyUserProperties(changed) { if (changed.extra) fade.play(); }
+export function update() { return bits(Math.round(fade.getFrame())); }
+)";
+    const auto d = desk();
+    if (!begins(*d, 0, w.write("590", fading(1, 10, R"("mode": "single", "startpaused": true, "name": "fade")") + "," + fading(2, 50, R"("mode": "single")") + "," +
+                                          number(3, script)), "P4.476")) return;
+    std::set<int> between;
+    double own = -1, started = -1;
+    // Until the layer at `x` is at its last frame.
+    const auto plays = [&](int x, const std::function<void(const Picture&)>& look) {
+        between.clear();
+        return waitFor(8s, [&] {
+            const auto seen = picture(*d, 0);
+            if (!seen) return false;
+            const double frame = frameAt(*seen, x);
+            if (frame > 0.6 && frame < 19.4) between.insert(int(std::lround(frame)));
+            look(*seen);
+            return frame > 19.6;
+        });
+    };
+    const bool alone = plays(50, [&](const Picture& seen) { own = std::max(own, frameAt(seen, 10)); });
+    check(alone && between.size() >= 5, "an animation no script touches plays to its end (" + std::to_string(between.size()) + " frames seen between)");
+    check(own < 0.4, std::format("one that waits for its script stands at its start (it was at frame {:.1f})", own));
+    for (const std::string time : {"first", "second"}) {
+        std::this_thread::sleep_for(500ms);
+        int apart = 0;
+        give(*d, 0, {{"scene.extra", true}});
+        const bool ended = plays(10, [&](const Picture& seen) {
+            started = frameAt(seen, 10);
+            const auto says = read(seen);
+            // On the second time it stands at its end until the script has started it.
+            if (started < 19.4 && (!says || std::abs(double(*says) - started) > 1.3)) ++apart;
+        });
+        // The second time the wait above may end before it began.
+        const bool again = time == "first" || between.size() >= 5 || plays(10, [](const Picture&) {});
+        check(ended && again && between.size() >= 5,
+              std::format("an animation plays from its start to its end the {} time a script starts it ({} frames seen between, it is at {:.1f})", time, between.size(), started));
+        check(apart == 0, std::format("the script and the picture agree on its frame the {} time ({} pictures apart)", time, apart));
+        std::optional<Picture> seen;
+        const bool stands = d->still(0, 1500ms) && (seen = picture(*d, 0)) && frameAt(*seen, 10) > 19.6 && read(*seen) == 20;
+        check(stands, "once at its end it stands, for the script too, and nothing is drawn the " + time + " time");
+        give(*d, 0, {{"scene.extra", false}});
+    }
+}
+
+// GOAL (P4.476): a value a script sets beside an animation that plays gives way to it, so two songs within one fade leave nothing
+//       invisible; beside one that stands, the set value is the last word.
+// WHY-THIS-SHAPE: the fade is full early and then holds, as in the items it was seen in, and the second change comes while it
+//       holds. During the rise the animation's next step takes the value back by itself, so a fade that rises to its end passes
+//       with the rule taken out. The script writes how often it was told, times ten, and how often the animation played then.
+// CONTROL: control_batch.sh 2026-12-16 (T60c), each alone, restored green, NVIDIA, --phase animations,
+//       backend/daemon/we_scripts/script_library.js: no value ever giving way (g_out) -> "FAIL: a layer faded in twice within
+//       one fade is seen at the end"; every set value dropped, also where the animation stands (g_always) -> "FAIL: a value a
+//       script sets beside an animation that stands is the last word".
+void givesWay(const Scenes& w) {
+    const auto d = desk();
+    if (!begins(*d, 0, w.write("593", fading(1, 10, R"("mode": "single", "startpaused": true, "name": "fade")", 5, 30) + "," + number(2, R"(
+let faded, fade, told = 0, playing = 0;
+export function init() {
+    faded = thisScene.getLayer('layer1');
+    fade = faded.getAnimation('fade');
+    faded.alpha = 1;
+}
+export function applyUserProperties() {
+    if (told > 0) {
+        if (fade.isPlaying()) ++playing;
+        faded.alpha = 0;
+        fade.play();
+    }
+    thisLayer.text = bits(10 * told++ + playing);
+}
+)")), "P4.476")) return;
+    double frame = -1;
+    std::optional<long> says;
+    const auto look = [&] {
+        const auto seen = picture(*d, 0);
+        if (!seen) return false;
+        frame = frameAt(*seen, 10);
+        says = read(*seen);
+        return true;
+    };
+    const bool stands = waitFor(5s, [&] { return look() && says == 0; }) && d->still(0, 500ms) && look();
+    check(stands && frame > 19.6, std::format("a value a script sets beside an animation that stands is the last word (the layer is at {:.1f} of 20)", frame));
+    give(*d, 0, {{"scene.extra", true}});
+    if (!waitFor(5s, [&] { return look() && says == 10 && frame > 19.6; })) return notVerified("P4.476", "the first fade was not seen to become full");
+    give(*d, 0, {{"scene.extra", false}});
+    if (!waitFor(5s, [&] { return look() && says == 21; })) return notVerified("P4.476", "the script was not told again while the first fade played");
+    // Past the end of the fade.
+    std::this_thread::sleep_for(3500ms);
+    check(look() && frame > 19.6, std::format("a layer faded in twice within one fade is seen at the end (it is at {:.1f} of 20)", frame));
+}
+
+// GOAL (P4.476): an animation that a script stopped goes on once that script has failed.
+// WHY-THIS-SHAPE: it is first seen to stand, so that the script did stop it; the script runs away some seconds later. The note
+//       says that it was stopped, so it is not the script that lets the animation go on.
+// CONTROL: control_batch.sh 2026-12-16 (T60a), each alone, restored green, NVIDIA, --phase failedStop,
+//       backend/daemon/we_scripts/script_library.js: a stopped script's animations not restored (f_restore) -> "FAIL: the
+//       animation goes on once the script that stopped it has failed"; pause() doing nothing (f_pause) -> "FAIL: a script stops
+//       an animation".
+void failedStop(const Scenes& w) {
+    const auto d = desk();
+    if (!begins(*d, 0, w.write("591", fading(1, 10, R"("mode": "mirror", "name": "fade")") + "," + number(2, R"(
+let at = 0;
+export function applyUserProperties(changed) {
+    if (!changed.extra) return;
+    thisScene.getLayer('layer1').getAnimation('fade').pause();
+    at = Date.now();
+}
+export function update() { if (at > 0 && Date.now() - at > 3000) while (true); return bits(at > 0 ? 1 : 0); }
+)")), "P4.476")) return;
+    const auto moves = [&](Millis span) {
+        std::set<int> frames;
+        waitFor(span, [&] {
+            if (const auto seen = picture(*d, 0)) frames.insert(int(std::lround(frameAt(*seen, 10))));
+            return frames.size() > 3;
+        });
+        return frames.size();
+    };
+    check(moves(5s) > 3, "an animation plays until a script stops it");
+    give(*d, 0, {{"scene.extra", true}});
+    if (!waitFor(2s, [&] { return numberOn(*d, 0) == 1; })) return notVerified("P4.476", "the script was not seen to stop the animation in time");
+    const std::size_t stood = moves(1s);
+    check(stood == 1, "a script stops an animation (" + std::to_string(stood) + " frames seen)");
+    if (!waitFor(20s, [&] { return !noteOf(*d, 0).empty(); })) return notVerified("P4.476", "the script that stopped the animation did not fail");
+    check(moves(5s) > 3, "the animation goes on once the script that stopped it has failed");
+}
+
+// GOAL (P4.478): the daemon gives freed memory back after a load.
+// WHY-THIS-SHAPE: asked of the allocator's call, counted in this process. What the process holds is no measure of it: the driver and
+//       the threads of this test take and free as much meanwhile. The first scene takes no other's place, so the load is the
+//       only reason to ask.
+// CONTROL: control_batch.sh 2026-12-16 (T60a), each alone, restored green, NVIDIA, --phase memoryBack:
+//       backend/daemon/wallpaper_manager_scenes.cpp buildSceneLocked() not noting that it took memory (r_back) -> "FAIL: the
+//       daemon gives freed memory back once a scene is loaded".
+void memoryBack(const Scenes& w) {
+    const auto d = desk();
+    d->settle();
+    std::this_thread::sleep_for(300ms);
+    const int before = g_trims;
+    if (!begins(*d, 0, w.write("592", layer(1, R"("50 25 0")", "20 20", "")), "P4.478")) return;
+    check(waitFor(5s, [&] { return g_trims > before; }), "the daemon gives freed memory back once a scene is loaded");
+}
+
 }  // namespace
 
 int main() {
@@ -697,6 +1377,19 @@ int main() {
         if (phaseSelected("reach")) guardedPhase("reach", [&] { reach(w, scratch.path() / "reach"); });
         if (phaseSelected("rest")) guardedPhase("rest", [&] { rest(w); });
         if (phaseSelected("kept")) guardedPhase("kept", [&] { kept(w, scratch.path() / "kept"); });
+        if (phaseSelected("songs")) guardedPhase("songs", [&] {
+                songs(w, scratch.path() / "songs");
+                withoutPicture(w, scratch.path() / "without");
+            });
+        if (phaseSelected("players")) guardedPhase("players", [&] { players(w, scratch.path() / "players"); });
+        if (phaseSelected("musicOff")) guardedPhase("musicOff", [&] { musicOff(w, scratch.path() / "music-off"); });
+        if (phaseSelected("calm")) guardedPhase("calm", [&] { calm(w, scratch.path() / "calm"); });
+        if (phaseSelected("animations")) guardedPhase("animations", [&] {
+            animations(w);
+            givesWay(w);
+        });
+        if (phaseSelected("failedStop")) guardedPhase("failedStop", [&] { failedStop(w); });
+        if (phaseSelected("memoryBack")) guardedPhase("memoryBack", [&] { memoryBack(w); });
         // Last, as it changes the language of this process.
         if (phaseSelected("language")) guardedPhase("language", [&] { language(w, scratch.path() / "locale"); });
     }

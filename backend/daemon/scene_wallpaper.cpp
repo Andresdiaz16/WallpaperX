@@ -26,6 +26,7 @@ namespace {
 constexpr const char* kComponent = "SceneWallpaper";
 constexpr const char* kCompilerName = "wallpaperx-shader-compiler";
 constexpr const char* kScriptsName = "wallpaperx-scene-scripts";
+constexpr const char* kAlbumPictureName = "wallpaperx-album-picture";
 
 [[noreturn]] void refuse(const std::string& reason, const std::string& file) {
     throw WallpaperContentError(describeRejection(kComponent, reason, file));
@@ -200,5 +201,7 @@ bool sceneSettingsDiffer(const WallpaperProperties& a, const WallpaperProperties
 std::filesystem::path defaultShaderCompilerPath() { return besideThisProgram(kCompilerName); }
 
 std::filesystem::path defaultSceneScriptsPath() { return besideThisProgram(kScriptsName); }
+
+std::filesystem::path defaultAlbumPicturePath() { return besideThisProgram(kAlbumPictureName); }
 
 }  // namespace wallpaperx

@@ -124,6 +124,7 @@ target_include_directories(wallpaperx-log-escape INTERFACE ${CMAKE_CURRENT_SOURC
 # Daemon logic lives in a static lib so both the executable and the tests link it
 # (mirrors the renderer lib + probes layout).
 add_library(wallpaperx-daemon-lib STATIC
+    daemon/album_picture.cpp
     daemon/battery_watch.cpp
     daemon/config_preserve.cpp
     daemon/config_store.cpp
@@ -135,6 +136,7 @@ add_library(wallpaperx-daemon-lib STATIC
     daemon/kept_rows.cpp
     daemon/http_server.cpp
     daemon/log_pump.cpp
+    daemon/media_watch.cpp
     daemon/plasma_plugin.cpp
     daemon/processor_check.cpp
     daemon/record_file.cpp
@@ -147,6 +149,7 @@ add_library(wallpaperx-daemon-lib STATIC
     daemon/wallpaper_manager.cpp
     daemon/wallpaper_manager_scenes.cpp
     daemon/wallpaper_properties.cpp
+    daemon/watch_bus.cpp
 )
 
 target_include_directories(wallpaperx-daemon-lib PUBLIC
@@ -181,6 +184,7 @@ add_library(wallpaperx-we-compat STATIC
     daemon/we_compat/compiler_client.cpp
     daemon/we_compat/helper_process.cpp
     daemon/we_compat/package.cpp
+    daemon/we_compat/puppet_mesh.cpp
     daemon/we_compat/picture_copy.cpp
     daemon/we_compat/scene.cpp
     daemon/we_compat/scene_files.cpp
@@ -241,6 +245,12 @@ target_link_libraries(wallpaperx-scene-scripts PRIVATE wallpaperx-quickjs)
 set_target_properties(wallpaperx-we-scripts wallpaperx-scene-scripts PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 target_compile_options(wallpaperx-we-scripts PRIVATE -Werror=switch)
 target_compile_options(wallpaperx-scene-scripts PRIVATE -Werror=switch)
+
+# An album picture is a stranger's file, so it is decoded in a process of its own too (album_picture.h).
+add_executable(wallpaperx-album-picture daemon/album_picture_main.cpp daemon/we_compat/confinement.cpp ../renderer/wallpaper_file.cpp)
+target_include_directories(wallpaperx-album-picture PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../shared
+                           ${CMAKE_CURRENT_SOURCE_DIR}/../renderer ${STB_INCLUDE_DIR})
+set_target_properties(wallpaperx-album-picture PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 
 # translation_digest.h, this build's part of the key, from whatever the compiler program turns out to
 # link. Run once this file has been read, so that a library linked or a source added further down counts.
@@ -471,8 +481,8 @@ add_dependencies(wallpaperx-daemon-lib wallpaperx-shaders)
 # Started by the daemon to compile a scene's shaders (shader_compiler.h) and looked for beside
 # whatever executable holds the daemon library, so it is built wherever that library is.
 add_dependencies(wallpaperx-daemon-lib wallpaperx-shader-compiler)
-# And to run a scene's scripts (scene_scripts.h).
-add_dependencies(wallpaperx-daemon-lib wallpaperx-scene-scripts)
+# And to run a scene's scripts (scene_scripts.h), and to read an album picture (album_picture.h).
+add_dependencies(wallpaperx-daemon-lib wallpaperx-scene-scripts wallpaperx-album-picture)
 
 # The daemon talks DBus through sdbus-c++ (via wallpaperx-daemon-lib), not Qt --
 # Qt is reserved for the separate WallpaperX KDE plugin .so below.
@@ -597,7 +607,7 @@ install(CODE [[
     file(CHMOD "${_wx_staged_unit}" PERMISSIONS OWNER_READ OWNER_WRITE GROUP_READ WORLD_READ)
     list(APPEND CMAKE_INSTALL_MANIFEST_FILES "${_wx_unit}")
 ]] COMPONENT daemon)
-install(TARGETS wallpaperx-daemon wallpaperx-shader-compiler wallpaperx-scene-scripts RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+install(TARGETS wallpaperx-daemon wallpaperx-shader-compiler wallpaperx-scene-scripts wallpaperx-album-picture RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
         COMPONENT daemon)
 install(DIRECTORY ${WALLPAPERX_SHADER_OUTPUT_DIR}/ DESTINATION ${WALLPAPERX_INSTALL_SHADER_DIR}
         COMPONENT daemon FILES_MATCHING PATTERN "*.spv")
@@ -623,6 +633,7 @@ add_custom_command(OUTPUT ${WALLPAPERX_BUNDLE_DIR}/daemon.stamp
         -DDAEMON_FILE=$<TARGET_FILE:wallpaperx-daemon>
         -DCOMPILER_FILE=$<TARGET_FILE:wallpaperx-shader-compiler>
         -DSCRIPTS_FILE=$<TARGET_FILE:wallpaperx-scene-scripts>
+        -DALBUMS_FILE=$<TARGET_FILE:wallpaperx-album-picture>
         -DSHADER_DIR=${WALLPAPERX_SHADER_OUTPUT_DIR}
         -DSHADER_DIR_FROM_BINDIR=${WALLPAPERX_SHADER_DIR_FROM_BINDIR}
         -DOUT_DIR=${WALLPAPERX_BUNDLE_DIR}/daemon
@@ -633,7 +644,7 @@ add_custom_command(OUTPUT ${WALLPAPERX_BUNDLE_DIR}/daemon.stamp
         -P ${CMAKE_CURRENT_SOURCE_DIR}/packaging/assemble_daemon.cmake
     COMMAND ${CMAKE_COMMAND} -E touch ${WALLPAPERX_BUNDLE_DIR}/daemon.stamp
     # The target orders the shaders' build; only the files make a changed shader re-run this.
-    DEPENDS wallpaperx-daemon wallpaperx-shader-compiler wallpaperx-scene-scripts wallpaperx-shaders ${WALLPAPERX_SHADER_SPV_FILES}
+    DEPENDS wallpaperx-daemon wallpaperx-shader-compiler wallpaperx-scene-scripts wallpaperx-album-picture wallpaperx-shaders ${WALLPAPERX_SHADER_SPV_FILES}
             ${CMAKE_CURRENT_SOURCE_DIR}/packaging/assemble_daemon.cmake
             ${CMAKE_CURRENT_SOURCE_DIR}/packaging/content_id.cmake
             ${WALLPAPERX_LICENSE_FILE} ${WALLPAPERX_BC7ENC_LICENSE} ${WALLPAPERX_QUICKJS_LICENSE} ${_wx_notice_files}

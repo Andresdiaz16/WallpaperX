@@ -9,12 +9,14 @@
 // One of these answers for one scene on one size of screen: screens of the same size may share it, and
 // screens of any size while screenRead() is false. Not for two threads at once.
 
+#include "media_state.h"
 #include "script_protocol.h"
 #include "daemon/we_compat/scene.h"
 #include "daemon/we_compat/scene_values.h"
 #include "unique_fd.h"
 #include "we_project.h"
 
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -25,6 +27,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -63,8 +66,8 @@ struct ScriptTarget {
 // For the log, its text cleaned for one (log_escape.h) and short.
 struct ScriptNote {
     // Stopped: past a limit, or the process died in it; the script runs no more. What it gave stands only where the scene
-    // has nothing else: a field with a setting or an animation of its own follows that again. Broken: the same, but by
-    // its own errors. Failed: it threw, and goes on. Missing: it used what is not there yet, told once a
+    // has nothing else: a field with a setting or an animation of its own follows that again, and an animation it started or stopped
+    // plays as the scene has it. Broken: the same, but by its own errors. Failed: it threw, and goes on. Missing: it used what is not there yet, told once a
     // scene. Console: its own words. Process: the scripts' process.
     using Kind = ScriptNoteKind;
     Kind kind = Kind::Process;
@@ -86,6 +89,15 @@ public:
         // By place in Scene::objects, a layer's size where only its picture or its laid-out text tells it. May be
         // shorter than the scene; what it leaves out is the size the scene gives, or nothing.
         std::vector<std::optional<Vec2>> sizes;
+        // The sprite sheets scripts may take hold of: the layers showing one, by place in Scene::objects, and when each of its
+        // frames ends, from the first one's start.
+        struct Sheet {
+            std::vector<std::size_t> layers;
+            std::vector<double> ends;
+        };
+        std::vector<Sheet> sheets;
+        // The layers showing one there was no room for among those, which the scripts are told cannot be had.
+        std::vector<std::size_t> sheetsLeftOut;
     };
 
     // A script as the scene has it, with its "scriptproperties", JSON.
@@ -106,6 +118,14 @@ public:
     // What changed since, told to the scripts at the next update(). Settings as SceneRenderer::apply() takes them.
     void apply(std::span<const Setting> settings);
     void resize(Vec2 screen);
+    // What plays on the computer; null for not known yet, which is as nothing playing. Told of when the scripts next run, and
+    // where the song stands again at each whole second of it: what is worked out from what the player last said. Scripts
+    // that started, or start again, are told what plays then, and nothing where nothing does.
+    void setMedia(std::shared_ptr<const MediaState> media) { m_media = std::move(media); }
+    // The one the values scripts gave go with, so that a picture never changes before what they do at its change.
+    const std::shared_ptr<const MediaState>& media() const { return !m_listens || m_ended ? m_media : m_shownMedia; }
+    // Some script that still runs is told of it.
+    bool listens() const { return m_listens; }
 
     // Runs the scripts for the scene's time `seconds`, and waits for them for `wait` at most: past it the values
     // stay as they are and the answer comes in with a later call, so that a wait of zero costs the caller nothing
@@ -127,7 +147,12 @@ public:
     std::uint64_t answerOwed() const { return m_ended || !(pending() || owes()) ? 0 : m_answers + (pending() ? 1 : 0) + (owes() ? 1 : 0); }
     // The scene goes on after standing still: the time last asked for is asked for again, as the hour of the day, which
     // scripts read besides, has moved on.
-    void resume() { m_timeAgain = true; }
+    void resume()
+    {
+        m_timeAgain = true;
+        // The music went on meanwhile.
+        if (m_nextSecond) m_nextSecond = m_time;
+    }
     // Whether the scripts have answered once, or never will: until then a text may still hold its placeholder.
     bool ready() const { return m_answers > 0 || m_ended; }
 
@@ -135,7 +160,15 @@ public:
     // held where it is for as long as this lives.
     std::span<const ScriptTarget> targets() const { return m_targets; }
     const ScriptGiven* given(std::size_t target) const { return &m_fields[target].given; }
-    // The highest ScriptGiven::moved there is: moves whenever one of those values, or what spoke() says of a text, does.
+    // What the scripts say of how the field's animation plays, and the sprite sheet of the layer at `object`, held as those
+    // are; null for none.
+    const ScriptRun* run(std::size_t target) const { return m_fields[target].run ? &m_runs[*m_fields[target].run].said : nullptr; }
+    const ScriptRun* sheetRun(std::size_t object) const
+    {
+        const auto found = m_sheetRuns.find(object);
+        return found == m_sheetRuns.end() ? nullptr : &m_runs[found->second].said;
+    }
+    // The highest ScriptGiven::moved and ScriptRun::moved there is: moves whenever one of those, or what spoke() says of a text, does.
     std::uint64_t revision() const { return m_revision; }
     // Each field of `scene` by its address, as its place in targets(). Nothing when its fields are not the ones
     // this was made with: of another scene.
@@ -155,8 +188,9 @@ public:
     // When update() next has something to do, in the scene's time, whatever the caller draws meanwhile: for a
     // script with an update function that is every frame. Nothing while only apply() and its like can wake one.
     std::optional<double> nextChange() const;
-    // The same as they last said it, whatever they are being asked or told now.
-    bool goesOn() const { return !m_ended && m_next; }
+    // Whether they have something to do some time, as they last said it and the song was last told, whatever they are being asked
+    // or told now.
+    bool goesOn() const { return !m_ended && nextMoment().has_value(); }
     // A script has read the screen's size, so another size would give other values.
     bool screenRead() const { return m_screenRead; }
     Vec2 screen() const { return m_setup.screen; }
@@ -187,17 +221,37 @@ private:
         // that stands while the settings do.
         ScriptValue base;
         double baseUntil = 0;
+        // `base` is what its animation made of it as a script started or moved that, which the scripts are to be told though
+        // it be the same again by then: what they gave it before ends there.
+        bool untold = false;
         ScriptGiven given;
+        // Its animation's place in m_runs, which is its parent's where the two go together; and its own name all the same.
+        std::optional<std::size_t> run;
+        std::string animation;
         // JavaScript, empty for none or once it runs no more; and its "scriptproperties", JSON.
         std::string script;
         std::string properties;
         // Its script threw, or ran no more, before it had spoken.
         bool failed = false;
     };
+    // What plays in the scene, and scripts may start and stop: a keyframe animation, which several fields of one object may
+    // be parts of, or a layer's sprite sheet, its length in seconds.
+    struct Run {
+        Track track;
+        KeyframeTiming timing = kKeyframeTiming;
+        std::string name;
+        // A sheet's place in Setup::sheets.
+        std::optional<std::size_t> sheet;
+        // As the scene has it play; and as it does.
+        Playback made;
+        ScriptRun said;
+    };
     enum class Reply { Here, Late, Lost };
 
     template <class Visit> static void eachField(const Scene& scene, Visit&& visit);
-    static std::string layersJson(const Scene& scene, const Setup& setup);
+    std::string layersJson(const Scene& scene) const;
+    // Fills m_targets, m_runs and m_sheetRuns, and gives each field's `run`.
+    std::vector<std::optional<std::size_t>> findRuns(const Scene& scene);
 
     ScriptValue baseOf(const Field& field, double seconds) const;
     // The base of the field at `target` as one of its type.
@@ -205,19 +259,29 @@ private:
     // Works out a field's base anew where it may have changed; whether it did, and the scripts are to be told. Whose the field
     // then is they decide, and answer.
     bool follow(Field& field, double seconds);
+    // After an answer, for a field whose animation a script started, stopped or moved in it; `given`: one gave it a value in the
+    // same answer too, the one it had or another.
+    void animationMoved(Field& field, bool given);
     // Nothing for `value`: the field is the scene's again.
     void give(Field& field, std::optional<ScriptValue> value);
     // There is something to tell the scripts, whatever the time.
-    bool owes() const { return !m_started || m_resized || !m_changedSettings.empty(); }
+    bool owes() const { return !m_started || m_resized || !m_changedSettings.empty() || (m_listens && m_media != m_askedMedia); }
+    // m_next, or where the song is another second on, if that is sooner.
+    std::optional<double> nextMoment() const;
     bool due(double seconds) const;
     bool launch();
     void ask(double seconds);
-    std::string startMessage();
+    std::string startMessage(double seconds);
     std::string changeMessage(double seconds);
+    // `message`, JSON or empty for nothing to tell, with what of m_media differs from m_askedMedia, as script_library.js's
+    // tellMedia() takes it. Sets m_nextSecond from the scene's time `seconds`.
+    std::string withMedia(std::string message, double seconds);
     Reply receive(std::chrono::steady_clock::time_point deadline);
     // False when the answer is not one script_protocol.h allows.
     bool take(std::string_view answer);
-    // The process is gone, or is to go, for `why` unless its end says more.
+    // Sets m_listens and m_listensToTime.
+    void findListeners();
+    // The process is gone, or is to go, for `why` unless its end says more. What plays does so as the scene has it again.
     void lose(std::string_view why);
     void note(ScriptNote::Kind kind, std::optional<std::size_t> target, std::string_view text);
     // No process again: as if each script had been Stopped.
@@ -230,10 +294,24 @@ private:
     std::vector<ScriptTarget> m_targets;
     // By the same place.
     std::vector<Field> m_fields;
+    // As many from construction on, as their places are pointed to; and those of sheets, by the layer's place.
+    std::vector<Run> m_runs;
+    std::unordered_map<std::size_t, std::size_t> m_sheetRuns;
 
     // What the next request tells, besides the values; the settings by their index.
     std::vector<std::size_t> m_changedSettings;
     bool m_resized = false;
+
+    // Some script that still runs has a function for it, and one for where the song stands.
+    bool m_listens = false;
+    bool m_listensToTime = false;
+    // The one to tell of, the one the last request told of, and the one the last answer knew.
+    std::shared_ptr<const MediaState> m_media;
+    std::shared_ptr<const MediaState> m_askedMedia;
+    std::shared_ptr<const MediaState> m_shownMedia;
+    // The position and duration last told of, in whole seconds, which the scripts may still show; and when the position is another one, in the scene's time.
+    std::optional<std::array<std::int64_t, 2>> m_toldTime;
+    std::optional<double> m_nextSecond;
 
     std::unique_ptr<Process> m_process;
     int m_processes = 0;

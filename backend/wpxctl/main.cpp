@@ -85,6 +85,7 @@ Commands:
   post-processing <choice>         the glow over a whole Wallpaper Engine scene
   textures <choice>                how large a Wallpaper Engine scene's pictures are held
   compress on|off                  whether a Wallpaper Engine scene's pictures are compressed
+  media on|off                     whether Wallpaper Engine scenes show the music that plays
   preset <name>                    the frame rate of every screen and the post-processing in one
   activate <screen>                make WallpaperX the Plasma wallpaper of a screen
 
@@ -220,6 +221,12 @@ setting so it follows the one for every screen.
                             "wallpaper is stopped, or paused on battery or for the displays' sleep. Until they\n"
                             "are made a scene is drawn from its pictures; a scene on screen takes them once\n"
                             "they are. Pictures the scene's author compressed are drawn as they are either way.")},
+    {"media", choiceHelp("media",
+                         "Whether Wallpaper Engine scenes made for it show the music that plays, on every screen",
+                         wallpaperx::kDefaultMediaIntegration,
+                         "The media players on this computer are asked, and only while a\n"
+                         "scene on screen uses it. An album picture is shown when the player names a file\n"
+                         "on this computer; none is fetched from the network.")},
     {"preset", presetHelp()},
     {"activate", R"(Usage: wpxctl activate <screen>
 
@@ -608,6 +615,10 @@ int runStatus(std::span<char*> args) {
     if (const json& compression = objectAt(status, "picture_compression"); !compression.empty()) {
         const auto known = actionIn<wallpaperx::PictureCompression>(compression);
         std::printf("Wallpaper Engine scenes' pictures compressed: %s\n", known ? wallpaperx::namesOf(*known).shortName : kNotKnown);
+    }
+    if (const json& media = objectAt(status, "media_integration"); !media.empty()) {
+        const auto known = actionIn<wallpaperx::MediaIntegration>(media);
+        std::printf("Wallpaper Engine scenes show the music playing: %s\n", known ? wallpaperx::namesOf(*known).shortName : kNotKnown);
     }
     const json& glow = objectAt(status, "post_processing");
     const json& textures = objectAt(status, "texture_resolution");
@@ -1307,6 +1318,10 @@ int runCompress(std::span<char*> args) {
                                                      "In Wallpaper Engine scenes, on every screen", args);
 }
 
+int runMedia(std::span<char*> args) {
+    return runChoice<wallpaperx::MediaIntegration>("media", "SetMediaIntegration", "The music playing in Wallpaper Engine scenes", args);
+}
+
 int runPreset(std::span<char*> args) {
     const Arguments parsed = parseArguments("preset", args, {}, {});
     expectPositional("preset", parsed, 1, 1);
@@ -1382,7 +1397,7 @@ int main(int argc, char** argv) {
         {"pause", runPause},   {"sound", runSound},       {"fps", runFps},       {"activate", runActivate},
         {"fullscreen", runFullscreen}, {"other-audio", runOtherAudio},
         {"display-asleep", runDisplayAsleep}, {"battery", runBattery},
-        {"post-processing", runPostProcessing}, {"textures", runTextures}, {"compress", runCompress},
+        {"post-processing", runPostProcessing}, {"textures", runTextures}, {"compress", runCompress}, {"media", runMedia},
         {"preset", runPreset},
     };
     try {

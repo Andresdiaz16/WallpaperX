@@ -7,6 +7,7 @@
 #include "../../../shared/display_text.h"
 #include "../../../shared/we_numbers.h"
 #include "daemon/we_compat/confinement.h"
+#include "daemon/we_compat/playback.h"
 #include "script_library.h"
 #include "script_protocol.h"
 
@@ -24,6 +25,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -177,6 +179,8 @@ public:
         addFunction("load", load, 2);
         addFunction("call", call, 3);
         addFunction("change", change, 2);
+        addFunction("run", run, 5);
+        addFunction("playhead", playheadAt, 9);
         addFunction("note", note, 3);
         addFunction("zoneOffset", zoneOffset, 2);
         addFunction("numberOf", numberOf, 1);
@@ -197,8 +201,9 @@ public:
     std::string_view turn(double seconds, const std::string& message)
     {
         m_changes.clear();
+        m_runs.clear();
         m_notes.clear();
-        m_changeCount = m_noteCount = 0;
+        m_changeCount = m_runCount = m_noteCount = 0;
         m_costs.clear();
         m_read.reset();
         const auto began = processorTime();
@@ -229,6 +234,8 @@ public:
         m_answer.number(std::uint8_t(JS_ToBool(m_context, screenRead) == 1));
         m_answer.number(m_changeCount);
         m_answer.raw(m_changes.bytes());
+        m_answer.number(m_runCount);
+        m_answer.raw(m_runs.bytes());
         m_answer.number(m_noteCount);
         m_answer.raw(m_notes.bytes());
         m_answer.nameLength();
@@ -402,12 +409,56 @@ private:
                 changes.number(number);
             }
         }
-        if (changes.size() + self.m_notes.size() + kAnswerRest > kMaxScriptAnswerBytes) {
+        if (self.overfull()) {
             changes.shrink(before);
             return JS_FALSE;
         }
         ++self.m_changeCount;
         return JS_TRUE;
+    }
+
+    bool overfull() const { return m_changes.size() + m_runs.size() + m_notes.size() + kAnswerRest > kMaxScriptAnswerBytes; }
+
+    // As change(), of what plays: its place, and its Playback.
+    static JSValue run(JSContext* context, JSValueConst, int, JSValueConst* arguments)
+    {
+        Engine& self = of(context);
+        Writer& runs = self.m_runs;
+        std::int32_t index = 0;
+        std::array<double, 3> numbers{};
+        if (JS_ToInt32(context, &index, arguments[0]) != 0) return JS_EXCEPTION;
+        for (std::size_t i = 0; i < numbers.size(); ++i) {
+            if (JS_ToFloat64(context, &numbers[i], arguments[2 + i]) != 0) return JS_EXCEPTION;
+        }
+        const std::size_t before = runs.size();
+        runs.number(std::uint32_t(index));
+        runs.number(std::uint8_t(JS_ToBool(context, arguments[1]) == 1));
+        for (const double number : numbers) runs.number(number);
+        if (self.overfull()) {
+            runs.shrink(before);
+            return JS_FALSE;
+        }
+        ++self.m_runCount;
+        return JS_TRUE;
+    }
+
+    // playhead() (playback.h), by the one sum the drawing has too: [frame, place, since, ended].
+    static JSValue playheadAt(JSContext* context, JSValueConst, int, JSValueConst* arguments)
+    {
+        // length, fps, mode, stepped, playing, from, at, rate, seconds
+        std::array<double, 9> given{};
+        for (std::size_t i = 0; i < given.size(); ++i) {
+            if (JS_ToFloat64(context, &given[i], arguments[i]) != 0) return JS_EXCEPTION;
+        }
+        const Track track{given[0], given[1], PlayMode(int(given[2]))};
+        const Playhead head = playhead(track, {given[4] != 0, given[5], given[6], given[7]}, given[8],
+                                       given[3] != 0 ? KeyframeTiming::Stepped : KeyframeTiming::Continuous);
+        const JSValue out = JS_NewArray(context);
+        JS_SetPropertyUint32(context, out, 0, JS_NewFloat64(context, head.frame));
+        JS_SetPropertyUint32(context, out, 1, JS_NewFloat64(context, head.place));
+        JS_SetPropertyUint32(context, out, 2, JS_NewFloat64(context, head.since));
+        JS_SetPropertyUint32(context, out, 3, JS_NewBool(context, head.ended));
+        return out;
     }
 
     static JSValue note(JSContext* context, JSValueConst, int, JSValueConst* arguments)
@@ -543,9 +594,11 @@ private:
     // The process's clock when the last call in this request ended.
     std::optional<std::chrono::nanoseconds> m_read;
     Writer m_changes;
+    Writer m_runs;
     Writer m_notes;
     Writer m_answer;
     std::uint32_t m_changeCount = 0;
+    std::uint32_t m_runCount = 0;
     std::uint32_t m_noteCount = 0;
 };
 
