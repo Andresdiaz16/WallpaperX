@@ -438,11 +438,19 @@ void combos()
 //       one (ref_arraysize) -> red only as "FAIL: refusals: unexpected exception: stoul", as the code past
 //       it parses the size, so that line has no control of its own; the parameter-bytes one
 //       (ref_buffer) -> "FAIL: a uniform buffer past every device's minimum"; the uniform-block one
-//       (ref_block) -> "FAIL: a uniform block"; the four "different types" ones (ref_types) -> "FAIL: a
-//       fragment input wider than the vertex output"; resolveInclude's cycle reply (ref_cycle) -> "FAIL: an
+//       (ref_block) -> "FAIL: a uniform block"; resolveInclude's cycle reply (ref_cycle) -> "FAIL: an
 //       include cycle"; its depth reply (ref_depth) -> "FAIL: includes past the depth bound"; the "not a
-//       name" refusal (ref_name) -> "FAIL: a combo whose name is not an identifier". Each restored. The
-//       slot-16 and compile-error lines have no control of their own.
+//       name" refusal (ref_name) -> "FAIL: a combo whose name is not an identifier". T59a, the test that lets
+//       two lengths of a vector through, with one part taken out: the same kind of number (var_base) ->
+//       "FAIL: a varying of whole numbers read as fractions"; one column, of the vertex stage's (var_acol)
+//       -> "FAIL: a varying matrix read as a vector", of the fragment stage's (var_bcol) -> "FAIL: a varying
+//       vector read as a matrix", of both (var_cols) -> "FAIL: a varying matrix read as a smaller one"; no
+//       array, in the vertex stage (var_aarr) -> "FAIL: a varying array read as a single one", in the
+//       fragment stage (var_barr) -> "FAIL: a single varying read as an array", in both (var_arrs) ->
+//       "FAIL: a varying array read as a longer one". The uniform-type refusal (uni_type) -> "FAIL: a
+//       parameter the stages give different types"; the sampler-kind one (uni_sampler) -> "FAIL: a texture
+//       slot the stages give different kinds". Each restored. The slot-16 and compile-error lines have no
+//       control of their own.
 void refusals()
 {
     refusedFor(translateProgram(minimal("uniform sampler2D g_Mask;\nvoid main() { gl_FragColor = texture(g_Mask, vec2(0)); }\n")),
@@ -455,9 +463,25 @@ void refusals()
                "needs more than the 16384 bytes", "a uniform buffer past every device's minimum");
     refusedFor(translateProgram(minimal("uniform Block { float a; };\nvoid main() { gl_FragColor = vec4(a); }\n")),
                "uniform block", "a uniform block");
-    ProgramInput wider = minimal("varying vec4 v_X;\nvoid main() { gl_FragColor = v_X; }\n");
-    wider.vertex.bytes = "attribute vec3 a_Position;\nvarying vec2 v_X;\nvoid main() { v_X = vec2(0); gl_Position = vec4(a_Position, 1.0); }\n";
-    refusedFor(translateProgram(wider), "different types", "a fragment input wider than the vertex output");
+    // Each would compile if let through, so only the refusal keeps it from being drawn wrongly.
+    const auto stagesGive = [](const std::string& written, const std::string& read, const std::string& colour) {
+        ProgramInput in = minimal(read + ";\nvoid main() { gl_FragColor = " + colour + "; }\n");
+        in.vertex.bytes = "attribute vec3 a_Position;\n" + written + ";\nvoid main() { gl_Position = vec4(a_Position, 1.0); }\n";
+        return translateProgram(in);
+    };
+    const std::tuple<const char*, const char*, const char*, const char*> disagreeing[] = {
+        {"varying ivec4 v_X", "varying vec4 v_X", "v_X", "a varying of whole numbers read as fractions"},
+        {"varying mat3 v_X", "varying vec3 v_X", "vec4(v_X, 1.0)", "a varying matrix read as a vector"},
+        {"varying vec3 v_X", "varying mat3 v_X", "vec4(v_X[0], 1.0)", "a varying vector read as a matrix"},
+        {"varying mat3 v_X", "varying mat2 v_X", "vec4(v_X[0], v_X[1])", "a varying matrix read as a smaller one"},
+        {"varying vec4 v_X[2]", "varying vec4 v_X", "v_X", "a varying array read as a single one"},
+        {"varying vec4 v_X", "varying vec4 v_X[2]", "v_X[0]", "a single varying read as an array"},
+        {"varying vec4 v_X[2]", "varying vec4 v_X[3]", "v_X[0]", "a varying array read as a longer one"},
+        {"uniform vec2 g_V", "uniform vec4 g_V", "g_V", "a parameter the stages give different types"},
+        {"uniform sampler2D g_Texture1", "uniform sampler2DComparison g_Texture1", "vec4(1.0)",
+         "a texture slot the stages give different kinds"},
+    };
+    for (const auto& [written, read, colour, what] : disagreeing) refusedFor(stagesGive(written, read, colour), "different types", what);
     ProgramInput cycle = minimal("#include \"a.h\"\nvoid main() { gl_FragColor = vec4(1.0); }\n");
     cycle.includes = {{"a.h", "#include \"b.h\"\n"}, {"b.h", "#include \"a.h\"\n"}};
     refusedFor(translateProgram(cycle), "includes itself", "an include cycle");
@@ -575,6 +599,48 @@ void qualifiers()
         if (!result) std::fprintf(stderr, "  %s\n", result.error().c_str());
         check(result && has(result->vertex, "v_I", kFlat) && has(result->fragment, "v_I", kFlat),
               (std::string("an integer varying written ") + (*written ? written : "plainly ") + "compiles flat").c_str());
+    }
+}
+
+// GOAL: a fragment stage that declares a longer vector than the vertex stage gives takes the given numbers,
+//       at the location they are written to, in their places, and 0 for the rest.
+// WHY-THIS-SHAPE: each stage compiles alone whatever the other declares, so compiling shows nothing. The
+//       fragment SPIR-V is compared with that of a shader that takes the given vector and adds the zeros
+//       itself, which the translation leaves as written. v_A sorts first, so the location is not 0.
+// CONTROL: backend/daemon/we_compat/shader_translate.cpp, the branch that writes the longer vector: taken
+//       out (fill_out) -> all eight lines red, "FAIL: a vec2 read as a vec3 is taken where the vertex stage
+//       writes it" among them; its location changed (fill_location) -> the same line; filled with 1
+//       (fill_one) -> "FAIL: a vec2 read as a vec3 keeps its numbers and has 0 for the rest"; the given
+//       numbers swapped (fill_swapped) -> the same line. Each restored.
+void longerInputs()
+{
+    const std::tuple<const char*, const char*, const char*, const char*> longer[] = {
+        {"vec2", "vec3", "vec3(v_Y, 0.0)", "vec4(v_X, v_A)"},
+        {"float", "vec4", "vec4(v_Y, 0.0, 0.0, 0.0)", "v_X * v_A"},
+        {"vec3", "vec4", "vec4(v_Y, 0.0)", "v_X * v_A"},
+        {"ivec2", "ivec4", "ivec4(v_Y, 0, 0)", "vec4(v_X) * v_A"},
+    };
+    for (const auto& [given, read, filled, colour] : longer) {
+        const auto stages = [&](const std::string& name, const std::string& declared) {
+            ProgramInput in = minimal("varying float v_A;\n" + declared + "void main() { gl_FragColor = " + colour + "; }\n");
+            in.vertex.bytes = std::format("attribute vec3 a_Position;\nvarying float v_A;\nvarying {0} {1};\n"
+                                          "void main() {{ v_A = 1.0; {1} = {0}(2); gl_Position = vec4(a_Position, 1.0); }}\n",
+                                          given, name);
+            return translateProgram(in);
+        };
+        const auto tested = stages("v_X", std::format("varying {} v_X;\n", read));
+        const auto byHand = stages("v_Y", std::format("varying {} v_Y;\n{} v_X = {};\n", given, read, filled));
+        if (!byHand) {
+            harnessFailure("the shader that adds the zeros itself did not compile: " + byHand.error());
+            continue;
+        }
+        if (!tested) std::fprintf(stderr, "  %s\n", tested.error().c_str());
+        const std::string what = std::format("a {} read as a {} ", given, read);
+        check(tested && readSpirv(tested->vertex).decoration("v_X", kLocation) == 1u &&
+                  readSpirv(tested->fragment).decoration("wpx_given1", kLocation) == 1u,
+              (what + "is taken where the vertex stage writes it").c_str());
+        check(tested && withoutNames(tested->fragment) == withoutNames(byHand->fragment),
+              (what + "keeps its numbers and has 0 for the rest").c_str());
     }
 }
 
@@ -3618,9 +3684,9 @@ void realItems()
     // WHY-THIS-SHAPE: the community's own shaders are what no shader written here stands for. A library
     //       whose scenes carry none is not verified, not failed: that says nothing of the translation.
     // CONTROL: T41a: backend/daemon/we_compat/shader_translate.cpp refusing a stage at its first refusal ->
-    //       "FAIL: every shader the real scenes carry compiles", as with the shader's row taken out of
-    //       known_real_items.h. Restored. The not-verified branch has no control: the user's items do
-    //       carry shaders.
+    //       "FAIL: every shader the real scenes carry compiles"; T59a: the same file refusing a longer fragment
+    //       vector again (real_longer) -> the same line, by effects/t2 of item 3257043844. Each restored.
+    //       The not-verified branch has no control: the user's items do carry shaders.
     if (carried == 0) {
         wallpaperx::testing::notVerified("the shaders real scenes carry", "no installed scene package carries a shader of its own");
         return;
@@ -3637,7 +3703,8 @@ int main(int argc, char** argv)
     using Phase = std::pair<const char*, void (*)()>;
     const std::vector<Phase> synthetic = {
         {"digests", digests}, {"translates", translates}, {"combos", combos},   {"refusals", refusals},
-        {"decoding", decoding}, {"qualifiers", qualifiers}, {"shapes", shapes}, {"headerMacros", headerMacros},
+        {"decoding", decoding}, {"qualifiers", qualifiers}, {"longerInputs", longerInputs}, {"shapes", shapes},
+        {"headerMacros", headerMacros},
         {"textHandling", textHandling}, {"overloadsAndTag", overloadsAndTag}, {"conversionRules", conversionRules},
         {"conversionBuiltIns", conversionBuiltIns},
         {"conversionFunctions", conversionFunctions}, {"conversionRefusals", conversionRefusals},

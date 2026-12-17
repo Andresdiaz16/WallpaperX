@@ -680,11 +680,12 @@ std::expected<Program, std::string> translateProgram(const ProgramInput& input)
                     const Declaration& first = *at->second;
                     const GlslType& a = *first.type.value;
                     const GlslType& b = *d.type.value;
-                    // Vulkan matches interfaces per component, so a fragment input may read fewer
-                    // components than the vertex output holds (a vec4 written, a vec2 read: real shaders).
-                    const bool narrower = stage.kind == shaderc_fragment_shader && first.arraySize == 0 && d.arraySize == 0 &&
-                                          a.columns == 1 && b.columns == 1 && a.base == b.base && b.rows <= a.rows;
-                    if (!added && !narrower && (a != b || first.arraySize != d.arraySize)) {
+                    // Vectors of one base differ only in how many leading numbers they share. Vulkan lets a
+                    // fragment input take fewer than the vertex output holds, never more, so a longer one
+                    // is made below from what is given and zeros.
+                    const bool leading = stage.kind == shaderc_fragment_shader && first.arraySize == 0 && d.arraySize == 0 &&
+                                         a.columns == 1 && b.columns == 1 && a.base == b.base;
+                    if (!added && !leading && (a != b || first.arraySize != d.arraySize)) {
                         throw Refusal{std::format("gives the stages' {} different types", d.name)};
                     }
                     continue;
@@ -812,8 +813,18 @@ std::expected<Program, std::string> translateProgram(const ProgramInput& input)
                         drop("flat ");
                         qualifiers += "flat ";
                     }
-                    prologue += std::format("layout(location = {}) {}{} {} {}{};\n", varyingLocation.at(d.name), qualifiers,
-                                            vertex ? "out" : "in", d.typeName, name, arraySuffix(d.arraySize));
+                    const std::uint32_t location = varyingLocation.at(d.name);
+                    // The vertex stage's declaration, where it has one.
+                    const Declaration& given = *varyings.at(d.name);
+                    if (d.type.value->rows > given.type.value->rows) {
+                        std::string zeros;
+                        for (int i = given.type.value->rows; i < d.type.value->rows; ++i) zeros += ", 0";
+                        prologue += std::format("layout(location = {0}) {1}in {2} wpx_given{0};\n{3} {4} = {3}(wpx_given{0}{5});\n", location,
+                                                qualifiers, given.typeName, d.typeName, name, zeros);
+                        break;
+                    }
+                    prologue += std::format("layout(location = {}) {}{} {} {}{};\n", location, qualifiers, vertex ? "out" : "in", d.typeName,
+                                            name, arraySuffix(d.arraySize));
                     break;
                 }
                 }

@@ -34,8 +34,6 @@ constexpr auto kKnownRealItems = std::to_array<KnownRealItem>({
     {"3653641024", Refused::Scene, "", "origin has an animation whose mode is neither loop nor single"},
     // 实时太阳系 Live Solar System - SYKM
     {"3662790108", Refused::Scene, "", "it has no orthographic canvas, and perspective scenes are not read"},
-    // Ender 2B NieR : Automata WUHD (4K): the fragment stage takes a wider v_TexCoord than the vertex stage gives
-    {"3257043844", Refused::Shader, "effects/t2", "gives the stages' v_TexCoord different types"},
     // 塔露拉——雪地
     {"3833368980", Refused::Texture, "materials/塔露拉-明日方舟.tex", kVideoTexture},
     // 明日方舟国度ep 多场景切换 （b站 隔壁老天呀）: every visible layer is a video, so nothing is drawn
