@@ -10,13 +10,18 @@
 
 namespace wallpaperx {
 
+struct AnimationStart;
+
 // Plays an animated preview (a GIF) for as long as it exists: QML creates one only while the preview
 // is looked at, and destroying it stops the decoding and frees the file's bytes. AnimatedImage cannot
 // be used: it takes no image provider, and reads a file URL on the GUI thread, where a slow or vanished
-// Steam folder would stall the window. Here the bytes are read on a pool thread by the provider's own
-// rule (readWallpaperEntry()), and only then decoded, frame by frame, on the GUI thread; each frame is
+// Steam folder would stall the window. Here the bytes are read, and the first frame to draw chosen, on a
+// pool thread by the provider's own rules (readWallpaperEntry(), animationStartOf()), and only then
+// decoded, frame by frame, on the GUI thread; each frame is
 // handed to the scene graph at its own size, and scaled there. Draws nothing until the first frame, and
-// nothing at all for a preview that is not a GIF or has one frame.
+// nothing at all for a preview that is not a GIF or has one frame. Starts on the frame the still shows,
+// or past the search's bounds on the first frame not blank, and never draws one before it, at the start or
+// on a loop.
 class AnimatedPreview : public QQuickItem {
     Q_OBJECT
     QML_ELEMENT
@@ -51,7 +56,7 @@ private:
     class Reading;
 
     void start();
-    void play(QByteArray bytes);
+    void play(QByteArray bytes, AnimationStart start);
 
     QUrl m_source;
     bool m_crop = false;

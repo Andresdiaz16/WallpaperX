@@ -2,6 +2,7 @@
 
 #include "animated_preview.h"
 
+#include "preview_image_provider.h"
 #include "wpx_package.h"
 
 #include <QBuffer>
@@ -20,37 +21,64 @@ namespace wallpaperx {
 
 // Destroyed in reverse: the movie before the buffer it reads, the buffer before the bytes.
 struct AnimatedPreview::Playing {
-    explicit Playing(QByteArray data) : bytes(std::move(data)), buffer(&bytes), movie(&buffer) {}
+    Playing(QByteArray data, AnimationStart start)
+        : bytes(std::move(data)), buffer(&bytes), movie(&buffer), first(start.frame), looking(start.unfinished)
+    {
+    }
 
     QByteArray bytes;
     QBuffer buffer;
     QMovie movie;
-    // A frame has arrived; and one has that the scene graph has not taken yet.
-    bool painted = false;
+    // Frames before it are never drawn. While looking it is the next frame to judge, and moves past each
+    // blank one until the first that is not, which ends the looking.
+    int first;
+    bool looking;
+    // The last frame drawn, null before one is; and whether the scene graph has taken it yet. Never the
+    // movie's current frame, which can be one passed over.
+    QImage frame;
     bool fresh = false;
 };
 
+namespace {
+
+// QMovie times a frame by the speed when it reads it: frames passed over are read at this one, so they go
+// at once rather than holding the last frame drawn. An animation drawn from its first frame stays at 100.
+constexpr int kPassingOver = 1'000'000;
+
+struct Loaded {
+    QByteArray bytes;
+    AnimationStart start;
+};
+
+} // namespace
+
 // Dropping it cancels its read, and a cancelled read that has not started never does.
-class AnimatedPreview::Reading : public QFutureWatcher<std::expected<QByteArray, QString>> {
+class AnimatedPreview::Reading : public QFutureWatcher<std::expected<Loaded, QString>> {
 public:
     ~Reading() override { future().cancel(); }
 };
 
 namespace {
 
-std::optional<PreviewLocation> locationOf(const QUrl& source)
+struct Source {
+    QString id;
+    PreviewLocation location;
+};
+
+std::optional<Source> sourceOf(const QUrl& source)
 {
     const QString prefix = QStringLiteral("image://%1/").arg(QString::fromLatin1(kPreviewProviderId));
     const QString text = source.toString(QUrl::FullyEncoded);
     if (!text.startsWith(prefix)) {
         return std::nullopt;
     }
-    auto location = parsePreviewImageId(text.mid(prefix.size()));
+    QString id = text.mid(prefix.size());
+    auto location = parsePreviewImageId(id);
     // Only a GIF is read: a still preview would be read again for nothing each time it is looked at.
     if (!location || !location->entryName.endsWith(QStringLiteral(".gif"), Qt::CaseInsensitive)) {
         return std::nullopt;
     }
-    return location;
+    return Source{std::move(id), std::move(*location)};
 }
 
 // A pointer crossing a row of tiles queues a read per tile, and those of the tiles it has left are
@@ -100,7 +128,7 @@ void AnimatedPreview::setCrop(bool crop)
 bool AnimatedPreview::shown() const
 {
     const auto* playing = std::get_if<std::unique_ptr<Playing>>(&m_state);
-    return playing != nullptr && (*playing)->painted;
+    return playing != nullptr && !(*playing)->frame.isNull();
 }
 
 void AnimatedPreview::start()
@@ -111,8 +139,8 @@ void AnimatedPreview::start()
         emit shownChanged();
         update();
     }
-    const auto location = locationOf(m_source);
-    if (!location) {
+    auto source = sourceOf(m_source);
+    if (!source) {
         return;
     }
     auto reading = std::make_unique<Reading>();
@@ -122,29 +150,57 @@ void AnimatedPreview::start()
         Reading* watcher = std::get<std::unique_ptr<Reading>>(m_state).release();
         watcher->deleteLater();
         m_state = std::monostate{};
-        if (auto bytes = watcher->result()) {
-            play(std::move(*bytes));
+        if (auto loaded = watcher->result()) {
+            play(std::move(loaded->bytes), loaded->start);
         }
     });
-    reading->setFuture(QtConcurrent::run(readers(), [location = *location] {
-        return readWallpaperEntry(location.folderPath, location.entryName, kMaxPreviewBytes);
+    reading->setFuture(QtConcurrent::run(readers(), [source = std::move(*source)]() -> std::expected<Loaded, QString> {
+        auto bytes = readWallpaperEntry(source.location.folderPath, source.location.entryName, kMaxPreviewBytes);
+        if (!bytes) {
+            return std::unexpected(std::move(bytes.error()));
+        }
+        const AnimationStart start = animationStartOf(source.id, *bytes);
+        return Loaded{std::move(*bytes), start};
     }));
     m_state = std::move(reading);
 }
 
-void AnimatedPreview::play(QByteArray bytes)
+void AnimatedPreview::play(QByteArray bytes, AnimationStart start)
 {
-    auto playing = std::make_unique<Playing>(std::move(bytes));
+    auto playing = std::make_unique<Playing>(std::move(bytes), start);
     QMovie& movie = playing->movie;
     movie.setCacheMode(QMovie::CacheNone);
-    if (!movie.isValid() || movie.frameCount() == 1) {
+    const int frames = movie.frameCount();
+    // Without a count the loop's end cannot be foreseen, and the frames passed over there would hold the last
+    // one drawn: the still is left instead.
+    if (!movie.isValid() || frames == 1 || (start.frame > 0 && frames <= 0)) {
         return;
     }
-    connect(&movie, &QMovie::frameChanged, this, [this] {
-        auto& current = std::get<std::unique_ptr<Playing>>(m_state);
-        current->fresh = true;
-        if (!current->painted) {
-            current->painted = true;
+    movie.setSpeed(start.frame > 0 || start.unfinished ? kPassingOver : 100);
+    connect(&movie, &QMovie::frameChanged, this, [this, frames](int frame) {
+        Playing& current = *std::get<std::unique_ptr<Playing>>(m_state);
+        bool drawn = frame >= current.first;
+        if (drawn && current.looking) {
+            if (previewFrameBlank(current.movie.currentImage())) {
+                drawn = false;
+                // Blank to the end: every frame is drawn from the next loop on.
+                const bool last = frame + 1 >= frames;
+                current.first = last ? 0 : frame + 1;
+                current.looking = !last;
+            } else {
+                current.looking = false;
+            }
+        }
+        const int next = frame + 1 >= frames ? 0 : frame + 1;
+        // While looking, the next frame may be blank too.
+        current.movie.setSpeed(current.looking || next < current.first ? kPassingOver : 100);
+        if (!drawn) {
+            return;
+        }
+        const bool wasShown = !current.frame.isNull();
+        current.frame = current.movie.currentImage();
+        current.fresh = true;
+        if (!wasShown) {
             emit shownChanged();
         }
         update();
@@ -161,33 +217,27 @@ void AnimatedPreview::geometryChange(const QRectF& now, const QRectF& before)
     }
 }
 
-// Runs on the render thread with the GUI thread blocked, so the movie holds still while it is read.
+// Runs on the render thread with the GUI thread blocked, so the frame holds still while it is read.
 QSGNode* AnimatedPreview::updatePaintNode(QSGNode* old, UpdatePaintNodeData*)
 {
     auto* node = static_cast<QSGImageNode*>(old);
     auto* playing = std::get_if<std::unique_ptr<Playing>>(&m_state);
-    if (playing == nullptr || !(*playing)->painted || width() <= 0 || height() <= 0) {
+    if (playing == nullptr || (*playing)->frame.isNull() || width() <= 0 || height() <= 0) {
         delete node;
         return nullptr;
     }
     Playing& movie = **playing;
     if (node == nullptr || movie.fresh) {
-        const QImage frame = movie.movie.currentImage();
-        if (frame.isNull() && node == nullptr) {
-            return nullptr;
+        if (node == nullptr) {
+            node = window()->createImageNode();
+            node->setFiltering(QSGTexture::Linear);
         }
-        if (!frame.isNull()) {
-            if (node == nullptr) {
-                node = window()->createImageNode();
-                node->setFiltering(QSGTexture::Linear);
-            }
-            // Whether setTexture() deletes an owned texture it replaces is not documented: owning none
-            // across the swap makes the old one this code's to delete.
-            std::unique_ptr<QSGTexture> replaced(node->texture());
-            node->setOwnsTexture(false);
-            node->setTexture(window()->createTextureFromImage(frame));
-            node->setOwnsTexture(true);
-        }
+        // Whether setTexture() deletes an owned texture it replaces is not documented: owning none
+        // across the swap makes the old one this code's to delete.
+        std::unique_ptr<QSGTexture> replaced(node->texture());
+        node->setOwnsTexture(false);
+        node->setTexture(window()->createTextureFromImage(movie.frame));
+        node->setOwnsTexture(true);
         movie.fresh = false;
     }
 

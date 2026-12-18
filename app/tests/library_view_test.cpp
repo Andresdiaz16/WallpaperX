@@ -5,6 +5,7 @@
 // previews by the real PreviewImageProvider. Goals S15.45, S15.46, S15.52, S15.55 and S15.82 in
 // GOALS.md.
 
+#include "animated_preview.h"
 #include "apply_controller.h"
 #include "daemon_client.h"
 #include "fake_kscreen.h"
@@ -18,8 +19,11 @@
 #include "wpx_fixtures.h"
 #include "wpx_package.h"
 
+#include <QBuffer>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFont>
+#include <QImageReader>
 #include <QGuiApplication>
 #include <QStyleHints>
 #include <QPointer>
@@ -1343,6 +1347,250 @@ void animatedPreviews(QQmlEngine& engine, QQuickWindow& window, const QString& s
     window.showNormal();
 }
 
+// The GIF colour table of the black-led fixtures; an index is its colour.
+struct NamedColour {
+    const char* name;
+    QRgb rgb;
+};
+constexpr NamedColour kGifColours[] = {
+    {"black", qRgb(0, 0, 0)},        {"white", qRgb(255, 255, 255)}, {"dark grey", qRgb(40, 40, 40)},
+    {"bright grey", qRgb(200, 200, 200)}, {"red", qRgb(200, 0, 0)}, {"green", qRgb(0, 200, 0)},
+    {"blue", qRgb(0, 0, 200)},       {"yellow", qRgb(200, 200, 0)},
+};
+enum GifColour : int { kBlack, kWhite, kDark, kBright, kRed, kGreen, kBlue, kYellow };
+constexpr QRgb kCyan = qRgb(0, 200, 200);
+// The hover window's own colour: what shows where the player draws nothing, or a clear frame.
+constexpr QRgb kNothing = qRgb(255, 0, 255);
+
+bool sameColour(QRgb a, QRgb b) {
+    return qAlpha(a) >= 128 && qAlpha(b) >= 128 && std::abs(qRed(a) - qRed(b)) <= 16 && std::abs(qGreen(a) - qGreen(b)) <= 16 &&
+           std::abs(qBlue(a) - qBlue(b)) <= 16;
+}
+
+QString colourName(QRgb rgb) {
+    if (qAlpha(rgb) < 128) return QStringLiteral("clear");
+    if (sameColour(rgb, kNothing)) return QStringLiteral("nothing");
+    if (sameColour(rgb, kCyan)) return QStringLiteral("cyan");
+    for (const NamedColour& colour : kGifColours) {
+        if (sameColour(rgb, colour.rgb)) return QString::fromLatin1(colour.name);
+    }
+    return QStringLiteral("rgb(%1,%2,%3)").arg(qRed(rgb)).arg(qGreen(rgb)).arg(qBlue(rgb));
+}
+
+QString colourNames(const QList<QRgb>& colours) {
+    QStringList names;
+    for (QRgb colour : colours) names.append(colourName(colour));
+    return names.join(u", ");
+}
+
+// One 16x16 frame of one colour; `clear` makes it see-through; `mark` puts one white pixel in its corner.
+struct GifFrame {
+    GifColour colour;
+    bool clear = false;
+    bool mark = false;
+};
+
+// A looping GIF, each frame shown for 150 ms. The image data is LZW with a clear code before every four
+// pixels, so its codes stay 4 bits wide and no table has to be built.
+QByteArray gifOf(const std::vector<GifFrame>& frames) {
+    constexpr int kSide = 16;
+    QByteArray out("GIF89a");
+    const auto le16 = [&](int value) {
+        out.append(char(value & 0xff));
+        out.append(char(value >> 8));
+    };
+    le16(kSide);
+    le16(kSide);
+    out.append(char(0xf2)).append('\0').append('\0');
+    for (const NamedColour& colour : kGifColours) out.append(char(qRed(colour.rgb))).append(char(qGreen(colour.rgb))).append(char(qBlue(colour.rgb)));
+    out.append(QByteArray("\x21\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00", 19));
+    for (const GifFrame& frame : frames) {
+        out.append("\x21\xf9\x04", 3).append(char(1 << 2 | (frame.clear ? 1 : 0)));
+        le16(15);
+        out.append(char(frame.colour)).append('\0');
+        out.append('\x2c');
+        le16(0);
+        le16(0);
+        le16(kSide);
+        le16(kSide);
+        out.append('\0').append('\x03');
+        QByteArray codes;
+        quint32 bits = 0;
+        int held = 0;
+        const auto put = [&](int code) {
+            bits |= quint32(code) << held;
+            for (held += 4; held >= 8; held -= 8, bits >>= 8) codes.append(char(bits & 0xff));
+        };
+        for (int i = 0; i < kSide * kSide; ++i) {
+            if (i % 4 == 0) put(8);
+            put(i == 0 && frame.mark ? kWhite : frame.colour);
+        }
+        put(9);
+        if (held > 0) codes.append(char(bits & 0xff));
+        for (qsizetype at = 0; at < codes.size(); at += 255) {
+            const qsizetype size = std::min<qsizetype>(255, codes.size() - at);
+            out.append(char(size)).append(codes.mid(at, size));
+        }
+        out.append('\0');
+    }
+    return out.append('\x3b');
+}
+
+// P4.479, P4.480: previews whose animation starts black, read by the provider as a tile's still is and
+// played by AnimatedPreview as a hovered tile's is.
+void blackLedPreviews(const QString& scratchPath) {
+    constexpr const char* goals = "P4.479, P4.480 (previews that start black)";
+    struct Fixture {
+        const char* name;
+        QString entry;
+        QByteArray bytes;
+        QRgb still;
+        // What the hover draws through one loop, from its first frame, repeats merged; empty: not played.
+        QList<QRgb> loop;
+    };
+    const auto rgb = [](GifColour colour) { return kGifColours[colour].rgb; };
+    QImage cyan(16, 16, QImage::Format_RGB32);
+    cyan.fill(kCyan);
+    QByteArray png;
+    QBuffer pngBuffer(&png);
+    const bool pngWritten = pngBuffer.open(QIODevice::WriteOnly) && cyan.save(&pngBuffer, "PNG");
+    const std::vector<Fixture> fixtures = {
+        {"black with a mark, then a fade in", QStringLiteral("preview.gif"),
+         gifOf({{kBlack, false, true}, {kDark}, {kBright}, {kRed}}), rgb(kBright), {rgb(kBright), rgb(kRed)}},
+        {"clear, then black", QStringLiteral("preview.gif"), gifOf({{kBlack, true}, {kBlack}, {kGreen}, {kBlue}}), rgb(kGreen),
+         {rgb(kGreen), rgb(kBlue)}},
+        {"a dark picture first", QStringLiteral("preview.gif"), gifOf({{kDark}, {kBlack}, {kYellow}}), rgb(kDark),
+         {rgb(kDark), rgb(kBlack), rgb(kYellow)}},
+        {"black throughout", QStringLiteral("preview.gif"), gifOf({{kBlack}, {kBlack}, {kBlack}}), rgb(kBlack), {rgb(kBlack)}},
+        {"a still picture", QStringLiteral("preview.png"), png, kCyan, {}},
+    };
+    QStringList ids;
+    for (const Fixture& fixture : fixtures) {
+        const QString folder = scratchPath + QStringLiteral("/black-led/") + QString::number(ids.size());
+        const QString why = writeFolder(folder, {{fixture.entry, fixture.bytes}});
+        const auto stamp = stampOf(folder + u'/' + fixture.entry);
+        if (!pngWritten || !why.isEmpty() || !stamp) {
+            harnessFailure(std::string(goals) + ": the preview of \"" + fixture.name + "\" could not be written: " + why.toStdString());
+            return;
+        }
+        ids.append(previewImageId(folder, fixture.entry, *stamp));
+    }
+    {
+        QBuffer buffer;
+        buffer.setData(fixtures[1].bytes);
+        QImageReader reader(&buffer, "gif");
+        const QImage first = reader.read();
+        if (first.isNull() || qAlpha(first.pixel(8, 8)) != 0) {
+            harnessFailure(std::string(goals) + ": the fixture's clear first frame does not decode as see-through");
+            return;
+        }
+    }
+
+    // GOAL: P4.479 -- a tile's still (PreviewImageProvider::requestImage, app/library/preview_image_provider.cpp,
+    //       at a tile's smaller size) is the picture of an animation that starts black, clear or black with a
+    //       mark -- the first frame of its fade near the brightest -- and is the first frame of one that starts
+    //       with a dark picture, or is black throughout; a still picture is itself.
+    // WHY-THIS-SHAPE: the provider is asked first, as a tile asks before anyone hovers, so the hover below reads
+    //       the start the still remembered, as in the app. The fade has a dark frame before its bright one, so a
+    //       still taken at the first frame that is not black is told from the right one.
+    // CONTROL: control_batch.sh, app_library_view, T61a 2026-12-17, each alone, restored, in
+    //       app/library/preview_image_provider.cpp: requestImage()'s `if (reader.supportsAnimation())` made false
+    //       -> "FAIL: P4.479: the still of "black with a mark, then a fade in" shows black, not bright grey"; lookOf()'s
+    //       lit mask 0x00E0E0E0 made 0x00C0C0C0 -> "FAIL: P4.479: the still of "a dark picture first" shows yellow,
+    //       not dark grey". The still picture's row has no break of its own: no change here alters it.
+    PreviewImageProvider provider;
+    for (qsizetype i = 0; i < qsizetype(fixtures.size()); ++i) {
+        QSize size;
+        const QImage still = provider.requestImage(ids[i], &size, QSize(8, 8));
+        const QRgb shown = still.isNull() ? kNothing : still.pixel(still.width() / 2, still.height() / 2);
+        expect(!still.isNull() && sameColour(shown, fixtures[i].still),
+               QStringLiteral("P4.479: the still of \"%1\" shows %2, not %3")
+                   .arg(QLatin1String(fixtures[i].name), still.isNull() ? QStringLiteral("no image") : colourName(shown),
+                        colourName(fixtures[i].still)));
+    }
+
+    QQuickWindow window;
+    window.resize(32, 32);
+    window.setColor(QColor::fromRgb(kNothing));
+    window.show();
+    if (!QTest::qWaitForWindowExposed(&window)) {
+        notVerified(goals, "the hover's window was never exposed");
+        return;
+    }
+    // GOAL: P4.480 -- hovering plays from the frame the still shows and never draws a frame before it, at the
+    //       start or on any loop; an animation that starts with a picture plays from its first frame, and one
+    //       black throughout plays, black.
+    // WHY-THIS-SHAPE: the window is grabbed after every pass of the event loop, and at the moment the first frame
+    //       arrives, since a frame passed over at speed is held for 0 ms: waiting on a timer and grabbing would
+    //       miss one wrongly drawn. Grabs are compared against the colours the loop may draw, not an exact
+    //       sequence, since a slow pass may miss a 150 ms frame; the window's own magenta shows a clear frame.
+    // CONTROL: control_batch.sh, app_library_view, T61a 2026-12-17, each alone, restored. In
+    //       app/library/animated_preview.cpp: Playing's `first(start.frame), looking(start.unfinished)` made
+    //       `first(0), looking(true)` -> "FAIL: P4.480: hovering "black with a mark, then a fade in" starts on dark
+    //       grey, not on bright grey"; `bool drawn = frame >= current.first` made `true` -> "... "clear, then black"
+    //       draws a frame before its start (drawn: green, blue, nothing, black, green, ...)", the frames before the
+    //       start seen on each loop; made `|| !current.frame.isNull()` (loops only) -> the same line for both. In
+    //       app/library/preview_image_provider.cpp: previewStartOf()'s `!ended &&` dropped and `<` made `<=` ->
+    //       "FAIL: P4.480: hovering "black throughout" draws nothing in 8 s".
+    // COVERAGE-ASSERT: two loops are seen wrapping back to the start for each animation of several colours, so
+    //       the "every loop" half is graded, and a player stuck before its start fails rather than passes.
+    for (qsizetype i = 0; i < qsizetype(fixtures.size()); ++i) {
+        const Fixture& fixture = fixtures[i];
+        if (fixture.loop.isEmpty()) continue;
+        const QString name = QLatin1String(fixture.name);
+        AnimatedPreview player;
+        player.setParentItem(window.contentItem());
+        player.setSize(QSizeF(window.width(), window.height()));
+        player.setCrop(true);
+        QList<QRgb> drawn;
+        bool grabbed = true;
+        int loops = 0;
+        const auto record = [&] {
+            const QImage grab = window.grabWindow();
+            if (grab.isNull()) {
+                grabbed = false;
+                return;
+            }
+            const QRgb centre = grab.pixel(grab.width() / 2, grab.height() / 2);
+            if (drawn.isEmpty() || !sameColour(drawn.back(), centre)) {
+                drawn.append(centre);
+                loops += drawn.size() > 1 && sameColour(centre, fixture.loop.front()) ? 1 : 0;
+            }
+        };
+        QObject::connect(&player, &AnimatedPreview::shownChanged, &player, [&] {
+            if (player.shown()) record();
+        });
+        player.setSource(QUrl(QStringLiteral("image://%1/%2").arg(QLatin1String(kPreviewProviderId), ids[i])));
+        QElapsedTimer clock;
+        clock.start();
+        qint64 shownAt = -1;
+        while (grabbed && clock.elapsed() < 8000) {
+            QCoreApplication::processEvents();
+            if (!player.shown()) continue;
+            shownAt = shownAt < 0 ? clock.elapsed() : shownAt;
+            record();
+            if (fixture.loop.size() > 1 ? loops >= 2 : clock.elapsed() - shownAt >= 1000) break;
+        }
+        if (!grabbed) {
+            harnessFailure(std::string(goals) + ": the hover's window could not be grabbed");
+            return;
+        }
+        if (drawn.isEmpty()) {
+            expect(false, QStringLiteral("P4.480: hovering \"%1\" draws nothing in 8 s").arg(name));
+            continue;
+        }
+        expect(sameColour(drawn.front(), fixture.loop.front()),
+               QStringLiteral("P4.480: hovering \"%1\" starts on %2, not on %3 (drawn: %4)")
+                   .arg(name, colourName(drawn.front()), colourName(fixture.loop.front()), colourNames(drawn)));
+        const bool onlyItsLoop = std::ranges::all_of(drawn, [&](QRgb colour) {
+            return std::ranges::any_of(fixture.loop, [&](QRgb allowed) { return sameColour(colour, allowed); });
+        });
+        expect(onlyItsLoop, QStringLiteral("P4.480: hovering \"%1\" draws a frame before its start (drawn: %2)").arg(name, colourNames(drawn)));
+        expect(fixture.loop.size() == 1 || loops >= 2,
+               QStringLiteral("P4.480: hovering \"%1\" was seen through %2 of 2 loops in 8 s (drawn: %3)").arg(name).arg(loops).arg(colourNames(drawn)));
+    }
+}
+
 // GOAL: P4-10A, P4.259 -- a scene's detail page (app/qml/WallpaperDetail.qml) lays out the author's page:
 //       group headings (a nameless one reading "Settings"), a label with a rule, settings in order; an
 //       entry whose condition is false appears as soon as the value it reads is changed (not applied); a
@@ -1614,6 +1862,7 @@ int main(int argc, char* argv[]) {
             positionControls(engine, window, scratch.path());
             sourceProblemsBanner(engine, window, scratch.path());
             animatedPreviews(engine, window, scratch.path());
+            blackLedPreviews(scratch.path());
             scenePage(engine, window, scratch.path());
         }
     }
