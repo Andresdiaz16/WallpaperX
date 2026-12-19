@@ -658,6 +658,13 @@ void runHostChecks(sdbus::IProxy& proxy, const std::string& imagePath, const Che
         {"method", "SetMonitorOutput", ArgList{{"in", "i:monitor_id"}, {"in", "s:output_name"}}},
         {"method", "SetOutputSize", ArgList{{"in", "s:output_name"}, {"in", "u:width"}, {"in", "u:height"}}},
         {"method", "SetOutputVisible", ArgList{{"in", "s:output_name"}, {"in", "b:visible"}}},
+        // GOAL: SetOutputPointer is exported taking an output name, whether the pointer is over it, its x and y
+        //       as doubles, and the left button, and answering nothing the plugin would wait for.
+        // CONTROL: control_run.sh 2026-12-19 (T63b), --phase '^host$', restored green: its registration deleted from
+        //       DbusService::registerVTable (backend/daemon/dbus_service.cpp) -> "FAIL: wire signature of method
+        //       SetOutputPointer is unchanged" and "FAIL: io.wallpaperx.Daemon exports exactly the methods this table names".
+        {"method", "SetOutputPointer",
+         ArgList{{"in", "s:output_name"}, {"in", "b:over"}, {"in", "d:x"}, {"in", "d:y"}, {"in", "b:left_down"}}},
         {"method", "SetOutputFullscreen", ArgList{{"in", "s:output_name"}, {"in", "b:fullscreen"}}},
         {"method", "SetOutputsAsleep", ArgList{{"in", "a{sb}:outputs"}}},
         {"method", "SetDisplayAsleep", ArgList{{"in", "s:action"}}},

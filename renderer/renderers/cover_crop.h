@@ -75,46 +75,51 @@ inline double centredStart(uint32_t source, uint32_t target) {
 
 }  // namespace placement_detail
 
+// Where `placement` lays a source on a target before any cut: the target pixel its top left corner falls on, and how
+// many target pixels one source texel covers across and down. Tile gives the copy Centre would draw.
+struct Laid {
+    double left, top, scaleX, scaleY;
+};
+inline Laid laidOut(const Placement& placement, uint32_t sourceWidth, uint32_t sourceHeight, uint32_t targetWidth,
+                    uint32_t targetHeight) {
+    const double widthRatio = static_cast<double>(targetWidth) / sourceWidth;
+    const double heightRatio = static_cast<double>(targetHeight) / sourceHeight;
+    switch (placement.mode) {
+        case PositionMode::Stretch:
+            return {0.0, 0.0, widthRatio, heightRatio};
+        case PositionMode::Centre:
+        case PositionMode::Tile:
+            return {placement_detail::centredStart(sourceWidth, targetWidth),
+                    placement_detail::centredStart(sourceHeight, targetHeight), 1.0, 1.0};
+        case PositionMode::Fit: {
+            const double scale = std::min(widthRatio, heightRatio);
+            return {(targetWidth - sourceWidth * scale) / 2, (targetHeight - sourceHeight * scale) / 2, scale, scale};
+        }
+        case PositionMode::Cover:
+        case PositionMode::Free:
+            break;
+    }
+    // Cover is Free at its defaults, by construction.
+    const Placement framing = placement.mode == PositionMode::Free ? placement : Placement{};
+    const double scale = framing.zoom * std::max(widthRatio, heightRatio);
+    return {targetWidth * (0.5 + framing.x) - sourceWidth * scale / 2,
+            targetHeight * (0.5 + framing.y) - sourceHeight * scale / 2, scale, scale};
+}
+
 // Where `placement` puts a source on a target, or nothing when none of it lands there -- which only
 // Free mode can do; every other mode covers at least a pixel on each axis. Tile gives the copy Centre would draw, the one the repetition starts from.
 // Every extent must be non-zero and fit in int32_t, and placementAllowed(placement).
 inline std::optional<Region> placedRegion(const Placement& placement, uint32_t sourceWidth, uint32_t sourceHeight,
                                           uint32_t targetWidth, uint32_t targetHeight) {
     using placement_detail::placeSpan;
-    const double widthRatio = static_cast<double>(targetWidth) / sourceWidth;
-    const double heightRatio = static_cast<double>(targetHeight) / sourceHeight;
-
-    double scale = 1.0;
-    double left = 0.0;
-    double top = 0.0;
-    switch (placement.mode) {
-        case PositionMode::Stretch:
-            return Region{{0.0, 0.0, static_cast<double>(sourceWidth), static_cast<double>(sourceHeight)},
-                          {0, 0, static_cast<int32_t>(sourceWidth), static_cast<int32_t>(sourceHeight)},
-                          {0, 0, static_cast<int32_t>(targetWidth), static_cast<int32_t>(targetHeight)}};
-        case PositionMode::Centre:
-        case PositionMode::Tile:
-            left = placement_detail::centredStart(sourceWidth, targetWidth);
-            top = placement_detail::centredStart(sourceHeight, targetHeight);
-            break;
-        case PositionMode::Fit:
-            scale = std::min(widthRatio, heightRatio);
-            left = (targetWidth - sourceWidth * scale) / 2;
-            top = (targetHeight - sourceHeight * scale) / 2;
-            break;
-        case PositionMode::Cover:
-        case PositionMode::Free: {
-            // Cover is Free at its defaults, by construction.
-            const Placement framing = placement.mode == PositionMode::Free ? placement : Placement{};
-            scale = framing.zoom * std::max(widthRatio, heightRatio);
-            left = targetWidth * (0.5 + framing.x) - sourceWidth * scale / 2;
-            top = targetHeight * (0.5 + framing.y) - sourceHeight * scale / 2;
-            break;
-        }
+    if (placement.mode == PositionMode::Stretch) {
+        return Region{{0.0, 0.0, static_cast<double>(sourceWidth), static_cast<double>(sourceHeight)},
+                      {0, 0, static_cast<int32_t>(sourceWidth), static_cast<int32_t>(sourceHeight)},
+                      {0, 0, static_cast<int32_t>(targetWidth), static_cast<int32_t>(targetHeight)}};
     }
-
-    const auto x = placeSpan(left, scale, sourceWidth, targetWidth);
-    const auto y = placeSpan(top, scale, sourceHeight, targetHeight);
+    const Laid laid = laidOut(placement, sourceWidth, sourceHeight, targetWidth, targetHeight);
+    const auto x = placeSpan(laid.left, laid.scaleX, sourceWidth, targetWidth);
+    const auto y = placeSpan(laid.top, laid.scaleY, sourceHeight, targetHeight);
     if (!x || !y) return std::nullopt;
     return Region{{x->exact0, y->exact0, x->exact1, y->exact1},
                   {x->source0, y->source0, x->source1, y->source1},

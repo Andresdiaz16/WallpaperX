@@ -20,7 +20,7 @@
 //   native.locale                    how the user's language writes dates: `name` as "de_AT", its words, and its
 //                                    strftime formats of a date, a time and a 12-hour time
 //
-// and answering { turn, stop, modules, screenRead }. It shares its realm with the scripts, as they do with each other,
+// and answering { turn, stop, modules, screenRead, pointerRead }. It shares its realm with the scripts, as they do with each other,
 // and they are not guarded from one another: they are one author's. What means harm is for the process to hold.
 
 (function (native) {
@@ -373,7 +373,14 @@
     const timers = new Set();
     // What engine.animate() started.
     const tweens = new Set();
-    const answer = { turn, stop, modules, screenRead: false };
+    const answer = {
+        turn, stop, modules, screenRead: false,
+        // Some script that still runs has a cursor event, or has read input's pointer.
+        get pointerRead() {
+            return scripts.some((script) => !script.stopped &&
+                (script.readsPointer || CURSOR_EVENTS.some((event) => typeof script.exports[event] === 'function')));
+        },
+    };
     // What registerAudioBuffers() gave, refilled at every turn: the script's own arrays, which it may have written into.
     const audio = [];
     const hear = ({ resolution, left, right, average }) => native.levels(resolution, left, right, average);
@@ -679,7 +686,7 @@
     class Layer extends SceneItem {
         constructor(info) {
             super(info.name);
-            this.solid = true;
+            this.solid = info.solid !== false;
             unheard(this, 'perspective', false, 'perspective set by a script');
             unheard(this, 'copybackground', false, 'copybackground set by a script');
             Object.defineProperty(this, 'info', { value: info });
@@ -956,11 +963,27 @@
         isObjectValid: (object) => [SceneItem, StillPlayback, Playing].some((kind) => object instanceof kind),
     };
 
-    // Nothing points at anything: the middle of the scene, where what follows the cursor rests straight.
+    // Where the pointer was last, which it is taken to stay at while away: { screen, world, shift } as the daemon tells them
+    // (pointTo()). Until it has been anywhere, the middle, where what follows it rests straight.
+    let cursor = null;
+    let cursorDown = false;
+    // The script running reads the pointer: what answer.pointerRead is made of, with the cursor events.
+    const readPointer = (what) => {
+        insideOnly(what);
+        if (current) current.readsPointer = true;
+    };
     const input = {
-        get cursorWorldPosition() { insideOnly('input.cursorWorldPosition'); return new Vec3(canvas.divide(2)); },
-        get cursorScreenPosition() { return readScreen('input.cursorScreenPosition').divide(2); },
-        get cursorLeftDown() { insideOnly('input.cursorLeftDown'); return false; },
+        get cursorWorldPosition() {
+            readPointer('input.cursorWorldPosition');
+            return cursor ? new Vec3(cursor.world.x, cursor.world.y, 0) : new Vec3(canvas.divide(2));
+        },
+        get cursorScreenPosition() {
+            // The screen's size, whether or not it is what this gives.
+            const size = readScreen('input.cursorScreenPosition');
+            readPointer('input.cursorScreenPosition');
+            return cursor ? cursor.screen.copy() : size.divide(2);
+        },
+        get cursorLeftDown() { readPointer('input.cursorLeftDown'); return cursorDown; },
     };
 
     // `bytes`: of every text held.
@@ -1354,7 +1377,7 @@
             if (from.script !== undefined) {
                 scripts.push({
                     index: id, field, object, layer: layers[from.layer] ?? null, source: from.script, given: from.properties ?? {},
-                    exports: {}, throws: 0, told: null, stopped: false,
+                    exports: {}, throws: 0, told: null, stopped: false, readsPointer: false,
                 });
             }
         });
@@ -1379,6 +1402,83 @@
         if (timeline) tell('mediaTimelineChanged', () => ({ ...timeline }));
     };
 
+    // ---- the pointer: the reference's cursor events ------------------------------------------------------
+
+    const CURSOR_EVENTS = ['cursorEnter', 'cursorLeave', 'cursorMove', 'cursorDown', 'cursorUp', 'cursorClick'];
+    // The layers whose scripts have a cursor event, in the scene's order; those the pointer is over; and those the left
+    // button went down on, which hear of it alone until it is released, null while it is not down.
+    let cursorLayers = [];
+    let hovered = [];
+    let pressed = null;
+    // The pointer is over the screen, as last told.
+    let present = false;
+
+    // `world` on the layer, from its top left corner in its own units, y down, and whether that is within it: an image or
+    // text layer reacts anywhere within its bounds, transparent parts too, and hidden ones -- items hide the layers they
+    // catch the pointer with. Its origin is the point its alignment names. Where it is drawn: the camera parallax moves
+    // a layer without a parent by the pointer's `shift` times its depth, and those within it with it.
+    const placeOn = (layer, world) => {
+        const [w, h] = layer.info.size ?? [0, 0];
+        const alignment = String(layer.alignment ?? layer.info.alignment ?? 'center');
+        const x0 = /left$/.test(alignment) ? 0 : /right$/.test(alignment) ? -w : -w / 2;
+        const y0 = /^top/.test(alignment) ? -h : /^bottom/.test(alignment) ? 0 : -h / 2;
+        let root = layer;
+        for (let parent = root.getParent(); parent !== null; parent = parent.getParent()) root = parent;
+        const depth = root.parallaxDepth;
+        const shift = cursor.shift;
+        const drawn = new Vec3(world.x - shift.x * depth.x, world.y - shift.y * depth.y, 0);
+        const local = layer[WORLD]().inverse().transformPoint(drawn);
+        const at = new Vec3(local.x - x0, y0 + h - local.y, 0);
+        return { at, inside: at.x >= 0 && at.x <= w && at.y >= 0 && at.y <= h };
+    };
+    const under = (world) => cursorLayers.filter((layer) => layer.solid !== false && layer.info.size && placeOn(layer, world).inside);
+    const toLayer = (layer, event, world) => {
+        for (const script of scripts) {
+            if (script.layer !== layer || typeof script.exports[event] !== 'function') continue;
+            call(script, script.exports[event], { worldPosition: new Vec3(world.x, world.y, 0), localPosition: placeOn(layer, world).at });
+        }
+    };
+    const hover = (over, world) => {
+        for (const layer of hovered) if (!over.includes(layer)) toLayer(layer, 'cursorLeave', world);
+        for (const layer of over) if (!hovered.includes(layer)) toLayer(layer, 'cursorEnter', world);
+        hovered = over;
+    };
+    // The next state the pointer went through: null for away, else { screen, world, down, shift }, the positions as [x, y].
+    const pointTo = (state) => {
+        const was = cursor?.world;
+        const arrived = !present;
+        present = state !== null;
+        if (state === null) {
+            if (pressed !== null) for (const layer of pressed) toLayer(layer, 'cursorUp', was);
+            if (was) hover([], was);
+            pressed = null;
+            cursorDown = false;
+            return;
+        }
+        cursor = { screen: new Vec2(...state.screen), world: new Vec2(...state.world), shift: new Vec2(...state.shift) };
+        const world = cursor.world;
+        const moved = !was || !world.equals(was);
+        const over = under(world);
+        if (pressed !== null && pressed.length > 0) {
+            if (moved) for (const layer of pressed) toLayer(layer, 'cursorMove', world);
+        } else {
+            hover(over, world);
+            if (moved) for (const layer of over) toLayer(layer, 'cursorMove', world);
+        }
+        if (state.down && pressed === null) {
+            // Arriving with the button down, it went down elsewhere, or before the scene was told: on no layer.
+            pressed = arrived ? [] : over;
+            for (const layer of pressed) toLayer(layer, 'cursorDown', world);
+        } else if (!state.down && pressed !== null) {
+            const downOn = pressed;
+            pressed = null;
+            for (const layer of new Set([...over, ...downOn])) toLayer(layer, 'cursorUp', world);
+            for (const layer of downOn) if (over.includes(layer)) toLayer(layer, 'cursorClick', world);
+            hover(over, world);
+        }
+        cursorDown = state.down;
+    };
+
     const load = () => {
         for (const script of scripts) {
             loading = true;
@@ -1393,6 +1493,8 @@
             // It would give other values on a screen of another size, though it only waits to be told of one.
             if (typeof script.exports.resizeScreen === 'function') answer.screenRead = true;
         }
+        cursorLayers = layers.filter((layer) => scripts.some((script) => script.layer === layer &&
+            CURSOR_EVENTS.some((event) => typeof script.exports[event] === 'function')));
     };
 
     // One frame, `message` being what happened since the last one. Answers when the scripts next have something to
@@ -1423,6 +1525,7 @@
             if (enabled !== undefined) tell('mediaStatusChanged', () => ({ enabled }));
             tellMedia(message.media);
         }
+        for (const state of message?.pointer ?? []) pointTo(state);
         // Either may end another of its kind, which then runs no more.
         for (const timer of [...timers].filter((other) => other.due <= seconds).sort((a, b) => a.due - b.due)) {
             if (!timers.has(timer)) continue;

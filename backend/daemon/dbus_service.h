@@ -100,6 +100,7 @@ private:
     // video whose screen is not drawn stops until this says otherwise, so the worker is woken
     // either way: it is what recomputes what plays. `client` is the sender's unique name.
     void setOutputVisible(const std::string& client, const std::string& outputName, bool visible);
+    void setOutputPointer(const std::string& outputName, const we::Pointer& pointer);
 
     // A monitor's pause setting, by name. Saved and waited on like SetWallpaper; wakes the worker,
     // which is what stops or resumes the video. A change announces ConfigChanged.

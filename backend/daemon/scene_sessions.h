@@ -28,9 +28,14 @@ namespace wallpaperx {
 // (Drawn::awaits).
 inline constexpr std::chrono::milliseconds kScriptsWait{4};
 
+// The longest a screen that could share a scene waits for its scripts' first answer, which says whether it can, while the
+// other screens draw. Past it the screen is given a scene of its own.
+inline constexpr std::chrono::seconds kShareScriptsWait{2};
+
 // One scene built, and the screens showing it with one set of setting values: its textures, its
-// programs, its scripts' process and its clock. Only one screen when its renderer keepsCanvases(), and only screens of
-// one size once a script has read the size (suits()). Each screen is drawn
+// programs, its scripts' process and its clock. Only one screen when its renderer is forOneScreen(), and only screens of
+// one size once a script has read the size (suits()): where either comes to be so while it has more, the scene round parts
+// them. Each screen is drawn
 // at its own size and placement, when its own frame-rate cap allows, into its own images. Guarded
 // by m_gpuMutex, as a video session is and for its reason.
 struct WallpaperManager::SceneSession {
@@ -51,6 +56,8 @@ struct WallpaperManager::SceneSession {
             // one more frame, though it stands still. 0 once it has.
             we::SceneRenderer::ScriptRevision scripts{};
             uint64_t awaits = 0;
+            // SceneRenderer::pointerRevision() in that frame.
+            uint64_t pointer = 0;
             // What the cap spaces the next frame from, so waking late is not charged to it: when a pass drew
             // this one, or for the clock when it was due; drawn more than an interval after that, the time
             // nearest to its drawing among those whole intervals after it was due.
@@ -154,8 +161,10 @@ struct WallpaperManager::SceneSession {
         const we::SceneScripts* scripts = renderer->scripts();
         return scripts != nullptr ? scripts->nextChange() : std::nullopt;
     }
-    // The scripts changed something since the frame on that screen was drawn.
-    bool outdated(const Member& m) const { return m.drawn && m.drawn->scripts != renderer->scriptRevision(); }
+    // The scripts, or the pointer, changed something since the frame on that screen was drawn.
+    bool outdated(const Member& m) const {
+        return m.drawn && (m.drawn->scripts != renderer->scriptRevision() || m.drawn->pointer != renderer->pointerRevision());
+    }
     // The answer its frame was drawn without is still to come.
     bool awaiting(const Member& m) const {
         const we::SceneScripts* scripts = renderer->scripts();

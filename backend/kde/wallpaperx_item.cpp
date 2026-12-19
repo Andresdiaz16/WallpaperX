@@ -1301,6 +1301,8 @@ WallpaperXItem::WallpaperXItem(QQuickItem* parent)
     connect(&m_noImageRetryTimer, &QTimer::timeout, this, [this] {
         if (!m_frameShown) fetchFrame(0);
     });
+    m_pointerTimer.setSingleShot(true);
+    connect(&m_pointerTimer, &QTimer::timeout, this, &WallpaperXItem::sendPointer);
     g_items.push_back(this);
     if (auto* gui = qobject_cast<QGuiApplication*>(QCoreApplication::instance())) {
         connect(gui, &QGuiApplication::focusWindowChanged, this, &WallpaperXItem::updateShellFocus);
@@ -1319,6 +1321,8 @@ WallpaperXItem::WallpaperXItem(QQuickItem* parent)
 // A QML item can be destroyed while still parented and visible, and nothing else would ever tell
 // the daemon what it was holding.
 WallpaperXItem::~WallpaperXItem() {
+    if (m_pointerWindow) m_pointerWindow->removeEventFilter(this);
+    pointerSeen(std::nullopt);
     releaseHeldImages();
     std::erase(g_items, this);
     if (m_onScreen && m_covered) reportFullscreen(m_output);
@@ -1376,6 +1380,9 @@ void WallpaperXItem::setOutput(const QString& output) {
         reportFullscreen(left);
         reportFullscreen(m_output);
     }
+    // Its display may sleep where the other's did not. What was sent goes again under the new name, the old one's ended.
+    updatePointerWatch();
+    if (m_pointerSent && m_pointerSent->pointer) sendPointer();
 }
 
 void WallpaperXItem::setWindowFocused(bool focused) {
@@ -1469,6 +1476,7 @@ bool WallpaperXItem::hiddenByState() const {
 }
 
 void WallpaperXItem::hiddenByStateChanged() {
+    updatePointerWatch();
     // Off the screen it does not speak for the screen: another copy may be showing it.
     if (!m_onScreen) return;
     // As on coming back on the screen: the probe a dark screen had slowed down would otherwise hold the
@@ -1544,6 +1552,7 @@ void WallpaperXItem::updateOnScreen() {
     if (onScreen == m_onScreen) return;
     m_onScreen = onScreen;
 
+    updatePointerWatch();
     if (!m_onScreen) {
         m_paintWatch.stop();
         releaseHeldImages();
@@ -3000,11 +3009,112 @@ void WallpaperXItem::itemChange(ItemChange change, const ItemChangeData& value) 
     }
     if (change != ItemSceneChange) return;
     updateOnScreen();
+    // Another window, though it stays on the screen.
+    updatePointerWatch();
     updateShellFocus();
     watchScreen();
     if (value.window == nullptr) return;
     ensureFrameRequested();
     scheduleSizeReport();
+}
+
+void WallpaperXItem::setPointerRate(double rate) {
+    if (!(rate > 0)) rate = 0;
+    if (m_pointerRate == rate) return;
+    m_pointerRate = rate;
+    updatePointerWatch();
+    emit pointerRateChanged();
+}
+
+bool WallpaperXItem::pointerWanted() const {
+    return m_pointerRate > 0 && m_onScreen && m_pointerWindow != nullptr && !inScreenLocker() && !hiddenByState();
+}
+
+void WallpaperXItem::updatePointerWatch() {
+    QQuickWindow* host = window();
+    if (m_pointerWindow != host) {
+        if (m_pointerWindow) m_pointerWindow->removeEventFilter(this);
+        m_pointerWindow = host;
+        if (host != nullptr) host->installEventFilter(this);
+        // Not known in another window until it says.
+        m_pointer.reset();
+    }
+    reportPointer();
+}
+
+bool WallpaperXItem::eventFilter(QObject* watched, QEvent* event) {
+    if (watched != m_pointerWindow || width() <= 0 || height() <= 0) return QQuickItem::eventFilter(watched, event);
+    switch (event->type()) {
+        case QEvent::Enter:
+        case QEvent::MouseMove:
+        case QEvent::MouseButtonPress:
+        case QEvent::MouseButtonRelease:
+        case QEvent::MouseButtonDblClick: {
+            const auto* point = static_cast<const QSinglePointEvent*>(event);
+            const QPointF at = mapFromScene(point->scenePosition());
+            const double x = at.x() / width();
+            const double y = at.y() / height();
+            if (x < 0 || x > 1 || y < 0 || y > 1) {
+                pointerSeen(std::nullopt);
+            } else {
+                pointerSeen(PointerOver{x, y, point->buttons().testFlag(Qt::LeftButton)});
+            }
+            break;
+        }
+        case QEvent::Leave:
+            pointerSeen(std::nullopt);
+            break;
+        default:
+            break;
+    }
+    return QQuickItem::eventFilter(watched, event);
+}
+
+void WallpaperXItem::pointerSeen(const Pointer& pointer) {
+    m_pointer = pointer;
+    reportPointer();
+}
+
+void WallpaperXItem::reportPointer() {
+    const Pointer pointer = pointerWanted() ? m_pointer : std::nullopt;
+    const Pointer sent = m_pointerSent ? m_pointerSent->pointer : std::nullopt;
+    // Away, as last reported or never reported over.
+    if (!sent && !pointer) {
+        m_pointerTimer.stop();
+        return;
+    }
+    const bool turned = sent.has_value() != pointer.has_value() || (sent && pointer && sent->leftDown != pointer->leftDown);
+    if (turned || !m_pointerSentAt.isValid()) {
+        sendPointer();
+        return;
+    }
+    if (m_pointerTimer.isActive() || (sent && pointer && *sent == *pointer)) return;
+    const qint64 interval = std::clamp<qint64>(qRound64(1000 / std::max(m_pointerRate, 1.0)), 4, 1000);
+    m_pointerTimer.start(static_cast<int>(std::max<qint64>(interval - m_pointerSentAt.elapsed(), 0)));
+}
+
+void WallpaperXItem::sendPointer() {
+    m_pointerTimer.stop();
+    QDBusConnection bus = QDBusConnection::sessionBus();
+    if (!bus.isConnected()) return;
+    const auto send = [&bus](const QString& output, const Pointer& pointer) {
+        QDBusMessage request = QDBusMessage::createMethodCall(QString::fromUtf8(kDaemonBusName), QString::fromUtf8(kDaemonObjectPath),
+                                                              QString::fromUtf8(kDaemonInterface), QStringLiteral("SetOutputPointer"));
+        const PointerOver at = pointer.value_or(PointerOver{});
+        request.setArguments({output, pointer.has_value(), at.x, at.y, at.leftDown});
+        // Without waiting for an answer: a refusal leaves nothing to do, and the next report says it all again.
+        bus.send(request);
+    };
+    // The screen it was over has been renamed: that one's pointer has gone.
+    if (m_pointerSent && m_pointerSent->pointer && m_pointerSent->output != m_output) send(m_pointerSent->output, std::nullopt);
+    if (m_output.isEmpty()) {
+        m_pointerSent.reset();
+        return;
+    }
+    const Pointer pointer = pointerWanted() ? m_pointer : std::nullopt;
+    send(m_output, pointer);
+    m_pointerSent = PointerReport{m_output, pointer};
+    m_pointerSentAt.start();
 }
 
 void WallpaperXItem::geometryChange(const QRectF& newGeometry, const QRectF& oldGeometry) {

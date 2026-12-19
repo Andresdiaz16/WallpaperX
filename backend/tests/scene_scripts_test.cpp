@@ -152,7 +152,8 @@ void main() {
 )");
     }
     // Writes the item and gives its folder; empty when it could not.
-    std::string write(const std::string& id, const std::string& objects) const {
+    // `general`: members put first in scene.json's "general", each with a comma after it.
+    std::string write(const std::string& id, const std::string& objects, const std::string& general = "") const {
         we_item::Files files = {{"shaders/coloured.vert", we_item::kVertex},
                                 {"shaders/coloured.frag", kColoured},
                                 {"shaders/effects/tint.vert", we_item::kVertex},
@@ -174,7 +175,9 @@ void main() {
         }
         constexpr const char* kProject = R"({"type": "scene", "file": "scene.json", "title": "Scripts", "general": {"properties": {
             "extra": {"type": "bool", "text": "Extra", "value": false, "order": 1}}}})";
-        if (library.addItem(id, kProject, files, we_item::sceneJson(objects))) return library.item(id).string();
+        std::string json = we_item::sceneJson(objects);
+        if (const std::size_t at = json.find(R"("general": {)"); !general.empty() && at != std::string::npos) json.insert(at + 12, general);
+        if (library.addItem(id, kProject, files, json)) return library.item(id).string();
         harnessFailure("the scene " + id + " could not be written");
         return {};
     }
@@ -1397,6 +1400,193 @@ void memoryBack(const Scenes& w) {
     check(waitFor(5s, [&] { return g_trims > before; }), "the daemon gives freed memory back once a scene is loaded");
 }
 
+// ---- the pointer over the desktop (P4.491 to P4.496) ----------------------------------------------------------------
+
+// Camera parallax at amount 0.5 and full mouse influence: the pointer at a screen's right edge moves a layer 25 units left,
+// at its left edge 25 right, easing in 50 ms.
+constexpr const char* kParallax =
+    R"("cameraparallax": true, "cameraparallaxamount": 0.5, "cameraparallaxdelay": 0.05, "cameraparallaxmouseinfluence": 1, )";
+// White, 20 units wide, full height, at the middle: 40 to 60 with the pointer in the middle or unknown, 15 to 35 at the right.
+std::string band(int id) { return layer(id, R"("50 25 0")", "20 50", ""); }
+// Over `monitor` at (x, y) in fractions of the screen, or away; as DbusService::setOutputPointer() does it.
+void pointAt(Desk& d, int monitor, std::optional<double> x, double y = 0.5, bool down = false) {
+    const wallpaperx::we::Pointer p = x ? wallpaperx::we::Pointer(wallpaperx::we::PointerOver{*x, y, down}) : std::nullopt;
+    if (d.manager.setOutputPointer(kScreens[monitor], p)) d.worker.wake();
+}
+bool white(const std::optional<Pixel>& p) { return p && p->r > 200 && p->g > 200 && p->b > 200; }
+std::optional<Pixel> pixelAt(Desk& d, int monitor, double x, double y = 25) {
+    const auto seen = picture(d, monitor);
+    return seen ? std::optional(seen->at(x, y)) : std::nullopt;
+}
+// The band's picture on `monitor` comes to have it white at x `in` and not at `out`, within 5 s.
+bool bandAt(Desk& d, int monitor, double in, double out) {
+    std::optional<Pixel> a, b;
+    if (waitFor(5s, [&] { return white(a = pixelAt(d, monitor, in)) && !white(b = pixelAt(d, monitor, out)); })) return true;
+    std::fprintf(stderr, "  monitor %d: at %g it is %s, at %g %s\n", monitor, in, colourOf(a).c_str(), out, colourOf(b).c_str());
+    return false;
+}
+
+// GOAL (P4.491): a parallax scene's picture moves with the pointer, and the first pointer report after the daemon starts is
+//       acted on, though the scene stands still until then.
+// WHY-THIS-SHAPE: a fresh manager that has never been told of the pointer, and the scene seen still first, so only the report
+//       can bring the next picture; the report is woken on exactly as the D-Bus handler does, by setOutputPointer()'s answer.
+// CONTROL: NOT HELD for the first-report half. control_batch.sh 2026-12-19 (T63a), NVIDIA, --phase pointerMoves, twice:
+//       backend/daemon/wallpaper_manager.h PointerReports::wanted starting false (c1_wanted) left the phase green -- some later
+//       round of this in-process rig takes the report within the 3 s anyway, so this phase shows the picture follows the
+//       pointer, not that the report alone wakes a round. The wake is ungraded here.
+void pointerMoves(const Scenes& w) {
+    const auto d = desk();
+    if (!begins(*d, 0, w.write("600", band(1), kParallax), "P4.491")) return;
+    if (!d->still(0)) return harnessFailure("a parallax scene went on being drawn with no pointer reported");
+    if (!bandAt(*d, 0, 50, 25)) return harnessFailure("the parallax band is not drawn in the middle before the pointer is reported");
+    // Nothing reads a picture until one is drawn: handing one over runs on the render thread, which would bring a round too.
+    const std::size_t before = d->pictures(0);
+    pointAt(*d, 0, 1.0);
+    const bool drawn = waitFor(3s, [&] { return d->pictures(0) > before; });
+    check(drawn && bandAt(*d, 0, 25, 50), "the first pointer report after the daemon starts moves a parallax scene's picture");
+    pointAt(*d, 0, 0.0);
+    check(bandAt(*d, 0, 75, 50), "a parallax scene's picture follows the pointer to the other side");
+}
+
+// GOAL (P4.493): a scene set while the pointer rests over the screen starts at the pointer, with no move after it is set.
+// WHY-THIS-SHAPE: the report comes while a scene that ignores the pointer is shown, and a round passes, so the trail of moves is
+//       empty when the parallax scene is built: only where the pointer rests can place it. Screen 1, never pointed at, shows
+//       the same scene in the middle, so a band that is simply drawn there would read as not followed.
+// CONTROL: control_batch.sh 2026-12-19 (T63a), NVIDIA, restored green, --phase pointerRests: backend/daemon/wallpaper_manager_scenes.cpp
+//       advanceScenesLocked() not adding where the pointer rests to an empty trail (c2_rests) -> "FAIL: a parallax scene set while
+//       the pointer rests over its screen starts where the pointer is".
+void pointerRests(const Scenes& w) {
+    const auto d = desk();
+    if (!begins(*d, 0, w.write("601", band(1)), "P4.493")) return;
+    pointAt(*d, 0, 1.0);
+    if (!d->settle() || !d->still(0)) return harnessFailure("a scene that ignores the pointer was drawn again for it");
+    const std::string scene = w.write("602", band(1), kParallax);
+    if (!begins(*d, 0, scene, "P4.493") || !begins(*d, 1, scene, "P4.493")) return;
+    if (!bandAt(*d, 1, 50, 25)) return harnessFailure("the parallax band is not in the middle of the screen never pointed at");
+    check(bandAt(*d, 0, 25, 50), "a parallax scene set while the pointer rests over its screen starts where the pointer is");
+}
+
+// GOAL (P4.492): a script's cursor down, up and click reach the layer under the pointer, judged where the camera parallax
+//       draws it, not where it stands unshifted.
+// WHY-THIS-SHAPE: the pointer at a quarter of the screen (canvas x 25) shifts the button, written over 0 to 20, to 12.5 to 32.5:
+//       under the pointer only as drawn. Each event lights its own colour, so a lost down, up or click each shows.
+// CONTROL: control_batch.sh 2026-12-19 (T63a), NVIDIA, restored green, --phase pointerClicks: backend/daemon/we_scripts/script_library.js
+//       placeOn() without the parallax shift (c3_shift) -> "FAIL: a press over a layer where the parallax draws it reaches its
+//       script (0 0 0)" and "FAIL: the release and the click over it reach its script too (0 0 0)".
+void pointerClicks(const Scenes& w) {
+    const std::string button = layer(1, R"("10 25 0")", "20 50", R"(, "color": )" + scripted(R"(
+let down = 0, up = 0, click = 0;
+export function cursorDown() { down = 1; }
+export function cursorUp() { up = 1; }
+export function cursorClick() { click = 1; }
+export function update() { return new Vec3(down, up, click); }
+)", R"("0.5 0.5 0.5")"));
+    const auto d = desk();
+    if (!begins(*d, 0, w.write("603", button, kParallax), "P4.492")) return;
+    pointAt(*d, 0, 0.25);
+    std::optional<Pixel> on, off;
+    const auto shown = [&](Pixel want) {
+        return waitFor(5s, [&] { return scene_rig::near(on = pixelAt(*d, 0, 22), want, 8) && !scene_rig::near(off = pixelAt(*d, 0, 5), want, 8); });
+    };
+    if (!shown({0, 0, 0})) {
+        return harnessFailure("the button is not drawn shifted by the parallax: at 22 " + colourOf(on) + ", at 5 " + colourOf(off));
+    }
+    pointAt(*d, 0, 0.25, 0.5, true);
+    check(shown(kRed), "a press over a layer where the parallax draws it reaches its script (" + colourOf(on) + ")");
+    pointAt(*d, 0, 0.25, 0.5, false);
+    check(shown(kWhite), "the release and the click over it reach its script too (" + colourOf(on) + ")");
+}
+
+// GOAL (P4.495): a following scene paused while the pointer rests over it is not told the pointer left.
+// WHY-THIS-SHAPE: the script counts leaves into red, half for each. After the pause a real departure is reported, and the phase
+//       waits for that one to show: a spurious leave told in the pause is then certainly in, and shows as full red. Waiting
+//       instead for a spurious leave to appear would pass on the wait running out.
+// CONTROL: control_batch.sh 2026-12-19 (T63a), NVIDIA, restored green, --phase pointerPaused: backend/daemon/wallpaper_manager_scenes.cpp
+//       advanceScenesLocked() taking a paused screen's pointer without reading where it is (c4_paused) -> "FAIL: a scene paused
+//       while the pointer rests over it is told of no departure (255 255 0: two leaves)".
+void pointerPaused(const Scenes& w) {
+    const std::string scene = w.write("604", layer(1, R"("50 25 0")", "100 50", R"(, "color": )" + scripted(R"(
+let entered = 0, left = 0;
+export function cursorEnter() { entered = 1; }
+export function cursorLeave() { left += 0.5; }
+export function update() { return new Vec3(left, entered, 0); }
+)", R"("0 0 1")")));
+    const auto d = desk();
+    if (!begins(*d, 0, scene, "P4.495")) return;
+    pointAt(*d, 0, 0.5);
+    std::optional<Pixel> seen;
+    if (!waitFor(5s, [&] { return scene_rig::near(seen = pixelAt(*d, 0, 50), kGreen, 8); })) {
+        return harnessFailure("the scene's script did not see the pointer arrive: " + colourOf(seen));
+    }
+    d->fullscreen(kScreens[0], true);
+    if (!d->still(0)) return harnessFailure("the paused screen went on being drawn");
+    pointAt(*d, 0, 0.6);
+    for (int i = 0; i < 3; ++i) {
+        d->worker.wake();
+        if (!d->settle()) return;
+        std::this_thread::sleep_for(100ms);
+    }
+    d->fullscreen(kScreens[0], false);
+    pointAt(*d, 0, std::nullopt);
+    const bool came = waitFor(5s, [&] { seen = pixelAt(*d, 0, 50); return seen && seen->r > 60; });
+    if (!came) return check(false, "a departure reported after a pause reaches the scene's script (" + colourOf(seen) + ")");
+    check(seen->r < 170, "a scene paused while the pointer rests over it is told of no departure (" + colourOf(seen) + ": two leaves)");
+}
+
+// GOAL (P4.494, P4.496): /config gives a pointer rate for a screen whose scene follows the pointer and none for one that does
+//       not, a scripted scene whose scripts do not read the cursor included once they answered; the same slow scripted
+//       scene that ignores the pointer, on two screens, is built once and shared, and one whose scripts read the cursor gets
+//       one copy for each screen and is never built shared and then split.
+// WHY-THIS-SHAPE: the rate is read from the snapshot /config is written from. The scripts load for 800 ms, past the 500 ms a
+//       build waits for them, so the second screen is decided before they answer. Copies are counted by the 300-pixel picture
+//       only these scenes hold. Shared then split is told by screen 1's first picture coming while one copy is held: a split
+//       leaves two in the end, and a run count does not restart where screen 0 had no picture yet, so neither tells it.
+// CONTROL: control_batch.sh 2026-12-19 (T63a), NVIDIA, each alone, restored green, --phase pointerShares:
+//       backend/daemon/scene_sessions.h kShareScriptsWait 0 (c5_sharewait) -> "FAIL: the same slow scripted scene that ignores the
+//       pointer is shared by two screens (2 held)"; backend/daemon/wallpaper_manager.cpp snapshot() rate for every built scene
+//       (c7_rate_all) -> "FAIL: no pointer rate for a scene without parallax or scripts" and "... whose scripts do not read the
+//       cursor, once they answered"; for none (c9_rate_none) -> "FAIL: a pointer rate for a parallax scene" and "... whose scripts
+//       read the cursor"; backend/daemon/we_scripts/scene_scripts.cpp answers always following (c8_scripts_follow) -> "FAIL: no
+//       pointer rate for a scripted scene whose scripts do not read the cursor, once they answered".
+void pointerShares(const Scenes& w) {
+    const std::string slow = "const from = Date.now(); while (Date.now() - from < 800);\n";
+    const auto held = [] { return imagesOf({kPictureSide, kPictureSide}); };
+    {
+        const std::string ignores = w.write("610", R"({"id": 1, "image": "models/large.json", "origin": "50 25 0", "size": "100 50", "color": )" +
+                                                       scripted(slow + "export function update() { return new Vec3(0, 0, 1); }", R"("1 1 1")") + "}");
+        const std::string parallax = w.write("611", band(1), kParallax);
+        const std::string plain = w.write("612", band(1));
+        const auto d = desk();
+        set(*d, 0, ignores);
+        set(*d, 1, ignores);
+        if (!begins(*d, 2, parallax, "P4.494")) return;
+        const auto blue = [&](int m) { return waitFor(10s, [&] { return scene_rig::near(pixelAt(*d, m, 50), kBlue); }); };
+        if (!blue(0) || !blue(1)) return harnessFailure("the slow scripted scene was not shown on both screens");
+        check(held() == 1, "the same slow scripted scene that ignores the pointer is shared by two screens (" + std::to_string(held()) + " held)");
+        const auto r = [&](int m) { return statusOf(*d, m).pointerRate; };
+        check(waitFor(5s, [&] { return !r(0) && !r(1); }), "no pointer rate for a scripted scene whose scripts do not read the cursor, once they answered");
+        check(r(2).has_value() && *r(2) > 0, "a pointer rate for a parallax scene");
+        if (!begins(*d, 2, plain, "P4.494")) return;
+        check(!r(2), "no pointer rate for a scene without parallax or scripts");
+    }
+    {
+        const std::string reads = w.write("613", number(1, slow + "export function cursorMove() {}\n" + kCountScript) + "," +
+                                                     R"({"id": 2, "image": "models/large.json", "origin": "50 45 0", "size": "4 4"})");
+        const auto d = desk();
+        set(*d, 0, reads);
+        set(*d, 1, reads);
+        if (!waitFor(15s, [&] { return d->pictures(1) > 0; })) return harnessFailure("the slow cursor scene was not shown on screen 1");
+        const int atFirst = held();
+        if (!waitFor(15s, [&] { return numberOn(*d, 0) && numberOn(*d, 1); })) {
+            return harnessFailure("the slow cursor scene was not shown on both screens");
+        }
+        check(atFirst == 2, "a scene whose scripts read the cursor is never built shared and then split (screen 1's first picture came with " +
+                                std::to_string(atFirst) + " copies held)");
+        check(held() == 2, "a scene whose scripts read the cursor gets a copy for each screen (" + std::to_string(held()) + " held)");
+        check(statusOf(*d, 0).pointerRate.has_value(), "a pointer rate for a scene whose scripts read the cursor");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1432,6 +1622,11 @@ int main() {
         });
         if (phaseSelected("failedStop")) guardedPhase("failedStop", [&] { failedStop(w); });
         if (phaseSelected("memoryBack")) guardedPhase("memoryBack", [&] { memoryBack(w); });
+        if (phaseSelected("pointerMoves")) guardedPhase("pointerMoves", [&] { pointerMoves(w); });
+        if (phaseSelected("pointerRests")) guardedPhase("pointerRests", [&] { pointerRests(w); });
+        if (phaseSelected("pointerClicks")) guardedPhase("pointerClicks", [&] { pointerClicks(w); });
+        if (phaseSelected("pointerPaused")) guardedPhase("pointerPaused", [&] { pointerPaused(w); });
+        if (phaseSelected("pointerShares")) guardedPhase("pointerShares", [&] { pointerShares(w); });
         // Last, as it changes the language of this process.
         if (phaseSelected("language")) guardedPhase("language", [&] { language(w, scratch.path() / "locale"); });
     }

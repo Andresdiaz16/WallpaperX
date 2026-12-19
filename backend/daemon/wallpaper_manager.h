@@ -19,6 +19,7 @@
 // kTargetDepth and the two numbers behind it: separate because the KDE plugin sizes its import
 // cache against them and cannot include this header.
 #include "ring_depth.h"
+#include "daemon/we_scripts/pointer.h"
 #include "video/picture_skip.h"
 #include "video/stream_position.h"
 #include "vulkan/frame_export.h"
@@ -162,6 +163,8 @@ struct SceneStatus {
     bool followsMedia = false;
     // It takes notice of the sound the computer plays, so that may move it.
     bool followsSound = false;
+    // Something in it follows the pointer (SceneRenderer::followsPointer()), so the screen's desktop is to report it.
+    bool followsPointer = false;
     // A screen's own, and empty in a session's: why the picture does not show this screen's setting
     // values, or is laid out for another screen's size, in the daemon's words and escaped as lastError is. Set while
     // the screen is drawn by a session other screens are in because it could not be given one of its own; empty
@@ -176,7 +179,7 @@ struct SceneStatus {
     // Whether a client has the same to show of both.
     bool saysAs(const SceneStatus& other) const {
         return partlySupported == other.partlySupported && moving() == other.moving() && followsMedia == other.followsMedia &&
-               followsSound == other.followsSound &&
+               followsSound == other.followsSound && followsPointer == other.followsPointer &&
                settingsNotApplied == other.settingsNotApplied && picturesNotCompressed == other.picturesNotCompressed;
     }
 };
@@ -237,10 +240,12 @@ struct MonitorStatus {
 
     // For a scene, once it has been built for this monitor.
     std::optional<SceneStatus> scene;
+    // For one that follows the pointer: the most times a second it is drawn, which is as often as the pointer is worth reporting.
+    std::optional<double> pointerRate;
 };
 
 // The object GetStatus and /config carry as a wallpaper's "scene": "partly_supported", "moving",
-// "scripted", "follows_media", and "settings_not_applied" and "pictures_not_compressed" only while there is something to say.
+// "scripted", "follows_media", "follows_sound", "follows_pointer", and "settings_not_applied" and "pictures_not_compressed" only while there is something to say.
 nlohmann::json toJson(const SceneStatus& scene);
 
 // A monitor's pause setting and what it comes to now. Apart from MonitorStatus because a screen can
@@ -872,6 +877,13 @@ public:
     // bus, and the screen is drawn while any of them says so: the lock screen draws a screen the
     // desktop beneath it reports hidden.
     bool setOutputVisible(const std::string& outputName, bool visible, const std::string& reporter);
+
+    // Records where the pointer went over the screen named `outputName`, for the scene shown there to take at its next round
+    // if it follows it (SceneStatus::followsPointer). Throws InvalidRequest for a bad name or a position outside the screen;
+    // a name no monitor answers to is dropped there, not refused, as it is told without m_stateMutex. Not persisted. Returns
+    // whether the last scene round took the pointer there for a scene that follows it, when the caller wakes the render
+    // worker; any other is still kept as where the pointer is, for a scene that comes to follow it.
+    bool setOutputPointer(const std::string& outputName, const we::Pointer& pointer);
 
     // Sets when this monitor's video stops on the picture it shows, by PauseMode name. Throws
     // InvalidRequest for a bad id or an unknown name. Survives every wallpaper change. All or
@@ -2219,9 +2231,23 @@ private:
     int m_loadMalformed = 0;
     std::string m_loadError;
 
-    // Order matters: m_gpuMutex may be taken before m_stateMutex, never the reverse.
+    // Order matters: m_gpuMutex may be taken before m_stateMutex, never the reverse. m_pointerMutex is taken last of all, and
+    // nothing is taken under it.
     mutable std::mutex m_gpuMutex;
     mutable std::mutex m_stateMutex;
+
+    // What setOutputPointer() was told, by output name, apart from m_stateMutex: it comes at the frame rate, which the scene
+    // round holds that through a draw at. Where it is now, and where it went since the round last took it there. A name no
+    // monitor answers to goes at the round's end. Guarded by m_pointerMutex.
+    struct PointerReports {
+        we::PointerTrail<we::PointerOver> trail;
+        we::Pointer last;
+        // The last round took the trail for a scene that follows the pointer, so a report is worth waking the next. True for
+        // a name no round has looked at yet, so that its first report wakes one, which decides.
+        bool wanted = true;
+    };
+    std::map<std::string, PointerReports> m_pointers;
+    std::mutex m_pointerMutex;
 
     // Guarded by m_gpuMutex. Declaration order is destruction order reversed: targets
     // hold a Device&, so the Device must outlive them. Leaked instead of freed once a video's

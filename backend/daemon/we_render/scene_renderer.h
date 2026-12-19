@@ -269,6 +269,19 @@ public:
     // A draw shown now reads the sound.
     bool soundSeen() const;
 
+    // Whether the pointer can change what it shows or what its scripts are told, with the settings it has now: a draw that
+    // reads it and that they do not hide for good, camera parallax they have on, or a script (SceneScripts::followsPointer()).
+    // Changed by apply() and by the scripts, either way. Such a renderer is drawn for one screen, whose pointer it follows.
+    bool followsPointer() const;
+    // Where the pointer went over that screen, `width` by `height` pixels with the canvas laid on it as place() left it, at the
+    // scene's time `seconds`, each state in turn: its scripts are told of them all, and the next frame shows the last.
+    // pointerRevision() moves where that changes what a frame shows; and where the camera parallax eases after it,
+    // nextChange() wants a frame at every time until it is still.
+    void point(std::span<const Pointer> trail, std::uint32_t width, std::uint32_t height, double seconds);
+    std::uint64_t pointerRevision() const { return m_pointerRevision; }
+    // The last state point() was given; away before the first.
+    const Pointer& pointerTold() const { return m_pointerTold; }
+
     // How the scene-wide glow is drawn from the next prepare() on, Ultra until called: not at all, as the
     // scene's normal one, or in an HDR scene from its HDR threshold. Nothing is rebuilt but a view's
     // (viewFor()), which holds neither the glow's pictures nor the frame copy while only the glow would read that.
@@ -300,8 +313,8 @@ public:
     // prepare() had no memory for a text or an album picture, which the next one then tries again.
     // time() also while the sound moves something seen (setSound()).
     std::optional<double> nextChange() const { return orSooner(nextMove()); }
-    // Its two parts: without those second tries and the sound, so nothing where motion() is still; and that, or the next such try,
-    // or time() for the sound, if sooner.
+    // Its two parts: without those second tries, the sound and what follows the pointer, so nothing where motion() is still; and
+    // that, or the next such try, or time() for the sound or while what follows the pointer has not caught up with it, if sooner.
     std::optional<double> nextMove() const;
     std::optional<double> orSooner(std::optional<double> nextMove) const;
     Motion motion() const;
@@ -402,6 +415,8 @@ public:
     std::uint64_t keptCanvasBytes() const;
     // Some effect keeps a canvas from frame to frame, shown or not: fixed from construction.
     bool keepsCanvases() const;
+    // Drawn for one screen only: it keepsCanvases(), fixed from construction, or followsPointer() now.
+    bool forOneScreen() const { return keepsCanvases() || followsPointer(); }
     // The copy of the frame drawn so far that blend modes and the glow read, and the glow's pictures,
     // for a target of this size with the placement as place() left it: 0 when nothing reads one.
     // Besides the target itself.
@@ -542,6 +557,19 @@ private:
     std::uint8_t heldAlbums() const;
     // Of every field there is, seen or not.
     std::uint64_t allScriptsRevision() const { return m_scripts ? m_scripts->revision() : 0; }
+    // Where the camera parallax stands at the scene's time `seconds`, each way -1 to 1 from the middle, y up.
+    std::array<double, 2> parallaxAt(double seconds) const;
+    // How far it then moves a layer without a parent of depth 1, in the scene's units; nothing while it is off.
+    std::array<double, 2> parallaxShift(double seconds) const;
+    // The draw is hidden by its layer, a layer it is in, or its effect, and only another setting could show it.
+    bool hiddenForGood(const Draw& draw) const;
+    // It is on, and moves a layer shown or a draw shown reads it.
+    bool parallaxShown() const;
+    // Some draw shown reads the pointer, or where it was in the frame before.
+    bool pointerShown(bool last) const;
+    // time() where what follows the pointer has not caught up with it: the camera parallax easing, or a draw reading where it
+    // was in the frame before that was not where it is.
+    std::optional<double> pointerCatchUp() const;
     // Every node's transform and visibility and every sprite sheet's frame, unless m_posed.
     void pose();
     template <class OnField, class OnSheet, class OnTime> void eachSource(OnField&& field, OnSheet&& sheet, OnTime&& time) const;
@@ -649,6 +677,29 @@ private:
     std::vector<std::pair<std::size_t, std::size_t>> m_stepped;
     // A layer's draw, shown or not, reads the frame drawn so far.
     bool m_layersReadFrame = false;
+
+    // A draw, shown or not, reads the pointer or where it was in the frame before.
+    bool m_readsPointer = false;
+    // The scene's camera parallax, where it can be on: easing from `from` towards `aim` since the scene's time `since`, each
+    // way -1 to 1 from the middle, y up. The aim is the pointer's place times the mouse influence, or the middle while it is
+    // away.
+    struct Parallax {
+        Resolved<bool> on;
+        Resolved<double> amount;
+        Resolved<double> delay;
+        Resolved<double> influence;
+        std::array<double, 2> from{};
+        std::array<double, 2> aim{};
+        double since = 0;
+    };
+    std::optional<Parallax> m_parallax;
+    // Where the pointer last was over the screen, which it is taken to stay at while away, the middle until then; and where
+    // it was in the last frame and in the one before it, which g_PointerPositionLast reads.
+    PointerOver m_pointer;
+    Pointer m_pointerTold;
+    std::array<double, 2> m_pointerDrawn{0.5, 0.5};
+    std::array<double, 2> m_pointerBefore{0.5, 0.5};
+    std::uint64_t m_pointerRevision = 0;
     // Post-processing lets the glow be drawn; its own settings may still have it off.
     bool glowDrawn() const { return m_glow && m_postProcessing != PostProcessing::Disabled; }
     bool readsFrame() const { return m_layersReadFrame || glowDrawn(); }

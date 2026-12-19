@@ -12,7 +12,7 @@
 //                         silence or kScriptSoundLevels, f32 each: SoundLevels' left, then its right (sound_levels.h); JSON,
 //                         or nothing: what happened since the last request (script_library.js, turn())
 //                       answer: u32 bytes that follow; f64 when to ask next, below 0 for not before something
-//                         happens; u8 whether a script has read the screen's size; u32 changes, each
+//                         happens; u8 what the scripts read, kScriptRead*; u32 changes, each
 //                         a u32 field, a u8 ScriptType and its value (a bool as a f64 0 or 1, 1 to 4 f64, text as
 //                         a u32 length and its bytes, or nothing for None); u32 things that play otherwise than before, each a u32
 //                         place among them and its Playback (playback.h) as a u8 and three f64; u32 notes, each a u8
@@ -60,6 +60,11 @@ inline constexpr const char* kScriptZonesVariable = "WALLPAPERX_SCRIPT_ZONES";
 // Bool, a number, a vector of two to four, or text. script_library.js's Field has these numbers written out. None: no
 // script's value stands any more, and the field is what the scene makes of it.
 enum class ScriptType : std::uint8_t { Bool = 0, Number = 1, Two = 2, Three = 3, Four = 4, Text = 5, None = 6 };
+
+// What an answer's u8 says the scripts read: the screen's size, ever; the pointer, by a script still running (a cursor event
+// it has, or input's pointer read), as of this answer.
+inline constexpr std::uint8_t kScriptReadScreen = 1;
+inline constexpr std::uint8_t kScriptReadPointer = 2;
 
 // What a note tells (ScriptNote, scene_scripts.h). All but the last, which is the daemon's own, as script_library.js's
 // NOTE numbers them.

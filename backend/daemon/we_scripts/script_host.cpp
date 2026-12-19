@@ -232,11 +232,19 @@ public:
             next = seconds;
         }
 
-        const JSValue screenRead = JS_GetPropertyStr(m_context, m_library, "screenRead");
+        const auto flag = [&](const char* name, std::uint8_t bit) {
+            const JSValue value = JS_GetPropertyStr(m_context, m_library, name);
+            // A getter of the library's, which reads what scripts exported.
+            if (JS_IsException(value)) JS_FreeValue(m_context, JS_GetException(m_context));
+            const bool set = JS_ToBool(m_context, value) == 1;
+            JS_FreeValue(m_context, value);
+            return set ? bit : std::uint8_t(0);
+        };
+        const std::uint8_t read = flag("screenRead", kScriptReadScreen) | flag("pointerRead", kScriptReadPointer);
         m_answer.clear();
         m_answer.number(std::uint32_t(0));
         m_answer.number(next);
-        m_answer.number(std::uint8_t(JS_ToBool(m_context, screenRead) == 1));
+        m_answer.number(read);
         m_answer.number(m_changeCount);
         m_answer.raw(m_changes.bytes());
         m_answer.number(m_runCount);

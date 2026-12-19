@@ -308,6 +308,13 @@ void DbusService::registerVTable() {
                     setOutputVisible(sender ? sender : "", outputName, visible);
                 })
                 .withInputParamNames("output_name", "visible"),
+            // Sent by the plugin without waiting for an answer, at most at the screen's frame rate, while /config says the
+            // scene there follows it; so it is not logged.
+            sdbus::registerMethod("SetOutputPointer")
+                .implementedAs([this](const std::string& outputName, bool over, double x, double y, bool leftDown) {
+                    setOutputPointer(outputName, over ? we::Pointer(we::PointerOver{x, y, leftDown}) : std::nullopt);
+                })
+                .withInputParamNames("output_name", "over", "x", "y", "left_down"),
             sdbus::registerMethod("SetOutputFullscreen")
                 .implementedAs([this](const std::string& outputName, bool fullscreen) {
                     // By sender, as SetOutputVisible.
@@ -686,6 +693,16 @@ void DbusService::setOutputVisible(const std::string& client, const std::string&
     // still holds the picture it stopped on, and the clock round this wake runs is what decides
     // whether anything has to be drawn or reopened.
     m_worker.wake();
+}
+
+void DbusService::setOutputPointer(const std::string& outputName, const we::Pointer& pointer) {
+    bool kept = false;
+    try {
+        kept = m_manager.setOutputPointer(outputName, pointer);
+    } catch (const InvalidRequest& e) {
+        throw sdbus::Error(sdbus::Error::Name{kErrorInvalidArgs}, e.what());
+    }
+    if (kept) m_worker.wake();
 }
 
 void DbusService::setMonitorPause(int32_t monitorId, const std::string& mode) {

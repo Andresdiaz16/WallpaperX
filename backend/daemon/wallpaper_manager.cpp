@@ -1720,6 +1720,23 @@ bool WallpaperManager::setOutputVisible(const std::string& outputName, bool visi
     return after != before;
 }
 
+bool WallpaperManager::setOutputPointer(const std::string& outputName, const we::Pointer& pointer) {
+    requireValidOutputName(outputName);
+    if (pointer && !(pointer->x >= 0 && pointer->x <= 1 && pointer->y >= 0 && pointer->y <= 1)) {
+        throw InvalidRequest("a pointer position is a fraction of the screen, 0 to 1 each way");
+    }
+    std::lock_guard<std::mutex> pointerLock(m_pointerMutex);
+    auto held = m_pointers.find(outputName);
+    if (held == m_pointers.end()) {
+        // The round lets go of names no monitor answers to; until then, a client making names up is held to this.
+        if (m_pointers.size() >= static_cast<std::size_t>(2 * kMaxMonitors)) return false;
+        held = m_pointers.emplace(outputName, PointerReports{}).first;
+    }
+    held->second.trail.add(pointer);
+    held->second.last = pointer;
+    return held->second.wanted;
+}
+
 WallpaperManager::ScreenAnswer WallpaperManager::screenAnswerLocked(const std::string& outputName) const {
     return ScreenAnswer{outputDrawnLocked(outputName), outputFullscreenLocked(outputName, Fullscreen::Reported),
                         outputFullscreenLocked(outputName, Fullscreen::Covering)};
@@ -5741,8 +5758,12 @@ WallpaperManager::Snapshot WallpaperManager::snapshot() const {
                 state.processorUse,
                 m_gpuStatus.initialized ? std::optional(m_gpuStatus.videoInlineParameters) : std::nullopt);
         }
-        if (drawableType(state.type) == Drawable::Scene && state.sceneBuilt.forSeq == state.wallpaperSeq) {
-            entry.scene = state.sceneBuilt.status;
+        if (drawableType(state.type) == Drawable::Scene) {
+            const bool built = state.sceneBuilt.forSeq == state.wallpaperSeq;
+            if (built) entry.scene = state.sceneBuilt.status;
+            // And while it is being built, so the pointer is known when it is: what follows it then would otherwise start
+            // where it is not, and the plugin would report it gone meanwhile.
+            if (built ? entry.scene->followsPointer : state.requestSeq != state.servicedSeq) entry.pointerRate = targetRateLocked(monitorId);
         }
         out.monitors.emplace(monitorId, std::move(entry));
     }

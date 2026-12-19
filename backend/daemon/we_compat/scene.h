@@ -373,6 +373,8 @@ struct SceneObject {
     Field<Vec3> angles;
     Field<bool> visible{true};
     Field<Vec2> parallaxDepth{{1.0, 1.0}};
+    // Its scripts are told of the pointer over it ("Enable click events"). Taken as on where not written plainly.
+    bool solid = true;
     std::variant<ImageObject, ParticleObject, TextObject, SoundObject, MeshObject, GroupObject, UnknownObject> content;
 };
 
@@ -399,9 +401,19 @@ struct Scene {
         Vec3 up{0.0, 1.0, 0.0};
     };
 
+    // general.cameraparallax and its amount, delay in seconds and mouse influence: layers shifted by their parallaxDepth as
+    // the pointer moves. One unreadable keeps the value it has here.
+    struct Parallax {
+        Field<bool> on;
+        Field<double> amount{0.5};
+        Field<double> delay{0.1};
+        Field<double> mouseInfluence{0.5};
+    };
+
     // Nothing for a scene sized by its picture (orthogonalprojection {auto: true}).
     std::optional<Canvas> canvas;
     Camera camera;
+    Parallax parallax;
     Field<Vec3> clearColor;
     bool clearEnabled = true;
     // general.bloom and general.hdr. A renderer draws the glow bloom turns on; of HDR only the glow's

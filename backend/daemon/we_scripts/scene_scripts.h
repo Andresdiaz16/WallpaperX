@@ -10,6 +10,7 @@
 // screens of any size while screenRead() is false. Not for two threads at once.
 
 #include "media_state.h"
+#include "pointer.h"
 #include "script_protocol.h"
 #include "sound_levels.h"
 #include "daemon/we_compat/scene.h"
@@ -63,6 +64,17 @@ struct ScriptTarget {
     bool share = false;
     bool operator==(const ScriptTarget&) const = default;
 };
+
+// The pointer over the screen as scripts are told of it: in the screen's pixels, y down, and in the scene's units, y up;
+// whether the left button is down; and how far the camera parallax then moves a layer of depth 1, in the scene's units.
+// Nothing: away.
+struct ScriptPointerOver {
+    Vec2 screen{};
+    Vec2 world{};
+    bool leftDown = false;
+    Vec2 shift{};
+};
+using ScriptPointer = std::optional<ScriptPointerOver>;
 
 // For the log, its text cleaned for one (log_escape.h) and short.
 struct ScriptNote {
@@ -130,6 +142,16 @@ public:
     // The sound as it is to be heard when the scripts next run; and whether some script that still runs asks for it.
     void setSound(const SoundLevels& sound) { m_sound = sound; }
     bool hears() const { return m_hears; }
+    // Where the pointer went next, told when the scripts next run, every arrival, departure, press and release among it while
+    // followsPointer(); from when that begins, where it is then.
+    void point(const ScriptPointer& next)
+    {
+        m_pointerNow = next;
+        if (followsPointer()) m_pointer.add(next);
+    }
+    // As the last answer said: some script that still runs has a cursor event, or has read input's pointer. Before the first,
+    // taken to, as what they do is not known yet; never again once they are given up.
+    bool followsPointer() const { return !ready() || m_followsPointer; }
 
     // Runs the scripts for the scene's time `seconds`, and waits for them for `wait` at most: past it the values
     // stay as they are and the answer comes in with a later call, so that a wait of zero costs the caller nothing
@@ -269,7 +291,10 @@ private:
     // Nothing for `value`: the field is the scene's again.
     void give(Field& field, std::optional<ScriptValue> value);
     // There is something to tell the scripts, whatever the time.
-    bool owes() const { return !m_started || m_resized || !m_changedSettings.empty() || (m_listens && m_media != m_askedMedia); }
+    bool owes() const
+    {
+        return !m_started || m_resized || !m_changedSettings.empty() || (m_listens && m_media != m_askedMedia) || !m_pointer.empty();
+    }
     // m_next, or where the song is another second on, if that is sooner.
     std::optional<double> nextMoment() const;
     bool due(double seconds) const;
@@ -280,11 +305,14 @@ private:
     // `message`, JSON or empty for nothing to tell, with what of m_media differs from m_askedMedia, as script_library.js's
     // tellMedia() takes it. Sets m_nextSecond from the scene's time `seconds`.
     std::string withMedia(std::string message, double seconds);
+    // The same with m_pointer, which it empties, as script_library.js's pointTo() takes each.
+    std::string withPointer(std::string message);
     Reply receive(std::chrono::steady_clock::time_point deadline);
     // False when the answer is not one script_protocol.h allows.
     bool take(std::string_view answer);
     // Sets m_listens, m_listensToTime and m_hears.
     void findListeners();
+    void followPointer(bool follows);
     // The process is gone, or is to go, for `why` unless its end says more. What plays does so as the scene has it again.
     void lose(std::string_view why);
     void note(ScriptNote::Kind kind, std::optional<std::size_t> target, std::string_view text);
@@ -311,6 +339,10 @@ private:
     bool m_listensToTime = false;
     bool m_hears = false;
     SoundLevels m_sound;
+    bool m_followsPointer = false;
+    // Not told yet; and the last of all, told or not.
+    PointerTrail<ScriptPointerOver> m_pointer;
+    ScriptPointer m_pointerNow;
     // The one to tell of, the one the last request told of, and the one the last answer knew.
     std::shared_ptr<const MediaState> m_media;
     std::shared_ptr<const MediaState> m_askedMedia;

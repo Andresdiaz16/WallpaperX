@@ -305,6 +305,7 @@ std::string SceneScripts::layersJson(const Scene& scene) const
         // The reader refuses a parent that is not there.
         layer["parent"] = object.parent ? placeOf.at(*object.parent) : -1;
         layer["kind"] = kindName(object);
+        if (!object.solid) layer["solid"] = false;
         if (const auto* sound = std::get_if<SoundObject>(&object.content)) layer["silent"] = sound->startSilent;
 
         layer["effects"] = Json::array();
@@ -408,6 +409,18 @@ void SceneScripts::findListeners()
     m_listensToTime = some([](const std::string& script) { return script.contains("mediaTimelineChanged"); });
     m_hears = some(callsSound);
     if (!m_listensToTime) m_nextSecond.reset();
+    if (m_ended) followPointer(false);
+}
+
+void SceneScripts::followPointer(bool follows)
+{
+    // Before the first answer the trail was gathered as if they follow it, and is kept for them if they do.
+    const bool was = followsPointer();
+    m_followsPointer = follows;
+    if (follows && was) return;
+    m_pointer.clear();
+    // Told where it is now: what it went through before is past.
+    if (follows && m_pointerNow) m_pointer.add(m_pointerNow);
 }
 
 SceneScripts::~SceneScripts() = default;
@@ -589,6 +602,9 @@ void SceneScripts::lose(std::string_view why)
     const std::uint32_t running = static_cast<std::atomic<std::uint32_t>*>(m_process->page)->load(std::memory_order_relaxed);
     m_process.reset();
     m_asked.reset();
+    // The next one is told where the pointer is now, as it knows of nothing before.
+    m_pointer.clear();
+    if (followsPointer() && m_pointerNow) m_pointer.add(m_pointerNow);
     // Its scripts start over in the next one, if there is one, and find the scene as it was made.
     for (Run& run : m_runs) {
         if (run.said.playback != run.made) run.said = {run.made, ++m_revision};
@@ -657,6 +673,22 @@ std::string SceneScripts::withMedia(std::string message, double seconds)
     return message.empty() ? media + '}' : media + ',' + message.substr(1);
 }
 
+std::string SceneScripts::withPointer(std::string message)
+{
+    if (m_pointer.empty()) return message;
+    Json states = Json::array();
+    for (const ScriptPointer& state : m_pointer.states()) {
+        if (!state) {
+            states.push_back(nullptr);
+            continue;
+        }
+        states.push_back({{"screen", state->screen}, {"world", state->world}, {"down", state->leftDown}, {"shift", state->shift}});
+    }
+    m_pointer.clear();
+    const std::string pointer = "{\"pointer\":" + dumped(states);
+    return message.empty() ? pointer + '}' : pointer + ',' + message.substr(1);
+}
+
 std::string SceneScripts::startMessage(double seconds)
 {
     Json fields = Json::array();
@@ -710,7 +742,7 @@ std::string SceneScripts::startMessage(double seconds)
     // The layers are JSON already.
     std::string out = dumped(message);
     out.resize(out.size() - 2);
-    return withMedia(out + ",\"layers\":" + m_layers + "}}", seconds);
+    return withPointer(withMedia(out + ",\"layers\":" + m_layers + "}}", seconds));
 }
 
 std::string SceneScripts::changeMessage(double seconds)
@@ -721,7 +753,7 @@ std::string SceneScripts::changeMessage(double seconds)
     }
     if (m_resized) message["screen"] = m_setup.screen;
     for (const std::size_t index : m_changedSettings) message["settings"][m_settings.at(index).name] = jsonOf(m_settings.at(index).value);
-    return withMedia(message.is_null() ? std::string() : dumped(message), seconds);
+    return withPointer(withMedia(message.is_null() ? std::string() : dumped(message), seconds));
 }
 
 void SceneScripts::ask(double seconds)
@@ -814,9 +846,9 @@ bool SceneScripts::take(std::string_view answer)
     std::vector<bool> given;
     Reader read(answer);
     double next = 0;
-    std::uint8_t screenRead = 0;
+    std::uint8_t scriptsRead = 0;
     std::uint32_t count = 0;
-    if (!read.number(next) || !read.number(screenRead) || !read.number(count)) return false;
+    if (!read.number(next) || !read.number(scriptsRead) || !read.number(count)) return false;
     for (; count > 0; --count) {
         std::uint32_t index = 0;
         std::uint8_t type = 0;
@@ -883,7 +915,8 @@ bool SceneScripts::take(std::string_view answer)
         if (field.given.value && !field.constant) soonest = std::min(soonest, field.baseUntil);
     }
     m_next = sceneMoment(soonest);
-    m_screenRead = m_screenRead || screenRead != 0;
+    m_screenRead = m_screenRead || (scriptsRead & kScriptReadScreen) != 0;
+    followPointer((scriptsRead & kScriptReadPointer) != 0);
     m_shownMedia = m_askedMedia;
     if (++m_answers == 1) {
         for (Field& field : m_fields) {

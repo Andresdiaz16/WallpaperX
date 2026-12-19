@@ -4,8 +4,12 @@
 
 #include "buffer_claims.h"
 #include "frame_import.h"
+#include "daemon/we_scripts/pointer.h"
 
+#include <QElapsedTimer>
+#include <QPointer>
 #include <QQuickItem>
+#include <QQuickWindow>
 #include <QSize>
 #include <QString>
 #include <QTimer>
@@ -88,6 +92,9 @@ class WallpaperXItem : public QQuickItem {
     // /config says it, set by main.qml. Becoming so, this item lets go of every import but the one it shows: the daemon has freed
     // those images, and an import would keep their graphics memory.
     Q_PROPERTY(bool stopped READ stopped WRITE setStopped NOTIFY stoppedChanged)
+    // How many times a second the daemon wants the pointer over this screen reported, as /config's pointer_rate says it, set
+    // by main.qml; 0 for not at all, which a daemon that does not say it means.
+    Q_PROPERTY(double pointerRate READ pointerRate WRITE setPointerRate NOTIFY pointerRateChanged)
     // Why nothing is being drawn, when nothing is. Empty while the wallpaper is showing, so QML
     // can fall back to the message states main.qml already derives rather than inventing its own.
     Q_PROPERTY(QString unavailableReason READ unavailableReason NOTIFY unavailableReasonChanged)
@@ -167,6 +174,8 @@ public:
     void setPauseMode(const QString& mode);
     bool stopped() const { return m_stopped; }
     void setStopped(bool stopped);
+    double pointerRate() const { return m_pointerRate; }
+    void setPointerRate(double rate);
 
     QString unavailableReason() const { return m_unavailableReason; }
     bool frameShown() const { return m_frameShown; }
@@ -200,6 +209,7 @@ signals:
     void desktopCoveredChanged();
     void pauseModeChanged();
     void stoppedChanged();
+    void pointerRateChanged();
     void unavailableReasonChanged();
     void frameShownChanged();
     // The daemon answered that this screen's wallpaper failed, or is a type it cannot draw.
@@ -211,6 +221,9 @@ protected:
     void releaseResources() override;
     void itemChange(ItemChange change, const ItemChangeData& value) override;
     void geometryChange(const QRectF& newGeometry, const QRectF& oldGeometry) override;
+    // Watches the pointer events on their way into the desktop window, and lets every one through untouched: the icon area
+    // over this item takes them all, so nothing would reach a handler of its own.
+    bool eventFilter(QObject* watched, QEvent* event) override;
 
 private slots:
     // FrameReady(monitor_id, frame_generation) from the daemon, on the GUI thread.
@@ -396,6 +409,20 @@ private:
     // reports a change. GUI thread.
     void updateShellFocus();
 
+    // In fractions of this item, as SetOutputPointer carries it.
+    using PointerOver = wallpaperx::we::PointerOver;
+    using Pointer = wallpaperx::we::Pointer;
+    // Watches the window's pointer events whenever there is one, so where the pointer is is known when the daemon asks
+    // for it; and reports it, or that it has gone, as pointerWanted() changes. GUI thread.
+    void updatePointerWatch();
+    // The daemon wants the pointer and this item speaks for the screen: on it, not hidden, and not the lock screen's.
+    bool pointerWanted() const;
+    // What the pointer did, reported while wanted: an arrival, departure, press or release at once, so that none is lost
+    // between two frames; a move no sooner than the rate allows after the last report. GUI thread.
+    void pointerSeen(const Pointer& pointer);
+    void reportPointer();
+    void sendPointer();
+
     struct Windows {
         bool focused = false;
         bool desktopFocused = false;
@@ -459,6 +486,19 @@ private:
     bool m_covered = false;  // as QML last set it
     bool m_stopped = false;  // as main.qml last set it
     QString m_pauseMode;     // as main.qml last set it
+    double m_pointerRate = 0;  // as main.qml last set it
+    // The window whose events are watched; null while none is.
+    QPointer<QQuickWindow> m_pointerWindow;
+    // As last seen, watched or not; and as last sent and to which screen: nothing before the first.
+    Pointer m_pointer;
+    struct PointerReport {
+        QString output;
+        Pointer pointer;
+    };
+    std::optional<PointerReport> m_pointerSent;
+    // Holds a move back until the rate allows it, from when the last report went.
+    QTimer m_pointerTimer;
+    QElapsedTimer m_pointerSentAt;
     // The focus window's screenChanged, followed while it is focused: Wayland names a popup's
     // screen only once the surface has entered an output, which can come after the focus.
     QMetaObject::Connection m_focusScreenWatch;

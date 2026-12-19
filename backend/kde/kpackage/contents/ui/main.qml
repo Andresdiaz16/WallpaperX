@@ -83,6 +83,11 @@ WallpaperItem {
     readonly property string pauseMode:
         (root.reply && typeof root.reply.pause === "string") ? root.reply.pause : ""
 
+    // How many times a second the daemon wants the pointer over this screen, while the scene there follows it; 0 for not at
+    // all, as from a daemon that does not say.
+    readonly property real pointerRate:
+        (root.reply && typeof root.reply.pointer_rate === "number" && root.reply.pointer_rate > 0) ? root.reply.pointer_rate : 0
+
     // Each state needs a different action from whoever reads it, so they are told apart
     // rather than merged. Order matters: a refusal only means anything once something answered.
     readonly property string screenState:
@@ -308,6 +313,7 @@ WallpaperItem {
             root.rendererItem.output = root.connector;
             root.rendererItem.pauseMode = root.pauseMode;
             root.rendererItem.stopped = root.stopped;
+            root.rendererItem.pointerRate = root.pointerRate;
         }
         // State from an item that is going away would otherwise outlive it.
         onStatusChanged: {
@@ -333,6 +339,9 @@ WallpaperItem {
             }
             function onStoppedChanged() {
                 if (root.rendererItem !== null) root.rendererItem.stopped = root.stopped;
+            }
+            function onPointerRateChanged() {
+                if (root.rendererItem !== null) root.rendererItem.pointerRate = root.pointerRate;
             }
         }
 

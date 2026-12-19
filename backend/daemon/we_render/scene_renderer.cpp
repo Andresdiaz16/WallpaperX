@@ -197,7 +197,11 @@ enum class Role : std::uint8_t {
     // reduced. Always 1, as every resolution given is in the layer's own units.
     ReductionScale,
     Screen,
+    // INFERRED from the install's shaders, which flip y to reach texture space: the pointer in fractions of what the
+    // canvas is drawn on, y down; the same in the frame before; and the camera parallax so, at rest in the middle.
     Pointer,
+    PointerLast,
+    Parallax,
     Time,
     // g_AudioSpectrum16Left and the like: the sound's levels (soundBands()).
     Sound,
@@ -321,7 +325,9 @@ Role roleOf(std::string_view name)
     if (name == "g_TexelSize") return Role::TexelSize;
     if (name == "g_TextureReductionScale") return Role::ReductionScale;
     if (name == "g_Screen") return Role::Screen;
-    if (name == "g_PointerPosition" || name == "g_ParallaxPosition") return Role::Pointer;
+    if (name == "g_PointerPosition") return Role::Pointer;
+    if (name == "g_PointerPositionLast") return Role::PointerLast;
+    if (name == "g_ParallaxPosition") return Role::Parallax;
     if (name == "g_Time") return Role::Time;
     if (soundBands(name)) return Role::Sound;
     switch (layersOwn(name)) {
@@ -766,6 +772,9 @@ struct SceneRenderer::Compiled {
     std::vector<Role> roles;
     bool readsTime = false;
     bool readsSound = false;
+    bool readsPointer = false;
+    bool readsPointerLast = false;
+    bool readsParallax = false;
     // It scales texture coordinates to slot 0's picture within its texture itself: it is a sprite-sheet
     // program with g_Texture0Rotation. The built-in shaders declare that always and apply it only
     // as sprite sheets, so having it is not enough.
@@ -781,6 +790,8 @@ struct SceneRenderer::Node {
     Resolved<Vec3> scale;
     Resolved<Vec3> angles;
     Resolved<bool> visible;
+    // How far the camera parallax shifts it, one without a parent; one with moves with that.
+    Resolved<Vec2> depth;
     // An earlier node.
     std::optional<std::size_t> parent;
     // As pose() left it: its transform with its ancestors'.
@@ -1474,13 +1485,16 @@ private:
         if (places) m_places = std::move(*places);
     }
 
-    // SceneScripts::Setup::sizes: of the layers only their picture or their words give a size, if a script reads one.
+    // SceneScripts::Setup::sizes: of the layers only their picture or their words give a size, if a script reads one; and
+    // of a layer with a script of its own, which a cursor event may be, as the pointer is found over a layer by its size.
     std::vector<std::optional<Vec2>> scriptSizes()
     {
         std::vector<std::optional<Vec2>> out;
-        if (!scriptsMention("size")) return out;
+        const bool all = scriptsMention("size");
+        if (!all && m_reached.own.empty()) return out;
         for (const SceneObject& object : m_scene.objects) {
             auto& size = out.emplace_back();
+            if (!all && !m_reached.own.contains(placeOf(object))) continue;
             if (const auto* image = std::get_if<ImageObject>(&object.content)) {
                 const Model* model = modelOf(*image);
                 if (model != nullptr && !image->size && !model->size && !model->fullscreen && !model->projectLayer) size = layerSize(*image);
@@ -1555,7 +1569,8 @@ private:
         if (const auto known = m_node.find(object.id); known != m_node.end()) return known->second;
         std::optional<std::size_t> parent;
         if (object.parent) parent = node(*m_byId.at(*object.parent));
-        r.m_nodes.push_back({live(object.origin), live(object.scale), live(object.angles), live(object.visible), parent, {}});
+        r.m_nodes.push_back(
+            {live(object.origin), live(object.scale), live(object.angles), live(object.visible), live(object.parallaxDepth), parent, {}});
         r.m_posed = false;
         return m_node.emplace(object.id, r.m_nodes.size() - 1).first->second;
     }
@@ -2424,8 +2439,10 @@ private:
             };
             compiled->readsTime = reads(Role::Time);
             compiled->readsSound = reads(Role::Sound);
-            compiled->placesPicture =
-                spriteSheet && std::ranges::find(compiled->roles, Role::FrameRotation) != compiled->roles.end();
+            compiled->readsPointer = reads(Role::Pointer);
+            compiled->readsPointerLast = reads(Role::PointerLast);
+            compiled->readsParallax = reads(Role::Parallax);
+            compiled->placesPicture = spriteSheet && reads(Role::FrameRotation);
             const auto installed = [&](const std::string& file) { return m_files.locate(file) == SceneFiles::Origin::Assets; };
             const bool builtIn =
                 request.shader == kScrollShader && installed((*input)->vertex.name) && installed((*input)->fragment.name) &&
@@ -2598,6 +2615,13 @@ private:
         }
         m_plans.clear();
         if (m_scene.clearEnabled) r.m_clearColor = live(m_scene.clearColor);
+        const Scene::Parallax& parallax = m_scene.parallax;
+        if (!fixed(parallax.on) || parallax.on.value) {
+            r.m_parallax = Parallax{live(parallax.on), live(parallax.amount), live(parallax.delay), live(parallax.mouseInfluence)};
+        }
+        r.m_readsPointer = std::ranges::any_of(m_flat, [](const Pending& pending) {
+            return pending.compiled != nullptr && (pending.compiled->readsPointer || pending.compiled->readsPointerLast);
+        });
         if (m_glow.empty()) return;
         r.m_glow = std::make_unique<Glow>(Glow{.on = live(m_scene.bloom),
                                                .hdr = {m_scene.hdr, r.m_settings},
@@ -4518,6 +4542,129 @@ void SceneRenderer::setTime(double seconds)
     if (m_seconds != held) m_posed = false;
 }
 
+std::array<double, 2> SceneRenderer::parallaxAt(double seconds) const
+{
+    const Parallax& parallax = *m_parallax;
+    const double delay = valueAt(parallax.delay, now());
+    const double left = delay > 0 ? std::exp(-std::max(seconds - parallax.since, 0.0) / delay) : 0;
+    return {parallax.aim[0] + (parallax.from[0] - parallax.aim[0]) * left, parallax.aim[1] + (parallax.from[1] - parallax.aim[1]) * left};
+}
+
+std::array<double, 2> SceneRenderer::parallaxShift(double seconds) const
+{
+    const Moment at = now();
+    if (!m_parallax || !valueAt(m_parallax->on, at)) return {};
+    const std::array<double, 2> camera = parallaxAt(seconds);
+    const double amount = valueAt(m_parallax->amount, at);
+    // INFERRED: away from where the camera stands, by the amount in halves of the canvas.
+    return {-camera[0] * amount * m_canvasWidth / 2, -camera[1] * amount * m_canvasHeight / 2};
+}
+
+bool SceneRenderer::hiddenForGood(const Draw& draw) const
+{
+    if (draw.part == Draw::Part::Glow) return false;
+    const Moment at = now();
+    const auto off = [&](const Resolved<bool>& visible) {
+        return !visible.scripted() && !we::nextChange(visible, at) && !valueAt(visible, at);
+    };
+    for (std::optional<std::size_t> node = draw.node; node; node = m_nodes[*node].parent) {
+        if (off(m_nodes[*node].visible)) return true;
+    }
+    return draw.part == Draw::Part::Effect && off(m_effectLayers[*draw.layer].effects[draw.effect].visible);
+}
+
+bool SceneRenderer::followsPointer() const
+{
+    if (m_scripts && m_scripts->followsPointer()) return true;
+    const Moment at = now();
+    const bool parallax = m_parallax && valueAt(m_parallax->on, at);
+    if (parallax && valueAt(m_parallax->amount, at) != 0) return true;
+    if (!m_readsPointer && !parallax) return false;
+    return std::ranges::any_of(m_draws, [&](const Draw& draw) {
+        const Compiled& compiled = *draw.compiled;
+        return (compiled.readsPointer || compiled.readsPointerLast || (parallax && compiled.readsParallax)) && !hiddenForGood(draw);
+    });
+}
+
+bool SceneRenderer::parallaxShown() const
+{
+    const Moment at = now();
+    if (!m_parallax || !valueAt(m_parallax->on, at)) return false;
+    if (!m_posed || m_posedRevision != allScriptsRevision()) showNodes();
+    if (valueAt(m_parallax->amount, at) != 0) {
+        for (const Node& node : m_nodes) {
+            if (node.parent || !node.carries) continue;
+            const Vec2 depth = valueAt(node.depth, at);
+            if (depth[0] != 0 || depth[1] != 0) return true;
+        }
+    }
+    return std::ranges::any_of(m_draws, [this](const Draw& draw) { return draw.compiled->readsParallax && drawn(draw); });
+}
+
+bool SceneRenderer::pointerShown(bool last) const
+{
+    if (!m_readsPointer) return false;
+    if (!m_posed || m_posedRevision != allScriptsRevision()) showNodes();
+    return std::ranges::any_of(m_draws, [&](const Draw& draw) {
+        return (last ? draw.compiled->readsPointerLast : draw.compiled->readsPointer || draw.compiled->readsPointerLast) && drawn(draw);
+    });
+}
+
+std::optional<double> SceneRenderer::pointerCatchUp() const
+{
+    // Still to within this of where it eases to, each way: a ten-thousandth of half the screen.
+    constexpr double kStill = 1e-4;
+    if (m_pointerBefore != m_pointerDrawn && pointerShown(true)) return m_seconds;
+    if (!m_parallax || !parallaxShown()) return std::nullopt;
+    const std::array<double, 2> at = parallaxAt(m_seconds);
+    const bool easing = std::abs(at[0] - m_parallax->aim[0]) > kStill || std::abs(at[1] - m_parallax->aim[1]) > kStill;
+    return easing ? std::optional(m_seconds) : std::nullopt;
+}
+
+void SceneRenderer::point(std::span<const Pointer> trail, std::uint32_t width, std::uint32_t height, double seconds)
+{
+    if (trail.empty()) return;
+    const PointerOver was = m_pointer;
+    for (const Pointer& state : trail) {
+        if (state) m_pointer = {std::clamp(state->x, 0.0, 1.0), std::clamp(state->y, 0.0, 1.0), state->leftDown};
+    }
+    const Pointer& last = trail.back();
+    bool shows = (m_pointer.x != was.x || m_pointer.y != was.y) && pointerShown(false);
+
+    if (m_parallax) {
+        const Moment at = now();
+        const double influence = valueAt(m_parallax->influence, at);
+        // From the middle of the screen, y up; the middle while away.
+        const std::array<double, 2> aim = last ? std::array{(2 * last->x - 1) * influence, (1 - 2 * last->y) * influence} : std::array{0.0, 0.0};
+        if (aim != m_parallax->aim) {
+            const double since = std::max(seconds, m_parallax->since);
+            m_parallax->from = parallaxAt(since);
+            m_parallax->since = since;
+            m_parallax->aim = aim;
+            m_posed = false;
+            shows = shows || parallaxShown();
+        }
+    }
+    if (shows) ++m_pointerRevision;
+    m_pointerTold = last;
+
+    // Told whether they follow it or not, as they may yet.
+    if (m_scripts == nullptr || width == 0 || height == 0) return;
+    // Into the scene's units as the canvas is laid on the screen: y up from its bottom.
+    const Laid laid = laidOut(m_placement, m_canvasWidth, m_canvasHeight, width, height);
+    const std::array<double, 2> shift = parallaxShift(seconds);
+    for (const Pointer& state : trail) {
+        if (!state) {
+            m_scripts->point(std::nullopt);
+            continue;
+        }
+        const double x = std::clamp(state->x, 0.0, 1.0) * width;
+        const double y = std::clamp(state->y, 0.0, 1.0) * height;
+        const Vec2 world{(x - laid.left) / laid.scaleX, m_canvasHeight - (y - laid.top) / laid.scaleY};
+        m_scripts->point(ScriptPointerOver{{x, y}, world, state->leftDown, {shift[0], shift[1]}});
+    }
+}
+
 // Every node's `shown`, and every effect's and layer with effects' own, at the time and settings held:
 // the one place those rules are, each node coming after its parent.
 void SceneRenderer::showNodes() const
@@ -4668,6 +4815,7 @@ std::optional<double> SceneRenderer::orSooner(std::optional<double> next) const
     if (m_textShortAt && *m_textShortAt != kTextUntried) take(*m_textShortAt + 1);
     if (m_albumsShort && albumSeen()) take(m_albumsShort->at + 1);
     if (m_sound.moves() && soundSeen()) take(m_seconds);
+    if (const auto catchUp = pointerCatchUp()) take(*catchUp);
     return next;
 }
 
@@ -4713,8 +4861,15 @@ void SceneRenderer::pose()
     if (m_posed && m_posedRevision == allScriptsRevision()) return;
     const Moment at = now();
     showNodes();
+    // A layer without a parent is shifted by the camera parallax times its depth.
+    const std::array<double, 2> parallax = parallaxShift(m_seconds);
     for (Node& node : m_nodes) {
-        const Vec3 origin = valueAt(node.origin, at);
+        Vec3 origin = valueAt(node.origin, at);
+        if (!node.parent && (parallax[0] != 0 || parallax[1] != 0)) {
+            const Vec2 depth = valueAt(node.depth, at);
+            origin[0] += parallax[0] * depth[0];
+            origin[1] += parallax[1] * depth[1];
+        }
         const Vec3 scale = valueAt(node.scale, at);
         const Vec3 angles = valueAt(node.angles, at);
         node.world = translation(origin[0], origin[1], origin[2]) * rotation(2, angles[2]) * rotation(1, angles[1]) *
@@ -4892,8 +5047,19 @@ void SceneRenderer::fillUniforms(const Region* region, const OffscreenTarget& ta
                 values = {screenWidth, screenHeight, screenWidth / screenHeight};
                 break;
             case Role::Pointer:
-                values = {0.5, 0.5};
+            case Role::PointerLast: {
+                // In fractions of the region, which is what the viewport and so the projection cover.
+                const std::array<double, 2> on = draw.compiled->roles[i] == Role::Pointer ? std::array{m_pointer.x, m_pointer.y} : m_pointerDrawn;
+                values = {(on[0] * target.width - (region != nullptr ? region->target.x0 : 0)) / screenWidth,
+                          (on[1] * target.height - (region != nullptr ? region->target.y0 : 0)) / screenHeight};
                 break;
+            }
+            case Role::Parallax: {
+                const std::array<double, 2> camera =
+                    m_parallax && valueAt(m_parallax->on, at) ? parallaxAt(m_seconds) : std::array{0.0, 0.0};
+                values = {0.5 + camera[0] / 2, 0.5 - camera[1] / 2};
+                break;
+            }
             case Role::Time:
                 values = {shaderTime};
                 break;
@@ -4983,6 +5149,7 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
         fillUniforms(region ? &*region : nullptr, target, static_cast<std::uint8_t*>(framing.uniforms.mapped) + frameOffset);
         m_device->memory().flushForHostWrite(framing.uniforms);
     }
+    m_pointerBefore = std::exchange(m_pointerDrawn, {m_pointer.x, m_pointer.y});
 
     sendTexts(cmd);
     sendAlbums(cmd);

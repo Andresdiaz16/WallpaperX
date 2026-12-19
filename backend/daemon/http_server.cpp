@@ -316,6 +316,9 @@ void HttpServer::registerRoutes() {
             out["path_literal"] = literal ? nlohmann::json(*literal) : nlohmann::json(nullptr);
             // As GetStatus carries it, and only for a scene that has been built.
             if (it->second.scene) out["scene"] = toJson(*it->second.scene);
+            // The plugin reports the pointer over this screen while this is here, as often as it says. Its own field, so a
+            // plugin need not read the scene's to know.
+            if (it->second.pointerRate) out["pointer_rate"] = *it->second.pointerRate;
         }
 
         sendJson(res, out);

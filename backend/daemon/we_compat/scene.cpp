@@ -740,6 +740,7 @@ Read<SceneObject> objectFields(const Json& object)
     }
     if (auto why = readMember(object, "visible", out.visible, boolField)) return fail(std::move(*why));
     if (auto why = readMember(object, "parallaxDepth", out.parallaxDepth, vec2Field)) return fail(std::move(*why));
+    out.solid = member(object, "solid") != false;
     return out;
 }
 
@@ -798,6 +799,16 @@ public:
                                         std::pair{"bloomhdrfeather", &scene.bloomHdrFeather}}) {
             const Json& written = member(general, key);
             if (unreadableHdr || written.is_null()) continue;
+            if (auto value = numberField(written)) *into = std::move(*value);
+        }
+        if (const Json& written = member(general, "cameraparallax"); !written.is_null()) {
+            if (auto value = boolField(written)) scene.parallax.on = std::move(*value);
+        }
+        for (const auto& [key, into] : {std::pair{"cameraparallaxamount", &scene.parallax.amount},
+                                        std::pair{"cameraparallaxdelay", &scene.parallax.delay},
+                                        std::pair{"cameraparallaxmouseinfluence", &scene.parallax.mouseInfluence}}) {
+            const Json& written = member(general, key);
+            if (written.is_null()) continue;
             if (auto value = numberField(written)) *into = std::move(*value);
         }
         if (const Json& camera = member(*json, "camera"); !camera.is_null()) {

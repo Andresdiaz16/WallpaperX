@@ -122,6 +122,8 @@ public:
     // How its animation plays; null for as the scene has it.
     const Playback* playback() const { return m_run != nullptr ? &m_run->playback : nullptr; }
     std::uint64_t moved() const { return std::max(m_given != nullptr ? m_given->moved : 0, m_run != nullptr ? m_run->moved : 0); }
+    // A script can give it a value, or say how its animation plays.
+    bool scripted() const { return m_given != nullptr || m_run != nullptr; }
 
 private:
     Field<T> m_field;
