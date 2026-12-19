@@ -146,6 +146,8 @@ add_library(wallpaperx-daemon-lib STATIC
     daemon/scan_record.cpp
     daemon/scene_preparer.cpp
     daemon/scene_wallpaper.cpp
+    daemon/sound_spectrum.cpp
+    daemon/sound_watch.cpp
     daemon/wallpaper_manager.cpp
     daemon/wallpaper_manager_scenes.cpp
     daemon/wallpaper_properties.cpp
@@ -951,6 +953,13 @@ target_link_libraries(wallpaperx-log-escape-test PRIVATE wallpaperx-daemon-lib)
 # S15.905-S15.907: DecodeLoad (daemon/decode_load.cpp) driven with plain values, no bus, GPU or port.
 add_executable(wallpaperx-decode-load-test tests/decode_load_test.cpp)
 target_link_libraries(wallpaperx-decode-load-test PRIVATE wallpaperx-daemon-lib)
+
+# The sound's levels as scenes are given them (daemon/sound_spectrum.cpp), from made-up samples.
+add_executable(wallpaperx-sound-spectrum-test tests/sound_spectrum_test.cpp)
+target_link_libraries(wallpaperx-sound-spectrum-test PRIVATE wallpaperx-daemon-lib)
+set_target_properties(wallpaperx-sound-spectrum-test PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+wallpaperx_add_test(NAME sound_spectrum COMMAND $<TARGET_FILE:wallpaperx-sound-spectrum-test>)
+set_tests_properties(sound_spectrum PROPERTIES LABELS "novulkan")
 
 # Step 8's persistence layer, and on its own for the reason above: ConfigStore is a file
 # and a parser, and WallpaperManager's save path is GPU-free, so none of it needs a bus, a

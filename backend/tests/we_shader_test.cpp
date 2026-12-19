@@ -3458,7 +3458,8 @@ void keysFollowInputs()
 //       used and leaves the folder at or under 64 MiB.
 // CONTROL: backend/daemon/we_compat/shader_cache.h kDefaultShaderCacheBytes 64 MiB made 48 (cap_48) ->
 //       "FAIL: three 19 MiB entries are kept under the default cap"; made 128 (cap_128) -> "FAIL: a fourth
-//       19 MiB entry passes the 64 MiB cap and the least recently used goes". Each restored.
+//       19 MiB entry passes the 64 MiB cap and the least recently used goes". Each restored. T62b, the listing rule
+//       (shader_cache.cpp listingDue()): store() never listing the folder -> the "fourth 19 MiB entry" line. Restored.
 void defaultCap()
 {
     const fs::path folder = freshDir("cap");
@@ -3495,7 +3496,9 @@ void defaultCap()
 //       being written.
 // CONTROL: backend/daemon/we_compat/shader_cache.cpp kStaleTemporary 1 hour made 3 (stale_3h) -> "FAIL: a
 //       temporary file over an hour old is removed"; the age test made unconditional (stale_any) -> "FAIL:
-//       a temporary file under an hour old is kept". Each restored.
+//       a temporary file under an hour old is kept". Each restored. T62b, the listing rule: store() never listing,
+//       and listingDue() not listing on a folder's first store -> each "FAIL: a temporary file over an hour old is
+//       removed". Restored.
 void temporaries()
 {
     const fs::path folder = freshDir("tmp");
@@ -3519,6 +3522,8 @@ void temporaries()
 }
 
 // GOAL: the cache keeps its folder under its cap by removing the least recently used entries.
+// CONTROL: T62b, backend/daemon/we_compat/shader_cache.cpp: store() never listing the folder, and listingDue() waiting
+//       for 16 times the cap instead of a sixteenth -> each "FAIL: the least recently used entry goes first". Restored.
 void evicts()
 {
     const fs::path folder = freshDir("evict");

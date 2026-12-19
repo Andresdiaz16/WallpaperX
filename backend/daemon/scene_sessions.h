@@ -75,12 +75,12 @@ struct WallpaperManager::SceneSession {
         std::optional<we::SceneRenderer::View> view;
 
         // Records `at`, the scene's time as a session stops drawing this screen, as `state`'s
-        // sceneLeftAt: while it still holds the wallpaper, and only once a pass has shown the scene
-        // on it -- a screen never drawn on has no place in the scene to carry on from. `moves` is the session's
-        // moves() of it. Caller must hold m_stateMutex.
+        // sceneLeftAt, while it still holds the wallpaper. `moves` is the session's moves() of it; where this session
+        // never drew it, also whether something moved by itself in the build that did, which the session cannot answer
+        // for a screen it has no frame of. Caller must hold m_stateMutex.
         void rememberTimeLocked(MonitorState& state, double at, bool moves) const {
             if (state.wallpaperSeq != wallpaperSeq || state.sceneBuilt.forSeq != wallpaperSeq) return;
-            state.sceneLeftAt = MonitorState::SceneLeftAt{wallpaperSeq, at, moves};
+            state.sceneLeftAt = MonitorState::SceneLeftAt{wallpaperSeq, at, moves || (!drawn && state.sceneBuilt.status.animated)};
         }
     };
     // Never empty while the session is held.
@@ -164,8 +164,8 @@ struct WallpaperManager::SceneSession {
     }
     // Whether the clock has a frame to draw for it, some time.
     bool changes(const Member& m) const { return m.drawn && (m.drawn->next || outdated(m)); }
-    // The same, or may have once the scripts have run.
-    bool moves(const Member& m) const { return m.drawn && (changes(m) || scriptsNext()); }
+    // The same, or may have once the scripts have run or sound comes. Scripts that hear are run by scriptsNext(), or never.
+    bool moves(const Member& m) const { return changes(m) || scriptsNext() || renderer->soundSeen(); }
     // Whether a screen of this size can be drawn with the scripts' values.
     bool suits(OutputSize size) const {
         const we::SceneScripts* scripts = renderer->scripts();

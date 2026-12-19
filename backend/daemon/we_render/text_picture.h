@@ -34,6 +34,8 @@ inline constexpr std::size_t kMaxTextRows = 128;
 // Fonts open for one scene, each holding a descriptor: for the names its text gives, past which a name
 // takes one already open, and of the system's, for characters those lack.
 inline constexpr std::size_t kMaxSceneFonts = 64;
+// Different names kept, past which every new one takes the same system font.
+inline constexpr std::size_t kMaxFontNames = 256;
 inline constexpr std::size_t kMaxFallbackFonts = 16;
 inline constexpr double kMaxPointSize = 2000;
 // One picture's sides, and its size, a byte a pixel: past either it is drawn smaller.

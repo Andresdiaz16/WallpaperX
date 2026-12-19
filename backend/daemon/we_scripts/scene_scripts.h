@@ -11,6 +11,7 @@
 
 #include "media_state.h"
 #include "script_protocol.h"
+#include "sound_levels.h"
 #include "daemon/we_compat/scene.h"
 #include "daemon/we_compat/scene_values.h"
 #include "unique_fd.h"
@@ -126,6 +127,9 @@ public:
     const std::shared_ptr<const MediaState>& media() const { return !m_listens || m_ended ? m_media : m_shownMedia; }
     // Some script that still runs is told of it.
     bool listens() const { return m_listens; }
+    // The sound as it is to be heard when the scripts next run; and whether some script that still runs asks for it.
+    void setSound(const SoundLevels& sound) { m_sound = sound; }
+    bool hears() const { return m_hears; }
 
     // Runs the scripts for the scene's time `seconds`, and waits for them for `wait` at most: past it the values
     // stay as they are and the answer comes in with a later call, so that a wait of zero costs the caller nothing
@@ -279,7 +283,7 @@ private:
     Reply receive(std::chrono::steady_clock::time_point deadline);
     // False when the answer is not one script_protocol.h allows.
     bool take(std::string_view answer);
-    // Sets m_listens and m_listensToTime.
+    // Sets m_listens, m_listensToTime and m_hears.
     void findListeners();
     // The process is gone, or is to go, for `why` unless its end says more. What plays does so as the scene has it again.
     void lose(std::string_view why);
@@ -305,6 +309,8 @@ private:
     // Some script that still runs has a function for it, and one for where the song stands.
     bool m_listens = false;
     bool m_listensToTime = false;
+    bool m_hears = false;
+    SoundLevels m_sound;
     // The one to tell of, the one the last request told of, and the one the last answer knew.
     std::shared_ptr<const MediaState> m_media;
     std::shared_ptr<const MediaState> m_askedMedia;

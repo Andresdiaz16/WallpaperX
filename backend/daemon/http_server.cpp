@@ -2,6 +2,7 @@
 
 #include "http_server.h"
 
+#include "ascii_case.h"
 #include "log_escape.h"
 #include "wallpaper_manager.h"
 
@@ -18,6 +19,7 @@
 #include <stdexcept>
 #include <thread>
 #include <string>
+#include <string_view>
 #include <system_error>
 
 #include <sys/socket.h>
@@ -112,6 +114,16 @@ bool parseIdentity(const httplib::Request& req, IdentityKind& outKind, std::stri
     return true;
 }
 
+// Whether a request's Host line names this computer's own loopback address, with or without a port.
+bool namesThisComputer(std::string_view host) {
+    if (const std::size_t colon = host.rfind(':'); colon != std::string_view::npos) {
+        const std::string_view port = host.substr(colon + 1);
+        const bool digits = !port.empty() && port.find_first_not_of("0123456789") == std::string_view::npos;
+        if (digits) host = host.substr(0, colon);
+    }
+    return host == "127.0.0.1" || equalsIgnoringAsciiCase(host, "localhost");
+}
+
 }  // namespace
 
 HttpServer::Registration::Registration(WallpaperManager& manager, int port)
@@ -170,6 +182,16 @@ HttpServer::HttpServer(WallpaperManager& manager, int port)
             res.status = 500;
             res.set_content(nlohmann::json{{"error", "internal error"}}.dump(), kContentTypeJson);
         });
+
+    // A web page can only read an answer from this port by reaching it under a name of its own, so a
+    // request that names another host is refused. One with no Host line is not a browser's.
+    m_server->set_pre_routing_handler([](const httplib::Request& req, httplib::Response& res) {
+        if (!req.has_header("Host") || namesThisComputer(req.get_header_value("Host"))) {
+            return httplib::Server::HandlerResponse::Unhandled;
+        }
+        sendJson(res, nlohmann::json{{"error", "this server answers only requests addressed to 127.0.0.1 or localhost"}}, 403);
+        return httplib::Server::HandlerResponse::Handled;
+    });
 
     registerRoutes();
 

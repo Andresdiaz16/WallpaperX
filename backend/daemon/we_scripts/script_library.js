@@ -15,6 +15,8 @@
 //   native.zoneOffset(zone, seconds) what the time zone of that name, in capitals or not, adds to UTC then, in seconds;
 //                                    undefined for no such zone, null when none were loaded
 //   native.numberOf(text)            the one finite number `text` is, as the daemon reads numbers, else undefined
+//   native.levels(count, left, right, average)
+//                                    this turn's sound in `count` bands, into the three Float32Arrays
 //   native.locale                    how the user's language writes dates: `name` as "de_AT", its words, and its
 //                                    strftime formats of a date, a time and a 12-hour time
 //
@@ -372,6 +374,9 @@
     // What engine.animate() started.
     const tweens = new Set();
     const answer = { turn, stop, modules, screenRead: false };
+    // What registerAudioBuffers() gave, refilled at every turn: the script's own arrays, which it may have written into.
+    const audio = [];
+    const hear = ({ resolution, left, right, average }) => native.levels(resolution, left, right, average);
 
     const told = new Set();
     let consoleLines = 0;
@@ -931,7 +936,15 @@
         openUserShortcut: () => false,
         registerAudioBuffers: (resolution) => {
             if (![16, 32, 64].includes(resolution)) throw new Error(`no audio buffers of ${resolution} bands`);
-            return { left: new Float32Array(resolution), right: new Float32Array(resolution), average: new Float32Array(resolution) };
+            const buffers = { left: new Float32Array(resolution), right: new Float32Array(resolution), average: new Float32Array(resolution) };
+            // Only the top level's are filled: one asked for at each turn would be kept at each.
+            if (!loading) {
+                missing('engine.registerAudioBuffers outside the top level of a script');
+                return buffers;
+            }
+            audio.push({ resolution, ...buffers });
+            hear(audio[audio.length - 1]);
+            return buffers;
         },
         registerAsset: (file) => ({ file: String(file), toString() { return this.file; } }),
         setTimeout: (callback, delay) => { insideOnly('engine.setTimeout'); return startTimer(callback, Math.max(Number(delay) || 0, 0), false); },
@@ -1390,6 +1403,7 @@
         seconds = now;
         if (message?.screen) screen = new Vec2(...message.screen);
         if (message?.settings) Object.assign(settings, message.settings);
+        for (const buffers of audio) hear(buffers);
         if (first) build(message.scene);
         for (const [id, value] of message?.values ?? []) fields[id].follow(value);
         if (first) {

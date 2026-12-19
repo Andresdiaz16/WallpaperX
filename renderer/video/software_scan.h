@@ -50,6 +50,6 @@ std::optional<SoftwareStretches> scanSoftwareStretches(const std::string& file, 
 
 // Raised whenever scanSoftwareStretches() could answer otherwise for the same bytes, so that an answer saved under
 // another is not reused.
-inline constexpr uint32_t kSoftwareScanRule = 2;
+inline constexpr uint32_t kSoftwareScanRule = 3;
 
 }

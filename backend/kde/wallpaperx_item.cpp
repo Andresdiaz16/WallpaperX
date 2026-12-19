@@ -2506,7 +2506,7 @@ void WallpaperXItem::takeFrameReply(int monitorId, const QDBusMessage& call, con
         QDBusUnixFileDescriptor announced;
         memoryFds >> announced;
         if (++memoryFdCount > 1) continue;
-        frame.request.fd = ::dup(announced.fileDescriptor());
+        frame.request.fd = ::fcntl(announced.fileDescriptor(), F_DUPFD_CLOEXEC, 0);
         memoryTaken = frame.request.fd >= 0;
     }
     memoryFds.endArray();
@@ -2548,7 +2548,7 @@ void WallpaperXItem::takeFrameReply(int monitorId, const QDBusMessage& call, con
     while (!syncFds.atEnd()) {
         QDBusUnixFileDescriptor announced;
         syncFds >> announced;
-        const int taken = ::dup(announced.fileDescriptor());
+        const int taken = ::fcntl(announced.fileDescriptor(), F_DUPFD_CLOEXEC, 0);
         if (taken < 0) {
             // Refused, not dropped. A wait this plugin was given and could not take hold of is a
             // frame it would sample before the producer's hand-over completed, and the array must

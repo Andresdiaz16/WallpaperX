@@ -239,9 +239,16 @@ public:
     SceneScripts* scripts() const { return m_scripts.get(); }
     // To hand on to another renderer of the scene (SceneScripting::scripts).
     const std::shared_ptr<SceneScripts>& sharedScripts() const { return m_scripts; }
-    // Another one after what the scripts change of the picture, and after another album picture where one is shown: not after
-    // what nobody sees, a hidden layer's place or a field not drawn. The fields' part, and MediaState::pictureSerial.
-    using ScriptRevision = std::pair<std::uint64_t, std::uint64_t>;
+    // Another one after what the scripts change of the picture, after another album picture where one is shown, and after other
+    // levels of the sound where something seen moves with it: not after what nobody sees, a hidden layer's place or a field not
+    // drawn.
+    struct ScriptRevision {
+        std::uint64_t fields = 0;
+        // MediaState::pictureSerial.
+        std::uint64_t album = 0;
+        std::uint64_t sound = 0;
+        bool operator==(const ScriptRevision&) const = default;
+    };
     ScriptRevision scriptRevision() const;
 
     // What plays on the computer, for the scripts (SceneScripts::setMedia()) and for the layers that show the song's album
@@ -251,6 +258,16 @@ public:
     const std::shared_ptr<const MediaState>& media() const { return m_media; }
     // Whether anything in the scene takes notice of it, drawn now or not: until the last script that does has ended.
     bool followsMedia() const { return m_showsAlbums || (m_scripts && m_scripts->listens()); }
+
+    // The sound the computer plays, for the scripts and for the shaders that read it, from the next frame on; silence until
+    // called. Nothing a draw asks of it is a reason to draw while it is silent.
+    void setSound(const SoundLevels& sound);
+    // Whether something in the scene takes notice of it: a script that will run again, or a draw shown now.
+    bool followsSound() const { return (m_scripts && m_scripts->hears() && m_scripts->nextChange()) || soundSeen(); }
+    // The same, shown now or not: setSound() changes nothing in one that does not.
+    bool takesSound() const { return (m_scripts && m_scripts->hears()) || m_readsSound; }
+    // A draw shown now reads the sound.
+    bool soundSeen() const;
 
     // How the scene-wide glow is drawn from the next prepare() on, Ultra until called: not at all, as the
     // scene's normal one, or in an HDR scene from its HDR threshold. Nothing is rebuilt but a view's
@@ -281,10 +298,12 @@ public:
     // g_Time, an effect shown carries its picture over from frame to frame (or kKeyframeTiming is
     // Continuous and an animation plays), so every frame the caller's frame-rate cap allows differs. A second on where the last
     // prepare() had no memory for a text or an album picture, which the next one then tries again.
-    std::optional<double> nextChange() const { return orRetry(nextMove()); }
-    // Its two parts: without those second tries, so nothing where motion() is still; and that or the next such try, if sooner.
+    // time() also while the sound moves something seen (setSound()).
+    std::optional<double> nextChange() const { return orSooner(nextMove()); }
+    // Its two parts: without those second tries and the sound, so nothing where motion() is still; and that, or the next such try,
+    // or time() for the sound, if sooner.
     std::optional<double> nextMove() const;
-    std::optional<double> orRetry(std::optional<double> nextMove) const;
+    std::optional<double> orSooner(std::optional<double> nextMove) const;
     Motion motion() const;
 
     // How every later record() lays the canvas on its target; Cover until called. Throws
@@ -549,8 +568,8 @@ private:
     // they stood at m_posedRevision.
     bool m_posed = false;
     std::uint64_t m_posedRevision = 0;
-    // scriptRevision(), its serial the last while an album picture was shown, and the allScriptsRevision() and serial it was
-    // worked out at.
+    // scriptRevision(), its album and sound the last while an album picture, or a draw reading the sound, was shown; and the
+    // allScriptsRevision() and serials it was worked out at.
     mutable ScriptRevision m_shownRevision{};
     mutable ScriptRevision m_shownRevisionAt{};
 
@@ -578,6 +597,11 @@ private:
     // counted in the limit, and the MediaState::pictureSerial they are of.
     bool m_showsAlbums = false;
     std::shared_ptr<const MediaState> m_media;
+    // Some draw's program reads the sound, shown or not.
+    bool m_readsSound = false;
+    // As setSound() gave it, and how many times other levels were.
+    SoundLevels m_sound;
+    std::uint64_t m_soundSerial = 0;
     std::unique_ptr<std::array<AlbumImage, 2>> m_albums;
     std::uint64_t m_albumsSerial = 0;
     // As m_textShortAt, for those of this serial.

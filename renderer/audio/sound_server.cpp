@@ -39,6 +39,11 @@ std::optional<std::pair<std::string, std::string>> serverSocket() {
 
 }  // namespace
 
+std::string_view soundProperty(const spa_dict* props, const char* key) {
+    const char* value = props != nullptr ? spa_dict_lookup(props, key) : nullptr;
+    return value != nullptr ? value : "";
+}
+
 void initPipeWire() {
     static std::once_flag once;
     std::call_once(once, [] { pw_init(nullptr, nullptr); });

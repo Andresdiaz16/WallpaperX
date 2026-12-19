@@ -2650,6 +2650,41 @@ void shaderTime()
     checkCount(scene->renderer->motion().timeShaders, 1, "a layer whose shader reads g_Time is counted as a g_Time shader");
 }
 
+// The lowest of 16 bands: the left's in red, the right's in green.
+constexpr const char* kHeard = R"(
+uniform float g_AudioSpectrum16Left[16];
+uniform float g_AudioSpectrum16Right[16];
+void main() {
+    gl_FragColor = vec4(g_AudioSpectrum16Left[0], g_AudioSpectrum16Right[0], 0.0, 1.0);
+}
+)";
+
+// GOAL (P4.481): a shader reading g_AudioSpectrum16Left/Right draws the left's and the right's levels apart, each where the
+//       sound gives it, and draws 0 again in silence.
+// WHY-THIS-SHAPE: the two sides get different levels (0.5 and 1), so a side read from the other, or both from one, draws a
+//       wrong colour; silence is drawn first and last, since an unfilled uniform also reads 0 and a renderer that kept the
+//       last levels would only show at the end.
+// CONTROL (control_batch.sh, we_render --phase soundShader, backend/daemon/we_render/scene_renderer.cpp, T62a, each held):
+//       writeSound() reading the left for both sides, and setSound() never taking levels -> "FAIL: ...draws the left's and
+//       the right's levels apart"; setSound() ignoring silent levels -> "FAIL: ...draws 0 again in silence".
+void soundShader()
+{
+    Files extra = {{"shaders/heard.vert", kVertex}, {"shaders/heard.frag", kHeard}};
+    addLayerKind(extra, "heard", R"("shader": "heard", "blending": "normal")");
+    auto scene = live(sceneJson(R"({"id": 1, "image": "models/heard.json", "origin": "50 25 0", "size": "20 20"})"), extra);
+    if (!scene) return;
+    checkPixel(scene->at(0), 100, 50, {0, 0, 0, 255}, "a sound-reading shader draws 0 before any sound");
+    wallpaperx::we::SoundLevels sound;
+    for (std::size_t b = 0; b < 4; ++b) {
+        sound.left[b] = 0.5f;
+        sound.right[b] = 1.0f;
+    }
+    scene->renderer->setSound(sound);
+    checkPixel(scene->at(0.05), 100, 50, {128, 255, 0, 255}, "a sound-reading shader draws the left's and the right's levels apart");
+    scene->renderer->setSound({});
+    checkPixel(scene->at(0.1), 100, 50, {0, 0, 0, 255}, "a sound-reading shader draws 0 again in silence");
+}
+
 // Tints its texture by a constant the material sets. The default is green: the written value is blue
 // and the setting white, so the first frame tells the three apart.
 constexpr const char* kTinted = R"(
@@ -3323,44 +3358,34 @@ std::string listText(const std::vector<NotDrawn>& items, bool animations = true)
     return out;
 }
 
-// GOAL: notDrawn() lists a script that registers audio buffers as sound-reactive, with its object and field and not as a
-//       script, which is run, and one using a media hook, which is told of the music, not at all; and project.json's
-//       sound flag (Scene::reactsToSound) as sound-reactive for the whole scene.
-// CONTROL: control_run.sh, we_render_cpu --phase musicAndSound, backend/daemon/we_compat/scene.cpp
-//       notDrawn() (T55a, 2026-12-16, restored green): the `scene.reactsToSound` push removed ->
-//       "FAIL: project.json's sound flag is listed for the whole scene"; listens() listing a media hook too (d_script, T60a,
-//       2026-12-16, restored green) -> "FAIL: a sound script is listed as what it listens to, and a media script is not", and in
-//       --phase ignoredAnimations "FAIL: ignored animations leave every other entry of notDrawn() in its place".
+// GOAL: notDrawn() lists neither a sound script nor a media script on a field whose script is run, as both are heard and
+//       told; a sound script on a field scripts have no name for, which is not run, is listed as a script and as sound-reactive.
+// CONTROL (control_batch.sh, we_render_cpu --phase musicAndSound, backend/daemon/we_compat/scene.cpp notDrawn(), T62a,
+//       each held): scripted() listening whatever `unseen`, and unrun() not calling listens() -> "FAIL: a sound script that
+//       is not run is listed, and one that is run and a media script are not".
 void musicAndSound()
 {
     auto scene = sceneOf(kPlainGeneral, R"(
-        {"id": 1, "image": "models/white.json", "origin": "50 25 0", "size": "20 20",
+        {"id": 1, "image": "models/white.json", "origin": "50 25 0", "size": {"script": "const b = engine.registerAudioBuffers(32);", "value": "20 20"},
          "alpha": {"script": "const a = engine.registerAudioBuffers(16);", "value": 1}},
         {"id": 2, "image": "models/white.json", "size": "20 20",
          "origin": {"script": "export function mediaPropertiesChanged(event) {}", "value": "50 25 0"}})");
     check(scene.has_value(), "a scene with a sound and a media script loads");
     if (!scene) return;
-    const std::string want = "sound-reactive 1 alpha\n";
-    check(listText(notDrawn(*scene)) == want, "a sound script is listed as what it listens to, and a media script is not");
+    const std::string want = "script 1 size\nsound-reactive 1 size\n";
+    check(listText(notDrawn(*scene)) == want, "a sound script that is not run is listed, and one that is run and a media script are not");
     if (listText(notDrawn(*scene)) != want) std::fprintf(stderr, "  got:\n%s", listText(notDrawn(*scene)).c_str());
-    scene->reactsToSound = true;
-    check(listText(notDrawn(*scene)).starts_with("sound-reactive - supportsaudioprocessing\n"),
-          "project.json's sound flag is listed for the whole scene");
-    check(partlySupported(notDrawn(*scene)) == "partly supported, not drawn yet: sound-reactive parts",
+    check(partlySupported(notDrawn(*scene)) == "partly supported, not drawn yet: scripted parts, sound-reactive parts",
           "the sentence names the sound-reactive parts");
 
-    // GOAL: a layer's AUDIOPROCESSING switch makes it sound-reactive in whatever letter case it is
-    //       written, the layer's own switch overriding its material's (the renderer's rule, addCombos),
-    //       and a $media... system texture on its material that is no album picture lists it as media, and the album
-    //       pictures list nothing.
+    // GOAL: a layer's AUDIOPROCESSING switch, which is drawn, lists nothing, and a $media... system texture on its material
+    //       that is no album picture lists it as media, and the album pictures list nothing.
     // WHY-THIS-SHAPE: the material is edited in memory after loading, since the reader keeps a switch's
     //       spelling as written and the rule under test is notDrawn()'s, not the reader's. The plain
     //       layer is checked first to list neither, so the later lines are not true of any layer.
     // CONTROL: control_run.sh, we_render_cpu --phase musicAndSound, backend/daemon/we_compat/scene.cpp
-    //       notDrawn() (T34a, 2026-12-10): the two addCombos lines replaced by an exact-case find in
-    //       pass.combos -> "FAIL: a lower-case audioprocessing switch lists the layer as sound-reactive";
-    //       audioOf() not given the layer's instance's switches (re-run T40a) -> "FAIL: the layer's own
-    //       switch off overrides its material's"; kMediaTexturePrefix made "$music" -> "FAIL: a \$media system
+    //       notDrawn(): audioOf() also given the layer's own material's switches (T62a, held) -> "FAIL: a layer's sound
+    //       switch, which is drawn, lists nothing"; kMediaTexturePrefix made "$music" -> "FAIL: a \$media system
     //       texture lists the layer as media" (the last re-run T36a, held);
     //       mediaOf() not asking for albumPictureOf() (d_album, T60a, 2026-12-16) -> "FAIL: the album pictures, which are drawn,
     //       list nothing".
@@ -3374,11 +3399,7 @@ void musicAndSound()
     if (!image) return;
     MaterialPass& pass = plain->materials.at(plain->models.at(image->model).material).passes.at(0);
     pass.combos["audioprocessing"] = 1;
-    check(listText(notDrawn(*plain)) == "sound-reactive 7 AUDIOPROCESSING\n",
-          "a lower-case audioprocessing switch lists the layer as sound-reactive");
-    pass.combos = {{"AUDIOPROCESSING", 1}};
-    std::get<ImageObject>(plain->objects.at(0).content).instance = Instance{{{"AUDIOPROCESSING", 0}}, {}};
-    check(listText(notDrawn(*plain)).empty(), "the layer's own switch off overrides its material's");
+    check(listText(notDrawn(*plain)).empty(), "a layer's sound switch, which is drawn, lists nothing");
     pass.combos.clear();
     pass.userTextures = {std::monostate{}, SystemTexture{"$mediaLyrics"}};
     check(listText(notDrawn(*plain)) == "media 7 $mediaLyrics\n", "a $media system texture lists the layer as media");
@@ -3386,13 +3407,14 @@ void musicAndSound()
     check(listText(notDrawn(*plain)).empty(), "the album pictures, which are drawn, list nothing");
 
     // GOAL (P4.263): an effect's material is read for what is not drawn as the layer's own is: its
-    //       scripted constant, its $media texture and its sound switch list the layer.
+    //       scripted constant and its $media texture list the layer, its sound switch, which is drawn, does not.
     // WHY-THIS-SHAPE: the layer's own material is plain, so every line can only come from the effect's
     //       material, read through readScene() from the effect file.
     // CONTROL (control_batch.sh, we_render_cpu --phase musicAndSound, T36a, restored green):
     //       backend/daemon/we_compat/scene.cpp notDrawn(): the read effect's material loop run over no
     //       passes -> the line below; kMediaTexturePrefix made "$music" (T36a) -> "FAIL: an
-    //       effect material's script, media texture and sound switch are listed under its layer".
+    //       effect material's script and media texture are listed under its layer"; audioOf() also given the read
+    //       effect material's switches (T62a, held) -> the same line.
     Files effectParts = {{"effects/m/effect.json", R"({"passes": [{"material": "materials/effects/m.json"}]})"},
                          {"materials/effects/m.json",
                           R"({"passes": [{"shader": "plain", "constantshadervalues": {"speed": {"script": "s", "value": 1}},
@@ -3405,10 +3427,28 @@ void musicAndSound()
         std::fprintf(stderr, "  %s\n", why.c_str());
         return;
     }
-    const std::string wantEffect = "script 3 effect constant speed\nmedia 3 $mediaLyrics\nsound-reactive 3 AUDIOPROCESSING\n";
+    const std::string wantEffect = "script 3 effect constant speed\nmedia 3 $mediaLyrics\n";
     check(listText(notDrawn(*withEffect)) == wantEffect,
-          "an effect material's script, media texture and sound switch are listed under its layer");
+          "an effect material's script and media texture are listed under its layer");
     if (listText(notDrawn(*withEffect)) != wantEffect) std::fprintf(stderr, "  got:\n%s", listText(notDrawn(*withEffect)).c_str());
+
+    // GOAL (P4.485): an effect that is not drawn, whose layer switches its sound on in lower case, lists the layer as
+    //       sound-reactive, as the renderer would read the switch in any letter case (addCombos).
+    // WHY-THIS-SHAPE: the effect file is missing, so the effect is not read and only the layer's own switches are left to
+    //       list; an exact-case find would miss "audioprocessing", which is the case this restores.
+    // CONTROL (control_batch.sh, T62a, held): backend/daemon/we_compat/scene.cpp audioOf()'s addCombos() replaced by the
+    //       written switches as they are -> "FAIL: a lower-case audioprocessing switch on an effect not drawn lists...".
+    auto unread = sceneOf(kPlainGeneral, R"({"id": 4, "image": "models/white.json", "size": "20 20",
+                                             "effects": [{"file": "effects/gone/effect.json", "passes": [{"combos": {"audioprocessing": 1}}]}]})",
+                          &why);
+    check(unread.has_value(), "a scene whose layer has an effect not drawn loads");
+    if (!unread) {
+        std::fprintf(stderr, "  %s\n", why.c_str());
+        return;
+    }
+    const std::string unreadList = listText(notDrawn(*unread));
+    check(unreadList.contains("sound-reactive 4 AUDIOPROCESSING\n"),
+          ("a lower-case audioprocessing switch on an effect not drawn lists the layer as sound-reactive: " + unreadList).c_str());
 }
 
 // GOAL (P4.151-P4.159): an animation outside the reader's limits (fps 0.001 to 1000, length and
@@ -3603,7 +3643,7 @@ void ignoredAnimations()
     check(plain && with, "the same scene with and without ignored animations loads");
     if (plain && with) {
         const std::string base = listText(notDrawn(*plain));
-        check(base == "bloom - bloom\nscript 7 size\nsound-reactive 7 alpha\n" && listText(notDrawn(*with), false) == base &&
+        check(base == "bloom - bloom\nscript 7 size\n" && listText(notDrawn(*with), false) == base &&
                   std::ranges::count(notDrawn(*with), Kind::Animation, &NotDrawn::kind) == 5,
               "ignored animations leave every other entry of notDrawn() in its place");
         if (listText(notDrawn(*with), false) != base) std::fprintf(stderr, "  without:\n%s  with:\n%s", base.c_str(), listText(notDrawn(*with)).c_str());
@@ -6172,6 +6212,67 @@ void textFonts()
     check(gone == "gone is not found, and the system has no font to stand in for it", ("a missing font nothing stands in for says so: " + gone).c_str());
 }
 
+// GOAL: P4.488 -- text whose font names pass kMaxFontNames (a script may name a new one every frame) is still given
+//       a font that draws, every such name the same one, so the names remembered stop growing.
+// WHY-THIS-SHAPE: asked of TextFonts::font() directly, as SceneRenderer::fontOf() asks it each frame; a refusal there
+//       keeps the layer's previous font, so a whole scene would hide the difference while a layer loaded past the cap
+//       is dropped. The names are files the scene does not have, so each one is a system lookup, like a script's.
+// CONTROL: control_batch.sh, we_render_cpu --phase '^textFontNames$', backend/daemon/we_render/text_picture.cpp, T62b,
+//       each restored green: the cap answering the audit's refusal (n_refuse) -> "FAIL: text naming more fonts than
+//       kMaxFontNames is still given one for each name"; the cap taken out (n_grow) -> "FAIL: every name past
+//       kMaxFontNames shares one stand-in font".
+// COVERAGE-ASSERT: the names asked past the cap are counted.
+void textFontNames()
+{
+    const OnlyFonts system(std::vector{blockFont()});
+    if (!system.ready) return;
+    const auto text = fontFixture({{"fonts/f0.ttf", blockFont()}}, "fonts/f0.ttf");
+    if (!text) return;
+    constexpr int kAsked = int(wallpaperx::we::kMaxFontNames) + 20;
+    int given = 0, past = 0;
+    std::set<std::size_t> pastFonts;
+    std::string note;
+    for (int i = 1; i < kAsked; ++i) {
+        const auto font = text->fonts.font(*text->files, std::format("fonts/gone{}.ttf", i));
+        given += font.has_value();
+        if (i < int(wallpaperx::we::kMaxFontNames)) continue;
+        ++past;
+        if (!font) continue;
+        pastFonts.insert(*font);
+        note = text->fonts.standIn(*font);
+        if (text->fonts.lay(*font, {.pointSize = 2.4}, "AB").glyphs.size() != 2) note = "(draws no AB) " + note;
+    }
+    if (past < 20) return harnessFailure(std::format("only {} names were asked past the cap", past));
+    checkCount(given, kAsked - 1, "text naming more fonts than kMaxFontNames is still given one for each name");
+    checkCount(pastFonts.size(), std::size_t(1), "every name past kMaxFontNames shares one stand-in font");
+    check(note.starts_with(std::format("fonts past the scene's first {} in ", wallpaperx::we::kMaxFontNames)),
+          ("a font past the cap draws and is named as stood in for: " + note).c_str());
+}
+
+// GOAL: P4.490 -- a scene's own TrueType font draws from its own file, whether it starts as Windows' TrueType
+//       (00 01 00 00) or Apple's ("true"); the first-bytes check before FreeType turns neither away.
+// WHY-THIS-SHAPE: blockFont() with its first four bytes as written, and again with "true": the check compares bytes,
+//       and the four-byte entry holding three zeros is the one most easily written wrong (as an empty text).
+// CONTROL: control_batch.sh, we_render_cpu --phase '^textFontFiles$', backend/daemon/we_render/text_picture.cpp, T62b,
+//       each restored green: startsAsSfnt()'s first entry without its ", 4" (s_empty) -> "FAIL: a scene's own
+//       TrueType font draws from its own file (00 01 00 00)"; "true" out of the list (s_true) -> the same line, (true).
+void textFontFiles()
+{
+    const OnlyFonts system(std::vector{blockFont()});
+    if (!system.ready) return;
+    std::string apple = blockFont();
+    apple.replace(0, 4, "true");
+    const auto files = sceneFiles(sceneJson(""), {{"fonts/plain.ttf", blockFont()}, {"fonts/apple.ttf", apple}});
+    if (!files) return;
+    wallpaperx::we::TextFonts fonts;
+    for (const auto& [name, kind] : {std::pair{"fonts/plain.ttf", "00 01 00 00"}, {"fonts/apple.ttf", "true"}}) {
+        const auto font = fonts.font(*files, name);
+        const std::string standIn = font ? fonts.standIn(*font) : "(refused) " + font.error();
+        check(font && standIn.empty() && fonts.lay(*font, {.pointSize = 2.4}, "AB").glyphs.size() == 2,
+              std::format("a scene's own TrueType font draws from its own file ({}): {}", kind, standIn).c_str());
+    }
+}
+
 // CONTROL (test side): set to 71 with 70 scenes present -> "FAIL: at least the 70 scenes this library
 //       held are found"; set back.
 constexpr int kRealSceneFloor = 70;
@@ -7375,7 +7476,7 @@ int main(int argc, char** argv)
         {"transforms", transforms},   {"resize", resize},             {"shaderModule", shaderModule},
         {"exhaustion", exhaustion},   {"givenUp", givenUp},   {"identity", identity},         {"comboKeys", comboKeys},
         {"blockTexture", blockTexture}, {"volumeTexture", volumeTexture}, {"keyframes", keyframes},
-        {"spriteFrames", spriteFrames}, {"paddedPictures", paddedPictures}, {"shaderTime", shaderTime},
+        {"spriteFrames", spriteFrames}, {"paddedPictures", paddedPictures}, {"shaderTime", shaderTime}, {"soundShader", soundShader},
         {"liveSettings", liveSettings}, {"recordOnce", recordOnce},     {"ignoredLog", ignoredLog},
         {"scrollShader", scrollShader}, {"effectPasses", effectPasses}, {"effectSettings", effectSettings},
         {"effectFailure", effectFailure}, {"effectCanvases", effectCanvases}, {"keptCanvas", keptCanvas},
@@ -7389,6 +7490,7 @@ int main(int argc, char** argv)
                                           {"stillValues", stillValues}, {"notDrawnText", notDrawnText}, {"textRows", textRows},
                                           {"textCharacters", textCharacters}, {"textMarksAtLimit", textMarksAtLimit},
                                           {"textSharedCharacters", textSharedCharacters}, {"textFonts", textFonts},
+                                          {"textFontNames", textFontNames}, {"textFontFiles", textFontFiles},
                                           {"musicAndSound", musicAndSound},
                                           {"keyframeValues", keyframeValues}, {"ignoredAnimations", ignoredAnimations}};
     const std::vector<Phase> real = {{"realItems", realItems}};

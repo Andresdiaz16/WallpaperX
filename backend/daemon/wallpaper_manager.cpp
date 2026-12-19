@@ -10,6 +10,7 @@
 #include "kept_rows.h"
 #include "log_escape.h"
 #include "media_watch.h"
+#include "sound_watch.h"
 #include "pass_breaks.h"
 #include "renderers/static_renderer.h"
 #include "resume_record.h"
@@ -260,6 +261,7 @@ WallpaperManager::Config withCheckedTiming(WallpaperManager::Config config) {
     check(config.pausedSessionRelease, "pausedSessionRelease");
     check(config.stopSettle, "stopSettle");
     check(config.otherAudioSettle, "otherAudioSettle");
+    check(config.soundKeptFor, "soundKeptFor");
     check(config.stopUnansweredFor, "stopUnansweredFor");
     check(config.refusalLogInterval, "refusalLogInterval");
     check(config.cleanPlayAfter, "cleanPlayAfter");
@@ -3248,12 +3250,19 @@ void WallpaperManager::endPlayIfPausedLocked(int monitorId) {
     if (const auto it = m_monitors.find(monitorId); it != m_monitors.end()) it->second.cleanPlay.lastShown.reset();
 }
 
-bool WallpaperManager::resumeCreditStands(const MonitorState& state) {
+bool WallpaperManager::resumeCreditStands(const MonitorState& state) const {
     if (!state.resumeCredit.at || state.resumeCredit.generation != state.generation || !state.hasFrame) return false;
     const std::optional<Drawable> kind = drawableType(state.type);
     return (kind == Drawable::Clip && state.parkedWallpaperSeq != state.wallpaperSeq) ||
            (kind == Drawable::Scene && state.sceneBuilt.forSeq == state.wallpaperSeq &&
-            (state.sceneBuilt.status.moving() || state.sceneBuilt.status.followsMedia));
+            (state.sceneBuilt.status.moving() || state.sceneBuilt.status.followsMedia || state.sceneBuilt.status.followsSound) &&
+            freedSceneMovesLocked(state).value_or(true));
+}
+
+std::optional<bool> WallpaperManager::freedSceneMovesLocked(const MonitorState& state) const {
+    if (!state.sceneLeftAt || state.sceneLeftAt->forSeq != state.wallpaperSeq) return std::nullopt;
+    return state.sceneLeftAt->moves ||
+           (mediaIntegrationLocked() == MediaIntegration::On && state.sceneBuilt.status.followsMedia);
 }
 
 bool WallpaperManager::watchedLocked(int monitorId, const MonitorState& state) const {
@@ -4244,6 +4253,26 @@ void WallpaperManager::settleMediaLocked(ClockRound& round) {
         [](const MediaWatch*, SteadyTime) -> const char* { return nullptr; }, round);
 }
 
+void WallpaperManager::settleSoundLocked(ClockRound& round, bool wanted) {
+    const bool unwanted = !wanted && m_soundWatch.watcher != nullptr;
+    const bool keep = wanted || (unwanted && !settled(m_soundUnwantedSince, true, std::chrono::steady_clock::now(), m_config.soundKeptFor, round));
+    if (!unwanted) m_soundUnwantedSince.reset();
+    // The sound is not for the log.
+    keepWatcherLocked(
+        m_soundWatch, "hear what plays", [keep] { return keep; },
+        [](const SoundWatch*, SteadyTime) -> const char* { return nullptr; }, round);
+}
+
+we::SoundLevels WallpaperManager::soundToTellLocked(std::chrono::steady_clock::time_point now) noexcept {
+    if (m_soundWatch.watcher == nullptr) return {};
+    try {
+        return m_soundWatch.watcher->levels(now);
+    } catch (const std::bad_alloc&) {
+        // Silence for this frame: the next tries again.
+        return {};
+    }
+}
+
 std::shared_ptr<const we::MediaState> WallpaperManager::mediaToTellLocked() {
     static const auto off = std::make_shared<const we::MediaState>(we::MediaState{.enabled = false});
     {
@@ -5219,6 +5248,7 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
                         sceneAt = std::chrono::steady_clock::now();
                         scene->scriptsRan = sceneAt;
                         scene->renderer->setMedia(mediaToTellLocked());
+                        if (scene->renderer->takesSound()) scene->renderer->setSound(soundToTellLocked(sceneAt));
                         runSceneScriptsLocked(*scene, sceneAt);
                         const OutputSize drawnAt{target->width, target->height};
                         try {

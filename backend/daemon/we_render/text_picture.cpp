@@ -222,6 +222,18 @@ unsigned long readFont(FT_Stream stream, unsigned long offset, unsigned char* bu
     return done;
 }
 
+// Whether the file starts as a TrueType or OpenType font, a collection of them, or one packed as WOFF.
+// Asked before FreeType opens it, so FreeType's readers of other kinds of font never see the bytes.
+bool startsAsSfnt(FontFile& file)
+{
+    static constexpr std::string_view kStarts[] = {std::string_view("\0\1\0\0", 4), "OTTO", "true", "ttcf", "wOFF", "wOF2"};
+    char start[4];
+    // readFont() does not hold a read to the stream's size.
+    if (file.stream.size < sizeof start) return false;
+    if (readFont(&file.stream, 0, reinterpret_cast<unsigned char*>(start), sizeof start) != sizeof start) return false;
+    return std::ranges::contains(kStarts, std::string_view(start, sizeof start));
+}
+
 struct Face {
     // Before the face, which reads through it until closed.
     std::unique_ptr<FontFile> file;
@@ -381,6 +393,8 @@ struct TextFonts::Impl {
     std::vector<Font> fonts;
     std::map<std::string, std::expected<std::size_t, std::string>> byName;
     bool fullLogged = false;
+    // What every name past kMaxFontNames gets, once one has been asked.
+    std::optional<std::expected<std::size_t, std::string>> pastNames;
     // The system's usable fonts, made at the first need, less those that turned out not to open; and the
     // same in fontconfig's order of preference for characters a font lacks, for a plain one and a bold one.
     FontSet usable;
@@ -409,6 +423,9 @@ struct TextFonts::Impl {
         FT_Open_Args args{};
         args.flags = FT_OPEN_STREAM;
         args.stream = &stream;
+        const bool sfnt = startsAsSfnt(*opened->file);
+        opened->throwShortage();
+        if (!sfnt) return std::unexpected(std::string("it is not a scalable TrueType or OpenType font"));
         const FT_Error error = FT_Open_Face(library, &args, opened->index, &opened->face);
         opened->throwShortage(error);
         if (error != 0) return std::unexpected(std::format("FreeType cannot read it (error {})", error));
@@ -758,11 +775,26 @@ TextFonts::~TextFonts() = default;
 std::expected<std::size_t, std::string> TextFonts::font(const SceneFiles& files, const std::string& name)
 {
     if (const auto known = m->byName.find(name); known != m->byName.end()) return known->second;
+    const auto add = [&](std::size_t face, std::string standIn) {
+        m->fonts.push_back({face, std::move(standIn)});
+        return m->fonts.size() - 1;
+    };
+    // Names past these share one system font, so that neither the names kept nor the fonts grow with them.
+    if (m->byName.size() >= kMaxFontNames) {
+        if (!m->pastNames) {
+            std::fprintf(stderr, "SceneRenderer: the scene's text names more than %zu fonts; the rest are drawn in a system font\n",
+                         kMaxFontNames);
+            const auto system = m->systemNamed({}, m->facesNamed() >= kMaxSceneFonts);
+            if (system) {
+                m->pastNames = add(system->face, std::format("fonts past the scene's first {} in {}", kMaxFontNames,
+                                                             shownName(m->faces[system->face]->family)));
+            } else {
+                m->pastNames = std::unexpected(std::format("the scene names more than {} fonts, and {}", kMaxFontNames, system.error()));
+            }
+        }
+        return *m->pastNames;
+    }
     const auto found = [&]() -> std::expected<std::size_t, std::string> {
-        const auto add = [&](std::size_t face, std::string standIn) {
-            m->fonts.push_back({face, std::move(standIn)});
-            return m->fonts.size() - 1;
-        };
         const bool full = m->facesNamed() >= kMaxSceneFonts;
         std::string family;
         // Why the scene's own file is not used, when there is one.

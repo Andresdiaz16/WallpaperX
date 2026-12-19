@@ -199,11 +199,93 @@ enum class Role : std::uint8_t {
     Screen,
     Pointer,
     Time,
+    // g_AudioSpectrum16Left and the like: the sound's levels (soundBands()).
+    Sound,
     Color4,
     Color,
     Alpha,
     Brightness,
 };
+
+// Which of the program's parameters either stage reads, as its SPIR-V has it: one declared and read only where a switch is off,
+// as g_Time in the stock pulse and shake effects while they follow the sound, is not. Every one where the words are not as
+// expected.
+std::vector<bool> parametersRead(const we::Program& program)
+{
+    // The SPIR-V specification's numbers.
+    enum : std::uint32_t {
+        OpConstant = 43, OpTypePointer = 32, OpVariable = 59, OpLoad = 61, OpCopyMemory = 63, OpAccessChain = 65,
+        OpInBoundsAccessChain = 66, OpFunctionCall = 57, OpCopyObject = 83, OpDecorate = 71, OpMemberDecorate = 72,
+        Block = 2, Offset = 35, Uniform = 2,
+    };
+    std::vector<bool> read(program.parameters.size(), false);
+    std::map<std::uint32_t, std::size_t> byOffset;
+    for (std::size_t i = 0; i < program.parameters.size(); ++i) byOffset.emplace(program.parameters[i].offset, i);
+    const auto all = [&] { return std::vector<bool>(program.parameters.size(), true); };
+    for (const std::vector<std::uint32_t>* words : {&program.vertex, &program.fragment}) {
+        std::set<std::uint32_t> blocks;
+        std::map<std::uint32_t, std::map<std::uint32_t, std::uint32_t>> offsets;
+        std::map<std::uint32_t, std::uint32_t> uniformPointers;
+        std::map<std::uint32_t, std::uint32_t> variables;
+        std::map<std::uint32_t, std::uint32_t> constants;
+        struct Use {
+            std::uint32_t base;
+            std::optional<std::uint32_t> member;
+        };
+        std::vector<Use> uses;
+        if (words->size() < 5) return all();
+        for (std::size_t at = 5; at < words->size();) {
+            const std::uint32_t count = (*words)[at] >> 16;
+            const std::uint32_t op = (*words)[at] & 0xffff;
+            if (count == 0 || at + count > words->size()) return all();
+            const std::span<const std::uint32_t> w(words->data() + at, count);
+            if (op == OpDecorate && count >= 3 && w[2] == Block) blocks.insert(w[1]);
+            if (op == OpMemberDecorate && count >= 5 && w[3] == Offset) offsets[w[1]][w[2]] = w[4];
+            if (op == OpTypePointer && count >= 4 && w[2] == Uniform) uniformPointers[w[1]] = w[3];
+            if (op == OpVariable && count >= 4 && w[3] == Uniform) variables[w[2]] = w[1];
+            if (op == OpConstant && count >= 4) constants[w[2]] = w[3];
+            if ((op == OpAccessChain || op == OpInBoundsAccessChain) && count >= 4) {
+                uses.push_back({w[3], count >= 5 ? std::optional(w[4]) : std::nullopt});
+            }
+            if ((op == OpLoad || op == OpCopyObject) && count >= 4) uses.push_back({w[3], std::nullopt});
+            if (op == OpCopyMemory && count >= 3) uses.push_back({w[2], std::nullopt});
+            if (op == OpFunctionCall) {
+                for (std::size_t i = 4; i < count; ++i) uses.push_back({w[i], std::nullopt});
+            }
+            at += count;
+        }
+        for (const Use& use : uses) {
+            const auto variable = variables.find(use.base);
+            if (variable == variables.end()) continue;
+            const auto pointee = uniformPointers.find(variable->second);
+            if (pointee == uniformPointers.end() || !blocks.contains(pointee->second)) continue;
+            const auto index = use.member ? constants.find(*use.member) : constants.end();
+            if (index == constants.end()) return all();
+            const auto& members = offsets[pointee->second];
+            const auto offset = members.find(index->second);
+            if (offset == members.end()) return all();
+            const auto parameter = byOffset.find(offset->second);
+            if (parameter == byOffset.end()) return all();
+            read[parameter->second] = true;
+        }
+    }
+    return read;
+}
+
+// "g_AudioSpectrum32Right" is 32 bands of the right's; true for the right.
+std::optional<std::pair<std::size_t, bool>> soundBands(std::string_view name)
+{
+    constexpr std::string_view prefix = "g_AudioSpectrum";
+    if (!name.starts_with(prefix)) return std::nullopt;
+    name.remove_prefix(prefix.size());
+    for (const std::size_t count : {16, 32, 64}) {
+        const std::string digits = std::to_string(count);
+        if (!name.starts_with(digits)) continue;
+        const std::string_view side = name.substr(digits.size());
+        if (side == "Left" || side == "Right") return std::pair{count, side == "Right"};
+    }
+    return std::nullopt;
+}
 
 // "g_Texture3Resolution" is slot 3's.
 std::optional<std::uint32_t> resolutionSlot(std::string_view name)
@@ -241,6 +323,7 @@ Role roleOf(std::string_view name)
     if (name == "g_Screen") return Role::Screen;
     if (name == "g_PointerPosition" || name == "g_ParallaxPosition") return Role::Pointer;
     if (name == "g_Time") return Role::Time;
+    if (soundBands(name)) return Role::Sound;
     switch (layersOwn(name)) {
     case LayersOwn::None: break;
     case LayersOwn::Color4: return Role::Color4;
@@ -682,6 +765,7 @@ struct SceneRenderer::Compiled {
     // Per parameter of the program.
     std::vector<Role> roles;
     bool readsTime = false;
+    bool readsSound = false;
     // It scales texture coordinates to slot 0's picture within its texture itself: it is a sprite-sheet
     // program with g_Texture0Rotation. The built-in shaders declare that always and apply it only
     // as sprite sheets, so having it is not enough.
@@ -2331,7 +2415,15 @@ private:
             compiled->program = std::move(*program);
             const auto& parameters = compiled->program.parameters;
             for (const Parameter& parameter : parameters) compiled->roles.push_back(roleOf(parameter.name));
-            compiled->readsTime = std::ranges::find(compiled->roles, Role::Time) != compiled->roles.end();
+            const std::vector<bool> read = parametersRead(compiled->program);
+            const auto reads = [&](Role role) {
+                for (std::size_t i = 0; i < parameters.size(); ++i) {
+                    if (compiled->roles[i] == role && read[i]) return true;
+                }
+                return false;
+            };
+            compiled->readsTime = reads(Role::Time);
+            compiled->readsSound = reads(Role::Sound);
             compiled->placesPicture =
                 spriteSheet && std::ranges::find(compiled->roles, Role::FrameRotation) != compiled->roles.end();
             const auto installed = [&](const std::string& file) { return m_files.locate(file) == SceneFiles::Origin::Assets; };
@@ -2573,6 +2665,7 @@ private:
             draw.ofAlbums = pending.ofAlbums;
             draw.albums = pending.albums;
             r.m_showsAlbums = r.m_showsAlbums || draw.ofAlbums != 0;
+            r.m_readsSound = r.m_readsSound || draw.compiled->readsSound;
             for (std::uint32_t slot = 0; slot < kSlots; ++slot) {
                 const Source& source = pending.slots[slot];
                 switch (source.kind) {
@@ -3585,6 +3678,21 @@ void SceneRenderer::setMedia(std::shared_ptr<const MediaState> media)
     m_media = std::move(media);
 }
 
+void SceneRenderer::setSound(const SoundLevels& sound)
+{
+    if (m_scripts) m_scripts->setSound(sound);
+    // Where no draw reads it, other levels would only have scriptRevision() work out again what they cannot change.
+    if (!m_readsSound || sound == m_sound) return;
+    m_sound = sound;
+    ++m_soundSerial;
+}
+
+bool SceneRenderer::soundSeen() const
+{
+    if (!m_posed || m_posedRevision != allScriptsRevision()) showNodes();
+    return std::ranges::any_of(m_draws, [this](const Draw& draw) { return draw.compiled->readsSound && drawn(draw); });
+}
+
 void SceneRenderer::releaseAlbum(AlbumImage& image) noexcept
 {
     if (image.view) vkDestroyImageView(m_device->device(), image.view, nullptr);
@@ -4358,6 +4466,23 @@ void writeParameter(std::uint8_t* block, const Parameter& parameter, std::span<c
     }
 }
 
+// Each band into its place in the array, as many as both have; a parameter of any other shape is given 0.
+void writeSound(std::uint8_t* block, const Parameter& parameter, const SoundLevels& sound)
+{
+    const auto bands = soundBands(parameter.name);
+    const GlslType& type = parameter.type;
+    std::uint8_t* at = block + parameter.offset;
+    if (!bands || type.base != GlslType::Base::Float || type.columns != 1 || type.rows != 1 || parameter.arraySize == 0) {
+        writeParameter(block, parameter, std::array<double, 16>{});
+        return;
+    }
+    const auto& side = bands->second ? sound.right : sound.left;
+    for (std::size_t i = 0; i < parameter.arraySize; ++i) {
+        const float level = i < bands->first ? SoundLevels::band(side, bands->first, i) : 0.0f;
+        std::memcpy(at + i * parameter.arrayStride, &level, sizeof level);
+    }
+}
+
 } // namespace
 
 bool SceneRenderer::apply(std::span<const Setting> settings)
@@ -4535,13 +4660,14 @@ std::optional<double> SceneRenderer::nextMove() const
     return next;
 }
 
-std::optional<double> SceneRenderer::orRetry(std::optional<double> next) const
+std::optional<double> SceneRenderer::orSooner(std::optional<double> next) const
 {
     const auto take = [&](double retry) {
         if (!next || retry < *next) next = retry;
     };
     if (m_textShortAt && *m_textShortAt != kTextUntried) take(*m_textShortAt + 1);
     if (m_albumsShort && albumSeen()) take(m_albumsShort->at + 1);
+    if (m_sound.moves() && soundSeen()) take(m_seconds);
     return next;
 }
 
@@ -4569,14 +4695,15 @@ SceneRenderer::Motion SceneRenderer::motion() const
 SceneRenderer::ScriptRevision SceneRenderer::scriptRevision() const
 {
     const MediaState* media = m_showsAlbums ? shownMedia() : nullptr;
-    const ScriptRevision now(allScriptsRevision(), media != nullptr ? media->pictureSerial : 0);
+    const ScriptRevision now{allScriptsRevision(), media != nullptr ? media->pictureSerial : 0, m_soundSerial};
     if (std::exchange(m_shownRevisionAt, now) != now) {
         // Where a change hid or showed something, that change is the latest of all, and is among these.
-        std::uint64_t& moved = m_shownRevision.first;
+        std::uint64_t& moved = m_shownRevision.fields;
         moved = 0;
         eachSource([&](const auto& field) { moved = std::max(moved, field.moved()); },
                    [&](const Draw& draw) { moved = std::max(moved, draw.sheetRun != nullptr ? draw.sheetRun->moved : 0); }, [] {});
-        if (albumSeen()) m_shownRevision.second = now.second;
+        if (albumSeen()) m_shownRevision.album = now.album;
+        if (soundSeen()) m_shownRevision.sound = now.sound;
     }
     return m_shownRevision;
 }
@@ -4770,6 +4897,9 @@ void SceneRenderer::fillUniforms(const Region* region, const OffscreenTarget& ta
             case Role::Time:
                 values = {shaderTime};
                 break;
+            case Role::Sound:
+                writeSound(block, parameter, m_sound);
+                continue;
             case Role::Color4:
                 values = {color[0] * brightness, color[1] * brightness, color[2] * brightness, alpha};
                 overlayEffectColor(draw, i, values);

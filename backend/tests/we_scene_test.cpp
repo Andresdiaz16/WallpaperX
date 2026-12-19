@@ -386,9 +386,8 @@ void textFields()
     check(what == "902 text:object 902: padding is not one or two numbers from 0 up;"
                   "905 animation:text: keyframes cannot give text;"
                   "906 animation:text: keyframes cannot give text;907 animation:alpha: fps is outside 0.001 to 1000;"
-                  "907 sound-reactive:color;"
                   "908 animation:horizontalalign: keyframes cannot give text;"
-                  "911 sound-reactive:AUDIOPROCESSING;912 text:object 912: horizontalalign is not one of left, center or right;",
+                  "912 text:object 912: horizontalalign is not one of left, center or right;",
           ("text not drawn is listed with why: " + what).c_str());
 }
 
@@ -524,7 +523,7 @@ void builtIns()
 
 // GOAL: a value both bound and keyframe-animated is kept as BoundAndAnimated with both parts; a
 //       binding written as another's value keeps the outer one in `source`, the inner one in
-//       within[0] and the innermost value, and what an inner script listens to is listed by notDrawn(); equal frames
+//       within[0] and the innermost value, and a drawn layer's inner sound script is not listed by notDrawn(); equal frames
 //       and frames outside [0, length] are read; an object with no content key is a group when it
 //       carries only members real groups carry (null members not counting), else `unknown`, listed
 //       with that member's name sanitised.
@@ -533,8 +532,8 @@ void builtIns()
 //       so each part is read back.
 // CONTROL: backend/daemon/we_compat/scene.cpp: readLayer's BoundAndAnimated branch disabled
 //       (bound_animated) -> "FAIL: a value bound and animated keeps both"; readField's within.push_back
-//       deleted (nested) -> "FAIL: a nested binding keeps the inner one in within"; anyScript()
-//       not looking in field.within (T40a) -> "FAIL: a script in an inner layer is listed"; frame
+//       deleted (nested) -> "FAIL: a nested binding keeps the inner one in within"; the inner-script checks: see
+//       their own block below; frame
 //       order test `<` made `<=` (equal_frames) -> "FAIL: equal frames and frames outside the length
 //       are read"; the UnknownObject assignment deleted (unknown) -> "FAIL: an object with a member no
 //       group carries is unknown"; the `!value.is_null() &&` test deleted (null_member) -> "FAIL: a null
@@ -549,7 +548,8 @@ void fieldForms()
     layer["brightness"] = fixture(R"({"user": "outer", "value": {"user": {"name": "inner", "condition": "1"},
                                        "script": "inner registerAudioBuffers", "value": 0.25}})");
     scene["objects"].push_back(fixture(R"({"id": 7, "name": "g", "disablepropagation": true, "solid": true,
-                                           "locktransforms": false, "origin": "0 0 0"})"));
+                                           "locktransforms": false, "origin": "0 0 0",
+                                           "scale": {"user": "outer", "value": {"user": "inner", "script": "registerAudioBuffers", "value": "1 1 1"}}})"));
     scene["objects"].push_back(fixture(R"({"id": 8, "widget": {"x": 1}})"));
     scene["objects"].push_back(fixture(R"({"id": 9, "name": "n", "widget": null})"));
     scene["objects"].push_back(fixture(R"({"id": 10, "odd\u0001name": 1})"));
@@ -588,8 +588,17 @@ void fieldForms()
               frames->channels[1][0].frame == -5 && frames->channels[1][1].frame == 100,
           "equal frames and frames outside the length are read");
 
+    // GOAL (P4.484): a sound script inside a binding is found: on a group with nothing drawn below it, whose sound nothing
+    //       shows, it is listed as sound-reactive; on a drawn layer, which hears it, it is not.
+    // WHY-THIS-SHAPE: the drawn layer's line alone cannot fail through the inner script (a drawn field is never listed), so
+    //       the group's line is what proves the inner script is read at all; the two together pin the drawn/undrawn rule.
+    // CONTROL (control_batch.sh, we_scene --phase fieldForms, backend/daemon/we_compat/scene.cpp, T62a, each held):
+    //       anyScript() not looking in field.within, and notDrawn()'s `unseen` made false -> "FAIL: a group's sound script
+    //       in an inner layer, with nothing drawn below, is listed"; scripted() listening whatever `unseen` -> "FAIL: a drawn
+    //       layer's sound script in an inner layer is heard, not listed".
     const std::string what = listed(*read);
-    check(contains(what, "sound-reactive:brightness;"), ("what a script in an inner layer listens to is listed: " + what).c_str());
+    check(contains(what, "sound-reactive:scale;"), ("a group's sound script in an inner layer, with nothing drawn below, is listed: " + what).c_str());
+    check(!contains(what, "sound-reactive:brightness;"), ("a drawn layer's sound script in an inner layer is heard, not listed: " + what).c_str());
     std::string kinds;
     for (const SceneObject& object : read->objects) kinds += std::string(kindName(object)) + ",";
     check(kindName(read->objects[1]) == "group", "an object carrying only real group members is a group");

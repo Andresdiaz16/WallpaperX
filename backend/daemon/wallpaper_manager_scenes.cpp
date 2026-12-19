@@ -41,7 +41,7 @@ static_assert(WallpaperManager::kMaxMonitors <= static_cast<int>(we::SceneRender
 
 SceneStatus statusOf(const we::SceneRenderer& renderer) {
     return SceneStatus{we::partlySupported(renderer.notDrawn()), !renderer.motion().still(),
-                       renderer.scripts() != nullptr && renderer.scripts()->goesOn(), renderer.followsMedia(), {}, {}};
+                       renderer.scripts() != nullptr && renderer.scripts()->goesOn(), renderer.followsMedia(), renderer.takesSound(), {}, {}};
 }
 
 std::chrono::nanoseconds seconds(double span) {
@@ -66,7 +66,8 @@ nlohmann::json toJson(const SceneStatus& scene) {
     nlohmann::json out = {{"partly_supported", scene.partlySupported},
                           {"moving", scene.moving()},
                           {"scripted", scene.scripted},
-                          {"follows_media", scene.followsMedia}};
+                          {"follows_media", scene.followsMedia},
+                          {"follows_sound", scene.followsSound}};
     // Absent, not empty, when the screen is drawn as its own: a note, not a state.
     if (!scene.settingsNotApplied.empty()) out["settings_not_applied"] = scene.settingsNotApplied;
     if (!scene.picturesNotCompressed.empty()) out["pictures_not_compressed"] = scene.picturesNotCompressed;
@@ -1141,7 +1142,7 @@ void WallpaperManager::drawSceneLocked(SceneSession& session, int monitorId, con
     const std::optional<double> move = renderer.nextMove();
     // Scripts start and stop what moves, and what plays once ends by itself.
     if ((move || session.status.scripted) != session.status.moving()) session.statusOwed = true;
-    member.drawn = SceneSession::Member::Drawn{drawnWith, at, renderer.orRetry(move), renderer.scriptRevision(), awaits, slot};
+    member.drawn = SceneSession::Member::Drawn{drawnWith, at, renderer.orSooner(move), renderer.scriptRevision(), awaits, slot};
 }
 
 void WallpaperManager::advanceScenesLocked(ClockRound& round) {
@@ -1163,6 +1164,14 @@ void WallpaperManager::advanceScenesLocked(ClockRound& round) {
 
     const std::shared_ptr<const we::MediaState> media = mediaToTellLocked();
     const bool music = media == nullptr || media->enabled;
+    // Worked out once a round, and only in one where a scene playing can take notice of it.
+    std::optional<we::SoundLevels> heard;
+    const auto sound = [&]() -> const we::SoundLevels& {
+        if (!heard) heard = soundToTellLocked(std::chrono::steady_clock::now());
+        return *heard;
+    };
+    // Some scene seen and playing takes notice of the sound.
+    bool hears = false;
 
     for (auto next = scenes.sessions.begin(); next != scenes.sessions.end();) {
         const uint64_t sessionId = next->first;
@@ -1272,6 +1281,7 @@ void WallpaperManager::advanceScenesLocked(ClockRound& round) {
             // Before they are asked what is due. One standing still is told when it goes on, or by a pass.
             if (playing > 0) {
                 session.renderer->setMedia(media);
+                if (session.renderer->takesSound()) session.renderer->setSound(sound());
             } else if ((paused || pausedInView) && !owed && media != nullptr && session.renderer->media() == nullptr && session.renderer->followsMedia()) {
                 // The last pass had nothing to tell it yet, as when the setting was just switched on.
                 std::lock_guard<std::mutex> stateLock(m_stateMutex);
@@ -1381,6 +1391,7 @@ void WallpaperManager::advanceScenesLocked(ClockRound& round) {
             std::erase_if(round.shown, [&](const ClockRound::Shown& s) { return failed.test(static_cast<size_t>(s.monitorId)); });
             continue;
         }
+        hears = hears || (playing > 0 && session.renderer->followsSound());
         // What this turn's frames replaced -- canvases, text pictures -- is held until they are done. The
         // next frame's prepare frees it without a wait; with none coming soon, this does, waiting for them. What
         // scripts will change is not known, so where they run a frame is taken for coming until none has for a while.
@@ -1405,8 +1416,10 @@ void WallpaperManager::advanceScenesLocked(ClockRound& round) {
             }
         }
 
-        // One that follows the music may change with the next song, though nothing says when, as long as it is told of any.
-        if (changes || owed || (playing > 0 && music && session.renderer->followsMedia())) {
+        // One that follows the music may change with the next song, though nothing says when, as long as it is told of any; and
+        // one showing a draw that reads the sound with the next sound, which a scene kept through the silence draws with no build
+        // first. Scripts that hear keep it by asking to run, so whether what they change is seen decides nothing here.
+        if (changes || owed || (playing > 0 && ((music && session.renderer->followsMedia()) || session.renderer->soundSeen()))) {
             session.idleSince.reset();
             continue;
         }
@@ -1425,6 +1438,9 @@ void WallpaperManager::advanceScenesLocked(ClockRound& round) {
         }
     }
 
+    // After the frames, which may have shown or hidden what reads it.
+    settleSoundLocked(round, hears);
+
     // A scene that would be moving and has no session: freed while it stood still, or closed by
     // another screen's failure, and only a pass builds it again. The pass either builds one or
     // records a failure, which takes the frame, and both end this.
@@ -1438,19 +1454,18 @@ void WallpaperManager::advanceScenesLocked(ClockRound& round) {
         if (drawableType(state.type) != Drawable::Scene) continue;
         bool owed = false;
         if (SceneSession* session = sceneSessionOfLocked(monitorId).session; session == nullptr) {
-            // One that follows the music may have missed a song.
-            owed = state.sceneLeftAt && state.sceneLeftAt->forSeq == state.wallpaperSeq &&
-                   (state.sceneLeftAt->moves || (music && state.sceneBuilt.status.followsMedia)) &&
-                   playingSeqLocked(monitorId, state.wallpaperSeq);
+            // One that follows the music may have missed a song. Only these have a picture of their own to come, so none
+            // other is built again to spend a resume credit, only to stand still.
+            owed = freedSceneMovesLocked(state).value_or(false) && playingSeqLocked(monitorId, state.wallpaperSeq);
         } else {
             const SceneSession::Member& member = *session->member(monitorId);
             owed = member.kept && (member.kept->givenBack != m_givenBack || session->members.size() == 1) &&
                    member.wallpaperSeq == state.wallpaperSeq && state.requestSeq == state.servicedSeq;
+            // Or shown again with a picture nobody took: another, which spends the credit. Whether that one is taken says
+            // whether anybody looks, and the scene may have none of its own to come.
+            owed = owed || (state.uncollectedSince && resumeCreditStands(state) &&
+                            std::chrono::steady_clock::now() >= *state.resumeCredit.at && playingSeqLocked(monitorId, state.wallpaperSeq));
         }
-        // Or shown again with a picture nobody took: another, which spends the credit. Whether that one is taken says
-        // whether anybody looks, and the scene may have none of its own to come.
-        owed = owed || (state.uncollectedSince && resumeCreditStands(state) &&
-                        std::chrono::steady_clock::now() >= *state.resumeCredit.at && playingSeqLocked(monitorId, state.wallpaperSeq));
         if (!owed) continue;
         round.retry.push_back(monitorId);
         ++state.requestSeq;

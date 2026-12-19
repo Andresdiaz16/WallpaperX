@@ -314,10 +314,10 @@ private:
     }
 
     // st_ref_pic_set(index), the SPS's own sets being `sets`; a slice's own set has index sets.size().
-    static std::optional<ShortTerm> readShortTerm(NalBits& bits, size_t index, const std::vector<ShortTerm>& sets) {
+    static std::optional<ShortTerm> readShortTerm(NalBits& bits, size_t index, size_t declared, const std::vector<ShortTerm>& sets) {
         ShortTerm set;
         if (index != 0 && bits.flag()) {
-            const size_t deltaIndex = index == sets.size() ? bits.ue() + size_t{1} : 1;
+            const size_t deltaIndex = index == declared ? bits.ue() + size_t{1} : 1;
             if (deltaIndex > index) return std::nullopt;
             const ShortTerm& ref = sets[index - deltaIndex];
             const bool negative = bits.flag();
@@ -411,7 +411,7 @@ private:
         const uint32_t sets = bits.ue();
         if (!bits.ok() || id > 15 || log2MaxPocLsb > 16 || sets > 64) return;
         for (uint32_t i = 0; i < sets; ++i) {
-            std::optional<ShortTerm> set = readShortTerm(bits, i, sps.sets);
+            std::optional<ShortTerm> set = readShortTerm(bits, i, sets, sps.sets);
             if (!set) return;
             sps.sets.push_back(std::move(*set));
         }
@@ -469,7 +469,7 @@ private:
             const auto lsb = static_cast<int64_t>(bits.u(sps.log2MaxPocLsb));
             poc = pocOf(lsb, maxLsb, type);
             if (!bits.flag()) {
-                std::optional<ShortTerm> own = readShortTerm(bits, sps.sets.size(), sps.sets);
+                std::optional<ShortTerm> own = readShortTerm(bits, sps.sets.size(), sps.sets.size(), sps.sets);
                 if (!own) return false;
                 shortTerm = std::move(*own);
             } else if (!sps.sets.empty()) {

@@ -406,6 +406,7 @@ void SceneScripts::findListeners()
     const auto some = [this](const auto& wants) { return !m_ended && std::ranges::any_of(m_fields, wants, &Field::script); };
     m_listens = some(callsMedia);
     m_listensToTime = some([](const std::string& script) { return script.contains("mediaTimelineChanged"); });
+    m_hears = some(callsSound);
     if (!m_listensToTime) m_nextSecond.reset();
 }
 
@@ -729,9 +730,15 @@ void SceneScripts::ask(double seconds)
         for (Field& field : m_fields) follow(field, seconds);
     }
     const std::string message = m_started ? changeMessage(seconds) : startMessage(seconds);
-    const auto size = std::uint32_t(sizeof seconds + message.size());
+    const std::uint32_t levels = m_hears && !m_sound.silent() ? kScriptSoundLevels : 0;
+    const auto size = std::uint32_t(sizeof seconds + sizeof levels + levels * sizeof(float) + message.size());
     m_out.assign(reinterpret_cast<const char*>(&size), sizeof size);
     m_out.append(reinterpret_cast<const char*>(&seconds), sizeof seconds);
+    m_out.append(reinterpret_cast<const char*>(&levels), sizeof levels);
+    if (levels != 0) {
+        m_out.append(reinterpret_cast<const char*>(m_sound.left.data()), sizeof m_sound.left);
+        m_out.append(reinterpret_cast<const char*>(m_sound.right.data()), sizeof m_sound.right);
+    }
     m_out += message;
     m_sent = 0;
     m_in.clear();

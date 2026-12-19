@@ -17,6 +17,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <format>
+#include <map>
+#include <mutex>
 #include <vector>
 
 namespace wallpaperx::we {
@@ -30,6 +32,20 @@ constexpr std::string_view kTemporaryPrefix = ".tmp.";
 constexpr std::size_t kHeaderBytes = kMagic.size() + 2 * sizeof(Sha256Digest) + 8;
 // A writer that died mid-entry leaves its temporary file; one this old is no longer being written.
 constexpr auto kStaleTemporary = std::chrono::hours(1);
+
+// Whether a store of `bytes` into `folder` should list the folder: the first store this process makes
+// there, then once a sixteenth of the cap has been stored since the last listing.
+bool listingDue(const std::filesystem::path& folder, std::uint64_t bytes, std::uint64_t capBytes)
+{
+    static std::mutex mutex;
+    static std::map<std::filesystem::path, std::uint64_t> storedSince;
+    const std::lock_guard<std::mutex> lock(mutex);
+    const auto [held, first] = storedSince.try_emplace(folder, 0);
+    held->second += bytes;
+    if (!first && held->second < capBytes / 16) return false;
+    held->second = 0;
+    return true;
+}
 
 std::string entryName(const Sha256Digest& key) { return hex(key) + std::string(kSuffix); }
 
@@ -105,7 +121,7 @@ bool ShaderCache::store(const Sha256Digest& key, std::string_view payload) const
         ::unlink(temporary.c_str());
         return false;
     }
-    evict();
+    if (listingDue(m_folder, entry.size(), m_capBytes)) evict();
     return true;
 }
 

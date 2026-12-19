@@ -6,10 +6,12 @@
 
 #include <chrono>
 #include <string>
+#include <string_view>
 
 struct pw_context;
 struct pw_loop;
 struct pw_properties;
+struct spa_dict;
 
 namespace wallpaperx {
 
@@ -20,6 +22,9 @@ inline constexpr const char* kSoundNodeName = "wallpaperx";
 // How soon a server that refused, or went away with its socket left behind, is asked again, and a stream that
 // failed is tried again.
 inline constexpr std::chrono::seconds kSoundRetryAfter{5};
+
+// The property's value; empty where there is none, or no properties.
+std::string_view soundProperty(const spa_dict* props, const char* key);
 
 // Any thread. Before anything else of libpipewire.
 void initPipeWire();

@@ -1229,6 +1229,8 @@ std::optional<std::size_t> albumPictureOf(const UserTexture& texture)
     return found == std::end(kAlbumPictures) ? std::nullopt : std::optional(std::size_t(found - std::begin(kAlbumPictures)));
 }
 
+bool callsSound(std::string_view script) { return script.contains(kAudioHook); }
+
 bool TextObject::writtenFromMedia() const { return anyScript(words, callsMedia); }
 
 namespace {
@@ -1354,9 +1356,9 @@ std::string partlySupported(const std::vector<NotDrawn>& items)
 std::vector<NotDrawn> notDrawn(const Scene& scene)
 {
     std::vector<NotDrawn> out;
-    // What a field's script shows of the sound.
+    // What a field's script shows of the sound, where that is not drawn.
     const auto listens = [&out](const auto& field, std::optional<std::int64_t> object, const std::string& what) {
-        if (anyScript(field, [](std::string_view script) { return script.contains(kAudioHook); })) {
+        if (anyScript(field, callsSound)) {
             out.push_back({NotDrawn::Kind::SoundReactive, object, what});
         }
     };
@@ -1368,9 +1370,9 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
         }
         if (!why->empty()) out.push_back({NotDrawn::Kind::Animation, object, std::move(what) + ": " + *why});
     };
-    // What a field's script listens to, then its ignored animation.
-    const auto scripted = [&](const auto& field, std::optional<std::int64_t> object, std::string what) {
-        listens(field, object, what);
+    // A field whose script is run: its ignored animation, and on what is not drawn what it shows of the sound.
+    const auto scripted = [&](const auto& field, std::optional<std::int64_t> object, std::string what, bool unseen = false) {
+        if (unseen) listens(field, object, what);
         leftOut(field, object, std::move(what));
     };
     // The same of a field SceneScripts does not know, so whose script is not run; `listed`: its animation is already.
@@ -1388,15 +1390,28 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
     if (!plainlyOff(scene.bloom)) out.push_back({NotDrawn::Kind::Bloom, std::nullopt, "bloom"});
     unrun(scene.hdr, std::nullopt, "hdr");
     if (!plainlyOff(scene.hdr)) out.push_back({NotDrawn::Kind::Hdr, std::nullopt, "hdr"});
-    if (scene.reactsToSound) out.push_back({NotDrawn::Kind::SoundReactive, std::nullopt, "supportsaudioprocessing"});
+    // What a drawn layer hangs from, whose transform and visibility it is drawn with.
+    std::set<std::int64_t> carried;
+    {
+        std::map<std::int64_t, const SceneObject*> byId;
+        for (const SceneObject& object : scene.objects) byId.emplace(object.id, &object);
+        for (const SceneObject& object : scene.objects) {
+            if (lookOf(object) == nullptr) continue;
+            for (std::optional<std::int64_t> parent = object.parent; parent && carried.insert(*parent).second;) {
+                const auto found = byId.find(*parent);
+                parent = found != byId.end() ? found->second->parent : std::nullopt;
+            }
+        }
+    }
     for (const SceneObject& object : scene.objects) {
         const std::int64_t id = object.id;
-        scripted(object.origin, id, "origin");
-        scripted(object.scale, id, "scale");
-        scripted(object.angles, id, "angles");
-        scripted(object.visible, id, "visible");
         const auto* text = std::get_if<TextObject>(&object.content);
         const ImageObject* look = lookOf(object);
+        const bool unseen = look == nullptr && !carried.contains(id);
+        scripted(object.origin, id, "origin", unseen);
+        scripted(object.scale, id, "scale", unseen);
+        scripted(object.angles, id, "angles", unseen);
+        scripted(object.visible, id, "visible", unseen);
         if (look != nullptr) {
             if (look->size) unrun(*look->size, id, "size");
             scripted(look->alpha, id, "alpha");
@@ -1426,12 +1441,10 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
                     if (!media && system && system->name.starts_with(kMediaTexturePrefix) && !albumPictureOf(texture)) media = &system->name;
                 }
             };
-            // The switches as the renderer asks the shader for them: `own` over `written`.
-            using Combos = std::map<std::string, std::int64_t>;
-            const auto audioOf = [&audio](const Combos& written, const Combos* own) {
-                Combos combos;
+            // The switches of an effect not read, which is not drawn, as the renderer would ask the shader for them.
+            const auto audioOf = [&audio](const std::map<std::string, std::int64_t>& written) {
+                std::map<std::string, std::int64_t> combos;
                 addCombos(combos, written);
-                if (own) addCombos(combos, *own);
                 const auto on = combos.find(std::string(kAudioCombo));
                 audio = audio || (on != combos.end() && on->second > 0);
             };
@@ -1445,27 +1458,23 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
                 for (const MaterialPass& pass : material.passes) {
                     for (const auto& [name, constant] : pass.constants) unrun(constant, id, "constant " + name, listed);
                     mediaOf(pass.userTextures);
-                    audioOf(pass.combos, look->instance ? &look->instance->combos : nullptr);
                 }
             }
             for (const EffectInstance& effect : look->effects) {
-                scripted(effect.visible, id, "effect visible");
+                const auto read = scene.effects.find(effect.file);
+                const bool unread = read == scene.effects.end() || !read->second;
+                scripted(effect.visible, id, "effect visible", unread);
                 for (const EffectPassValues& pass : effect.passes) {
-                    for (const auto& [name, constant] : pass.constants) scripted(constant, id, "effect constant " + name);
+                    for (const auto& [name, constant] : pass.constants) scripted(constant, id, "effect constant " + name, unread);
                     mediaOf(pass.userTextures);
                 }
-                const auto read = scene.effects.find(effect.file);
-                if (read == scene.effects.end() || !read->second) {
-                    for (const EffectPassValues& pass : effect.passes) audioOf(pass.combos, nullptr);
+                if (unread) {
+                    for (const EffectPassValues& pass : effect.passes) audioOf(pass.combos);
                     continue;
                 }
-                // Each draw pass's material, under the entry's values for it: the n-th draw pass takes
-                // the n-th entry, as the renderer pairs them.
-                std::size_t position = 0;
+                // Each draw pass's material.
                 for (const EffectPass& pass : read->second->passes) {
                     if (pass.kind != EffectPass::Kind::Draw) continue;
-                    const EffectPassValues* values = position < effect.passes.size() ? &effect.passes[position] : nullptr;
-                    ++position;
                     const Material& drawn = scene.materials.at(pass.material);
                     const bool listedDrawn = !seen.insert(&drawn).second;
                     for (const MaterialPass& materialPass : drawn.passes) {
@@ -1473,7 +1482,6 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
                             unrun(constant, id, "effect constant " + name, listedDrawn);
                         }
                         mediaOf(materialPass.userTextures);
-                        audioOf(materialPass.combos, values ? &values->combos : nullptr);
                     }
                 }
             }
@@ -1481,6 +1489,7 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
             if (audio) out.push_back({NotDrawn::Kind::SoundReactive, id, std::string(kAudioCombo)});
         } else if (const auto* particles = std::get_if<ParticleObject>(&object.content)) {
             out.push_back({NotDrawn::Kind::Particles, id, particles->file});
+            for (const auto& [name, field] : particles->overrides) listens(field, id, "particles' " + name);
         } else if (text != nullptr) {
             out.push_back({NotDrawn::Kind::Text, id, text->error});
         } else if (const auto* sound = std::get_if<SoundObject>(&object.content)) {

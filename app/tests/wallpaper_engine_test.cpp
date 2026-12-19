@@ -17,6 +17,7 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QDirIterator>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QTemporaryDir>
@@ -2137,6 +2138,29 @@ void labelHtml() {
            QStringLiteral("P4.257: a control label flattens to [%1]").arg(QString::fromStdString(we::plainLabel("Colo<b>r</b>s<br>two"))));
 }
 
+// GOAL: P4.489 -- a setting label far longer than any real one (here 256 KiB of unclosed tags) is read only
+//       up to its first 16 KiB, so its reading stays quick, and still shows its own first words.
+// WHY-THIS-SHAPE: what keeps the reading quick is the cut, so the cut is what is asserted: a marker past
+//       16 KiB must not come through, and the first words must. A bound on the time would be an assertion
+//       on the scheduler; the time is printed only. The label is 256 KiB, not 1 MiB, so an uncut reader
+//       (its cost grows with the square of the length) takes seconds, not a minute, under the control.
+// CONTROL: shared/we_project.cpp labelLines()'s utf8::cut() line removed (T62b, control_batch app/build
+//       --phase '^longLabel$', restored green) -> "FAIL: P4.489: a 256 KiB label is read to 16 KiB, ...".
+void longLabel() {
+    std::string html = "Speed <b>level</b><br>";
+    while (html.size() < 256 * 1024) html += "<a";
+    html += "TAILMARK";
+    QElapsedTimer timer;
+    timer.start();
+    const std::string plain = we::plainLabel(html);
+    const qint64 took = timer.elapsed();
+    std::printf("  a 256 KiB label read in %lld ms, to %zu bytes\n", static_cast<long long>(took), plain.size());
+    expect(plain.starts_with("Speed level <a<a"),
+           QStringLiteral("P4.489: a very long label still shows its first words [%1]").arg(QString::fromStdString(plain.substr(0, 40))));
+    expect(plain.find("TAILMARK") == std::string::npos && plain.size() <= 16 * 1024,
+           QStringLiteral("P4.489: a 256 KiB label is read to 16 KiB, not to its end (%1 bytes shown)").arg(plain.size()));
+}
+
 // GOAL: P4.258 -- every non-blank `condition` in the user's own Wallpaper Engine items (read, never
 //       written) is inside the grammar Condition::parse() reads, so none is shown on a refusal.
 // WHY-THIS-SHAPE: the real parser over the real strings; a survey of their forms only shows the forms are
@@ -2211,6 +2235,7 @@ int main(int argc, char* argv[]) {
     runPhase("settingsPageLayout", [&] { settingsPageLayout(root); });
     runPhase("settingOrder", settingOrder);
     runPhase("labelHtml", labelHtml);
+    runPhase("longLabel", longLabel);
     runPhase("steamRoots", [&] { steamRoots(root); });
     runPhase("listing", [&] { listing(root); });
     runPhase("readOnly", [&] { readOnly(root); });

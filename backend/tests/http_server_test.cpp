@@ -5883,6 +5883,74 @@ void runSilentClientShutdownChecks(WallpaperManager& manager, const Check& check
     std::fflush(stdout);
 }
 
+// ---------------------------------------------------------------------------- //
+// Phase 11 -- only requests addressed to this computer are answered.
+// ---------------------------------------------------------------------------- //
+
+// The status of one GET /config sent with `hostLine` as written (empty: no Host line), and its body; status 0 when
+// no whole response came.
+std::pair<int, std::string> configWithHost(int port, const std::string& hostLine) {
+    const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return {0, "no socket"};
+    struct FdGuard {
+        int fd;
+        ~FdGuard() { ::close(fd); }
+    } guard{fd};
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) return {0, "no connection"};
+    const std::string request = "GET /config HTTP/1.1\r\n" + hostLine + "Connection: close\r\n\r\n";
+    std::string response;
+    if (::send(fd, request.data(), request.size(), MSG_NOSIGNAL) != static_cast<ssize_t>(request.size()) ||
+        !readOneResponse(fd, 5000, response) || response.size() < 12 || !response.starts_with("HTTP/1.1 ")) {
+        return {0, response};
+    }
+    const std::size_t body = response.find("\r\n\r\n");
+    return {std::atoi(response.c_str() + 9), body == std::string::npos ? std::string() : response.substr(body + 4)};
+}
+
+// GOAL: P4.487 -- a request whose Host line names another site (how a web page reaches this port by DNS rebinding) is
+//       refused with 403 and no wallpaper in it, while 127.0.0.1 and localhost, with or without a port and in any letter
+//       case, and a request with no Host line at all, are answered as before.
+// WHY-THIS-SHAPE: a raw socket, because httplib::Client writes its own Host line and could not send another name or
+//       none. Both halves in one table: a server that refused everything, or answered everything, is red here.
+//       "127.0.0.1.evil.example" and "localhost.evil.example:port" are names that begin with an allowed one.
+// CONTROL: control_batch.sh, http_config --phase '^hostHeader$', backend/daemon/http_server.cpp, T62b, each restored
+//       green: the pre-routing handler always Unhandled (h_none) -> "FAIL: a request addressed to another site is
+//       refused"; namesThisComputer() not cutting the port (h_port) -> "FAIL: a request addressed to this computer is
+//       answered"; "localhost" compared case-exactly (h_case) -> the same line, for LocalHost; a missing Host line
+//       refused (h_nohost) -> the same line, for "(no Host line)".
+// COVERAGE-ASSERT: the number of requests graded is asserted.
+void runHostHeaderChecks(int port, const Check& check) {
+    const std::string p = std::to_string(port);
+    const struct {
+        std::string host;  // empty: no Host line
+        bool answered;
+    } cases[] = {{"127.0.0.1:" + p, true},         {"127.0.0.1", true},           {"localhost", true},
+                 {"LocalHost:" + p, true},         {"", true},                    {"evil.example:" + p, false},
+                 {"127.0.0.1.evil.example", false}, {"localhost.evil.example:" + p, false}};
+    int graded = 0;
+    for (const auto& c : cases) {
+        const auto [status, body] = configWithHost(port, c.host.empty() ? std::string() : "Host: " + c.host + "\r\n");
+        const std::string shown = c.host.empty() ? "(no Host line)" : c.host;
+        if (status == 0) {
+            notVerified("P4.487 (only requests addressed to this computer are answered)",
+                        "no whole response came back for Host " + shown + ": " + body.substr(0, 80));
+            continue;
+        }
+        ++graded;
+        if (c.answered) {
+            check(status == 200 && body.find("\"monitor_id\"") != std::string::npos, "a request addressed to this computer is answered");
+        } else {
+            check(status == 403 && body.find("\"path\"") == std::string::npos, "a request addressed to another site is refused");
+        }
+        if ((status == 200) != c.answered) std::fprintf(stderr, "  Host %s answered %d: %s\n", shown.c_str(), status, body.substr(0, 120).c_str());
+    }
+    check(graded == int(std::size(cases)), "every Host line was tried");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -6019,6 +6087,7 @@ int main(int argc, char** argv) {
             }
 
             if (phaseSelected("tornRead")) runTornReadChecks(manager, cli, bluePath, shaderPath, check);
+            if (phaseSelected("hostHeader")) runHostHeaderChecks(server->port(), check);
 
             // First render of the run. Everything after it needs a Device to exist.
             const bool afterRender = phaseSelected("afterRender");

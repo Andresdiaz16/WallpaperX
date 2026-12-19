@@ -173,17 +173,13 @@ std::expected<Setting, std::string> parseSetting(const std::string& name, const 
     return setting;
 }
 
-// general.properties into `project`, each malformed setting left out with its sentence, and its
-// supportsaudioprocessing.
+// general.properties into `project`, each malformed setting left out with its sentence.
 void readSettings(const Json& doc, Project& project) {
     const auto general = doc.find("general");
     if (general == doc.end() || general->is_null()) return;
     if (!general->is_object()) {
         project.settingProblems.push_back("project.json has a \"general\" that is not an object.");
         return;
-    }
-    if (const auto audio = general->find("supportsaudioprocessing"); audio != general->end()) {
-        project.reactsToSound = audio->is_boolean() && audio->get<bool>();
     }
     const auto properties = general->find("properties");
     if (properties == general->end() || properties->is_null()) return;
@@ -202,6 +198,7 @@ void readSettings(const Json& doc, Project& project) {
 }
 
 constexpr std::string_view kSceneFileSuffix = ".json";
+constexpr std::size_t kMaxLabelBytes = 16 * 1024;
 
 bool isAsciiLetter(char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
@@ -436,6 +433,7 @@ bool holdsValue(Setting::Type type) {
 }
 
 std::vector<LabelLine> labelLines(std::string_view html) {
+    html = utf8::cut(html, kMaxLabelBytes);
     static constexpr std::string_view kBreaks[] = {"p",  "div", "center", "h1",    "h2",         "h3",  "h4", "h5", "h6", "li",
                                                    "ul", "ol",  "tr",     "table", "blockquote", "pre", "dt", "dd", "caption"};
     // Each starts a new piece of the same line.

@@ -421,9 +421,6 @@ struct Scene {
     // itself could not be, a sentence. Empty when bloom is written plainly off, which no setting can
     // turn on.
     std::expected<std::vector<MaterialPass>, std::string> glowPasses;
-    // Not in scene.json: project.json's general.supportsaudioprocessing, which readScene() leaves false
-    // for its caller to fill in.
-    bool reactsToSound = false;
     // Back to front.
     std::vector<SceneObject> objects;
     // By file name: every model an image layer names, and every material a model or a read effect names.
@@ -457,7 +454,8 @@ struct NotDrawn {
     // Script: a script that is not run, on a field scripts have no name for, or what one asked for that is not there
     // yet. ScriptsStopped: what was stopped, past a limit or with its process, or all of them (an empty
     // `what`); one its own errors end is not listed. Only a renderer lists either of the last two.
-    // Media, SoundReactive: what shows the music playing on the computer, and what moves with its sound.
+    // Media, SoundReactive: what shows the music playing on the computer, and what moves with its sound, where either is not
+    // drawn: in a script that is not run, of an object not drawn, or in an effect that is not read.
     // Text: a text layer that cannot be read, or that a renderer has no font for. Font: text drawn, but
     // in another font than its own; only a renderer lists it.
     enum class Kind {
@@ -472,13 +470,15 @@ struct NotDrawn {
     // for bloom and HDR, either kind, the member of general; for an animation
     // the field and the outermost ignoredAnimation, "alpha: fps is outside 0.001 to 1000". For media, the
     // field of a script that is not run, or a system texture that is no album picture. For sound-reactive content, a
-    // script's field, "AUDIOPROCESSING" for a layer's shader switch, or "supportsaudioprocessing" for project.json's flag. For text not drawn
+    // script's field, or "AUDIOPROCESSING" for the shader switch of an effect not read. For text not drawn
     // its font, or the reason; for a font "Cambria in Caladea", printable and short.
     std::string what;
 };
 std::vector<NotDrawn> notDrawn(const Scene& scene);
 // Whether a script has one of the functions that are told of the music playing.
 bool callsMedia(std::string_view script);
+// Whether a script asks for the sound's levels.
+bool callsSound(std::string_view script);
 // Which of the two album pictures a system texture is: 0 the song's that plays, 1 the one before it; nothing for any other.
 std::optional<std::size_t> albumPictureOf(const UserTexture& texture);
 std::string_view kindName(NotDrawn::Kind kind);

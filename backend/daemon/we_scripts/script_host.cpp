@@ -35,6 +35,7 @@
 #include <map>
 #include <new>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -184,6 +185,7 @@ public:
         addFunction("note", note, 3);
         addFunction("zoneOffset", zoneOffset, 2);
         addFunction("numberOf", numberOf, 1);
+        addFunction("levels", levels, 4);
         set("failed", JS_NULL);
         set("ranAway", JS_FALSE);
         set("locale", localeObject(dates));
@@ -198,8 +200,11 @@ public:
     // Nothing is given back: the process's end does that.
 
     // One request's answer, its length before it, valid until the next. `message` ends in a NUL past its end, which the engine's JSON reader needs.
-    std::string_view turn(double seconds, const std::string& message)
+    // `sound`: kScriptSoundLevels levels, or none for silence.
+    std::string_view turn(double seconds, std::span<const float> sound, const std::string& message)
     {
+        m_sound.fill(0);
+        std::ranges::copy(sound.first(std::min(sound.size(), m_sound.size())), m_sound.begin());
         m_changes.clear();
         m_runs.clear();
         m_notes.clear();
@@ -513,6 +518,35 @@ private:
         return out;
     }
 
+    // levels(count, left, right, average): the sound's levels in `count` bands into the three Float32Arrays, as many as each holds.
+    static JSValue levels(JSContext* context, JSValueConst, int, JSValueConst* arguments)
+    {
+        const Engine& self = of(context);
+        std::int32_t count = 0;
+        if (JS_ToInt32(context, &count, arguments[0]) != 0) return JS_EXCEPTION;
+        if (!SoundLevels::bands(std::size_t(std::max(count, 0)))) return JS_UNDEFINED;
+        const auto band = [&](std::size_t side, std::size_t index) {
+            const std::span<const float, SoundLevels::kBands> of(self.m_sound.data() + side * SoundLevels::kBands, SoundLevels::kBands);
+            return SoundLevels::band(of, std::size_t(count), index);
+        };
+        for (std::size_t which = 0; which < 3; ++which) {
+            if (JS_GetTypedArrayType(arguments[1 + which]) != JS_TYPED_ARRAY_FLOAT32) continue;
+            std::size_t offset = 0, length = 0, element = 0;
+            const JSValue buffer = JS_GetTypedArrayBuffer(context, arguments[1 + which], &offset, &length, &element);
+            if (JS_IsException(buffer)) return JS_EXCEPTION;
+            std::size_t size = 0;
+            std::uint8_t* bytes = JS_GetArrayBuffer(context, &size, buffer);
+            JS_FreeValue(context, buffer);
+            // Detached, or made smaller since.
+            if (bytes == nullptr || offset > size || length > size - offset) continue;
+            for (std::size_t i = 0; i < std::min(length / sizeof(float), std::size_t(count)); ++i) {
+                const float level = which == 2 ? (band(0, i) + band(1, i)) / 2 : band(which, i);
+                std::memcpy(bytes + offset + i * sizeof(float), &level, sizeof level);
+            }
+        }
+        return JS_UNDEFINED;
+    }
+
     static JSValue numberOf(JSContext* context, JSValueConst, int, JSValueConst* arguments)
     {
         std::size_t length = 0;
@@ -600,6 +634,8 @@ private:
     std::uint32_t m_changeCount = 0;
     std::uint32_t m_runCount = 0;
     std::uint32_t m_noteCount = 0;
+    // This request's: SoundLevels' left, then its right.
+    std::array<float, kScriptSoundLevels> m_sound{};
 };
 
 // ---- the process -----------------------------------------------------------------------------------
@@ -659,15 +695,21 @@ int serve()
 
     Engine engine(dates, zones);
     std::string message;
+    std::array<float, kScriptSoundLevels> sound{};
     for (bool first = true;; first = false) {
         std::uint32_t size = 0;
         double seconds = 0;
         if (!receiveAll(&size, sizeof size)) return int(ScriptExit::Done);
         if (size < sizeof seconds || size > kMaxScriptRequestBytes) return int(ScriptExit::SocketFailed);
-        message.resize(size - sizeof seconds);
-        if (!receiveAll(&seconds, sizeof seconds) || !receiveAll(message.data(), message.size())) return int(ScriptExit::Done);
+        std::uint32_t count = 0;
+        if (size < sizeof seconds + sizeof count) return int(ScriptExit::SocketFailed);
+        if (!receiveAll(&seconds, sizeof seconds) || !receiveAll(&count, sizeof count)) return int(ScriptExit::Done);
+        if ((count != 0 && count != sound.size()) || size < sizeof seconds + sizeof count + count * sizeof(float)) return int(ScriptExit::SocketFailed);
+        if (!receiveAll(sound.data(), count * sizeof(float))) return int(ScriptExit::Done);
+        message.resize(size - sizeof seconds - sizeof count - count * sizeof(float));
+        if (!receiveAll(message.data(), message.size())) return int(ScriptExit::Done);
         allowTime(first ? kScriptFirstTurnLimit : kScriptTurnLimit);
-        const std::string_view answer = engine.turn(seconds, message);
+        const std::string_view answer = engine.turn(seconds, std::span(sound.data(), count), message);
         allowTime(std::chrono::seconds(0));
         if (!sendAll(answer)) return int(ScriptExit::SocketFailed);
         if (message.capacity() > (1u << 16)) message = {};

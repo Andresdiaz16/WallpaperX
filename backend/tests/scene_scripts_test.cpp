@@ -1158,10 +1158,12 @@ void musicOff(const Scenes& w, const fs::path& dir) {
 // WHY-THIS-SHAPE: the song has a length and plays, so it has a time that moves on, which no script of the scene asks for. The
 //       screen is hidden for longer than its scene is kept, so showing it has to notice that a song was missed.
 // CONTROL: control_batch.sh 2026-12-16 (T60a), each alone, restored green, NVIDIA, --phase calm:
-//       backend/daemon/we_render/scene_renderer.cpp orRetry() asking for a frame while an album picture is seen (c_cost) ->
+//       backend/daemon/we_render/scene_renderer.cpp orSooner() asking for a frame while an album picture is seen (c_cost) ->
 //       "FAIL: a scene that shows the song is not drawn again ..."; backend/daemon/wallpaper_manager_scenes.cpp
 //       advanceScenesLocked() building no scene again for the music (c_missed) -> "FAIL: the song that began while the screen
 //       was hidden is shown"; telling a scene the first state alone (c_next) -> "FAIL: the song after that is shown too".
+//       T62b: c_missed again held; resumeCreditStands() without the music (c_credit) stays green here, since this rig never
+//       counts a screen unwatched; freedSong is the check for that.
 void calm(const Scenes& w, const fs::path& dir) {
     if (!onBus("P4.477")) return;
     const Covers covers(dir);
@@ -1181,6 +1183,45 @@ void calm(const Scenes& w, const fs::path& dir) {
     checkSong(*d, 0, 3, kRed, "the song after that is shown too");
     std::this_thread::sleep_for(500ms);
     check(d->still(0, 1500ms), "nor is it drawn again after that");
+}
+
+// GOAL (P4.483): a scene that shows the song and nothing else that moves, freed while its screen was hidden, draws the song that
+//       began meanwhile as soon as its screen is shown again, before anybody has taken a picture of it.
+// WHY-THIS-SHAPE: unlike calm, the rig waits a second, not an hour, for a picture nobody takes, and one is left untaken before
+//       the screen is hidden, as a desktop that stopped looking leaves it. Only then does the daemon have to rely on the screen
+//       having been shown again (its resume credit) to count the scene as watched. The new picture is waited for by count,
+//       without taking one: taking it would count as watching, and build the scene again whatever the daemon decided.
+// CONTROL: control_batch.sh, scene_scripts --phase '^freedSong$', T62b, NVIDIA, each restored green:
+//       backend/daemon/wallpaper_manager.cpp resumeCreditStands() leaving out the music (c_credit, as before P4-34P) -> "FAIL: a
+//       scene freed while hidden draws again once shown, for the song that began meanwhile"; backend/daemon/
+//       wallpaper_manager_scenes.cpp advanceScenesLocked() building no freed scene again for the music (c_rebuild) -> the same.
+void freedSong(const Scenes& w, const fs::path& dir) {
+    if (!onBus("P4.483")) return;
+    const Covers covers(dir);
+    WallpaperManager::Config c = config();
+    c.idleSessionRelease = 500ms;
+    c.unwatchedAfter = 1s;
+    c.sceneScripts = WALLPAPERX_SCENE_SCRIPTS_PATH;
+    const auto d = std::make_unique<Desk>(std::move(c));
+    for (int i = 0; i < 3; ++i) d->screen(i, kScreens[i], kWide);
+    d->choose("pause_all");
+    Player player("one", 1, covers.red());
+    if (!begins(*d, 0, musicScene(w, "585"), "P4.483")) return;
+    checkSong(*d, 0, 1, kRed, "the song is shown before the screen is hidden");
+    // A picture left untaken.
+    std::size_t before = d->pictures(0);
+    player.play(2, covers.blue());
+    if (!waitFor(10s, [&] { return d->pictures(0) > before; })) return notVerified("P4.483", "the next song drew no picture before the screen was hidden");
+    d->visible(kScreens[0], false, kPlasma);
+    std::this_thread::sleep_for(2s);
+    player.play(3, covers.red());
+    std::this_thread::sleep_for(1s);
+    if (!d->settle()) return;
+    before = d->pictures(0);
+    d->visible(kScreens[0], true, kPlasma);
+    const bool drew = waitFor(5s, [&] { return d->pictures(0) > before; });
+    check(drew, "a scene freed while hidden draws again once shown, for the song that began meanwhile");
+    if (drew) checkSong(*d, 0, 3, kRed, "a scene freed while hidden shows the song that began meanwhile once shown");
 }
 
 // ---- animations that scripts start and stop ----------------------------------------------------------------------
@@ -1384,6 +1425,7 @@ int main() {
         if (phaseSelected("players")) guardedPhase("players", [&] { players(w, scratch.path() / "players"); });
         if (phaseSelected("musicOff")) guardedPhase("musicOff", [&] { musicOff(w, scratch.path() / "music-off"); });
         if (phaseSelected("calm")) guardedPhase("calm", [&] { calm(w, scratch.path() / "calm"); });
+        if (phaseSelected("freedSong")) guardedPhase("freedSong", [&] { freedSong(w, scratch.path() / "freed-song"); });
         if (phaseSelected("animations")) guardedPhase("animations", [&] {
             animations(w);
             givesWay(w);

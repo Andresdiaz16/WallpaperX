@@ -8,8 +8,9 @@
 //
 //   standard input    a stream socket. The daemon sends requests, each answered before the next is sent;
 //                     the process ends when the daemon's side closes. Numbers are in this machine's order.
-//                       request: u32 bytes that follow; f64 the scene's seconds; JSON, or nothing: what
-//                         happened since the last request (script_library.js, turn())
+//                       request: u32 bytes that follow; f64 the scene's seconds; u32 sound levels that follow, 0 for
+//                         silence or kScriptSoundLevels, f32 each: SoundLevels' left, then its right (sound_levels.h); JSON,
+//                         or nothing: what happened since the last request (script_library.js, turn())
 //                       answer: u32 bytes that follow; f64 when to ask next, below 0 for not before something
 //                         happens; u8 whether a script has read the screen's size; u32 changes, each
 //                         a u32 field, a u8 ScriptType and its value (a bool as a f64 0 or 1, 1 to 4 f64, text as
@@ -20,6 +21,8 @@
 //                     What it says when the process is gone is which script to leave out of the next one.
 //   environment       the language and the time zone; kScriptZonesVariable, whatever its value, when a script may name
 //                     another zone
+
+#include "sound_levels.h"
 
 #include <chrono>
 #include <cstddef>
@@ -44,6 +47,7 @@ inline constexpr std::chrono::seconds kScriptFirstTurnLimit{20};
 inline constexpr std::chrono::seconds kScriptTurnLimit{5};
 
 inline constexpr std::size_t kMaxScriptRequestBytes = 32u << 20;
+inline constexpr std::uint32_t kScriptSoundLevels = 2 * SoundLevels::kBands;
 inline constexpr std::size_t kMaxScriptAnswerBytes = 4u << 20;
 // One text value's: what scene.json may hold of one.
 inline constexpr std::size_t kMaxScriptTextBytes = 64u << 10;

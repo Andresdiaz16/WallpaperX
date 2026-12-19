@@ -53,6 +53,7 @@ struct SceneItemFiles;
 class AudioOutput;
 class BatteryWatch;
 class MediaWatch;
+class SoundWatch;
 class OtherSound;
 class AudioTrack;
 class Device;
@@ -64,6 +65,7 @@ namespace we {
 enum class CanvasShortfall;
 enum class GlowKind;
 struct MediaState;
+struct SoundLevels;
 }
 
 // A request that was malformed rather than one that failed to render. Its own type so the
@@ -158,6 +160,8 @@ struct SceneStatus {
     bool scripted = false;
     // It takes notice of the music, so another song may change it.
     bool followsMedia = false;
+    // It takes notice of the sound the computer plays, so that may move it.
+    bool followsSound = false;
     // A screen's own, and empty in a session's: why the picture does not show this screen's setting
     // values, or is laid out for another screen's size, in the daemon's words and escaped as lastError is. Set while
     // the screen is drawn by a session other screens are in because it could not be given one of its own; empty
@@ -172,6 +176,7 @@ struct SceneStatus {
     // Whether a client has the same to show of both.
     bool saysAs(const SceneStatus& other) const {
         return partlySupported == other.partlySupported && moving() == other.moving() && followsMedia == other.followsMedia &&
+               followsSound == other.followsSound &&
                settingsNotApplied == other.settingsNotApplied && picturesNotCompressed == other.picturesNotCompressed;
     }
 };
@@ -645,6 +650,9 @@ public:
     // How long another application must have played audio, or have been silent, before the wallpapers follow:
     // longer than a notification's sound, or the gap between two songs.
     static constexpr std::chrono::seconds kOtherAudioSettle{2};
+    // How long the sound is still heard once no scene seen and playing takes notice of it: a layer that reads it may be
+    // hidden only for a moment, and hearing again begins with nothing heard and the loudness unknown.
+    static constexpr std::chrono::seconds kSoundKeptFor{5};
     // How long OtherAppAction::Stop outlasts whoever reported the fullscreen application leaving the bus, with
     // none reported on that screen since: longer than plasmashell takes to start again and list the windows,
     // and bounded for an application that ended meanwhile. Likewise how long displays last said to be asleep count
@@ -765,6 +773,7 @@ public:
         std::chrono::steady_clock::duration pausedSessionRelease = kPausedSessionRelease;
         std::chrono::steady_clock::duration stopSettle = kStopSettle;
         std::chrono::steady_clock::duration otherAudioSettle = kOtherAudioSettle;
+        std::chrono::steady_clock::duration soundKeptFor = kSoundKeptFor;
         std::chrono::steady_clock::duration stopUnansweredFor = kStopUnansweredFor;
 
         // Whether somebody will say what is fullscreen and which displays are asleep, so that a start with
@@ -1881,6 +1890,11 @@ private:
     // must hold m_gpuMutex and not m_stateMutex.
     void settleMediaLocked(ClockRound& round);
     bool anySceneFollowsMediaLocked() const;
+    // Hears what plays while `wanted`, a scene seen and playing taking notice of it, and for Config::soundKeptFor
+    // after. Caller must hold m_gpuMutex and not m_stateMutex.
+    void settleSoundLocked(ClockRound& round, bool wanted);
+    // What scenes are given of the sound at `now`: silence while nothing hears it. Caller must hold m_gpuMutex.
+    we::SoundLevels soundToTellLocked(std::chrono::steady_clock::time_point now) noexcept;
     // What scenes are to be told of now: not enabled while the setting is off, and null until a player has said
     // something. Caller must hold m_gpuMutex and not m_stateMutex.
     std::shared_ptr<const we::MediaState> mediaToTellLocked();
@@ -1936,7 +1950,11 @@ private:
     // music, which may stand still all the same: advanceScenesLocked() asks for its picture. Anything
     // else -- a still, a one-picture file, a scene nothing changes in, a failed render -- will never
     // publish the picture that spends it, and would read as watched for ever. Caller must hold m_stateMutex.
-    static bool resumeCreditStands(const MonitorState& state);
+    bool resumeCreditStands(const MonitorState& state) const;
+    // Of a scene freed while it held this monitor's wallpaper, whether it has a picture of its own to come: one that
+    // moves, or follows the music while the daemon tells of it. Only such a one is built again (advanceScenesLocked()).
+    // Nothing for a monitor with no scene freed so. Caller must hold m_stateMutex.
+    std::optional<bool> freedSceneMovesLocked(const MonitorState& state) const;
 
     // Whether the screen bound to this monitor is being drawn, which is true of one that has never
     // said otherwise. Caller must hold m_stateMutex.
@@ -2402,10 +2420,13 @@ private:
     void wakeClock();
     // Before the sessions, whose tracks it must outlive.
     std::unique_ptr<AudioOutput> m_audio;
-    // By settleOtherAudioLocked(), settleBatteryLocked() and settleMediaLocked().
+    // By settleOtherAudioLocked(), settleBatteryLocked(), settleMediaLocked() and settleSoundLocked().
     Watched<OtherSound> m_otherSound;
     Watched<BatteryWatch> m_batteryWatch;
     Watched<MediaWatch> m_mediaWatch;
+    Watched<SoundWatch> m_soundWatch;
+    // Since when m_soundWatch has been unwanted. Guarded by m_gpuMutex.
+    std::optional<std::chrono::steady_clock::time_point> m_soundUnwantedSince;
     // By a number of their own, since a session outlives any one of its screens.
     std::map<uint64_t, VideoSession> m_videoSessions;
     uint64_t m_lastVideoSessionId = 0;

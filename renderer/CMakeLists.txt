@@ -24,7 +24,7 @@ find_package(Vulkan REQUIRED)
 find_package(PkgConfig REQUIRED)
 find_package(nlohmann_json REQUIRED)
 
-pkg_check_modules(PIPEWIRE REQUIRED libpipewire-0.3)
+pkg_check_modules(PIPEWIRE REQUIRED libpipewire-0.3>=1.0.5)
 
 # ffmpeg — decode for the video renderer. libavcodec decodes into the Vulkan device
 # this renderer already owns (AVVulkanDeviceContext takes an existing VkDevice and
@@ -104,7 +104,9 @@ add_library(wallpaperx-renderer STATIC
     video/video_pipeline.cpp
     audio/audio_decoder.cpp
     audio/audio_output.cpp
+    audio/heard_sound.cpp
     audio/other_sound.cpp
+    audio/sound_connection.cpp
     audio/sound_server.cpp
 )
 
