@@ -31,15 +31,12 @@ constexpr std::size_t kBins = 640;
 
 // Wallpaper Engine updated 20 times a second where measured; the steps below are its per update, made per second.
 constexpr double kUpdates = 20;
-constexpr double kRise = 0.013871 * kUpdates;
-constexpr double kFall = 0.006623 * kUpdates;
+constexpr double kRise = 0.014619 * kUpdates;
+constexpr double kFall = 0.007220 * kUpdates;
 constexpr double kLevelStep = 1.0 * kUpdates;
-// What a reference heads for: its group's loudest band, or this share of the loudest anywhere where that is more.
-constexpr double kFloor = 0.395584;
-// From this group up (about 390 Hz) a group's own loudest band counts 1 / kFloor times over, short of the loudest anywhere:
-// bright music then reads against its bass instead of filling its own groups, while a lone tone still settles at 1 and a group
-// under the floor reads as measured. A guess: the recordings never had these groups above the floor on music.
-constexpr std::size_t kFirstUpper = 2;
+// What a reference heads for: its group's loudest band, or this share of the loudest anywhere where that is more. The bass
+// group's is lower: with a higher group loudest, Wallpaper Engine's bass reads about 1.25 times what the shared one gives.
+constexpr std::array kFloor{0.326312, 0.395584, 0.395584, 0.395584, 0.395584, 0.395584, 0.395584, 0.395584};
 // References all at 0 are set to this times the loudest band, once one is louder than kAudible.
 constexpr double kFirst = 1.0438;
 constexpr double kAudible = 1e-4;
@@ -48,14 +45,14 @@ constexpr double kLongestStep = 0.1;
 
 // Per band, what its largest bin is multiplied by; a full-scale sine on a bin is 1 before it.
 constexpr std::array<float, kBands> kWeights{
-    0.58692f, 0.58295f, 0.58308f, 0.59577f, 0.57992f, 0.58380f, 0.61537f, 0.68289f,
-    0.73990f, 0.76469f, 0.78603f, 0.79163f, 0.83019f, 0.84499f, 0.85268f, 0.88948f,
-    0.91967f, 0.90650f, 0.95650f, 0.98543f, 0.99967f, 1.05582f, 1.09163f, 1.08478f,
-    1.16308f, 1.17247f, 1.16654f, 1.22498f, 1.30399f, 1.29188f, 1.39684f, 1.56394f,
-    1.69999f, 1.90602f, 2.09908f, 2.29884f, 2.56518f, 2.85109f, 3.07928f, 3.42738f,
-    3.74411f, 4.17190f, 4.56396f, 5.02628f, 5.46654f, 5.93870f, 6.43543f, 6.88453f,
-    7.49571f, 8.00144f, 8.55055f, 9.25532f, 9.89046f, 10.30473f, 11.26965f, 11.67270f,
-    13.57759f, 12.89238f, 13.04403f, 13.38338f, 14.04099f, 14.60868f, 15.02656f, 14.99329f,
+    0.59892f, 0.59487f, 0.59500f, 0.60021f, 0.61345f, 0.61326f, 0.63606f, 0.64023f,
+    0.74457f, 0.76417f, 0.78638f, 0.79662f, 0.83543f, 0.84536f, 0.85806f, 0.89509f,
+    0.89904f, 0.91861f, 0.96927f, 0.99859f, 1.01302f, 1.04895f, 1.06091f, 1.09163f,
+    1.14747f, 1.15673f, 1.20577f, 1.21700f, 1.26729f, 1.30913f, 1.45713f, 1.59592f,
+    1.67718f, 1.90686f, 2.12712f, 2.31335f, 2.67590f, 2.84914f, 3.23467f, 3.40505f,
+    3.87856f, 4.08287f, 4.53423f, 5.09341f, 5.27576f, 5.85900f, 6.25431f, 6.93577f,
+    7.49900f, 8.16506f, 8.55431f, 9.37893f, 9.82603f, 10.44235f, 11.11841f, 11.74637f,
+    12.32069f, 12.80840f, 13.21824f, 14.05873f, 14.22851f, 14.51352f, 15.33384f, 15.38967f,
 };
 
 // Band b holds bins first[b] to first[b + 1] - 1: one each up to band 28, then wider.
@@ -184,9 +181,9 @@ void SoundSpectrum::hear(std::span<const float> samples, References& references,
     if (std::ranges::all_of(references, [](float reference) { return reference == 0; })) {
         if (top >= kAudible) references.fill(float(kFirst) * top);
     } else {
+        static_assert(kFloor.size() == kGroups);
         for (std::size_t g = 0; g < kGroups; ++g) {
-            const float own = g < kFirstUpper ? loudest[g] : std::min(loudest[g] / float(kFloor), top);
-            const float toward = std::max(own, float(kFloor) * top);
+            const float toward = std::max(loudest[g], float(kFloor[g]) * top);
             references[g] += std::clamp(toward - references[g], float(-kFall * step), float(kRise * step));
         }
     }

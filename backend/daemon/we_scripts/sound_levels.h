@@ -39,7 +39,7 @@ private:
     static constexpr std::array<float, kBands> kEdges = [] {
         std::array<float, kBands> edges{};
         for (std::size_t b = 0; b < kBands; ++b) {
-            edges[b] = b < 4 || b >= 60 ? 0.8019f : b < 6 || b >= 58 ? 0.9261f : b < 8 || b >= 56 ? 0.9010f : 1.0f;
+            edges[b] = b < 4 || b >= 60 ? 0.8f : b < 7 || b >= 57 ? 0.9f : 1.0f;
         }
         return edges;
     }();

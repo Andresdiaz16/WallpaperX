@@ -17,9 +17,9 @@ namespace wallpaperx {
 // Each update reads the newest 29 ms of a channel, untapered, at the bins of a transform half as long again (22.97 Hz apart at
 // any rate). A band is the largest of its bins times a fixed weight that rises with pitch. The 64 bands are 8 groups of 8, and a
 // band's level is its value over its group's reference: that moves a fixed amount a second towards the group's loudest band, or
-// 0.4 of the loudest anywhere where that is more, so a beat stands over 1 and a steady sound settles at 1. Above about 390 Hz a
-// group's loudest counts 2.5 times over, up to the loudest anywhere, so treble reads against the bass. A level moves at most
-// 20 a second. Where every reference has run down to 0, the next sound sets them all to its loudest band at once.
+// 0.4 of the loudest anywhere where that is more (0.33 for the bass group), so a beat stands over 1 and a steady sound settles
+// at 1. A level moves at most 20 a second. Where every reference has run down to 0, the next sound sets them all to its loudest
+// band at once.
 class SoundSpectrum {
 public:
     // How many samples of each channel take() is to be given at `rate`.
