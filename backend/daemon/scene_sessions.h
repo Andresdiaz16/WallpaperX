@@ -32,6 +32,10 @@ inline constexpr std::chrono::milliseconds kScriptsWait{4};
 // other screens draw. Past it the screen is given a scene of its own.
 inline constexpr std::chrono::seconds kShareScriptsWait{2};
 
+// How long the size a scene's effects' canvases are asked for stands still before they are made exactly that size
+// (SceneRenderer::unfittedSince(), fitExactly()): a zoom being dragged changes it with every move.
+inline constexpr std::chrono::milliseconds kCanvasSettle{300};
+
 // One scene built, and the screens showing it with one set of setting values: its textures, its
 // programs, its scripts' process and its clock. Only one screen when its renderer is forOneScreen(), and only screens of
 // one size once a script has read the size (suits()): where either comes to be so while it has more, the scene round parts
@@ -62,6 +66,9 @@ struct WallpaperManager::SceneSession {
             // this one, or for the clock when it was due; drawn more than an interval after that, the time
             // nearest to its drawing among those whole intervals after it was due.
             Clock::time_point slot;
+            // The effects' canvases were made again since (SceneRenderer::fitExactly()): the clock draws it once more,
+            // at its next slot, whatever its motion.
+            bool refit = false;
         };
         std::optional<Drawn> drawn;
 

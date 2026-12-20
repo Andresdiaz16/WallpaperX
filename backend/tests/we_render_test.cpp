@@ -937,6 +937,11 @@ struct FakeCard {
 std::optional<FakeCard> g_fakeCard;
 // The pixels of every living image made to be drawn onto.
 std::unordered_map<VkImage, std::uint64_t> g_drawnOnto;
+// Every image made to be drawn onto, in order, as width and height. While g_refuseAttachments, each
+// such creation is refused as the card being out of memory instead, and counted.
+std::vector<std::array<std::uint32_t, 2>> g_attachmentsMade;
+bool g_refuseAttachments = false;
+int g_attachmentsRefused = 0;
 // Render passes begun, by anything in the process.
 int g_renderPasses = 0;
 
@@ -4072,7 +4077,10 @@ std::string bigLayer(const std::string& effects)
 //       shown after a zoom of 2 ..."; `>=` a doubling -> "FAIL: ... zoom of 1.65 ..."; shrinks of more
 //       than two doublings skipped -> "FAIL: ... zoom of 4 ..."; g_TextureReductionScale 0, or the
 //       canvas slot's resolution() giving the made size or the screen's -> "FAIL: ... told the layer's own size";
-//       remake() not calling writeSets() -> "FAIL: the effect draws the same after ...".
+//       remake() not calling writeSets() -> "FAIL: the effect draws the same after ...". Re-run T64a on the
+//       exact-size scales, each red with its line and restored green: kGrowHeadroom 0; keep()'s shrink at
+//       `>=` twice the need, at more than four times it, and to any need it was not made for. keep() never
+//       shrinking is NOT a control for "Cover shown after a zoom of 2": Cover itself then stays unshrunk.
 void canvasFootprint()
 {
     const Files files = effectFiles("measurewide", R"({"material": "materials/effects/measurewide.json"})", "",
@@ -4428,18 +4436,16 @@ std::optional<std::pair<Frame, std::uint64_t>> builtAt(const Files& files, doubl
 // GOAL (P4.287-P4.290): a Free-mode zoom dragged 0.5 -> 3 -> 0.5, each step placed, prepared, drawn and
 //       kept as the daemon's render pass does, (a) remakes the effect canvases at most 7 times going up and
 //       2 coming down; (b) never waits for the GPU in prepare(), nor in keep() on a step that remade
-//       nothing; (c) draws at zoom 3 what a renderer built at zoom 3 draws; (d) ends with the canvas
-//       block a build at the last shrink's need has.
-// WHY-THIS-SHAPE: the counts follow the step rule (scene_renderer.cpp): need = ceil(16 log2(2 zoom)),
-//       growth to need + 4, shrink to the need once made for more than 16 steps over it, the layer's
-//       scale floored at 64 / 320 = 0.2. Worked through every step (t38a model.py), sizes change at needs
-//       11, 16, 21, 26, 31, 36, 41 going up (7) and at 28 and 11 coming down (2); the first 10 steps sit on
-//       the floor. A remake is counted from images created (an interposed vkCreateImage), not from
-//       canvasBytes(), which padding can leave equal across two sizes. Waits are counted at the
-//       interposed vkWaitForFences, not timed: a wall-clock bound would grade the machine's load. keep()
-//       on a remake step waits for frames drawn with the old block by contract (P4.283), so those waits
-//       are printed. The end state is the need-11 build, not the start's: 11 is under a doubling over 0,
-//       so the drag ends on 129 x 64 canvases where it began on 128 x 64.
+//       nothing; (c) draws at zoom 3 what a renderer built at zoom 3 draws; (d) once the drag has settled
+//       (fitExactly()), has the canvas block a build at 0.5 has.
+// WHY-THIS-SHAPE: the counts follow the step rule (scene_renderer.cpp): growth to ceil(16 log2(2 zoom))
+//       + 4 sixteenths of a doubling, shrink to the exact need once made for more than twice it, the
+//       layer's scale floored at 64 / 320 = 0.2. A remake is counted from images created (an interposed
+//       vkCreateImage), not from canvasBytes(), which padding can leave equal across two sizes. Waits are
+//       counted at the interposed vkWaitForFences, not timed: a wall-clock bound would grade the machine's
+//       load. keep() on a remake step waits for frames drawn with the old block by contract (P4.283), so
+//       those waits are printed. The drag alone ends larger than 0.5 asks (its last shrink was for a
+//       larger need, under a doubling over 0.5's), so (d) needs the settle's fitExactly() to pass.
 // CONTROL: each check below names its break in backend/daemon/we_render/scene_renderer.cpp; all run
 //       through control_batch.sh, --phase zoomDrag, T38a, re-run T40b, each restored green.
 // COVERAGE-ASSERT: all 166 steps run and at least one remake seen, so a drag that stops early or
@@ -4453,6 +4459,7 @@ void zoomDrag()
     const Placement start{PositionMode::Free, 0.5, 0, 0};
     const std::vector<double> zooms = dragZooms();
     std::uint64_t before = 0;
+    std::uint64_t unsettled = 0;
     std::uint64_t after = 0;
     std::optional<Frame> dragged;
     int steps = 0, grows = 0, shrinks = 0, prepareWaits = 0, quietKeepWaits = 0, remakeKeepWaits = 0;
@@ -4493,6 +4500,8 @@ void zoomDrag()
                 .push_back(std::chrono::duration<double, std::milli>((t1 - t0) + (t3 - t2)).count());
             if (zoom == 3.0) dragged = scene->again();
         }
+        unsettled = renderer.canvasBytes();
+        renderer.fitExactly();
         after = renderer.canvasBytes();
     }
     const auto quantile = [](std::vector<double> v, double q) {
@@ -4508,9 +4517,10 @@ void zoomDrag()
                 (unsigned long long)after);
     check(steps == int(zooms.size()) && grows + shrinks > 0 && dragged.has_value(),
           "the zoom drag ran every step and remade the canvases at least once");
-    // CONTROL: kGrowHeadroom 0 -> "FAIL: a zoom dragged 0.5 -> 3 remakes ...".
+    // CONTROL: kGrowHeadroom 0 -> "FAIL: a zoom dragged 0.5 -> 3 remakes ..." (re-run T64a, red, restored green).
     check(grows <= 7, "a zoom dragged 0.5 -> 3 remakes the canvases at most 7 times");
-    // CONTROL: keep()'s shrink taken past 4 steps instead of 16 -> "FAIL: ... back to 0.5 remakes ..." (7 down).
+    // CONTROL: keep()'s shrink taken past 4 steps instead of 16 -> "FAIL: ... back to 0.5 remakes ..." (7 down);
+    //       re-run T64a as past 2^(1/4) of the need instead of twice it, red, restored green.
     check(shrinks <= 2, "a zoom dragged 3 -> back to 0.5 remakes the canvases at most 2 times");
     // CONTROL: prepare() starting with m_device.waitForSubmissions() -> "FAIL: prepare() never waits ..."
     //       (161 waits): red only where the last step's frame is still pending, which one just submitted is.
@@ -4520,8 +4530,7 @@ void zoomDrag()
     check(quietKeepWaits == 0, "keep() on a step that remade nothing never waits for the GPU");
 
     const auto direct = builtAt(files, 3.0);
-    // The need-11 build: 0.79 asks 16 log2(1.58) = 10.6, so 11.
-    const auto endState = builtAt(files, 0.79);
+    const auto endState = builtAt(files, 0.5);
     if (!direct || !endState || !dragged) return;
     int differing = 0;
     int worst = 0;
@@ -4535,8 +4544,8 @@ void zoomDrag()
         }
     }
     std::printf("we_render_test: zoomDrag: at zoom 3, %d of 20000 pixels differ from a build at 3 by more than 3 (worst %d); "
-                "need-11 build's block %llu bytes\n",
-                differing, worst, (unsigned long long)endState->second);
+                "block %llu bytes when the drag stopped, %llu settled, a build at 0.5's %llu\n",
+                differing, worst, (unsigned long long)unsettled, (unsigned long long)after, (unsigned long long)endState->second);
     // At zoom 3 the quadrants' edges cross the target through its middle: 100 rows and 200 columns.
     // Two pixels per crossing allow the canvases' differing sizes to put an edge a pixel apart; canvases
     // left at 0.5's 128 x 64 are stretched 3.75 times and blur each edge over about 7 pixels.
@@ -4544,9 +4553,228 @@ void zoomDrag()
     //       ..." (1184 pixels, worst 118; 200, worst 18, restored).
     check(differing <= 600, "at zoom 3 the dragged renderer draws what a renderer built at zoom 3 draws");
     // Bytes, so padding can hide a size change of a few pixels: a break must move the block a step.
-    // CONTROL: keep()'s shrink to the need + 8 steps -> "FAIL: after the drag back to 0.5 ..."
-    //       (65536 against 73728).
-    check(after == endState->second, "after the drag back to 0.5 the canvas block is what a build at the last shrink's need makes");
+    // CONTROL (control_batch.sh, --phase zoomDrag, T64a, restored green): backend/daemon/we_render/scene_renderer.cpp
+    //       fitExactly() returning false at once -> "FAIL: after the drag back to 0.5 settles ...".
+    check(after == endState->second, "after the drag back to 0.5 settles the canvas block is what a build at 0.5 makes");
+}
+
+// The layer bigLayer() places, with a texture of 208 x 104 texels of noise: at a Free zoom of 1.3 on the
+// 200 x 100 target it covers 208 x 104 pixels from (-4, -2), one texel a pixel.
+std::string noiseLayer(const std::string& effects)
+{
+    return std::format(R"({{"id": 1, "image": "models/noise.json", "origin": "50 25 0", "size": "640 320",
+                           "scale": "0.125 0.125 1", "effects": [{}]}})",
+                       effects);
+}
+
+Files noiseFiles()
+{
+    std::vector<std::uint8_t> texels = noise(208 * 104 * 4, 7);
+    for (std::size_t i = 3; i < texels.size(); i += 4) texels[i] = 255;
+    Files files = {{"materials/noise.tex", rawTexture(0, 0, 208, 104, 1, texels)}};
+    addLayerKind(files, "noise", R"("shader": "plain", "blending": "translucent", "textures": ["noise"])");
+    return joined({files, effectFiles("invert", R"({"material": "materials/effects/invert.json"})", "", {{"invert", kInvert}})});
+}
+
+constexpr const char* kInvertEffect = R"({"file": "effects/invert/effect.json"})";
+
+// The canvases made since `from` in g_attachmentsMade.
+std::vector<std::array<std::uint32_t, 2>> madeSince(std::size_t from)
+{
+    return {g_attachmentsMade.begin() + std::ptrdiff_t(std::min(from, g_attachmentsMade.size())), g_attachmentsMade.end()};
+}
+
+// GOAL: once a zoom has settled (fitExactly()), an effect layer is drawn as sharp as the same layer without
+//       the effect: every pixel of the inverted layer is 255 less the plain layer's; and while the ask keeps
+//       changing, the time the settle counts from moves with each change and not with a keep() of the same.
+// WHY-THIS-SHAPE: noise, one texel a pixel, so a canvas of any other size than the covered 208 x 104 resamples
+//       every pixel; a flat-coloured layer would differ only at its edges. The same frame before the fit
+//       (canvases grown by prepare() with headroom) must differ, or the comparison could not tell sizes
+//       apart and is reported as a harness failure. The settle itself is the daemon's 300 ms wait, timed
+//       there; here only that unfittedSince() restarts on a new ask, which that wait is counted from.
+// CONTROL (control_batch.sh, --phase exactFit, T64a, each restored green), in
+//       backend/daemon/we_render/scene_renderer.cpp: fitExactly() fitting 5% over the ask -> "FAIL: after
+//       the zoom settles ..."; keep() no longer setting m_resizedAt -> "FAIL: a new ask restarts ...".
+void exactFit()
+{
+    if (gpu() == nullptr) return;
+    const Files files = noiseFiles();
+    const Placement zoomed{PositionMode::Free, 1.3, 0, 0};
+    std::optional<Frame> plain;
+    {
+        auto scene = live(sceneJson(noiseLayer("")), files, {}, kComposeAssets, SceneRenderer::FirstTarget{200, 100, zoomed, {{200, 100}}});
+        if (!scene) return;
+        scene->renderer->place(zoomed);
+        plain = scene->again();
+    }
+    auto scene = live(sceneJson(noiseLayer(kInvertEffect)), files, {}, kComposeAssets, SceneRenderer::FirstTarget{200, 100, Placement{}, {{200, 100}}});
+    if (!scene) return;
+    SceneRenderer& renderer = *scene->renderer;
+    renderer.place(zoomed);
+    renderer.prepare(200, 100, CanvasShortfall::Throw);
+    const SceneRenderer::View view = renderer.viewFor(200, 100, zoomed);
+    renderer.keep(std::span(&view, 1));
+    const Frame grown = scene->again();
+    const auto since = renderer.unfittedSince();
+    const std::size_t made = g_attachmentsMade.size();
+    const bool fitted = renderer.fitExactly();
+    const auto canvases = madeSince(made);
+    const Frame exact = scene->again();
+    const auto differing = [&](const Frame& f) {
+        int count = 0;
+        for (std::uint32_t y = 0; y < 100; ++y) {
+            for (std::uint32_t x = 0; x < 200; ++x) {
+                const Rgba a = f.at(x, y);
+                const Rgba b = plain->at(x, y);
+                count += std::max({std::abs(a.r - (255 - b.r)), std::abs(a.g - (255 - b.g)), std::abs(a.b - (255 - b.b))}) > 3;
+            }
+        }
+        return count;
+    };
+    const int before = differing(grown);
+    const int after = differing(exact);
+    std::printf("we_render_test: exactFit: %d of 20000 pixels off the plain layer's inverse with the grown canvases, %d once fitted; "
+                "fitted to %zu canvases of %u x %u\n",
+                before, after, canvases.size(), canvases.empty() ? 0u : canvases[0][0], canvases.empty() ? 0u : canvases[0][1]);
+    if (before < 1000) {
+        harnessFailure("exactFit: the grown canvases draw the noise as the exact ones would, so sharpness cannot be told apart");
+        return;
+    }
+    check(since.has_value() && fitted, "a zoom the canvases were not made for leaves them to fit, and fitExactly() makes them again");
+    check(after == 0, "after the zoom settles an effect layer is drawn as sharp as the same layer without the effect");
+    check(!renderer.unfittedSince().has_value(), "fitted canvases leave nothing to fit");
+
+    // Restarts on a new ask only.
+    const SceneRenderer::View further = renderer.viewFor(200, 100, Placement{PositionMode::Free, 1.32, 0, 0});
+    renderer.keep(std::span(&further, 1));
+    const auto first = renderer.unfittedSince();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    renderer.keep(std::span(&further, 1));
+    const auto same = renderer.unfittedSince();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    const SceneRenderer::View again = renderer.viewFor(200, 100, Placement{PositionMode::Free, 1.34, 0, 0});
+    renderer.keep(std::span(&again, 1));
+    const auto moved = renderer.unfittedSince();
+    check(first && same && *same == *first, "keeping the same ask again leaves when the size last changed");
+    check(first && moved && *moved > *first, "a new ask restarts the wait before the canvases are fitted");
+}
+
+// The texture memory the noise scene takes, read from a build with room to spare.
+std::optional<std::uint64_t> noiseTextureBytes(const Files& files)
+{
+    auto scene = live(sceneJson(noiseLayer(kInvertEffect)), files, {}, kComposeAssets, SceneRenderer::FirstTarget{200, 100, Placement{}, {{200, 100}}});
+    if (!scene) return std::nullopt;
+    return scene->renderer->textureMemory().held;
+}
+
+// GOAL: when the scene's own canvas room is short of what a settled zoom asks, fitExactly() makes the
+//       canvases a size that fits the room and is larger on both axes than they were (the zoom asks more),
+//       and does not try again for that ask; a keep() of the same ask leaves it held, another ask lifts it.
+// WHY-THIS-SHAPE: the room is set from the texture bytes a roomy build reads, plus 2 x 180 x 90 x 4: Cover's
+//       160 x 80 fits, zoom 1.3's 208 x 104 does not. The sizes are read from the images created
+//       (interposed vkCreateImage), as canvasBytes() is the driver's padded size, not what the room counts.
+//       "Not tried again" is unfittedSince() being empty and no image made, since a retry landing on the
+//       same size would make none.
+// CONTROL (control_batch.sh, --phase fitShortOfRoom, T64a, each restored green), in
+//       backend/daemon/we_render/scene_renderer.cpp: fitExactly() given four times its room -> "FAIL: short
+//       of room ... fits the room" and "... larger than Cover's ..., short of the ask"; unfittedNeed()
+//       ignoring a room hold -> "FAIL: a fit short of room is not tried again ...".
+void fitShortOfRoom()
+{
+    if (gpu() == nullptr) return;
+    const Files files = noiseFiles();
+    const auto textures = noiseTextureBytes(files);
+    if (!textures) return;
+    constexpr std::uint64_t room = 2ull * 180 * 90 * 4;
+    auto scene = live(sceneJson(noiseLayer(kInvertEffect)), files, {}, kComposeAssets, SceneRenderer::FirstTarget{200, 100, Placement{}, {{200, 100}}},
+                      200, 100, wallpaperx::we::SceneMemory{*textures + room, wallpaperx::TextureResolution::Automatic});
+    if (!scene) return;
+    SceneRenderer& renderer = *scene->renderer;
+    const auto keepAt = [&](double zoom) {
+        const SceneRenderer::View view = renderer.viewFor(200, 100, Placement{PositionMode::Free, zoom, 0, 0});
+        renderer.keep(std::span(&view, 1));
+    };
+    keepAt(1.3);
+    const std::size_t made = g_attachmentsMade.size();
+    const bool fitted = renderer.fitExactly();
+    const auto canvases = madeSince(made);
+    std::uint64_t bytes = 0;
+    bool larger = !canvases.empty();
+    for (const auto& [w, h] : canvases) {
+        bytes += std::uint64_t(w) * h * 4;
+        larger = larger && w > 160 && h > 80 && w < 208 && h < 104;
+    }
+    std::printf("we_render_test: fitShortOfRoom: %zu canvases made, the first %u x %u, %llu bytes against a room of %llu\n", canvases.size(),
+                canvases.empty() ? 0u : canvases[0][0], canvases.empty() ? 0u : canvases[0][1], (unsigned long long)bytes,
+                (unsigned long long)room);
+    check(fitted && larger, "short of room, the fit makes the canvases larger than Cover's on both axes, short of the ask");
+    check(fitted && bytes <= room, "short of room, the fit makes the canvases a size that fits the room");
+    const std::size_t afterFit = g_attachmentsMade.size();
+    const bool held = !renderer.unfittedSince() && !renderer.fitExactly();
+    keepAt(1.3);
+    const bool stillHeld = !renderer.unfittedSince() && !renderer.fitExactly();
+    check(held && stillHeld && g_attachmentsMade.size() == afterFit, "a fit short of room is not tried again for the same ask");
+    keepAt(1.35);
+    check(renderer.unfittedSince().has_value(), "a fit short of room is tried again once the ask changes");
+}
+
+// GOAL: after a fit fails for lack of GPU memory, no further attempt is made until the asked size changes --
+//       not by fitExactly() called again, not after a keep() of the same views (what follows a text refresh),
+//       not once memory is there again -- and then one attempt makes them exactly the size asked.
+// WHY-THIS-SHAPE: the failure is an interposed vkCreateImage refusing images to be drawn onto with
+//       VK_ERROR_OUT_OF_DEVICE_MEMORY, which the renderer classes as a resource limit as it would the
+//       driver's; the attempts are those refusals counted, and nothing drawn-onto made once it is lifted. A
+//       refusal never reached would leave every "no attempt" check true, so it is a harness failure.
+// CONTROL (control_batch.sh, --phase fitOutOfMemory, T64a, each restored green), in
+//       backend/daemon/we_render/scene_renderer.cpp: unfittedNeed() ignoring a memory hold -> "FAIL: after a
+//       fit runs out of memory, it is not tried again for the same ask" (and the three after it); keep()
+//       clearing holds whatever the ask -> "FAIL: ... nor after a keep() of the same views"; keep() not
+//       clearing m_fitShortfall AND unfittedNeed() holding for any ask -> "FAIL: once the ask changes ...".
+//       Either half alone is not red: each by itself lets a new ask through.
+void fitOutOfMemory()
+{
+    if (gpu() == nullptr) return;
+    auto scene = live(sceneJson(noiseLayer(kInvertEffect)), noiseFiles(), {}, kComposeAssets, SceneRenderer::FirstTarget{200, 100, Placement{}, {{200, 100}}});
+    if (!scene) return;
+    SceneRenderer& renderer = *scene->renderer;
+    const auto keepAt = [&](double zoom) {
+        const SceneRenderer::View view = renderer.viewFor(200, 100, Placement{PositionMode::Free, zoom, 0, 0});
+        renderer.keep(std::span(&view, 1));
+    };
+    struct Lift {
+        ~Lift() { g_refuseAttachments = false; }
+    } lift;
+    keepAt(1.3);
+    const std::uint64_t bytes = renderer.canvasBytes();
+    g_refuseAttachments = true;
+    const int refused0 = g_attachmentsRefused;
+    const bool failed = !renderer.fitExactly();
+    const int firstAttempt = g_attachmentsRefused - refused0;
+    if (firstAttempt == 0) {
+        g_refuseAttachments = false;
+        harnessFailure("fitOutOfMemory: the fit never asked for an image to draw onto, so no failure was forced");
+        return;
+    }
+    check(failed && renderer.canvasBytes() == bytes, "a fit that runs out of memory leaves the canvases as they were");
+    const int refused1 = g_attachmentsRefused;
+    const bool none = !renderer.unfittedSince() && !renderer.fitExactly() && g_attachmentsRefused == refused1;
+    check(none, "after a fit runs out of memory, it is not tried again for the same ask");
+    keepAt(1.3);
+    const bool noneAfterKeep = !renderer.unfittedSince() && !renderer.fitExactly() && g_attachmentsRefused == refused1;
+    check(noneAfterKeep, "after a fit runs out of memory, it is not tried again nor after a keep() of the same views");
+    g_refuseAttachments = false;
+    const std::size_t made = g_attachmentsMade.size();
+    const bool noneFreed = !renderer.fitExactly() && g_attachmentsMade.size() == made;
+    check(noneFreed, "after a fit runs out of memory, it is not tried again when memory is there again but the ask is the same");
+    keepAt(1.31);
+    const bool retried = renderer.unfittedSince().has_value() && renderer.fitExactly();
+    const auto canvases = madeSince(made);
+    std::printf("we_render_test: fitOutOfMemory: %d image(s) refused at the first attempt, %d after; then %zu made, the first %u x %u\n",
+                firstAttempt, g_attachmentsRefused - refused1, canvases.size(), canvases.empty() ? 0u : canvases[0][0],
+                canvases.empty() ? 0u : canvases[0][1]);
+    // 1.31 asks 2.62 pixels a unit: 640 x 320 at 0.125 of it, 209.6 x 104.8.
+    const bool exact = !canvases.empty() && std::ranges::all_of(canvases, [](const auto& c) { return c[0] == 210 && c[1] == 105; });
+    check(retried && exact && !renderer.unfittedSince(), "once the ask changes, one attempt makes the canvases exactly its size");
 }
 
 // GOAL (P4.263): an effect whose conditions test a switch that one of its passes' programs holds at
@@ -7326,10 +7554,15 @@ extern "C" VkResult vkCreateImage(VkDevice device, const VkImageCreateInfo* info
     static const Fn real = realSymbol<Fn>("vkCreateImage");
     ++g_imagesCreated;
     if (real == nullptr) return VK_ERROR_INITIALIZATION_FAILED;
+    if (g_refuseAttachments && (info->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
+        ++g_attachmentsRefused;
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
     const VkResult made = real(device, info, allocator, image);
     if (made == VK_SUCCESS) ++g_liveImages;
     if (made == VK_SUCCESS && (info->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
         g_drawnOnto[*image] = std::uint64_t(info->extent.width) * info->extent.height;
+        g_attachmentsMade.push_back({info->extent.width, info->extent.height});
     }
     if (made == VK_SUCCESS && g_work.wanted) {
         VkMemoryRequirements needs{};
@@ -7481,7 +7714,8 @@ int main(int argc, char** argv)
         {"scrollShader", scrollShader}, {"effectPasses", effectPasses}, {"effectSettings", effectSettings},
         {"effectFailure", effectFailure}, {"effectCanvases", effectCanvases}, {"keptCanvas", keptCanvas},
         {"canvasFootprint", canvasFootprint}, {"screenTexel", screenTexel}, {"keptCanvasResize", keptCanvasResize}, {"deferredFree", deferredFree}, {"offScreenFirst", offScreenFirst},
-        {"effectConditions", effectConditions}, {"zoomDrag", zoomDrag}, {"sceneGlow", sceneGlow},
+        {"effectConditions", effectConditions}, {"zoomDrag", zoomDrag}, {"exactFit", exactFit}, {"fitShortOfRoom", fitShortOfRoom},
+        {"fitOutOfMemory", fitOutOfMemory}, {"sceneGlow", sceneGlow},
         {"textLayer", textLayer}, {"textEffects", textEffects}, {"textSubstitutes", textSubstitutes}, {"textBackground", textBackground},
         {"textKeptCanvas", textKeptCanvas}, {"textRoom", textRoom}, {"textGivesBack", textGivesBack}, {"textFollowsSettings", textFollowsSettings}, {"textOffScreen", textOffScreen}, {"hdrGlow", hdrGlow},
         {"cardLimit", cardLimit}, {"fitted", fitted}, {"sameVerdict", sameVerdict}, {"runningPastLimit", runningPastLimit}};

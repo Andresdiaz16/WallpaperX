@@ -122,6 +122,44 @@ void WallpaperManager::keepSceneViewsLocked(SceneSession& session) noexcept {
     }
 }
 
+bool WallpaperManager::fitSceneCanvasesLocked(SceneSession& session, ClockRound& round) {
+    try {
+        const PlayingBlame drawing(session.blame);
+        if (!session.renderer->fitExactly()) return false;
+    } catch (const std::exception&) {
+        try {
+            const RenderFailure failure = classifyFailure();
+            if (failure.gpuFault) recordHealth(&DaemonHealth::gpu, HealthStatus::Fail, failure.error);
+            std::fprintf(stderr,
+                         "wallpaperx-daemon: a scene's effects could not be made the size of the screen; drawn as they "
+                         "were until its size changes again: %s\n",
+                         sanitizeForLog(failure.error, 1024).c_str());
+        } catch (const std::exception&) {
+        }
+        return false;
+    }
+    // Every screen shows the canvases before until it is drawn again, a playing one too: its next change may be far off.
+    bool owed = false;
+    const SteadyTime now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> stateLock(m_stateMutex);
+    for (SceneSession::Member& member : session.members) {
+        const auto it = m_monitors.find(member.monitorId);
+        if (it == m_monitors.end() || it->second.wallpaperSeq != member.wallpaperSeq) continue;
+        owed = true;
+        // One owed already draws with them.
+        if (it->second.requestSeq != it->second.servicedSeq) continue;
+        // The clock draws one it has a frame of, though it stops meanwhile; a pass would run the scripts once more.
+        if (member.drawn) {
+            member.drawn->refit = true;
+            if (!round.nextDue || now < *round.nextDue) round.nextDue = now;
+            continue;
+        }
+        ++it->second.requestSeq;
+        round.retry.push_back(member.monitorId);
+    }
+    return owed;
+}
+
 void WallpaperManager::joinedSceneSessionLocked(int monitorId) {
     std::lock_guard<std::mutex> stateLock(m_stateMutex);
     if (const auto it = m_monitors.find(monitorId); it != m_monitors.end()) {
@@ -1266,7 +1304,8 @@ void WallpaperManager::advanceScenesLocked(ClockRound& round) {
                     pointerOn = targetSizeLocked(member.monitorId);
                     pointerFrom = member.monitorId;
                 }
-                const bool late = member.drawn && member.drawn->awaits != 0 && currentSeqLocked(member.monitorId, member.wallpaperSeq);
+                const bool late = member.drawn && (member.drawn->awaits != 0 || member.drawn->refit) &&
+                                  currentSeqLocked(member.monitorId, member.wallpaperSeq);
                 if ((!plays && !late) || drawable == screens.size()) continue;
                 if (plays) ++playing;
                 screens[drawable++] =
@@ -1298,7 +1337,9 @@ void WallpaperManager::advanceScenesLocked(ClockRound& round) {
         // When the picture changes, or once the cap allows it if that is later; past when that is past.
         const auto dueOf = [&](const Screen& screen) {
             const SceneSession::Member::Drawn& drawn = *screen.member->drawn;
-            const SteadyTime changed = session.outdated(*screen.member) ? session.scriptsRan : now + seconds(*drawn.next - sceneNow);
+            const SteadyTime changed = session.outdated(*screen.member) ? session.scriptsRan
+                                       : drawn.refit                   ? now
+                                                                       : now + seconds(*drawn.next - sceneNow);
             return std::max(drawn.slot + screen.interval, changed);
         };
         // A frame more than its interval late takes the place nearest to now among those an interval apart from
@@ -1380,7 +1421,8 @@ void WallpaperManager::advanceScenesLocked(ClockRound& round) {
                     if (session.awaiting(member)) continue;
                     if (!session.outdated(member)) member.drawn->awaits = 0;
                 }
-                if (screen.plays ? !session.changes(member) : member.drawn->awaits == 0) continue;
+                const bool refit = member.drawn && member.drawn->refit;
+                if (!refit && (screen.plays ? !session.changes(member) : member.drawn->awaits == 0)) continue;
                 changes = true;
                 const SteadyTime due = dueOf(screen);
                 if (due > now) {
@@ -1465,9 +1507,23 @@ void WallpaperManager::advanceScenesLocked(ClockRound& round) {
         // next frame's prepare frees it without a wait; with none coming soon, this does, waiting for them. What
         // scripts will change is not known, so where they run a frame is taken for coming until none has for a while.
         const bool frameSoon = std::any_of(screens.begin(), screens.begin() + static_cast<std::ptrdiff_t>(drawable),
-                                           [&](const Screen& s) { return s.plays && session.changes(*s.member) && dueOf(s) < now + kRetiredHeld; }) ||
+                                           [&](const Screen& s) {
+                                               // As the loop above draws it: a stopped screen awaiting the scripts is not.
+                                               const bool refit = s.member->drawn && s.member->drawn->refit &&
+                                                                  (s.plays || !session.awaiting(*s.member));
+                                               return (refit || (s.plays && session.changes(*s.member))) && dueOf(s) < now + kRetiredHeld;
+                                           }) ||
                                (changes && session.scriptsNext() && session.lastDrawn && now - *session.lastDrawn < kScriptedFrameSoon);
         if (!frameSoon && session.renderer->holdsRetired()) keepSceneViewsLocked(session);
+        // After every keep of the round, any of which can change what the canvases are asked.
+        if (const auto since = session.renderer->unfittedSince()) {
+            const SteadyTime fitAt = *since + kCanvasSettle;
+            if (fitAt <= std::chrono::steady_clock::now()) {
+                owed = fitSceneCanvasesLocked(session, round) || owed;
+            } else {
+                sooner(fitAt);
+            }
+        }
 
         // Asked after the scripts ran, as nothing need bring another round.
         const bool parts = session.members.size() > 1 && (session.renderer->keepsCanvases() || follows);

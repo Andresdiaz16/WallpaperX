@@ -23,7 +23,8 @@
 //
 // A layer with effects shown is drawn into a canvas, each effect's passes run over that picture in
 // turn, and the result is laid into the scene with the layer's blend mode. A canvas has about as many
-// pixels as the layer covers on the largest target its views place it on (prepare(), keep()), never more
+// pixels as the layer covers on the largest target its views place it on (prepare(), keep()), exactly as
+// many after fitExactly(), never more
 // than the layer's own size, which one kept from frame to frame always has; the effects' shaders are
 // told its size in the layer's own units all the same, so an offset they work out from it is the
 // same distance on the layer at any size. The canvases are reused from layer to layer: their memory
@@ -330,14 +331,15 @@ public:
     // so moving it, or zooming it while it still covers the target, builds nothing.
     //
     // Besides, and not part of its name: what it asks of the effects' canvases and the text pictures,
-    // the target pixels a scene unit covers across and down, rounded up to a sixteenth of a doubling (a
-    // power of two, times 16); nothing when the scene has neither or lies wholly off the target.
+    // the target pixels a scene unit covers across and down; nothing when the scene has neither or lies
+    // wholly off the target.
+    using Scale = std::array<double, 2>;
     struct View {
         std::uint32_t width = 0;
         std::uint32_t height = 0;
         std::uint32_t copyWidth = 0;
         std::uint32_t copyHeight = 0;
-        std::optional<std::array<std::int16_t, 2>> canvasScale;
+        std::optional<Scale> canvasScale;
         bool operator==(const View& other) const
         {
             return width == other.width && height == other.height && copyWidth == other.copyWidth &&
@@ -358,6 +360,28 @@ public:
     // called. Throws std::invalid_argument past kMaxViews; what Device::wait() throws, before or after
     // freeing; and what making the canvases throws, which leaves them as they were, the freeing done.
     void keep(std::span<const View> views);
+
+    // prepare() and keep() size the effects' canvases not kept in steps of 4.4%, with headroom, so that a
+    // size changing with every frame, as a zoom being dragged, does not make them again each time. This
+    // makes them exactly what the largest of the views keep() last named asks, smaller or larger, as far
+    // as the room left allows: on that view a layer drawn straight is copied from its canvas pixel for
+    // pixel, and one turned or skewed has one canvas pixel per screen pixel along its longer axis. For
+    // once the size has stopped changing. Short of room, as near as fits with no canvas left smaller than
+    // both its size now and its size at the ask; where nothing does, on the same terms, each axis at the
+    // lesser of now and the ask; where neither does, as they are -- unless the room has shrunk below what
+    // they take now, when they go down together from there as far as the room needs, not counting what the
+    // GPU is still finishing with. Not tried again for that ask until there is more room. Where memory ran
+    // out, this or a prepare()'s growth, not tried again until the views keep() names ask another size:
+    // nothing tells when another program frees memory, so nothing else is taken for it, a timer least of
+    // all. So after a game that held the GPU's memory exits, effects stay at the smaller size until the
+    // next zoom, wallpaper or screen change. Logged once until the canvases are made again.
+    // Allocates, never waits: what it replaces is freed as a prepare()'s growth is. True when they were
+    // made again, which a frame drawn before does not show. Throws what making them throws other than a
+    // shortage of memory, leaving them as they were, and is not tried again for that ask either.
+    bool fitExactly();
+    // While fitExactly() has something to do, when the canvases were last made for another size or the
+    // kept views came to ask another: how long the size has stood still. Nothing while it has nothing to do.
+    std::optional<std::chrono::steady_clock::time_point> unfittedSince() const;
 
     // Builds what a record() onto a target of this size would, with the placement and time as place() and
     // setTime() left them, unless it is there already. First the effects' canvases not kept from frame to
@@ -483,31 +507,41 @@ private:
     std::uint64_t canvasRoomLeft() const;
     // The canvases as they are.
     CanvasSizes madeSizes() const;
+    // The largest View::canvasScale of m_kept; nothing where none asks one.
+    std::optional<Scale> keptNeed() const noexcept;
+    // keptNeed(), where fitExactly() has something to do for it.
+    std::optional<Scale> unfittedNeed() const;
+    // Logs a DrawSmaller growth or fit that ran out of memory, the first since the canvases were made.
+    void logCanvasesShort(const char* why);
     // The layer's canvases not kept, as large as views needing `scale` ask, into `sizes`.
-    void sizeShared(const EffectLayer& layer, std::array<std::int16_t, 2> scale, CanvasSizes& sizes) const;
+    void sizeShared(const EffectLayer& layer, Scale scale, CanvasSizes& sizes) const;
     // The canvases' memory at these sizes, as the budget counts it.
     std::uint64_t countedBytes(const CanvasSizes& sizes) const;
-    // The canvases at the size for views needing `scale`, as far as canvasRoomLeft() allows, `scale`
-    // stepped down to what it allows, or to the least; kept ones as they are.
-    CanvasSizes canvasSizes(std::array<std::int16_t, 2>& scale) const;
+    // The canvases at the size for views needing `scale`, as far as `room` allows, `scale` stepped down
+    // to what it allows, or to the least; kept ones as they are.
+    CanvasSizes canvasSizes(Scale& scale, std::uint64_t room) const;
+    // A step of the canvases' scale down, but never past m_budgetScale on the way: an axis above it stops on it, and
+    // one at or below it waits there for the other. So a search started anywhere tries the scale the budget planned.
+    Scale stepDown(Scale scale) const;
     // The canvases as they are, but each text layer's at the size its nominal one asks at m_canvasScale:
     // stepped down, that layer's alone, until they all fit `room`, or what they all take now; its kept ones
     // only where that costs its others no pixels. `fellShort` is set when some layer got less than it asks.
     CanvasSizes textCanvasSizes(std::uint64_t room, bool& fellShort) const;
-    // The canvases made again for views needing `wanted`, unless they are that size already or the
-    // room left allows less than `least` on either axis; m_canvasScale becomes what it allowed.
-    void fitCanvases(std::array<std::int16_t, 2> wanted, std::array<std::int16_t, 2> least);
+    // The canvases made again for views needing `wanted`, unless they are that size already or `room`
+    // allows less than `least` on either axis, or than `floor` for any canvas where one is given;
+    // m_canvasScale becomes what it allowed. True when they were made again.
+    bool fitCanvases(Scale wanted, Scale least, std::uint64_t room, const CanvasSizes& floor = {});
     // fitCanvases() with headroom, for a view needing `need`, when they were made for less.
-    void growCanvases(std::array<std::int16_t, 2> need, CanvasShortfall shortfall);
+    void growCanvases(Scale need, CanvasShortfall shortfall);
     // Every canvas not kept made at `sizes`, and each kept one of another size, unless they are all that
     // size; each of `texts` put in place of the m_texts entry paired with it; and every view given
     // descriptor sets naming them. The old ones go to m_retired. A throw leaves all as it was.
     void remake(const CanvasSizes& sizes);
     // `albums`, null for leaving them, become m_albums; those of the old ones not among them are retired.
     void remake(const CanvasSizes& sizes, std::vector<std::pair<std::size_t, TextImage>>& texts, std::array<AlbumImage, 2>* albums = nullptr);
-    // The text layer's picture step (View::canvasScale's units) for views needing `scale`, where pose()
-    // left it.
-    std::int16_t textStep(const TextLayer& text, std::array<std::int16_t, 2> scale) const;
+    // The text layer's picture step (sixteenths of a doubling, rounded up) for views needing `scale`, where
+    // pose() left it.
+    std::int16_t textStep(const TextLayer& text, Scale scale) const;
     // `step`, or the nearest below it, but not below `least`, whose picture of `layout` takes no more than
     // `room` bytes.
     std::int16_t fittingStep(const TextLayout& layout, std::int16_t step, std::uint64_t room, std::int16_t least) const;
@@ -518,7 +552,7 @@ private:
     // there is room for, drawn again, and the canvases of text layers made short of room made larger where
     // there is more; with `shrink` also the pictures holding more than twice the pixels a side asked,
     // which otherwise go only where their room is wanted.
-    void refreshTexts(std::optional<std::array<std::int16_t, 2>> scale, bool shrink);
+    void refreshTexts(std::optional<Scale> scale, bool shrink);
     // Sets each plan's step, so that the pictures take no more than `share` bytes together: what each
     // needs where there is room, whatever the others took before.
     void fitTexts(std::vector<TextPlan>& plans, std::uint64_t share, bool reclaim) const;
@@ -646,9 +680,11 @@ private:
     // The block the canvases not kept are bound into, overlapping from layer to layer.
     AllocatedMemory m_canvasMemory;
     std::uint64_t m_canvasBytes = 0;
-    // What the canvases not kept were last made for, View::canvasScale's units, as far as the room
+    // What the canvases not kept were last made for, as View::canvasScale, as far as the room
     // left allowed; a text layer's may be smaller (textCanvasSizes()).
-    std::array<std::int16_t, 2> m_canvasScale{};
+    Scale m_canvasScale{};
+    // As View::canvasScale: what the budget counted the canvases at, covering the largest screen rounded up to a step.
+    Scale m_budgetScale{};
     // What the textures leave of SceneMemory::limit, or what the budget counted for the rest where HighQuality
     // lets them take more than that leaves. All that is held against it -- canvases, text
     // pictures, m_retired -- is counted as the budget counts canvases, not at what the driver pads it to.
@@ -656,13 +692,20 @@ private:
     // with it within a few frames, where text's pictures and canvases keep their size for longer. The
     // canvases a remake replaces are held beside the new ones, uncounted, until the remake puts them there.
     std::uint64_t m_canvasRoom = 0;
-    // A growth that fell short of what its view asks, from the room left or from memory, with that
-    // view's need and the room left then. Cleared by keep() and by a growth that reaches its need.
+    // What fell short of the need it was for, held until a keep() after which the views ask another; where
+    // only the room was short, also until there is more than it left then, `room`. Nothing there where
+    // memory ran out.
     struct Shortfall {
-        std::array<std::int16_t, 2> need{};
-        std::uint64_t room = 0;
+        Scale need{};
+        std::optional<std::uint64_t> room;
     };
+    // A growth's, for one view's need; cleared by a growth or fit that reaches it.
     std::optional<Shortfall> m_shortfall;
+    // fitExactly()'s, for keptNeed(), written before it tries; cleared once the canvases reach it. Its own, so
+    // that a growth for one screen's view does not undo it for another's.
+    std::optional<Shortfall> m_fitShortfall;
+    // unfittedSince()'s: when m_canvasScale or keptNeed() last changed.
+    std::chrono::steady_clock::time_point m_resizedAt{};
     // The room (canvasRoomBeside()) in which some text layer's canvases last got less than they ask; nothing
     // when none did. They are tried again only once there is more.
     std::optional<std::uint64_t> m_textCanvasShort;

@@ -2690,6 +2690,11 @@ private:
     // leaves the renderer drawing as before, what it would have freed or remade waiting for the next
     // call; a lost device fails the next draw.
     void keepSceneViewsLocked(SceneSession& session) noexcept;
+    // Makes the session's effect canvases exactly the size its screens show them at (SceneRenderer::fitExactly()) and,
+    // where they were made again, asks a frame of each of its screens: the clock's of one it has drawn (Drawn::refit),
+    // waking it in `round`, else a pass; true when one is owed. A failure is logged and
+    // leaves them as they were. Never under m_stateMutex, which it takes. Caller must hold m_gpuMutex.
+    bool fitSceneCanvasesLocked(SceneSession& session, ClockRound& round);
 
     // advanceVideo() for scenes: runs each session's clock while one of its screens moves, its scripts as often as
     // the highest of those screens' frame-rate caps, draws each

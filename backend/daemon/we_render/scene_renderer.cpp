@@ -468,9 +468,9 @@ void recordLevelCopies(VkCommandBuffer cmd, VkBuffer staging, VkImage image, con
                          nullptr, 0, nullptr, 1, &barrier);
 }
 
-// View::canvasScale's units: a step is a sixteenth of a doubling (4.4%), rounded up so a canvas is never
-// short of what it covers. Coarse enough that a zoom dragged in Free mode remakes the canvases now and
-// then, not on every move.
+// Steps canvases grow by, and text pictures are drawn at: a sixteenth of a doubling (4.4%), rounded up so
+// neither is short of what it covers. Coarse enough that a zoom dragged in Free mode remakes the
+// canvases now and then, not on every move.
 constexpr int kScaleSteps = 16;
 constexpr std::int16_t kLeastScale = -16 * kScaleSteps;
 // Past any layer's own size: what canvases are made at without a target to size them by.
@@ -490,14 +490,21 @@ std::int16_t scaleStep(double pixelsPerUnit)
 
 double pixelsPerUnit(std::int16_t step) { return std::exp2(double(step) / kScaleSteps); }
 
+// kLeastScale and kMostScale as pixels per unit.
+constexpr double kLeastPerUnit = 1.0 / 65536;
+constexpr double kMostPerUnit = 65536;
+
+using Scale = SceneRenderer::Scale;
+
 // View::canvasScale for the scene canvas placed as `region` says.
-std::array<std::int16_t, 2> canvasScaleOf(const Region& region)
+Scale canvasScaleOf(const Region& region)
 {
-    return {scaleStep((region.target.x1 - region.target.x0) / (region.exact.x1 - region.exact.x0)),
-            scaleStep((region.target.y1 - region.target.y0) / (region.exact.y1 - region.exact.y0))};
+    const auto bounded = [](double perUnit) { return perUnit > 0 ? std::clamp(perUnit, kLeastPerUnit, kMostPerUnit) : kLeastPerUnit; };
+    return {bounded((region.target.x1 - region.target.x0) / (region.exact.x1 - region.exact.x0)),
+            bounded((region.target.y1 - region.target.y0) / (region.exact.y1 - region.exact.y0))};
 }
 
-std::array<std::int16_t, 2> largerScale(std::array<std::int16_t, 2> a, std::array<std::int16_t, 2> b)
+template <class T> std::array<T, 2> largerScale(std::array<T, 2> a, std::array<T, 2> b)
 {
     return {std::max(a[0], b[0]), std::max(a[1], b[1])};
 }
@@ -1651,10 +1658,9 @@ private:
     // screen of any size.
     void firstScale()
     {
-        m_budgetScale = {kMostScale, kMostScale};
-        r.m_canvasScale = m_budgetScale;
+        r.m_budgetScale = {kMostPerUnit, kMostPerUnit};
+        r.m_canvasScale = {kMostPerUnit, kMostPerUnit};
         if (!m_first || placementRefusal(m_first->placement)) return;
-        using Scale = std::array<std::int16_t, 2>;
         const auto scaleOn = [&](const Placement& placement, std::uint32_t width, std::uint32_t height) -> std::optional<Scale> {
             if (width == 0 || height == 0) return std::nullopt;
             const auto region = placedRegion(placement, r.m_canvasWidth, r.m_canvasHeight, width, height);
@@ -1667,8 +1673,8 @@ private:
             if (const auto scale = scaleOn(cover, width, height)) largest = largest ? largerScale(*largest, *scale) : *scale;
         }
         if (!largest) return;
-        m_budgetScale = *largest;
-        r.m_canvasScale = scaleOn(m_first->placement, m_first->width, m_first->height).value_or(Scale{kLeastScale, kLeastScale});
+        r.m_budgetScale = {pixelsPerUnit(scaleStep((*largest)[0])), pixelsPerUnit(scaleStep((*largest)[1]))};
+        r.m_canvasScale = scaleOn(m_first->placement, m_first->width, m_first->height).value_or(Scale{kLeastPerUnit, kLeastPerUnit});
     }
 
     // Where one unit of the object's layer lands on the scene canvas, through its own and its
@@ -1781,8 +1787,8 @@ private:
         made.layout = r.m_fonts->lay(made.font, made.laidStyle, made.laidWords);
         r.pose();
         // Without a target to size it by, a pixel a scene unit. Off every target, as once moved into view.
-        const std::int16_t planned = r.textStep(made, m_budgetScale[0] == kMostScale ? std::array<std::int16_t, 2>{} : m_budgetScale);
-        const bool offTarget = r.m_canvasScale[0] == kLeastScale;
+        const std::int16_t planned = r.textStep(made, r.m_budgetScale[0] == kMostPerUnit ? Scale{1, 1} : r.m_budgetScale);
+        const bool offTarget = r.m_canvasScale[0] == kLeastPerUnit;
         const std::int16_t step = offTarget ? planned : std::min(planned, r.textStep(made, r.m_canvasScale));
         made.picture = r.makeText(made.layout, r.fittingStep(made.layout, step,
                                                              kSceneTextBudgetBytes - std::min(r.m_textBytes, kSceneTextBudgetBytes),
@@ -1976,7 +1982,7 @@ private:
         plan.canvases = {{width, height, false, std::nullopt}, {width, height, false, std::nullopt}};
         // A full-screen layer's rectangle is the scene canvas, placed as it is.
         plan.axes = fullScreen ? std::optional(Axes{1, 0, 0, 1}) : axesOf(object);
-        plan.scale = layerScale(plan.axes, pixelsPerUnit(m_budgetScale[0]), pixelsPerUnit(m_budgetScale[1]), width, height);
+        plan.scale = layerScale(plan.axes, r.m_budgetScale[0], r.m_budgetScale[1], width, height);
         for (const EffectInstance& instance : image.effects) {
             auto applied = effect(plan, image, instance, {width, height}, fullScreen);
             if (!applied) {
@@ -2769,7 +2775,7 @@ private:
             canvas.width = canvas.nominalWidth;
             canvas.height = canvas.nominalHeight;
         }
-        const CanvasSizes sizes = r.canvasSizes(r.m_canvasScale);
+        const CanvasSizes sizes = r.canvasSizes(r.m_canvasScale, r.canvasRoomLeft());
         for (std::size_t i = 0; i < sizes.size(); ++i) {
             r.m_canvases[i].width = sizes[i][0];
             r.m_canvases[i].height = sizes[i][1];
@@ -3065,8 +3071,6 @@ private:
     TextureResolution m_resolution;
     // Set by budget(): what the canvases and the text leave of the limit for the textures.
     std::uint64_t m_textureRoom = 0;
-    // View::canvasScale's units: what the budget counts the canvases at (firstScale()).
-    std::array<std::int16_t, 2> m_budgetScale{};
     std::span<const Setting> m_givenSettings;
     SceneScripting* m_scripting;
     // Of r.m_scripts; empty without.
@@ -3301,10 +3305,10 @@ SceneRenderer::CanvasSizes SceneRenderer::madeSizes() const
     return sizes;
 }
 
-void SceneRenderer::sizeShared(const EffectLayer& layer, std::array<std::int16_t, 2> scale, CanvasSizes& sizes) const
+void SceneRenderer::sizeShared(const EffectLayer& layer, Scale scale, CanvasSizes& sizes) const
 {
     const Canvas& picture = m_canvases[layer.pictures[0]];
-    const double s = layerScale(layer.axes, pixelsPerUnit(scale[0]), pixelsPerUnit(scale[1]), picture.nominalWidth, picture.nominalHeight);
+    const double s = layerScale(layer.axes, scale[0], scale[1], picture.nominalWidth, picture.nominalHeight);
     for (std::size_t i = layer.canvasBegin; i < layer.canvasEnd; ++i) {
         const Canvas& canvas = m_canvases[i];
         if (!canvas.kept) sizes[i] = canvasExtent(canvas.nominalWidth, canvas.nominalHeight, false, s);
@@ -3328,12 +3332,7 @@ std::uint64_t SceneRenderer::countedBytes(const CanvasSizes& sizes) const
 
 namespace {
 
-bool isLeast(std::array<std::int16_t, 2> scale) { return scale[0] == kLeastScale && scale[1] == kLeastScale; }
-
-std::array<std::int16_t, 2> stepDown(std::array<std::int16_t, 2> scale)
-{
-    return {std::int16_t(std::max<int>(scale[0] - 1, kLeastScale)), std::int16_t(std::max<int>(scale[1] - 1, kLeastScale))};
-}
+bool isLeast(Scale scale) { return scale[0] <= kLeastPerUnit && scale[1] <= kLeastPerUnit; }
 
 // Runs `attempt`. Short of memory, throws on for CanvasShortfall::Throw, else calls `fellShort` with why
 // and answers false.
@@ -3354,13 +3353,27 @@ template <class Attempt, class FellShort> bool fits(CanvasShortfall shortfall, A
 
 } // namespace
 
-SceneRenderer::CanvasSizes SceneRenderer::canvasSizes(std::array<std::int16_t, 2>& scale) const
+SceneRenderer::Scale SceneRenderer::stepDown(Scale scale) const
 {
-    const std::uint64_t room = canvasRoomLeft();
+    const double down = std::exp2(-1.0 / kScaleSteps);
+    const bool above = scale[0] > m_budgetScale[0] || scale[1] > m_budgetScale[1];
+    Scale next;
+    for (std::size_t a = 0; a < 2; ++a) {
+        if (scale[a] > m_budgetScale[a]) {
+            next[a] = std::max(scale[a] * down, m_budgetScale[a]);
+        } else {
+            next[a] = above ? scale[a] : std::max(scale[a] * down, kLeastPerUnit);
+        }
+    }
+    return next;
+}
+
+SceneRenderer::CanvasSizes SceneRenderer::canvasSizes(Scale& scale, std::uint64_t room) const
+{
     CanvasSizes sizes = madeSizes();
     for (;; scale = stepDown(scale)) {
         for (const EffectLayer& layer : m_effectLayers) sizeShared(layer, scale, sizes);
-        // Smaller steps never take more. At construction the scale the budget planned for fits; later,
+        // Smaller steps never take more. The budget's scale, which stepDown() stops on, fits at construction; later,
         // words grown since and what m_retired holds may leave too little even for the least.
         if (countedBytes(sizes) <= room || isLeast(scale)) return sizes;
     }
@@ -3380,7 +3393,7 @@ SceneRenderer::CanvasSizes SceneRenderer::textCanvasSizes(std::uint64_t room, bo
                 if (canvas.kept) sizes[i] = nominal ? std::array{canvas.nominalWidth, canvas.nominalHeight} : std::array{canvas.width, canvas.height};
             }
             int down = 0;
-            for (std::array<std::int16_t, 2> scale = m_canvasScale;; scale = stepDown(scale), ++down) {
+            for (Scale scale = m_canvasScale;; scale = stepDown(scale), ++down) {
                 sizeShared(layer, scale, sizes);
                 if (countedBytes(sizes) <= most) return down;
                 if (isLeast(scale)) return std::nullopt;
@@ -3396,23 +3409,29 @@ SceneRenderer::CanvasSizes SceneRenderer::textCanvasSizes(std::uint64_t room, bo
     return sizes;
 }
 
-void SceneRenderer::fitCanvases(std::array<std::int16_t, 2> wanted, std::array<std::int16_t, 2> least)
+bool SceneRenderer::fitCanvases(Scale wanted, Scale least, std::uint64_t room, const CanvasSizes& floor)
 {
-    if (m_canvases.empty() || wanted == m_canvasScale) return;
-    const CanvasSizes sizes = canvasSizes(wanted);
-    if (wanted[0] < least[0] || wanted[1] < least[1]) return;
-    if (sizes != madeSizes()) remake(sizes);
+    if (m_canvases.empty() || wanted == m_canvasScale) return false;
+    const CanvasSizes sizes = canvasSizes(wanted, room);
+    if (wanted[0] < least[0] || wanted[1] < least[1]) return false;
+    for (std::size_t i = 0; i < floor.size(); ++i) {
+        if (sizes[i][0] < floor[i][0] || sizes[i][1] < floor[i][1]) return false;
+    }
+    const bool remade = sizes != madeSizes();
+    if (remade) remake(sizes);
+    if (wanted != m_canvasScale) m_resizedAt = std::chrono::steady_clock::now();
     m_canvasScale = wanted;
     m_shortfallLogged = false;
+    return remade;
 }
 
 std::size_t SceneRenderer::textsDrawn() const { return m_texts.size(); }
 
-std::int16_t SceneRenderer::textStep(const TextLayer& text, std::array<std::int16_t, 2> scale) const
+std::int16_t SceneRenderer::textStep(const TextLayer& text, Scale scale) const
 {
     const Mat4& w = m_nodes[text.node].world.matrix;
-    const double x = pixelsPerUnit(scale[0]);
-    const double y = pixelsPerUnit(scale[1]);
+    const double x = scale[0];
+    const double y = scale[1];
     return scaleStep(std::max(std::hypot(x * w[0], y * w[1]), std::hypot(x * w[4], y * w[5])));
 }
 
@@ -3493,7 +3512,7 @@ void SceneRenderer::resizeFor(const EffectLayer& layer, const TextLayout& layout
     }
 }
 
-void SceneRenderer::refreshTexts(std::optional<std::array<std::int16_t, 2>> scale, bool shrink)
+void SceneRenderer::refreshTexts(std::optional<Scale> scale, bool shrink)
 {
     if (m_texts.empty()) return;
     pose();
@@ -3525,7 +3544,7 @@ void SceneRenderer::refreshTexts(std::optional<std::array<std::int16_t, 2>> scal
     }
     // Pictures far larger than any view needs go only when their room is wanted: one that pulses would
     // else be drawn again each time round.
-    const bool canvasesShort = (m_shortfall || m_textCanvasShort) && m_textBytes > m_textReserve;
+    const bool canvasesShort = (m_shortfall || m_fitShortfall || m_textCanvasShort) && m_textBytes > m_textReserve;
     const std::uint64_t canvases = countedBytes(madeSizes());
     fitTexts(plans, std::min(m_canvasRoom - std::min(canvases, m_canvasRoom), kSceneTextBudgetBytes), shrink || canvasesShort);
 
@@ -3859,32 +3878,41 @@ void SceneRenderer::clearKept(VkCommandBuffer cmd)
                          std::uint32_t(barriers.size()), barriers.data());
 }
 
-void SceneRenderer::growCanvases(std::array<std::int16_t, 2> need, CanvasShortfall shortfall)
+void SceneRenderer::growCanvases(Scale need, CanvasShortfall shortfall)
 {
-    const std::array<std::int16_t, 2> made = m_canvasScale;
+    const Scale made = m_canvasScale;
     if (need[0] <= made[0] && need[1] <= made[1]) return;
     const std::uint64_t room = canvasRoomLeft();
-    // Nothing that could let it through has changed: not tried again on every frame.
-    if (shortfall == CanvasShortfall::DrawSmaller && m_shortfall && m_shortfall->need == need && room <= m_shortfall->room) {
+    // Nothing that could let it through has changed: not tried again on every frame, nor on every move of a zoom.
+    if (shortfall == CanvasShortfall::DrawSmaller && m_shortfall && scaleStep(m_shortfall->need[0]) == scaleStep(need[0]) &&
+        scaleStep(m_shortfall->need[1]) == scaleStep(need[1]) && (!m_shortfall->room || room <= *m_shortfall->room)) {
         return;
     }
-    const auto ahead = [](std::int16_t step) { return std::int16_t(std::min(step + kGrowHeadroom, int(kMostScale))); };
+    const auto ahead = [](double perUnit) { return pixelsPerUnit(std::int16_t(std::min(scaleStep(perUnit) + kGrowHeadroom, int(kMostScale)))); };
     const auto fellShort = [&](const char* why) {
-        m_shortfall = Shortfall{need, room};
-        if (!m_shortfallLogged) {
-            std::fprintf(stderr,
-                         "SceneRenderer: no memory to make the effects' canvases as large as the screen asks; drawn with "
-                         "them as they are for now: %s\n",
-                         why);
-        }
-        m_shortfallLogged = true;
+        m_shortfall = Shortfall{need, std::nullopt};
+        logCanvasesShort(why);
     };
-    if (!fits(shortfall, [&] { fitCanvases(largerScale(made, {ahead(need[0]), ahead(need[1])}), made); }, fellShort)) return;
+    if (!fits(shortfall, [&] { fitCanvases(largerScale(made, {ahead(need[0]), ahead(need[1])}), made, room); }, fellShort)) return;
     if (m_canvasScale[0] >= need[0] && m_canvasScale[1] >= need[1]) {
         m_shortfall.reset();
+        if (m_fitShortfall && m_canvasScale[0] >= m_fitShortfall->need[0] && m_canvasScale[1] >= m_fitShortfall->need[1]) {
+            m_fitShortfall.reset();
+        }
     } else {
         m_shortfall = Shortfall{need, room};
     }
+}
+
+void SceneRenderer::logCanvasesShort(const char* why)
+{
+    if (!m_shortfallLogged) {
+        std::fprintf(stderr,
+                     "SceneRenderer: no memory to make the effects' canvases as large as the screen asks; drawn with "
+                     "them as they are for now: %s\n",
+                     why);
+    }
+    m_shortfallLogged = true;
 }
 
 // Every canvas not kept lies in one block: a layer's two pictures at its start, and each of its
@@ -4301,7 +4329,7 @@ void SceneRenderer::prepare(std::uint32_t width, std::uint32_t height, CanvasSho
             m_textShortAt = m_seconds;
         };
         // The pictures are every screen's, so one another screen still needs large is not taken for too large.
-        std::optional<std::array<std::int16_t, 2>> scale = view.canvasScale;
+        std::optional<Scale> scale = view.canvasScale;
         for (const View& other : m_kept) {
             if (scale && other.canvasScale) scale = largerScale(*scale, *other.canvasScale);
         }
@@ -4315,7 +4343,15 @@ void SceneRenderer::keep(std::span<const View> views)
 {
     m_device->assertGpuThread("SceneRenderer::keep");
     if (views.size() > kMaxViews) throw std::invalid_argument("SceneRenderer: more views than it keeps at once");
+    const std::optional<Scale> needBefore = keptNeed();
     m_kept.assign(views.begin(), views.end());
+    const std::optional<Scale> need = keptNeed();
+    // What fell short is tried again for another ask, and only then where memory ran out.
+    if (need != needBefore) {
+        m_resizedAt = std::chrono::steady_clock::now();
+        m_shortfall.reset();
+        m_fitShortfall.reset();
+    }
     // Waited for first, so a failed wait frees nothing the GPU may still read.
     for (const auto& framing : m_framings) {
         if (kept(*framing)) continue;
@@ -4330,15 +4366,10 @@ void SceneRenderer::keep(std::span<const View> views)
     });
     // Before the shrink, so it has the whole room.
     dropRetired();
-    m_shortfall.reset();
-    std::optional<std::array<std::int16_t, 2>> need;
-    for (const View& view : views) {
-        if (view.canvasScale) need = need ? largerScale(*need, *view.canvasScale) : *view.canvasScale;
-    }
     // Smaller only past a doubling, so a zoom dragged back and forth settles.
-    const std::array<std::int16_t, 2> made = m_canvasScale;
-    if (need && made[0] - (*need)[0] > kScaleSteps && made[1] - (*need)[1] > kScaleSteps) {
-        fitCanvases(*need, {kLeastScale, kLeastScale});
+    const Scale made = m_canvasScale;
+    if (need && made[0] > 2 * (*need)[0] && made[1] > 2 * (*need)[1]) {
+        fitCanvases(*need, {kLeastPerUnit, kLeastPerUnit}, canvasRoomLeft());
         dropRetired();
     }
     // Not forgotten: the caller is yet to be told of the words that were short.
@@ -4349,6 +4380,70 @@ void SceneRenderer::keep(std::span<const View> views)
         m_textShortAt.reset();
         dropRetired();
     }
+}
+
+std::optional<Scale> SceneRenderer::keptNeed() const noexcept
+{
+    std::optional<Scale> need;
+    for (const View& view : m_kept) {
+        if (view.canvasScale) need = need ? largerScale(*need, *view.canvasScale) : *view.canvasScale;
+    }
+    return need;
+}
+
+std::optional<Scale> SceneRenderer::unfittedNeed() const
+{
+    const std::optional<Scale> need = keptNeed();
+    if (!need || m_canvases.empty() || m_canvasScale == *need) return std::nullopt;
+    // Short of memory for this ask, or of room and none has come since. A growth's falling short does not count: it
+    // went for more, in coarser steps.
+    if (m_fitShortfall && m_fitShortfall->need == *need && (!m_fitShortfall->room || canvasRoomLeft() <= *m_fitShortfall->room)) {
+        return std::nullopt;
+    }
+    return need;
+}
+
+std::optional<std::chrono::steady_clock::time_point> SceneRenderer::unfittedSince() const
+{
+    if (!unfittedNeed()) return std::nullopt;
+    return m_resizedAt;
+}
+
+bool SceneRenderer::fitExactly()
+{
+    m_device->assertGpuThread("SceneRenderer::fitExactly");
+    const std::optional<Scale> need = unfittedNeed();
+    if (!need) return false;
+    // What the GPU is done with gives its room back first.
+    freeRetired();
+    const std::uint64_t room = canvasRoomLeft();
+    const Scale made = m_canvasScale;
+    const CanvasSizes madeNow = madeSizes();
+    // Per canvas, not per axis: a layer's size follows both axes, and canvasSizes() steps both down together.
+    CanvasSizes floor = madeNow;
+    for (const EffectLayer& layer : m_effectLayers) sizeShared(layer, *need, floor);
+    for (std::size_t i = 0; i < floor.size(); ++i) floor[i] = {std::min(floor[i][0], madeNow[i][0]), std::min(floor[i][1], madeNow[i][1])};
+    const Scale smaller{std::min(made[0], (*need)[0]), std::min(made[1], (*need)[1])};
+    const Scale anyScale{kLeastPerUnit, kLeastPerUnit};
+    // Until it is known to have reached it, so that a refusal is not tried again for the same ask in the same room.
+    m_fitShortfall = Shortfall{*need, room};
+    const auto fellShort = [&](const char* why) {
+        m_fitShortfall->room.reset();
+        logCanvasesShort(why);
+    };
+    bool remade = false;
+    fits(CanvasShortfall::DrawSmaller, [&] { remade = fitCanvases(*need, anyScale, room, floor); }, fellShort);
+    if (m_canvasScale == made) {
+        fits(CanvasShortfall::DrawSmaller, [&] { remade = fitCanvases(smaller, anyScale, room, floor); }, fellShort);
+    }
+    // The room has shrunk below them, as when text has grown since: down together from them as far as it needs. Against
+    // the room without what m_retired holds, which the GPU is done with in a few frames.
+    if (const std::uint64_t lasting = canvasRoomBeside(m_textBytes); m_canvasScale == made && countedBytes(madeNow) > lasting) {
+        fits(CanvasShortfall::DrawSmaller, [&] { remade = fitCanvases(stepDown(made), anyScale, lasting); }, fellShort);
+    }
+    if (m_canvasScale == *need) m_fitShortfall.reset();
+    if (m_shortfall && m_canvasScale[0] >= m_shortfall->need[0] && m_canvasScale[1] >= m_shortfall->need[1]) m_shortfall.reset();
+    return remade;
 }
 
 SceneRenderer::Framing& SceneRenderer::framingFor(const View& view)
