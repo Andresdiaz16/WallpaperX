@@ -94,10 +94,14 @@ ApplyController::ApplyController(KScreenClient& kscreen, LibraryManager& library
     connect(&m_library, &LibraryManager::propertyValuesReset, this, [this] { remember(Refused::Forget); });
     connect(&m_daemon, &DaemonClient::serviceStarted, this, [this] {
         if (m_live) {
-            // A new id, so a reply from the daemon that went away records nothing.
+            // A new id, so a reply from the daemon that went away records nothing. What it holds is known once its
+            // status is read (followStatus()): a wallpaper sent again would be an apply, which starts a scene over.
             m_live->id = ++m_lastLiveId;
             m_live->sent.reset();
-            sendLive();
+            if (!m_liveError.isEmpty()) {
+                m_liveError.clear();
+                emit liveChanged();
+            }
         }
     });
     connect(&m_kscreen, &KScreenClient::selectionChanged, this, [this] {
@@ -564,11 +568,14 @@ void ApplyController::followStatus()
     if (linkEnds) {
         unlink();
     } else if (m_live && !m_live->sent && !m_sending.contains(m_live->monitorId)) {
-        // A link whose wallpaper was being set again, and that failed: the screen shows it after all, so
-        // what it holds stands for what was sent, and the controls' difference goes by monitor.
+        // A daemon that started again, or a link whose wallpaper was being set again and failed. Where the screen
+        // shows it, what it holds stands for what was sent, and the controls' difference goes by monitor. Where it
+        // shows nothing, the wallpaper is set again, unless that is what failed: then the next edit tries it.
         const DaemonStatus& status = m_daemon.status();
         if (showing(status, m_live->connector, m_live->type, m_live->assetPath) == m_live->monitorId) {
             m_live->sent = status.wallpapers.value(m_live->monitorId).properties;
+            sendLive();
+        } else if (m_liveError.isEmpty()) {
             sendLive();
         }
     }
@@ -677,6 +684,10 @@ void ApplyController::sendLive()
     // One at a time to a screen, the latest values next: a slider moves faster than the daemon answers.
     if (const auto inFlight = m_sending.find(m_live->monitorId); inFlight != m_sending.end()) {
         inFlight->next = Queued{*m_live, m_library.sentValues()};
+        return;
+    }
+    // Whether a daemon not read yet holds the wallpaper is for followStatus() to find, once it is.
+    if (!m_live->sent && m_daemon.state() != DaemonClient::State::Ready) {
         return;
     }
     const QVariantMap values = m_library.sentValues();

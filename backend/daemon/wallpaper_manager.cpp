@@ -1481,6 +1481,7 @@ uint64_t WallpaperManager::requestWallpaper(const std::string& type, const std::
         // Bumped even when type and path are what this monitor already held: the same path can
         // name different bytes, and a decode session opened on the old ones must not be reused.
         ++state.wallpaperSeq;
+        state.restartOwed = MonitorState::RestartOwed{state.wallpaperSeq, std::chrono::steady_clock::now()};
         state.lastError.clear();
         state.quarantined = false;
         wallpaperSeq = state.wallpaperSeq;
@@ -5024,6 +5025,9 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
     Placement laid;
     // With it too, for a scene: a change of it overtakes this pass where it shows.
     PostProcessing postProcessing = kDefaultPostProcessing;
+    // A client's apply of a scene whose restart is owed, and its values.
+    std::optional<MonitorState::RestartOwed> restart;
+    WallpaperProperties restartWith;
     {
         std::lock_guard<std::mutex> stateLock(m_stateMutex);
         auto it = m_monitors.find(monitorId);
@@ -5053,6 +5057,12 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
         size = targetSizeLocked(monitorId);
         laid = placement(it->second.properties);
         postProcessing = postProcessingLocked();
+        std::optional<MonitorState::RestartOwed>& owed = it->second.restartOwed;
+        if (owed && (owed->wallpaperSeq != wallpaperSeq || drawableType(type) != Drawable::Scene)) owed.reset();
+        if (owed) {
+            restart = owed;
+            restartWith = it->second.properties;
+        }
     }
 
     const std::optional<Drawable> kind = drawableType(type);
@@ -5084,6 +5094,17 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
     }
 
     PassBreaks breaks(*this, other, monitorId, wallpaperSeq);
+
+    // The restart is the apply's first attempt's to do: once that is done, or has failed, a later pass for this
+    // wallpaper -- a retry, a new size or layout -- starts nothing over. A deferred pass, and one held back by a
+    // stop, leave it to the same request's next pass.
+    const auto restartSettled = [&] {
+        std::lock_guard<std::mutex> stateLock(m_stateMutex);
+        const auto it = m_monitors.find(monitorId);
+        if (it != m_monitors.end() && it->second.restartOwed && it->second.restartOwed->wallpaperSeq == restart->wallpaperSeq) {
+            it->second.restartOwed.reset();
+        }
+    };
 
     // Everything expensive happens here, outside m_stateMutex: decoding the image,
     // uploading the texture, building the pipeline, creating the target. None of it
@@ -5172,6 +5193,10 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
                 } catch (const std::bad_alloc&) {
                 }
             } else if (*kind == Drawable::Scene) {
+                if (restart) {
+                    restartAppliedSceneLocked(monitorId, path, restartWith, restart->requested, breaks);
+                    restartSettled();
+                }
                 // Building one carries its own record and its own relief of a shortage, as a video's
                 // open does.
                 scene = &sceneSessionLocked(monitorId, path, wallpaperSeq, {size, laid}, sceneNotApplied, breaks);
@@ -5371,6 +5396,7 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
         }
         return {};
     }
+    if (restart) restartSettled();
 
     // Here, not only after the commit block, which an overtaken pass returns from inside: the newer
     // pass must not draw on a device this failure may have lost, nor reuse what it kept.

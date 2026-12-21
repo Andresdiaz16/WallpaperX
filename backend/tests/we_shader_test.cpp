@@ -498,6 +498,51 @@ void refusals()
                "a compile error is reported as one");
 }
 
+// GOAL (P4.517, compiled half): a value both stages declare and annotate alike is one parameter, as
+//       before; one they annotate with different settings is a parameter per stage, each with its own
+//       setting, default and place in the buffer.
+// WHY-THIS-SHAPE: parameters counted by name, since a duplicated but equal pair draws exactly as one
+//       shared value and no pixel can show it. The drawn half (each stage reading its own) is we_render's
+//       stageValues.
+// CONTROL (control_batch.sh, we_shader --phase stageParameters, each restored):
+//       backend/daemon/we_compat/shader_annotations.cpp sameSetting() answering false -> "FAIL: a value
+//       both stages annotate alike stays one parameter"; annotationsOf() never filling fragmentOwn ->
+//       "FAIL: a value the stages annotate with different settings is one parameter per stage".
+void stageParameters()
+{
+    const auto program = [](const char* pixelAnnotation) {
+        ProgramInput in = minimal(std::string("uniform float g_Speed; // ") + pixelAnnotation +
+                                  "\nvarying float v_Speed;\nvoid main() { gl_FragColor = vec4(v_Speed, g_Speed, 0.0, 1.0); }\n");
+        in.vertex.bytes = "attribute vec3 a_Position;\nuniform float g_Speed; // {\"material\":\"speed\",\"default\":0.2}\n"
+                          "varying float v_Speed;\nvoid main() { gl_Position = vec4(a_Position, 1.0); v_Speed = g_Speed; }\n";
+        return translateProgram(in);
+    };
+    const auto named = [](const Program& p) {
+        std::vector<const Parameter*> out;
+        for (const Parameter& parameter : p.parameters) {
+            if (parameter.name == "g_Speed") out.push_back(&parameter);
+        }
+        return out;
+    };
+    const auto same = program(R"({"material":"speed","default":0.2})");
+    const auto own = program(R"({"material":"speeduv","default":0.6})");
+    if (!same || !own) {
+        harnessFailure("a two-stage g_Speed program did not compile: " + (same ? own.error() : same.error()));
+        return;
+    }
+    const auto shared = named(*same);
+    check(shared.size() == 1 && shared[0]->material == "speed" && shared[0]->defaultValue == std::vector<double>{0.2},
+          "a value both stages annotate alike stays one parameter");
+    const auto split = named(*own);
+    const bool perStage = split.size() == 2 && split[0]->offset != split[1]->offset && own->parameterFor("speed") != nullptr &&
+                          own->parameterFor("speed")->defaultValue == std::vector<double>{0.2} && own->parameterFor("speeduv") != nullptr &&
+                          own->parameterFor("speeduv")->defaultValue == std::vector<double>{0.6};
+    check(perStage, "a value the stages annotate with different settings is one parameter per stage");
+    if (!perStage) {
+        for (const Parameter* p : split) std::fprintf(stderr, "  g_Speed: material %s, offset %u\n", p->material.c_str(), p->offset);
+    }
+}
+
 // GOAL: a decoded program is one a drawing can rely on: every truncation, a damaged SPIR-V header and
 //       each field out of range (below) are refused, and a compiler request is not taken for a program.
 void decoding()
@@ -3708,7 +3753,7 @@ int main(int argc, char** argv)
     using Phase = std::pair<const char*, void (*)()>;
     const std::vector<Phase> synthetic = {
         {"digests", digests}, {"translates", translates}, {"combos", combos},   {"refusals", refusals},
-        {"decoding", decoding}, {"qualifiers", qualifiers}, {"longerInputs", longerInputs}, {"shapes", shapes},
+        {"stageParameters", stageParameters}, {"decoding", decoding}, {"qualifiers", qualifiers}, {"longerInputs", longerInputs}, {"shapes", shapes},
         {"headerMacros", headerMacros},
         {"textHandling", textHandling}, {"overloadsAndTag", overloadsAndTag}, {"conversionRules", conversionRules},
         {"conversionBuiltIns", conversionBuiltIns},

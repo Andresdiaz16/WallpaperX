@@ -1398,6 +1398,16 @@ private:
         // wallpaper -- and comparing paths instead would call a file rewritten in place the same
         // wallpaper, leaving a decoder open on bytes that are gone.
         uint64_t wallpaperSeq = 0;
+        // A client's apply of a scene whose restart has not been done: the apply's first pass that is not deferred or
+        // held back by a stop starts the scene over on every screen showing it (restartAppliedSceneLocked), and clears
+        // this whether it got that far or failed before. restoreSaved() moves wallpaperSeq alone, so a wallpaper
+        // restored restarts nothing.
+        struct RestartOwed {
+            uint64_t wallpaperSeq = 0;
+            // When the apply was asked for.
+            std::chrono::steady_clock::time_point requested;
+        };
+        std::optional<RestartOwed> restartOwed;
 
         // The latest unbroken run of requestSeq bumps made by a layout change alone: those in
         // (from, to]. It stands only while `to` is still requestSeq, so any other bump ends it.
@@ -1570,10 +1580,11 @@ private:
         // closed, or when it left one, so the session built for it next carries on from there. Only
         // for a monitor a pass has shown that scene on (sceneBuilt). `moves`: the picture was due to
         // change, so a session is built again as soon as this monitor plays, as one is for a scene that follows the
-        // music while it is told of it; a scene with nothing due keeps its picture with none.
+        // music while it is told of it; a scene with nothing due keeps its picture with none. `seconds` is nothing where an apply
+        // started the scene over: the screen takes the time of a session showing it then, or 0.
         struct SceneLeftAt {
             uint64_t forSeq = 0;
-            double seconds = 0;
+            std::optional<double> seconds;
             bool moves = false;
         };
         std::optional<SceneLeftAt> sceneLeftAt;
@@ -2600,8 +2611,20 @@ private:
     // Builds what the next frame of every screen in `session` needs. Takes m_stateMutex.
     void prepareScreensLocked(SceneSession& session);
     // Where the scene's clock stands for the screen with that wallpaper, or stood when its session was given back; nothing
-    // for one that has not shown it. Takes m_stateMutex.
+    // for one that has not shown it, or that an apply started over since. Takes m_stateMutex.
     std::optional<double> placeInSceneLocked(int monitorId, uint64_t wallpaperSeq);
+    // An apply starts the scene from 0, as Wallpaper Engine's does, on every screen showing it: run by the apply's pass
+    // on `monitorId` just before its session is found or built, with the scene folder, the values applied and when the
+    // apply was asked for. Every session drawing it with the values those resolve to is given back, as Restarted, and
+    // every screen holding it whose own values resolve to those forgets its place, so that the pass builds it at 0 and
+    // the screens that move join it. One kept in a session drawn with other values is not started over: it stays on that
+    // session's clock, and carries that time on into a session of its own. A session whose clock has stood at 0 since
+    // `requested` stays, and the pass joins it: it is already where a restart would put it. A screen without a session resolves
+    // values against the item's project.json as it is now, read as a build reads it; one in a session, against that
+    // session's. Gives way across the read, and changes nothing when it throws. Caller must hold m_gpuMutex, not
+    // m_stateMutex.
+    void restartAppliedSceneLocked(int monitorId, const std::string& path, const WallpaperProperties& properties,
+                                   std::chrono::steady_clock::time_point requested, PassBreaks& breaks);
 
     // Why a session's renderer was given back, as logSceneGivenBack() words it.
     enum class SceneGivenBack {
@@ -2614,6 +2637,7 @@ private:
         Failed,          // "failed": its draw, its device, or the last screen in it failing
         Textures,        // "texture resolution": for one with the textures of another
         Copies,          // "compressed pictures": for one with its pictures compressed, or no longer
+        Restarted,       // "restarted": by an apply of its scene (restartAppliedSceneLocked)
     };
     // The one line saying a session's renderer is given back: the screens whose scene it was, why,
     // how long after its last draw, and the item. Every path that frees a session writes it, once.

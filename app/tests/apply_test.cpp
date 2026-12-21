@@ -39,6 +39,8 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <tuple>
+#include <utility>
 
 using namespace wallpaperx;
 using namespace wallpaperx::apptest;
@@ -1309,12 +1311,12 @@ void positionOnTheWire() {
            QStringLiteral("S15.733: the live edit sent %1 (%2 call(s)), not %3; the daemon would say \"%4\"")
                .arg(describeMap(edited)).arg(edits().size()).arg(describeMap(wantEdited), QString::fromStdString(editVerdict)));
 
-    // GOAL: S15.734 -- a mode changed while the daemon is gone reaches the daemon that returns in the
-    //       SetWallpaperWithProperties re-send, the framing kept beside it.
+    // GOAL: S15.734 -- a mode changed while the daemon is gone reaches the daemon that returns showing the wallpaper, in
+    //       one SetWallpaperProperties, the framing kept beside it.
     // WHY-THIS-SHAPE: graded on the call the returned stand-in received, as S15.647 is; the wait's deadline
     //       fails the check.
-    // CONTROL: app/daemon/daemon_client.cpp `emit serviceStarted();` deleted (control_batch 2026-10-18 and
-    //       2026-10-28, reverted) -> red, "S15.734: after the daemon returned it received {} (0 call(s)), not {..., position=fit(QString), ...}".
+    // CONTROL: control_batch 2026-12-20 (T68a), reverted, app/daemon/apply_controller.cpp: followStatus()'s `m_live->sent = status.wallpapers...` deleted ->
+    //       red, "S15.734: after the daemon returned it received {} (0 call(s)) and the wallpaper 1 time(s), not {..., position=fit(QString), ...} once ..."
     const bool quiet = rig.repliesHandled() && rig.daemonDrained();
     rig.daemonFake->stop();
     const bool gone = waitUntil([&] { return rig.client->state() == DaemonClient::State::Unavailable; }, kWaitMs);
@@ -1327,10 +1329,10 @@ void positionOnTheWire() {
         return;
     }
     const QVariantMap wantResent = framed("fit", 2.0, -0.25, 1.0);
-    const bool resent = waitUntil([&] { return describeMap(lastOf(withProperties(), 3)) == describeMap(wantResent); }, kWaitMs);
-    expect(resent && daemonVerdictOnSent(lastOf(withProperties(), 3), "video").empty(),
-           QStringLiteral("S15.734: after the daemon returned it received %1 (%2 call(s)), not %3")
-               .arg(describeMap(lastOf(withProperties(), 3))).arg(withProperties().size()).arg(describeMap(wantResent)));
+    const bool resent = waitUntil([&] { return describeMap(lastOf(edits(), 1)) == describeMap(wantResent); }, kWaitMs) && rig.settled();
+    expect(resent && edits().size() == 1 && withProperties().isEmpty() && daemonVerdictOnSent(lastOf(edits(), 1), "video").empty(),
+           QStringLiteral("S15.734: after the daemon returned it received %1 (%2 call(s)) and the wallpaper %3 time(s), not %4 once and the wallpaper never")
+               .arg(describeMap(lastOf(edits(), 1))).arg(edits().size()).arg(withProperties().size()).arg(describeMap(wantResent)));
 }
 
 void failureSentences() {
@@ -1515,105 +1517,130 @@ void daemonPresence() {
 }
 
 void daemonReturn() {
-    constexpr const char* goals = "S15.647, S15.648";
+    constexpr const char* goals = "S15.647, S15.648, S15.688, P4.523";
     Rig rig;
     if (!build(rig, goals, QStringLiteral("return"))) {
         return;
     }
-    // The re-send names the wallpaper (SetWallpaperWithProperties, properties third); a later edit
-    // on the same daemon addresses the monitor alone (SetWallpaperProperties).
-    const auto resends = [&] { return rig.sent("SetWallpaperWithProperties"); };
-    const auto edits = [&] { return rig.sent("SetWallpaperProperties"); };
+    FakeDaemon& d = *rig.daemonFake;
+    const QString speedKey = QStringLiteral("speed");
     const QString asset = rig.ocean + QStringLiteral("/assets/video.mp4");
-    const auto speedResent = [&] {
-        const auto r = resends();
-        if (r.isEmpty() || r.back().args.value(0).toString() != u"video" || r.back().args.value(1).toString() != asset ||
-            r.back().args.value(2).toInt() != 0) {
-            return QVariant();
-        }
-        return r.back().args.value(3).toMap().value(QStringLiteral("speed"));
-    };
-    const auto describeResends = [&] {
+    // Every SetWallpaper* call since the log was cleared: the wallpaper named (an apply, which starts a scene over), as
+    // "apply <type> <file> <id> speed=v", or the properties of a monitor alone, as "properties <id> speed=v".
+    const auto sent = [&] {
         QStringList out;
-        for (const FakeCall& c : resends()) {
-            out.append(c.args.value(1).toString() + u' ' + c.args.value(2).toString() + u' ' + describeMap(c.args.value(3).toMap()));
+        for (const FakeCall& c : d.calls) {
+            if (c.member == u"SetWallpaperWithProperties") {
+                out.append(QStringLiteral("apply %1 %2 %3 speed=%4").arg(c.args.value(0).toString(), c.args.value(1).toString(),
+                                                                         c.args.value(2).toString(), c.args.value(3).toMap().value(speedKey).toString()));
+            } else if (c.member == u"SetWallpaperProperties") {
+                out.append(QStringLiteral("properties %1 speed=%2").arg(c.args.value(0).toString(), c.args.value(1).toMap().value(speedKey).toString()));
+            }
         }
-        return u'[' + joined(out) + u']';
+        return out;
     };
-    const bool applied = rig.apply();
-    const bool live = applied && rig.applier->liveOutput() == u"DP-1";
-    if (!live) {
+    int reads = 0;
+    const auto counter = QObject::connect(rig.client.get(), &DaemonClient::statusRead, [&] { ++reads; });
+    const auto disconnected = qScopeGuard([&] { QObject::disconnect(counter); });
+    // The daemon gone and back, `meanwhile` run between; false, a harness fault, where that could not be staged.
+    const auto restart = [&](const std::function<bool()>& meanwhile) {
+        const bool quiet = rig.settled();
+        d.stop();
+        const bool gone = waitUntil([&] { return rig.client->state() == DaemonClient::State::Unavailable; }, kWaitMs);
+        const bool staged = quiet && gone && meanwhile();
+        d.calls.clear();
+        reads = 0;
+        const QString back = d.start();
+        if (staged && back.isEmpty()) {
+            return true;
+        }
+        harnessFailure(std::string(goals) + ": the daemon's restart could not be staged: " + back.toStdString());
+        return false;
+    };
+    // The returned daemon read, and everything that made the app send handled.
+    const auto acted = [&] { return waitUntil([&] { return reads > 0; }, kWaitMs) && rig.settled(); };
+
+    if (!rig.apply() || rig.applier->liveOutput() != u"DP-1" || !d.screens.contains(0)) {
         harnessFailure(std::string(goals) + ": the Apply this phase starts from did not leave DP-1 live");
         return;
     }
 
-    // GOAL: S15.647 -- a speed changed while the daemon is gone reaches the daemon that returns, before
-    //       the user touches anything again, as SetWallpaperWithProperties naming the open wallpaper and
-    //       its monitor, and the "not running" sentence that change left is cleared.
-    // WHY-THIS-SHAPE: graded on the call the stand-in daemon received after its name came back, not on
-    //       the app's state: an app that only cleared its sentence would pass a check of the app alone
-    //       while the daemon plays the old speed. The wallpaper is named because a restarted daemon may
-    //       hold another one on that monitor. The wait's deadline fails the check.
-    // CONTROL: control_batch, 2026-10-17, each reverted: app/daemon/daemon_client.cpp, `emit
-    //       serviceStarted();` deleted (re-run 2026-10-28) -> red, "S15.647: after the daemon returned it received [] naming the
-    //       wallpaper and 0 SetWallpaperProperties, the app shows "... is not running.""; app/daemon/
-    //       apply_controller.cpp sendLive()'s `if (m_live->sent)` made `if (true)` (re-sent by monitor alone)
-    //       -> red, "... received [] naming the wallpaper and 1 SetWallpaperProperties ...".
-    rig.daemonFake->stop();
-    const bool gone = waitUntil([&] { return rig.client->state() == DaemonClient::State::Unavailable; }, kWaitMs);
-    rig.library->setPropertyValue(QStringLiteral("speed"), 2.0);
-    const bool failedShown = waitUntil([&] { return !rig.applier->liveError().isEmpty(); }, kWaitMs);
-    if (!gone || !failedShown) {
-        harnessFailure(std::string(goals) + ": the edit made with the daemon gone was not refused, so there is nothing to re-send");
+    // GOAL: S15.647, P4.523 -- a daemon that returns showing the wallpaper is sent nothing before its status is read, then
+    //       the speed changed while it was gone, before the user touches anything again, as one SetWallpaperProperties and
+    //       never the wallpaper itself, which would start a scene over; and the "not running" sentence is cleared.
+    // WHY-THIS-SHAPE: graded on the calls the stand-in received after its name came back, not on the app's state: an app
+    //       that only cleared its sentence would pass a check of the app alone while the daemon plays the old speed.
+    //       GetStatus is held, so that whatever the app sends by itself on the restart provably comes without having read it.
+    // CONTROL: control_batch 2026-12-20 (T68a), reverted, app/daemon/apply_controller.cpp, each alone: the serviceStarted handler sending the wallpaper at
+    //       once -> red, "S15.647: before its status was read (asked for 1) the returned daemon received [apply video .../video.mp4 0 speed=2]; ...";
+    //       followStatus()'s `m_live->sent = status.wallpapers...` deleted -> red, "S15.647: after the daemon returned showing the
+    //       wallpaper it received [apply video .../video.mp4 0 speed=2] ...".
+    d.hold.insert(QStringLiteral("GetStatus"));
+    if (!restart([&] {
+            rig.library->setPropertyValue(speedKey, 2.0);
+            return waitUntil([&] { return !rig.applier->liveError().isEmpty(); }, kWaitMs);
+        })) {
         return;
     }
-    rig.daemonFake->calls.clear();
-    const QString restarted = rig.daemonFake->start();
-    if (!restarted.isEmpty()) {
-        harnessFailure(std::string(goals) + ": the daemon stand-in could not take its name back: " + restarted.toStdString());
-        return;
-    }
-    const bool resent = waitUntil([&] { return speedResent() == QVariant(2.0); }, kWaitMs);
-    const bool cleared = waitUntil([&] { return rig.applier->liveError().isEmpty(); }, kWaitMs);
-    expect(resent && cleared && edits().isEmpty(),
-           QStringLiteral("S15.647: after the daemon returned it received %1 naming the wallpaper and %2 SetWallpaperProperties, the app shows \"%3\"")
-               .arg(describeResends()).arg(edits().size()).arg(rig.applier->liveError()));
+    const bool asked = waitUntil([&] { return !d.held.isEmpty(); }, kWaitMs) && rig.settled();
+    const QStringList unread = sent();
+    d.hold.clear();
+    d.release();
+    const bool read = acted();
+    expect(asked && unread.isEmpty(),
+           QStringLiteral("S15.647: before its status was read (asked for %1) the returned daemon received [%2]; expected nothing").arg(asked).arg(joined(unread)));
+    expect(read && sent() == QStringList{QStringLiteral("properties 0 speed=2")} && rig.applier->liveError().isEmpty(),
+           QStringLiteral("S15.647: after the daemon returned showing the wallpaper it received [%1], the app shows \"%2\"; expected one "
+                          "SetWallpaperProperties with speed 2 and no sentence").arg(joined(sent()), rig.applier->liveError()));
 
-    // GOAL: S15.688 -- once the re-send naming the wallpaper is accepted, the next edit addresses the
-    //       monitor alone (SetWallpaperProperties) and does not set the wallpaper again.
-    // WHY-THIS-SHAPE: read once the re-send's reply is handled and the edit has reached the stand-in, so
-    //       an edit sent before the reply landed, which may rightly be a second full call, is not graded.
-    // CONTROL: app/daemon/apply_controller.cpp sendLive()'s `if (m_live->sent)` made `if (false)` (control_batch,
-    //       2026-10-17, reverted) -> red, "S15.688: after the accepted re-send an edit sent 0
-    //       SetWallpaperProperties (speed "") and [.../ocean/assets/video.mp4 0 {... speed=0.5 ...}]".
-    const bool resendSettled = rig.repliesHandled() && rig.daemonDrained() && rig.repliesHandled();
-    rig.daemonFake->calls.clear();
-    rig.library->setPropertyValue(QStringLiteral("speed"), 0.5);
-    const bool edited = waitUntil([&] { return !edits().isEmpty(); }, kWaitMs) && rig.daemonDrained();
-    const QVariant editSpeed = edits().isEmpty() ? QVariant() : edits().back().args.value(1).toMap().value(QStringLiteral("speed"));
-    expect(resendSettled && edited && editSpeed == QVariant(0.5) && resends().isEmpty(),
-           QStringLiteral("S15.688: after the accepted re-send an edit sent %1 SetWallpaperProperties (speed \"%2\") and %3")
-               .arg(edits().size()).arg(editSpeed.toString()).arg(describeResends()));
+    // GOAL: S15.688 -- after that, the next edit is again one SetWallpaperProperties, the wallpaper not sent.
+    // CONTROL: control_batch 2026-12-20 (T68a), reverted, app/daemon/apply_controller.cpp sendTo()'s `if (to.sent)` made `if (false)` -> red, "S15.688: an edit
+    //       after the daemon returned sent [apply video .../video.mp4 0 speed=0.5]; ...", beside the other phases' live edits.
+    d.calls.clear();
+    rig.library->setPropertyValue(speedKey, 0.5);
+    const bool edited = rig.settled();
+    expect(edited && sent() == QStringList{QStringLiteral("properties 0 speed=0.5")},
+           QStringLiteral("S15.688: an edit after the daemon returned sent [%1]; expected one SetWallpaperProperties with speed 0.5").arg(joined(sent())));
 
-    // GOAL: S15.648 -- the open wallpaper's values are re-sent on every daemon start, even when the
-    //       app's last change was accepted: a restarted daemon holds only what it saved.
-    // WHY-THIS-SHAPE: the second restart follows an accepted change, which is the case an app keeping
-    //       "what the daemon accepted" across the restart would skip as already sent.
-    // CONTROL: app/daemon/apply_controller.cpp, `m_live->sent.reset();` in the serviceStarted handler
-    //       deleted (control_batch, re-run 2026-10-17 and 2026-10-28) -> red, "S15.648: after a restart following an accepted
-    //       change the daemon received [] naming the wallpaper and 0 SetWallpaperProperties", beside S15.647's.
-    const bool drained = rig.repliesHandled() && rig.daemonDrained();
-    rig.daemonFake->stop();
-    const bool goneAgain = waitUntil([&] { return rig.client->state() == DaemonClient::State::Unavailable; }, kWaitMs);
-    rig.daemonFake->calls.clear();
-    const QString again = rig.daemonFake->start();
-    if (!drained || !goneAgain || !again.isEmpty()) {
-        harnessFailure(std::string(goals) + ": the second restart could not be staged: " + again.toStdString());
+    // GOAL: S15.648, P4.523 -- a daemon that returns showing the wallpaper as the app has it is sent nothing; one that
+    //       saved an older speed is sent the app's, though the daemon before it had accepted that already.
+    // WHY-THIS-SHAPE: both restarts follow an accepted change; an app keeping "what the daemon accepted" across the restart
+    //       would skip the second as sent. "Nothing" is read once the app has read the status and every call it made has arrived.
+    // CONTROL: control_batch 2026-12-20 (T68a), reverted, app/daemon/apply_controller.cpp, each alone: followStatus()'s `m_live->sent = status.wallpapers...`
+    //       deleted -> red, "S15.648: a daemon that returned with the app's own values (read 1) received [apply video ... speed=0.5]; ...";
+    //       the serviceStarted handler's `m_live->sent.reset();` deleted -> red, "S15.648: a daemon that returned with an older
+    //       speed (read 1) received []; ...".
+    if (!restart([] { return true; })) {
         return;
     }
-    const bool resentAgain = waitUntil([&] { return speedResent() == QVariant(0.5); }, kWaitMs);
-    expect(resentAgain, QStringLiteral("S15.648: after a restart following an accepted change the daemon received %1 naming the wallpaper and %2 SetWallpaperProperties")
-                            .arg(describeResends()).arg(edits().size()));
+    const bool same = acted();
+    expect(same && sent().isEmpty(),
+           QStringLiteral("S15.648: a daemon that returned with the app's own values (read %1) received [%2]; expected nothing").arg(same).arg(joined(sent())));
+    if (!restart([&] {
+            d.screens[0].properties.insert(speedKey, 1.0);
+            return true;
+        })) {
+        return;
+    }
+    const bool older = acted();
+    expect(older && sent() == QStringList{QStringLiteral("properties 0 speed=0.5")},
+           QStringLiteral("S15.648: a daemon that returned with an older speed (read %1) received [%2]; expected one SetWallpaperProperties with speed 0.5")
+               .arg(older).arg(joined(sent())));
+
+    // GOAL: P4.523 -- a daemon that returns showing nothing on that screen is sent the open wallpaper again, once, with its values.
+    // CONTROL: control_batch 2026-12-20 (T68a), reverted, app/daemon/apply_controller.cpp followStatus()'s `else if (m_liveError.isEmpty())` branch deleted ->
+    //       red, "P4.523: a daemon that returned showing nothing (read 1) received []; ...".
+    if (!restart([&] {
+            d.wallpapers.clear();
+            d.screens.clear();
+            return true;
+        })) {
+        return;
+    }
+    const bool empty = acted();
+    expect(empty && sent() == QStringList{QStringLiteral("apply video %1 0 speed=0.5").arg(asset)} && rig.applier->liveOutput() == u"DP-1",
+           QStringLiteral("P4.523: a daemon that returned showing nothing (read %1) received [%2]; expected the wallpaper once, with speed 0.5")
+               .arg(empty).arg(joined(sent())));
 }
 
 void persistenceSignal() {
@@ -2998,14 +3025,14 @@ void liveFollowsStatus() {
     expect(editSettled && targets() == QStringList{QStringLiteral("SetWallpaperProperties %1").arg(dp1)},
            QStringLiteral("S15.1010: the next edit sent [%1]; expected one SetWallpaperProperties to %2").arg(joined(targets())).arg(dp1));
 
-    // GOAL: S15.1012 -- after a daemon restart, the read that lands while the app is setting the linked wallpaper
-    //       again does not end the link, nor does the read after an accepted re-send.
-    // WHY-THIS-SHAPE: the restarted stand-in holds nothing, and the client's own read on the restart is sent before
-    //       the re-send on the same connection, so it provably predates it; the re-send's reply is held, so that
-    //       read provably lands while the send runs. Reads are counted, and every wait's deadline fails the check.
-    // CONTROL: app/daemon/apply_controller.cpp followStatus(): `if (m_live->sent || replaced)` made `if (true)`
-    //       (control_batch 2026-10-28, reverted) -> red, "S15.1012: a read landing while the restarted daemon was being sent Ocean again (read 1, nothing on DP-1 1)
-    //       left live on \"\"; expected DP-1".
+    // GOAL: S15.1012 -- after a daemon restart that left the screen showing nothing, a read that lands while the app is
+    //       setting the linked wallpaper again does not end the link, nor does the read after an accepted re-send.
+    // WHY-THIS-SHAPE: the app sets the wallpaper again only once it has read that the restarted stand-in shows nothing, so
+    //       another read is asked for while the re-send's reply is held, the stand-in still showing nothing: it provably
+    //       lands while the send runs. Reads are counted, and every wait's deadline fails the check.
+    // CONTROL: control_batch 2026-12-20 (T68a), reverted, app/daemon/apply_controller.cpp contradicted() returning `... || m_sending.contains(link.monitorId)`
+    //       -> red, "S15.1012: a read landing while the restarted daemon was being sent Ocean again (read 1, nothing on DP-1 1) left
+    //       live on \"\"; expected DP-1".
     int reads = 0;
     const auto counter = QObject::connect(rig.client.get(), &DaemonClient::statusRead, [&] { ++reads; });
     const auto restart = [&] {
@@ -3021,9 +3048,15 @@ void liveFollowsStatus() {
     d.hold.insert(QStringLiteral("SetWallpaperWithProperties"));
     const bool restarted = restart();
     const bool resendHeld = waitUntil([&] { return !d.held.isEmpty(); }, kWaitMs);
-    const bool readDuring = waitUntil([&] { return reads >= 1; }, kWaitMs) && rig.repliesHandled();
+    // The held call has already changed the stand-in; the daemon shows a wallpaper only once it has answered.
+    const auto taken = std::pair(d.wallpapers, d.screens);
+    d.wallpapers.clear();
+    d.screens.clear();
+    const bool readDuring = resendHeld && rig.readLanded();
     const bool shownNothing = !rig.client->status().wallpapers.contains(dp1);
     const QString liveDuring = live();
+    std::tie(d.wallpapers, d.screens) = taken;
+    const int readsBefore = reads;
     d.hold.clear();
     d.release();
     if (!restarted || !resendHeld) {
@@ -3034,7 +3067,7 @@ void liveFollowsStatus() {
     expect(readDuring && shownNothing && liveDuring == dpName,
            QStringLiteral("S15.1012: a read landing while the restarted daemon was being sent Ocean again (read %1, nothing on DP-1 %2) "
                           "left live on \"%3\"; expected DP-1").arg(readDuring).arg(shownNothing).arg(liveDuring));
-    const bool acceptedRead = waitUntil([&] { return reads >= 2; }, kWaitMs) && rig.settled();
+    const bool acceptedRead = waitUntil([&] { return reads > readsBefore; }, kWaitMs) && rig.settled();
     expect(acceptedRead && live() == dpName,
            QStringLiteral("S15.1012: after the re-send was accepted the next read (landed %1) left live on \"%2\"; expected DP-1")
                .arg(acceptedRead).arg(live()));
@@ -3043,7 +3076,10 @@ void liveFollowsStatus() {
     //       screen holds as sent, so the next edit is a SetWallpaperProperties; another wallpaper there ends the link.
     // WHY-THIS-SHAPE: `refuse` answers before the stand-in changes anything, so the restarted daemon provably holds
     //       nothing on DP-1; the wallpaper is then put there behind the app's back, as only that read can explain it.
-    // CONTROL: app/daemon/apply_controller.cpp, control_batch 2026-10-28, each reverted: followStatus()'s
+    // CONTROL: control_batch 2026-12-20 (T68a), reverted, app/daemon/apply_controller.cpp, each alone: followStatus()'s `else if (m_liveError.isEmpty())` made
+    //       `else` -> red, "S15.1014: after the re-send was refused, ... and the wallpaper sent 5 time(s); expected DP-1 and once";
+    //       `m_live->sent = status.wallpapers...` deleted again -> red, "S15.1014: with Ocean found on DP-1 after a refused re-send ...".
+    //       app/daemon/apply_controller.cpp, control_batch 2026-10-28, each reverted: followStatus()'s
     //       `if (m_live->sent || replaced)` made `if (true)` -> red, "S15.1014: after the re-send was refused, the read showing DP-1 empty (2 read(s)) left live on \"\"; ..."; sendTo()'s `if (to.sent)` made
     //       `if (true)` -> red, "S15.1014: an edit on DP-1 left empty by a refused re-send sent [SetWallpaperProperties 0] ..." (`if (true)` alone
     //       stopped the restart's own re-send, a harness fault, so the break sends by monitor only once the read shows the
@@ -3054,9 +3090,10 @@ void liveFollowsStatus() {
     d.refuse.insert(QStringLiteral("SetWallpaperWithProperties"), {refused, QStringLiteral("no")});
     bool restartedAgain = restart();
     const bool refusedRead = restartedAgain && waitUntil([&] { return reads >= 2; }, kWaitMs) && rig.settled();
-    expect(refusedRead && !rig.sent("SetWallpaperWithProperties").isEmpty() && live() == dpName,
-           QStringLiteral("S15.1014: after the re-send was refused, the read showing DP-1 empty (%1 read(s)) left live on \"%2\"; expected DP-1")
-               .arg(reads).arg(live()));
+    const bool rereadEmpty = rig.reread();
+    expect(refusedRead && rereadEmpty && rig.sent("SetWallpaperWithProperties").size() == 1 && live() == dpName,
+           QStringLiteral("S15.1014: after the re-send was refused, the reads showing DP-1 empty (%1 read(s)) left live on \"%2\" and the wallpaper sent "
+                          "%3 time(s); expected DP-1 and once").arg(reads).arg(live()).arg(rig.sent("SetWallpaperWithProperties").size()));
     d.calls.clear();
     rig.library->setPropertyValue(speedKey, 0.5);
     const bool emptyEdit = rig.settled();

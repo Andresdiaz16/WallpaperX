@@ -42,41 +42,47 @@ constexpr VkShaderStageFlags kStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_ST
 constexpr const char* kFrameTarget = "_rt_FullFrameBuffer";
 constexpr std::uint32_t kSlots = shader_layout::kTextureSlots;
 
-// The vertex inputs every quad supplies, by the names shaders bind them by.
+// The vertex inputs every quad and mesh supplies, by the names shaders bind them by. A quad, and a mesh without a skeleton,
+// hangs wholly from bone 0, which only a puppet's draw has.
 struct Vertex {
     float position[3];
     float texCoord[2];
-    float color[4];
+    float color[4] = {1, 1, 1, 1};
+    float normal[3] = {0, 0, 1};
+    float tangent[4] = {1, 0, 0, 1};
+    std::uint32_t blendIndices[4] = {};
+    float blendWeights[4] = {1, 0, 0, 0};
 };
 struct Input {
     const char* name;
     std::uint32_t offset;
     std::uint8_t components;
+    GlslType::Base base = GlslType::Base::Float;
+    // Only a puppet's skinned draw has bones to give it meaning.
+    bool skinning = false;
 };
 constexpr Input kInputs[] = {
     {"a_Position", offsetof(Vertex, position), 3},
     {"a_TexCoord", offsetof(Vertex, texCoord), 2},
     {"a_Color", offsetof(Vertex, color), 4},
+    {"a_Normal", offsetof(Vertex, normal), 3, GlslType::Base::Float, true},
+    {"a_Tangent4", offsetof(Vertex, tangent), 4, GlslType::Base::Float, true},
+    {"a_BlendIndices", offsetof(Vertex, blendIndices), 4, GlslType::Base::UInt, true},
+    {"a_BlendWeights", offsetof(Vertex, blendWeights), 4, GlslType::Base::Float, true},
 };
 constexpr std::uint32_t kQuadVertices = 4;
+// Every quad's two triangles, from its first vertex: the start of the index buffer.
+constexpr std::array<std::uint16_t, 6> kQuadIndices{0, 1, 2, 2, 1, 3};
+// The compile switches a puppet's skinned draw is given, as the install's image shaders test them.
+constexpr std::string_view kSkinning = "SKINNING";
+constexpr std::string_view kBoneCount = "BONECOUNT";
 
 // Column-major, as GLSL holds a mat4.
 using Mat4 = std::array<double, 16>;
 
 Mat4 identity() { return {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}; }
 
-Mat4 operator*(const Mat4& a, const Mat4& b)
-{
-    Mat4 out{};
-    for (int c = 0; c < 4; ++c) {
-        for (int r = 0; r < 4; ++r) {
-            double sum = 0;
-            for (int k = 0; k < 4; ++k) sum += a[k * 4 + r] * b[c * 4 + k];
-            out[c * 4 + r] = sum;
-        }
-    }
-    return out;
-}
+Mat4 operator*(const Mat4& a, const Mat4& b) { return product(a, b); }
 
 Mat4 translationMatrix(double x, double y, double z)
 {
@@ -137,6 +143,28 @@ Transform scaling(double x, double y, double z)
 
 // About axis 0 (x), 1 (y) or 2 (z), counter-clockwise looking down the axis.
 Transform rotation(int axis, double radians) { return {rotationMatrix(axis, radians), rotationMatrix(axis, -radians)}; }
+
+Transform affine(const Mat4& m) { return {m, we::affineInverse(m)}; }
+
+// A puppet bone's place in its parent's space, its angles turned as a layer's are.
+Mat4 boneMatrix(const BonePose& pose)
+{
+    const auto& [x, y, z] = pose.position;
+    const auto& a = pose.angles;
+    const auto& s = pose.scale;
+    return translationMatrix(x, y, z) * rotationMatrix(2, a[2]) * rotationMatrix(1, a[1]) * rotationMatrix(0, a[0]) *
+           scalingMatrix(s[0], s[1], s[2]);
+}
+
+// The pose of a bone placed by `place`, a rest matrix the user's puppets give only turns about z, scalings and moves.
+BonePose poseOf(const PuppetMatrix& place)
+{
+    const auto& m = place;
+    const double flip = m[0] * m[5] - m[1] * m[4] < 0 ? -1 : 1;
+    return {.position = {m[12], m[13], m[14]},
+            .angles = {0, 0, std::atan2(m[1], m[0])},
+            .scale = {std::hypot(m[0], m[1]), flip * std::hypot(m[4], m[5]), std::hypot(m[8], m[9], m[10])}};
+}
 
 // A layer further than this from the scene's plane is not drawn. INFERRED: the reference says a 2D scene does not use
 // its camera's farz, yet "Steam Summer Sale 2023" hides its player by moving it to z 6000; no item places
@@ -209,6 +237,8 @@ enum class Role : std::uint8_t {
     Color,
     Alpha,
     Brightness,
+    // A puppet's skinning transforms, one mat4x3 a bone.
+    Bones,
 };
 
 // Which of the program's parameters either stage reads, as its SPIR-V has it: one declared and read only where a switch is off,
@@ -329,6 +359,7 @@ Role roleOf(std::string_view name)
     if (name == "g_PointerPositionLast") return Role::PointerLast;
     if (name == "g_ParallaxPosition") return Role::Parallax;
     if (name == "g_Time") return Role::Time;
+    if (name == "g_Bones") return Role::Bones;
     if (soundBands(name)) return Role::Sound;
     switch (layersOwn(name)) {
     case LayersOwn::None: break;
@@ -801,6 +832,9 @@ struct SceneRenderer::Node {
     Resolved<Vec2> depth;
     // An earlier node.
     std::optional<std::size_t> parent;
+    // Its skeleton, in m_puppets; and the point of its parent's it is pinned to, by its place in the parent puppet's attachments.
+    std::optional<std::size_t> puppet;
+    std::optional<std::size_t> pin;
     // As pose() left it: its transform with its ancestors'.
     Transform world;
     // As showNodes() left it: whether it and its ancestors are all visible; how far from the scene's plane it lies (its
@@ -810,6 +844,162 @@ struct SceneRenderer::Node {
     mutable double z = 0;
     mutable bool shown = true;
     mutable bool carries = true;
+};
+
+// A layer's skeleton, posed by its animation layers at the scene's time: what its draws are bent by, and what the layers
+// pinned to it hang from.
+struct SceneRenderer::PuppetLayer {
+    struct Played {
+        const PuppetAnimation* animation = nullptr;
+        Track track;
+        Resolved<bool> visible;
+        // Multiplies the playback's own where it is not written plainly (playbackOf(const AnimationLayer&)).
+        Resolved<double> rate;
+        Resolved<double> blend;
+        bool additive = false;
+        // As the scene has it play; and a script's word on it, null for none.
+        Playback made;
+        const ScriptRun* run = nullptr;
+
+        // The most loops a turn is looked for in; and how near whole frames counts as whole, which takes in the rounding of
+        // a length written as a fraction and stays far below a frame.
+        static constexpr int kMaxTurnLoops = 1000;
+        static constexpr double kTurnSlack = 1e-9;
+        // A rate its keyframes alone give, which the time decides: the playhead has moved by its sum over the time since
+        // the playback's start, whenever and however often the scene is drawn.
+        struct Swept {
+            // A time and the sum from the scene's start to it: the last asked for, so that a frame sums only since; and the
+            // playback's start, which a script may move.
+            std::pair<double, double> to{0, 0};
+            std::pair<double, double> start{0, 0};
+            // How long the keyframes' values take to come round again, so that the sum over one turn stands for every
+            // whole one. Nothing for a length that comes round only after more than kMaxTurnLoops loops.
+            std::optional<double> turn;
+            // The sum over one turn, and the SettingValues::changes() it was taken at.
+            std::optional<std::pair<std::uint64_t, double>> turnSum;
+        };
+        // Any other rate changes only when a setting or a script changes it: what pose() last took up, the playback said,
+        // the factor the field gave it then, and how it plays from there.
+        struct Taken {
+            std::optional<Playback> said;
+            double by = 1;
+            Playback going;
+        };
+        mutable std::variant<Taken, Swept> follows;
+        static std::variant<Taken, Swept> followsOf(const Resolved<double>& rate)
+        {
+            const Source& source = rate.field().source;
+            if (rate.scripted() || !(std::holds_alternative<Animation>(source) || std::holds_alternative<BoundAndAnimated>(source))) return Taken{};
+            const Animation& keys = *animationOf(source);
+            Swept out;
+            // Unscripted, it plays from the start at rate 1, so Stepped its nth frame is at fmod(n, period): the values
+            // come round after the fewest loops that are whole frames.
+            const double period = trackOf(keys).period();
+            if (keys.mode == PlayMode::Single || keys.startPaused || !(keys.fps > 0) || !(period > 0)) return out;
+            // A turn under one frame is none: sum() would divide by it.
+            for (int loops = 1; loops <= kMaxTurnLoops; ++loops) {
+                const double frames = loops * period;
+                const double whole = std::round(frames);
+                const double turn = whole / keys.fps;
+                if (whole < 1 || !std::isfinite(turn) || std::abs(frames - whole) > kTurnSlack) continue;
+                out.turn = turn;
+                break;
+            }
+            return out;
+        }
+
+        // How it plays, and the time to read that playback at.
+        struct Course {
+            Playback playback;
+            double seconds = 0;
+        };
+
+        // The factor the rate field gives the playback.
+        double by(const Moment& at) const
+        {
+            return fixed(rate.field()) ? 1 : std::clamp(valueAt(rate, at), -kMaxPlaybackRate, kMaxPlaybackRate);
+        }
+        // Swept: the playback said, read at its start plus the rate's sum since. Otherwise as last taken up, from where it
+        // stood when the field's factor last changed, unless a script or the scene's start had it play otherwise since.
+        Course course(const Moment& at) const
+        {
+            const Playback& said = this->said();
+            if (auto* swept = std::get_if<Swept>(&follows))
+                return {said, said.at + sum(*swept, at.settings, at.seconds, swept->to) - sum(*swept, at.settings, said.at, swept->start)};
+            const Taken& taken = std::get<Taken>(follows);
+            const double factor = by(at);
+            const auto scaled = [&](Playback playback) {
+                playback.rate = std::clamp(playback.rate * factor, -kMaxPlaybackRate, kMaxPlaybackRate);
+                return Course{playback, at.seconds};
+            };
+            if (!taken.said || *taken.said != said || at.seconds < taken.going.at) return scaled(said);
+            if (factor == taken.by || !taken.going.playing) return {taken.going, at.seconds};
+            return scaled({true, playhead(track, taken.going, at.seconds, kPuppetTiming).place, at.seconds, said.rate});
+        }
+        // What pose() does with how it plays at `at`.
+        Course take(const Moment& at)
+        {
+            const Course out = course(at);
+            if (auto* taken = std::get_if<Taken>(&follows)) *taken = {said(), by(at), out.playback};
+            return out;
+        }
+        const Playback& said() const { return run != nullptr ? run->playback : made; }
+        // Where it stands at `at`. Moving only while its rate is not 0 then; the rate field's own keyframes wake it.
+        Playhead head(const Moment& at) const
+        {
+            static_assert(kPuppetTiming == KeyframeTiming::Continuous, "a swept playhead's next step is not in the scene's time");
+            const Course now = course(at);
+            Playhead out = playhead(track, now.playback, now.seconds, kPuppetTiming);
+            out.moving = out.moving && by(at) != 0;
+            out.next = at.seconds;
+            return out;
+        }
+
+        // The factor summed over the scene's time from `from` to `to`, a step at a time: Stepped keyframes hold between
+        // their frames, so the sum does not depend on where it is split.
+        double sweep(const SettingValues& settings, double from, double to) const
+        {
+            static_assert(kKeyframeTiming == KeyframeTiming::Stepped, "a sweep steps by nextChange(), which Continuous puts at the time asked for");
+            double total = 0;
+            for (double at = from; at < to;) {
+                const Moment moment{settings, at};
+                const auto change = we::nextChange(rate, moment);
+                const double until = change && change->seconds > at ? std::min(change->seconds, to) : to;
+                total += by(moment) * (until - at);
+                at = until;
+            }
+            return total;
+        }
+        // From the scene's start to `seconds`, going on from `kept`'s, which it then holds.
+        double sum(Swept& s, const SettingValues& settings, double seconds, std::pair<double, double>& kept) const
+        {
+            if (seconds <= 0) return 0;
+            if (seconds < kept.first) kept = {0, 0};
+            // With the settings as they are now, which a live change may have moved since the last jump.
+            if (s.turn && seconds - kept.first > *s.turn) {
+                if (!s.turnSum || s.turnSum->first != settings.changes()) s.turnSum = {settings.changes(), sweep(settings, 0, *s.turn)};
+                const double turns = std::floor(seconds / *s.turn);
+                kept = {turns * *s.turn, turns * s.turnSum->second};
+            }
+            kept = {seconds, kept.second + sweep(settings, kept.first, seconds)};
+            return kept.second;
+        }
+    };
+    std::shared_ptr<const Puppet> puppet;
+    std::vector<Played> played;
+    // Where the mesh's middle lies in its layer's units.
+    std::array<double, 2> middle{};
+    // Of each bone: its pose before any animation (PuppetBone::posed); and as pose() left them, its pose, its place, and
+    // that against its place at rest (PuppetBone::unbound) moved out to `middle`, which the shader bends the mesh, laid
+    // down in its own space, by.
+    std::vector<BonePose> rest;
+    std::vector<BonePose> pose;
+    std::vector<Mat4> world;
+    std::vector<Mat4> skin;
+    // Some draw bends its mesh by it.
+    bool drawn = false;
+    // As showNodes() left it: one of those draws, or a layer pinned to it, is shown.
+    mutable bool seen = false;
 };
 
 // A text layer's picture.
@@ -963,10 +1153,14 @@ struct SceneRenderer::Draw {
     // effect's kept canvases are drawn into (EffectLayer::Applied::drawnInto).
     bool parities = false;
     bool readsKept = false;
-    // Its quad; a sprite sheet with a frame reaching past its picture has one per frame instead, each
-    // cut to the part inside.
+    // Its quad, or a puppet's mesh; a sprite sheet with a frame reaching past its picture has a quad per frame instead,
+    // each cut to the part inside. Its triangles, in m_indices, counting from `firstVertex`.
     std::uint32_t firstVertex = 0;
     bool quadPerFrame = false;
+    std::uint32_t firstIndex = 0;
+    std::uint32_t indexCount = std::uint32_t(kQuadIndices.size());
+    // The skeleton bending its mesh, in m_puppets; nothing for one drawn as it lies.
+    std::optional<std::size_t> puppet;
     // A pass that shows album pictures is a draw for each of those being there or not, as what stands in for one is a texture of
     // another format, a sprite sheet or a canvas; this is the one drawn while of `ofAlbums` just `albums` are, a bit each.
     std::uint8_t ofAlbums = 0;
@@ -1252,6 +1446,8 @@ private:
         std::uint8_t albums = 0;
         std::optional<std::size_t> text;
         bool behind = false;
+        // The puppet whose mesh its picture is drawn on, instead of the layer's rectangle.
+        const Puppet* mesh = nullptr;
         // Set by flatten() for every pass of a layer with effects.
         std::optional<std::size_t> layer;
 
@@ -1286,6 +1482,9 @@ private:
         bool passthrough = false;
         Corners rect{0, 0, 1, 1};
         std::optional<std::size_t> text;
+        // A puppet's: its picture goes through the effects as it is, and the result is laid in on the mesh, as the effects'
+        // masks are painted on the picture.
+        const Puppet* mesh = nullptr;
         // Its material's, in order; pass(i, blendMode) is the i-th ready to draw, as layerPass() gives one.
         std::vector<const MaterialPass*> passes;
         std::function<std::expected<std::vector<Pending>, std::string>(std::size_t, std::int64_t)> pass;
@@ -1378,7 +1577,7 @@ private:
 
     void resolveObjects()
     {
-        for (const SceneObject& object : m_scene.objects) m_byId.emplace(object.id, &object);
+        m_byId = objectsById(m_scene);
     }
 
     // The settings as constructed, at the scene's start: for what is decided once.
@@ -1474,6 +1673,14 @@ private:
         if (!places) {
             SceneScripts::Setup setup{.program = m_scripting->program, .language = m_scripting->language, .sizes = scriptSizes()};
             scriptSheets(setup);
+            for (std::size_t place = 0; place < m_scene.objects.size(); ++place) {
+                const auto* image = std::get_if<ImageObject>(&m_scene.objects[place].content);
+                const Puppet* mesh = image != nullptr ? meshOf(*image) : nullptr;
+                if (mesh == nullptr || mesh->bones.empty()) continue;
+                for (const auto& [i, animation] : playedBy(*image, *mesh)) {
+                    setup.puppets.push_back({place, i, trackOf(*animation), playbackOf(image->animationLayers[i]), animation->name});
+                }
+            }
             setup.canvas = {double(r.m_canvasWidth), double(r.m_canvasHeight)};
             setup.screen = m_first ? Vec2{double(m_first->width), double(m_first->height)} : setup.canvas;
             scripts = std::make_shared<SceneScripts>(m_scene, m_givenSettings, std::move(setup));
@@ -1576,15 +1783,81 @@ private:
         if (const auto known = m_node.find(object.id); known != m_node.end()) return known->second;
         std::optional<std::size_t> parent;
         if (object.parent) parent = node(*m_byId.at(*object.parent));
-        r.m_nodes.push_back(
-            {live(object.origin), live(object.scale), live(object.angles), live(object.visible), live(object.parallaxDepth), parent, {}});
+        Node made{live(object.origin), live(object.scale), live(object.angles), live(object.visible), live(object.parallaxDepth), parent};
+        if (const auto* image = std::get_if<ImageObject>(&object.content)) made.puppet = puppetLayer(object, *image);
+        if (const std::optional<std::size_t> on = parent ? r.m_nodes[*parent].puppet : std::nullopt; on && !object.attachment.empty()) {
+            const auto& attachments = r.m_puppets[*on].puppet->attachments;
+            const auto found = std::ranges::find(attachments, object.attachment, &PuppetAttachment::name);
+            if (found != attachments.end()) made.pin = std::size_t(found - attachments.begin());
+        }
+        r.m_nodes.push_back(std::move(made));
         r.m_posed = false;
         return m_node.emplace(object.id, r.m_nodes.size() - 1).first->second;
     }
 
-    // Whether any setting, moment or script shows the object: it and its ancestors are not plainly hidden.
+    // we::puppetOf() of the layer's model.
+    std::expected<std::shared_ptr<const Puppet>, std::string> puppetOf(const ImageObject& image) const
+    {
+        const Model* model = modelOf(image);
+        return model != nullptr ? we::puppetOf(m_scene, *model) : nullptr;
+    }
+
+    // The mesh the layer's picture is drawn on; null for its rectangle.
+    const Puppet* meshOf(const ImageObject& image) const
+    {
+        const auto puppet = puppetOf(image);
+        return puppet ? puppet->get() : nullptr;
+    }
+
+    // Its animation layers that play one of its puppet's animations, in order, by their place among its own.
+    std::vector<std::pair<std::size_t, const PuppetAnimation*>> playedBy(const ImageObject& image, const Puppet& puppet) const
+    {
+        std::vector<std::pair<std::size_t, const PuppetAnimation*>> out;
+        for (std::size_t i = 0; i < image.animationLayers.size(); ++i) {
+            const auto& id = image.animationLayers[i].animation;
+            if (const PuppetAnimation* animation = id ? puppet.animation(*id) : nullptr) out.emplace_back(i, animation);
+        }
+        return out;
+    }
+
+    // In m_puppets, for a layer whose puppet has a skeleton.
+    std::optional<std::size_t> puppetLayer(const SceneObject& object, const ImageObject& image)
+    {
+        auto read = puppetOf(image);
+        if (!read || *read == nullptr || (*read)->bones.empty()) return std::nullopt;
+        const std::shared_ptr<const Puppet> puppet = std::move(*read);
+        PuppetLayer made;
+        made.puppet = puppet;
+        // Not full-screen: puppetOf() gives such a layer no mesh.
+        const Corners rect = rectOf(image, false);
+        made.middle = {(rect.x0 + rect.x1) / 2, (rect.y0 + rect.y1) / 2};
+        for (const PuppetBone& bone : puppet->bones) {
+            made.rest.push_back(poseOf(bone.posed));
+            made.world.push_back(bone.parent ? made.world[*bone.parent] * bone.bind : bone.bind);
+        }
+        made.pose = made.rest;
+        made.skin.assign(puppet->bones.size(), translationMatrix(made.middle[0], made.middle[1], 0));
+        for (const auto& [i, animation] : playedBy(image, *puppet)) {
+            const AnimationLayer& layer = image.animationLayers[i];
+            Resolved<double> rate = live(layer.rate);
+            auto follows = PuppetLayer::Played::followsOf(rate);
+            made.played.push_back({.animation = animation, .track = trackOf(*animation), .visible = live(layer.visible),
+                                   .rate = std::move(rate), .blend = live(layer.blend), .additive = layer.additive,
+                                   .made = playbackOf(layer),
+                                   .run = r.m_scripts ? r.m_scripts->puppetRun(placeOf(object), i) : nullptr, .follows = std::move(follows)});
+        }
+        r.m_puppets.push_back(std::move(made));
+        return r.m_puppets.size() - 1;
+    }
+
+    // Whether any setting, moment or script shows the object: it and its ancestors are not plainly hidden, nor it by a
+    // puppet that cannot be drawn (notDrawn(scene) lists that).
     bool canShow(const SceneObject& object)
     {
+        if (const auto why = we::hiddenByPuppet(m_scene, object, m_byId)) {
+            if (r.m_device != nullptr) std::fprintf(stderr, "SceneRenderer: object %lld is not drawn: %s\n", static_cast<long long>(object.id), why->c_str());
+            return false;
+        }
         for (const SceneObject* at = &object; at != nullptr; at = at->parent ? m_byId.at(*at->parent) : nullptr) {
             if (fixed(at->visible) && !at->visible.value && !scriptsReach(*at)) return false;
         }
@@ -1727,7 +2000,7 @@ private:
     void layer(const SceneObject& object)
     {
         const auto* image = std::get_if<ImageObject>(&object.content);
-        if (image == nullptr || image->inPieces || !canShow(object)) return;
+        if (image == nullptr || !canShow(object)) return;
         const Model* model = modelOf(*image);
         if (model == nullptr) return;
         const auto material = m_scene.materials.find(model->material);
@@ -1736,7 +2009,7 @@ private:
         // A helper layer passes on what is behind it, which only its effects change.
         if (!model->passthrough && !model->fullscreen) {
             for (const MaterialPass& pass : material->second.passes) {
-                auto versions = layerPass(object, *image, pass, image->blendMode);
+                auto versions = layerPass(object, *image, pass, image->blendMode, true);
                 if (!versions) {
                     refuse(object, std::move(versions.error()));
                     return;
@@ -1749,10 +2022,10 @@ private:
         }
         if (!image->effects.empty()) {
             Subject subject{.image = *image, .fullScreen = model->fullscreen, .passthrough = model->passthrough,
-                            .rect = rectOf(*image, model->fullscreen)};
+                            .rect = rectOf(*image, model->fullscreen), .mesh = meshOf(*image)};
             for (const MaterialPass& pass : material->second.passes) subject.passes.push_back(&pass);
             subject.pass = [&](std::size_t i, std::int64_t blendMode) {
-                return layerPass(object, *image, material->second.passes[i], blendMode);
+                return layerPass(object, *image, material->second.passes[i], blendMode, false);
             };
             effects(plan, subject);
         }
@@ -1838,9 +2111,18 @@ private:
         m_plans.push_back(std::move(plan));
     }
 
+    // A program drawing on `mesh` with its skeleton's bones; any other as it is.
+    static void skinned(ProgramRequest& request, const Puppet* mesh)
+    {
+        if (mesh == nullptr || mesh->bones.empty()) return;
+        request.combos.insert_or_assign(std::string(kSkinning), 1);
+        request.combos.insert_or_assign(std::string(kBoneCount), std::int64_t(mesh->bones.size()));
+    }
+
     // Of one that shows album pictures, a version for each of those being there or not (Draw::ofAlbums); of any other, the one.
+    // `onMesh`: drawn on a puppet's mesh where the layer has one, not on its rectangle.
     std::expected<std::vector<Pending>, std::string> layerPass(const SceneObject& object, const ImageObject& image, const MaterialPass& pass,
-                                                               std::int64_t blendMode)
+                                                               std::int64_t blendMode, bool onMesh)
     {
         SlotNames slots;
         std::array<std::optional<std::size_t>, kSlots> album{};
@@ -1860,6 +2142,8 @@ private:
         addCombos(request.combos, pass.combos, &request.spellings);
         if (image.instance) addCombos(request.combos, image.instance->combos, &request.spellings);
         request.symbols.blendMode = blendMode;
+        const Puppet* mesh = onMesh ? meshOf(image) : nullptr;
+        skinned(request, mesh);
         std::vector<Pending> out;
         for (std::uint8_t there = 0; there < kAlbumSets; ++there) {
             if ((there & ~ofAlbums) != 0) continue;
@@ -1879,6 +2163,7 @@ private:
             made->object = &object;
             made->image = &image;
             made->pass = &pass;
+            made->mesh = mesh;
             made->ofAlbums = ofAlbums;
             made->albums = there;
             out.push_back(std::move(*made));
@@ -1923,7 +2208,7 @@ private:
         }
         out.compiled = *compiled;
         const we::Program& program = out.compiled->program;
-        if (auto why = unsupported(program)) return std::unexpected(std::move(*why));
+        if (auto why = unsupported(program, request.combos.contains(std::string(kSkinning)))) return std::unexpected(std::move(*why));
 
         for (const Sampler& sampler : program.samplers) {
             const std::uint32_t slot = sampler.slot;
@@ -2025,11 +2310,13 @@ private:
         ProgramRequest request;
         request.shader = kCompose.shader;
         request.symbols.blendMode = image.blendMode;
+        skinned(request, subject.mesh);
         auto compose = preparePass(std::move(request), composeSlots);
         if (!compose) return dropEffects(plan, "its result cannot be laid into the scene: " + compose.error());
         compose->object = &object;
         compose->image = &image;
         compose->pass = &kCompose;
+        compose->mesh = subject.mesh;
         compose->part = Draw::Part::Compose;
         compose->space = fullScreen ? Draw::Space::Clip : Draw::Space::Scene;
         compose->fullScreen = fullScreen;
@@ -2466,8 +2753,8 @@ private:
         return result;
     }
 
-    // What this device or this stage cannot give the program.
-    std::optional<std::string> unsupported(const we::Program& program) const
+    // What this device or this stage cannot give the program; `skinned`, drawn on a puppet's mesh bent by its skeleton.
+    std::optional<std::string> unsupported(const we::Program& program, bool skinned) const
     {
         const std::uint32_t components =
             std::min(m_limits.maxVertexOutputComponents, m_limits.maxFragmentInputComponents);
@@ -2485,8 +2772,8 @@ private:
                                    m_limits.maxVertexInputAttributes);
             }
             const bool supplied = std::ranges::any_of(kInputs, [&](const Input& input) {
-                return attribute.name == input.name && attribute.type.base == GlslType::Base::Float &&
-                       attribute.type.columns == 1;
+                return attribute.name == input.name && attribute.type.base == input.base && attribute.type.columns == 1 &&
+                       (skinned || !input.skinning);
             });
             if (!supplied) {
                 return std::format("its shader takes the vertex input {}, which only puppets and particles supply",
@@ -2877,6 +3164,9 @@ private:
     void geometry()
     {
         std::vector<Vertex> vertices;
+        std::vector<std::uint16_t> indices(kQuadIndices.begin(), kQuadIndices.end());
+        // Each mesh as laid down: its puppet, texture coordinate scales and middle; its first vertex and first index.
+        std::map<std::tuple<const Puppet*, double, double, double, double>, std::array<std::uint32_t, 2>> meshes;
         for (std::size_t i = 0; i < m_flat.size(); ++i) {
             const Pending& pending = m_flat[i];
             Draw& draw = r.m_draws[i];
@@ -2909,8 +3199,41 @@ private:
                 vertex(part.u1, part.v0);
                 vertex(part.u1, part.v1);
             };
+            // Its texture coordinates running to (u1, v1) over the picture, as a quad's do; each mesh once for each of those. One
+            // bent by a skeleton stays in its own space: its bones' skin matrices place it in the layer (PuppetLayer::middle), as
+            // they place the points pinned to it.
+            const auto mesh = [&](const Puppet& puppet, double u1, double v1) {
+                const bool bent = !puppet.bones.empty();
+                const std::array<double, 2> middle = bent ? std::array<double, 2>{} : std::array{(at.x0 + at.x1) / 2, (at.y0 + at.y1) / 2};
+                const auto [held, fresh] = meshes.try_emplace({&puppet, u1, v1, middle[0], middle[1]});
+                if (fresh) {
+                    held->second = {std::uint32_t(vertices.size()), std::uint32_t(indices.size())};
+                    for (const PuppetVertex& from : puppet.vertices) {
+                        Vertex& made = vertices.emplace_back(Vertex{{float(from.position[0] + middle[0]), float(from.position[1] + middle[1]),
+                                                                     from.position[2]},
+                                                                    {float(from.texCoord[0] * u1), float(from.texCoord[1] * v1)}});
+                        std::ranges::copy(from.bones, made.blendIndices);
+                        std::ranges::copy(from.weights, made.blendWeights);
+                    }
+                    indices.insert(indices.end(), puppet.indices.begin(), puppet.indices.end());
+                }
+                draw.firstVertex = held->second[0];
+                draw.firstIndex = held->second[1];
+                draw.indexCount = std::uint32_t(puppet.indices.size());
+                if (bent) {
+                    draw.puppet = r.m_nodes[draw.node].puppet;
+                    r.m_puppets[*draw.puppet].drawn = true;
+                }
+            };
+            if (ofLayer) draw.node = node(*pending.object);
             draw.firstVertex = std::uint32_t(vertices.size());
-            if (shape != Pending::Quad::Picture) {
+            if (pending.mesh != nullptr && !clip) {
+                // A sheet's frame is placed by g_Texture0Rotation, and its picture within a padded texture is unless the
+                // program places it itself, as for a quad; the effects' result fills its canvas.
+                const bool corner = hasPicture && !draw.sheet && !pending.compiled->placesPicture;
+                mesh(*pending.mesh, corner ? std::min(1.0, double(picture->pictureWidth) / picture->stored.front().width) : 1,
+                     corner ? std::min(1.0, double(picture->pictureHeight) / picture->stored.front().height) : 1);
+            } else if (shape != Pending::Quad::Picture) {
                 quad({}, 1, 1);
             } else if (draw.sheet) {
                 // Texture coordinates run over the frame, which g_Texture0Rotation and
@@ -2933,7 +3256,6 @@ private:
                 quad({}, 1, 1);
             }
 
-            if (ofLayer) draw.node = node(*pending.object);
             // An effect's passes and the laying-in are neither tinted nor faded: the picture was.
             const Resolved<double> whole({1.0}, r.m_settings);
             draw.alpha = ownValues ? live(pending.image->alpha) : whole;
@@ -2967,6 +3289,10 @@ private:
         r.m_vertices = r.m_device->memory().createBuffer(bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, HostAccess::Write, "scene-quads");
         std::memcpy(r.m_vertices.mapped, vertices.data(), bytes);
         r.m_device->memory().flushForHostWrite(r.m_vertices);
+        const VkDeviceSize indexBytes = indices.size() * sizeof(std::uint16_t);
+        r.m_indices = r.m_device->memory().createBuffer(indexBytes, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, HostAccess::Write, "scene-indices");
+        std::memcpy(r.m_indices.mapped, indices.data(), indexBytes);
+        r.m_device->memory().flushForHostWrite(r.m_indices);
     }
 
     // A picture draw of a layer that has plain ones, whose values are theirs again.
@@ -3049,7 +3375,7 @@ private:
     const ShaderCompiler& m_compiler;
     const PictureCopies* m_copies;
     VkPhysicalDeviceLimits m_limits{};
-    std::unordered_map<std::int64_t, const SceneObject*> m_byId;
+    ObjectsById m_byId;
     // Each object's place in the renderer's nodes.
     std::unordered_map<std::int64_t, std::size_t> m_node;
     std::size_t m_movingSizes = 0;
@@ -3168,6 +3494,8 @@ void SceneRenderer::releaseObjects() noexcept
     releaseCanvases(m_canvases, m_canvasMemory);
     m_canvases.clear();
     m_device->memory().destroyBuffer(m_vertices);
+    m_device->memory().destroyBuffer(m_indices);
+    m_puppets.clear();
     for (VkRenderPass& pass : m_renderPasses) {
         if (pass) vkDestroyRenderPass(vk, pass, nullptr);
         pass = VK_NULL_HANDLE;
@@ -4214,9 +4542,10 @@ VkPipeline SceneRenderer::pipelineFor(Compiled& compiled, Blend blend, Attachmen
     for (const Attribute& attribute : program.attributes) {
         for (const Input& input : kInputs) {
             if (attribute.name != input.name) continue;
-            const VkFormat format = input.components == 2   ? VK_FORMAT_R32G32_SFLOAT
-                                    : input.components == 3 ? VK_FORMAT_R32G32B32_SFLOAT
-                                                            : VK_FORMAT_R32G32B32A32_SFLOAT;
+            const VkFormat format = input.base == GlslType::Base::UInt ? VK_FORMAT_R32G32B32A32_UINT
+                                    : input.components == 2            ? VK_FORMAT_R32G32_SFLOAT
+                                    : input.components == 3            ? VK_FORMAT_R32G32B32_SFLOAT
+                                                                       : VK_FORMAT_R32G32B32A32_SFLOAT;
             attributes.push_back({attribute.location, 0, format, input.offset});
         }
     }
@@ -4226,7 +4555,7 @@ VkPipeline SceneRenderer::pipelineFor(Compiled& compiled, Blend blend, Attachmen
     vertexInput.vertexAttributeDescriptionCount = std::uint32_t(attributes.size());
     vertexInput.pVertexAttributeDescriptions = attributes.data();
     VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
-    assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+    assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
     viewport.viewportCount = 1;
     viewport.scissorCount = 1;
@@ -4602,6 +4931,25 @@ void writeSound(std::uint8_t* block, const Parameter& parameter, const SoundLeve
     }
 }
 
+// Each bone's matrix, as many as both have, into its place in a mat4x3 array: its first three rows. Bones past them, and a
+// parameter of any other shape, are given 0.
+void writeBones(std::uint8_t* block, const Parameter& parameter, std::span<const Mat4> bones)
+{
+    const GlslType& type = parameter.type;
+    std::memset(block + parameter.offset, 0, parameterBytes(parameter));
+    if (type.base != GlslType::Base::Float || type.columns != 4 || type.rows != 3) return;
+    const std::size_t count = std::min<std::size_t>(std::max<std::uint32_t>(parameter.arraySize, 1), bones.size());
+    for (std::size_t i = 0; i < count; ++i) {
+        std::uint8_t* at = block + parameter.offset + i * parameter.arrayStride;
+        for (std::uint32_t c = 0; c < 4; ++c) {
+            for (std::uint32_t r = 0; r < 3; ++r) {
+                const float value = float(bones[i][c * 4 + r]);
+                std::memcpy(at + c * 16 + r * 4, &value, sizeof value);
+            }
+        }
+    }
+}
+
 } // namespace
 
 bool SceneRenderer::apply(std::span<const Setting> settings)
@@ -4774,6 +5122,14 @@ void SceneRenderer::showNodes() const
     for (std::size_t i = m_nodes.size(); i-- > 0;) {
         if (m_nodes[i].carries && m_nodes[i].parent) m_nodes[*m_nodes[i].parent].carries = true;
     }
+    for (const Node& node : m_nodes) {
+        if (!node.puppet) continue;
+        const PuppetLayer& puppet = m_puppets[*node.puppet];
+        puppet.seen = puppet.drawn && node.shown;
+    }
+    for (const Node& node : m_nodes) {
+        if (node.pin && node.carries) m_puppets[*m_nodes[*node.parent].puppet].seen = true;
+    }
     for (const EffectLayer& layer : m_effectLayers) {
         layer.active = false;
         for (const EffectLayer::Applied& effect : layer.effects) {
@@ -4823,11 +5179,11 @@ bool SceneRenderer::albumSeen() const
 }
 
 // Calls `field` for every value the picture is made from as the scene stands, `sheet` for every
-// draw of a sprite sheet shown, and `time` for every draw shown whose shader moves with g_Time and every layer
-// shown with an effect shown that carries its picture over. A hidden layer's own values are left
-// out; what could show it is not.
-template <class OnField, class OnSheet, class OnTime>
-void SceneRenderer::eachSource(OnField&& field, OnSheet&& sheet, OnTime&& time) const
+// draw of a sprite sheet shown, `time` for every draw shown whose shader moves with g_Time and every layer
+// shown with an effect shown that carries its picture over, and `puppet` for every animation layer shown of a puppet
+// seen. A hidden layer's own values are left out; what could show it is not.
+template <class OnField, class OnSheet, class OnTime, class OnPuppet>
+void SceneRenderer::eachSource(OnField&& field, OnSheet&& sheet, OnTime&& time, OnPuppet&& puppet) const
 {
     const Moment at = now();
     // pose() left them so, unless something moved since.
@@ -4882,6 +5238,16 @@ void SceneRenderer::eachSource(OnField&& field, OnSheet&& sheet, OnTime&& time) 
         if (draw.sheet) sheet(draw);
         if (draw.movesWithTime(at)) time();
     }
+    for (const PuppetLayer& seen : m_puppets) {
+        if (!seen.seen) continue;
+        for (const PuppetLayer::Played& layer : seen.played) {
+            field(layer.visible);
+            if (!valueAt(layer.visible, at)) continue;
+            field(layer.rate);
+            field(layer.blend);
+            if (valueAt(layer.blend, at) != 0) puppet(layer);
+        }
+    }
 }
 
 std::optional<double> SceneRenderer::nextMove() const
@@ -4898,7 +5264,11 @@ std::optional<double> SceneRenderer::nextMove() const
         [&](const Draw& draw) {
             if (const auto frame = draw.sheet->nextFrame(m_seconds, draw.sheetRun)) take(*frame);
         },
-        [&] { take(m_seconds); });
+        [&] { take(m_seconds); },
+        [&](const PuppetLayer::Played& layer) {
+            const Playhead head = layer.head(at);
+            if (head.moving) take(head.next);
+        });
     return next;
 }
 
@@ -4931,7 +5301,10 @@ SceneRenderer::Motion SceneRenderer::motion() const
             ++motion.spriteSheets;
             motion.spriteFps = std::max(motion.spriteFps, double(draw.sheet->frameEnds.size()) / draw.sheet->frameEnds.back() * rate);
         },
-        [&] { ++motion.timeShaders; });
+        [&] { ++motion.timeShaders; },
+        [&](const PuppetLayer::Played& layer) {
+            if (layer.head(at).moving) ++motion.puppetLayers;
+        });
     return motion;
 }
 
@@ -4944,7 +5317,8 @@ SceneRenderer::ScriptRevision SceneRenderer::scriptRevision() const
         std::uint64_t& moved = m_shownRevision.fields;
         moved = 0;
         eachSource([&](const auto& field) { moved = std::max(moved, field.moved()); },
-                   [&](const Draw& draw) { moved = std::max(moved, draw.sheetRun != nullptr ? draw.sheetRun->moved : 0); }, [] {});
+                   [&](const Draw& draw) { moved = std::max(moved, draw.sheetRun != nullptr ? draw.sheetRun->moved : 0); }, [] {},
+                   [&](const PuppetLayer::Played& layer) { moved = std::max(moved, layer.run != nullptr ? layer.run->moved : 0); });
         if (albumSeen()) m_shownRevision.album = now.album;
         if (soundSeen()) m_shownRevision.sound = now.sound;
     }
@@ -4956,6 +5330,7 @@ void SceneRenderer::pose()
     if (m_posed && m_posedRevision == allScriptsRevision()) return;
     const Moment at = now();
     showNodes();
+    for (PuppetLayer& puppet : m_puppets) posePuppet(puppet, at);
     // A layer without a parent is shifted by the camera parallax times its depth.
     const std::array<double, 2> parallax = parallaxShift(m_seconds);
     for (Node& node : m_nodes) {
@@ -4969,11 +5344,71 @@ void SceneRenderer::pose()
         const Vec3 angles = valueAt(node.angles, at);
         node.world = translation(origin[0], origin[1], origin[2]) * rotation(2, angles[2]) * rotation(1, angles[1]) *
                      rotation(0, angles[0]) * scaling(scale[0], scale[1], scale[2]);
+        if (node.pin) {
+            // Where the point lies on the parent's layer, its bone as posed now.
+            const PuppetLayer& on = m_puppets[*m_nodes[*node.parent].puppet];
+            const PuppetAttachment& point = on.puppet->attachments[*node.pin];
+            node.world = translation(on.middle[0], on.middle[1], 0) * affine(on.world[point.bone] * point.place) * node.world;
+        }
         if (node.parent) node.world = m_nodes[*node.parent].world * node.world;
     }
     for (Draw& draw : m_draws) draw.frame = draw.sheet ? draw.sheet->showing(m_seconds, draw.sheetRun).frame : 0;
     m_posed = true;
     m_posedRevision = allScriptsRevision();
+}
+
+// An animation's keys place each bone in its parent's space outright: in pictures that hold a figure's parts apart, its first
+// frame is what puts them together. So the first layer shown places the bones, additive or not, and an additive one after it
+// adds only its movement since its first frame. The bones start from their posed place, not their bind: where a file gives
+// one it is that first frame, so a figure whose leading layer blends out stays put together. INFERRED: Wallpaper Engine
+// documents neither. A blend past 1, which authors key on purpose, goes past the pose; one below 0 is as 0. A puppet not
+// seen only keeps its layers' playback up to date.
+void SceneRenderer::posePuppet(PuppetLayer& puppet, const Moment& at)
+{
+    const Puppet& mesh = *puppet.puppet;
+    const std::size_t bones = mesh.bones.size();
+    if (puppet.seen) std::ranges::copy(puppet.rest, puppet.pose.begin());
+    bool placed = false;
+    for (PuppetLayer::Played& layer : puppet.played) {
+        const PuppetLayer::Played::Course course = layer.take(at);
+        if (!puppet.seen || !valueAt(layer.visible, at)) continue;
+        const bool adds = layer.additive && placed;
+        placed = true;
+        const double blend = std::max(valueAt(layer.blend, at), 0.0);
+        const PuppetAnimation& animation = *layer.animation;
+        const double frame = std::clamp(playhead(layer.track, course.playback, course.seconds, kPuppetTiming).frame, 0.0, double(animation.frames));
+        const std::size_t before = std::size_t(frame);
+        const std::size_t after = std::min<std::size_t>(before + 1, animation.frames);
+        const double between = frame - double(before);
+        for (std::size_t bone = 0; bone < bones; ++bone) {
+            const BonePose& first = animation.keys[bone];
+            const BonePose& a = animation.keys[before * bones + bone];
+            const BonePose& b = animation.keys[after * bones + bone];
+            BonePose& pose = puppet.pose[bone];
+            for (std::size_t i = 0; i < 3; ++i) {
+                const double position = std::lerp(a.position[i], b.position[i], between);
+                const double angle = std::lerp(a.angles[i], b.angles[i], between);
+                const double scale = std::lerp(a.scale[i], b.scale[i], between);
+                if (adds) {
+                    pose.position[i] += (position - first.position[i]) * blend;
+                    pose.angles[i] += (angle - first.angles[i]) * blend;
+                    if (first.scale[i] != 0) pose.scale[i] *= 1 + (scale / first.scale[i] - 1) * blend;
+                } else {
+                    pose.position[i] = std::lerp(pose.position[i], position, blend);
+                    pose.angles[i] = std::lerp(pose.angles[i], angle, blend);
+                    pose.scale[i] = std::lerp(pose.scale[i], scale, blend);
+                }
+            }
+        }
+    }
+    if (!puppet.seen) return;
+    const Mat4 middle = translationMatrix(puppet.middle[0], puppet.middle[1], 0);
+    for (std::size_t bone = 0; bone < bones; ++bone) {
+        const auto parent = mesh.bones[bone].parent;
+        const Mat4 local = boneMatrix(puppet.pose[bone]);
+        puppet.world[bone] = parent ? puppet.world[*parent] * local : local;
+        puppet.skin[bone] = middle * puppet.world[bone] * mesh.bones[bone].unbound;
+    }
 }
 
 // One frame's uniforms into `blocks`, for the draws pose() left shown.
@@ -5161,6 +5596,9 @@ void SceneRenderer::fillUniforms(const Region* region, const OffscreenTarget& ta
             case Role::Sound:
                 writeSound(block, parameter, m_sound);
                 continue;
+            case Role::Bones:
+                writeBones(block, parameter, draw.puppet ? std::span<const Mat4>(m_puppets[*draw.puppet].skin) : std::span<const Mat4>());
+                continue;
             case Role::Color4:
                 values = {color[0] * brightness, color[1] * brightness, color[2] * brightness, alpha};
                 overlayEffectColor(draw, i, values);
@@ -5337,7 +5775,9 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipelineLayout, 0, 1, &framing.sets[draw.firstSet + set], 1,
                                     &uniforms);
             vkCmdBindVertexBuffers(cmd, 0, 1, &m_vertices.buffer, &zero);
-            vkCmdDraw(cmd, kQuadVertices, 1, draw.firstVertex + (draw.quadPerFrame ? std::uint32_t(draw.frame) * kQuadVertices : 0), 0);
+            vkCmdBindIndexBuffer(cmd, m_indices.buffer, 0, VK_INDEX_TYPE_UINT16);
+            const std::uint32_t first = draw.firstVertex + (draw.quadPerFrame ? std::uint32_t(draw.frame) * kQuadVertices : 0);
+            vkCmdDrawIndexed(cmd, draw.indexCount, 1, draw.firstIndex, std::int32_t(first), 0);
         };
         const auto onTarget = [&](const Draw& draw) {
             if (!drawn(draw)) return;

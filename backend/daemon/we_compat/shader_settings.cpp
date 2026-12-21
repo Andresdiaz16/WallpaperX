@@ -26,16 +26,19 @@ Settings settingsOf(const ProgramInput* input)
 {
     if (input == nullptr) return {};
     Settings out;
-    for (const auto& [name, uniform] : annotationsOf(*input).uniforms) {
+    const auto take = [&](const std::string& name, const Annotations::Uniform& uniform) {
         const std::string material = stringOf(uniform.json, "material");
         const auto type = parseType(canonicalType(uniform.type));
-        if (material.empty() || uniform.array || !type || !type->value || type->value->columns != 1) continue;
-        if (type->value->base == GlslType::Base::Bool) continue;
+        if (material.empty() || uniform.array || !type || !type->value || type->value->columns != 1) return;
+        if (type->value->base == GlslType::Base::Bool) return;
         auto numbers = annotatedDefault(uniform.json);
         const bool share = layersOwn(name) != LayersOwn::None;
         if (numbers) numbers->resize(type->value->rows, share ? 1.0 : 0.0);
         out.emplace(material, Default{std::move(numbers), share});
-    }
+    };
+    const Annotations annotations = annotationsOf(*input);
+    for (const auto& [name, uniform] : annotations.uniforms) take(name, uniform);
+    for (const auto& [name, uniform] : annotations.fragmentOwn) take(name, uniform);
     return out;
 }
 

@@ -128,13 +128,15 @@ struct Offset {
 };
 
 // A handle's offset as the curve takes it, the other keyframe being `span` frames away in
-// `direction` (1 or -1).
+// `direction` (1 or -1): Keyframe::Handle's halves of the span, in frames and the value's units.
 Offset reach(const Keyframe::Handle& handle, double direction, double span)
 {
     if (!handle.enabled) return {};
-    const double toward = handle.x * direction;
-    if (toward > span) return {direction * span, handle.y * (span / toward)};
-    return {direction * std::max(toward, 0.0), handle.y};
+    const double half = span / 2;
+    const double toward = handle.x * direction * half;
+    const double rise = handle.y * half;
+    if (toward > span) return {direction * span, rise * (span / toward)};
+    return {direction * std::max(toward, 0.0), rise};
 }
 
 // The curve from `a` at `aFrame` to `b` at `bFrame`, read at `frame`; at or outside either end, that
@@ -241,6 +243,7 @@ bool SettingValues::set(const Setting& setting)
     if (held.value == setting.value) return false;
     held.value = setting.value;
     held.numbers = settingNumbers(setting.value);
+    ++m_changes;
     return true;
 }
 

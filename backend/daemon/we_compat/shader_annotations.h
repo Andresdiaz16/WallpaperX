@@ -30,10 +30,14 @@ struct Annotations {
     std::vector<std::pair<std::string, std::int64_t>> combos;
     // Uniform annotations by uniform name, the first met.
     std::map<std::string, Uniform> uniforms;
+    // The fragment stage's own, for a name both stages' files annotate with a different material, default or type.
+    // Wallpaper Engine's stages each take their own value for such a name: foliagesway's g_Speed is "speed" to the
+    // vertex stage and "speeduv" to the fragment stage.
+    std::map<std::string, Uniform> fragmentOwn;
 };
 
 // The program's `// [COMBO] {...}` lines, and its `uniform ... name; // {...}` lines: the vertex stage's, the fragment
-// stage's, then each include's, by which the first met is chosen.
+// stage's, then each include's, by which the first met is chosen; but for `fragmentOwn`.
 Annotations annotationsOf(const ProgramInput& input);
 
 // A uniform's "default", one number per component, none when it gives none; nothing for one that is not a list of up to

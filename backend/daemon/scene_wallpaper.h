@@ -49,6 +49,9 @@ std::string sceneProjectFile(const std::string& folder);
 // ResourceExhausted when the daemon is out of descriptors or memory.
 SceneItem openSceneItem(const std::string& folder);
 
+// What openSceneItem() would give as SceneItem::declared, from project.json alone. Throws as it does.
+std::vector<we::Setting> sceneDeclaredSettings(const std::string& folder);
+
 // The item's scene description, read from its package: left out of openSceneItem() so a screen that
 // joins a scene already built does not read it. Throws WallpaperContentError as openSceneItem() does.
 we::Scene readSceneOf(const SceneItem& item, const std::string& folder);

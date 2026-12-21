@@ -57,7 +57,8 @@ std::int64_t integerOf(const Json& value)
     return 0;
 }
 
-void scanAnnotations(std::string_view text, Annotations& out)
+// Combos into `out`, uniforms into `uniforms`.
+void scanAnnotations(std::string_view text, Annotations& out, std::map<std::string, Annotations::Uniform>& uniforms)
 {
     forEachLine(text, [&](std::string_view line) {
         line = trimLeft(line);
@@ -97,11 +98,18 @@ void scanAnnotations(std::string_view text, Annotations& out)
             return word;
         };
         const std::string name = takeLastWord();
-        if (!isIdentifier(name) || out.uniforms.contains(name)) return;
+        if (!isIdentifier(name) || uniforms.contains(name)) return;
         if (auto json = annotation(line.substr(comment + 2))) {
-            out.uniforms.emplace(name, Annotations::Uniform{takeLastWord(), bracket != std::string_view::npos, std::move(*json)});
+            uniforms.emplace(name, Annotations::Uniform{takeLastWord(), bracket != std::string_view::npos, std::move(*json)});
         }
     });
+}
+
+bool sameSetting(const Annotations::Uniform& a, const Annotations::Uniform& b)
+{
+    const auto field = [](const Json& json, const char* key) { return json.contains(key) ? json[key] : Json(); };
+    return a.type == b.type && a.array == b.array && field(a.json, "material") == field(b.json, "material") &&
+           field(a.json, "default") == field(b.json, "default");
 }
 
 } // namespace
@@ -109,9 +117,18 @@ void scanAnnotations(std::string_view text, Annotations& out)
 Annotations annotationsOf(const ProgramInput& input)
 {
     Annotations out;
-    scanAnnotations(input.vertex.bytes, out);
-    scanAnnotations(input.fragment.bytes, out);
-    for (const ProgramInput::File& include : input.includes) scanAnnotations(include.bytes, out);
+    scanAnnotations(input.vertex.bytes, out, out.uniforms);
+    std::map<std::string, Annotations::Uniform> fragment;
+    scanAnnotations(input.fragment.bytes, out, fragment);
+    for (auto& [name, uniform] : fragment) {
+        const auto vertex = out.uniforms.find(name);
+        if (vertex == out.uniforms.end()) {
+            out.uniforms.emplace(name, std::move(uniform));
+        } else if (!sameSetting(vertex->second, uniform)) {
+            out.fragmentOwn.emplace(name, std::move(uniform));
+        }
+    }
+    for (const ProgramInput::File& include : input.includes) scanAnnotations(include.bytes, out, out.uniforms);
     return out;
 }
 

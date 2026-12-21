@@ -89,6 +89,8 @@ constexpr const char* kNoPackageItem = "1003";
 constexpr const char* kKeptItem = "1004";
 constexpr const char* kTrailItem = "1005";
 constexpr const char* kLargeItem = "1006";
+// As kKeptItem, with a picture a lower texture resolution makes smaller.
+constexpr const char* kPictureItem = "1007";
 constexpr int kMovingItems = 9;
 std::string movingItem(int i) { return std::to_string(2001 + i); }
 
@@ -171,8 +173,17 @@ std::optional<we_item::Library> makeLibrary(const fs::path& root) {
                                                "scale": "0.00625 0.00625 1", "effects": [{"file": "effects/pass/effect.json"}]},
                                               {"id": 2, "image": "models/white.json", "origin": "50 25 0", "size": "10 10",
                                                "visible": {"user": "extra", "value": false}})"));
+    we_item::Files pictured = kept;
+    pictured.emplace_back("materials/large.tex", we_item::texture({255, 255, 255, 255}, 300));
+    we_item::addLayerKind(pictured, "large", R"("shader": "plain", "blending": "translucent", "textures": ["large"])");
+    const bool pictureWritten =
+        library.addItem(kPictureItem, kKeptProject, pictured,
+                        we_item::sceneJson(R"({"id": 1, "image": "models/clock.json", "origin": "50 25 0", "size": "100 50"},
+                                              {"id": 2, "image": "models/white.json", "origin": "50 25 0", "size": "10 10",
+                                               "visible": {"user": "extra", "value": false}},
+                                              {"id": 3, "image": "models/large.json", "origin": "90 25 0", "size": "10 10"})"));
     // Nine moving items of their own folders: nine scenes no two screens can share.
-    bool moving = trailWritten && largeWritten;
+    bool moving = trailWritten && largeWritten && pictureWritten;
     for (int i = 0; i < kMovingItems; ++i) moving = moving && we_item::addClockItem(library, movingItem(i));
     if (!written || !moving) {
         harnessFailure("could not write the synthetic Steam library under " + root.string());
@@ -242,6 +253,40 @@ void printGivenBack(const std::string& output) {
 constexpr const char* kBuiltLine = "scene built in";
 constexpr const char* kInvalidArgs = "org.freedesktop.DBus.Error.InvalidArgs";
 const Pixel kRed{255, 0, 0}, kGreen{0, 255, 0}, kYellow{255, 255, 0};
+
+// Gives `item` to `monitors` one right after another, none of which has shown a picture yet: each is asked for before
+// the first has one, so before the scene's clock has left 0, and all of them then share one build. False, a harness
+// fault, where this host was too slow to ask in time.
+bool applyTogether(Rig& rig, const std::string& item, const std::vector<int>& monitors) {
+    for (const int monitor : monitors) wallpaperx::testing::setWallpaperWithProperties(rig.proxy(), "scene", item, monitor, {});
+    if (!rig.wallpaper(monitors.front()).value("has_frame", false)) return true;
+    harnessFailure("the first screen had its picture before the scene was asked for on the last; too slow a run to grade");
+    return false;
+}
+
+// The scene's clock on `monitor`, for a scene painting it (red = seconds * 25.5, full at 10 s): read left of the middle,
+// where kKeptItem shows its square. Nothing where its frame cannot be read.
+std::optional<int> clockOn(Rig& rig, int monitor) {
+    const std::optional<Rig::Served> frame = rig.served(monitor, "a scene's clock");
+    if (!frame || frame->bgra.empty()) return std::nullopt;
+    return frame->bgra[(std::size_t(frame->height / 2) * frame->width + frame->width / 8) * 4 + 2];
+}
+std::string clockText(const std::optional<int>& clock) { return clock ? std::to_string(*clock) : "unreadable"; }
+
+// Collects the first `n` screens for `span`.
+void playFor(Rig& rig, int n, std::chrono::milliseconds span) {
+    for (const auto until = Clock::now() + span; Clock::now() < until; std::this_thread::sleep_for(10ms)) rig.watch(n);
+}
+
+// Whether the clock of `monitor` came to under half of `before`, the first `n` screens collected: one that plays on
+// never does, so only a scene started over ends the wait early.
+bool startedOver(Rig& rig, int n, int monitor, int before) {
+    for (const auto until = Clock::now() + 15s; Clock::now() < until; std::this_thread::sleep_for(10ms)) {
+        rig.watch(n);
+        if (const auto now = clockOn(rig, monitor); now && *now < before / 2) return true;
+    }
+    return false;
+}
 
 // GOAL: a scene item set through SetWallpaperWithProperties is drawn from its folder with its own
 //       setting values, the install's files found from where the item is; SetWallpaperProperties
@@ -445,7 +490,8 @@ void settings(NameWatcher& names, const we_item::Library& library) {
 //       screen given the shared values again joined ...". backend/daemon/wallpaper_manager.cpp
 //       targetSizeLocked() ignoring the reported size -> "each screen is drawn at its own size".
 //       Not controlled: the placement rounds. The three findOrBuildSceneSessionLocked() breaks re-run
-//       T36a (the joins now go through `showing`) and T50a (NVIDIA): each held.
+//       T36a (the joins now go through `showing`) and T50a (NVIDIA): each held. T68a, 2026-12-20: `sharing` finding
+//       nothing -> the first line again.
 void sharing(NameWatcher& names, const we_item::Library& library) {
     Rig rig(names);
     if (!rig.up()) return;
@@ -453,8 +499,7 @@ void sharing(NameWatcher& names, const we_item::Library& library) {
     const std::string item = library.item(kTintItem).string();
     screen(rig, 0, "SCN-A", 200, 100);
     screen(rig, 1, "SCN-B", 100, 100);
-    wallpaperx::testing::setWallpaperWithProperties(rig.proxy(), "scene", item, 0, {});
-    wallpaperx::testing::setWallpaperWithProperties(rig.proxy(), "scene", item, 1, {});
+    if (!applyTogether(rig, item, {0, 1})) return;
     check(rig.awaitFrame(0, 0) && rig.awaitFrame(1, 0), "both screens get a frame of the scene");
     uint32_t w0 = 0, h0 = 0, w1 = 0, h1 = 0;
     checkPixel(rig.centre(0, &w0, &h0), kRed, "the first screen shows the scene");
@@ -516,23 +561,23 @@ void sharing(NameWatcher& names, const we_item::Library& library) {
     if (!leftOk) printGivenBack(output);
 }
 
-// GOAL (P4.263): a scene whose effects keep canvases is built once per screen showing it, never
-//       shared; a second screen given it starts at the first screen's scene time, not at nothing;
-//       and a screen whose session was given back while hidden carries on from its own time when
-//       shown, not from the other screen's, which has run on.
-// WHY-THIS-SHAPE: the item's layer paints its clock (red = seconds * 25.5) through a kept target, so
-//       a frame says what its session's clock read. The first screen plays 2 s (red about 51) before
-//       the second is given the item: a clock from nothing reads a few at its first frame. The hidden
-//       screen stays hidden 6.5 s while the first is collected, so the first's clock is about 165
-//       ahead of it when it is shown again; the bound of 45 on the shown screen's gain separates them.
-// CONTROL: control_batch.sh, phase keptCanvases (T36a, each restored green), in
-//       backend/daemon/wallpaper_manager_scenes.cpp findOrBuildSceneSessionLocked(): `showing` joining
-//       kept-canvas sessions too -> "FAIL: a kept-canvas scene on two screens is built once for each";
-//       the peer start removed -> "FAIL: a second screen ... starts at the first screen's scene time"
-//       (51, then 0); resumeAt yielding to a peer -> "FAIL: a screen built again for a kept-canvas scene
-//       carries on from its own time ..." (68 when hidden, 239 shown).
-// COVERAGE-ASSERT: each clock comparison requires the earlier reading to be at least 30, so two
-//       clocks both at nothing cannot pass as two in step.
+// GOAL (P4.263, P4.519): a scene whose effects keep canvases is built once per screen showing it, never shared; applied
+//       to a second screen, it starts over on the first too; a screen whose session was given back while hidden carries
+//       on from its own time when shown, not from the other screen's, which has run on -- unless the scene was applied
+//       to the other screen meanwhile: it is then shown in step with that one.
+// WHY-THIS-SHAPE: the item's layer paints its clock (red = seconds * 25.5) through a kept target, so a frame says what its
+//       session's clock read. The hidden screen stays hidden 6.5 s, past the five after which its scene goes. The second
+//       time, the applied scene plays 6.5 s meanwhile, so the hidden screen's own old time, the start and the other's
+//       time are each at least 50 apart.
+// CONTROL: control_batch.sh 2026-12-20 (T68a), NVIDIA, --phase keptCanvases, each held and restored green, all in
+//       backend/daemon/wallpaper_manager_scenes.cpp: restartAppliedSceneLocked() not forgetting the screens' places (k_forget)
+//       -> "FAIL: a kept-canvas scene applied to a second screen starts over on the first"; findOrBuildSceneSessionLocked()'s
+//       placeInScene taking 0 for a peer's time (k_peer: 39 hidden, 0 shown, the other 166) -> "FAIL: a screen hidden while its
+//       kept-canvas scene was applied elsewhere is shown in step ..."; not asking for the screen's own place (k_own: 39, then
+//       210) -> "FAIL: a screen built again ... carries on from its own time ..."; joining kept-canvas sessions too (k_shared)
+//       -> "FAIL: a kept-canvas scene on two screens is built once for each"
+// COVERAGE-ASSERT: each clock comparison requires the reading it is held against to be past a floor, so two clocks both at
+//       nothing cannot pass as two in step.
 void keptCanvases(NameWatcher& names, const we_item::Library& library) {
     Rig rig(names);
     if (!rig.up()) return;
@@ -542,31 +587,219 @@ void keptCanvases(NameWatcher& names, const we_item::Library& library) {
     screen(rig, 1, "SCN-K1", 64, 32);
     wallpaperx::testing::setWallpaperWithProperties(rig.proxy(), "scene", item, 0, {});
     check(rig.awaitFrame(0, 0), "the kept-canvas scene is drawn on the first screen");
-    rig.collectFor(0, 2000ms);
-    const std::optional<Pixel> first = rig.centre(0);
+    rig.collectFor(0, 2500ms);
+    const std::optional<int> first = clockOn(rig, 0);
+    if (!first) return;
     wallpaperx::testing::setWallpaperWithProperties(rig.proxy(), "scene", item, 1, {});
     check(rig.awaitFrame(1, 0), "the kept-canvas scene is drawn on the second screen");
-    const std::optional<Pixel> second = rig.centre(1);
-    check(rig.built(0) == 1 && rig.built(1) == 1, "a kept-canvas scene on two screens is built once for each");
-    const bool inStep = first && second && first->r >= 30 && second->r >= first->r - 3 && second->r - first->r <= 64;
-    check(inStep, "a second screen given a kept-canvas scene starts at the first screen's scene time");
-    if (first && second) std::printf("  red %d on the first screen, %d at the second's first frame\n", first->r, second->r);
+    const bool over = *first >= 40 && startedOver(rig, 2, 0, *first);
+    check(over, "a kept-canvas scene applied to a second screen starts over on the first");
+    playFor(rig, 2, 1500ms);
+    check(rig.built(0) == 2 && rig.built(1) == 1, "a kept-canvas scene on two screens is built once for each");
 
-    rig.collectFor(1, 500ms);
     wallpaperx::testing::setOutputVisible(rig.proxy(), "SCN-K1", false);
     std::this_thread::sleep_for(200ms);
-    const std::optional<Pixel> hidden = rig.centre(1);
+    const std::optional<int> hidden = clockOn(rig, 1);
     rig.collectFor(0, 6500ms);
     wallpaperx::testing::setOutputVisible(rig.proxy(), "SCN-K1", true);
     check(rig.collectUntilNew(1), "the hidden screen is drawn again once shown");
-    const std::optional<Pixel> shown = rig.centre(1);
-    const std::optional<Pixel> other = rig.centre(0);
+    const std::optional<int> shown = clockOn(rig, 1), other = clockOn(rig, 0);
     check(rig.built(1) == 2, "the hidden screen's session was given back and is built again when shown");
-    const bool own = hidden && shown && hidden->r >= 30 && shown->r >= hidden->r && shown->r - hidden->r <= 45;
+    const bool own = hidden && shown && *hidden >= 30 && *shown >= *hidden && *shown - *hidden <= 45;
     check(own, "a screen built again for a kept-canvas scene carries on from its own time, not the other screen's");
-    if (hidden && shown && other) {
-        std::printf("  red %d when hidden, %d when shown again; the other screen %d\n", hidden->r, shown->r, other->r);
+    std::printf("  red %s when hidden, %s when shown again; the other screen %s\n", clockText(hidden).c_str(), clockText(shown).c_str(),
+                clockText(other).c_str());
+
+    wallpaperx::testing::setOutputVisible(rig.proxy(), "SCN-K1", false);
+    std::this_thread::sleep_for(200ms);
+    const std::optional<int> left = clockOn(rig, 1);
+    const std::optional<int> running = clockOn(rig, 0);
+    wallpaperx::testing::setWallpaperWithProperties(rig.proxy(), "scene", item, 0, {});
+    check(running && startedOver(rig, 1, 0, *running), "a kept-canvas scene applied to the first screen again starts over there");
+    rig.collectFor(0, 6500ms);
+    wallpaperx::testing::setOutputVisible(rig.proxy(), "SCN-K1", true);
+    check(rig.collectUntilNew(1), "the hidden screen is drawn again once shown a second time");
+    const std::optional<int> after = clockOn(rig, 1), with = clockOn(rig, 0);
+    const bool step = left && after && with && *with >= *left + 50 && std::abs(*after - *with) <= 25;
+    check(step, "a screen hidden while its kept-canvas scene was applied elsewhere is shown in step with that screen");
+    std::printf("  red %s when hidden, %s when shown after the apply; the applied screen %s\n", clockText(left).c_str(), clockText(after).c_str(),
+                clockText(with).c_str());
+    rig.stop();
+}
+
+// GOAL (P4.518, P4.519, P4.520): applying the scene a screen already shows starts it over at 0, and with it every other
+//       screen showing it with the same values, all of them in one session built once; a screen showing it with other
+//       values plays on. Applied to two screens one right after the other, it is built once.
+// WHY-THIS-SHAPE: the scene paints its clock, so a frame says what it read. A clock that plays on never falls, so waiting for
+//       one under half of what it was cannot be ended by a slow host, and the wait running out fails. Builds and what was
+//       given back are counted from the daemon's log: a second build in step with the first looks the same.
+// CONTROL: control_batch.sh 2026-12-20 (T68a), NVIDIA, --phase startsOver, each held and restored green:
+//       backend/daemon/wallpaper_manager.cpp requestWallpaper() owing no restart (s_never) -> "FAIL: a scene applied to the screen
+//       already showing it starts over", with the other screen's and "... in one session, built once";
+//       backend/daemon/wallpaper_manager_scenes.cpp giving no session back and the applied screen building its own at 0 (s_other)
+//       -> "FAIL: the other screen showing it with the same values starts over with it"; restartAppliedSceneLocked() taking every
+//       session and screen of the item, whatever the values (s_values) -> "FAIL: a screen showing it with other values plays on"
+//       and "FAIL: the screens showing it with other values than that one's play on"; backend/daemon/scene_sessions.h
+//       atStartSince() never true (s_twice) -> "FAIL: a scene applied to two screens one right after the other is built once".
+//       Not controlled by a break of its own: the two screens being in step
+// COVERAGE-ASSERT: every clock is required to be past 60 before an apply.
+void startsOver(NameWatcher& names, const we_item::Library& library) {
+    Rig rig(names);
+    if (!rig.up()) return;
+    setPictureCompression(rig, "off");
+    const std::string item = library.item(kKeptItem).string();
+    const WireProperties own = {{"scene.extra", sdbus::Variant(true)}};
+    for (int i = 0; i < 3; ++i) screen(rig, i, "SCN-O" + std::to_string(i), 64, 32);
+    const auto builds = [&] { return count(rig.daemon().output(), kBuiltLine); };
+    if (!applyTogether(rig, item, {0, 1})) return;
+    const bool drawn = rig.awaitFrame(0, 0) && rig.awaitFrame(1, 0);
+    check(drawn, "a scene applied to two screens is drawn on both");
+    if (!drawn) return;
+    playFor(rig, 2, 200ms);
+    check(builds() == 1 && givenBack(rig.daemon().output()).empty(), "a scene applied to two screens one right after the other is built once");
+    if (builds() != 1) printGivenBack(rig.daemon().output());
+
+    wallpaperx::testing::setWallpaperWithProperties(rig.proxy(), "scene", item, 2, own);
+    check(rig.awaitFrame(2, 0), "the scene is drawn with other values on a third screen");
+    playFor(rig, 3, 3000ms);
+    std::optional<int> before[3];
+    const auto readAll = [&] {
+        for (int i = 0; i < 3; ++i) before[i] = clockOn(rig, i);
+        const bool played = std::ranges::all_of(before, [](const auto& clock) { return clock && *clock >= 60; });
+        if (!played) {
+            harnessFailure("the scenes' clocks were at " + clockText(before[0]) + ", " + clockText(before[1]) + " and " + clockText(before[2]) +
+                           " before the apply, too early to see one start over");
+        }
+        return played;
+    };
+    if (!readAll()) return;
+    const std::size_t builtBefore = builds(), givenBefore = givenBack(rig.daemon().output()).size();
+
+    wallpaperx::testing::setWallpaperWithProperties(rig.proxy(), "scene", item, 1, {});
+    check(startedOver(rig, 3, 1, *before[1]), "a scene applied to the screen already showing it starts over");
+    check(startedOver(rig, 3, 0, *before[0]), "the other screen showing it with the same values starts over with it");
+    playFor(rig, 3, 300ms);
+    std::optional<int> now[3];
+    for (int i = 0; i < 3; ++i) now[i] = clockOn(rig, i);
+    check(now[0] && now[1] && std::abs(*now[0] - *now[1]) <= 13, "the two screens are in step after it");
+    check(now[2] && *now[2] >= *before[2] && rig.built(2) == 1, "a screen showing it with other values plays on");
+    std::printf("  red %d, %d and %d before the apply to screen 1; %s, %s and %s after\n", *before[0], *before[1], *before[2],
+                clockText(now[0]).c_str(), clockText(now[1]).c_str(), clockText(now[2]).c_str());
+    const std::vector<GivenBack> given = givenBack(rig.daemon().output());
+    const bool once = builds() == builtBefore + 1 && given.size() == givenBefore + 1 && given.back().reason == "restarted";
+    check(once, "both screens start over in one session, built once");
+    if (!once) printGivenBack(rig.daemon().output());
+
+    playFor(rig, 3, 2500ms);
+    if (!readAll()) return;
+    wallpaperx::testing::setWallpaperWithProperties(rig.proxy(), "scene", item, 2, own);
+    check(startedOver(rig, 3, 2, *before[2]), "a scene applied to the only screen showing it with its values starts over");
+    playFor(rig, 3, 200ms);
+    for (int i = 0; i < 2; ++i) now[i] = clockOn(rig, i);
+    check(now[0] && now[1] && *now[0] >= *before[0] && *now[1] >= *before[1], "the screens showing it with other values than that one's play on");
+    rig.stop();
+}
+
+// GOAL (P4.521): a change of the texture resolution, a pause and its end, and a change of a setting do not start a scene
+//       over on any screen showing it.
+// WHY-THIS-SHAPE: a clock is read again after each and must not have fallen; the texture change and the setting each build
+//       the scene again, counted, since one that built nothing has nothing to carry on.
+// CONTROL: control_batch.sh 2026-12-20 (T68a), NVIDIA, --phase carriesOn, each held and restored green:
+//       backend/daemon/wallpaper_manager_scenes.cpp building for a texture change at 0 (c_texture: 51, then 5) -> "FAIL: the scene
+//       goes on after a change of the texture resolution"; findOrBuildSceneSessionLocked() not asking for the screen's own place
+//       (c_setting: 64, then 6) -> "FAIL: ... after a change of a setting"; backend/daemon/scene_sessions.h stop() putting the
+//       clock at 0 with a frame due there (c_pause: 59, then 5) -> "FAIL: ... after a pause". stop() putting the clock alone at 0
+//       was NOT red: the picture then stands until the clock is back where it was, a freeze and not a start over
+// COVERAGE-ASSERT: the clocks are required to be past 40 before the first change, and only rise after it.
+void carriesOn(NameWatcher& names, const we_item::Library& library) {
+    Rig rig(names);
+    if (!rig.up()) return;
+    setPictureCompression(rig, "off");
+    for (int i = 0; i < 2; ++i) screen(rig, i, "SCN-C" + std::to_string(i), 64, 32);
+    if (!applyTogether(rig, library.item(kPictureItem).string(), {0, 1})) return;
+    const bool drawn = rig.awaitFrame(0, 0) && rig.awaitFrame(1, 0);
+    check(drawn, "the scene is drawn on both screens");
+    if (!drawn) return;
+    playFor(rig, 2, 2000ms);
+    std::optional<int> before[2] = {clockOn(rig, 0), clockOn(rig, 1)};
+    if (!before[0] || !before[1] || *before[0] < 40 || *before[1] < 40) {
+        return harnessFailure("the scene's clocks were at " + clockText(before[0]) + " and " + clockText(before[1]) + ", too early to see one start over");
     }
+    const auto builds = [&] { return count(rig.daemon().output(), kBuiltLine); };
+    // After `change`, both screens drawn again and collected for a while.
+    const auto goesOn = [&](const char* what, std::size_t built, const std::function<void()>& change) {
+        const std::size_t builtBefore = builds();
+        const uint64_t at[2] = {rig.generation(0), rig.generation(1)};
+        change();
+        bool again = false;
+        for (const auto until = Clock::now() + 15s; !again && Clock::now() < until; std::this_thread::sleep_for(10ms)) {
+            rig.watch(2);
+            again = builds() >= builtBefore + built && rig.generation(0) > at[0] && rig.generation(1) > at[1];
+        }
+        playFor(rig, 2, 200ms);
+        const std::optional<int> now[2] = {clockOn(rig, 0), clockOn(rig, 1)};
+        check(again && builds() == builtBefore + built, (std::string("both screens are drawn after ") + what + ", with the builds it takes").c_str());
+        check(now[0] && now[1] && *now[0] >= *before[0] && *now[1] >= *before[1], (std::string("the scene goes on after ") + what).c_str());
+        std::printf("  red %d and %d before %s, %s and %s after\n", *before[0], *before[1], what, clockText(now[0]).c_str(), clockText(now[1]).c_str());
+        for (int i = 0; i < 2; ++i) before[i] = now[i] ? now[i] : before[i];
+    };
+    goesOn("a change of the texture resolution", 1, [&] {
+        rig.proxy().callMethod("SetTextureResolution").onInterface(DbusService::kInterface).withTimeout(60s).withArguments(std::string("high_performance"));
+    });
+    goesOn("a pause", 0, [&] {
+        for (const int monitor : {0, 1}) wallpaperx::testing::setMonitorPause(rig.proxy(), monitor, "always_paused");
+        std::this_thread::sleep_for(500ms);
+        for (const int monitor : {0, 1}) wallpaperx::testing::setMonitorPause(rig.proxy(), monitor, "play");
+    });
+    goesOn("a change of a setting", 1, [&] {
+        wallpaperx::testing::setWallpaperProperties(rig.proxy(), 1, {{"scene.extra", sdbus::Variant(true)}});
+    });
+    rig.stop();
+}
+
+// GOAL (P4.522): an apply that fails leaves the other screens showing the scene alone, and so does a later pass of that
+//       screen nobody applied anything with -- here a new size for it, once the item can be read again.
+// WHY-THIS-SHAPE: a project.json that is not JSON passes the request's check, which only opens it, and fails the pass before
+//       it starts anything over: the state in which a restart left owed would be done by the next pass. That pass must be
+//       seen to draw the scene, or nothing had the chance.
+// CONTROL: control_batch.sh 2026-12-20 (T68a), NVIDIA, --phase failedApply, held and restored green:
+//       backend/daemon/wallpaper_manager.cpp renderPassLocked() not settling the restart after a pass that failed (f_owed: 63,
+//       then 12) -> "FAIL: a redraw of the screen whose apply failed does not start the scene over on the other"
+void failedApply(NameWatcher& names, const we_item::Library& library) {
+    Rig rig(names);
+    if (!rig.up()) return;
+    setPictureCompression(rig, "off");
+    const fs::path project = library.item(kPictureItem) / "project.json";
+    const std::string item = library.item(kPictureItem).string();
+    for (int i = 0; i < 2; ++i) screen(rig, i, "SCN-F" + std::to_string(i), 64, 32);
+    if (!applyTogether(rig, item, {0, 1})) return;
+    const bool drawn = rig.awaitFrame(0, 0) && rig.awaitFrame(1, 0);
+    check(drawn, "the scene is drawn on both screens before the failed apply");
+    if (!drawn) return;
+    playFor(rig, 2, 2500ms);
+    const std::optional<int> before = clockOn(rig, 1);
+    if (!before || *before < 40) return harnessFailure("the scene's clock was at " + clockText(before) + " before the failed apply, too early to see it start over");
+
+    const bool broken = we_item::writeFile(project, "{");
+    wallpaperx::testing::setWallpaperWithProperties(rig.proxy(), "scene", item, 0, {});
+    const std::string failure = rig.awaitOutcome(0, rig.generation(0) + 1000000, 15s);
+    const bool mended = we_item::writeFile(project, kKeptProject);
+    if (!broken || !mended) return harnessFailure("the item's project.json could not be written");
+    check(failure.find("project.json") != std::string::npos, ("an apply of an item that cannot be read fails: " + failure).c_str());
+
+    wallpaperx::testing::setOutputSize(rig.proxy(), "SCN-F0", 128, 64);
+    bool back = false;
+    for (const auto until = Clock::now() + 15s; !back && Clock::now() < until; std::this_thread::sleep_for(10ms)) {
+        rig.watch(2);
+        const nlohmann::json entry = rig.wallpaper(0);
+        back = entry.value("has_frame", false) && !entry.contains("last_error");
+    }
+    check(back, "the screen whose apply failed is drawn once it is given another size");
+    playFor(rig, 2, 500ms);
+    const std::optional<int> now = clockOn(rig, 1);
+    check(back && now && *now >= *before && givenBack(rig.daemon().output(), "restarted").empty(),
+          "a redraw of the screen whose apply failed does not start the scene over on the other");
+    std::printf("  red %d on the other screen before the failed apply, %s after the redraw\n", *before, clockText(now).c_str());
     rig.stop();
 }
 
@@ -742,6 +975,7 @@ private:
 //       with one reported but those at 60; setOutputRefreshRate() keeping the first rate reported -> "changed to 50".
 //       backend/daemon/wallpaper_manager_scenes.cpp: advanceScenesLocked() giving every screen of a scene the highest
 //       of their rates -> the line of the 60 screen beside 165, either way round.
+//       T68a, 2026-12-20: findOrBuildSceneSessionLocked()'s `sharing` finding nothing -> "FAIL: the two screens share one scene (the premise)".
 // COVERAGE-ASSERT: the two screens are required to share one build, or the pair grades two scenes.
 void frameRates(NameWatcher& names, const we_item::Library& library) {
     Rig rig(names, {}, false);
@@ -771,7 +1005,6 @@ void frameRates(NameWatcher& names, const we_item::Library& library) {
 
         wallpaperx::testing::setWallpaperWithProperties(rig.proxy(), "scene", item, 1, {});
         if (!rig.awaitFrame(1, 0)) return check(false, "the second screen is drawn the scene (the premise)");
-        check(rig.built(0) + rig.built(1) == 1, "the two screens share one scene (the premise)");
         PluginClient second(1);
         for (const auto& [a, b] : {std::pair{165.0, 60.0}, {60.0, 165.0}, {165.0, 170.0}}) {
             wallpaperx::testing::setOutputRefreshRate(rig.proxy(), "SCN-R0", a);
@@ -787,6 +1020,8 @@ void frameRates(NameWatcher& names, const we_item::Library& library) {
             grade(rateOfFirst, "shared, the first screen of " + pair, a);
             grade(rateOfSecond, "shared, the second screen of " + pair, b);
         }
+        // The first screen's own, and the one the second's apply started both over with.
+        check(rig.built(0) + rig.built(1) == 2, "the two screens share one scene (the premise)");
     }
     rig.stop();
 }
@@ -1117,6 +1352,8 @@ void scenesInUse(NameWatcher& names, const we_item::Library& library) {
 //       drawn by a pass of its own while kept), the pictures, and the remaining later counts.
 //       T52d: backend/daemon/wallpaper_manager.cpp setPictureCompression() choosing on whatever was asked -> "FAIL:
 //       eight scenes, one shared by two screens, are all being drawn ...", a scene built again for its copies.
+//       T68a, 2026-12-20, the counts of builds changed since an apply starts a scene over: findOrBuildSceneSessionLocked()'s
+//       `alone` made false -> "FAIL: a kept screen left alone in its scene has its values applied in place ...".
 // COVERAGE-ASSERT: the hand-over count requires at least 50 frames drawn for the first screen.
 void keptScreen(NameWatcher& names, const we_item::Library& library) {
     Rig rig(names);
@@ -1202,9 +1439,10 @@ void keptScreen(NameWatcher& names, const we_item::Library& library) {
 
     // Screens 0 and 1 share the item with settings; 2 to 8 have a moving item each: eight scenes.
     const std::string shared = library.item(kKeptItem).string();
+    for (int i = 0; i < 9; ++i) screen(rig, i, "SCN-K" + std::to_string(i), 64, 32);
+    if (!applyTogether(rig, shared, {0, 1})) return;
     for (int i = 0; i < 9; ++i) {
-        screen(rig, i, "SCN-K" + std::to_string(i), 64, 32);
-        wallpaperx::testing::setWallpaperWithProperties(rig.proxy(), "scene", i < 2 ? shared : library.item(movingItem(i - 2)).string(), i, {});
+        if (i >= 2) wallpaperx::testing::setWallpaperWithProperties(rig.proxy(), "scene", library.item(movingItem(i - 2)).string(), i, {});
         const std::string outcome = await(i, i, [](const nlohmann::json& entry) { return entry.value("has_frame", false); });
         if (!outcome.empty()) {
             std::fprintf(stderr, "  monitor %d: %s\n", i, outcome.c_str());
@@ -1324,7 +1562,7 @@ void keptScreen(NameWatcher& names, const we_item::Library& library) {
     if (!outcome.empty()) return;
     heard = settledNotices();
 
-    // Screen 8 takes screen 7's item: its own scene goes, and nothing names screen 1.
+    // Screen 8 takes screen 7's item, started over for both: its own scene goes, and nothing names screen 1.
     wallpaperx::testing::setWallpaperWithProperties(rig.proxy(), "scene", library.item(movingItem(5)).string(), 8, {});
     outcome = await(1, 9, builtFor(2));
     check(outcome.empty(), "a slot freed by another screen builds the kept screen's scene and removes its note, with no call naming it");
@@ -1339,12 +1577,12 @@ void keptScreen(NameWatcher& names, const we_item::Library& library) {
     const uint64_t frames = rig.generation(0);
 
     // Kept a fourth time, then left alone in the shared scene by the other screen taking another
-    // item (one already drawn, so no slot is needed): its values are applied where it is.
+    // item (one already drawn, so no slot is needed; the one build is that item started over): its values are applied where it is.
     give({});
     outcome = await(1, 9, [&](const nlohmann::json&) { return givenBack(rig.daemon().output(), "last screen left").size() == 3; });
     wallpaperx::testing::setWallpaperWithProperties(rig.proxy(), "scene", library.item(movingItem(6)).string(), 8, {});
-    const std::string eighth = await(8, 9, [&](const nlohmann::json&) { return rig.built(8) == 3; });
-    const bool fullAgain = outcome.empty() && eighth.empty() && allDrawn(9) && builds() == 12;
+    const std::string eighth = await(8, 9, [&](const nlohmann::json&) { return rig.built(8) == 4; });
+    const bool fullAgain = outcome.empty() && eighth.empty() && allDrawn(9) && builds() == 13;
     check(fullAgain, "eight scenes are in use again before the screen is kept a last time");
     if (!fullAgain) {
         std::fprintf(stderr, "  monitor 1: %s; monitor 8: %s; %zu builds\n", outcome.c_str(), eighth.c_str(), builds());
@@ -1356,8 +1594,8 @@ void keptScreen(NameWatcher& names, const we_item::Library& library) {
     if (!outcome.empty()) return;
     wallpaperx::testing::setWallpaperWithProperties(rig.proxy(), "scene", library.item(movingItem(0)).string(), 0, {});
     outcome = await(1, 9, notNoted);
-    const bool inPlace = outcome.empty() && builds() == 12 && shows(1, true);
-    check(inPlace, "a kept screen left alone in its scene has its values applied in place, with nothing built");
+    const bool inPlace = outcome.empty() && builds() == 14 && rig.built(1) == 2 && shows(1, true);
+    check(inPlace, "a kept screen left alone in its scene has its values applied in place, with nothing built for it");
     if (!inPlace) std::fprintf(stderr, "  monitor 1: %s; %zu builds\n", outcome.empty() ? "(no note)" : outcome.c_str(), builds());
     check(allDrawn(9), "all nine screens are still drawn at the end");
 
@@ -1415,20 +1653,22 @@ void keptScreen(NameWatcher& names, const we_item::Library& library) {
 
     // GOAL: a kept screen given another wallpaper loses its note: the note belongs to the values it
     //       could not have, not to the screen (P4.222, "replacing the wallpaper removes the note").
-    // WHY-THIS-SHAPE: screen 0 joins screen 1's scene with the same values (no slot needed), screen 1
+    // WHY-THIS-SHAPE: screen 0 is given screen 1's scene with the same values, started over for both (no slot needed), screen 1
     //       is then given the item's own values, which would be a ninth scene, so it is kept; its new
     //       wallpaper is an item another screen already draws, so it needs no slot either and the
     //       note can only go because the wallpaper was replaced.
     // CONTROL: seen red through control_batch.sh, phase keptScreen, and green restored:
     //       backend/daemon/wallpaper_manager_scenes.cpp dropStaleSceneSessionLocked() keeping a
     //       screen in its old scene whenever the new wallpaper is a scene -> this line.
+    //       T68a, 2026-12-20: NOT seen red since an apply starts a scene over: that break now fails earlier checks and the phase
+    //       ends before this one; kept to a kept screen alone it leaves the phase green.
     const uint64_t beforeJoin = rig.generation(0);
     wallpaperx::testing::setWallpaperWithProperties(rig.proxy(), "scene", shared, 0, own);
     outcome = await(0, 9, [&](const nlohmann::json& entry) {
         return entry.value("path_literal", "") == shared && entry.value("generation", uint64_t{0}) > beforeJoin;
     });
     give({});
-    const std::string keptLast = outcome.empty() && builds() == 12 ? await(1, 9, noted) : "screen 0 did not join: " + outcome;
+    const std::string keptLast = outcome.empty() && builds() == 15 ? await(1, 9, noted) : "screen 0 did not join: " + outcome;
     check(keptLast.empty(), "a screen given values that would be a ninth scene is kept, before its wallpaper is replaced");
     if (!keptLast.empty()) {
         std::fprintf(stderr, "  monitor 1 before its wallpaper was replaced: %s; %zu builds\n", keptLast.c_str(), builds());
@@ -1436,8 +1676,8 @@ void keptScreen(NameWatcher& names, const we_item::Library& library) {
         const std::string replacement = library.item(movingItem(1)).string();
         wallpaperx::testing::setWallpaperWithProperties(rig.proxy(), "scene", replacement, 1, {});
         outcome = await(1, 9, [&](const nlohmann::json& entry) { return entry.value("path_literal", "") == replacement && notNoted(entry); });
-        const bool gone = outcome.empty() && configNoteOf(1).empty() && builds() == 12;
-        check(gone, "a kept screen given another wallpaper loses its note, with nothing built");
+        const bool gone = outcome.empty() && configNoteOf(1).empty() && builds() == 16;
+        check(gone, "a kept screen given another wallpaper loses its note, with only that wallpaper started over");
         if (!gone) std::fprintf(stderr, "  monitor 1: %s; note %s; %zu builds\n", outcome.c_str(), noteOf(1).c_str(), builds());
         if (gone) keptAtOddPath();
     }
@@ -1770,8 +2010,8 @@ void refusedCopy(NameWatcher& names, const we_item::Library& library) {
     PackageOpens opens(library.item(kLargeItem));
     screen(rig, 0, "SCN-C0", 64, 32);
     screen(rig, 1, "SCN-C1", 64, 32);
+    if (!applyTogether(rig, item, {0, 1})) return;
     for (const int monitor : {0, 1}) {
-        wallpaperx::testing::setWallpaperWithProperties(rig.proxy(), "scene", item, monitor, {});
         const bool drawn = rig.awaitFrame(monitor, 0);
         check(drawn, "both screens are drawn before a larger one is known");
         if (!drawn) return;
@@ -2115,6 +2355,9 @@ int main(int argc, char** argv) {
             if (library) {
                 if (phaseSelected("settings")) guardedPhase("settings", [&] { settings(names, *library); });
                 if (phaseSelected("sharing")) guardedPhase("sharing", [&] { sharing(names, *library); });
+                if (phaseSelected("startsOver")) guardedPhase("startsOver", [&] { startsOver(names, *library); });
+                if (phaseSelected("carriesOn")) guardedPhase("carriesOn", [&] { carriesOn(names, *library); });
+                if (phaseSelected("failedApply")) guardedPhase("failedApply", [&] { failedApply(names, *library); });
                 if (phaseSelected("pausing")) guardedPhase("pausing", [&] { pausing(names, *library); });
                 if (phaseSelected("frameRates")) guardedPhase("frameRates", [&] { frameRates(names, *library); });
                 if (phaseSelected("release")) guardedPhase("release", [&] { release(names, *library); });

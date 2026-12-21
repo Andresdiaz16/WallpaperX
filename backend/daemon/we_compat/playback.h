@@ -35,6 +35,8 @@ struct Track {
 // A sprite sheet's, whose frames may each have a length of their own: in seconds.
 inline Track sheetTrack(double seconds) { return {seconds, 1, PlayMode::Loop}; }
 inline constexpr KeyframeTiming kSheetTiming = KeyframeTiming::Continuous;
+// A puppet's animation layers: its pose lies between two keys, so a step would hold a figure still at its animation's fps.
+inline constexpr KeyframeTiming kPuppetTiming = KeyframeTiming::Continuous;
 
 // A script's word on how it plays; as made, what plays from the scene's start, untouched.
 struct Playback {

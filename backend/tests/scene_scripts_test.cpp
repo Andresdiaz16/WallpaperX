@@ -12,6 +12,7 @@
 #include "tests/client/scratch_dir.h"
 #include "tests/other_app_rig.h"
 #include "tests/private_test_bus.h"
+#include "tests/puppet_file.h"
 #include "tests/scene_rig.h"
 #include "tests/test_phase.h"
 #include "tests/test_report.h"
@@ -152,8 +153,8 @@ void main() {
 )");
     }
     // Writes the item and gives its folder; empty when it could not.
-    // `general`: members put first in scene.json's "general", each with a comma after it.
-    std::string write(const std::string& id, const std::string& objects, const std::string& general = "") const {
+    // `general`: members put first in scene.json's "general", each with a comma after it. `more`: files besides those.
+    std::string write(const std::string& id, const std::string& objects, const std::string& general = "", const we_item::Files& more = {}) const {
         we_item::Files files = {{"shaders/coloured.vert", we_item::kVertex},
                                 {"shaders/coloured.frag", kColoured},
                                 {"shaders/effects/tint.vert", we_item::kVertex},
@@ -173,6 +174,7 @@ void main() {
         for (const auto& [kind, standIn] : {std::pair("coverorwhite", "util/white"), std::pair("coverorgreen", "green")}) {
             we_item::addLayerKind(files, kind, std::format(R"("shader": "coloured", "blending": "translucent", "textures": ["{}"], "usertextures": [{{"name": "$mediaThumbnail"}}])", standIn));
         }
+        files.insert(files.end(), more.begin(), more.end());
         constexpr const char* kProject = R"({"type": "scene", "file": "scene.json", "title": "Scripts", "general": {"properties": {
             "extra": {"type": "bool", "text": "Extra", "value": false, "order": 1}}}})";
         std::string json = we_item::sceneJson(objects);
@@ -1302,6 +1304,114 @@ export function update() { return bits(Math.round(fade.getFrame())); }
     }
 }
 
+// GOAL (P4.511): a script that holds a puppet's animation layer drives what is drawn of it: pause() stands it, setFrame()
+//       puts it at that frame, play() lets it go on from there; getFrame() is the frame drawn; and what a script does with
+//       the animation layers of a copy it made of that layer leaves the layer as it was.
+// WHY-THIS-SHAPE: bone 1 turns part B two degrees a frame, so the middle of B's pixels says which frame was drawn, to a
+//       fraction, and the number the script writes in the same picture is what getFrame() answered, in tenths. A colour at one
+//       place would not tell a frame from its neighbours. The two may be a frame and a half apart while it plays, an
+//       answer being late by one at times. Paused, it is given longer to move than the whole animation lasts.
+// CONTROL: control_batch.sh 2026-12-20 (T68a), NVIDIA, each held and restored green: backend/daemon/we_render/scene_renderer.cpp
+//       puppetLayer() asking no script how it plays (p_ignored) -> "FAIL: a puppet's animation a script paused and put at frame 20
+//       is drawn there"; in backend/daemon/we_scripts/script_library.js: AnimationLayer.setFrame() stopping at 20 (p_frame) ->
+//       "FAIL: setFrame(30) draws the puppet at frame 30"; play() doing nothing (p_play) -> "FAIL: play() lets the puppet go on";
+//       pause() doing nothing once it plays (p_pause) -> "FAIL: pause() and setFrame(12) stand a playing puppet at frame 12";
+//       getFrame() four frames ahead while it plays (p_get) -> "FAIL: getFrame() is the frame drawn while it plays"; detached()
+//       giving a copy the source's animation layers (p_copy) -> "FAIL: a copy a script made of the layer ..." (drawn at 3, not 12).
+//       Not controlled by a break of its own: setFrame(5)
+// COVERAGE-ASSERT: at least five different frames are seen while it plays.
+void puppetScripts(const Scenes& w) {
+    using namespace puppet_file;
+    constexpr double kDegrees = 2, kFrames = 40;
+    const std::string mdl = puppetFile(kFigureBones, figureSquares(),
+                                       {turning(5, 10, std::uint32_t(kFrames), [](std::uint32_t f) { return float(f * kDegrees * M_PI / 180); })}, {});
+    we_item::Files files = {{"shaders/puppet.vert", kSkinnedVertex}, {"shaders/puppet.frag", we_item::kPlain}, {"models/p.mdl", mdl},
+                            {"models/puppet.json", R"({"material": "materials/puppet.json", "puppet": "models/p.mdl"})"},
+                            {"materials/puppet.json", R"({"passes": [{"shader": "puppet", "blending": "translucent", "textures": ["white"]}]})"}};
+    const std::string script = R"(
+let bend, last = false, step = 0;
+const steps = [
+    () => { bend.setFrame(30); },
+    () => { bend.setFrame(5); },
+    () => { bend.play(); },
+    () => { bend.pause(); bend.setFrame(12); },
+    () => { const copy = thisScene.duplicateLayer('layer1').getAnimationLayer(0); copy.setFrame(33); copy.play(); },
+];
+export function init() { bend = thisScene.getLayer('layer1').getAnimationLayer(0); bend.pause(); bend.setFrame(20); }
+export function applyUserProperties(changed) {
+    if (changed.extra === undefined || changed.extra === last) return;
+    last = changed.extra;
+    steps[step++]();
+}
+export function update() { return bits(step * 1000 + Math.round(bend.getFrame() * 10)); }
+)";
+    const std::string figure = R"({"id": 1, "name": "layer1", "image": "models/puppet.json", "origin": "50 25 0", "size": "40 40",
+                                   "animationlayers": [{"id": 9, "name": "bend", "animation": 5, "visible": true, "blend": 1, "rate": 1}]})";
+    const auto d = desk();
+    if (!begins(*d, 0, w.write("591", figure + "," + number(2, script, 6), "", files), "P4.511")) return;
+
+    // The frame B is drawn at, by the middle of its pixels; and the step and the frame the script tells.
+    struct Seen {
+        double drawn = -1, told = -1;
+        long step = -1;
+    };
+    const auto look = [&]() -> std::optional<Seen> {
+        const auto seen = picture(*d, 0);
+        if (!seen) return std::nullopt;
+        double x = 0, y = 0, n = 0;
+        // Right of part A, above the number.
+        for (uint32_t py = 0; py < 76; ++py) {
+            for (uint32_t px = 86; px < seen->size.width; ++px) {
+                if (seen->pixel(px, py).r < 200) continue;
+                x += px + 0.5, y += py + 0.5, ++n;
+            }
+        }
+        const auto says = read(*seen, 6);
+        if (n < 200 || !says) return std::nullopt;
+        return Seen{std::atan2(50 - y / n, x / n - 100) * 180 / M_PI / kDegrees, double(*says % 1000) / 10, *says / 1000};
+    };
+    const auto text = [](const std::optional<Seen>& seen) {
+        return seen ? std::format("drawn at {:.1f}, told {:.1f} at step {}", seen->drawn, seen->told, seen->step) : std::string("no figure seen");
+    };
+    // Whether it stands at `frame` from `step` on, drawn and told, for longer than the animation lasts.
+    const auto standsAt = [&](long step, double frame, const std::string& what) {
+        std::optional<Seen> seen;
+        const auto there = [&] { return (seen = look()) && seen->step == step && std::abs(seen->drawn - frame) <= 0.5 && std::abs(seen->told - frame) <= 0.1; };
+        const bool came = waitFor(5s, there);
+        bool stayed = came;
+        for (const auto until = std::chrono::steady_clock::now() + 1200ms; stayed && std::chrono::steady_clock::now() < until;) {
+            std::this_thread::sleep_for(100ms);
+            stayed = there();
+        }
+        check(stayed, what + " (" + text(seen) + ")");
+        return stayed;
+    };
+    bool extra = false;
+    const auto next = [&] { give(*d, 0, {{"scene.extra", extra = !extra}}); };
+
+    if (!standsAt(0, 20, "a puppet's animation a script paused and put at frame 20 is drawn there")) return;
+    next();
+    standsAt(1, 30, "setFrame(30) draws the puppet at frame 30");
+    next();
+    standsAt(2, 5, "setFrame(5) draws the puppet at frame 5");
+    next();
+    std::set<int> frames;
+    int apart = 0;
+    std::optional<Seen> seen;
+    const bool plays = waitFor(8s, [&] {
+        if (!(seen = look()) || seen->step != 3) return false;
+        frames.insert(int(std::lround(seen->drawn)));
+        if (std::abs(seen->drawn - seen->told) > 1.6) ++apart;
+        return seen->drawn > 25 && seen->drawn < 38;
+    });
+    check(plays && frames.size() >= 5, std::format("play() lets the puppet go on ({} frames seen, {})", frames.size(), text(seen)));
+    check(apart == 0, std::format("getFrame() is the frame drawn while it plays ({} pictures apart)", apart));
+    next();
+    if (!standsAt(4, 12, "pause() and setFrame(12) stand a playing puppet at frame 12")) return;
+    next();
+    standsAt(5, 12, "a copy a script made of the layer, put elsewhere and played, leaves the puppet at frame 12");
+}
+
 // GOAL (P4.476): a value a script sets beside an animation that plays gives way to it, so two songs within one fade leave nothing
 //       invisible; beside one that stands, the set value is the last word.
 // WHY-THIS-SHAPE: the fade is full early and then holds, as in the items it was seen in, and the second change comes while it
@@ -1620,6 +1730,7 @@ int main() {
             animations(w);
             givesWay(w);
         });
+        if (phaseSelected("puppetScripts")) guardedPhase("puppetScripts", [&] { puppetScripts(w); });
         if (phaseSelected("failedStop")) guardedPhase("failedStop", [&] { failedStop(w); });
         if (phaseSelected("memoryBack")) guardedPhase("memoryBack", [&] { memoryBack(w); });
         if (phaseSelected("pointerMoves")) guardedPhase("pointerMoves", [&] { pointerMoves(w); });

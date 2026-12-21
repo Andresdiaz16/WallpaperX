@@ -44,8 +44,8 @@ inline std::string packageBytes(const Files& files) {
     return out;
 }
 
-// A one-level RGBA8 .tex of one colour, 1 x 1, nearest filter and clamped.
-inline std::string texture(Rgba colour) {
+// A one-level RGBA8 .tex of one colour, `side` x `side`, nearest filter and clamped.
+inline std::string texture(Rgba colour, std::uint32_t side = 1) {
     const auto tag = [](std::string& out, const char* text) {
         out += text;
         out += '\0';
@@ -53,13 +53,14 @@ inline std::string texture(Rgba colour) {
     std::string out;
     tag(out, "TEXV0005");
     tag(out, "TEXI0001");
-    for (std::uint32_t v : {0u, 3u, 1u, 1u, 1u, 1u, 0xff000000u}) u32(out, v);
+    for (std::uint32_t v : {0u, 3u, side, side, side, side, 0xff000000u}) u32(out, v);
     tag(out, "TEXB0003");
     u32(out, 1);
     u32(out, std::uint32_t(-1));
     u32(out, 1);
-    for (std::uint32_t v : {1u, 1u, 0u, 4u, 4u}) u32(out, v);
-    out += {char(colour.r), char(colour.g), char(colour.b), char(colour.a)};
+    const std::uint32_t pixels = side * side;
+    for (std::uint32_t v : {side, side, 0u, pixels * 4, pixels * 4}) u32(out, v);
+    for (std::uint32_t i = 0; i < pixels; ++i) out += {char(colour.r), char(colour.g), char(colour.b), char(colour.a)};
     return out;
 }
 

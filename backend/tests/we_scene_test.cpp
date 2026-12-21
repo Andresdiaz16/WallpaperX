@@ -483,7 +483,7 @@ void describes()
     // CONTROL: control_batch.sh 2026-12-16 (T60a), restored green, --phase describes, backend/daemon/we_compat/scene.cpp
     //       notDrawn() not asking for albumPictureOf() (d_album) -> "FAIL: what is not drawn is listed".
     check(what == "particles:particles/fog.json;sound:sounds/a.mp3, sounds/b.ogg;"
-                  "3D model:models/robot.mdl;puppet:models/p.mdl;",
+                  "3D model:models/robot.mdl;puppet:\"models/p.mdl\" is in neither the package nor the built-in assets.;",
           ("what is not drawn is listed: " + what).c_str());
 }
 
@@ -1184,54 +1184,189 @@ void realItems()
     check(layers > 0, "the real scenes held image layers");
 }
 
-// A puppet's mesh (docs/phase4/spec_models.md), 1000 units a side: a grid of points, each with its place in the figure and in the
-// picture. In `pieces` the picture has the figure's left and right halves the other way round.
-std::string puppetMesh(bool pieces)
+void f32(std::string& out, float v) { u32(out, std::bit_cast<std::uint32_t>(v)); }
+
+void u16(std::string& out, std::uint16_t v)
 {
-    std::string points;
-    for (int row = 0; row < 8; ++row) {
-        for (int column = 0; column < 8; ++column) {
-            const float u = (float(column) + 0.5f) / 8, v = (float(row) + 0.5f) / 8;
-            const float across = pieces ? (u < 0.5f ? u + 0.5f : u - 0.5f) : u;
-            for (const float number : {across * 1000 - 500, 500 - v * 1000, 0.0f, u, v}) u32(points, std::bit_cast<std::uint32_t>(number));
-        }
-    }
+    out += char(v & 0xff);
+    out += char(v >> 8);
+}
+
+enum class MdlPart { Bones, Attachment, Animation, Unknown };
+
+// A made-up skinned puppet (docs/phase4/spec_models.md, MDLV0013, 52-byte vertices): one 1000-unit square on bone 1, a child
+// of bone 0; attachment "A" on bone 1; animation 5 of one frame. `parts` are its sections in file order. `flatBone` gives
+// bone 1 a place at rest whose 3x3 is all zeros, which has no inverse.
+std::string puppetMesh(const std::vector<MdlPart>& parts, bool flatBone = false)
+{
+    const auto matrix = [](std::string& to, float scale) {
+        for (int i = 0; i < 16; ++i) f32(to, i == 15 ? 1.f : (i % 5 == 0 ? scale : 0.f));
+    };
     std::string out = "MDLV0013";
     out += '\0';
-    for (const std::uint32_t head : {9u, 1u, 1u}) u32(out, head);
+    for (const std::uint32_t head : {0x01800009u, 1u, 1u}) u32(out, head);
     out += "m";
     out += '\0';
     u32(out, 0);
-    u32(out, std::uint32_t(points.size()));
-    return out + points;
+    std::string vertices;
+    for (const auto& [x, y] : {std::pair{-1.f, -1.f}, std::pair{1.f, -1.f}, std::pair{1.f, 1.f}, std::pair{-1.f, 1.f}}) {
+        for (const float n : {x * 500, y * 500, 0.f}) f32(vertices, n);
+        for (const std::uint32_t bone : {1u, 0u, 0u, 0u}) u32(vertices, bone);
+        for (const float w : {1.f, 0.f, 0.f, 0.f}) f32(vertices, w);
+        for (const float n : {(x + 1) / 2, (1 - y) / 2}) f32(vertices, n);
+    }
+    u32(out, std::uint32_t(vertices.size()));
+    out += vertices;
+    u32(out, 12);
+    for (const std::uint16_t index : {0, 1, 2, 0, 2, 3}) u16(out, index);
+    for (const MdlPart part : parts) {
+        std::string body;
+        const char* tag = "MDXX0001";
+        switch (part) {
+        case MdlPart::Bones:
+            tag = "MDLS0001";
+            u32(body, 2);
+            for (const int bone : {0, 1}) {
+                body += '\0';
+                u32(body, 1);
+                u32(body, std::uint32_t(bone - 1));
+                u32(body, 64);
+                matrix(body, bone == 1 && flatBone ? 0.f : 1.f);
+                body += '\0';
+            }
+            break;
+        case MdlPart::Attachment:
+            tag = "MDAT0001";
+            u16(body, 1);
+            u16(body, 1);
+            body += "A";
+            body += '\0';
+            matrix(body, 1);
+            break;
+        case MdlPart::Animation:
+            tag = "MDLA0001";
+            for (const std::uint32_t n : {1u, 5u, 0u}) u32(body, n);
+            body += std::string("a\0loop\0", 7);
+            f32(body, 30);
+            for (const std::uint32_t n : {1u, 0u, 2u}) u32(body, n);
+            for (int track = 0; track < 2; ++track) {
+                u32(body, 0);
+                u32(body, 2 * 36);
+                for (int key = 0; key < 2; ++key) {
+                    for (const float n : {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 1.f, 1.f, 1.f}) f32(body, n);
+                }
+            }
+            u32(body, 0);
+            break;
+        case MdlPart::Unknown: u32(body, 0); break;
+        }
+        out += tag;
+        out += '\0';
+        u32(out, std::uint32_t(out.size() + 4 + body.size()));
+        out += body;
+    }
+    return out;
 }
 
-// GOAL (P4.478): a scene whose figure is a puppet in pieces is refused with the reason, unless the figure begins hidden, which is
-//       then left out and listed.
-// WHY-THIS-SHAPE: the two meshes differ in the points' places alone and the scenes in one word, so a reader that refuses every
-//       puppet, or every mesh it can read, fails the second or the third.
-// CONTROL: control_batch.sh 2026-12-16 (T60a), each alone, restored green, --phase puppets: backend/daemon/we_compat/scene.cpp
-//       looseFigure() never refusing (q_shown) -> "FAIL: a scene that shows a figure in pieces is refused"; not asking whether
-//       it shows (q_hidden) -> "FAIL: one whose figure in pieces begins hidden is read ...";
-//       backend/daemon/we_compat/puppet_mesh.cpp taking every figure for one in pieces (q_whole) -> "FAIL: one whose figure is
-//       whole in its picture is read ...".
+// Each Puppet entry notDrawn() gives `id`, its words.
+std::vector<std::string> puppetEntries(const Scene& scene, std::int64_t id)
+{
+    std::vector<std::string> out;
+    for (const NotDrawn& item : notDrawn(scene)) {
+        if (item.kind == NotDrawn::Kind::Puppet && item.object == id) out.push_back(item.what);
+    }
+    return out;
+}
+
+// GOAL (P4.512): a puppet that cannot be drawn (missing, a repeated skeleton, a rest pose with no inverse) never refuses the
+//       scene: its layer (20), one pinned to its attachment (21) and one hanging from that (22) are hidden, each listed with
+//       exactly one reason; one with its sections out of order is read whole, and an unknown section is listed, not refused.
+// WHY-THIS-SHAPE: each case is asserted through notDrawn() and hiddenByPuppet() both, the second being what the renderer's
+//       canShow() asks before drawing, so the listing and the drawing cannot disagree unseen. Exact entry lists, not
+//       "contains": the contract is one entry an object, and a second, contradicting entry is the defect to catch.
+// CONTROL: control_batch.sh 2026-12-19 (T66a), each held, restored green, --phase puppets.
+//       backend/daemon/we_compat/scene.cpp hiddenByPuppet(): own puppet not asked (h_own) -> "FAIL: a layer whose puppet has
+//       a missing file is hidden ..."; attachment pin not followed (h_pinned) -> "FAIL: a layer pinned to a puppet with a
+//       missing file ...". backend/daemon/we_compat/puppet.cpp: MDLA read before MDLS refused (r_order) -> "FAIL: a puppet
+//       with its animations and attachment before its skeleton is read whole ..."; unknown section not listed (r_unknown) ->
+//       "FAIL: a puppet with a section of an unknown kind is listed ..."; repeat not refused (r_repeat) and singular rest
+//       pose taken as is (r_singular) -> "FAIL: a layer whose puppet has a repeated skeleton / a rest pose with no inverse
+//       is hidden ...".
 void puppets()
 {
-    const auto scene = [](const char* visible, bool pieces) {
+    const auto scene = [](std::optional<std::string> mdl) {
         Json out = baseScene();
-        out["objects"].push_back(fixture(R"({"id": 20, "image": "models/puppet.json", "origin": "960 540 0", "size": "1000 1000", "visible": )" +
-                                         std::string(visible) + "}"));
-        return readFrom(out, {{"models/puppet.json", R"({"material": "materials/bg.json", "puppet": "models/p.mdl"})"}, {"models/p.mdl", puppetMesh(pieces)}});
+        out["objects"].push_back(fixture(R"({"id": 20, "image": "models/puppet.json", "origin": "960 540 0", "size": "1000 1000"})"));
+        out["objects"].push_back(fixture(R"({"id": 21, "image": "models/bg.json", "parent": 20, "attachment": "A", "size": "10 10"})"));
+        out["objects"].push_back(fixture(R"({"id": 22, "image": "models/bg.json", "parent": 21, "size": "10 10"})"));
+        Files files = {{"models/puppet.json", R"({"material": "materials/bg.json", "puppet": "models/p.mdl"})"}};
+        if (mdl) files.emplace_back("models/p.mdl", *mdl);
+        return readFrom(out, files);
     };
-    refusedFor(scene("true", true), "object 20 is a figure in pieces, which only puppet animation puts together", "a scene that shows a figure in pieces is refused");
-    const auto hidden = scene(R"({"user": "figure", "value": false})", true);
-    const auto* left = hidden ? std::get_if<ImageObject>(&hidden->objects.back().content) : nullptr;
-    check(left && left->inPieces && contains(listed(*hidden), "puppet:models/p.mdl;"), "one whose figure in pieces begins hidden is read, and the figure left out and listed");
-    if (!hidden) std::fprintf(stderr, "  refused: %s\n", hidden.error().c_str());
-    const auto whole = scene("true", false);
-    const auto* figure = whole ? std::get_if<ImageObject>(&whole->objects.back().content) : nullptr;
-    check(figure && !figure->inPieces, "one whose figure is whole in its picture is read, and the figure shown");
-    if (!whole) std::fprintf(stderr, "  refused: %s\n", whole.error().c_str());
+    const auto objectOf = [](const Scene& read, std::int64_t id) { return std::ranges::find(read.objects, id, &SceneObject::id); };
+    const std::vector<MdlPart> normal = {MdlPart::Bones, MdlPart::Attachment, MdlPart::Animation};
+    struct Drawn {
+        const char* what;
+        std::vector<MdlPart> parts;
+        std::vector<std::string> listed;
+    };
+    for (const Drawn& c : {Drawn{"in the usual order", normal, {}},
+                           Drawn{"with its animations and attachment before its skeleton",
+                                 {MdlPart::Animation, MdlPart::Attachment, MdlPart::Bones}, {}},
+                           Drawn{"with a section of an unknown kind",
+                                 {MdlPart::Bones, MdlPart::Unknown, MdlPart::Attachment, MdlPart::Animation},
+                                 {"models/p.mdl (its section MDXX0001)"}}}) {
+        const auto read = scene(puppetMesh(c.parts));
+        if (!read) {
+            check(false, std::format("a scene whose puppet is {} is read", c.what).c_str());
+            std::fprintf(stderr, "  refused: %s\n", read.error().c_str());
+            continue;
+        }
+        const auto found = read->puppets.find("models/p.mdl");
+        const Puppet* puppet = found != read->puppets.end() && found->second ? found->second->get() : nullptr;
+        check(puppet && puppet->bones.size() == 2 && puppet->bones[1].parent == 0 && puppet->attachment("A") &&
+                  puppet->attachment("A")->bone == 1 && puppet->animation(5) && puppet->animation(5)->keys.size() == 4,
+              std::format("a puppet {} is read whole: two bones, its attachment and its animation", c.what).c_str());
+        if (found != read->puppets.end() && !found->second) std::fprintf(stderr, "  not read: %s\n", found->second.error().c_str());
+        bool shown = true;
+        for (const std::int64_t id : {20, 21, 22}) shown = shown && !hiddenByPuppet(*read, *objectOf(*read, id));
+        check(shown, std::format("a puppet {} is drawn with what is pinned to it", c.what).c_str());
+        const auto entries = puppetEntries(*read, 20);
+        const bool listedRight = entries == c.listed && puppetEntries(*read, 21).empty() && puppetEntries(*read, 22).empty();
+        check(listedRight, std::format("a puppet {} is listed for what it leaves out and nothing else", c.what).c_str());
+        if (!listedRight) std::fprintf(stderr, "  listed: %s\n", listed(*read).c_str());
+    }
+
+    struct Hidden {
+        const char* what;
+        std::optional<std::string> mdl;
+        const char* reason;
+    };
+    for (const Hidden& c : {Hidden{"a missing file", std::nullopt, "models/p.mdl"},
+                            Hidden{"a repeated skeleton", puppetMesh({MdlPart::Bones, MdlPart::Bones, MdlPart::Attachment}),
+                                   "it has two MDLS sections"},
+                            Hidden{"a rest pose with no inverse", puppetMesh(normal, true),
+                                   "bone 1's place at rest cannot be undone"}}) {
+        const auto read = scene(c.mdl);
+        if (!read) {
+            check(false, std::format("a scene whose puppet has {} is read, not refused", c.what).c_str());
+            std::fprintf(stderr, "  refused: %s\n", read.error().c_str());
+            continue;
+        }
+        const auto own = puppetEntries(*read, 20);
+        const auto why = hiddenByPuppet(*read, *objectOf(*read, 20));
+        const bool ownRight = own.size() == 1 && contains(own[0], c.reason) && why && *why == own[0];
+        check(ownRight, std::format("a layer whose puppet has {} is hidden and listed once with why", c.what).c_str());
+        bool pinnedRight = true;
+        for (const std::int64_t id : {21, 22}) {
+            const auto hidden = hiddenByPuppet(*read, *objectOf(*read, id));
+            pinnedRight = pinnedRight && puppetEntries(*read, id) == std::vector<std::string>{"models/p.mdl (attachment A)"} && hidden &&
+                          *hidden == "models/p.mdl (attachment A)";
+        }
+        check(pinnedRight, std::format("a layer pinned to a puppet with {}, and one hanging from it, are hidden and listed once each",
+                                       c.what).c_str());
+        if (!ownRight || !pinnedRight) std::fprintf(stderr, "  listed: %s\n", listed(*read).c_str());
+    }
 }
 
 } // namespace

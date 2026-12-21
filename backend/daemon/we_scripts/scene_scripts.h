@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -111,6 +112,17 @@ public:
         std::vector<Sheet> sheets;
         // The layers showing one there was no room for among those, which the scripts are told cannot be had.
         std::vector<std::size_t> sheetsLeftOut;
+        // The animations of puppets with a skeleton, whether or not their layer turns out to be drawn, which scripts may take
+        // hold of: the layer's place in Scene::objects, the animation layer's among its own (ImageObject::animationLayers),
+        // and what plays there and how, as the scene has it.
+        struct Puppet {
+            std::size_t layer = 0;
+            std::size_t item = 0;
+            Track track;
+            Playback playback;
+            std::string name;
+        };
+        std::vector<Puppet> puppets;
     };
 
     // A script as the scene has it, with its "scriptproperties", JSON.
@@ -193,6 +205,12 @@ public:
     {
         const auto found = m_sheetRuns.find(object);
         return found == m_sheetRuns.end() ? nullptr : &m_runs[found->second].said;
+    }
+    // The same of a puppet's animation layer given in Setup::puppets, by the layer's place and its own.
+    const ScriptRun* puppetRun(std::size_t object, std::size_t item) const
+    {
+        const auto found = m_puppetRuns.find({object, item});
+        return found == m_puppetRuns.end() ? nullptr : &m_runs[found->second].said;
     }
     // The highest ScriptGiven::moved and ScriptRun::moved there is: moves whenever one of those, or what spoke() says of a text, does.
     std::uint64_t revision() const { return m_revision; }
@@ -329,6 +347,7 @@ private:
     // As many from construction on, as their places are pointed to; and those of sheets, by the layer's place.
     std::vector<Run> m_runs;
     std::unordered_map<std::size_t, std::size_t> m_sheetRuns;
+    std::map<std::pair<std::size_t, std::size_t>, std::size_t> m_puppetRuns;
 
     // What the next request tells, besides the values; the settings by their index.
     std::vector<std::size_t> m_changedSettings;

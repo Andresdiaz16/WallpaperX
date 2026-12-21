@@ -486,11 +486,11 @@
     const between = (number, least, most) => Math.min(Math.max(number, least), most);
 
     // `playing`, `from`, `at` and `rate` are Playback's (we_compat/playback.h): where it is at any time follows from them, here
-    // and in the drawing alike. That it has come to its end is nowhere recorded. `plays`: whether the scene itself has it
-    // playing. `writer`: the script whose word on it stands; null while it is as the scene has it.
+    // and in the drawing alike. That it has come to its end is nowhere recorded. `made`: those four as the scene itself has
+    // them. `writer`: the script whose word on it stands; null while it is as the scene has it.
     class Run {
-        constructor(id, { length, fps, mode, stepped, name, plays, playing, from, at, rate, sheet }) {
-            Object.assign(this, { id, length, fps, mode, stepped, name, plays, playing, from, at, rate });
+        constructor(id, { length, fps, mode, stepped, name, made, playing, from, at, rate, sheet }) {
+            Object.assign(this, { id, length, fps, mode, stepped, name, made, playing, from, at, rate });
             this.ends = sheets[sheet] ?? null;
             this.dirty = false;
             this.writer = null;
@@ -531,7 +531,7 @@
         }
         stop() { this.set(false, 0, 0); }
         // As the scene has it, none of its scripts having touched it.
-        restore() { this.set(this.plays, 0, 0, 1); this.writer = null; }
+        restore() { this.set(...this.made); this.writer = null; }
         // One played to its end stays there, for play() to start again; a mirrored one on its way back, where each frame comes a
         // second time, goes on back.
         seek(to) {
@@ -621,15 +621,15 @@
     const animationNamed = (list, name) => timelineOf(list.find((field) => field.run && field.animation === name)
         ?? list.find((field) => field.run && field.name === name));
 
-    // ---- puppets' animations, and videos: they answer, and nothing moves ----------------------------------
+    // ---- what answers as playing and does not move: videos, and puppets' animations no run plays ---------
 
     class StillPlayback {
         #playing = true;
         #frame = 0;
-        constructor(name = '') {
+        constructor(name = '', fixed = { fps: 30, frameCount: 1, duration: 1 / 30 }) {
             this.name = name;
             this.rate = 1;
-            for (const [key, value] of Object.entries({ fps: 30, frameCount: 1, duration: 1 / 30 })) {
+            for (const [key, value] of Object.entries(fixed)) {
                 Object.defineProperty(this, key, { value, enumerable: true });
             }
         }
@@ -641,8 +641,8 @@
         setFrame(frame) { this.#frame = Number(frame) || 0; }
         addEndedCallback() {}
         join() {}
-        getCurrentTime() { return this.#frame / this.fps; }
-        setCurrentTime(time) { this.#frame = (Number(time) || 0) * this.fps; }
+        getCurrentTime() { return this.getFrame() / this.fps; }
+        setCurrentTime(time) { this.setFrame((Number(time) || 0) * this.fps); }
         getAnimation() { return null; }
         requestTarget() { return false; }
         getTarget() { return ''; }
@@ -725,7 +725,7 @@
         constructor(info) {
             super(info);
             this.alignment = info.alignment;
-            Object.defineProperty(this, 'animationLayers', { value: info.animationLayers.map((name) => new AnimationLayer(name)) });
+            Object.defineProperty(this, 'animationLayers', { value: info.animationLayers.map((layer) => new AnimationLayer(layer)) });
             Object.defineProperty(this, 'texture', { value: new StillPlayback() });
         }
         // A still picture's stands on its one frame; so does that of a sheet there was no room for, which is told.
@@ -738,7 +738,7 @@
         getAnimationLayer(name) {
             return (typeof name === 'number' ? this.animationLayers[name] : this.animationLayers.find((layer) => layer.name === name)) ?? null;
         }
-        createAnimationLayer(animation) { missing('puppet animations'); return new AnimationLayer(String(animation?.name ?? animation)); }
+        createAnimationLayer(animation) { missing('puppet animations made by scripts'); return new AnimationLayer({ name: String(animation?.name ?? animation) }); }
         playSingleAnimation(animation) { return this.createAnimationLayer(animation); }
         destroyAnimationLayer() { return false; }
         getBoneCount() { return 0; }
@@ -759,12 +759,28 @@
         setBlendShapeWeight() { missing('puppet bones'); }
     }
 
+    // A puppet's animation layer: one the daemon draws plays as its Run (`run`, a place in `runs`) says; any other stands.
     class AnimationLayer extends StillPlayback {
-        constructor(name) {
-            super(name);
+        #timeline;
+        constructor({ name, run }) {
+            const played = runs[run] ?? null;
+            super(name, played ? { fps: played.fps, frameCount: played.length, duration: played.length / played.fps } : undefined);
+            this.#timeline = played?.shown ?? null;
             this.blend = 1;
             Object.defineProperty(this, FIELDS, { value: new Map() });
+            const timeline = this.#timeline;
+            if (timeline) {
+                Object.defineProperty(this, 'rate', {
+                    configurable: true, enumerable: true, get: () => timeline.rate, set: (value) => { timeline.rate = value; },
+                });
+            }
         }
+        play() { if (this.#timeline) this.#timeline.play(); else super.play(); }
+        pause() { if (this.#timeline) this.#timeline.pause(); else super.pause(); }
+        stop() { if (this.#timeline) this.#timeline.stop(); else super.stop(); }
+        isPlaying() { return this.#timeline ? this.#timeline.isPlaying() : super.isPlaying(); }
+        getFrame() { return this.#timeline ? this.#timeline.getFrame() : super.getFrame(); }
+        setFrame(frame) { if (this.#timeline) this.#timeline.setFrame(frame); else super.setFrame(frame); }
         getAnimation(name) { return SceneItem.prototype.getAnimation.call(this, name); }
     }
 
@@ -810,7 +826,9 @@
         const kind = Object.keys(KINDS).find((key) => given[key] !== undefined) ?? 'image';
         const info = given[SOURCE]?.info ?? { effects: [], animationLayers: [], kind };
         const initial = Object.entries(given).filter(([name]) => name !== 'name');
-        const layer = new (KINDS[info.kind] ?? Layer)({ ...info, run: undefined, initial, name: given.name ?? '', parent: -1 });
+        // Neither its picture's run nor its animation layers' are the source's to play.
+        const animationLayers = info.animationLayers?.map(({ name }) => ({ name }));
+        const layer = new (KINDS[info.kind] ?? Layer)({ ...info, run: undefined, animationLayers, initial, name: given.name ?? '', parent: -1 });
         const held = new Map([['origin', [0, 0, 0]], ['angles', [0, 0, 0]], ['scale', [1, 1, 1]], ['color', [1, 1, 1]],
             ['parallaxDepth', [1, 1]], ['visible', true], ['alpha', 1], ['brightness', 1], ['text', '']]);
         for (const field of given[SOURCE]?.[FIELDS].values() ?? []) held.set(field.name, field.read());
