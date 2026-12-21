@@ -1,19 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // app/qml/MonitorPicker.qml, driven offscreen by a real KScreenClient reading a fake KScreen on a
-// private bus. Goals S15.13, S15.17, S15.24, S15.26 and S15.55 in GOALS.md.
+// private bus. Goals S15.13, S15.17, S15.24, S15.26, S15.55 and S15.1257-S15.1259 in GOALS.md.
 //
 // Layout on the offscreen platform is the same arithmetic as on a display: item geometry is
-// computed by QML bindings, not by the window system. What this cannot see is rendering.
+// computed by QML bindings, not by the window system. Pictures are grabbed as Qt's software renderer draws
+// them: the rounded corners, the shadow and the glow are effects it leaves out, so they are not graded here.
 
 #include "fake_kscreen.h"
 #include "kscreen_client.h"
 #include "kscreen_config.h"
 #include "kscreen_fixtures.h"
 #include "qml_load.h"
+#include "tests/test_phase.h"
 #include "tests/test_report.h"
 
 #include <QGuiApplication>
+#include <QImage>
 #include <QQmlComponent>
 #include <QJSValue>
 #include <QQmlContext>
@@ -21,12 +24,16 @@
 #include <QQmlExpression>
 #include <QQuickItem>
 #include <QQuickWindow>
+#include <QTemporaryDir>
 #include <QTest>
+#include <QUrl>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <utility>
 
 using namespace wallpaperx;
 using namespace wallpaperx::apptest;
@@ -35,10 +42,8 @@ using wallpaperx::testing::notVerified;
 
 namespace {
 
-constexpr const char* kGoals = "S15.13, S15.17, S15.24, S15.26, S15.55";
+constexpr const char* kGoals = "S15.13, S15.17, S15.24, S15.26, S15.55, S15.1257-S15.1259";
 constexpr int kWaitMs = 5000;
-// MonitorPicker.qml draws each tile 2 px inside its screen's rectangle on every side.
-constexpr double kTileInset = 4;
 
 void expect(bool cond, const QString& msg) {
     check(cond, msg.toStdString().c_str());
@@ -115,6 +120,21 @@ struct Picker {
     KScreenClient& client;
     FakeKScreen& fake;
 
+    // How much smaller each tile is drawn than its screen's rectangle, on both sides together.
+    double inset() const { return 2 * root->property("gap").toDouble(); }
+
+    Tiles tiles() const {
+        Tiles found;
+        collectTiles(root, found);
+        return found;
+    }
+
+    void resize(QSize size) {
+        window.resize(size);
+        root->setSize(QSizeF(size));
+        QCoreApplication::processEvents();
+    }
+
     // Serves `config`, waits until the client holds exactly that answer, and returns the tiles.
     // Compared with the parser's reading of the same map, since two scenarios can list the same
     // names; getEdid is held throughout, so no display name differs from it.
@@ -141,9 +161,7 @@ struct Picker {
         // tiles are collected, or they count as duplicates.
         QCoreApplication::processEvents();
         QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
-        Tiles tiles;
-        collectTiles(root, tiles);
-        return tiles;
+        return tiles();
     }
 
     void click(QQuickItem* tile) {
@@ -197,9 +215,9 @@ void realLayout(Picker& p) {
 
     // GOAL: S15.13 -- the picker draws one tile per selectable screen and none for a screen
     //       showing no desktop, which it lists by name instead.
-    // CONTROL: app/qml/MonitorPicker.qml, the first Repeater's model made `root.kscreen.monitors`
-    //       -> red, "got tiles [DP-3, DP-4, HDMI-A-1]"; the footer's visible made false -> red,
-    //       "HDMI-A-1 is not listed"; restored, green.
+    // CONTROL: app/qml/MonitorPicker.qml, control_batch.sh 2026-12-20, each alone, reverted: the first Repeater's model
+    //       made `root.kscreen.monitors` -> red, "got tiles [DP-3, DP-4, HDMI-A-1]"; the footer's visible made false ->
+    //       red, "the disabled HDMI-A-1 is not listed".
     expect(tiles->screens.size() == 2 && tiles->mirrors.isEmpty() && tiles->duplicates == 0 &&
                tiles->screens.contains(QStringLiteral("DP-3")) && tiles->screens.contains(QStringLiteral("DP-4")),
            QStringLiteral("S15.13: expected tiles for DP-3 and DP-4 only, got tiles %1 and mirror tiles %2")
@@ -217,17 +235,17 @@ void realLayout(Picker& p) {
     //       portrait at the left edge, DP-4 landscape to its right and 761 logical pixels lower,
     //       both sized in proportion.
     // WHY-THIS-SHAPE: relative positions and sizes, measured in the tiles' own scale (DP-3's
-    //       height over 2560), so the check survives any window size or margin; kTileInset adds
-    //       back the tiles' drawn inset and the 2 px tolerance absorbs rounding only.
-    // CONTROL: app/qml/MonitorPicker.qml, the tile's y made `root.originY + 2` -> red, "DP-4
-    //       should sit 761 lower"; its height taken from `tile.placement.area.width` -> red, "DP-3
-    //       should be portrait"; its x made `root.originX + 2` -> red, "DP-4 should sit 1440
-    //       right"; restored, green.
-    const double s = (dp3->height() + kTileInset) / 2560.0;
+    //       height over 2560), so the check survives any window size or margin; the picker's own `gap`
+    //       adds back the room each tile keeps clear and the 2 px tolerance absorbs rounding only.
+    // CONTROL: app/qml/MonitorPicker.qml, control_batch.sh 2026-12-20, each alone, reverted: the tile's y made
+    //       `root.originY + root.gap` -> red, "DP-4 should sit 761 lower"; its height taken from
+    //       `tile.placement.area.width` -> red, "DP-3 should be portrait"; its x made `root.originX + root.gap` ->
+    //       red, "DP-4 should sit 1440 right".
+    const double s = (dp3->height() + p.inset()) / 2560.0;
     expect(s > 0.05, QStringLiteral("S15.13: the tiles are drawn at scale %1, too small to measure").arg(s));
-    expect(dp3->height() > dp3->width() && std::abs((dp3->width() + kTileInset) - 1440 * s) < 2,
+    expect(dp3->height() > dp3->width() && std::abs((dp3->width() + p.inset()) - 1440 * s) < 2,
            QStringLiteral("S15.13: DP-3 should be portrait, 1440x2560 at scale %1; its tile is %2").arg(s).arg(rectOf(dp3)));
-    expect(std::abs((dp4->width() + kTileInset) - 2560 * s) < 2 && std::abs((dp4->height() + kTileInset) - 1440 * s) < 2,
+    expect(std::abs((dp4->width() + p.inset()) - 2560 * s) < 2 && std::abs((dp4->height() + p.inset()) - 1440 * s) < 2,
            QStringLiteral("S15.13: DP-4 should be 2560x1440 at scale %1; its tile is %2").arg(s).arg(rectOf(dp4)));
     expect(std::abs((dp4->x() - dp3->x()) - 1440 * s) < 2,
            QStringLiteral("S15.13: DP-4 should sit 1440 right of DP-3; tiles %1 and %2").arg(rectOf(dp3), rectOf(dp4)));
@@ -235,12 +253,12 @@ void realLayout(Picker& p) {
            QStringLiteral("S15.13: DP-4 should sit 761 lower than DP-3; tiles %1 and %2").arg(rectOf(dp3), rectOf(dp4)));
 
     // GOAL: S15.13 -- clicking a tile selects that tile's screen, by connector name.
-    // WHY-THIS-SHAPE: a real click at each tile's centre, so the MouseArea and its binding are
-    //       what is graded; KScreen lists HDMI-A-1, DP-4, DP-3 while the tiles are DP-4, DP-3, so
+    // WHY-THIS-SHAPE: a real click at each tile's centre, so the tile's own handler is what is
+    //       graded; KScreen lists HDMI-A-1, DP-4, DP-3 while the tiles are DP-4, DP-3, so
     //       a tile selecting by its index into the client's list goes red.
-    // CONTROL: app/qml/MonitorPicker.qml, the tile delegate given `required property int index`
-    //       and onClicked selecting `root.kscreen.monitors[tile.index].outputName` -> red,
-    //       "clicking DP-3 ... selected "DP-4""; restored, green.
+    // CONTROL: app/qml/MonitorPicker.qml, control_batch.sh 2026-12-20, reverted: the tile delegate given `required
+    //       property int index` and onClicked selecting `root.kscreen.monitors[tile.index].outputName` -> red,
+    //       "S15.13: clicking DP-3 ... selected "DP-4"".
     p.expectEachClickSelectsItself("S15.13", *tiles, {QStringLiteral("DP-3"), QStringLiteral("DP-4")});
 }
 
@@ -256,10 +274,9 @@ void overlappingScreens(Picker& p) {
     // WHY-THIS-SHAPE: the no-overlap test is what makes "each click selects itself" meaningful
     //       for every point of a tile, not only its centre; the chain's first and last screens
     //       overlap nothing, so only merging the grown group again catches the last one.
-    // CONTROL: app/qml/MonitorPicker.qml, `overlaps` returning false (no grouping) -> red, "tiles
-    //       ... overlap" and "clicking DP-3 ... selected "HDMI-A-1"" in "identical"; the grouping
-    //       test made on each group's first member instead of its grown box -> red, "tiles ...
-    //       overlap" in "chain"; restored, green.
+    // CONTROL: app/qml/MonitorPicker.qml, control_batch.sh 2026-12-20, each alone, reverted: `overlaps` returning false
+    //       (no grouping) -> red, "S15.17 identical: tiles ... overlap"; the grouping test made on each group's first
+    //       member instead of its grown box -> red, "S15.17 chain: tiles ... overlap".
     struct Case {
         const char* scenario;
         QVariantList outputs;
@@ -286,7 +303,8 @@ void overlappingScreens(Picker& p) {
     }
 
     // GOAL: S15.17 -- a tile sharing its area says so: "same area as" the other screen's name.
-    // CONTROL: app/qml/MonitorPicker.qml, the `same area as` line not pushed -> red; restored, green.
+    // CONTROL: app/qml/MonitorPicker.qml, control_batch.sh 2026-12-20, reverted: the tile's sharedLabel given `visible:
+    //       false` -> red, "DP-3's tile does not say it shares its area".
     if (const auto tiles = p.show("S15.17 identical label", configOf(cases[0].outputs), cases[0].clickable)) {
         QQuickItem* dp3 = tiles->screens.value(QStringLiteral("DP-3"));
         expect(dp3 && textsUnder(dp3).contains(QStringLiteral("same area as HDMI-A-1")),
@@ -300,8 +318,8 @@ void overlappingScreens(Picker& p) {
     // WHY-THIS-SHAPE: sizes and offsets measured against the scale of the unscaled screen's
     //       tile, so a merge into two equal strips (1813 each) is a 28 px error, well past the
     //       2 px rounding tolerance.
-    // CONTROL: app/qml/MonitorPicker.qml, `overlaps` counting anything over 0 px instead of 1 px
-    //       -> red, "DP-1 should be 1706.67 wide"; restored, green.
+    // CONTROL: app/qml/MonitorPicker.qml, control_batch.sh 2026-12-20, reverted: `overlaps` counting anything over 0 px
+    //       instead of 1 px -> red, "DP-1 should be 1706.67 wide".
     const QVariantMap scaled = output({.name = QStringLiteral("DP-1"), .id = 1, .width = qlonglong(2560),
                                        .height = qlonglong(1440), .scale = 1.5});
     if (const auto tiles = p.show("S15.17 fractional", configOf({scaled, at("DP-2", 2, 1706, 0)}),
@@ -311,8 +329,8 @@ void overlappingScreens(Picker& p) {
         if (!dp1 || !dp2) {
             expect(false, QStringLiteral("S15.17 fractional: no DP-1 and DP-2 tiles; got %1").arg(keys(tiles->screens)));
         } else {
-            const double s = (dp2->height() + kTileInset) / 1080.0;
-            expect(std::abs((dp1->width() + kTileInset) - (2560 / 1.5) * s) < 2 && std::abs((dp2->width() + kTileInset) - 1920 * s) < 2,
+            const double s = (dp2->height() + p.inset()) / 1080.0;
+            expect(std::abs((dp1->width() + p.inset()) - (2560 / 1.5) * s) < 2 && std::abs((dp2->width() + p.inset()) - 1920 * s) < 2,
                    QStringLiteral("S15.17 fractional: DP-1 should be 1706.67 wide and DP-2 1920 at scale %1; tiles %2 and %3")
                        .arg(s)
                        .arg(rectOf(dp1), rectOf(dp2)));
@@ -335,11 +353,11 @@ void mirroredScreens(Picker& p) {
     }
 
     // GOAL: S15.24 -- a replica is drawn as a tile of its own that is not a selectable one, and
-    //       says what it copies: "DP-3 · mirrors DP-4".
-    // CONTROL: app/qml/MonitorPicker.qml, `placed` filtering on `m.enabled && m.connected` instead
-    //       of `m.selectable` -> red, "expected screen tiles [DP-1, DP-4] and mirror tile [DP-3]";
-    //       the replica's second line made `copy.modelData.outputName` -> red, "does not say
-    //       mirrors DP-4"; restored, green.
+    //       says what it copies: its name, then "mirrors DP-4".
+    // CONTROL: app/qml/MonitorPicker.qml, control_batch.sh 2026-12-20, each alone, reverted: `placed` filtering on
+    //       `m.enabled && m.connected` instead of `m.selectable` -> red, "expected screen tiles [DP-1, DP-4] and mirror
+    //       tile [DP-3]"; the replica's second line naming `copy.modelData.outputName` -> red, "does not say it
+    //       mirrors DP-4".
     expect(keys(tiles->screens) == QStringLiteral("[DP-1, DP-4]") && keys(tiles->mirrors) == QStringLiteral("[DP-3]") &&
                tiles->duplicates == 0,
            QStringLiteral("S15.24: expected screen tiles [DP-1, DP-4] and mirror tile [DP-3], got %1 and %2 (%3 duplicate(s))")
@@ -350,13 +368,13 @@ void mirroredScreens(Picker& p) {
     if (!copy || !source) {
         return;
     }
-    expect(textsUnder(copy).contains(QStringLiteral("DP-3 · mirrors DP-4")),
-           QStringLiteral("S15.24: DP-3's tile does not say mirrors DP-4: %1").arg(textsUnder(copy).replace(u'\n', u'|')));
+    expect(textsUnder(copy) == QStringLiteral("DP-3\nmirrors DP-4\n"),
+           QStringLiteral("S15.24: DP-3's tile does not say it mirrors DP-4: %1").arg(textsUnder(copy).replace(u'\n', u'|')));
 
     // GOAL: S15.24 -- the replica sits in a band under its source, inside the source's area: below
     //       the source's tile and within its width.
-    // CONTROL: app/qml/MonitorPicker.qml, the band's y made `a.y` (the top of the source's area) ->
-    //       red, "should sit under DP-4"; restored, green.
+    // CONTROL: app/qml/MonitorPicker.qml, control_batch.sh 2026-12-20, reverted: the band's y made `a.y` (the top of the
+    //       source's area) -> red, "should sit under DP-4".
     const QRectF c = sceneRect(copy);
     const QRectF s = sceneRect(source);
     expect(c.top() >= s.bottom() - 0.5 && c.left() >= s.left() - 0.5 && c.right() <= s.right() + 0.5 && c.height() > 1,
@@ -367,9 +385,9 @@ void mirroredScreens(Picker& p) {
     // WHY-THIS-SHAPE: DP-1 is selected first, so a click that reached the source's tile would
     //       change the selection to DP-4; a click on the replica itself is refused by select()
     //       whatever the QML does, so the source is what can go wrong here.
-    // CONTROL: app/qml/MonitorPicker.qml, the source keeping its whole area (the line shrinking
-    //       `result[source.outputName].area` deleted), so its tile lies under the band -> red,
-    //       "clicking DP-3's band selected "DP-4""; restored, green.
+    // CONTROL: app/qml/MonitorPicker.qml, control_batch.sh 2026-12-20, reverted: the source keeping its whole area (the
+    //       line shrinking `result[source.outputName].area` deleted), so its tile lies under the band -> red,
+    //       "clicking DP-3's band selected "DP-4"".
     if (!p.client.select(QStringLiteral("DP-1"))) {
         expect(false, QStringLiteral("S15.24: DP-1 could not be selected before the click"));
     } else {
@@ -381,9 +399,9 @@ void mirroredScreens(Picker& p) {
 
     // GOAL: S15.24 -- a replica whose source has no tile (the source is disabled) gets no tile
     //       and is listed under the picker as "DP-5 (mirrors DP-6)".
-    // CONTROL: app/qml/MonitorPicker.qml, the footer naming each screen by `m.outputName` alone ->
-    //       red, "(mirrors DP-6)" missing; `mirrors` without its `placed.some(...)` condition -> red,
-    //       "got mirror tiles [DP-5]"; restored, green.
+    // CONTROL: app/qml/MonitorPicker.qml, control_batch.sh 2026-12-20, each alone, reverted: the footer naming each screen
+    //       by `root.nameOf(m.outputName)` alone -> red, "the footer does not list "DP-5 (mirrors DP-6)""; `mirrors`
+    //       without its `placed.some(...)` condition -> red, "got screen tiles [DP-4] and mirror tiles [DP-5]".
     const QVariantMap dp6Off = output({.name = QStringLiteral("DP-6"), .id = 2, .enabled = false, .withPos = false, .withSize = false});
     const QVariantMap dp5 = output({.name = QStringLiteral("DP-5"), .id = 3, .x = qlonglong(1920), .replicationSource = qlonglong(2)});
     const auto orphan = p.show("S15.24 no source", configOf({output({.name = QStringLiteral("DP-4"), .id = 1}), dp6Off, dp5}),
@@ -424,9 +442,8 @@ void emptyConnector(Picker& p) {
     // WHY-THIS-SHAPE: both sit beside one selectable screen and neither has geometry, so
     //       `connected` is the only field separating them; the footer is matched as a whole line,
     //       so a stray name anywhere in it goes red.
-    // CONTROL: app/qml/MonitorPicker.qml, `unplaced`'s `m.connected &&` removed -> red,
-    //       "unplaced is [HDMI-A-1, DP-3]" and the footer "Not showing a desktop: HDMI-A-1, DP-3";
-    //       restored, green.
+    // CONTROL: app/qml/MonitorPicker.qml, control_batch.sh 2026-12-20, reverted: `unplaced`'s `m.connected &&` removed ->
+    //       red, "unplaced is [HDMI-A-1, DP-3]".
     const QStringList unplaced = outputNamesIn(p.root->property("unplaced"));
     const QStringList lines = textsUnder(p.root).split(u'\n');
     expect(unplaced == QStringList{QStringLiteral("DP-3")} && tiles->screens.size() == 1,
@@ -460,26 +477,248 @@ void percentInNames(Picker& p) {
     //       the attached Accessible object has no public C++ accessor. The footer is matched as a
     //       whole line: "eDP %2" also occurs inside the mirror entry, so a substring test for the
     //       plain entry could never fail on its own. The order is KScreen's (eDP id 3, VGA id 4).
-    // CONTROL: app/qml/MonitorPicker.qml, the band's `root.fill(qsTr("%1 (%2), mirrors %3"), [...])`
-    //       made `qsTr("%1 (%2), mirrors %3").arg(...).arg(...).arg(...)` -> red, "S15.55: the
-    //       mirror band's accessible name is "HDMI HDMI Dell %2 (%2), mirrors %3""; the footer's
-    //       `root.fill(qsTr("%1 (mirrors %2)"), [m.outputName, m.mirrorOf])` made
-    //       `qsTr("%1 (mirrors %2)").arg(m.outputName).arg(m.mirrorOf)` -> red, "S15.55: the footer
-    //       reads "Not showing a desktop: eDP %2, VGA eDP %2 (mirrors %2)""; the plain entry
-    //       `m.outputName` made `qsTr("%1").arg(m.outputName).arg(m.mirrorOf)` -> red, "the footer
-    //       reads "Not showing a desktop: eDP , VGA %1 (mirrors eDP %2)""; restored.
+    // CONTROL: app/qml/MonitorPicker.qml, control_batch.sh 2026-12-20, each alone, reverted: the band's `root.fill(qsTr("%1,
+    //       mirrors %2"), [a, b])` made `qsTr("%1, mirrors %2").arg(a).arg(b)` -> red, "the mirror band's accessible name
+    //       is "HDMI Dell %2, mirrors %2""; the footer's `root.fill(qsTr("%1 (mirrors %2)"), [a, b])` made
+    //       `qsTr("%1 (mirrors %2)").arg(a).arg(b)` -> red, "the footer reads "Not showing a desktop: eDP %2, VGA eDP %2
+    //       (mirrors %2)""; the plain entry `root.nameOf(m.outputName)` made
+    //       `qsTr("%1").arg(root.nameOf(m.outputName)).arg(m.mirrorOf)` -> red, "the footer reads "Not showing a desktop: eDP ,".
     if (!band) {
         expect(false, QStringLiteral("S15.55: no mirror band for %1; mirror tiles %2").arg(hdmi, keys(tiles->mirrors)));
     } else {
         QQmlExpression name(qmlContext(band), band, QStringLiteral("Accessible.name"));
         const QString got = name.evaluate().toString();
-        expect(!name.hasError() && got == QStringLiteral("HDMI %1 (HDMI %1), mirrors Dell %2"),
+        expect(!name.hasError() && got == QStringLiteral("HDMI %1, mirrors Dell %2"),
                QStringLiteral("S15.55: the mirror band's accessible name is \"%1\"%2").arg(got, name.hasError() ? name.error().toString() : QString()));
     }
     const QStringList lines = textsUnder(p.root).split(u'\n');
     const auto footer = std::ranges::find_if(lines, [](const QString& l) { return l.startsWith(QLatin1String("Not showing a desktop: ")); });
     expect(footer != lines.end() && *footer == QStringLiteral("Not showing a desktop: eDP %2, VGA %1 (mirrors eDP %2)"),
            QStringLiteral("S15.55: the footer reads \"%1\"").arg(footer != lines.end() ? *footer : QStringLiteral("(no footer)")));
+}
+
+// `tile`'s mark, the accent line under the chosen screen, shown or not; null when it has none.
+QQuickItem* markOf(const QQuickItem* tile) {
+    for (QQuickItem* child : tile->childItems()) {
+        if (QLatin1String(child->metaObject()->className()).startsWith(QLatin1String("AccentMark"))) {
+            return child;
+        }
+    }
+    return nullptr;
+}
+
+QString sizeText(QSize size) {
+    return QStringLiteral("%1x%2").arg(size.width()).arg(size.height());
+}
+
+// S15.1257: the drawing at the sizes the app's window gives it.
+void wholeAtAnySize(Picker& p) {
+    const QStringList names{QStringLiteral("DP-1"), QStringLiteral("DP-2"), QStringLiteral("DP-3")};
+    const auto shown = p.show("S15.1257", configOf({output({.name = names[0], .id = 1, .width = qlonglong(2560), .height = qlonglong(1440)}),
+                                                    output({.name = names[1], .id = 2, .x = qlonglong(2560), .width = qlonglong(1440), .height = qlonglong(2560)}),
+                                                    output({.name = names[2], .id = 3, .y = qlonglong(1440)})}),
+                              names);
+    if (!shown || !p.client.select(names[2])) {
+        expect(false, QStringLiteral("S15.1257: the three screens were never shown, or DP-3 could not be chosen"));
+        return;
+    }
+    // GOAL: S15.1257 -- however small or large the window makes the drawing, every screen, the chosen one's mark included,
+    //       is whole inside it, says its name, and the drawing as a whole reaches across or down most of the room given.
+    // WHY-THIS-SHAPE: one screen beside a portrait one with a third under the first, so width binds at one size and
+    //       height at another; the lowest screen is the chosen one, since its mark hangs lowest. Sizes are the ones the
+    //       window gives: its least height and width, a tall narrow one and a large one. The share is a floor and not a
+    //       size: a drawing that never grew would fit every time.
+    // CONTROL: app/qml/MonitorPicker.qml, control_batch.sh 2026-12-20, each alone, reverted: layoutScale from the width alone
+    //       -> red, "S15.1257: at 1232x166 DP-1's tile"; from the height alone -> red, "S15.1257: at 300x700 DP-1's tile";
+    //       a scale of 0.03 -> red, "the drawing takes"; the tile's name label shown only from 200 px of tile height on ->
+    //       red, "at 1232x166 DP-1's tile does not say its name".
+    int graded = 0;
+    for (const QSize size : {QSize(1232, 166), QSize(300, 700), QSize(2100, 520), QSize(1000, 700)}) {
+        p.resize(size);
+        const Tiles tiles = p.tiles();
+        const QRectF room(QPointF(0, 0), QSizeF(size));
+        QRectF drawn;
+        for (const QString& name : names) {
+            QQuickItem* tile = tiles.screens.value(name);
+            if (!tile) {
+                expect(false, QStringLiteral("S15.1257: at %1 there is no tile for %2").arg(sizeText(size), name));
+                continue;
+            }
+            QRectF whole = sceneRect(tile);
+            if (const QQuickItem* mark = markOf(tile); mark && mark->isVisible()) {
+                whole |= sceneRect(mark);
+            }
+            drawn |= whole;
+            expect(room.adjusted(-0.5, -0.5, 0.5, 0.5).contains(whole),
+                   QStringLiteral("S15.1257: at %1 %2's tile %3 is not whole in the drawing").arg(sizeText(size), name, rectOf(tile)));
+            expect(textsUnder(tile).contains(name), QStringLiteral("S15.1257: at %1 %2's tile does not say its name").arg(sizeText(size), name));
+            ++graded;
+        }
+        expect(drawn.width() > 0.7 * size.width() || drawn.height() > 0.7 * size.height(),
+               QStringLiteral("S15.1257: at %1 the drawing takes %2x%3 of the room").arg(sizeText(size)).arg(drawn.width()).arg(drawn.height()));
+    }
+    // COVERAGE-ASSERT: three screens at four sizes were measured.
+    expect(graded == 12, QStringLiteral("S15.1257: %1 tiles were measured, not 12").arg(graded));
+    p.resize(QSize(1000, 700));
+}
+
+// S15.1258, S15.1259: two screens of one model and one of another, two of them showing a wallpaper.
+void screensAndWallpapers(Picker& p) {
+    QTemporaryDir folder;
+    const auto picture = [&](const char* file, QRgb colour) {
+        QImage image(64, 36, QImage::Format_RGB32);
+        image.fill(colour);
+        const QString path = folder.filePath(QString::fromLatin1(file));
+        return image.save(path) ? QUrl::fromLocalFile(path) : QUrl();
+    };
+    const QUrl red = picture("red.png", qRgb(200, 0, 0));
+    const QUrl green = picture("green.png", qRgb(0, 200, 0));
+    if (red.isEmpty() || green.isEmpty()) {
+        wallpaperx::testing::harnessFailure("S15.1258: the two pictures could not be written");
+        return;
+    }
+    p.fake.config = configOf({output({.name = QStringLiteral("DP-7"), .id = 7}), output({.name = QStringLiteral("DP-8"), .id = 8, .x = qlonglong(1920)}),
+                              output({.name = QStringLiteral("DP-9"), .id = 9, .x = qlonglong(3840)})});
+    p.fake.edids = {{7, edidNamed("M27Q P")}, {8, edidNamed("M27Q P")}, {9, edidNamed("Studio %2")}};
+    p.fake.edidMode = FakeKScreen::Mode::Answer;
+    p.client.refresh();
+    const QVariantMap names{{QStringLiteral("DP-7"), QStringLiteral("M27Q P (1)")}, {QStringLiteral("DP-8"), QStringLiteral("M27Q P (2)")},
+                            {QStringLiteral("DP-9"), QStringLiteral("Studio %2")}};
+    const bool named = waitFor([&] { return p.client.screenNames() == names; }, kWaitMs);
+    p.fake.edidMode = FakeKScreen::Mode::Hold;
+    if (!named || !p.client.select(QStringLiteral("DP-7"))) {
+        expect(false, QStringLiteral("S15.1258: the three screens never got their names, or DP-7 could not be chosen"));
+        return;
+    }
+    QCoreApplication::processEvents();
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    p.root->setProperty("shown", QVariantMap{{QStringLiteral("DP-7"), QVariantMap{{QStringLiteral("title"), QStringLiteral("Rain %1")}, {QStringLiteral("preview"), red}}},
+                                             {QStringLiteral("DP-8"), QVariantMap{{QStringLiteral("title"), QStringLiteral("Harbour")}, {QStringLiteral("preview"), green}}}});
+    p.root->setProperty("shownKnown", true);
+    const Tiles tiles = p.tiles();
+    QQuickItem* first = tiles.screens.value(QStringLiteral("DP-7"));
+    QQuickItem* second = tiles.screens.value(QStringLiteral("DP-8"));
+    QQuickItem* third = tiles.screens.value(QStringLiteral("DP-9"));
+    if (!first || !second || !third) {
+        expect(false, QStringLiteral("S15.1258: no tile for each of the three screens; got %1").arg(keys(tiles.screens)));
+        return;
+    }
+    const auto said = [](QQuickItem* tile) {
+        QStringList lines = textsUnder(tile).split(u'\n');
+        lines.removeAll(QString());
+        return lines.join(u'|');
+    };
+
+    // GOAL: S15.1258 -- each screen says its name as KScreenClient.screenNames gives it, never its connector, and the title
+    //       of what it shows; a screen showing nothing of WallpaperX's says so once that is known, and nothing about it
+    //       before. A "%1" in a title or a name stays.
+    // CONTROL: app/qml/MonitorPicker.qml, control_batch.sh 2026-12-20, each alone, reverted: nameOf() giving `output` -> red,
+    //       "S15.1258: the screens say [DP-7|Rain %1]"; the title label's `tile.showing?.title` made
+    //       `root.shown[root.kscreen.selectedOutput]?.title` -> red, "[M27Q P (2)|Rain %1]"; its `root.shownKnown ?` made
+    //       `true ?` -> red, "while what they show is not known the third says [Studio %2|Not set by WallpaperX]".
+    const QString all = QStringLiteral("[%1] [%2] [%3]").arg(said(first), said(second), said(third));
+    expect(all == u"[M27Q P (1)|Rain %1] [M27Q P (2)|Harbour] [Studio %2|Not set by WallpaperX]", QStringLiteral("S15.1258: the screens say %1").arg(all));
+    p.root->setProperty("shownKnown", false);
+    expect(said(third) == u"Studio %2", QStringLiteral("S15.1258: while what they show is not known the third says [%1]").arg(said(third)));
+    p.root->setProperty("shownKnown", true);
+
+    // The pointer off every screen, since one under it is brighter.
+    QTest::mouseMove(&p.window, QPoint(2, 2));
+    const auto opacities = [&] { return QList<double>{first->opacity(), second->opacity(), third->opacity()}; };
+    const auto settled = [&](int chosen) {
+        return waitFor([&] {
+            const QList<double> now = opacities();
+            for (int i = 0; i < 3; ++i) {
+                if (i == chosen ? now[i] < 1 : now[i] > 0.75) return false;
+            }
+            return true;
+        }, kWaitMs);
+    };
+    const auto marks = [&] {
+        QString out;
+        for (QQuickItem* tile : {first, second, third}) {
+            const QQuickItem* mark = markOf(tile);
+            out += mark == nullptr ? u'?' : mark->isVisible() ? u'1' : u'0';
+        }
+        return out;
+    };
+    const auto pixels = [&]() -> QString {
+        QStringList out;
+        const QImage grab = p.window.grabWindow();
+        const double scale = grab.isNull() ? 1 : double(grab.width()) / p.window.width();
+        // High in the picture, above the fade under the words.
+        for (QQuickItem* tile : {first, second}) {
+            const QPointF at = tile->mapToScene(QPointF(tile->width() / 2, tile->height() * 0.2)) * scale;
+            const QRgb c = grab.isNull() ? 0 : grab.pixel(at.toPoint());
+            const int most = std::max(qRed(c), qGreen(c));
+            const bool one = std::abs(qRed(c) - qGreen(c)) > 60 && qBlue(c) < 40;
+            out.append(!one ? QStringLiteral("neither (%1,%2,%3)").arg(qRed(c)).arg(qGreen(c)).arg(qBlue(c))
+                            : (most > 160 ? QStringLiteral("bright ") : QStringLiteral("dim ")) +
+                                  (most == qRed(c) ? QStringLiteral("red") : QStringLiteral("green")));
+        }
+        return out.join(u", ");
+    };
+
+    // GOAL: S15.1258 -- each screen's picture is the preview of what that screen shows; S15.1259 -- the chosen screen is at
+    //       full brightness with the accent's mark under it, and the others are dimmed and have none; a click on another moves
+    //       both, and leaves every picture where it was.
+    // WHY-THIS-SHAPE: the window is grabbed, so what is graded is the picture drawn at the place of its screen, bright for the
+    //       chosen one and dark for the other; the previews' status alone would pass two screens with swapped pictures. The
+    //       opacities are waited for because they fade; a fade that never ends fails.
+    // CONTROL: app/qml/MonitorPicker.qml, control_batch.sh 2026-12-20, each alone, reverted: the tile's opacity made 1 -> red,
+    //       "S15.1259: with the first chosen"; the mark's `visible: tile.selected` made `visible: true` -> red, "marks 111"; the
+    //       picture's source taken from `root.shown[root.kscreen.selectedOutput]` -> red, "S15.1258: with the first chosen the
+    //       pictures are bright red, dim red".
+    // COVERAGE-ASSERT: both pictures were loaded before the first grab.
+    const auto loaded = [&] {
+        int ready = 0;
+        for (QQuickItem* tile : {first, second}) {
+            for (QQuickItem* image : allInheriting(tile, "QQuickImage")) ready += image->property("status").toInt() == 1;
+        }
+        return ready == 2;
+    };
+    const bool pictures = waitFor(loaded, kWaitMs);
+    const bool one = settled(0);
+    const QString marksOne = marks();
+    const QString pixelsOne = pixels();
+    p.click(second);
+    QTest::mouseMove(&p.window, QPoint(2, 2));
+    const bool two = settled(1);
+    const QString marksTwo = marks();
+    const QString pixelsTwo = pixels();
+    const auto shares = [&] {
+        QStringList out;
+        for (double value : opacities()) out.append(QString::number(value));
+        return out.join(u' ');
+    };
+    expect(one && marksOne == u"100", QStringLiteral("S15.1259: with the first chosen it is bright and the others dimmed %1, marks %2").arg(one).arg(marksOne));
+    expect(two && marksTwo == u"010" && p.client.selectedOutput() == u"DP-8",
+           QStringLiteral("S15.1259: after a click on the second (chosen: %1) it is bright and the others dimmed %2 (%3), marks %4")
+               .arg(p.client.selectedOutput()).arg(two).arg(shares(), marksTwo));
+    expect(pictures && pixelsOne == u"bright red, dim green", QStringLiteral("S15.1258: with the first chosen the pictures are %1 (loaded %2)").arg(pixelsOne).arg(pictures));
+    expect(pictures && pixelsTwo == u"dim red, bright green", QStringLiteral("S15.1258: with the second chosen the pictures are %1 (loaded %2)").arg(pixelsTwo).arg(pictures));
+
+    // GOAL: S15.1259 -- the keyboard chooses a screen too: Tab reaches one, and Space chooses it.
+    // WHY-THIS-SHAPE: Tab from wherever the focus is, a few times at most, until a screen that is not the chosen one has it, so
+    //       the Space must change the choice.
+    // CONTROL: app/qml/MonitorPicker.qml, control_batch.sh 2026-12-20, each alone, reverted: the tile given `focusPolicy:
+    //       Qt.NoFocus` -> red, "S15.1259: Tab reached no screen but the chosen one"; given a `Keys.onSpacePressed` that does
+    //       nothing -> red, "S15.1259: Space on".
+    QString reached;
+    for (int i = 0; i < 8 && reached.isEmpty(); ++i) {
+        QTest::keyClick(&p.window, Qt::Key_Tab);
+        const QString at = tiles.screens.key(p.window.activeFocusItem());
+        reached = at == p.client.selectedOutput() ? QString() : at;
+    }
+    if (reached.isEmpty()) {
+        expect(false, QStringLiteral("S15.1259: Tab reached no screen but the chosen one"));
+    } else {
+        QTest::keyClick(&p.window, Qt::Key_Space);
+        expect(p.client.selectedOutput() == reached,
+               QStringLiteral("S15.1259: Space on %1 left %2 chosen").arg(reached, p.client.selectedOutput()));
+    }
+    p.root->setProperty("shown", QVariantMap{});
+    p.root->setProperty("shownKnown", false);
 }
 
 } // namespace
@@ -519,21 +758,24 @@ int main(int argc, char* argv[]) {
 
     QQuickWindow window;
     window.resize(1000, 700);
+    // The app's window is dark behind the screens; a dimmed screen is drawn over it.
+    window.setColor(Qt::black);
     QQmlEngine engine;
     QQmlComponent component(&engine);
     component.loadFromModule("WallpaperX", "MonitorPicker");
-    const QVariantMap given{{QStringLiteral("kscreen"), QVariant::fromValue(client.get())}};
+    const QVariantMap given{{QStringLiteral("kscreen"), QVariant::fromValue(client.get())},
+                            {QStringLiteral("shown"), QVariantMap{}},
+                            {QStringLiteral("shownKnown"), false}};
     std::unique_ptr<QObject> root(component.createWithInitialProperties(given));
     auto* picker = qobject_cast<QQuickItem*>(root.get());
     if (picker == nullptr) {
         // GOAL (harness): a picker that cannot be made is blamed on its owner -- the file, the test's
         //       own initial property, or a Qt module this install lacks (qml_load.h).
-        // CONTROL: app/qml/MonitorPicker.qml given `required property int neverGiven` -> red, "FAIL:
-        //       app/qml/MonitorPicker.qml did not load: ...Required property neverGiven was not
-        //       initialized"; its `import QtQuick.Layouts` made `import QtQuick.NoSuchModule` -> "FAIL
-        //       (harness): app/qml/MonitorPicker.qml needs QtQuick.NoSuchModule, which this Qt install
-        //       lacks"; by hand, test-side, the key "kscreen" misspelt "kscreenx" -> "FAIL (harness): the
-        //       test passed kscreenx, which app/qml/MonitorPicker.qml does not have"; each restored.
+        // CONTROL: control_batch.sh 2026-12-20, each alone, reverted: app/qml/MonitorPicker.qml given `required property int
+        //       neverGiven` -> red, "FAIL: app/qml/MonitorPicker.qml did not load: ...Required property neverGiven was not
+        //       initialized"; its `import QtQuick.Layouts` made `import QtQuick.NoSuchModule` -> "FAIL (harness):
+        //       app/qml/MonitorPicker.qml needs QtQuick.NoSuchModule"; here, the key "kscreen" misspelt "kscreenx" -> "FAIL
+        //       (harness): the test passed kscreenx, which app/qml/MonitorPicker.qml does not have".
         reportLoadFailure(component, given, QStringLiteral("app/qml/MonitorPicker.qml"));
         static_cast<void>(wallpaperx::testing::reportCheckFailures());
         static_cast<void>(wallpaperx::testing::reportHarnessFaults("in this test file or its Qt install, not in the app"));
@@ -548,11 +790,14 @@ int main(int argc, char* argv[]) {
     }
 
     Picker p{window, picker, *client, *fake};
-    realLayout(p);
-    overlappingScreens(p);
-    mirroredScreens(p);
-    emptyConnector(p);
-    percentInNames(p);
+    const std::pair<const char*, void (*)(Picker&)> phases[] = {
+        {"realLayout", realLayout},         {"overlappingScreens", overlappingScreens}, {"mirroredScreens", mirroredScreens},
+        {"emptyConnector", emptyConnector}, {"percentInNames", percentInNames},         {"wholeAtAnySize", wholeAtAnySize},
+        {"screensAndWallpapers", screensAndWallpapers},
+    };
+    for (const auto& [name, phase] : phases) {
+        if (wallpaperx::testing::phaseSelected(name)) wallpaperx::testing::guardedPhase(name, [&] { phase(p); });
+    }
 
     root.reset();
     client.reset();

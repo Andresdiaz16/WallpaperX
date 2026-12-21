@@ -73,7 +73,7 @@ public:
             m_bus.send(message.createReply(true));
         } else if (where == QLatin1String("/backend org.kde.kscreen.Backend.getConfig")) {
             m_bus.send(message.createReply(QVariant(configOf({output({.name = QStringLiteral("DP-3"), .id = 2}),
-                                                              output({.name = QStringLiteral("DP-4"), .id = 1, .x = qlonglong(1920)})}))));
+                                                              output({.name = QStringLiteral("DP-4"), .id = 1, .x = qlonglong(1920), .priority = 1})}))));
         } else if (where == QLatin1String("/backend org.kde.kscreen.Backend.getEdid")) {
             m_bus.send(message.createReply(QByteArray()));
         } else if (where == QLatin1String("/ io.wallpaperx.test.Control.Quit")) {
@@ -321,15 +321,14 @@ void launcherExitsOnce() {
     // GOAL: S15.27 -- a launcher that leaves the bus once after answering is started again and
     //       read: Ready, then Loading with no monitor and no selection, then Ready with the same
     //       choice, never Unavailable; two starts, two requestBackend, two getConfig.
-    // WHY-THIS-SHAPE: DP-3 is chosen with two screens selectable, so only the remembered choice
-    //       can put it back. The Loading step is read from the snapshots taken at each
-    //       stateChanged, since polling cannot see a step that lasts milliseconds.
-    // CONTROL: app/kde/kscreen_client.h, monitors() returning `m_answer` whatever the state -> red,
-    //       "the client went Loading/2/"DP-3" -> Ready/2/"DP-3""; app/kde/kscreen_client.cpp,
-    //       settled()'s reconciling
-    //       `if (m_state == State::Ready)` made `m_state != State::Unavailable`, so a Loading step
-    //       reconciles the choice -> red, "expected Ready with DP-3 selected again", selected "".
-    //       Both re-run via control_batch.sh 2026-10-26; restored, green.
+    // WHY-THIS-SHAPE: DP-3 is chosen while DP-4 is the primary, so the app choosing again would give DP-4;
+    //       only the remembered choice can put DP-3 back. The Loading step is read from the snapshots
+    //       taken at each stateChanged, since polling cannot see a step that lasts milliseconds.
+    // CONTROL: control_batch 2026-12-20, each alone, restored: app/kde/kscreen_client.h, monitors() returning
+    //       `m_answer` whatever the state -> red, "the client went Loading/2/"" -> Ready/2/"DP-3"";
+    //       app/kde/kscreen_client.cpp, settled()'s `m_state == State::Ready &&` made `m_state != State::Unavailable
+    //       &&`, so the Loading step loses the choice -> red, "S15.27 exits once: expected Ready with DP-3 selected
+    //       again after one more read; ... selected """.
     Phase p("ExitOnce", 60000);
     p.client->refresh();
     if (!p.readyWith(1, QStringLiteral("S15.27 exits once")) || !p.client->select(QStringLiteral("DP-3"))) {

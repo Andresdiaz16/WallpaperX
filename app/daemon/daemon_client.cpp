@@ -361,6 +361,17 @@ QVariantMap DaemonClient::pauseModes() const
     return modes;
 }
 
+QVariantMap DaemonClient::screenWallpapers() const
+{
+    QVariantMap shown;
+    for (auto it = m_status.outputs.cbegin(); it != m_status.outputs.cend(); ++it) {
+        if (const auto wallpaper = m_status.wallpapers.constFind(it.value()); wallpaper != m_status.wallpapers.cend()) {
+            shown.insert(it.key(), QVariantMap{{QStringLiteral("type"), wallpaper->type}, {QStringLiteral("path"), wallpaper->path}});
+        }
+    }
+    return shown;
+}
+
 QVariantMap DaemonClient::screenSound() const
 {
     QVariantMap sound;

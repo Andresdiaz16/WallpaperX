@@ -315,7 +315,8 @@ void sameFields() {
 
 void changeNotice() {
     // GOAL: S15.961 -- a change made outside the app reaches the client as monitorsChanged with the
-    //       new values, and a selected output that stops being selectable clears the selection.
+    //       new values, and an output the user selected that stops being selectable clears the selection,
+    //       though the app could choose the other one itself.
     // WHY-THIS-SHAPE: no refresh() is called by the test; only the library's change notice can
     //       produce the new answer. Every wait has a failure branch that names what never came.
     // CONTROL: app/kde/kscreen_library_source.cpp, each re-run via control_batch.sh 2026-10-26: the
@@ -363,11 +364,14 @@ void changeNotice() {
     if (!doctor({QStringLiteral("output.Virtual-1.mirror.Virtual-0")})) {
         return;
     }
-    // GOAL: S15.961 -- on a Ready re-read that lists Virtual-1 as a mirror, the selection is cleared.
+    // GOAL: S15.961 -- on a Ready re-read that lists Virtual-1 as a mirror, the user's selection is cleared.
     // WHY-THIS-SHAPE: an empty selection alone also holds for any client that is not Ready (the
     //       selection reads empty then), so a re-read that failed would pass; Ready and the mirror
     //       actually listed are required in the same wait.
-    // CONTROL: the second break in changeNotice's CONTROL above is the one for this wait.
+    // CONTROL: the second break in changeNotice's CONTROL above; and app/kde/kscreen_client.cpp, settled() choosing
+    //       again after the user's choice is lost (`first = firstChoice(m_answer)`; control_batch 2026-12-20,
+    //       restored) -> red, "... no Ready list showed the mirror with the selection cleared (state Ready "",
+    //       selection "Virtual-0", ...)".
     const bool cleared = waitFor([&] {
         return client.state() == State::Ready && v1().mirrorOf == u"Virtual-0" && client.selectedOutput().isEmpty();
     }, kWaitMs);

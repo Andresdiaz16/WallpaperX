@@ -6,6 +6,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import WallpaperX
+import WallpaperXStyle
 
 // The frame rates to choose from for everything that moves but videos, for every screen or for one. Going up
 // to one that is heavier on the PC is asked about first; refused, nothing is chosen.
@@ -53,7 +54,9 @@ ComboBox {
     valueRole: "rate"
     model: root.forOneScreen ? [{ rate: 0, text: qsTr("Same as all screens") }].concat(root.rates) : root.rates
     currentIndex: root.shownIndex()
-    displayText: root.currentIndex < 0 ? qsTr("Set by a newer WallpaperX") : root.currentText
+    // Nothing while no daemon's settings are read, as the other settings show.
+    displayText: root.daemon.state !== DaemonClient.Ready ? ""
+        : root.currentIndex < 0 ? qsTr("Set by a newer WallpaperX") : root.currentText
     onActivated: index => {
         const rate = root.model[index].rate;
         // The choice shows only once the daemon has it, through the binding.
@@ -92,7 +95,6 @@ ComboBox {
 
         contentItem: Label {
             wrapMode: Text.Wrap
-            textFormat: Text.PlainText
             text: qsTr("%1 makes your graphics card work harder. It uses more power, can make the fans louder, "
                        + "and can slow down games and other programs. Most wallpapers look good at 25 or 30. %2")
                 .arg(question.applied < 0 ? qsTr("Drawing moving wallpapers as fast as your screen refreshes")
@@ -100,6 +102,8 @@ ComboBox {
                 .arg(root.videosNote)
         }
         footer: DialogButtonBox {
+            topPadding: 12
+
             Button {
                 text: qsTr("Use it anyway")
                 DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole

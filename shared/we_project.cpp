@@ -5,6 +5,7 @@
 #include "ascii_case.h"
 #include "json_document.h"
 #include "wallpaper_manifest.h"
+#include "we_note_addresses.h"
 #include "we_numbers.h"
 
 #include <algorithm>
@@ -208,7 +209,7 @@ bool isHtmlSpace(char c) {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
 }
 
-std::string utf8Of(std::uint32_t code) {
+std::string utf8Of(char32_t code) {
     std::string out;
     if (code < 0x80) {
         out += char(code);
@@ -228,12 +229,17 @@ std::string utf8Of(std::uint32_t code) {
     return out;
 }
 
-// The entity `at` starts with, as text, and its length; nothing when it starts with none this reads.
-std::optional<std::pair<std::string, std::size_t>> entityAt(std::string_view at) {
-    static constexpr std::pair<std::string_view, std::string_view> kEntities[] = {
-        {"&amp;", "&"}, {"&lt;", "<"}, {"&gt;", ">"}, {"&quot;", "\""}, {"&#39;", "'"}, {"&nbsp;", " "}};
-    for (const auto& [name, text] : kEntities) {
-        if (at.starts_with(name)) return std::pair{std::string(text), name.size()};
+struct Entity {
+    // Nothing for one that shows nothing.
+    std::optional<char32_t> code;
+    std::size_t length;
+};
+// The entity `at` starts with; nothing when it starts with none this reads.
+std::optional<Entity> entityAt(std::string_view at) {
+    static constexpr std::pair<std::string_view, char32_t> kEntities[] = {
+        {"&amp;", U'&'}, {"&lt;", U'<'}, {"&gt;", U'>'}, {"&quot;", U'"'}, {"&#39;", U'\''}, {"&nbsp;", U' '}};
+    for (const auto& [name, code] : kEntities) {
+        if (at.starts_with(name)) return Entity{code, name.size()};
     }
     if (!at.starts_with("&#")) return std::nullopt;
     const bool hex = at.size() > 2 && (at[2] == 'x' || at[2] == 'X');
@@ -246,8 +252,8 @@ std::optional<std::pair<std::string, std::size_t>> entityAt(std::string_view at)
     const std::size_t length = std::size_t(past - at.data()) + 1;
     // A control or direction mark is read as nothing, so it costs the label only itself; white space
     // stays, for the reader to collapse.
-    if (utf8::isControl(code) && !(code < 0x80 && isHtmlSpace(char(code)))) return std::pair{std::string(), length};
-    return std::pair{utf8Of(code), length};
+    if (utf8::isControl(code) && !(code < 0x80 && isHtmlSpace(char(code)))) return Entity{std::nullopt, length};
+    return Entity{char32_t(code), length};
 }
 
 // Where the markup opening at `at` ends (its last '>'), or npos when it does not: a comment at its
@@ -283,9 +289,11 @@ std::size_t tagEnd(std::string_view html, std::size_t at) {
     return std::string_view::npos;
 }
 
-// `html` in order: `onText` gets each piece of text, entities read; `onTag` each tag's lower-case name
-// ("" for a comment or declaration) and whether it closes. As HTML reads it, '<' opens a tag only
-// before a letter, '/', '!' or '?', and only one that ends (tagEnd()); any other is text.
+// `html` in order: `onText` gets each character of text, entities read, and whether it was written as itself rather
+// than through an entity, a byte that is not UTF-8 as a null; `onTag` each tag's lower-case name
+// ("" for a comment or declaration), whether it closes, and what stands between its '<' and '>'. As HTML
+// reads it, '<' opens a tag only before a letter, '/', '!' or '?', and only one that ends (tagEnd()); any
+// other is text.
 template <class OnText, class OnTag>
 void readHtml(std::string_view html, OnText&& onText, OnTag&& onTag) {
     for (std::size_t i = 0; i < html.size();) {
@@ -299,20 +307,21 @@ void readHtml(std::string_view html, OnText&& onText, OnTag&& onTag) {
                 for (std::size_t k = i + (closing ? 2 : 1); k < end && (isAsciiLetter(html[k]) || (html[k] >= '0' && html[k] <= '9')); ++k) {
                     name += char(html[k] | 0x20);
                 }
-                onTag(std::string_view(name), closing);
+                onTag(std::string_view(name), closing, html.substr(i + 1, end - i - 1));
                 i = end + 1;
                 continue;
             }
         }
         if (html[i] == '&') {
             if (const auto entity = entityAt(html.substr(i))) {
-                onText(std::string_view(entity->first));
-                i += entity->second;
+                if (entity->code) onText(*entity->code, false);
+                i += entity->length;
                 continue;
             }
         }
-        onText(html.substr(i, 1));
-        ++i;
+        const utf8::Utf8Scalar scalar = utf8::decodeUtf8(html, i);
+        onText(scalar.valid ? char32_t(scalar.code) : U'\0', true);
+        i += scalar.length;
     }
 }
 
@@ -432,49 +441,76 @@ bool holdsValue(Setting::Type type) {
     return false;
 }
 
-std::vector<LabelLine> labelLines(std::string_view html) {
+namespace {
+
+std::vector<LabelLine> readLabel(std::string_view html, bool withoutAddresses) {
     html = utf8::cut(html, kMaxLabelBytes);
     static constexpr std::string_view kBreaks[] = {"p",  "div", "center", "h1",    "h2",         "h3",  "h4", "h5", "h6", "li",
                                                    "ul", "ol",  "tr",     "table", "blockquote", "pre", "dt", "dd", "caption"};
-    // Each starts a new piece of the same line.
-    static constexpr std::string_view kGaps[] = {"td", "th"};
+    // Each starts a new piece of the same line: a table cell, or the words either side of a picture.
+    static constexpr std::string_view kGaps[] = {"td", "th", "img"};
     static constexpr std::string_view kBold[] = {"b", "strong", "h1", "h2", "h3", "h4", "h5", "h6", "th"};
+    // Nothing stands in these, a comment ("") included.
+    static constexpr std::string_view kEmpty[] = {"", "br", "hr", "img", "input", "wbr"};
     std::vector<LabelLine> lines;
-    LabelLine line;
+    LabelText line;
+    // The next character, as the tags before it have it.
+    LabelCharacter coming;
     bool space = false;
     std::size_t boldDepth = 0;
-    std::size_t boldBytes = 0;
-    std::size_t plainBytes = 0;
     const auto push = [&lines](LabelLine next) {
         const auto blank = [](const LabelLine& l) { return l.kind == LabelLine::Kind::Text && l.text.empty(); };
         if (blank(next) && (lines.empty() || blank(lines.back()))) return;
         lines.push_back(std::move(next));
     };
     const auto endLine = [&](bool keepBlank) {
-        if ((!line.text.empty() || keepBlank) && showsAsWritten(line.text)) {
-            line.bold = boldBytes > 0 && plainBytes == 0;
-            push(std::move(line));
+        // A line that was only an address is not a blank line the author wrote.
+        const bool cut = withoutAddresses && cutAddresses(line);
+        const auto isControl = [](char32_t code) { return utf8::isControl(code); };
+        if ((!line.empty() || (keepBlank && !cut)) && std::ranges::none_of(line, isControl, &LabelCharacter::code)) {
+            LabelLine shown;
+            for (const LabelCharacter& character : line) shown.text += utf8Of(character.code);
+            shown.bold = std::ranges::any_of(line, isLetter, &LabelCharacter::code) &&
+                         std::ranges::all_of(line, [](const LabelCharacter& c) { return c.bold || !isLetter(c.code); });
+            push(std::move(shown));
         }
-        line = {};
+        line.clear();
         space = false;
-        boldBytes = plainBytes = 0;
+    };
+    const auto onText = [&](char32_t code, bool written) {
+        if (code < 0x80 && isHtmlSpace(char(code))) {
+            space = !line.empty();
+            return;
+        }
+        if (space) line.push_back({.code = U' ', .written = written, .depth = coming.depth, .lowest = coming.depth});
+        space = false;
+        coming.code = code;
+        coming.written = written;
+        coming.bold = boldDepth > 0;
+        line.push_back(coming);
+        coming.afterTag = false;
+        coming.afterLink = false;
+        coming.lowest = coming.depth;
     };
     readHtml(
         html,
-        [&](std::string_view part) {
-            for (const char c : part) {
-                if (isHtmlSpace(c)) {
-                    space = !line.text.empty();
-                    continue;
-                }
-                if (space) line.text += ' ';
-                space = false;
-                line.text += c;
-                // Anything outside ASCII counts as a letter: only which count is 0 is read.
-                if (isAsciiLetter(c) || static_cast<unsigned char>(c) >= 0x80) ++(boldDepth > 0 ? boldBytes : plainBytes);
+        onText,
+        [&](std::string_view name, bool closing, std::string_view inside) {
+            // HTML reads an address typed in angle brackets as a tag. As text, it is cut like any other.
+            if (withoutAddresses && isAddress(inside)) {
+                onText(U'<', true);
+                for (const char c : inside) onText(char32_t(static_cast<unsigned char>(c)), true);
+                onText(U'>', true);
+                return;
             }
-        },
-        [&](std::string_view name, bool closing) {
+            coming.afterTag = true;
+            coming.afterLink |= name == "a";
+            if (closing) {
+                --coming.depth;
+                coming.lowest = std::min(coming.lowest, coming.depth);
+            } else if (!std::ranges::contains(kEmpty, name)) {
+                ++coming.depth;
+            }
             if (name == "br") {
                 endLine(true);
             } else if (name == "hr") {
@@ -483,7 +519,7 @@ std::vector<LabelLine> labelLines(std::string_view html) {
             } else if (std::ranges::contains(kBreaks, name)) {
                 endLine(false);
             } else if (std::ranges::contains(kGaps, name)) {
-                space = !line.text.empty();
+                space = !line.empty();
             }
             if (std::ranges::contains(kBold, name)) {
                 if (!closing) {
@@ -496,6 +532,16 @@ std::vector<LabelLine> labelLines(std::string_view html) {
     endLine(false);
     if (!lines.empty() && lines.back().kind == LabelLine::Kind::Text && lines.back().text.empty()) lines.pop_back();
     return lines;
+}
+
+} // namespace
+
+std::vector<LabelLine> labelLines(std::string_view html) {
+    return readLabel(html, false);
+}
+
+std::vector<LabelLine> noteLines(std::string_view html) {
+    return readLabel(html, true);
 }
 
 std::string plainLabel(std::string_view html) {

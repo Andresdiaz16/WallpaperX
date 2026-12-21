@@ -2,15 +2,14 @@
 
 #include "animated_preview.h"
 
+#include "background_read.h"
 #include "preview_image_provider.h"
 #include "wpx_package.h"
 
 #include <QBuffer>
-#include <QFutureWatcher>
 #include <QMovie>
 #include <QQuickWindow>
 #include <QSGImageNode>
-#include <QThreadPool>
 #include <QtConcurrent/QtConcurrentRun>
 
 #include <expected>
@@ -52,11 +51,7 @@ struct Loaded {
 
 } // namespace
 
-// Dropping it cancels its read, and a cancelled read that has not started never does.
-class AnimatedPreview::Reading : public QFutureWatcher<std::expected<Loaded, QString>> {
-public:
-    ~Reading() override { future().cancel(); }
-};
+class AnimatedPreview::Reading : public CancellingWatcher<std::expected<Loaded, QString>> {};
 
 namespace {
 
@@ -67,32 +62,25 @@ struct Source {
 
 std::optional<Source> sourceOf(const QUrl& source)
 {
-    const QString prefix = QStringLiteral("image://%1/").arg(QString::fromLatin1(kPreviewProviderId));
-    const QString text = source.toString(QUrl::FullyEncoded);
-    if (!text.startsWith(prefix)) {
+    std::optional<QString> id = previewIdOf(source);
+    if (!id) {
         return std::nullopt;
     }
-    QString id = text.mid(prefix.size());
-    auto location = parsePreviewImageId(id);
+    auto location = parsePreviewImageId(*id);
     // Only a GIF is read: a still preview would be read again for nothing each time it is looked at.
     if (!location || !location->entryName.endsWith(QStringLiteral(".gif"), Qt::CaseInsensitive)) {
         return std::nullopt;
     }
-    return Source{std::move(id), std::move(*location)};
+    return Source{std::move(*id), std::move(*location)};
 }
 
 // A pointer crossing a row of tiles queues a read per tile, and those of the tiles it has left are
 // cancelled while they wait, so at most kReaders run that nobody wants, each up to kMaxPreviewBytes. A
 // read stuck on a stalled folder holds one of them; the others keep serving.
-// Never destroyed: ~QThreadPool waits for running reads, so owning it would let a stuck one hang exit.
 QThreadPool* readers()
 {
     constexpr int kReaders = 4;
-    static QThreadPool* const pool = [] {
-        auto* created = new QThreadPool;
-        created->setMaxThreadCount(kReaders);
-        return created;
-    }();
+    static QThreadPool* const pool = unownedPool(kReaders);
     return pool;
 }
 

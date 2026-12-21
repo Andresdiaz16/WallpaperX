@@ -2,7 +2,10 @@
 
 #include "kscreen_client.h"
 
+#include <QHash>
+
 #include <algorithm>
+#include <tuple>
 #include <utility>
 
 namespace wallpaperx {
@@ -19,6 +22,18 @@ void keepKnownNames(QList<Monitor>& fresh, const QList<Monitor>& known)
             monitor.displayName = was->displayName;
         }
     }
+}
+
+// The screen the app chooses while the user has chosen none: the primary, else the first listed; null for none selectable.
+const Monitor* firstChoice(const QList<Monitor>& monitors)
+{
+    const Monitor* first = nullptr;
+    for (const Monitor& monitor : monitors) {
+        if (monitor.selectable() && (first == nullptr || (monitor.primary && !first->primary))) {
+            first = &monitor;
+        }
+    }
+    return first;
 }
 
 } // namespace
@@ -42,12 +57,44 @@ KScreenClient::KScreenClient(std::unique_ptr<KScreenSource> source, QObject* par
     });
 }
 
+QVariantMap KScreenClient::screenNames() const
+{
+    const QList<Monitor> listed = monitors();
+    QVariantMap names;
+    QHash<QString, QList<const Monitor*>> byModel;
+    for (const Monitor& monitor : listed) {
+        names.insert(monitor.outputName, monitor.displayName);
+        if (monitor.displayName != monitor.outputName) {
+            byModel[monitor.displayName].append(&monitor);
+        }
+    }
+    for (QList<const Monitor*>& twins : byModel) {
+        if (twins.size() < 2) {
+            continue;
+        }
+        std::ranges::sort(twins, [](const Monitor* a, const Monitor* b) {
+            return std::tuple(a->geometry.x(), a->geometry.y(), a->outputName) <
+                   std::tuple(b->geometry.x(), b->geometry.y(), b->outputName);
+        });
+        for (qsizetype i = 0; i < twins.size(); ++i) {
+            // One pass, so a "%2" in a model name is not filled too.
+            names.insert(twins[i]->outputName, tr("%1 (%2)").arg(twins[i]->displayName, QString::number(i + 1)));
+        }
+    }
+    return names;
+}
+
+QString KScreenClient::screenName(const QString& outputName) const
+{
+    return screenNames().value(outputName, outputName).toString();
+}
+
 Monitor KScreenClient::selectedMonitor() const
 {
-    if (!m_selection || m_state != State::Ready) {
+    if (m_state != State::Ready) {
         return {};
     }
-    const auto it = std::ranges::find(m_answer, *m_selection, &Monitor::outputName);
+    const auto it = std::ranges::find(m_answer, m_selection, &Monitor::outputName);
     return (it == m_answer.end() || !it->selectable()) ? Monitor{} : *it;
 }
 
@@ -99,14 +146,9 @@ void KScreenClient::settled(const Shown& before)
 {
     // Only an answer can say a monitor is gone: Loading and Unavailable carry no list, and the
     // accessors hide a remembered choice until a Ready answer lists it again.
-    if (m_state == State::Ready) {
-        if (m_selection) {
-            if (selectedMonitor().outputName.isEmpty()) {
-                m_selection->clear();
-            }
-        } else if (std::ranges::count_if(m_answer, &Monitor::selectable) == 1) {
-            m_selection = std::ranges::find_if(m_answer, &Monitor::selectable)->outputName;
-        }
+    if (m_state == State::Ready && selectedOutput().isEmpty()) {
+        const Monitor* first = m_userChose ? nullptr : firstChoice(m_answer);
+        m_selection = first != nullptr ? first->outputName : QString();
     }
 
     // Emitted after every field is written, so no handler sees a state paired with the
@@ -129,6 +171,8 @@ bool KScreenClient::select(const QString& outputName)
     if (it == shownMonitors.end() || !it->selectable()) {
         return false;
     }
+    // Picking the one the app chose makes it the user's too.
+    m_userChose = true;
     if (selectedOutput() != outputName) {
         m_selection = outputName;
         emit selectionChanged();

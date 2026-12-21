@@ -8,10 +8,10 @@
 #include <QList>
 #include <QObject>
 #include <QString>
+#include <QVariantMap>
 #include <QtQml/qqmlregistration.h>
 
 #include <memory>
-#include <optional>
 
 namespace wallpaperx {
 
@@ -24,6 +24,7 @@ class KScreenClient : public QObject {
     Q_PROPERTY(State state READ state NOTIFY stateChanged)
     Q_PROPERTY(QString unavailableReason READ unavailableReason NOTIFY stateChanged)
     Q_PROPERTY(QList<wallpaperx::Monitor> monitors READ monitors NOTIFY monitorsChanged)
+    Q_PROPERTY(QVariantMap screenNames READ screenNames NOTIFY monitorsChanged)
     Q_PROPERTY(QString selectedOutput READ selectedOutput NOTIFY selectionChanged)
     Q_PROPERTY(wallpaperx::Monitor selectedMonitor READ selectedMonitor NOTIFY selectionChanged)
 
@@ -41,6 +42,12 @@ public:
     State state() const { return m_state; }
     QString unavailableReason() const { return m_unavailableReason; }
     QList<Monitor> monitors() const { return m_state == State::Ready ? m_answer : QList<Monitor>{}; }
+    // What the user calls each of `monitors`, by connector: its model name, numbered in desktop order
+    // (left to right, then top to bottom) where several share one, and its connector while no model
+    // name is known.
+    QVariantMap screenNames() const;
+    // The name screenNames() gives `outputName`, or `outputName` itself for a monitor not listed.
+    QString screenName(const QString& outputName) const;
     // Empty when nothing is selected. Always names a selectable monitor in `monitors`, so it is
     // empty while not Ready even if a choice is remembered.
     QString selectedOutput() const { return selectedMonitor().outputName; }
@@ -80,12 +87,12 @@ private:
     // The latest Ready answer with the model names learned since. Kept, hidden by monitors(),
     // while not Ready, so the next answer can carry those names instead of showing connector names.
     QList<Monitor> m_answer;
-    // The user's choice; read it only through selectedMonitor(), which hides it while `monitors`
-    // does not list it as selectable. nullopt until anything is selected: only then may the sole
-    // selectable screen be chosen for the user. Empty once a Ready answer lost it, which blocks
-    // that until the user picks again, since Apply acts on whatever this names. A failed or
-    // pending read is not an answer and keeps it.
-    std::optional<QString> m_selection;
+    // The choice, empty for none; read it only through selectedMonitor(), which hides it while
+    // `monitors` does not list it as selectable. Once a Ready answer lost it, one the app made is made
+    // again, and one the user made stays empty until the user picks again, since Apply acts on
+    // whatever this names. A failed or pending read is not an answer and keeps it.
+    QString m_selection;
+    bool m_userChose = false;
 };
 
 } // namespace wallpaperx

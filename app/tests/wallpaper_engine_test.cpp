@@ -1695,14 +1695,14 @@ void idleScans(const QString& base) {
 //       over 64 bytes and a name the daemon refuses left out, each but the silent two with a sentence. A
 //       label's real tags are dropped, a literal '<' kept. A scene takes "paused"; a still does not.
 // CONTROL: shared/we_project.cpp, 2026-12-09, control_batch --phase '^sceneSettings$', each alone, reverted:
-//       parseSetting()'s slider clamp made `setting.value = *current` -> red, "the slider's default 12 is not held
-//       to 0..10, ..."; asProperty()'s bool fallback negated -> red, "the switch is not a bool holding true";
-//       readHtml()'s tag-opening test made true before any character (T35a 2026-12-10) -> red, "the slider with a
-//       literal '<' is labelled "1 2" with step 0.25"; asProperty()'s `property.step = *setting.step` made 1.0 -> red, "... labelled "1 < 2 & 3 > 2"
-//       with step 1"; sceneProperties() offering the accent colour -> red, "the scene offers [scene.schemecolor,
-//       scene.tint, ...]". shared/wallpaper_manifest.cpp Property::accept(): a choice taking any text -> red, "the
-//       choice does not take exactly its options' values"; a text without isPropertyText() -> red, "the text takes
-//       text the daemon would refuse".
+//       parseSetting()'s slider clamp made `setting.value = *current` -> red, "the slider's default 12 is not held to
+//       0..10, ..."; asProperty()'s bool fallback negated -> red, "the switch is not a bool holding true";
+//       readHtml()'s tag-opening test made true before any character (re-run 2026-12-20) -> red, "the slider with a
+//       literal '<' is labelled "1 2" with step 0.25"; asProperty()'s `property.step = *setting.step` made 1.0 ->
+//       red, "... labelled "1 < 2 & 3 > 2" with step 1"; sceneProperties() offering the accent colour -> red, "the
+//       scene offers [scene.schemecolor, scene.tint, ...]". shared/wallpaper_manifest.cpp Property::accept(): a
+//       choice taking any text -> red, "the choice does not take exactly its options' values"; a text without
+//       isPropertyText() -> red, "the text takes text the daemon would refuse".
 void sceneSettings() {
     const std::string essay(kMaxPropertyTextBytes + 1, 'x');
     const auto project = we::parseProject(std::string(R"({"type":"scene","file":"scene.json","general":{"properties":{
@@ -2077,22 +2077,34 @@ void settingOrder() {
            QStringLiteral("P4.255: settings placed [%1], %2 refused").arg(placed.join(u", ")).arg(read->settingProblems.size()));
 }
 
+// A label's lines as one text: parted by " | ", a rule as "---", a bold line ending in "(b)".
+QString shownLines(const std::vector<we::LabelLine>& lines) {
+    QStringList out;
+    for (const we::LabelLine& line : lines) {
+        out.append(line.kind == we::LabelLine::Kind::Rule ? QStringLiteral("---")
+                                                          : QString::fromStdString(line.text) + (line.bold ? QStringLiteral("(b)") : QString()));
+    }
+    return out.join(QStringLiteral(" | "));
+}
+
 // GOAL: P4.257 -- an author's HTML label reads as plain lines: <br> and block tags (dt, dd, caption
 //       included) end a line, <hr> is a rule, table cells are spaced, a line is bold only when every letter
-//       in it is bold, a comment ends at "-->", a '>' in a quoted attribute does not end its tag, a
-//       declaration ends at its first '>', markup with no proper end before the next '<' is text, entities
-//       (numeric too) are read and a control character written as one drops only itself, a link is its
-//       text and an image nothing.
+//       in it, in any script, is bold (a bullet or an emoji is no letter), a comment ends at "-->", a '>' in a
+//       quoted attribute does not end its tag, a declaration ends at its first '>', markup with no proper end
+//       before the next '<' is text, entities (numeric too) are read and a control character written as one
+//       drops only itself, a link is its text, and an image nothing but the space between the words beside it.
 // WHY-THIS-SHAPE: every case is compared whole ("a | --- | b", bold as "(b)"), so a reader that keeps the
 //       words but loses a line break or a bold mark is red, not only one that loses text.
-// CONTROL: shared/we_project.cpp, T35a 2026-12-10, control_batch --phase '^labelHtml$', each alone, restored, each
-//       red as "P4.257: the label <html> reads [got], not [want]": kGaps emptied -> "[ab | c(b)]"; dt/dd/caption
-//       out of kBreaks -> "[TermDef]"; tagEnd()'s comment branch off -> "[a c --> d]"; its quote skip off ->
-//       "[y">t]"; declarations through the tag loop -> "[Speed], not [Fast " >Speed]"; nextGt() as find('>') ->
-//       "[Bloom (0-100)]"; an unclosed quote not ending -> "[<font color="#ff0000>Speed]"; entityAt() reading no
-//       "&#" -> "[<b> & &#65;&#x42;]"; the control-entity rule deleted -> "[], not [Speed level]"; every byte
-//       counting for bold -> "[Speed:], not [Speed:(b)]"; the <hr> rule not pushed -> "[a | b]"; "br" not a break
-//       -> "[ab]". The link/image cases have no code of their own to break: tags are dropped, text kept.
+// CONTROL: shared/we_project.cpp unless named, control_batch --phase '^labelHtml$', each alone, restored, each red as
+//       "P4.257: the label <html> reads [got], not [want]". T35a 2026-12-10: tagEnd()'s comment branch off -> "[a c
+//       --> d]"; its quote skip off -> "[y">t]"; declarations through the tag loop -> "[Speed], not [Fast " >Speed]";
+//       nextGt() as find('>') -> "[Bloom (0-100)]"; an unclosed quote not ending -> "[<font color="#ff0000>Speed]".
+//       Re-run on the rewritten reader 2026-12-20: "td" and "th" out of kGaps -> "[ab | c(b)]"; "img" out of it ->
+//       "[Leftright]"; dt/dd/caption out of kBreaks -> "[TermDef]"; entityAt() reading no "&#" -> "[<b> &
+//       &#65;&#x42;]"; the control-entity rule deleted -> "[], not [Speed level]"; readLabel()'s bold counting every
+//       character -> "[Speed:], not [Speed:(b)]"; the <hr> rule not pushed -> "[a | b]"; "br" not a break -> "[ab]";
+//       shared/we_note_addresses.cpp, isLetter() taking every character outside ASCII -> "[🔗(b)]" and "[• Title]". A
+//       link has no code of its own to break: its tags are dropped.
 // COVERAGE-ASSERT: the number of cases compared is asserted.
 void labelHtml() {
     const std::pair<const char*, const char*> cases[] = {
@@ -2104,6 +2116,9 @@ void labelHtml() {
         {"<b>Speed</b>:", "Speed:(b)"},
         {"<b>12</b>", "12"},
         {"<b>Half</b> plain", "Half plain"},
+        {"\u2022 <b>Title</b>", "\u2022 Title(b)"},
+        {"<b>\U0001F517</b>", "\U0001F517"},
+        {"<b>\u041A\u0430\u043D\u0430\u043B</b> plain", "\u041A\u0430\u043D\u0430\u043B plain"},
         {"<table><tr><td>a</td><td>b</td></tr><tr><th>c</th></tr></table>", "a b | c(b)"},
         {"<dl><dt>Term</dt><dd>Def</dd></dl>", "Term | Def"},
         {"<table><caption>Cap</caption></table>x", "Cap | x"},
@@ -2120,15 +2135,11 @@ void labelHtml() {
         {"a<br>b\x01" "c", "a"},
         {"<a href='https://e.invalid/'>site</a><img src='https://e.invalid/a.png'>", "site"},
         {"<center><img src='https://e.invalid/a.png'></center>", ""},
+        {"Left<img src='https://e.invalid/a.png'>right", "Left right"},
     };
     int compared = 0;
     for (const auto& [html, want] : cases) {
-        QStringList lines;
-        for (const we::LabelLine& line : we::labelLines(html)) {
-            lines.append(line.kind == we::LabelLine::Kind::Rule ? QStringLiteral("---")
-                                                                 : QString::fromStdString(line.text) + (line.bold ? QStringLiteral("(b)") : QString()));
-        }
-        const QString got = lines.join(QStringLiteral(" | "));
+        const QString got = shownLines(we::labelLines(html));
         expect(got == QString::fromUtf8(want), QStringLiteral("P4.257: the label %1 reads [%2], not [%3]")
                                                    .arg(QString::fromUtf8(html).toHtmlEscaped(), got, QString::fromUtf8(want)));
         ++compared;
@@ -2138,14 +2149,134 @@ void labelHtml() {
            QStringLiteral("P4.257: a control label flattens to [%1]").arg(QString::fromStdString(we::plainLabel("Colo<b>r</b>s<br>two"))));
 }
 
+// GOAL: P4.524 -- a web address in an author's note is cut whole, whatever tags fall inside it, and the words around
+//       it stay; so does an address the author wrote out as part of markup to be read. With it goes what it leaves
+//       with nothing to belong to: the brackets or quotes that held only it, loose punctuation, dashes and
+//       bullets, a tag broken around it, a line with no word left.
+// WHY-THIS-SHAPE: one row for each rule, each compared whole, so a stray comma, a lost word or a lost bold mark is
+//       red. The rows are the authors' forms the reviews found; what the page does with a note is notesOnly()'s.
+// CONTROL: shared/we_note_addresses.cpp unless named, control_batch 2026-12-20 --phase '^noteAddresses$', each alone,
+//       restored; each red as "P4.524: the note <html> reads [got], not [want]", here with the row's got:
+//       Start and scheme: hostStart() asking for no host behind "www." -> [is short]; taking any script's letter
+//       before "www." for the same word -> the Chinese note unchanged; schemeLength()'s web schemes deleted ->
+//       [http join], and [] for "Downloadhttps://...".
+//       Tags: addressRun() ending at the first tag -> [c join]; goesOnPastTags()'s `around < text[from].depth`
+//       test deleted -> [b join] for the letters in tags of their own; its `next.lowest < around` deleted -> [] for
+//       "<b>https://x.com/foo</b>Thanks"; its closesWithin() test deleted -> [for watching(b)]; its last test, of a
+//       host going on, made true -> [] for "https://x.com<b>Thanks</b>".
+//       Punctuation: closeUp() dropping it behind a word too -> [Visit Thanks]; never dropping it -> [, join us];
+//       endsInWord() not minding a mark -> [Follow me on Twitter:.]; its comma rule deleted -> [Find me here, Bye];
+//       what stands between two addresses kept -> [Join!].
+//       Dashes: closeUp()'s loose joiner rule off -> [Discord - YouTube -]; looseJoinerStart() taking the line's own
+//       bullet -> [join us]; taking a closing frame -> [=== Links].
+//       Brackets: pairClose() finding none -> [Music by Foo ()]; a quote's pair closing over a space -> ['One two'];
+//       addressEnd() not stopping at a bracket it did not open -> [Kept (see so]; not counting those it did ->
+//       [Page)!]; kPairs without the full-width ones -> the Chinese brackets left empty; without "<>" -> [My site: <];
+//       shared/we_project.cpp reading a typed "<https://...>" as a tag -> [My site: , thanks].
+//       Markup: writtenOutTagEnd() finding none -> [Put <img src=> in it]; ending at the line's end ->
+//       [<p>https://x.com</p>]; taking an address outside an attribute -> [<my site https://x.com> ok]; the broken
+//       tag's end not looked for -> ['> tag].
+//       Lines: a cut line kept as a blank one (shared/we_project.cpp) -> [a |  | b]; holdsWord() not asked ->
+//       [• | 1. | 🔗]; bold counted over the whole line (shared/we_project.cpp) -> [Discord:].
+// COVERAGE-ASSERT: the number of notes compared is asserted.
+void noteAddresses() {
+    const std::pair<const char*, const char*> notes[] = {
+        // Tags inside it, down to one a letter, and where it starts.
+        {"Go to https://www.<b>youtube</b>.com/c/foo now", "Go to now"},
+        {"https://discord.gg/ab<b>c</b> join", "join"},
+        {"http<b>s</b>://x.com join", "join"},
+        {"<i>h</i><i>t</i><i>t</i><i>p</i><i>:</i><i>/</i><i>/</i><i>x</i><i>.</i><i>c</i><i>o</i><i>m</i><i>/</i><i>a</i><i>.</i><i>b</i> join", "join"},
+        {"\u66F4\u591A\u4F5C\u54C1www.example.invalid\u8C22\u8C22", "\u66F4\u591A\u4F5C\u54C1\u8C22\u8C22"},
+        {"www. is short", "www. is short"},
+        // Words run into it, and where it ends.
+        {"Downloadhttps://x.invalid", "Download"},
+        {"<b>https://x.com/foo</b>Thanks", "Thanks"},
+        {"https://x.com<b>Thanks</b>", "Thanks(b)"},
+        {"https://x.com/foo<b>Thanks for watching</b>", "Thanks for watching(b)"},
+        {"Page https://w.invalid/A_(b)!", "Page!"},
+        // Punctuation: kept behind a word, else gone.
+        {"Visit https://x.com. Thanks", "Visit. Thanks"},
+        {"https://discord.gg/abc, join us", "join us"},
+        {"See https://a.com, https://b.com, thanks", "See, thanks"},
+        {"Join https://a.com! https://b.com", "Join"},
+        {"Follow me on Twitter: https://twitter.com/me.", "Follow me on Twitter:"},
+        {"Find me here, https://x.com. Bye", "Find me here. Bye"},
+        // Dashes and bullets: gone when they join nothing, kept where they open or frame a line.
+        {"Discord - https://a.com - YouTube - https://b.com", "Discord - YouTube"},
+        {"\u2022 https://x.com, join us", "\u2022 join us"},
+        {"=== Links === https://x.com", "=== Links ==="},
+        // Brackets and quotes, gone with it unless they hold more.
+        {"Music by Foo (https://sound.invalid/foo)", "Music by Foo"},
+        {"Kept (see https://x.invalid/a) so", "Kept (see) so"},
+        {"Nested ['https://x.invalid.'] here", "Nested here"},
+        {"'One' https://x.invalid 'two'", "'One' 'two'"},
+        {"\u9891\u9053\uFF08https://x.com\uFF09\u8C22\u8C22", "\u9891\u9053\u8C22\u8C22"},
+        {"My site: &lt;https://example.com/shop&gt;", "My site:"},
+        {"My site: <https://example.com/shop>, thanks", "My site: thanks"},
+        // Markup written out to be read, and a tag the author broke.
+        {"Put &lt;img src='http://e.invalid/b.png'&gt; in it", "Put <img src='http://e.invalid/b.png'> in it"},
+        {"&lt;p&gt;https://x.com&lt;/p&gt;", "<p></p>"},
+        {"&lt;my site https://x.com&gt; ok", "<my site> ok"},
+        {"broken://m.invalid/v_4'> tag", "tag"},
+        // The lines and the bold are those of what is left.
+        {"a<br>https://x.com<br>b", "a | b"},
+        {"\u2022 https://discord.gg/abc<br>1. https://x.com<br>\U0001F517 https://x.com", ""},
+        {"<b>Discord:</b> https://x.com", "Discord:(b)"},
+    };
+    int compared = 0;
+    for (const auto& [html, want] : notes) {
+        const QString got = shownLines(we::noteLines(html));
+        expect(got == QString::fromUtf8(want), QStringLiteral("P4.524: the note %1 reads [%2], not [%3]")
+                                                   .arg(QString::fromUtf8(html).toHtmlEscaped(), got, QString::fromUtf8(want)));
+        ++compared;
+    }
+    expect(compared == int(std::size(notes)) && compared >= 34, QStringLiteral("P4.524: %1 notes compared").arg(compared));
+}
+
+// GOAL: P4.525 -- on a scene's settings page only the author's notes lose their web addresses: a setting's name, a
+//       heading and a drop-down's options keep them, so two options that differ only by address stay different.
+// WHY-THIS-SHAPE: every kind of text the page shows holds an address, read from one project.json as the app reads it,
+//       and the page is built from what is offered, so the reader each kind goes through is what is graded.
+// CONTROL: control_batch 2026-12-20 --phase '^notesOnly$', each alone, restored: shared/we_project.cpp, plainLabel()
+//       reading noteLines() -> red, "P4.525: the page reads [Files at(b) | More at | Load {a, b}]";
+//       shared/we_settings_page.cpp, the note read with labelLines() -> red, "... | More at https://e.invalid/more |
+//       ...".
+void notesOnly() {
+    const auto project = we::parseProject(R"({"type":"scene","file":"scene.json","general":{"properties":{
+        "head":{"order":1,"text":"Files at www.e.invalid","type":"group","value":""},
+        "note":{"order":2,"text":"More at https://e.invalid/more","type":"text","value":""},
+        "from":{"order":3,"text":"Load https://e.invalid/a","type":"combo","value":"b",
+                "options":[{"label":"https://e.invalid/a","value":"a"},{"label":"https://e.invalid/b","value":"b"}]}}}})");
+    if (!project) {
+        harnessFailure("notesOnly: the fixture project.json was refused: " + project.error());
+        return;
+    }
+    const we::SceneProperties offered = we::sceneProperties(*project);
+    QStringList texts;
+    for (const we::PageEntry& entry : we::settingsPage(*project, offered.properties).entries) {
+        if (entry.kind != we::PageEntry::Kind::Setting) {
+            texts.append(shownLines(entry.lines));
+            continue;
+        }
+        const auto property = std::ranges::find(offered.properties, entry.key, &manifest::Property::key);
+        QStringList options;
+        for (const manifest::Property::Option& option : property->options) options.append(QString::fromStdString(option.label));
+        texts.append(QString::fromStdString(property->label) + QStringLiteral(" {") + options.join(QStringLiteral(", ")) + QLatin1Char('}'));
+    }
+    expect(texts == QStringList{QStringLiteral("Files at www.e.invalid(b)"), QStringLiteral("More at"),
+                                QStringLiteral("Load https://e.invalid/a {https://e.invalid/a, https://e.invalid/b}")},
+           QStringLiteral("P4.525: the page reads [%1]").arg(texts.join(QStringLiteral(" | "))));
+}
+
 // GOAL: P4.489 -- a setting label far longer than any real one (here 256 KiB of unclosed tags) is read only
 //       up to its first 16 KiB, so its reading stays quick, and still shows its own first words.
 // WHY-THIS-SHAPE: what keeps the reading quick is the cut, so the cut is what is asserted: a marker past
 //       16 KiB must not come through, and the first words must. A bound on the time would be an assertion
 //       on the scheduler; the time is printed only. The label is 256 KiB, not 1 MiB, so an uncut reader
 //       (its cost grows with the square of the length) takes seconds, not a minute, under the control.
-// CONTROL: shared/we_project.cpp labelLines()'s utf8::cut() line removed (T62b, control_batch app/build
-//       --phase '^longLabel$', restored green) -> "FAIL: P4.489: a 256 KiB label is read to 16 KiB, ...".
+// CONTROL: shared/we_project.cpp readLabel()'s utf8::cut() line removed (control_batch 2026-12-20, --phase
+//       '^longLabel$', restored) -> red, "P4.489: a 256 KiB label is read to 16 KiB, not to its end (262142 bytes
+//       shown)".
 void longLabel() {
     std::string html = "Speed <b>level</b><br>";
     while (html.size() < 256 * 1024) html += "<a";
@@ -2235,6 +2366,8 @@ int main(int argc, char* argv[]) {
     runPhase("settingsPageLayout", [&] { settingsPageLayout(root); });
     runPhase("settingOrder", settingOrder);
     runPhase("labelHtml", labelHtml);
+    runPhase("noteAddresses", noteAddresses);
+    runPhase("notesOnly", notesOnly);
     runPhase("longLabel", longLabel);
     runPhase("steamRoots", [&] { steamRoots(root); });
     runPhase("listing", [&] { listing(root); });

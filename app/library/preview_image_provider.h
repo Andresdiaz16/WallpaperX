@@ -4,6 +4,9 @@
 
 #include <QImage>
 #include <QQuickImageProvider>
+#include <QUrl>
+
+#include <optional>
 
 namespace wallpaperx {
 
@@ -36,10 +39,17 @@ bool previewFrameBlank(const QImage& frame);
 // remembered from the provider when it read the same contents, else from `bytes`. Safe on any thread.
 AnimationStart animationStartOf(const QString& id, const QByteArray& bytes);
 
-// Serves image://wallpaperx-preview/<id>, where the id comes from Wallpaper::previewSource():
-// the preview image read from its wallpaper folder, scaled to the requested size; for an animation,
-// its previewStartOf() still, whose start it remembers for animationStartOf(). Runs on QML's image loader
-// threads.
+// The id in a Wallpaper::previewSource() URL; nothing for any other URL.
+std::optional<QString> previewIdOf(const QUrl& source);
+
+// What the provider serves for `id`: the preview read from its wallpaper folder, scaled to cover
+// `requestedSize` unless that is empty, never enlarged; for an animation, its previewStartOf() still, whose
+// start it remembers for animationStartOf(). Null when it cannot be read. `size`, when given, gets the
+// picture's own size. Safe on any thread.
+QImage previewStill(const QString& id, const QSize& requestedSize, QSize* size = nullptr);
+
+// Serves image://wallpaperx-preview/<id>, where the id comes from Wallpaper::previewSource(): previewStill().
+// Runs on QML's image loader threads.
 class PreviewImageProvider : public QQuickImageProvider {
 public:
     PreviewImageProvider();

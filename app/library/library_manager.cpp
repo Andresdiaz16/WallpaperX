@@ -455,12 +455,28 @@ void LibraryManager::changeSelection(Change change)
 
 bool LibraryManager::select(const QString& filePath)
 {
-    const QList<Wallpaper>& wallpapers = m_model.wallpapers();
-    const auto it = std::ranges::find(wallpapers, filePath, &Wallpaper::filePath);
-    if (it == wallpapers.end() || !it->usable()) {
+    if (filePath.isEmpty() || !follow(filePath)) {
         return false;
     }
     m_reveal.reset();
+    return true;
+}
+
+void LibraryManager::clearSelection()
+{
+    m_reveal.reset();
+    follow({});
+}
+
+bool LibraryManager::follow(const QString& filePath)
+{
+    if (!filePath.isEmpty()) {
+        const QList<Wallpaper>& wallpapers = m_model.wallpapers();
+        const auto it = std::ranges::find(wallpapers, filePath, &Wallpaper::filePath);
+        if (it == wallpapers.end() || !it->usable()) {
+            return false;
+        }
+    }
     if (m_selection != filePath) {
         changeSelection([&] {
             m_selection = filePath;
@@ -468,15 +484,6 @@ bool LibraryManager::select(const QString& filePath)
         });
     }
     return true;
-}
-
-void LibraryManager::clearSelection()
-{
-    m_reveal.reset();
-    changeSelection([&] {
-        m_selection.clear();
-        m_edits.clear();
-    });
 }
 
 void LibraryManager::reveal(const QString& filePath)

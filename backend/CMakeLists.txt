@@ -172,7 +172,7 @@ target_include_directories(wallpaperx-we-program PUBLIC ${CMAKE_CURRENT_SOURCE_D
 target_link_libraries(wallpaperx-we-program PRIVATE nlohmann_json::nlohmann_json)
 
 # shared/'s wallpaper.json and project.json rules, for the daemon and wpxctl.
-add_library(wallpaperx-manifest STATIC ../shared/wallpaper_manifest.cpp ../shared/we_project.cpp)
+add_library(wallpaperx-manifest STATIC ../shared/wallpaper_manifest.cpp ../shared/we_project.cpp ../shared/we_note_addresses.cpp)
 target_include_directories(wallpaperx-manifest PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../shared)
 target_link_libraries(wallpaperx-manifest PUBLIC wallpaperx-we-program PRIVATE nlohmann_json::nlohmann_json)
 set_target_properties(wallpaperx-manifest PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)

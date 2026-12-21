@@ -3,14 +3,17 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import WallpaperXStyle
 
-// A column of controls, scrolled where it does not fit. The wheel moves the view at once, as a desktop list does, and
-// nothing under the pointer.
+// A column of controls, scrolled where it does not fit, by the wheel as ViewWheel moves it.
 ScrollView {
     id: root
 
     default property alias entries: column.data
+    // How far the window's own resize edge reaches into it at its right, which the scroll bar keeps clear of.
+    property real windowEdgeRight: 0
 
+    barInset: root.windowEdgeRight
     contentWidth: root.availableWidth
 
     Item {
@@ -23,29 +26,9 @@ ScrollView {
             width: parent.width
             spacing: 8
         }
-        // Above the controls, since the desktop's own styles have a closed selector and a slider take the wheel to change
-        // their value, whatever wheelEnabled says. Left to the view, each notch sets it gliding, and a press while it
-        // glides only stops it: the first click on a control just scrolled to was lost.
-        Item {
+        ViewWheel {
             anchors.fill: parent
-            z: 1
-
-            WheelHandler {
-                acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
-                onWheel: event => {
-                    const flickable = root.contentItem;
-                    const step = event.pixelDelta.y !== 0 ? event.pixelDelta.y
-                                                          : event.angleDelta.y / 120 * Qt.styleHints.wheelScrollLines * 20;
-                    flickable.contentY = Math.max(0, Math.min(flickable.contentHeight - flickable.height, flickable.contentY - step));
-                    event.accepted = true;
-                }
-            }
-            // Nothing scrolls sideways, but the desktop style's slider takes that wheel too.
-            WheelHandler {
-                orientation: Qt.Horizontal
-                acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
-                onWheel: event => event.accepted = true
-            }
+            view: root.contentItem as Flickable
         }
     }
 }

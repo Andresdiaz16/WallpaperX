@@ -65,6 +65,8 @@ public:
         , m_bus(QDBusConnection::connectToBus(QDBusConnection::SessionBus, QStringLiteral("fake-") + m_service)) {}
     ~FakeService() override {
         stop();
+        // Off the connection first: the bus thread closes it later, and would reach for this object while it is destroyed.
+        m_bus.unregisterObject(m_path);
         QDBusConnection::disconnectFromBus(m_bus.name());
     }
     FakeService(const FakeService&) = delete;

@@ -2050,9 +2050,9 @@ void longConnectors() {
     //       sends nothing to the daemon; at exactly 256 bytes it is sent.
     // WHY-THIS-SHAPE: "nothing" is the whole call log less the drain marker, read once the marker
     //       has arrived, so a bind's GetStatus counts as much as SetMonitorPause.
-    // CONTROL: app/daemon/apply_controller.cpp, the refusal block setPauseMode() now reaches through
-    //       changeScreenSetting() deleted (control_batch, re-run 2026-10-11) -> red, "S15.253: a pause change
-    //       on 257 bytes ...".
+    // CONTROL: app/daemon/apply_controller.cpp, the refusal block setPauseMode() reaches through
+    //       changeScreenSetting() deleted (control_batch, re-run 2026-12-20) -> red, "S15.253: a pause change on
+    //       257 bytes ended 2 reading "" and sent [GetStatus,SetMonitorOutput,SetMonitorPause,GetStatus]".
     rig.kscreen->select(ascii257);
     rig.daemonFake->calls.clear();
     rig.applier->setPauseMode(QStringLiteral("always_paused"));
@@ -2073,6 +2073,76 @@ void longConnectors() {
     expect(finished && rig.applier->pauseState() == Progress::Done && !bind.isEmpty() && bind.back().args.value(1) == ascii256,
            QStringLiteral("S15.253: a pause change on 256 bytes ended %1 (\"%2\") and bound %3 screen(s)")
                .arg(int(rig.applier->pauseState())).arg(rig.applier->pauseMessage()).arg(bind.size()));
+}
+
+void screensNamedInSentences() {
+    constexpr const char* goals = "S15.1247, S15.1248";
+    Rig rig;
+    if (!build(rig, goals, QStringLiteral("screennames"))) {
+        return;
+    }
+    const QString dpName = QStringLiteral("DP-1"), hdmiName = QStringLiteral("HDMI-A-1");
+    // Both screens are one model. Until here the rig held their names back.
+    const auto held = rig.kscreenFake->heldEdid;
+    for (const QDBusMessage& call : held) {
+        rig.kscreenFake->reply(call, edidNamed("M27Q P"));
+    }
+    const QVariantMap numbered{{dpName, QStringLiteral("M27Q P (1)")}, {hdmiName, QStringLiteral("M27Q P (2)")}};
+    if (held.size() != 2 || !waitUntil([&] { return rig.kscreen->screenNames() == numbered; }, kWaitMs)) {
+        harnessFailure(std::string(goals) + ": the two screens never came to be called M27Q P (1) and (2); " + std::to_string(held.size()) +
+                       " getEdid call(s) were held");
+        return;
+    }
+    // GOAL: S15.1247 -- what the app says of a screen calls it what the window does: with two screens of one model,
+    //       "M27Q P (1)" and "M27Q P (2)", in the sentence of an Apply that worked, one that failed, and a refused
+    //       change of a screen's setting.
+    // WHY-THIS-SHAPE: the refusals are made on the second screen, so a sentence that dropped the number, or gave
+    //       the connector, is told apart from the right one.
+    // CONTROL: app/daemon/apply_controller.cpp, control_batch 2026-12-20, each alone, restored: `where` made
+    //       `connector` in apply() -> red, "S15.1247: an Apply to the first of two M27Q P reads "Ocean Waves is on
+    //       DP-1.""; in changeScreenSetting() -> red, "S15.1247: a refused pause change on
+    //       the second reads "The pause setting for HDMI-A-1 was not changed. ..."".
+    const bool applied = rig.apply();
+    const QString worked = rig.applier->applyMessage();
+    rig.kscreen->select(hdmiName);
+    const std::pair<QString, QString> no{QStringLiteral("org.freedesktop.DBus.Error.InvalidArgs"), QStringLiteral("no")};
+    rig.daemonFake->refuse.insert(QStringLiteral("SetWallpaperWithProperties"), no);
+    rig.daemonFake->refuse.insert(QStringLiteral("SetMonitorPause"), no);
+    const bool refused = rig.apply();
+    const QString failed = rig.applier->applyMessage();
+    rig.applier->setPauseMode(QStringLiteral("always_paused"));
+    const bool pauseEnded = waitUntil([&] { return rig.applier->pauseState() != Progress::Working; }, kWaitMs);
+    const QString pause = rig.applier->pauseMessage();
+    const QString why = QStringLiteral("The WallpaperX service refused it: no");
+    expect(applied && worked == u"Ocean Waves is on M27Q P (1).", QStringLiteral("S15.1247: an Apply to the first of two M27Q P reads \"%1\"").arg(worked));
+    expect(refused && failed == QStringLiteral("Ocean Waves was not applied to M27Q P (2). ") + why,
+           QStringLiteral("S15.1247: a refused Apply to the second reads \"%1\"").arg(failed));
+    expect(pauseEnded && pause == QStringLiteral("The pause setting for M27Q P (2) was not changed. ") + why,
+           QStringLiteral("S15.1247: a refused pause change on the second reads \"%1\"").arg(pause));
+
+    // GOAL: S15.1248 -- the app reads what each screen shows, its kind and file, by the screen's own name; a screen
+    //       holding no wallpaper, or a wallpaper on no named screen, is not in it.
+    // WHY-THIS-SHAPE: the monitor ids are out of the connectors' order, so a wallpaper taken by place rather than by
+    //       its screen's id is on the wrong screen; read back whole, so an extra entry is red too.
+    // CONTROL: app/daemon/daemon_client.cpp, control_batch 2026-12-20, each alone, restored: screenWallpapers()
+    //       giving every screen the wallpaper of the lowest monitor id -> red, "S15.1248: the screens show [DP-1
+    //       scene /steam/1/scene.pkg,DP-9 scene ...,HDMI-A-1 scene ...]"; giving an entry to a screen with none
+    //       -> red, "... [DP-1 video /films/a.mp4,DP-9  ,HDMI-A-1 scene ...]".
+    rig.daemonFake->outputs = {{dpName, 7}, {hdmiName, 3}, {QStringLiteral("DP-9"), 5}};
+    rig.daemonFake->wallpapers = {3, 7, 8};
+    rig.daemonFake->screens = {{3, {QStringLiteral("scene"), QStringLiteral("/steam/1/scene.pkg"), {}}},
+                               {7, {QStringLiteral("video"), QStringLiteral("/films/a.mp4"), {}}},
+                               {8, {QStringLiteral("video"), QStringLiteral("/films/unplugged.mp4"), {}}}};
+    const bool read = rig.reread();
+    QStringList shown;
+    const QVariantMap all = rig.client->screenWallpapers();
+    for (auto it = all.cbegin(); it != all.cend(); ++it) {
+        const QVariantMap wallpaper = it.value().toMap();
+        shown.append(it.key() + QLatin1Char(' ') + wallpaper.value(QStringLiteral("type")).toString() + QLatin1Char(' ') +
+                     wallpaper.value(QStringLiteral("path")).toString());
+    }
+    expect(read && shown == QStringList{QStringLiteral("DP-1 video /films/a.mp4"), QStringLiteral("HDMI-A-1 scene /steam/1/scene.pkg")},
+           QStringLiteral("S15.1248: the screens show [%1] (read %2)").arg(joined(shown)).arg(read));
 }
 
 // The monitor id and speed of every SetWallpaperProperties and SetWallpaperWithProperties the
@@ -4455,6 +4525,7 @@ int main(int argc, char* argv[]) {
     runPhase("bindAndRefresh", bindAndRefresh);
     runPhase("saveRetry", saveRetry);
     runPhase("longConnectors", longConnectors);
+    runPhase("screensNamedInSentences", screensNamedInSentences);
     runPhase("liveAcrossApplies", liveAcrossApplies);
     runPhase("selectedScreenEdits", selectedScreenEdits);
     runPhase("liveFollowsStatus", liveFollowsStatus);

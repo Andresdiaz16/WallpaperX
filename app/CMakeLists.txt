@@ -13,11 +13,13 @@ option(BUILD_TESTING "Build the tests and everything only they use" ON)
 # Dependencies
 # --------------------------------------------------------------------------- #
 
-find_package(Qt6 REQUIRED COMPONENTS Core Concurrent DBus Quick Qml QuickControls2)
-# 6.8 sets QTP0001 and QTP0004 to NEW. QTP0001 puts the QML module under qrc:/qt/qml, which is on
-# the engine's default import path; without it the installed binary finds no module, since only
-# the build tree has a WallpaperX/qmldir beside it.
-qt_standard_project_setup(REQUIRES 6.8)
+# Svg only at run time: its image plugin draws the logo.
+find_package(Qt6 6.12 REQUIRED COMPONENTS Core Concurrent DBus Quick Qml QuickControls2 Svg)
+# 6.12 for tooltips that wait as long as the desktop's do: before it an attached one shows at once. 6.9 has the
+# screens' shadow (RectangularShadow) and the text fields' menu (ContextMenu). It also sets QTP0001 and QTP0004 to
+# NEW. QTP0001 puts the QML module under qrc:/qt/qml, which is on the engine's default import path; without it the
+# installed binary finds no module, since only the build tree has a WallpaperX/qmldir beside it.
+qt_standard_project_setup(REQUIRES 6.12)
 
 find_package(sdbus-c++ REQUIRED CONFIG)
 find_package(nlohmann_json REQUIRED)
@@ -69,6 +71,7 @@ set(WALLPAPERX_APP_LIBRARY_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/../shared/json_document.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../shared/wallpaper_manifest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../shared/steam_libraries.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../shared/we_note_addresses.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../shared/we_project.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../shared/we_settings_page.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/library/wallpaper_engine.cpp
@@ -82,6 +85,7 @@ set(WALLPAPERX_APP_LIBRARY_HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/../shared/json_document.h
     ${CMAKE_CURRENT_SOURCE_DIR}/../shared/wallpaper_manifest.h
     ${CMAKE_CURRENT_SOURCE_DIR}/../shared/steam_libraries.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../shared/we_note_addresses.h
     ${CMAKE_CURRENT_SOURCE_DIR}/../shared/we_project.h
     ${CMAKE_CURRENT_SOURCE_DIR}/../shared/we_settings_page.h
     ${CMAKE_CURRENT_SOURCE_DIR}/library/wallpaper_engine.h
@@ -95,10 +99,13 @@ set(WALLPAPERX_APP_LIBRARY_HEADERS
 set(WALLPAPERX_APP_PREVIEW_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/library/preview_image_provider.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/library/animated_preview.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/library/preview_color.cpp
 )
 set(WALLPAPERX_APP_PREVIEW_HEADERS
+    ${CMAKE_CURRENT_SOURCE_DIR}/library/background_read.h
     ${CMAKE_CURRENT_SOURCE_DIR}/library/preview_image_provider.h
     ${CMAKE_CURRENT_SOURCE_DIR}/library/animated_preview.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/library/preview_color.h
 )
 
 # Applying: the daemon and Plasma clients, and what drives them from the picker and the library.
@@ -138,6 +145,8 @@ foreach(library kde library preview control)
     set_target_properties(wallpaperx-app-${library} PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 endforeach()
 
+add_subdirectory(qml/style)
+
 # --------------------------------------------------------------------------- #
 # wallpaperx GUI
 # --------------------------------------------------------------------------- #
@@ -159,7 +168,7 @@ qt_add_executable(wallpaperx
     ${WALLPAPERX_APP_APPLY_HEADERS}
 )
 target_link_libraries(wallpaperx PRIVATE
-    wallpaperx-app-control wallpaperx-app-preview wallpaperx-app-library wallpaperx-app-kde)
+    wallpaperx-app-control wallpaperx-app-preview wallpaperx-app-library wallpaperx-app-kde wallpaperx-style)
 
 if(WALLPAPERX_KSCREEN_LIBRARY)
     target_sources(wallpaperx PRIVATE kde/kscreen_library_source.cpp kde/kscreen_library_source.h)
@@ -185,22 +194,30 @@ target_link_libraries(wallpaperx PRIVATE
     PkgConfig::LIBAV
 )
 
+# The app's views by name, which the main window's test module loads too.
+set(WALLPAPERX_APP_QML_VIEWS Main TopBar WindowEdges MessageBar ScreenStage MonitorPicker LibraryView WallpaperPanel PanelRow
+                             ScreenSettings FrameRateChoice SettingChoice SwitchRow ViewWheel WheelScroll SettingsView Setup)
+set(_wx_qml_files ${WALLPAPERX_APP_QML_VIEWS})
+list(TRANSFORM _wx_qml_files PREPEND qml/)
+list(TRANSFORM _wx_qml_files APPEND .qml)
 qt_add_qml_module(wallpaperx
     URI WallpaperX
     VERSION 1.0
-    QML_FILES
-        qml/Main.qml
-        qml/MonitorPicker.qml
-        qml/LibraryView.qml
-        qml/WallpaperDetail.qml
-        qml/ScreenSettings.qml
-        qml/FrameRateChoice.qml
-        qml/SettingRow.qml
-        qml/SettingChoice.qml
-        qml/WheelScroll.qml
-        qml/EveryScreenSettings.qml
-        qml/Setup.qml
+    QML_FILES ${_wx_qml_files}
 )
+
+# The theme's fonts, inside the app so it looks the same on any machine; main.cpp registers them. Their licence
+# texts sit beside them and are installed with the app's.
+set(WALLPAPERX_FONTS fonts/Inter-Regular.ttf fonts/Inter-Medium.ttf fonts/Inter-SemiBold.ttf
+                     fonts/BricolageGrotesque-Variable.ttf fonts/JetBrainsMono-Variable.ttf)
+qt_add_resources(wallpaperx "fonts" PREFIX "/wallpaperx/fonts" BASE fonts FILES ${WALLPAPERX_FONTS})
+
+# The app's icon at each size drawn, inside the app for its windows, and installed under its desktop id.
+set(WALLPAPERX_ICON_SIZES 16 22 24 32 48 64 128 256 512)
+set(_wx_icons ${WALLPAPERX_ICON_SIZES})
+list(TRANSFORM _wx_icons PREPEND icons/wallpaperx-)
+list(TRANSFORM _wx_icons APPEND .png)
+qt_add_resources(wallpaperx "icon" PREFIX "/wallpaperx/icon" BASE icons FILES ${_wx_icons})
 
 # First-run setup: compares its stamp with this version, and writes the daemon's unit from the
 # backend's template.
@@ -238,14 +255,22 @@ include(GNUInstallDirs)
 install(TARGETS wallpaperx RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES com.wallpaperx.app.desktop
         DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/applications)
+install(FILES icons/wallpaperx.svg DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/scalable/apps
+        RENAME com.wallpaperx.app.svg)
+foreach(size ${WALLPAPERX_ICON_SIZES})
+    install(FILES icons/wallpaperx-${size}.png DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/${size}x${size}/apps
+            RENAME com.wallpaperx.app.png)
+endforeach()
 # The desktop entry opens .wpx files by this type; nothing here runs update-mime-database.
 install(FILES com.wallpaperx.app.xml
         DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/mime/packages)
-# The licence, and the notices of the one library built into the app. Not the backend's folder: the two are installed and
-# removed each on its own.
+# The licence, and the notices of the one library and the fonts built into the app. Not the backend's folder: the two are
+# installed and removed each on its own.
 set(_wx_license_dir ${CMAKE_INSTALL_DATADIR}/licenses/wallpaperx-app)
 install(FILES ../LICENSE DESTINATION ${_wx_license_dir})
 install(DIRECTORY ../shared/licenses/nlohmann-json DESTINATION ${_wx_license_dir})
+install(FILES fonts/Inter-OFL.txt fonts/BricolageGrotesque-OFL.txt fonts/JetBrainsMono-OFL.txt
+        DESTINATION ${_wx_license_dir}/fonts)
 
 if(BUILD_TESTING)
     enable_testing()

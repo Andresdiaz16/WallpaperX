@@ -15,12 +15,12 @@ namespace wallpaperx {
 //       redefinition error; a grep of the one header would miss an include through another. Keyed on
 //       KScreenDBusSource, not on a helper type that could move to a shared header.
 // CONTROL: app/kde/kscreen_client.h given `#include "kscreen_dbus_source.h"` -> red, "redefinition
-//       of 'class wallpaperx::KScreenDBusSource'" (control_batch.sh 2026-10-26).
+//       of 'class wallpaperx::KScreenDBusSource'" (re-run via control_batch.sh 2026-12-20).
 class KScreenDBusSource {};
 } // namespace wallpaperx
 
 // GOAL: S15.970 -- KScreenClient has no constructor taking a D-Bus connection.
 // CONTROL: app/kde/kscreen_client.h given `KScreenClient(QDBusConnection bus, const QString& service,
-//       QObject* parent = nullptr);` -> red, "static assertion failed" (control_batch.sh 2026-10-26).
+//       QObject* parent = nullptr);` -> red, "static assertion failed" (re-run via control_batch.sh 2026-12-20).
 static_assert(!std::is_constructible_v<wallpaperx::KScreenClient, QDBusConnection>);
 static_assert(!std::is_constructible_v<wallpaperx::KScreenClient, QDBusConnection, QString>);

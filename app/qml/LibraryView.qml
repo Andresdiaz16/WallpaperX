@@ -4,156 +4,542 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 import QtQuick.Controls
-import QtQuick.Dialogs
 import QtQuick.Layouts
+import QtQuick.Templates as T
+import QtQml.Models
 import WallpaperX
+import WallpaperXStyle
 
-// The wallpapers in the library folder; clicking a usable one selects it on the library.
+// One page, scrolled as a whole: `stage` at its top, then a tab for each kind of wallpaper with a search by title,
+// Import and Settings, then the wallpapers. The tabs stay at the top of the view once the stage has scrolled away. A
+// click on a wallpaper asks for it to be opened, and a double click for what that opened to be set.
 Item {
     id: root
 
     required property LibraryManager library
     required property Importer importer
+    // The names of the screens showing each wallpaper, by its folder.
+    required property var showingOn
+    // The wallpaper open beside the library, by folder; empty for none.
+    required property string openPath
+    // Drawn across the top of the page, `stageHeight` high.
+    property Component stage: null
+    property real stageHeight: 0
+    // How far the window's own resize edges reach into the view at its bottom, which the scroll bar keeps clear of.
+    property real windowEdgeBottom: 0
 
-    readonly property bool listing: library.state === LibraryManager.Ready && grid.count > 0
+    signal opened(string filePath)
+    // The second click of a double click, on whatever the first opened and the library now has selected.
+    signal setRequested
+    signal importRequested
+    signal settingsRequested
 
-    // Lines for the user above the grid, shown while there is text; with a Dismiss button unless
-    // `dismissible` is false.
-    component Banner: Frame {
-        id: banner
+    // How much of the stage has scrolled out of the view, from none to all of it.
+    readonly property real stageScrolled: grid.headerItem
+        ? Math.max(0, Math.min(root.stageHeight, grid.contentY - grid.headerItem.y)) : 0
+    // Room above the first row of wallpapers, under the tabs.
+    readonly property real gridTop: 24
+    // The narrowest that keeps the search, Import and Settings whole, and some of the tabs, an import running included.
+    readonly property real leastWidth: 2 * bar.margin + bar.leastTabs + bar.searchGap + bar.leastSearch + actions.implicitWidth
 
-        property string text
-        property bool dismissible: true
-        signal dismissed
+    // "all", or the type the tab shows.
+    property string kind: "all"
+    property string search: ""
 
-        Layout.fillWidth: true
-        visible: banner.text.length > 0
+    readonly property bool listing: library.state === LibraryManager.Ready && library.wallpapers.length > 0
+    readonly property var kinds: [
+        { kind: "all", text: qsTr("All") },
+        { kind: "scene", text: qsTr("Scenes") },
+        { kind: "video", text: qsTr("Videos") },
+        { kind: "static", text: qsTr("Pictures") }
+    ]
+    readonly property var counts: {
+        const counts = { all: 0 };
+        for (const wallpaper of root.library.wallpapers) {
+            counts.all += 1;
+            counts[wallpaper.type] = (counts[wallpaper.type] ?? 0) + 1;
+        }
+        return counts;
+    }
 
-        RowLayout {
-            anchors.fill: parent
+    function matches(wallpaper): bool {
+        const needle = root.search.trim().toLowerCase();
+        return (root.kind === "all" || wallpaper.type === root.kind)
+            && (needle === "" || wallpaper.displayTitle.toLowerCase().includes(needle));
+    }
 
-            Label {
-                Layout.fillWidth: true
-                wrapMode: Text.Wrap
-                textFormat: Text.PlainText
-                text: banner.text
-            }
-            Button {
-                visible: banner.dismissible
-                text: qsTr("Dismiss")
-                onClicked: banner.dismissed()
-            }
+    // Every row put in or out of the shown group. The model keeps its rows, so the grid keeps its place.
+    function refilter() {
+        const rows = shownModel.items;
+        for (let i = 0; i < rows.count; ++i) {
+            const row = rows.get(i);
+            row.inMatching = root.matches(row.model.modelData);
         }
     }
 
-    ColumnLayout {
+    onKindChanged: refilter()
+    onSearchChanged: refilter()
+
+    // After the model has taken the new list: rows that came or changed are judged again.
+    Connections {
+        target: root.library
+        function onWallpapersChanged() { root.refilter(); }
+    }
+
+    DelegateModel {
+        id: shownModel
+
+        model: root.library.wallpaperModel
+        groups: DelegateModelGroup {
+            id: matching
+            name: "matching"
+            includeByDefault: true
+        }
+        filterOnGroup: "matching"
+        delegate: tileComponent
+    }
+
+    // The page's height never changes while it scrolls: the stage and the room for the tabs are the header, and the
+    // tabs themselves are drawn over the view, where they stop at its top.
+    GridView {
+        id: grid
+
+        // Tiles at least this wide, as many to a row as fit between the margins, each cell a tile and the gap
+        // after it. Whole pixels, so the view's own count of what fits comes out the same.
+        readonly property real minimumTile: 190
+        readonly property real gapX: 18
+        readonly property real gapY: 28
+        readonly property real room: width - leftMargin - rightMargin
+        readonly property int columns: Math.max(1, Math.floor(room / (minimumTile + gapX)))
+        readonly property real tileWidth: Math.floor(room / columns) - gapX
+        // Under each picture: its title, then what it is, each this far below what is above it.
+        readonly property real titleGap: 10
+        readonly property real captionGap: 4
+        // A tile with its words, the cell without the gaps after it.
+        readonly property real tileHeight: tileWidth * 9 / 16 + titleGap + Math.ceil(titleMetrics.height) + captionGap
+                                           + Math.ceil(captionMetrics.height)
+
+        FontMetrics {
+            id: titleMetrics
+
+            font.family: Theme.bodyFamily
+            font.pixelSize: Theme.smallSize
+            font.weight: Font.Medium
+        }
+        FontMetrics {
+            id: captionMetrics
+
+            font.family: Theme.monoFamily
+            font.pixelSize: Theme.tinySize
+        }
+
+        // Where the page is, as last scrolled: with the stage in view { stage }, how much of it is scrolled away; past it
+        // { first, over }, the first wallpaper of the row at the top, under the tabs, and how far that row's top is above
+        // the tabs' bottom, negative below it. The page is put back there after every change of the view's shape, so a
+        // stage in view grows in view rather than out of it, the wallpapers in view stay in view in rows of another
+        // length, and a view made smaller, then as large again, is where it was.
+        property var place: ({ stage: 0 })
+        // The shape the place was put back in last. In another one, the scrolling is the view's own, to fit it.
+        property string placedIn: ""
+        readonly property string shape: grid.shapeNow()
+
+        // The bindings may not have followed yet when the view scrolls itself to fit a new size.
+        function shapeNow(): string {
+            return [grid.width, grid.height, grid.cellWidth, grid.cellHeight, grid.headerItem?.height ?? 0].join();
+        }
+        function notePlace() {
+            if (grid.headerItem === null || grid.shapeNow() !== grid.placedIn)
+                return;
+            const into = grid.contentY - grid.originY;
+            if (into < root.stageHeight) {
+                grid.place = { stage: Math.max(0, into) };
+                return;
+            }
+            const down = into + tabs.height - grid.headerItem.height;
+            const row = Math.max(0, Math.round(down / grid.cellHeight));
+            grid.place = { first: row * grid.columns, over: down - row * grid.cellHeight };
+        }
+        function putBack() {
+            if (grid.headerItem === null)
+                return;
+            // Otherwise the view lays itself out anew only as it is next drawn. The header may still be moved later than
+            // that, so the page's top is read as originY.
+            grid.forceLayout();
+            const into = grid.place.first === undefined
+                ? Math.min(grid.place.stage, root.stageHeight)
+                : grid.headerItem.height - tabs.height + Math.floor(grid.place.first / grid.columns) * grid.cellHeight
+                  + Math.min(grid.place.over, grid.cellHeight / 2);
+            const top = grid.originY - grid.topMargin;
+            const bottom = Math.max(top, grid.originY + grid.contentHeight + grid.bottomMargin - grid.height);
+            grid.contentY = Math.max(top, Math.min(bottom, grid.originY + into));
+            grid.placedIn = grid.shapeNow();
+        }
+        // The same place is another wallpaper's once some have come or gone above it.
+        function followRows() {
+            grid.forceLayout();
+            grid.notePlace();
+        }
+
+        onShapeChanged: Qt.callLater(grid.putBack)
+        onContentYChanged: grid.notePlace()
+        onCountChanged: Qt.callLater(grid.followRows)
+
         anchors.fill: parent
-        spacing: 8
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+        leftMargin: 24
+        rightMargin: 24 - gapX
+        bottomMargin: 32 - gapY
+        cellWidth: tileWidth + gapX
+        cellHeight: tileHeight + gapY
+        model: shownModel
 
-        RowLayout {
-            Layout.fillWidth: true
+        header: Item {
+            id: head
 
-            Label {
-                text: qsTr("Wallpapers")
-                font.pointSize: 16
+            width: grid.room
+            height: root.stageHeight + tabs.height + (root.listing ? root.gridTop : 0)
+
+            // Across the whole view, its margins included.
+            Loader {
+                x: grid.contentX - head.x
+                width: grid.width
+                height: root.stageHeight
+                sourceComponent: root.stage
+            }
+        }
+
+        ScrollBar.vertical: ScrollBar {
+            parent: root
+            z: 3
+            anchors.top: parent.top
+            anchors.right: parent.right
+            anchors.bottom: parent.bottom
+            anchors.bottomMargin: root.windowEdgeBottom
+        }
+    }
+
+    // What the library says instead of wallpapers, under the stage and the tabs.
+    Item {
+        y: root.stageHeight + tabs.height - root.stageScrolled
+        width: root.width
+        height: Math.max(0, root.height - y)
+
+        Label {
+            anchors.centerIn: parent
+            visible: root.listing && matching.count === 0
+            font.family: Theme.headingFamily
+            font.weight: Font.DemiBold
+            font.pixelSize: Theme.subheadingSize
+            color: Theme.mutedText
+            text: qsTr("Nothing matches.")
+        }
+
+        ColumnLayout {
+            anchors.fill: parent
+            visible: !root.listing
+            spacing: 12
+
+            Item { Layout.fillHeight: true }
+            BusyIndicator {
+                Layout.alignment: Qt.AlignHCenter
+                visible: root.library.state === LibraryManager.Loading
+                running: visible
             }
             Label {
+                Layout.alignment: Qt.AlignHCenter
+                Layout.maximumWidth: Math.min(520, root.width - 48)
+                wrapMode: Text.Wrap
+                horizontalAlignment: Text.AlignHCenter
+                color: Theme.mutedText
+                text: {
+                    switch (root.library.state) {
+                    case LibraryManager.Loading:
+                        return qsTr("Looking for wallpapers…");
+                    case LibraryManager.Unavailable:
+                        return qsTr("Wallpapers could not be listed. %1").arg(root.library.unavailableReason);
+                    default:
+                        return qsTr("No wallpapers yet. Import a .wpx file, or put one in %1.").arg(root.importer.dropDirectory);
+                    }
+                }
+            }
+            Button {
+                Layout.alignment: Qt.AlignHCenter
+                Layout.topMargin: 6
+                visible: root.library.state === LibraryManager.Ready
+                highlighted: true
+                text: qsTr("Import a .wpx file")
+                onClicked: root.importRequested()
+            }
+            Item { Layout.fillHeight: true }
+        }
+    }
+
+    // Under the stage while it shows, then at the top of the view. The tabs and the search while there are wallpapers
+    // to show, Import and Settings always.
+    Rectangle {
+        id: tabs
+
+        z: 1
+        y: root.stageHeight - root.stageScrolled
+        width: root.width
+        height: Theme.tabRowHeight + 1
+        color: Theme.ground
+
+        // Over the wallpapers scrolled under it, so none of them takes a press, the pointer or its shape from here.
+        MouseArea {
+            anchors.fill: parent
+            hoverEnabled: true
+            acceptedButtons: Qt.AllButtons
+            cursorShape: Qt.ArrowCursor
+        }
+
+        // As the view narrows the search gives way first, down to its least; then the room beside the tabs' words; then
+        // the tabs scroll sideways in what is left. Import and Settings never give way.
+        RowLayout {
+            id: bar
+
+            readonly property real margin: 18
+            readonly property real roomiestTab: 16
+            readonly property real tightestTab: 6
+            readonly property real widestSearch: 200
+            // Its placeholder in full.
+            readonly property real leastSearch: Math.ceil(searchWord.advanceWidth) + 1 + searchField.leftPadding + searchField.rightPadding
+            readonly property real searchGap: 10
+            readonly property real leastTabs: 48
+
+            // For the tabs and the search together.
+            readonly property real room: bar.width - bar.searchGap - actions.implicitWidth - (busyMark.visible ? busyMark.room : 0)
+            readonly property real tabWords: {
+                let words = 0;
+                for (let i = 0; i < tabItems.count; ++i)
+                    words += (tabItems.itemAt(i) as T.Button)?.implicitContentWidth ?? 0;
+                return words;
+            }
+            // On either side of each tab's words.
+            readonly property real tabRoom: Math.max(bar.tightestTab, Math.min(bar.roomiestTab,
+                Math.floor((bar.room - bar.leastSearch - bar.tabWords) / (2 * root.kinds.length))))
+
+            x: bar.margin
+            width: parent.width - 2 * bar.margin
+            height: Theme.tabRowHeight
+            spacing: 0
+
+            Flickable {
+                id: tabStrip
+
+                function reveal(tab: Item) {
+                    if (tab === null)
+                        return;
+                    const toItsEnd = Math.max(tabStrip.contentX, tab.x + tab.width - tabStrip.width);
+                    tabStrip.contentX = Math.max(0, Math.min(tab.x, toItsEnd, tabStrip.contentWidth - tabStrip.width));
+                }
+
                 Layout.fillWidth: true
-                elide: Text.ElideMiddle
-                textFormat: Text.PlainText
-                color: palette.placeholderText
-                text: root.library.directory
+                Layout.fillHeight: true
+                contentWidth: tabRow.implicitWidth
+                flickableDirection: Flickable.HorizontalFlick
+                boundsBehavior: Flickable.StopAtBounds
+                interactive: tabStrip.contentWidth > tabStrip.width
+                clip: tabStrip.interactive
+                onWidthChanged: tabStrip.reveal(tabItems.itemAt(root.kinds.findIndex(kind => kind.kind === root.kind)))
+
+                Row {
+                    id: tabRow
+
+                    height: tabStrip.height
+
+                    Repeater {
+                        id: tabItems
+
+                        model: root.kinds
+
+                        delegate: T.Button {
+                            id: tab
+
+                            required property var modelData
+                            readonly property bool active: root.kind === tab.modelData.kind
+                            readonly property int count: root.counts[tab.modelData.kind] ?? 0
+
+                            height: tabRow.height
+                            visible: root.listing
+                            implicitWidth: implicitContentWidth + leftPadding + rightPadding
+                            leftPadding: bar.tabRoom
+                            rightPadding: bar.tabRoom
+                            hoverEnabled: true
+                            checkable: true
+                            autoExclusive: true
+                            checked: tab.active
+                            text: tab.modelData.text
+                            onClicked: {
+                                root.kind = tab.modelData.kind;
+                                tabStrip.reveal(tab);
+                            }
+                            onVisualFocusChanged: {
+                                if (tab.visualFocus)
+                                    tabStrip.reveal(tab);
+                            }
+
+                            Accessible.name: qsTr("%1, %2").arg(tab.text).arg(tab.count)
+
+                            contentItem: RowLayout {
+                                spacing: 8
+
+                                Label {
+                                    font.pixelSize: Theme.bodySize
+                                    font.weight: Font.Medium
+                                    color: tab.active || tab.hovered ? Theme.text : Theme.mutedText
+                                    text: tab.text
+                                }
+                                Label {
+                                    font.family: Theme.monoFamily
+                                    font.pixelSize: Theme.captionSize
+                                    color: Theme.mutedText
+                                    text: tab.count
+                                }
+                            }
+                            background: Item {
+                                AccentMark {
+                                    readonly property real beside: bar.tabRoom - 4
+
+                                    visible: tab.active
+                                    x: beside
+                                    width: parent.width - 2 * beside
+                                    y: parent.height - height
+                                }
+                                FocusRing {
+                                    shown: tab.visualFocus
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            TextField {
+                id: searchField
+
+                Layout.leftMargin: bar.searchGap
+                Layout.preferredWidth: Math.max(bar.leastSearch, Math.min(bar.widestSearch,
+                    bar.room - bar.tabWords - 2 * bar.roomiestTab * root.kinds.length))
+                Layout.preferredHeight: 34
+                visible: root.listing
+                // Room for the magnifier, which takes no press: a click there still reaches the field.
+                leftPadding: 32
+                placeholderText: qsTr("Search")
+                Accessible.name: qsTr("Search wallpapers")
+                onTextChanged: root.search = searchField.text
+
+                TextMetrics {
+                    id: searchWord
+
+                    font: searchField.font
+                    text: searchField.placeholderText
+                }
+                Glyph {
+                    x: 10
+                    anchors.verticalCenter: parent.verticalCenter
+                    implicitWidth: 14
+                    implicitHeight: 14
+                    kind: "search"
+                    color: Theme.mutedText
+                }
             }
             BusyIndicator {
-                Layout.preferredHeight: importButton.implicitHeight
-                Layout.preferredWidth: importButton.implicitHeight
+                id: busyMark
+
+                readonly property real room: 32
+
+                Layout.leftMargin: 10
+                Layout.preferredWidth: busyMark.room - 10
+                Layout.preferredHeight: 22
                 visible: root.importer.busy
                 running: visible
             }
-            Button {
-                id: importButton
-                text: qsTr("Import…")
-                onClicked: importDialog.open()
-            }
-            Button {
-                text: qsTr("Rescan")
-                onClicked: {
-                    root.library.rescan();
-                    root.importer.rescan();
+            Row {
+                id: actions
+
+                leftPadding: 10
+                spacing: 2
+
+                IconButton {
+                    glyph: "plus"
+                    text: qsTr("Import wallpapers")
+                    onClicked: root.importRequested()
+                }
+                IconButton {
+                    glyph: "gear"
+                    text: qsTr("Settings")
+                    onClicked: root.settingsRequested()
                 }
             }
         }
-
-        Banner {
-            text: root.importer.notices.join("\n")
-            onDismissed: root.importer.dismissNotices()
+        Rectangle {
+            anchors.bottom: parent.bottom
+            width: parent.width
+            height: 1
+            color: Qt.rgba(1, 1, 1, 0.06)
         }
+    }
 
-        Banner {
-            text: root.importer.problems.join("\n")
-            onDismissed: root.importer.dismissProblems()
-        }
+    ViewWheel {
+        anchors.fill: parent
+        z: 2
+        view: grid
+    }
 
-        // When Unavailable the message below says the same. Lasts until the sources read again.
-        Banner {
-            dismissible: false
-            text: root.library.state === LibraryManager.Ready && root.library.problems.length > 0
-                  ? qsTr("Some wallpapers could not be listed.") + "\n" + root.library.problems.join("\n")
-                  : ""
-        }
+    Component {
+        id: tileComponent
 
-        GridView {
-            id: grid
-            Layout.fillWidth: true
-            Layout.fillHeight: true
-            visible: root.listing
-            clip: true
-            model: root.library.wallpaperModel
+        Item {
+            id: tile
 
-            readonly property real tileWidth: 240
-            cellWidth: Math.max(tileWidth, width / Math.max(1, Math.floor(width / tileWidth)))
-            cellHeight: tileWidth * 9 / 16 + 48
+            required property wallpaper modelData
+            readonly property var onScreens: root.showingOn[tile.modelData.filePath] ?? []
+            readonly property bool open: root.openPath === tile.modelData.filePath
 
-            ScrollBar.vertical: ScrollBar {}
+            // The tile as drawn: the gaps after it are no tile's, so a click there opens nothing.
+            width: grid.tileWidth
+            height: grid.tileHeight
 
-            delegate: Item {
-                id: tile
+            Accessible.role: Accessible.Button
+            // In one pass: chained arg() would fill a "%2" inside the file name too.
+            Accessible.name: tile.modelData.usable
+                ? tile.modelData.displayTitle
+                : qsTr("%1, cannot be used: %2").replace(/%[12]/g, p => p === "%1" ? tile.modelData.displayTitle
+                                                                                    : tile.modelData.problem)
+            Accessible.onPressAction: root.opened(tile.modelData.filePath)
 
-                required property wallpaper modelData
+            HoverHandler {
+                id: hover
+            }
 
-                width: grid.cellWidth
-                height: grid.cellHeight
+            ColumnLayout {
+                width: grid.tileWidth
+                spacing: 0
 
-                Accessible.role: Accessible.Button
-                // In one pass: chained arg() would fill a "%2" inside the file name too.
-                Accessible.name: tile.modelData.usable
-                    ? tile.modelData.displayTitle
-                    : qsTr("%1, cannot be used: %2").replace(/%[12]/g, p => p === "%1" ? tile.modelData.displayTitle
-                                                                                        : tile.modelData.problem)
-                Accessible.onPressAction: root.library.select(tile.modelData.filePath)
+                Item {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: grid.tileWidth * 9 / 16
 
-                HoverHandler {
-                    id: hover
-                }
-
-                ColumnLayout {
-                    anchors.fill: parent
-                    anchors.margins: 6
-                    spacing: 4
-
+                    // Picked: the accent around it, a little apart.
                     Rectangle {
-                        Layout.fillWidth: true
-                        Layout.fillHeight: true
-                        color: palette.base
+                        anchors.fill: parent
+                        anchors.margins: -4
+                        visible: tile.open
+                        radius: 6
+                        color: "transparent"
                         border.width: 1
-                        border.color: palette.mid
+                        border.color: tile.palette.accent
+                    }
+                    Rectangle {
+                        anchors.fill: parent
                         clip: true
+                        color: Theme.field
 
                         Item {
                             anchors.fill: parent
-                            anchors.margins: 1
-                            // A Wallpaper Engine item WallpaperX cannot show yet keeps its picture, faded.
-                            opacity: tile.modelData.usable ? 1 : 0.3
+                            // One WallpaperX cannot show is faded, its picture too where it has one.
+                            opacity: tile.modelData.usable ? 1 : 0.35
 
                             Image {
                                 id: preview
@@ -163,7 +549,7 @@ Item {
                                 asynchronous: true
                                 fillMode: Image.PreserveAspectCrop
                                 // Fixed, so resizing the window does not decode every preview again.
-                                sourceSize: Qt.size(2 * grid.tileWidth, 2 * grid.tileWidth * 9 / 16)
+                                sourceSize: Qt.size(480, 270)
                                 source: tile.modelData.previewSource
                             }
                             // A GIF preview moves only while the pointer is over its tile; leaving
@@ -178,107 +564,76 @@ Item {
                                 }
                             }
                         }
-                        // Over a faded preview the reason gets a backing, so the picture never makes it unreadable.
-                        Rectangle {
-                            anchors.centerIn: reason
-                            width: reason.contentWidth + 12
-                            height: Math.min(reason.contentHeight, reason.height) + 8
-                            visible: reason.visible && preview.status === Image.Ready
-                            color: palette.base
-                            opacity: 0.85
-                            radius: 2
-                        }
                         Label {
-                            id: reason
-                            anchors.fill: parent
-                            anchors.margins: 8
-                            // Below the badge, never under it.
-                            anchors.topMargin: badge.visible ? badge.y + badge.height + 4 : 8
-                            visible: !tile.modelData.usable || preview.status === Image.Error || preview.status === Image.Null
-                            wrapMode: Text.Wrap
-                            elide: Text.ElideRight
-                            horizontalAlignment: Text.AlignHCenter
-                            verticalAlignment: Text.AlignVCenter
-                            textFormat: Text.PlainText
-                            color: preview.status === Image.Ready ? palette.text : palette.placeholderText
-                            text: tile.modelData.usable ? qsTr("No preview") : tile.modelData.problem
+                            anchors.centerIn: parent
+                            visible: tile.modelData.usable && (preview.status === Image.Error || preview.status === Image.Null)
+                            font.pixelSize: Theme.noteSize
+                            color: Theme.mutedText
+                            text: qsTr("No preview")
                         }
-                        Label {
-                            id: badge
+                        // Which screens show it now.
+                        Caption {
                             anchors.top: parent.top
-                            anchors.left: parent.left
-                            anchors.margins: 4
-                            leftPadding: 4
-                            rightPadding: 4
-                            visible: tile.modelData.fromWallpaperEngine
-                            textFormat: Text.PlainText
-                            font.pointSize: 8
-                            color: palette.windowText
-                            background: Rectangle { color: palette.window; opacity: 0.8; radius: 2 }
-                            text: qsTr("Wallpaper Engine")
+                            anchors.right: parent.right
+                            anchors.margins: 6
+                            width: Math.min(implicitWidth, parent.width - 12)
+                            visible: tile.onScreens.length > 0
+                            elide: Text.ElideRight
+                            leftPadding: 20
+                            rightPadding: 6
+                            topPadding: 3
+                            bottomPadding: 3
+                            font.pixelSize: Theme.tinySize
+                            color: tile.palette.accent
+                            background: Rectangle {
+                                color: Theme.tag
+
+                                Glyph {
+                                    x: 6
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    implicitWidth: 10
+                                    implicitHeight: 10
+                                    kind: "screen"
+                                    color: tile.palette.accent
+                                }
+                            }
+                            text: qsTr("On %1").arg(tile.onScreens.join(" + "))
                         }
                     }
-                    Label {
-                        Layout.fillWidth: true
-                        elide: Text.ElideRight
-                        textFormat: Text.PlainText
-                        font.bold: tile.modelData.usable
-                        font.italic: !tile.modelData.usable
-                        text: tile.modelData.displayTitle
-                    }
                 }
-
-                MouseArea {
-                    anchors.fill: parent
-                    enabled: tile.modelData.usable
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: root.library.select(tile.modelData.filePath)
+                Label {
+                    Layout.fillWidth: true
+                    Layout.topMargin: grid.titleGap
+                    elide: Text.ElideRight
+                    font.pixelSize: Theme.smallSize
+                    font.weight: Font.Medium
+                    color: tile.open ? tile.palette.accent : tile.modelData.usable ? Theme.text : Theme.mutedText
+                    text: tile.modelData.displayTitle
                 }
-            }
-        }
-
-        ColumnLayout {
-            Layout.fillWidth: true
-            Layout.fillHeight: true
-            visible: !root.listing
-            spacing: 12
-
-            Item { Layout.fillHeight: true }
-            BusyIndicator {
-                Layout.alignment: Qt.AlignHCenter
-                visible: root.library.state === LibraryManager.Loading
-                running: visible
-            }
-            Label {
-                Layout.alignment: Qt.AlignHCenter
-                Layout.maximumWidth: root.width
-                wrapMode: Text.Wrap
-                horizontalAlignment: Text.AlignHCenter
-                textFormat: Text.PlainText
-                text: {
-                    switch (root.library.state) {
-                    case LibraryManager.Loading:
-                        return qsTr("Looking for wallpapers…");
-                    case LibraryManager.Unavailable:
-                        return qsTr("Wallpapers could not be listed. %1").arg(root.library.unavailableReason);
-                    default:
-                        return qsTr("No wallpapers yet. Import a .wpx file, or put one in %1.").arg(root.importer.dropDirectory);
-                    }
+                // What it is; for one WallpaperX cannot show, why, as written.
+                Caption {
+                    Layout.fillWidth: true
+                    Layout.topMargin: grid.captionGap
+                    elide: Text.ElideRight
+                    font.pixelSize: Theme.tinySize
+                    font.capitalization: tile.modelData.usable ? Font.AllUppercase : Font.MixedCase
+                    text: !tile.modelData.usable ? tile.modelData.problem
+                        : tile.modelData.fromWallpaperEngine ? qsTr("%1 · Wallpaper Engine").arg(Theme.kindName(tile.modelData.type))
+                        : Theme.kindName(tile.modelData.type)
                 }
             }
-            Item { Layout.fillHeight: true }
-        }
-    }
 
-    FileDialog {
-        id: importDialog
-
-        title: qsTr("Import wallpapers")
-        fileMode: FileDialog.OpenFiles
-        nameFilters: [qsTr("WallpaperX wallpapers (*.wpx)")]
-        onAccepted: {
-            for (const file of importDialog.selectedFiles)
-                root.importer.importFile(file);
+            // The first click of a double click opens the tile, and the library selects it if it can be used: the
+            // second sets that, whatever lies under the pointer by then.
+            MouseArea {
+                anchors.fill: parent
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.opened(tile.modelData.filePath)
+                onDoubleClicked: {
+                    if (root.library.selectedPath !== "")
+                        root.setRequested();
+                }
+            }
         }
     }
 }

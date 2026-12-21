@@ -15,9 +15,13 @@
 #include "single_instance.h"
 
 #include <QDBusConnection>
+#include <QDir>
+#include <QFontDatabase>
 #include <QGuiApplication>
+#include <QIcon>
 #include <QPointer>
 #include <QQmlApplicationEngine>
+#include <QQuickStyle>
 #include <QSocketNotifier>
 #include <QTimer>
 #include <QUrl>
@@ -94,6 +98,18 @@ CommandLine parseCommandLine(const QList<QByteArray>& arguments)
         return *refused;
     }
     return files;
+}
+
+// Hyprland has no minimised state and ignores the request. xdg-shell's wm_capabilities would say so for any
+// compositor, but Qt keeps them to itself.
+bool desktopMinimises()
+{
+    for (const QByteArray& desktop : qgetenv("XDG_CURRENT_DESKTOP").split(':')) {
+        if (desktop.compare("Hyprland", Qt::CaseInsensitive) == 0) {
+            return false;
+        }
+    }
+    return true;
 }
 
 int signalWriteFd = -1;
@@ -242,6 +258,27 @@ int main(int argc, char* argv[])
         if (state == Qt::ApplicationActive) plasmaUpdate.check();
     });
 
+    // The app's own look whatever the desktop's: Plasma's platform theme would otherwise give its own style. Its fonts
+    // are registered before any window reads the theme, which picks each family once.
+    const QDir fonts(QStringLiteral(":/wallpaperx/fonts"));
+    const QStringList fontFiles = fonts.entryList(QDir::Files);
+    if (fontFiles.isEmpty()) {
+        qWarning("wallpaperx: no bundled font was built in; the theme falls back to installed ones");
+    }
+    for (const QString& font : fontFiles) {
+        if (QFontDatabase::addApplicationFont(fonts.filePath(font)) < 0) {
+            qWarning("wallpaperx: the bundled font %s could not be loaded; the theme falls back to an installed one",
+                     qUtf8Printable(font));
+        }
+    }
+    // For where the desktop does not find it by the desktop file's name, as in a build not installed.
+    QIcon icon;
+    const QDir icons(QStringLiteral(":/wallpaperx/icon"));
+    for (const QString& size : icons.entryList(QDir::Files)) {
+        icon.addFile(icons.filePath(size));
+    }
+    QGuiApplication::setWindowIcon(icon);
+    QQuickStyle::setStyle(QStringLiteral("WallpaperXStyle"));
     QQmlApplicationEngine engine;
     engine.addImageProvider(QString::fromLatin1(wallpaperx::kPreviewProviderId), new wallpaperx::PreviewImageProvider);
     QObject::connect(&engine, &QQmlApplicationEngine::objectCreationFailed, &app,
@@ -258,7 +295,8 @@ int main(int argc, char* argv[])
                                      {QStringLiteral("importer"), QVariant::fromValue(&importer)},
                                      {QStringLiteral("daemon"), QVariant::fromValue(&daemon)},
                                      {QStringLiteral("applier"), QVariant::fromValue(&applier)},
-                                     {QStringLiteral("plasmaUpdate"), QVariant::fromValue(&plasmaUpdate)}};
+                                     {QStringLiteral("plasmaUpdate"), QVariant::fromValue(&plasmaUpdate)},
+                                     {QStringLiteral("canMinimise"), desktopMinimises()}};
     const auto setupProperties = [&setup](bool blocking) {
         return QVariantMap{{QStringLiteral("setup"), QVariant::fromValue(&setup)}, {QStringLiteral("blocking"), blocking}};
     };

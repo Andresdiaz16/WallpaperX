@@ -220,12 +220,27 @@ AnimationStart animationStartOf(const QString& id, const QByteArray& bytes)
     return start;
 }
 
+std::optional<QString> previewIdOf(const QUrl& source)
+{
+    const QString prefix = QStringLiteral("image://%1/").arg(QString::fromLatin1(kPreviewProviderId));
+    const QString text = source.toString(QUrl::FullyEncoded);
+    if (!text.startsWith(prefix)) {
+        return std::nullopt;
+    }
+    return text.mid(prefix.size());
+}
+
 PreviewImageProvider::PreviewImageProvider()
     : QQuickImageProvider(QQuickImageProvider::Image, QQuickImageProvider::ForceAsynchronousImageLoading)
 {
 }
 
 QImage PreviewImageProvider::requestImage(const QString& id, QSize* size, const QSize& requestedSize)
+{
+    return previewStill(id, requestedSize, size);
+}
+
+QImage previewStill(const QString& id, const QSize& requestedSize, QSize* size)
 {
     const auto location = parsePreviewImageId(id);
     if (!location) {

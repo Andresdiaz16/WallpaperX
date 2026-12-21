@@ -18,13 +18,6 @@ namespace wallpaperx {
 
 namespace {
 
-QString monitorName(const Monitor& monitor)
-{
-    return monitor.displayName == monitor.outputName
-               ? monitor.outputName
-               : QStringLiteral("%1 (%2)").arg(monitor.displayName, monitor.outputName);
-}
-
 // Why the daemon would refuse `connector` as a screen's name, or empty. QtDBus sends it as UTF-8.
 QString outputRefusal(const QString& connector)
 {
@@ -150,7 +143,7 @@ QString ApplyController::blockedReason() const
         return tr("This wallpaper has no file on disk to show.");
     }
     if (m_kscreen.selectedOutput().isEmpty()) {
-        return tr("Choose a monitor above to apply it to.");
+        return tr("Choose a screen at the top to set it on.");
     }
     return outputRefusal(m_kscreen.selectedOutput());
 }
@@ -161,11 +154,10 @@ void ApplyController::apply()
         return;
     }
     const Wallpaper wallpaper = m_library.selectedWallpaper();
-    const Monitor monitor = m_kscreen.selectedMonitor();
-    const QString connector = monitor.outputName;
+    const QString connector = m_kscreen.selectedOutput();
     const QVariantMap values = m_library.sentValues();
     const QString title = wallpaper.displayTitle();
-    const QString where = monitorName(monitor);
+    const QString where = m_kscreen.screenName(connector);
 
     // Values queued on a link that has ended there would land after this Apply, on what it puts there.
     for (InFlight& inFlight : m_sending) {
@@ -470,14 +462,14 @@ void ApplyController::changeScreenSetting(
     Change& change, ChangeSignal changed, const QVariant& value, const QString& what,
     std::function<void(int monitorId, std::function<void(std::expected<void, QString>)>)> send)
 {
-    const Monitor monitor = m_kscreen.selectedMonitor();
-    if (change.state == Progress::Working || monitor.outputName.isEmpty()) {
+    const QString connector = m_kscreen.selectedOutput();
+    if (change.state == Progress::Working || connector.isEmpty()) {
         return;
     }
-    const QString where = monitorName(monitor);
-    change.output = monitor.outputName;
+    const QString where = m_kscreen.screenName(connector);
+    change.output = connector;
     change.value = value;
-    if (const QString refusal = outputRefusal(monitor.outputName); !refusal.isEmpty()) {
+    if (const QString refusal = outputRefusal(connector); !refusal.isEmpty()) {
         settle(change, changed, Progress::Failed, refusal);
         return;
     }
@@ -486,7 +478,7 @@ void ApplyController::changeScreenSetting(
     const auto fail = [this, &change, changed, what, where](const QString& why) {
         settle(change, changed, Progress::Failed, tr("%1 for %2 was not changed. %3").arg(what, where, why));
     };
-    m_daemon.bindMonitor(this, monitor.outputName,
+    m_daemon.bindMonitor(this, connector,
                          [this, &change, changed, fail, send = std::move(send)](std::expected<int, QString> monitorId) {
         if (!monitorId) {
             fail(monitorId.error());

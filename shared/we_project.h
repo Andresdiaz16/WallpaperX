@@ -98,17 +98,25 @@ struct LabelLine {
     Kind kind = Kind::Text;
     // Text only; empty for a blank line between two others.
     std::string text;
-    // Text only: it has a letter, and every letter of it (any character outside ASCII counting as one)
-    // was inside <b>, <strong>, a heading or <th>.
+    // Text only: it has a letter, and every letter of it (in any script; a bullet or an emoji is none) was
+    // inside <b>, <strong>, a heading or <th>.
     bool bold = false;
     friend bool operator==(const LabelLine&, const LabelLine&) = default;
 };
-// A label's HTML as lines: split at <br>, <hr> (a Rule) and block tags, table cells parted by a space,
-// white space collapsed as HTML does, comments dropped, the common and numeric entities read. Every
-// other tag is dropped with nothing in its place: a link shows its text, an image nothing. An entity
-// for a control or direction-changing character reads as nothing; a line holding one written as itself
-// is left out, as no item text is shown with one. No blank line first, last or twice in a row.
+// A label's HTML as lines: split at <br>, <hr> (a Rule) and block tags, table cells and the words either
+// side of an image parted by a space, white space collapsed as HTML does, comments dropped, the common and
+// numeric entities read. Every other tag is dropped with nothing in its place: a link shows its text, an
+// image nothing. An entity for a control or direction-changing character reads as nothing; a line holding
+// one written as itself is left out, as no item text is shown with one. No blank line first, last or twice
+// in a row.
 std::vector<LabelLine> labelLines(std::string_view html);
+// labelLines() for an author's note, with every web address in it cut out, wherever its formatting tags fall,
+// and with it what it leaves with no word to belong to: the brackets or quotes that held nothing else, loose
+// punctuation, and the end of a tag the author broke around it. The words beside it stay, and the punctuation
+// that belongs to them. A line left with no word is left out: one of bullets, arrows, dashes, emoji or its
+// number in a list. A tag the author escaped, to be read, is kept whole, the address in it too
+// (we_note_addresses.h).
+std::vector<LabelLine> noteLines(std::string_view html);
 // labelLines() as one line: its lines' text joined by spaces, rules and blank lines left out.
 std::string plainLabel(std::string_view html);
 

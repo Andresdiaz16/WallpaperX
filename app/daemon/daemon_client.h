@@ -153,6 +153,9 @@ class DaemonClient : public QObject {
     // Connector name to pause mode, for every named screen; "" for a mode this app does not know.
     // A screen with no entry plays.
     Q_PROPERTY(QVariantMap pauseModes READ pauseModes NOTIFY statusChanged)
+    // Connector name to what that screen shows, {type, path} as Shown has them, for every named screen
+    // holding a wallpaper.
+    Q_PROPERTY(QVariantMap screenWallpapers READ screenWallpapers NOTIFY statusChanged)
     // Whether sound is on for every screen.
     Q_PROPERTY(bool sound READ sound NOTIFY statusChanged)
     // Connector name to whether sound is on there, for every named screen.
@@ -221,6 +224,7 @@ public:
     State state() const { return m_state; }
     QString unavailableReason() const { return m_unavailableReason; }
     QVariantMap pauseModes() const;
+    QVariantMap screenWallpapers() const;
     bool sound() const { return m_status.sound; }
     QVariantMap screenSound() const;
     int frameRate() const;

@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// app/qml/LibraryView.qml and app/qml/WallpaperDetail.qml, offscreen, driven by a real
+// app/qml/LibraryView.qml and app/qml/WallpaperPanel.qml, offscreen, driven by a real
 // LibraryManager over a scratch library of wallpaper folders and a real Importer, and served
-// previews by the real PreviewImageProvider. Goals S15.45, S15.46, S15.52, S15.55 and S15.82 in
-// GOALS.md.
+// previews by the real PreviewImageProvider. The panel's screens and daemon are stand-ins on the private
+// bus, or services nobody owns there. What Main.qml wires between the two is app_main_window's. Goals S15.45,
+// S15.46, S15.52, S15.55, S15.82, S15.1250-S15.1256, S15.1260, S15.1261 and S15.1273 in GOALS.md, and those named below.
 
 #include "animated_preview.h"
 #include "apply_controller.h"
 #include "daemon_client.h"
 #include "fake_kscreen.h"
+#include "fake_wallpaperx.h"
 #include "importer.h"
 #include "kscreen_client.h"
+#include "kscreen_fixtures.h"
 #include "library_manager.h"
 #include "plasma_controller.h"
 #include "preview_image_provider.h"
@@ -34,6 +37,7 @@
 #include <QQuickItem>
 #include <QQuickWindow>
 #include <QRegularExpression>
+#include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QThreadPool>
@@ -58,8 +62,10 @@ using wallpaperx::testing::notVerified;
 
 namespace {
 
-constexpr const char* kGoals = "S15.45, S15.46, S15.52, S15.55, S15.82";
+constexpr const char* kGoals = "S15.45, S15.46, S15.52, S15.55, S15.82, S15.1250-S15.1256, S15.1260, S15.1261, S15.1273";
 constexpr int kWaitMs = 5000;
+// The width the app gives the panel (Theme.panelWidth), so what fits beside what is as the user has it.
+constexpr double kPanelWidth = 360;
 
 // Qt answers a platform plugin it cannot load with qFatal, which aborts before this file can
 // report anything. That is a property of the Qt install, so it becomes a skip naming it.
@@ -131,20 +137,12 @@ bool settleEvents(QQuickWindow& window) {
 }
 
 // A view that does not load is blamed on the file, the test's own initial property, or a missing Qt
-// module (qml_load.h). LibraryView takes the importer too; WallpaperDetail does not.
-// CONTROL: app/qml/LibraryView.qml given `required property int neverGiven` -> red, "FAIL:
-//       app/qml/LibraryView.qml did not load: ...Required property neverGiven was not initialized"; restored.
-std::unique_ptr<QQuickItem> load(QQmlEngine& engine, QQuickWindow& window, const char* type, LibraryManager& library, Importer* importer = nullptr,
-                                 ApplyController* applier = nullptr) {
+// module (qml_load.h). Nothing in `size`: as large as the window.
+// CONTROL: control_batch.sh 2026-12-20, reverted: app/qml/LibraryView.qml given `required property int neverGiven` -> red,
+//       "FAIL: app/qml/LibraryView.qml did not load: ...Required property neverGiven was not initialized".
+std::unique_ptr<QQuickItem> load(QQmlEngine& engine, QQuickWindow& window, const char* type, const QVariantMap& given, QSizeF size = {}) {
     QQmlComponent component(&engine);
     component.loadFromModule("WallpaperX", type);
-    QVariantMap given{{QStringLiteral("library"), QVariant::fromValue(&library)}};
-    if (importer != nullptr) {
-        given.insert(QStringLiteral("importer"), QVariant::fromValue(importer));
-    }
-    if (applier != nullptr) {
-        given.insert(QStringLiteral("applier"), QVariant::fromValue(applier));
-    }
     std::unique_ptr<QObject> object(component.createWithInitialProperties(given));
     auto* item = qobject_cast<QQuickItem*>(object.get());
     if (item == nullptr) {
@@ -153,13 +151,114 @@ std::unique_ptr<QQuickItem> load(QQmlEngine& engine, QQuickWindow& window, const
     }
     object.release();
     item->setParentItem(window.contentItem());
-    item->setSize(QSizeF(window.width(), window.height()));
+    item->setSize(size.isEmpty() ? QSizeF(window.width(), window.height()) : size);
     return std::unique_ptr<QQuickItem>(item);
+}
+
+// The library view with no screens above it, on no screen and with nothing open, but for what `more` gives it.
+std::unique_ptr<QQuickItem> loadLibrary(QQmlEngine& engine, QQuickWindow& window, LibraryManager& library, Importer& importer,
+                                        const QVariantMap& more = {}) {
+    QVariantMap given{{QStringLiteral("library"), QVariant::fromValue(&library)},
+                      {QStringLiteral("importer"), QVariant::fromValue(&importer)},
+                      {QStringLiteral("showingOn"), QVariantMap{}},
+                      {QStringLiteral("openPath"), QString()}};
+    given.insert(more);
+    return load(engine, window, "LibraryView", given);
+}
+
+// Clients of services nobody owns on this bus: no screen is listed, so nothing can be set anywhere.
+struct Unserved {
+    Unserved(LibraryManager& library, const QString& settingsFile) : applier(kscreen, library, daemon, plasma, settingsFile) {}
+
+    KScreenClient kscreen{dbusSource(QStringLiteral("io.wallpaperx.test.KScreen.unowned"))};
+    DaemonClient daemon{QDBusConnection::sessionBus(), QStringLiteral("io.wallpaperx.test.Daemon.unowned")};
+    PlasmaController plasma{QDBusConnection::sessionBus(), QStringLiteral("io.wallpaperx.test.PlasmaShell.unowned"), 2000};
+    ApplyController applier;
+};
+
+// The panel showing what the library has selected, as Main.qml keeps it for a wallpaper that can be used: `opened`, or
+// taken from the chosen screen.
+std::unique_ptr<QQuickItem> loadPanel(QQmlEngine& engine, QQuickWindow& window, LibraryManager& library, KScreenClient& kscreen,
+                                      DaemonClient& daemon, ApplyController& applier, bool opened = true) {
+    auto view = load(engine, window, "WallpaperPanel",
+                     {{QStringLiteral("library"), QVariant::fromValue(&library)},
+                      {QStringLiteral("applier"), QVariant::fromValue(&applier)},
+                      {QStringLiteral("kscreen"), QVariant::fromValue(&kscreen)},
+                      {QStringLiteral("daemon"), QVariant::fromValue(&daemon)},
+                      {QStringLiteral("everyScreenFrameRate"), 30},
+                      {QStringLiteral("shown"), QVariantMap{}},
+                      {QStringLiteral("shownKnown"), false},
+                      {QStringLiteral("chosen"), QVariant::fromValue(library.selectedWallpaper())},
+                      {QStringLiteral("opened"), opened}},
+                     QSizeF(kPanelWidth, window.height()));
+    if (view) {
+        QObject::connect(&library, &LibraryManager::selectionChanged, view.get(), [&library, panel = view.get()] {
+            panel->setProperty("chosen", QVariant::fromValue(library.selectedWallpaper()));
+        });
+    }
+    return view;
+}
+
+// The first shown text that reads exactly `text`, or null.
+QQuickItem* textReading(QQuickItem* view, const QString& text) {
+    for (QQuickItem* item : allInheriting(view, "QQuickText")) {
+        if (item->isVisible() && item->property("text").toString() == text) {
+            return item;
+        }
+    }
+    return nullptr;
+}
+
+// The button of `text`, shown or not.
+QQuickItem* buttonNamed(QQuickItem* view, const QString& text) {
+    for (QQuickItem* button : allInheriting(view, "QQuickAbstractButton")) {
+        if (button->property("text").toString() == text) {
+            return button;
+        }
+    }
+    return nullptr;
+}
+
+// The panel's row named `label`, shown or not.
+QQuickItem* rowNamed(QQuickItem* view, const QString& label) {
+    for (QQuickItem* row : allInheriting(view, "QQuickColumnLayout")) {
+        if (row->property("label").toString() == label) {
+            return row;
+        }
+    }
+    return nullptr;
+}
+
+// A click as the user makes one: `item` scrolled to first in a column that scrolls, and pressed only where it can be seen.
+bool click(QQuickWindow& window, QQuickItem* item) {
+    if (item == nullptr || !item->isVisible() || !settleEvents(window)) {
+        return false;
+    }
+    QQuickItem* view = scrolledBy(item);
+    if (view != nullptr && view->parentItem()->inherits("QQuickScrollView")) {
+        if (!bringIntoView(view, item) || !settleEvents(window)) {
+            return false;
+        }
+    }
+    QTest::mouseClick(&window, Qt::LeftButton, {}, centreOf(item));
+    return settleEvents(window);
+}
+
+void type(QQuickWindow& window, const QString& text) {
+    for (const QChar c : text) {
+        QTest::keyClick(&window, c.toLatin1());
+    }
+    settleEvents(window);
+}
+
+double topOf(const QQuickItem* item) {
+    return item->mapToScene(QPointF(0, 0)).y();
 }
 
 // S15.45, S15.46: the grid.
 void grid(QQmlEngine& engine, QQuickWindow& window, LibraryManager& library, Importer& importer, const QString& ocean) {
-    const auto view = load(engine, window, "LibraryView", library, &importer);
+    library.clearSelection();
+    const auto view = loadLibrary(engine, window, library, importer);
     if (!view) {
         return;
     }
@@ -178,47 +277,110 @@ void grid(QQmlEngine& engine, QQuickWindow& window, LibraryManager& library, Imp
         expect(false, QStringLiteral("S15.46: the grid shows %1 tile(s), not one usable and one broken").arg(tiles.size()));
         return;
     }
-    QQuickItem* usableArea = firstInheriting(usable, "QQuickMouseArea");
-    QQuickItem* brokenArea = firstInheriting(broken, "QQuickMouseArea");
+    const QString brokenPath = broken->property("modelData").value<Wallpaper>().filePath;
 
-    // GOAL: S15.46 -- a broken wallpaper's tile shows its reason and offers no click; a usable one does.
-    // WHY-THIS-SHAPE: the MouseArea's `enabled` is read directly because a click on a broken tile
-    //       is also refused by LibraryManager::select(), so the click check below cannot see the
-    //       QML gate alone; the usable tile's area being enabled shows the lookup found the right item.
-    // CONTROL: app/qml/LibraryView.qml, the MouseArea's `enabled: tile.modelData.usable` made
-    //       `enabled: true` -> red, "S15.46: the broken tile's click area is enabled"; the reason
-    //       label's `tile.modelData.problem` made `qsTr("Broken")` -> red, "the broken tile does not
-    //       show its reason; it shows Broken|broken|"; restored.
-    expect(textsUnder(broken).contains(QStringLiteral("wallpaper.json is not valid JSON")),
-           QStringLiteral("S15.46: the broken tile does not show its reason; it shows %1").arg(textsUnder(broken)));
-    // Read as a property: QQuickMouseArea's `enabled` is its own, and QQuickItem::isEnabled() is not it.
-    const auto enabled = [](const QQuickItem* area) { return area && area->property("enabled").toBool(); };
-    expect(brokenArea && usableArea && !enabled(brokenArea) && enabled(usableArea),
-           QStringLiteral("S15.46: the broken tile's click area is %1 and the usable one's %2")
-               .arg(enabled(brokenArea) ? QStringLiteral("enabled") : QStringLiteral("disabled or missing"),
-                    enabled(usableArea) ? QStringLiteral("enabled") : QStringLiteral("disabled or missing")));
+    // GOAL: S15.46 -- a tile WallpaperX cannot show says why, where another says what it is.
+    // CONTROL: app/qml/LibraryView.qml, control_batch.sh 2026-12-20, reverted: the tile's last line's `tile.modelData.problem`
+    //       made `qsTr("Broken")` -> red, "S15.46: the broken tile does not show its reason".
+    expect(textsUnder(broken).contains(QStringLiteral("wallpaper.json is not valid JSON")) && textsUnder(usable) == u"Ocean Waves|Video|",
+           QStringLiteral("S15.46: the broken tile does not show its reason, or the usable one more than its kind; they show %1 and %2")
+               .arg(textsUnder(broken), textsUnder(usable)));
 
-    // GOAL: S15.46 -- clicking a broken tile opens nothing; clicking a usable one opens it.
-    // WHY-THIS-SHAPE: the usable click comes second and must select, which proves clicks reach
-    //       the tiles at all, so the broken click selecting nothing is not a click that went nowhere.
-    // CONTROL: app/qml/LibraryView.qml `enabled: true` together with app/library/library_manager.cpp
-    //       select()'s `|| !it->usable()` deleted, in one patch (either alone still refuses) -> red,
-    //       "S15.46: clicking the broken tile opened "…/broken""; restored.
-    QTest::mouseClick(&window, Qt::LeftButton, {}, centreOf(broken));
-    settleEvents(window);
-    expect(library.selectedPath().isEmpty(), QStringLiteral("S15.46: clicking the broken tile opened \"%1\"").arg(library.selectedPath()));
-    QTest::mouseClick(&window, Qt::LeftButton, {}, centreOf(usable));
-    settleEvents(window);
-    expect(library.selectedPath() == ocean, QStringLiteral("S15.46: clicking the usable tile opened \"%1\", not %2").arg(library.selectedPath(), ocean));
+    // GOAL: S15.1250 -- one click on a wallpaper asks once for that wallpaper to be opened, one WallpaperX cannot show
+    //       included, and for nothing else: nothing is set on a screen and the library's selection stays. A click between two
+    //       wallpapers asks for nothing. A double click asks once to open and then once to set what that opened, and never to
+    //       set one that cannot be used.
+    // WHY-THIS-SHAPE: every signal of the view is counted, so a click that also asks to set is caught; for the double clicks
+    //       the library is given the selection Main.qml gives it, since the view asks to set whatever is selected by then.
+    //       That a double click on what the screen already shows sends nothing is Main.qml's.
+    // CONTROL: app/qml/LibraryView.qml, control_batch.sh 2026-12-20, each alone, reverted: the tile's onClicked also calling
+    //       `root.setRequested()` -> red, "S15.1250: one click on each asked to open [broken, ocean] and to set 2 time(s)"; the
+    //       tile made as large as its cell -> red, "S15.1250: a click between two wallpapers asked to open"; onDoubleClicked
+    //       without its selectedPath test -> red, "S15.1250: a double click on the broken one asked to open 1 time(s) and to set
+    //       1"; made `{}` -> red, "S15.1250: a double click on the usable one asked to open 1 time(s) and to set 0".
+    QSignalSpy opened(view.get(), SIGNAL(opened(QString)));
+    QSignalSpy setAsked(view.get(), SIGNAL(setRequested()));
+    const auto asked = [&] {
+        QStringList names;
+        for (const QList<QVariant>& call : std::as_const(opened)) names.append(call.value(0).toString().section(u'/', -1));
+        opened.clear();
+        return names.join(u", ");
+    };
+    click(window, broken);
+    click(window, usable);
+    const QString clicked = asked();
+    expect(clicked == u"broken, ocean" && setAsked.isEmpty() && library.selectedPath().isEmpty(),
+           QStringLiteral("S15.1250: one click on each asked to open [%1] and to set %2 time(s), and the library has \"%3\" selected")
+               .arg(clicked).arg(setAsked.size()).arg(library.selectedPath()));
+    const auto pictureOf = [](QQuickItem* tile) {
+        const QQuickItem* picture = firstInheriting(tile, "QQuickImage");
+        return picture ? picture->mapRectToScene(QRectF(0, 0, picture->width(), picture->height())) : QRectF();
+    };
+    QRectF left = pictureOf(broken);
+    QRectF right = pictureOf(usable);
+    if (left.left() > right.left()) {
+        std::swap(left, right);
+    }
+    if (left.isEmpty() || right.isEmpty() || left.right() + 4 > right.left() || std::abs(left.top() - right.top()) > 1) {
+        harnessFailure("S15.1250: the two pictures are not side by side with room between them, so no click falls between");
+    } else {
+        QTest::mouseClick(&window, Qt::LeftButton, {}, QPointF((left.right() + right.left()) / 2, left.center().y()).toPoint());
+        settleEvents(window);
+        const QString between = asked();
+        expect(between.isEmpty(), QStringLiteral("S15.1250: a click between two wallpapers asked to open [%1]").arg(between));
+    }
+    // The library holds by the second click what Main.qml has it select on the first: the wallpaper, or nothing for one that
+    // cannot be used.
+    const auto twice = [&](QQuickItem* tile, const QString& path) {
+        if (!library.select(path)) {
+            library.clearSelection();
+        }
+        settleEvents(window);
+        opened.clear();
+        setAsked.clear();
+        QTest::mouseDClick(&window, Qt::LeftButton, {}, centreOf(tile));
+        settleEvents(window);
+        return QStringLiteral("asked to open %1 time(s) and to set %2").arg(opened.size()).arg(setAsked.size());
+    };
+    const QString onUsable = twice(usable, ocean);
+    const QString onBroken = twice(broken, brokenPath);
+    expect(onUsable == u"asked to open 1 time(s) and to set 1", QStringLiteral("S15.1250: a double click on the usable one %1").arg(onUsable));
+    expect(onBroken == u"asked to open 1 time(s) and to set 0", QStringLiteral("S15.1250: a double click on the broken one %1").arg(onBroken));
     library.clearSelection();
+
+    // GOAL: S15.1256 -- a wallpaper on a screen says which, "On M27Q P (1) + Studio %1", one on none does not, and neither does
+    //       it any more once it is on none; the open one's title is in another colour than the rest.
+    // CONTROL: app/qml/LibraryView.qml, control_batch.sh 2026-12-20, each alone, reverted: the mark shown whatever the count
+    //       (`visible: true`) -> red, "the other [On |"; its text naming the first screen only -> red, "S15.1256: the wallpaper on
+    //       two screens reads [On M27Q P (1)|"; the title's `tile.open ? tile.palette.accent :` taken out -> red, "S15.1256: the open
+    //       wallpaper's title is in the colour of the other's".
+    const auto colour = [&](QQuickItem* tile, const QString& title) {
+        const QQuickItem* label = textReading(tile, title);
+        return label ? label->property("color").value<QColor>() : QColor();
+    };
+    const QColor closed = colour(usable, QStringLiteral("Ocean Waves"));
+    view->setProperty("showingOn", QVariantMap{{ocean, QStringList{QStringLiteral("M27Q P (1)"), QStringLiteral("Studio %1")}}});
+    view->setProperty("openPath", ocean);
+    settleEvents(window);
+    const QString marked = textsUnder(usable);
+    const QString other = textsUnder(broken);
+    const QColor open = colour(usable, QStringLiteral("Ocean Waves"));
+    view->setProperty("showingOn", QVariantMap{});
+    settleEvents(window);
+    expect(marked == u"On M27Q P (1) + Studio %1|Ocean Waves|Video|" && !other.contains(QStringLiteral("On ")) &&
+               textsUnder(usable) == u"Ocean Waves|Video|",
+           QStringLiteral("S15.1256: the wallpaper on two screens reads [%1], the other [%2], and once on none [%3]").arg(marked, other, textsUnder(usable)));
+    expect(open.isValid() && closed.isValid() && open != closed,
+           QStringLiteral("S15.1256: the open wallpaper's title is in the colour of the other's, %1").arg(open.name()));
+    view->setProperty("openPath", QString());
 
     // GOAL: S15.45 -- a usable tile's preview loads through QML's own image loader from a wallpaper
     //       folder whose path holds a space, '#', '?', '%' and a non-ASCII letter.
     // WHY-THIS-SHAPE: this is the only check that runs the real URL-to-provider path; the package
     //       test's round trip imitates how Qt splits the URL, this one does not have to.
     // CONTROL: app/library/wpx_package.cpp, previewImageId's folder part made the raw `folderPath` instead of its
-    //       base64 (control_batch 2026-11-10, each alone, reverted) -> red, "S15.45: the usable tile's preview ended
-    //       with status 3".
+    //       base64 (control_batch, re-run 2026-12-20 on the new tile, reverted) -> red, "S15.45: the usable tile's preview
+    //       ended with status 3".
     QQuickItem* image = firstInheriting(usable, "QQuickImage");
     // Image.Ready is 1 and Image.Error 3; Null (0) and Loading (2) are not an outcome yet.
     const bool loaded = image && waitUntil([&] { const int s = image->property("status").toInt(); return s == 1 || s == 3; }, kWaitMs);
@@ -228,47 +390,50 @@ void grid(QQmlEngine& engine, QQuickWindow& window, LibraryManager& library, Imp
                .arg(image ? image->property("source").toUrl().toString() : QString()));
 }
 
-// S15.46: the detail view.
-void detail(QQmlEngine& engine, QQuickWindow& window, LibraryManager& library, ApplyController& applier, const QString& ocean) {
-    if (!library.select(ocean)) {
-        expect(false, QStringLiteral("S15.46: ocean could not be opened for the detail view"));
-        return;
-    }
-    const auto view = load(engine, window, "WallpaperDetail", library, nullptr, &applier);
+// S15.46: the panel with a wallpaper open and no screen chosen, and that wallpaper's settings.
+void detail(QQmlEngine& engine, QQuickWindow& window, LibraryManager& library, const QString& ocean, const QString& scratchPath) {
+    library.clearSelection();
+    Unserved unserved(library, scratchPath + QStringLiteral("/screen-settings.json"));
+    const auto view = loadPanel(engine, window, library, unserved.kscreen, unserved.daemon, unserved.applier, false);
     if (!view) {
         return;
     }
     if (!settleEvents(window)) {
-        notVerified("S15.46 (the detail view)", "the offscreen window never finished laying the detail view out");
+        notVerified("S15.46 (the panel)", "the offscreen window never finished laying the panel out");
         return;
     }
 
-    // GOAL: S15.46 -- with no monitor chosen, Apply is shown and cannot be pressed, and the view
-    //       says why.
+    // GOAL: S15.1252 -- with nothing opened and no screen chosen, the panel says to choose a screen or open a wallpaper, and
+    //       shows no Set button and no settings.
+    // CONTROL: app/qml/WallpaperPanel.qml, control_batch.sh 2026-12-20, each alone, reverted: nothingShown's `if (root.output ===
+    //       "")` made `if (false)` -> red, "S15.1252: with nothing opened and no screen chosen the panel reads"; the Set
+    //       button's column shown whatever is chosen -> red, "S15.1252: with nothing opened and no screen chosen the panel reads
+    //       [Set on a screen".
+    const QString blank = textsUnder(view.get());
+    expect(blank == u"Choose a screen at the top to see what it shows, or open a wallpaper from the library.|",
+           QStringLiteral("S15.1252: with nothing opened and no screen chosen the panel reads [%1]").arg(blank));
+    if (!library.select(ocean)) {
+        expect(false, QStringLiteral("S15.46: ocean could not be opened for the panel"));
+        return;
+    }
+    view->setProperty("opened", true);
+    settleEvents(window);
+
+    // GOAL: S15.46 -- with no screen chosen, the Set button is shown and cannot be pressed, and the panel says to choose one.
     // WHY-THIS-SHAPE: "Reset to defaults" is found by the same search and must be enabled, so a
-    //       lookup that returned some disabled button is not mistaken for Apply. No KScreen answers
-    //       here, so nothing is selected; Apply's enabled side is graded in app_main_window.
-    // CONTROL: app/qml/WallpaperDetail.qml, Apply's `enabled: root.applier.blockedReason === "" && ...`
-    //       made `enabled: root.applier.applyState !== ApplyController.Working` (control_batch) ->
-    //       red, "S15.46: Apply is enabled, Reset is enabled, the reason shown is ...".
-    QQuickItem* apply = nullptr;
-    QQuickItem* reset = nullptr;
-    for (QQuickItem* button : allInheriting(view.get(), "QQuickAbstractButton")) {
-        const QString text = button->property("text").toString();
-        (text == u"Apply" ? apply : (text == u"Reset to defaults" ? reset : button)) = button;
-    }
-    const QString reason = QStringLiteral("Choose a monitor above to apply it to.");
-    QQuickItem* reasonLabel = nullptr;
-    for (QQuickItem* item : allInheriting(view.get(), "QQuickText")) {
-        if (item->isVisible() && item->property("text").toString() == reason) {
-            reasonLabel = item;
-        }
-    }
-    expect(apply && reset && apply->isVisible() && !apply->isEnabled() && reset->isEnabled() && reasonLabel != nullptr,
-           QStringLiteral("S15.46: Apply is %1, Reset is %2, the reason shown is %3")
-               .arg(apply ? (apply->isEnabled() ? QStringLiteral("enabled") : QStringLiteral("disabled")) : QStringLiteral("missing"),
-                    reset ? (reset->isEnabled() ? QStringLiteral("enabled") : QStringLiteral("disabled")) : QStringLiteral("missing"),
-                    reasonLabel ? reason : QStringLiteral("none")));
+    //       lookup that returned some disabled button is not mistaken for the Set button. No KScreen answers
+    //       here, so nothing is chosen; the button's enabled side is panelOnScreens'.
+    // CONTROL: app/qml/WallpaperPanel.qml, control_batch.sh 2026-12-20, reverted: the button's `enabled:
+    //       root.applier.blockedReason === "" && !root.applying` made `enabled: !root.applying` -> red, "S15.46: with no screen
+    //       chosen Set is enabled, Reset is enabled".
+    QQuickItem* set = buttonNamed(view.get(), QStringLiteral("Set on a screen"));
+    QQuickItem* reset = buttonNamed(view.get(), QStringLiteral("Reset to defaults"));
+    const auto stateOf = [](const QQuickItem* button) {
+        return button == nullptr || !button->isVisible() ? QStringLiteral("missing") : button->isEnabled() ? QStringLiteral("enabled") : QStringLiteral("disabled");
+    };
+    const bool said = textReading(view.get(), QStringLiteral("Choose a screen at the top to set it on.")) != nullptr;
+    expect(stateOf(set) == u"disabled" && stateOf(reset) == u"enabled" && said,
+           QStringLiteral("S15.46: with no screen chosen Set is %1, Reset is %2, and the panel says to choose one %3").arg(stateOf(set), stateOf(reset)).arg(said));
 
     QList<QQuickItem*> rows;
     collect<WallpaperProperty>(view.get(), rows);
@@ -280,10 +445,13 @@ void detail(QQmlEngine& engine, QQuickWindow& window, LibraryManager& library, A
     QQuickItem* muteRow = nullptr;
     QQuickItem* volumeRow = nullptr;
     QQuickItem* zoomRow = nullptr;
+    QQuickItem* swatch = nullptr;
     for (QQuickItem* row : rows) {
         const QString key = row->property("modelData").value<WallpaperProperty>().key;
         order.append(key);
-        if (key == u"speed") {
+        if (key == u"tint") {
+            swatch = buttonNamed(row, QStringLiteral("Change…"));
+        } else if (key == u"speed") {
             speedSlider = firstInheriting(row, "QQuickSlider");
             speedRow = row;
         } else if (key == u"mute") {
@@ -295,12 +463,11 @@ void detail(QQmlEngine& engine, QQuickWindow& window, LibraryManager& library, A
             zoomRow = row;
         }
     }
-    // GOAL: S15.46 -- the detail view lists the settings top to bottom in wallpaper.json's order, the
+    // GOAL: S15.46 -- the panel lists the wallpaper's settings top to bottom in wallpaper.json's order, the
     //       volume the library adds for a video with sound after them.
-    // CONTROL: app/qml/WallpaperDetail.qml, the Repeater's `model: root.page` made
-    //       `root.page.slice().sort((a, b) => a.setting.key.localeCompare(b.setting.key))` (control_batch,
-    //       re-run T35a 2026-12-10) -> red, "S15.46: the settings are shown as mute,speed,tint,volume,zoom, not
-    //       speed,mute,tint,zoom,volume"; restored.
+    // CONTROL: app/qml/WallpaperPanel.qml, control_batch.sh 2026-12-20, reverted: the Repeater's `model: root.page` made
+    //       `root.page.slice().sort((a, b) => a.setting.key.localeCompare(b.setting.key))` -> red, "S15.46: the settings are
+    //       shown as mute,speed,tint,volume,zoom".
     expect(order.join(u',') == u"speed,mute,tint,zoom,volume",
            QStringLiteral("S15.46: the settings are shown as %1, not speed,mute,tint,zoom,volume").arg(order.join(u',')));
     if (!speedRow || !toggle || !volumeRow || !zoomRow) {
@@ -327,13 +494,10 @@ void detail(QQmlEngine& engine, QQuickWindow& window, LibraryManager& library, A
     //       wallpaper.json calls them, and the volume shows as a whole percentage: 100 % at 1, 25 % at
     //       0.25; the speed row shows its label and its three choices, and no number; any other float
     //       (zoom) shows its value as held, without trailing zeros: 1.25 at its default, 0.5 at 0.5.
-    // CONTROL: via control_batch.sh, each alone, reverted, in app/qml/WallpaperDetail.qml, both re-run T35a
-    //       2026-12-10 (row.current now from root.values): the volume's percentage made
-    //       `Number(row.current).toFixed(2)` -> "FAIL: S15.482: ... the volume row [Volume, 1.00] at 1 and [Volume,
-    //       0.25] at 0.25 ..."; the label made `row.modelData.label` -> "... the mute row reads [Mute], the volume
-    //       row [volume, 100 %] ...". The speed row,
-    //       control_batch 2026-10-15: the choice button's `text: qsTr("%1×").arg(modelData)` made
-    //       `qsTr("%1").arg(modelData)` -> red, "... the speed row [Speed, 0.5, 1, 2] (edits taken 1)".
+    // CONTROL: app/qml/WallpaperPanel.qml, control_batch.sh 2026-12-20, each alone, reverted: the volume's percentage made
+    //       `Number(row.current).toFixed(2)` -> red, "the volume row [Volume, 1.00] at 1 and [Volume, 0.25] at 0.25"; the label
+    //       made `row.modelData.label` -> red, "S15.482: the mute row reads [Mute]"; the speed's `text: qsTr("%1×").arg(speed)`
+    //       made `qsTr("%1").arg(speed)` -> red, "the speed row [Speed, 0.5, 1, 2]".
     {
         const QStringList muteTexts = textsOf(muteRow);
         const QStringList speedTexts = textsOf(speedRow);
@@ -354,10 +518,9 @@ void detail(QQmlEngine& engine, QQuickWindow& window, LibraryManager& library, A
         //       as "0.004", 0.1 + 0.2 (binary noise) as "0.3", 2.5 as "2.5" with its whole-number digit.
         // WHY-THIS-SHAPE: read off the shown Label, since the label is computed in QML; the three values
         //       each fail a different simpler label (fixed decimals, precision digits, raw String()).
-        // CONTROL: app/qml/WallpaperDetail.qml, 2026-12-09, control_batch, each alone, reverted: `decimals` made 2
-        //       (re-run T35a 2026-12-10 as `: row.decimalsOf(...)` made `: 2`) -> red, "S15.482: the zoom row reads [Zoom, 1.25] at 1.25, [Zoom, 0.5] at 0.5, 0 at 0.004, ...";
-        //       the label made `String(Number(row.current))` -> red, "..., 0.30000000000000004 at 0.1+0.2, ...";
-        //       made `toPrecision(1)` -> red, "[Zoom, 1] at 1.25, ..., 3 at 2.5".
+        // CONTROL: app/qml/WallpaperPanel.qml, control_batch.sh 2026-12-20, each alone, reverted: `decimals`'
+        //       `row.decimalsOf(...)` made `2` -> red, "0 at 0.004"; the label made `String(Number(row.current))` -> red,
+        //       "0.30000000000000004 at 0.1+0.2"; made `toPrecision(1)` -> red, "S15.482: the zoom row reads [Zoom, 1] at 1.25".
         const auto zoomAt = [&](double v) {
             const bool taken = library.setPropertyValue(QStringLiteral("zoom"), v);
             settleEvents(window);
@@ -393,8 +556,8 @@ void detail(QQmlEngine& engine, QQuickWindow& window, LibraryManager& library, A
     };
     // GOAL: S15.46 -- speed is chosen with one checkable button per playback speed, 0.5×, 1× and 2×,
     //       and no slider; the default's button (1×) starts checked, alone.
-    // CONTROL: app/qml/WallpaperDetail.qml, control_batch 2026-10-14: `isChoice` made `false` (the
-    //       slider back) -> red, "S15.46: the speed row shows a slider 1 and buttons [] with [] checked".
+    // CONTROL: app/qml/WallpaperPanel.qml, control_batch.sh 2026-12-20, reverted: `isChoice` made `false` (the slider back) ->
+    //       red, "S15.46: the speed row shows a slider 1 and buttons [] with [] checked".
     const bool sliderShown = speedSlider && speedSlider->isVisible();
     QStringList choiceTexts;
     for (const QQuickItem* button : choices) {
@@ -408,9 +571,9 @@ void detail(QQmlEngine& engine, QQuickWindow& window, LibraryManager& library, A
     }
 
     // GOAL: S15.46 -- the speed buttons show the library's value: an edit made in C++ checks its button.
-    // CONTROL: app/qml/WallpaperDetail.qml, control_batch 2026-10-15: the button's `checked:` binding
-    //       made `modelData === row.modelData.defaultValue` -> red, "S15.46: after speed was set to 2 in
-    //       the library the checked speed is [1×]".
+    // CONTROL: app/qml/WallpaperPanel.qml, control_batch.sh 2026-12-20, reverted: the speeds' `current:` made
+    //       `Number(row.modelData.defaultValue)` -> red, "S15.46: after speed was set to 2 in the library the checked speed is
+    //       [1×]".
     library.setPropertyValue(QStringLiteral("speed"), 2.0);
     settleEvents(window);
     expect(checkedChoices() == u"2×", QStringLiteral("S15.46: after speed was set to 2 in the library the checked speed is [%1]").arg(checkedChoices()));
@@ -422,19 +585,14 @@ void detail(QQmlEngine& engine, QQuickWindow& window, LibraryManager& library, A
     // WHY-THIS-SHAPE: real clicks, since only user input can break a `checked` binding; resetting
     //       without a click first would pass buttons whose binding breaks on click. The second click is
     //       the one a plain checkable button would turn off.
-    // CONTROL: app/qml/WallpaperDetail.qml, control_batch 2026-10-14: onClicked deleted -> red, "S15.46:
-    //       after a click on 0.5× the library holds speed 2 and [0.5×] is checked"; 2026-10-15:
-    //       `autoExclusive: true` made `false` -> red, "S15.46: after a second click on 0.5× the library
-    //       holds speed 0.5 and [] is checked". Not red: onClicked given `checked = checked;` after the write (the clicked
-    //       button's binding cut) stays green, since at the reset the 1× button's binding checks it and
-    //       autoExclusive unchecks the rest; the reset line went red under the `checked:` break above
-    //       ("S15.46: after a reset [0.5×] is checked, not 1×", 2026-10-15).
-    QTest::mouseClick(&window, Qt::LeftButton, {}, centreOf(choices[0]));
-    settleEvents(window);
+    // CONTROL: control_batch.sh 2026-12-20, each alone, reverted: app/qml/WallpaperPanel.qml, the speeds' onChosen made `{}` ->
+    //       red, "S15.46: after a click on 0.5× the library holds speed 2"; app/qml/style/SegmentedChoice.qml, the re-binding of
+    //       `checked` after a click taken out -> red, "S15.46: after a second click on 0.5× the library holds speed 0.5 and []
+    //       is checked"; it made `segment.checked = true` -> red, "S15.46: after a reset [0.5×,1×] is checked".
+    click(window, choices[0]);
     expect(speed() == 0.5 && checkedChoices() == u"0.5×",
            QStringLiteral("S15.46: after a click on 0.5× the library holds speed %1 and [%2] is checked").arg(speed()).arg(checkedChoices()));
-    QTest::mouseClick(&window, Qt::LeftButton, {}, centreOf(choices[0]));
-    settleEvents(window);
+    click(window, choices[0]);
     expect(speed() == 0.5 && checkedChoices() == u"0.5×",
            QStringLiteral("S15.46: after a second click on 0.5× the library holds speed %1 and [%2] is checked").arg(speed()).arg(checkedChoices()));
     library.resetPropertyValues();
@@ -451,15 +609,12 @@ void detail(QQmlEngine& engine, QQuickWindow& window, LibraryManager& library, A
     //       mute off; a reset afterwards turns the switch back off.
     // WHY-THIS-SHAPE: a declared default of mute true, so on/off and muted/unmuted differ at every step
     //       and a switch showing mute itself reads the opposite.
-    // CONTROL: via control_batch.sh, 2026-10-11, each alone, reverted, in app/qml/WallpaperDetail.qml: the
-    //       Switch's `checked` without `!== row.isMute` -> "FAIL: S15.481: a muted wallpaper's Sound switch
-    //       started on; after a click the library holds mute true and the switch is off"; its onToggled without
-    //       the inversion -> "... started off; after a click the library holds mute true and the switch is on"
-    //       and the reset line; onToggled given `checked = checked;` after the write (the binding cut) ->
-    //       "FAIL: S15.46: after a click and a reset the Sound switch is on", alone.
+    // CONTROL: app/qml/WallpaperPanel.qml, control_batch.sh 2026-12-20, each alone, reverted: the Switch's `checked` without
+    //       `!== row.isMute` -> red, "S15.481: a muted wallpaper's Sound switch started on"; its onToggled without the inversion
+    //       -> red, "after a click the library holds mute true"; onToggled given `checked = checked;` after the write (the
+    //       binding cut) -> red, "S15.46: after a click and a reset the Sound switch is on".
     const bool startsOff = !toggle->property("checked").toBool();
-    QTest::mouseClick(&window, Qt::LeftButton, {}, centreOf(toggle));
-    settleEvents(window);
+    click(window, toggle);
     const QVariant muted = library.propertyValues().value(QStringLiteral("mute"));
     expect(startsOff && muted == QVariant(false) && toggle->property("checked").toBool(),
            QStringLiteral("S15.481: a muted wallpaper's Sound switch started %1; after a click the library holds mute %2 and the switch is %3")
@@ -471,54 +626,99 @@ void detail(QQmlEngine& engine, QQuickWindow& window, LibraryManager& library, A
 
     // GOAL: S15.1080 (D12-i) -- on a video the Paused switch is shown, enabled, and a click sets the library's
     //       paused to true; a second click sets it back to false.
-    // WHY-THIS-SHAPE: found by its "Paused" label in the same row, since the switch has no key of its own; both
+    // WHY-THIS-SHAPE: found by its row's name, since the switch has no key of its own; both
     //       clicks are graded, so a switch stuck on either value is red. "Only for videos" is S15.1134, in
     //       positionControls, which opens a still.
-    // CONTROL: app/qml/WallpaperDetail.qml, control_batch T6a, each reverted: the Switch given `enabled: false` ->
-    //       red, "S15.1080: the Paused switch is shown 1, enabled 0 ..."; its onToggled made `{}` -> red, the same line
-    //       with "library paused false then false".
-    QQuickItem* pausedSwitch = nullptr;
-    for (QQuickItem* candidate : allInheriting(view.get(), "QQuickSwitch")) {
-        for (QQuickItem* text : allInheriting(candidate->parentItem(), "QQuickText")) {
-            if (text->parentItem() == candidate->parentItem() && text->property("text").toString() == u"Paused") {
-                pausedSwitch = candidate;
-            }
-        }
-    }
+    // CONTROL: app/qml/WallpaperPanel.qml, control_batch.sh 2026-12-20, each alone, reverted: the Switch given `enabled: false`
+    //       -> red, "S15.1080: the Paused switch is shown 1, enabled 0"; its onToggled made `{}` -> red, "library paused 0 then
+    //       0".
+    QQuickItem* pausedRow = rowNamed(view.get(), QStringLiteral("Paused"));
+    QQuickItem* pausedSwitch = pausedRow ? firstInheriting(pausedRow, "QQuickSwitch") : nullptr;
     if (!pausedSwitch) {
-        expect(false, QStringLiteral("S15.1080: no switch labelled Paused in Ocean's detail view"));
+        expect(false, QStringLiteral("S15.1080: no switch named Paused in Ocean's panel"));
         return;
     }
     const bool pausedShown = pausedSwitch->isVisible();
     const bool pausedEnabled = pausedSwitch->isEnabled();
     const auto pausedValue = [&] { return library.propertyValues().value(QStringLiteral("paused")).toBool(); };
-    QTest::mouseClick(&window, Qt::LeftButton, {}, centreOf(pausedSwitch));
-    settleEvents(window);
+    click(window, pausedSwitch);
     const bool firstClick = pausedValue();
-    QTest::mouseClick(&window, Qt::LeftButton, {}, centreOf(pausedSwitch));
-    settleEvents(window);
+    click(window, pausedSwitch);
     const bool secondClick = pausedValue();
     expect(pausedShown && pausedEnabled && firstClick && !secondClick,
            QStringLiteral("S15.1080: the Paused switch is shown %1, enabled %2, library paused %3 then %4 after two clicks; "
                           "expected shown, enabled, true then false").arg(pausedShown).arg(pausedEnabled).arg(firstClick).arg(secondClick));
     library.resetPropertyValues();
     settleEvents(window);
+
+    // GOAL: S15.1260 -- a colour setting's swatch opens the colour picker at the colour it has; a press on the picker's square
+    //       changes the setting at once; Escape closes it and puts back the colour it opened with; opening another wallpaper
+    //       closes it, so none of its colours can reach the wrong wallpaper.
+    // WHY-THIS-SHAPE: read off the picker's hex field, which the user reads too, and off the library, which is what is sent.
+    // CONTROL: control_batch.sh 2026-12-20, each alone, reverted: app/qml/WallpaperPanel.qml, `colorPicker.show(swatch,
+    //       Qt.color(row.current))` given "black" -> red, "S15.1260: the picker opened (1) at #000000"; its onPicked made `{}` ->
+    //       red, "a press in it left #ffffff"; its Connections' onSelectionChanged made `{}` and the picker shown under the panel
+    //       rather than the swatch -> red, "with another wallpaper open the picker is open 1" (the first alone stays green: the
+    //       swatch goes with its page, and the picker with it); app/qml/style/ColorPicker.qml, Escape without its
+    //       chooseColor() -> red, "Escape left".
+    QObject* colours = nullptr;
+    for (QObject* child : view->findChildren<QObject*>()) {
+        if (QLatin1String(child->metaObject()->className()).startsWith(QLatin1String("ColorPicker"))) colours = child;
+    }
+    if (swatch == nullptr || colours == nullptr) {
+        expect(false, QStringLiteral("S15.1260: the tint row has no swatch, or the panel no colour picker"));
+        return;
+    }
+    const auto open = [&] { return colours->property("opened").toBool(); };
+    const auto tint = [&] { return library.propertyValues().value(QStringLiteral("tint")).toString(); };
+    QQuickItem* inside = colours->property("contentItem").value<QQuickItem*>();
+    click(window, swatch);
+    const bool opened = waitUntil(open, kWaitMs) && settleEvents(window);
+    QQuickItem* hex = inside ? firstInheriting(inside, "QQuickTextField") : nullptr;
+    QQuickItem* square = inside ? firstInheriting(inside, "QQuickMouseArea") : nullptr;
+    const QString openedAt = hex ? hex->property("text").toString() : QString();
+    if (opened && square) {
+        QTest::mouseClick(&window, Qt::LeftButton, {}, centreOf(square));
+        settleEvents(window);
+    }
+    const QString picked = tint();
+    QTest::keyClick(&window, Qt::Key_Escape);
+    const bool closed = waitUntil([&] { return !colours->property("visible").toBool(); }, kWaitMs);
+    const QString afterEscape = tint();
+    expect(opened && openedAt == u"#ffffff" && picked != u"#ffffff" && !picked.isEmpty() && closed && afterEscape == u"#ffffff",
+           QStringLiteral("S15.1260: the picker opened (%1) at %2, a press in it left %3, and Escape left %4 (closed %5); it was #ffffff")
+               .arg(opened).arg(openedAt, picked, afterEscape).arg(closed));
+    click(window, swatch);
+    const bool again = waitUntil(open, kWaitMs);
+    library.clearSelection();
+    settleEvents(window);
+    const bool left = !waitUntil([&] { return !colours->property("visible").toBool(); }, 1000);
+    expect(again && !left, QStringLiteral("S15.1260: with another wallpaper open the picker is open %1 (it opened again %2)").arg(left).arg(again));
 }
 
-// S15.52, S15.55: a library too long to fit, scrolled to its end.
-void busyGrid(QQmlEngine& engine, QQuickWindow& window, const QString& root) {
-    constexpr int kPackages = 40;
+// Forty wallpapers of one kind in a folder of their own, written once; the folder, or "" where they could not be.
+constexpr int kPackages = 40;
+QString longLibrary(const QString& root) {
     const QString dir = root + QStringLiteral("/busy");
-    const QString badName = QStringLiteral("bad %2 %1");
-    bool built = writeFolder(dir + QLatin1Char('/') + badName, {{QStringLiteral("wallpaper.json"), "hello"}}).isEmpty();
-    for (int i = 0; i < kPackages && built; ++i) {
+    for (int i = 0; i < kPackages; ++i) {
+        const QString folder = dir + QStringLiteral("/tile%1").arg(i, 2, 10, QLatin1Char('0'));
         OrderedJson json = planManifest();
         json["title"] = QStringLiteral("Tile %1").arg(i, 2, 10, QLatin1Char('0')).toStdString();
         const Entries entries{{QStringLiteral("wallpaper.json"), jsonBytes(json)},
                               {QStringLiteral("preview.png"), pngBytes(64, 36)},
                               {QStringLiteral("assets/video.mp4"), QByteArrayLiteral("not really a video")}};
-        built = writeFolder(dir + QStringLiteral("/tile%1").arg(i, 2, 10, QLatin1Char('0')), entries).isEmpty();
+        if (!QDir(folder).exists() && !writeFolder(folder, entries).isEmpty()) {
+            return {};
+        }
     }
+    return dir;
+}
+
+// S15.52, S15.55: a library too long to fit, scrolled to its end.
+void busyGrid(QQmlEngine& engine, QQuickWindow& window, const QString& root) {
+    const QString dir = longLibrary(root);
+    const QString badName = QStringLiteral("bad %2 %1");
+    bool built = !dir.isEmpty() && writeFolder(dir + QLatin1Char('/') + badName, {{QStringLiteral("wallpaper.json"), "hello"}}).isEmpty();
     // A broken row that has a title: a Wallpaper Engine web item, which WallpaperX lists but cannot show.
     const QString steam = root + QStringLiteral("/busy-steam");
     const QString webTitle = QStringLiteral("Web %2 %1");
@@ -535,7 +735,7 @@ void busyGrid(QQmlEngine& engine, QQuickWindow& window, const QString& root) {
         expect(false, QStringLiteral("S15.52: the library of forty wallpapers never settled; state %1").arg(int(library.state())));
         return;
     }
-    const auto view = load(engine, window, "LibraryView", library, &importer);
+    const auto view = loadLibrary(engine, window, library, importer);
     if (!view) {
         return;
     }
@@ -583,11 +783,10 @@ void busyGrid(QQmlEngine& engine, QQuickWindow& window, const QString& root) {
     //       holds a byte offset; that reason is then matched on its own against the literal text
     //       for the fixture's "hello", so a wrong or empty reason in the row cannot pass by being
     //       compared with itself.
-    // CONTROL: app/qml/LibraryView.qml, 2026-11-11, control_batch, each alone, reverted: the one-pass
+    // CONTROL: control_batch.sh, re-run 2026-12-20, each alone, reverted: app/qml/LibraryView.qml, the one-pass
     //       `.replace(/%[12]/g, ...)` made `.arg(tile.modelData.displayTitle).arg(tile.modelData.problem)` -> red,
-    //       "S15.55: the broken tile's accessible name is "bad %2 wallpaper.json is not valid JSON ..."; its
-    //       `displayTitle` made `fileName` (re-run 2026-12-09 with the web-item fixture) -> red, "S15.55: the titled
-    //       broken tile's accessible name is "2002, cannot be used: Wallpaper Engine web wallpapers are not supported."".
+    //       "S15.55: the broken tile's accessible name is "bad %2 wallpaper.json is not valid JSON"; its
+    //       `displayTitle` made `fileName` -> red, "S15.55: the titled broken tile's accessible name is "2002, cannot be used".
     //       shared/wallpaper_manifest.cpp, parse()'s invalid-JSON reason "wallpaper.json is not valid JSON (at
     //       byte {})." made "... is not valid (at byte {})." (control_batch 2026-11-10, reverted) -> red, "S15.55:
     //       ... the row's reason is "wallpaper.json is not valid (at byte 1)."".
@@ -620,13 +819,13 @@ void busyGrid(QQmlEngine& engine, QQuickWindow& window, const QString& root) {
     // WHY-THIS-SHAPE: the changed wallpaper is one whose tile is not instantiated at the grid's
     //       end, so nothing held has a reason to change; each held tile is kept by a QPointer, so
     //       a rebuilt one reads as destroyed even if a new one took its place.
-    // CONTROL: app/library/library_manager.cpp, WallpaperListModel::assign() made a reset
-    //       (`beginResetModel(); m_rows = std::move(wallpapers); endResetModel(); return;` first)
-    //       -> red, "S15.52: after tile01 changed (reread 1) the grid's contentY went 1350 -> 0 and
-    //       0 of 17 tiles survived"; app/qml/LibraryView.qml's `model: root.library.wallpaperModel`
-    //       made `root.library.wallpapers` -> red, the same line; IN_CLOSE_WRITE deleted from
-    //       app/library/folder_watcher.cpp's kInsideEvents, so the rewrite is never re-read -> red,
-    //       "(reread 0)"; restored.
+    // CONTROL: control_batch.sh, re-run 2026-12-20 on the filtered grid, each alone, reverted: app/library/library_manager.cpp,
+    //       WallpaperListModel::assign() made a reset (`beginResetModel(); m_rows = std::move(wallpapers);
+    //       endResetModel(); return;` first) -> red, "S15.52: after tile01 changed (reread 1) the grid's contentY went";
+    //       app/qml/LibraryView.qml, the shown model's `model: root.library.wallpaperModel` made
+    //       `root.library.wallpapers` -> red, the same line; IN_CLOSE_WRITE, IN_MODIFY and IN_ATTRIB deleted from
+    //       app/library/folder_watcher.cpp's kInsideEvents, so the rewrite is never re-read -> red, "(reread 0)". (Without
+    //       IN_CLOSE_WRITE alone the two others still report it, and this stays green.)
     // COVERAGE-ASSERT: the grid was scrolled away from the top, a wallpaper with no tile was found,
     //       and at least a screenful of tiles was held.
     expect(scrolled > 0 && changed >= 0 && kept.size() >= 8,
@@ -638,7 +837,7 @@ void busyGrid(QQmlEngine& engine, QQuickWindow& window, const QString& root) {
     // The same bytes, so the new stamp must come from the modification time: set two seconds on,
     // before the close, rather than hoped for from the clock. A file system that keeps the old one
     // leaves nothing the library could see, so that is not verified rather than graded.
-    // CONTROL: by hand, test-side, the time set to `target.stamp.modifiedNs` itself -> "NOT VERIFIED
+    // CONTROL: test-side, by hand 2026-09-28, the time set to `target.stamp.modifiedNs` itself -> "NOT VERIFIED
     //       -- S15.52 (the grid keeps its place) ... kept the modification time"; restored.
     const Wallpaper target = library.wallpapers().value(changed);
     const QString manifest = target.filePath + QStringLiteral("/wallpaper.json");
@@ -665,134 +864,417 @@ void busyGrid(QQmlEngine& engine, QQuickWindow& window, const QString& root) {
                .arg(target.fileName).arg(reread).arg(scrolled).arg(now).arg(survived).arg(kept.size()));
 }
 
-QQuickItem* buttonNamed(QQuickItem* view, const QString& text) {
-    for (QQuickItem* button : allInheriting(view, "QQuickAbstractButton")) {
-        if (button->property("text").toString() == text) {
-            return button;
-        }
-    }
-    return nullptr;
+// Five wallpapers, of every kind, in the folder `dir` and in Steam at `steam`; false where they could not be written.
+bool writeKinds(const QString& dir, const QString& steam) {
+    OrderedJson painting = planManifest();
+    painting["type"] = "static";
+    painting["title"] = "Rain Painting";
+    painting.erase("properties");
+    return writeFolder(dir + QStringLiteral("/a"), planEntries(titled("Rain on Glass"))).isEmpty() &&
+           writeFolder(dir + QStringLiteral("/b"), planEntries(titled("Harbour"))).isEmpty() &&
+           writeFolder(dir + QStringLiteral("/c"), planEntries(jsonBytes(painting))).isEmpty() && writeSteamRoot(steam, {steam}).isEmpty() &&
+           writeItem(steam, QStringLiteral("5001"), sceneItem(QStringLiteral("Rain Scene"))).isEmpty() &&
+           writeItem(steam, QStringLiteral("5002"), webItem(QStringLiteral("Web Rain"))).isEmpty();
 }
 
-// The banner (a Frame) whose label starts with `prefix`, shown or not.
-QQuickItem* bannerStarting(QQuickItem* view, const QString& prefix) {
-    for (QQuickItem* frame : allInheriting(view, "QQuickFrame")) {
-        for (QQuickItem* label : allInheriting(frame, "QQuickLabel")) {
-            if (label->property("text").toString().startsWith(prefix)) {
-                return frame;
-            }
-        }
-    }
-    return nullptr;
-}
-
-bool click(QQuickWindow& window, QQuickItem* item) {
-    if (item == nullptr || !item->isVisible() || !settleEvents(window)) {
-        return false;
-    }
-    QTest::mouseClick(&window, Qt::LeftButton, {}, centreOf(item));
-    return settleEvents(window);
-}
-
-// S15.82: the importer as the library view shows it.
-void importerViews(QQmlEngine& engine, QQuickWindow& window, const QString& root) {
-    if (::geteuid() == 0) {
-        notVerified("S15.82", "running as root, which can write into a read-only folder");
+// S15.1273: the tab row with less room than its tabs take.
+void narrowTabs(QQmlEngine& engine, QQuickWindow& window, const QString& root) {
+    const QString dir = root + QStringLiteral("/narrow");
+    const QString steam = root + QStringLiteral("/narrow-steam");
+    if (!writeKinds(dir, steam)) {
+        harnessFailure("S15.1273: the wallpapers of each kind could not be written");
         return;
     }
+    LibraryManager library(dir, 30, 200, LibraryManager::Watching::Inotify, 2000, {steam});
+    Importer importer(root + QStringLiteral("/narrow-drop"), dir, 30);
+    library.rescan();
+    if (!waitUntil([&] { return library.state() == LibraryManager::State::Ready && library.wallpapers().size() == 5; }, kWaitMs)) {
+        harnessFailure("S15.1273: the five wallpapers were never listed");
+        return;
+    }
+    const auto view = loadLibrary(engine, window, library, importer);
+    window.requestActivate();
+    if (!view || !settleEvents(window) || !QTest::qWaitForWindowActive(&window)) {
+        notVerified("S15.1273", "the library view did not load, was never laid out or never had the keyboard");
+        return;
+    }
+    const QStringList names{QStringLiteral("All"), QStringLiteral("Scenes"), QStringLiteral("Videos"), QStringLiteral("Pictures")};
+    const QStringList kinds{QStringLiteral("all"), QStringLiteral("scene"), QStringLiteral("video"), QStringLiteral("static")};
+    QList<QQuickItem*> tabs;
+    for (const QString& name : names) tabs.append(buttonNamed(view.get(), name));
+    QQuickItem* const search = firstInheriting(view.get(), "QQuickTextField");
+    QQuickItem* const plus = buttonNamed(view.get(), QStringLiteral("Import wallpapers"));
+    QQuickItem* const gear = buttonNamed(view.get(), QStringLiteral("Settings"));
+    if (tabs.contains(nullptr) || search == nullptr || plus == nullptr || gear == nullptr) {
+        harnessFailure("S15.1273: the tabs, the search, Import or Settings could not be found in the view");
+        return;
+    }
+    const auto rectOf = [](const QQuickItem* item) { return item->mapRectToScene(QRectF(0, 0, item->width(), item->height())); };
+    // The part of a tab the user sees: within the view, whatever clips it, and left of the search.
+    const auto seen = [&](const QQuickItem* tab) {
+        QRectF part = rectOf(tab) & QRectF(0, 0, rectOf(search).left(), view->height());
+        for (const QQuickItem* above = tab->parentItem(); above != nullptr; above = above->parentItem()) {
+            if (above->clip()) part &= rectOf(above);
+        }
+        return part;
+    };
+    // In reach: whole, or, where the row has not the room for that, all the row shows; enough to click.
+    double row = 0;
+    const auto inReach = [&](const QQuickItem* tab) { return seen(tab).width() >= std::min(tab->width(), row) - 1 && seen(tab).width() >= 24; };
+    const auto kind = [&] { return view->property("kind").toString(); };
+
+    // GOAL: S15.1273 -- in a view too narrow for all four tabs, down to the narrowest the window allows, the chosen one stays in view as the view
+    //       narrows, each can be brought into view with the Tab key and by dragging the row, and then chosen with Space or a click; a drag
+    //       chooses none. The search, Import and Settings are whole beside the tabs, each taking its click.
+    // WHY-THIS-SHAPE: keys and drags as the user gives them, never the row's own scroll; what is seen of a tab is what everything over it leaves, since one
+    //       scrolled out still counts as shown. A tab the narrowest row cannot hold whole must fill it.
+    // CONTROL: app/qml/LibraryView.qml, control_batch.sh 2026-12-21, each alone, reverted: the row's onWidthChanged deleted -> red, "S15.1273: in a
+    //       library 320 px wide 0 px of the chosen tab, Pictures, are in view"; the tab's onVisualFocusChanged deleted -> red, "S15.1273: in a library
+    //       320 px wide Tab reached and Space chose [All (in view 0"; the row given `interactive: false` -> red, "S15.1273: in a library 320 px wide
+    //       dragging reached and a click chose [All (in view 0"; a tab chosen as it is pressed -> red, "the drag chose 1"; the search always
+    //       200 px wide -> red, "S15.1273: in a library 257 px wide the search is at 28 to 228, Import to 272 and Settings to 308".
+    // COVERAGE-ASSERT: at both widths some tab is out of view at first, and all four are chosen in each of the two ways.
+    QSignalSpy toImport(view.get(), SIGNAL(importRequested()));
+    QSignalSpy toSettings(view.get(), SIGNAL(settingsRequested()));
+    const double least = view->property("leastWidth").toDouble();
+    if (least <= 0 || least > 320) {
+        expect(false, QStringLiteral("S15.1273: the least width of the library is %1").arg(least));
+        return;
+    }
+    int chosen = 0;
+    for (const double width : {320.0, std::ceil(least)}) {
+        const QString at = QStringLiteral("S15.1273: in a library %1 px wide ").arg(width);
+        view->setWidth(window.width());
+        settleEvents(window);
+        click(window, tabs[3]);
+        view->setWidth(width);
+        settleEvents(window);
+        row = 0;
+        for (const QQuickItem* tab : std::as_const(tabs)) row += std::max(0.0, seen(tab).width());
+        if (kind() != u"static" || std::ranges::all_of(tabs, inReach)) {
+            expect(false, at + QStringLiteral("nothing can be graded: the kind chosen is \"%1\", and the row shows %2 px of its tabs").arg(kind()).arg(row));
+            return;
+        }
+        expect(inReach(tabs[3]), at + QStringLiteral("%1 px of the chosen tab, Pictures, are in view, of a row of %2").arg(seen(tabs[3]).width()).arg(row));
+
+        const QList<QRectF> beside{rectOf(search), rectOf(plus), rectOf(gear)};
+        const bool whole = beside[0].left() >= 0 && beside[0].right() <= beside[1].left() + 0.5 && beside[1].right() <= beside[2].left() + 0.5 &&
+                           beside[2].right() <= width + 0.5;
+        toImport.clear();
+        toSettings.clear();
+        click(window, plus);
+        click(window, gear);
+        click(window, search);
+        expect(whole && toImport.size() == 1 && toSettings.size() == 1 && search->hasActiveFocus(),
+               at + QStringLiteral("the search is at %1 to %2, Import to %3 and Settings to %4; clicked, Import asked %5 time(s), Settings %6 and the search took the keyboard %7")
+                        .arg(beside[0].left()).arg(beside[0].right()).arg(beside[1].right()).arg(beside[2].right()).arg(toImport.size()).arg(toSettings.size()).arg(search->hasActiveFocus()));
+
+        // Round with Tab from the search, twice at most.
+        QStringList byKeys;
+        for (int i = 0; i < 16 && byKeys.size() < 4; ++i) {
+            QTest::keyClick(&window, Qt::Key_Tab);
+            settleEvents(window);
+            const qsizetype on = tabs.indexOf(window.activeFocusItem());
+            if (on < 0) continue;
+            const bool reached = inReach(tabs[on]);
+            QTest::keyClick(&window, Qt::Key_Space);
+            settleEvents(window);
+            byKeys.append(reached && kind() == kinds[on] ? names[on] : QStringLiteral("%1 (in view %2, chose \"%3\")").arg(names[on]).arg(reached).arg(kind()));
+        }
+        expect(byKeys == names, at + QStringLiteral("Tab reached and Space chose [%1]").arg(byKeys.join(u", ")));
+
+        // A drag of the row that far, from the middle of what it shows of its tabs, and what it scrolls on by itself.
+        const auto drag = [&](int by) {
+            QRectF shown;
+            for (const QQuickItem* tab : std::as_const(tabs)) {
+                if (!seen(tab).isEmpty()) shown |= seen(tab);
+            }
+            const QPoint from = shown.center().toPoint();
+            QTest::mousePress(&window, Qt::LeftButton, {}, from);
+            for (int i = 1; i <= 10; ++i) QTest::mouseMove(&window, from + QPoint(by * i / 10, 0), 5);
+            QTest::mouseRelease(&window, Qt::LeftButton, {}, from + QPoint(by, 0), 100);
+            const QQuickItem* const strip = scrolledBy(tabs[0]);
+            return waitUntil([&] { return strip == nullptr || !strip->property("moving").toBool(); }, kWaitMs) && settleEvents(window);
+        };
+        QStringList byDrag;
+        // To the left end first, then each in turn.
+        for (int i = 0; i < 12 && !inReach(tabs[0]); ++i) drag(40);
+        for (qsizetype i = 0; i < tabs.size(); ++i) {
+            const QString before = kind();
+            bool rested = true;
+            for (int tries = 0; tries < 24 && !inReach(tabs[i]); ++tries) rested = drag(-20) && rested;
+            const bool reached = inReach(tabs[i]);
+            const bool untouched = kind() == before;
+            if (reached) QTest::mouseClick(&window, Qt::LeftButton, {}, seen(tabs[i]).center().toPoint());
+            settleEvents(window);
+            byDrag.append(reached && rested && untouched && kind() == kinds[i]
+                              ? names[i] : QStringLiteral("%1 (in view %2, the drag chose %3, a click \"%4\")").arg(names[i]).arg(reached).arg(!untouched).arg(kind()));
+        }
+        expect(byDrag == names, at + QStringLiteral("dragging reached and a click chose [%1]").arg(byDrag.join(u", ")));
+        chosen += int(byKeys.size() + byDrag.size());
+    }
+    expect(chosen == 16, QStringLiteral("S15.1273: %1 of 16 choices were graded").arg(chosen));
+}
+
+// S15.1254: the tabs and the search.
+void tabsAndSearch(QQmlEngine& engine, QQuickWindow& window, const QString& root) {
+    const QString dir = root + QStringLiteral("/kinds");
+    const QString steam = root + QStringLiteral("/kinds-steam");
+    if (!writeKinds(dir, steam)) {
+        harnessFailure("S15.1254: the wallpapers of each kind could not be written");
+        return;
+    }
+    LibraryManager library(dir, 30, 200, LibraryManager::Watching::Inotify, 2000, {steam});
+    Importer importer(root + QStringLiteral("/kinds-drop"), dir, 30);
+    library.rescan();
+    if (!waitUntil([&] { return library.state() == LibraryManager::State::Ready && library.wallpapers().size() == 5; }, kWaitMs)) {
+        harnessFailure("S15.1254: the five wallpapers were never listed");
+        return;
+    }
+    const auto view = loadLibrary(engine, window, library, importer);
+    if (!view || !settleEvents(window)) {
+        notVerified("S15.1254", "the library view did not load or was never laid out");
+        return;
+    }
+    // The titles shown, by name.
+    const auto titles = [&] {
+        settleEvents(window);
+        QList<QQuickItem*> tiles;
+        collect<Wallpaper>(view.get(), tiles);
+        QStringList out;
+        for (const QQuickItem* tile : tiles) {
+            if (tile->isVisible()) out.append(tile->property("modelData").value<Wallpaper>().displayTitle());
+        }
+        out.sort();
+        return out.join(u", ");
+    };
+    const auto tab = [&](const char* name) { return buttonNamed(view.get(), QString::fromLatin1(name)); };
+    // Each tab as the user reads it: its name and how many it holds.
+    const auto tabs = [&] {
+        QStringList out;
+        for (const char* name : {"All", "Scenes", "Videos", "Pictures"}) {
+            QQuickItem* button = tab(name);
+            out.append(button && button->isVisible() ? textsUnder(button).replace(u'|', u' ').trimmed() : QStringLiteral("(none)"));
+        }
+        return out.join(u", ");
+    };
+
+    // GOAL: S15.1254 -- the tabs say how many wallpapers of each kind there are and show those alone; All shows every one, what
+    //       WallpaperX cannot show included.
+    // CONTROL: app/qml/LibraryView.qml, control_batch.sh 2026-12-20, each alone, reverted: matches() without its kind test -> red,
+    //       "S15.1254: the tabs show"; `counts` counting usable ones alone -> red, "S15.1254: the tabs read"; the tab's onClicked
+    //       made `{}` -> red, "S15.1254: the tabs show".
+    const QString counted = tabs();
+    expect(counted == u"All 5, Scenes 1, Videos 2, Pictures 1", QStringLiteral("S15.1254: the tabs read [%1]").arg(counted));
+    QStringList perTab;
+    for (const char* name : {"Scenes", "Videos", "Pictures", "All"}) {
+        click(window, tab(name));
+        perTab.append(QString::fromLatin1(name) + QStringLiteral(": ") + titles());
+    }
+    const QStringList wanted{QStringLiteral("Scenes: Rain Scene"), QStringLiteral("Videos: Harbour, Rain on Glass"), QStringLiteral("Pictures: Rain Painting"),
+                             QStringLiteral("All: Harbour, Rain Painting, Rain Scene, Rain on Glass, Web Rain")};
+    expect(perTab == wanted, QStringLiteral("S15.1254: the tabs show [%1]").arg(perTab.join(u" | ")));
+
+    // GOAL: S15.1254 -- the search shows the titles holding what is typed, whatever its case and the blanks around it, within the
+    //       tab; one that matches nothing says so; a wallpaper that comes while searching shows only if it matches, and the tab's
+    //       count follows.
+    // WHY-THIS-SHAPE: typed into the field with keys, after a click in it, as the user does. The two that come are both videos, so
+    //       only the search can tell them apart, and the count is waited for first, so the page has provably taken the new list.
+    // CONTROL: app/qml/LibraryView.qml, control_batch.sh 2026-12-20, each alone, reverted: matches() without `toLowerCase()` on the
+    //       title -> red, "S15.1254: a search for "; the search read untrimmed -> red, the same; the "Nothing matches." label
+    //       given `visible: false` -> red, "S15.1254: a search nothing matches shows"; onWallpapersChanged made `{}` -> red,
+    //       "S15.1254: with two more videos".
+    QQuickItem* field = firstInheriting(view.get(), "QQuickTextField");
+    click(window, field);
+    type(window, QStringLiteral(" rAin "));
+    const QString found = titles();
+    click(window, tab("Videos"));
+    const QString foundVideos = titles();
+    expect(field && found == u"Rain Painting, Rain Scene, Rain on Glass, Web Rain" && foundVideos == u"Rain on Glass",
+           QStringLiteral("S15.1254: a search for \" rAin \" shows [%1], and among the videos [%2]").arg(found, foundVideos));
+    if (!writeFolder(dir + QStringLiteral("/d"), planEntries(titled("Late Rain"))).isEmpty() ||
+        !writeFolder(dir + QStringLiteral("/e"), planEntries(titled("Late Harbour"))).isEmpty()) {
+        harnessFailure("S15.1254: two more videos could not be written");
+        return;
+    }
+    library.rescan();
+    const bool came = waitUntil([&] { return tabs().contains(QStringLiteral("Videos 4")); }, kWaitMs);
+    const QString withMore = titles();
+    expect(came && withMore == u"Late Rain, Rain on Glass", QStringLiteral("S15.1254: with two more videos (counted %1) the search shows [%2]").arg(came).arg(withMore));
+    click(window, field);
+    type(window, QStringLiteral("zz"));
+    const QString none = titles();
+    expect(none.isEmpty() && textReading(view.get(), QStringLiteral("Nothing matches.")),
+           QStringLiteral("S15.1254: a search nothing matches shows [%1] and says so %2").arg(none).arg(textReading(view.get(), QStringLiteral("Nothing matches.")) != nullptr));
+}
+
+// S15.1255: the page, scrolled as a whole.
+void pageScrolls(QQmlEngine& engine, QQuickWindow& window, const QString& root) {
+    const QString dir = longLibrary(root);
+    if (dir.isEmpty()) {
+        harnessFailure("S15.1255: the library of forty wallpapers could not be built");
+        return;
+    }
+    LibraryManager library(dir, 30);
+    Importer importer(root + QStringLiteral("/busy-drop"), dir, 30);
+    library.rescan();
+    if (!waitUntil([&] { return library.state() == LibraryManager::State::Ready && library.wallpapers().size() >= kPackages; }, kWaitMs)) {
+        harnessFailure("S15.1255: the library of forty wallpapers was never listed");
+        return;
+    }
+    QQmlComponent stage(&engine);
+    stage.setData(QByteArrayLiteral("import QtQuick\nRectangle { objectName: 'the screens' }"), QUrl(QStringLiteral("stage.qml")));
+    const auto view = loadLibrary(engine, window, library, importer,
+                                  {{QStringLiteral("stage"), QVariant::fromValue(&stage)}, {QStringLiteral("stageHeight"), 200.0}});
+    if (!view || !settleEvents(window)) {
+        notVerified("S15.1255", "the library view did not load or was never laid out");
+        return;
+    }
+    QQuickItem* screens = nullptr;
+    for (QQuickItem* item : allInheriting(view.get(), "QQuickRectangle")) {
+        if (item->objectName() == u"the screens") screens = item;
+    }
+    QQuickItem* tab = buttonNamed(view.get(), QStringLiteral("Videos"));
+    QQuickItem* search = firstInheriting(view.get(), "QQuickTextField");
+    QQuickItem* gridView = firstInheriting(view.get(), "QQuickGridView");
+    if (!screens || !tab || !search || !gridView) {
+        harnessFailure("S15.1255: the screens, the tabs or the grid could not be found in the view");
+        return;
+    }
+    const auto wheel = [&](int notches) {
+        for (int i = 0; i < notches; ++i) wheelOver(window, view.get(), QPoint(0, -120));
+        settleEvents(window);
+    };
+    // Tops of the screens and of the tab row, in the view.
+    const auto places = [&] { return QStringLiteral("%1/%2").arg(std::round(topOf(screens))).arg(std::round(topOf(tab))); };
+
+    // GOAL: S15.1255 -- the screens scroll away with the page, and the tab row goes up with them only as far as the top of the
+    //       view, where it stays however far the wallpapers scroll on.
+    // WHY-THIS-SHAPE: real wheel notches, 60 px each; read half way through the screens as well as past them, so a row pinned from
+    //       the start is told from one that follows.
+    // CONTROL: app/qml/LibraryView.qml, control_batch.sh 2026-12-20, each alone, reverted: the tab row's y made
+    //       `root.stageHeight - (grid.contentY - (grid.headerItem?.y ?? 0))` (no stop at the top) -> red, "past them -720/-520"; made
+    //       `0` -> red, "S15.1255: the screens' and the tab row's tops were 0/0"; made `root.stageHeight` -> red, "after two notches
+    //       -120/200".
+    const int lines = QGuiApplication::styleHints()->wheelScrollLines();
+    QGuiApplication::styleHints()->setWheelScrollLines(3);
+    const QString start = places();
+    wheel(2);
+    const QString half = places();
+    wheel(10);
+    const QString past = places();
+    expect(start == u"0/200" && half == u"-120/80" && past == u"-720/0",
+           QStringLiteral("S15.1255: the screens' and the tab row's tops were %1, after two notches %2, and past them %3; expected 0/200, -120/80 and -720/0")
+               .arg(start, half, past));
+
+    // GOAL: S15.1255 -- with wallpapers scrolled under the tab row, a press on its empty part opens none of them, and its tabs
+    //       still work.
+    // WHY-THIS-SHAPE: a wallpaper is first shown to lie under the very point pressed, or a press there would open none whatever the
+    //       row does.
+    // CONTROL: app/qml/LibraryView.qml, control_batch.sh 2026-12-20, each alone, reverted: the MouseArea under the row's controls
+    //       given `enabled: false` -> red, "S15.1255: a press on the tab row opened 1 wallpaper(s)"; the tab's onClicked made `{}` ->
+    //       red, "S15.1255: a click on Videos, scrolled up, shows the kind "all"".
+    QSignalSpy opened(view.get(), SIGNAL(opened(QString)));
+    const double gap = (tab->mapToScene(QPointF(tab->width(), 0)).x() + 120 + search->mapToScene(QPointF(0, 0)).x()) / 2;
+    const auto tileAt = [&](QPointF at) {
+        QList<QQuickItem*> tiles;
+        collect<Wallpaper>(view.get(), tiles);
+        return std::ranges::any_of(tiles, [&](QQuickItem* tile) { return tile->mapRectToScene(QRectF(0, 0, tile->width(), tile->height())).contains(at); });
+    };
+    QPointF on(gap, tab->height() / 2);
+    bool under = tileAt(on);
+    // Tiles and the gaps between them pass under it as the page scrolls.
+    for (int i = 0; i < 12 && !under; ++i) {
+        on.setX(on.x() + 10);
+        under = tileAt(on);
+        if (!under && i % 3 == 2) {
+            wheel(1);
+            under = tileAt(on);
+        }
+    }
+    QTest::mouseClick(&window, Qt::LeftButton, {}, on.toPoint());
+    const qsizetype fromRow = opened.size();
+    if (!under) {
+        notVerified("S15.1255 (a press on the tab row)", "no wallpaper could be scrolled under its empty part");
+    } else {
+        expect(fromRow == 0, QStringLiteral("S15.1255: a press on the tab row opened %1 wallpaper(s) lying under it").arg(fromRow));
+    }
+    click(window, tab);
+    expect(view->property("kind").toString() == u"video", QStringLiteral("S15.1255: a click on Videos, scrolled up, shows the kind \"%1\"").arg(view->property("kind").toString()));
+
+    // GOAL: S15.1255 -- as the window grows the screens' part grows in view: a page scrolled a little into it keeps that little
+    //       scrolled away and no more. Scrolled past it, the wallpapers in view stay where they are.
+    // WHY-THIS-SHAPE: a touchpad leaves a page a few pixels in, which is how the screens once grew out of view, their top cut off;
+    //       a page exactly at its top would not show it.
+    // CONTROL: app/qml/LibraryView.qml, control_batch.sh 2026-12-21, each alone, reverted: the grid's onShapeChanged deleted -> red,
+    //       "S15.1255: 3 px into the screens, growing them to 500 left their top at -303"; putBack() given all of the stage in place of
+    //       what was scrolled away -> red, "growing them to 500 left their top at -500"; notePlace() taking every place for one in the
+    //       stage (`into < root.stageHeight` made `true`) -> red, "S15.1255: past the screens, shrinking them moved".
+    const auto header = [&] { return gridView->property("headerItem").value<QQuickItem*>(); };
+    gridView->setProperty("contentY", header()->y() + 3);
+    settleEvents(window);
+    view->setProperty("stageHeight", 500.0);
+    settleEvents(window);
+    const double grown = topOf(screens);
+    expect(std::abs(grown + 3) < 1, QStringLiteral("S15.1255: 3 px into the screens, growing them to 500 left their top at %1").arg(grown));
+    wheel(12);
+    QList<QQuickItem*> tiles;
+    collect<Wallpaper>(view.get(), tiles);
+    const auto inView = std::ranges::find_if(tiles, [&](const QQuickItem* tile) { return topOf(tile) > 100 && topOf(tile) < 500; });
+    if (inView == tiles.end()) {
+        notVerified("S15.1255 (the wallpapers stay)", "no wallpaper was in view past the screens");
+    } else {
+        const QPointer<QQuickItem> watched = *inView;
+        const double before = topOf(watched);
+        view->setProperty("stageHeight", 200.0);
+        settleEvents(window);
+        const double after = watched ? topOf(watched) : -1;
+        expect(watched && std::abs(after - before) < 1, QStringLiteral("S15.1255: past the screens, shrinking them moved a wallpaper in view from %1 to %2").arg(before).arg(after));
+    }
+    QGuiApplication::styleHints()->setWheelScrollLines(lines);
+}
+
+// S15.82: importing, as the library view offers it.
+void importerViews(QQmlEngine& engine, QQuickWindow& window, const QString& root) {
     const QString drop = root + QStringLiteral("/view-drop");
     const QString wallpapers = drop + QStringLiteral("/wallpapers");
-    const auto package = zipBytes(root + QStringLiteral("/view.scratch"), planEntries(titled("Dropped")));
-    if (!package || !QDir().mkpath(wallpapers) || !setMode(wallpapers, 0555)) {
-        harnessFailure("S15.82: the drop folder with a read-only wallpapers/ could not be built");
+    if (!QDir().mkpath(wallpapers)) {
+        harnessFailure("S15.82: the empty library could not be made");
         return;
     }
     LibraryManager library(wallpapers, 30);
     Importer importer(drop, wallpapers, 30);
     library.rescan();
-    importer.rescan();
-    const auto view = load(engine, window, "LibraryView", library, &importer);
-    const bool ready = view && waitUntil([&] { return library.state() == LibraryManager::State::Ready && !importer.busy(); }, kWaitMs) &&
-                       settleEvents(window);
+    const auto view = loadLibrary(engine, window, library, importer);
+    const bool ready = view && waitUntil([&] { return library.state() == LibraryManager::State::Ready; }, kWaitMs) && settleEvents(window);
     if (!ready) {
-        static_cast<void>(setMode(wallpapers, 0755));
         expect(!view, QStringLiteral("S15.82: the empty library never settled, or the view was never laid out"));
         return;
     }
 
-    // GOAL: S15.82 -- an empty library says where a .wpx can be put -- the importer's drop
-    //       folder -- and the header offers Import… and Rescan.
-    // CONTROL: app/qml/LibraryView.qml, the empty sentence's `.arg(root.importer.dropDirectory)` made
-    //       `.arg(root.library.directory)` -> red, "S15.82: the empty library reads [...…/view-drop/wallpapers.|...]";
-    //       the Import button given `visible: false` -> red, "S15.82: the header's Import… button is
-    //       missing or hidden"; restored.
+    // GOAL: S15.82 -- an empty library says where a .wpx can be put, the importer's drop folder, and offers to import one there
+    //       and beside the search; Settings is there too. Each button asks for what it says, once a press.
+    // WHY-THIS-SHAPE: pressed with real clicks, which also shows each is visible and enabled, and every request counted. The bars that
+    //       tell how an import went, and Rescan, are Main.qml's and SettingsView.qml's.
+    // CONTROL: app/qml/LibraryView.qml, control_batch.sh 2026-12-20, each alone, reverted: the empty sentence's
+    //       `.arg(root.importer.dropDirectory)` made `.arg(root.library.directory)` -> red, "S15.82: the empty library reads"; the
+    //       plus given `visible: root.listing` -> red, "S15.82: the empty library's buttons asked to import [1, 0]"; the gear's
+    //       onClicked calling importRequested() -> red, "and for the settings 0".
     const QString sentence = QStringLiteral("No wallpapers yet. Import a .wpx file, or put one in %1.").arg(importer.dropDirectory());
     expect(textsUnder(view.get()).contains(sentence), QStringLiteral("S15.82: the empty library reads [%1], not \"%2\"").arg(textsUnder(view.get()), sentence));
-    QQuickItem* importButton = buttonNamed(view.get(), QStringLiteral("Import…"));
-    QQuickItem* rescanButton = buttonNamed(view.get(), QStringLiteral("Rescan"));
-    expect(importButton && importButton->isVisible(), QStringLiteral("S15.82: the header's Import… button is missing or hidden"));
-
-    // GOAL: S15.82 -- an import that fails is shown as its sentence in a banner with a Dismiss
-    //       button, and Dismiss clears it; Rescan then re-reads the drop folder, so a file whose
-    //       import failed is imported once the reason is gone, and the success is shown as its
-    //       own banner, "Imported <title>.", whose Dismiss clears it too.
-    // WHY-THIS-SHAPE: the file is dropped while wallpapers/ is read-only, so its import fails and
-    //       is not recorded; the folder is made writable with no event the drop folder's watch
-    //       reports, so only the Rescan button can bring the retry. Buttons are pressed with real
-    //       clicks, which also shows each is visible and enabled; each banner is found by its
-    //       label, shown or not, so a hidden banner is told apart from a missing one.
-    // CONTROL: app/qml/LibraryView.qml, one per run: the problems Banner given `visible: false` ->
-    //       red, "the problems banner is hidden" (and its Dismiss line, as a hidden button cannot be
-    //       clicked); its `onDismissed: root.importer.dismissProblems()` made `onDismissed: {}` ->
-    //       red, "after Dismiss the problems are [x.wpx could not be imported. ...]" only; Rescan's
-    //       `root.importer.rescan();` deleted -> red, "after Rescan the notices are [] and the
-    //       library lists []"; the notices Banner given `visible: false` -> red, "the notices banner
-    //       is hidden" (and its Dismiss line); its `onDismissed: root.importer.dismissNotices()` made
-    //       `onDismissed: {}` -> red, "after Dismiss the notices are [Imported Dropped.]" only; the
-    //       shared Banner's `visible: banner.text.length > 0` made `visible: false` -> red, all four
-    //       banner lines; restored. Re-run 2026-11-11 (control_batch) after the Banner gained `dismissible`:
-    //       that last break and the problems `onDismissed: {}` break each red as described.
-    const QString staged = drop + QStringLiteral("/.x.wpx");
-    if (!writeBytes(staged, *package) || ::rename(QFile::encodeName(staged).constData(), QFile::encodeName(drop + QStringLiteral("/x.wpx")).constData()) != 0) {
-        static_cast<void>(setMode(wallpapers, 0755));
-        harnessFailure("S15.82: x.wpx could not be dropped in");
-        return;
-    }
-    const bool failed = waitUntil([&] { return !importer.problems().isEmpty() && !importer.busy(); }, kWaitMs) && settleEvents(window);
-    if (!setMode(wallpapers, 0755)) {
-        harnessFailure("S15.82: wallpapers/ could not be made writable again");
-        return;
-    }
-    if (!failed || !importer.problems().constFirst().startsWith(QStringLiteral("x.wpx could not be imported."))) {
-        expect(false, QStringLiteral("S15.82: the import into a read-only wallpapers/ reported [%1]").arg(importer.problems().join(QStringLiteral(" | "))));
-        return;
-    }
-    QQuickItem* problems = bannerStarting(view.get(), QStringLiteral("x.wpx could not be imported."));
-    expect(problems && problems->isVisible(), QStringLiteral("S15.82: the problems banner is %1").arg(problems ? QStringLiteral("hidden") : QStringLiteral("missing")));
-    const bool dismissedProblems = problems && click(window, buttonNamed(problems, QStringLiteral("Dismiss")));
-    expect(dismissedProblems && importer.problems().isEmpty() && !problems->isVisible(),
-           QStringLiteral("S15.82: after Dismiss the problems are [%1]").arg(importer.problems().join(QStringLiteral(" | "))));
-
-    const bool rescanned = click(window, rescanButton);
-    const bool imported = rescanned && waitUntil([&] { return !importer.notices().isEmpty() && library.wallpapers().size() == 1; }, kWaitMs) &&
-                          settleEvents(window);
-    QStringList listed;
-    for (const Wallpaper& w : library.wallpapers()) {
-        listed.append(w.displayTitle());
-    }
-    expect(imported && importer.notices() == QStringList{QStringLiteral("Imported Dropped.")},
-           QStringLiteral("S15.82: after Rescan the notices are [%1] and the library lists [%2]").arg(importer.notices().join(QStringLiteral(" | ")), listed.join(u", ")));
-    if (!imported) {
-        return;
-    }
-    QQuickItem* notices = bannerStarting(view.get(), QStringLiteral("Imported Dropped."));
-    expect(notices && notices->isVisible(), QStringLiteral("S15.82: the notices banner is %1").arg(notices ? QStringLiteral("hidden") : QStringLiteral("missing")));
-    const bool dismissedNotices = notices && click(window, buttonNamed(notices, QStringLiteral("Dismiss")));
-    expect(dismissedNotices && importer.notices().isEmpty() && !notices->isVisible(),
-           QStringLiteral("S15.82: after Dismiss the notices are [%1]").arg(importer.notices().join(QStringLiteral(" | "))));
+    QSignalSpy toImport(view.get(), SIGNAL(importRequested()));
+    QSignalSpy toSettings(view.get(), SIGNAL(settingsRequested()));
+    click(window, buttonNamed(view.get(), QStringLiteral("Import a .wpx file")));
+    const qsizetype big = toImport.size();
+    click(window, buttonNamed(view.get(), QStringLiteral("Import wallpapers")));
+    const qsizetype plus = toImport.size() - big;
+    click(window, buttonNamed(view.get(), QStringLiteral("Settings")));
+    expect(big == 1 && plus == 1 && toImport.size() == 2 && toSettings.size() == 1,
+           QStringLiteral("S15.82: the empty library's buttons asked to import [%1, %2] and for the settings %3 time(s), %4 import request(s) in all")
+               .arg(big).arg(plus).arg(toSettings.size()).arg(toImport.size()));
 }
 
-// S15.727-S15.731: the detail view's position controls, on a still and a video of their own.
+// S15.727-S15.731: the panel's position controls, on a still and a video of their own.
 void positionControls(QQmlEngine& engine, QQuickWindow& window, const QString& scratchPath) {
     constexpr const char* goals = "S15.727-S15.731";
     const QString dir = scratchPath + QStringLiteral("/positions");
@@ -805,56 +1287,34 @@ void positionControls(QQmlEngine& engine, QQuickWindow& window, const QString& s
         return;
     }
     LibraryManager library(dir, 30);
-    KScreenClient kscreen(dbusSource(QStringLiteral("io.wallpaperx.test.KScreen.unowned")));
-    DaemonClient daemon(QDBusConnection::sessionBus(), QStringLiteral("io.wallpaperx.test.Daemon.unowned"));
-    PlasmaController plasma(QDBusConnection::sessionBus(), QStringLiteral("io.wallpaperx.test.PlasmaShell.unowned"), 2000);
-    ApplyController applier(kscreen, library, daemon, plasma, scratchPath + QStringLiteral("/screen-settings.json"));
     library.rescan();
     if (!waitUntil([&] { return library.state() == LibraryManager::State::Ready && library.wallpapers().size() == 2; }, kWaitMs) ||
         !library.select(dir + QStringLiteral("/art"))) {
         harnessFailure(std::string(goals) + ": the still was never listed and opened");
         return;
     }
-    const auto view = load(engine, window, "WallpaperDetail", library, nullptr, &applier);
+    Unserved unserved(library, scratchPath + QStringLiteral("/position-settings.json"));
+    const auto view = loadPanel(engine, window, library, unserved.kscreen, unserved.daemon, unserved.applier);
     if (!view || !settleEvents(window)) {
-        notVerified(goals, "the detail view did not load or was never laid out");
+        notVerified(goals, "the panel did not load or was never laid out");
         return;
     }
-    // The Paused switch, found by its "Paused" label in the same row: -1 if none, else whether it is shown.
+    // The Paused switch, found by its row: -1 if none, else whether it is shown.
     const auto pausedShown = [&] {
-        for (QQuickItem* candidate : allInheriting(view.get(), "QQuickSwitch")) {
-            for (QQuickItem* text : allInheriting(candidate->parentItem(), "QQuickText")) {
-                if (text->parentItem() == candidate->parentItem() && text->property("text").toString() == u"Paused") {
-                    return int(candidate->isVisible());
-                }
-            }
-        }
-        return -1;
+        QQuickItem* row = rowNamed(view.get(), QStringLiteral("Paused"));
+        const QQuickItem* paused = row ? firstInheriting(row, "QQuickSwitch") : nullptr;
+        return paused ? int(paused->isVisible()) : -1;
     };
     // GOAL: S15.1134 (D12-i, "only for videos") -- the Paused switch is hidden on a still and shown on a video.
     // WHY-THIS-SHAPE: the switch must be found (not -1) on the still too, so a missing switch cannot pass as hidden;
     //       the video half is graded at the end of this phase, where the video is opened.
-    // CONTROL: app/qml/WallpaperDetail.qml the Paused row's `visible: root.chosen.type === "video"` made `visible: true`
-    //       (control_batch T7a, reverted) -> red, "S15.1134: on the still the Paused switch is 1 ...".
+    // CONTROL: app/qml/WallpaperPanel.qml, control_batch.sh 2026-12-20, reverted: the Paused row's `visible: root.pausable` made
+    //       `visible: true` -> red, "S15.1134: on the still the Paused switch is 1".
     const int pausedOnStill = pausedShown();
     expect(pausedOnStill == 0, QStringLiteral("S15.1134: on the still the Paused switch is %1; expected 0 (hidden; -1 is not found)").arg(pausedOnStill));
-    const auto buttonText = [&](const QString& text) -> QQuickItem* {
-        for (QQuickItem* b : allInheriting(view.get(), "QQuickAbstractButton")) {
-            if (b->property("text").toString() == text) {
-                return b;
-            }
-        }
-        return nullptr;
-    };
+    const auto buttonText = [&](const QString& text) { return buttonNamed(view.get(), text); };
     const auto shown = [&](const QString& text) { QQuickItem* b = buttonText(text); return b && b->isVisible(); };
-    const auto press = [&](const QString& text) {
-        QQuickItem* b = buttonText(text);
-        if (!b || !b->isVisible()) {
-            return false;
-        }
-        QTest::mouseClick(&window, Qt::LeftButton, {}, centreOf(b));
-        return settleEvents(window);
-    };
+    const auto press = [&](const QString& text) { return click(window, buttonText(text)); };
     // A still declaring nothing has no other slider, so the visible ones are the free rows: zoom, x, y.
     const auto sliders = [&] {
         QList<QQuickItem*> out;
@@ -887,15 +1347,14 @@ void positionControls(QQmlEngine& engine, QQuickWindow& window, const QString& s
         return out.join(u',');
     };
 
-    // GOAL: S15.727 -- the detail view offers one button per mode the wallpaper takes (all six for a still,
+    // GOAL: S15.727 -- the panel offers one button per mode the wallpaper takes (all six for a still,
     //       no Tile for a video), clicking one sets "position", and the zoom and offset rows and Frame as
     //       Cover are shown only in Free.
     // WHY-THIS-SHAPE: clicked through the window, so a button that is drawn but sets nothing is red; the
     //       free rows are counted as visible sliders, which a still declaring nothing has no others of.
-    // CONTROL: app/qml/WallpaperDetail.qml, control_batch 2026-10-18, each reverted: the mode button's onClicked
-    //       made `{}` -> red, "S15.727: the still shows [Cover,...,Free], free rows hidden in cover 1, Tile took 0,
-    //       Free took 0 and shows 0 slider(s)"; Frame as Cover's `visible:` made `true` -> red, "... free rows
-    //       hidden in cover 0, ...".
+    // CONTROL: app/qml/WallpaperPanel.qml, control_batch.sh 2026-12-20, each alone, reverted: the position choice's onChosen made
+    //       `{}` -> red, "S15.727: the still shows [Cover,Fit,Center,Tile,Stretch,Free], free rows hidden in cover 1, Tile took 0";
+    //       Frame as Cover's row shown always -> red, "free rows hidden in cover 0".
     const bool coverHidden = sliders().isEmpty() && !shown(QStringLiteral("Frame as Cover"));
     const QString stillModes = shownModes();
     const bool tiled = press(QStringLiteral("Tile")) && value("position") == QVariant(QStringLiteral("tile")) && sliders().isEmpty();
@@ -914,9 +1373,9 @@ void positionControls(QQmlEngine& engine, QQuickWindow& window, const QString& s
     //       dragging it to three quarters sets zoom to the square root of 10.
     // WHY-THIS-SHAPE: the drag goes through the slider's own moved() handler, so a linear mapping (0.5 ->
     //       zoom 0.5) is red, and reading the slider's position at zoom 1 catches a wrong value binding.
-    // CONTROL: app/qml/WallpaperDetail.qml the zoom slider's `onMoved: root.setZoom(Math.pow(10, value))` made
-    //       `root.setZoom(value)` (control_batch 2026-10-18, re-run T35a 2026-12-10, reverted) -> red, "S15.728: the zoom slider sat at 0.5
-    //       of its track at zoom 1, and three quarters set free zoom 0.5 x 0 y 0".
+    // CONTROL: app/qml/WallpaperPanel.qml, control_batch.sh 2026-12-20, reverted: the zoom slider's `onMoved:
+    //       root.setZoom(Math.pow(10, value))` made `root.setZoom(value)` -> red, "S15.728: the zoom slider sat at 0.5 of its
+    //       track at zoom 1, and three quarters set free zoom 0.5 x 0 y 0".
     const double from = zoomSlider->property("from").toDouble();
     const double to = zoomSlider->property("to").toDouble();
     const double atOne = zoomSlider->property("position").toDouble();
@@ -930,11 +1389,10 @@ void positionControls(QQmlEngine& engine, QQuickWindow& window, const QString& s
     // WHY-THIS-SHAPE: offsets of 2 and -3 are set first (both legal at zoom 10), then zoom is dragged to 0.5,
     //       whose reach is 0.65, so a page that only bounded the sliders and not the stored values is red.
     //       The drag that pulls both offsets in is one change notice (S15.787).
-    // CONTROL: app/qml/WallpaperDetail.qml, control_batch 2026-10-18, each reverted: setZoom()'s
-    //       `if (Math.abs(offset) > reach)` made `if (false)` (re-run T35a 2026-12-10, setZoom reads root.values) -> red, "S15.729: ... after the drag it reads free
-    //       zoom 0.5 x 2 y -3"; the offset slider's `from: -root.offsetReach(root.zoom)` made
-    //       `-Positioning.maximumOffset` -> red, "... -10 to 0.65 at zoom 0.5 ..."; setZoom()'s
-    //       `root.library.setPropertyValues(values);` made one setPropertyValue per key -> red, "... in 3 notice(s)".
+    // CONTROL: app/qml/WallpaperPanel.qml, control_batch.sh 2026-12-20, each alone, reverted: setZoom()'s
+    //       `if (Math.abs(offset) > reach)` made `if (false)` -> red, "after the drag it reads free zoom 0.5 x 2 y -3"; the
+    //       offset slider's `from: -root.offsetReach(root.zoom)` made `-Positioning.maximumOffset` -> red, "-10 to 0.65 at zoom
+    //       0.5"; setZoom()'s one `setPropertyValues(values)` made one setPropertyValue per key -> red, "in 3 notice(s)".
     const bool spread = library.setPropertyValue(QStringLiteral("position.zoom"), 10.0) && library.setPropertyValue(QStringLiteral("position.x"), 2.0) &&
                         library.setPropertyValue(QStringLiteral("position.y"), -3.0) && settleEvents(window);
     const double reachAtTen = xSlider->property("to").toDouble();
@@ -951,9 +1409,8 @@ void positionControls(QQmlEngine& engine, QQuickWindow& window, const QString& s
                .arg(reachAtTen).arg(fromAtHalf).arg(reachAtHalf).arg(framing()).arg(dragNotices));
 
     // GOAL: S15.731 -- choosing another mode and coming back to Free keeps the zoom and offsets.
-    // CONTROL: app/qml/WallpaperDetail.qml the mode button's onClicked also setting zoom to 1 (control_batch
-    //       2026-10-18, reverted) -> red, "S15.731: framed as "free zoom 0.5 x 0.3 y -0.65", Fit took 1, and back
-    //       in Free it reads "free zoom 1 x 0.3 y -0.65"".
+    // CONTROL: app/qml/WallpaperPanel.qml, control_batch.sh 2026-12-20, reverted: the position choice's onChosen also setting
+    //       zoom to 1 -> red, "back in Free it reads "free zoom 1 x 0.3 y -0.65"".
     drag(xSlider, 0.3);
     const QString before = framing();
     const bool fit = press(QStringLiteral("Fit")) && value("position") == QVariant(QStringLiteral("fit"));
@@ -963,9 +1420,9 @@ void positionControls(QQmlEngine& engine, QQuickWindow& window, const QString& s
 
     // GOAL: S15.730 -- Frame as Cover puts zoom back to 1 and both offsets to 0, as doubles, and stays in Free;
     //       S15.787 -- in one change notice.
-    // CONTROL: app/qml/WallpaperDetail.qml, control_batch 2026-10-18, each reverted: the `[Positioning.zoomKey]: 1.0`
-    //       entry deleted from Frame as Cover's map -> red, "S15.730: after Frame as Cover it reads "free zoom 0.5
-    //       x 0 y 0" ..."; its one setPropertyValues call made three setPropertyValue calls -> red, "... in 3 notice(s)".
+    // CONTROL: app/qml/WallpaperPanel.qml, control_batch.sh 2026-12-20, each alone, reverted: the `[Positioning.zoomKey]: 1.0`
+    //       entry deleted from Frame as Cover's map -> red, "S15.730: after Frame as Cover it reads "free zoom 0.5 x 0 y 0"";
+    //       its one setPropertyValues call made three setPropertyValue calls -> red, "in 3 notice(s)".
     notices = 0;
     const bool reframed = press(QStringLiteral("Frame as Cover"));
     const int coverNotices = notices;
@@ -980,14 +1437,13 @@ void positionControls(QQmlEngine& engine, QQuickWindow& window, const QString& s
 
     // GOAL: S15.1000 -- a wheel notch over the settings scrolls them 60 px at once, and a click on Frame as Cover
     //       sent as soon as the wheel has brought it on screen resets the framing on that first click.
-    // WHY-THIS-SHAPE: the page is shortened so the settings overflow and Frame as Cover is reached by wheeling, as on
+    // WHY-THIS-SHAPE: the panel is shortened so the settings overflow and Frame as Cover is reached by wheeling, as on
     //       the desktop. The click goes the moment the button is on screen, with no settle, which is when a gliding
     //       view swallowed it. Real QWheelEvent and mouse events through the window, not contentY set by the test.
-    // CONTROL: control_batch.sh 2026-12-14 (T50b), each alone, reverted, app/qml/WheelScroll.qml: the first WheelHandler
-    //       disabled -> "S15.1000: a notch scrolled 0 px" and
-    //       "... (on screen 0, view moving 0) reads "free zoom 2 x 0.3 y 0""; its `* 20` made `* 10` -> "S15.1000: a notch scrolled 30 px". LIMIT: offscreen, the view without the
-    //       handler did not move on these wheel events at all, so the glide that swallowed a click is not reproduced
-    //       here; the click half is graded only as "the wheel brings the button on screen and one click takes".
+    // CONTROL: app/qml/ViewWheel.qml, control_batch.sh 2026-12-20, each alone, reverted: the WheelHandler disabled -> red,
+    //       "S15.1000: a notch scrolled 0 px"; its `* 20` made `* 10` -> red, "S15.1000: a notch scrolled 30 px". LIMIT: offscreen,
+    //       the view without the handler does not move on these wheel events at all, so the glide that swallowed a click is not
+    //       reproduced here; the click half is graded only as "the wheel brings the button on screen and one click takes".
     {
         const QSizeF fullSize = view->size();
         // Pinned: the step is this desktop setting times 20 px, so 60 px below holds by construction.
@@ -1015,13 +1471,13 @@ void positionControls(QQmlEngine& engine, QQuickWindow& window, const QString& s
             };
             notch();
             const double firstStep = flick->property("contentY").toDouble();
-            for (int i = 0; i < 40 && flick->property("contentY").toDouble() < room - 0.5; ++i) {
-                notch();
-            }
             const auto coverAt = [&] { return cover->mapToScene(QPointF(cover->width() / 2, cover->height() / 2)); };
             // The Flickable's own clip in the scene: a centre inside it is what a click there reaches.
             const QRectF shown = flick->mapRectToScene(QRectF(0, 0, flick->width(), flick->height()));
             const auto visibleNow = [&] { return shown.contains(coverAt()); };
+            for (int i = 0; i < 40 && !visibleNow() && flick->property("contentY").toDouble() < room - 0.5; ++i) {
+                notch();
+            }
             // A gliding view brings it on screen later; the wait has its own failure: onScreen false below.
             for (int waited = 0; waited < 2000 && !visibleNow(); waited += 5) {
                 QTest::qWait(5);
@@ -1038,11 +1494,10 @@ void positionControls(QQmlEngine& engine, QQuickWindow& window, const QString& s
         }
         // GOAL: P4.436 -- the wheel over a slider of the wallpaper's settings scrolls them and leaves its value, and sideways
         //       it changes nothing.
-        // WHY-THIS-SHAPE: a slider of this style takes the wheel only where it is told to, so it is told, and is given the
-        //       same event itself first: the zoom must change then. LIMIT: Qt's own handling, not the KDE style's.
-        // CONTROL: control_batch.sh 2026-12-14 (T50b), each alone, reverted, in app/qml/WheelScroll.qml: the wheel's area put
-        //       under the controls -> "P4.436: a notch over the zoom slider ..." and "P4.436: the sideways wheel over the zoom
-        //       slider ...". LIMIT: its second WheelHandler taken away alone stays green, as main_window_test says.
+        // WHY-THIS-SHAPE: a slider takes the wheel only where it is told to, so it is told, and is given the
+        //       same event itself first: the zoom must change then.
+        // CONTROL: app/qml/WheelScroll.qml, control_batch.sh 2026-12-20, reverted: the wheel's area put under the controls ->
+        //       red, "P4.436: a notch over the zoom slider" and "P4.436: the sideways wheel over the zoom slider".
         const auto zoom = [&] { return value("position.zoom").toDouble(); };
         if (!flick || room < 130 || !bringIntoView(flick, zoomSlider)) {
             notVerified("P4.436 on the wallpaper page", "the zoom slider could not be scrolled to");
@@ -1083,94 +1538,59 @@ void positionControls(QQmlEngine& engine, QQuickWindow& window, const QString& s
     }
 
     // GOAL: S15.727 for a video -- no Tile button, the other five shown.
-    // CONTROL: app/qml/WallpaperDetail.qml the mode Repeater's `model: root.chosen.positionModes` made a
-    //       literal list of all six (control_batch 2026-10-18, reverted) -> red, "S15.727: the video (opened 1)
-    //       shows [Cover,Fit,Center,Tile,Stretch,Free]".
+    // CONTROL: app/qml/WallpaperPanel.qml, control_batch.sh 2026-12-20, reverted: the position choice's options made from a literal
+    //       list of all six -> red, "S15.727: the video (opened 1) shows [Cover,Fit,Center,Tile,Stretch,Free]".
     const bool video = library.select(dir + QStringLiteral("/clip")) && settleEvents(window);
     expect(video && shownModes() == u"Cover,Fit,Center,Stretch,Free", QStringLiteral("S15.727: the video (opened %1) shows [%2]").arg(video).arg(shownModes()));
-    // GOAL: S15.1134, video half. CONTROL: the Paused row's `visible:` made `false` (control_batch T7a, reverted)
-    //       -> red, "S15.1134: on the video ... the Paused switch is 0".
+    // GOAL: S15.1134, video half. CONTROL: app/qml/WallpaperPanel.qml, control_batch.sh 2026-12-20, reverted: the Paused row's
+    //       `visible:` made `false` -> red, "S15.1134: on the video (opened 1) the Paused switch is 0".
     expect(video && pausedShown() == 1, QStringLiteral("S15.1134: on the video (opened %1) the Paused switch is %2; expected 1 (shown)").arg(video).arg(pausedShown()));
 }
 
-// P4.18
-void sourceProblemsBanner(QQmlEngine& engine, QQuickWindow& window, const QString& root) {
+// P4.18, P4.30: a library that could not be listed, or only in part.
+void sourceProblems(QQmlEngine& engine, QQuickWindow& window, const QString& root) {
     const QString top = root + QStringLiteral("/sources-view");
     const QString wpx = top + QStringLiteral("/wallpapers");
     const QString steam = top + QStringLiteral("/steam");
-    const QString item = steamItemFolder(steam) + QStringLiteral("/1001");
-    if (!QDir().mkpath(top) || !writeBytes(wpx, "a file") || !writeSteamRoot(steam, {steam}).isEmpty() ||
-        !writeItem(steam, QStringLiteral("1001"), videoItem(QStringLiteral("Rain"))).isEmpty()) {
-        harnessFailure("P4.18: the failing library and the fake Steam could not be written");
+    if (!QDir().mkpath(top) || !writeBytes(wpx, "a file")) {
+        harnessFailure("P4.18: the failing library could not be written");
         return;
     }
     LibraryManager library(wpx, 30, 200, LibraryManager::Watching::Inotify, 2000, {steam});
-    // Never asked to scan: the view requires one, and its banners stay empty.
     Importer importer(top + QStringLiteral("/drop"), wpx, 30);
     library.rescan();
-    const auto view = load(engine, window, "LibraryView", library, &importer);
-    const QString heading = QStringLiteral("Some wallpapers could not be listed.");
-    const QString reason = wpx + QStringLiteral(" is not a folder.");
-    const bool listed = view && waitUntil([&] { return library.state() == LibraryManager::State::Ready && library.wallpapers().size() == 1; }, kWaitMs) &&
-                        settleEvents(window);
-    if (!listed) {
-        expect(!view, QStringLiteral("P4.18: the Wallpaper Engine video beside a failing library never listed"));
+    const auto view = loadLibrary(engine, window, library, importer);
+    const bool failed = view && waitUntil([&] { return library.state() == LibraryManager::State::Unavailable; }, kWaitMs) && settleEvents(window);
+    if (!failed) {
+        expect(!view, QStringLiteral("P4.18: a library whose folder is a file never read as unavailable"));
         return;
     }
-    // GOAL: P4.18 -- while the library is Ready and `problems` is not empty, a banner reads "Some
-    //       wallpapers could not be listed." and each problem, with no Dismiss button; when it is
-    //       Unavailable the banner is gone and the centred message says why; with no problems it is gone.
-    // WHY-THIS-SHAPE: the banner is found by its label whether shown or not, so hidden is told apart from
-    //       missing; the Dismiss button is looked for inside that banner only, beside the import banners'.
-    // CONTROL: app/qml/LibraryView.qml, 2026-11-11, control_batch, each alone, reverted: the banner's
-    //       `dismissible: false` deleted -> red, "P4.18: ... Dismiss shown 1"; `root.library.state ===
-    //       LibraryManager.Ready &&` deleted -> red, "P4.18: with nothing listed the view reads [...]";
-    //       `root.library.problems.length > 0` made `true` -> red, "P4.18: with no problems the view reads [...]".
-    QQuickItem* banner = bannerStarting(view.get(), heading);
-    QQuickItem* dismiss = banner ? buttonNamed(banner, QStringLiteral("Dismiss")) : nullptr;
-    expect(banner && banner->isVisible() && textsUnder(view.get()).contains(heading + u'\n' + reason) && !(dismiss && dismiss->isVisible()),
-           QStringLiteral("P4.18: beside a listed item the problems banner is %1, Dismiss shown %2; the view reads [%3]")
-               .arg(banner ? (banner->isVisible() ? QStringLiteral("shown") : QStringLiteral("hidden")) : QStringLiteral("missing"))
-               .arg(dismiss && dismiss->isVisible()).arg(textsUnder(view.get())));
+    // GOAL: P4.18 -- with nothing listed the view says why in the middle, and Import and Settings can still be reached. (That a
+    //       library listed in part says so in a bar is Main.qml's.)
+    // CONTROL: app/qml/LibraryView.qml, control_batch.sh 2026-12-20, each alone, reverted: the Unavailable sentence's reason made ""
+    //       -> red, "P4.18: with nothing listed the view reads"; the gear given `visible: root.listing` -> red, "Settings shown 0".
+    const QString centred = QStringLiteral("Wallpapers could not be listed. %1 is not a folder.").arg(wpx);
+    const QQuickItem* import = buttonNamed(view.get(), QStringLiteral("Import wallpapers"));
+    const QQuickItem* settings = buttonNamed(view.get(), QStringLiteral("Settings"));
+    expect(textReading(view.get(), centred) && import && import->isVisible() && settings && settings->isVisible(),
+           QStringLiteral("P4.18: with nothing listed the view reads [%1], Import shown %2, Settings shown %3")
+               .arg(textsUnder(view.get())).arg(import && import->isVisible()).arg(settings && settings->isVisible()));
 
-    QDir(item).removeRecursively();
-    const bool empty = waitUntil([&] { return library.state() == LibraryManager::State::Unavailable; }, kWaitMs) && settleEvents(window);
-    const QString centred = QStringLiteral("Wallpapers could not be listed. %1").arg(reason);
-    expect(empty && !textsUnder(view.get()).contains(heading) && textsUnder(view.get()).contains(centred),
-           QStringLiteral("P4.18: with nothing listed the view reads [%1]").arg(textsUnder(view.get())));
-
-    if (!QFile::remove(wpx) || !writeFolder(wpx + QStringLiteral("/ocean"), planEntries(QByteArray(kPlanManifest))).isEmpty()) {
-        harnessFailure("P4.18: the library folder could not be put back");
-        return;
-    }
-    library.rescan();
-    const bool clean = waitUntil([&] { return library.state() == LibraryManager::State::Ready && library.problems().isEmpty() && library.wallpapers().size() == 1; }, kWaitMs) &&
-                       settleEvents(window);
-    expect(clean && !textsUnder(view.get()).contains(heading),
-           QStringLiteral("P4.18: with no problems the view reads [%1]").arg(textsUnder(view.get())));
-
-    // GOAL: P4.30, P4.18 -- an empty library whose only problem is a Steam one shows the import
-    //       instructions and the problems banner together.
-    // WHY-THIS-SHAPE: the banner is found and must be visible, and the instructions are compared whole, so
-    //       a view that shows either alone fails.
-    // CONTROL: app/qml/LibraryView.qml, 2026-11-11, control_batch, each alone, reverted, each red with "P4.30: an
-    //       empty library with only a Steam problem ...": the banner's text needing `grid.count > 0` -> "shows banner
-    //       0"; the "No wallpapers yet" sentence emptied while there are problems -> "shows banner 1 and reads [...]"
-    //       without it; app/library/library_manager.cpp state() Unavailable with only Steam problems -> "(reached 0)".
-    if (!QDir(wpx + QStringLiteral("/ocean")).removeRecursively() ||
+    // GOAL: P4.30 -- an empty library whose only problem is a Steam one still shows the import instructions.
+    // CONTROL: control_batch.sh 2026-12-20, each alone, reverted: app/qml/LibraryView.qml, the "No wallpapers yet" sentence emptied
+    //       while there are problems -> red, "P4.30: an empty library with only a Steam problem (reached 1) reads";
+    //       app/library/library_manager.cpp, state() Unavailable with only Steam problems -> red, "(reached 0)".
+    if (!QFile::remove(wpx) || !QDir().mkpath(wpx) || !writeSteamRoot(steam, {steam}).isEmpty() ||
         !writeBytes(steam + QStringLiteral("/steamapps/libraryfolders.vdf"), "\"libraryfolders\" {")) {
-        harnessFailure("P4.30: the library could not be emptied, or the list cut off");
+        harnessFailure("P4.30: the library could not be emptied, or Steam's list cut off");
         return;
     }
     library.rescan();
     const bool steamOnly = waitUntil([&] { return library.state() == LibraryManager::State::Ready && library.wallpapers().isEmpty() && library.problems().size() == 1; }, kWaitMs) &&
                            settleEvents(window);
     const QString none = QStringLiteral("No wallpapers yet. Import a .wpx file, or put one in %1.").arg(importer.dropDirectory());
-    QQuickItem* steamBanner = bannerStarting(view.get(), heading);
-    expect(steamOnly && textsUnder(view.get()).contains(none) && steamBanner && steamBanner->isVisible() &&
-               textsUnder(view.get()).contains(heading + u'\n' + library.problems().value(0)),
-           QStringLiteral("P4.30: an empty library with only a Steam problem (reached %1) shows banner %2 and reads [%3]")
-               .arg(steamOnly).arg(steamBanner && steamBanner->isVisible()).arg(textsUnder(view.get())));
+    expect(steamOnly && textReading(view.get(), none),
+           QStringLiteral("P4.30: an empty library with only a Steam problem (reached %1) reads [%2]").arg(steamOnly).arg(textsUnder(view.get())));
 }
 
 // Two 1x1 frames, red then green, a tenth of a second each, looping: the GIF format written by hand
@@ -1193,9 +1613,8 @@ qreal drawnOpacity(const QQuickItem* item) {
     return opacity;
 }
 
-// A GIF preview plays only while looked at: on a tile while the pointer is over it, and on the open
-// item's page; it is not there otherwise. Not checked: the pixels updatePaintNode() draws (nothing
-// here grabs the window), so a player that is "shown" but draws nothing or draws wrongly passes.
+// A GIF preview plays only under the pointer, on a tile and in the panel; it is not there otherwise. Not checked: the pixels
+// updatePaintNode() draws (nothing here grabs the window), so a player that is "shown" but draws nothing or draws wrongly passes.
 // GOAL: AnimatedPreview (app/library/animated_preview.cpp, app/qml/LibraryView.qml) exists on a tile
 //       only while the pointer is over it, plays there (`shown`, set when the first frame decodes),
 //       hides the still under it while playing and gives it back after, and keeps an unusable tile's
@@ -1204,15 +1623,13 @@ qreal drawnOpacity(const QQuickItem* item) {
 //       checked to be on no tile, since Qt Quick re-delivers hover to new items under a pointer left
 //       by earlier tests. Two tiles, one usable and one faded (a Steam web item with a GIF preview),
 //       since the fade lives on an item the GIF shares and a usable tile cannot show it is lost.
-// CONTROL: control_batch.sh, app_library_view (T34a, 2026-12-10), each in
-//       app/qml/LibraryView.qml unless named: the Loader's `active` without `hover.hovered` -> "FAIL:
-//       P4-9A: a tile not pointed at has a GIF player"; `active: false` -> "FAIL: P4-9A: the tile under
-//       the pointer does not play its GIF (usable)"; the Image's `visible` line removed -> "FAIL: P4-9A:
-//       the still preview shows under the playing GIF (usable)"; the fade moved from the wrapping Item
-//       to the Image -> "FAIL: P4-9A: the faded tile's GIF plays unfaded (1)"; the Image's `visible` made
-//       `false` -> "FAIL: P4-9A: the still preview stays hidden after the GIF stops (usable)";
-//       app/library/animated_preview.cpp never setting `painted` on the first frame -> "FAIL: P4-9A: the
-//       tile under the pointer does not play its GIF (usable)". The entry has no phases; each ran whole.
+// CONTROL: control_batch.sh, re-run 2026-12-20, each alone, reverted, in app/qml/LibraryView.qml: the Loader's `active` without
+//       `hover.hovered` -> red, "P4-9A: a tile not pointed at has a GIF player"; `active: false` -> red, "P4-9A: the tile under
+//       the pointer does not play its GIF (usable)"; the Image's `visible` line removed -> red, "P4-9A: the still preview shows
+//       under the playing GIF (usable)"; the fade moved from the wrapping Item to the Image -> red, "P4-9A: the faded tile's
+//       GIF plays unfaded"; the Image's `visible` made `false` -> red, "P4-9A: the still preview stays hidden after the GIF
+//       stops (usable)"; the HoverHandler's answer kept once the pointer has come -> red, "P4-9A: the GIF player outlives the
+//       pointer leaving its tile (usable)".
 void animatedPreviews(QQmlEngine& engine, QQuickWindow& window, const QString& scratchPath) {
     constexpr const char* goals = "P4-9A (animated previews)";
     const QString dir = scratchPath + QStringLiteral("/gifs");
@@ -1246,7 +1663,7 @@ void animatedPreviews(QQmlEngine& engine, QQuickWindow& window, const QString& s
         QTest::mouseMove(&window, away);
         settleEvents(window);
         Importer importer(scratchPath + QStringLiteral("/gif-drop"), dir, 30);
-        const auto view = load(engine, window, "LibraryView", library, &importer);
+        const auto view = loadLibrary(engine, window, library, importer);
         if (!view || !settleEvents(window)) {
             notVerified(goals, "the grid did not load or was never laid out");
             return;
@@ -1295,56 +1712,56 @@ void animatedPreviews(QQmlEngine& engine, QQuickWindow& window, const QString& s
                    QStringLiteral("P4-9A: the still preview stays hidden after the GIF stops (%1)").arg(which));
         }
     }
-    KScreenClient kscreen(dbusSource(QStringLiteral("io.wallpaperx.test.KScreen.unowned")));
-    DaemonClient daemon(QDBusConnection::sessionBus(), QStringLiteral("io.wallpaperx.test.Daemon.unowned"));
-    PlasmaController plasma(QDBusConnection::sessionBus(), QStringLiteral("io.wallpaperx.test.PlasmaShell.unowned"), 2000);
-    ApplyController applier(kscreen, library, daemon, plasma, scratchPath + QStringLiteral("/gif-screen-settings.json"));
+    Unserved unserved(library, scratchPath + QStringLiteral("/gif-screen-settings.json"));
     if (!library.select(dir + QStringLiteral("/moving"))) {
         harnessFailure(std::string(goals) + ": the GIF wallpaper could not be opened");
         return;
     }
-    const auto view = load(engine, window, "WallpaperDetail", library, nullptr, &applier);
+    const auto view = loadPanel(engine, window, library, unserved.kscreen, unserved.daemon, unserved.applier);
     if (!view || !settleEvents(window)) {
-        notVerified(goals, "the detail view did not load or was never laid out");
+        notVerified(goals, "the panel did not load or was never laid out");
         return;
     }
-    // GOAL: the detail page (app/qml/WallpaperDetail.qml) plays the GIF with its still hidden, and the
-    //       player is gone while the page is hidden or the window minimised.
-    // WHY-THIS-SHAPE: the page is shown again before minimising, so the minimise check starts from a
-    //       playing player rather than from one the hiding already removed.
-    // CONTROL: control_batch.sh, app_library_view (T34a, 2026-12-10), in
-    //       app/qml/WallpaperDetail.qml: `root.visible &&` dropped from the Loader -> "FAIL: P4-9A: the
-    //       page's GIF player outlives the page being hidden"; the Window.Minimized term dropped -> "FAIL:
-    //       P4-9A: the page's GIF player outlives the window being minimised"; the Image's `visible` line
-    //       removed -> "FAIL: P4-9A: the page's still preview shows under the playing GIF".
+    // GOAL: P4-9A -- the panel's preview is still until the pointer is on it, plays then with its still hidden, and stops when the
+    //       pointer leaves or the panel is hidden.
+    // WHY-THIS-SHAPE: the panel is always shown, so a preview that played whenever it is shown would never stop; it is looked for
+    //       before the pointer comes, and the player gone is waited for each time, its absence the failure.
+    // CONTROL: app/qml/WallpaperPanel.qml, control_batch.sh 2026-12-20, each alone, reverted: the Loader's `active` without
+    //       `previewHover.hovered` -> red, "P4-9A: the panel plays its GIF with the pointer elsewhere"; without `root.visible &&`, and
+    //       with the HoverHandler's answer kept while the panel is hidden -> red, "P4-9A: the panel's GIF player outlives the panel
+    //       being hidden" (the first alone stays green: a hidden panel loses the pointer too); that answer kept once the pointer
+    //       has come -> red, "P4-9A: the panel's GIF player outlives the pointer leaving its preview"; the Image's `visible` line removed -> red, "P4-9A:
+    //       the panel's still preview shows under the playing GIF".
     const QUrl previewUrl = library.selectedWallpaper().previewSource();
     QQuickItem* still = nullptr;
     for (QQuickItem* image : allInheriting(view.get(), "QQuickImage")) {
         if (image->property("source").toUrl() == previewUrl) still = image;
     }
-    const bool pagePlays = playing(view.get());
-    expect(pagePlays, QStringLiteral("P4-9A: the open item's page does not play its GIF"));
-    if (still == nullptr) {
-        harnessFailure(std::string(goals) + ": the page shows no Image of the selected preview");
-    } else if (pagePlays) {
-        expect(!still->isVisible(), QStringLiteral("P4-9A: the page's still preview shows under the playing GIF"));
-    }
-    view->setVisible(false);
-    expect(waitUntil([&] { return players(view.get()).isEmpty(); }, kWaitMs),
-           QStringLiteral("P4-9A: the page's GIF player outlives the page being hidden"));
-    view->setVisible(true);
-    if (!playing(view.get())) {
-        expect(false, QStringLiteral("P4-9A: the page does not play its GIF again once shown"));
+    if (still == nullptr || !waitUntil([&] { return still->property("status").toInt() == 1; }, kWaitMs)) {
+        harnessFailure(std::string(goals) + ": the panel shows no loaded Image of the open wallpaper's preview");
         return;
     }
-    window.showMinimized();
-    if (!waitUntil([&] { return window.visibility() == QWindow::Minimized; }, kWaitMs)) {
-        notVerified(goals, "the offscreen platform never reported the window minimised");
-    } else {
-        expect(waitUntil([&] { return players(view.get()).isEmpty(); }, kWaitMs),
-               QStringLiteral("P4-9A: the page's GIF player outlives the window being minimised"));
+    settleEvents(window);
+    expect(players(view.get()).isEmpty(), QStringLiteral("P4-9A: the panel plays its GIF with the pointer elsewhere"));
+    QTest::mouseMove(&window, centreOf(still));
+    const bool plays = playing(view.get());
+    expect(plays, QStringLiteral("P4-9A: the panel's preview under the pointer does not play its GIF"));
+    if (plays) {
+        expect(!still->isVisible(), QStringLiteral("P4-9A: the panel's still preview shows under the playing GIF"));
     }
-    window.showNormal();
+    QTest::mouseMove(&window, away);
+    expect(waitUntil([&] { return players(view.get()).isEmpty() && still->isVisible(); }, kWaitMs),
+           QStringLiteral("P4-9A: the panel's GIF player outlives the pointer leaving its preview"));
+    QTest::mouseMove(&window, centreOf(still));
+    if (!playing(view.get())) {
+        expect(false, QStringLiteral("P4-9A: the panel does not play its GIF again once pointed at"));
+        return;
+    }
+    view->setVisible(false);
+    // The Loader's own state: a hidden panel's items are looked for whatever their visibility.
+    expect(waitUntil([&] { return players(view.get()).isEmpty(); }, kWaitMs),
+           QStringLiteral("P4-9A: the panel's GIF player outlives the panel being hidden"));
+    QTest::mouseMove(&window, away);
 }
 
 // The GIF colour table of the black-led fixtures; an index is its colour.
@@ -1493,7 +1910,7 @@ void blackLedPreviews(const QString& scratchPath) {
     // WHY-THIS-SHAPE: the provider is asked first, as a tile asks before anyone hovers, so the hover below reads
     //       the start the still remembered, as in the app. The fade has a dark frame before its bright one, so a
     //       still taken at the first frame that is not black is told from the right one.
-    // CONTROL: control_batch.sh, app_library_view, T61a 2026-12-17, each alone, restored, in
+    // CONTROL: control_batch.sh, app_library_view, T61a 2026-12-17 and re-run 2026-12-20, each alone, restored, in
     //       app/library/preview_image_provider.cpp: requestImage()'s `if (reader.supportsAnimation())` made false
     //       -> "FAIL: P4.479: the still of "black with a mark, then a fade in" shows black, not bright grey"; lookOf()'s
     //       lit mask 0x00E0E0E0 made 0x00C0C0C0 -> "FAIL: P4.479: the still of "a dark picture first" shows yellow,
@@ -1524,7 +1941,7 @@ void blackLedPreviews(const QString& scratchPath) {
     //       arrives, since a frame passed over at speed is held for 0 ms: waiting on a timer and grabbing would
     //       miss one wrongly drawn. Grabs are compared against the colours the loop may draw, not an exact
     //       sequence, since a slow pass may miss a 150 ms frame; the window's own magenta shows a clear frame.
-    // CONTROL: control_batch.sh, app_library_view, T61a 2026-12-17, each alone, restored. In
+    // CONTROL: control_batch.sh, app_library_view, T61a 2026-12-17 and re-run 2026-12-20, each alone, restored. In
     //       app/library/animated_preview.cpp: Playing's `first(start.frame), looking(start.unfinished)` made
     //       `first(0), looking(true)` -> "FAIL: P4.480: hovering "black with a mark, then a fade in" starts on dark
     //       grey, not on bright grey"; `bool drawn = frame >= current.first` made `true` -> "... "clear, then black"
@@ -1591,21 +2008,23 @@ void blackLedPreviews(const QString& scratchPath) {
     }
 }
 
-// GOAL: P4-10A, P4.259 -- a scene's detail page (app/qml/WallpaperDetail.qml) lays out the author's page:
+// GOAL: P4-10A, P4.259 -- the panel (app/qml/WallpaperPanel.qml) lays out a scene's settings as its author did:
 //       group headings (a nameless one reading "Settings"), a label with a rule, settings in order; an
 //       entry whose condition is false appears as soon as the value it reads is changed (not applied); a
-//       click on a heading hides what it owns and a second shows it again; a slider with a `precision`
-//       shows that many decimals, trailing zeros kept; author text that decodes to markup is shown as
-//       those characters, never as rich text.
+//       click on a heading hides what it owns and a second shows it again, its sign saying which; a slider with a
+//       `precision` shows that many decimals, trailing zeros kept; author text that decodes to markup is shown as
+//       those characters, never as rich text. S15.1261 -- a web address in an author's note is not shown.
 // WHY-THIS-SHAPE: the entries are collected afresh on every read, since a rescan rebuilds the Repeater;
-//       the markup arrives as entities so it survives labelLines() and reaches QML as "<b>" text -- a
-//       fixture whose tags are stripped in C++ could not tell a PlainText Label from a rich one. Values
-//       are changed through the library, as the page's own controls do.
-// CONTROL: app/qml/WallpaperDetail.qml, T35a 2026-12-10, control_batch (whole entry), each alone, restored:
-//       `qsTr("Settings")` made "" -> red, "the page opens as [... | ▾ | Late]"; the note's `visible` made true ->
-//       red, "..., note [WallpaperX cannot offer ...]"; shownEntries read from {} -> red, "with Seconds on (taken
-//       1) the page reads [▾ Clock <i> | Seconds | --- ...]"; the author's decimals through String(Number(..)) ->
-//       red, "... | Size 0.5 | ..."; the heading's onClicked emptied -> red, "closing Clock reads [▾ Clock ...".
+//       the markup arrives as entities so it survives noteLines() and reaches QML as "<b>" text -- a
+//       fixture whose tags are stripped in C++ could not tell a plain Label from a rich one. Values
+//       are changed through the library, as the panel's own controls do. How addresses are found is
+//       app_wallpaper_engine's; one note shows that the panel reads its notes through it.
+// CONTROL: control_batch.sh 2026-12-20, each alone, reverted: app/qml/WallpaperPanel.qml, `qsTr("Settings")` made "" -> red,
+//       "P4-10A: the page opens as"; the note's `visible` made true -> red, "note [WallpaperX cannot offer"; shownEntries read
+//       from {} -> red, "P4-10A: with Seconds on (taken 1) the page reads [Clock <i> − | Seconds | ---"; the author's decimals
+//       through String(Number(..)) -> red, "| Size 0.5 |"; the heading's onClicked emptied -> red, "P4-10A: closing Clock reads
+//       [Clock <i> −"; its sign's `heading.open ?` made `true ?` -> red, the same; shared/we_settings_page.cpp, the notes read
+//       through labelLines() -> red, "Follow https://e.invalid/me for more".
 void scenePage(QQmlEngine& engine, QQuickWindow& window, const QString& scratchPath) {
     constexpr const char* goals = "P4-10A (the scene settings page)";
     const QString steam = scratchPath + QStringLiteral("/page-steam");
@@ -1614,11 +2033,12 @@ void scenePage(QQmlEngine& engine, QQuickWindow& window, const QString& scratchP
         "show":{"order":2,"text":"Seconds","type":"bool","value":false},
         "size":{"order":3,"text":"Size","type":"slider","value":0.5,"min":0,"max":1,"precision":2,"condition":"show.value"},
         "note":{"order":4,"text":"<hr><b>Note</b> <a href='https://e.invalid/'>site</a><img src='https://e.invalid/a.png'> &lt;img src='http://e.invalid/b.png'&gt;&lt;b&gt;x&lt;/b&gt;","type":"text","value":false},
-        "other":{"order":5,"text":"Other","type":"group","value":""},
-        "glow":{"order":6,"text":"Glow","type":"bool","value":true},
-        "mode":{"order":7,"text":"Mode","type":"combo","value":"a","options":[{"label":"&lt;img src='http://e.invalid/c.png'&gt;A","value":"a"},{"label":"&lt;b&gt;B&lt;/b&gt;","value":"b"}]},
-        "‎":{"order":8,"text":"<img src='https://e.invalid/a.png'>","type":"group","value":""},
-        "late":{"order":9,"text":"Late","type":"bool","value":true}})";
+        "site":{"order":5,"text":"Follow https://e.invalid/me for more","type":"text","value":false},
+        "other":{"order":6,"text":"Other","type":"group","value":""},
+        "glow":{"order":7,"text":"Glow","type":"bool","value":true},
+        "mode":{"order":8,"text":"Mode","type":"combo","value":"a","options":[{"label":"&lt;img src='http://e.invalid/c.png'&gt;A","value":"a"},{"label":"&lt;b&gt;B&lt;/b&gt;","value":"b"}]},
+        "‎":{"order":9,"text":"<img src='https://e.invalid/a.png'>","type":"group","value":""},
+        "late":{"order":10,"text":"Late","type":"bool","value":true}})";
     const QString solo = R"({"solo":{"order":1,"text":"Solo","type":"group","value":""},"one":{"order":2,"text":"One","type":"bool","value":true}})";
     if (!writeSteamRoot(steam, {steam}).isEmpty() ||
         !writeItem(steam, QStringLiteral("7001"), sceneItemWith(QStringLiteral("Page"), properties)).isEmpty() ||
@@ -1637,13 +2057,10 @@ void scenePage(QQmlEngine& engine, QQuickWindow& window, const QString& scratchP
         harnessFailure(std::string(goals) + ": the scenes were never listed or could not be opened");
         return;
     }
-    KScreenClient kscreen(dbusSource(QStringLiteral("io.wallpaperx.test.KScreen.unowned")));
-    DaemonClient daemon(QDBusConnection::sessionBus(), QStringLiteral("io.wallpaperx.test.Daemon.unowned"));
-    PlasmaController plasma(QDBusConnection::sessionBus(), QStringLiteral("io.wallpaperx.test.PlasmaShell.unowned"), 2000);
-    ApplyController applier(kscreen, library, daemon, plasma, scratchPath + QStringLiteral("/page-screen-settings.json"));
-    const auto view = load(engine, window, "WallpaperDetail", library, nullptr, &applier);
+    Unserved unserved(library, scratchPath + QStringLiteral("/page-screen-settings.json"));
+    const auto view = loadPanel(engine, window, library, unserved.kscreen, unserved.daemon, unserved.applier);
     if (!view || !settleEvents(window)) {
-        notVerified(goals, "the detail view did not load or was never laid out");
+        notVerified(goals, "the panel did not load or was never laid out");
         return;
     }
     const auto entries = [&] {
@@ -1654,20 +2071,21 @@ void scenePage(QQmlEngine& engine, QQuickWindow& window, const QString& scratchP
     };
     // Author text drawn as anything but plain text, by the text it holds.
     QStringList notPlain;
-    // What each shown entry shows, top to bottom: its visible texts, a rule as "---".
+    // What each shown entry shows, top to bottom: its visible texts, an author's rule as "---".
     const auto page = [&] {
         settleEvents(window);
         QStringList out;
         for (QQuickItem* entry : entries()) {
             if (!entry->isVisible()) continue;
             QStringList parts;
+            const bool label = entry->property("modelData").value<SettingsEntry>().kind == u"label";
             for (QQuickItem* child : allInheriting(entry, "QQuickItem")) {
                 if (!child->isVisible()) continue;
                 const QVariant text = child->property("text");
                 if (child->inherits("QQuickText") && !text.toString().isEmpty()) {
                     parts.append(text.toString());
                     if (child->property("textFormat").toInt() != Qt::PlainText) notPlain.append(text.toString());
-                } else if (child->inherits("QQuickRectangle") && child->height() == 1) {
+                } else if (label && child->inherits("QQuickRectangle") && child->height() == 1) {
                     parts.append(QStringLiteral("---"));
                 }
             }
@@ -1688,8 +2106,7 @@ void scenePage(QQmlEngine& engine, QQuickWindow& window, const QString& scratchP
         for (QQuickItem* entry : entries()) {
             if (entry->property("modelData").value<SettingsEntry>().kind == u"group") {
                 if (QQuickItem* heading = firstInheriting(entry, "QQuickAbstractButton")) {
-                    QTest::mouseClick(&window, Qt::LeftButton, {}, centreOf(heading));
-                    return true;
+                    return click(window, heading);
                 }
             }
         }
@@ -1699,19 +2116,20 @@ void scenePage(QQmlEngine& engine, QQuickWindow& window, const QString& scratchP
     const QString noteOnPage = note();
     const bool shownOn = library.setPropertyValue(QStringLiteral("scene.show"), true);
     const QString withSize = page();
-    const QString kStart = QStringLiteral("▾ Clock <i> | Seconds | --- Note site <img src='http://e.invalid/b.png'><b>x</b> | ▾ Other | Glow | Mode | ▾ Settings | Late");
-    expect(start == kStart && noteOnPage.isEmpty(), QStringLiteral("P4-10A: the page opens as [%1], note [%2]").arg(start, noteOnPage));
-    expect(shownOn && withSize == u"▾ Clock <i> | Seconds | Size 0.50 | --- Note site <img src='http://e.invalid/b.png'><b>x</b> | ▾ Other | Glow | Mode | ▾ Settings | Late",
+    const QString body = QStringLiteral("--- Note site <img src='http://e.invalid/b.png'><b>x</b> | Follow for more | ");
+    const QString rest = QStringLiteral("Other − | Glow | Mode <img src='http://e.invalid/c.png'>A | Settings − | Late");
+    expect(start == QStringLiteral("Clock <i> − | Seconds | ") + body + rest && noteOnPage.isEmpty(),
+           QStringLiteral("P4-10A: the page opens as [%1], note [%2]").arg(start, noteOnPage));
+    expect(shownOn && withSize == QStringLiteral("Clock <i> − | Seconds | Size 0.50 | ") + body + rest,
            QStringLiteral("P4-10A: with Seconds on (taken %1) the page reads [%2]").arg(shownOn).arg(withSize));
 
     // GOAL: P4.259 -- a drop-down's entries show the author's option labels as plain text, markup
     //       decoded from entities shown as those characters, and the current option bold.
     // WHY-THIS-SHAPE: the popup is opened so its delegates exist; an entry's label is read for its
     //       textFormat as well as its text, since the text alone is the same plain or rich.
-    // CONTROL: app/qml/WallpaperDetail.qml, T35a 2026-12-10, control_batch, each alone, restored: the entry
-    //       Label's `textFormat: Text.PlainText` deleted -> red, "the drop-down's entries read [<img
-    //       src='http://e.invalid/c.png'>A/format 2/bold | <b>B</b>/format 2]"; its `font.bold` deleted -> red,
-    //       "[<img src='http://e.invalid/c.png'>A/format 0 | <b>B</b>/format 0]".
+    // CONTROL: control_batch.sh 2026-12-20, each alone, reverted: app/qml/style/ItemDelegate.qml, its text's `textFormat:
+    //       Text.PlainText` deleted -> red, "P4.259: the drop-down's entries read [<img src='http://e.invalid/c.png'>A/format 2";
+    //       app/qml/style/ComboBox.qml, the entry's `font.weight` line deleted -> red, "A/format 0 |".
     QQuickItem* combo = nullptr;
     for (QQuickItem* entry : entries()) {
         for (QQuickItem* c : allInheriting(entry, "QQuickComboBox")) {
@@ -1750,7 +2168,7 @@ void scenePage(QQmlEngine& engine, QQuickWindow& window, const QString& scratchP
     const QString closed = page();
     clickHeading();
     const QString reopened = page();
-    expect(clicked && closed == u"▸ Clock <i> | ▾ Other | Glow | Mode | ▾ Settings | Late" && reopened == withSize,
+    expect(clicked && closed == QStringLiteral("Clock <i> + | ") + rest && reopened == withSize,
            QStringLiteral("P4-10A: closing Clock reads [%1], opening it again [%2]").arg(closed, reopened));
 
     // GOAL: P4.260 -- a closed group stays closed across a rescan that changes the same item, and is open
@@ -1758,10 +2176,9 @@ void scenePage(QQmlEngine& engine, QQuickWindow& window, const QString& scratchP
     // WHY-THIS-SHAPE: the rescan changes the item's title and waits for the chosen wallpaper to carry it,
     //       so the page has provably been handed a new wallpaper; a rescan of identical files might
     //       change nothing the page sees. A wait that never sees the title fails rather than passing.
-    // CONTROL: app/qml/WallpaperDetail.qml, T35a 2026-12-10, control_batch, each alone, restored:
-    //       `onGroupsKeyChanged` made `onChosenChanged` -> red, "P4.260: after a rescan (seen 1) the closed page
-    //       reads [▾ Clock <i> | Seconds | ...]"; the reset line deleted -> red, "another wallpaper reads [▸ Solo],
-    //       and this one chosen back [▸ Clock <i> | ...]".
+    // CONTROL: app/qml/WallpaperPanel.qml, control_batch.sh 2026-12-20, each alone, reverted: `onGroupsKeyChanged` made
+    //       `onChosenChanged` -> red, "P4.260: after a rescan (seen 1) the closed page reads [Clock <i> −"; the reset line
+    //       deleted -> red, "P4.260: another wallpaper reads [Solo +".
     clickHeading();
     const QString closedAgain = page();
     const bool rewritten = writeItem(steam, QStringLiteral("7001"), sceneItemWith(QStringLiteral("Page 2"), properties)).isEmpty();
@@ -1772,16 +2189,15 @@ void scenePage(QQmlEngine& engine, QQuickWindow& window, const QString& scratchP
     const QString soloPage = page();
     const bool back = library.select(item);
     const QString afterReturn = page();
-    expect(rescanned && closedAgain == u"▸ Clock <i> | ▾ Other | Glow | Mode | ▾ Settings | Late" && afterRescan == closedAgain,
+    expect(rescanned && closedAgain == closed && afterRescan == closedAgain,
            QStringLiteral("P4.260: after a rescan (seen %1) the closed page reads [%2], was [%3]").arg(rescanned).arg(afterRescan, closedAgain));
-    expect(away && back && soloPage == u"▾ Solo | One" && afterReturn.startsWith(u"▾ Clock <i> | Seconds"),
+    expect(away && back && soloPage == u"Solo − | One" && afterReturn.startsWith(u"Clock <i> − | Seconds"),
            QStringLiteral("P4.260: another wallpaper reads [%1], and this one chosen back [%2]").arg(soloPage, afterReturn));
 
     // GOAL: P4.261 -- with no setting entry on its page, a scene that declares no setting says it has
     //       none of its own, one whose declared settings are all left out says they cannot be offered.
-    // CONTROL: app/qml/WallpaperDetail.qml, T35a 2026-12-10, control_batch, restored: `declaresSettings ?`
-    //       negated -> red, "a scene of labels notes [WallpaperX cannot offer ...], one with its settings left out
-    //       [This wallpaper has no settings of its own.]".
+    // CONTROL: app/qml/WallpaperPanel.qml, control_batch.sh 2026-12-20, reverted: `declaresSettings ?` negated -> red, "P4.261: a
+    //       scene of labels notes [WallpaperX cannot offer".
     const bool words = library.select(other("7003"));
     const QString wordsNote = note();
     const bool empty = library.select(other("7004"));
@@ -1792,11 +2208,355 @@ void scenePage(QQmlEngine& engine, QQuickWindow& window, const QString& scratchP
     library.resetPropertyValues();
 
     // GOAL: P4.259 -- no author text on the page (heading, label line) is drawn as anything but plain text.
-    // CONTROL: app/qml/WallpaperDetail.qml, T35a 2026-12-10, control_batch, each alone, restored: the label line's
-    //       `textFormat: Text.PlainText` deleted -> red, "author text drawn other than as plain text: [Note site
-    //       <img src='http://e.invalid/b.png'><b>x</b> | ...]"; the heading's deleted -> red, "[▾ Clock <i> | ▾ Other
-    //       | ▾ Settings | ...]".
+    // CONTROL: app/qml/style/Label.qml, control_batch.sh 2026-12-20, reverted: its `textFormat: Text.PlainText` deleted -> red,
+    //       "P4.259: author text drawn other than as plain text: [Clock <i>".
     expect(notPlain.isEmpty(), QStringLiteral("P4.259: author text drawn other than as plain text: [%1]").arg(notPlain.join(u" | ")));
+}
+
+// S15.1260: each kind of control of a scene's settings, used as the user does.
+void controlsWrite(QQmlEngine& engine, QQuickWindow& window, const QString& scratchPath) {
+    const QString steam = scratchPath + QStringLiteral("/controls-steam");
+    const char* properties = R"({
+        "size":{"order":1,"text":"Size","type":"slider","value":0.5,"min":0,"max":1,"step":0.01},
+        "glow":{"order":2,"text":"Glow","type":"bool","value":true},
+        "mode":{"order":3,"text":"Mode","type":"combo","value":"a","options":[{"label":"Alpha","value":"a"},{"label":"Beta","value":"b"}]},
+        "words":{"order":4,"text":"Words","type":"textinput","value":"Hi"}})";
+    if (!writeSteamRoot(steam, {steam}).isEmpty() ||
+        !writeItem(steam, QStringLiteral("8001"), sceneItemWith(QStringLiteral("Controls"), properties)).isEmpty()) {
+        harnessFailure("S15.1260: the scene item could not be written");
+        return;
+    }
+    LibraryManager library(scratchPath + QStringLiteral("/controls-library"), 30, 200, LibraryManager::Watching::Inotify, 2000, {steam});
+    library.rescan();
+    if (!waitUntil([&] { return library.state() == LibraryManager::State::Ready && library.wallpapers().size() == 1; }, kWaitMs) ||
+        !library.select(steamItemFolder(steam) + QStringLiteral("/8001"))) {
+        harnessFailure("S15.1260: the scene was never listed or could not be opened");
+        return;
+    }
+    Unserved unserved(library, scratchPath + QStringLiteral("/controls-screen-settings.json"));
+    const auto view = loadPanel(engine, window, library, unserved.kscreen, unserved.daemon, unserved.applier);
+    if (!view || !settleEvents(window)) {
+        notVerified("S15.1260", "the panel did not load or was never laid out");
+        return;
+    }
+    const auto value = [&](const char* key) { return library.propertyValues().value(QStringLiteral("scene.") + QString::fromLatin1(key)); };
+    // The shown control of `className` in the row named `row`.
+    const auto control = [&](const char* row, const char* className) -> QQuickItem* {
+        QQuickItem* in = rowNamed(view.get(), QString::fromLatin1(row));
+        for (QQuickItem* item : in ? allInheriting(in, className) : QList<QQuickItem*>{}) {
+            if (item->isVisible()) return item;
+        }
+        return nullptr;
+    };
+
+    // GOAL: S15.1260 -- a slider, a switch, a choice and a text field each change the wallpaper's setting as they are used, the text
+    //       with every letter typed; Reset puts all of them back, in the panel as in the library.
+    // WHY-THIS-SHAPE: real presses and keys, the choice taken from its opened list, so a control that is drawn but not wired is red.
+    //       The text is read before the field loses the focus, since one sent only then was lost when the panel moved on.
+    // CONTROL: app/qml/WallpaperPanel.qml, control_batch.sh 2026-12-20, each alone, reverted: the slider's onMoved made `{}` -> red,
+    //       "S15.1260: used, they hold size 0.5"; the switch's onToggled made `{}` -> red, "glow true"; the choice's onActivated made
+    //       `{}` -> red, "mode a"; the text's onTextEdited made onEditingFinished -> red, "words Hi,"; the button's onClicked made
+    //       `{}` -> red, "S15.1260: after Reset they hold size 0.8".
+    QQuickItem* size = control("Size", "QQuickSlider");
+    QQuickItem* glow = control("Glow", "QQuickSwitch");
+    QQuickItem* mode = control("Mode", "QQuickComboBox");
+    QQuickItem* words = control("Words", "QQuickTextField");
+    if (!size || !glow || !mode || !words) {
+        expect(false, QStringLiteral("S15.1260: the page shows a slider %1, a switch %2, a choice %3 and a text field %4").arg(size != nullptr).arg(glow != nullptr).arg(mode != nullptr).arg(words != nullptr));
+        return;
+    }
+    click(window, size);
+    QTest::mouseClick(&window, Qt::LeftButton, {}, size->mapToScene(QPointF(size->width() * 0.75, size->height() / 2)).toPoint());
+    settleEvents(window);
+    click(window, glow);
+    click(window, mode);
+    QObject* popup = mode->property("popup").value<QObject*>();
+    QQuickItem* list = popup ? popup->property("contentItem").value<QQuickItem*>() : nullptr;
+    const auto beta = [&]() -> QQuickItem* { return list ? buttonNamed(list, QStringLiteral("Beta")) : nullptr; };
+    const bool listed = waitUntil([&] { return popup && popup->property("opened").toBool() && beta() && settleEvents(window); }, kWaitMs);
+    if (listed) {
+        QTest::mouseClick(&window, Qt::LeftButton, {}, centreOf(beta()));
+        settleEvents(window);
+    }
+    click(window, words);
+    QTest::keyClick(&window, Qt::Key_End);
+    type(window, QStringLiteral("!"));
+    const QVariant afterOne = value("words");
+    type(window, QStringLiteral("?"));
+    const auto held = [&] {
+        return QStringLiteral("size %1, glow %2, mode %3, words %4").arg(std::round(value("size").toDouble() * 10) / 10).arg(value("glow").toBool() ? QStringLiteral("true") : QStringLiteral("false"), value("mode").toString(), value("words").toString());
+    };
+    const QString used = held();
+    expect(used.startsWith(u"size 0.") && value("size").toDouble() > 0.6 && used.endsWith(u"glow false, mode b, words Hi!?") && afterOne == QVariant(QStringLiteral("Hi!")),
+           QStringLiteral("S15.1260: used, they hold %1, and after the first letter words %2").arg(used, afterOne.toString()));
+    click(window, buttonNamed(view.get(), QStringLiteral("Reset to defaults")));
+    const QString after = held();
+    const QString seen = QStringLiteral("%1 %2 %3 %4").arg(size->property("value").toDouble()).arg(glow->property("checked").toBool()).arg(mode->property("displayText").toString(), words->property("text").toString());
+    expect(after == u"size 0.5, glow true, mode a, words Hi" && seen == u"0.5 1 Alpha Hi",
+           QStringLiteral("S15.1260: after Reset they hold %1, and the panel shows [%2]").arg(after, seen));
+}
+
+// S15.1251, S15.1252, S15.1253: the panel with screens, a daemon and a desktop to set them on.
+void panelOnScreens(QQmlEngine& engine, QQuickWindow& window, const QString& scratchPath) {
+    constexpr const char* goals = "S15.1251-S15.1253 (the panel with a screen chosen)";
+    const QString dir = scratchPath + QStringLiteral("/on-screens");
+    const QString ocean = dir + QStringLiteral("/ocean");
+    const QString river = dir + QStringLiteral("/river");
+    if (!writeFolder(ocean, planEntriesWith(QByteArray(kPlanManifest), soundVideo())).isEmpty() ||
+        !writeFolder(river, planEntriesWith(titled("River"), soundVideo())).isEmpty() ||
+        !writeFolder(dir + QStringLiteral("/fort"), {{QStringLiteral("wallpaper.json"), "hello"}}).isEmpty()) {
+        harnessFailure(std::string(goals) + ": the wallpaper folders could not be written");
+        return;
+    }
+    FakeKScreen screens(QStringLiteral("io.wallpaperx.test.KScreen.panel"));
+    screens.config = configOf({output({.name = QStringLiteral("DP-1"), .id = 1}), output({.name = QStringLiteral("DP-2"), .id = 2, .x = qlonglong(1920)}),
+                               output({.name = QStringLiteral("DP-3"), .id = 3, .x = qlonglong(3840)})});
+    screens.edids = {{1, edidNamed("M27Q P")}, {2, edidNamed("M27Q P")}, {3, edidNamed("Studio %2")}};
+    CallLog log;
+    FakeDaemon daemonFake(QStringLiteral("io.wallpaperx.test.Daemon.panel"), &log);
+    daemonFake.outputs = {{QStringLiteral("DP-1"), 0}, {QStringLiteral("DP-2"), 1}};
+    FakeShell shellFake(QStringLiteral("io.wallpaperx.test.PlasmaShell.panel"), &log);
+    shellFake.state.order = {QStringLiteral("DP-1"), QStringLiteral("DP-2")};
+    shellFake.state.desktops = QJsonArray{plasmaDesktop(0, 0, "A"), plasmaDesktop(1, 1, "A")};
+    if (const QString fault = screens.start() + daemonFake.start() + shellFake.start(); !fault.isEmpty()) {
+        notVerified(goals, "the stand-ins could not stand up: " + fault.toStdString());
+        return;
+    }
+    LibraryManager library(dir, 30);
+    KScreenClient kscreen(dbusSource(screens.service()));
+    DaemonClient daemon(QDBusConnection::sessionBus(), daemonFake.service(), DaemonTimeouts{2000, 1500});
+    PlasmaController plasma(QDBusConnection::sessionBus(), shellFake.service(), 2000);
+    ApplyController applier(kscreen, library, daemon, plasma, scratchPath + QStringLiteral("/on-screens-settings.json"));
+    daemon.refresh();
+    kscreen.refresh();
+    if (!waitUntil([&] { return daemon.state() == DaemonClient::State::Ready && kscreen.screenName(QStringLiteral("DP-2")) == u"M27Q P (2)" &&
+                                  kscreen.screenName(QStringLiteral("DP-3")) == u"Studio %2"; }, kWaitMs) ||
+        !kscreen.select(QStringLiteral("DP-1"))) {
+        harnessFailure(std::string(goals) + ": the three screens and the daemon's status never came");
+        return;
+    }
+    const auto view = loadPanel(engine, window, library, kscreen, daemon, applier, false);
+    if (!view || !settleEvents(window)) {
+        notVerified(goals, "the panel did not load or was never laid out");
+        return;
+    }
+    // Every text the panel showed at a state asked about, for the connectors looked for at the end.
+    QStringList everShown;
+    const auto texts = [&] {
+        settleEvents(window);
+        everShown.append(textsUnder(view.get()));
+        return everShown.back();
+    };
+    const auto shows = [&](const QString& text) { return texts().split(u'|').contains(text); };
+
+    // GOAL: S15.1252 -- with nothing opened, the panel says what the chosen screen has, by the screen's name: not known yet, nothing of
+    //       WallpaperX's, a file the library does not have (only named while the library is still being read), or a wallpaper that
+    //       can no longer be set. A "%2" in a screen's name and a "%1" in a title stay. The screen's own settings are there in each case, and no Set button.
+    // WHY-THIS-SHAPE: `shown` is given as Main.qml gives it, one case after another in one panel, so each sentence is also seen to
+    //       leave; the library is read only after the first of them, which is what tells the "only named" case.
+    // CONTROL: app/qml/WallpaperPanel.qml, control_batch.sh 2026-12-20, each alone, reverted: the `root.library.state ===
+    //       LibraryManager.Ready` test taken out -> red, "S15.1252: a file, the library not read yet: the panel"; `root.shownKnown ?`
+    //       made `true ?` -> red, "S15.1252: not known yet: the panel"; the one-pass replace made
+    //       `.arg(root.screenName).arg(onScreen.title)` -> red, "S15.1252: a screen named with a marker: the panel"; the usable test
+    //       taken out -> red, "S15.1252: one that can no longer be set: the panel"; the screen's settings shown only for a usable
+    //       wallpaper -> red, "its settings 0".
+    const auto states = [&](const char* what, const QVariantMap& onScreen, bool known, const QString& sentence) {
+        const QString name = kscreen.screenName(kscreen.selectedOutput());
+        view->setProperty("shown", onScreen.isEmpty() ? QVariantMap{} : QVariantMap{{kscreen.selectedOutput(), onScreen}});
+        view->setProperty("shownKnown", known);
+        const bool said = shows(sentence);
+        const bool heading = shows(QStringLiteral("On ") + name);
+        const QQuickItem* pause = rowNamed(view.get(), QStringLiteral("Pause"));
+        const QQuickItem* set = buttonNamed(view.get(), QStringLiteral("Set on ") + name);
+        expect(said && heading && pause && pause->isVisible() && !(set && set->isVisible()),
+               QStringLiteral("S15.1252: %1: the panel says it %2, under the screen's name %3, its settings %4, a Set button %5; it reads [%6]")
+                   .arg(QLatin1String(what)).arg(said).arg(heading).arg(pause && pause->isVisible()).arg(set && set->isVisible()).arg(texts()));
+    };
+    const QVariantMap file{{QStringLiteral("title"), QStringLiteral("Harbour %1.mp4")}};
+    states("not known yet", {}, false, QStringLiteral("What M27Q P (1) shows is not known yet."));
+    states("a file, the library not read yet", file, true, QStringLiteral("M27Q P (1) shows Harbour %1.mp4."));
+    library.rescan();
+    if (!waitUntil([&] { return library.state() == LibraryManager::State::Ready && library.wallpapers().size() == 3; }, kWaitMs)) {
+        harnessFailure(std::string(goals) + ": the three wallpapers were never listed");
+        return;
+    }
+    Wallpaper fort;
+    for (const Wallpaper& w : library.wallpapers()) {
+        if (!w.usable()) fort = w;
+    }
+    states("nothing of WallpaperX's", {}, true, QStringLiteral("M27Q P (1) shows nothing set by WallpaperX."));
+    states("a file the library has not", file, true, QStringLiteral("M27Q P (1) shows Harbour %1.mp4, which is not in the library."));
+    states("one that can no longer be set", {{QStringLiteral("title"), QStringLiteral("Old Fort")}, {QStringLiteral("listed"), QVariant::fromValue(fort)}}, true,
+           QStringLiteral("M27Q P (1) still shows Old Fort, which WallpaperX can no longer set."));
+    kscreen.select(QStringLiteral("DP-3"));
+    states("a screen named with a marker", file, true, QStringLiteral("Studio %2 shows Harbour %1.mp4, which is not in the library."));
+    kscreen.select(QStringLiteral("DP-1"));
+
+    // GOAL: S15.1252 -- a wallpaper the panel took from the chosen screen is under "Showing now" with nothing to close; one opened from
+    //       the library under "Selected", and its close button asks to close it. One that cannot be used says so and why, with no
+    //       Set button and no settings of its own.
+    // CONTROL: app/qml/WallpaperPanel.qml, control_batch.sh 2026-12-20, each alone, reverted: the heading's `root.opened ?` made
+    //       `true ?` -> red, "S15.1252: taken from the screen the panel reads"; the close button's `visible: root.opened` taken out
+    //       -> red, the same; its onClicked made `{}` -> red, "S15.1252: opened, the panel is headed Selected 1 and Close asked 0";
+    //       the reason's `root.chosen.problem` made "" -> red, "S15.1252: opened though it cannot be used".
+    library.follow(ocean);
+    view->setProperty("shown", QVariantMap{});
+    QQuickItem* close = buttonNamed(view.get(), QStringLiteral("Close"));
+    const bool showing = shows(QStringLiteral("Showing now")) && shows(QStringLiteral("Ocean Waves"));
+    expect(showing && close && !close->isVisible(), QStringLiteral("S15.1252: taken from the screen the panel reads [%1], Close shown %2").arg(texts()).arg(close && close->isVisible()));
+    library.clearSelection();
+    view->setProperty("chosen", QVariant::fromValue(fort));
+    view->setProperty("opened", true);
+    const QString unusable = texts();
+    expect(unusable.contains(QStringLiteral("WallpaperX cannot show this one|") + fort.problem) && !unusable.contains(QStringLiteral("Set on")) &&
+               !unusable.contains(QStringLiteral("This wallpaper")) && unusable.contains(QStringLiteral("On M27Q P (1)")) && !fort.problem.isEmpty(),
+           QStringLiteral("S15.1252: opened though it cannot be used, the panel reads [%1]").arg(unusable));
+    if (!library.select(ocean) || !settleEvents(window)) {
+        harnessFailure(std::string(goals) + ": ocean could not be opened");
+        return;
+    }
+    QSignalSpy closing(view.get(), SIGNAL(closed()));
+    const bool selected = shows(QStringLiteral("Selected"));
+    click(window, close);
+    expect(selected && closing.size() == 1, QStringLiteral("S15.1252: opened, the panel is headed Selected %1 and Close asked %2 time(s)").arg(selected).arg(closing.size()));
+
+    // GOAL: S15.1253 -- top to bottom the panel has the Set button; then the chosen screen's section, with how the wallpaper shows
+    //       there and that screen's own settings; then "This wallpaper", its Reset at the right of that very line, and its settings.
+    // CONTROL: app/qml/WallpaperPanel.qml, control_batch.sh 2026-12-20, each alone, reverted: the screen's settings moved under the
+    //       wallpaper's -> red, "S15.1253: from the top the panel has Set on M27Q P (1), On M27Q P (1), Paused, Position, This
+    //       wallpaper"; Reset moved to a line under its heading -> red, "S15.1253: Reset is not on the line of".
+    struct Part {
+        const char* name;
+        QQuickItem* item;
+    };
+    QQuickItem* set = buttonNamed(view.get(), QStringLiteral("Set on M27Q P (1)"));
+    QQuickItem* own = textReading(view.get(), QStringLiteral("This wallpaper"));
+    QQuickItem* reset = buttonNamed(view.get(), QStringLiteral("Reset to defaults"));
+    const std::vector<Part> order{{"Set on M27Q P (1)", set},
+                                  {"On M27Q P (1)", textReading(view.get(), QStringLiteral("On M27Q P (1)"))},
+                                  {"Paused", rowNamed(view.get(), QStringLiteral("Paused"))},
+                                  {"Position", rowNamed(view.get(), QStringLiteral("Position"))},
+                                  {"Pause", rowNamed(view.get(), QStringLiteral("Pause"))},
+                                  {"Frame rate", rowNamed(view.get(), QStringLiteral("Frame rate"))},
+                                  {"Sound on this screen", rowNamed(view.get(), QStringLiteral("Sound on this screen"))},
+                                  {"This wallpaper", own},
+                                  {"Speed", rowNamed(view.get(), QStringLiteral("Speed"))}};
+    if (std::ranges::any_of(order, [](const Part& part) { return part.item == nullptr || !part.item->isVisible(); }) || !reset) {
+        expect(false, QStringLiteral("S15.1253: a part of the panel is missing; it reads [%1]").arg(texts()));
+        return;
+    }
+    std::vector<Part> found = order;
+    std::ranges::stable_sort(found, {}, [](const Part& part) { return topOf(part.item); });
+    QStringList foundNames;
+    QStringList wantedNames;
+    for (const Part& part : found) foundNames.append(QString::fromLatin1(part.name));
+    for (const Part& part : order) wantedNames.append(QString::fromLatin1(part.name));
+    expect(foundNames == wantedNames, QStringLiteral("S15.1253: from the top the panel has %1").arg(foundNames.join(u", ")));
+    const QRectF line = own->mapRectToScene(QRectF(0, 0, own->width(), own->height()));
+    const QRectF button = reset->mapRectToScene(QRectF(0, 0, reset->width(), reset->height()));
+    expect(button.top() <= line.center().y() && button.bottom() >= line.center().y() && button.left() >= line.left() && button.right() > line.center().x(),
+           QStringLiteral("S15.1253: Reset is not on the line of \"This wallpaper\": it is at %1 to %2, the line at %3").arg(button.top()).arg(button.bottom()).arg(line.center().y()));
+
+    // What the daemon was sent since `from`, but for its status: read once no Apply runs, whose later calls go only as its
+    // earlier ones are answered, and after a status read sent last, which the bus brings it last.
+    const auto sentSince = [&](qsizetype from) {
+        settleEvents(window);
+        if (!waitUntil([&] { return applier.applyState() != ApplyController::Progress::Working; }, kWaitMs)) {
+            return QStringLiteral("(an Apply never ended)");
+        }
+        const qsizetype reads = daemonFake.named(QStringLiteral("GetStatus")).size();
+        daemon.refresh();
+        if (!waitUntil([&] { return daemonFake.named(QStringLiteral("GetStatus")).size() > reads; }, kWaitMs)) {
+            return QStringLiteral("(its status was never read)");
+        }
+        QStringList out;
+        for (const FakeCall& call : daemonFake.calls.mid(from)) {
+            if (call.member == u"SetWallpaperWithProperties") {
+                out.append(QStringLiteral("%1 on %2").arg(call.args.value(1).toString().section(u'/', -3, -3)).arg(call.args.value(2).toInt()));
+            } else if (call.member == u"SetWallpaperProperties") {
+                out.append(QStringLiteral("muted %1 on %2").arg(call.args.value(1).toMap().value(QStringLiteral("mute")).toBool()).arg(call.args.value(0).toInt()));
+            } else if (call.member != u"GetStatus") {
+                out.append(call.member);
+            }
+        }
+        return out.join(u", ");
+    };
+    const auto settledApply = [&] { return waitUntil([&] { return applier.applyState() != ApplyController::Progress::Working; }, kWaitMs) && settleEvents(window); };
+    const auto sound = [&] {
+        QQuickItem* row = rowNamed(view.get(), QStringLiteral("Sound"));
+        return row ? firstInheriting(row, "QQuickSwitch") : nullptr;
+    };
+
+    // GOAL: S15.1251 -- until it is set, an open wallpaper and any change to its settings reach no screen, and the panel says the
+    //       screen keeps what it has. "Set on <screen>" sets it there; the button then reads "Set on <screen> again" and does send
+    //       again. From then on a changed setting reaches that screen as it is made, and Reset sends the defaults. Another
+    //       wallpaper opened after that reaches it no more than the first did.
+    // WHY-THIS-SHAPE: graded by what the daemon stand-in was sent, whole and in order, not by the button's text; "nothing" is read once
+    //       no Apply runs and after a status read made last, not after a pause: an Apply's own call goes out only after others
+    //       are answered, and a status read alone overtook it.
+    // CONTROL: app/qml/WallpaperPanel.qml, control_batch.sh 2026-12-20, each alone, reverted: the button's onClicked made `{}` ->
+    //       red, "S15.1251: Set sent []"; its `enabled` also asking for `!root.here` -> red, "S15.1251: Set again sent []"; its text
+    //       without the "again" -> red, "S15.1251: Set sent [ocean on 0], and the button reads "Set on M27Q P (1)""; Reset's
+    //       onClicked made `{}` -> red, "S15.1251: on the screen, Sound on sent [muted 0 on 0] and Reset []";
+    //       the wallpaper's switches also calling `root.applier.apply()` -> red, "S15.1251: opened and changed but not set, the
+    //       daemon was sent [ocean on 0" and "S15.1251: with River opened (1) and changed the daemon was sent [river on 0"; the
+    //       line that a screen keeps its wallpaper worded otherwise -> red, "the panel says the screen keeps its own 0";
+    //       app/daemon/apply_controller.cpp, sendLive() not called from propertyValuesChanged -> red, "S15.1251: on the screen,
+    //       Sound on sent []".
+    qsizetype from = daemonFake.calls.size();
+    click(window, sound());
+    const QString before = sentSince(from);
+    const bool keeps = shows(QStringLiteral("M27Q P (1) keeps its wallpaper until you set this one."));
+    expect(before.isEmpty() && keeps && library.propertyValues().value(QStringLiteral("mute")) == QVariant(false),
+           QStringLiteral("S15.1251: opened and changed but not set, the daemon was sent [%1]; the panel says the screen keeps its own %2").arg(before).arg(keeps));
+    library.resetPropertyValues();
+    from = daemonFake.calls.size();
+    click(window, set);
+    const bool done = settledApply();
+    const QString first = sentSince(from);
+    expect(done && first == u"ocean on 0" && applier.applyState() == ApplyController::Progress::Done && set->property("text").toString() == u"Set on M27Q P (1) again",
+           QStringLiteral("S15.1251: Set sent [%1], and the button reads \"%2\" (%3)").arg(first, set->property("text").toString(), applier.applyMessage()));
+    const bool told = shows(QStringLiteral("Ocean Waves is on M27Q P (1).")) && shows(QStringLiteral("Changes to these settings reach M27Q P (1) as you make them."));
+    from = daemonFake.calls.size();
+    click(window, set);
+    settledApply();
+    const QString again = sentSince(from);
+    expect(again == u"ocean on 0" && told, QStringLiteral("S15.1251: Set again sent [%1]; the panel had said it is there and followed %2").arg(again).arg(told));
+    from = daemonFake.calls.size();
+    click(window, sound());
+    const auto sentProperties = [&](qsizetype count) {
+        return waitUntil([&] { return daemonFake.calls.mid(from).size() >= count; }, 1000);
+    };
+    sentProperties(1);
+    const QString live = sentSince(from);
+    from = daemonFake.calls.size();
+    click(window, reset);
+    sentProperties(1);
+    const QString back = sentSince(from);
+    expect(live == u"muted 0 on 0" && back == u"muted 1 on 0", QStringLiteral("S15.1251: on the screen, Sound on sent [%1] and Reset [%2]").arg(live, back));
+    from = daemonFake.calls.size();
+    const bool openedRiver = library.select(river) && settleEvents(window);
+    click(window, sound());
+    const QString other = sentSince(from);
+    expect(openedRiver && other.isEmpty() && set->property("text").toString() == u"Set on M27Q P (1)",
+           QStringLiteral("S15.1251: with River opened (%1) and changed the daemon was sent [%2], and the button reads \"%3\"").arg(openedRiver).arg(other, set->property("text").toString()));
+
+    // GOAL: S15.1253 -- the panel calls a screen by the name the rest of the window does, in every sentence and button, and by the one
+    //       chosen now; its connector never shows.
+    // CONTROL: app/qml/WallpaperPanel.qml, control_batch.sh 2026-12-20, each alone, reverted: `screenName` read once, as the panel is
+    //       made -> red, "S15.1253: with the other screen chosen the button reads "Set on M27Q P (1)""; the line that changes reach
+    //       the screen given `root.output` -> red, "S15.1253: the panel showed a connector".
+    // COVERAGE-ASSERT: the texts of at least 20 states were read, Set, its progress and its result among them.
+    const bool otherScreen = kscreen.select(QStringLiteral("DP-2")) && settleEvents(window);
+    texts();
+    expect(otherScreen && set->property("text").toString() == u"Set on M27Q P (2)" && shows(QStringLiteral("On M27Q P (2)")),
+           QStringLiteral("S15.1253: with the other screen chosen the button reads \"%1\" and the panel [%2]").arg(set->property("text").toString(), texts()));
+    QStringList connectors;
+    for (const QString& state : std::as_const(everShown)) {
+        if (state.contains(QStringLiteral("DP-"))) connectors.append(state);
+    }
+    expect(connectors.isEmpty() && everShown.size() >= 20,
+           QStringLiteral("S15.1253: the panel showed a connector in %1 of %2 states: [%3]").arg(connectors.size()).arg(everShown.size()).arg(connectors.value(0)));
 }
 
 } // namespace
@@ -1824,7 +2584,7 @@ int main(int argc, char* argv[]) {
 
     const QString dir = scratch.path() + QStringLiteral("/lib #?% é");
     const QString ocean = dir + QStringLiteral("/ocean");
-    // A video with sound, so the detail view offers its sound controls (S15.473), and a float other
+    // A video with sound, so the panel offers its sound controls (S15.473), and a float other
     // than speed and volume, shown as a number (S15.482).
     OrderedJson oceanManifest = planManifest();
     oceanManifest["properties"]["zoom"] = OrderedJson::parse(R"({"type": "float", "default": 1.25, "min": 0.0, "max": 4.0, "label": "Zoom"})");
@@ -1836,13 +2596,6 @@ int main(int argc, char* argv[]) {
     }
     auto library = std::make_unique<LibraryManager>(dir, 30);
     auto importer = std::make_unique<Importer>(scratch.path() + QStringLiteral("/drop"), dir, 30);
-    // WallpaperDetail requires an ApplyController. Its clients name services nobody owns on this
-    // bus and are never asked, so no monitor is selected and Apply stays blocked.
-    KScreenClient kscreen(dbusSource(QStringLiteral("io.wallpaperx.test.KScreen.unowned")));
-    DaemonClient daemon(QDBusConnection::sessionBus(), QStringLiteral("io.wallpaperx.test.Daemon.unowned"));
-    PlasmaController plasma(QDBusConnection::sessionBus(), QStringLiteral("io.wallpaperx.test.PlasmaShell.unowned"), 2000);
-    auto applier = std::make_unique<ApplyController>(kscreen, *library, daemon, plasma,
-                                                     scratch.path() + QStringLiteral("/screen-settings.json"));
     library->rescan();
     if (!waitUntil([&] { return library->state() == LibraryManager::State::Ready && library->wallpapers().size() == 2; }, kWaitMs)) {
         expect(false, QStringLiteral("the library never listed its two wallpapers; state %1").arg(int(library->state())));
@@ -1855,18 +2608,22 @@ int main(int argc, char* argv[]) {
         if (!QTest::qWaitForWindowExposed(&window)) {
             notVerified(kGoals, "the offscreen window was never exposed, so no click can reach it");
         } else {
-            grid(engine, window, *library, *importer, ocean);
-            detail(engine, window, *library, *applier, ocean);
-            busyGrid(engine, window, scratch.path());
-            importerViews(engine, window, scratch.path());
-            positionControls(engine, window, scratch.path());
-            sourceProblemsBanner(engine, window, scratch.path());
-            animatedPreviews(engine, window, scratch.path());
-            blackLedPreviews(scratch.path());
-            scenePage(engine, window, scratch.path());
+            runPhase("grid", [&] { grid(engine, window, *library, *importer, ocean); });
+            runPhase("detail", [&] { detail(engine, window, *library, ocean, scratch.path()); });
+            runPhase("busyGrid", [&] { busyGrid(engine, window, scratch.path()); });
+            runPhase("tabsAndSearch", [&] { tabsAndSearch(engine, window, scratch.path()); });
+            runPhase("narrowTabs", [&] { narrowTabs(engine, window, scratch.path()); });
+            runPhase("pageScrolls", [&] { pageScrolls(engine, window, scratch.path()); });
+            runPhase("importerViews", [&] { importerViews(engine, window, scratch.path()); });
+            runPhase("positionControls", [&] { positionControls(engine, window, scratch.path()); });
+            runPhase("sourceProblems", [&] { sourceProblems(engine, window, scratch.path()); });
+            runPhase("animatedPreviews", [&] { animatedPreviews(engine, window, scratch.path()); });
+            runPhase("blackLedPreviews", [&] { blackLedPreviews(scratch.path()); });
+            runPhase("scenePage", [&] { scenePage(engine, window, scratch.path()); });
+            runPhase("controlsWrite", [&] { controlsWrite(engine, window, scratch.path()); });
+            runPhase("panelOnScreens", [&] { panelOnScreens(engine, window, scratch.path()); });
         }
     }
-    applier.reset();
     importer.reset();
     library.reset();
     // No import may still be writing into the scratch folder when it is removed.

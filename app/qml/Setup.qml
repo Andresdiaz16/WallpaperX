@@ -6,6 +6,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import WallpaperX
+import WallpaperXStyle
 
 // The first run's progress, and any run's refusal or failure.
 ApplicationWindow {
@@ -38,11 +39,20 @@ ApplicationWindow {
         anchors.margins: 24
         spacing: 12
 
+        Image {
+            Layout.bottomMargin: 8
+            sourceSize.height: 34
+            source: Theme.logo
+
+            Accessible.role: Accessible.Graphic
+            Accessible.name: qsTr("WallpaperX")
+        }
         Label {
             Layout.fillWidth: true
             wrapMode: Text.Wrap
-            textFormat: Text.PlainText
-            font.pointSize: 16
+            font.family: Theme.headingFamily
+            font.weight: Font.DemiBold
+            font.pixelSize: Theme.headingSize
             text: window.setup.state === FirstRunSetup.Refused ? qsTr("WallpaperX cannot run here")
                 : window.setup.state === FirstRunSetup.Failed ? qsTr("Setup did not finish")
                 : window.setup.state === FirstRunSetup.Done ? qsTr("WallpaperX is set up")
@@ -67,7 +77,6 @@ ApplicationWindow {
                 }
                 Label {
                     Layout.fillWidth: true
-                    textFormat: Text.PlainText
                     opacity: row.past || row.current ? 1 : 0.5
                     font.bold: row.current && window.setup.state === FirstRunSetup.Failed
                     text: row.past ? qsTr("%1 (done)").arg(row.modelData.text) : row.modelData.text
@@ -78,7 +87,6 @@ ApplicationWindow {
             Layout.fillWidth: true
             Layout.fillHeight: true
             wrapMode: Text.Wrap
-            textFormat: Text.PlainText
             verticalAlignment: Text.AlignTop
             text: window.setup.message
         }

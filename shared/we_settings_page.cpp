@@ -297,7 +297,7 @@ SettingsPage settingsPage(const Project& project, const std::vector<manifest::Pr
         case Setting::Type::Text:
         case Setting::Type::Label:
             entry.kind = PageEntry::Kind::Label;
-            entry.lines = labelLines(setting.text);
+            entry.lines = noteLines(setting.text);
             if (entry.lines.empty()) continue;
             break;
         default: {

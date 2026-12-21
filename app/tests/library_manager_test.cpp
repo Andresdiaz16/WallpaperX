@@ -2,7 +2,7 @@
 
 // app/library/library_manager.cpp and app/library/folder_watcher.cpp against real library
 // folders, each wallpaper a folder of its own: the library's states, its scans, the open wallpaper
-// and its edited values, reveal(), and the watch that re-reads the library by itself. No bus.
+// and its edited values, reveal(), follow(), and the watch that re-reads the library by itself. No bus.
 // Goals S15.36-S15.44, S15.48, S15.49, S15.57, S15.69 in GOALS.md.
 //
 // Scans are counted inside this process by open_counter.cpp: each scan opens the library folder
@@ -441,8 +441,9 @@ void selectionAndValues(const QString& root) {
 
     // GOAL: S15.38 -- only a usable wallpaper in the list can be opened: select() of a broken or
     //       unknown path returns false and changes and emits nothing.
-    // CONTROL: app/library/library_manager.cpp, select()'s `|| !it->usable()` deleted -> red,
-    //       "S15.38: selecting a broken folder or an unknown path ... selected "…/broken""; restored.
+    // CONTROL: app/library/library_manager.cpp, the `|| !it->usable()` of follow(), which select() is built on,
+    //       deleted (control_batch 2026-12-20, restored) -> red, "S15.38: selecting a broken folder or
+    //       an unknown path returned 1/0 and selected "…/broken"".
     const bool refusedBroken = !m.select(broken);
     const bool refusedUnknown = !m.select(dir + QStringLiteral("/nope"));
     expect(refusedBroken && refusedUnknown && m.selectedPath().isEmpty() && c.selection == 0 && c.values == 0,
@@ -511,9 +512,10 @@ void selectionAndValues(const QString& root) {
     // GOAL: S15.38 -- opening another wallpaper drops the edits made on the previous one, a position
     //       edit included; re-selecting the open one keeps them. A still declaring nothing has the
     //       position keys alone.
-    // CONTROL: app/library/library_manager.cpp, the `m_edits.clear();` inside select()'s
-    //       changeSelection deleted (control_batch, re-run 2026-10-18) -> red, "S15.38: re-select kept edits 1, the other wallpaper had none 0; after coming
-    //       back speed read 2"; restored.
+    // CONTROL: app/library/library_manager.cpp, control_batch 2026-12-20, each alone, restored: the
+    //       `m_edits.clear();` inside follow()'s changeSelection deleted -> red, "S15.38: re-select kept
+    //       edits 1, the other wallpaper had none 0; after coming back speed read 2"; follow()'s
+    //       `if (m_selection != filePath)` made `if (true)` -> red, "S15.38: re-select kept edits 0, ...".
     const bool setSpeed = m.setPropertyValue(QStringLiteral("speed"), 2.0) && m.setPropertyValue(QStringLiteral("position"), QStringLiteral("fit"));
     const bool reselect = setSpeed && m.select(ocean) && m.propertyValues().value(QStringLiteral("speed")) == QVariant(2.0);
     const bool other = m.select(still) && m.propertyValues() == positions;
@@ -1155,10 +1157,10 @@ void revealed(const QString& root) {
     // GOAL: S15.69 -- select() and clearSelection() made while a reveal is pending cancel it: the
     //       scan that then lists the revealed folder does not take the user's choice away.
     // WHY-THIS-SHAPE: the pool is held so the reveal's scan cannot run before the user's call.
-    // CONTROL: app/library/library_manager.cpp, select()'s `m_reveal.reset();` deleted -> red,
-    //       "S15.69: select() after reveal() ended with "…/third" selected"; clearSelection()'s
-    //       `m_reveal.reset();` deleted -> red, "S15.69: clearSelection() after reveal() ended with
-    //       "…/fourth" selected"; restored.
+    // CONTROL: app/library/library_manager.cpp, control_batch 2026-12-20, each alone, restored: select()'s
+    //       `m_reveal.reset();` deleted -> red, "S15.69: select() after reveal() ended with "…/third" selected";
+    //       clearSelection()'s `m_reveal.reset();` deleted -> red, "S15.69: clearSelection() after reveal() ended
+    //       with "…/fourth" selected".
     for (const bool clear : {false, true}) {
         const QString name = clear ? QStringLiteral("fourth") : QStringLiteral("third");
         QString after;
@@ -1242,6 +1244,73 @@ void revealed(const QString& root) {
     pump(50);
     expect(listed && m.selectedPath() == dir + QStringLiteral("/sixth"),
            QStringLiteral("S15.69: a folder revealed while a file in it was open for writing ended listed %1 and selected \"%2\"").arg(listed).arg(m.selectedPath()));
+}
+
+// S15.1249
+void followed(const QString& root) {
+    const QString dir = root + QStringLiteral("/followed");
+    const QString staging = root + QStringLiteral("/followed-staging");
+    if (const QString why = makeLibrary(dir, {{QStringLiteral("old"), titled("Old")}, {QStringLiteral("broken"), QByteArray("not json")}});
+        !why.isEmpty()) {
+        fault("S15.1249", why);
+        return;
+    }
+    // A quiet period no test outlasts: only reveal() and rescan() start scans here.
+    LibraryManager m(dir, 600000);
+    m.rescan();
+    if (!readyWith(m, 2)) {
+        expect(false, QStringLiteral("S15.1249: the library never settled; [%1]").arg(titles(m.wallpapers())));
+        return;
+    }
+    const QString old = dir + QStringLiteral("/old");
+    Counts c;
+    countSignals(m, c);
+
+    // GOAL: S15.1249 -- follow() selects what a screen shows, and nothing when it shows nothing of the library's;
+    //       a wallpaper that cannot be used or is not listed is refused, changing and saying nothing.
+    // CONTROL: app/library/library_manager.cpp, control_batch 2026-12-20, each alone, restored: follow()'s `||
+    //       !it->usable()` deleted -> red, "S15.1249: following a broken wallpaper and an unlisted one was refused
+    //       0/1 and left "…/broken""; its first test, `if (!filePath.isEmpty())`, made `if (true)` -> red, "S15.1249:
+    //       following nothing returned 0 and left "…/old"".
+    const bool took = m.follow(old);
+    expect(took && m.selectedPath() == old && c.selection == 1,
+           QStringLiteral("S15.1249: following old returned %1 and selected \"%2\" with %3 signal(s)").arg(took).arg(m.selectedPath()).arg(c.selection));
+    const bool refusedBroken = !m.follow(dir + QStringLiteral("/broken"));
+    const bool refusedUnknown = !m.follow(dir + QStringLiteral("/nope"));
+    expect(refusedBroken && refusedUnknown && m.selectedPath() == old && c.selection == 1,
+           QStringLiteral("S15.1249: following a broken wallpaper and an unlisted one was refused %1/%2 and left \"%3\" with %4 signal(s)")
+               .arg(refusedBroken).arg(refusedUnknown).arg(m.selectedPath()).arg(c.selection));
+    const bool cleared = m.follow(QString());
+    expect(cleared && m.selectedPath().isEmpty() && c.selection == 2,
+           QStringLiteral("S15.1249: following nothing returned %1 and left \"%2\" with %3 signal(s)").arg(cleared).arg(m.selectedPath()).arg(c.selection));
+
+    // GOAL: S15.1249 -- following does not count as the user opening something: an import still waiting to be
+    //       opened is opened once a scan lists it, though what a screen shows was followed meanwhile, and though
+    //       the scan in between did not list it.
+    // WHY-THIS-SHAPE: the scan in between is started and drained before the folder is moved in, so it provably read
+    //       a library without it, and its result is handled after follow(); the one that lists the import is
+    //       reveal()'s own. Both calls the window makes are tried, a wallpaper and nothing.
+    // CONTROL: app/library/library_manager.cpp, follow() given a `m_reveal.reset();` (control_batch 2026-12-20,
+    //       restored) -> red, "S15.1249: with an import waiting, old was followed (1) and the import was not opened:
+    //       "…/old" is, of [First,Old,broken(broken)]".
+    // COVERAGE-ASSERT: what was followed is selected before the import is.
+    for (const bool nothing : {false, true}) {
+        const QString name = nothing ? QStringLiteral("second") : QStringLiteral("first");
+        const QString imported = dir + QLatin1Char('/') + name;
+        m.rescan();
+        if (!QThreadPool::globalInstance()->waitForDone(kWaitMs) ||
+            !moveInFolder(staging, dir, name, planEntries(titled(nothing ? "Second" : "First"))).isEmpty()) {
+            fault("S15.1249", QStringLiteral("the earlier scan did not finish, or %1 could not be moved in").arg(name));
+            return;
+        }
+        m.reveal(imported);
+        const QString shown = nothing ? QString() : old;
+        const bool followed = m.follow(shown) && m.selectedPath() == shown;
+        const bool opened = waitUntil([&] { return m.selectedPath() == imported; }, kWaitMs);
+        expect(followed && opened,
+               QStringLiteral("S15.1249: with an import waiting, %1 was followed (%2) and the import was not opened: \"%3\" is, of [%4]")
+                   .arg(nothing ? QStringLiteral("nothing") : QStringLiteral("old")).arg(followed).arg(m.selectedPath(), titles(m.wallpapers())));
+    }
 }
 
 // S15.490
@@ -1424,6 +1493,7 @@ int main(int argc, char* argv[]) {
     runPhase("betweenReadAndHandled", [&] { betweenReadAndHandled(root); });
     runPhase("idleLibrary", [&] { idleLibrary(root); });
     runPhase("revealed", [&] { revealed(root); });
+    runPhase("followed", [&] { followed(root); });
     runPhase("probeReused", [&] { probeReused(root); });
     runPhase("positionEdits", [&] { positionEdits(root); });
     return verdict();

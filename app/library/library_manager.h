@@ -137,6 +137,9 @@ public:
     // list already does. A scan that holds the folder back does not count. Given up when the scan
     // that counts fails or does not list it usable, and by select() or clearSelection().
     Q_INVOKABLE void reveal(const QString& filePath);
+    // select(), or clearSelection() for an empty `filePath`, for a selection made for the user rather
+    // than by them, as of what a screen shows: a reveal() waiting stays wanted.
+    Q_INVOKABLE bool follow(const QString& filePath);
     // False, changing nothing, unless the selected wallpaper takes `key` and it can hold `value`
     // (Wallpaper::accept).
     Q_INVOKABLE bool setPropertyValue(const QString& key, const QVariant& value);

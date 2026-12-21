@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // KScreenClient (app/kde/kscreen_client.cpp) against a fake KScreen on a private bus. Goals
-// S15.6-S15.12, S15.14, S15.16, S15.18-S15.20, S15.23, S15.25, S15.26 and S15.28 in GOALS.md.
+// S15.6-S15.12, S15.14, S15.16, S15.18-S15.20, S15.23, S15.25, S15.26, S15.28 and S15.1246 in GOALS.md.
 //
 // Every phase stands up its own fake under its own name, never org.kde.KScreen, on a bus that
 // can start nothing (renderer/tests/support/isolated_session.conf; refuseUnlessPrivateBus proves both). The
@@ -158,6 +158,27 @@ void count(KScreenClient& c, Emissions& e) {
 
 QVariantMap screen(const QString& name, qlonglong id, qlonglong x, bool enabled = true) {
     return output({.name = name, .id = id, .x = x, .enabled = enabled});
+}
+// The same, as KDE's primary screen.
+QVariantMap primaryScreen(const QString& name, qlonglong id, qlonglong x) {
+    return output({.name = name, .id = id, .x = x, .priority = 1});
+}
+
+// A source with no bus: the client is given exactly the answers a test emits, in that order.
+struct ScriptedSource : KScreenSource {
+    void read() override {}
+};
+
+// A 1920x1080 monitor as a source answers it.
+Monitor listed(const QString& name, int id, qreal x = 0, qreal y = 0) {
+    Monitor m;
+    m.kscreenId = id;
+    m.outputName = m.displayName = name;
+    m.panel = QStringLiteral("panel %1").arg(id);
+    m.pixelSize = QSize(1920, 1080);
+    m.geometry = QRectF(x, y, 1920, 1080);
+    m.enabled = m.connected = true;
+    return m;
 }
 
 // S15.6
@@ -355,16 +376,18 @@ void unavailableStates() {
 
 // S15.8
 void selection() {
+    // DP-4 is the primary all through, so the app's own choice is never the user's DP-3.
     const QVariantMap dp3 = screen(QStringLiteral("DP-3"), 2, 0);
-    const QVariantMap dp4 = screen(QStringLiteral("DP-4"), 1, 1920);
+    const QVariantMap dp4 = primaryScreen(QStringLiteral("DP-4"), 1, 1920);
     const QVariantMap hdmiOff = screen(QStringLiteral("HDMI-A-1"), 3, 3840, false);
 
-    // GOAL: S15.8 -- select() of a screen that is absent or not selectable returns false and
-    //       changes nothing; with two selectable screens nothing is chosen for the user.
-    // CONTROL: app/kde/kscreen_client.cpp, `|| !it->selectable()` removed from select() -> red,
-    //       "select(HDMI-A-1), a disabled screen, returned true"; settled()'s auto-select
-    //       `count_if(...) == 1` made `>= 1` -> red, "chose DP-3 on its own" (re-run via
-    //       control_batch.sh 2026-10-05); restored, green.
+    // GOAL: S15.8 -- with nothing chosen, KDE's primary screen is chosen, with one selectionChanged,
+    //       though it is not listed first; select() of a screen that is absent or not selectable returns
+    //       false and leaves that choice, saying nothing.
+    // CONTROL: app/kde/kscreen_client.cpp, control_batch 2026-12-20, each alone, restored: firstChoice()'s `||
+    //       (monitor.primary && !first->primary)` removed -> red, "S15.8: with nothing chosen the client chose
+    //       "DP-3", not DP-4, the primary" and the refused-select line below; `|| !it->selectable()` removed from
+    //       select() -> red, "S15.8: select(HDMI-A-1), a disabled screen, returned true".
     auto rig = Rig::make("selection", "S15.8");
     if (!rig) {
         return;
@@ -377,21 +400,24 @@ void selection() {
         return;
     }
     expect(c.state() == State::Ready && c.monitors().size() == 3, QStringLiteral("S15.8: not Ready with three screens: ") + summary(c));
-    expect(c.selectedOutput().isEmpty(), QStringLiteral("S15.8: with two selectable screens the client chose %1 on its own").arg(c.selectedOutput()));
+    expect(c.selectedOutput() == QStringLiteral("DP-4") && e.selection == 1,
+           QStringLiteral("S15.8: with nothing chosen the client chose \"%1\", not DP-4, the primary, or said so %2 time(s)")
+               .arg(c.selectedOutput())
+               .arg(e.selection));
     const int before = e.selection;
     expect(!c.select(QStringLiteral("DP-9")), QStringLiteral("S15.8: select(DP-9), a screen KScreen never listed, returned true"));
     expect(!c.select(QStringLiteral("HDMI-A-1")), QStringLiteral("S15.8: select(HDMI-A-1), a disabled screen, returned true"));
     expect(!c.select(QString()), QStringLiteral("S15.8: select(\"\") returned true"));
-    expect(c.selectedOutput().isEmpty() && e.selection == before,
-           QStringLiteral("S15.8: a refused select() changed the selection to \"%1\" or signalled").arg(c.selectedOutput()));
+    expect(c.selectedOutput() == QStringLiteral("DP-4") && e.selection == before,
+           QStringLiteral("S15.8: a refused select() left \"%1\" chosen, or signalled").arg(c.selectedOutput()));
     expect(c.select(QStringLiteral("DP-3")) && c.selectedOutput() == QStringLiteral("DP-3") &&
                c.selectedMonitor().outputName == QStringLiteral("DP-3") && e.selection == before + 1,
            QStringLiteral("S15.8: select(DP-3) did not select it with one selectionChanged; ") + summary(c));
 
-    // GOAL: S15.8 -- a chosen screen survives a re-read that still lists it.
-    // CONTROL: app/kde/kscreen_client.cpp, settled()'s `if (selectedMonitor().outputName.isEmpty())`
-    //       made `if (true)`, so every Ready re-read clears the choice -> red, "a re-read listing DP-3
-    //       lost the selection" (with S15.16/18/19/334 lines); control_batch.sh 2026-10-14; restored.
+    // GOAL: S15.8 -- the user's choice survives a re-read that still lists it, though it is not the primary.
+    // CONTROL: app/kde/kscreen_client.cpp, settled()'s `&& selectedOutput().isEmpty()` removed, so every Ready answer
+    //       chooses again (control_batch 2026-12-20, restored) -> red, "S15.8: a re-read listing DP-3 lost the
+    //       selection".
     const int reads = rig->fake->configCalls;
     rig->fake->emitConfigChanged();
     if (!waitFor([&] { return rig->fake->configCalls > reads; }, kWaitMs) || !rig->quiesce("S15.8 re-read")) {
@@ -400,14 +426,13 @@ void selection() {
     }
     expect(c.selectedOutput() == QStringLiteral("DP-3"), QStringLiteral("S15.8: a re-read listing DP-3 lost the selection; ") + summary(c));
 
-    // GOAL: S15.8 -- when the chosen screen disappears the selection empties; it never moves to
-    //       the one remaining screen, even though a fresh client would choose that screen itself.
-    // WHY-THIS-SHAPE: exactly one selectable screen remains, which is the auto-select condition,
-    //       so this is the case where a move is most tempting and hardest to see.
-    // CONTROL: app/kde/kscreen_client.cpp, settled()'s `} else if (std::ranges::count_if` made
-    //       `} if ((!m_selection || m_selection->isEmpty()) && std::ranges::count_if`, so auto-select
-    //       also runs from the lost state -> red, "the selection moved to DP-4"; re-run via
-    //       control_batch.sh 2026-10-05; restored, green.
+    // GOAL: S15.8 -- when the screen the user chose disappears the selection empties; it never moves to
+    //       another, even though the app would choose the one that remains by itself.
+    // WHY-THIS-SHAPE: what remains is the primary, the screen the app would choose, so this is the case
+    //       where a move is most tempting and hardest to see.
+    // CONTROL: app/kde/kscreen_client.cpp, settled()'s `m_userChose ? nullptr : firstChoice(m_answer)` made
+    //       `firstChoice(m_answer)` (control_batch 2026-12-20, restored) -> red, "S15.8: DP-3 went away and the
+    //       selection moved to DP-4".
     rig->fake->config = configOf({dp4, hdmiOff});
     const int reads2 = rig->fake->configCalls;
     rig->fake->emitConfigChanged();
@@ -423,13 +448,11 @@ void selection() {
     // GOAL: S15.8 -- the selection does not move one re-read later either: after the chosen screen
     //       went away, any further configChanged (a mode change, a second hotplug) leaves the
     //       selection empty until the user picks.
-    // WHY-THIS-SHAPE: the check above sees only the re-read in which DP-3 vanished; a guard that
-    //       compares with the previous selection alone is empty-handed on the next re-read, where
-    //       "nothing selected, one selectable screen" looks the same as a first start.
-    // CONTROL: app/kde/kscreen_client.cpp, settled()'s `m_selection->clear()` made
-    //       `m_selection.reset()`, so a lost selection reads as never-selected -> red, "moved to
-    //       DP-4 one re-read later", while the immediate-move check above stays green; re-run via
-    //       control_batch.sh 2026-10-05; restored, green.
+    // WHY-THIS-SHAPE: the check above sees only the re-read in which DP-3 vanished; on the next one an
+    //       empty selection looks the same as a first start, unless the client still knows the user chose.
+    // CONTROL: app/kde/kscreen_client.cpp, settled() given `m_userChose = false;` after the lost choice is
+    //       written (control_batch 2026-12-20, restored) -> red, "S15.8: DP-3 went away and the
+    //       selection moved to DP-4 one re-read later", while the check above stays green.
     const int reads2b = rig->fake->configCalls;
     rig->fake->emitConfigChanged();
     if (!waitFor([&] { return rig->fake->configCalls > reads2b; }, kWaitMs) || !rig->quiesce("S15.8 second re-read")) {
@@ -441,11 +464,12 @@ void selection() {
 
     // GOAL: S15.16 -- a choice a Ready answer lost stays lost when its screen is listed again:
     //       only the user brings it back.
-    // WHY-THIS-SHAPE: two selectable screens are listed, so auto-select cannot be what fills the
-    //       selection here; a non-empty selection can only be the lost choice returning.
-    // CONTROL: app/kde/kscreen_client.cpp, settled()'s `m_selection->clear();` deleted, so a lost
-    //       choice is only hidden -> red, "DP-3 came back", while every S15.8 check stays green;
-    //       re-run via control_batch.sh 2026-10-05; restored, green.
+    // WHY-THIS-SHAPE: the message names what is selected: DP-3 is the lost choice returning, DP-4 the
+    //       app choosing after the user did.
+    // CONTROL: app/kde/kscreen_client.cpp, settled() writing `m_selection` only when firstChoice() gave a
+    //       screen, so a lost choice is only hidden (control_batch 2026-12-20, restored) -> red, "S15.16: DP-3
+    //       came back after its selection was lost, and was selected again as DP-3",
+    //       while every S15.8 check above stays green.
     rig->fake->config = configOf({dp3, dp4});
     const int reads3 = rig->fake->configCalls;
     rig->fake->emitConfigChanged();
@@ -458,9 +482,9 @@ void selection() {
 
     // GOAL: S15.8 -- a chosen screen that is still listed but no longer selectable (disabled) is
     //       deselected, again without moving to the other screen.
-    // CONTROL: app/kde/kscreen_client.cpp, `|| !it->selectable()` removed from selectedMonitor(),
-    //       so a listed but disabled choice is still reported -> red, "still selected while
-    //       disabled"; restored, green.
+    // CONTROL: app/kde/kscreen_client.cpp, `|| !it->selectable()` removed from selectedMonitor(), so a
+    //       listed but disabled choice is still reported (control_batch 2026-12-20, restored) -> red, "S15.8: DP-3 was
+    //       disabled and is still selected while disabled".
     if (!c.select(QStringLiteral("DP-3"))) {
         expect(false, QStringLiteral("S15.8: could not select DP-3 after replug; ") + summary(c));
         return;
@@ -478,29 +502,125 @@ void selection() {
                                                                          : QStringLiteral("replaced by ") + c.selectedOutput()));
 }
 
-// S15.8, the auto-select half
-void autoSelectOnlyScreen() {
-    // GOAL: S15.8 -- with nothing chosen and exactly one selectable screen, that screen is selected,
-    //       announced by one selectionChanged.
-    // WHY-THIS-SHAPE: a disabled screen sits beside it, so "the only screen" and "the only
-    //       selectable screen" differ and the check is on the second.
-    // CONTROL: app/kde/kscreen_client.cpp, settled()'s auto-select branch made `} else if (false &&
-    //       std::ranges::count_if(...) == 1)` -> red, "selected \"\", 0 selectionChanged"; re-run via
-    //       control_batch.sh 2026-10-05; restored, green.
-    auto rig = Rig::make("autoselect", "S15.8 (auto-select)");
-    if (!rig) {
-        return;
+// S15.8, the app's own choice
+void appsOwnChoice() {
+    // GOAL: S15.8 -- until the user picks a screen the app chooses one: KDE's primary, or the first that can be
+    //       chosen when there is none or it is switched off or a replica. The choice then stays while it can be
+    //       chosen, though another screen becomes the primary; once it cannot, the app chooses again, and waits
+    //       for a screen when none is left. Picking the app's choice makes it the user's: lost, nothing is chosen.
+    // WHY-THIS-SHAPE: whole histories, each step graded by the screen it leaves chosen, since "stays" and "chooses
+    //       again" differ only by what came before. No history opens with the choice listed first, so a client that
+    //       takes the first listed, or only a lone screen, is red. Answered by a scripted source: which screen is
+    //       primary is read from KScreen elsewhere (S15.6, S15.960), and selection() crosses the bus.
+    // CONTROL: app/kde/kscreen_client.cpp unless named, control_batch 2026-12-20, each alone, restored:
+    //       firstChoice()'s `|| (monitor.primary && !first->primary)` removed -> red, "the primary is listed last:
+    //       "DP-1" is chosen, not "DP-3""; its `monitor.selectable() &&` removed -> red, "there is no primary and the
+    //       first listed is off: "" is chosen, not "DP-2""; app/kde/kscreen_config.h, selectable()'s `&&
+    //       mirrorOf.isEmpty()` removed -> red, "the primary is a replica: "DP-1" is chosen, not "DP-2""; settled()'s
+    //       `selectedOutput().isEmpty()` made `(selectedOutput().isEmpty() || !m_userChose)` -> red, "the primary is
+    //       now another: "DP-1" is chosen, not "DP-3""; its choice made only while `m_selection.isEmpty()` -> red,
+    //       "the app's choice went, two are left: "" is chosen, not "DP-2""; an answer with no screen to choose
+    //       counted as the user's (`m_userChose = true`) -> red, "a screen came back: "" is chosen, not "DP-2"";
+    //       select()'s `m_userChose = true;` moved into its `if (selectedOutput() != outputName)` -> red, "that
+    //       screen went: "DP-1" is chosen, not """; settled() emitting selectionChanged at every answer -> red, "that
+    //       screen came back: "" is chosen, not "", with 1 selectionChanged (wanted 0)".
+    // COVERAGE-ASSERT: the number of answers graded is asserted.
+    const auto primary = [](Monitor m) { m.primary = true; return m; };
+    const auto off = [](Monitor m) { m.enabled = false; return m; };
+    const auto copying = [](Monitor m, const QString& source) { m.mirrorOf = source; return m; };
+    const QString one = QStringLiteral("DP-1"), two = QStringLiteral("DP-2"), three = QStringLiteral("DP-3");
+    const Monitor dp1 = listed(one, 1), dp2 = listed(two, 2, 1920), dp3 = listed(three, 3, 3840);
+    struct Step {
+        const char* what;
+        QList<Monitor> answer;
+        QString want;
+        // Then picked by the user, unless empty.
+        QString pick;
+    };
+    const QList<QList<Step>> histories{
+        {{"the primary is listed last", {dp1, dp2, primary(dp3)}, three, {}},
+         {"the primary is now another", {primary(dp1), dp2, dp3}, three, {}},
+         {"the app's choice went, two are left", {dp1, primary(dp2)}, two, {}},
+         {"the app's choice went, one is left", {dp1}, one, {}},
+         {"the app's choice went, none is left", {off(dp1)}, {}, {}},
+         {"a screen came back", {off(dp1), dp2, dp3}, two, {}},
+         {"the app's choice was switched off", {dp1, off(dp2), dp3}, one, {}}},
+        {{"there is no primary and the first listed is off", {off(dp1), dp2, dp3}, two, {}}},
+        {{"the primary is off", {primary(off(dp1)), dp2, dp3}, two, {}}},
+        {{"the primary is a replica", {primary(copying(dp1, three)), dp2, dp3}, two, {}}},
+        {{"the user picks the screen the app chose", {dp1, primary(dp2)}, two, two},
+         {"that screen went", {dp1}, {}, {}},
+         {"that screen came back", {dp1, primary(dp2)}, {}, {}}},
+    };
+    qsizetype steps = 0;
+    int graded = 0;
+    for (const QList<Step>& history : histories) {
+        steps += history.size();
+        auto owned = std::make_unique<ScriptedSource>();
+        ScriptedSource* source = owned.get();
+        KScreenClient c(std::move(owned));
+        Emissions e;
+        count(c, e);
+        for (const Step& step : history) {
+            const Monitor before = c.selectedMonitor();
+            const int said = e.selection;
+            emit source->answered(step.answer);
+            const int want = c.selectedMonitor() == before ? 0 : 1;
+            expect(c.selectedOutput() == step.want && e.selection - said == want,
+                   QStringLiteral("S15.8: %1: \"%2\" is chosen, not \"%3\", with %4 selectionChanged (wanted %5)")
+                       .arg(QLatin1StringView(step.what), c.selectedOutput(), step.want)
+                       .arg(e.selection - said)
+                       .arg(want));
+            ++graded;
+            if (!step.pick.isEmpty()) {
+                expect(c.select(step.pick) && c.selectedOutput() == step.pick,
+                       QStringLiteral("S15.8: %1: select(%2) left \"%3\" chosen").arg(QLatin1StringView(step.what), step.pick, c.selectedOutput()));
+            }
+        }
     }
-    Emissions e;
-    count(*rig->client, e);
-    rig->fake->config = configOf({screen(QStringLiteral("HDMI-A-1"), 3, 0, false), screen(QStringLiteral("DP-4"), 1, 1920)});
-    if (!rig->refreshAndSettle("S15.8 auto-select")) {
-        return;
+    expect(graded == steps && graded == 13, QStringLiteral("S15.8: %1 of %2 answers graded, expected 13").arg(graded).arg(steps));
+}
+
+// S15.1246
+void screensToldApart() {
+    // GOAL: S15.1246 -- each screen is called by its model name, or its connector while that is not known;
+    //       screens of one model are numbered in desktop order, left to right, then top to bottom, and a lone one
+    //       has no number; monitorsChanged says it, so the window reads the new names.
+    // WHY-THIS-SHAPE: the three twins stand in an order that is neither the one they are listed in nor their
+    //       connectors', and two share a left edge. The names are kept as read inside the last monitorsChanged:
+    //       read afterwards they would be right even if nothing told QML to read them again.
+    // CONTROL: app/kde/kscreen_client.cpp, control_batch 2026-12-20, each alone, restored: screenNames()' sort
+    //       removed -> red, "S15.1246: with three of one model the screens are called [DP-1=M27Q P (1), DP-2=M27Q P
+    //       (2), DP-3=M27Q P (3), ...]"; geometry.y() left out of its order -> red, "... [DP-1=M27Q P (3), DP-2=M27Q
+    //       P (1), DP-3=M27Q P (2), ...]"; its `twins.size() < 2` made `< 1` -> red, "... DP-4=U2720Q (1) ...";
+    //       rename()'s `emit monitorsChanged();` removed -> red, "... [DP-1=DP-1, ...]".
+    auto owned = std::make_unique<ScriptedSource>();
+    ScriptedSource* source = owned.get();
+    KScreenClient c(std::move(owned));
+    const auto told = [&c] {
+        QStringList out;
+        const QVariantMap all = c.screenNames();
+        for (auto it = all.cbegin(); it != all.cend(); ++it) {
+            out.append(it.key() + QLatin1Char('=') + it.value().toString());
+        }
+        return out.join(QStringLiteral(", "));
+    };
+    QString shown;
+    QObject::connect(&c, &KScreenClient::monitorsChanged, [&] { shown = told(); });
+    const Monitor right = listed(QStringLiteral("DP-1"), 1, 1920), below = listed(QStringLiteral("DP-2"), 2, 0, 1080),
+                  above = listed(QStringLiteral("DP-3"), 3), other = listed(QStringLiteral("DP-4"), 4, 3840),
+                  nameless = listed(QStringLiteral("DP-5"), 5, 5760);
+    emit source->answered({right, below, above, other, nameless});
+    expect(shown == u"DP-1=DP-1, DP-2=DP-2, DP-3=DP-3, DP-4=DP-4, DP-5=DP-5",
+           QStringLiteral("S15.1246: before any model name is known the screens are called [%1]").arg(shown));
+    for (const int id : {1, 2, 3}) {
+        emit source->named(id, QStringLiteral("M27Q P"));
     }
-    expect(rig->client->selectedOutput() == QStringLiteral("DP-4") && e.selection == 1,
-           QStringLiteral("S15.8: one selectable screen should be selected with one signal; %1, %2 selectionChanged")
-               .arg(summary(*rig->client))
-               .arg(e.selection));
+    emit source->named(4, QStringLiteral("U2720Q"));
+    expect(shown == u"DP-1=M27Q P (3), DP-2=M27Q P (2), DP-3=M27Q P (1), DP-4=U2720Q, DP-5=DP-5",
+           QStringLiteral("S15.1246: with three of one model the screens are called [%1]").arg(shown));
+    emit source->answered({right, other});
+    expect(shown == u"DP-1=M27Q P, DP-4=U2720Q", QStringLiteral("S15.1246: with one of that model left the screens are called [%1]").arg(shown));
 }
 
 // Emits configChanged and waits until the re-read it causes has been handled.
@@ -515,18 +635,18 @@ bool reread(Rig& rig, const char* phase, qsizetype held = 0) {
 // S15.16
 void choiceSurvivesOutage() {
     const QVariantMap dp3 = screen(QStringLiteral("DP-3"), 2, 0);
-    const QVariantMap dp4 = screen(QStringLiteral("DP-4"), 1, 1920);
+    const QVariantMap dp4 = primaryScreen(QStringLiteral("DP-4"), 1, 1920);
 
     // GOAL: S15.16 -- a failed read and the Loading that "Try again" passes through are not
     //       answers: the choice is reported as nothing while they last (one selectionChanged), and
     //       returns, with a selectionChanged, on the next Ready answer that lists it.
-    // WHY-THIS-SHAPE: two selectable screens, so auto-select cannot put DP-3 back; only the
-    //       remembered choice can. refresh() from Unavailable settles Loading before asking, so
+    // WHY-THIS-SHAPE: DP-4 is the primary, so the app choosing again would give DP-4; only the remembered
+    //       choice can put DP-3 back. refresh() from Unavailable settles Loading before asking, so
     //       the Loading step is exercised by the same sequence.
-    // CONTROL: app/kde/kscreen_client.cpp, settled()'s reconciling `if (m_state == State::Ready) {`
-    //       made `m_state != State::Loading`, so an Unavailable read reconciles -> red, "did not come
-    //       back"; made `m_state != State::Unavailable`, so the Loading step reconciles -> the
-    //       same red; both re-run via control_batch.sh 2026-10-05; restored, green.
+    // CONTROL: app/kde/kscreen_client.cpp, control_batch 2026-12-20, each alone, restored: settled()'s `m_state ==
+    //       State::Ready &&` made `m_state != State::Loading &&`, so an Unavailable read loses the choice -> red,
+    //       "S15.16: the choice of DP-3 did not come back with one selectionChanged after the outage; ... selected
+    //       """; made `m_state != State::Unavailable &&`, so the Loading step does -> the same red.
     if (auto rig = Rig::make("outage", "S15.16")) {
         KScreenClient& c = *rig->client;
         Emissions e;
@@ -556,12 +676,11 @@ void choiceSurvivesOutage() {
         }
     }
 
-    // GOAL: S15.16 -- a client that never had a choice still auto-selects the only selectable
-    //       screen when its first read failed and a later one succeeds: an outage is not a loss.
-    // CONTROL: app/kde/kscreen_client.cpp, settled() recording an Unavailable read as a lost
-    //       choice (`if (m_state == State::Unavailable && !m_selection) m_selection.emplace();`)
-    //       -> red, "should be auto-selected after the outage"; re-run via control_batch.sh
-    //       2026-10-05; restored, green.
+    // GOAL: S15.16 -- a client whose first read failed still chooses a screen itself when a later one
+    //       succeeds: an outage is not the loss of a choice.
+    // CONTROL: app/kde/kscreen_client.cpp, settled() recording an Unavailable read as the user's lost choice
+    //       (`if (m_state == State::Unavailable) { m_userChose = true; }`; control_batch 2026-12-20, restored)
+    //       -> red, "S15.16: DP-4, the only selectable screen, should be chosen after the outage; ... selected """.
     if (auto rig = Rig::make("outagefirst", "S15.16 (never chosen)")) {
         rig->fake->backendAnswer = false;
         rig->fake->config = configOf({screen(QStringLiteral("HDMI-A-1"), 3, 0, false), screen(QStringLiteral("DP-4"), 1, 1920)});
@@ -571,7 +690,7 @@ void choiceSurvivesOutage() {
             rig->fake->backendAnswer = true;
             if (rig->refreshAndSettle("S15.16 second read")) {
                 expect(rig->client->selectedOutput() == QStringLiteral("DP-4"),
-                       QStringLiteral("S15.16: DP-4, the only selectable screen, should be auto-selected after the outage; ") +
+                       QStringLiteral("S15.16: DP-4, the only selectable screen, should be chosen after the outage; ") +
                            summary(*rig->client));
             }
         }
@@ -657,20 +776,20 @@ void mirrorSelection() {
     Emissions e;
     count(c, e);
 
-    // GOAL: S15.23 -- with one real screen and one replica, the real screen is the one auto-selected,
+    // GOAL: S15.23 -- with one real screen and one replica, the real screen is the one the app chooses,
     //       and select() of the replica returns false and changes nothing.
-    // WHY-THIS-SHAPE: the replica is listed first and is enabled, connected and sized, so only its
-    //       replica status separates it from a second selectable screen, which would block
-    //       auto-select altogether.
-    // CONTROL: app/kde/kscreen_config.h, `&& mirrorOf.isEmpty()` removed from selectable() -> red,
-    //       "should be auto-selected"; app/kde/kscreen_client.cpp, `|| !it->selectable()` removed
-    //       from select() -> red, "select(DP-3), a replica"; restored, green.
+    // WHY-THIS-SHAPE: the replica is listed first and is enabled, connected and sized, and there is no
+    //       primary, so only its replica status keeps the app from choosing it.
+    // CONTROL: control_batch 2026-12-20, each alone, restored: app/kde/kscreen_config.h,
+    //       `&& mirrorOf.isEmpty()` removed from selectable() -> red, "S15.23: DP-4, the only screen that is not a
+    //       replica, should be chosen; ... selected "DP-3""; app/kde/kscreen_client.cpp,
+    //       `|| !it->selectable()` removed from select() -> red, "S15.23: select(DP-3), a replica, returned 1".
     rig->fake->config = configOf({dp3Mirror, dp4});
     if (!rig->refreshAndSettle("S15.23") || !rig->quiesce("S15.23")) {
         return;
     }
     expect(c.selectedOutput() == QStringLiteral("DP-4"),
-           QStringLiteral("S15.23: DP-4, the only screen that is not a replica, should be auto-selected; ") + summary(c));
+           QStringLiteral("S15.23: DP-4, the only screen that is not a replica, should be chosen; ") + summary(c));
     const int before = e.selection;
     const bool accepted = c.select(QStringLiteral("DP-3"));
     expect(!accepted && c.selectedOutput() == QStringLiteral("DP-4") && e.selection == before,
@@ -679,15 +798,15 @@ void mirrorSelection() {
                .arg(summary(c))
                .arg(e.selection - before));
 
-    // GOAL: S15.23 -- a chosen screen that becomes a replica on a Ready answer loses the choice,
+    // GOAL: S15.23 -- a screen the user chose that becomes a replica on a Ready answer loses the choice,
     //       which does not move to the remaining screen, and does not come back when mirroring is
     //       switched off.
-    // WHY-THIS-SHAPE: after mirroring starts DP-4 is the only selectable screen, the auto-select
-    //       condition, so a lost choice treated as "never chosen" would move there.
-    // CONTROL: app/kde/kscreen_config.h, `&& mirrorOf.isEmpty()` removed from selectable() -> red,
-    //       "still selected as a replica"; app/kde/kscreen_client.cpp, settled()'s
-    //       `m_selection->clear();` deleted -> red, "came back when mirroring stopped" (re-run via
-    //       control_batch.sh 2026-10-05); restored, green.
+    // WHY-THIS-SHAPE: DP-4 is what the app chose before the user chose DP-3, and all that is left once
+    //       mirroring starts, so a lost choice taken for the app's own would move there.
+    // CONTROL: control_batch 2026-12-20, each alone, restored: app/kde/kscreen_config.h, `&& mirrorOf.isEmpty()`
+    //       removed from selectable() -> red, "S15.23: DP-3 became a replica of DP-4 and is still selected as a
+    //       replica"; app/kde/kscreen_client.cpp, settled() writing `m_selection` only when firstChoice() gave a
+    //       screen -> red, "S15.23: the choice of DP-3 came back when mirroring stopped, as "DP-3"".
     rig->fake->config = configOf({dp3, dp4});
     if (!reread(*rig, "S15.23 two screens") || !c.select(QStringLiteral("DP-3"))) {
         expect(false, QStringLiteral("S15.23: could not select DP-3 with mirroring off; ") + summary(c));
@@ -861,7 +980,7 @@ void edidNames() {
                            .arg(e.selection - before));
             }
         } else {
-            expect(false, QStringLiteral("S15.11 selected: DP-4 was not auto-selected with its getEdid held; ") +
+            expect(false, QStringLiteral("S15.11 selected: DP-4 was not chosen with its getEdid held; ") +
                               summary(*rig->client));
         }
     }
@@ -1069,7 +1188,7 @@ void edidNamesCarried() {
 // S15.19
 void launcherRestart() {
     const QVariantMap dp3 = screen(QStringLiteral("DP-3"), 2, 0);
-    const QVariantMap dp4 = screen(QStringLiteral("DP-4"), 1, 1920);
+    const QVariantMap dp4 = primaryScreen(QStringLiteral("DP-4"), 1, 1920);
     auto rig = Rig::make("restart", "S15.19");
     if (!rig) {
         return;
@@ -1120,12 +1239,13 @@ void launcherRestart() {
     //       getConfig) with no configChanged, the client is Ready with that launcher's list, and
     //       the remembered choice is back since that list holds it.
     // WHY-THIS-SHAPE: the new fake lists a third screen, so its list is told apart from the old
-    //       one; two selectable screens rule out auto-select putting DP-3 back. Counted after the
+    //       one; DP-4 is the primary, so the app choosing again could not put DP-3 back. Counted after the
     //       quiesce barrier, so a second read would already be in the counts.
     // CONTROL: app/kde/kscreen_dbus_source.cpp, the watcher's `WatchForOwnerChange` made
     //       `WatchForUnregistration` -> red, "the new launcher was never read";
     //       app/kde/kscreen_client.cpp, the `returned` handler's `refresh();` doubled -> red,
-    //       "DP-3 should be selected again"; restored, green (both re-run 2026-10-26).
+    //       "DP-3 should be selected again"; restored, green (both re-run 2026-10-26); its settled() choosing
+    //       again while Loading (S15.16's second control, 2026-12-20) -> red, the same line, selected "".
     auto second = std::make_unique<FakeKScreen>(service);
     second->config = configOf({dp3, dp4, screen(QStringLiteral("HDMI-A-2"), 3, 3840)});
     if (const QString fault = second->start(); !fault.isEmpty()) {
@@ -1459,7 +1579,8 @@ int main(int argc, char* argv[]) {
     wireRoundTrip();
     unavailableStates();
     selection();
-    autoSelectOnlyScreen();
+    appsOwnChoice();
+    screensToldApart();
     choiceSurvivesOutage();
     separateTimeouts();
     mirrorSelection();

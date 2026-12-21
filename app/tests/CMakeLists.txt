@@ -37,6 +37,23 @@ function(wallpaperx_app_test_target target)
     target_link_libraries(${target} PRIVATE Qt6::Core Qt6::DBus Qt6::Qml)
 endfunction()
 
+# The views the app ships, from its own list (WALLPAPERX_APP_QML_VIEWS), for a test's QML module of its own: a view added
+# to the app reaches every test that loads one. Not Setup, a window apart whose type only the app registers.
+# CONTROL: control_batch.sh 2026-12-20, reverted: SwitchRow taken out of WALLPAPERX_APP_QML_VIEWS in app/CMakeLists.txt ->
+#       app_library_view red, "SwitchRow is not a type".
+function(wallpaperx_app_views out)
+    set(files)
+    foreach(view ${WALLPAPERX_APP_QML_VIEWS})
+        if(NOT view STREQUAL "Setup")
+            set(file ${WALLPAPERX_APP_TESTS_DIR}/../qml/${view}.qml)
+            # Of the caller's folder, whose target reads it.
+            set_source_files_properties(${file} PROPERTIES QT_RESOURCE_ALIAS ${view}.qml)
+            list(APPEND files ${file})
+        endif()
+    endforeach()
+    set(${out} ${files} PARENT_SCOPE)
+endfunction()
+
 # What several tests link beside the code under test: objects and not archives, so that a stand-in for a
 # libc call is always linked in. daemon_rules: the validator's rules as the daemon's own code has them.
 add_library(wallpaperx-test-openat2-shim OBJECT openat2_shim.cpp)
@@ -170,6 +187,9 @@ set_tests_properties(app_importer PROPERTIES LABELS "novulkan" SKIP_RETURN_CODE 
 # live compositor. The binaries prove both (refuseUnlessPrivateBus in fake_kscreen.h). Registered
 # on the same lookup of dbus-run-session the wrapper's --bus comes from (isolated_test.cmake), so
 # the two cannot disagree. Each has a bus, HOME and network of its own, so they run in parallel.
+set(picker_goals "S15.13, S15.17, S15.24, S15.26, S15.55, S15.1257-S15.1259")
+set(library_view_goals "S15.45, S15.46, S15.52, S15.55, S15.82, S15.1250-S15.1256, S15.1260, S15.1261, S15.1273")
+set(main_window_goals "S15.54, S15.55, S15.82, S15.243, S15.245, S15.248-S15.250, S15.483-S15.486, S15.913, S15.1262-S15.1272, S15.1274, S15.1275, P4.382-P4.384")
 if(WALLPAPERX_DBUS_RUN_SESSION)
     # S15.6-S15.12, S15.14, S15.16, S15.18-S15.20, S15.23, S15.25, S15.26, S15.28: KScreenClient
     # against a fake KScreen.
@@ -341,7 +361,7 @@ if(WALLPAPERX_DBUS_RUN_SESSION)
     endif()
 
     if(Qt6Test_FOUND AND Qt6Quick_FOUND)
-        # S15.13, S15.17, S15.24, S15.26, S15.55: the picker's tiles, offscreen. Its own QML module under the app's URI, built from
+        # ${picker_goals}: the picker's tiles, offscreen. Its own QML module under the app's URI, built from
         # the app's own MonitorPicker.qml and C++ types, because the app's module lives inside the
         # app executable and cannot be loaded from outside it.
         qt_add_executable(wallpaperx-monitor-picker-test monitor_picker_test.cpp)
@@ -354,34 +374,32 @@ if(WALLPAPERX_DBUS_RUN_SESSION)
             QML_FILES ${CMAKE_CURRENT_SOURCE_DIR}/../qml/MonitorPicker.qml
         )
         wallpaperx_app_test_target(wallpaperx-monitor-picker-test)
-        target_link_libraries(wallpaperx-monitor-picker-test PRIVATE wallpaperx-app-kde Qt6::Quick Qt6::Test)
+        target_link_libraries(wallpaperx-monitor-picker-test PRIVATE wallpaperx-app-kde wallpaperx-style Qt6::Quick Qt6::Test)
         wallpaperx_add_test(NAME app_monitor_picker COMMAND wallpaperx-monitor-picker-test)
         set_tests_properties(app_monitor_picker PROPERTIES LABELS "novulkan" SKIP_RETURN_CODE 77 TIMEOUT 60
                              ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
-        # S15.45, S15.46, S15.52, S15.55, S15.82: LibraryView.qml and WallpaperDetail.qml; S15.54,
-        # S15.55, S15.82: Main.qml. In subdirectories because two modules with one URI in one build
+        # ${library_view_goals}: LibraryView.qml and WallpaperPanel.qml; ${main_window_goals}:
+        # Main.qml. In subdirectories because two modules with one URI in one build
         # folder share its generated qmake_WallpaperX.qrc (the qmldir), so the last one generated
         # would replace the picker's.
         if(Qt6QuickTest_FOUND)
             add_subdirectory(library_view)
             add_subdirectory(main_window)
         else()
-            wallpaperx_tests_not_registered("Qt6 QuickTest not found -- app_library_view (S15.45, S15.46, S15.52, S15.55, S15.82) and "
-                            "app_main_window (S15.54, S15.55, S15.82) are not registered")
+            wallpaperx_tests_not_registered("Qt6 QuickTest not found -- app_library_view (${library_view_goals}) and "
+                            "app_main_window (${main_window_goals}) are not registered")
         endif()
     else()
-        wallpaperx_tests_not_registered("Qt6 Test or Quick not found -- app_monitor_picker (S15.13, S15.17, S15.24, S15.26, S15.55), "
-                        "app_library_view (S15.45, S15.46, S15.52, S15.55, S15.82) and app_main_window (S15.54, S15.55, "
-                        "S15.82) are not registered")
+        wallpaperx_tests_not_registered("Qt6 Test or Quick not found -- app_monitor_picker (${picker_goals}), "
+                        "app_library_view (${library_view_goals}) and app_main_window (${main_window_goals}) are not registered")
     endif()
 else()
     wallpaperx_tests_not_registered("dbus-run-session not found -- app_kscreen_client (S15.6-S15.12, S15.14, S15.16, S15.18-S15.20, "
                     "S15.23, S15.25, S15.26, S15.28), app_kscreen_launcher (S15.27, S15.29, S15.30), app_installed_starts "
                     "(S15.15), app_single_instance (S15.83, S15.84, S15.93-S15.95), app_apply (S15.226-S15.253, S15.256-S15.264), "
-                    "app_monitor_picker (S15.13, S15.17, S15.24, S15.26, "
-                    "S15.55), app_library_view (S15.45, S15.46, S15.52, S15.55, S15.82) and app_main_window (S15.54, S15.55, "
-                    "S15.82) are not registered")
+                    "app_monitor_picker (${picker_goals}), app_library_view (${library_view_goals}) and app_main_window "
+                    "(${main_window_goals}) are not registered")
 endif()
 
 # S15.85: the MIME type and desktop entry, installed with the app's own rules into a scratch prefix
