@@ -15,7 +15,8 @@
 //                         happens; u8 what the scripts read, kScriptRead*; u32 changes, each
 //                         a u32 field, a u8 ScriptType and its value (a bool as a f64 0 or 1, 1 to 4 f64, text as
 //                         a u32 length and its bytes, or nothing for None); u32 things that play otherwise than before, each a u32
-//                         place among them and its Playback (playback.h) as a u8 and three f64; u32 notes, each a u8
+//                         place among them and its Playback (playback.h) as a u8 and three f64; u32 particle layers that run otherwise,
+//                         each a u32 place among them and its ParticleRun (particle_motion.h) as a u8 and two u64; u32 notes, each a u8
 //                         ScriptNoteKind, a i32 script or -1 and text
 //   standard output   a memory file of one u32, shared with the daemon: 1 + the script running now, 0 for none.
 //                     What it says when the process is gone is which script to leave out of the next one.

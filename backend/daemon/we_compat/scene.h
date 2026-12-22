@@ -8,6 +8,7 @@
 // kept as text, and textures and shaders as the names the files give. The files are untrusted:
 // every count and size is bounded, and a malformed file refuses the scene with a reason.
 
+#include "particles.h"
 #include "playback.h"
 #include "puppet.h"
 #include "scene_files.h"
@@ -301,11 +302,14 @@ struct ImageObject {
     std::vector<AnimationLayer> animationLayers;
 };
 
-// The kinds below are recognised and kept, with the file each names, but not drawn in stage 2.
 struct ParticleObject {
+    // Its key in Scene::particles.
     std::string file;
-    // Its "instanceoverride" members that hold numbers, by name: "rate", "alpha", "colorn" ...
+    // Its "instanceoverride" members that hold numbers, by name (kParticleOverrides, and what is not drawn). For its children too.
     std::map<std::string, Field<Constant>> overrides;
+    // The documented ones its scripts may set and the file leaves out, as they read until then. The reader leaves it empty; the
+    // renderer fills it in for what scripts reach.
+    std::map<std::string, Field<Constant>> unset;
 };
 // A text layer. Its stored box (`size`) is the editor's own measure of the words, so it is not kept.
 struct TextObject {
@@ -350,6 +354,7 @@ struct TextObject {
     static std::optional<Edge> horizontalEdge(std::string_view word);
     static std::optional<Edge> verticalEdge(std::string_view word);
 };
+// The kinds below are recognised and kept, with the file each names, but not drawn.
 struct SoundObject {
     std::vector<std::string> files;
     // Waits for a script to start it.
@@ -426,6 +431,9 @@ struct Scene {
     // Nothing for a scene sized by its picture (orthogonalprojection {auto: true}).
     std::optional<Canvas> canvas;
     Camera camera;
+    // general.perspectiveoverridefov: how much the camera takes in from top to bottom, in degrees, for what a flat scene
+    // shows with a depth; its written value is 1 to 170. INFERRED: such a camera stands where the scene's own plane fills its canvas.
+    Field<double> perspectiveFov{95.0};
     Parallax parallax;
     Field<Vec3> clearColor;
     bool clearEnabled = true;
@@ -448,12 +456,15 @@ struct Scene {
     std::expected<std::vector<MaterialPass>, std::string> glowPasses;
     // Back to front.
     std::vector<SceneObject> objects;
-    // By file name: every model an image layer names, and every material a model or a read effect names.
+    // By file name: every model an image layer names, and every material a model, a read effect or a particle system shown() names.
     std::map<std::string, Model> models;
     std::map<std::string, Material> materials;
     // Every effect file an image layer, or a text layer that is read, names: read, or why not, a sentence.
     // One not read is not drawn, and costs the scene nothing else.
     std::map<std::string, std::expected<Effect, std::string>> effects;
+    // Every particle system a layer, or another as its child from the start, names: read, or why not, a sentence. One not read is not
+    // drawn, and costs the scene nothing else; one whose material is not is `hidden`. placedParticles() lays out a layer's.
+    ParticleSystems particles;
     // Every puppet a model that draws its own picture names: read, or why not, a sentence. puppetOf() says what is drawn.
     std::map<std::string, std::expected<std::shared_ptr<const Puppet>, std::string>> puppets;
 };
@@ -499,19 +510,22 @@ struct NotDrawn {
     // drawn: in a script that is not run, of an object not drawn, or in an effect that is not read.
     // Text: a text layer that cannot be read, or that a renderer has no font for. Font: text drawn, but
     // in another font than its own; only a renderer lists it.
+    // Particles: a particle system not drawn, a layer's or a child of one. ParticleMotion: one drawn without some of what moves it,
+    // or with something its file or its layer writes passed over.
     enum class Kind {
-        Particles, Text, Sound, Mesh, Effect, Script, ScriptsStopped, Puppet, Unknown, Layer, Bloom, Hdr, HdrGlow, Animation,
+        Particles, ParticleMotion, Text, Sound, Mesh, Effect, Script, ScriptsStopped, Puppet, Unknown, Layer, Bloom, Hdr, HdrGlow, Animation,
         Media, SoundReactive, Font
     };
     Kind kind = Kind::Particles;
     // The object's id; nothing for the scene's own settings.
     std::optional<std::int64_t> object;
-    // The file; for a puppet drawn but for some of it, what that is, "models/a.mdl (morph shapes, animation 7)", and the
+    // The file; for a particle system not drawn its file, a colon and the reason, and for one drawn without some of its motion what
+    // that is, "particles/a.json (turbulence, a sprite's flags 1, the layer's controlpoint1)"; for a puppet drawn but for some of it, what that is, "models/a.mdl (morph shapes, animation 7)", and the
     // same of its parent's for a layer pinned to a point that puppet does not have, "models/a.mdl (attachment eyes)"; for an
     // object not drawn for a puppet, hiddenByPuppet(), its only Puppet entry; for a script the field it drives; for an
     // unknown kind its UnknownObject::member; for a refused layer the reason, a sentence; for an effect not drawn its file,
     // a colon and the reason;
-    // for bloom and HDR, either kind, the member of general; for an animation
+    // for bloom, HDR, either kind, and the depth of particles, the member of general; for an animation
     // the field and the outermost ignoredAnimation, "alpha: fps is outside 0.001 to 1000". For media, the
     // field of a script that is not run, or a system texture that is no album picture. For sound-reactive content, a
     // script's field, or "AUDIOPROCESSING" for the shader switch of an effect not read. For text not drawn
@@ -528,9 +542,9 @@ std::optional<std::size_t> albumPictureOf(const UserTexture& texture);
 std::string_view kindName(NotDrawn::Kind kind);
 // For a person, in words a user of the scene recognises and without counts: "partly supported, not
 // drawn yet: glow and some effects, the music player and other scripted parts, sound-reactive parts,
-// text, particles; some animations are left out; some of its scripts stopped working; some text is shown in
+// text, some particles; some animations are left out; some of its scripts stopped working; some text is shown in
 // another font (Cambria in Caladea)", in a fixed order, each part left out when it has nothing; empty
-// when the list is. Effects are drawn, so those listed are only "some". Bloom, with HDR
+// when the list is. Effects and particles are drawn, so those listed are only "some". Bloom, with HDR
 // or not, is "glow"; HdrGlow "HDR glow", the glow drawn but not as an HDR scene draws it; Hdr alone,
 // with no glow, "HDR lighting".
 std::string partlySupported(const std::vector<NotDrawn>& items);

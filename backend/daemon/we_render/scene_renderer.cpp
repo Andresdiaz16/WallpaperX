@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <bitset>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -25,6 +26,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <numbers>
 #include <set>
 #include <stdexcept>
 #include <unordered_map>
@@ -71,11 +73,45 @@ constexpr Input kInputs[] = {
     {"a_BlendWeights", offsetof(Vertex, blendWeights), 4, GlslType::Base::Float, true},
 };
 constexpr std::uint32_t kQuadVertices = 4;
+// A corner of a particle's quad, as the install's genericparticle.vert takes it where it is given no geometry shader.
+struct ParticleVertex {
+    float position[3];
+    // The corner, 0 to 1 across and down; the turn about z; and the width.
+    float texCoord[4];
+    float color[4];
+    // The velocity, and the place in the sprite sheet.
+    float velocityLifetime[4];
+    // The turns about x and y.
+    float rotation[2];
+};
+constexpr Input kParticleInputs[] = {
+    {"a_Position", offsetof(ParticleVertex, position), 3},
+    {"a_TexCoordVec4", offsetof(ParticleVertex, texCoord), 4},
+    {"a_Color", offsetof(ParticleVertex, color), 4},
+    {"a_TexCoordVec4C1", offsetof(ParticleVertex, velocityLifetime), 4},
+    {"a_TexCoordC2", offsetof(ParticleVertex, rotation), 2},
+};
 // Every quad's two triangles, from its first vertex: the start of the index buffer.
 constexpr std::array<std::uint16_t, 6> kQuadIndices{0, 1, 2, 2, 1, 3};
 // The compile switches a puppet's skinned draw is given, as the install's image shaders test them.
 constexpr std::string_view kSkinning = "SKINNING";
 constexpr std::string_view kBoneCount = "BONECOUNT";
+// Those a sprite sheet's particles are given: the velocity and place in the sheet are among the vertex inputs, a frame is blended
+// into the next, and the sheet fills only part of its texture.
+constexpr std::string_view kThickFormat = "THICKFORMAT";
+constexpr std::string_view kSheetBlend = "SPRITESHEETBLEND";
+constexpr std::string_view kSheetPadded = "SPRITESHEETBLENDNPOT";
+
+// How many a framing holds room for with this many alive: a quarter more, as their number wavers from frame to frame.
+std::uint32_t particleRoomFor(std::uint32_t alive) { return std::min(std::max(alive + alive / 4, 64u), kMaxSceneParticles); }
+// What the buffer for this many takes, a place for each of the frames that may be in flight.
+std::uint64_t particleBytes(std::uint32_t room)
+{
+    return std::uint64_t(room) * kQuadVertices * sizeof(ParticleVertex) * SceneRenderer::kUniformSlots;
+}
+// INFERRED: how near the camera, in shares of its distance from the scene's plane, a particle begins to fade, as the install's
+// geometry shader has particles do before a plane it is given (g_ParticleNearFadePlane).
+constexpr double kNearFade = 0.2;
 
 // Column-major, as GLSL holds a mat4.
 using Mat4 = std::array<double, 16>;
@@ -83,38 +119,6 @@ using Mat4 = std::array<double, 16>;
 Mat4 identity() { return {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}; }
 
 Mat4 operator*(const Mat4& a, const Mat4& b) { return product(a, b); }
-
-Mat4 translationMatrix(double x, double y, double z)
-{
-    Mat4 m = identity();
-    m[12] = x;
-    m[13] = y;
-    m[14] = z;
-    return m;
-}
-
-Mat4 scalingMatrix(double x, double y, double z)
-{
-    Mat4 m = identity();
-    m[0] = x;
-    m[5] = y;
-    m[10] = z;
-    return m;
-}
-
-Mat4 rotationMatrix(int axis, double radians)
-{
-    Mat4 m = identity();
-    const int a = (axis + 1) % 3;
-    const int b = (axis + 2) % 3;
-    const double c = std::cos(radians);
-    const double s = std::sin(radians);
-    m[a * 4 + a] = c;
-    m[a * 4 + b] = s;
-    m[b * 4 + a] = -s;
-    m[b * 4 + b] = c;
-    return m;
-}
 
 // A matrix built only from translations, rotations and scalings, carrying its inverse: each part's is
 // known, and a product's is the parts' inverses in reverse order. Nothing for a scaling by zero, which
@@ -141,19 +145,18 @@ Transform scaling(double x, double y, double z)
     return out;
 }
 
-// About axis 0 (x), 1 (y) or 2 (z), counter-clockwise looking down the axis.
 Transform rotation(int axis, double radians) { return {rotationMatrix(axis, radians), rotationMatrix(axis, -radians)}; }
 
 Transform affine(const Mat4& m) { return {m, we::affineInverse(m)}; }
 
-// A puppet bone's place in its parent's space, its angles turned as a layer's are.
-Mat4 boneMatrix(const BonePose& pose)
+// The scene as a camera `distance` before its plane, over (x, y), sees it: on the plane nothing moves, nearer things are larger.
+Mat4 seenFrom(double x, double y, double distance)
 {
-    const auto& [x, y, z] = pose.position;
-    const auto& a = pose.angles;
-    const auto& s = pose.scale;
-    return translationMatrix(x, y, z) * rotationMatrix(2, a[2]) * rotationMatrix(1, a[1]) * rotationMatrix(0, a[0]) *
-           scalingMatrix(s[0], s[1], s[2]);
+    Mat4 m = identity();
+    m[8] = -x / distance;
+    m[9] = -y / distance;
+    m[11] = -1 / distance;
+    return m;
 }
 
 // The pose of a bone placed by `place`, a rest matrix the user's puppets give only turns about z, scalings and moves.
@@ -239,6 +242,12 @@ enum class Role : std::uint8_t {
     Brightness,
     // A puppet's skinning transforms, one mat4x3 a bone.
     Bones,
+    // Of a particle system: which way its sprites face, and the frames of its sheet, as the install's common_particles.h reads
+    // them.
+    FacingRight,
+    FacingUp,
+    FacingForward,
+    SheetFrames,
 };
 
 // Which of the program's parameters either stage reads, as its SPIR-V has it: one declared and read only where a switch is off,
@@ -360,6 +369,10 @@ Role roleOf(std::string_view name)
     if (name == "g_ParallaxPosition") return Role::Parallax;
     if (name == "g_Time") return Role::Time;
     if (name == "g_Bones") return Role::Bones;
+    if (name == "g_OrientationRight") return Role::FacingRight;
+    if (name == "g_OrientationUp") return Role::FacingUp;
+    if (name == "g_OrientationForward") return Role::FacingForward;
+    if (name == "g_RenderVar1") return Role::SheetFrames;
     if (soundBands(name)) return Role::Sound;
     switch (layersOwn(name)) {
     case LayersOwn::None: break;
@@ -819,7 +832,13 @@ struct SceneRenderer::Compiled {
     bool placesPicture = false;
     // The parameters whose all being 0 leaves g_Time without effect; nothing when it always has one.
     std::optional<std::vector<std::uint32_t>> timeFactors;
-    std::vector<std::pair<std::pair<Blend, Attachment>, VkPipeline>> pipelines;
+    struct Pipeline {
+        Blend blend;
+        Attachment attachment;
+        Vertices vertices;
+        VkPipeline pipeline = VK_NULL_HANDLE;
+    };
+    std::vector<Pipeline> pipelines;
 };
 
 // A scene object a drawn layer is, or descends from.
@@ -835,8 +854,9 @@ struct SceneRenderer::Node {
     // Its skeleton, in m_puppets; and the point of its parent's it is pinned to, by its place in the parent puppet's attachments.
     std::optional<std::size_t> puppet;
     std::optional<std::size_t> pin;
-    // As pose() left it: its transform with its ancestors'.
+    // As pose() left it: its transform with its ancestors', and how far of that the camera parallax moved them all.
     Transform world;
+    Vec2 shift{};
     // As showNodes() left it: whether it and its ancestors are all visible; how far from the scene's plane it lies (its
     // ancestors' turns and scales not counted); whether it is drawn, being visible and near enough itself; and whether it or
     // one that descends from it is, so that where it stands matters.
@@ -1002,6 +1022,66 @@ struct SceneRenderer::PuppetLayer {
     mutable bool seen = false;
 };
 
+// One system of a particle layer.
+struct SceneRenderer::ParticleLayer {
+    // The layer's "instanceoverride", which its children take too (INFERRED); nothing for what it does not set.
+    struct Values {
+        std::array<std::optional<Resolved<Constant>>, kParticleOverrides.size()> given;
+        // Those of ParticleObject::unset, which count once a script gives them a value.
+        std::bitset<kParticleOverrides.size()> unset;
+        // What its scripts have it do; null for none.
+        const ScriptParticles* run = nullptr;
+
+        Numbers read(ParticleOverride which, const Moment& at) const
+        {
+            const auto& value = given[std::size_t(which)];
+            if (!value || (unset[std::size_t(which)] && value->given() == nullptr)) return {};
+            return valueAt(*value, at);
+        }
+        double one(ParticleOverride which, const Moment& at) const
+        {
+            const Numbers read = this->read(which, at);
+            return read.count > 0 ? read.values[0] : 1;
+        }
+        ParticleFactors at(const Moment& at) const
+        {
+            using enum ParticleOverride;
+            ParticleFactors out{one(Alpha, at), one(Size, at), one(Lifetime, at), one(Speed, at), one(Count, at), one(Rate, at), {}, {}, {}};
+            // 0 to 1, or as older scenes write it, 0 to 255.
+            Numbers read = this->read(Color, at);
+            const bool shares = read.count > 0;
+            if (!shares) read = this->read(Color255, at);
+            if (read.count == 3) {
+                const double whole = shares ? 1 : 255;
+                out.color = {read.values[0] / whole, read.values[1] / whole, read.values[2] / whole};
+            }
+            for (std::size_t i = 0; i < kControlPoints; ++i) {
+                const Numbers point = this->read(ParticleOverride(std::size_t(Point) + i), at);
+                if (point.count == 3) out.points[i] = {point.values[0], point.values[1], point.values[2]};
+            }
+            if (run != nullptr) out.run = run->run;
+            return out;
+        }
+    };
+    std::size_t node = 0;
+    // Shared with the renderer before this one where that ran it; and in m_particles while this is the scene's latest.
+    std::shared_ptr<SceneParticles::Running> running;
+    std::shared_ptr<const ParticleSystem> system;
+    // Its place in the layer's space.
+    Transform place;
+    Values values;
+    // As stepParticles() left them: what it is given, its space against the scene's, the same as the camera parallax has it
+    // drawn, and which of all the scene's particles are its own.
+    ParticleFactors factors;
+    ParticleSpace space;
+    Transform seen;
+    std::uint32_t first = 0;
+    std::uint32_t alive = 0;
+    // Of `alive`, those fillParticles() wrote for the frame being recorded, and the first one's first corner in the buffer.
+    std::uint32_t drawn = 0;
+    std::uint32_t firstVertex = 0;
+};
+
 // A text layer's picture.
 struct SceneRenderer::TextImage {
     AllocatedImage image;
@@ -1161,6 +1241,9 @@ struct SceneRenderer::Draw {
     std::uint32_t indexCount = std::uint32_t(kQuadIndices.size());
     // The skeleton bending its mesh, in m_puppets; nothing for one drawn as it lies.
     std::optional<std::size_t> puppet;
+    // Of a particle system, in m_particleLayers: as many quads as it has alive, from the framing's particles, facing so.
+    std::optional<std::size_t> particles;
+    ParticleSprite facing;
     // A pass that shows album pictures is a draw for each of those being there or not, as what stands in for one is a texture of
     // another format, a sprite sheet or a canvas; this is the one drawn while of `ofAlbums` just `albums` are, a bit each.
     std::uint8_t ofAlbums = 0;
@@ -1304,6 +1387,12 @@ struct SceneRenderer::Framing {
     View view;
     // kUniformSlots frames' worth, each frame written to the place after the one before's.
     AllocatedBuffer uniforms;
+    // The same of every particle's four corners, for `particleRoom` of them a frame; nothing until there are some.
+    AllocatedBuffer particles;
+    std::uint32_t particleRoom = 0;
+    // As m_textShortAt, for more room. Only a growth that succeeds clears it: fewer particles do not show that there is memory
+    // again. So a later shortage with no such growth in between is deliberately not logged again.
+    std::optional<double> particlesShortAt;
     // The place the latest frame was written to, and the batch that last read each place.
     std::uint32_t slot = 0;
     std::array<Device::SubmitTicket, kUniformSlots> slotUse{};
@@ -1347,7 +1436,9 @@ struct SceneRenderer::Retired {
     std::vector<TextImage> texts;
     // The same of album pictures.
     std::vector<AlbumImage> albums;
-    // As the budget counts them (countedBytes(), TextImage::bytes()).
+    // A framing's particles, before there were more or far fewer.
+    AllocatedBuffer particles;
+    // As the budget counts them (countedBytes(), TextImage::bytes(), particleBytes()).
     std::uint64_t bytes = 0;
     std::vector<VkDescriptorPool> pools;
     std::vector<Device::SubmitTicket> readBy;
@@ -1383,23 +1474,29 @@ public:
         for (const SceneObject& object : m_scene.objects) {
             if (const auto* text = std::get_if<TextObject>(&object.content)) {
                 textLayer(object, *text);
+            } else if (const auto* particles = std::get_if<ParticleObject>(&object.content)) {
+                particleLayer(object, *particles);
             } else {
                 layer(object);
             }
             m_giveWay.step();
         }
         glow();
+        if (r.m_scripts) r.m_scripts->watch(r.m_particles);
         m_giveWay.step();
         if (r.m_device == nullptr) return;
         const BudgetPlan plan = budget();
         flatten();
         upload(plan);
         r.m_canvasRoom = m_memoryLimit - std::min(r.m_textureMemory.held, m_textureRoom);
+        r.m_countedRoom = m_budgetedCanvases + r.m_textReserve;
         createCanvases();
         m_giveWay.step();
         geometry();
         report();
         r.m_posed = false;
+        // What the renderer before ran and this does not is dropped with that renderer, and no longer counts for the scripts.
+        if (r.m_particles) r.m_particles->systems = std::move(m_running);
     }
 
 private:
@@ -1448,6 +1545,9 @@ private:
         bool behind = false;
         // The puppet whose mesh its picture is drawn on, instead of the layer's rectangle.
         const Puppet* mesh = nullptr;
+        // As Draw's.
+        std::optional<std::size_t> particles;
+        ParticleSprite facing;
         // Set by flatten() for every pass of a layer with effects.
         std::optional<std::size_t> layer;
 
@@ -1642,9 +1742,10 @@ private:
         }
         return out;
     }
-    bool scriptsReach(const SceneObject& object) const
+    bool scriptsReach(const SceneObject& object) const { return scriptsReach(object, placeOf(object)); }
+    bool scriptsReach(const SceneObject& object, std::size_t place) const
     {
-        return m_reached.all || m_reached.own.contains(placeOf(object)) || m_reached.names.contains(object.name) || m_reached.names.contains(std::to_string(object.id));
+        return m_reached.all || m_reached.own.contains(place) || m_reached.names.contains(object.name) || m_reached.names.contains(std::to_string(object.id));
     }
     std::size_t placeOf(const SceneObject& object) const { return std::size_t(&object - m_scene.objects.data()); }
     // Whether a script may change the layer's scale or angles, `name`. One that is missed is drawn blurred once enlarged, and
@@ -1923,6 +2024,7 @@ private:
                     "SceneRenderer: the scene takes its size from its picture, and its first image layer has none");
             }
         }
+        r.m_cameraDistance = r.m_canvasHeight / 2.0 / std::tan(m_scene.perspectiveFov.value * std::numbers::pi / 360);
     }
 
     // The scale the canvases are made for, the first target's as laid out, the least where the scene lies
@@ -2111,6 +2213,114 @@ private:
         m_plans.push_back(std::move(plan));
     }
 
+    // Each of its systems that is drawn, in order, with a draw for each sprite renderer and pass of its material. One whose program
+    // does not build is listed and left out alone.
+    void particleLayer(const SceneObject& object, const ParticleObject& layer)
+    {
+        if (!canShow(object)) return;
+        static const ImageObject kNoLook{};
+        LayerPlan plan{&object};
+        const std::vector<PlacedParticles> placed = placedParticles(m_scene.particles, layer.file);
+        std::set<std::string> refused;
+        for (std::size_t place = 0; place < placed.size(); ++place) {
+            const std::shared_ptr<const ParticleSystem>& system = placed[place].system;
+            if (system == nullptr || !system->shown()) continue;
+            std::vector<Pending> passes;
+            std::string why;
+            std::uint32_t frames = 1;
+            for (const MaterialPass& pass : m_scene.materials.at(system->material).passes) {
+                auto made = particlePass(*system, pass, frames);
+                if (!made) {
+                    why = std::format("{}: {}", shown(placed[place].file), made.error());
+                    break;
+                }
+                made->object = &object;
+                made->image = &kNoLook;
+                made->pass = &pass;
+                made->particles = r.m_particleLayers.size();
+                made->blend = blendFor(*made, pass.blending);
+                passes.push_back(std::move(*made));
+            }
+            if (!why.empty()) {
+                // Once, however many times the layer places the file.
+                if (refused.insert(why).second) r.m_notDrawn.push_back({NotDrawn::Kind::Particles, object.id, std::move(why)});
+                continue;
+            }
+            for (const ParticleSprite& facing : system->sprites) {
+                for (const Pending& pass : passes) plan.plain.emplace_back(pass).facing = facing;
+            }
+            if (r.m_device == nullptr) continue;
+            ParticleLayer made{.node = node(object), .running = running({object.id, place, placed[place].file}, system, frames), .system = system,
+                               .place = affine(placed[place].place), .values = valuesOf(object, layer, place == 0)};
+            r.m_particleLayers.push_back(std::move(made));
+        }
+        if (!plan.plain.empty()) m_plans.push_back(std::move(plan));
+    }
+
+    // `own`: for the layer's own system, whose control points the layer places (INFERRED: a child's follow only where its file says so).
+    ParticleLayer::Values valuesOf(const SceneObject& object, const ParticleObject& layer, bool own) const
+    {
+        ParticleLayer::Values out;
+        for (std::size_t i = 0; i < (own ? kParticleOverrides.size() : std::size_t(ParticleOverride::Point)); ++i) {
+            const std::string name(kParticleOverrides[i]);
+            const auto given = layer.overrides.find(name);
+            const auto unset = layer.unset.find(name);
+            out.unset[i] = given == layer.overrides.end() && unset != layer.unset.end();
+            if (given != layer.overrides.end()) out.given[i].emplace(live(given->second));
+            else if (out.unset[i]) out.given[i].emplace(live(unset->second));
+        }
+        if (r.m_scripts) out.run = r.m_scripts->particles(object.id);
+        return out;
+    }
+
+    // The system as it runs: as the renderer before this one handed it on, or from its start. Listed in r.m_particles once the
+    // build is done (build()), as the renderer before may draw until then.
+    std::shared_ptr<SceneParticles::Running> running(SceneParticles::Key key, const std::shared_ptr<const ParticleSystem>& system,
+                                                     std::uint32_t frames)
+    {
+        if (!r.m_particles) {
+            if (m_scripting != nullptr && m_scripting->particles) {
+                r.m_particles = m_scripting->particles;
+            } else {
+                r.m_particles = std::make_shared<SceneParticles>();
+                if (m_scripting != nullptr) m_scripting->particles = r.m_particles;
+            }
+        }
+        const auto same = [&](const std::shared_ptr<SceneParticles::Running>& each) { return each->key == key; };
+        if (const auto mine = std::ranges::find_if(m_running, same); mine != m_running.end()) return *mine;
+        const auto& before = r.m_particles->systems;
+        const auto known = std::ranges::find_if(before, same);
+        const std::uint64_t seed = std::uint64_t(key.object) * kMaxLayerSystems + key.place;
+        return m_running.emplace_back(known != before.end() ? *known
+                                                            : std::make_shared<SceneParticles::Running>(std::move(key), ParticleMotion(system, seed, frames)));
+    }
+
+    // The pass over the system's particles; `frames` becomes those of its sprite sheet, 1 for a plain picture.
+    std::expected<Pending, std::string> particlePass(const ParticleSystem& system, const MaterialPass& pass, std::uint32_t& frames)
+    {
+        SlotNames slots;
+        for (std::uint32_t slot = 0; slot < kSlots; ++slot) {
+            if (slot < pass.textures.size()) slots.names[slot] = pass.textures[slot];
+            slots.userTexture[slot] = userTextureAt(pass.userTextures, slot);
+        }
+        ProgramRequest request;
+        request.shader = pass.shader;
+        addCombos(request.combos, pass.combos, &request.spellings);
+        request.symbols.blendMode = std::nullopt;
+        const we::Texture* picture = slots.names[0] ? parsedTexture(parse(*slots.names[0])) : nullptr;
+        if (picture != nullptr && picture->frames) {
+            const std::vector<TextureFrame>& table = picture->frames->frames;
+            // The shader finds a frame by its number alone, in one picture's rows.
+            if (picture->images.size() > 1) return std::unexpected(std::string("its sprite sheet is in several pictures"));
+            if (!(table.front().ux > 0) || !(table.front().vy > 0)) return std::unexpected(std::string("its sprite sheet's frames are turned"));
+            frames = std::uint32_t(table.size());
+            request.combos.insert_or_assign(std::string(kThickFormat), 1);
+            if (system.blendFrames) request.combos.insert_or_assign(std::string(kSheetBlend), 1);
+            if (picture->pictureWidth < picture->images.front().levels.front().width) request.combos.insert_or_assign(std::string(kSheetPadded), 1);
+        }
+        return preparePass(std::move(request), slots, Vertices::Particles);
+    }
+
     // A program drawing on `mesh` with its skeleton's bones; any other as it is.
     static void skinned(ProgramRequest& request, const Puppet* mesh)
     {
@@ -2173,7 +2383,7 @@ private:
 
     // Compiles the request with what fills its slots, and decides where each slot it samples is filled
     // from: a source given, a texture named, or the sampler's own default.
-    std::expected<Pending, std::string> preparePass(ProgramRequest request, const SlotNames& slots)
+    std::expected<Pending, std::string> preparePass(ProgramRequest request, const SlotNames& slots, Vertices vertices = Vertices::Quads)
     {
         Pending out;
         for (std::uint32_t slot = 0; slot < kSlots; ++slot) {
@@ -2208,7 +2418,7 @@ private:
         }
         out.compiled = *compiled;
         const we::Program& program = out.compiled->program;
-        if (auto why = unsupported(program, request.combos.contains(std::string(kSkinning)))) return std::unexpected(std::move(*why));
+        if (auto why = unsupported(program, request.combos.contains(std::string(kSkinning)), vertices)) return std::unexpected(std::move(*why));
 
         for (const Sampler& sampler : program.samplers) {
             const std::uint32_t slot = sampler.slot;
@@ -2754,7 +2964,7 @@ private:
     }
 
     // What this device or this stage cannot give the program; `skinned`, drawn on a puppet's mesh bent by its skeleton.
-    std::optional<std::string> unsupported(const we::Program& program, bool skinned) const
+    std::optional<std::string> unsupported(const we::Program& program, bool skinned, Vertices vertices) const
     {
         const std::uint32_t components =
             std::min(m_limits.maxVertexOutputComponents, m_limits.maxFragmentInputComponents);
@@ -2771,13 +2981,14 @@ private:
                 return std::format("its shader's vertex input {} is past this GPU's {} inputs", shown(attribute.name),
                                    m_limits.maxVertexInputAttributes);
             }
-            const bool supplied = std::ranges::any_of(kInputs, [&](const Input& input) {
+            const std::span<const Input> inputs = vertices == Vertices::Particles ? std::span<const Input>(kParticleInputs) : kInputs;
+            const bool supplied = std::ranges::any_of(inputs, [&](const Input& input) {
                 return attribute.name == input.name && attribute.type.base == input.base && attribute.type.columns == 1 &&
                        (skinned || !input.skinning);
             });
             if (!supplied) {
-                return std::format("its shader takes the vertex input {}, which only puppets and particles supply",
-                                   shown(attribute.name));
+                return std::format("its shader takes the vertex input {}, which {}", shown(attribute.name),
+                                   vertices == Vertices::Particles ? "particles do not supply" : "only puppets and particles supply");
             }
         }
         for (const Sampler& sampler : program.samplers) {
@@ -2981,6 +3192,8 @@ private:
             draw.behind = pending.behind;
             draw.ofAlbums = pending.ofAlbums;
             draw.albums = pending.albums;
+            draw.particles = pending.particles;
+            draw.facing = pending.facing;
             r.m_showsAlbums = r.m_showsAlbums || draw.ofAlbums != 0;
             r.m_readsSound = r.m_readsSound || draw.compiled->readsSound;
             for (std::uint32_t slot = 0; slot < kSlots; ++slot) {
@@ -3013,7 +3226,8 @@ private:
                     break;
                 }
             }
-            draw.pipeline = r.pipelineFor(*pending.compiled, pending.blend, pending.attachment);
+            draw.pipeline = r.pipelineFor(*pending.compiled, pending.blend, pending.attachment,
+                                            pending.particles ? Vertices::Particles : Vertices::Quads);
             r.m_layersReadFrame = r.m_layersReadFrame || (draw.readsFrame && draw.part != Draw::Part::Glow);
             r.m_draws.push_back(draw);
             m_giveWay.step();
@@ -3227,7 +3441,9 @@ private:
             };
             if (ofLayer) draw.node = node(*pending.object);
             draw.firstVertex = std::uint32_t(vertices.size());
-            if (pending.mesh != nullptr && !clip) {
+            if (pending.particles) {
+                // Its quads are the framing's, made anew each frame.
+            } else if (pending.mesh != nullptr && !clip) {
                 // A sheet's frame is placed by g_Texture0Rotation, and its picture within a padded texture is unless the
                 // program places it itself, as for a quad; the effects' result fills its canvas.
                 const bool corner = hasPicture && !draw.sheet && !pending.compiled->placesPicture;
@@ -3284,6 +3500,7 @@ private:
             draw.firstSet = r.m_descriptorSets;
             r.m_descriptorSets += draw.sets();
         }
+        particleIndices();
         if (vertices.empty()) return;
         const VkDeviceSize bytes = vertices.size() * sizeof(Vertex);
         r.m_vertices = r.m_device->memory().createBuffer(bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, HostAccess::Write, "scene-quads");
@@ -3293,6 +3510,20 @@ private:
         r.m_indices = r.m_device->memory().createBuffer(indexBytes, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, HostAccess::Write, "scene-indices");
         std::memcpy(r.m_indices.mapped, indices.data(), indexBytes);
         r.m_device->memory().flushForHostWrite(r.m_indices);
+    }
+
+    void particleIndices()
+    {
+        std::uint32_t quads = 0;
+        for (const ParticleLayer& layer : r.m_particleLayers) quads = std::max(quads, std::min(layer.system->maxCount, kMaxLiveParticles));
+        if (quads == 0) return;
+        r.m_particleIndices = r.m_device->memory().createBuffer(VkDeviceSize(quads) * kQuadIndices.size() * sizeof(std::uint16_t),
+                                                                VK_BUFFER_USAGE_INDEX_BUFFER_BIT, HostAccess::Write, "scene-particle-indices");
+        auto* index = static_cast<std::uint16_t*>(r.m_particleIndices.mapped);
+        for (std::uint32_t quad = 0; quad < quads; ++quad) {
+            for (const std::uint16_t corner : kQuadIndices) *index++ = std::uint16_t(quad * kQuadVertices + corner);
+        }
+        r.m_device->memory().flushForHostWrite(r.m_particleIndices);
     }
 
     // A picture draw of a layer that has plain ones, whose values are theirs again.
@@ -3333,15 +3564,16 @@ private:
         }
     }
 
-    // `scene` itself, unless one of its scripts asks for an effect's settings: then a copy with all of them written out.
-    // Called while the members after m_scene are not there yet.
+    // `scene` itself, or a copy with what its scripts ask for and the files leave out: effects' settings, particle layers'
+    // instance members. Called while the members after m_scene are not there yet.
     const Scene& asScriptsSee(const Scene& scene)
     {
         if (r.m_device == nullptr) return scene;
+        if (scriptsMention("instance")) writeOutInstances(scene);
         const bool asks = scriptsMention("getMaterial") || scriptsMention("setMaterialProperty") ||
                           std::ranges::any_of(m_scripts, [](const auto& script) { return script.target.owner == ScriptTarget::Owner::Material; });
-        if (!asks) return scene;
-        m_writtenOut.emplace(scene);
+        if (!asks) return m_writtenOut ? *m_writtenOut : scene;
+        if (!m_writtenOut) m_writtenOut.emplace(scene);
         m_giveWay.await([&](std::stop_token) {
             writeOutSettings(*m_writtenOut, [this](const std::string& shader) {
                 const auto& files = filesOf(shader);
@@ -3349,6 +3581,37 @@ private:
             });
         });
         return *m_writtenOut;
+    }
+
+    // ParticleObject::unset, in m_writtenOut, made at the first: of each layer the scripts reach, what they name of an instance's
+    // documented members and `scene` leaves out.
+    void writeOutInstances(const Scene& scene)
+    {
+        const bool points = scriptsMention("controlpoint");
+        for (std::size_t place = 0; place < scene.objects.size(); ++place) {
+            const SceneObject& object = scene.objects[place];
+            const auto* layer = std::get_if<ParticleObject>(&object.content);
+            if (layer == nullptr || !scriptsReach(object, place)) continue;
+            const auto file = scene.particles.find(layer->file);
+            const ParticleSystem* system = file != scene.particles.end() && file->second ? file->second->get() : nullptr;
+            for (std::size_t i = 0; i < kParticleOverrides.size(); ++i) {
+                const std::string name(kParticleOverrides[i]);
+                const auto which = ParticleOverride(i);
+                const bool point = which >= ParticleOverride::Point;
+                if (which == ParticleOverride::Color255 || layer->overrides.contains(name) || !(point ? points : scriptsMention(name))) continue;
+                std::vector<double> value{1};
+                if (which == ParticleOverride::Color) {
+                    const auto older = layer->overrides.find(std::string(kParticleOverrides[std::size_t(ParticleOverride::Color255)]));
+                    value = older != layer->overrides.end() && older->second.value.size() == 3 ? older->second.value : std::vector<double>(3, 255);
+                    for (double& channel : value) channel /= 255;
+                } else if (point) {
+                    const ParticleVec at = system != nullptr ? system->controlPoints[i - std::size_t(ParticleOverride::Point)] : ParticleVec{};
+                    value.assign(at.begin(), at.end());
+                }
+                if (!m_writtenOut) m_writtenOut.emplace(scene);
+                std::get<ParticleObject>(m_writtenOut->objects[place].content).unset.emplace(name, Field<Constant>{std::move(value)});
+            }
+        }
     }
 
     // The shader's files, read once however many of its programs are asked for. Their `request` is the last of those.
@@ -3401,6 +3664,8 @@ private:
     SceneScripting* m_scripting;
     // Of r.m_scripts; empty without.
     SceneScripts::Places m_places;
+    // The particle systems this renderer runs, each once.
+    std::vector<std::shared_ptr<SceneParticles::Running>> m_running;
 
 public:
     CompiledAhead m_compiledAhead;
@@ -3483,7 +3748,7 @@ void SceneRenderer::releaseObjects() noexcept
     m_texts.clear();
     for (AlbumImage& image : *m_albums) releaseAlbum(image);
     for (auto& compiled : m_programs) {
-        for (auto& [blend, pipeline] : compiled->pipelines) vkDestroyPipeline(vk, pipeline, nullptr);
+        for (const Compiled::Pipeline& made : compiled->pipelines) vkDestroyPipeline(vk, made.pipeline, nullptr);
     }
     m_programs.clear();
     m_draws.clear();
@@ -3495,6 +3760,8 @@ void SceneRenderer::releaseObjects() noexcept
     m_canvases.clear();
     m_device->memory().destroyBuffer(m_vertices);
     m_device->memory().destroyBuffer(m_indices);
+    m_device->memory().destroyBuffer(m_particleIndices);
+    m_particleLayers.clear();
     m_puppets.clear();
     for (VkRenderPass& pass : m_renderPasses) {
         if (pass) vkDestroyRenderPass(vk, pass, nullptr);
@@ -3574,6 +3841,7 @@ void SceneRenderer::releaseRetired(Retired& retired) noexcept
     retired.texts.clear();
     for (AlbumImage& image : retired.albums) releaseAlbum(image);
     retired.albums.clear();
+    m_device->memory().destroyBuffer(retired.particles);
     m_device->memory().freeMemory(retired.memory);
     retired.bytes = 0;
     for (VkDescriptorPool pool : retired.pools) vkDestroyDescriptorPool(m_device->device(), pool, nullptr);
@@ -3603,7 +3871,15 @@ void SceneRenderer::dropRetired()
 
 std::uint64_t SceneRenderer::canvasRoomBeside(std::uint64_t textBytes) const
 {
-    return m_canvasRoom - std::min(std::max(textBytes, m_textReserve), m_canvasRoom);
+    const std::uint64_t room = roomBesideParticles();
+    return room - std::min(std::max(textBytes, m_textReserve), room);
+}
+
+std::uint64_t SceneRenderer::roomBesideParticles() const
+{
+    std::uint64_t held = 0;
+    for (const auto& framing : m_framings) held += particleBytes(framing->particleRoom);
+    return std::max(m_canvasRoom - std::min(held, m_canvasRoom), std::min(m_countedRoom, m_canvasRoom));
 }
 
 std::uint64_t SceneRenderer::canvasRoomLeft() const
@@ -3874,7 +4150,8 @@ void SceneRenderer::refreshTexts(std::optional<Scale> scale, bool shrink)
     // else be drawn again each time round.
     const bool canvasesShort = (m_shortfall || m_fitShortfall || m_textCanvasShort) && m_textBytes > m_textReserve;
     const std::uint64_t canvases = countedBytes(madeSizes());
-    fitTexts(plans, std::min(m_canvasRoom - std::min(canvases, m_canvasRoom), kSceneTextBudgetBytes), shrink || canvasesShort);
+    const std::uint64_t most = roomBesideParticles();
+    fitTexts(plans, std::min(most - std::min(canvases, most), kSceneTextBudgetBytes), shrink || canvasesShort);
 
     std::uint64_t held = m_textBytes;
     struct Fresh {
@@ -4452,6 +4729,7 @@ void SceneRenderer::releaseFraming(Framing& framing) noexcept
         m_device->memory().destroyImage(picture.memory);
     }
     m_device->memory().destroyBuffer(framing.uniforms);
+    m_device->memory().destroyBuffer(framing.particles);
 }
 
 void SceneRenderer::createLayouts()
@@ -4521,10 +4799,10 @@ VkRenderPass SceneRenderer::canvasPass(bool clear)
     return pass;
 }
 
-VkPipeline SceneRenderer::pipelineFor(Compiled& compiled, Blend blend, Attachment target)
+VkPipeline SceneRenderer::pipelineFor(Compiled& compiled, Blend blend, Attachment target, Vertices vertices)
 {
-    for (const auto& [made, pipeline] : compiled.pipelines) {
-        if (made == std::pair{blend, target}) return pipeline;
+    for (const Compiled::Pipeline& made : compiled.pipelines) {
+        if (made.blend == blend && made.attachment == target && made.vertices == vertices) return made.pipeline;
     }
     const we::Program& program = compiled.program;
     const VkDevice vk = m_device->device();
@@ -4537,10 +4815,12 @@ VkPipeline SceneRenderer::pipelineFor(Compiled& compiled, Blend blend, Attachmen
     stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fragment.get(),
                  "main", nullptr};
 
-    const VkVertexInputBindingDescription binding{0, sizeof(Vertex), VK_VERTEX_INPUT_RATE_VERTEX};
+    const bool particles = vertices == Vertices::Particles;
+    const VkVertexInputBindingDescription binding{0, particles ? std::uint32_t(sizeof(ParticleVertex)) : std::uint32_t(sizeof(Vertex)),
+                                                  VK_VERTEX_INPUT_RATE_VERTEX};
     std::vector<VkVertexInputAttributeDescription> attributes;
     for (const Attribute& attribute : program.attributes) {
-        for (const Input& input : kInputs) {
+        for (const Input& input : particles ? std::span<const Input>(kParticleInputs) : std::span<const Input>(kInputs)) {
             if (attribute.name != input.name) continue;
             const VkFormat format = input.base == GlslType::Base::UInt ? VK_FORMAT_R32G32B32A32_UINT
                                     : input.components == 2            ? VK_FORMAT_R32G32_SFLOAT
@@ -4607,7 +4887,7 @@ VkPipeline SceneRenderer::pipelineFor(Compiled& compiled, Blend blend, Attachmen
     if (const VkResult r = vkCreateGraphicsPipelines(vk, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline); r != VK_SUCCESS) {
         throwVkRejection("SceneRenderer: vkCreateGraphicsPipelines", r);
     }
-    compiled.pipelines.emplace_back(std::pair{blend, target}, pipeline);
+    compiled.pipelines.push_back({blend, target, vertices, pipeline});
     return pipeline;
 }
 
@@ -4652,7 +4932,7 @@ void SceneRenderer::prepare(std::uint32_t width, std::uint32_t height, CanvasSho
     if (view.canvasScale && !m_canvases.empty()) growCanvases(*view.canvasScale, shortfall);
     if (!m_textShortAt || shortfall == CanvasShortfall::Throw || std::abs(m_seconds - *m_textShortAt) >= 1) {
         const auto fellShort = [&](const char* why) {
-            if (!m_textShortAt || *m_textShortAt == kTextUntried) {
+            if (!m_textShortAt || *m_textShortAt == kUntried) {
                 std::fprintf(stderr, "SceneRenderer: no memory to draw the scene's text again; shown as it was for now: %s\n", why);
             }
             m_textShortAt = m_seconds;
@@ -4665,7 +4945,10 @@ void SceneRenderer::prepare(std::uint32_t width, std::uint32_t height, CanvasSho
         if (fits(shortfall, [&] { refreshTexts(scale, false); }, fellShort)) m_textShortAt.reset();
     }
     refreshAlbums(shortfall);
-    framingFor(view);
+    Framing& framing = framingFor(view);
+    if (m_particleLayers.empty()) return;
+    pose();
+    growParticles(framing, shortfall);
 }
 
 void SceneRenderer::keep(std::span<const View> views)
@@ -4693,6 +4976,12 @@ void SceneRenderer::keep(std::span<const View> views)
         releaseFraming(*framing);
         return true;
     });
+    // Room for particles long gone, as after a burst. Where there is no memory for less, all of it stays.
+    const std::uint32_t room = m_particlesAlive > 0 ? particleRoomFor(m_particlesAlive) : 0;
+    for (const auto& framing : m_framings) {
+        if (framing->particleRoom <= 2 * particleRoomFor(m_particlesAlive)) continue;
+        fits(CanvasShortfall::DrawSmaller, [&] { makeParticles(*framing, room); }, [](const char*) {});
+    }
     // Before the shrink, so it has the whole room.
     dropRetired();
     // Smaller only past a doubling, so a zoom dragged back and forth settles.
@@ -4702,12 +4991,20 @@ void SceneRenderer::keep(std::span<const View> views)
         dropRetired();
     }
     // Not forgotten: the caller is yet to be told of the words that were short.
-    if (m_textShortAt) m_textShortAt = kTextUntried;
-    m_albumsShort.reset();
+    if (m_textShortAt) m_textShortAt = kUntried;
+    retryShort();
     if (need) {
         refreshTexts(need, true);
         m_textShortAt.reset();
         dropRetired();
+    }
+}
+
+void SceneRenderer::retryShort() noexcept
+{
+    if (m_albumsShort) m_albumsShort->at = kUntried;
+    for (const auto& framing : m_framings) {
+        if (framing->particlesShortAt) framing->particlesShortAt = kUntried;
     }
 }
 
@@ -4958,8 +5255,8 @@ bool SceneRenderer::apply(std::span<const Setting> settings)
     for (const Setting& setting : settings) changed = m_settings.set(setting) || changed;
     if (m_scripts) m_scripts->apply(settings);
     if (changed) {
-        m_textShortAt = kTextUntried;
-        m_albumsShort.reset();
+        m_textShortAt = kUntried;
+        retryShort();
         m_posed = false;
     }
     return changed;
@@ -5173,6 +5470,11 @@ bool SceneRenderer::drawn(const Draw& draw) const
     return visible(draw) && (heldAlbums() & draw.ofAlbums) == draw.albums;
 }
 
+bool SceneRenderer::recorded(const Draw& draw) const
+{
+    return drawn(draw) && (!draw.particles || m_particleLayers[*draw.particles].drawn > 0);
+}
+
 bool SceneRenderer::albumSeen() const
 {
     return std::ranges::any_of(m_draws, [this](const Draw& draw) { return draw.ofAlbums != 0 && visible(draw); });
@@ -5235,6 +5537,13 @@ void SceneRenderer::eachSource(OnField&& field, OnSheet&& sheet, OnTime&& time, 
         field(draw.brightness);
         field(draw.color);
         for (const Resolved<Constant>& constant : draw.constants) field(constant);
+        if (draw.particles) {
+            const ParticleLayer& layer = m_particleLayers[*draw.particles];
+            for (const auto& value : layer.values.given) {
+                if (value) field(*value);
+            }
+            if (layer.running->motion.goesOn(layer.values.at(at))) time();
+        }
         if (draw.sheet) sheet(draw);
         if (draw.movesWithTime(at)) time();
     }
@@ -5277,8 +5586,13 @@ std::optional<double> SceneRenderer::orSooner(std::optional<double> next) const
     const auto take = [&](double retry) {
         if (!next || retry < *next) next = retry;
     };
-    if (m_textShortAt && *m_textShortAt != kTextUntried) take(*m_textShortAt + 1);
-    if (m_albumsShort && albumSeen()) take(m_albumsShort->at + 1);
+    // One marked to be tried whenever a frame comes is not tried before a second from now either.
+    const auto takeAgain = [&](double shortAt) { take((shortAt == kUntried ? m_seconds : shortAt) + 1); };
+    if (m_textShortAt && *m_textShortAt != kUntried) take(*m_textShortAt + 1);
+    if (m_albumsShort && albumSeen()) takeAgain(m_albumsShort->at);
+    for (const auto& framing : m_framings) {
+        if (framing->particlesShortAt && m_particlesAlive > framing->particleRoom) takeAgain(*framing->particlesShortAt);
+    }
     if (m_sound.moves() && soundSeen()) take(m_seconds);
     if (const auto catchUp = pointerCatchUp()) take(*catchUp);
     return next;
@@ -5319,6 +5633,8 @@ SceneRenderer::ScriptRevision SceneRenderer::scriptRevision() const
         eachSource([&](const auto& field) { moved = std::max(moved, field.moved()); },
                    [&](const Draw& draw) { moved = std::max(moved, draw.sheetRun != nullptr ? draw.sheetRun->moved : 0); }, [] {},
                    [&](const PuppetLayer::Played& layer) { moved = std::max(moved, layer.run != nullptr ? layer.run->moved : 0); });
+        // Hidden ones too: what a script has them do begins as it says so, not as they are next seen.
+        for (const ParticleLayer& layer : m_particleLayers) moved = std::max(moved, layer.values.run != nullptr ? layer.values.run->moved : 0);
         if (albumSeen()) m_shownRevision.album = now.album;
         if (soundSeen()) m_shownRevision.sound = now.sound;
     }
@@ -5335,10 +5651,12 @@ void SceneRenderer::pose()
     const std::array<double, 2> parallax = parallaxShift(m_seconds);
     for (Node& node : m_nodes) {
         Vec3 origin = valueAt(node.origin, at);
+        node.shift = node.parent ? m_nodes[*node.parent].shift : Vec2{};
         if (!node.parent && (parallax[0] != 0 || parallax[1] != 0)) {
             const Vec2 depth = valueAt(node.depth, at);
-            origin[0] += parallax[0] * depth[0];
-            origin[1] += parallax[1] * depth[1];
+            node.shift = {parallax[0] * depth[0], parallax[1] * depth[1]};
+            origin[0] += node.shift[0];
+            origin[1] += node.shift[1];
         }
         const Vec3 scale = valueAt(node.scale, at);
         const Vec3 angles = valueAt(node.angles, at);
@@ -5353,6 +5671,7 @@ void SceneRenderer::pose()
         if (node.parent) node.world = m_nodes[*node.parent].world * node.world;
     }
     for (Draw& draw : m_draws) draw.frame = draw.sheet ? draw.sheet->showing(m_seconds, draw.sheetRun).frame : 0;
+    stepParticles(at);
     m_posed = true;
     m_posedRevision = allScriptsRevision();
 }
@@ -5405,10 +5724,103 @@ void SceneRenderer::posePuppet(PuppetLayer& puppet, const Moment& at)
     const Mat4 middle = translationMatrix(puppet.middle[0], puppet.middle[1], 0);
     for (std::size_t bone = 0; bone < bones; ++bone) {
         const auto parent = mesh.bones[bone].parent;
-        const Mat4 local = boneMatrix(puppet.pose[bone]);
+        const Mat4 local = poseMatrix(puppet.pose[bone]);
         puppet.world[bone] = parent ? puppet.world[*parent] * local : local;
         puppet.skin[bone] = middle * puppet.world[bone] * mesh.bones[bone].unbound;
     }
+}
+
+void SceneRenderer::stepParticles(const Moment& at)
+{
+    m_particlesAlive = 0;
+    m_particleCounts.clear();
+    for (ParticleLayer& layer : m_particleLayers) {
+        layer.factors = layer.values.at(at);
+        m_particleCounts.push_back(layer.running->motion.count(m_seconds, layer.factors));
+    }
+    const double share = evenShare(m_particleCounts, kMaxSceneParticles);
+    std::size_t looks = kMaxSceneLooks;
+    for (ParticleLayer& layer : m_particleLayers) {
+        layer.first = m_particlesAlive;
+        layer.alive = 0;
+        const Node& node = m_nodes[layer.node];
+        ParticleMotion& motion = layer.running->motion;
+        // The time before new values is lived with the old ones, seen or not.
+        if (!node.shown && motion.canWait(m_seconds, layer.factors, share)) continue;
+        layer.seen = node.world * layer.place;
+        // Particles that stay in the scene as their layer moves move with the camera all the same.
+        const bool stays = layer.system->worldSpace && (node.shift[0] != 0 || node.shift[1] != 0);
+        const Transform space = stays ? translation(-node.shift[0], -node.shift[1], 0) * layer.seen : layer.seen;
+        layer.space = {space.matrix, space.inverse};
+        motion.advance(m_seconds, layer.factors, layer.space, share, looks);
+        if (!node.shown) continue;
+        layer.alive = std::uint32_t(std::min<std::size_t>(motion.alive(), kMaxSceneParticles - m_particlesAlive));
+        m_particlesAlive += layer.alive;
+    }
+}
+
+void SceneRenderer::makeParticles(Framing& framing, std::uint32_t room)
+{
+    m_retired.reserve(m_retired.size() + 1);
+    Retired old;
+    old.readBy.assign(framing.slotUse.begin(), framing.slotUse.end());
+    AllocatedBuffer made{};
+    if (room > 0) made = m_device->memory().createBuffer(particleBytes(room), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, HostAccess::Write, "scene-particles");
+    old.bytes = particleBytes(framing.particleRoom);
+    old.particles = std::exchange(framing.particles, made);
+    framing.particleRoom = room;
+    if (old.particles.buffer) m_retired.push_back(std::move(old));
+}
+
+void SceneRenderer::growParticles(Framing& framing, CanvasShortfall shortfall)
+{
+    std::optional<double>& shortAt = framing.particlesShortAt;
+    if (m_particlesAlive <= framing.particleRoom) return;
+    if (shortAt && shortfall == CanvasShortfall::DrawSmaller && std::abs(m_seconds - *shortAt) < 1) return;
+    const auto fellShort = [&](const char* why) {
+        if (!shortAt) std::fprintf(stderr, "SceneRenderer: no memory for all of the scene's particles, tried again: %s\n", why);
+        shortAt = m_seconds;
+    };
+    if (fits(shortfall, [&] { makeParticles(framing, particleRoomFor(m_particlesAlive)); }, fellShort)) shortAt.reset();
+}
+
+void SceneRenderer::fillParticles(const Framing& framing)
+{
+    if (m_particlesAlive == 0) {
+        for (ParticleLayer& layer : m_particleLayers) layer.drawn = 0;
+        return;
+    }
+    auto* const all = static_cast<ParticleVertex*>(framing.particles.mapped);
+    const Moment at = now();
+    std::uint32_t written = 0;
+    for (ParticleLayer& layer : m_particleLayers) {
+        layer.drawn = std::min(layer.alive, framing.particleRoom - std::min(layer.first, framing.particleRoom));
+        if (layer.drawn == 0) continue;
+        written += layer.drawn;
+        layer.firstVertex = (framing.slot * framing.particleRoom + layer.first) * kQuadVertices;
+        ParticleVertex* corner = all + layer.firstVertex;
+        const ParticleMotion& motion = layer.running->motion;
+        const double brightness = layer.values.one(ParticleOverride::Brightness, at);
+        const Mat4& m = layer.seen.matrix;
+        for (std::size_t i = 0; i < layer.drawn; ++i) {
+            ParticleLook look = motion.look(i, layer.space, brightness);
+            if (layer.system->perspective) {
+                const auto& p = look.position;
+                const double left = 1 - (m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14]) / m_cameraDistance;
+                const double near = left > 0 ? std::min(left / kNearFade, 1.0) : 0;
+                look.color[3] *= float(near * near * (3 - 2 * near));
+                if (near == 0) look.width = 0;
+            }
+            for (std::uint32_t c = 0; c < kQuadVertices; ++c) {
+                *corner++ = {{look.position[0], look.position[1], look.position[2]},
+                             {float(c / 2), float(c % 2), look.rotation[2], look.width},
+                             {look.color[0], look.color[1], look.color[2], look.color[3]},
+                             {look.velocity[0], look.velocity[1], look.velocity[2], look.sheet},
+                             {look.rotation[0], look.rotation[1]}};
+            }
+        }
+    }
+    if (written > 0) m_device->memory().flushForHostWrite(framing.particles);
 }
 
 // One frame's uniforms into `blocks`, for the draws pose() left shown.
@@ -5436,11 +5848,17 @@ void SceneRenderer::fillUniforms(const Region* region, const OffscreenTarget& ta
     // What a glow pass, of no layer, is given for a node's.
     static const Node kNoNode{};
     for (const Draw& draw : m_draws) {
-        if (!drawn(draw)) continue;
+        if (!recorded(draw)) continue;
         const Node& node = draw.part == Draw::Part::Glow ? kNoNode : m_nodes[draw.node];
         std::uint8_t* block = blocks + draw.uniformOffset;
         // Where the layer lies on the target, and a Clip draw's quad onto it.
-        const Transform onTarget = draw.fullScreen ? Transform{} : projection * node.world;
+        const ParticleLayer* particles = draw.particles ? &m_particleLayers[*draw.particles] : nullptr;
+        Transform onTarget = draw.fullScreen ? Transform{} : projection * node.world;
+        if (particles != nullptr) {
+            onTarget = particles->seen;
+            if (particles->system->perspective) onTarget = Transform{seenFrom(m_canvasWidth / 2.0, m_canvasHeight / 2.0, m_cameraDistance), std::nullopt} * onTarget;
+            onTarget = projection * onTarget;
+        }
         const TextLayer* text = draw.text ? &m_texts[*draw.text] : nullptr;
         const Corners rect = text != nullptr ? effectRect(text->layout) : draw.rect;
         const bool box = draw.behind && text->boxShown(at);
@@ -5599,6 +6017,26 @@ void SceneRenderer::fillUniforms(const Region* region, const OffscreenTarget& ta
             case Role::Bones:
                 writeBones(block, parameter, draw.puppet ? std::span<const Mat4>(m_puppets[*draw.puppet].skin) : std::span<const Mat4>());
                 continue;
+            case Role::FacingRight:
+            case Role::FacingUp:
+            case Role::FacingForward: {
+                if (particles == nullptr) break;
+                const ParticleVec& a = draw.facing.right;
+                const ParticleVec& b = draw.facing.up;
+                const ParticleVec forward{a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+                const Role role = draw.compiled->roles[i];
+                values = Values(std::span<const double>(role == Role::FacingRight ? a : role == Role::FacingUp ? b : forward));
+                break;
+            }
+            case Role::SheetFrames: {
+                const Uploaded& picture = *m_textures[draw.slots[0].kind == Draw::Slot::Kind::Texture ? draw.slots[0].index[0] : 0];
+                if (particles == nullptr || !picture.frames) break;
+                // A frame's width and height as shares of the picture's, how many there are, and a frame's height to its width.
+                const TextureFrame& frame = picture.frames->frames.front();
+                values = {frame.ux / picture.stored.front().width, frame.vy / picture.stored.front().height,
+                          double(picture.frames->frames.size()), double(frame.vy) / frame.ux};
+                break;
+            }
             case Role::Color4:
                 values = {color[0] * brightness, color[1] * brightness, color[2] * brightness, alpha};
                 overlayEffectColor(draw, i, values);
@@ -5669,6 +6107,8 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
     // Where the canvas lies is this frame's own; what the framing holds does not depend on it.
     const std::optional<Region> region = placedRegion(m_placement, m_canvasWidth, m_canvasHeight, target.width, target.height);
     Framing& framing = framingFor(viewFor(target.width, target.height, m_placement));
+    pose();
+    growParticles(framing, CanvasShortfall::DrawSmaller);
     // Its place written longest ago is written next. The GPU has all but always finished with it; one
     // that far behind is waited for rather than given a frame over values it is still reading.
     if (const Device::SubmitTicket oldest = framing.slotUse[framing.nextSlot()]; !m_device->hasCompleted(oldest)) {
@@ -5676,7 +6116,7 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
     }
     m_recording = &framing;
     framing.slot = framing.nextSlot();
-    pose();
+    fillParticles(framing);
     const VkDeviceSize frameOffset = framing.slot * m_frameUniformBytes;
     if (!m_draws.empty()) {
         fillUniforms(region ? &*region : nullptr, target, static_cast<std::uint8_t*>(framing.uniforms.mapped) + frameOffset);
@@ -5695,7 +6135,7 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
         for (const Item& item : m_items) {
             if (item.kind == Item::Kind::Draw) {
                 const Draw& draw = m_draws[item.index];
-                splitsLeft += draw.readsFrame && drawn(draw);
+                splitsLeft += draw.readsFrame && recorded(draw);
                 continue;
             }
             const EffectLayer& layer = m_effectLayers[item.index];
@@ -5704,7 +6144,7 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
                 ++splitsLeft;
                 continue;
             }
-            for (std::size_t d = layer.plainBegin; d < layer.plainEnd; ++d) splitsLeft += m_draws[d].readsFrame && drawn(m_draws[d]);
+            for (std::size_t d = layer.plainBegin; d < layer.plainEnd; ++d) splitsLeft += m_draws[d].readsFrame && recorded(m_draws[d]);
         }
         if (m_glow && m_glow->shown) ++splitsLeft;
     }
@@ -5774,13 +6214,20 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw.pipeline);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipelineLayout, 0, 1, &framing.sets[draw.firstSet + set], 1,
                                     &uniforms);
+            if (draw.particles) {
+                const ParticleLayer& layer = m_particleLayers[*draw.particles];
+                vkCmdBindVertexBuffers(cmd, 0, 1, &framing.particles.buffer, &zero);
+                vkCmdBindIndexBuffer(cmd, m_particleIndices.buffer, 0, VK_INDEX_TYPE_UINT16);
+                vkCmdDrawIndexed(cmd, layer.drawn * std::uint32_t(kQuadIndices.size()), 1, 0, std::int32_t(layer.firstVertex), 0);
+                return;
+            }
             vkCmdBindVertexBuffers(cmd, 0, 1, &m_vertices.buffer, &zero);
             vkCmdBindIndexBuffer(cmd, m_indices.buffer, 0, VK_INDEX_TYPE_UINT16);
             const std::uint32_t first = draw.firstVertex + (draw.quadPerFrame ? std::uint32_t(draw.frame) * kQuadVertices : 0);
             vkCmdDrawIndexed(cmd, draw.indexCount, 1, draw.firstIndex, std::int32_t(first), 0);
         };
         const auto onTarget = [&](const Draw& draw) {
-            if (!drawn(draw)) return;
+            if (!recorded(draw)) return;
             if (draw.readsFrame) {
                 --splitsLeft;
                 vkCmdEndRenderPass(cmd);

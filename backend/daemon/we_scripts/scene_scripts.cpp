@@ -117,6 +117,15 @@ Json jsonOf(const Setting::Value& value)
 // Text from an item need not be well formed; a broken character is replaced rather than thrown on.
 std::string dumped(const Json& json) { return json.dump(-1, ' ', false, Json::error_handler_t::replace); }
 
+// `message`, a dumped object or empty for none, with `name` first. Not for "{}".
+std::string withMember(std::string_view name, const Json& value, const std::string& message)
+{
+    std::string out = std::format("{{\"{}\":{}", name, dumped(value));
+    if (message.empty()) return out + '}';
+    out += ',';
+    return out.append(message, 1);
+}
+
 // A read text layer's fields; null for any other object.
 const TextObject* textOf(const SceneObject& object)
 {
@@ -229,8 +238,10 @@ template <class Visit> void SceneScripts::eachField(const Scene& scene, Visit&& 
             layer("horizontalalign", text->horizontal);
         }
         if (const auto* particles = std::get_if<ParticleObject>(&object.content)) {
-            for (const auto& [name, field] : particles->overrides) {
-                visit(ScriptTarget{.owner = Owner::ParticleInstance, .object = i, .name = name}, field);
+            for (const bool unset : {false, true}) {
+                for (const auto& [name, field] : unset ? particles->unset : particles->overrides) {
+                    visit(ScriptTarget{.owner = Owner::ParticleInstance, .object = i, .name = name, .unset = unset}, field);
+                }
             }
         }
         if (text != nullptr) {
@@ -307,6 +318,8 @@ std::string SceneScripts::layersJson(const Scene& scene) const
         layer["kind"] = kindName(object);
         if (!object.solid) layer["solid"] = false;
         if (const auto* sound = std::get_if<SoundObject>(&object.content)) layer["silent"] = sound->startSilent;
+
+        if (const auto system = m_systemOf.find(object.id); system != m_systemOf.end()) layer["system"] = system->second;
 
         layer["effects"] = Json::array();
         layer["animationLayers"] = Json::array();
@@ -388,6 +401,11 @@ SceneScripts::SceneScripts(const Scene& scene, std::span<const Setting> settings
     : m_setup(std::move(setup)), m_settings(settings)
 {
     const std::vector<std::optional<std::size_t>> runs = findRuns(scene);
+    for (const SceneObject& object : scene.objects) {
+        if (!std::holds_alternative<ParticleObject>(object.content)) continue;
+        m_systemOf.emplace(object.id, m_systems.size());
+        m_systems.push_back({.object = object.id});
+    }
     m_layers = layersJson(scene);
     eachField(scene, [&]<class T>(const ScriptTarget& target, const wallpaperx::we::Field<T>& written) {
         const std::optional<std::size_t> run = runs[m_fields.size()];
@@ -619,6 +637,10 @@ void SceneScripts::lose(std::string_view why)
     for (Field& field : m_fields) {
         if (field.run) field.baseUntil = 0;
     }
+    for (System& system : m_systems) {
+        system.toldFinished = false;
+        if (!std::exchange(system.said.run.playing, true)) system.said.moved = ++m_revision;
+    }
 
     const bool known = running > 0 && running <= m_fields.size() && !m_fields[running - 1].script.empty();
     const std::string how = why.empty() ? endedHow(status) : std::string(why);
@@ -676,24 +698,41 @@ std::string SceneScripts::withMedia(std::string message, double seconds)
         if (time) m_toldTime = time;
     }
     if (out.empty()) return message;
-    const std::string media = "{\"media\":" + dumped(out);
-    return message.empty() ? media + '}' : media + ',' + message.substr(1);
+    return withMember("media", out, message);
 }
 
-std::string SceneScripts::withPointer(std::string message)
+std::string SceneScripts::withPointer(std::string message, double seconds)
 {
-    if (m_pointer.empty()) return message;
-    Json states = Json::array();
-    for (const ScriptPointer& state : m_pointer.states()) {
-        if (!state) {
-            states.push_back(nullptr);
-            continue;
-        }
-        states.push_back({{"screen", state->screen}, {"world", state->world}, {"down", state->leftDown}, {"shift", state->shift}});
+    if (!pointerDue(seconds)) return message;
+    const ScriptPointer& state = m_pointer.states().front();
+    const Json told = state ? Json{{"screen", state->screen}, {"world", state->world}, {"down", state->leftDown}, {"shift", state->shift}} : Json(nullptr);
+    m_pointer.dropFirst();
+    m_toHear = true;
+    return withMember("pointer", told, message);
+}
+
+std::string SceneScripts::withFinished(std::string message, double seconds)
+{
+    if (!m_particles || m_systems.empty()) return message;
+    // By layer, how many of its systems run, and how many of those have ended. One not stepped yet by what was last said of it
+    // is not known to.
+    std::vector<std::size_t> running(m_systems.size());
+    std::vector<std::size_t> ended(m_systems.size());
+    for (const auto& part : m_particles->systems) {
+        const auto found = m_systemOf.find(part->key.object);
+        if (found == m_systemOf.end()) continue;
+        ++running[found->second];
+        const System& system = m_systems[found->second];
+        if (!system.toldFinished && part->motion.run() == system.said.run && part->motion.finished(seconds)) ++ended[found->second];
     }
-    m_pointer.clear();
-    const std::string pointer = "{\"pointer\":" + dumped(states);
-    return message.empty() ? pointer + '}' : pointer + ',' + message.substr(1);
+    Json finished = Json::array();
+    for (std::size_t i = 0; i < m_systems.size(); ++i) {
+        if (ended[i] == 0 || ended[i] < running[i]) continue;
+        m_systems[i].toldFinished = true;
+        finished.push_back(i);
+    }
+    if (finished.empty()) return message;
+    return withMember("finished", finished, message);
 }
 
 std::string SceneScripts::startMessage(double seconds)
@@ -738,6 +777,11 @@ std::string SceneScripts::startMessage(double seconds)
                                                {"playing", said.playing}, {"from", said.from}, {"at", said.at}, {"rate", said.rate}});
         if (run.sheet) written["sheet"] = *run.sheet;
     }
+    Json systems = Json::array();
+    for (const System& system : m_systems) {
+        const ParticleRun& run = system.said.run;
+        systems.push_back({{"playing", run.playing}, {"clears", run.clears}, {"asked", run.asked}});
+    }
     Json sheets = Json::array();
     for (const Setup::Sheet& sheet : m_setup.sheets) sheets.push_back(sheet.ends);
     Json settings = Json::object();
@@ -745,12 +789,13 @@ std::string SceneScripts::startMessage(double seconds)
         // One only bound to is held without a value.
         if (!std::holds_alternative<std::monostate>(setting.value)) settings[setting.name] = jsonOf(setting.value);
     }
-    const Json rest{{"canvas", m_setup.canvas}, {"fields", std::move(fields)}, {"given", std::move(given)}, {"runs", std::move(runs)}, {"sheets", std::move(sheets)}};
+    const Json rest{{"canvas", m_setup.canvas}, {"fields", std::move(fields)}, {"given", std::move(given)}, {"runs", std::move(runs)}, {"sheets", std::move(sheets)},
+                    {"systems", std::move(systems)}};
     const Json message{{"screen", m_setup.screen}, {"settings", std::move(settings)}, {"language", m_setup.language}, {"scene", rest}};
     // The layers are JSON already.
     std::string out = dumped(message);
     out.resize(out.size() - 2);
-    return withPointer(withMedia(out + ",\"layers\":" + m_layers + "}}", seconds));
+    return withFinished(withPointer(withMedia(out + ",\"layers\":" + m_layers + "}}", seconds), seconds), seconds);
 }
 
 std::string SceneScripts::changeMessage(double seconds)
@@ -761,7 +806,7 @@ std::string SceneScripts::changeMessage(double seconds)
     }
     if (m_resized) message["screen"] = m_setup.screen;
     for (const std::size_t index : m_changedSettings) message["settings"][m_settings.at(index).name] = jsonOf(m_settings.at(index).value);
-    return withPointer(withMedia(message.is_null() ? std::string() : dumped(message), seconds));
+    return withFinished(withPointer(withMedia(message.is_null() ? std::string() : dumped(message), seconds), seconds), seconds);
 }
 
 void SceneScripts::ask(double seconds)
@@ -769,6 +814,7 @@ void SceneScripts::ask(double seconds)
     if (!m_started) {
         for (Field& field : m_fields) follow(field, seconds);
     }
+    m_toHear = false;
     const std::string message = m_started ? changeMessage(seconds) : startMessage(seconds);
     const std::uint32_t levels = m_hears && !m_sound.silent() ? kScriptSoundLevels : 0;
     const auto size = std::uint32_t(sizeof seconds + sizeof levels + levels * sizeof(float) + message.size());
@@ -788,7 +834,7 @@ void SceneScripts::ask(double seconds)
     m_askedMedia = m_media;
     m_asked = Asked{Clock::now()};
     m_time = seconds;
-    m_timeAgain = false;
+    if (m_clock == SceneClock::Resumed) m_clock = SceneClock::Running;
 }
 
 SceneScripts::Reply SceneScripts::receive(Clock::time_point deadline)
@@ -905,6 +951,18 @@ bool SceneScripts::take(std::string_view answer)
         if (!possible) return false;
         if (said != run.said.playback) run.said = {said, ++m_revision};
     }
+    if (!read.number(count)) return false;
+    for (; count > 0; --count) {
+        std::uint32_t index = 0;
+        std::uint8_t playing = 0;
+        ParticleRun said;
+        if (!read.number(index) || !read.number(playing) || !read.number(said.clears) || !read.number(said.asked)) return false;
+        if (index >= m_systems.size()) return false;
+        said.playing = playing != 0;
+        System& system = m_systems[index];
+        system.toldFinished = false;
+        if (said != system.said.run) system.said = {said, ++m_revision};
+    }
     std::uint32_t notes = 0;
     if (!read.number(notes)) return false;
     for (; notes > 0; --notes) {
@@ -942,7 +1000,8 @@ std::optional<double> SceneScripts::nextMoment() const
 bool SceneScripts::due(double seconds) const
 {
     const std::optional<double> next = nextMoment();
-    return owes() || (next && seconds >= *next && (m_timeAgain || seconds > m_time));
+    return mustTell() || pointerDue(seconds) || (m_toHear && (m_clock != SceneClock::Running || seconds > m_time)) ||
+           (next && seconds >= *next && (m_clock == SceneClock::Resumed || seconds > m_time));
 }
 
 std::optional<double> SceneScripts::nextChange() const

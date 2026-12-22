@@ -2006,7 +2006,8 @@ bool lists(const std::optional<std::vector<NotDrawn>>& items, NotDrawn::Kind kin
 //       test removed -> "FAIL: bloom bound to a setting is listed though written off"; an unreadable
 //       bloom made a refusal -> "FAIL: a scene whose bloom is written as 3 still loads"; clearenabled's
 //       refusal dropped -> "FAIL: a malformed clearenabled still refuses the scene". Not re-run, code
-//       untouched (T34a): Particles moved before Text in `enum class Part` -> the fixed-order FAIL.
+//       untouched (T34a): Particles moved before Text in `enum class Part` -> the fixed-order FAIL. T70b: backend/daemon/we_compat/scene.cpp
+//       partlySupported() writing "particles" where some are drawn (nd_some) -> the fixed-order FAIL.
 void notDrawnText()
 {
     using Kind = NotDrawn::Kind;
@@ -2028,7 +2029,7 @@ void notDrawnText()
     //       put before the animations' -> "FAIL: past three fonts the rest are others ...".
     check(partlySupported({}).empty(), "nothing left out gives no sentence");
     sentence({Kind::Particles, Kind::Text, Kind::SoundReactive, Kind::Script, Kind::Effect, Kind::Bloom, Kind::Particles},
-             "partly supported, not drawn yet: glow and some effects, scripted parts, sound-reactive parts, text, particles",
+             "partly supported, not drawn yet: glow and some effects, scripted parts, sound-reactive parts, text, some particles",
              "kinds are named in their fixed order, once each, without counts");
     check(partlySupported({{Kind::Font, 1, "Cambria in Caladea"}, {Kind::Font, 2, "Cambria in Caladea"}}) ==
               "partly supported: some text is shown in another font (Cambria in Caladea)",
@@ -2434,6 +2435,362 @@ void keyframes()
         checkCount(scene->renderer->motion().keyframed, 0, "a stepped loop that never leaves its first frame is not counted as keyframed");
         checkNotDue(scene->renderer->nextChange(), "a stepped loop that never leaves its first frame makes no frame due");
     }
+}
+
+// A made-up particle program: each corner set off from the particle by its half width, and a fragment stage that swaps red and
+// blue, so a particle drawn by anything but the item's own shader shows its own colour, not the swapped one.
+constexpr const char* kDotVertex = R"(
+uniform mat4 g_ModelViewProjectionMatrix;
+attribute vec3 a_Position;
+attribute vec4 a_TexCoordVec4;
+attribute vec4 a_Color;
+varying vec2 v_TexCoord;
+varying vec4 v_Color;
+void main() {
+    vec3 p = a_Position + vec3((a_TexCoordVec4.x * 2.0 - 1.0) * a_TexCoordVec4.w, (a_TexCoordVec4.y * 2.0 - 1.0) * a_TexCoordVec4.w, 0.0);
+    gl_Position = mul(vec4(p, 1.0), g_ModelViewProjectionMatrix);
+    v_TexCoord = a_TexCoordVec4.xy;
+    v_Color = a_Color;
+}
+)";
+constexpr const char* kDotFragment = R"(
+uniform sampler2D g_Texture0;
+varying vec2 v_TexCoord;
+varying vec4 v_Color;
+void main() {
+    vec4 c = texSample2D(g_Texture0, v_TexCoord) * v_Color;
+    gl_FragColor = vec4(c.b, c.g, c.r, c.a);
+}
+)";
+
+// The same for a sprite sheet: the frame at the particle's place in the sheet, g_RenderVar1 giving a frame's shares of the picture and
+// how many there are; the whole picture where not told of a sheet.
+constexpr const char* kSheetDotVertex = R"(
+uniform mat4 g_ModelViewProjectionMatrix;
+uniform vec4 g_RenderVar1;
+attribute vec3 a_Position;
+attribute vec4 a_TexCoordVec4;
+attribute vec4 a_Color;
+#if THICKFORMAT
+attribute vec4 a_TexCoordVec4C1;
+#endif
+varying vec2 v_TexCoord;
+varying vec4 v_Color;
+void main() {
+    vec3 p = a_Position + vec3((a_TexCoordVec4.x * 2.0 - 1.0) * a_TexCoordVec4.w, (a_TexCoordVec4.y * 2.0 - 1.0) * a_TexCoordVec4.w, 0.0);
+    gl_Position = mul(vec4(p, 1.0), g_ModelViewProjectionMatrix);
+    v_TexCoord = a_TexCoordVec4.xy;
+#if THICKFORMAT
+    v_TexCoord = vec2((floor(a_TexCoordVec4C1.w * g_RenderVar1.z) + v_TexCoord.x) * g_RenderVar1.x, v_TexCoord.y * g_RenderVar1.y);
+#endif
+    v_Color = a_Color;
+}
+)";
+constexpr const char* kSheetDotFragment = R"(
+uniform sampler2D g_Texture0;
+varying vec2 v_TexCoord;
+varying vec4 v_Color;
+void main() { gl_FragColor = texSample2D(g_Texture0, v_TexCoord) * v_Color; }
+)";
+std::string sheetTexture(std::uint32_t w, std::uint32_t h, const std::vector<Rgba>& pixels, std::uint32_t frameW, std::uint32_t frameH,
+                         const std::vector<std::array<float, 8>>& frames);
+
+// One particle, red, 20 units wide, given off at once `at` from its layer's middle and living 100 s; `more` goes after its
+// initializers, `operators` is its operator list's insides.
+std::string dotFile(const std::string& at = "0 0 0", const std::string& more = "", const std::string& operators = "",
+                    const std::string& material = "materials/dot.json")
+{
+    return std::format(R"({{"material": "{}", "maxcount": 10, "emitter": [{{"name": "sphererandom", "rate": 0, "instantaneous": 1,
+        "distancemin": 0, "distancemax": 0, "origin": "{}"}}], "initializer": [{{"name": "lifetimerandom", "min": 100, "max": 100}},
+        {{"name": "sizerandom", "min": 20, "max": 20}}, {{"name": "colorrandom", "min": "255 0 0", "max": "255 0 0"}}{}],
+        "operator": [{}], "renderer": [{{"name": "sprite"}}]}})",
+                       material, at, more, operators);
+}
+
+Files particleFiles(Files more = {})
+{
+    Files files = {{"shaders/dot.vert", kDotVertex},
+                   {"shaders/dot.frag", kDotFragment},
+                   {"materials/dot.json", R"({"passes": [{"shader": "dot", "blending": "translucent", "textures": ["white"]}]})"},
+                   {"materials/bend.json", R"({"passes": [{"shader": "dot", "blending": "translucent", "textures": ["white"], "combos": {"REFRACT": 1}}]})"}};
+    files.insert(files.end(), more.begin(), more.end());
+    return files;
+}
+
+const Rgba kParticleBlue{0, 0, 255, 255};
+
+// GOAL (P4.532): a particle is drawn where its system puts it, at its size, through the item's own shader, over the layer before
+//       it and under the layer after it.
+// WHY-THIS-SHAPE: the emitter is set off from the layer's middle, up and right, so a particle drawn at the layer's origin or with y
+//       flipped misses (130, 30); edges are read 3 px inside and outside the 20-unit (40 px) width, so a quad of the whole size
+//       as its half width, or of half, fails one side; the shader swaps red and blue, so a built-in particle program draws red.
+// CONTROL: control_batch.sh 2026-12-21 (T70b), --phase particleDrawing, each held and restored green; files in
+//       backend/daemon/we_render/scene_renderer.cpp unless named backend/daemon/we_compat/particle_motion.cpp; named below.
+// GOAL (P4.533): the layer's colour, brightness and alpha (its instanceoverride) reach the particle; oscillatealpha and an
+//       initializer's exponent shape what is drawn.
+// GOAL (P4.534): a hidden layer, one at alpha 0, and a refracting system draw nothing, while a shown one beside them does.
+void particleDrawing()
+{
+    {
+        const std::string scene = sceneJson(R"({"id": 1, "image": "models/yellow.json", "origin": "70 35 0", "size": "30 20"},
+            {"id": 2, "particle": "particles/dot.json", "origin": "50 25 0"},
+            {"id": 3, "image": "models/white.json", "origin": "75 35 0", "size": "4 4"})");
+        auto drawn = live(scene, particleFiles({{"particles/dot.json", dotFile("20 10 0")}}));
+        if (!drawn) return;
+        const Frame f = drawn->at(0.5);
+        // CONTROL: fillParticles() writing the particle at the layer's middle (pd_place) -> this line.
+        checkPixel(f, 130, 30, kParticleBlue, "a particle is drawn where its system puts it, through the item's own shader");
+        // CONTROL: control_batch.sh 2026-12-22 (T70e), NVIDIA and Lavapipe, restored green, --phase particleDrawing: build() moving the particle layers' plans after all others (o_later) ->
+        //       this line.
+        checkPixel(f, 150, 30, kWhite, "the layer after a particle layer is drawn over its particles");
+        checkPixel(f, 123, 30, kParticleBlue, "a particle reaches its full width to the left");
+        checkPixel(f, 140, 13, kParticleBlue, "a particle reaches its full width upwards");
+        // CONTROL: particle_motion.cpp look() giving the whole size as the half width (pd_width) -> these two lines.
+        checkPixel(f, 117, 30, kYellow, "a particle ends at its width, over the layer before it");
+        checkPixel(f, 163, 30, kYellow, "a particle ends at its width to the right");
+    }
+    {
+        // Green at half brightness and half alpha, over the clear colour: 0.5 * (0, 127.5, 0) + 0.5 * (26, 51, 77).
+        const std::string scene = sceneJson(R"({"id": 2, "particle": "particles/dot.json", "origin": "50 25 0",
+            "instanceoverride": {"colorn": "0 1 0", "brightness": 0.5, "alpha": 0.5}})");
+        auto drawn = live(scene, particleFiles({{"particles/dot.json", dotFile()}}));
+        if (!drawn) return;
+        // CONTROL: ParticleLayer::Values::at() not reading colorn (pd_color), fillParticles() not passing the brightness
+        //       (pd_bright), at() not reading alpha (pd_alpha) -> this line each.
+        checkPixel(drawn->at(0.5), 100, 50, {13, 89, 38, 255}, "the layer's colour, brightness and alpha reach its particles");
+    }
+    {
+        // An alpha swinging once in 2 s from full (at 0.5 s) to none (at 1.5 s); an alpha drawn as r^1000, nearly 0, and r^0.001,
+        // nearly 1, whatever r the particle draws.
+        const std::string swing = R"({"name": "oscillatealpha", "frequencymin": 3.14159265358979, "frequencymax": 3.14159265358979,
+            "scalemin": 0, "scalemax": 1, "phasemin": 0, "phasemax": 0})";
+        const std::string scene = sceneJson(R"({"id": 1, "particle": "particles/swing.json", "origin": "20 25 0"},
+            {"id": 2, "particle": "particles/faint.json", "origin": "50 25 0"},
+            {"id": 3, "particle": "particles/full.json", "origin": "80 25 0"})");
+        auto drawn = live(scene, particleFiles({{"particles/swing.json", dotFile("0 0 0", "", swing)},
+                                                {"particles/faint.json", dotFile("0 0 0", R"(, {"name": "alpharandom", "min": 0, "max": 1, "exponent": 1000})")},
+                                                {"particles/full.json", dotFile("0 0 0", R"(, {"name": "alpharandom", "min": 0, "max": 1, "exponent": 0.001})")}}));
+        if (!drawn) return;
+        const Frame high = drawn->at(0.5);
+        const Frame low = drawn->at(1.5);
+        // CONTROL: look() skipping ParticleSwing::Of::Alpha (pd_swing) -> this line.
+        check(near(high.at(40, 50), kParticleBlue) && near(low.at(40, 50), kClear), "oscillatealpha shows a particle full, then not at all");
+        // CONTROL: the initializer's exponent ignored (pd_exponent, particle_motion.cpp) -> one of these two.
+        checkPixel(high, 100, 50, kClear, "an alpha drawn with a large exponent is nearly none");
+        checkPixel(high, 160, 50, kParticleBlue, "an alpha drawn with a small exponent is nearly full");
+    }
+    {
+        const std::string scene = sceneJson(R"({"id": 1, "particle": "particles/dot.json", "origin": "15 25 0", "visible": false},
+            {"id": 2, "particle": "particles/dot.json", "origin": "40 25 0", "instanceoverride": {"alpha": 0}},
+            {"id": 3, "particle": "particles/bend.json", "origin": "65 25 0"},
+            {"id": 4, "particle": "particles/dot.json", "origin": "90 25 0"})");
+        auto drawn = live(scene, particleFiles({{"particles/dot.json", dotFile()},
+                                                {"particles/bend.json", dotFile("0 0 0", "", "", "materials/bend.json")}}));
+        if (!drawn) return;
+        const Frame f = drawn->at(0.5);
+        checkPixel(f, 180, 50, kParticleBlue, "a shown particle layer beside hidden ones is drawn");
+        // CONTROL: control_batch.sh 2026-12-22 (T70e), NVIDIA and Lavapipe, restored green, --phase particleDrawing: canShow() ignoring `visible` together with showNodes() doing so (h_both)
+        //       -> this line. Each keeps a layer hidden for good hidden by itself: canShow() alone, NOT RED (T70b).
+        //       The alpha-0 line went red under pd_alpha.
+        checkPixel(f, 30, 50, kClear, "a hidden particle layer draws nothing");
+        checkPixel(f, 80, 50, kClear, "a particle layer at alpha 0 draws nothing");
+        // CONTROL: particleLayer() drawing systems that are not shown() (pd_refract) -> this line.
+        checkPixel(f, 130, 50, kClear, "a refracting particle system draws nothing");
+    }
+    {
+        const std::string scene = sceneJson(R"({"id": 1, "particle": "particles/plays.json", "origin": "20 25 0"},
+            {"id": 2, "particle": "particles/keeps.json", "origin": "50 25 0"})");
+        const auto file = [](const std::string& mode) {
+            std::string out = dotFile("0 0 0", "", "", "materials/sheetdot.json");
+            for (int i = 0; i < 2; ++i) out.replace(out.find("255 0 0"), 7, "255 255 255");
+            return out.insert(1, "\"animationmode\": \"" + mode + "\", ");
+        };
+        // Four frames side by side, each of one colour.
+        const std::array<Rgba, 4> frames = {kRed, kGreen, kYellow, kWhite};
+        std::vector<Rgba> texels;
+        for (int i = 0; i < 16; ++i) texels.push_back(frames[std::size_t(i % 8 / 2)]);
+        const std::vector<std::array<float, 8>> table = {{0, 1, 0, 0, 2, 0, 0, 2}, {0, 1, 2, 0, 2, 0, 0, 2}, {0, 1, 4, 0, 2, 0, 0, 2}, {0, 1, 6, 0, 2, 0, 0, 2}};
+        auto drawn = live(scene, particleFiles({{"shaders/sheetdot.vert", kSheetDotVertex}, {"shaders/sheetdot.frag", kSheetDotFragment},
+                                                {"materials/sheet.tex", sheetTexture(8, 2, texels, 2, 2, table)},
+                                                {"materials/sheetdot.json", R"({"passes": [{"shader": "sheetdot", "blending": "translucent", "textures": ["sheet"]}]})"},
+                                                {"particles/plays.json", file("sequence")}, {"particles/keeps.json", file("randomframe")}}));
+        if (!drawn) return;
+        const Frame early = drawn->at(10);
+        const Frame late = drawn->at(60);
+        // GOAL (P4.532): a particle of a sprite sheet shows the frame it is at: the sheet plays once over its life, or it keeps a random
+        //       one for good.
+        // WHY-THIS-SHAPE: a particle living 100 s is at its first frame at 10 s and at its third at 60 s; one colour a frame, so the whole
+        //       sheet drawn at once, or another frame, shows another colour at its middle.
+        // CONTROL: control_batch.sh 2026-12-22 (T70e), NVIDIA and Lavapipe, restored green, --phase particleDrawing: backend/daemon/we_compat/particle_motion.cpp look() leaving a sequence at 0
+        //       (s_still) -> "... shows its third frame"; backend/daemon/we_render/scene_renderer.cpp particlePass() not giving THICKFORMAT
+        //       (s_untold) -> "... shows its first frame"; look() taking a random frame for a sequence (s_random) -> "... keeps that one".
+        checkPixel(early, 40, 50, kRed, "a sprite sheet's particle shows its first frame as it begins to live");
+        checkPixel(late, 40, 50, kYellow, "a sprite sheet's particle shows its third frame past the middle of its life");
+        const bool whole = std::ranges::any_of(frames, [&](const Rgba& frame) { return near(early.at(100, 50), frame); });
+        check(whole && near(early.at(100, 50), late.at(100, 50)), "a particle given a random frame keeps that one");
+    }
+    {
+        // GOAL: a scene without particles makes no buffer for any.
+        // WHY-THIS-SHAPE: against the same scene with a particle layer, which makes two more (the particles' corners and the order they
+        //       are drawn in): a count of its own would change with every other buffer a scene takes.
+        // CONTROL: control_batch.sh 2026-12-22 (T70e), NVIDIA and Lavapipe, restored green, --phase particleDrawing: backend/daemon/we_render/scene_renderer.cpp particleIndices()
+        //       making its buffer for no particles too (n_index) -> this line (got 1).
+        const auto buffersOf = [](const std::string& more) -> std::optional<int> {
+            const int before = g_liveBuffers;
+            auto drawn = live(sceneJson(R"({"id": 1, "image": "models/yellow.json", "origin": "50 25 0", "size": "30 20"})" + more),
+                              particleFiles({{"particles/dot.json", dotFile()}}));
+            if (!drawn) return std::nullopt;
+            checkPixel(drawn->at(0.5), 100, 50, kYellow, "the layer beside the particles, or without them, is drawn");
+            return g_liveBuffers - before;
+        };
+        const auto without = buffersOf(""), with = buffersOf(R"(, {"id": 2, "particle": "particles/dot.json", "origin": "10 5 0"})");
+        if (!without || !with) return;
+        checkCount(*with - *without, 2, "a scene without particles makes neither of the buffers particles take");
+    }
+}
+
+// GOAL (P4.543): a renderer built again without one of a layer's particle systems lets the layer report finished once those left have
+//       ended, so that its script can play it again.
+// WHY-THIS-SHAPE: the layer's own system gives off one particle living half a second and its child's lives on, so with both running the
+//       layer does not finish, which is seen first. The next build finds the child of a kind not drawn, as an item changed
+//       on disk or a program that no longer builds leaves it. The script plays the layer again once isPlaying() says it is over:
+//       the particle there again is the layer having reported it.
+// CONTROL: control_batch.sh 2026-12-22 (T70e), NVIDIA and Lavapipe, restored green, --phase particleFinished: backend/daemon/we_render/scene_renderer.cpp build() keeping the systems the
+//       renderer before ran beside its own in SceneParticles (f_kept) -> "FAIL: a layer built again ...".
+void particleFinished()
+{
+    const auto shortLived = [](std::string file, const std::string& after) {
+        const std::string life = R"("min": 100, "max": 100)";
+        file.replace(file.find(life), life.size(), R"("min": 0.5, "max": 0.5)");
+        return file.insert(file.size() - 1, after);
+    };
+    const std::string scene = sceneJson(R"({"id": 1, "name": "burst", "particle": "particles/burst.json", "origin": "50 25 0"},
+        {"id": 2, "name": "asks", "image": "models/white.json", "origin": "5 5 0", "size": "4 4", "alpha": {"value": 1, "script":
+         "export function update() { const burst = thisScene.getLayer('burst'); if (!burst.isPlaying()) burst.play(); }"}})");
+    const Files both = particleFiles({{"particles/burst.json", shortLived(dotFile(), R"(, "children": [{"name": "particles/child.json"}])")},
+                                      {"particles/child.json", dotFile("-30 0 0")}});
+    Files one = both;
+    one.back().second = dotFile("-30 0 0", "", "", "materials/bend.json");
+    auto drawn = live(scene, both);
+    if (!drawn) return;
+    Gpu* g = gpu();
+    std::array<std::optional<SceneFiles>, 2> files;
+    const auto first = fixtureScene(files[0], scene, both), second = fixtureScene(files[1], scene, one);
+    if (!first || !second) return;
+    SceneScripting scripting;
+    scripting.program = WALLPAPERX_SCENE_SCRIPTS_PATH;
+    scripting.wait = std::chrono::seconds(10);
+    const auto build = [&](const Scene& from, const SceneFiles& with) {
+        drawn->renderer.reset();
+        drawn->renderer.emplace(g->device, from, with, *g->compiler, std::span<const Setting>{}, std::nullopt, wallpaperx::GiveWay::inPlace(),
+                                wallpaperx::we::SceneMemory{kLiveLimit, wallpaperx::TextureResolution::Automatic}, &scripting);
+    };
+    // As the daemon's clock has it: the scripts, then the frame they made.
+    const auto shows = [&](double seconds) {
+        scripting.scripts->update(seconds, std::chrono::seconds(10));
+        return near(drawn->at(seconds).at(100, 50), kParticleBlue);
+    };
+    build(*first, *files[0]);
+    if (!scripting.scripts) return harnessFailure("the scene's script was not started");
+    if (!shows(0) || !shows(0.25)) return harnessFailure("the layer's own particle is not drawn at its start");
+    bool playsOn = false;
+    for (const double seconds : {1.0, 1.2, 1.4}) playsOn = shows(seconds) || playsOn;
+    // CONTROL: as above, backend/daemon/we_scripts/scene_scripts.cpp withFinished() telling of a layer once any system of it ended
+    //       (f_any) -> this line.
+    check(!playsOn, "a layer one of whose systems still runs is not reported finished");
+    build(*second, *files[1]);
+    bool again = false;
+    for (const double seconds : {1.6, 1.8, 2.0}) again = shows(seconds) || again;
+    if (scripting.scripts->ended() || scripting.scripts->pending()) return harnessFailure("the scene's script did not answer");
+    check(again, "a layer built again without the system that still ran reports finished, and its script plays it again");
+}
+
+// GOAL (P4.535): the renderer itself shares the scene's particles: past the limit a small system keeps all of its own and the
+//       others hold even shares, none empty, the scene within the limit; a scene that fits is untouched.
+// WHY-THIS-SHAPE: read from the systems the renderer ran (sharedParticles()), after drawing, so it is its own stepParticles() that
+//       is graded, not a copy; five bursts of 16,384 and one of 10 are past 65,536 by 16,394, which an uncut scene or one cut
+//       evenly with the small one would fail. The target is 8 x 8 to keep the card's memory small.
+// CONTROL: control_batch.sh 2026-12-21 (T70b), --phase particleSharing, scene_renderer.cpp stepParticles() and running(), named
+//       below.
+// GOAL (P4.536): a renderer built again as the scene plays (as for a new texture resolution) goes on with the same running
+//       systems, and draws the particles where they were.
+// WHY-THIS-SHAPE: the systems' own objects are compared, not only pixels: a system started afresh shows the same particles, as
+//       the time alone decides them (P4.524), so pixels alone would pass a renderer that dropped them.
+void particleSharing()
+{
+    const auto burst = [](std::uint32_t n) {
+        return std::format(R"({{"material": "materials/dot.json", "maxcount": 16384, "emitter": [{{"name": "boxrandom", "rate": 0,
+            "instantaneous": {}, "distancemax": "40 20 0"}}], "initializer": [{{"name": "lifetimerandom", "min": 100, "max": 100}},
+            {{"name": "sizerandom", "min": 1, "max": 1}}], "renderer": [{{"name": "sprite"}}]}})",
+                           n);
+    };
+    const auto aliveOf = [](const SceneRenderer& renderer) {
+        std::vector<std::size_t> out;
+        if (renderer.sharedParticles()) {
+            for (const auto& each : renderer.sharedParticles()->systems) out.push_back(each->motion.alive());
+        }
+        return out;
+    };
+    {
+        std::string objects = R"({"id": 1, "particle": "particles/small.json", "origin": "50 25 0"})";
+        for (int id = 2; id <= 6; ++id) objects += std::format(R"(, {{"id": {}, "particle": "particles/big.json", "origin": "50 25 0"}})", id);
+        auto drawn = live(sceneJson(objects), particleFiles({{"particles/small.json", burst(10)}, {"particles/big.json", burst(16384)}}), {}, {},
+                          std::nullopt, 8, 8);
+        if (!drawn) return;
+        drawn->at(0.5);
+        const std::vector<std::size_t> alive = aliveOf(*drawn->renderer);
+        checkCount(alive.size(), 6, "the renderer runs every system of the scene");
+        if (alive.size() == 6) {
+            const auto [least, most] = std::ranges::minmax(alive | std::views::drop(1));
+            const std::size_t sum = std::ranges::fold_left(alive, std::size_t(0), std::plus<>());
+            // CONTROL: share made unbounded (ps_noshare) -> "holds no more than it"; the limit divided by the system count, the
+            //       small one too (ps_even) -> "uses the room it has".
+            check(sum <= kMaxSceneParticles, "a scene past the limit holds no more than it");
+            check(sum + 6 * 2 >= kMaxSceneParticles, "a scene past the limit uses the room it has");
+            // CONTROL: control_batch.sh 2026-12-22 (T70e), NVIDIA and Lavapipe, restored green, --phase particleSharing: stepParticles() cutting every system by the same part (p_shares) ->
+            //       this line (got 7).
+            checkCount(alive[0], 10, "a small system past the limit keeps all of its own");
+            check(least > 0 && most - least <= 1, "the large systems past the limit hold even shares");
+            if (sum > kMaxSceneParticles || most - least > 1) std::fprintf(stderr, "  held %zu in all, %zu to %zu each\n", sum, least, most);
+        }
+    }
+    {
+        std::string objects = R"({"id": 1, "particle": "particles/big.json", "origin": "50 25 0"})";
+        for (int id = 2; id <= 3; ++id) objects += std::format(R"(, {{"id": {}, "particle": "particles/big.json", "origin": "50 25 0"}})", id);
+        auto drawn = live(sceneJson(objects), particleFiles({{"particles/big.json", burst(16384)}}), {}, {}, std::nullopt, 8, 8);
+        if (!drawn) return;
+        drawn->at(0.5);
+        // CONTROL: stepParticles() handing out a share of 1,000 whatever the count (ps_cut2) -> this line.
+        check(aliveOf(*drawn->renderer) == std::vector<std::size_t>(3, 16384), "a scene that fits keeps every particle");
+    }
+
+    Gpu* g = gpu();
+    if (g == nullptr) return;
+    // A particle moving right at 40 units a second from the layer's middle.
+    const std::string moving = dotFile("0 0 0", R"(, {"name": "velocityrandom", "min": "40 0 0", "max": "40 0 0"})", R"({"name": "movement"})");
+    auto drawn = live(sceneJson(R"({"id": 1, "particle": "particles/dot.json", "origin": "30 25 0"})"),
+                      particleFiles({{"particles/dot.json", moving}}));
+    if (!drawn) return;
+    std::optional<SceneFiles> files;
+    const auto read = fixtureScene(files, sceneJson(R"({"id": 1, "particle": "particles/dot.json", "origin": "30 25 0"})"),
+                                   particleFiles({{"particles/dot.json", moving}}));
+    if (!read) return;
+    SceneScripting scripting;
+    drawn->renderer.reset();
+    drawn->renderer.emplace(g->device, *read, *files, *g->compiler, std::span<const Setting>{}, std::nullopt, wallpaperx::GiveWay::inPlace(),
+                  wallpaperx::we::SceneMemory{kLiveLimit, wallpaperx::TextureResolution::Automatic}, &scripting);
+    const Frame before = drawn->at(1.0);
+    const auto running = scripting.particles ? scripting.particles->systems : std::vector<std::shared_ptr<SceneParticles::Running>>{};
+    drawn->renderer.reset();
+    drawn->renderer.emplace(g->device, *read, *files, *g->compiler, std::span<const Setting>{}, std::nullopt, wallpaperx::GiveWay::inPlace(),
+                            wallpaperx::we::SceneMemory{kLiveLimit, wallpaperx::TextureResolution::HighPerformance}, &scripting);
+    const Frame after = drawn->again();
+    // CONTROL: the builder's running() starting a system afresh whatever the renderer before ran (ps_fresh) -> this line and
+    //       "a renderer built again draws the particle where it was".
+    check(running.size() == 1 && drawn->renderer->sharedParticles() && drawn->renderer->sharedParticles()->systems == running,
+          "a renderer built again goes on with the systems the one before ran");
+    checkPixel(before, 140, 50, kParticleBlue, "a moving particle is drawn where its speed has taken it");
+    checkPixel(after, 140, 50, kParticleBlue, "a renderer built again draws the particle where it was");
 }
 
 // The figure every puppet phase draws, on the layer at canvas (50, 25), target (100, 50), two target pixels a unit:
@@ -7144,12 +7501,12 @@ std::optional<std::expected<Preview, std::string>> previewOf(const fs::path& ite
 // The scene times drawn: a GIF's start is unknown, so every one is tried against every frame.
 constexpr std::array kPreviewTimes{0.0, 1.0, 2.37, 4.0, 6.5};
 constexpr int kMaxRenderSide = 1024;
-// The asserted bound, on mean absolute luminance difference (0..255) over the grid. The eight graded
-// scenes of this library measured 0.8 to 51.8 (2026-12-11), so the bound is the worst plus a margin:
+// The asserted bound, on mean absolute luminance difference (0..255) over the grid. The thirteen graded
+// scenes of this library measure 0.8 to 51.8 (2026-12-22), so the bound is the worst plus a margin:
 // it catches a picture grossly wrong (upside down, layers missing), not a subtly wrong effect.
 constexpr double kStillThreshold = 60.0;
-// The fully supported scenes with a still preview this library held when the bound was set.
-constexpr int kStillFloor = 8;
+// The fully supported scenes with a still preview this library held on 2026-12-22, three of them for their particles being drawn.
+constexpr int kStillFloor = 13;
 
 struct PreviewRow {
     std::string id;
@@ -7163,6 +7520,17 @@ struct PreviewRow {
     Grid ours;
     Grid theirs;
 };
+
+// The frame closest to the preview as it was drawn, a PPM, to look at beside the preview.
+void writeOurs(const fs::path& dir, const std::string& id, const std::vector<unsigned char>& bgra, std::uint32_t w, std::uint32_t h)
+{
+    std::ofstream out(dir / (id + "_ours.ppm"), std::ios::binary);
+    out << "P6\n" << w << ' ' << h << "\n255\n";
+    std::string rgb;
+    rgb.reserve(std::size_t(w) * h * 3);
+    for (std::size_t i = 0; i < std::size_t(w) * h * 4; i += 4) rgb.append({char(bgra[i + 2]), char(bgra[i + 1]), char(bgra[i])});
+    out << rgb;
+}
 
 // Writes |ours - theirs| x2, four times the grid's size, as a PGM: a derived picture, not the preview.
 void writeDiff(const fs::path& dir, const PreviewRow& row)
@@ -7189,6 +7557,10 @@ void previewComparison()
     Gpu* g = gpu();
     if (g == nullptr) return;
     const char* diffs = std::getenv("WALLPAPERX_TEST_PREVIEW_DIFFS");
+    if (diffs != nullptr && *diffs != '\0') {
+        std::error_code ec;
+        fs::create_directories(diffs, ec);
+    }
     int withPreview = 0, undecoded = 0, notOpened = 0, notDrawn = 0;
     std::vector<PreviewRow> rows;
     std::error_code walkEc;
@@ -7229,10 +7601,12 @@ void previewComparison()
                 g->targets.destroy(0);
                 if (pixels.size() != std::size_t(rw) * rh * 4) throw std::runtime_error("the read-back frame is the wrong size");
                 const Grid ours = gridOf(pixels.data(), int(rw), int(rh), true, seen.frames[0].height);
+                const double best = row.mad;
                 for (std::size_t f = 0; f < seen.frames.size(); ++f) {
                     const double mad = meanAbsDiff(ours, seen.frames[f]);
                     if (mad < row.mad) row.mad = mad, row.frame = int(f), row.seconds = seconds, row.ours = ours, row.theirs = seen.frames[f];
                 }
+                if (diffs != nullptr && *diffs != '\0' && row.mad < best) writeOurs(diffs, row.id, pixels, rw, rh);
             }
         } catch (const std::exception& e) {
             ++notDrawn;
@@ -7268,8 +7642,6 @@ void previewComparison()
                 withPreview, rows.size(), undecoded, notOpened, notDrawn, stillAsserted, kStillThreshold, stillOver);
     std::fflush(stdout);
     if (diffs != nullptr && *diffs != '\0') {
-        std::error_code ec;
-        fs::create_directories(diffs, ec);
         for (std::size_t i = rows.size() > 10 ? rows.size() - 10 : 0; i < rows.size(); ++i) writeDiff(diffs, rows[i]);
     }
     if (withPreview == 0) {
@@ -7298,9 +7670,11 @@ void previewComparison()
     // COVERAGE-ASSERT: at least kStillFloor scenes graded, so a rule that quietly sends them all to the
     //       "partly supported" or "not drawn" rows fails instead of passing on none. CONTROL (control_run.sh,
     //       T36b): backend/daemon/we_compat/scene.cpp partlySupported() returning a sentence always -> "0
-    //       graded" and "FAIL: at least the 8 fully supported scenes ... are graded"; restored green.
+    //       graded" and "FAIL: at least the 8 fully supported scenes ... are graded"; restored green. CONTROL (control_batch.sh,
+    //       2026-12-22, T70e, restored green): backend/daemon/we_render/scene_renderer.cpp particleLayer() listing every particle layer
+    //       as not drawn (v_none) -> "10 graded" and "FAIL: at least the 13 fully supported scenes ...".
     check(stillOver == 0, "every fully supported scene with a still preview comes within the bound of Wallpaper Engine's picture");
-    check(stillAsserted >= kStillFloor, "at least the 8 fully supported scenes with a still preview are graded");
+    check(stillAsserted >= kStillFloor, std::format("at least the {} fully supported scenes with a still preview are graded", kStillFloor).c_str());
 }
 
 // The scene's record() inside one pipeline statistics query, while the entry points at the end of this
@@ -7907,6 +8281,16 @@ extern "C" void vkCmdDraw(VkCommandBuffer cmd, uint32_t vertices, uint32_t insta
     if (real != nullptr) real(cmd, vertices, instances, firstVertex, firstInstance);
 }
 
+// Quads are drawn so. CONTROL (test side, 2026-12-22, T70e): without this, every real scene was counted as 0 draws.
+extern "C" void vkCmdDrawIndexed(VkCommandBuffer cmd, uint32_t indices, uint32_t instances, uint32_t firstIndex, int32_t vertexOffset,
+                                 uint32_t firstInstance)
+{
+    using Fn = void (*)(VkCommandBuffer, uint32_t, uint32_t, uint32_t, int32_t, uint32_t);
+    static const Fn real = realSymbol<Fn>("vkCmdDrawIndexed");
+    if (g_work.counting) ++g_work.frame[Draws];
+    if (real != nullptr) real(cmd, indices, instances, firstIndex, vertexOffset, firstInstance);
+}
+
 extern "C" void vkCmdClearAttachments(VkCommandBuffer cmd, uint32_t attachmentCount, const VkClearAttachment* attachments,
                                       uint32_t rectCount, const VkClearRect* rects)
 {
@@ -7968,6 +8352,7 @@ int main(int argc, char** argv)
         {"transforms", transforms},   {"resize", resize},             {"shaderModule", shaderModule},
         {"exhaustion", exhaustion},   {"givenUp", givenUp},   {"identity", identity},         {"comboKeys", comboKeys},
         {"blockTexture", blockTexture}, {"volumeTexture", volumeTexture}, {"keyframes", keyframes},
+        {"particleDrawing", particleDrawing}, {"particleSharing", particleSharing}, {"particleFinished", particleFinished},
         {"puppetBending", puppetBending}, {"puppetPosed", puppetPosed}, {"puppetTiming", puppetTiming},
         {"spriteFrames", spriteFrames}, {"paddedPictures", paddedPictures}, {"shaderTime", shaderTime}, {"soundShader", soundShader},
         {"stageValues", stageValues}, {"liveSettings", liveSettings}, {"recordOnce", recordOnce},     {"ignoredLog", ignoredLog},

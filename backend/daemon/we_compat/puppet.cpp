@@ -384,6 +384,31 @@ PuppetMatrix product(const PuppetMatrix& a, const PuppetMatrix& b)
     return out;
 }
 
+PuppetMatrix translationMatrix(double x, double y, double z) { return {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, x, y, z, 1}; }
+
+PuppetMatrix scalingMatrix(double x, double y, double z) { return {x, 0, 0, 0, 0, y, 0, 0, 0, 0, z, 0, 0, 0, 0, 1}; }
+
+PuppetMatrix rotationMatrix(int axis, double radians)
+{
+    PuppetMatrix m = scalingMatrix(1, 1, 1);
+    const int a = (axis + 1) % 3;
+    const int b = (axis + 2) % 3;
+    const double c = std::cos(radians);
+    const double s = std::sin(radians);
+    m[a * 4 + a] = c;
+    m[a * 4 + b] = s;
+    m[b * 4 + a] = -s;
+    m[b * 4 + b] = c;
+    return m;
+}
+
+PuppetMatrix poseMatrix(const Pose& pose)
+{
+    PuppetMatrix m = translationMatrix(pose.position[0], pose.position[1], pose.position[2]);
+    for (const int axis : {2, 1, 0}) m = product(m, rotationMatrix(axis, pose.angles[std::size_t(axis)]));
+    return product(m, scalingMatrix(pose.scale[0], pose.scale[1], pose.scale[2]));
+}
+
 std::optional<PuppetMatrix> affineInverse(const PuppetMatrix& m)
 {
     const auto at = [&](int r, int c) { return m[c * 4 + r]; };

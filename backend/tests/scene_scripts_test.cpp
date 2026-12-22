@@ -8,6 +8,7 @@
 
 #include "daemon/render_worker.h"
 #include "daemon/wallpaper_manager.h"
+#include "daemon/we_scripts/pointer.h"
 #include "tests/block_font.h"
 #include "tests/client/scratch_dir.h"
 #include "tests/other_app_rig.h"
@@ -23,6 +24,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -47,6 +49,7 @@
 #include <dlfcn.h>
 #include <locale.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
 #include <sys/socket.h>
@@ -69,6 +72,18 @@ extern "C" int malloc_trim(std::size_t keep) noexcept {
     const int out = real != nullptr ? real(keep) : 0;
     g_trims.fetch_add(1);
     return out;
+}
+
+// How often the render thread went to sleep up to a set moment, as the wallpapers' clock asks it to; with nothing due it waits
+// without one.
+std::atomic<bool> g_clockWatched{false};
+std::atomic<pthread_t> g_renderThread{};
+std::atomic<int> g_clockSleeps{0};
+extern "C" int pthread_cond_clockwait(pthread_cond_t* condition, pthread_mutex_t* mutex, clockid_t clock, const timespec* until) {
+    static const auto real =
+        reinterpret_cast<int (*)(pthread_cond_t*, pthread_mutex_t*, clockid_t, const timespec*)>(::dlsym(RTLD_NEXT, "pthread_cond_clockwait"));
+    if (g_clockWatched && ::pthread_equal(g_renderThread, ::pthread_self())) g_clockSleeps.fetch_add(1);
+    return real != nullptr ? real(condition, mutex, clock, until) : ENOSYS;
 }
 
 namespace {
@@ -1608,18 +1623,21 @@ export function update() { return new Vec3(down, up, click); }
 }
 
 // GOAL (P4.495): a following scene paused while the pointer rests over it is not told the pointer left.
-// WHY-THIS-SHAPE: the script counts leaves into red, half for each. After the pause a real departure is reported, and the phase
-//       waits for that one to show: a spurious leave told in the pause is then certainly in, and shows as full red. Waiting
-//       instead for a spurious leave to appear would pass on the wait running out.
-// CONTROL: control_batch.sh 2026-12-19 (T63a), NVIDIA, restored green, --phase pointerPaused: backend/daemon/wallpaper_manager_scenes.cpp
+// WHY-THIS-SHAPE: the script counts leaves into red, half for each, and shows in blue that it heard of the place the pointer went to
+//       in the pause. States are told in order, so a false leave of the pause is in once blue shows. Waiting for a real departure
+//       instead ended at the first leave of the two, the false one, since such a leave is told only after the pause.
+// CONTROL: control_batch.sh 2026-12-22 (T70d), NVIDIA, restored green, --phase pointerPaused: backend/daemon/wallpaper_manager_scenes.cpp
 //       advanceScenesLocked() taking a paused screen's pointer without reading where it is (c4_paused) -> "FAIL: a scene paused
-//       while the pointer rests over it is told of no departure (255 255 0: two leaves)".
+//       while the pointer rests over it is told of no departure (127 255 255)"; a scene that plays again not told where the pointer
+//       is now (g_nottold) -> "FAIL: where the pointer went in a pause ...". backend/daemon/we_render/scene_renderer.cpp point() passing
+//       no departure on (g_noleave) -> "FAIL: a departure reported after a pause ...".
 void pointerPaused(const Scenes& w) {
     const std::string scene = w.write("604", layer(1, R"("50 25 0")", "100 50", R"(, "color": )" + scripted(R"(
-let entered = 0, left = 0;
+let entered = 0, left = 0, there = 0;
 export function cursorEnter() { entered = 1; }
 export function cursorLeave() { left += 0.5; }
-export function update() { return new Vec3(left, entered, 0); }
+export function cursorMove(event) { if (event.worldPosition.x > 55) there = 1; }
+export function update() { return new Vec3(left, entered, there); }
 )", R"("0 0 1")")));
     const auto d = desk();
     if (!begins(*d, 0, scene, "P4.495")) return;
@@ -1637,10 +1655,322 @@ export function update() { return new Vec3(left, entered, 0); }
         std::this_thread::sleep_for(100ms);
     }
     d->fullscreen(kScreens[0], false);
+    const bool told = waitFor(5s, [&] { seen = pixelAt(*d, 0, 50); return seen && seen->b > 200; });
+    if (!told) return check(false, "where the pointer went in a pause reaches the scene's script after it (" + colourOf(seen) + ")");
+    check(seen->r < 60, "a scene paused while the pointer rests over it is told of no departure (" + colourOf(seen) + ")");
     pointAt(*d, 0, std::nullopt);
-    const bool came = waitFor(5s, [&] { seen = pixelAt(*d, 0, 50); return seen && seen->r > 60; });
-    if (!came) return check(false, "a departure reported after a pause reaches the scene's script (" + colourOf(seen) + ")");
-    check(seen->r < 170, "a scene paused while the pointer rests over it is told of no departure (" + colourOf(seen) + ": two leaves)");
+    check(waitFor(5s, [&] { seen = pixelAt(*d, 0, 50); return seen && seen->r > 60; }),
+          "a departure reported after a pause reaches the scene's script (" + colourOf(seen) + ")");
+}
+
+// How often the clock woke the render thread over `span`, asked nothing meanwhile; -1, as a harness fault, when it does not answer.
+int clockWakes(Desk& d, Millis span) {
+    if (!d.settle() || !d.onWorker([] { g_renderThread = ::pthread_self(); })) return -1;
+    const int before = g_clockSleeps;
+    g_clockWatched = true;
+    std::this_thread::sleep_for(span);
+    g_clockWatched = false;
+    const int woken = g_clockSleeps - before;
+    std::printf("scene_scripts_test: the clock woke the render thread %d times in %lld ms\n", woken, static_cast<long long>(span.count()));
+    return woken;
+}
+
+// GOAL (P4.540): a playing scene whose only script hears presses and releases, with no update(), timer, music or animation, is drawn
+//       again for each of them, and between them its daemon sleeps.
+// WHY-THIS-SHAPE: the lamp is shown by the press and hidden by the release, and each is waited for before the other is made, so one heard
+//       only when the next comes leaves the lamp dark or lit. That a turn is owed and never run shows in no picture: the render
+//       thread then wakes at every frame, so its waits up to a set moment are counted. An idle daemon has a few in seconds, not
+//       one a frame, whatever else the machine does.
+// CONTROL: control_batch.sh 2026-12-22 (T70e), NVIDIA, restored green, --phase clickOnly: backend/daemon/we_scripts/scene_scripts.cpp due()
+//       hearing the last state only while the scene stands still, together with backend/daemon/we_scripts/script_library.js turn() not
+//       asking for the next frame while a state is still to be heard (j_both) -> "FAIL: press 1 is drawn ... (0 0 255)" and "FAIL:
+//       the daemon sleeps after a click ... (woken 50 times in 2 s)"; 0 times unbroken. Either break alone (j_due, j_library): NOT
+//       RED, since each of the two brings the turn by itself.
+void clickOnly(const Scenes& w) {
+    const std::string objects = layer(1, R"("50 25 0")", "100 50", R"(, "color": "0 0 1", "alpha": )" + scripted(R"(
+export function cursorDown() { thisScene.getLayer("layer2").visible = true; }
+export function cursorUp() { thisScene.getLayer("layer2").visible = false; }
+)", "1")) + "," + layer(2, R"("50 25 0")", "20 20", R"(, "visible": false)");
+    const auto d = desk();
+    if (!begins(*d, 0, w.write("626", objects), "P4.540")) return;
+    std::optional<Pixel> seen;
+    const auto lamp = [&](Pixel want) { return waitFor(5s, [&] { return scene_rig::near(seen = pixelAt(*d, 0, 50), want, 8); }); };
+    pointAt(*d, 0, 0.5);
+    if (!lamp(kBlue)) return harnessFailure("the scene with a dark lamp is not drawn: " + colourOf(seen));
+    for (int click = 1; click <= 2; ++click) {
+        pointAt(*d, 0, 0.5, 0.5, true);
+        const bool pressed = lamp(kWhite);
+        check(pressed, std::format("press {} is drawn in a scene that only hears clicks ({})", click, colourOf(seen)));
+        pointAt(*d, 0, 0.5, 0.5, false);
+        const bool released = lamp(kBlue);
+        check(released, std::format("release {} is drawn in a scene that only hears clicks ({})", click, colourOf(seen)));
+    }
+    const int woken = clockWakes(*d, 2s);
+    check(woken >= 0 && woken < 10, std::format("the daemon sleeps after a click in a scene that only hears clicks (woken {} times in 2 s)", woken));
+}
+
+// GOAL (P4.541): the pointer is matched against the layers where the frame showing it drew them, and handlers run before update():
+//       a quick press and release while moving on a small layer its script moves to the pointer gives down, up and click and no
+//       false leave; of a property a handler and update() both write, update()'s value is drawn; a layer a playing animation holds
+//       is hit where it is drawn, not where its script put it beside that.
+// WHY-THIS-SHAPE: all states are sent back to back and further apart than the layer is wide, so one matched a frame early or late
+//       misses it. update() writes its colour in the handler's own turn and never after, so the wrong order stays on screen; written
+//       at every frame, it would show for one frame no picture need catch. The click beside the held layer comes before the one on
+//       it, so once the second is counted the first has been told.
+// CONTROL: control_batch.sh 2026-12-22 (T70d), NVIDIA, each alone, restored green, --phase pointerRule: in
+//       backend/daemon/we_scripts/script_library.js turn(): the layers matched before update() moves them (r_sameturn) -> "FAIL: three
+//       quick clicks ..."; the handlers run after update() (r_lastword) -> "FAIL: of a colour ... (255 0 0)"; the layers matched
+//       before they give way to an animation (r_beforegive) -> "FAIL: a layer a playing animation holds is hit where it is drawn (100)"
+//       and "... is not hit where its script put it (100)". backend/daemon/we_scripts/scene_scripts.cpp withPointer() telling the first
+//       state waiting and dropping the rest (r_onlyfirst) -> "FAIL: three quick clicks ... (11000)". script_library.js eventsOf()
+//       giving no cursorEnter (g_noarrive) -> "FAIL: a small layer that follows the pointer hears it arrive".
+void pointerRule(const Scenes& w) {
+    const auto d = desk();
+    std::optional<long> says;
+    const auto counted = [&] { const auto seen = picture(*d, 0); return seen ? read(*seen, 10) : std::nullopt; };
+    const auto comesTo = [&](long want) { return waitFor(5s, [&] { return (says = counted()) == want; }); };
+    const auto shown = [&] { return says ? std::to_string(*says) : std::string("no number"); };
+    {
+        const std::string follower = layer(1, scripted(R"(
+const n = shared.n = { enter: 0, down: 0, up: 0, click: 0, leave: 0 };
+export function cursorEnter() { ++n.enter; }
+export function cursorDown() { ++n.down; }
+export function cursorUp() { ++n.up; }
+export function cursorClick() { ++n.click; }
+export function cursorLeave() { ++n.leave; }
+export function update() { return new Vec3(input.cursorWorldPosition.x, input.cursorWorldPosition.y, 0); }
+)", R"("10 40 0")"), "4 4", "");
+        const std::string count = "export function update() { const n = shared.n; return bits(n.enter * 10000 + n.down * 1000 + n.up * 100 + n.click * 10 + n.leave); }";
+        if (!begins(*d, 0, w.write("620", follower + "," + number(2, count, 10)), "P4.541")) return;
+        // Where input has the pointer until it arrives, and so where the layer is: it hears the arrival in whatever order.
+        pointAt(*d, 0, 0.5, 0.5);
+        if (!comesTo(10000)) return check(false, "a small layer that follows the pointer hears it arrive (it counts " + shown() + ")");
+        for (const auto& [press, release] : {std::pair(0.3, 0.7), std::pair(0.4, 0.6), std::pair(0.8, 0.3)}) {
+            pointAt(*d, 0, press, 0.2, true);
+            pointAt(*d, 0, release, 0.2, false);
+        }
+        bool all = comesTo(13330);
+        std::this_thread::sleep_for(300ms);
+        all = all && (says = counted()) == 13330;
+        check(all, "three quick clicks while moving on a small layer that follows the pointer give down, up and click with no leave (enter, down, up, "
+                   "click, leave: " + shown() + ")");
+    }
+    {
+        const std::string both = layer(1, R"("50 25 0")", "100 50", R"(, "color": )" + scripted(R"(
+let at = null;
+export function cursorDown() { at = engine.runtime; thisLayer.color = new Vec3(1, 0, 0); }
+export function update() {
+    if (at === null) thisLayer.color = new Vec3(0, 0, 1);
+    else if (at === engine.runtime) thisLayer.color = new Vec3(0, 1, 0);
+}
+)", R"("1 1 1")"));
+        if (!begins(*d, 0, w.write("621", both), "P4.541")) return;
+        std::optional<Pixel> seen;
+        if (!waitFor(5s, [&] { return scene_rig::near(seen = pixelAt(*d, 0, 50), kBlue, 8); })) {
+            return harnessFailure("the layer update() colours is not drawn blue: " + colourOf(seen));
+        }
+        pointAt(*d, 0, 0.5);
+        pointAt(*d, 0, 0.5, 0.5, true);
+        const bool changed = waitFor(5s, [&] { return (seen = pixelAt(*d, 0, 50)) && !scene_rig::near(seen, kBlue, 8); });
+        check(changed && scene_rig::near(seen, kGreen, 8), "of a colour a handler and update() both write, update()'s is drawn (" + colourOf(seen) + ")");
+        pointAt(*d, 0, 0.5);
+    }
+    {
+        const std::string held = layer(1, R"({"animation": {"c0": [{"frame": 0, "value": 74}, {"frame": 5, "value": 76}, {"frame": 10, "value": 74}],
+                                               "options": {"fps": 10, "length": 10, "mode": "loop"}}, "value": "75 25 0"})",
+                                       "20 20", R"(, "color": )" + scripted(R"(
+shared.hits = 0;
+export function cursorDown(event) { shared.hits += event.worldPosition.x < 50 ? 100 : 1; }
+export function update() { thisLayer.origin = new Vec3(25, 25, 0); }
+)", R"("1 1 1")"));
+        if (!begins(*d, 0, w.write("622", held + "," + number(2, "export function update() { return bits(shared.hits); }", 10)), "P4.541")) return;
+        if (!bandAt(*d, 0, 75, 25)) return harnessFailure("the layer its animation holds is not drawn where the animation has it");
+        for (const double x : {0.25, 0.75}) {
+            pointAt(*d, 0, x);
+            pointAt(*d, 0, x, 0.5, true);
+            pointAt(*d, 0, x);
+        }
+        waitFor(5s, [&] { return (says = counted()) && *says % 100 == 1; });
+        check(says && *says % 100 == 1, "a layer a playing animation holds is hit where it is drawn (" + shown() + ")");
+        check(says && *says / 100 == 0, "a layer a playing animation holds is not hit where its script put it (" + shown() + ")");
+    }
+}
+
+// GOAL (P4.542): a scene paused with pointer states waiting is run once more, for its layers to hear the last state it was shown, and
+//       then not again until it plays; the states still waiting are told after that, none lost.
+// WHY-THIS-SHAPE: 16 presses and releases at 15 frames a second, one a turn, are paused after the first few. update() counts those it
+//       is shown and the layer those it hears, one behind while it plays, so the two are equal on the paused picture only if the last
+//       was heard. The script itself says how many turns it had run before its longest rest, which is the pause: a turn run in the
+//       pause without a picture is in that count too, and no time is asserted.
+// CONTROL: control_batch.sh 2026-12-22 (T70d), NVIDIA, each alone, restored green, --phase pausedWaiting, all in
+//       backend/daemon/we_scripts/scene_scripts.cpp: due() running nothing for the last state while still (w_unheard) -> "FAIL: the last
+//       state shown before a pause is heard at the pause (2 shown, 1 heard ...)"; due() and withPointer() telling waiting states while
+//       still (w_drains) -> "FAIL: a paused scene is told of no state still waiting" and "FAIL: a paused scene with states waiting is
+//       not run again"; ask() dropping several states waiting as the scene goes on (w_lost) -> "FAIL: the states waiting at a pause
+//       are told once the scene plays again". backend/daemon/we_render/scene_renderer.cpp point() passing no button on (g_nopress) ->
+//       "FAIL: a playing scene is told of presses". 2026-12-22 (T70e): backend/daemon/we_scripts/scene_scripts.cpp due() running nothing for
+//       the last state while still (w_deaf), the same with scene_scripts.h owes() counting the states waiting while still (w_both) ->
+//       "FAIL: the daemon sleeps while a scene with states waiting is paused (woken 30 times in 2 s)"; 0 times unbroken.
+//       owes() alone (w_owes): NOT RED, the turn the pause runs being the answer the screen then waits for.
+// COVERAGE-ASSERT: more than 12 of the 16 shown before the pause is not verified, and fewer than 16 on the paused picture is asserted.
+void pausedWaiting(const Scenes& w) {
+    const std::string counts = layer(1, R"("50 25 0")", "100 50", R"(, "color": )" + scripted(R"(
+const s = shared.s = { here: 0, shown: 0, heard: 0, runs: 0, before: 0 };
+let was = false, last = 0, longest = 0;
+export function cursorEnter() { s.here = 1; }
+export function cursorDown() { ++s.heard; }
+export function cursorUp() { ++s.heard; }
+export function update() {
+    if (input.cursorLeftDown !== was) { was = !was; ++s.shown; }
+    const now = Date.now();
+    if (s.shown > 1 && now - last > longest) { longest = now - last; s.before = s.runs; }
+    last = now;
+    ++s.runs;
+}
+)", R"("0 0 0")"));
+    const auto d = desk();
+    d->manager.setFrameRate(15);
+    if (!begins(*d, 0, w.write("623", counts + "," + number(2, "export function update() { const s = shared.s; return bits(s.here * 10000 + s.shown * 100 + s.heard); }", 40) +
+                                          "," + number(3, "export function update() { return bits(shared.s.runs); }", 25) + "," +
+                                          number(4, "export function update() { return bits(shared.s.before); }", 10)), "P4.542")) return;
+    struct Told {
+        long shown = -1, heard = -1, runs = -1, before = -1;
+        bool operator==(const Told&) const = default;
+    };
+    const auto look = [&] {
+        const auto seen = picture(*d, 0);
+        const auto events = seen ? read(*seen, 40) : std::nullopt, runs = seen ? read(*seen, 25) : std::nullopt, before = seen ? read(*seen, 10) : std::nullopt;
+        return events && runs && before && *events >= 10000 ? Told{*events % 10000 / 100, *events % 100, *runs, *before} : Told{};
+    };
+    const auto text = [](const Told& t) { return std::format("{} shown, {} heard, {} turns, {} before the longest rest", t.shown, t.heard, t.runs, t.before); };
+    Told now;
+    pointAt(*d, 0, 0.5);
+    if (!waitFor(5s, [&] { return (now = look()).shown == 0; })) return harnessFailure("the counting scene did not hear the pointer arrive");
+    for (int i = 0; i < 8; ++i) {
+        pointAt(*d, 0, 0.5, 0.5, true);
+        pointAt(*d, 0, 0.5, 0.5, false);
+    }
+    if (!waitFor(5s, [&] { return (now = look()).shown >= 2; })) return check(false, "a playing scene is told of presses (" + text(now) + ")");
+    if (now.shown > 12) return notVerified("P4.542", "the scene had been told nearly all before it could be paused: " + text(now));
+    d->fullscreen(kScreens[0], true);
+    const bool heard = waitFor(3s, [&] { return (now = look()).shown > 0 && now.heard == now.shown; });
+    check(heard, "the last state shown before a pause is heard at the pause (" + text(now) + ")");
+    const Told paused = now = look();
+    const int woken = clockWakes(*d, 2s);
+    now = look();
+    check(woken >= 0 && woken < 10, std::format("the daemon sleeps while a scene with states waiting is paused (woken {} times in 2 s)", woken));
+    check(now == paused && now.shown < 16, "a paused scene is told of no state still waiting (" + text(paused) + ", then " + text(now) + ")");
+    d->fullscreen(kScreens[0], false);
+    const bool rest = waitFor(5s, [&] { return (now = look()).shown == 16 && now.heard == 16; });
+    check(rest, "the states waiting at a pause are told once the scene plays again (" + text(now) + ")");
+    check(now.before == paused.runs, "a paused scene with states waiting is not run again (" + text(paused) + ", then " + text(now) + ")");
+}
+
+// GOAL (P4.538): what a script gives a particle layer's instance while the scene plays -- alpha, size, colour, brightness, count, a
+//       control point, speed, lifetime, rate -- reaches its new particles, where the scene file writes that member and where it
+//       leaves it out; a control point's angle, which does nothing yet, is reported.
+// WHY-THIS-SHAPE: a layer for each member, its particles living a fifth of a second, judged at one place that only that member changes:
+//       beside the dot for the size and the control point, past the end of its track for speed and lifetime. The rate is told by a dot
+//       that comes and goes: held at 0 it does neither. Each place is first seen as the scene has it, so none passes by standing still.
+// CONTROL: control_batch.sh 2026-12-22 (T70d), NVIDIA, each alone, restored green, --phase particleMembers:
+//       backend/daemon/we_render/scene_renderer.cpp ParticleLayer::Values::read() never reading a member the file leaves out (m_unset) ->
+//       each of the nine lines ending "where the scene file leaves it out"; valuesOf() not asking the scripts for one it writes
+//       (m_written) -> each of the nine ending "where the scene file writes it"; backend/daemon/we_scripts/script_library.js
+//       ParticleInstance taking an angle and saying nothing (m_angles) -> "FAIL: a control point's angle a script sets is reported".
+// COVERAGE-ASSERT: the coming and going dot is looked at 20 times or more once its rate is 0.
+void particleMembers(const Scenes& w) {
+    constexpr const char* kVertex = R"(
+uniform mat4 g_ModelViewProjectionMatrix;
+attribute vec3 a_Position;
+attribute vec4 a_TexCoordVec4;
+attribute vec4 a_Color;
+varying vec2 v_TexCoord;
+varying vec4 v_Color;
+void main() {
+    vec3 p = a_Position + vec3((a_TexCoordVec4.x * 2.0 - 1.0) * a_TexCoordVec4.w, (a_TexCoordVec4.y * 2.0 - 1.0) * a_TexCoordVec4.w, 0.0);
+    gl_Position = mul(vec4(p, 1.0), g_ModelViewProjectionMatrix);
+    v_TexCoord = a_TexCoordVec4.xy;
+    v_Color = a_Color;
+}
+)";
+    constexpr const char* kFragment = R"(
+uniform sampler2D g_Texture0;
+varying vec2 v_TexCoord;
+varying vec4 v_Color;
+void main() { gl_FragColor = texSample2D(g_Texture0, v_TexCoord) * v_Color; }
+)";
+    // White dots 4 units wide, so many a second, living 0.2 s and going right at `speed` units a second.
+    const auto dots = [](double rate, int speed) {
+        return std::format(R"({{"material": "materials/dot.json", "maxcount": 500, "controlpoint": [{{"id": 0, "offset": "0 0 0"}}],
+            "emitter": [{{"name": "sphererandom", "rate": {}, "distancemin": 0, "distancemax": 0, "origin": "0 0 0", "controlpoint": 0}}],
+            "initializer": [{{"name": "lifetimerandom", "min": 0.2, "max": 0.2}}, {{"name": "sizerandom", "min": 4, "max": 4}},
+                {{"name": "colorrandom", "min": "255 255 255", "max": "255 255 255"}}, {{"name": "velocityrandom", "min": "{} 0 0", "max": "{} 0 0"}}],
+            "operator": [{{"name": "movement"}}], "renderer": [{{"name": "sprite"}}]}})", rate, speed, speed);
+    };
+    const we_item::Files files = {{"shaders/dot.vert", kVertex}, {"shaders/dot.frag", kFragment},
+                                  {"materials/dot.json", R"({"passes": [{"shader": "dot", "blending": "translucent", "textures": ["white"]}]})"},
+                                  {"particles/stands.json", dots(100, 0)}, {"particles/goes.json", dots(100, 40)}, {"particles/blinks.json", dots(2.5, 0)}};
+    struct Member {
+        const char *name, *file, *asWritten, *given;
+        // Where the layer is, and how far right of it to look.
+        int x, y, right;
+        Pixel before, after;
+    };
+    constexpr Pixel kBlack{0, 0, 0};
+    const Member members[] = {
+        {"alpha", "stands", "1", "0", 10, 40, 0, kWhite, kClear},
+        {"size", "stands", "1", "3", 30, 40, 4, kClear, kWhite},
+        {"colorn", "stands", R"("1 1 1")", "new Vec3(0, 1, 0)", 50, 40, 0, kWhite, kGreen},
+        {"brightness", "stands", "1", "0", 70, 40, 0, kWhite, kBlack},
+        {"count", "stands", "1", "0", 90, 40, 0, kWhite, kClear},
+        {"controlpoint0", "stands", R"("0 0 0")", "new Vec3(8, 0, 0)", 10, 25, 8, kClear, kWhite},
+        {"speed", "goes", "1", "3", 30, 25, 16, kClear, kWhite},
+        {"lifetime", "goes", "1", "3", 60, 25, 16, kClear, kWhite},
+        {"rate", "blinks", "1", "0", 10, 10, 0, kWhite, kWhite},
+    };
+    for (const bool written : {false, true}) {
+        std::string objects, script = "export function applyUserProperties(changed) {\n    if (!changed.extra) return;\n";
+        int id = 0;
+        for (const Member& m : members) {
+            objects += std::format(R"({{"id": {}, "name": "{}", "particle": "particles/{}.json", "origin": "{} {} 0"{}}},)", ++id, m.name, m.file, m.x, m.y,
+                                   written ? std::format(R"(, "instanceoverride": {{"{}": {}}})", m.name, m.asWritten) : "");
+            script += std::format("    thisScene.getLayer('{}').instance.{} = {};\n", m.name, m.name, m.given);
+        }
+        if (!written) script += "    thisScene.getLayer('alpha').instance.controlpointangle0 = new Vec3(0, 0, 90);\n";
+        objects += layer(20, R"("97 3 0")", "2 2", R"(, "color": )" + scripted(script + "}", R"("1 1 1")"));
+        const std::string where = written ? "the scene file writes it" : "the scene file leaves it out";
+        const auto d = desk();
+        if (!begins(*d, 0, w.write(written ? "625" : "624", objects, "", files), "P4.538")) return;
+
+        const auto at = [&](const Member& m) { return pixelAt(*d, 0, m.x + m.right, m.y); };
+        std::optional<Pixel> seen;
+        for (const Member& m : members) {
+            if (!waitFor(5s, [&] { return scene_rig::near(seen = at(m), m.before, 8); })) {
+                return harnessFailure(std::format("the particles for {} are not drawn as the scene has them: {}", m.name, colourOf(seen)));
+            }
+        }
+        const Member& rate = members[std::size(members) - 1];
+        if (!waitFor(5s, [&] { return scene_rig::near(at(rate), kClear, 8); })) return harnessFailure("the dot that comes and goes does not go");
+        const std::string noteBefore = noteOf(*d, 0);
+
+        give(*d, 0, {{"scene.extra", true}});
+        for (const Member& m : members) {
+            if (&m == &rate) continue;
+            const bool came = waitFor(3s, [&] { return scene_rig::near(seen = at(m), m.after, 8); });
+            check(came, std::format("a script's {} reaches new particles where {} ({})", m.name, where, colourOf(seen)));
+        }
+        // Three times as long as it takes to come and go.
+        int looks = 0, lit = 0;
+        for (const auto until = std::chrono::steady_clock::now() + 1200ms; std::chrono::steady_clock::now() < until || looks < 20; ++looks) {
+            lit += white(at(rate)) ? 1 : 0;
+            std::this_thread::sleep_for(10ms);
+        }
+        check(lit == 0 || lit == looks, std::format("a script's rate reaches the particles where {} (lit at {} of {} looks)", where, lit, looks));
+        if (written) continue;
+        std::string note;
+        const bool told = waitFor(3s, [&] { return (note = noteOf(*d, 0)).contains("scripted parts"); });
+        check(told && !noteBefore.contains("scripted parts"), "a control point's angle a script sets is reported (\"" + noteBefore + "\", then \"" + note + "\")");
+    }
 }
 
 // GOAL (P4.494, P4.496): /config gives a pointer rate for a screen whose scene follows the pointer and none for one that does
@@ -1697,6 +2027,70 @@ void pointerShares(const Scenes& w) {
     }
 }
 
+// GOAL (P4.539): pointer states between two turns of the scripts, however many, reach them in order: every press keeps its
+//       release and the other way round, none is doubled, a press keeps where it happened, and the last state is the last told.
+// WHY-THIS-SHAPE: the trail is driven as SceneScripts drives it (add() per report, one state taken per turn), with 7 clicks
+//       and their moves and a last move (29 reports) between two turns and then 24 clicks with no moves (48), past the 16 places either way.
+//       Counting presses alone would pass a trail that kept presses and dropped releases.
+// CONTROL: control_batch.sh 2026-12-22 (T70c), --phase pointerTrail, each restored green, backend/daemon/we_scripts/pointer.h:
+//       add() overwriting the last when full (pt_lastwins) and makeRoom() dropping the oldest whatever it is (pt_dropfirst) ->
+//       "FAIL: 7 clicks ... are all told (... 4 presses)"; makeRoom() dropping a release alone (pt_halfpair) -> "FAIL: every press
+//       keeps its own release"; add() merging a press into the drag after it (pt_mergebuttons) -> "FAIL: presses come in the order".
+// COVERAGE-ASSERT: the drained states are counted; fewer than 16 fails.
+void pointerTrail(const Scenes&) {
+    struct At {
+        int place = 0;
+        bool leftDown = false;
+    };
+    using wallpaperx::we::PointerTrail;
+    const auto drain = [](PointerTrail<At>& trail) {
+        std::vector<std::optional<At>> out;
+        while (!trail.empty()) {
+            out.push_back(trail.states().front());
+            trail.dropFirst();
+        }
+        return out;
+    };
+    // Each click: a press at 1000 + i, a drag, a release at 2000 + i, a move.
+    for (const bool moves : {true, false}) {
+        PointerTrail<At> trail;
+        trail.add(At{0, false});
+        trail.dropFirst();
+        const int clicks = moves ? 7 : 24;
+        for (int i = 0; i < clicks; ++i) {
+            trail.add(At{1000 + i, true});
+            if (moves) trail.add(At{1500 + i, true});
+            trail.add(At{2000 + i, false});
+            if (moves) trail.add(At{2500 + i, false});
+        }
+        trail.add(At{9999, false});
+        const auto told = drain(trail);
+        bool paired = true, ordered = true;
+        int presses = 0, releases = 0, lastClick = -1;
+        bool down = false;
+        for (const auto& state : told) {
+            if (!state) continue;
+            if (state->leftDown && !down) {
+                ++presses;
+                const int click = state->place - 1000;
+                ordered = ordered && click > lastClick && click < clicks;
+                lastClick = click;
+            } else if (!state->leftDown && down) {
+                ++releases;
+                paired = paired && state->place == 2000 + lastClick;
+            }
+            down = state->leftDown;
+        }
+        const std::string what = std::format("{} clicks{}: {} states, {} presses, {} releases", clicks, moves ? " with moves" : "", told.size(), presses,
+                                             releases);
+        check(told.size() >= 16, ("the trail is drained in full (" + what + ")").c_str());
+        check(paired && presses == releases && !down, ("every press keeps its own release, where it happened (" + what + ")").c_str());
+        check(ordered, ("presses come in the order they were made, none doubled (" + what + ")").c_str());
+        if (moves) check(presses == clicks, ("7 clicks with their moves and a last move, 29 reports between two turns, are all told (" + what + ")").c_str());
+        check(!told.empty() && told.back() && told.back()->place == 9999, ("the last state is told last (" + what + ")").c_str());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1737,7 +2131,12 @@ int main() {
         if (phaseSelected("pointerRests")) guardedPhase("pointerRests", [&] { pointerRests(w); });
         if (phaseSelected("pointerClicks")) guardedPhase("pointerClicks", [&] { pointerClicks(w); });
         if (phaseSelected("pointerPaused")) guardedPhase("pointerPaused", [&] { pointerPaused(w); });
+        if (phaseSelected("clickOnly")) guardedPhase("clickOnly", [&] { clickOnly(w); });
+        if (phaseSelected("pointerRule")) guardedPhase("pointerRule", [&] { pointerRule(w); });
+        if (phaseSelected("pausedWaiting")) guardedPhase("pausedWaiting", [&] { pausedWaiting(w); });
+        if (phaseSelected("particleMembers")) guardedPhase("particleMembers", [&] { particleMembers(w); });
         if (phaseSelected("pointerShares")) guardedPhase("pointerShares", [&] { pointerShares(w); });
+        if (phaseSelected("pointerTrail")) guardedPhase("pointerTrail", [&] { pointerTrail(w); });
         // Last, as it changes the language of this process.
         if (phaseSelected("language")) guardedPhase("language", [&] { language(w, scratch.path() / "locale"); });
     }

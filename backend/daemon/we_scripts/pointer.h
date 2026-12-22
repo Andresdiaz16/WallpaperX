@@ -23,34 +23,72 @@ struct PointerOver {
 // Nothing: away from the desktop -- over a window, on another screen, or gone -- which leaves no button down.
 using Pointer = std::optional<PointerOver>;
 
-// The states a pointer went through since they were last taken, as few as still tell every arrival, departure, press and
-// release: the moves between two of those come to the last of them. `Over` has a `leftDown`. Past kMost the oldest go.
+// The states a pointer went through since they were last taken, in order: every arrival, departure, press and release where
+// it happened, and after each the last of the moves that followed it. `Over` has a `leftDown`. At kMost, room is made by
+// dropping the oldest move, else the oldest whole excursion that comes back to where it began -- a press with its release, or a
+// departure with its return -- so that a press is never kept without its release, nor the other way round.
 template <class Over> class PointerTrail {
 public:
     static constexpr std::size_t kMost = 16;
 
     void add(const std::optional<Over>& next)
     {
-        if (m_count > 0) {
-            std::optional<Over>& last = m_states[m_count - 1];
-            if (last.has_value() == next.has_value() && (!next || last->leftDown == next->leftDown)) {
-                last = next;
-                return;
-            }
+        if (m_count > 0 && kindOf(m_states[m_count - 1]) == kindOf(next) && (!next || isMove(m_count - 1))) {
+            m_states[m_count - 1] = next;
+            return;
         }
-        if (m_count == kMost) {
-            std::shift_left(m_states.begin(), m_states.end(), 1);
-            --m_count;
-        }
+        if (m_count == kMost) makeRoom();
         m_states[m_count++] = next;
     }
     std::span<const std::optional<Over>> states() const { return {m_states.data(), m_count}; }
     bool empty() const { return m_count == 0; }
-    void clear() { m_count = 0; }
+    void clear()
+    {
+        m_count = 0;
+        m_taken.reset();
+    }
+    void dropFirst()
+    {
+        if (m_count == 0) return;
+        m_taken = kindOf(m_states[0]);
+        erase(0, 1);
+    }
 
 private:
+    enum class Kind { Away, Up, Down };
+    static Kind kindOf(const std::optional<Over>& state) { return !state ? Kind::Away : state->leftDown ? Kind::Down : Kind::Up; }
+    // The same kind as the state before it, the first's being the last taken: no arrival, departure, press or release.
+    bool isMove(std::size_t i) const
+    {
+        const std::optional<Kind> before = i > 0 ? std::optional(kindOf(m_states[i - 1])) : m_taken;
+        return before == kindOf(m_states[i]);
+    }
+    void erase(std::size_t from, std::size_t to)
+    {
+        std::shift_left(m_states.begin() + std::ptrdiff_t(from), m_states.begin() + std::ptrdiff_t(m_count), std::ptrdiff_t(to - from));
+        m_count -= to - from;
+    }
+    // Once full there is always an excursion: of 16 states no two neighbours both down, a kind other than down comes back.
+    void makeRoom()
+    {
+        for (std::size_t i = 0; i < m_count; ++i) {
+            if (isMove(i)) return erase(i, i + 1);
+        }
+        for (std::size_t i = 1; i < m_count; ++i) {
+            const Kind from = kindOf(m_states[i - 1]);
+            if (from == Kind::Down) continue;
+            for (std::size_t back = i + 1; back < m_count; ++back) {
+                // The state it comes back with is then a move.
+                if (kindOf(m_states[back]) == from) return erase(i, back);
+            }
+        }
+        erase(0, 1);
+    }
+
     std::array<std::optional<Over>, kMost> m_states{};
     std::size_t m_count = 0;
+    // The kind of the last state dropFirst() took; nothing for not known.
+    std::optional<Kind> m_taken;
 };
 
 } // namespace wallpaperx::we

@@ -393,8 +393,8 @@ void textFields()
 
 // GOAL: a scene reads into its canvas, camera, clear colour and objects in order, an image layer with
 //       its geometry, appearance, blend mode, model and material (shader, blending, slots with their
-//       nulls, user textures, combos, constants); every kind is recognised; and every particle,
-//       sound, 3D model and puppet is listed by notDrawn(), not dropped (effects are
+//       nulls, user textures, combos, constants); every kind is recognised; and a particle
+//       layer whose file is not there, with why, and every sound, 3D model and puppet are listed by notDrawn(), not dropped (effects are
 //       listed by the renderer that does not draw them, text that reads is drawn, and scripts are run).
 // WHY-THIS-SHAPE: "read once" is not graded: Scene::models is a map, so its size is 1 however often
 //       the file was parsed, and nothing outside SceneFiles can count reads.
@@ -482,7 +482,8 @@ void describes()
     // GOAL: what is not drawn is listed, and the album picture in the material's $mediaThumbnail slot, which is, is not.
     // CONTROL: control_batch.sh 2026-12-16 (T60a), restored green, --phase describes, backend/daemon/we_compat/scene.cpp
     //       notDrawn() not asking for albumPictureOf() (d_album) -> "FAIL: what is not drawn is listed".
-    check(what == "particles:particles/fog.json;sound:sounds/a.mp3, sounds/b.ogg;"
+    check(what == "particles:\"particles/fog.json\": \"particles/fog.json\" is in neither the package nor the built-in assets.;"
+                  "sound:sounds/a.mp3, sounds/b.ogg;"
                   "3D model:models/robot.mdl;puppet:\"models/p.mdl\" is in neither the package nor the built-in assets.;",
           ("what is not drawn is listed: " + what).c_str());
 }
@@ -1369,6 +1370,119 @@ void puppets()
     }
 }
 
+// GOAL (P4.530): a scene draws a particle layer without what is not known of it and says what, once for the layer; a system that is not
+//       drawn -- a rope, one whose material bends the picture behind it, a child not read or set off by other particles -- is listed
+//       with its reason, and costs neither its parent nor the scene. A layer value for a point nothing starts from is not listed.
+// WHY-THIS-SHAPE: the exact list of a whole scene, so an entry too many fails as one missing does.
+// CONTROL: control_batch.sh 2026-12-21 (T70a), --phase ^particles$, each restored green, backend/daemon/we_compat/scene.cpp:
+//       hiddenByMaterial() never naming the refraction (s_refract) -> "FAIL: what of the particles is not drawn is listed: ...";
+//       particles() not reading a system's children (s_children) -> "FAIL: a child is read with its parent"; systemsOf() not asking
+//       what it told already (s_twice), and unusedOverride() listing the instance members the daemon applies, a control point among them (s_point2, T70c) -> "FAIL: what of the particles is not drawn is listed: ...".
+void particles()
+{
+    const std::string head = R"({"maxcount": 10, "emitter": [{"name": "sphererandom"}], )";
+    const std::string sprite = R"("renderer": [{"name": "sprite"}], )";
+    const Files files = {
+        {"materials/dot.json", R"({"passes": [{"shader": "genericparticle", "blending": "additive", "textures": ["dot"]}]})"},
+        {"materials/bend.json", R"({"passes": [{"shader": "genericparticle", "textures": ["dot"], "combos": {"REFRACT": 1}}]})"},
+        {"particles/fog.json", head + sprite + R"("material": "materials/dot.json", "operator": [{"name": "shimmer"}, {"name": "movement"}],
+            "children": [{"name": "particles/spark.json"}, {"name": "particles/spark.json"}, {"name": "particles/gone.json"},
+                         {"name": "particles/splash.json", "type": "eventdeath"}]})"},
+        {"particles/spark.json", head + sprite + R"("material": "materials/dot.json", "operator": [{"name": "turbulence", "speedmax": 1}]})"},
+        {"particles/rope.json", head + R"("renderer": [{"name": "rope"}], "material": "materials/dot.json"})"},
+        {"particles/heat.json", head + sprite + R"("material": "materials/bend.json"})"},
+    };
+    Json scene = baseScene();
+    scene["objects"][0].erase("effects");
+    scene["objects"].push_back(fixture(R"({"id": 2, "particle": "particles/fog.json",
+        "instanceoverride": {"id": 7, "alpha": 0.5, "count": 2, "controlpoint3": "10 0 0", "shine": 0, "glimmer": 2}})"));
+    scene["objects"].push_back(fixture(R"({"id": 3, "particle": "particles/rope.json"})"));
+    scene["objects"].push_back(fixture(R"({"id": 4, "particle": "particles/heat.json"})"));
+    const auto read = readFrom(scene, files);
+    check(read.has_value(), "a scene with particles that are not all drawn is read");
+    if (!read) {
+        std::fprintf(stderr, "  refused: %s\n", read.error().c_str());
+        return;
+    }
+    const auto shows = [&](const char* file) {
+        const auto found = read->particles.find(file);
+        return found != read->particles.end() && found->second && (*found->second)->shown();
+    };
+    check(shows("particles/fog.json"), "a particle layer is drawn without what is not known of it");
+    check(shows("particles/spark.json"), "a child is read with its parent");
+    check(!shows("particles/rope.json") && !shows("particles/heat.json"), "a rope and a refracting system are not drawn");
+    const std::string what = listed(*read);
+    check(what == "particles:\"particles/splash.json\": other particles set it off;"
+                  "particle-motion:\"particles/fog.json\" (shimmer, the layer's \"glimmer\");"
+                  "particle-motion:\"particles/spark.json\" (turbulence, the layer's \"glimmer\");"
+                  "particles:\"particles/gone.json\": \"particles/gone.json\" is in neither the package nor the built-in assets.;"
+                  "particles:\"particles/rope.json\": its rope renderer;particles:\"particles/heat.json\": its refraction;",
+          ("what of the particles is not drawn is listed: " + what).c_str());
+}
+
+// GOAL (P4.531): particle files never cost a scene what it had: they are read after everything else, so with more of them than the 32 MiB a
+//       scene may read its puppet still loads and only the particles past it are listed; and a puppet past the 32 MiB is hidden and
+//       listed instead of the scene being refused.
+// WHY-THIS-SHAPE: the particle layers stand before the puppet in the scene, and are 40 files of 1 MiB: read in the scene's order, or
+//       just before the puppet, they leave it no room.
+// CONTROL: control_batch.sh 2026-12-21 (T70a), --phase particleBudget, each restored green, backend/daemon/we_compat/scene.cpp: the
+//       particles read before the puppets (s_first) -> "FAIL: with particle files past the reading limit the puppet loads"; a puppet
+//       past the limit refusing the scene (s_refuses) -> "FAIL: a puppet past the reading limit does not cost the scene".
+void particleBudget()
+{
+    const auto padded = [](std::string text, std::size_t size) {
+        text.append(size > text.size() ? size - text.size() : 0, ' ');
+        return text;
+    };
+    const Json puppetLayer = fixture(R"({"id": 20, "image": "models/puppet.json", "origin": "960 540 0", "size": "1000 1000"})");
+    const std::string mesh = puppetMesh({MdlPart::Bones, MdlPart::Attachment, MdlPart::Animation});
+    const std::pair<std::string, std::string> puppetModel = {"models/puppet.json", R"({"material": "materials/bg.json", "puppet": "models/p.mdl"})"};
+    {
+        const std::string system = R"({"maxcount": 10, "emitter": [{"name": "sphererandom"}], "material": "materials/bg.json"})";
+        Json scene = baseScene();
+        Files files = {puppetModel, {"models/p.mdl", mesh}};
+        for (int i = 0; i < 40; ++i) {
+            const std::string name = std::format("particles/{}.json", i);
+            scene["objects"].push_back(Json{{"id", 100 + i}, {"particle", name}});
+            files.emplace_back(name, padded(system, kMaxScenePartBytes));
+        }
+        scene["objects"].push_back(puppetLayer);
+        // Were the particles read first, 31 of them would leave the puppet one byte too few.
+        const std::size_t others = kParts[0].second.size() + kParts[1].second.size() + puppetModel.second.size();
+        const auto read = readText(padded(scene.dump(), kMaxScenePartBytes - others - mesh.size() + 1), files);
+        check(read.has_value(), "a scene whose particle files pass the reading limit is read");
+        if (!read) {
+            std::fprintf(stderr, "  refused: %s\n", read.error().c_str());
+        } else {
+            const auto found = read->puppets.find("models/p.mdl");
+            check(found != read->puppets.end() && found->second.has_value(), "with particle files past the reading limit the puppet loads");
+            const auto entries = notDrawn(*read);
+            const auto past = std::ranges::count_if(entries, [](const NotDrawn& item) {
+                return item.kind == NotDrawn::Kind::Particles && contains(item.what, "more than 32 MiB");
+            });
+            check(past == 10, std::format("the 10 particle files past the reading limit are listed, not {}", past).c_str());
+        }
+    }
+    Json scene = baseScene();
+    scene["objects"].push_back(puppetLayer);
+    Files files = {puppetModel, {"models/p.mdl", padded(mesh, kMaxPuppetBytes)}};
+    for (int i = 0; i < 20; ++i) {
+        const std::string name = std::format("models/big{}.json", i);
+        scene["objects"].push_back(Json{{"id", 100 + i}, {"image", name}});
+        files.emplace_back(name, padded(R"({"material": "materials/bg.json"})", kMaxScenePartBytes));
+    }
+    const auto read = readFrom(scene, files);
+    check(read.has_value(), "a puppet past the reading limit does not cost the scene");
+    if (!read) {
+        std::fprintf(stderr, "  refused: %s\n", read.error().c_str());
+        return;
+    }
+    const auto layer = std::ranges::find(read->objects, std::int64_t(20), &SceneObject::id);
+    const auto entries = puppetEntries(*read, 20);
+    check(layer != read->objects.end() && hiddenByPuppet(*read, *layer) && entries.size() == 1 && contains(entries[0], "more than 32 MiB"),
+          "a puppet past the reading limit is hidden and listed once with why");
+}
+
 } // namespace
 
 // No argument: the synthetic phases. "real-items": the user's items alone, a separate entry so a host
@@ -1381,7 +1495,7 @@ int main(int argc, char** argv)
         {"lookup", lookup},         {"naming", naming},     {"describes", describes}, {"builtIns", builtIns},
         {"fieldForms", fieldForms}, {"refusals", refusals}, {"numberLists", numberLists},
         {"bounds", bounds},         {"openers", openers},   {"textFields", textFields},
-        {"puppets", puppets},
+        {"puppets", puppets},       {"particles", particles}, {"particleBudget", particleBudget},
     };
     const std::vector<Phase> real = {{"realItems", realItems}};
     const bool realOnly = argc > 1 && std::string_view(argv[1]) == "real-items";

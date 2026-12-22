@@ -3,6 +3,7 @@
 #include "scene.h"
 
 #include "json_document.h"
+#include "particle_reader.h"
 #include "shader_program.h"
 #include "we_numbers.h"
 #include "daemon/log_escape.h"
@@ -769,10 +770,21 @@ template <class T, class Test> bool anyScript(const Field<T>& field, const Test&
 
 bool nonEmpty(std::string_view script) { return !script.empty(); }
 
-// Off as written, with nothing -- a setting, an animation, a script -- that could turn it on.
-bool plainlyOff(const Field<bool>& field)
+// Whether something -- a setting, an animation, a script -- could give it another value than the one written.
+template <class T> bool varies(const Field<T>& field)
 {
-    return !field.value && std::holds_alternative<Fixed>(field.source) && field.within.empty() && field.script.empty();
+    return !std::holds_alternative<Fixed>(field.source) || !field.within.empty() || !field.script.empty();
+}
+
+bool plainlyOff(const Field<bool>& field) { return !field.value && !varies(field); }
+
+// Whether a pass turns this compile switch on, as the renderer gives its shader them.
+bool comboOn(const std::map<std::string, std::int64_t>& written, std::string_view name)
+{
+    std::map<std::string, std::int64_t> combos;
+    addCombos(combos, written);
+    const auto on = combos.find(std::string(name));
+    return on != combos.end() && on->second != 0;
 }
 
 class Reader {
@@ -828,6 +840,13 @@ public:
             if (written.is_null()) continue;
             if (auto value = numberField(written)) *into = std::move(*value);
         }
+        if (const Json& written = member(general, "perspectiveoverridefov"); !written.is_null()) {
+            if (auto fov = numberField(written)) {
+                // 0 or less is no angle, and overrides nothing.
+                fov->value = fov->value > 0 ? std::clamp(fov->value, 1.0, 170.0) : scene.perspectiveFov.value;
+                scene.perspectiveFov = std::move(*fov);
+            }
+        }
         if (const Json& camera = member(*json, "camera"); !camera.is_null()) {
             if (!camera.is_object()) return refuse("its camera is not an object");
             for (const auto& [key, into] : {std::pair{"center", &scene.camera.center},
@@ -861,7 +880,7 @@ public:
         } else if (!plainlyOff(scene.bloom)) {
             scene.glowPasses = glowPasses();
         }
-        // Last, so a mesh is read with what the files drawn from leave of the budget.
+        // Next, so a mesh is read with what the files drawn from leave of the budget.
         for (const auto& [file, model] : scene.models) {
             if (model.puppet.empty() || !bendable(model) || scene.puppets.contains(model.puppet)) continue;
             auto read = m_files.read(model.puppet, kMaxPuppetBytes);
@@ -869,13 +888,20 @@ public:
                 scene.puppets.emplace(model.puppet, std::unexpected(std::move(read.error().reason)));
                 continue;
             }
-            if (auto why = count(model.puppet, read->bytes.size())) return std::unexpected(std::move(*why));
+            if (auto why = count(model.puppet, read->bytes.size())) {
+                scene.puppets.emplace(model.puppet, std::unexpected(std::move(why->text)));
+                continue;
+            }
             auto puppet = readPuppet(read->bytes);
             if (!puppet) {
                 scene.puppets.emplace(model.puppet, std::unexpected(std::format("{}: {}.", shown(model.puppet), puppet.error())));
             } else {
                 scene.puppets.emplace(model.puppet, std::make_shared<const Puppet>(std::move(*puppet)));
             }
+        }
+        // Last, so particles take nothing another part of the scene needed.
+        for (const SceneObject& object : scene.objects) {
+            if (const auto* layer = std::get_if<ParticleObject>(&object.content)) particles(layer->file, scene);
         }
         return scene;
     }
@@ -1085,6 +1111,41 @@ private:
         return out;
     }
 
+    // Reads `file`, its material and its children into the scene unless already there; one that does not read is kept as its reason.
+    void particles(const std::string& file, Scene& scene)
+    {
+        std::vector<std::string> pending{file};
+        while (!pending.empty()) {
+            const std::string next = std::move(pending.back());
+            pending.pop_back();
+            if (scene.particles.contains(next)) continue;
+            auto system = readParticles(next, scene);
+            if (system) {
+                for (const ParticleChild& child : (*system)->children) pending.push_back(child.file);
+            }
+            scene.particles.emplace(next, std::move(system));
+        }
+    }
+
+    std::expected<std::shared_ptr<const ParticleSystem>, std::string> readParticles(const std::string& file, Scene& scene)
+    {
+        const auto json = parse(file, kMaxScenePartBytes);
+        if (!json) return std::unexpected(json.error().text);
+        ParticleSystem out = readParticleSystem(*json);
+        if (out.shown()) out.hidden = hiddenByMaterial(out.material, scene);
+        return std::make_shared<const ParticleSystem>(std::move(out));
+    }
+
+    // Reads the material of a particle system; why the system is not drawn with it, empty when it is.
+    std::string hiddenByMaterial(const std::string& file, Scene& scene)
+    {
+        if (file.empty()) return "it names no material";
+        if (auto missing = material(file, scene)) return std::move(missing->text);
+        // What such a pass shows is the frame behind it, bent.
+        const bool bends = std::ranges::any_of(scene.materials.at(file).passes, [](const MaterialPass& pass) { return comboOn(pass.combos, "REFRACT"); });
+        return bends ? "its refraction" : "";
+    }
+
     // Every parent is another object of the scene, and following parents never comes back round. Fills `byId`.
     static std::optional<std::string> parentsProblem(const std::vector<SceneObject>& objects,
                                                      std::unordered_map<std::int64_t, const SceneObject*>& byId)
@@ -1216,6 +1277,8 @@ std::string_view kindName(NotDrawn::Kind kind)
     switch (kind) {
     case NotDrawn::Kind::Particles:
         return "particles";
+    case NotDrawn::Kind::ParticleMotion:
+        return "particle-motion";
     case NotDrawn::Kind::Text:
         return "text";
     case NotDrawn::Kind::Font:
@@ -1314,6 +1377,7 @@ Part partOf(NotDrawn::Kind kind)
     case Font:
         return Part::Fonts;
     case Particles:
+    case ParticleMotion:
         return Part::Particles;
     case Sound:
         return Part::Sound;
@@ -1369,7 +1433,9 @@ std::string partlySupported(const std::vector<NotDrawn>& items)
             return otherScript() ? "the music player and other scripted parts" : "the music player";
         case Part::SoundReactive: return "sound-reactive parts";
         case Part::Text: return "text";
-        case Part::Particles: return "particles";
+        case Part::Particles:
+            if (!has(Kind::ParticleMotion)) return "some particles";
+            return has(Kind::Particles) ? "some particles and how others move" : "how some particles move";
         case Part::Sound: return "its own sound";
         case Part::Puppet: return "puppet animation";
         case Part::Mesh: return "3D models";
@@ -1401,6 +1467,17 @@ std::string partlySupported(const std::vector<NotDrawn>& items)
         text += words(part);
     }
     return text;
+}
+
+// Whether a renderer passes over what a particle layer overrides and the system would show it.
+// `child`: the system is not the layer's own, whose control points are the ones it places.
+static bool unusedOverride(const ParticleSystem& system, bool child, std::string_view name, const Field<Constant>& field)
+{
+    // The editor's own number for it.
+    if (name == "id" || std::ranges::contains(kParticleOverrides, name)) return false;
+    static_assert(kControlPoints <= 10);
+    if (name.size() == kPointAngle.size() + 1 && name.starts_with(kPointAngle) && (child || !system.startsFrom(std::size_t(name.back() - '0')))) return false;
+    return varies(field) || std::ranges::any_of(field.value, [](double number) { return number != 0; });
 }
 
 std::vector<NotDrawn> notDrawn(const Scene& scene)
@@ -1440,11 +1517,67 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
     if (!plainlyOff(scene.bloom)) out.push_back({NotDrawn::Kind::Bloom, std::nullopt, "bloom"});
     unrun(scene.hdr, std::nullopt, "hdr");
     if (!plainlyOff(scene.hdr)) out.push_back({NotDrawn::Kind::Hdr, std::nullopt, "hdr"});
+    bool depth = false;
+    // What of a particle layer's systems is not drawn; whether any is.
+    const auto systemsOf = [&](std::int64_t id, const ParticleObject& layer) {
+        bool shows = false;
+        // Once, however many times the layer places a file or a material.
+        std::set<std::string> told;
+        const auto tell = [&](NotDrawn::Kind kind, std::string what) {
+            if (told.insert(what).second) out.push_back({kind, id, std::move(what)});
+        };
+        const auto missing = [&](const std::string& file, std::string_view why) {
+            tell(NotDrawn::Kind::Particles, std::format("{}: {}", shown(file), why));
+        };
+        std::set<const Material*> looked;
+        const std::vector<PlacedParticles> systems = placedParticles(scene.particles, layer.file);
+        const std::shared_ptr<const ParticleSystem> own = systems.empty() ? nullptr : systems.front().system;
+        for (const PlacedParticles& placed : systems) {
+            if (placed.system == nullptr) {
+                missing(placed.file, placed.error);
+                continue;
+            }
+            if (!placed.system->hidden.empty()) missing(placed.file, placed.system->hidden);
+            for (const std::string& child : placed.system->eventChildren) missing(child, "other particles set it off");
+            if (!placed.system->shown()) continue;
+            shows = true;
+            depth = depth || placed.system->perspective;
+            std::string parts;
+            const auto add = [&parts](const std::string& part) { parts += (parts.empty() ? "" : ", ") + part; };
+            for (const std::string& part : placed.system->leftOut) add(part);
+            for (const auto& [name, field] : layer.overrides) {
+                if (unusedOverride(*placed.system, placed.system != own, name, field)) add("the layer's " + shown(name));
+            }
+            const Material& material = scene.materials.at(placed.system->material);
+            const bool fresh = looked.insert(&material).second;
+            const bool listed = !seen.insert(&material).second;
+            for (const MaterialPass& pass : material.passes) {
+                for (const auto& [name, constant] : pass.constants) {
+                    if (fresh) unrun(constant, id, "particles' constant " + name, listed);
+                }
+                // Particles show none of these, album pictures neither; a slot that names no other the renderer refuses.
+                for (std::size_t slot = 0; slot < pass.userTextures.size(); ++slot) {
+                    const auto* system = std::get_if<SystemTexture>(&pass.userTextures[slot]);
+                    if (system != nullptr && system->name.starts_with(kMediaTexturePrefix)) {
+                        tell(NotDrawn::Kind::Media, system->name);
+                    } else if (!std::holds_alternative<std::monostate>(pass.userTextures[slot]) && slot < pass.textures.size() && pass.textures[slot]) {
+                        add(std::format("the user's own texture {}", slot));
+                    }
+                }
+            }
+            if (!parts.empty()) tell(NotDrawn::Kind::ParticleMotion, std::format("{} ({})", shown(placed.file), parts));
+        }
+        return shows;
+    };
+    // Those that show something.
+    std::set<std::int64_t> drawnLayers;
     // What a drawn layer hangs from, whose transform and visibility it is drawn with.
     std::set<std::int64_t> carried;
     const ObjectsById byId = objectsById(scene);
     for (const SceneObject& object : scene.objects) {
-        if (lookOf(object) == nullptr) continue;
+        const auto* particles = std::get_if<ParticleObject>(&object.content);
+        if (lookOf(object) == nullptr && (particles == nullptr || !systemsOf(object.id, *particles))) continue;
+        drawnLayers.insert(object.id);
         for (std::optional<std::int64_t> parent = object.parent; parent && carried.insert(*parent).second;) {
             const auto found = byId.find(*parent);
             parent = found != byId.end() ? found->second->parent : std::nullopt;
@@ -1454,7 +1587,9 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
         const std::int64_t id = object.id;
         const auto* text = std::get_if<TextObject>(&object.content);
         const ImageObject* look = lookOf(object);
-        const bool unseen = look == nullptr && !carried.contains(id);
+        const auto* particles = std::get_if<ParticleObject>(&object.content);
+        const bool drawn = drawnLayers.contains(id);
+        const bool unseen = !drawn && !carried.contains(id);
         scripted(object.origin, id, "origin", unseen);
         scripted(object.scale, id, "scale", unseen);
         scripted(object.angles, id, "angles", unseen);
@@ -1501,13 +1636,6 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
                     if (!media && system && system->name.starts_with(kMediaTexturePrefix) && !albumPictureOf(texture)) media = &system->name;
                 }
             };
-            // The switches of an effect not read, which is not drawn, as the renderer would ask the shader for them.
-            const auto audioOf = [&audio](const std::map<std::string, std::int64_t>& written) {
-                std::map<std::string, std::int64_t> combos;
-                addCombos(combos, written);
-                const auto on = combos.find(std::string(kAudioCombo));
-                audio = audio || (on != combos.end() && on->second > 0);
-            };
             // A text layer has no model: the renderer draws its words itself.
             if (text == nullptr) {
                 const Model& model = scene.models.at(look->model);
@@ -1545,7 +1673,7 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
                     mediaOf(pass.userTextures);
                 }
                 if (unread) {
-                    for (const EffectPassValues& pass : effect.passes) audioOf(pass.combos);
+                    for (const EffectPassValues& pass : effect.passes) audio = audio || comboOn(pass.combos, kAudioCombo);
                     continue;
                 }
                 // Each draw pass's material.
@@ -1563,9 +1691,8 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
             }
             if (media) out.push_back({NotDrawn::Kind::Media, id, *media});
             if (audio) out.push_back({NotDrawn::Kind::SoundReactive, id, std::string(kAudioCombo)});
-        } else if (const auto* particles = std::get_if<ParticleObject>(&object.content)) {
-            out.push_back({NotDrawn::Kind::Particles, id, particles->file});
-            for (const auto& [name, field] : particles->overrides) listens(field, id, "particles' " + name);
+        } else if (particles != nullptr) {
+            for (const auto& [name, field] : particles->overrides) scripted(field, id, "particles' " + name, !drawn);
         } else if (text != nullptr) {
             out.push_back({NotDrawn::Kind::Text, id, text->error});
         } else if (const auto* sound = std::get_if<SoundObject>(&object.content)) {
@@ -1578,6 +1705,8 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
             out.push_back({NotDrawn::Kind::Unknown, id, unknown->member});
         }
     }
+    // Drawn as written.
+    if (depth && varies(scene.perspectiveFov)) out.push_back({NotDrawn::Kind::ParticleMotion, std::nullopt, "perspectiveoverridefov"});
     return out;
 }
 

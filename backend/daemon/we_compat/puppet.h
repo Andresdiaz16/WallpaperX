@@ -38,12 +38,14 @@ struct PuppetVertex {
     std::array<float, 4> weights{1, 0, 0, 0};
 };
 
-// A bone as one keyframe places it in its parent's space: angles in radians about x, y and z.
-struct BonePose {
+// Where something lies in its parent's space: angles in radians about x, y and z.
+struct Pose {
     std::array<double, 3> position{};
     std::array<double, 3> angles{};
     std::array<double, 3> scale{1, 1, 1};
 };
+// A bone as one keyframe places it.
+using BonePose = Pose;
 
 struct PuppetBone {
     // An earlier bone; nothing for a root.
@@ -97,6 +99,12 @@ std::expected<Puppet, std::string> readPuppet(std::string_view mdl);
 
 // Column-major, as GLSL holds a mat4: `a` applied after `b`.
 PuppetMatrix product(const PuppetMatrix& a, const PuppetMatrix& b);
+PuppetMatrix translationMatrix(double x, double y, double z);
+PuppetMatrix scalingMatrix(double x, double y, double z);
+// About axis 0 (x), 1 (y) or 2 (z), counter-clockwise looking down the axis.
+PuppetMatrix rotationMatrix(int axis, double radians);
+// Scaled, turned about x, then y, then z, and moved.
+PuppetMatrix poseMatrix(const Pose& pose);
 
 // Of a matrix whose last row is 0, 0, 0, 1; nothing where its upper 3x3 has none, or it is past the double range.
 std::optional<PuppetMatrix> affineInverse(const PuppetMatrix& m);
