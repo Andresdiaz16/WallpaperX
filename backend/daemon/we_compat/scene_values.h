@@ -5,6 +5,7 @@
 // The values a scene's fields take at a moment of its run: what a script last gave one, else every setting at the
 // value last given and its keyframe animations that far along. No script is run here (we_scripts/scene_scripts.h).
 
+#include "particle_motion.h"
 #include "playback.h"
 #include "scene.h"
 #include "we_project.h"
@@ -51,6 +52,12 @@ struct ScriptGiven {
 struct ScriptRun {
     Playback playback;
     // As ScriptGiven's, and of the same numbers.
+    std::uint64_t moved = 0;
+};
+
+// The same for whether a layer's particles run.
+struct ScriptParticles {
+    ParticleRun run;
     std::uint64_t moved = 0;
 };
 

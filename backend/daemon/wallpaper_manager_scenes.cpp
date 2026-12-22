@@ -595,6 +595,7 @@ WallpaperManager::SceneSessionRef WallpaperManager::retakeCopiesLocked(SceneSess
     build.path = in.session->path;
     build.copies = wanted;
     build.scripting.scripts = in.session->renderer->sharedScripts();
+    build.scripting.particles = in.session->renderer->sharedParticles();
     {
         std::lock_guard<std::mutex> stateLock(m_stateMutex);
         build.textures = textureResolutionLocked();
@@ -1026,13 +1027,15 @@ WallpaperManager::SettingCommit WallpaperManager::changeTexturesLocked(TextureRe
                     return it == m_monitors.end() || it->second.wallpaperSeq != member.wallpaperSeq;
                 });
                 // Where the session each takes the place of stood as it was given back, whose clock ran on
-                // until then.
+                // until then; else no earlier than what it goes on with was run for meanwhile.
+                double at = session.elapsed;
                 for (const SceneSession::Member& member : session.members) {
                     const auto& left = m_monitors.at(member.monitorId).sceneLeftAt;
                     if (!left || left->forSeq != member.wallpaperSeq || !left->seconds) continue;
-                    session.startAt(*left->seconds);
+                    at = *left->seconds;
                     break;
                 }
+                session.startAt(at);
             }
         }
         std::erase_if(made, [](const auto& entry) { return entry.second.members.empty(); });
@@ -1072,6 +1075,7 @@ WallpaperManager::SettingCommit WallpaperManager::changeTexturesLocked(TextureRe
                         const auto it = m_scenes->sessions.find(*scene.session);
                         if (it != m_scenes->sessions.end() && it->second.opened == scene.build.item->opened) {
                             scene.build.scripting.scripts = it->second.renderer->sharedScripts();
+                            scene.build.scripting.particles = it->second.renderer->sharedParticles();
                         }
                     });
                 }

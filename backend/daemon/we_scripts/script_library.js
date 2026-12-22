@@ -9,6 +9,7 @@
 //   native.change(field, ...value)   a field's value, into this turn's answer, or none for one that is the scene's again;
 //                                    false when the answer holds no more
 //   native.run(id, playing, from, at, rate)  how something plays (Playback, we_compat/playback.h), into the answer as change() does
+//   native.particles(id, playing, clears, asked)  whether a particle layer runs (ParticleRun, we_compat/particle_motion.h), as run() does
 //   native.playhead(length, fps, mode, stepped, playing, from, at, rate, seconds)
 //                                    where that then is, as the drawing has it: [frame, place, since, ended] of a Playhead
 //   native.note(kind, script, text)  for the daemon's log: kind as ScriptNote::Kind, script -1 for none
@@ -367,9 +368,17 @@
     const fields = [];
     // What plays, by the daemon's numbers; and the sprite sheets' frames, as the times they end.
     const runs = [];
+    // The particle layers, by the daemon's numbers.
+    const systems = [];
     let sheets = [];
     // Written since the last answer.
     let dirty = [];
+    // Into the next answer. Before what it changes is changed: a script stopped between the two must not leave a change unlisted.
+    const list = (one) => {
+        if (one.dirty || one.id < 0) return;
+        dirty.push(one);
+        one.dirty = true;
+    };
     const timers = new Set();
     // What engine.animate() started.
     const tweens = new Set();
@@ -423,12 +432,6 @@
             this.animation = null;
         }
         read() { return this.type >= 2 && this.type <= 4 ? new VECTORS[this.type](...this.value) : this.value; }
-        mark() {
-            if (this.dirty || this.id < 0) return;
-            // In this order: a script stopped between the two must not leave a field marked and not listed.
-            dirty.push(this);
-            this.dirty = true;
-        }
         // Keeps its value for anything that cannot be one of its kind.
         write(value, returned = false) {
             const next = this.converted(value);
@@ -440,20 +443,20 @@
                     // One that only returns what it was handed leaves it a set one.
                     if (!returned) this.beside = true;
                     // The daemon is to know it was given again, beside what is done to its animation.
-                    if (this.run !== null) this.mark();
+                    if (this.run !== null) list(this);
                 }
                 return;
             }
             this.value = next;
             this.writer = current;
             this.beside = !returned;
-            this.mark();
+            list(this);
         }
         // The scene's again, with this value.
         follow(base) {
             this.base = this.value = base;
             this.writer = null;
-            if (this.given) this.mark();
+            if (this.given) list(this);
         }
         // At a turn's end, whatever the order in it: a value set gives way to an animation that plays.
         giveWay() { if (this.writer !== null && this.beside && this.run.head().going) this.follow(this.base); }
@@ -505,11 +508,7 @@
             const when = playing ? at : 0;
             if (this.writer !== null) this.writer = current;
             if (playing === this.playing && from === this.from && when === this.at && rate === this.rate) return;
-            // First, as a script stopped between two of these must not leave it changed and not listed.
-            if (!this.dirty) {
-                dirty.push(this);
-                this.dirty = true;
-            }
+            list(this);
             this.writer = current;
             this.playing = playing;
             this.from = from;
@@ -548,6 +547,53 @@
             const { place, since, going } = this.head();
             this.set(going, place, since, rate);
         }
+    }
+
+    const PLAYS = 0, PAUSED = 1, STOPPED = 2;
+    // From each emitter in one call: no more ever live in one system (kMaxLiveParticles, we_compat/particles.h).
+    const MOST_ASKED = 16384;
+
+    // A particle layer's systems, children with it. `clears` and `asked` are ParticleRun's; a stopped one is cleared and
+    // stands at its beginning. `finished`: it came to its end by itself, as the daemon last told. `writer` as a Run's. `id` is
+    // -1 for a layer the daemon does not have.
+    class ParticleSystem {
+        constructor(id, { playing, clears, asked }) {
+            Object.assign(this, { id, phase: playing ? PLAYS : PAUSED, clears, asked, finished: false, dirty: false, writer: null });
+        }
+        set(phase, clears, asked) {
+            if (this.writer !== null) this.writer = current;
+            if (phase === this.phase && clears === this.clears && asked === this.asked) return;
+            list(this);
+            this.writer = current;
+            // What begins anew is not over. Nothing else is asked of one that is (emit()).
+            if (clears !== this.clears) this.finished = false;
+            this.phase = phase;
+            this.clears = clears;
+            this.asked = asked;
+        }
+        answer() {
+            if (!native.particles(this.id, this.phase === PLAYS, this.clears, this.asked)) return false;
+            this.dirty = false;
+            return true;
+        }
+        play() {
+            if (this.finished) this.set(PLAYS, this.clears + 1, 0);
+            else this.set(PLAYS, this.clears, this.asked);
+        }
+        pause() { if (this.phase === PLAYS) this.set(PAUSED, this.clears, this.asked); }
+        stop() {
+            const cleared = this.phase === STOPPED && this.asked === 0;
+            this.set(STOPPED, cleared ? this.clears : this.clears + 1, 0);
+        }
+        // One that came to its end stands at its beginning with them, as after stop(), so that play() still begins it again.
+        emit(count) {
+            const whole = between(Math.trunc(Number(count)) || 0, 0, MOST_ASKED) || 1;
+            if (this.finished) this.set(STOPPED, this.clears + 1, whole);
+            else this.set(this.phase, this.clears, this.asked + whole);
+        }
+        isPlaying() { return this.phase === PLAYS && !this.finished; }
+        // As the scene has it, none of its scripts having touched it.
+        restore() { this.set(PLAYS, this.clears, this.asked); this.writer = null; }
     }
 
     // What scripts hold of a Run, with what never changes of it.
@@ -598,6 +644,7 @@
     }
 
     const FIELDS = Symbol('fields');
+    const HOLD = Symbol('hold');
     // Everything of the scene a script can hold: layers, effects, materials and the like.
     class SceneItem {
         constructor(name) {
@@ -608,13 +655,14 @@
             if (name === undefined) return timelineOf(current && this[FIELDS].get(current.field.name) === current.field ? current.field : null);
             return animationNamed([...this[FIELDS].values()], name);
         }
+        // Its member of the field's name is that field from now on.
+        [HOLD](field) {
+            this[FIELDS].set(field.name, field);
+            Object.defineProperty(this, field.name, {
+                configurable: true, enumerable: true, get: () => field.read(), set: (value) => field.write(value),
+            });
+        }
     }
-    const hold = (item, field) => {
-        item[FIELDS].set(field.name, field);
-        Object.defineProperty(item, field.name, {
-            configurable: true, enumerable: true, get: () => field.read(), set: (value) => field.write(value),
-        });
-    };
 
     const timelineOf = (field) => field?.run?.shown ?? null;
     // By a name of its own, else by the property it moves.
@@ -677,10 +725,19 @@
         executeMaterialFunction() { missing('effect functions'); }
     }
 
-    // A member scripts may set that changes nothing yet, which is told as `what`.
-    const unheard = (item, name, value, what) => Object.defineProperty(item, name, {
-        configurable: true, enumerable: true, get: () => value, set: (next) => { if (next !== value) missing(what); value = next; },
-    });
+    // The member `name` of `item`, which changes nothing yet, told as `what` when set to another value.
+    const whenChanged = (item, name, what) => {
+        const { get, set } = Object.getOwnPropertyDescriptor(item, name);
+        const same = (was, next) => was === next || (typeof was?.equals === 'function' && was.equals(next));
+        Object.defineProperty(item, name, { configurable: true, enumerable: true, get, set: (next) => { if (!same(get(), next)) missing(what); set(next); } });
+    };
+    // One held here, `value` at first. A vector is handed out as a copy, as a field's is, so that one changed in place is a change.
+    const unheard = (item, name, value, what) => {
+        Object.defineProperty(item, name, {
+            configurable: true, enumerable: true, get: () => (typeof value?.copy === 'function' ? value.copy() : value), set: (next) => { value = next; },
+        });
+        whenChanged(item, name, what);
+    };
 
     const WORLD = Symbol('world');
     class Layer extends SceneItem {
@@ -689,6 +746,9 @@
             this.solid = info.solid !== false;
             unheard(this, 'perspective', false, 'perspective set by a script');
             unheard(this, 'copybackground', false, 'copybackground set by a script');
+            unheard(this, 'pathfollow', false, 'paths set by a script');
+            unheard(this, 'pathprogress', 0, 'paths set by a script');
+            unheard(this, 'pathalign', false, 'paths set by a script');
             Object.defineProperty(this, 'info', { value: info });
         }
         getParent() { return layers[this.info.parent] ?? null; }
@@ -782,38 +842,56 @@
         getFrame() { return this.#timeline ? this.#timeline.getFrame() : super.getFrame(); }
         setFrame(frame) { if (this.#timeline) this.#timeline.setFrame(frame); else super.setFrame(frame); }
         getAnimation(name) { return SceneItem.prototype.getAnimation.call(this, name); }
+        [HOLD](field) { SceneItem.prototype[HOLD].call(this, field); }
     }
 
-    // A layer to start and stop, of a kind that does nothing yet: `what`.
-    class SwitchedLayer extends Layer {
+    // Sounds are not played yet: it only remembers whether it was started.
+    class SoundLayer extends Layer {
         #playing;
-        #what;
-        constructor(info, what) {
+        constructor(info) {
             super(info);
             this.#playing = !info.silent;
-            this.#what = what;
+            unheard(this, 'volume', 1, 'sounds in scenes');
         }
         isPlaying() { return this.#playing; }
-        play() { missing(this.#what); this.#playing = true; }
+        play() { missing('sounds in scenes'); this.#playing = true; }
         pause() { this.#playing = false; }
         stop() { this.#playing = false; }
     }
 
-    class SoundLayer extends SwitchedLayer {
-        constructor(info) {
-            super(info, 'sounds in scenes');
-            unheard(this, 'volume', 1, 'sounds in scenes');
+    const CONTROL_POINTS = 8;
+    const POINT_ANGLES = 'control point angles set by a script';
+    // A particle layer's `instance`. The daemon has a field for each member it saw a script name, which takes the place of the
+    // one here (build()); the angles of its control points do nothing all the same.
+    class ParticleInstance extends SceneItem {
+        constructor() {
+            super();
+            const told = (name, value) => unheard(this, name, value, `particles' ${name} set by a script`);
+            for (const name of ['alpha', 'brightness', 'size', 'count', 'speed', 'lifetime', 'rate']) told(name, 1);
+            told('colorn', new Vec3(1));
+            for (let point = 0; point < CONTROL_POINTS; ++point) {
+                told(`controlpoint${point}`, new Vec3());
+                unheard(this, `controlpointangle${point}`, new Vec3(), POINT_ANGLES);
+            }
+        }
+        [HOLD](field) {
+            super[HOLD](field);
+            if (field.name.startsWith('controlpointangle')) whenChanged(this, field.name, POINT_ANGLES);
         }
     }
 
-    class ParticleLayer extends SwitchedLayer {
+    class ParticleLayer extends Layer {
+        #system;
         constructor(info) {
-            super(info, 'particles');
-            const instance = new SceneItem();
-            for (const name of ['alpha', 'brightness', 'size', 'count', 'speed', 'lifetime', 'rate']) instance[name] = 1;
-            Object.defineProperty(this, 'instance', { value: instance, enumerable: true });
+            super(info);
+            this.#system = systems[info.system] ?? new ParticleSystem(-1, { playing: true, clears: 0, asked: 0 });
+            Object.defineProperty(this, 'instance', { value: new ParticleInstance(), enumerable: true });
         }
-        emitParticles() { missing('particles'); }
+        play() { this.#system.play(); }
+        pause() { this.#system.pause(); }
+        stop() { this.#system.stop(); }
+        isPlaying() { return this.#system.isPlaying(); }
+        emitParticles(count) { this.#system.emit(count); }
     }
 
     const KINDS = { image: ImageLayer, text: TextLayer, sound: SoundLayer, particle: ParticleLayer };
@@ -826,9 +904,9 @@
         const kind = Object.keys(KINDS).find((key) => given[key] !== undefined) ?? 'image';
         const info = given[SOURCE]?.info ?? { effects: [], animationLayers: [], kind };
         const initial = Object.entries(given).filter(([name]) => name !== 'name');
-        // Neither its picture's run nor its animation layers' are the source's to play.
+        // Neither its picture's run nor its animation layers' are the source's to play, nor are its particles.
         const animationLayers = info.animationLayers?.map(({ name }) => ({ name }));
-        const layer = new (KINDS[info.kind] ?? Layer)({ ...info, run: undefined, animationLayers, initial, name: given.name ?? '', parent: -1 });
+        const layer = new (KINDS[info.kind] ?? Layer)({ ...info, run: undefined, system: undefined, animationLayers, initial, name: given.name ?? '', parent: -1 });
         const held = new Map([['origin', [0, 0, 0]], ['angles', [0, 0, 0]], ['scale', [1, 1, 1]], ['color', [1, 1, 1]],
             ['parallaxDepth', [1, 1]], ['visible', true], ['alpha', 1], ['brightness', 1], ['text', '']]);
         for (const field of given[SOURCE]?.[FIELDS].values() ?? []) held.set(field.name, field.read());
@@ -837,7 +915,7 @@
             const type = list ? list.length : typeof value === 'boolean' ? 0 : typeof value === 'number' ? 1 : 5;
             const field = new Field(-1, name, type, list ?? value);
             field.write(given[name]);
-            hold(layer, field);
+            layer[HOLD](field);
         }
         return layer;
     };
@@ -982,7 +1060,7 @@
     };
 
     // Where the pointer was last, which it is taken to stay at while away: { screen, world, shift } as the daemon tells them
-    // (pointTo()). Until it has been anywhere, the middle, where what follows it rests straight.
+    // (aim()). Until it has been anywhere, the middle, where what follows it rests straight.
     let cursor = null;
     let cursorDown = false;
     // The script running reads the pointer: what answer.pointerRead is made of, with the cursor events.
@@ -1327,7 +1405,7 @@
         }
         // Where the scene has nothing to say, what it gave stands.
         for (const field of fields) if (field.follows && field.writer === script) field.follow(field.base);
-        for (const run of runs) if (run.writer === script) run.restore();
+        for (const one of [...runs, ...systems]) if (one.writer === script) one.restore();
         native.note(kind, index, why);
     }
 
@@ -1371,6 +1449,7 @@
         canvas = new Vec2(...scene.canvas);
         sheets = scene.sheets;
         scene.runs.forEach((run, id) => { runs.push(new Run(id, run)); });
+        scene.systems.forEach((system, id) => { systems.push(new ParticleSystem(id, system)); });
         for (const info of scene.layers) {
             info.initial = [];
             layers.push(new (KINDS[info.kind] ?? Layer)(info));
@@ -1390,7 +1469,7 @@
             field.animation = from.animation ?? null;
             fields.push(field);
             const object = owners[from.owner](from);
-            hold(object, field);
+            object[HOLD](field);
             if (from.owner === 1) layers[from.layer].info.initial.push([field.name, field.value]);
             if (from.script !== undefined) {
                 scripts.push({
@@ -1401,7 +1480,7 @@
         });
         for (const id of scene.given) {
             fields[id].given = true;
-            fields[id].mark();
+            list(fields[id]);
         }
     };
 
@@ -1428,8 +1507,9 @@
     let cursorLayers = [];
     let hovered = [];
     let pressed = null;
-    // The pointer is over the screen, as last told.
+    // The pointer is over the screen, as the layers last heard; and where it was then, in the scene.
     let present = false;
+    let heardAt = null;
 
     // `world` on the layer, from its top left corner in its own units, y down, and whether that is within it: an image or
     // text layer reacts anywhere within its bounds, transparent parts too, and hidden ones -- items hide the layers they
@@ -1450,51 +1530,66 @@
         return { at, inside: at.x >= 0 && at.x <= w && at.y >= 0 && at.y <= h };
     };
     const under = (world) => cursorLayers.filter((layer) => layer.solid !== false && layer.info.size && placeOn(layer, world).inside);
-    const toLayer = (layer, event, world) => {
-        for (const script of scripts) {
-            if (script.layer !== layer || typeof script.exports[event] !== 'function') continue;
-            call(script, script.exports[event], { worldPosition: new Vec3(world.x, world.y, 0), localPosition: placeOn(layer, world).at });
-        }
+    // What `input` gives. `state`: null for away, else { screen, world, down, shift }, the positions as [x, y].
+    const aim = (state) => {
+        cursorDown = state !== null && state.down;
+        if (state !== null) cursor = { screen: new Vec2(...state.screen), world: new Vec2(...state.world), shift: new Vec2(...state.shift) };
     };
-    const hover = (over, world) => {
-        for (const layer of hovered) if (!over.includes(layer)) toLayer(layer, 'cursorLeave', world);
-        for (const layer of over) if (!hovered.includes(layer)) toLayer(layer, 'cursorEnter', world);
-        hovered = over;
-    };
-    // The next state the pointer went through: null for away, else { screen, world, down, shift }, the positions as [x, y].
-    const pointTo = (state) => {
-        const was = cursor?.world;
+    // The state the last turn's update() was shown, which the layers hear of at the start of the next; undefined for none.
+    // INFERRED: what a layer hears is matched where the frame that state was shown in drew it, after update() and what gives
+    // way to an animation that plays, as items have a small layer follow the pointer to hear of its every move. The handlers
+    // still run before timers, tweens and update(), which so have the last word on the frame.
+    let toHear;
+    // The cursor events of the state the pointer went to next, as [layer, event, world, place on the layer], in order: worked out
+    // against the layers as they stand, told later (tellPointer()).
+    const eventsOf = (state) => {
+        const heard = [];
+        const to = (layer, event, world) => heard.push([layer, event, world, placeOn(layer, world).at]);
+        const hover = (over, world) => {
+            for (const layer of hovered) if (!over.includes(layer)) to(layer, 'cursorLeave', world);
+            for (const layer of over) if (!hovered.includes(layer)) to(layer, 'cursorEnter', world);
+            hovered = over;
+        };
+        const was = heardAt;
         const arrived = !present;
         present = state !== null;
         if (state === null) {
-            if (pressed !== null) for (const layer of pressed) toLayer(layer, 'cursorUp', was);
+            if (pressed !== null) for (const layer of pressed) to(layer, 'cursorUp', was);
             if (was) hover([], was);
             pressed = null;
-            cursorDown = false;
-            return;
+            return heard;
         }
-        cursor = { screen: new Vec2(...state.screen), world: new Vec2(...state.world), shift: new Vec2(...state.shift) };
-        const world = cursor.world;
+        const world = heardAt = new Vec2(...state.world);
         const moved = !was || !world.equals(was);
         const over = under(world);
         if (pressed !== null && pressed.length > 0) {
-            if (moved) for (const layer of pressed) toLayer(layer, 'cursorMove', world);
+            if (moved) for (const layer of pressed) to(layer, 'cursorMove', world);
         } else {
             hover(over, world);
-            if (moved) for (const layer of over) toLayer(layer, 'cursorMove', world);
+            if (moved) for (const layer of over) to(layer, 'cursorMove', world);
         }
         if (state.down && pressed === null) {
             // Arriving with the button down, it went down elsewhere, or before the scene was told: on no layer.
             pressed = arrived ? [] : over;
-            for (const layer of pressed) toLayer(layer, 'cursorDown', world);
+            for (const layer of pressed) to(layer, 'cursorDown', world);
         } else if (!state.down && pressed !== null) {
             const downOn = pressed;
             pressed = null;
-            for (const layer of new Set([...over, ...downOn])) toLayer(layer, 'cursorUp', world);
-            for (const layer of downOn) if (over.includes(layer)) toLayer(layer, 'cursorClick', world);
+            for (const layer of new Set([...over, ...downOn])) to(layer, 'cursorUp', world);
+            for (const layer of downOn) if (over.includes(layer)) to(layer, 'cursorClick', world);
             hover(over, world);
         }
-        cursorDown = state.down;
+        return heard;
+    };
+    // `input` showing the state heard of meanwhile.
+    const tellPointer = (state, heard) => {
+        aim(state);
+        for (const [layer, event, world, at] of heard) {
+            for (const script of scripts) {
+                if (script.layer !== layer || typeof script.exports[event] !== 'function') continue;
+                call(script, script.exports[event], { worldPosition: new Vec3(world.x, world.y, 0), localPosition: at.copy() });
+            }
+        }
     };
 
     const load = () => {
@@ -1521,11 +1616,16 @@
         const first = message?.scene !== undefined;
         frametime = first ? 0 : Math.max(now - seconds, 0);
         seconds = now;
+        // Before anything moves the layers from where the last frame drew them.
+        const heard = toHear === undefined ? null : [toHear, eventsOf(toHear)];
+        toHear = undefined;
         if (message?.screen) screen = new Vec2(...message.screen);
         if (message?.settings) Object.assign(settings, message.settings);
         for (const buffers of audio) hear(buffers);
         if (first) build(message.scene);
         for (const [id, value] of message?.values ?? []) fields[id].follow(value);
+        // Of what was last answered, so not of one that has more to say.
+        for (const id of message?.finished ?? []) if (!systems[id].dirty) systems[id].finished = true;
         if (first) {
             load();
             for (const script of scripts) drive(script, 'init');
@@ -1543,7 +1643,8 @@
             if (enabled !== undefined) tell('mediaStatusChanged', () => ({ enabled }));
             tellMedia(message.media);
         }
-        for (const state of message?.pointer ?? []) pointTo(state);
+        if (heard) tellPointer(...heard);
+        if (message?.pointer !== undefined) aim(toHear = message.pointer);
         // Either may end another of its kind, which then runs no more.
         for (const timer of [...timers].filter((other) => other.due <= seconds).sort((a, b) => a.due - b.due)) {
             if (!timers.has(timer)) continue;
@@ -1559,7 +1660,7 @@
         let sent = 0;
         while (sent < dirty.length && dirty[sent].answer()) ++sent;
         dirty = dirty.slice(sent);
-        if (dirty.length > 0 || scripts.some((script) => typeof script.exports.update === 'function')) return seconds;
+        if (toHear !== undefined || dirty.length > 0 || scripts.some((script) => typeof script.exports.update === 'function')) return seconds;
         let next = Infinity;
         for (const timer of timers) next = Math.min(next, timer.due);
         for (const tween of tweens) next = Math.min(next, Math.max(tween.begin, seconds));

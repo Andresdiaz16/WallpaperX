@@ -60,7 +60,7 @@ struct ScriptTarget {
     std::size_t pass = 0;
     // As scene.json names the member: "origin", "text", a shader constant's name.
     std::string name;
-    // Of a material's: EffectPassValues::unset has it, and shares.
+    // Of a material's: EffectPassValues::unset has it, and shares. Of a particle layer's: ParticleObject::unset does.
     bool unset = false;
     bool share = false;
     bool operator==(const ScriptTarget&) const = default;
@@ -80,8 +80,8 @@ using ScriptPointer = std::optional<ScriptPointerOver>;
 // For the log, its text cleaned for one (log_escape.h) and short.
 struct ScriptNote {
     // Stopped: past a limit, or the process died in it; the script runs no more. What it gave stands only where the scene
-    // has nothing else: a field with a setting or an animation of its own follows that again, and an animation it started or stopped
-    // plays as the scene has it. Broken: the same, but by its own errors. Failed: it threw, and goes on. Missing: it used what is not there yet, told once a
+    // has nothing else: a field with a setting or an animation of its own follows that again, and an animation or particles it
+    // started or stopped play as the scene has them. Broken: the same, but by its own errors. Failed: it threw, and goes on. Missing: it used what is not there yet, told once a
     // scene. Console: its own words. Process: the scripts' process.
     using Kind = ScriptNoteKind;
     Kind kind = Kind::Process;
@@ -154,8 +154,8 @@ public:
     // The sound as it is to be heard when the scripts next run; and whether some script that still runs asks for it.
     void setSound(const SoundLevels& sound) { m_sound = sound; }
     bool hears() const { return m_hears; }
-    // Where the pointer went next, told when the scripts next run, every arrival, departure, press and release among it while
-    // followsPointer(); from when that begins, where it is then.
+    // Where the pointer went next, told to the scripts while followsPointer(), every arrival, departure, press and release among
+    // it at a turn of its own (pointerDue()); from when that begins, where it is then.
     void point(const ScriptPointer& next)
     {
         m_pointerNow = next;
@@ -187,10 +187,12 @@ public:
     // scripts read besides, has moved on.
     void resume()
     {
-        m_timeAgain = true;
+        m_clock = SceneClock::Resumed;
         // The music went on meanwhile.
         if (m_nextSecond) m_nextSecond = m_time;
     }
+    // The scene stands still: the pointer states waiting are told once it goes on, and until then nothing waits for them.
+    void halt() { m_clock = SceneClock::Still; }
     // Whether the scripts have answered once, or never will: until then a text may still hold its placeholder.
     bool ready() const { return m_answers > 0 || m_ended; }
 
@@ -212,7 +214,15 @@ public:
         const auto found = m_puppetRuns.find({object, item});
         return found == m_puppetRuns.end() ? nullptr : &m_runs[found->second].said;
     }
-    // The highest ScriptGiven::moved and ScriptRun::moved there is: moves whenever one of those, or what spoke() says of a text, does.
+    // What they say of the particle layer whose id that is, held as those are; null for any other object.
+    const ScriptParticles* particles(std::int64_t object) const
+    {
+        const auto found = m_systemOf.find(object);
+        return found == m_systemOf.end() ? nullptr : &m_systems[found->second].said;
+    }
+    // The scene's particles as they run, so that scripts are told of those that come to their end by themselves.
+    void watch(std::shared_ptr<const SceneParticles> particles) { m_particles = std::move(particles); }
+    // The highest ScriptGiven::moved, ScriptRun::moved and ScriptParticles::moved there is: moves whenever one of those, or what spoke() says of a text, does.
     std::uint64_t revision() const { return m_revision; }
     // Each field of `scene` by its address, as its place in targets(). Nothing when its fields are not the ones
     // this was made with: of another scene.
@@ -290,6 +300,13 @@ private:
         Playback made;
         ScriptRun said;
     };
+    // A particle layer, which scripts may start, stop and ask for particles.
+    struct System {
+        std::int64_t object = 0;
+        ScriptParticles said;
+        // The scripts know that it came to its end, `said` being what they last said.
+        bool toldFinished = false;
+    };
     enum class Reply { Here, Late, Lost };
 
     template <class Visit> static void eachField(const Scene& scene, Visit&& visit);
@@ -308,10 +325,16 @@ private:
     void animationMoved(Field& field, bool given);
     // Nothing for `value`: the field is the scene's again.
     void give(Field& field, std::optional<ScriptValue> value);
-    // There is something to tell the scripts, whatever the time.
-    bool owes() const
+    // There is something to tell the scripts: whatever the time, or a pointer state (pointerDue()).
+    bool mustTell() const { return !m_started || m_resized || !m_changedSettings.empty() || (m_listens && m_media != m_askedMedia); }
+    // The same, or the layers are still to hear of the state last shown: at the next frame, or where the scene has stopped,
+    // once more at the time it stands at (due()), so that they do not wait for it to go on.
+    bool owes() const { return mustTell() || m_toHear || (!m_pointer.empty() && m_clock != SceneClock::Still); }
+    // One pointer state a turn, each at a later time than the last, so that each has a frame of its own: update() sees it, and the
+    // layers hear of it at the next turn, where that frame left them (script_library.js's turn()). None while the scene stands still.
+    bool pointerDue(double seconds) const
     {
-        return !m_started || m_resized || !m_changedSettings.empty() || (m_listens && m_media != m_askedMedia) || !m_pointer.empty();
+        return !m_pointer.empty() && m_clock != SceneClock::Still && (!m_started || m_clock == SceneClock::Resumed || seconds > m_time);
     }
     // m_next, or where the song is another second on, if that is sooner.
     std::optional<double> nextMoment() const;
@@ -323,8 +346,10 @@ private:
     // `message`, JSON or empty for nothing to tell, with what of m_media differs from m_askedMedia, as script_library.js's
     // tellMedia() takes it. Sets m_nextSecond from the scene's time `seconds`.
     std::string withMedia(std::string message, double seconds);
-    // The same with m_pointer, which it empties, as script_library.js's pointTo() takes each.
-    std::string withPointer(std::string message);
+    // The same with the first of m_pointer, which it takes, while pointerDue(seconds).
+    std::string withPointer(std::string message, double seconds);
+    // The same with the particle layers that have come to their end by the scene's time `seconds`, by their place in m_systems.
+    std::string withFinished(std::string message, double seconds);
     Reply receive(std::chrono::steady_clock::time_point deadline);
     // False when the answer is not one script_protocol.h allows.
     bool take(std::string_view answer);
@@ -348,6 +373,11 @@ private:
     std::vector<Run> m_runs;
     std::unordered_map<std::size_t, std::size_t> m_sheetRuns;
     std::map<std::pair<std::size_t, std::size_t>, std::size_t> m_puppetRuns;
+    // As m_runs; and each layer's place there, by its id.
+    std::vector<System> m_systems;
+    std::unordered_map<std::int64_t, std::size_t> m_systemOf;
+    // Null until watch().
+    std::shared_ptr<const SceneParticles> m_particles;
 
     // What the next request tells, besides the values; the settings by their index.
     std::vector<std::size_t> m_changedSettings;
@@ -362,6 +392,8 @@ private:
     // Not told yet; and the last of all, told or not.
     PointerTrail<ScriptPointerOver> m_pointer;
     ScriptPointer m_pointerNow;
+    // The last request showed a state that the layers hear of at the next.
+    bool m_toHear = false;
     // The one to tell of, the one the last request told of, and the one the last answer knew.
     std::shared_ptr<const MediaState> m_media;
     std::shared_ptr<const MediaState> m_askedMedia;
@@ -382,9 +414,10 @@ private:
         std::chrono::nanoseconds waited{};
     };
     std::optional<Asked> m_asked;
-    // time(), and whether that very time may be asked for (again).
+    // time(); and the scene's clock as last told: standing still, gone on with that very time to be asked for (again), or going.
     double m_time = 0;
-    bool m_timeAgain = true;
+    enum class SceneClock { Still, Resumed, Running };
+    SceneClock m_clock = SceneClock::Resumed;
     // The request, and how much of it is sent.
     std::string m_out;
     std::size_t m_sent = 0;

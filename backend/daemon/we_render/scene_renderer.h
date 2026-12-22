@@ -8,8 +8,8 @@
 // target as place() says, as the scene stands at the time setTime() gave and with the settings
 // apply() gave: keyframe animations, sprite sheets and the shaders' g_Time move with the time, bound
 // values with the settings, and what the scene's scripts gave a value stands before either. A puppet's layer is drawn on
-// its mesh, bent on the GPU by its skeleton as its animation layers pose it. What it does not draw yet -- particles,
-// sound, puppets' morph shapes, a layer on a puppet that cannot be drawn -- is skipped and listed by notDrawn(), and so
+// its mesh, bent on the GPU by its skeleton as its animation layers pose it. A particle layer's systems run on the processor
+// (particle_motion.h) and are each drawn at once, a quad a particle. What it does not draw yet -- some particle systems, sound, puppets' morph shapes, a layer on a puppet that cannot be drawn -- is skipped and listed by notDrawn(), and so
 // is a layer or an effect this renderer refuses; neither fails the scene.
 //
 // It starts the scripts (SceneScripting) and draws what they gave; scripts() is for the scene's clock to run
@@ -42,6 +42,7 @@
 // Descriptor sets of its own on every descriptor tier, with the binding layout shader_layout.h gives.
 // GPU thread only, destruction included; must be destroyed before the Device.
 
+#include "daemon/we_compat/particle_motion.h"
 #include "daemon/we_compat/scene.h"
 #include "daemon/we_compat/scene_files.h"
 #include "daemon/we_compat/scene_values.h"
@@ -86,8 +87,8 @@ namespace wallpaperx::we {
 // logged once until they are made again -- and draw with them. A DrawSmaller prepare() tries a growth
 // that fell short again only once its view asks another size or the room left has grown; a Throw one,
 // and the first after a keep(), always. Declared outside the class so a header can name it without
-// this one. Text and album pictures too: a DrawSmaller prepare() that had no memory for new ones keeps those it has,
-// and tries again a second of scene time later, or after a keep() or an apply() that changes a value.
+// this one. Text, album pictures and the room for particles too: a DrawSmaller prepare() that had no memory for more keeps what it
+// has, and tries again a second of scene time later, or after a keep() or an apply() that changes a value.
 enum class CanvasShortfall { Throw, DrawSmaller };
 
 // A scene's scene-wide glow, as far as post-processing changes it. Hdr: Ultra draws it another way than
@@ -104,7 +105,8 @@ std::uint64_t sceneMemoryLimit(const Device& device);
 // How a scene is fitted into the graphics memory.
 struct SceneMemory {
     // What its textures, effect canvases and text pictures may take together, but for what HighQuality lets
-    // the textures take past it. Nothing: sceneMemoryLimit() of the device.
+    // the textures take past it; and particles, which only ever take the room the canvases and the text have to spare, and past
+    // that go beyond the limit, by some 50 MiB a view at most. Nothing: sceneMemoryLimit() of the device.
     std::optional<std::uint64_t> limit;
     TextureResolution textures = kDefaultTextureResolution;
     // The item's compressed copies, which its package's pictures are held as where one fits and the device
@@ -130,6 +132,8 @@ struct SceneScripting {
     // for. Null, or of another scene: the constructor starts new ones and puts them here, as soon as they are made, so
     // that a constructor that throws leaves them to the next. They stay null for a scene without any.
     std::shared_ptr<SceneScripts> scripts;
+    // Its particles to go on with, in the same way: a renderer built again as the scene plays draws every particle where it was.
+    std::shared_ptr<SceneParticles> particles;
 };
 
 // Thrown by the constructor when a copy SceneMemory::copies gave could not be read after all: the scene
@@ -173,8 +177,8 @@ public:
         // any of them averages.
         std::size_t spriteSheets = 0;
         double spriteFps = 0;
-        // Draws whose shader moves with g_Time, and layers whose effects carry their picture over from
-        // frame to frame: continuously, so at whatever rate frames are drawn.
+        // Draws whose shader moves with g_Time, particle systems running, and layers whose effects carry their picture over
+        // from frame to frame: continuously, so at whatever rate frames are drawn.
         std::size_t timeShaders = 0;
 
         bool still() const { return keyframed == 0 && puppetLayers == 0 && spriteSheets == 0 && timeShaders == 0; }
@@ -244,6 +248,8 @@ public:
     SceneScripts* scripts() const { return m_scripts.get(); }
     // To hand on to another renderer of the scene (SceneScripting::scripts).
     const std::shared_ptr<SceneScripts>& sharedScripts() const { return m_scripts; }
+    // The same of its particles (SceneScripting::particles); null for a scene that draws none.
+    const std::shared_ptr<SceneParticles>& sharedParticles() const { return m_particles; }
     // Another one after what the scripts change of the picture, after another album picture where one is shown, and after other
     // levels of the sound where something seen moves with it: not after what nobody sees, a hidden layer's place or a field not
     // drawn.
@@ -313,9 +319,9 @@ public:
     // stand; ask again after apply(). Nothing: never, so no frame is due until a setting, the placement or the
     // target changes. A time after time(): a keyframe animation's next whole frame on its own fps,
     // until which its values hold, or a sprite sheet's next frame. time() itself: a shader moves with
-    // g_Time, an effect shown carries its picture over from frame to frame, a puppet's animation plays (or
+    // g_Time, an effect shown carries its picture over from frame to frame, particles live, a puppet's animation plays (or
     // kKeyframeTiming is Continuous and an animation plays), so every frame the caller's frame-rate cap allows
-    // differs. A second on where the last prepare() had no memory for a text or an album picture, which the next
+    // differs. A second on where the last prepare() had no memory for a text, an album picture or particles, which the next
     // one then tries again.
     // time() also while the sound moves something seen (setSound()).
     std::optional<double> nextChange() const { return orSooner(nextMove()); }
@@ -470,6 +476,7 @@ private:
     struct TextLayer;
     struct TextPlan;
     struct PuppetLayer;
+    struct ParticleLayer;
     class Builder;
     // Width and height per entry of m_canvases.
     using CanvasSizes = std::vector<std::array<std::uint32_t, 2>>;
@@ -479,6 +486,8 @@ private:
     // What a pipeline draws into: the target, whose alpha stays opaque, or a canvas, whose alpha the
     // effects and the layer's blending read.
     enum class Attachment { Target, Canvas };
+    // What a program's vertex inputs are read from: m_vertices, or a framing's particles.
+    enum class Vertices { Quads, Particles };
     // In record()'s order: one draw, or a layer with effects, which draws its own when none is shown.
     struct Item {
         enum class Kind { Draw, EffectLayer };
@@ -491,7 +500,7 @@ private:
     SceneRenderer(NoDevice, const Scene& scene, std::span<const Setting> settings);
 
     void createLayouts();
-    VkPipeline pipelineFor(Compiled& compiled, Blend blend, Attachment attachment);
+    VkPipeline pipelineFor(Compiled& compiled, Blend blend, Attachment attachment, Vertices vertices);
     VkRenderPass renderPass(bool first, bool last);
     // Clearing a canvas first, or drawing over its picture; either leaves it ready to sample.
     VkRenderPass canvasPass(bool clear);
@@ -506,7 +515,9 @@ private:
     void releaseShared(CanvasImage& canvas) noexcept;
     // A kept canvas's own two pictures at the size it holds, cleared by the next record().
     void makeKept(Canvas& canvas);
-    // m_canvasRoom less the text pictures, were they to take `textBytes`, or what the budget left for them
+    // m_canvasRoom less the views' particles, but no less than construction counted the canvases and the text at.
+    std::uint64_t roomBesideParticles() const;
+    // That less the text pictures, were they to take `textBytes`, or what the budget left for them
     // if that is more.
     std::uint64_t canvasRoomBeside(std::uint64_t textBytes) const;
     // That beside the text pictures as they are, less everything m_retired holds.
@@ -591,6 +602,8 @@ private:
     void showNodes() const;
     bool visible(const Draw& draw) const;
     bool drawn(const Draw& draw) const;
+    // The same, and as fillParticles() left its system there is something to draw.
+    bool recorded(const Draw& draw) const;
     // Whether the album pictures there are to be are seen, those not held yet among them.
     bool albumSeen() const;
     // Which of m_albums there are, a bit each.
@@ -613,6 +626,17 @@ private:
     // Every node's transform and visibility, every sprite sheet's frame and every puppet's bones, unless m_posed.
     void pose();
     void posePuppet(PuppetLayer& puppet, const Moment& at);
+    // Every particle system of a layer shown brought to time(). One of a hidden layer is left where it is while canWait() allows,
+    // and caught up once shown.
+    void stepParticles(const Moment& at);
+    // Room for that many particles, or none, in place of what the framing has, which goes to m_retired. A throw changes nothing.
+    void makeParticles(Framing& framing, std::uint32_t room);
+    // Room for the particles pose() left; where memory is short of it for DrawSmaller, as it was, and the rest are not drawn.
+    void growParticles(Framing& framing, CanvasShortfall shortfall);
+    // Album pictures and particles there was no memory for are tried again by the next prepare().
+    void retryShort() noexcept;
+    // Those there is room for, into the framing's present place.
+    void fillParticles(const Framing& framing);
     template <class OnField, class OnSheet, class OnTime, class OnPuppet>
     void eachSource(OnField&& field, OnSheet&& sheet, OnTime&& time, OnPuppet&& puppet) const;
     void fillUniforms(const Region* region, const OffscreenTarget& target, std::uint8_t* blocks) const;
@@ -651,6 +675,15 @@ private:
     std::vector<Node> m_nodes;
     // Of every node with a skeleton, by Node::puppet.
     std::vector<PuppetLayer> m_puppets;
+    // The systems drawn, by Draw::particles, and where they stand, by ParticleLayer::running.
+    std::vector<ParticleLayer> m_particleLayers;
+    std::shared_ptr<SceneParticles> m_particles;
+    // As stepParticles() left them alive, over every system shown.
+    std::uint32_t m_particlesAlive = 0;
+    // stepParticles()'s, by system.
+    std::vector<double> m_particleCounts;
+    // How far the camera of what has a depth stands before the scene's plane.
+    double m_cameraDistance = 1;
     std::vector<Draw> m_draws;
     std::vector<Item> m_items;
     std::vector<EffectLayer> m_effectLayers;
@@ -682,9 +715,9 @@ private:
         std::uint64_t serial = 0;
     };
     std::optional<AlbumsShort> m_albumsShort;
-    // The scene time at which a DrawSmaller prepare() last had no memory for a text picture, or kTextUntried for the next
+    // The scene time at which a DrawSmaller prepare() last had no memory for a text picture, or kUntried for the next
     // one to try whenever it comes: after a change of a value, or a keep() that found it short. Nothing once there was.
-    static constexpr double kTextUntried = -std::numeric_limits<double>::infinity();
+    static constexpr double kUntried = -std::numeric_limits<double>::infinity();
     std::optional<double> m_textShortAt;
     std::vector<Canvas> m_canvases;
     // The block the canvases not kept are bound into, overlapping from layer to layer.
@@ -702,6 +735,8 @@ private:
     // with it within a few frames, where text's pictures and canvases keep their size for longer. The
     // canvases a remake replaces are held beside the new ones, uncounted, until the remake puts them there.
     std::uint64_t m_canvasRoom = 0;
+    // Of it, what the budget counted the canvases and the text at.
+    std::uint64_t m_countedRoom = 0;
     // What fell short of the need it was for, held until a keep() after which the views ask another; where
     // only the room was short, also until there is more than it left then, `room`. Nothing there where
     // memory ran out.
@@ -772,6 +807,8 @@ private:
     AllocatedBuffer m_vertices;
     // 16-bit, every quad's first and then each puppet mesh's.
     AllocatedBuffer m_indices;
+    // 16-bit, the two triangles of quad after quad, for as many particles as one system may have; nothing without any.
+    AllocatedBuffer m_particleIndices;
     VkDeviceSize m_uniformAlignment = 256;
 
     std::vector<std::unique_ptr<Framing>> m_framings;

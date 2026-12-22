@@ -2087,6 +2087,38 @@ void daemonLimit(NameWatcher& names, const we_item::Library& library) {
     }
 }
 
+// Whether the package names nothing that moves a picture: no particle, keyframe, script or effect, no sprite sheet's frame table and
+// no shader reading the time. JSON and shaders lie in it as they are written.
+bool holdsStill(const std::string& package) {
+    for (const char* moves : {"\"particle\"", "\"animation\"", "\"script\"", "TEXS000", "g_Time"}) {
+        if (package.contains(moves)) return false;
+    }
+    constexpr std::string_view kEffects = "\"effects\"";
+    for (std::size_t at = package.find(kEffects); at != std::string::npos; at = package.find(kEffects, at + 1)) {
+        const std::size_t first = package.find_first_not_of(" \t\r\n:[", at + kEffects.size());
+        if (first == std::string::npos || package[first] != ']') return false;
+    }
+    return true;
+}
+
+// The largest of the user's scenes that holdsStill(), so that its first frame is worth timing; empty without one.
+std::string stillItem(const fs::path& workshop) {
+    std::vector<std::pair<std::uintmax_t, fs::path>> packages;
+    std::error_code ec;
+    for (fs::directory_iterator it(workshop, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code none;
+        const std::uintmax_t size = fs::file_size(it->path() / "scene.pkg", none);
+        if (!none) packages.emplace_back(size, it->path());
+    }
+    std::ranges::sort(packages, std::greater<>());
+    for (const auto& [size, item] : packages) {
+        std::ifstream in(item / "scene.pkg", std::ios::binary);
+        std::string package(size, '\0');
+        if (in.read(package.data(), std::streamsize(size)) && holdsStill(package)) return item.filename().string();
+    }
+    return {};
+}
+
 // GOAL: the user's own items apply through the daemon: a still one is drawn once, a keyframed one
 //       and a sprite-sheet one keep being drawn at the rate their motion asks. Reports how long the
 //       first frame takes with the shader cache empty and filled, the frames drawn and the daemon's
@@ -2096,11 +2128,11 @@ void daemonLimit(NameWatcher& names, const we_item::Library& library) {
 //       those of a desktop showing the wallpaper; each item starts from a shader cache folder of
 //       its own, so "empty" is true of all three. Processor time and the memory after the textures
 //       went back are printed, not graded: neither has a bound a correct daemon cannot cross.
-//       The still item, 1400256011, is one with no effect at all: in this library every scene
-//       with an effect drawn reads g_Time, has keyframes or a sprite sheet (renderer motion()
-//       per item, T36c). It is the closest to the earlier still item: a 7532-wide canvas, and
-//       only particles not drawn. Re-choose it if particles start to be drawn.
-// CONTROL: the three still-scene checks below; the moving items' checks have none run.
+//       The still item is the largest whose package holds nothing that moves (holdsStill()), read from the files and not asked of
+//       the daemon, whose answer is what is graded; a named item stopped being still once its particles were drawn.
+// CONTROL: the three still-scene checks below; the moving items' checks have none run. On the still item as now chosen, control_batch.sh
+//       2026-12-22 (T70e), restored green, --phase realItems: "moving" always true (i_moving) and the frame's own time as the next
+//       change (i_ever), both in backend/daemon/wallpaper_manager_scenes.cpp -> the same lines red.
 void realItems(NameWatcher& names) {
     const char* root = std::getenv("WALLPAPERX_TEST_STEAMAPPS");
     const fs::path workshop = root ? fs::path(root) / "workshop/content/431960" : fs::path();
@@ -2110,24 +2142,28 @@ void realItems(NameWatcher& names) {
         return;
     }
     struct Item {
-        const char* id;
+        std::string id;
         const char* kind;
         bool moves;
     };
-    const Item items[] = {{"1400256011", "still", false}, {"3002120692", "keyframed", true}, {"2896906752", "sprite sheets", true}};
+    const std::string still = stillItem(workshop);
+    if (still.empty()) wallpaperx::testing::notVerified("a real still scene", "none of the user's scenes holds nothing that moves");
+    std::printf("scene_wallpaper_test: the still scene is %s\n", still.empty() ? "none" : still.c_str());
+    const Item items[] = {{still, "still", false}, {"3002120692", "keyframed", true}, {"2896906752", "sprite sheets", true}};
     const long tick = ::sysconf(_SC_CLK_TCK);
     for (const Item& item : items) {
+        if (item.id.empty()) continue;
         const fs::path folder = workshop / item.id;
         if (!fs::is_directory(folder, ec)) {
-            wallpaperx::testing::notVerified("a real item", std::string(item.id) + " is not among the user's items");
+            wallpaperx::testing::notVerified("a real item", item.id + " is not among the user's items");
             continue;
         }
         // A shader cache of the item's own, empty at its first start: what the install's shared
         // shaders cost is then counted for every item, not only the first.
         const char* cacheHome = std::getenv("XDG_CACHE_HOME");
-        const fs::path cache = fs::path(cacheHome ? cacheHome : "") / (std::string("real-item-") + item.id);
+        const fs::path cache = fs::path(cacheHome ? cacheHome : "") / ("real-item-" + item.id);
         if (!cacheHome || !*cacheHome || fs::exists(cache, ec)) {
-            harnessFailure("no empty shader cache folder for the real item " + std::string(item.id));
+            harnessFailure("no empty shader cache folder for the real item " + item.id);
             return;
         }
         const auto epoch = [] {
@@ -2189,17 +2225,17 @@ void realItems(NameWatcher& names) {
             const double seconds = std::chrono::duration<double>(Clock::now() - from).count();
             const Usage end = usageOf(rig.daemon().pid());
             const double share = 100.0 * static_cast<double>(end.ticks - start.ticks) / static_cast<double>(tick) / seconds;
-            std::printf("MEASURED real scene %s: daemon pid %d collected from %.1f to %.1f (seconds since the epoch)\n", item.id,
+            std::printf("MEASURED real scene %s: daemon pid %d collected from %.1f to %.1f (seconds since the epoch)\n", item.id.c_str(),
                         static_cast<int>(pid), fromEpoch, epoch());
             std::printf("MEASURED real scene %s (%s) at 2560x1440: first frame %.0f ms with an empty shader cache, %.0f ms with "
                         "it filled; %llu frames in %.1f s (%.1f a second); daemon processor %.2f%% of one core; resident "
                         "memory %ld MiB before, %ld MiB after, peak %ld MiB; %s\n",
-                        item.id, item.kind, firstFrameMs[0], firstFrameMs[1], static_cast<unsigned long long>(frames), seconds,
+                        item.id.c_str(), item.kind, firstFrameMs[0], firstFrameMs[1], static_cast<unsigned long long>(frames), seconds,
                         static_cast<double>(frames) / seconds, share, idle.rssKb / 1024, end.rssKb / 1024, end.peakKb / 1024,
                         entry.contains("scene") ? entry["scene"].dump().c_str() : "no scene status");
             // CONTROL (control_batch.sh, phase realItems, T36c; backend/daemon/wallpaper_manager_scenes.cpp):
             //       toJson() writing "moving": true -> "FAIL: the real still scene's status says whether
-            //       it moves", 1400256011 still built "still".
+            //       it moves", the still item still built "still".
             check(entry.contains("scene") && entry["scene"].value("moving", !item.moves) == item.moves,
                   (std::string("the real ") + item.kind + " scene's status says whether it moves").c_str());
             if (item.moves) {
@@ -2218,7 +2254,7 @@ void realItems(NameWatcher& names) {
                 const Usage freed = usageOf(rig.daemon().pid());
                 std::printf("MEASURED real still scene %s: resident memory %ld MiB once its textures were given back, "
                             "%ld clock ticks of processor time in the 22 s before; given back by %.1f\n",
-                            item.id, freed.rssKb / 1024, freed.ticks - end.ticks, epoch());
+                            item.id.c_str(), freed.rssKb / 1024, freed.ticks - end.ticks, epoch());
                 check(rig.generation(0) == 1, "a real still scene keeps its one frame after its textures were given back");
             }
             const std::string output = rig.stop();
@@ -2230,7 +2266,7 @@ void realItems(NameWatcher& names) {
             }
             std::printf("MEASURED real scene %s: the daemon wrote %lld log lines in all for %llu frames collected, %zu of them "
                         "a hand-over's\n",
-                        item.id, static_cast<long long>(lines), static_cast<unsigned long long>(frames) + 1, served);
+                        item.id.c_str(), static_cast<long long>(lines), static_cast<unsigned long long>(frames) + 1, served);
         }
     }
 }

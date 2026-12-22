@@ -187,6 +187,8 @@ add_library(wallpaperx-we-compat STATIC
     daemon/we_compat/compiler_client.cpp
     daemon/we_compat/helper_process.cpp
     daemon/we_compat/package.cpp
+    daemon/we_compat/particle_motion.cpp
+    daemon/we_compat/particle_reader.cpp
     daemon/we_compat/puppet.cpp
     daemon/we_compat/picture_copy.cpp
     daemon/we_compat/scene.cpp
@@ -1960,6 +1962,13 @@ set_tests_properties(we_scene PROPERTIES LABELS "novulkan")
 wallpaperx_add_test(NAME we_scene_real_items COMMAND $<TARGET_FILE:wallpaperx-we-scene-test> real-items)
 set_tests_properties(we_scene_real_items PROPERTIES LABELS "novulkan" SKIP_RETURN_CODE 77
                      ENVIRONMENT "WALLPAPERX_TEST_STEAMAPPS=${WALLPAPERX_TEST_STEAMAPPS}")
+# Particle systems read and run on the processor. A TIMEOUT, as a frame that never ends is one of the faults it looks for.
+add_executable(wallpaperx-we-particles-test tests/we_particles_test.cpp)
+target_link_libraries(wallpaperx-we-particles-test PRIVATE wallpaperx-we-compat nlohmann_json::nlohmann_json)
+target_include_directories(wallpaperx-we-particles-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+set_target_properties(wallpaperx-we-particles-test PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+wallpaperx_add_test(NAME we_particles COMMAND $<TARGET_FILE:wallpaperx-we-particles-test>)
+set_tests_properties(we_particles PROPERTIES LABELS "novulkan" TIMEOUT 300)
 # Shader translation in process on shaders written for the test, then through the compiler process
 # and its cache; and every real image-layer pass, in an entry that skips without the items. No device.
 add_executable(wallpaperx-we-shader-test tests/we_shader_test.cpp)
@@ -2025,8 +2034,9 @@ target_link_libraries(wallpaperx-we-render-test PRIVATE wallpaperx-we-render Pkg
 target_include_directories(wallpaperx-we-render-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
                            ${CMAKE_CURRENT_SOURCE_DIR}/../renderer/tests ${STB_INCLUDE_DIR})
 target_compile_definitions(wallpaperx-we-render-test PRIVATE
-    WALLPAPERX_SHADER_COMPILER_PATH="$<TARGET_FILE:wallpaperx-shader-compiler>")
-add_dependencies(wallpaperx-we-render-test wallpaperx-shader-compiler)
+    WALLPAPERX_SHADER_COMPILER_PATH="$<TARGET_FILE:wallpaperx-shader-compiler>"
+    WALLPAPERX_SCENE_SCRIPTS_PATH="$<TARGET_FILE:wallpaperx-scene-scripts>")
+add_dependencies(wallpaperx-we-render-test wallpaperx-shader-compiler wallpaperx-scene-scripts)
 set_target_properties(wallpaperx-we-render-test PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 wallpaperx_add_test(NAME we_render COMMAND $<TARGET_FILE:wallpaperx-we-render-test>)
 set_tests_properties(we_render PROPERTIES SKIP_RETURN_CODE 77)
@@ -2044,8 +2054,8 @@ set_tests_properties(we_render_real_items PROPERTIES SKIP_RETURN_CODE 77
                      ENVIRONMENT "WALLPAPERX_TEST_STEAMAPPS=${WALLPAPERX_TEST_STEAMAPPS}")
 # Every real scene with a Wallpaper Engine preview drawn at the preview's shape and scored against it,
 # on the default device; skips without the items. Labelled so it is never taken for a CI entry.
-# WALLPAPERX_TEST_PREVIEW_DIFFS, when set in the environment, names a folder for the worst ten's
-# difference pictures.
+# WALLPAPERX_TEST_PREVIEW_DIFFS, when set in the environment, names a folder for each scene as drawn and the
+# worst ten's difference pictures.
 wallpaperx_add_test(NAME we_render_previews COMMAND $<TARGET_FILE:wallpaperx-we-render-test> previews)
 set_tests_properties(we_render_previews PROPERTIES SKIP_RETURN_CODE 77 LABELS "realitems"
                      ENVIRONMENT "WALLPAPERX_TEST_STEAMAPPS=${WALLPAPERX_TEST_STEAMAPPS}")

@@ -147,11 +147,12 @@ struct WallpaperManager::SceneSession {
     // When it last drew a frame, for any screen, those that have left it included.
     std::optional<Clock::time_point> lastDrawn;
 
-    // Puts the clock of a session not running yet at `seconds`, but never before what its scripts were run for, whose
-    // timers and animations would stand still until it got there: the session that time was taken from may be gone.
+    // Puts the clock of a session not running yet at `seconds`, but never before what its scripts and its particles were run
+    // for, which would stand still until it got there: the session that time was taken from may be gone.
     void startAt(double seconds) {
         const we::SceneScripts* scripts = renderer->scripts();
-        elapsed = std::max(seconds, scripts != nullptr ? scripts->time() : 0.0);
+        const we::SceneParticles* particles = renderer->sharedParticles().get();
+        elapsed = std::max({seconds, scripts != nullptr ? scripts->time() : 0.0, particles != nullptr ? particles->time() : 0.0});
     }
     double time(Clock::time_point now) const {
         return elapsed + (runningSince ? std::chrono::duration<double>(now - *runningSince).count() : 0.0);
@@ -167,6 +168,7 @@ struct WallpaperManager::SceneSession {
     void stop(Clock::time_point now) {
         elapsed = time(now);
         runningSince.reset();
+        if (we::SceneScripts* scripts = renderer->scripts()) scripts->halt();
     }
     // When its scripts next have something to do, in the scene's time; nothing for never as things stand.
     std::optional<double> scriptsNext() const {
