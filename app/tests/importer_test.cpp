@@ -651,7 +651,7 @@ void imports(const QString& root) {
     //       are compared before and after.
     // CONTROL: app/library/importer.cpp, contentFolderName's `letter = char('a' + bits % 26);` made
     //       `char('b' + bits % 26)` -> red, "S15.75: ocean.wpx imported as Imported <other name> ...";
-    //       the record's `hash->toHex()` made `hash->toBase64()` -> red, "... its record reads
+    //       land()'s record's `arrival.sha256.toHex()` made `arrival.sha256.toBase64()` (re-run 2026-12-22) -> red, "... its record reads
     //       "sha256:<base64>""; restored.
     const ImportResult first = unpackPackage(ocean, wallpapers, kNotCancelled);
     const auto record = readBytes(folder + QLatin1Char('/') + QLatin1String(kImportRecordName));
@@ -850,8 +850,8 @@ void refusals(const QString& root) {
         QDir(wallpapers).removeRecursively();
         QDir().mkpath(wallpapers);
     }
-    // CONTROL: app/library/importer.cpp, the free-space test's `< plan->total + kSpareBytes` made
-    //       `< qint64(1) << 62`, so every package stops before its folder is made -> red, "S15.76:
+    // CONTROL: app/library/importer.cpp, land()'s free-space test `< *bytes + kSpareBytes` made
+    //       `< qint64(1) << 62` (re-run 2026-12-22), so every package stops before its folder is made -> red, "S15.76:
     //       the refusals made after an unfinished folder existed were []"; restored.
     expect(afterUnfinished.contains(QStringLiteral("clash.wpx")) && afterUnfinished.contains(QStringLiteral("duplicate.wpx")) &&
                afterUnfinished.contains(QStringLiteral("damaged.wpx")),
@@ -890,7 +890,7 @@ void staleImports(const QString& root) {
     //       alone.
     // CONTROL: app/library/importer.cpp, removeStaleImports()'s `&& ::flock(stale.get(), LOCK_EX | LOCK_NB) == 0`
     //       deleted -> red, "S15.76: after an import wallpapers/ holds [<name>]" (the held one
-    //       gone too); unpackPackage's `removeStaleImports(dirFd.get());` deleted -> red, "... holds
+    //       gone too); land()'s `removeStaleImports(dirFd.get());` deleted (re-run 2026-12-22) -> red, "... holds
     //       [.import-held1, .import-stale1, <name>]"; restored.
     const ImportResult r = unpackPackage(package, wallpapers, kNotCancelled);
     ::close(held);
@@ -918,8 +918,8 @@ void cancelledImport(const QString& root) {
     //       after the last read. So after the stop the asset is measured through the folder as it
     //       was found; below 127 of its 128 MiB (reads are at most 1 MiB), at least one more read
     //       must pass the flag. A stop not shown early is not verified, never graded.
-    // CONTROL: app/library/importer.cpp, extract()'s `if (cancelled) { return failed(QStringLiteral("The import was stopped.")); }`
-    //       deleted -> red, "S15.76: an import stopped while unpacking (the asset at N bytes) gave
+    // CONTROL: app/library/importer.cpp, extract()'s `if (cancelled) { return failed(importStopped()); }`
+    //       and syncTree()'s, which would catch the same stop after the last read, both deleted (2026-12-22) -> red, "S15.76: an import stopped while unpacking (the asset at N bytes) gave
     //       Imported ..."; restored.
     std::atomic<bool> cancelled{false};
     std::atomic<bool> seen{false};
@@ -987,8 +987,8 @@ int smallDiskChild(const QStringList& args) {
     //       leaves nothing in wallpapers/.
     // WHY-THIS-SHAPE: a 32 MiB tmpfs, mounted in a mount namespace of the child's own, cannot hold
     //       the 256 MiB the import keeps free, whatever the package's size.
-    // CONTROL: app/library/importer.cpp, the free-space test's `< plan->total + kSpareBytes` made
-    //       `< 0` -> red, "S15.76 (free space): on a 32 MiB disk the import gave Imported ..."; restored.
+    // CONTROL: app/library/importer.cpp, land()'s free-space test `< *bytes + kSpareBytes` made
+    //       `< 0` (re-run 2026-12-22) -> red, "S15.76 (free space): on a 32 MiB disk the import gave Imported ..."; restored.
     const ImportResult r = unpackPackage(package, wallpapers, kNotCancelled);
     expect(r.outcome == ImportResult::Outcome::Failed && r.problem == QStringLiteral("There is not enough free space in %1: it needs 1 MiB.").arg(wallpapers) &&
                entriesOf(wallpapers).isEmpty(),
@@ -2319,9 +2319,9 @@ void swapToFifo(const QString& root) {
 
     // GOAL: S15.340 -- a .wpx that is a link to a FIFO from the start is refused, "It is not a regular
     //       file.", without the FIFO being opened.
-    // CONTROL: in unpackPackage (app/library/importer.cpp) openRegularFile replaced by a plain
+    // CONTROL: in openSource() (app/library/importer.cpp) openRegularFile replaced by a plain
     //       `::openat(folder, name, O_RDONLY | O_CLOEXEC)` followed by the type check, re-run via
-    //       control_batch.sh, 2026-10-06 -> "FAIL: S15.340 (a link to a FIFO): unpackPackage gave Refused "It is not a
+    //       control_batch.sh, 2026-12-22 -> "FAIL: S15.340 (a link to a FIFO): unpackPackage gave Refused "It is not a
     //       regular file.", and the FIFO was opened 1 time(s)" (beside the harness fault that the
     //       swap above found no O_PATH lookup to follow). Reverted.
     {
@@ -3950,9 +3950,9 @@ void bytesThroughListedFolder(const QString& root) {
     //       just before the import's worker first looks x.wpx up (by name or by a path ending in it),
     //       which is after the scan's listing, so the watcher sees no change during the scan. The two
     //       files carry different titles, which the notice names.
-    // CONTROL: in Importer::runNext (app/library/importer.cpp), the job always imported by path
-    //       (`unpackPackage(path, directory, *cancelled)` whatever `listed` holds) -> "FAIL: S15.355
-    //       (swapped): ... the notices are [Imported Swapped.], ...". Via control_batch.sh, 2026-10-06.
+    // CONTROL: in Importer::runNext (app/library/importer.cpp), a scanned file's job imported by path
+    //       (`if (listed) {` returning `unpackPackage(path, directory, *cancelled)`) -> "FAIL: S15.355
+    //       (swapped): ... the notices are [Imported Swapped.], ...". Via control_batch.sh, 2026-12-22.
     //       Reverted.
     // COVERAGE-ASSERT: the link must have been re-pointed exactly once, by the import's lookup.
     {

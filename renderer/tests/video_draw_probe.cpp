@@ -706,8 +706,8 @@ void runColourHostChecks(Device& device, const std::string& label) {
             std::vector<uint8_t> converted = drawAndRead(device, std::move(*opened.frame));
             // GOAL: S13.44 -- every flat pixel within one code of libswscale, for each matrix, range,
             //       depth and subsampling in the table. Shape and guards: gradeColour, file header.
-            // CONTROL: renderer/video/ycbcr_planes.cpp BT.709 coefficients set to BT.601's, through
-            //       control_run.sh: "conv_709_tv.mp4 differs from libswscale by 32 codes at (147,0)", restored green.
+            // CONTROL: renderer/video/accepted_video.h coefficientsFor()'s BT.709 set to BT.601's, through
+            //       control_batch.sh 2026-12-22: "conv_709_tv.mp4 differs from libswscale by 32 codes at (147,0)", restored green.
             //       renderer/shaders/ycbcr_draw.frag alpha 0.5: "the converted picture is not opaque everywhere".
             std::optional<std::vector<uint8_t>> mask = gradeColour(
                 label, fixture.file, *picture, converted, fixture.swsMatrix, fixture.fullRange, fixture.swsOtherMatrix);
@@ -730,8 +730,8 @@ void runColourHostChecks(Device& device, const std::string& label) {
     //       each other. The per-fixture grade already fixes each against its own reference; this
     //       states the goal directly, and asserts the samples really are identical first -- two
     //       encodes that differ would make any difference in output meaningless.
-    // CONTROL: renderer/video/ycbcr_planes.cpp BT.709 coefficients set to BT.601's: "convert to pixels at
-    //       most" red, restored green. The identical-samples guard is harness-side and path-independent.
+    // CONTROL: renderer/video/accepted_video.h coefficientsFor()'s BT.709 set to BT.601's (re-run 2026-12-22):
+    //       "convert to pixels at most" red, restored green. The identical-samples guard is harness-side and path-independent.
     if (tagged709 && tagged601) {
         const bool samePlanes = tagged709->picture.planes == tagged601->picture.planes &&
                                 tagged709->picture.stride == tagged601->picture.stride;
@@ -826,7 +826,7 @@ void runColourDeviceChecks(Device& device, const std::string& label) {
             }
             std::vector<uint8_t> converted = drawAndRead(device, std::move(*opened.frame));
             const std::string name = std::string(fixture.file) + " on the device";
-            // CONTROL: renderer/video/ycbcr_planes.cpp BT.709 coefficients set to BT.601's: "conv_709_tv.mp4 on
+            // CONTROL: renderer/video/accepted_video.h coefficientsFor()'s BT.709 set to BT.601's (re-run on the card, 2026-12-22): "conv_709_tv.mp4 on
             //       the device differs from libswscale by 32 codes", restored green.
             if (gradeColour(label, name.c_str(), *reference, converted, fixture.swsMatrix, fixture.fullRange,
                             fixture.swsOtherMatrix)) {
@@ -1231,9 +1231,9 @@ constexpr int kAcceptedTagCases = 4;
 //       refusal cannot be earned by a different tag. The tags reaching FrameColour are asserted
 //       first: libx264 given -color_primaries drops it silently, and a refusal check on an untagged
 //       stream would be grading nothing -- which is exactly what the first recipes produced.
-// CONTROL: renderer/video/ycbcr_planes.cpp primariesWithoutConversion() also accepting SMPTE432,
-//       through control_batch.sh: "a stream tagged with P3 (smpte432) primaries was accepted", restored
-//       green. Its refuse() throwing std::runtime_error: "raised something other than
+// CONTROL: renderer/video/accepted_video.h primariesWithoutConversion() also accepting SMPTE432,
+//       through control_batch.sh 2026-12-22: "a stream tagged with P3 (smpte432) primaries was accepted", restored
+//       green. renderer/video/ycbcr_planes.cpp's refuse() throwing std::runtime_error: "raised something other than
 //       WallpaperContentError", restored green. Harness, earlier: tag_p3.mp4 encoded with
 //       -color_primaries -> "decoded with ... primaries unknown". Deleting the explicit HDR or
 //       BT.2020-matrix refusal alone stays green: the allowlists refuse the same streams.
@@ -2117,8 +2117,8 @@ void runPipelineColourChecks(Device& device, const std::string& label, bool onDe
     //       together. The target is the visible size, so the draw is one to one and each pixel is
     //       the picture's. The device fixtures are colour-device's; one that decodes in software here
     //       is a skip.
-    // CONTROL: renderer/video/ycbcr_planes.cpp BT.709 coefficients set to BT.601's, through
-    //       control_batch.sh: "conv_709_tv.mp4 through the pipeline differs from libswscale by 32
+    // CONTROL: renderer/video/accepted_video.h coefficientsFor()'s BT.709 set to BT.601's, through
+    //       control_batch.sh 2026-12-22: "conv_709_tv.mp4 through the pipeline differs from libswscale by 32
     //       codes" on the host entry and "conv_709_tv.mp4 through the pipeline differs" on the device
     //       entry, restored green.
     // COVERAGE-ASSERT: gradeColour's own -- a quarter of the picture compared, wrong readings at least

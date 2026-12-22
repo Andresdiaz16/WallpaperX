@@ -20,6 +20,7 @@ ApplicationWindow {
 
     required property KScreenClient kscreen
     required property LibraryManager library
+    required property LibraryShelf shelf
     required property Importer importer
     required property DaemonClient daemon
     required property ApplyController applier
@@ -37,38 +38,29 @@ ApplicationWindow {
     flags: Qt.Window | Qt.FramelessWindowHint
     title: qsTr("WallpaperX")
     accent: chosenColor.color ?? Theme.unknownAccent
+    // The panel's: the colour of the wallpaper it shows; with none, the window's.
+    readonly property color panelAccent: panelColor.color ?? window.accent
 
     // Every screen's, as being set or else as the daemon has it.
     readonly property int shownFrameRate: window.applier.pendingFrameRate !== undefined ? window.applier.pendingFrameRate
                                                                                         : window.daemon.frameRate
 
-    // A wallpaper as the daemon is given it to show, which is how it says what a screen shows.
-    function showKey(type: string, path: string): string {
-        return type + "\n" + path;
-    }
-    readonly property var byShowKey: {
-        const wallpapers = {};
-        for (const wallpaper of window.library.wallpapers) {
-            if (wallpaper.usable && wallpaper.assetPath !== "")
-                wallpapers[window.showKey(wallpaper.type, wallpaper.assetPath)] = wallpaper;
-        }
-        return wallpapers;
-    }
     // What each screen shows, by connector: { listed, folder, title, preview }. `listed` is the library's wallpaper it
     // is, usable or not; undefined where the library has none, or is not read yet, and then the title is its file's
     // name. The folder is that wallpaper's while it can be set as it is shown; else empty.
     readonly property var shown: {
+        // For wallpaperHolding, which says nothing when its answer changes.
+        void window.library.wallpapers;
         const screens = {};
         const daemonShows = window.daemon.screenWallpapers;
         for (const connector in daemonShows) {
             const path = daemonShows[connector].path;
-            const settable = window.byShowKey[window.showKey(daemonShows[connector].type, path)];
-            // One that can no longer be used has no file to know it by, but what is shown is still in its folder.
-            const listed = settable ?? window.library.wallpapers.find(
-                wallpaper => path === wallpaper.filePath || path.startsWith(wallpaper.filePath + "/"));
+            const holding = window.library.wallpaperHolding(path);
+            const listed = holding.filePath !== "" ? holding : undefined;
+            const settable = listed?.usable && listed.type === daemonShows[connector].type && listed.assetPath === path;
             screens[connector] = {
                 listed: listed,
-                folder: settable?.filePath ?? "",
+                folder: settable ? listed.filePath : "",
                 title: listed?.displayTitle ?? path.split("/").pop(),
                 preview: listed?.previewSource ?? ""
             };
@@ -95,17 +87,50 @@ ApplicationWindow {
         if (window.openedPath !== "" && window.openedWallpaper === undefined)
             window.openedPath = "";
     }
+    // The library's wallpaper the chosen screen shows, by folder, while it can be set as it is shown; else empty.
+    readonly property string chosenFolder: window.shown[window.kscreen.selectedOutput]?.folder ?? ""
+
+    // What the user clicks in the library. The one the chosen screen shows is not opened: it is the way back to that
+    // screen. Asked of the library even where the selection stays as it was: what the user opens replaces an import still
+    // waiting to be opened.
+    function open(filePath: string) {
+        window.openedPath = filePath === window.chosenFolder ? "" : filePath;
+        if (!window.library.select(filePath))
+            window.library.clearSelection();
+    }
+
+    // The screen and the wallpaper of the last Set the daemon took while the wallpaper was open; how Plasma answers is
+    // said in the panel still. It is no longer opened once the daemon says the screen shows it, and not before, or the panel
+    // would turn to what was there until then.
+    property string justSet: ""
+    Connections {
+        target: window.applier
+        function onWallpaperSet(filePath, connector) {
+            if (filePath === window.openedPath)
+                window.justSet = connector + "\n" + filePath;
+        }
+    }
+    readonly property bool setShown: window.openedPath !== "" && window.openedPath === window.chosenFolder
+        && window.justSet === window.kscreen.selectedOutput + "\n" + window.openedPath
+    onSetShownChanged: Qt.callLater(window.followSet)
+    function followSet() {
+        if (!window.setShown)
+            return;
+        window.justSet = "";
+        window.openedPath = "";
+    }
+
     // What the library is to have selected, which the panel's controls edit and the applier sets: the opened
     // wallpaper, none for one that cannot be used; with nothing opened, the one the chosen screen shows, when the
     // library has it. The selection follows it, so the screen's own wallpaper is edited live there.
     readonly property string wantedSelection: window.openedPath === ""
-        ? window.shown[window.kscreen.selectedOutput]?.folder ?? ""
+        ? window.chosenFolder
         : window.openedWallpaper?.usable ? window.openedPath : ""
     // What the panel shows: the opened wallpaper, else the chosen screen's; blank for neither.
     readonly property wallpaper panelWallpaper: window.openedWallpaper !== undefined && !window.openedWallpaper.usable
         ? window.openedWallpaper : window.library.selectedWallpaper
 
-    // An import still waiting to be opened stays wanted: only the user opening something replaces it (onOpened).
+    // An import still waiting to be opened stays wanted: only a click of the user's replaces it (open).
     function followWanted() {
         window.library.follow(window.wantedSelection);
     }
@@ -118,9 +143,9 @@ ApplicationWindow {
             const path = window.library.selectedPath;
             if (path === window.wantedSelection)
                 return;
-            // Selected from elsewhere, as an imported wallpaper is: opened.
+            // Selected from elsewhere, as an imported wallpaper is: opened, as in open().
             if (path !== "")
-                window.openedPath = path;
+                window.openedPath = path === window.chosenFolder ? "" : path;
             // Dropped by a scan: what is wanted once the new list is read, if it is still there.
             else
                 Qt.callLater(window.followWanted);
@@ -142,16 +167,26 @@ ApplicationWindow {
         window.applier.forgetEveryScreenFailures();
     }
 
-    // What the chosen screen shows: its colour is the accent, and the window's tint is made from it. Never the
-    // wallpaper open beside the library, which changes nothing until it is set.
+    // What the chosen screen shows: its colour is the window's accent, and the window's tint is made from it. Never the
+    // wallpaper open beside the library, whose colour is only the panel's.
     readonly property url chosenPicture: window.shown[window.kscreen.selectedOutput]?.preview ?? ""
 
     readonly property real stageHeight: Math.max(Theme.leastStageHeight,
                                                  Theme.logoRowHeight + Math.round(window.height * Theme.stageShare))
     readonly property bool windowed: window.visibility === Window.Windowed
-    // Whether WallpaperX is the program in use, any window of it. The import's file dialog counts as its own, though on
-    // some desktops another program draws it.
-    readonly property bool inUse: Application.state === Qt.ApplicationActive || importDialog.visible
+    // Whether WallpaperX is the program in use, any window of it. The import's file window counts as its own, though
+    // another program draws it.
+    readonly property bool inUse: Application.state === Qt.ApplicationActive || filePicker.isOpen || importDialog.visible
+
+    // Asks for files to import in the desktop's own window; where that fails, in Qt's.
+    function chooseImports() {
+        if (!importDialog.visible)
+            filePicker.open(window, importDialog.title, importDialog.nameFilters);
+    }
+    function importAll(files) {
+        for (const file of files)
+            window.importer.importFile(file);
+    }
 
     // How wide the user wants the panel, whether or not it can be: as being dragged, else as kept, else the usual.
     readonly property real wantedPanel: panelEdge.dragged
@@ -164,7 +199,14 @@ ApplicationWindow {
     PreviewColor {
         id: chosenColor
 
-        source: window.chosenPicture
+        source: window.shown[window.kscreen.selectedOutput]?.listed?.previewSource
+        plain: Theme.logoRed
+    }
+    PreviewColor {
+        id: panelColor
+
+        source: window.panelWallpaper.filePath !== "" ? window.panelWallpaper.previewSource : undefined
+        plain: Theme.logoRed
     }
 
     WindowButtons {
@@ -273,6 +315,7 @@ ApplicationWindow {
                 height: parent.height
                 visible: !window.settingsOpen
                 library: window.library
+                shelf: window.shelf
                 importer: window.importer
                 showingOn: window.showingOn
                 openPath: window.panelWallpaper.filePath
@@ -284,16 +327,12 @@ ApplicationWindow {
                     kscreen: window.kscreen
                     shown: window.shown
                     shownKnown: window.daemon.state === DaemonClient.Ready
+                    // Back to what it shows, also where the library has not that.
+                    onSelectedAgain: window.open(window.chosenFolder)
                 }
-                onImportRequested: importDialog.open()
+                onImportRequested: window.chooseImports()
                 onSettingsRequested: window.toggleSettings()
-                // Asked of the library even where the selection stays as it was: what the user opens replaces an
-                // import still waiting to be opened.
-                onOpened: filePath => {
-                    window.openedPath = filePath;
-                    if (!window.library.select(filePath))
-                        window.library.clearSelection();
-                }
+                onOpened: filePath => window.open(filePath)
                 // Nothing to set where the screen shows it already; the panel's "Set on ... again" is for that.
                 onSetRequested: {
                     if (window.applier.liveOutput === "")
@@ -319,9 +358,12 @@ ApplicationWindow {
                 // In a window too narrow for that beside the library at its least, it gives way, down to its own least.
                 width: Math.max(leastWidth, Math.min(window.wantedPanel, Theme.widestPanel, body.width - libraryView.leastWidth))
                 height: parent.height
+                palette.accent: window.panelAccent
+                palette.highlight: window.panelAccent
                 // Always beside the library, so the library never changes width under the pointer.
                 visible: window.panelShown
                 library: window.library
+                shelf: window.shelf
                 applier: window.applier
                 kscreen: window.kscreen
                 daemon: window.daemon
@@ -333,7 +375,6 @@ ApplicationWindow {
                 shownKnown: window.daemon.state === DaemonClient.Ready
                 chosen: window.panelWallpaper
                 opened: window.openedPath !== ""
-                onClosed: window.openedPath = ""
             }
             // The line between the library and the panel: dragged, it makes the panel wider or narrower, and a double click
             // brings back its usual width. It lies on both sides of the line, clear of the library's scroll bar and within
@@ -481,10 +522,52 @@ ApplicationWindow {
 
         title: qsTr("Import wallpapers")
         fileMode: FileDialog.OpenFiles
-        nameFilters: [qsTr("WallpaperX wallpapers (*.wpx)")]
-        onAccepted: {
-            for (const file of importDialog.selectedFiles)
-                window.importer.importFile(file);
+        nameFilters: window.importer.nameFilters
+        onAccepted: window.importAll(importDialog.selectedFiles)
+    }
+    FilePicker {
+        id: filePicker
+
+        onChosen: files => window.importAll(files)
+        onUnavailable: importDialog.open()
+    }
+
+    // Files and folders let go anywhere on the window.
+    DropArea {
+        id: dropArea
+
+        anchors.fill: parent
+        z: 4
+        onEntered: drag => {
+            // Only ever a copy, so where it came from keeps it.
+            if (drag.hasUrls && (drag.supportedActions & Qt.CopyAction))
+                drag.accept(Qt.CopyAction);
+            else
+                drag.accepted = false;
+        }
+        onPositionChanged: drag => drag.accept(Qt.CopyAction)
+        onDropped: drop => {
+            drop.accept(Qt.CopyAction);
+            window.importAll(drop.urls);
+        }
+
+        Rectangle {
+            anchors.fill: parent
+            visible: dropArea.containsDrag
+            color: Theme.stageShadeEdge
+            border.color: Theme.logoRed
+            border.width: 2
+
+            Label {
+                anchors.centerIn: parent
+                width: Math.min(implicitWidth, parent.width - 48)
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.Wrap
+                font.family: Theme.headingFamily
+                font.weight: Font.DemiBold
+                font.pixelSize: Theme.headingSize
+                text: qsTr("Drop to import")
+            }
         }
     }
 }

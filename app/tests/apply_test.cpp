@@ -2109,7 +2109,8 @@ void screensNamedInSentences() {
         return;
     }
     const QString dpName = QStringLiteral("DP-1"), hdmiName = QStringLiteral("HDMI-A-1");
-    // Both screens are one model. Until here the rig held their names back.
+    // Both screens are one model. Until here the rig held their names back; the questions may still be on their way.
+    static_cast<void>(waitUntil([&] { return rig.kscreenFake->heldEdid.size() == 2; }, kWaitMs));
     const auto held = rig.kscreenFake->heldEdid;
     for (const QDBusMessage& call : held) {
         rig.kscreenFake->reply(call, edidNamed("M27Q P"));
@@ -4258,7 +4259,7 @@ void rememberedSettings() {
     //       of it would show speed 2.
     // CONTROL: harness side, by hand, 2026-10-28, reverted: the brace put back -> red, "S15.1199: built on a corrupt file, the
     //       controller warned [], DP-1 showed {..., speed=2(double), ...}". Production, control_batch 2026-12-21, each reverted:
-    //       app/state_file.cpp, readStateFile()'s "is not a settings file" qWarning deleted -> red, "S15.1199: built on a corrupt
+    //       app/state_file.cpp, setAside()'s qWarning deleted (re-run 2026-12-22) -> red, "S15.1199: built on a corrupt
     //       file, the controller warned [], ..."; app/daemon/remembered_settings.cpp, the destructor's save() deleted -> red,
     //       "S15.1199: built on a corrupt file, ... and after an edit the file held {} (it is not a JSON object: ...".
     rig.applier.reset();

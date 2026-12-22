@@ -3,12 +3,18 @@
 #include "importer.h"
 
 #include "current_exception.h"
+#include "media_file.h"
 #include "unique_fd.h"
+#include "wallpaper_engine.h"
+#include "we_project.h"
 
+#include <QBuffer>
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFileInfo>
 #include <QFuture>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QRandomGenerator>
 #include <QtConcurrent/QtConcurrentRun>
 
@@ -20,6 +26,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <utility>
 
@@ -31,6 +38,8 @@
 #include <sys/statvfs.h>
 #include <sys/sysmacros.h>
 #include <unistd.h>
+
+using namespace Qt::StringLiterals;
 
 namespace wallpaperx {
 
@@ -79,23 +88,36 @@ bool writeAll(int fd, const char* data, qint64 size)
     return true;
 }
 
-QList<QByteArray> entryNames(int dirFd)
+// Every name in the open folder, or the errno when it cannot be read to its end.
+std::expected<QList<QByteArray>, int> entryNames(int dirFd)
 {
     QList<QByteArray> names;
     const int own = ::fcntl(dirFd, F_DUPFD_CLOEXEC, 0);
-    const Listing listing(own >= 0 ? ::fdopendir(own) : nullptr, ::closedir);
-    if (!listing) {
-        if (own >= 0) {
-            ::close(own);
-        }
-        return names;
+    if (own < 0) {
+        return std::unexpected(errno);
     }
-    while (const dirent* entry = ::readdir(listing.get())) {
+    const Listing listing(::fdopendir(own), ::closedir);
+    if (!listing) {
+        const int error = errno;
+        ::close(own);
+        return std::unexpected(error);
+    }
+    // The copy shares its place with `dirFd`, which may have been listed before.
+    ::rewinddir(listing.get());
+    for (;;) {
+        // readdir's end and its failure differ only in errno.
+        errno = 0;
+        const dirent* entry = ::readdir(listing.get());
+        if (entry == nullptr) {
+            if (const int error = errno; error != 0) {
+                return std::unexpected(error);
+            }
+            return names;
+        }
         if (std::strcmp(entry->d_name, ".") != 0 && std::strcmp(entry->d_name, "..") != 0) {
             names.append(QByteArray(entry->d_name));
         }
     }
-    return names;
 }
 
 // Removes `name` in `parentFd` with everything inside it, following no link. False, with errno
@@ -103,7 +125,8 @@ QList<QByteArray> entryNames(int dirFd)
 bool removeTree(int parentFd, const QByteArray& name)
 {
     if (const UniqueFd dir(::openat(parentFd, name.constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)); dir) {
-        for (const QByteArray& inside : entryNames(dir.get())) {
+        // A name missed here leaves the folder, which the last line says.
+        for (const QByteArray& inside : entryNames(dir.get()).value_or(QList<QByteArray>())) {
             if (::unlinkat(dir.get(), inside.constData(), 0) != 0 && errno == EISDIR) {
                 removeTree(dir.get(), inside);
             }
@@ -123,7 +146,7 @@ void removeImport(int parentFd, const QByteArray& name)
 // Folders an import left behind when the app stopped mid-way. A running import holds a lock on its own.
 void removeStaleImports(int dirFd)
 {
-    for (const QByteArray& name : entryNames(dirFd)) {
+    for (const QByteArray& name : entryNames(dirFd).value_or(QList<QByteArray>())) {
         if (!name.startsWith(kTemporaryPrefix)) {
             continue;
         }
@@ -165,29 +188,40 @@ int makePath(const QByteArray& path)
     }
 }
 
-std::optional<QByteArray> sha256Of(int fd, const std::atomic<bool>& cancelled, int& error)
+// Sends what was written to the file `fd` on its way to the disk, without waiting: syncTree() waits for them all together.
+void startFlush(int fd)
 {
-    QCryptographicHash hash(QCryptographicHash::Sha256);
-    QByteArray buffer(1 << 20, Qt::Uninitialized);
-    for (off_t offset = 0;;) {
-        if (cancelled) {
-            error = ECANCELED;
-            return std::nullopt;
-        }
-        const ssize_t got = ::pread(fd, buffer.data(), size_t(buffer.size()), offset);
-        if (got < 0 && errno == EINTR) {
-            continue;
-        }
-        if (got < 0) {
-            error = errno;
-            return std::nullopt;
-        }
-        if (got == 0) {
-            return hash.result();
-        }
-        hash.addData(QByteArrayView(buffer.constData(), got));
-        offset += got;
+    ::sync_file_range(fd, 0, 0, SYNC_FILE_RANGE_WRITE);
+}
+
+// Waits until everything in the open folder `root`, itself last, is on the disk, so a folder renamed into place after a
+// crash holds what it names. Nothing on success.
+std::optional<ImportResult> syncTree(int root, const std::atomic<bool>& cancelled)
+{
+    const auto problem = [](int error) { return failed(QStringLiteral("It cannot be written: %1.").arg(systemError(error))); };
+    const auto names = entryNames(root);
+    if (!names) {
+        return problem(names.error());
     }
+    for (const QByteArray& name : *names) {
+        if (cancelled) {
+            return failed(importStopped());
+        }
+        const UniqueFd inside(::openat(root, name.constData(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+        struct stat st {};
+        if (!inside || ::fstat(inside.get(), &st) != 0) {
+            return problem(errno);
+        }
+        if (S_ISDIR(st.st_mode)) {
+            if (auto below = syncTree(inside.get(), cancelled)) {
+                return below;
+            }
+        } else if (::fsync(inside.get()) != 0) {
+            return problem(errno);
+        }
+    }
+    // EINVAL: this file system cannot flush a folder; the files in it are flushed above.
+    return ::fsync(root) == 0 || errno == EINVAL ? std::nullopt : std::optional(problem(errno));
 }
 
 struct PlannedEntry {
@@ -261,14 +295,13 @@ std::expected<Plan, QString> planEntries(zip_t* zip)
 }
 
 // The folder `parts` below `root`, each missing part made. The errno on failure.
-std::expected<UniqueFd, int> openFolder(int root, const QStringList& parts)
+std::expected<UniqueFd, int> openFolder(int root, const QByteArrayList& parts)
 {
     UniqueFd at(::fcntl(root, F_DUPFD_CLOEXEC, 0));
     if (!at) {
         return std::unexpected(errno);
     }
-    for (const QString& part : parts) {
-        const QByteArray name = part.toUtf8();
+    for (const QByteArray& name : parts) {
         if (::mkdirat(at.get(), name.constData(), 0755) != 0 && errno != EEXIST) {
             return std::unexpected(errno);
         }
@@ -291,8 +324,8 @@ std::optional<ImportResult> extract(zip_t* zip, const Plan& plan, int root, cons
     };
     QByteArray buffer(1 << 20, Qt::Uninitialized);
     for (const PlannedEntry& entry : plan.entries) {
-        QStringList parts = entry.name.split(u'/');
-        const QString leaf = entry.folder ? QString() : parts.takeLast();
+        QByteArrayList parts = entry.name.toUtf8().split('/');
+        const QByteArray leaf = entry.folder ? QByteArray() : parts.takeLast();
         auto parent = openFolder(root, parts);
         if (!parent) {
             return folderProblem(entry.name, parent.error());
@@ -300,14 +333,14 @@ std::optional<ImportResult> extract(zip_t* zip, const Plan& plan, int root, cons
         if (entry.folder) {
             continue;
         }
-        const UniqueFd out(::openat(parent->get(), leaf.toUtf8().constData(),
+        const UniqueFd out(::openat(parent->get(), leaf.constData(),
                                     O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644));
         if (!out) {
             if (errno != EEXIST) {
                 return failed(QStringLiteral("%1 cannot be created: %2.").arg(entry.name, systemError(errno)));
             }
             struct stat there {};
-            const bool folder = ::fstatat(parent->get(), leaf.toUtf8().constData(), &there, AT_SYMLINK_NOFOLLOW) == 0
+            const bool folder = ::fstatat(parent->get(), leaf.constData(), &there, AT_SYMLINK_NOFOLLOW) == 0
                                 && S_ISDIR(there.st_mode);
             return folder ? folderProblem(entry.name, ENOTDIR) : refused(QStringLiteral("It holds %1 twice.").arg(entry.name));
         }
@@ -318,7 +351,7 @@ std::optional<ImportResult> extract(zip_t* zip, const Plan& plan, int root, cons
         qint64 written = 0;
         for (;;) {
             if (cancelled) {
-                return failed(QStringLiteral("The import was stopped."));
+                return failed(importStopped());
             }
             const zip_int64_t got = zip_fread(in.get(), buffer.data(), zip_uint64_t(buffer.size()));
             if (got < 0) {
@@ -340,23 +373,9 @@ std::optional<ImportResult> extract(zip_t* zip, const Plan& plan, int root, cons
         if (written != entry.size) {
             return refused(QStringLiteral("%1 is damaged in the archive.").arg(entry.name));
         }
-        if (::fsync(out.get()) != 0) {
-            return failed(QStringLiteral("%1 cannot be written: %2.").arg(entry.name, systemError(errno)));
-        }
+        startFlush(out.get());
     }
     return std::nullopt;
-}
-
-// Flushes every folder below `root` and `root` itself, so a folder renamed into place after a
-// crash holds what it names.
-void syncFolders(int root)
-{
-    for (const QByteArray& name : entryNames(root)) {
-        if (const UniqueFd inside(::openat(root, name.constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)); inside) {
-            syncFolders(inside.get());
-        }
-    }
-    ::fsync(root);
 }
 
 enum class Occupant { Free, Same, Other };
@@ -413,7 +432,16 @@ DropScan listDropFolder(const QString& directory)
         return std::unexpected(QStringLiteral("%1 cannot be read: %2.").arg(directory, systemError(error)));
     }
     QList<Dropped> dropped;
-    while (const dirent* entry = ::readdir(listing.get())) {
+    for (;;) {
+        // readdir's end and its failure differ only in errno; what follows leaves it set.
+        errno = 0;
+        const dirent* entry = ::readdir(listing.get());
+        if (entry == nullptr) {
+            if (const int error = errno; error != 0) {
+                return std::unexpected(QStringLiteral("%1 cannot be read: %2.").arg(directory, systemError(error)));
+            }
+            break;
+        }
         if (!isPackageFileName(entry->d_name)) {
             continue;
         }
@@ -455,6 +483,22 @@ bool isInFolder(const QString& path, const QString& directory)
            && parent.st_ino == folder.st_ino;
 }
 
+// `path` is a Wallpaper Engine wallpaper's project.json, which stands for its folder.
+bool namesProject(const QString& path)
+{
+    return QFileInfo(path).fileName() == QLatin1StringView(we::kProjectName);
+}
+
+// The folder to import when `path`, whose stat is `st`, is a Wallpaper Engine wallpaper: that folder, or the one whose
+// project.json it is. Nothing for any other file.
+std::optional<QString> projectFolderOf(const QString& path, const struct stat& st)
+{
+    if (S_ISDIR(st.st_mode) && !isPackageFileName(encodeFileName(QFileInfo(path).fileName()))) {
+        return path;
+    }
+    return namesProject(path) ? std::optional(QFileInfo(path).absolutePath()) : std::nullopt;
+}
+
 QString recordUnreadable(const QString& directory, const QString& why)
 {
     return QStringLiteral("%1 cannot be read (%2), so files in the drop folder are not imported until it can.")
@@ -463,7 +507,9 @@ QString recordUnreadable(const QString& directory, const QString& why)
 
 QString notImported(const QString& path, const QString& why)
 {
-    return QStringLiteral("%1 could not be imported. %2").arg(QFileInfo(path).fileName(), why);
+    const QFileInfo file(path);
+    const QString folder = namesProject(path) ? QFileInfo(file.absolutePath()).fileName() : QString();
+    return QStringLiteral("%1 could not be imported. %2").arg(folder.isEmpty() ? file.fileName() : folder, why);
 }
 
 // Replaces `name` in the open directory `folder` with `bytes`, whole or not at all. 0, or the errno.
@@ -511,122 +557,99 @@ QByteArray contentFolderName(const QByteArray& sha256, int attempt)
     return name;
 }
 
-ImportResult unpackPackage(const QString& archivePath, const QString& wallpapersDirectory,
-                           const std::atomic<bool>& cancelled)
+namespace {
+
+// Creates `name` in `folder` holding `bytes`. Nothing on success.
+std::optional<ImportResult> writeNew(int folder, const char* name, const QByteArray& bytes)
 {
-    return unpackPackage(AT_FDCWD, encodeFileName(archivePath), archivePath, wallpapersDirectory, cancelled);
+    const UniqueFd out(::openat(folder, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644));
+    if (!out || !writeAll(out.get(), bytes.constData(), bytes.size())) {
+        return failed(QStringLiteral("%1 cannot be written: %2.").arg(QLatin1StringView(name), systemError(errno)));
+    }
+    startFlush(out.get());
+    return std::nullopt;
 }
 
-ImportResult unpackPackage(int folder, const QByteArray& name, const QString& archivePath,
-                           const QString& wallpapersDirectory, const std::atomic<bool>& cancelled)
+// What becomes one new folder in the library.
+struct Arrival {
+    // Of the source's bytes: the folder's name, and how the same ones are recognised later.
+    QByteArray sha256;
+    // Called once it is known not to have been imported before: the bytes it will take, or how the import ends without
+    // it, as when it cannot be imported or is Steam's own.
+    std::function<std::expected<qint64, ImportResult>()> measure;
+    // Then writes it all into the empty folder `root`, for land() to flush. Nothing on success.
+    std::function<std::optional<ImportResult>(int root)> fill;
+};
+
+// Puts `arrival` in `wallpapersDirectory` as unpackPackage() describes.
+ImportResult land(const Arrival& arrival, const QString& wallpapersDirectory, const std::atomic<bool>& cancelled)
 {
-    const auto opened = openRegularFile(folder, name.constData(), O_RDONLY);
-    if (!opened) {
-        return opened.error() == kNotRegularFile
-                   ? refused(QStringLiteral("It is not a regular file."))
-                   : failed(QStringLiteral("It cannot be opened: %1.").arg(systemError(opened.error())));
-    }
-    const UniqueFd& source = *opened;
-    struct stat sourceStat {};
-    if (::fstat(source.get(), &sourceStat) != 0) {
-        return failed(QStringLiteral("It cannot be opened: %1.").arg(systemError(errno)));
-    }
-    const FileStamp sourceStamp = stampFrom(sourceStat);
-    const auto withStamp = [&sourceStamp](ImportResult result) {
-        result.sourceStamp = sourceStamp;
-        return result;
-    };
-
-    int error = 0;
-    const auto hash = sha256Of(source.get(), cancelled, error);
-    if (!hash) {
-        return withStamp(failed(error == ECANCELED ? QStringLiteral("The import was stopped.")
-                                                   : QStringLiteral("It cannot be read: %1.").arg(systemError(error))));
-    }
-    const QByteArray record = "sha256:" + hash->toHex() + '\n';
-
-    // The library's rules, before anything is written, except the sound keys': judging those needs
-    // the asset probed for sound, so they are judged only after the unpack, by readWallpaperFolder.
-    if (const Wallpaper checked = readWallpaper(source.get(), archivePath); !checked.usable()) {
-        return withStamp(refused(checked.problem));
-    }
-
+    const QByteArray record = "sha256:" + arrival.sha256.toHex() + '\n';
     const QString directory = QDir::cleanPath(QDir(wallpapersDirectory).absolutePath());
     const QByteArray directoryBytes = encodeFileName(directory);
     if (const int made = makePath(directoryBytes); made != 0) {
-        return withStamp(failed(QStringLiteral("%1 cannot be created: %2.").arg(directory, systemError(made))));
+        return failed(QStringLiteral("%1 cannot be created: %2.").arg(directory, systemError(made)));
     }
     const UniqueFd dirFd(::open(directoryBytes.constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
     if (!dirFd) {
-        return withStamp(failed(QStringLiteral("%1 cannot be opened: %2.").arg(directory, systemError(errno))));
+        return failed(QStringLiteral("%1 cannot be opened: %2.").arg(directory, systemError(errno)));
     }
     removeStaleImports(dirFd.get());
 
     const auto folderPath = [&directory](const QByteArray& name) { return directory + u'/' + QString::fromLatin1(name); };
     int attempt = 0;
     for (; attempt < kNameAttempts; ++attempt) {
-        const Occupant occupant = occupantOf(folderPath(contentFolderName(*hash, attempt)), record);
+        const Occupant occupant = occupantOf(folderPath(contentFolderName(arrival.sha256, attempt)), record);
         if (occupant == Occupant::Same) {
-            return withStamp({ImportResult::Outcome::AlreadyPresent, folderPath(contentFolderName(*hash, attempt)), {}, {}});
+            return {ImportResult::Outcome::AlreadyPresent, folderPath(contentFolderName(arrival.sha256, attempt)), {}, {}};
         }
         if (occupant == Occupant::Free) {
             break;
         }
     }
     if (attempt == kNameAttempts) {
-        return withStamp(failed(QStringLiteral("Every name for it in %1 is taken by another folder.").arg(directory)));
+        return failed(QStringLiteral("Every name for it in %1 is taken by another folder.").arg(directory));
     }
 
-    const int archiveFd = ::fcntl(source.get(), F_DUPFD_CLOEXEC, 0);
-    if (archiveFd < 0) {
-        return withStamp(failed(QStringLiteral("It cannot be opened: %1.").arg(systemError(errno))));
-    }
-    int zipError = 0;
-    const std::unique_ptr<zip_t, void (*)(zip_t*)> zip(zip_fdopen(archiveFd, 0, &zipError), zip_discard);
-    if (!zip) {
-        ::close(archiveFd);
-        return withStamp(refused(QStringLiteral("It cannot be read as a ZIP archive.")));
-    }
-    const auto plan = planEntries(zip.get());
-    if (!plan) {
-        return withStamp(refused(plan.error()));
+    const auto bytes = arrival.measure();
+    if (!bytes) {
+        return bytes.error();
     }
     if (struct statvfs space {}; ::fstatvfs(dirFd.get(), &space) == 0
-                                 && qint64(space.f_bavail) * qint64(space.f_frsize) < plan->total + kSpareBytes) {
-        return withStamp(failed(QStringLiteral("There is not enough free space in %1: it needs %2 MiB.")
-                                    .arg(directory)
-                                    .arg((plan->total >> 20) + 1)));
+                                 && qint64(space.f_bavail) * qint64(space.f_frsize) < *bytes + kSpareBytes) {
+        return failed(QStringLiteral("There is not enough free space in %1: it needs %2 MiB.").arg(directory).arg((*bytes >> 20) + 1));
     }
 
     TemporaryFolder temporary;
     temporary.parentFd = dirFd.get();
     QByteArray pattern = directoryBytes + '/' + kTemporaryPrefix.toByteArray() + "XXXXXX";
     if (::mkdtemp(pattern.data()) == nullptr) {
-        return withStamp(failed(QStringLiteral("A folder cannot be made in %1: %2.").arg(directory, systemError(errno))));
+        return failed(QStringLiteral("A folder cannot be made in %1: %2.").arg(directory, systemError(errno)));
     }
     temporary.name = pattern.mid(directoryBytes.size() + 1);
     temporary.fd.reset(::openat(dirFd.get(), temporary.name.constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
     if (!temporary.fd || ::flock(temporary.fd.get(), LOCK_EX) != 0) {
-        return withStamp(failed(QStringLiteral("A folder cannot be made in %1: %2.").arg(directory, systemError(errno))));
+        return failed(QStringLiteral("A folder cannot be made in %1: %2.").arg(directory, systemError(errno)));
     }
 
-    if (auto problem = extract(zip.get(), *plan, temporary.fd.get(), cancelled)) {
-        return withStamp(std::move(*problem));
+    if (auto problem = arrival.fill(temporary.fd.get())) {
+        return std::move(*problem);
     }
-    const UniqueFd recordFd(::openat(temporary.fd.get(), kImportRecordName, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644));
-    if (!recordFd || !writeAll(recordFd.get(), record.constData(), record.size()) || ::fsync(recordFd.get()) != 0) {
-        return withStamp(failed(QStringLiteral("%1 cannot be written: %2.").arg(QLatin1StringView(kImportRecordName), systemError(errno))));
+    if (auto problem = writeNew(temporary.fd.get(), kImportRecordName, record)) {
+        return std::move(*problem);
     }
-    syncFolders(temporary.fd.get());
+    if (auto problem = syncTree(temporary.fd.get(), cancelled)) {
+        return std::move(*problem);
+    }
 
     // What the library will read, read the way it will.
-    const Wallpaper unpacked = readWallpaperFolder(folderPath(temporary.name));
-    if (!unpacked.usable()) {
-        return withStamp(refused(unpacked.problem));
+    const Wallpaper made = readWallpaperFolder(folderPath(temporary.name));
+    if (!made.usable()) {
+        return refused(made.problem);
     }
 
     for (; attempt < kNameAttempts; ++attempt) {
-        const QByteArray name = contentFolderName(*hash, attempt);
+        const QByteArray name = contentFolderName(arrival.sha256, attempt);
         int moved = ::renameat2(dirFd.get(), temporary.name.constData(), dirFd.get(), name.constData(), RENAME_NOREPLACE);
         // A file system without RENAME_NOREPLACE, or a sandbox refusing renameat2 (ENOSYS, EPERM): a
         // plain rename still refuses a folder with anything in it.
@@ -636,17 +659,482 @@ ImportResult unpackPackage(int folder, const QByteArray& name, const QString& ar
         if (moved == 0) {
             temporary.name.clear();
             ::fsync(dirFd.get());
-            return withStamp({ImportResult::Outcome::Imported, folderPath(name), {}, {}, unpacked.title});
+            return {ImportResult::Outcome::Imported, folderPath(name), {}, {}, made.title};
         }
         if (errno != EEXIST && errno != ENOTEMPTY) {
-            return withStamp(failed(QStringLiteral("It cannot be moved into %1: %2.").arg(directory, systemError(errno))));
+            return failed(QStringLiteral("It cannot be moved into %1: %2.").arg(directory, systemError(errno)));
         }
         // Taken since it was looked at: the same import finishing elsewhere, or another folder.
         if (occupantOf(folderPath(name), record) == Occupant::Same) {
-            return withStamp({ImportResult::Outcome::AlreadyPresent, folderPath(name), {}, {}});
+            return {ImportResult::Outcome::AlreadyPresent, folderPath(name), {}, {}};
         }
     }
-    return withStamp(failed(QStringLiteral("Every name for it in %1 is taken by another folder.").arg(directory)));
+    return failed(QStringLiteral("Every name for it in %1 is taken by another folder.").arg(directory));
+}
+
+// A file to import, open, as it was when opened.
+struct SourceFile {
+    UniqueFd fd;
+    FileStamp stamp;
+};
+
+std::expected<SourceFile, ImportResult> openSource(int folder, const QByteArray& name)
+{
+    auto opened = openRegularFile(folder, name.constData(), O_RDONLY);
+    if (!opened) {
+        return std::unexpected(opened.error() == kNotRegularFile
+                                   ? refused(QStringLiteral("It is not a regular file."))
+                                   : failed(QStringLiteral("It cannot be opened: %1.").arg(systemError(opened.error()))));
+    }
+    struct stat st {};
+    if (::fstat(opened->get(), &st) != 0) {
+        return std::unexpected(failed(QStringLiteral("It cannot be opened: %1.").arg(systemError(errno))));
+    }
+    return SourceFile{std::move(*opened), stampFrom(st)};
+}
+
+// Adds what `in` holds from its start to `hash`, and writes it to `out` unless that is -1. It must be `size` bytes long;
+// `name` is for messages. Nothing on success.
+std::optional<ImportResult> readThrough(int in, qint64 size, int out, QCryptographicHash& hash, const QString& name,
+                                        const std::atomic<bool>& cancelled)
+{
+    QByteArray buffer(1 << 20, Qt::Uninitialized);
+    for (off_t at = 0;;) {
+        if (cancelled) {
+            return failed(importStopped());
+        }
+        const ssize_t got = ::pread(in, buffer.data(), size_t(buffer.size()), at);
+        if (got < 0 && errno == EINTR) {
+            continue;
+        }
+        if (got < 0) {
+            return failed(QStringLiteral("%1 cannot be read: %2.").arg(name, systemError(errno)));
+        }
+        at += got;
+        if (at > size || (got == 0 && at != size)) {
+            return failed(QStringLiteral("%1 changed while it was being imported.").arg(name));
+        }
+        if (got == 0) {
+            break;
+        }
+        hash.addData(QByteArrayView(buffer.constData(), got));
+        if (out >= 0 && !writeAll(out, buffer.constData(), got)) {
+            return failed(QStringLiteral("%1 cannot be written: %2.").arg(name, systemError(errno)));
+        }
+    }
+    if (out >= 0) {
+        startFlush(out);
+    }
+    return std::nullopt;
+}
+
+ImportResult changedMeanwhile()
+{
+    return failed(QStringLiteral("It changed while it was being imported."));
+}
+
+// The SHA-256 of `source`, also written to `out` unless that is -1.
+std::expected<QByteArray, ImportResult> hashOf(const SourceFile& source, int out, const std::atomic<bool>& cancelled)
+{
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    if (auto problem = readThrough(source.fd.get(), source.stamp.size, out, hash, QStringLiteral("It"), cancelled)) {
+        return std::unexpected(std::move(*problem));
+    }
+    return hash.result();
+}
+
+QByteArray encoded(const QImage& picture, const char* format, int quality)
+{
+    QByteArray bytes;
+    QBuffer buffer(&bytes);
+    buffer.open(QIODevice::WriteOnly);
+    return picture.save(&buffer, format, quality) ? bytes : QByteArray();
+}
+
+// A title for the wallpaper made of the file `path`: its name without the ending, on one line.
+QString titleOf(const QString& path)
+{
+    // Read anew from its bytes: decodeFileName() keeps one that is not UTF-8 as half a character, which JSON cannot hold.
+    const QFileInfo file(QString::fromUtf8(encodeFileName(QFileInfo(path).fileName())));
+    const auto onOneLine = [](QString text) {
+        for (QChar& c : text) {
+            if (c.category() == QChar::Other_Control || c.category() == QChar::Separator_Line || c.category() == QChar::Separator_Paragraph) {
+                c = u' ';
+            }
+        }
+        text = text.simplified();
+        if (text.size() > 200) {
+            text.truncate(text.at(199).isHighSurrogate() ? 199 : 200);
+        }
+        return text;
+    };
+    const QString title = onOneLine(file.completeBaseName());
+    return title.isEmpty() ? onOneLine(file.fileName()) : title;
+}
+
+ImportResult importMedia(const QString& path, const MediaFormat& format, const QString& wallpapersDirectory,
+                         const std::atomic<bool>& cancelled)
+{
+    const auto source = openSource(AT_FDCWD, encodeFileName(path));
+    if (!source) {
+        return source.error();
+    }
+    const int fd = source->fd.get();
+    const qint64 size = source->stamp.size;
+    if (size > kMaxUnpackedBytes) {
+        return refused(QStringLiteral("It is larger than %1 GiB.").arg(kMaxUnpackedBytes >> 30));
+    }
+    const auto hash = hashOf(*source, -1, cancelled);
+    if (!hash) {
+        return hash.error();
+    }
+
+    MediaRead read;
+    QByteArray redrawn;
+    const auto measure = [&]() -> std::expected<qint64, ImportResult> {
+        auto looked = readMedia(fd, format, cancelled);
+        if (!looked) {
+            return std::unexpected(cancelled ? failed(importStopped()) : refused(looked.error()));
+        }
+        read = std::move(*looked);
+        if (!read.redrawn.isNull()) {
+            redrawn = encoded(read.redrawn, "PNG", -1);
+            read.redrawn = {};
+            if (redrawn.isEmpty()) {
+                return std::unexpected(failed(QStringLiteral("It cannot be stored as a PNG picture.")));
+            }
+            return redrawn.size();
+        }
+        return size;
+    };
+    const auto fill = [&](int root) -> std::optional<ImportResult> {
+        // Names of its own, so whatever the file is called, wallpaper.json can hold them.
+        const QByteArray name = format.isVideo()    ? QByteArray("video.") + format.suffix
+                                : redrawn.isEmpty() ? QByteArray("picture.") + format.suffix
+                                                    : QByteArray("picture.png");
+        UniqueFd out;
+        if (!redrawn.isEmpty()) {
+            if (auto problem = writeNew(root, name.constData(), redrawn)) {
+                return problem;
+            }
+        } else {
+            out.reset(::openat(root, name.constData(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644));
+            if (!out) {
+                return failed(QStringLiteral("%1 cannot be created: %2.").arg(QString::fromLatin1(name), systemError(errno)));
+            }
+        }
+        // Read again for a redrawn one too: what readMedia() saw, between the two, is what it is filed under.
+        const auto again = hashOf(*source, out.get(), cancelled);
+        if (!again) {
+            return again.error();
+        }
+        if (*again != *hash) {
+            return changedMeanwhile();
+        }
+        const QByteArray preview = encoded(read.preview, "JPEG", 88);
+        if (preview.isEmpty()) {
+            return failed(QStringLiteral("Its preview cannot be made."));
+        }
+        if (auto problem = writeNew(root, "preview.jpg", preview)) {
+            return problem;
+        }
+        const QJsonObject manifest{{QStringLiteral("schema_version"), QStringLiteral("1")},
+                                   {QStringLiteral("type"), format.isVideo() ? QStringLiteral("video") : QStringLiteral("static")},
+                                   {QStringLiteral("title"), titleOf(path)},
+                                   {QStringLiteral("preview"), QStringLiteral("preview.jpg")},
+                                   {QStringLiteral("file"), QString::fromLatin1(name)}};
+        return writeNew(root, manifest::kManifestName, QJsonDocument(manifest).toJson());
+    };
+    ImportResult result = land({*hash, measure, fill}, wallpapersDirectory, cancelled);
+    result.sourceStamp = source->stamp;
+    return result;
+}
+
+// Everything inside a folder, folders before what they hold, by name.
+struct FolderPlan {
+    struct Entry {
+        // From the folder, as the bytes of its names.
+        QByteArray path;
+        bool folder = false;
+        qint64 size = 0;
+    };
+    QList<Entry> entries;
+    qint64 total = 0;
+};
+
+// Adds what the open folder `at`, `path` from the top, holds to `plan`. No link is followed: one is refused, as in a .wpx.
+std::optional<ImportResult> planFolder(int at, const QByteArray& path, int depth, FolderPlan& plan, const std::atomic<bool>& cancelled)
+{
+    if (depth > kMaxFolderDepth) {
+        return refused(QStringLiteral("It nests folders more than %1 deep.").arg(kMaxFolderDepth));
+    }
+    auto names = entryNames(at);
+    if (!names) {
+        return failed(QStringLiteral("%1 cannot be read: %2.")
+                          .arg(path.isEmpty() ? QStringLiteral("The folder") : decodeFileName(path), systemError(names.error())));
+    }
+    std::ranges::sort(*names);
+    for (const QByteArray& name : std::as_const(*names)) {
+        if (cancelled) {
+            return failed(importStopped());
+        }
+        // An earlier import's, in a folder taken from a library; and a file that would make the copy read as WallpaperX's
+        // own kind, which nothing of Wallpaper Engine's is.
+        if (path.isEmpty() && (name == kImportRecordName || name == manifest::kManifestName)) {
+            continue;
+        }
+        FolderPlan::Entry entry{path.isEmpty() ? name : path + '/' + name};
+        const QString shown = decodeFileName(entry.path);
+        struct stat st {};
+        if (::fstatat(at, name.constData(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            return failed(QStringLiteral("%1 cannot be read: %2.").arg(shown, systemError(errno)));
+        }
+        if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) {
+            return refused(QStringLiteral("%1 is a link or a special file, which a wallpaper may not hold.").arg(shown));
+        }
+        if (plan.entries.size() >= kMaxPackageEntries) {
+            return refused(QStringLiteral("It holds more than %1 files.").arg(kMaxPackageEntries));
+        }
+        entry.folder = S_ISDIR(st.st_mode);
+        if (!entry.folder) {
+            if (st.st_size > kMaxUnpackedBytes - plan.total) {
+                return refused(QStringLiteral("It holds more than %1 GiB.").arg(kMaxUnpackedBytes >> 30));
+            }
+            entry.size = st.st_size;
+            plan.total += entry.size;
+        }
+        plan.entries.append(entry);
+        if (entry.folder) {
+            const UniqueFd inside(::openat(at, name.constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+            if (!inside) {
+                return failed(QStringLiteral("%1 cannot be opened: %2.").arg(shown, systemError(errno)));
+            }
+            if (auto problem = planFolder(inside.get(), entry.path, depth + 1, plan, cancelled)) {
+                return problem;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+// The SHA-256 of `plan`'s names and files, read from the open folder `from`, each written into the folder `to` as it is
+// read unless that is -1.
+std::expected<QByteArray, ImportResult> digestOf(int from, const FolderPlan& plan, int to, const std::atomic<bool>& cancelled)
+{
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    for (const FolderPlan::Entry& entry : plan.entries) {
+        const QString shown = decodeFileName(entry.path);
+        // The path ends at the zero byte, and the size says where the file does.
+        hash.addData(QByteArrayView(entry.folder ? "d" : "f"));
+        hash.addData(entry.path + '\0' + QByteArray::number(entry.size) + '\0');
+        QByteArrayList parts = entry.path.split('/');
+        const QByteArray leaf = entry.folder ? QByteArray() : parts.takeLast();
+        UniqueFd out;
+        if (to >= 0) {
+            const auto parent = openFolder(to, parts);
+            if (parent && !entry.folder) {
+                out.reset(::openat(parent->get(), leaf.constData(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644));
+            }
+            if (!parent || (!entry.folder && !out)) {
+                return std::unexpected(failed(QStringLiteral("%1 cannot be created: %2.").arg(shown, systemError(parent ? errno : parent.error()))));
+            }
+        }
+        if (entry.folder) {
+            continue;
+        }
+        struct stat st {};
+        const auto in = manifest::openRegularBeneath(from, entry.path.constData(), st);
+        if (!in) {
+            // It was a regular file when it was listed.
+            return std::unexpected(failed(in.error().kind == manifest::OpenRefusal::Kind::Unopenable
+                                              ? QStringLiteral("%1 cannot be opened: %2.").arg(shown, systemError(in.error().error))
+                                              : QStringLiteral("%1 changed while it was being imported.").arg(shown)));
+        }
+        if (auto problem = readThrough(in->get(), entry.size, out.get(), hash, shown, cancelled)) {
+            return std::unexpected(std::move(*problem));
+        }
+    }
+    return hash.result();
+}
+
+bool sameFolder(int folder, const QString& path)
+{
+    struct stat a {};
+    struct stat b {};
+    return ::fstat(folder, &a) == 0 && ::stat(encodeFileName(path).constData(), &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+}
+
+// The Workshop item of `listed` that `plan`, whose digest is `digest` and which is open as `root`, is a copy of; empty for
+// none. Only one with the same project.json is read whole.
+QString steamsOwn(int root, const FolderPlan& plan, const QByteArray& digest, const QString& wallpapersDirectory,
+                  const QList<Wallpaper>& listed, const std::atomic<bool>& cancelled)
+{
+    manifest::FolderContents mine(root, we::kProjectName);
+    const auto project = mine.read(we::kProjectName, we::kMaxProjectBytes);
+    for (const Wallpaper& item : listed) {
+        if (!project || !item.usable() || !item.fromWallpaperEngine() || item.stamp.size != qint64(project->bytes.size())
+            || QFileInfo(item.filePath).absolutePath() == wallpapersDirectory) {
+            continue;
+        }
+        const UniqueFd theirs(::open(encodeFileName(item.filePath).constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        manifest::FolderContents contents(theirs.get(), we::kProjectName);
+        const auto same = contents.read(we::kProjectName, we::kMaxProjectBytes);
+        FolderPlan plans;
+        if (theirs && same && same->bytes == project->bytes && !planFolder(theirs.get(), {}, 0, plans, cancelled)
+            && plans.total == plan.total && digestOf(theirs.get(), plans, -1, cancelled) == digest) {
+            return item.filePath;
+        }
+    }
+    return {};
+}
+
+// The Wallpaper Engine wallpaper in the folder `path`, all of it.
+ImportResult importProject(const QString& path, const QString& wallpapersDirectory, const QList<Wallpaper>& listed,
+                           const std::atomic<bool>& cancelled)
+{
+    // Through a link here only: it is the folder the user named.
+    const UniqueFd root(::open(encodeFileName(path).constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (!root) {
+        return failed(QStringLiteral("It cannot be opened: %1.").arg(systemError(errno)));
+    }
+    for (const Wallpaper& wallpaper : listed) {
+        if (wallpaper.usable() && sameFolder(root.get(), wallpaper.filePath)) {
+            return {ImportResult::Outcome::AlreadyPresent, wallpaper.filePath, {}, {}};
+        }
+    }
+    if (struct stat st {}; ::fstatat(root.get(), we::kProjectName, &st, 0) != 0 && errno == ENOENT) {
+        return refused(QStringLiteral("The folder holds no project.json, so it is not a Wallpaper Engine wallpaper."));
+    }
+    // The library's own rules, before anything is written. A path that is not UTF-8 could not be set as a wallpaper;
+    // the copy's always can.
+    const Wallpaper item = readWorkshopItem(root.get(), ".", path.isValidUtf16() ? path : QStringLiteral("the folder being imported"));
+    if (!item.usable()) {
+        return refused(item.problem);
+    }
+    FolderPlan plan;
+    if (auto problem = planFolder(root.get(), {}, 0, plan, cancelled)) {
+        return std::move(*problem);
+    }
+    const auto digest = digestOf(root.get(), plan, -1, cancelled);
+    if (!digest) {
+        return digest.error();
+    }
+    const auto measure = [&]() -> std::expected<qint64, ImportResult> {
+        if (const QString own = steamsOwn(root.get(), plan, *digest, wallpapersDirectory, listed, cancelled); !own.isEmpty()) {
+            return std::unexpected(ImportResult{ImportResult::Outcome::AlreadyPresent, own, {}, {}});
+        }
+        return plan.total;
+    };
+    const auto fill = [&](int to) -> std::optional<ImportResult> {
+        const auto copied = digestOf(root.get(), plan, to, cancelled);
+        if (!copied) {
+            return copied.error();
+        }
+        return *copied == *digest ? std::nullopt : std::optional(changedMeanwhile());
+    };
+    return land({*digest, measure, fill}, wallpapersDirectory, cancelled);
+}
+
+// "*.a *.b" of the media formats that are videos, or of those that are not.
+QString patternsOf(bool videos)
+{
+    QStringList patterns;
+    for (const MediaFormat& format : mediaFormats()) {
+        if (format.isVideo() == videos) {
+            patterns.append(QStringLiteral("*.") + QLatin1StringView(format.suffix));
+        }
+    }
+    return patterns.join(u' ');
+}
+
+} // namespace
+
+ImportResult unpackPackage(const QString& archivePath, const QString& wallpapersDirectory,
+                           const std::atomic<bool>& cancelled)
+{
+    return unpackPackage(AT_FDCWD, encodeFileName(archivePath), archivePath, wallpapersDirectory, cancelled);
+}
+
+ImportResult unpackPackage(int folder, const QByteArray& name, const QString& archivePath,
+                           const QString& wallpapersDirectory, const std::atomic<bool>& cancelled)
+{
+    const auto opened = openSource(folder, name);
+    if (!opened) {
+        return opened.error();
+    }
+    const int source = opened->fd.get();
+    const auto withStamp = [&opened](ImportResult result) {
+        result.sourceStamp = opened->stamp;
+        return result;
+    };
+    const auto hash = hashOf(*opened, -1, cancelled);
+    if (!hash) {
+        return withStamp(hash.error());
+    }
+    // The library's rules, before anything is written, except the sound keys': judging those needs
+    // the asset probed for sound, so they are judged only after the unpack, by readWallpaperFolder.
+    if (const Wallpaper checked = readWallpaper(source, archivePath); !checked.usable()) {
+        return withStamp(refused(checked.problem));
+    }
+
+    std::unique_ptr<zip_t, void (*)(zip_t*)> zip(nullptr, zip_discard);
+    Plan plan;
+    const auto measure = [&]() -> std::expected<qint64, ImportResult> {
+        const int archiveFd = ::fcntl(source, F_DUPFD_CLOEXEC, 0);
+        if (archiveFd < 0) {
+            return std::unexpected(failed(QStringLiteral("It cannot be opened: %1.").arg(systemError(errno))));
+        }
+        int zipError = 0;
+        zip.reset(zip_fdopen(archiveFd, 0, &zipError));
+        if (!zip) {
+            ::close(archiveFd);
+            return std::unexpected(refused(QStringLiteral("It cannot be read as a ZIP archive.")));
+        }
+        auto planned = planEntries(zip.get());
+        if (!planned) {
+            return std::unexpected(refused(planned.error()));
+        }
+        plan = std::move(*planned);
+        return plan.total;
+    };
+    const auto fill = [&](int root) -> std::optional<ImportResult> {
+        auto problem = extract(zip.get(), plan, root, cancelled);
+        // By its stamp, not by hashing it again, which could be gigabytes. Also why it may have seemed damaged.
+        struct stat now {};
+        if (!cancelled && (::fstat(source, &now) != 0 || stampFrom(now) != opened->stamp)) {
+            return changedMeanwhile();
+        }
+        return problem;
+    };
+    return withStamp(land({*hash, measure, fill}, wallpapersDirectory, cancelled));
+}
+
+ImportResult importAny(const QString& path, const QString& wallpapersDirectory, const QList<Wallpaper>& listed,
+                       const std::atomic<bool>& cancelled)
+{
+    const QByteArray name = encodeFileName(path);
+    struct stat st {};
+    if (::stat(name.constData(), &st) != 0) {
+        return failed(QStringLiteral("It cannot be opened: %1.").arg(systemError(errno)));
+    }
+    if (const auto folder = projectFolderOf(path, st)) {
+        return importProject(*folder, wallpapersDirectory, listed, cancelled);
+    }
+    const QByteArray fileName = encodeFileName(QFileInfo(path).fileName());
+    if (const MediaFormat* format = mediaFormatOf(fileName)) {
+        return importMedia(path, *format, wallpapersDirectory, cancelled);
+    }
+    if (!isPackageFileName(fileName)) {
+        // A package under another name is still one; anything else gets told what is taken.
+        char start[2] = {};
+        const auto fd = openRegularFile(AT_FDCWD, name.constData(), O_RDONLY);
+        if (fd && (::pread(fd->get(), start, sizeof start, 0) != ssize_t(sizeof start) || std::memcmp(start, "PK", 2) != 0)) {
+            return refused(QStringLiteral("WallpaperX takes .wpx files, videos (%1), pictures (%2), and a Wallpaper Engine "
+                                          "wallpaper's folder or its project.json.")
+                               .arg(patternsOf(true).remove(u"*."_s).replace(u" "_s, u", "_s), patternsOf(false).remove(u"*."_s).replace(u" "_s, u", "_s)));
+        }
+    }
+    return unpackPackage(path, wallpapersDirectory, cancelled);
 }
 
 Importer::Importer(QString dropDirectory, QString wallpapersDirectory, int settleMs, int pollMs, Watching watching,
@@ -674,8 +1162,26 @@ void Importer::importFile(const QUrl& file)
     importPath(decodeFileName(*path));
 }
 
-void Importer::importPath(const QString& path)
+QStringList Importer::nameFilters() const
 {
+    const QString package = QStringLiteral("*.wpx");
+    const QString project = QLatin1StringView(we::kProjectName);
+    const QString videos = patternsOf(true);
+    const QString pictures = patternsOf(false);
+    return {tr("Everything WallpaperX imports (%1)").arg(QStringList{package, videos, pictures, project}.join(u' ')),
+            tr("WallpaperX wallpapers (%1)").arg(package),
+            tr("Videos (%1)").arg(videos),
+            tr("Pictures (%1)").arg(pictures),
+            tr("Wallpaper Engine wallpapers (%1)").arg(project)};
+}
+
+void Importer::importPath(const QString& named)
+{
+    // A folder's address may end in a slash, which would leave it without a name.
+    QString path = named;
+    while (path.size() > 1 && path.endsWith(u'/')) {
+        path.chop(1);
+    }
     // The drop folder's scan may have queued this file already; it becomes the user's import.
     if (struct stat st {}; isInFolder(path, m_dropDirectory) && ::stat(encodeFileName(path).constData(), &st) == 0) {
         if (Job* queued = jobFor(keyOf(stampFrom(st)))) {
@@ -762,17 +1268,38 @@ void Importer::runNext()
     if (m_running || m_queue.isEmpty()) {
         return;
     }
-    m_running = m_queue.takeFirst();
-    QtConcurrent::run([path = m_running->path, listed = m_running->listedIn, directory = m_wallpapersDirectory,
-                       cancelled = m_cancelled] {
-        return listed ? unpackPackage(::dirfd(listed->folder.get()), listed->name, path, directory, *cancelled)
-                      : unpackPackage(path, directory, *cancelled);
+    const auto wallpapers = m_wallpapers ? m_wallpapers() : QList<Wallpaper>();
+    const auto ready = std::ranges::find_if(m_queue, [&wallpapers](const Job& job) { return wallpapers || !job.waitsForLibrary; });
+    if (ready == m_queue.end()) {
+        return;
+    }
+    const qsizetype place = ready - m_queue.begin();
+    m_running = m_queue.takeAt(place);
+    // Nothing for a wallpaper that has to wait for the library, which only its file tells: asked on the worker, as a
+    // network folder may never answer.
+    QtConcurrent::run([path = m_running->path, listed = m_running->listedIn, directory = m_wallpapersDirectory, wallpapers,
+                       cancelled = m_cancelled]() -> std::optional<ImportResult> {
+        if (listed) {
+            return unpackPackage(::dirfd(listed->folder.get()), listed->name, path, directory, *cancelled);
+        }
+        if (struct stat st {}; !wallpapers && ::stat(encodeFileName(path).constData(), &st) == 0 && projectFolderOf(path, st)) {
+            return std::nullopt;
+        }
+        return importAny(path, directory, wallpapers.value_or(QList<Wallpaper>()), *cancelled);
     })
-        .onFailed([] { return failed(QStringLiteral("Importing failed: %1.").arg(describeCurrentException())); })
-        .then(this, [this](const ImportResult& result) {
+        .onFailed([]() -> std::optional<ImportResult> {
+            return failed(QStringLiteral("Importing failed: %1.").arg(describeCurrentException()));
+        })
+        .then(this, [this, place](const std::optional<ImportResult>& result) {
             const bool wasBusy = busy();
-            const Job job = *std::exchange(m_running, std::nullopt);
-            finish(job, result);
+            Job job = *std::exchange(m_running, std::nullopt);
+            if (result) {
+                finish(job, *result);
+            } else {
+                // Back where it was: the queue only grew at its end meanwhile.
+                job.waitsForLibrary = true;
+                m_queue.insert(place, std::move(job));
+            }
             runNext();
             if (busy() != wasBusy) {
                 emit busyChanged();

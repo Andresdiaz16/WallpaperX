@@ -533,12 +533,11 @@ Attempt attemptLoad(wallpaperx::Device& device, VkRenderPass renderPass, const s
 // The contract, restated -- and why it is restated rather than shared
 // --------------------------------------------------------------------------- //
 
-// static_renderer.cpp's budget and factors are file-local constexprs in a .cpp; there is
-// no header to include and adding one for a test's benefit is forbidden (X.6). So they are
-// mirrored here, and the mirror is load-bearing rather than redundant: the fixtures below
+// The budget and factors static_renderer.cpp decodes by are in shared/picture_limits.h, for the
+// app too, and are deliberately not included here but written out again: the fixtures below
 // are placed exactly ON the edges these numbers imply, so a change to either constant in
 // production -- and only there -- moves the real edge off the fixtures and reddens this
-// file. Verified by mutation: raising kPeakFactor16Bit to 7 reddens the 16-bit at-budget
+// file. Verified by mutation, again on 2026-12-22: raising kPeakFactor16Bit to 7 reddens the 16-bit at-budget
 // case; changing `>` to `>=` reddens both at-budget cases.
 constexpr uint64_t kBudgetBytes = 768ull * 1024 * 1024;
 constexpr uint64_t kFactor8Bit = 4;

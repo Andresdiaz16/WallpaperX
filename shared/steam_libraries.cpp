@@ -3,6 +3,7 @@
 #include "steam_libraries.h"
 
 #include "ascii_case.h"
+#include "we_project.h"
 
 #include <algorithm>
 #include <format>
@@ -163,6 +164,34 @@ std::expected<std::vector<std::string>, std::string> libraryFolders(std::string_
         }
     }
     return paths;
+}
+
+std::expected<std::vector<std::string>, std::string> librariesOf(const std::string& root, std::string_view vdf) {
+    auto listed = libraryFolders(vdf);
+    if (!listed) return listed;
+    std::vector<std::string> libraries{root};
+    for (std::string& path : *listed) {
+        if (std::ranges::find(libraries, path) == libraries.end()) libraries.push_back(std::move(path));
+    }
+    return libraries;
+}
+
+std::string libraryListOf(const std::string& root) { return root + "/steamapps/" + kLibraryListName; }
+
+std::string wallpaperEngineInstallOf(const std::string& library) {
+    return library + "/steamapps/" + kWallpaperEngineInSteamapps;
+}
+
+std::string wallpaperEngineAssetsIn(const std::string& steamapps) {
+    return steamapps + "/" + kWallpaperEngineInSteamapps + "/assets";
+}
+
+std::string wallpaperEngineRecordIn(const std::string& steamapps) {
+    return steamapps + "/appmanifest_" + std::string(we::kAppId) + ".acf";
+}
+
+std::vector<std::string> rootCandidates(const std::string& home, const std::string& dataHome) {
+    return {dataHome + "/Steam", home + "/.local/share/Steam", home + "/.steam/steam", home + "/.steam/root"};
 }
 
 } // namespace wallpaperx::steam

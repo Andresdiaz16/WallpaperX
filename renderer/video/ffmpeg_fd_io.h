@@ -49,14 +49,25 @@ inline int refuseOpen(AVFormatContext*, AVIOContext**, const char*, int, AVDicti
     return AVERROR(EACCES);
 }
 
-// A read-only I/O context over `*fd`, which must outlive it; null when out of memory. Its buffer
-// is the caller's to free (av_freep(&io->buffer)) before avio_context_free(), which leaves it.
-inline AVIOContext* openReader(int* fd, int bufferBytes) {
+// A read-only I/O context whose callbacks are given `source`, which must outlive it; null when out of
+// memory. The caller's to close with closeReader().
+inline AVIOContext* openReader(void* source, int bufferBytes, int (*read)(void*, uint8_t*, int),
+                               int64_t (*seek)(void*, int64_t, int)) {
     auto* buffer = static_cast<unsigned char*>(av_malloc(static_cast<size_t>(bufferBytes)));
     if (buffer == nullptr) return nullptr;
-    AVIOContext* io = avio_alloc_context(buffer, bufferBytes, /*write_flag=*/0, fd, &readFd, nullptr, &seekFd);
+    AVIOContext* io = avio_alloc_context(buffer, bufferBytes, /*write_flag=*/0, source, read, nullptr, seek);
     if (io == nullptr) av_free(buffer);
     return io;
+}
+
+// The same, over `*fd`.
+inline AVIOContext* openReader(int* fd, int bufferBytes) { return openReader(fd, bufferBytes, &readFd, &seekFd); }
+
+// Frees `io` and its buffer, which avio_context_free() leaves; nothing for null. After the format context
+// that reads through it is closed.
+inline void closeReader(AVIOContext*& io) noexcept {
+    if (io != nullptr) av_freep(&io->buffer);
+    avio_context_free(&io);
 }
 
 // Makes `format` read only through `io` and open nothing else. A container whose content names

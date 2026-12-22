@@ -26,8 +26,8 @@ struct LibraryManager::Scan {
     // In root order.
     QList<ListRead> lists;
     QList<WorkshopScan::Unread> unreadItemFolders;
-    // Of the libraries read, those Wallpaper Engine itself is installed in.
-    QSet<QString> installs;
+    // By library, of those read: the best any root's list makes of it.
+    QHash<QString, EngineInstall> installs;
 };
 
 namespace {
@@ -39,6 +39,11 @@ QString folderOf(const QString& path)
 }
 
 } // namespace
+
+bool isPathOf(const QString& path, const QString& filePath)
+{
+    return path.startsWith(filePath) && (path.size() == filePath.size() || path[filePath.size()] == u'/');
+}
 
 void WallpaperListModel::assign(QList<Wallpaper> wallpapers)
 {
@@ -128,7 +133,7 @@ LibraryManager::State LibraryManager::state() const
         // Every scan so far threw, so nothing says the library folder can be read.
         return m_scanFailure.isEmpty() ? State::Loading : State::Unavailable;
     }
-    return m_problems->library.isEmpty() || !m_model.wallpapers().isEmpty() ? State::Ready : State::Unavailable;
+    return m_problems->library.isEmpty() || !m_wallpapers.isEmpty() ? State::Ready : State::Unavailable;
 }
 
 QString LibraryManager::unavailableReason() const
@@ -208,9 +213,15 @@ QSet<QString> LibraryManager::scanFinished()
 
 Wallpaper LibraryManager::selectedWallpaper() const
 {
-    const QList<Wallpaper>& wallpapers = m_model.wallpapers();
+    const QList<Wallpaper>& wallpapers = m_wallpapers;
     const auto it = std::ranges::find(wallpapers, m_selection, &Wallpaper::filePath);
     return (m_selection.isEmpty() || it == wallpapers.end()) ? Wallpaper{} : *it;
+}
+
+Wallpaper LibraryManager::wallpaperHolding(const QString& path) const
+{
+    const auto it = std::ranges::find_if(m_wallpapers, [&path](const Wallpaper& w) { return isPathOf(path, w.filePath); });
+    return it == m_wallpapers.end() ? Wallpaper{} : *it;
 }
 
 QVariantMap LibraryManager::propertyValues() const
@@ -246,7 +257,7 @@ void LibraryManager::rescan()
         trusted.append({root, m_steamLibraries.value(root, {root})});
     }
     // A copy: the rows can change on this thread while the scan runs.
-    QtConcurrent::run([directory = m_directory, trusted = std::move(trusted), previous = m_model.wallpapers()] {
+    QtConcurrent::run([directory = m_directory, trusted = std::move(trusted), previous = m_wallpapers] {
         return std::expected<Scan, QString>(readSources(directory, trusted, previous));
     })
         // A throw would otherwise skip the continuation and leave the state as it was, Loading at first.
@@ -281,19 +292,24 @@ LibraryManager::Scan LibraryManager::readSources(const QString& directory,
         } catch (...) {
             read = std::unexpected(readingFailed(libraryListOf(root)));
         }
-        libraries.append(last);
+        QStringList named = last;
         if (read) {
-            libraries.append(*read);
+            named.append(*read);
         }
+        named.removeDuplicates();
+        for (const QString& folder : std::as_const(named)) {
+            EngineInstall& best = scan.installs[folder];
+            if (EngineInstall install = engineInstallIn(root, folder); install.kind > best.kind) {
+                best = std::move(install);
+            }
+        }
+        libraries.append(named);
         scan.lists.append({root, std::move(read)});
     }
     libraries.removeDuplicates();
     QStringList itemFolders;
     for (const QString& folder : std::as_const(libraries)) {
         itemFolders.append(workshopItemsOf(folder));
-        if (QFileInfo(wallpaperEngineInstallOf(folder)).isDir()) {
-            scan.installs.insert(folder);
-        }
     }
     WorkshopScan items = scanWorkshop(itemFolders, previous);
     scan.wallpapers.append(std::move(items.items));
@@ -308,7 +324,7 @@ void LibraryManager::publish(std::expected<Scan, QString> scan)
     if (!scan) {
         // Nothing read can be trusted: the rows, the lists, the watchers and what the latest scan that
         // read found stay as they were.
-        settle(m_problems, std::move(scan.error()), m_model.wallpapers());
+        settle(m_problems, std::move(scan.error()), m_wallpapers);
     } else {
         Problems problems{std::move(scan->libraryProblem), {}};
         QStringList libraries;
@@ -325,16 +341,17 @@ void LibraryManager::publish(std::expected<Scan, QString> scan)
         }
         libraries.removeDuplicates();
         QStringList itemFolders;
-        QString install;
+        EngineInstall best;
         for (const QString& folder : std::as_const(libraries)) {
             itemFolders.append(workshopItemsOf(folder));
-            if (install.isEmpty() && scan->installs.contains(folder)) {
-                install = wallpaperEngineInstallOf(folder);
+            if (EngineInstall install = scan->installs.value(folder); install.kind > best.kind) {
+                best = std::move(install);
             }
         }
         // Read only for a list this scan did not trust.
-        scan->wallpapers.removeIf([&itemFolders](const Wallpaper& w) {
-            return w.fromWallpaperEngine() && !itemFolders.contains(folderOf(w.filePath));
+        scan->wallpapers.removeIf([this, &itemFolders](const Wallpaper& w) {
+            const QString folder = folderOf(w.filePath);
+            return w.fromWallpaperEngine() && folder != m_directory && !itemFolders.contains(folder);
         });
         // A row is held back only in a folder this scan listed: one that could not be read loses its rows.
         QSet<QString> listed;
@@ -363,8 +380,8 @@ void LibraryManager::publish(std::expected<Scan, QString> scan)
         if (unwatched) {
             m_scanning = Scanning::YesThenAgain;
         }
-        if (m_wallpaperEngineInstall != install) {
-            m_wallpaperEngineInstall = install;
+        if (m_engineInstall != best) {
+            m_engineInstall = std::move(best);
             emit wallpaperEngineInstallChanged();
         }
     }
@@ -380,7 +397,7 @@ QList<Wallpaper> LibraryManager::holdBack(QList<Wallpaper> scan, const QSet<QStr
     }
     scan.removeIf([&held](const Wallpaper& w) { return held.contains(w.filePath); });
     bool kept = false;
-    for (const Wallpaper& shown : m_model.wallpapers()) {
+    for (const Wallpaper& shown : m_wallpapers) {
         if (held.contains(shown.filePath)) {
             scan.append(shown);
             kept = true;
@@ -396,7 +413,7 @@ void LibraryManager::settle(std::optional<Problems> problems, QString scanFailur
 {
     const State stateBefore = state();
     const bool problemsChange = m_problems != problems || m_scanFailure != scanFailure;
-    const bool listChanges = m_model.wallpapers() != wallpapers;
+    const bool listChanges = m_wallpapers != wallpapers;
     changeSelection([&] {
         m_problems = std::move(problems);
         m_scanFailure = std::move(scanFailure);
@@ -422,7 +439,7 @@ void LibraryManager::settle(std::optional<Problems> problems, QString scanFailur
             }
             m_reveal.reset();
         }
-        m_model.assign(std::move(wallpapers));
+        m_wallpapers = std::move(wallpapers);
     });
     // After every field is written, so no handler sees the new state beside the old list. The
     // reason follows from the problems and the state.
@@ -436,7 +453,7 @@ void LibraryManager::settle(std::optional<Problems> problems, QString scanFailur
 
 bool LibraryManager::holdsScenes() const
 {
-    return std::ranges::any_of(m_model.wallpapers(), [](const Wallpaper& w) { return w.type == u"scene"; });
+    return std::ranges::any_of(m_wallpapers, [](const Wallpaper& w) { return w.type == u"scene"; });
 }
 
 template <typename Change>
@@ -471,7 +488,7 @@ void LibraryManager::clearSelection()
 bool LibraryManager::follow(const QString& filePath)
 {
     if (!filePath.isEmpty()) {
-        const QList<Wallpaper>& wallpapers = m_model.wallpapers();
+        const QList<Wallpaper>& wallpapers = m_wallpapers;
         const auto it = std::ranges::find(wallpapers, filePath, &Wallpaper::filePath);
         if (it == wallpapers.end() || !it->usable()) {
             return false;

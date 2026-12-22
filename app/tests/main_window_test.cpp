@@ -5,7 +5,7 @@
 // DaemonClient and ApplyController talking to stand-ins for the daemon and plasmashell. Each phase has a
 // window and stand-ins of its own (App below), so it finds alone what it finds in the whole run. Goals
 // S15.54, S15.55, S15.82, S15.243, S15.245, S15.248-S15.250, S15.483-S15.486, S15.913, S15.1262-S15.1272, S15.1274, S15.1275,
-// S15.1280-S15.1284 and P4.382-P4.384 in GOALS.md, and those named below. Moving and resizing the window, the blur and the glow are the
+// S15.1280-S15.1284, S15.1290-S15.1294 and P4.382-P4.384 in GOALS.md, and those named below. Moving and resizing the window, the blur and the glow are the
 // live desktop's.
 
 #include "apply_controller.h"
@@ -22,14 +22,19 @@
 #include "kscreen_config.h"
 #include "kscreen_fixtures.h"
 #include "library_manager.h"
+#include "library_shelf.h"
 #include "open_counter.h"
 #include "qml_load.h"
 #include "we_fixtures.h"
 #include "wpx_fixtures.h"
 
+#include <QDBusArgument>
+#include <QDBusObjectPath>
+#include <QDropEvent>
 #include <QGuiApplication>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMimeData>
 #include <QQmlComponent>
 #include <QQmlContext>
 #include <QQmlEngine>
@@ -44,16 +49,54 @@
 #include <QtQuickTest/quicktest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <string>
 #include <tuple>
 #include <utility>
 
+#include <dlfcn.h>
+#include <fcntl.h>
 #include <unistd.h>
+
+// Where the app reads what is mounted; a table of this file's own while one is set (MountTable). No test may mount a
+// network drive, so this open() takes the place of libc's for the test's own binary and hands every other call on.
+namespace {
+std::mutex g_tableLock;
+std::string g_table;
+std::atomic<int> g_tableReads{0};
+} // namespace
+
+extern "C" int open(const char* path, int flags, ...) {
+    static const auto real = reinterpret_cast<int (*)(const char*, int, mode_t)>(::dlsym(RTLD_NEXT, "open"));
+    mode_t mode = 0;
+    if ((flags & (O_CREAT | O_TMPFILE)) != 0) {
+        va_list rest;
+        va_start(rest, flags);
+        mode = static_cast<mode_t>(va_arg(rest, unsigned int));
+        va_end(rest);
+    }
+    if (std::strcmp(path, "/proc/self/mountinfo") == 0) {
+        std::string table;
+        {
+            const std::scoped_lock lock(g_tableLock);
+            table = g_table;
+        }
+        if (!table.empty()) {
+            ++g_tableReads;
+            return real(table.c_str(), flags, mode);
+        }
+    }
+    return real(path, flags, mode);
+}
 
 using namespace wallpaperx;
 using namespace wallpaperx::apptest;
@@ -62,7 +105,7 @@ using wallpaperx::testing::notVerified;
 
 namespace {
 
-constexpr const char* kGoals = "S15.54, S15.55, S15.82, S15.243, S15.245, S15.248-S15.250, S15.483-S15.486, S15.913, S15.1262-S15.1272, S15.1274, S15.1275, S15.1280-S15.1284, P4.18, P4.30, "
+constexpr const char* kGoals = "S15.54, S15.55, S15.82, S15.243, S15.245, S15.248-S15.250, S15.483-S15.486, S15.913, S15.1262-S15.1272, S15.1274, S15.1275, S15.1280-S15.1284, S15.1290-S15.1294, P4.18, P4.30, "
                                "P4.382-P4.384, P4.400, P4.416, P4.419, P4.420, P4.432, P4.435, P4.436, P4.443, P4.451, P4.452, P4.471, P4.475";
 constexpr int kWaitMs = 5000;
 
@@ -251,6 +294,28 @@ struct Given {
     bool canMinimise = true;
 };
 
+// Every value a colour of the window has had, from before anything was read: one of a moment is among them.
+class Colours {
+public:
+    void follow(QObject& window, const char* property) {
+        m_colour = std::make_unique<QQmlExpression>(qmlContext(&window), &window, QString::fromLatin1(property));
+        m_colour->setNotifyOnValueChanged(true);
+        QObject::connect(m_colour.get(), &QQmlExpression::valueChanged, m_colour.get(), [this] { note(); });
+        note();
+    }
+    void stop() { m_colour.reset(); }
+    QString last() const { return m_seen.value(m_seen.size() - 1); }
+    QString text() const { return m_seen.join(u' '); }
+
+private:
+    void note() {
+        const QString now = m_colour->evaluate().value<QColor>().name();
+        if (m_seen.isEmpty() || m_seen.last() != now) m_seen.append(now);
+    }
+    std::unique_ptr<QQmlExpression> m_colour;
+    QStringList m_seen;
+};
+
 // The app's window and what stands behind it, made and wired as main.cpp does.
 class App {
 public:
@@ -297,6 +362,10 @@ public:
         library = std::make_unique<LibraryManager>(wallpapers, given.settleMs, 200, LibraryManager::Watching::Inotify, 2000, QStringList{steam});
         importer = std::make_unique<Importer>(folder, wallpapers, 30);
         // As main.cpp connects them; beforeReveal is what a phase does at that moment.
+        importer->setWallpapers([this] {
+            return library->state() == LibraryManager::State::Loading ? std::nullopt : std::optional(library->wallpapers());
+        });
+        QObject::connect(library.get(), &LibraryManager::stateChanged, importer.get(), &Importer::wallpapersListed);
         QObject::connect(importer.get(), &Importer::imported, library.get(), [this](const QString& path) {
             if (beforeReveal) beforeReveal();
             library->reveal(path);
@@ -304,6 +373,8 @@ public:
         daemon = std::make_unique<DaemonClient>(QDBusConnection::sessionBus(), daemonFake->service(), DaemonTimeouts{2000, 1500});
         plasma = std::make_unique<PlasmaController>(QDBusConnection::sessionBus(), shellFake->service(), 2000);
         applier = std::make_unique<ApplyController>(*client, *library, *daemon, *plasma, folder + QStringLiteral("/screen-settings.json"));
+        shelf = std::make_unique<LibraryShelf>(*library, *daemon, folder + QStringLiteral("/library.json"));
+        QObject::connect(applier.get(), &ApplyController::wallpaperSet, shelf.get(), &LibraryShelf::noteSet);
         update = std::make_unique<PlasmaUpdate>(QDBusConnection::sessionBus(), *daemon);
         engine = std::make_unique<QQmlEngine>();
         engine->addImageProvider(QString::fromLatin1(kPreviewProviderId), new PreviewImageProvider);
@@ -311,6 +382,7 @@ public:
         component.loadFromModule("WallpaperX", "Main");
         const QVariantMap properties{{QStringLiteral("kscreen"), QVariant::fromValue(client.get())},
                                      {QStringLiteral("library"), QVariant::fromValue(library.get())},
+                                     {QStringLiteral("shelf"), QVariant::fromValue(shelf.get())},
                                      {QStringLiteral("importer"), QVariant::fromValue(importer.get())},
                                      {QStringLiteral("daemon"), QVariant::fromValue(daemon.get())},
                                      {QStringLiteral("applier"), QVariant::fromValue(applier.get())},
@@ -325,6 +397,8 @@ public:
             reportLoadFailure(component, properties, QStringLiteral("app/qml/Main.qml"));
             return;
         }
+        panelColours.follow(*object, "panelAccent");
+        windowColours.follow(*object, "accent");
         window->requestActivate();
         if (!QTest::qWaitForWindowExposed(window) || !QTest::qWaitForWindowActive(window)) {
             notVerified(kGoals, "the offscreen window was never exposed and active");
@@ -363,10 +437,13 @@ public:
         m_ok = true;
     }
     ~App() {
+        panelColours.stop();
+        windowColours.stop();
         // The window first: its bindings read everything else.
         object.reset();
         engine.reset();
         update.reset();
+        shelf.reset();
         applier.reset();
         plasma.reset();
         daemon.reset();
@@ -448,8 +525,9 @@ public:
         return out.join(u", ");
     }
 
-    // What the panel says it is about, in its own order: whether the wallpaper is the screen's or opened, its title, the Set
-    // button, the screen, what that screen has where there is no wallpaper to show, and "x" where it can be closed.
+    // What the panel says it is about, in its own order: "Showing now" where the wallpaper is the screen's, its title, the Set
+    // button, the screen, and what that screen has where there is no wallpaper to show. "Selected" and "x", a button that closes
+    // it, are looked for because the panel must have neither: every phase that opens a wallpaper compares the whole.
     QString panelSays() const {
         settle(*window);
         QQuickItem* const panel = viewIn(root(), "WallpaperPanel");
@@ -477,12 +555,16 @@ public:
     std::unique_ptr<DaemonClient> daemon;
     std::unique_ptr<PlasmaController> plasma;
     std::unique_ptr<ApplyController> applier;
+    std::unique_ptr<LibraryShelf> shelf;
     std::unique_ptr<PlasmaUpdate> update;
     std::unique_ptr<QQmlEngine> engine;
     std::unique_ptr<QObject> object;
     QQuickWindow* window = nullptr;
     QString steam;
     std::function<void()> beforeReveal;
+    // Every colour the panel, and the window, had since it was made.
+    Colours panelColours;
+    Colours windowColours;
 
 private:
     QString m_folder;
@@ -593,15 +675,16 @@ void screenFollowed(const QString& scratch) {
            QStringLiteral("S15.1262: at the start, the daemon read last, %1 is chosen and the panel says [%2]").arg(app.client->selectedOutput(), atStart));
 
     // GOAL: S15.1262 -- while the user has opened nothing, choosing a screen turns the panel to what that screen has, one after another;
-    //       none of them counts as opened. A wallpaper the user opened stays, whatever screen is chosen, until it is closed: then the
-    //       panel is back on what the chosen screen has.
+    //       none of them counts as opened. A wallpaper the user opened stays, whatever other screen is chosen, with no "Selected" over it
+    //       and no button to close it.
     // WHY-THIS-SHAPE: what a following that counts as opening breaks is only the next choice, so three are made in a row; screens and
     //       wallpapers are clicked, and the panel is read as the user reads it. River is opened with Dell chosen and is what Studio shows,
     //       so "stays open" is not taken for "follows".
-    // CONTROL: app/qml/Main.qml, control_batch.sh 2026-12-20, each alone, reverted: onSelectionChanged without its `path ===
-    //       window.wantedSelection` test -> red, "S15.1262: choosing Studio, Beamer and Dell"; wantedSelection's `?.folder ?? ""` made
-    //       `?.none ?? ""` -> red, the same; openedPath emptied whenever another screen is chosen -> red, "S15.1262: River opened, then
-    //       Studio and Beamer chosen"; the panel's `onClosed` made `{}` -> red, "S15.1262: River closed".
+    // CONTROL: app/qml/Main.qml, control_batch.sh 2026-12-22, each alone, reverted: onSelectionChanged opening whatever the library has
+    //       selected, wanted or not -> red, "S15.1262: choosing Studio, Beamer and Dell"; chosenFolder's `?.folder` made `?.none` -> red,
+    //       the same; openedPath emptied whenever another screen is chosen -> red, "S15.1262: River opened, then Studio and Beamer
+    //       chosen"; app/qml/WallpaperPanel.qml's caption saying "Selected" over an opened one -> red, "the panel says [Selected|River";
+    //       a button "Close" shown there with one opened -> red, "the panel says [River|Set on Dell|On Dell|x]".
     app.click(app.screen("DP-1"), "Studio");
     const QString studio = app.panelSays();
     app.click(app.screen("DP-3"), "Beamer");
@@ -616,27 +699,67 @@ void screenFollowed(const QString& scratch) {
     const QString openedStudio = app.panelSays();
     app.click(app.screen("DP-3"), "Beamer");
     const QString openedBeamer = app.panelSays();
-    expect(opened == u"Selected|River|Set on Dell|On Dell|x" && openedStudio == u"Selected|River|Set on Studio again|On Studio|x" &&
-               openedBeamer == u"Selected|River|Set on Beamer|On Beamer|x",
+    expect(opened == u"River|Set on Dell|On Dell" && openedStudio == u"River|Set on Studio again|On Studio" && openedBeamer == u"River|Set on Beamer|On Beamer",
            QStringLiteral("S15.1262: River opened, then Studio and Beamer chosen, the panel says [%1], [%2] and [%3]").arg(opened, openedStudio, openedBeamer));
-    app.click(buttonNamed(viewIn(app.root(), "WallpaperPanel"), QStringLiteral("Close")), "Close in the panel");
-    const QString closed = app.panelSays();
+
+    // GOAL: S15.1290 -- with a wallpaper opened, a click on the screen already chosen, a click on the wallpaper that screen shows, and a
+    //       Set each put the panel back on what the chosen screen shows, and it follows that screen from then on.
+    // WHY-THIS-SHAPE: each way starts from a wallpaper opened anew, checked, and is followed by another screen chosen, since a panel that
+    //       only looks right would stay behind there. Beamer shows nothing, so a click on it is the only way back.
+    // CONTROL: control_batch.sh 2026-12-22, each alone, reverted: app/qml/MonitorPicker.qml not saying the chosen screen was clicked
+    //       again -> red, "S15.1290: a wallpaper opened and the screen already chosen clicked"; app/qml/Main.qml's open() opening the
+    //       chosen screen's own too -> red, "S15.1290: a wallpaper opened and the wallpaper the screen shows clicked"; its
+    //       onSetShownChanged deleted -> red, "S15.1290: a wallpaper opened and it set".
+    // COVERAGE-ASSERT: all three ways were graded.
+    struct Way {
+        const char* what;
+        const char* connector;
+        const char* opens;
+        const char* openedSays;
+        std::function<void()> act;
+        QString then;
+    };
+    const Way ways[] = {
+        {"the screen already chosen clicked", "DP-3", "river", "River|Set on Beamer|On Beamer", [&] { app.click(app.screen("DP-3"), "Beamer"); }, beamer},
+        {"the wallpaper the screen shows clicked", "DP-2", "night", "Night|Set on Dell|On Dell", [&] { app.click(app.tile("ocean"), "Ocean Waves"); }, dell},
+        {"it set", "DP-2", "night", "Night|Set on Dell|On Dell",
+         [&] {
+             app.click(buttonNamed(app.root(), QStringLiteral("Set on Dell")), "\"Set on Dell\"");
+             static_cast<void>(waitFor([&] { return app.applier->applyState() != ApplyController::Progress::Working && app.panelSays().startsWith(u"Showing now"); }, kWaitMs));
+         },
+         QStringLiteral("Showing now|Night|Set on Dell again|On Dell")},
+    };
+    int graded = 0;
+    for (const Way& way : ways) {
+        // Twice: the first may be the way back itself, from a wallpaper the way before left open.
+        app.click(app.screen(way.connector), way.connector);
+        app.click(app.screen(way.connector), way.connector);
+        app.click(app.tile(way.opens), way.opens);
+        const QString before = app.panelSays();
+        way.act();
+        const QString then = app.panelSays();
+        app.click(app.screen("DP-1"), "Studio");
+        const QString next = app.panelSays();
+        expect(before == QLatin1String(way.openedSays) && then == way.then && next == studio,
+               QStringLiteral("S15.1290: a wallpaper opened and %1, the panel said [%2], then [%3], and with Studio chosen [%4]")
+                   .arg(QLatin1String(way.what), before, then, next));
+        ++graded;
+    }
+    expect(graded == 3, QStringLiteral("S15.1290: %1 of 3 ways were graded").arg(graded));
     app.click(app.screen("DP-2"), "Dell");
-    const QString followsAgain = app.panelSays();
-    expect(closed == beamer && followsAgain == dell,
-           QStringLiteral("S15.1262: River closed, then Dell chosen, the panel says [%1] and [%2]").arg(closed, followsAgain));
+    const QString now = app.panelSays();
 
     // GOAL: S15.1262 -- one that cannot be used opens like any other, with why and no Set button; an opened wallpaper that leaves the library
     //       is forgotten, and the panel is back on the chosen screen's.
-    // CONTROL: app/qml/Main.qml, control_batch.sh 2026-12-20, each alone, reverted: panelWallpaper always the library's selected one -> red,
-    //       "S15.1262: the broken one opened"; onOpenedWallpaperChanged's `window.openedPath = ""` deleted -> red, "S15.1262: the broken one
-    //       gone from the library".
+    // CONTROL: app/qml/Main.qml, control_batch.sh 2026-12-22, each alone, reverted: panelWallpaper always the library's selected one ->
+    //       red, "S15.1262: the broken one opened"; onOpenedWallpaperChanged's `window.openedPath = ""` deleted -> red, "S15.1262: the
+    //       broken one gone from the library".
     app.click(app.tile("fort"), "the broken wallpaper");
     const QString broken = app.panelSays();
-    expect(broken == u"Selected|fort|WallpaperX cannot show this one|On Dell|x", QStringLiteral("S15.1262: the broken one opened, the panel says [%1]").arg(broken));
+    expect(broken == u"fort|WallpaperX cannot show this one|On Dell", QStringLiteral("S15.1262: the broken one opened, the panel says [%1]").arg(broken));
     const bool gone = QDir(app.folderOf("fort")).removeRecursively() && waitFor([&] { return app.library->wallpapers().size() == 3; }, kWaitMs);
     const QString after = app.panelSays();
-    expect(gone && after == dell, QStringLiteral("S15.1262: the broken one gone from the library (%1), the panel says [%2]").arg(gone).arg(after));
+    expect(gone && after == now && now.startsWith(u"Showing now|Night"), QStringLiteral("S15.1262: the broken one gone from the library (%1), the panel says [%2]").arg(gone).arg(after));
 }
 
 // What the window says each screen shows: every screen in the drawing with its words and the wallpaper its picture is of, the
@@ -697,13 +820,12 @@ void openingChangesNothing(const QString& scratch) {
     // WHY-THIS-SHAPE: a window that took the opened wallpaper's colour would do so only once its preview is read, off this thread; so before
     //       the window is read again, a colour asked for after the click, by the reader the window's own goes through, one at a time, is
     //       waited for. The two previews differ in colour, checked, or the accent could not tell them apart.
-    // CONTROL: app/qml/Main.qml, control_batch.sh 2026-12-20, each alone, reverted: chosenPicture made the panel's wallpaper's -> red,
-    //       "S15.1263: River opened, the window says [Studio/Ocean Waves [Ocean Waves]; Dell/Not set by WallpaperX [no picture]; tint
-    //       [River]; accent"; `shown` giving the chosen screen the opened wallpaper -> red, "S15.1263: River opened, the window says
-    //       [Studio/River [River]"; showingOn doing so -> red, "River On Studio] and the daemon was sent []", with [Studio/Ocean Waves [Ocean Waves];
-    //       Dell/Not set by WallpaperX [no picture]; tint [Ocean Waves]; accent ..."; onOpened also calling
-    //       `window.applier.apply()` -> red, "and the daemon was sent [river on 0"; byShowKey without the opened wallpaper -> red,
-    //       "S15.1263: River set"; the accent's `source` made `""` -> red, "S15.1263: with Ocean Waves on Studio the window says".
+    // CONTROL: app/qml/Main.qml, control_batch.sh 2026-12-22, each alone, reverted: chosenPicture made the panel's wallpaper's -> red,
+    //       "tint [River]; accent"; `shown` giving the chosen screen the opened wallpaper -> red, "S15.1263: River opened, the window
+    //       says [Studio/River [River]"; showingOn doing so -> red, "River On Studio] and the daemon was sent []"; open() also calling
+    //       `window.applier.apply()` -> red, "and the daemon was sent [river on 0"; `shown` with no folder for the opened wallpaper ->
+    //       red, "S15.1263: River set"; the accent's `source` made undefined -> red, "S15.1263: with Ocean Waves on Studio the window
+    //       says".
     const QString before = QStringLiteral("Studio/Ocean Waves [Ocean Waves]; Dell/Not set by WallpaperX [no picture]; tint [Ocean Waves]; accent %1; "
                                           "Ocean Waves On Studio").arg(red);
     accentIs(red);
@@ -722,7 +844,7 @@ void openingChangesNothing(const QString& scratch) {
     }
     const QString still = shownEverywhere(app);
     const QString sent = app.sentSince(from);
-    expect(opened.startsWith(u"Selected|River|") && still == before && sent.isEmpty(),
+    expect(opened.startsWith(u"River|") && still == before && sent.isEmpty(),
            QStringLiteral("S15.1263: River opened, the window says [%1] and the daemon was sent [%2]; the panel says [%3]").arg(still, sent, opened));
 
     from = app.daemonFake->calls.size();
@@ -749,10 +871,10 @@ void doubleClick(const QString& scratch) {
     // WHY-THIS-SHAPE: the daemon's calls are compared whole, read once no Apply runs and after a later status read, so "nothing" is not a
     //       wait that ran out. The wallpaper that sends nothing on Studio is then sent to Dell, so it is the screen that decides; the
     //       broken one is tried with Ocean Waves open, which Dell does not show and which must not be sent in its place.
-    // CONTROL: app/qml/Main.qml, control_batch.sh 2026-12-20, each alone, reverted: onSetRequested without its liveOutput test -> red,
-    //       "S15.1264: on Studio, a double click on what it shows sent [ocean on 0]"; its `window.applier.apply()` made `{}` -> red, "on River
-    //       [], and"; opening one that cannot be used leaving the
-    //       library's selection as it was -> red, "on the broken one [ocean on 1]".
+    // CONTROL: app/qml/Main.qml, control_batch.sh 2026-12-22, each alone, reverted: onSetRequested without its liveOutput test -> red,
+    //       "S15.1264: on Studio, a double click on what it shows sent [ocean on 0]"; its `window.applier.apply()` deleted -> red, "on
+    //       River [], and"; opening one that cannot be used leaving the library's selection as it was -> red, "on the broken one [ocean
+    //       on 1]".
     const QString shown = twice("ocean");
     const QString river = twice("river");
     const QString again = twice("river");
@@ -767,6 +889,14 @@ void doubleClick(const QString& scratch) {
            QStringLiteral("S15.1264: with Dell chosen, a double click on what it shows sent [%1], on the broken one [%2] and on Ocean Waves [%3]").arg(night, broken, ocean));
 }
 
+// The window's own object of a class: Qt's file window, or what asks the desktop for one.
+QObject* childOf(App& app, const char* className) {
+    for (QObject* child : app.window->findChildren<QObject*>()) {
+        if (child->inherits(className)) return child;
+    }
+    return nullptr;
+}
+
 void importOpens(const QString& scratch) {
     const auto package = zipBytes(scratch + QStringLiteral("/import.scratch"), videoOf("Dropped", kBlue));
     const QString file = scratch + QStringLiteral("/dropped.wpx");
@@ -776,16 +906,17 @@ void importOpens(const QString& scratch) {
     }
     // GOAL: S15.1265 -- a file picked in the window's Import opens in the panel once it is in the library, whatever screen is chosen meanwhile.
     //       Opening another wallpaper before that drops it: the library gets it, and the one the user opened stays; also where that is
-    //       the one the screen shows, already selected in the library, or one that cannot be used.
+    //       the one the screen shows, already selected in the library, which the panel then says it shows now, or one that cannot be used.
     // WHY-THIS-SHAPE: the library's scans are held from the moment the import ends, so "meanwhile" is a state and not a race; that the
     //       import is not listed yet is checked before the held scan is let go. Listed later, it settles in the same turn whether it
     //       is opened. The library's quiet period outlasts the test, so no scan of its own comes first.
-    // CONTROL: control_batch.sh 2026-12-20, each alone, reverted, in app/qml/Main.qml: onImportRequested made `{}` -> red, "the Import button opened no window
-    //       with the file to pick"; the import window's importFile() call deleted -> red, "S15.1265: nothing done meanwhile"; onSelectionChanged not opening what was selected elsewhere -> red, the same;
-    //       followWanted() calling select() -> red, "S15.1265: Dell chosen meanwhile"; onOpened following the wallpaper instead of
-    //       selecting it -> red, "S15.1265: River opened meanwhile"; selecting only one not selected yet -> red, "S15.1265: Ocean Waves, which
-    //       Studio shows, opened meanwhile"; the button named otherwise in app/qml/LibraryView.qml -> red, "the window shows no Import to click";
-    //       onOpened without clearSelection() -> red, "S15.1265: the broken one opened meanwhile".
+    // CONTROL: app/qml/Main.qml, control_batch.sh 2026-12-22, each alone, reverted: onImportRequested made `{}` -> red, "the Import
+    //       button opened no window with the file to pick"; importAll() importing nothing -> red, "S15.1265: nothing done meanwhile";
+    //       onSelectionChanged not opening what was selected elsewhere -> red, the same; followWanted() calling select() -> red,
+    //       "S15.1265: Dell chosen meanwhile"; open() following the wallpaper instead of selecting it -> red, "S15.1265: River opened
+    //       meanwhile"; selecting only one not selected yet -> red, "S15.1265: Ocean Waves, which Studio shows, opened meanwhile"; open()
+    //       without clearSelection() -> red, "S15.1265: the broken one opened meanwhile"; the button named otherwise in
+    //       app/qml/LibraryView.qml -> red, "the window shows no Import to click".
     // COVERAGE-ASSERT: all five were graded.
     struct Meanwhile {
         const char* what;
@@ -793,13 +924,13 @@ void importOpens(const QString& scratch) {
         const char* wanted;
     };
     const Meanwhile cases[] = {
-        {"nothing done", [](App&) {}, "Selected|Dropped|Set on Studio|On Studio|x"},
-        {"Dell chosen", [](App& app) { app.click(app.screen("DP-2"), "Dell"); }, "Selected|Dropped|Set on Dell|On Dell|x"},
-        {"River opened", [](App& app) { app.click(app.tile("river"), "River"); }, "Selected|River|Set on Studio|On Studio|x"},
+        {"nothing done", [](App&) {}, "Dropped|Set on Studio|On Studio"},
+        {"Dell chosen", [](App& app) { app.click(app.screen("DP-2"), "Dell"); }, "Dropped|Set on Dell|On Dell"},
+        {"River opened", [](App& app) { app.click(app.tile("river"), "River"); }, "River|Set on Studio|On Studio"},
         {"Ocean Waves, which Studio shows, opened", [](App& app) { app.click(app.tile("ocean"), "Ocean Waves"); },
-         "Selected|Ocean Waves|Set on Studio again|On Studio|x"},
+         "Showing now|Ocean Waves|Set on Studio again|On Studio"},
         {"the broken one opened", [](App& app) { app.click(app.tile("fort"), "the broken wallpaper"); },
-         "Selected|fort|WallpaperX cannot show this one|On Studio|x"},
+         "fort|WallpaperX cannot show this one|On Studio"},
     };
     int graded = 0;
     for (const Meanwhile& c : cases) {
@@ -814,13 +945,10 @@ void importOpens(const QString& scratch) {
             scans.emplace(2 * kWaitMs);
             ended = true;
         };
-        QObject* dialog = nullptr;
-        for (QObject* child : app.window->findChildren<QObject*>()) {
-            if (child->inherits("QQuickFileDialog")) dialog = child;
-        }
+        QObject* const dialog = childOf(app, "QQuickFileDialog");
         if (dialog != nullptr) dialog->setProperty("selectedFile", QUrl::fromLocalFile(file));
         app.click(buttonNamed(app.root(), QStringLiteral("Import wallpapers")), "Import");
-        // The window that lists the files is Qt's here and the desktop's own where it has one; either is a window apart.
+        // No desktop portal is on this bus, so the window that lists the files is Qt's.
         const auto openButton = [&]() -> QQuickItem* {
             for (QWindow* one : QGuiApplication::allWindows()) {
                 auto* const window = qobject_cast<QQuickWindow*>(one);
@@ -878,9 +1006,10 @@ void importMessages(const QString& scratch) {
     const QString wallpapers = app.library->directory();
 
     // GOAL: S15.82 -- the window's empty library names the folder the window's importer reads.
-    // CONTROL: app/qml/LibraryView.qml, control_batch.sh 2026-12-20, reverted: the sentence given the library's folder -> red, "S15.82: the
-    //       window's empty library does not say".
-    const QString empty = QStringLiteral("No wallpapers yet. Import a .wpx file, or put one in %1.").arg(drop);
+    // CONTROL: app/qml/LibraryView.qml, control_batch.sh 2026-12-22, reverted: the sentence given the library's folder -> red, "S15.82:
+    //       the window's empty library does not say".
+    const QString empty = QStringLiteral("No wallpapers yet. Import a video, a picture, a Wallpaper Engine wallpaper or a .wpx file, or drop it on this window. "
+                                         "A .wpx put in %1 is imported by itself.").arg(drop);
     expect(timesShown(app.root(), empty) == 1, QStringLiteral("S15.82: the window's empty library does not say \"%1\" once").arg(empty));
 
     // GOAL: S15.82, S15.1266 -- an import that failed and one that worked are each said once in the whole window, with the settings for every
@@ -999,11 +1128,263 @@ void unlistedMessage(const QString& scratch) {
     app.library->rescan();
     const bool steamOnly = waitFor([&] { return app.library->state() == LibraryManager::State::Ready && app.library->wallpapers().isEmpty() &&
                                                 app.library->problems().size() == 1; }, kWaitMs);
-    const int instructions = said(QStringLiteral("No wallpapers yet. Import a .wpx file, or put one in "));
+    const int instructions = said(QStringLiteral("No wallpapers yet. Import a video, "));
     const int steamSaid = said(heading + u'\n' + app.library->problems().value(0));
     expect(steamOnly && instructions == 1 && steamSaid == 1,
            QStringLiteral("P4.30: an empty library with only a Steam problem (reached %1) shows how to import %2 time(s) and says the problem %3")
                .arg(steamOnly).arg(instructions).arg(steamSaid));
+}
+
+// A stand-in for the desktop portal's file window: it takes each request, or refuses it, and answers one when told to.
+class FakePortal : public QDBusVirtualObject {
+public:
+    FakePortal() : m_bus(QDBusConnection::connectToBus(QDBusConnection::SessionBus, QStringLiteral("fake-portal"))) {}
+    ~FakePortal() override {
+        go();
+        m_bus.unregisterObject(kPath, QDBusConnection::UnregisterTree);
+        QDBusConnection::disconnectFromBus(m_bus.name());
+    }
+    // Empty on success, otherwise why it could not stand up.
+    QString start() {
+        if (!m_bus.registerVirtualObject(kPath, this, QDBusConnection::SubPath) || !m_bus.registerService(kName)) {
+            return QStringLiteral("not registered: ") + m_bus.lastError().message();
+        }
+        const QString owner = QDBusConnection::sessionBus().interface()->serviceOwner(kName);
+        return owner == m_bus.baseService() ? QString() : QStringLiteral("the name is owned by ") + owner;
+    }
+    void go() { m_bus.unregisterService(kName); }
+    // 0 with the files chosen, 1 as the user closing it, 2 otherwise.
+    void answer(uint response, const QStringList& files = {}) {
+        QStringList uris;
+        for (const QString& file : files) uris.append(QUrl::fromLocalFile(file).toString(QUrl::FullyEncoded));
+        QDBusMessage signal = QDBusMessage::createSignal(m_request, QStringLiteral("org.freedesktop.portal.Request"), QStringLiteral("Response"));
+        signal.setArguments({response, QVariantMap{{QStringLiteral("uris"), uris}}});
+        m_bus.send(signal);
+    }
+
+    bool refuses = false;
+    int requests = 0;
+
+    QString introspect(const QString&) const override { return {}; }
+    bool handleMessage(const QDBusMessage& message, const QDBusConnection& connection) override {
+        if (message.member() != u"OpenFile") return false;
+        ++requests;
+        if (refuses) return connection.send(message.createErrorReply(QStringLiteral("org.freedesktop.portal.Error.Failed"), QStringLiteral("no window for you")));
+        const QVariantMap options = qdbus_cast<QVariantMap>(message.arguments().value(2));
+        m_request = kPath + QStringLiteral("/request/") + message.service().mid(1).replace(u'.', u'_') + u'/' + options.value(QStringLiteral("handle_token")).toString();
+        return connection.send(message.createReply(QVariant::fromValue(QDBusObjectPath(m_request))));
+    }
+
+private:
+    const QString kName = QStringLiteral("org.freedesktop.portal.Desktop");
+    const QString kPath = QStringLiteral("/org/freedesktop/portal/desktop");
+    QDBusConnection m_bus;
+    QString m_request;
+};
+
+void importWindow(const QString& scratch) {
+    App app(scratch + QStringLiteral("/import-window"), {.screens = twoScreens(), .wallpapers = someWallpapers()});
+    if (!app.ok()) return;
+    FakePortal portal;
+    if (const QString fault = portal.start(); !fault.isEmpty()) {
+        testing::harnessFailure("S15.1293: the stand-in for the desktop portal could not stand up: " + fault.toStdString());
+        return;
+    }
+    QObject* const dialog = childOf(app, "QQuickFileDialog");
+    QObject* const picker = childOf(app, "wallpaperx::FilePicker");
+    if (dialog == nullptr || picker == nullptr) {
+        expect(false, QStringLiteral("S15.1293: the window has Qt's file window %1 and asks the desktop for one %2").arg(dialog != nullptr).arg(picker != nullptr));
+        return;
+    }
+    const auto qtsOpen = [&] { return dialog->property("visible").toBool(); };
+    // Presses Import and waits for the desktop to have been asked; then what `answer` does, and until the asking is over.
+    const auto pressed = [&](const std::function<void()>& answer) {
+        const int before = portal.requests;
+        app.click(buttonNamed(app.root(), QStringLiteral("Import wallpapers")), "Import");
+        const bool asked = waitFor([&] { return portal.requests == before + 1; }, kWaitMs) && settle(*app.window);
+        answer();
+        const bool over = waitFor([&] { return !picker->property("isOpen").toBool(); }, kWaitMs) && settle(*app.window);
+        const QString what = QStringLiteral("asked %1, over %2, Qt's window %3").arg(asked).arg(over).arg(qtsOpen());
+        if (qtsOpen()) {
+            QMetaObject::invokeMethod(dialog, "close");
+            if (!waitFor([&] { return !qtsOpen(); }, kWaitMs)) testing::harnessFailure("S15.1293: Qt's file window did not close");
+            settle(*app.window);
+        }
+        return what;
+    };
+    // GOAL: S15.1293 -- Import asks the desktop for its file window. Where the desktop refuses, fails with no window shown, or goes away
+    //       before one could, Qt's opens in its place; where the user closed the desktop's, by Cancel or by its title bar, none does, and
+    //       Import can be pressed again. The files chosen in it are imported, all of them, and a second press meanwhile asks for no second one.
+    // WHY-THIS-SHAPE: one window through them all, so each press also shows the one before left Import usable. A desktop may answer a title
+    //       bar's close as it does a failure, and the app having lost the focus tells them apart; that is the signal Qt sends, sent here, as
+    //       no other program can take the focus offscreen. Whether Qt's opens is settled in the turn the asking ends, which is waited for, so
+    //       "none" is no wait that ran out.
+    // CONTROL: control_batch.sh 2026-12-22, each alone, reverted. app/qml/Main.qml: chooseImports() opening Qt's at once -> red,
+    //       "S15.1293: the desktop refusing its file window: asked 0"; onUnavailable made `{}` -> red, "S15.1293: the desktop refusing
+    //       its file window: asked 1, over 1, Qt's window 0"; onChosen importing nothing -> red, "S15.1293: two files chosen in the
+    //       desktop's file window: asked 1, over 1, Qt's window 0; the picture is listed 0". app/file_picker.cpp: onResponse() giving up
+    //       on no answer -> red, "S15.1293: the desktop's file window failing: asked 1, over 1, Qt's window 0"; on the user's closing too
+    //       -> red, "S15.1293: the desktop's file window closed by Cancel: asked 1, over 1, Qt's window 1"; wherever the focus is -> red,
+    //       "S15.1293: the desktop's file window closed by its title bar: asked 1, over 1, Qt's window 1"; a portal that goes only ending
+    //       the asking -> red, "S15.1293: the desktop's portal gone before any window: asked 1, over 1, Qt's window 0"; open() without
+    //       its isOpen() test -> red, "S15.1293: the desktop was asked 7 time(s)".
+    // COVERAGE-ASSERT: the desktop was asked once for each of the six presses that counted.
+    const QString opensQts = QStringLiteral("asked 1, over 1, Qt's window 1");
+    const QString opensNone = QStringLiteral("asked 1, over 1, Qt's window 0");
+    portal.refuses = true;
+    const QString refused = pressed([] {});
+    portal.refuses = false;
+    const QString failed = pressed([&] { portal.answer(2); });
+    expect(refused == opensQts, QStringLiteral("S15.1293: the desktop refusing its file window: %1").arg(refused));
+    expect(failed == opensQts, QStringLiteral("S15.1293: the desktop's file window failing: %1").arg(failed));
+    const QString cancelled = pressed([&] { portal.answer(1); });
+    const QString titleBar = pressed([&] {
+        emit qGuiApp->applicationStateChanged(Qt::ApplicationInactive);
+        portal.answer(2);
+    });
+    expect(cancelled == opensNone, QStringLiteral("S15.1293: the desktop's file window closed by Cancel: %1").arg(cancelled));
+    expect(titleBar == opensNone, QStringLiteral("S15.1293: the desktop's file window closed by its title bar: %1").arg(titleBar));
+
+    const QString picture = scratch + QStringLiteral("/Sunset one.png");
+    const auto package = zipBytes(scratch + QStringLiteral("/picked.scratch"), videoOf("Picked", kBlue));
+    if (!package || !writeBytes(scratch + QStringLiteral("/picked.wpx"), *package) || !writeBytes(picture, pngBytes(640, 360))) {
+        testing::harnessFailure("S15.1293: the files to pick could not be written");
+        return;
+    }
+    const auto listed = [&](const char* title) {
+        return std::ranges::any_of(app.library->wallpapers(), [&](const Wallpaper& w) { return w.usable() && w.displayTitle() == QLatin1String(title); });
+    };
+    const QString chosen = pressed([&] {
+        app.click(buttonNamed(app.root(), QStringLiteral("Import wallpapers")), "Import");
+        portal.answer(0, {picture, scratch + QStringLiteral("/picked.wpx")});
+    });
+    const bool both = waitFor([&] { return listed("Sunset one") && listed("Picked"); }, kWaitMs);
+    expect(chosen == opensNone && both,
+           QStringLiteral("S15.1293: two files chosen in the desktop's file window: %1; the picture is listed %2 and the package %3")
+               .arg(chosen).arg(listed("Sunset one")).arg(listed("Picked")));
+    const QString gone = pressed([&] { portal.go(); });
+    expect(gone == opensQts, QStringLiteral("S15.1293: the desktop's portal gone before any window: %1").arg(gone));
+    expect(portal.requests == 6, QStringLiteral("S15.1293: the desktop was asked %1 time(s) for a file window, not 6").arg(portal.requests));
+}
+
+void droppedFiles(const QString& scratch) {
+    App app(scratch + QStringLiteral("/dropped"), {.screens = twoScreens(), .wallpapers = someWallpapers()});
+    if (!app.ok()) return;
+    const auto fileOf = [&](const char* name) { return scratch + u'/' + QString::fromLatin1(name); };
+    const auto package = zipBytes(fileOf("thrown.scratch"), videoOf("Thrown", kBlue));
+    // Of a size each: the same bytes again would be the wallpaper already there.
+    if (!package || !writeBytes(fileOf("thrown.wpx"), *package) || !writeBytes(fileOf("Meadow.png"), pngBytes(640, 360)) ||
+        !writeBytes(fileOf("Lake.png"), pngBytes(320, 180)) || !writeBytes(fileOf("Harbour.png"), pngBytes(480, 270))) {
+        testing::harnessFailure("S15.1292: the files to drop could not be written");
+        return;
+    }
+    const QString over = QStringLiteral("Drop to import");
+    // Carried in, held over the window and let go, as by a file manager that would rather move them: what the window says before,
+    // while and after, and whether it takes them as copies.
+    const auto drop = [&](const QStringList& files, const char* where) {
+        QMimeData carried;
+        QList<QUrl> urls;
+        for (const QString& file : files) urls.append(QUrl::fromLocalFile(file));
+        carried.setUrls(urls);
+        settle(*app.window);
+        const QQuickItem* const on = viewIn(app.root(), where);
+        const QPointF at = on != nullptr ? sceneRect(on).center() : QPointF();
+        const Qt::DropActions offered = Qt::CopyAction | Qt::MoveAction;
+        const int before = timesShown(app.root(), over);
+        QDragEnterEvent enter(at, offered, &carried, Qt::LeftButton, Qt::ShiftModifier);
+        QCoreApplication::sendEvent(app.window, &enter);
+        // As Qt sends it after the first, and answers the source by.
+        QDragMoveEvent move(at, offered, &carried, Qt::LeftButton, Qt::ShiftModifier);
+        QCoreApplication::sendEvent(app.window, &move);
+        settle(*app.window);
+        const int held = timesShown(app.root(), over);
+        QDropEvent let(at, offered, &carried, Qt::LeftButton, Qt::ShiftModifier);
+        QCoreApplication::sendEvent(app.window, &let);
+        settle(*app.window);
+        const auto taken = [](const QDropEvent& event) { return !event.isAccepted() ? 0 : int(event.dropAction()); };
+        return QStringLiteral("said %1, %2 and %3 time(s), taken as %4, then %5").arg(before).arg(held).arg(timesShown(app.root(), over)).arg(enter.isAccepted() ? taken(move) : 0).arg(taken(let));
+    };
+    const auto listed = [&](const char* title) {
+        return waitFor([&] { return std::ranges::any_of(app.library->wallpapers(), [&](const Wallpaper& w) { return w.usable() && w.displayTitle() == QLatin1String(title); }); }, kWaitMs);
+    };
+    // GOAL: S15.1292 -- files dropped anywhere on the window are imported, every one of them, over the library, over the panel and over the
+    //       settings alike; while they are held over it the window says "Drop to import", and it takes them only as copies, so the program
+    //       they come from keeps them.
+    // WHY-THIS-SHAPE: two at once, so taking only the first shows; a move is what the source proposes, so a window that takes what it is offered
+    //       shows. LIMIT: the events are sent to the window as Qt sends them; that a file manager's drag reaches it is the live desktop's.
+    // CONTROL: app/qml/Main.qml, control_batch.sh 2026-12-22, each alone, reverted: importAll() stopping after the first -> red,
+    //       "S15.1292: two files dropped on the library: said 0, 1 and 0 time(s), taken as 1, then 1; the picture is listed 1 and the
+    //       package 0"; onDropped importing nothing -> red, "it is listed 0"; onPositionChanged deleted -> red, "time(s), taken as 2,
+    //       then"; onDropped accepting what is proposed -> red, "time(s), taken as 1, then 2"; the words never shown -> red, "said 0, 0
+    //       and 0 time(s)"; the drop area only as wide as the library -> red, "S15.1292: a picture dropped on the panel: said"; off while
+    //       the settings are open -> red, "S15.1292: a picture dropped on the settings: said".
+    const QString right = QStringLiteral("said 0, 1 and 0 time(s), taken as 1, then 1");
+    const QString onLibrary = drop({fileOf("Meadow.png"), fileOf("thrown.wpx")}, "LibraryView");
+    const bool meadow = listed("Meadow");
+    const bool thrown = listed("Thrown");
+    expect(onLibrary == right && meadow && thrown,
+           QStringLiteral("S15.1292: two files dropped on the library: %1; the picture is listed %2 and the package %3").arg(onLibrary).arg(meadow).arg(thrown));
+    const QString onPanel = drop({fileOf("Lake.png")}, "WallpaperPanel");
+    const bool lake = listed("Lake");
+    expect(onPanel == right && lake, QStringLiteral("S15.1292: a picture dropped on the panel: %1; it is listed %2").arg(onPanel).arg(lake));
+    everyScreenSettings(*app.window, true);
+    const QString onSettings = drop({fileOf("Harbour.png")}, "SettingsView");
+    const bool harbour = listed("Harbour");
+    expect(onSettings == right && harbour, QStringLiteral("S15.1292: a picture dropped on the settings: %1; it is listed %2").arg(onSettings).arg(harbour));
+}
+
+void panelColour(const QString& scratch) {
+    App app(scratch + QStringLiteral("/colour"),
+            {.screens = twoScreens(), .wallpapers = someWallpapers(),
+             .showing = {{QStringLiteral("DP-1"), QStringLiteral("river")}, {QStringLiteral("DP-2"), QStringLiteral("night")}}});
+    if (!app.ok()) return;
+    // GOAL: S15.1291 -- the panel is in the colour of the wallpaper it shows, opened or not, and the rest of the window in that of the one the
+    //       chosen screen shows. While a colour is being read each keeps the one it had, never the logo's red; one with no preview gives the
+    //       panel that red.
+    // WHY-THIS-SHAPE: every value both colours ever had is compared, from the window's making on, so a red of one moment shows; each
+    //       wallpaper's colour is read here for the first time, so each change goes through a reading. The one with no preview comes last and
+    //       shows that a red would be recorded. That the panel draws in its colour is read from its Set button.
+    // CONTROL: app/qml/Main.qml, control_batch.sh 2026-12-22, each alone, reverted: panelAccent always the window's -> red, "S15.1291:
+    //       Ocean Waves opened, the panel was [#cfd3d9 #1ec81e], its button #1ec81e"; the window's colour from the panel's wallpaper ->
+    //       red, "S15.1291: Ocean Waves opened, the panel was"; the panel's `plain` deleted -> red, "S15.1291: the one with no preview
+    //       opened, the panel is"; the panel's palette.accent the window's -> red, "its button #1ec81e"; app/library/preview_color.cpp
+    //       answering "no colour" until the reading ends -> red, "S15.1291: at the start, River on Studio, the panel was [#cfd3d9 #ff4d6d
+    //       #1ec81e]".
+    const QString logo = QStringLiteral("#ff4d6d");
+    // Theme.unknownAccent, until something was read.
+    const QString none = QStringLiteral("#cfd3d9");
+    const QString green = accentOf(kGreen), blue = accentOf(kBlue), red = accentOf(kRed);
+    if (QSet<QString>{logo, none, green, blue, red}.size() != 5) {
+        testing::harnessFailure("S15.1291: the wallpapers' colours cannot be told apart, or from the logo's");
+        return;
+    }
+    const auto became = [&](const Colours& colours, const QString& wanted) {
+        return waitFor([&] { return colours.last() == wanted; }, kWaitMs) && settle(*app.window);
+    };
+    const auto drawn = [&](const char* text) {
+        const QQuickItem* const button = buttonNamed(app.root(), QString::fromLatin1(text));
+        const auto* background = button != nullptr ? button->property("background").value<QQuickItem*>() : nullptr;
+        return background != nullptr ? background->property("color").value<QColor>().name() : QStringLiteral("(none)");
+    };
+    static_cast<void>(became(app.panelColours, green) && became(app.windowColours, green));
+    expect(app.panelColours.text() == none + u' ' + green && app.windowColours.text() == none + u' ' + green,
+           QStringLiteral("S15.1291: at the start, River on Studio, the panel was [%1] and the window [%2]; River is %3")
+               .arg(app.panelColours.text(), app.windowColours.text(), green));
+    app.click(app.tile("ocean"), "Ocean Waves");
+    static_cast<void>(became(app.panelColours, red));
+    const QString opened = drawn("Set on Studio");
+    expect(app.panelColours.text() == QStringList{none, green, red}.join(u' ') && opened == red && app.windowColours.text() == none + u' ' + green,
+           QStringLiteral("S15.1291: Ocean Waves opened, the panel was [%1], its button %2, and the window [%3]; Ocean Waves is %4")
+               .arg(app.panelColours.text(), opened, app.windowColours.text(), red));
+    app.click(app.screen("DP-2"), "Dell");
+    static_cast<void>(became(app.windowColours, blue));
+    expect(app.panelColours.text() == QStringList{none, green, red}.join(u' ') && app.windowColours.text() == QStringList{none, green, blue}.join(u' '),
+           QStringLiteral("S15.1291: Dell chosen, which shows Night, the panel was [%1] and the window [%2]; Night is %3")
+               .arg(app.panelColours.text(), app.windowColours.text(), blue));
+    app.click(app.tile("fort"), "the broken wallpaper");
+    static_cast<void>(became(app.panelColours, logo));
+    expect(app.panelColours.last() == logo && app.windowColours.last() == blue,
+           QStringLiteral("S15.1291: the one with no preview opened, the panel is %1 and the window %2").arg(app.panelColours.last(), app.windowColours.last()));
 }
 
 // The popups open in the window -- lists, questions, the colour picker, Qt's own import window -- but for tooltips.
@@ -1199,7 +1580,7 @@ void settingsScreen(const QString& scratch) {
     everyScreenSettings(*app.window, false);
     const QString back = asLeft();
     expect(before == inLibrary && open == inSettings && seen() == inLibrary, QStringLiteral("S15.1267: the gear leaves %1; the × %2; before it %3").arg(open, seen(), before));
-    expect(back == scrolled && scrolled != untouched && scrolled.contains(u"Selected|River"),
+    expect(back == scrolled && scrolled != untouched && scrolled.contains(u"[River|"),
            QStringLiteral("S15.1267: opened with River open and scrolled, and closed with the ×, the library was %1 and is %2").arg(scrolled, back));
     wheelOver(*app.window, grids[0], QPoint(0, 120 * 40));
     app.click(search, "search field");
@@ -1775,14 +2156,15 @@ void percentInName(const QString& scratch) {
     if (!app.ok()) return;
     // GOAL: S15.55 -- a screen's name holding "%2" comes out whole wherever the window says it: the Set button, the heading of the screen's own
     //       settings, the mark in the library and the line under Set.
-    // CONTROL: app/qml/WallpaperPanel.qml, control_batch.sh 2026-12-20, each alone, reverted: the Set button's text filled as `qsTr("Set on %1%2")
-    //       .arg(root.screenName).arg("")` -> red, "S15.55: the panel says [Selected|River|Set on Dell |"; the heading's the same way -> red, "On Dell |x]"; the line under Set -> red, "and it keeps its
-    //       wallpaper 0"; app/qml/LibraryView.qml's mark -> red, "S15.55: ... the library marks what it shows 0 time(s)".
+    // CONTROL: app/qml/WallpaperPanel.qml, control_batch.sh 2026-12-22, each alone, reverted: the Set button's text filled as `qsTr("Set
+    //       on %1%2") .arg(root.screenName).arg("")` -> red, "S15.55: the panel says [River|Set on Dell |"; the heading's the same way ->
+    //       red, "|On Dell ]"; the line under Set -> red, "and it keeps its wallpaper 0"; app/qml/LibraryView.qml's mark -> red, "S15.55:
+    //       ... the library marks what it shows 0 time(s)".
     app.click(app.tile("river"), "River");
     const QString says = app.panelSays();
     const int marks = timesShown(viewIn(app.root(), "LibraryView"), QStringLiteral("On Dell %2"));
     const int keeps = timesShown(app.root(), QStringLiteral("Dell %2 keeps its wallpaper until you set this one."));
-    expect(says == u"Selected|River|Set on Dell %2|On Dell %2|x" && marks == 1 && keeps == 1,
+    expect(says == u"River|Set on Dell %2|On Dell %2" && marks == 1 && keeps == 1,
            QStringLiteral("S15.55: the panel says [%1]; the library marks what it shows %2 time(s), and it keeps its wallpaper %3").arg(says).arg(marks).arg(keeps));
 }
 
@@ -2887,7 +3269,7 @@ void gearInReach(App& app) {
     // WHY-THIS-SHAPE: a button behind the panel still counts as shown, so where it is drawn is compared with the panel, and the gear is
     //       clicked: the click goes to whatever lies on top there.
     // CONTROL: control_batch.sh 2026-12-21, each alone, reverted: app/qml/LibraryView.qml's search always 200 px wide and its tabs never narrower than
-    //       their words (`Layout.minimumWidth: tabRow.implicitWidth`) -> red, "S15.1267: in a 960 px window out of reach: [Import from"; one of the
+    //       their words (`Layout.minimumWidth: tabRow.implicitWidth`) -> red, "S15.1267: in a 960 px window out of reach: [the search from"; one of the
     //       two alone stays green, the other giving way; app/qml/Main.qml's library as wide as the window, under the panel -> red, "a click on
     //       the gear opens the settings 0".
     app.window->resize(960, 800);
@@ -2905,11 +3287,11 @@ void leastWidth(App& app) {
     //       import runs too; it is no wider than half a 1920 px screen.
     // WHY-THIS-SHAPE: the width is the window's own answer, whatever it is, and not a number of this file's. LIMIT: only a desktop holds a window
     //       to it; the offscreen platform does not, so that nothing gets narrower is the live desktop's.
-    // CONTROL: control_batch.sh 2026-12-21, each alone, reverted: app/qml/Main.qml's minimumWidth deleted -> red, "S15.1274: the least width the window
+    // CONTROL: control_batch.sh, Main.qml's 2026-12-21 and LibraryView.qml's 2026-12-22, each alone, reverted: app/qml/Main.qml's minimumWidth deleted -> red, "S15.1274: the least width the window
     //       gives the desktop is 0"; without the panel's width -> red, "out of reach: [the search from"; app/qml/LibraryView.qml's leastWidth without
     //       the room for Import and Settings -> red, "out of reach: [Settings from"; without that for the word "Search" -> red, "the search says
     //       "Search" cut off"; its leastTabs 0 -> red, "S15.1274: as narrow, while an import runs, out of reach: [Settings from"; 500 -> red,
-    //       "S15.1274: the least width the window gives the desktop is 1022"; the search given `enabled: false` -> red, "the search took """.
+    //       "S15.1274: the least width the window gives the desktop is 1086"; without the room for the order's icon -> red, "as narrow, while an import runs, out of reach: [Settings from"; the search given `enabled: false` -> red, "the search took """.
     const int least = app.window->minimumWidth();
     expect(least > 0 && least <= 960, QStringLiteral("S15.1274: the least width the window gives the desktop is %1").arg(least));
     if (least <= 0) return;
@@ -3017,6 +3399,66 @@ void sceneSections(App& app) {
         return;
     }
     look("the scene gone again", without);
+}
+
+// While it lives, the app reads this in place of the machine's mounts: `folder` is on a drive of `type`, the rest on a local disk.
+class MountTable {
+public:
+    MountTable(const QString& file, const QString& folder, const char* type) {
+        const QByteArray lines = "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n2 1 0:999 / " + QFile::encodeName(folder) + " rw - " + type + " server:/steam rw\n";
+        if (!writeBytes(file, lines)) return;
+        const std::scoped_lock lock(g_tableLock);
+        g_table = QFile::encodeName(file).toStdString();
+        g_tableReads = 0;
+    }
+    ~MountTable() {
+        const std::scoped_lock lock(g_tableLock);
+        g_table.clear();
+    }
+    MountTable(const MountTable&) = delete;
+    MountTable& operator=(const MountTable&) = delete;
+    int reads() const { return g_tableReads; }
+};
+
+void engineWhereItIs(App& app) {
+    // GOAL: S15.1294 -- the settings say of Wallpaper Engine whether it is found; where the only one is on a network drive, that it cannot be
+    //       used where it is, with the folder, the kind of drive and that a local disk is needed.
+    // WHY-THIS-SHAPE: one folder through the three, so only where it is differs; what is mounted is told by a table of the test's own, whose
+    //       reading is counted, since a test may not mount a network drive.
+    // CONTROL: control_batch.sh 2026-12-22, each alone, reverted. app/qml/SettingsView.qml: the words for a refusal deleted -> red,
+    //       "S15.1294: with Steam on a network drive the settings say [Wallpaper Engine|Not found in a Steam library"; its reason deleted
+    //       -> red, "the settings say [Wallpaper Engine|Cannot be used where it is]"; an install never said found -> red, "and with it
+    //       [Wallpaper Engine|Not found". app/library/wallpaper_engine.cpp refusing no file system -> red, "S15.1294: with Steam on a
+    //       network drive the settings say [Wallpaper Engine|Found in your Steam library]".
+    everyScreenSettings(*app.window, true);
+    const auto becomes = [&](const QString& wanted) {
+        app.library->rescan();
+        const auto says = [&] {
+            QQuickItem* const row = rowNamed(app.root(), QStringLiteral("Wallpaper Engine"));
+            return row != nullptr ? textsUnder(row).join(u'|') : QStringLiteral("(no such setting)");
+        };
+        static_cast<void>(waitFor([&] { return says() == wanted; }, kWaitMs));
+        return says();
+    };
+    const QString missing = QStringLiteral("Wallpaper Engine|Not found in a Steam library");
+    const QString found = QStringLiteral("Wallpaper Engine|Found in your Steam library");
+    const QString refused = QStringLiteral("Wallpaper Engine|Cannot be used where it is|Scenes cannot be drawn: %1 is on a file system (nfs4) that is not read "
+                                           "from, because a network drive that stops answering would freeze every screen. Wallpaper Engine has to be in a "
+                                           "Steam library on a local disk.").arg(app.steam);
+    const QString before = becomes(missing);
+    if (!QDir().mkpath(steamInstallFolder(app.steam) + QStringLiteral("/assets"))) {
+        testing::harnessFailure("S15.1294: Wallpaper Engine's folder could not be made");
+        return;
+    }
+    const QString there = becomes(found);
+    expect(before == missing && there == found, QStringLiteral("S15.1294: without Wallpaper Engine the settings say [%1], and with it [%2]").arg(before, there));
+    const MountTable table(app.steam + QStringLiteral(".mounts"), app.steam, "nfs4");
+    const QString remote = becomes(refused);
+    if (table.reads() == 0) {
+        testing::harnessFailure("S15.1294: the test's own table of mounts was never read");
+        return;
+    }
+    expect(remote == refused, QStringLiteral("S15.1294: with Steam on a network drive the settings say [%1]").arg(remote));
 }
 
 void rescanInSettings(const QString& scratch) {
@@ -3458,13 +3900,15 @@ QString accentIn(QObject* popup) {
 
 void settingsRed(App& app) {
     // GOAL: S15.1283 -- the settings for every screen are drawn in the logo's red (#ff4d6d), their question before a heavier frame rate too;
-    //       the panel and its own question keep the colour of the chosen screen's wallpaper, the window's, also once the settings are closed.
+    //       the panel, on the chosen screen's wallpaper, and its own question keep that one's colour, the window's, also once they are closed.
     // WHY-THIS-SHAPE: a switch that is on is drawn in the accent, so its track is read in both places; the question opens on the window's
     //       overlay, outside the settings, so its own accent is read for each selector that asks it. The window's colour is checked not to be
     //       the red, or the panel's could not tell.
-    // CONTROL: control_batch.sh 2026-12-21, each alone, reverted: app/qml/SettingsView.qml's `palette.accent` deleted -> red, "S15.1283: in the
-    //       settings a switch is drawn"; app/qml/FrameRateChoice.qml's question without `palette.accent: root.palette.accent` -> red, "S15.1283: in the
-    //       settings a switch is drawn #ff4d6d and their question #5896e0"; app/qml/Main.qml's `accent` made `Theme.logoRed` -> red, "S15.1283: the window's colour is #ff4d6d".
+    // CONTROL: control_batch.sh 2026-12-22, each alone, reverted: app/qml/SettingsView.qml's `palette.accent` deleted -> red, "S15.1283:
+    //       in the settings a switch is drawn"; app/qml/FrameRateChoice.qml's question without `palette.accent: root.palette.accent` ->
+    //       red, "S15.1283: in the settings a switch is drawn #ff4d6d and their question "; app/qml/Main.qml's `accent` made
+    //       `Theme.logoRed` -> red, "S15.1283: the window's colour is #ff4d6d"; the panel's palette.accent made so -> red, "S15.1283: the
+    //       window's colour is".
     const QString red = QStringLiteral("#ff4d6d");
     // Theme.unknownAccent, until the chosen screen's picture is read.
     if (!waitFor([&] { return app.window->property("accent").value<QColor>().name() != u"#cfd3d9"; }, kWaitMs) || !settle(*app.window)) {
@@ -3568,6 +4012,8 @@ int main(int argc, char* argv[]) {
     const std::pair<const char*, void (*)(const QString&)> windowPhases[] = {
         {"screenFollowed", screenFollowed},       {"openingChangesNothing", openingChangesNothing},
         {"doubleClick", doubleClick},             {"importOpens", importOpens},
+        {"importWindow", importWindow},           {"droppedFiles", droppedFiles},
+        {"panelColour", panelColour},
         {"importMessages", importMessages},       {"unlistedMessage", unlistedMessage},
         {"screenFailureOnce", screenFailureOnce}, {"settingsScreen", settingsScreen},
         {"settingsKeepPlace", settingsKeepPlace}, {"resizedInPlace", resizedInPlace},
@@ -3631,6 +4077,7 @@ int main(int argc, char* argv[]) {
     settingsPhase("gearInReach", gearInReach);
     settingsPhase("leastWidth", leastWidth);
     settingsPhase("sceneSections", sceneSections);
+    settingsPhase("engineWhereItIs", engineWhereItIs);
     runPhase("rescanInSettings", [&] { rescanInSettings(scratch); });
     settingsPhase("presets", presets);
     settingsPhase("sceneSettings", sceneSettings, withScene);

@@ -79,6 +79,7 @@ find_file(WALLPAPERX_LAVAPIPE_ICD
 add_library(wallpaperx-renderer STATIC
     renderer.cpp
     wallpaper_file.cpp
+    ../shared/refused_filesystem.cpp
     vulkan/gpu_fault.cpp
     vulkan/device.cpp
     vulkan/memory.cpp

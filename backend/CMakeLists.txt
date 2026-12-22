@@ -152,6 +152,7 @@ add_library(wallpaperx-daemon-lib STATIC
     daemon/wallpaper_manager_scenes.cpp
     daemon/wallpaper_properties.cpp
     daemon/watch_bus.cpp
+    ../shared/steam_libraries.cpp
 )
 
 target_include_directories(wallpaperx-daemon-lib PUBLIC
@@ -249,7 +250,8 @@ target_compile_options(wallpaperx-we-scripts PRIVATE -Werror=switch)
 target_compile_options(wallpaperx-scene-scripts PRIVATE -Werror=switch)
 
 # An album picture is a stranger's file, so it is decoded in a process of its own too (album_picture.h).
-add_executable(wallpaperx-album-picture daemon/album_picture_main.cpp daemon/we_compat/confinement.cpp ../renderer/wallpaper_file.cpp)
+add_executable(wallpaperx-album-picture daemon/album_picture_main.cpp daemon/we_compat/confinement.cpp ../renderer/wallpaper_file.cpp
+               ../shared/refused_filesystem.cpp)
 target_include_directories(wallpaperx-album-picture PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../shared
                            ${CMAKE_CURRENT_SOURCE_DIR}/../renderer ${STB_INCLUDE_DIR})
 set_target_properties(wallpaperx-album-picture PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)

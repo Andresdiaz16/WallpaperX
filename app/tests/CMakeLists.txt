@@ -181,14 +181,51 @@ wallpaperx_add_test(NAME app_importer COMMAND wallpaperx-importer-test)
 # One namespace child, bounded at 10 s (kNamespaceChildMs), plus about 30 s for the rest.
 set_tests_properties(app_importer PROPERTIES LABELS "novulkan" SKIP_RETURN_CODE 77 TIMEOUT 120)
 
+# S15.1330-S15.1340: videos, pictures and Wallpaper Engine folders imported, each made by the test itself. Stored pictures are
+# read as the daemon reads them, with stb_image. No bus.
+find_path(STB_INCLUDE_DIR NAMES stb_image.h PATH_SUFFIXES stb)
+if(STB_INCLUDE_DIR)
+    qt_add_executable(wallpaperx-import-media-test import_media_test.cpp ${WALLPAPERX_APP_LIBRARY_HEADERS})
+    wallpaperx_app_test_target(wallpaperx-import-media-test)
+    wallpaperx_app_library_test_target(wallpaperx-import-media-test)
+    target_include_directories(wallpaperx-import-media-test SYSTEM PRIVATE ${STB_INCLUDE_DIR})
+    target_link_libraries(wallpaperx-import-media-test PRIVATE wallpaperx-app-library ${CMAKE_DL_LIBS})
+    wallpaperx_add_test(NAME app_import_media COMMAND wallpaperx-import-media-test)
+    set_tests_properties(app_import_media PROPERTIES LABELS "novulkan" SKIP_RETURN_CODE 77 TIMEOUT 120
+                         ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+else()
+    wallpaperx_tests_not_registered("stb_image.h not found -- app_import_media (S15.1330-S15.1340) is not registered")
+endif()
+
+# S15.1341-S15.1343: a wallpaper's colour. No bus.
+if(Qt6Quick_FOUND)
+    qt_add_executable(wallpaperx-preview-color-test preview_color_test.cpp ${WALLPAPERX_APP_LIBRARY_HEADERS} ${WALLPAPERX_APP_PREVIEW_HEADERS})
+    wallpaperx_app_test_target(wallpaperx-preview-color-test)
+    wallpaperx_app_library_test_target(wallpaperx-preview-color-test)
+    target_link_libraries(wallpaperx-preview-color-test PRIVATE wallpaperx-app-preview wallpaperx-app-library Qt6::Quick)
+    wallpaperx_add_test(NAME app_preview_color COMMAND wallpaperx-preview-color-test)
+    set_tests_properties(app_preview_color PROPERTIES LABELS "novulkan" SKIP_RETURN_CODE 77 TIMEOUT 60
+                         ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+else()
+    wallpaperx_tests_not_registered("Qt6 Quick not found -- app_preview_color (S15.1341-S15.1343) is not registered")
+endif()
+
+# S15.1346: the files the app keeps its state in. No bus.
+qt_add_executable(wallpaperx-state-file-test state_file_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../state_file.cpp)
+wallpaperx_app_test_target(wallpaperx-state-file-test)
+target_include_directories(wallpaperx-state-file-test PRIVATE ${WALLPAPERX_APP_TESTS_DIR}/..)
+target_link_libraries(wallpaperx-state-file-test PRIVATE Qt6::Gui nlohmann_json::nlohmann_json PkgConfig::LIBZIP)
+wallpaperx_add_test(NAME app_state_file COMMAND wallpaperx-state-file-test)
+set_tests_properties(app_state_file PROPERTIES LABELS "novulkan" SKIP_RETURN_CODE 77 TIMEOUT 30)
+
 # The bus tests use the wrapper's private bus, which has no service directories, so nothing can be
 # auto-started on it (app_kscreen_launcher adds a bus of its own that can start only its test
 # stand-ins); dbus-run-session's default would let the real KScreen launcher start and read the
 # live compositor. The binaries prove both (refuseUnlessPrivateBus in fake_kscreen.h). Registered
 # on the same lookup of dbus-run-session the wrapper's --bus comes from (isolated_test.cmake), so
 # the two cannot disagree. Each has a bus, HOME and network of its own, so they run in parallel.
-set(picker_goals "S15.13, S15.17, S15.24, S15.26, S15.55, S15.1257-S15.1259")
-set(library_view_goals "S15.45, S15.46, S15.52, S15.55, S15.82, S15.1250-S15.1256, S15.1260, S15.1261, S15.1273")
+set(picker_goals "S15.13, S15.17, S15.24, S15.26, S15.55, S15.1257-S15.1259, S15.1321")
+set(library_view_goals "S15.45, S15.46, S15.52, S15.55, S15.82, S15.1250-S15.1256, S15.1260, S15.1261, S15.1273, S15.1310-S15.1313, S15.1318-S15.1320")
 set(main_window_goals "S15.54, S15.55, S15.82, S15.243, S15.245, S15.248-S15.250, S15.483-S15.486, S15.913, S15.1262-S15.1272, S15.1274, S15.1275, P4.382-P4.384")
 if(WALLPAPERX_DBUS_RUN_SESSION)
     # S15.6-S15.12, S15.14, S15.16, S15.18-S15.20, S15.23, S15.25, S15.26, S15.28: KScreenClient
@@ -287,6 +324,19 @@ if(WALLPAPERX_DBUS_RUN_SESSION)
     set_tests_properties(app_apply PROPERTIES LABELS "novulkan" SKIP_RETURN_CODE 77 TIMEOUT 120
                          ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0")
 
+    # S15.1344, S15.1345: the desktop's own file window, against a stand-in for the portal. GuiPrivate has the call by which a
+    # platform tells Qt that the focus went.
+    find_package(Qt6 REQUIRED COMPONENTS GuiPrivate)
+    qt_add_executable(wallpaperx-file-picker-test file_picker_test.cpp
+                      ${WALLPAPERX_APP_KDE_HEADERS} ${WALLPAPERX_APP_APPLY_HEADERS} ${WALLPAPERX_APP_LIBRARY_HEADERS})
+    wallpaperx_app_test_target(wallpaperx-file-picker-test)
+    wallpaperx_app_library_test_target(wallpaperx-file-picker-test)
+    target_include_directories(wallpaperx-file-picker-test PRIVATE ${WALLPAPERX_APP_TESTS_DIR}/..)
+    target_link_libraries(wallpaperx-file-picker-test PRIVATE Qt6::GuiPrivate wallpaperx-app-control wallpaperx-app-library wallpaperx-app-kde)
+    wallpaperx_add_test(NAME app_file_picker COMMAND wallpaperx-file-picker-test)
+    set_tests_properties(app_file_picker PROPERTIES LABELS "novulkan" SKIP_RETURN_CODE 77 TIMEOUT 90
+                         ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
     # P4.419-P4.421: whether Plasma still runs the plugin of before an update, and its restart, against
     # stand-ins for the daemon, plasmashell and systemd.
     qt_add_executable(wallpaperx-plasma-update-test plasma_update_test.cpp
@@ -296,6 +346,16 @@ if(WALLPAPERX_DBUS_RUN_SESSION)
     target_link_libraries(wallpaperx-plasma-update-test PRIVATE wallpaperx-app-control wallpaperx-app-library wallpaperx-app-kde)
     wallpaperx_add_test(NAME app_plasma_update COMMAND wallpaperx-plasma-update-test)
     set_tests_properties(app_plasma_update PROPERTIES LABELS "novulkan" SKIP_RETURN_CODE 77 TIMEOUT 90)
+
+    # S15.1314-S15.1317: the library's orders and what is kept of it between starts, against a stand-in for the daemon.
+    qt_add_executable(wallpaperx-library-shelf-test library_shelf_test.cpp
+                      ${WALLPAPERX_APP_KDE_HEADERS} ${WALLPAPERX_APP_APPLY_HEADERS} ${WALLPAPERX_APP_LIBRARY_HEADERS})
+    wallpaperx_app_test_target(wallpaperx-library-shelf-test)
+    wallpaperx_app_library_test_target(wallpaperx-library-shelf-test)
+    target_include_directories(wallpaperx-library-shelf-test PRIVATE ${WALLPAPERX_APP_TESTS_DIR}/..)
+    target_link_libraries(wallpaperx-library-shelf-test PRIVATE wallpaperx-app-control wallpaperx-app-library wallpaperx-app-kde)
+    wallpaperx_add_test(NAME app_library_shelf COMMAND wallpaperx-library-shelf-test)
+    set_tests_properties(app_library_shelf PROPERTIES LABELS "novulkan" SKIP_RETURN_CODE 77 TIMEOUT 60)
 
     # S15.959-S15.964, S15.967: the monitor list read through libKF6Screen in this process, and the
     # run-time choice of source. Only where the app builds that source; AddressSanitizer for S15.964.
@@ -398,6 +458,7 @@ else()
     wallpaperx_tests_not_registered("dbus-run-session not found -- app_kscreen_client (S15.6-S15.12, S15.14, S15.16, S15.18-S15.20, "
                     "S15.23, S15.25, S15.26, S15.28), app_kscreen_launcher (S15.27, S15.29, S15.30), app_installed_starts "
                     "(S15.15), app_single_instance (S15.83, S15.84, S15.93-S15.95), app_apply (S15.226-S15.253, S15.256-S15.264), "
+                    "app_file_picker (S15.1344, S15.1345), "
                     "app_monitor_picker (${picker_goals}), app_library_view (${library_view_goals}) and app_main_window "
                     "(${main_window_goals}) are not registered")
 endif()

@@ -24,7 +24,11 @@
 
 namespace wallpaperx {
 
-// The library's wallpapers as rows of one role, "modelData", holding the Wallpaper.
+// Whether `path`, as the daemon says what a screen shows, is of the wallpaper in the folder `filePath`: a file in it, or for
+// a scene the folder.
+bool isPathOf(const QString& path, const QString& filePath);
+
+// Wallpapers as rows of one role, "modelData", holding the Wallpaper.
 class WallpaperListModel : public QAbstractListModel {
     Q_OBJECT
 
@@ -71,14 +75,13 @@ class LibraryManager : public QObject {
     Q_PROPERTY(QStringList problems READ problems NOTIFY stateChanged)
     Q_PROPERTY(QString directory READ directory CONSTANT)
     Q_PROPERTY(QList<wallpaperx::Wallpaper> wallpapers READ wallpapers NOTIFY wallpapersChanged)
-    // The same list as a model, for a view that should keep its place when one row changes.
-    Q_PROPERTY(QAbstractItemModel* wallpaperModel READ wallpaperModel CONSTANT)
     // Whether a Wallpaper Engine scene is listed, usable or not: one whose project.json can be read.
     Q_PROPERTY(bool holdsScenes READ holdsScenes NOTIFY wallpapersChanged)
     Q_PROPERTY(QString selectedPath READ selectedPath NOTIFY selectionChanged)
     Q_PROPERTY(wallpaperx::Wallpaper selectedWallpaper READ selectedWallpaper NOTIFY selectionChanged)
     Q_PROPERTY(QVariantMap propertyValues READ propertyValues NOTIFY propertyValuesChanged)
     Q_PROPERTY(QString wallpaperEngineInstall READ wallpaperEngineInstall NOTIFY wallpaperEngineInstallChanged)
+    Q_PROPERTY(QString wallpaperEngineRefusal READ wallpaperEngineRefusal NOTIFY wallpaperEngineInstallChanged)
 
 public:
     // Loading: the first scan has not finished. Ready: `wallpapers` and `problems` are the latest
@@ -110,8 +113,11 @@ public:
     // why the latest scan threw if it did, then the lists in root order, then the Workshop folders.
     QStringList problems() const;
     QString directory() const { return m_directory; }
-    QList<Wallpaper> wallpapers() const { return m_model.wallpapers(); }
-    QAbstractItemModel* wallpaperModel() { return &m_model; }
+    // As listedBefore orders them.
+    QList<Wallpaper> wallpapers() const { return m_wallpapers; }
+    // The one a screen shows, by the path the daemon gives, usable or not; one with no filePath when none is listed. A
+    // binding is not told when that changes: it reads `wallpapers` too.
+    Q_INVOKABLE wallpaperx::Wallpaper wallpaperHolding(const QString& path) const;
     bool holdsScenes() const;
     // Empty, or a usable wallpaper in `wallpapers`.
     QString selectedPath() const { return m_selection; }
@@ -122,8 +128,10 @@ public:
     // propertyValues() as the daemon is sent them (Wallpaper::sentValues).
     QVariantMap sentValues() const;
     // Wallpaper Engine's own folder, whose assets/ its scenes need, as of the latest scan; empty when
-    // no Steam library has it.
-    QString wallpaperEngineInstall() const { return m_wallpaperEngineInstall; }
+    // no Steam library has one the daemon uses.
+    QString wallpaperEngineInstall() const { return m_engineInstall.usable() ? m_engineInstall.folder : QString(); }
+    // Why the only one there is cannot be used, a sentence; empty when one can, or there is none.
+    QString wallpaperEngineRefusal() const { return m_engineInstall.refusal; }
 
     // Reads the folder again. The current list stays until the new one replaces it. A scan
     // already running is finished and published first, then one more follows it however many
@@ -207,7 +215,7 @@ private:
     std::optional<Problems> m_problems;
     // Why the latest scan published threw; empty when it read.
     QString m_scanFailure;
-    WallpaperListModel m_model;
+    QList<Wallpaper> m_wallpapers;
     QString m_selection;
     // Values the user set on the selected wallpaper, each one it accepts: checked when set, and
     // pruned by settle() whenever the wallpaper is read again.
@@ -226,7 +234,8 @@ private:
     std::map<QString, std::unique_ptr<FolderWatcher>> m_libraryListWatchers;
     // By folder: the Workshop item folders of the latest scan published.
     std::map<QString, std::unique_ptr<FolderWatcher>> m_itemFolderWatchers;
-    QString m_wallpaperEngineInstall;
+    // The best of the latest scan published.
+    EngineInstall m_engineInstall;
 };
 
 } // namespace wallpaperx

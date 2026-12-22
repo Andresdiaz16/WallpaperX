@@ -155,8 +155,8 @@ struct Wallpaper {
     Q_PROPERTY(bool declaresSettings READ declaresSettings CONSTANT)
 
 public:
-    // Library: a WallpaperX wallpaper. WallpaperEngine: a Workshop item, whose folder is Steam's and
-    // is only ever read.
+    // Library: a WallpaperX wallpaper. WallpaperEngine: a Workshop item, whose folder is Steam's and is only ever
+    // read, or a copy of one imported into the library's own folder.
     enum class Source { Library, WallpaperEngine };
 
     Source source = Source::Library;
@@ -165,6 +165,9 @@ public:
     QString fileName;
     // wallpaper.json in a folder, the whole file for an archive; not given to QML.
     FileStamp stamp;
+    // When the folder was created on this disk, or last modified where the file system does not say, in nanoseconds
+    // since the epoch; 0 for an archive. Not given to QML.
+    qint64 folderCreatedNs = 0;
     QString problem;
 
     // "static", "video", "shader", or "scene" for a Wallpaper Engine scene: the values SetWallpaper takes.
@@ -266,7 +269,8 @@ std::expected<Wallpaper, QString> parseManifest(const QByteArray& json);
 // from it. The sound keys are not judged: that needs the asset probed for sound, which only a
 // folder read does.
 Wallpaper readWallpaper(int fd, const QString& path);
-// Reads one wallpaper folder by the same rules, and judges the sound keys. The folder itself must
+// Reads one wallpaper folder by the same rules, and judges the sound keys; one with a project.json and no
+// wallpaper.json is an imported Wallpaper Engine wallpaper, read by readWorkshopItem(). The folder itself must
 // not be a link, and every file wallpaper.json names must, its links followed, be a file inside it.
 Wallpaper readWallpaperFolder(const QString& path);
 
@@ -285,7 +289,7 @@ bool listedBefore(const Wallpaper& a, const Wallpaper& b);
 
 // scanLibrary's walk, for any folder format: each subfolder directly in `directory` that is not hidden,
 // read by `read` from the open `directory` as its entry `name`, shown as `path`; each link to a folder
-// listed broken with `linkProblem`. A directory that does not exist lists none. Not sorted.
+// listed broken with `linkProblem`. Every one is given its folderCreatedNs here. A directory that does not exist lists none. Not sorted.
 using FolderReader = std::function<Wallpaper(int directoryFd, const QByteArray& name, const QString& path)>;
 std::expected<QList<Wallpaper>, QString> readFolders(const QString& directory, const FolderReader& read,
                                                      const QString& linkProblem);

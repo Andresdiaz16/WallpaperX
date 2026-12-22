@@ -13,16 +13,27 @@ T.ComboBox {
 
     // Drawn in place of `displayText` where the box has not the room for that; with none, that is cut short.
     property string briefText: ""
+    // A Glyph's kind, drawn before the text; none where empty.
+    property string glyph: ""
+    // Only the glyph, where the box has not the room for more.
+    property bool glyphOnly: false
 
+    readonly property int glyphSize: 14
     readonly property int chevronSize: 12
     readonly property int gap: 6
     // The widest of the entries and the text shown, which may be none of them.
-    readonly property real textWidth: {
+    readonly property real textWidth: Math.max(Math.ceil(measure.advanceWidth(control.displayText)), control.widestEntry(measure))
+    // With its glyph, its widest text and its chevron.
+    readonly property real wholeWidth: control.leftPadding + (control.glyph !== "" ? control.glyphSize + control.gap : 0)
+        + control.textWidth + control.gap + control.chevronSize + control.rightPadding
+    readonly property int entryPadding: 10
+
+    function widestEntry(metrics: FontMetrics): real {
         void control.model;
         void control.textRole;
-        let widest = measure.advanceWidth(control.displayText);
+        let widest = 0;
         for (let i = 0; i < control.count; ++i)
-            widest = Math.max(widest, measure.advanceWidth(control.textAt(i)));
+            widest = Math.max(widest, metrics.advanceWidth(control.textAt(i)));
         return Math.ceil(widest);
     }
 
@@ -53,8 +64,20 @@ T.ComboBox {
         layoutDirection: control.mirrored ? Qt.RightToLeft : Qt.LeftToRight
         spacing: control.gap
 
+        // Most boxes have none.
+        Loader {
+            active: control.glyph !== ""
+            visible: active
+            sourceComponent: Glyph {
+                implicitWidth: control.glyphSize
+                implicitHeight: control.glyphSize
+                kind: control.glyph
+                color: Theme.mutedText
+            }
+        }
         Text {
             Layout.fillWidth: true
+            visible: !control.glyphOnly
             color: Theme.text
             font: control.font
             text: control.briefText !== "" && measure.advanceWidth(control.displayText) > width ? control.briefText : control.displayText
@@ -62,6 +85,7 @@ T.ComboBox {
             elide: Text.ElideRight
         }
         Glyph {
+            visible: !control.glyphOnly
             implicitWidth: control.chevronSize
             implicitHeight: control.chevronSize
             kind: "chevron"
@@ -71,7 +95,7 @@ T.ComboBox {
 
     verticalPadding: 7
     horizontalPadding: 8
-    implicitWidth: Math.max(140, control.textWidth + control.gap + control.chevronSize + control.leftPadding + control.rightPadding)
+    implicitWidth: Math.max(140, control.wholeWidth)
     implicitHeight: Math.max(32, control.implicitContentHeight + control.topPadding + control.bottomPadding)
 
     // Under the box and as wide; never taller than the window holds, the rest scrolled to.
@@ -97,6 +121,7 @@ T.ComboBox {
         required property int index
 
         width: control.popup.availableWidth
+        horizontalPadding: control.entryPadding
         highlighted: entry.index === control.highlightedIndex
         font.weight: entry.index === control.currentIndex ? Font.DemiBold : Font.Normal
         text: control.textAt(entry.index)

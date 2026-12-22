@@ -4,7 +4,8 @@
 // LibraryManager over a scratch library of wallpaper folders and a real Importer, and served
 // previews by the real PreviewImageProvider. The panel's screens and daemon are stand-ins on the private
 // bus, or services nobody owns there. What Main.qml wires between the two is app_main_window's. Goals S15.45,
-// S15.46, S15.52, S15.55, S15.82, S15.1250-S15.1256, S15.1260, S15.1261, S15.1273, S15.1281-S15.1283 and P4.250 in GOALS.md, and
+// S15.46, S15.52, S15.55, S15.82, S15.1250-S15.1256, S15.1260, S15.1261, S15.1273, S15.1281-S15.1283, S15.1310-S15.1313,
+// S15.1318-S15.1320 and P4.250 in GOALS.md, and
 // those named below.
 
 #include "animated_preview.h"
@@ -16,9 +17,11 @@
 #include "kscreen_client.h"
 #include "kscreen_fixtures.h"
 #include "library_manager.h"
+#include "library_shelf.h"
 #include "plasma_controller.h"
 #include "preview_image_provider.h"
 #include "qml_load.h"
+#include "state_file.h"
 #include "we_fixtures.h"
 #include "wpx_fixtures.h"
 #include "wpx_package.h"
@@ -64,7 +67,7 @@ using wallpaperx::testing::notVerified;
 
 namespace {
 
-constexpr const char* kGoals = "S15.45, S15.46, S15.52, S15.55, S15.82, S15.1250-S15.1256, S15.1260, S15.1261, S15.1273, S15.1281-S15.1283, P4.250";
+constexpr const char* kGoals = "S15.45, S15.46, S15.52, S15.55, S15.82, S15.1250-S15.1256, S15.1260, S15.1261, S15.1273, S15.1281-S15.1283, S15.1310-S15.1313, S15.1318-S15.1320, P4.250";
 constexpr int kWaitMs = 5000;
 // The width the app gives the panel at first (Theme.panelWidth); the user can make it wider or narrower.
 constexpr double kPanelWidth = 360;
@@ -157,6 +160,22 @@ std::unique_ptr<QQuickItem> load(QQmlEngine& engine, QQuickWindow& window, const
     return std::unique_ptr<QQuickItem>(item);
 }
 
+// `type` with a shelf of its own for `library`, over a daemon nobody runs; both go with the view, after its items.
+std::unique_ptr<QQuickItem> loadWithShelf(QQmlEngine& engine, QQuickWindow& window, const char* type, LibraryManager& library, QVariantMap given,
+                                          QSizeF size = {}) {
+    static int made = 0;
+    auto daemon = std::make_unique<DaemonClient>(QDBusConnection::sessionBus(), QStringLiteral("io.wallpaperx.test.Daemon.unowned"));
+    auto shelf = std::make_unique<LibraryShelf>(library, *daemon, stateFilePath(QLatin1StringView("shelf-of-view-")) + QString::number(++made));
+    given.insert(QStringLiteral("shelf"), QVariant::fromValue(shelf.get()));
+    auto view = load(engine, window, type, given, size);
+    if (view) {
+        shelf.release()->setParent(view.get());
+        daemon.release()->setParent(view.get());
+    }
+    return view;
+}
+LibraryShelf& shelfOf(const std::unique_ptr<QQuickItem>& view) { return *view->findChild<LibraryShelf*>(Qt::FindDirectChildrenOnly); }
+
 // The library view with no screens above it, on no screen and with nothing open, but for what `more` gives it.
 std::unique_ptr<QQuickItem> loadLibrary(QQmlEngine& engine, QQuickWindow& window, LibraryManager& library, Importer& importer,
                                         const QVariantMap& more = {}) {
@@ -165,7 +184,7 @@ std::unique_ptr<QQuickItem> loadLibrary(QQmlEngine& engine, QQuickWindow& window
                       {QStringLiteral("showingOn"), QVariantMap{}},
                       {QStringLiteral("openPath"), QString()}};
     given.insert(more);
-    return load(engine, window, "LibraryView", given);
+    return loadWithShelf(engine, window, "LibraryView", library, given);
 }
 
 // Clients of services nobody owns on this bus: no screen is listed, so nothing can be set anywhere.
@@ -182,7 +201,7 @@ struct Unserved {
 // taken from the chosen screen.
 std::unique_ptr<QQuickItem> loadPanel(QQmlEngine& engine, QQuickWindow& window, LibraryManager& library, KScreenClient& kscreen,
                                       DaemonClient& daemon, ApplyController& applier, bool opened = true) {
-    auto view = load(engine, window, "WallpaperPanel",
+    auto view = loadWithShelf(engine, window, "WallpaperPanel", library,
                      {{QStringLiteral("library"), QVariant::fromValue(&library)},
                       {QStringLiteral("applier"), QVariant::fromValue(&applier)},
                       {QStringLiteral("kscreen"), QVariant::fromValue(&kscreen)},
@@ -251,6 +270,39 @@ void type(QQuickWindow& window, const QString& text) {
         QTest::keyClick(&window, c.toLatin1());
     }
     settleEvents(window);
+}
+
+QRectF rectOf(const QQuickItem* item) { return item->mapRectToScene(QRectF(0, 0, item->width(), item->height())); }
+
+// The library view's tiles, row by row as the user reads them.
+QList<QQuickItem*> tilesOf(QQuickItem* view) {
+    QList<QQuickItem*> tiles;
+    collect<Wallpaper>(view, tiles);
+    tiles.removeIf([](const QQuickItem* tile) { return !tile->isVisible(); });
+    std::ranges::sort(tiles, {}, [](const QQuickItem* tile) { return std::pair(std::round(rectOf(tile).top()), rectOf(tile).left()); });
+    return tiles;
+}
+QString titleOf(const QQuickItem* tile) { return tile->property("modelData").value<Wallpaper>().displayTitle(); }
+QString titlesOf(QQuickItem* view) {
+    QStringList titles;
+    for (const QQuickItem* tile : tilesOf(view)) titles.append(titleOf(tile));
+    return titles.join(u", ");
+}
+QQuickItem* tileTitled(QQuickItem* view, const char* title) {
+    for (QQuickItem* tile : tilesOf(view)) {
+        if (titleOf(tile) == QLatin1String(title)) return tile;
+    }
+    return nullptr;
+}
+// The heart of a tile or of the panel, shown or not.
+QQuickItem* heartOf(QQuickItem* item) {
+    QQuickItem* const heart = item ? buttonNamed(item, QStringLiteral("Add to favourites")) : nullptr;
+    return heart || !item ? heart : buttonNamed(item, QStringLiteral("Remove from favourites"));
+}
+// A tab as the user reads it: its name and how many it holds.
+QString tabReads(QQuickItem* view, const char* name) {
+    QQuickItem* const tab = buttonNamed(view, QString::fromLatin1(name));
+    return tab && tab->isVisible() ? textsUnder(tab).replace(u'|', u' ').trimmed() : QStringLiteral("(none)");
 }
 
 double topOf(const QQuickItem* item) {
@@ -436,6 +488,25 @@ void detail(QQmlEngine& engine, QQuickWindow& window, LibraryManager& library, c
     const bool said = textReading(view.get(), QStringLiteral("Choose a screen at the top to set it on.")) != nullptr;
     expect(stateOf(set) == u"disabled" && stateOf(reset) == u"enabled" && said,
            QStringLiteral("S15.46: with no screen chosen Set is %1, Reset is %2, and the panel says to choose one %3").arg(stateOf(set), stateOf(reset)).arg(said));
+
+    // GOAL: S15.1310 -- the panel's heart marks the wallpaper it shows as a favourite, and unmarks it.
+    // CONTROL: app/qml/WallpaperPanel.qml, control_batch.sh 2026-12-22, each alone, reverted: the heart's onClicked made `{}` -> red,
+    //       "S15.1310: the panel's heart marked []"; its `marked:` made `false` -> red, "and then offers [Add to favourites]".
+    {
+        LibraryShelf& shelf = shelfOf(view);
+        const auto offers = [&] {
+            const QQuickItem* heart = heartOf(view.get());
+            return heart && heart->isVisible() ? heart->property("text").toString() : QStringLiteral("(nothing)");
+        };
+        const QString atFirst = offers();
+        click(window, heartOf(view.get()));
+        const QStringList marked = shelf.favourites();
+        const QString then = offers();
+        click(window, heartOf(view.get()));
+        expect(atFirst == u"Add to favourites" && marked == QStringList{ocean} && then == u"Remove from favourites" && shelf.favourites().isEmpty(),
+               QStringLiteral("S15.1310: the panel's heart marked [%1], offering [%2] before, and then offers [%3]; a second click left [%4]")
+                   .arg(marked.join(u", "), atFirst, then, shelf.favourites().join(u", ")));
+    }
 
     QList<QQuickItem*> rows;
     collect<WallpaperProperty>(view.get(), rows);
@@ -800,7 +871,7 @@ void busyGrid(QQmlEngine& engine, QQuickWindow& window, const QString& root) {
         const QString got = name.evaluate().toString();
         const QString problem = titled->property("modelData").value<Wallpaper>().problem;
         const QString want = webTitle + QStringLiteral(", cannot be used: ") + problem;
-        expect(!name.hasError() && got == want && problem == u"Wallpaper Engine web wallpapers are not supported.",
+        expect(!name.hasError() && got == want && problem == u"It is a web wallpaper, which WallpaperX cannot show yet.",
                QStringLiteral("S15.55: the titled broken tile's accessible name is \"%1\"%2, not \"%3\"")
                    .arg(got, name.hasError() ? QStringLiteral(" (") + name.error().toString() + u')' : QString(), want));
     }
@@ -825,8 +896,8 @@ void busyGrid(QQmlEngine& engine, QQuickWindow& window, const QString& root) {
     // CONTROL: control_batch.sh, re-run 2026-12-20 on the filtered grid, each alone, reverted: app/library/library_manager.cpp,
     //       WallpaperListModel::assign() made a reset (`beginResetModel(); m_rows = std::move(wallpapers);
     //       endResetModel(); return;` first) -> red, "S15.52: after tile01 changed (reread 1) the grid's contentY went";
-    //       app/qml/LibraryView.qml, the shown model's `model: root.library.wallpaperModel` made
-    //       `root.library.wallpapers` -> red, the same line; IN_CLOSE_WRITE, IN_MODIFY and IN_ATTRIB deleted from
+    //       app/qml/LibraryView.qml, the shown model's `model: root.shelf.model` made
+    //       `root.library.wallpapers` (re-run 2026-12-22) -> red, the same line; IN_CLOSE_WRITE, IN_MODIFY and IN_ATTRIB deleted from
     //       app/library/folder_watcher.cpp's kInsideEvents, so the rewrite is never re-read -> red, "(reread 0)". (Without
     //       IN_CLOSE_WRITE alone the two others still report it, and this stays green.)
     // COVERAGE-ASSERT: the grid was scrolled away from the top, a wallpaper with no tile was found,
@@ -901,21 +972,21 @@ void narrowTabs(QQmlEngine& engine, QQuickWindow& window, const QString& root) {
         notVerified("S15.1273", "the library view did not load, was never laid out or never had the keyboard");
         return;
     }
-    const QStringList names{QStringLiteral("All"), QStringLiteral("Scenes"), QStringLiteral("Videos"), QStringLiteral("Pictures")};
-    const QStringList kinds{QStringLiteral("all"), QStringLiteral("scene"), QStringLiteral("video"), QStringLiteral("static")};
+    const QStringList names{QStringLiteral("All"), QStringLiteral("Scenes"), QStringLiteral("Videos"), QStringLiteral("Pictures"), QStringLiteral("Favourites")};
+    const QStringList kinds{QStringLiteral("all"), QStringLiteral("scene"), QStringLiteral("video"), QStringLiteral("static"), QStringLiteral("favourite")};
     QList<QQuickItem*> tabs;
     for (const QString& name : names) tabs.append(buttonNamed(view.get(), name));
     QQuickItem* const search = firstInheriting(view.get(), "QQuickTextField");
+    QQuickItem* const sort = firstInheriting(view.get(), "QQuickComboBox");
     QQuickItem* const plus = buttonNamed(view.get(), QStringLiteral("Import wallpapers"));
     QQuickItem* const gear = buttonNamed(view.get(), QStringLiteral("Settings"));
-    if (tabs.contains(nullptr) || search == nullptr || plus == nullptr || gear == nullptr) {
-        harnessFailure("S15.1273: the tabs, the search, Import or Settings could not be found in the view");
+    if (tabs.contains(nullptr) || search == nullptr || sort == nullptr || plus == nullptr || gear == nullptr) {
+        harnessFailure("S15.1273: the tabs, the sort list, the search, Import or Settings could not be found in the view");
         return;
     }
-    const auto rectOf = [](const QQuickItem* item) { return item->mapRectToScene(QRectF(0, 0, item->width(), item->height())); };
-    // The part of a tab the user sees: within the view, whatever clips it, and left of the search.
+    // The part of a tab the user sees: within the view, whatever clips it, and left of the sort list.
     const auto seen = [&](const QQuickItem* tab) {
-        QRectF part = rectOf(tab) & QRectF(0, 0, rectOf(search).left(), view->height());
+        QRectF part = rectOf(tab) & QRectF(0, 0, rectOf(sort).left(), view->height());
         for (const QQuickItem* above = tab->parentItem(); above != nullptr; above = above->parentItem()) {
             if (above->clip()) part &= rectOf(above);
         }
@@ -926,55 +997,62 @@ void narrowTabs(QQmlEngine& engine, QQuickWindow& window, const QString& root) {
     const auto inReach = [&](const QQuickItem* tab) { return seen(tab).width() >= std::min(tab->width(), row) - 1 && seen(tab).width() >= 24; };
     const auto kind = [&] { return view->property("kind").toString(); };
 
-    // GOAL: S15.1273 -- in a view too narrow for all four tabs, down to the narrowest the window allows, the chosen one stays in view as the view
+    // GOAL: S15.1273 -- in a view too narrow for all five tabs, down to the narrowest the window allows, the chosen one stays in view as the view
     //       narrows, each can be brought into view with the Tab key and by dragging the row, and then chosen with Space or a click; a drag
-    //       chooses none. The search, Import and Settings are whole beside the tabs, each taking its click.
+    //       chooses none. The sort list, the search, Import and Settings are whole beside the tabs, each taking its click.
     // WHY-THIS-SHAPE: keys and drags as the user gives them, never the row's own scroll; what is seen of a tab is what everything over it leaves, since one
     //       scrolled out still counts as shown. A tab the narrowest row cannot hold whole must fill it.
-    // CONTROL: app/qml/LibraryView.qml, control_batch.sh 2026-12-21, each alone, reverted: the row's onWidthChanged deleted -> red, "S15.1273: in a
-    //       library 320 px wide 0 px of the chosen tab, Pictures, are in view"; the tab's onVisualFocusChanged deleted -> red, "S15.1273: in a library
-    //       320 px wide Tab reached and Space chose [All (in view 0"; the row given `interactive: false` -> red, "S15.1273: in a library 320 px wide
-    //       dragging reached and a click chose [All (in view 0"; a tab chosen as it is pressed -> red, "the drag chose 1"; the search always
-    //       200 px wide -> red, "S15.1273: in a library 257 px wide the search is at 28 to 228, Import to 272 and Settings to 308".
-    // COVERAGE-ASSERT: at both widths some tab is out of view at first, and all four are chosen in each of the two ways.
+    // CONTROL: app/qml/LibraryView.qml, control_batch.sh 2026-12-22, each alone, reverted: the row's onWidthChanged deleted -> red, "S15.1273: in a
+    //       library 400 px wide 0 px of the chosen tab, Favourites, are in view"; the tab's onVisualFocusChanged deleted -> red, "S15.1273: in a
+    //       library 400 px wide Tab reached and Space chose ["; the row given `interactive: false` -> red, "S15.1273: in a library 400 px wide
+    //       dragging reached and a click chose ["; a tab chosen as it is pressed -> red, "the drag chose 1"; the search's resting width made
+    //       200 px -> red, "the sort list is at"; the sort list never drawn as its icon -> red, the same.
+    // COVERAGE-ASSERT: at both widths some tab is out of view at first, and all five are chosen in each of the two ways.
     QSignalSpy toImport(view.get(), SIGNAL(importRequested()));
     QSignalSpy toSettings(view.get(), SIGNAL(settingsRequested()));
     const double least = view->property("leastWidth").toDouble();
-    if (least <= 0 || least > 320) {
+    if (least <= 0 || least >= 400) {
         expect(false, QStringLiteral("S15.1273: the least width of the library is %1").arg(least));
         return;
     }
     int chosen = 0;
-    for (const double width : {320.0, std::ceil(least)}) {
+    for (const double width : {400.0, std::ceil(least)}) {
         const QString at = QStringLiteral("S15.1273: in a library %1 px wide ").arg(width);
         view->setWidth(window.width());
         settleEvents(window);
-        click(window, tabs[3]);
+        click(window, tabs[4]);
         view->setWidth(width);
         settleEvents(window);
         row = 0;
         for (const QQuickItem* tab : std::as_const(tabs)) row += std::max(0.0, seen(tab).width());
-        if (kind() != u"static" || std::ranges::all_of(tabs, inReach)) {
+        if (kind() != u"favourite" || std::ranges::all_of(tabs, inReach)) {
             expect(false, at + QStringLiteral("nothing can be graded: the kind chosen is \"%1\", and the row shows %2 px of its tabs").arg(kind()).arg(row));
             return;
         }
-        expect(inReach(tabs[3]), at + QStringLiteral("%1 px of the chosen tab, Pictures, are in view, of a row of %2").arg(seen(tabs[3]).width()).arg(row));
+        expect(inReach(tabs[4]), at + QStringLiteral("%1 px of the chosen tab, Favourites, are in view, of a row of %2").arg(seen(tabs[4]).width()).arg(row));
 
-        const QList<QRectF> beside{rectOf(search), rectOf(plus), rectOf(gear)};
+        const QList<QRectF> beside{rectOf(sort), rectOf(search), rectOf(plus), rectOf(gear)};
         const bool whole = beside[0].left() >= 0 && beside[0].right() <= beside[1].left() + 0.5 && beside[1].right() <= beside[2].left() + 0.5 &&
-                           beside[2].right() <= width + 0.5;
+                           beside[2].right() <= beside[3].left() + 0.5 && beside[3].right() <= width + 0.5;
+        QObject* const list = sort->property("popup").value<QObject*>();
+        click(window, sort);
+        const bool sorts = list && waitUntil([&] { return list->property("opened").toBool(); }, kWaitMs);
+        QTest::keyClick(&window, Qt::Key_Escape);
+        const bool closed = sorts && waitUntil([&] { return !list->property("visible").toBool(); }, kWaitMs) && settleEvents(window);
         toImport.clear();
         toSettings.clear();
         click(window, plus);
         click(window, gear);
         click(window, search);
-        expect(whole && toImport.size() == 1 && toSettings.size() == 1 && search->hasActiveFocus(),
-               at + QStringLiteral("the search is at %1 to %2, Import to %3 and Settings to %4; clicked, Import asked %5 time(s), Settings %6 and the search took the keyboard %7")
-                        .arg(beside[0].left()).arg(beside[0].right()).arg(beside[1].right()).arg(beside[2].right()).arg(toImport.size()).arg(toSettings.size()).arg(search->hasActiveFocus()));
+        expect(whole && closed && toImport.size() == 1 && toSettings.size() == 1 && search->hasActiveFocus(),
+               at + QStringLiteral("the sort list is at %1 to %2, the search to %3, Import to %4 and Settings to %5; clicked, the list opened %6, Import asked %7 time(s), "
+                                   "Settings %8 and the search took the keyboard %9")
+                        .arg(beside[0].left()).arg(beside[0].right()).arg(beside[1].right()).arg(beside[2].right()).arg(beside[3].right()).arg(sorts)
+                        .arg(toImport.size()).arg(toSettings.size()).arg(search->hasActiveFocus()));
 
         // Round with Tab from the search, twice at most.
         QStringList byKeys;
-        for (int i = 0; i < 16 && byKeys.size() < 4; ++i) {
+        for (int i = 0; i < 24 && byKeys.size() < names.size(); ++i) {
             QTest::keyClick(&window, Qt::Key_Tab);
             settleEvents(window);
             const qsizetype on = tabs.indexOf(window.activeFocusItem());
@@ -1016,7 +1094,7 @@ void narrowTabs(QQmlEngine& engine, QQuickWindow& window, const QString& root) {
         expect(byDrag == names, at + QStringLiteral("dragging reached and a click chose [%1]").arg(byDrag.join(u", ")));
         chosen += int(byKeys.size() + byDrag.size());
     }
-    expect(chosen == 16, QStringLiteral("S15.1273: %1 of 16 choices were graded").arg(chosen));
+    expect(chosen == 20, QStringLiteral("S15.1273: %1 of 20 choices were graded").arg(chosen));
 }
 
 // S15.1254: the tabs and the search.
@@ -1052,23 +1130,19 @@ void tabsAndSearch(QQmlEngine& engine, QQuickWindow& window, const QString& root
         return out.join(u", ");
     };
     const auto tab = [&](const char* name) { return buttonNamed(view.get(), QString::fromLatin1(name)); };
-    // Each tab as the user reads it: its name and how many it holds.
     const auto tabs = [&] {
         QStringList out;
-        for (const char* name : {"All", "Scenes", "Videos", "Pictures"}) {
-            QQuickItem* button = tab(name);
-            out.append(button && button->isVisible() ? textsUnder(button).replace(u'|', u' ').trimmed() : QStringLiteral("(none)"));
-        }
+        for (const char* name : {"All", "Scenes", "Videos", "Pictures", "Favourites"}) out.append(tabReads(view.get(), name));
         return out.join(u", ");
     };
 
     // GOAL: S15.1254 -- the tabs say how many wallpapers of each kind there are and show those alone; All shows every one, what
     //       WallpaperX cannot show included.
-    // CONTROL: app/qml/LibraryView.qml, control_batch.sh 2026-12-20, each alone, reverted: matches() without its kind test -> red,
-    //       "S15.1254: the tabs show"; `counts` counting usable ones alone -> red, "S15.1254: the tabs read"; the tab's onClicked
+    // CONTROL: app/qml/LibraryView.qml, control_batch.sh 2026-12-22, each alone, reverted: matches() without its kind test -> red,
+    //       "S15.1254: the tabs show"; `listed.counts` counting usable ones alone -> red, "S15.1254: the tabs read"; the tab's onClicked
     //       made `{}` -> red, "S15.1254: the tabs show".
     const QString counted = tabs();
-    expect(counted == u"All 5, Scenes 1, Videos 2, Pictures 1", QStringLiteral("S15.1254: the tabs read [%1]").arg(counted));
+    expect(counted == u"All 5, Scenes 1, Videos 2, Pictures 1, Favourites 0", QStringLiteral("S15.1254: the tabs read [%1]").arg(counted));
     QStringList perTab;
     for (const char* name : {"Scenes", "Videos", "Pictures", "All"}) {
         click(window, tab(name));
@@ -1079,14 +1153,11 @@ void tabsAndSearch(QQmlEngine& engine, QQuickWindow& window, const QString& root
     expect(perTab == wanted, QStringLiteral("S15.1254: the tabs show [%1]").arg(perTab.join(u" | ")));
 
     // GOAL: S15.1254 -- the search shows the titles holding what is typed, whatever its case and the blanks around it, within the
-    //       tab; one that matches nothing says so; a wallpaper that comes while searching shows only if it matches, and the tab's
-    //       count follows.
-    // WHY-THIS-SHAPE: typed into the field with keys, after a click in it, as the user does. The two that come are both videos, so
-    //       only the search can tell them apart, and the count is waited for first, so the page has provably taken the new list.
-    // CONTROL: app/qml/LibraryView.qml, control_batch.sh 2026-12-20, each alone, reverted: matches() without `toLowerCase()` on the
+    //       tab; one that matches nothing says so.
+    // WHY-THIS-SHAPE: typed into the field with keys, after a click in it, as the user does.
+    // CONTROL: app/qml/LibraryView.qml, control_batch.sh 2026-12-22, each alone, reverted: matches() without `toLowerCase()` on the
     //       title -> red, "S15.1254: a search for "; the search read untrimmed -> red, the same; the "Nothing matches." label
-    //       given `visible: false` -> red, "S15.1254: a search nothing matches shows"; onWallpapersChanged made `{}` -> red,
-    //       "S15.1254: with two more videos".
+    //       given `visible: false` -> red, "S15.1254: a search nothing matches shows".
     QQuickItem* field = firstInheriting(view.get(), "QQuickTextField");
     click(window, field);
     type(window, QStringLiteral(" rAin "));
@@ -1095,20 +1166,374 @@ void tabsAndSearch(QQmlEngine& engine, QQuickWindow& window, const QString& root
     const QString foundVideos = titles();
     expect(field && found == u"Rain Painting, Rain Scene, Rain on Glass, Web Rain" && foundVideos == u"Rain on Glass",
            QStringLiteral("S15.1254: a search for \" rAin \" shows [%1], and among the videos [%2]").arg(found, foundVideos));
-    if (!writeFolder(dir + QStringLiteral("/d"), planEntries(titled("Late Rain"))).isEmpty() ||
-        !writeFolder(dir + QStringLiteral("/e"), planEntries(titled("Late Harbour"))).isEmpty()) {
-        harnessFailure("S15.1254: two more videos could not be written");
-        return;
-    }
-    library.rescan();
-    const bool came = waitUntil([&] { return tabs().contains(QStringLiteral("Videos 4")); }, kWaitMs);
-    const QString withMore = titles();
-    expect(came && withMore == u"Late Rain, Rain on Glass", QStringLiteral("S15.1254: with two more videos (counted %1) the search shows [%2]").arg(came).arg(withMore));
     click(window, field);
     type(window, QStringLiteral("zz"));
     const QString none = titles();
     expect(none.isEmpty() && textReading(view.get(), QStringLiteral("Nothing matches.")),
            QStringLiteral("S15.1254: a search nothing matches shows [%1] and says so %2").arg(none).arg(textReading(view.get(), QStringLiteral("Nothing matches.")) != nullptr));
+}
+
+// S15.1254: wallpapers that come while only some are shown.
+void comeWhileFiltered(QQmlEngine& engine, QQuickWindow& window, const QString& root) {
+    const QString dir = root + QStringLiteral("/coming");
+    const QString steam = root + QStringLiteral("/coming-steam");
+    if (!writeKinds(dir, steam)) {
+        harnessFailure("S15.1254: the wallpapers of each kind could not be written");
+        return;
+    }
+    LibraryManager library(dir, 30, 200, LibraryManager::Watching::Inotify, 2000, {steam});
+    Importer importer(root + QStringLiteral("/coming-drop"), dir, 30);
+    library.rescan();
+    if (!waitUntil([&] { return library.state() == LibraryManager::State::Ready && library.wallpapers().size() == 5; }, kWaitMs)) {
+        harnessFailure("S15.1254: the five wallpapers were never listed");
+        return;
+    }
+    const auto view = loadLibrary(engine, window, library, importer);
+    if (!view || !settleEvents(window)) {
+        notVerified("S15.1254 (wallpapers that come)", "the library view did not load or was never laid out");
+        return;
+    }
+
+    // GOAL: S15.1254 -- a wallpaper that comes while a search is typed shows only if it matches that; one that comes while the
+    //       Favourites tab is open does not show there; the tabs' counts follow.
+    // WHY-THIS-SHAPE: the two that come during the search are both videos, so only the search can tell them apart, and the count is
+    //       waited for first, so the page has provably taken the new list; the one that matches nothing comes last, so nothing read
+    //       after it puts it right.
+    // CONTROL: 2026-12-22: seen red on the code as it stands, "S15.1254: with two more videos (counted 1) the search shows [Late
+    //       Harbour, Late Rain, Rain on Glass]" and "S15.1254: with a third come (counted 1) the
+    //       Favourites tab shows [Harbour, Late Fog]": app/qml/LibraryView.qml's onWallpapersChanged runs before app/library_shelf.cpp has
+    //       given the grid the new rows. Green in a control_batch.sh slot with the shelf saying when it has, and the view judging then.
+    click(window, firstInheriting(view.get(), "QQuickTextField"));
+    type(window, QStringLiteral("rain"));
+    click(window, buttonNamed(view.get(), QStringLiteral("Videos")));
+    // Whole at once, as an import does.
+    const auto come = [&](const char* folder, const char* title) {
+        return moveInFolder(root + QStringLiteral("/coming-staged"), dir, QLatin1String(folder), planEntries(titled(title))).isEmpty();
+    };
+    if (!come("d", "Late Rain") || !come("e", "Late Harbour")) {
+        harnessFailure("S15.1254: two more videos could not be written");
+        return;
+    }
+    library.rescan();
+    const bool came = waitUntil([&] { return tabReads(view.get(), "Videos") == u"Videos 4"; }, kWaitMs);
+    settleEvents(window);
+    const QString withMore = titlesOf(view.get());
+    expect(came && withMore == u"Late Rain, Rain on Glass", QStringLiteral("S15.1254: with two more videos (counted %1) the search shows [%2]").arg(came).arg(withMore));
+
+    click(window, buttonNamed(view.get(), QStringLiteral("Clear search")));
+    shelfOf(view).setFavourite(dir + QStringLiteral("/b"), true);
+    click(window, buttonNamed(view.get(), QStringLiteral("Favourites")));
+    const QString before = titlesOf(view.get());
+    if (!come("f", "Late Fog")) {
+        harnessFailure("S15.1254: a third video could not be written");
+        return;
+    }
+    library.rescan();
+    const bool third = waitUntil([&] { return tabReads(view.get(), "Videos") == u"Videos 5"; }, kWaitMs);
+    settleEvents(window);
+    const QString after = titlesOf(view.get());
+    expect(before == u"Harbour" && third && after == u"Harbour" && tabReads(view.get(), "Favourites") == u"Favourites 1",
+           QStringLiteral("S15.1254: with a third come (counted %1) the Favourites tab shows [%2], where it showed [%3]").arg(third).arg(after, before));
+}
+
+// S15.1310-S15.1313: the hearts, the Favourites tab and the sort list.
+void favouritesAndOrder(QQmlEngine& engine, QQuickWindow& window, const QString& root) {
+    constexpr const char* goals = "S15.1310-S15.1313 (the hearts and the sort list)";
+    const QString dir = root + QStringLiteral("/hearts");
+    const QString steam = root + QStringLiteral("/hearts-steam");
+    if (!writeKinds(dir, steam)) {
+        harnessFailure(std::string(goals) + ": the wallpapers of each kind could not be written");
+        return;
+    }
+    LibraryManager library(dir, 30, 200, LibraryManager::Watching::Inotify, 2000, {steam});
+    Importer importer(root + QStringLiteral("/hearts-drop"), dir, 30);
+    library.rescan();
+    if (!waitUntil([&] { return library.state() == LibraryManager::State::Ready && library.wallpapers().size() == 5; }, kWaitMs)) {
+        harnessFailure(std::string(goals) + ": the five wallpapers were never listed");
+        return;
+    }
+    const QPoint away(window.width() - 2, window.height() - 2);
+    QTest::mouseMove(&window, away);
+    const auto view = loadLibrary(engine, window, library, importer);
+    if (!view || !settleEvents(window)) {
+        notVerified(goals, "the library view did not load or was never laid out");
+        return;
+    }
+    LibraryShelf& shelf = shelfOf(view);
+    const QString harbour = dir + QStringLiteral("/b");
+    const auto tile = [&](const char* title) { return tileTitled(view.get(), title); };
+    const auto openTab = [&](const char* name) { return click(window, buttonNamed(view.get(), QString::fromLatin1(name))); };
+    const auto shownHeart = [&](const char* title) {
+        const QQuickItem* heart = heartOf(tile(title));
+        return heart && heart->isVisible();
+    };
+    const auto pointAt = [&](const QPoint& where) {
+        QTest::mouseMove(&window, where);
+        settleEvents(window);
+    };
+    // The names of the favourites' folders.
+    const auto marked = [&] {
+        QStringList names;
+        for (const QString& path : shelf.favourites()) names.append(path.section(u'/', -1));
+        return names.join(u", ");
+    };
+
+    // GOAL: S15.1310 -- a tile's heart shows under the pointer; a click on it marks the wallpaper as a favourite and opens nothing, a
+    //       second click unmarks it. A marked one's heart shows without the pointer too.
+    // WHY-THIS-SHAPE: the heart lies over the click that opens the tile, so what the view asks for is counted.
+    // CONTROL: app/qml/LibraryView.qml, control_batch.sh 2026-12-22, each alone, reverted: the heart's onClicked made `{}` -> red,
+    //       "S15.1310: a click on Harbour's heart marked []"; onClicked always marking -> red, "a second click left [b]"; the heart shown
+    //       only while hovered -> red, "with the pointer away it shows 0"; shown always -> red, "S15.1310: before the pointer came"; the
+    //       heart put under the tile's MouseArea -> red, "S15.1310: a click on Harbour's heart marked [], opening 1".
+    QSignalSpy opened(view.get(), SIGNAL(opened(QString)));
+    QSignalSpy setAsked(view.get(), SIGNAL(setRequested()));
+    if (!tile("Harbour") || rectOf(tile("Harbour")).contains(QPointF(away))) {
+        harnessFailure(std::string(goals) + ": Harbour has no tile, or the \"away\" corner lies on it");
+        return;
+    }
+    const bool before = shownHeart("Harbour");
+    pointAt(centreOf(tile("Harbour")));
+    const bool under = shownHeart("Harbour");
+    expect(!before && under, QStringLiteral("S15.1310: before the pointer came Harbour's heart was shown %1, under it %2").arg(before).arg(under));
+    click(window, heartOf(tile("Harbour")));
+    const QString once = marked();
+    pointAt(away);
+    const bool stays = shownHeart("Harbour");
+    click(window, heartOf(tile("Harbour")));
+    const QString twice = marked();
+    pointAt(away);
+    expect(once == u"b" && stays && twice.isEmpty() && !shownHeart("Harbour") && opened.isEmpty() && setAsked.isEmpty(),
+           QStringLiteral("S15.1310: a click on Harbour's heart marked [%1], opening %2 and setting %3 time(s); with the pointer away it shows %4, and a second click left [%5]")
+               .arg(once).arg(opened.size()).arg(setAsked.size()).arg(stays).arg(twice));
+
+    // GOAL: S15.1311 -- the Favourites tab says how many favourites the library has, one that is gone from it not counted, and shows
+    //       those alone; with none it says how to mark one.
+    // CONTROL: app/qml/LibraryView.qml, control_batch.sh 2026-12-22, each alone, reverted: matches() without its favourite test -> red,
+    //       "S15.1311: with no favourites"; favouriteCount made the shelf's own count -> red, "the tab reads [Favourites 3"; the sentence
+    //       for no favourites made "Nothing matches." -> red, "S15.1311: with no favourites".
+    openTab("Favourites");
+    const QString none = titlesOf(view.get());
+    const bool told = textReading(view.get(), QStringLiteral("No favourites yet. Mark one with its heart.")) != nullptr;
+    expect(none.isEmpty() && told && tabReads(view.get(), "Favourites") == u"Favourites 0",
+           QStringLiteral("S15.1311: with no favourites the tab reads [%1], shows [%2] and says how to mark one %3").arg(tabReads(view.get(), "Favourites"), none).arg(told));
+    openTab("All");
+    shelf.setFavourite(dir + QStringLiteral("/no-longer-here"), true);
+    shelf.setFavourite(harbour, true);
+    shelf.setFavourite(dir + QStringLiteral("/c"), true);
+    settleEvents(window);
+    openTab("Favourites");
+    const QString two = titlesOf(view.get());
+    expect(two == u"Harbour, Rain Painting" && tabReads(view.get(), "Favourites") == u"Favourites 2",
+           QStringLiteral("S15.1311: with two favourites the tab reads [%1] and shows [%2]").arg(tabReads(view.get(), "Favourites"), two));
+
+    // GOAL: S15.1312 -- among the favourites a second click where the first one was unmarks nothing else: the wallpaper just unmarked
+    //       stays under the pointer, so a double click marks it again. Unmarked, it is gone once the tab is opened again.
+    // WHY-THIS-SHAPE: two clicks at one point with the view laid out between them, as a double click a person makes has it; sent in one
+    //       go, nothing would have moved yet.
+    // CONTROL: app/qml/LibraryView.qml, control_batch.sh 2026-12-22, each alone, reverted: onFavouredChanged calling refilter() -> red,
+    //       "S15.1312: two clicks on the first heart of [Harbour, Rain Painting, Rain on Glass] left"; `favoured`
+    //       keeping whatever was once marked -> red, "S15.1312: one click left".
+    shelf.setFavourite(dir + QStringLiteral("/no-longer-here"), false);
+    shelf.setFavourite(dir + QStringLiteral("/a"), true);
+    settleEvents(window);
+    const QList<QQuickItem*> all = tilesOf(view.get());
+    if (all.size() != 3 || heartOf(all.front()) == nullptr) {
+        expect(false, QStringLiteral("S15.1312: the third favourite did not come: the tab shows [%1]").arg(titlesOf(view.get())));
+        return;
+    }
+    const QString three = titlesOf(view.get());
+    const QPoint heart = centreOf(heartOf(all.front()));
+    const auto press = [&] {
+        QTest::mouseClick(&window, Qt::LeftButton, {}, heart);
+        settleEvents(window);
+    };
+    press();
+    const QString one = marked();
+    press();
+    const QString back = marked();
+    expect(!one.contains(u'b') && one.size() < back.size() && back == u"a, b, c",
+           QStringLiteral("S15.1312: two clicks on the first heart of [%1] left [%2] and then [%3]").arg(three, one, back));
+    press();
+    const QString still = titlesOf(view.get());
+    openTab("All");
+    openTab("Favourites");
+    const QString reopened = titlesOf(view.get());
+    expect(still == three && reopened == three.section(QStringLiteral(", "), 1),
+           QStringLiteral("S15.1312: one click left [%1] shown, and the tab opened again [%2]").arg(still, reopened));
+
+    // GOAL: S15.1313 -- the sort list offers Name, Recently added, Recently set and Kind, says the one chosen, and a click on one puts
+    //       the wallpapers in that order. (What each order is, app_library_shelf grades.)
+    // CONTROL: app/qml/LibraryView.qml, control_batch.sh 2026-12-22, each alone, reverted: the list's onActivated made `{}` -> red,
+    //       "S15.1313: Kind chosen"; the second and third entries' orders swapped -> red, "S15.1313: Recently set chosen";
+    //       the grid's model made `root.library.wallpapers` -> red, "S15.1313: Kind chosen".
+    // COVERAGE-ASSERT: each of the four was chosen by a click, and they gave at least two different lists.
+    openTab("All");
+    QQuickItem* const box = firstInheriting(view.get(), "QQuickComboBox");
+    QObject* const popup = box ? box->property("popup").value<QObject*>() : nullptr;
+    if (popup == nullptr) {
+        harnessFailure(std::string(goals) + ": the sort list could not be found");
+        return;
+    }
+    const std::pair<const char*, LibraryShelf::Order> choices[] = {{"Kind", LibraryShelf::Order::Kind},
+                                                                   {"Recently set", LibraryShelf::Order::RecentlySet},
+                                                                   {"Recently added", LibraryShelf::Order::RecentlyAdded},
+                                                                   {"Name", LibraryShelf::Order::Name}};
+    QSet<QString> lists;
+    for (const auto& [name, order] : choices) {
+        click(window, box);
+        const bool came = waitUntil([&] { return popup->property("opened").toBool(); }, kWaitMs) && settleEvents(window);
+        QQuickItem* const inside = popup->property("contentItem").value<QQuickItem*>();
+        QStringList offered;
+        QList<QQuickItem*> entries = came && inside ? allInheriting(inside, "QQuickItemDelegate") : QList<QQuickItem*>();
+        std::ranges::sort(entries, {}, topOf);
+        for (const QQuickItem* entry : std::as_const(entries)) offered.append(entry->property("text").toString());
+        const qsizetype at = offered.indexOf(QLatin1String(name));
+        if (at < 0) {
+            expect(false, QStringLiteral("S15.1313: the sort list (opened %1) offers [%2], and no %3").arg(came).arg(offered.join(u", "), QLatin1String(name)));
+            return;
+        }
+        QTest::mouseClick(&window, Qt::LeftButton, {}, centreOf(entries[at]));
+        const bool closed = waitUntil([&] { return !popup->property("visible").toBool(); }, kWaitMs) && settleEvents(window);
+        QStringList wanted;
+        for (int row = 0; row < shelf.model()->rowCount(); ++row) {
+            wanted.append(shelf.model()->data(shelf.model()->index(row, 0), shelf.model()->roleNames().key("modelData")).value<Wallpaper>().displayTitle());
+        }
+        const QString shows = titlesOf(view.get());
+        lists.insert(shows);
+        expect(offered == QStringList{QStringLiteral("Name"), QStringLiteral("Recently added"), QStringLiteral("Recently set"), QStringLiteral("Kind")} && closed &&
+                   shelf.order() == order && box->property("displayText").toString() == QLatin1String(name) && wanted.size() == 5 && shows == wanted.join(u", "),
+               QStringLiteral("S15.1313: %1 chosen of [%2] (closed %3), the order is %4, the box says %5 and the library shows [%6], not [%7]")
+                   .arg(QLatin1String(name), offered.join(u", ")).arg(closed).arg(int(shelf.order())).arg(box->property("displayText").toString(), shows, wanted.join(u", ")));
+    }
+    expect(lists.size() >= 2, QStringLiteral("S15.1313: the four orders all showed one list"));
+}
+
+// S15.1318-S15.1320: the search box, used.
+void searchBox(QQmlEngine& engine, QQuickWindow& window, const QString& root) {
+    constexpr const char* goals = "S15.1318-S15.1320 (the search box)";
+    const QString dir = root + QStringLiteral("/searched");
+    const QString steam = root + QStringLiteral("/searched-steam");
+    if (!writeKinds(dir, steam)) {
+        harnessFailure(std::string(goals) + ": the wallpapers of each kind could not be written");
+        return;
+    }
+    LibraryManager library(dir, 30, 200, LibraryManager::Watching::Inotify, 2000, {steam});
+    Importer importer(root + QStringLiteral("/searched-drop"), dir, 30);
+    library.rescan();
+    if (!waitUntil([&] { return library.state() == LibraryManager::State::Ready && library.wallpapers().size() == 5; }, kWaitMs)) {
+        harnessFailure(std::string(goals) + ": the five wallpapers were never listed");
+        return;
+    }
+    const auto view = loadLibrary(engine, window, library, importer);
+    window.requestActivate();
+    if (!view || !settleEvents(window) || !QTest::qWaitForWindowActive(&window)) {
+        notVerified(goals, "the library view did not load, was never laid out or never had the keyboard");
+        return;
+    }
+    QQuickItem* const field = firstInheriting(view.get(), "QQuickTextField");
+    QQuickItem* const clear = buttonNamed(view.get(), QStringLiteral("Clear search"));
+    QQuickItem* const sort = firstInheriting(view.get(), "QQuickComboBox");
+    QQuickItem* const gear = buttonNamed(view.get(), QStringLiteral("Settings"));
+    if (field == nullptr || clear == nullptr || sort == nullptr || gear == nullptr || !tileTitled(view.get(), "Rain Scene")) {
+        harnessFailure(std::string(goals) + ": the search, its clear button, the sort list, Settings or a tile could not be found");
+        return;
+    }
+    const auto text = [&] { return field->property("text").toString(); };
+    // Once its width has been the same for longer than its animation takes; false where it never is.
+    const auto stopped = [&] {
+        double last = -1;
+        QElapsedTimer same;
+        same.start();
+        return waitUntil([&] {
+            if (field->width() != last) {
+                last = field->width();
+                same.restart();
+            }
+            return same.elapsed() > 300;
+        }, kWaitMs) && settleEvents(window);
+    };
+
+    // GOAL: S15.1320 -- clicked, the search box grows to its left, over the sort list alone; no tab, nor Import or Settings, moves, and
+    //       the sort list keeps its icon and opens. It stays grown while it holds text, and goes back once it is empty and left.
+    // WHY-THIS-SHAPE: every place is compared with the one at rest, taken before the first click; growing is waited for by the box
+    //       passing its resting width and then standing still, so a box that never grows fails there and is not measured as grown.
+    // CONTROL: app/qml/LibraryView.qml, control_batch.sh 2026-12-22, each alone, reverted: onInUseChanged made `{}` -> red, "S15.1320:
+    //       clicked, the search box never grew"; the search's width given twice `bar.grownBy` -> red, "S15.1320: grown, the search box";
+    //       inUse without `searchField.length > 0` -> red, "S15.1320: left with text in it"; `growing.to` always 1 -> red, "S15.1320:
+    //       emptied and left".
+    const auto places = [&] {
+        QStringList out;
+        for (const char* name : {"All", "Scenes", "Videos", "Pictures", "Favourites", "Import wallpapers", "Settings"}) {
+            const QRectF at = rectOf(buttonNamed(view.get(), QString::fromLatin1(name)));
+            out.append(QStringLiteral("%1 %2-%3").arg(QLatin1String(name)).arg(at.left()).arg(at.right()));
+        }
+        return out.join(u", ");
+    };
+    const double rest = field->width();
+    const double right = rectOf(field).right();
+    const QString atRest = places();
+    click(window, field);
+    if (!waitUntil([&] { return field->width() > rest + 20; }, kWaitMs) || !stopped()) {
+        expect(false, QStringLiteral("S15.1320: clicked, the search box never grew, or never stopped: it is %1 px wide, and was %2").arg(field->width()).arg(rest));
+        return;
+    }
+    const double grown = field->width();
+    const QRectF beside = rectOf(sort);
+    const QRectF lastTab = rectOf(buttonNamed(view.get(), QStringLiteral("Favourites")));
+    expect(places() == atRest && std::abs(rectOf(field).right() - right) < 0.5 && beside.width() >= 34 && beside.right() <= rectOf(field).left() && beside.left() >= lastTab.right() - 0.5,
+           QStringLiteral("S15.1320: grown, the search box is at %1 to %2 (it ended at %3), the sort list at %4 to %5, and the rest at [%6], not [%7]")
+               .arg(rectOf(field).left()).arg(rectOf(field).right()).arg(right).arg(beside.left()).arg(beside.right()).arg(places(), atRest));
+
+    // GOAL: S15.1318 -- a press anywhere outside the search box takes the keyboard from it and still does what it would: a wallpaper is
+    //       opened, Settings asked for, by that one click. What was typed stays.
+    // CONTROL: app/qml/style/TextField.qml, control_batch.sh 2026-12-22, each alone, reverted: the press handler's `control.focus = false`
+    //       made `{}` -> red, "S15.1318: a click on a wallpaper"; the handler made a MouseArea that takes the press -> red, "S15.1318: a
+    //       click on a wallpaper opened []".
+    QSignalSpy opened(view.get(), SIGNAL(opened(QString)));
+    QSignalSpy toSettings(view.get(), SIGNAL(settingsRequested()));
+    type(window, QStringLiteral("rain"));
+    const bool typing = field->hasActiveFocus() && text() == u"rain";
+    click(window, tileTitled(view.get(), "Rain Scene"));
+    const QString opens = opened.value(0).value(0).toString().section(u'/', -1);
+    expect(typing && opened.size() == 1 && opens == u"5001" && !field->hasActiveFocus() && text() == u"rain",
+           QStringLiteral("S15.1318: a click on a wallpaper opened [%1], %2 time(s), and left the box with the keyboard %3 and \"%4\" (typed %5)")
+               .arg(opens).arg(opened.size()).arg(field->hasActiveFocus()).arg(text()).arg(typing));
+    const bool stoppedFull = stopped();
+    expect(stoppedFull && field->width() == grown, QStringLiteral("S15.1320: left with text in it the search box is %1 px wide, not %2").arg(field->width()).arg(grown));
+    click(window, field);
+    const bool backIn = field->hasActiveFocus();
+    click(window, gear);
+    expect(backIn && toSettings.size() == 1 && !field->hasActiveFocus(),
+           QStringLiteral("S15.1318: a click on Settings asked for them %1 time(s) and left the box with the keyboard %2 (it had it before %3)")
+               .arg(toSettings.size()).arg(field->hasActiveFocus()).arg(backIn));
+
+    // GOAL: S15.1319 -- while the search holds text a button at its end empties it, and so does Escape, both leaving the keyboard in
+    //       it and the tab as chosen; Escape in an empty box leaves it. An empty box has no such button.
+    // CONTROL: app/qml/LibraryView.qml, control_batch.sh 2026-12-22, each alone, reverted: the button's onClicked without its
+    //       forceActiveFocus() -> red, "S15.1319: the clear button left"; without its clear() -> red, the same; the button always
+    //       visible -> red, "S15.1319: the clear button left"; Escape without clear() -> red, "S15.1319: Escape left"; Escape in an empty
+    //       box made `{}` -> red, "a second one the keyboard 1".
+    click(window, buttonNamed(view.get(), QStringLiteral("Videos")));
+    const QString found = titlesOf(view.get());
+    const bool offered = clear->isVisible();
+    click(window, clear);
+    const QString cleared = titlesOf(view.get());
+    expect(offered && found == u"Rain on Glass" && text().isEmpty() && field->hasActiveFocus() && !clear->isVisible() && cleared == u"Harbour, Rain on Glass",
+           QStringLiteral("S15.1319: the clear button left \"%1\", the keyboard in the box %2, itself shown %3, and the videos [%4], which were [%5] (offered %6)")
+               .arg(text()).arg(field->hasActiveFocus()).arg(clear->isVisible()).arg(cleared, found).arg(offered));
+    type(window, QStringLiteral("zz"));
+    const QString typed = text();
+    QTest::keyClick(&window, Qt::Key_Escape);
+    settleEvents(window);
+    const QString escaped = text();
+    const bool kept = field->hasActiveFocus();
+    QTest::keyClick(&window, Qt::Key_Escape);
+    settleEvents(window);
+    expect(typed == u"zz" && escaped.isEmpty() && kept && !field->hasActiveFocus() && titlesOf(view.get()) == u"Harbour, Rain on Glass",
+           QStringLiteral("S15.1319: Escape left \"%1\" of \"%2\" and the keyboard in the box %3, a second one the keyboard %4, and the videos [%5]")
+               .arg(escaped, typed).arg(kept).arg(field->hasActiveFocus()).arg(titlesOf(view.get())));
+    expect(waitUntil([&] { return std::abs(field->width() - rest) < 0.5; }, kWaitMs) && settleEvents(window) && places() == atRest,
+           QStringLiteral("S15.1320: emptied and left, the search box is %1 px wide, not %2, and the rest at [%3], not [%4]").arg(field->width()).arg(rest).arg(places(), atRest));
 }
 
 // S15.1255: the page, scrolled as a whole.
@@ -1256,19 +1681,20 @@ void importerViews(QQmlEngine& engine, QQuickWindow& window, const QString& root
         return;
     }
 
-    // GOAL: S15.82 -- an empty library says where a .wpx can be put, the importer's drop folder, and offers to import one there
-    //       and beside the search; Settings is there too. Each button asks for what it says, once a press.
+    // GOAL: S15.82 -- an empty library says what can be imported and where a .wpx can be put, the importer's drop folder, and offers
+    //       to import there and at the end of the tab row; Settings is there too. Each button asks for what it says, once a press.
     // WHY-THIS-SHAPE: pressed with real clicks, which also shows each is visible and enabled, and every request counted. The bars that
     //       tell how an import went, and Rescan, are Main.qml's and SettingsView.qml's.
-    // CONTROL: app/qml/LibraryView.qml, control_batch.sh 2026-12-20, each alone, reverted: the empty sentence's
+    // CONTROL: app/qml/LibraryView.qml, control_batch.sh 2026-12-22, each alone, reverted: the empty sentence's
     //       `.arg(root.importer.dropDirectory)` made `.arg(root.library.directory)` -> red, "S15.82: the empty library reads"; the
     //       plus given `visible: root.listing` -> red, "S15.82: the empty library's buttons asked to import [1, 0]"; the gear's
     //       onClicked calling importRequested() -> red, "and for the settings 0".
-    const QString sentence = QStringLiteral("No wallpapers yet. Import a .wpx file, or put one in %1.").arg(importer.dropDirectory());
+    const QString sentence = QStringLiteral("No wallpapers yet. Import a video, a picture, a Wallpaper Engine wallpaper or a .wpx file, or drop it on this window. "
+                                            "A .wpx put in %1 is imported by itself.").arg(importer.dropDirectory());
     expect(textsUnder(view.get()).contains(sentence), QStringLiteral("S15.82: the empty library reads [%1], not \"%2\"").arg(textsUnder(view.get()), sentence));
     QSignalSpy toImport(view.get(), SIGNAL(importRequested()));
     QSignalSpy toSettings(view.get(), SIGNAL(settingsRequested()));
-    click(window, buttonNamed(view.get(), QStringLiteral("Import a .wpx file")));
+    click(window, buttonNamed(view.get(), QStringLiteral("Import a wallpaper")));
     const qsizetype big = toImport.size();
     click(window, buttonNamed(view.get(), QStringLiteral("Import wallpapers")));
     const qsizetype plus = toImport.size() - big;
@@ -1581,7 +2007,7 @@ void sourceProblems(QQmlEngine& engine, QQuickWindow& window, const QString& roo
                .arg(textsUnder(view.get())).arg(import && import->isVisible()).arg(settings && settings->isVisible()));
 
     // GOAL: P4.30 -- an empty library whose only problem is a Steam one still shows the import instructions.
-    // CONTROL: control_batch.sh 2026-12-20, each alone, reverted: app/qml/LibraryView.qml, the "No wallpapers yet" sentence emptied
+    // CONTROL: control_batch.sh 2026-12-22, each alone, reverted: app/qml/LibraryView.qml, the "No wallpapers yet" sentence emptied
     //       while there are problems -> red, "P4.30: an empty library with only a Steam problem (reached 1) reads";
     //       app/library/library_manager.cpp, state() Unavailable with only Steam problems -> red, "(reached 0)".
     if (!QFile::remove(wpx) || !QDir().mkpath(wpx) || !writeSteamRoot(steam, {steam}).isEmpty() ||
@@ -1592,7 +2018,8 @@ void sourceProblems(QQmlEngine& engine, QQuickWindow& window, const QString& roo
     library.rescan();
     const bool steamOnly = waitUntil([&] { return library.state() == LibraryManager::State::Ready && library.wallpapers().isEmpty() && library.problems().size() == 1; }, kWaitMs) &&
                            settleEvents(window);
-    const QString none = QStringLiteral("No wallpapers yet. Import a .wpx file, or put one in %1.").arg(importer.dropDirectory());
+    const QString none = QStringLiteral("No wallpapers yet. Import a video, a picture, a Wallpaper Engine wallpaper or a .wpx file, or drop it on this window. "
+                                            "A .wpx put in %1 is imported by itself.").arg(importer.dropDirectory());
     expect(steamOnly && textReading(view.get(), none),
            QStringLiteral("P4.30: an empty library with only a Steam problem (reached %1) reads [%2]").arg(steamOnly).arg(textsUnder(view.get())));
 }
@@ -2860,18 +3287,23 @@ void panelOnScreens(QQmlEngine& engine, QQuickWindow& window, const QString& scr
     states("a screen named with a marker", file, true, QStringLiteral("Studio %2 shows Harbour %1.mp4, which is not in the library."));
     kscreen.select(QStringLiteral("DP-1"));
 
-    // GOAL: S15.1252 -- a wallpaper the panel took from the chosen screen is under "Showing now" with nothing to close; one opened from
-    //       the library under "Selected", and its close button asks to close it. One that cannot be used says so and why, with no
-    //       Set button and no settings of its own.
-    // CONTROL: app/qml/WallpaperPanel.qml, control_batch.sh 2026-12-20, each alone, reverted: the heading's `root.opened ?` made
-    //       `true ?` -> red, "S15.1252: taken from the screen the panel reads"; the close button's `visible: root.opened` taken out
-    //       -> red, the same; its onClicked made `{}` -> red, "S15.1252: opened, the panel is headed Selected 1 and Close asked 0";
-    //       the reason's `root.chosen.problem` made "" -> red, "S15.1252: opened though it cannot be used".
+    // GOAL: S15.1252 -- a wallpaper the panel took from the chosen screen is under "Showing now"; one opened from the library is not, and
+    //       its preview is in the same place. One that cannot be used says so and why, with no Set button and no settings of its own.
+    // CONTROL: app/qml/WallpaperPanel.qml, control_batch.sh 2026-12-22, each alone, reverted: the heading's `root.opened ?` made
+    //       `true ?` -> red, "S15.1252: taken from the screen the panel reads"; made `false ?` -> red, "S15.1252: opened, the panel
+    //       says Showing now 1"; the heading hidden while opened -> red, "S15.1252: opened, the panel says Showing now 0 and its
+    //       preview is at"; the reason's `root.chosen.problem` made "" -> red, "S15.1252: opened though it cannot be used".
     library.follow(ocean);
     view->setProperty("shown", QVariantMap{});
-    QQuickItem* close = buttonNamed(view.get(), QStringLiteral("Close"));
+    const auto previewTop = [&] {
+        for (const QQuickItem* item : allInheriting(view.get(), "QQuickItem")) {
+            if (QLatin1String(item->metaObject()->className()).startsWith(QLatin1String("PreviewPicture")) && item->isVisible()) return topOf(item);
+        }
+        return -1.0;
+    };
     const bool showing = shows(QStringLiteral("Showing now")) && shows(QStringLiteral("Ocean Waves"));
-    expect(showing && close && !close->isVisible(), QStringLiteral("S15.1252: taken from the screen the panel reads [%1], Close shown %2").arg(texts()).arg(close && close->isVisible()));
+    const double taken = previewTop();
+    expect(showing && taken >= 0, QStringLiteral("S15.1252: taken from the screen the panel reads [%1], its preview at %2").arg(texts()).arg(taken));
     library.clearSelection();
     view->setProperty("chosen", QVariant::fromValue(fort));
     view->setProperty("opened", true);
@@ -2883,10 +3315,9 @@ void panelOnScreens(QQmlEngine& engine, QQuickWindow& window, const QString& scr
         harnessFailure(std::string(goals) + ": ocean could not be opened");
         return;
     }
-    QSignalSpy closing(view.get(), SIGNAL(closed()));
-    const bool selected = shows(QStringLiteral("Selected"));
-    click(window, close);
-    expect(selected && closing.size() == 1, QStringLiteral("S15.1252: opened, the panel is headed Selected %1 and Close asked %2 time(s)").arg(selected).arg(closing.size()));
+    const bool now = shows(QStringLiteral("Showing now"));
+    expect(!now && shows(QStringLiteral("Ocean Waves")) && std::abs(previewTop() - taken) < 0.5,
+           QStringLiteral("S15.1252: opened, the panel says Showing now %1 and its preview is at %2, not %3").arg(now).arg(previewTop()).arg(taken));
 
     // GOAL: S15.1253 -- top to bottom the panel has the Set button; then the chosen screen's section, with how the wallpaper shows
     //       there and that screen's own settings; then "This wallpaper", its Reset at the right of that very line, and its settings.
@@ -3080,6 +3511,9 @@ int main(int argc, char* argv[]) {
             runPhase("detail", [&] { detail(engine, window, *library, ocean, scratch.path()); });
             runPhase("busyGrid", [&] { busyGrid(engine, window, scratch.path()); });
             runPhase("tabsAndSearch", [&] { tabsAndSearch(engine, window, scratch.path()); });
+            runPhase("comeWhileFiltered", [&] { comeWhileFiltered(engine, window, scratch.path()); });
+            runPhase("favouritesAndOrder", [&] { favouritesAndOrder(engine, window, scratch.path()); });
+            runPhase("searchBox", [&] { searchBox(engine, window, scratch.path()); });
             runPhase("narrowTabs", [&] { narrowTabs(engine, window, scratch.path()); });
             runPhase("pageScrolls", [&] { pageScrolls(engine, window, scratch.path()); });
             runPhase("importerViews", [&] { importerViews(engine, window, scratch.path()); });

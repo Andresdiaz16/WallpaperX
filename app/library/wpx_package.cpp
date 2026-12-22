@@ -4,6 +4,7 @@
 
 #include "audio_probe.h"
 #include "unique_fd.h"
+#include "wallpaper_engine.h"
 
 #include <QColor>
 #include <QDir>
@@ -33,6 +34,16 @@ namespace {
 QString systemError(int error)
 {
     return qt_error_string(error);
+}
+
+// Wallpaper::folderCreatedNs of the entry `name` of `dirFd`, whose own stat, no link followed, is `st`.
+qint64 createdNs(int dirFd, const QByteArray& name, const struct stat& st)
+{
+    struct statx born {};
+    if (::statx(dirFd, name.constData(), AT_SYMLINK_NOFOLLOW, STATX_BTIME, &born) == 0 && (born.stx_mask & STATX_BTIME) != 0) {
+        return static_cast<qint64>(born.stx_btime.tv_sec) * 1'000'000'000 + born.stx_btime.tv_nsec;
+    }
+    return stampFrom(st).modifiedNs;
 }
 
 // `value` as a double when it holds a number of any width; QML hands an integer literal over as an int.
@@ -272,9 +283,15 @@ Wallpaper namedFile(const QString& path)
     return file;
 }
 
-// The folder `name` in `parent` (a descriptor, or AT_FDCWD), shown as `path`.
-Wallpaper readFolderAt(int parent, const QByteArray& name, const QString& path, const KnownAudio& known = {})
+// The folder `name` in `parent` (a descriptor, or AT_FDCWD), shown as `path`: WallpaperX's own format, or an imported
+// Wallpaper Engine wallpaper. `known` and `stamps` are knownAudio() and projectStamps() of an earlier scan.
+Wallpaper readFolderAt(int parent, const QByteArray& name, const QString& path, const KnownAudio& known = {},
+                       const QHash<QString, FileStamp>& stamps = {})
 {
+    if (isWallpaperEngineFolder(parent, name)) {
+        const auto last = stamps.constFind(path);
+        return readWorkshopItem(parent, name, path, known, last == stamps.cend() ? std::nullopt : std::optional(*last));
+    }
     const auto audio = [&path, &known](const manifest::Read& video) {
         return audioOf(known, path + u'/' + QString::fromStdString(video.manifest.assetName), video);
     };
@@ -555,9 +572,12 @@ std::expected<QByteArray, QString> readWallpaperEntry(const QString& folderPath,
 std::expected<QList<Wallpaper>, QString> scanLibrary(const QString& directory, const QList<Wallpaper>& previous)
 {
     const KnownAudio known = knownAudio(previous);
+    const QHash<QString, FileStamp> stamps = projectStamps(previous);
     auto wallpapers = readFolders(
         directory,
-        [&known](int dirFd, const QByteArray& name, const QString& path) { return readFolderAt(dirFd, name, path, known); },
+        [&known, &stamps](int dirFd, const QByteArray& name, const QString& path) {
+            return readFolderAt(dirFd, name, path, known, stamps);
+        },
         QStringLiteral("It is a link to a folder. A wallpaper has to be a folder inside the library itself."));
     if (wallpapers) {
         std::ranges::sort(*wallpapers, listedBefore);
@@ -610,11 +630,13 @@ std::expected<QList<Wallpaper>, QString> readFolders(const QString& directory, c
             // Not followed: what changes inside a folder is watched, and the watch stops at the link.
             if (struct stat target {}; ::fstatat(dirFd, name.constData(), &target, 0) == 0 && S_ISDIR(target.st_mode)) {
                 wallpapers.append(broken(namedFile(path), linkProblem));
+                wallpapers.last().folderCreatedNs = createdNs(dirFd, name, st);
             }
             continue;
         }
         if (S_ISDIR(st.st_mode)) {
             wallpapers.append(read(dirFd, name, path));
+            wallpapers.last().folderCreatedNs = createdNs(dirFd, name, st);
         }
     }
     // readdir's end and its failure differ only in errno.

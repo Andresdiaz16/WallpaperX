@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include "frame_look.h"
+
 #include <QImage>
 #include <QQuickImageProvider>
 #include <QUrl>
@@ -31,9 +33,6 @@ struct PreviewStart {
 // not animated, and an animation blank to its end, start on their first frame; one still blank where the
 // bounds stop the search, with frames left, starts `unfinished`.
 PreviewStart previewStartOf(const QByteArray& bytes);
-
-// Recorded before the scene drew: black or clear, with at most a small overlay or faint noise.
-bool previewFrameBlank(const QImage& frame);
 
 // previewStartOf(bytes).start for the image `id` serves, worked out once for the still and the hover:
 // remembered from the provider when it read the same contents, else from `bytes`. Safe on any thread.

@@ -29,74 +29,6 @@ constexpr double kNearBrightest = 0.9;
 // Frames kept while a fade is read. Past it the earliest are let go, so the start moves later in the fade.
 constexpr qint64 kKeptPixels = 8 << 20;
 
-struct Look {
-    bool blank;
-    // Of opaque points on a fixed grid; only compared between frames of one animation.
-    double brightness;
-};
-
-// An opaque pixel is lit with a colour channel of 32 or more, bright with one of 64 or more; a see-through
-// one is neither: nothing is drawn there. Blank: at most 1 pixel in 50 is lit, and the bright ones are at
-// most 1 in 100,000 or all lie in one box a quarter of the frame's width and height. So a black or clear
-// frame with a logo, a cursor, a loading mark or faint noise is blank; a dark picture lights more than 1 in
-// 50, and stars spread wider than the box.
-Look lookOf(const QImage& frame)
-{
-    // All hold 0xAARRGGBB, opaque in RGB32; what a GIF decodes to, so it is read without a copy. Premultiplied
-    // differs only where alpha is partial, which a GIF never has.
-    const QImage::Format format = frame.format();
-    const bool direct = format == QImage::Format_ARGB32 || format == QImage::Format_RGB32 ||
-                        format == QImage::Format_ARGB32_Premultiplied;
-    const QImage argb = direct ? frame : frame.convertToFormat(QImage::Format_ARGB32);
-    const int width = argb.width();
-    const int height = argb.height();
-    const qint64 litAllowed = qint64(width) * height / 50;
-    const qint64 specks = qint64(width) * height / 100000;
-    const int boxWidth = width / 4;
-    const int boxHeight = height / 4;
-    qint64 lit = 0;
-    qint64 bright = 0;
-    int left = width;
-    int right = -1;
-    int top = height;
-    int bottom = -1;
-    bool blank = true;
-    for (int y = 0; y < height && blank; ++y) {
-        const auto* line = reinterpret_cast<const QRgb*>(argb.constScanLine(y));
-        for (int x = 0; x < width; ++x) {
-            const QRgb p = line[x];
-            if ((p & 0x80000000u) == 0 || (p & 0x00E0E0E0u) == 0) {
-                continue;
-            }
-            ++lit;
-            if ((p & 0x00C0C0C0u) != 0) {
-                ++bright;
-                left = std::min(left, x);
-                right = std::max(right, x);
-                top = std::min(top, y);
-                bottom = y;
-            }
-            if (lit > litAllowed || (bright > specks && (right - left >= boxWidth || bottom - top >= boxHeight))) {
-                blank = false;
-                break;
-            }
-        }
-    }
-    constexpr int kSamples = 64;
-    const int stepX = std::max(1, argb.width() / kSamples);
-    const int stepY = std::max(1, argb.height() / kSamples);
-    int seen = 0;
-    double sum = 0;
-    for (int y = stepY / 2; y < argb.height(); y += stepY) {
-        const auto* line = reinterpret_cast<const QRgb*>(argb.constScanLine(y));
-        for (int x = stepX / 2; x < argb.width(); x += stepX) {
-            ++seen;
-            sum += qAlpha(line[x]) >= 128 ? qGray(line[x]) : 0;
-        }
-    }
-    return {blank, seen > 0 ? sum / seen : 0};
-}
-
 // Of the frame just read. Browsers show a frame given no length, or 10 ms or less, for 100 ms.
 int lengthOf(const QImageReader& reader)
 {
@@ -145,11 +77,6 @@ void remember(const QString& id, size_t contents, AnimationStart start)
 
 } // namespace
 
-bool previewFrameBlank(const QImage& frame)
-{
-    return lookOf(frame).blank;
-}
-
 // Reads on for kFadeMs after the first frame that is not blank, far enough to finish a fade, whose
 // brightness rises in steps with plateaus between, so "the first frame no brighter than the one before"
 // would stop inside it. Starting on the first frame near the brightest rather than on the brightest keeps
@@ -162,7 +89,7 @@ PreviewStart previewStartOf(const QByteArray& bytes)
     QImageReader reader(&buffer);
     reader.setAutoTransform(true);
     PreviewStart first{{}, reader.read()};
-    if (first.image.isNull() || !reader.supportsAnimation() || !lookOf(first.image).blank) {
+    if (first.image.isNull() || !reader.supportsAnimation() || !frameLook(first.image).blank) {
         return first;
     }
     const qint64 framePixels = qint64(first.image.width()) * first.image.height();
@@ -184,7 +111,7 @@ PreviewStart previewStartOf(const QByteArray& bytes)
         }
         decoded += framePixels;
         const int at = std::exchange(startsAt, startsAt + lengthOf(reader));
-        const Look look = lookOf(image);
+        const FrameLook look = frameLook(image);
         if (look.blank || (!candidates.empty() && look.brightness <= candidates.back().brightness)) {
             continue;
         }

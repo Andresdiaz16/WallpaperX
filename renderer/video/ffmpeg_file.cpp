@@ -76,8 +76,7 @@ void Reader::open(const std::string& file, const char* component) {
 }
 
 void Reader::close() noexcept {
-    if (m_io != nullptr) av_freep(&m_io->buffer);
-    avio_context_free(&m_io);
+    ffmpeg_fd::closeReader(m_io);
     if (m_fd >= 0) {
         ::close(m_fd);
         m_fd = -1;

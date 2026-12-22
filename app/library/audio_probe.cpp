@@ -43,10 +43,7 @@ struct Probe {
     {
         av_packet_free(&packet);
         avformat_close_input(&format);
-        if (io != nullptr) {
-            av_freep(&io->buffer);
-        }
-        avio_context_free(&io);
+        ffmpeg_fd::closeReader(io);
     }
 };
 

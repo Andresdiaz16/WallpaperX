@@ -219,6 +219,8 @@ public:
 
 signals:
     void applyChanged();
+    // The daemon took the wallpaper `filePath` for the screen `connector`, whatever Plasma answers next.
+    void wallpaperSet(const QString& filePath, const QString& connector);
     void blockedReasonChanged();
     void liveChanged();
     void pauseChanged();

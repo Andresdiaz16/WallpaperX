@@ -17,18 +17,20 @@
 
 #include <atomic>
 #include <expected>
+#include <functional>
 #include <memory>
 #include <optional>
+#include <utility>
 
 namespace wallpaperx {
 
-// What became of one .wpx.
+// What became of one file or folder.
 struct ImportResult {
     enum class Outcome {
         Imported,
         // The same bytes were imported before, and that folder is still usable.
         AlreadyPresent,
-        // The package cannot be imported as it is.
+        // It cannot be imported as it is.
         Refused,
         // This attempt could not finish (no space, no permission, stopped); another may.
         Failed,
@@ -38,7 +40,7 @@ struct ImportResult {
     QString folderPath;
     // Refused and Failed: a sentence for the user.
     QString problem;
-    // The .wpx as it was opened; nothing when it could not be.
+    // The file as it was opened; nothing when it could not be, and for a folder.
     std::optional<FileStamp> sourceStamp;
     // Imported: the wallpaper's title.
     QString title;
@@ -47,7 +49,7 @@ struct ImportResult {
 // A real wallpaper is a manifest, a preview, one asset and perhaps a few textures; this bounds
 // the files a zip bomb can create.
 inline constexpr int kMaxPackageEntries = 4096;
-// Several minutes of 4K video fit; a zip bomb cannot fill the disk.
+// Of a package unpacked, a folder or one file. Several minutes of 4K video fit; a zip bomb cannot fill the disk.
 inline constexpr qint64 kMaxUnpackedBytes = qint64(4) << 30;
 // Folders inside folders. Removing or flushing an unpacked tree holds a descriptor per level, so an
 // archive nesting thousands deep would leave a folder that can never be removed.
@@ -68,12 +70,20 @@ ImportResult unpackPackage(const QString& archivePath, const QString& wallpapers
 ImportResult unpackPackage(int folder, const QByteArray& name, const QString& archivePath,
                            const QString& wallpapersDirectory, const std::atomic<bool>& cancelled);
 
-// Ten lower-case letters from the archive's SHA-256, a different part of it for each `attempt`
+// Imports whatever the user named, by what it is, always as a copy: a .wpx, as unpackPackage() does; a video or picture
+// file (mediaFormats()), as a new wallpaper titled by its name; a Wallpaper Engine wallpaper's project.json, or its
+// folder, as a copy of the whole folder but for a wallpaper.json at its top. Everything lands as unpackPackage() describes, the folder's own bytes, names
+// included, standing for the archive's. A Wallpaper Engine wallpaper that is one of `listed`, in place or as a copy of
+// one of Steam's, is AlreadyPresent there. Blocks; for a worker thread.
+ImportResult importAny(const QString& path, const QString& wallpapersDirectory, const QList<Wallpaper>& listed,
+                       const std::atomic<bool>& cancelled);
+
+// Ten lower-case letters from the source's SHA-256, a different part of it for each `attempt`
 // (0 to 3), taken when an earlier name belongs to other bytes. Letters only, so never a Workshop
 // id, which is a number.
 QByteArray contentFolderName(const QByteArray& sha256, int attempt);
 
-// Imports .wpx files into the library: those the user names, and each one that finishes arriving
+// Imports into the library: whatever importAny() takes that the user names, and each .wpx that finishes arriving
 // in the drop folder. A dropped file is left where it is; the drop folder's .auto-imported keeps
 // which of its files were dealt with, by any route, so none is imported again at the next start or
 // scan. Imports run off the GUI thread, one at a time.
@@ -88,6 +98,8 @@ class Importer : public QObject {
     // One sentence per wallpaper imported from the drop folder, until dismissed.
     Q_PROPERTY(QStringList notices READ notices NOTIFY noticesChanged)
     Q_PROPERTY(QString dropDirectory READ dropDirectory CONSTANT)
+    // What importFile() takes, for a file window: "Videos (*.mp4 *.webm)", everything together first.
+    Q_PROPERTY(QStringList nameFilters READ nameFilters CONSTANT)
 
 public:
     using Watching = FolderWatcher::Watching;
@@ -101,8 +113,15 @@ public:
     QStringList problems() const { return m_problems; }
     QStringList notices() const { return m_notices; }
     QString dropDirectory() const { return m_dropDirectory; }
+    QStringList nameFilters() const;
+    // Asked, on the GUI thread, for the library's wallpapers as each import begins, so one it has is opened, not copied.
+    // Nothing while the library is not listed yet: a Wallpaper Engine wallpaper then waits for wallpapersListed(), and
+    // anything else is imported meanwhile.
+    void setWallpapers(std::function<std::optional<QList<Wallpaper>>()> wallpapers) { m_wallpapers = std::move(wallpapers); }
+    // To be called once setWallpapers()'s function has an answer; at any other time it does nothing.
+    void wallpapersListed() { runNext(); }
 
-    // A file URL, as a file dialog gives it.
+    // A file or folder's URL, as a file window or a drop gives it.
     Q_INVOKABLE void importFile(const QUrl& file);
     void importPath(const QString& path);
     Q_INVOKABLE void dismissProblems();
@@ -159,6 +178,9 @@ private:
         // the user asked for, the scan's own included.
         enum class Asker { Scan, User };
         Asker asker = Asker::User;
+        // It was found to be a Wallpaper Engine wallpaper before the library was listed, which may already have it; the
+        // others go past it until then.
+        bool waitsForLibrary = false;
     };
     enum class Scanning { No, Yes, YesThenAgain };
 
@@ -168,6 +190,7 @@ private:
     // Whether a listing or record of the folder `folder` speaks for `owed`.
     static bool owedTo(const Owed& owed, const std::optional<FolderIdentity>& folder);
     void enqueue(Job job);
+    // Starts the first queued import that can begin, unless one is running.
     void runNext();
     void finish(const Job& job, const ImportResult& result);
     // Once while it is listed: a failed drop-folder file is retried at every scan.
@@ -195,6 +218,7 @@ private:
 
     QString m_dropDirectory;
     QString m_wallpapersDirectory;
+    std::function<std::optional<QList<Wallpaper>>()> m_wallpapers;
     QList<Job> m_queue;
     std::optional<Job> m_running;
     std::shared_ptr<std::atomic<bool>> m_cancelled = std::make_shared<std::atomic<bool>>(false);

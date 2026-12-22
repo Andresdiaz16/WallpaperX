@@ -39,13 +39,14 @@ struct SceneItem {
 std::string sceneProjectFile(const std::string& folder);
 
 // Opens the item in `folder`: project.json and the package named after its scene file, each through
-// openWallpaper(), and the assets folder of the Wallpaper Engine install in the Steam library the
-// package is really in -- <library>/steamapps/common/wallpaper_engine/assets, for a package at
-// <library>/steamapps/workshop/content/431960/<item>/. Found from where the package is, not from a
-// list of libraries: Steam keeps an app's Workshop items in the library the app is installed in, so
-// the item names its own install and the daemon reads nothing of the user's Steam configuration.
+// openWallpaper(), and a Wallpaper Engine's assets folder, chosen as shared/steam_libraries.h states
+// it. The Steam library the package is really in comes first -- for a package at
+// <library>/steamapps/workshop/content/431960/<item>/ -- as Steam keeps an app's Workshop items in the
+// library the app is installed in; then those this user's Steam lists, which is all there is for a
+// package anywhere else, as one the app imported is. A library on a filesystem wallpapers are not
+// read from is passed over.
 // Throws WallpaperContentError, a sentence ending in the file at fault, for an item that is not a
-// readable scene, whose real location cannot be read or has no install beside it, and
+// readable scene, whose real location cannot be read or for which no install is found, and
 // ResourceExhausted when the daemon is out of descriptors or memory.
 SceneItem openSceneItem(const std::string& folder);
 

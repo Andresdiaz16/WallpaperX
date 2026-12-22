@@ -5,7 +5,8 @@ import QtQuick.Controls.Basic as Basic
 import QtQuick.Templates as T
 
 // A field-coloured box, outlined brighter while typed in; its placeholder muted until anything is typed or being
-// composed. Its own width does not follow what is typed. A right click or the menu key offers the usual edits.
+// composed. Its own width does not follow what is typed. A right click or the menu key offers the usual edits. A press
+// anywhere outside it takes the focus from it, and still does what it would.
 T.TextField {
     id: control
 
@@ -44,6 +45,24 @@ T.TextField {
             text: qsTr("Select all")
             enabled: control.length > 0
             onTriggered: control.selectAll()
+        }
+    }
+
+    // Over the whole window, popups included, so it is told of a press before what is under it takes that.
+    Item {
+        parent: control.Window.contentItem
+        anchors.fill: parent
+        z: 2000000
+        visible: control.activeFocus
+
+        PointHandler {
+            id: pressAnywhere
+
+            acceptedButtons: Qt.AllButtons
+            onActiveChanged: {
+                if (pressAnywhere.active && !control.contains(control.mapFromItem(null, pressAnywhere.point.scenePosition)))
+                    control.focus = false;
+            }
         }
     }
 

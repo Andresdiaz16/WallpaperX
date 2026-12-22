@@ -454,11 +454,13 @@ Item {
                     }
                     PanelRow {
                         label: qsTr("Wallpaper Engine")
+                        failure: root.library.wallpaperEngineRefusal
 
                         Fact {
                             full: root.library.wallpaperEngineInstall
                             text: root.library.state === LibraryManager.Loading ? qsTr("Looking…")
                                 : root.library.wallpaperEngineInstall !== "" ? qsTr("Found in your Steam library")
+                                : root.library.wallpaperEngineRefusal !== "" ? qsTr("Cannot be used where it is")
                                 : qsTr("Not found in a Steam library")
                         }
                     }

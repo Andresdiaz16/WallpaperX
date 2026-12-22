@@ -11,7 +11,7 @@ import WallpaperX
 import WallpaperXStyle
 
 // The monitors laid out as KScreen places them, as large as fit clear of `corner`, each showing what it shows now under
-// its name and that wallpaper's title; clicking one selects it on the client.
+// its name and that wallpaper's title; clicking one selects it on the client, and the selected one says so.
 Item {
     id: root
 
@@ -24,6 +24,9 @@ Item {
     required property bool shownKnown
     // Its top-left corner, where something else is drawn and no screen ever is.
     property size corner: Qt.size(0, 0)
+
+    // A click on the screen already selected.
+    signal selectedAgain
 
     // `template` with %1, %2... filled from `values` in one pass: chained arg() would also fill a
     // "%2" that a monitor's name brought in.
@@ -181,7 +184,13 @@ Item {
                 // The chosen screen bright, the others dimmed, less so under the pointer or the keyboard's focus.
                 opacity: tile.selected ? 1 : tile.hovered || tile.visualFocus ? 0.9 : 0.5
                 hoverEnabled: true
-                onClicked: root.kscreen.select(tile.output)
+                onClicked: {
+                    // Selected too where it is already, which makes it the user's choice rather than the app's.
+                    const again = tile.selected;
+                    root.kscreen.select(tile.output);
+                    if (again)
+                        root.selectedAgain();
+                }
 
                 Behavior on opacity {
                     NumberAnimation {

@@ -25,6 +25,7 @@
 #include <QQmlExpression>
 #include <QQuickItem>
 #include <QQuickWindow>
+#include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QUrl>
@@ -257,6 +258,23 @@ void realLayout(Picker& p) {
     //       property int index` and onClicked selecting `root.kscreen.monitors[tile.index].outputName` -> red,
     //       "S15.13: clicking DP-3 ... selected "DP-4"".
     p.expectEachClickSelectsItself("S15.13", *tiles, {QStringLiteral("DP-3"), QStringLiteral("DP-4")});
+
+    // GOAL: S15.1321 -- a click on the screen already chosen says so, once, and leaves it chosen; a click on another only chooses that.
+    // WHY-THIS-SHAPE: the window goes back to what the screen shows on it (app_main_window), which a click that merely chose must not do.
+    // CONTROL: app/qml/MonitorPicker.qml, control_batch.sh 2026-12-22, each alone, reverted: the tile's onClicked without
+    //       `root.selectedAgain()` -> red, "S15.1321: a click on the chosen screen said so 0"; `again` read after select() -> red, "a click
+    //       on another 1".
+    QSignalSpy again(p.root, SIGNAL(selectedAgain()));
+    if (!p.client.select(QStringLiteral("DP-4"))) {
+        expect(false, QStringLiteral("S15.1321: DP-4 could not be chosen"));
+        return;
+    }
+    p.click(dp3);
+    const qsizetype onOther = again.size();
+    p.click(dp3);
+    expect(onOther == 0 && again.size() == 1 && p.client.selectedOutput() == u"DP-3",
+           QStringLiteral("S15.1321: a click on the chosen screen said so %1 time(s), a click on another %2, and %3 is chosen")
+               .arg(again.size() - onOther).arg(onOther).arg(p.client.selectedOutput()));
 }
 
 // S15.17: screens whose areas overlap, none of them a replica.

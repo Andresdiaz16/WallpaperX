@@ -1734,7 +1734,7 @@ void restart(NameWatcher& names, const we_item::Library& library) {
 // CONTROL: each seen red through control_batch.sh, phase errors, and green restored:
 //       backend/daemon/wallpaper_manager.cpp, the request check refusing nothing for a scene -> "a
 //       folder with no project.json is refused when it is set"; backend/daemon/scene_wallpaper.cpp
-//       assetsFolderFor() answering a folder for any place -> "an item outside a Steam library says
+//       steamappsHolding() answering a folder for any place (re-run 2026-12-22) -> "an item outside a Steam library says
 //       so in last_error". Not controlled, left for the failure-handling round: the no-package
 //       reason, the good scene after bad ones, the missing compiler and the health report.
 void errors(NameWatcher& names, const we_item::Library& library, const fs::path& scratch) {
@@ -1779,7 +1779,7 @@ void errors(NameWatcher& names, const we_item::Library& library, const fs::path&
         //       of the library, install included, so the other-named one can only be refused for its
         //       name: with the name test gone it would find its install and be drawn.
         // CONTROL: each seen red through control_batch.sh, phase errors, and green restored, both in
-        //       backend/daemon/scene_wallpaper.cpp assetsFolderFor(): the folder compared exactly
+        //       backend/daemon/scene_wallpaper.cpp steamappsHolding(), 2026-12-22: the folder compared exactly
         //       with "steamapps" -> "an item in a library folder spelled SteamApps is drawn"; the
         //       folder's name not tested -> "an item under a folder of another name is refused ...".
         const fs::path steamapps = library.item(kTintItem).parent_path().parent_path().parent_path().parent_path();

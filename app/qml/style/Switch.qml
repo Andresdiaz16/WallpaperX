@@ -43,7 +43,15 @@ T.Switch {
             y: control.inset
             x: control.inset + control.knobPlace * (track.width - size - 2 * control.inset)
             radius: size / 2
-            color: control.checked ? Theme.onAccent : Theme.text
+            color: Theme.text
+
+            Rectangle {
+                anchors.fill: parent
+                anchors.margins: -1
+                z: -1
+                radius: width / 2
+                color: Theme.knobEdge
+            }
         }
         FocusRing {
             shown: control.visualFocus

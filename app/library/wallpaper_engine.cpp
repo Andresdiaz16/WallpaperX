@@ -3,6 +3,7 @@
 #include "wallpaper_engine.h"
 
 #include "current_exception.h"
+#include "refused_filesystem.h"
 #include "steam_libraries.h"
 #include "wallpaper_manifest.h"
 #include "we_project.h"
@@ -14,8 +15,10 @@
 #include <algorithm>
 #include <cerrno>
 #include <iterator>
+#include <utility>
 
 #include <fcntl.h>
+#include <sys/stat.h>
 
 namespace wallpaperx {
 
@@ -32,7 +35,7 @@ QString whyNotShown(const we::Project& project)
 {
     switch (project.kind) {
     case we::Project::Kind::Web:
-        return QStringLiteral("Wallpaper Engine web wallpapers are not supported.");
+        return QStringLiteral("It is a web wallpaper, which WallpaperX cannot show yet.");
     case we::Project::Kind::Scene:
     case we::Project::Kind::Video:
         return {};
@@ -55,20 +58,25 @@ QString resolvedPath(const QString& path)
     return info.exists() ? info.canonicalFilePath() : QDir::cleanPath(path);
 }
 
+// A path to and from shared/, which holds the bytes of its name.
+std::string bytesOf(const QString& path)
+{
+    return encodeFileName(path).toStdString();
+}
+
+QString pathFrom(const std::string& bytes)
+{
+    return decodeFileName(QByteArrayView(bytes.data(), qsizetype(bytes.size())));
+}
+
 } // namespace
 
 QStringList defaultSteamRoots()
 {
-    const QString home = QDir::homePath();
-    const QStringList candidates{
-        QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + QStringLiteral("/Steam"),
-        home + QStringLiteral("/.local/share/Steam"),
-        home + QStringLiteral("/.steam/steam"),
-        home + QStringLiteral("/.steam/root"),
-    };
+    const QString data = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation);
     QStringList roots;
-    for (const QString& candidate : candidates) {
-        if (const QString resolved = resolvedPath(candidate); !roots.contains(resolved)) {
+    for (const std::string& candidate : steam::rootCandidates(QDir::homePath().toStdString(), data.toStdString())) {
+        if (const QString resolved = resolvedPath(QString::fromStdString(candidate)); !roots.contains(resolved)) {
             roots.append(resolved);
         }
     }
@@ -82,7 +90,7 @@ QString steamAppsFolder(const QString& root)
 
 QString libraryListOf(const QString& root)
 {
-    return steamAppsFolder(root) + u'/' + QString::fromLatin1(steam::kLibraryListName);
+    return pathFrom(steam::libraryListOf(bytesOf(root)));
 }
 
 bool isLibraryListName(QByteArrayView name)
@@ -117,7 +125,7 @@ std::expected<QStringList, QString> steamLibrariesOf(const QString& root)
     const QString self = resolvedPath(root);
     QStringList libraries{root};
     for (const std::string& path : *paths) {
-        const QString library = resolvedPath(decodeFileName(QByteArrayView(path.data(), qsizetype(path.size()))));
+        const QString library = resolvedPath(pathFrom(path));
         if (library != self && !libraries.contains(library)) {
             libraries.append(library);
         }
@@ -130,9 +138,30 @@ QString workshopItemsOf(const QString& library)
     return library + QStringLiteral("/steamapps/workshop/content/") + QString::fromLatin1(we::kAppId);
 }
 
-QString wallpaperEngineInstallOf(const QString& library)
+EngineInstall engineInstallIn(const QString& root, const QString& library)
 {
-    return library + QStringLiteral("/steamapps/common/wallpaper_engine");
+    using Kind = EngineInstall::Kind;
+    const std::string steamapps = bytesOf(steamAppsFolder(library));
+    const std::string assets = steam::wallpaperEngineAssetsIn(steamapps);
+    // Opened even where it is refused, to say so only of one that is there.
+    if (!UniqueFd(::open(assets.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC))) {
+        return {};
+    }
+    const QString folder = pathFrom(steam::wallpaperEngineInstallOf(bytesOf(library)));
+    // Where the mount table cannot be read the daemon goes on to the folder too.
+    const auto refusedType = [](const std::string& path) { return refusedTypeAtPath(path).value_or(std::string()); };
+    for (const auto& [path, shown] : {std::pair(bytesOf(root), root), std::pair(assets, folder)}) {
+        if (const std::string type = refusedType(path); !type.empty()) {
+            return {Kind::Refused, folder,
+                    QStringLiteral("Scenes cannot be drawn: %1 is on a file system (%2) that is not read from, because a "
+                                   "network drive that stops answering would freeze every screen. Wallpaper Engine has to be "
+                                   "in a Steam library on a local disk.")
+                        .arg(shown, QString::fromStdString(type))};
+        }
+    }
+    const std::string record = steam::wallpaperEngineRecordIn(steamapps);
+    const bool recorded = refusedType(record).empty() && QFileInfo(pathFrom(record)).isFile();
+    return {recorded ? Kind::Recorded : Kind::Unrecorded, folder, {}};
 }
 
 Wallpaper readWorkshopItem(int parent, const QByteArray& name, const QString& path, const KnownAudio& known,
@@ -235,16 +264,29 @@ Wallpaper readWorkshopItem(int parent, const QByteArray& name, const QString& pa
     return item;
 }
 
+bool isWallpaperEngineFolder(int parent, const QByteArray& name)
+{
+    const UniqueFd dir(::openat(parent, name.constData(), O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    struct stat st {};
+    return dir && ::fstatat(dir.get(), manifest::kManifestName, &st, AT_SYMLINK_NOFOLLOW) != 0 && errno == ENOENT
+           && ::fstatat(dir.get(), we::kProjectName, &st, AT_SYMLINK_NOFOLLOW) == 0;
+}
+
+QHash<QString, FileStamp> projectStamps(const QList<Wallpaper>& previous)
+{
+    QHash<QString, FileStamp> stamps;
+    for (const Wallpaper& item : previous) {
+        if (item.fromWallpaperEngine() && item.usable()) {
+            stamps.insert(item.filePath, item.stamp);
+        }
+    }
+    return stamps;
+}
+
 WorkshopScan scanWorkshop(const QStringList& itemFolders, const QList<Wallpaper>& previous)
 {
     const KnownAudio known = knownAudio(previous);
-    // A usable row read its settings, and logged their problems, from this version of project.json.
-    QHash<QString, FileStamp> logged;
-    for (const Wallpaper& item : previous) {
-        if (item.fromWallpaperEngine() && item.usable()) {
-            logged.insert(item.filePath, item.stamp);
-        }
-    }
+    const QHash<QString, FileStamp> logged = projectStamps(previous);
     WorkshopScan scan;
     for (const QString& folder : itemFolders) {
         std::expected<QList<Wallpaper>, QString> found;

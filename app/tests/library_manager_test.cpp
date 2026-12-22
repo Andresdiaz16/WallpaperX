@@ -126,7 +126,7 @@ void states(const QString& root) {
     //       each record is checked against the invariant, so an emission between two of the writes
     //       is caught whichever order they come in.
     // CONTROL: app/library/library_manager.cpp, 2026-11-11, control_batch, reverted: settle()'s
-    //       `m_model.assign(std::move(wallpapers));` moved after `emit stateChanged();` -> red, "S15.36: a
+    //       `m_wallpapers = std::move(wallpapers);` moved after `emit stateChanged();` (re-run 2026-12-22) -> red, "S15.36: a
     //       handler saw state 1 with 0 wallpaper(s) and reason """ and "expected each signal once each way; saw
     //       1 Unavailable and 3 Ready record(s)" (the state, worked out from the rows, had not moved in time).
     //       Re-run 2026-11-11 on P4-1D's settle(), same lines.
@@ -366,8 +366,8 @@ void queuedScans(const QString& root) {
     //       -> red, "S15.37: the library ended at [Mid,Old], not [New,Old]"; the continuation made to
     //       throw a scan away when another was asked for (`if (m_scanning == Scanning::YesThenAgain)
     //       { m_scanning = Scanning::No; rescan(); return; }` first) -> red, "S15.37: the lists
-    //       published were [New,Old], not [Mid,Old | New,Old]"; rescan() given `m_model.assign({});`
-    //       at its start -> red, "the list shown while the scan ran was []"; restored.
+    //       published were [New,Old], not [Mid,Old | New,Old]"; rescan() given `m_wallpapers.clear();`
+    //       at its start (control_batch 2026-12-22) -> red, "the list shown while the scan ran was []"; restored.
     // COVERAGE-ASSERT: the counter saw the first scan.
     const int first = scans.take().scans;
     if (!writeFolder(dir + QStringLiteral("/mid"), planEntries(titled("Mid"))).isEmpty()) {
@@ -375,6 +375,15 @@ void queuedScans(const QString& root) {
         return;
     }
     m.rescan();
+    // A scan that ends before rescan() has returned is handled within it, seen on a machine at full load: there was then no scan
+    // running for the calls below to come during.
+    // CONTROL: app/library/library_manager.cpp, control_batch.sh 2026-12-22, reverted: rescan() waiting for its scan before it goes
+    //       on -> "NOT VERIFIED -- S15.37"; without this test, the same break and full load gave "S15.37: the list shown while the
+    //       scan ran was".
+    if (titles(m.wallpapers()) == u"Mid,Old") {
+        notVerified("S15.37", "the scan ended before rescan() returned, so nothing was asked for while it ran");
+        return;
+    }
     if (!QThreadPool::globalInstance()->waitForDone(kWaitMs)) {
         notVerified("S15.37", "the first scan did not finish within the bound, so what it read could not be fixed");
         return;

@@ -64,7 +64,7 @@ using wallpaperx::testing::reportFailures;
 using wallpaperx::testing::ScratchDir;
 
 // What the filesystem checks below are fed instead of the machine's own answers. renderer/
-// wallpaper_file.cpp reads /proc/self/mountinfo and calls fstatfs(2) with no seam of its own, and
+// refused_filesystem.cpp reads /proc/self/mountinfo and wallpaper_file.cpp calls fstatfs(2) with no seam of its own, and
 // mounting a network or FUSE filesystem is not something a test may do, so this executable defines
 // open, lstat and fstatfs itself: calls from the renderer library it links resolve here, and each
 // forwards to the real call unless a check has armed it. Unarmed, one relaxed load per call.
@@ -532,7 +532,7 @@ std::string canonicalDir(const ScratchDir& scratch, const char* name) {
 //       answers an lstat by waiting, which is the freeze the refusal exists to avoid. The local
 //       half uses the same shape with files that DO exist, so "never refused" is read off opens
 //       that went ahead rather than off a function that refuses nothing.
-// CONTROL: in renderer/wallpaper_file.cpp, (a) refusedType()'s network lookup made unreachable
+// CONTROL: in shared/refused_filesystem.cpp, (a) refusedType()'s network lookup made unreachable
 //       (`found != std::end(kNetworkTypes)` -> `false`) -> 42 FAILs, "a file on a network
 //       filesystem (nfs) is refused by the mount table ... (saw '', failed: No such file or
 //       directory)" and "nothing on the network mount (nfs) was looked up" for each of the 17
@@ -540,8 +540,8 @@ std::string canonicalDir(const ScratchDir& scratch, const char* name) {
 //       mount refused, and nothing in the local half; (b)
 //       "btrfs" added to kNetworkTypes -> exactly "FAIL: a file on a kernel local filesystem
 //       (btrfs) is opened, never refused", printing the network refusal; (c) in
-//       refusedFilesystemOf(), the lstat moved ahead of the refusedTypeAt() check -> the 17
-//       "nothing ... was looked up" FAILs and the symlink one. All observed 2026-09-21; reverted.
+//       refusedTypeAtPath(), the lstat moved ahead of the refusedTypeAt() check -> the 17
+//       "nothing ... was looked up" FAILs and the symlink one. All re-run 2026-12-22; reverted.
 // COVERAGE-ASSERT: lstat is required to have been called on the local path, so the "nothing
 //       under the mount was looked up" half is not read off a hook that sees nothing.
 void checkNetworkAndLocalKernelFilesystems(const ScratchDir& scratch) {
@@ -608,13 +608,13 @@ void checkNetworkAndLocalKernelFilesystems(const ScratchDir& scratch) {
 //       the code; an entry dropped from production refuses a user's encrypted home and must go red.
 //       The refused list includes a made-up subtype on purpose: the first version allowed unknown
 //       subtypes, and a list of only familiar network tools would pass that version.
-// CONTROL: in renderer/wallpaper_file.cpp, (a) refusedType()'s allow-list lookup deleted -> "FAIL:
+// CONTROL: in shared/refused_filesystem.cpp, (a) refusedType()'s allow-list lookup deleted -> "FAIL:
 //       a file on an allow-listed FUSE filesystem (fuseblk) is opened" and the other twelve; (b) the
 //       final `return plain ? ...` replaced by `return std::nullopt;` (unknown FUSE allowed) ->
 //       "FAIL: a file on a FUSE filesystem that is not on the allow-list (fuse.sshfs) is refused ...
 //       (opened)", the other six, and the non-plain subtype (saw ''); (c) `plain ? std::string(type) : ...` -> `std::string(type)` -> "FAIL: a
 //       FUSE subtype that is not plainly a name is shown as 'fuse' alone (saw 'fuse.a$b;c')", alone.
-//       All observed 2026-09-21; reverted.
+//       All re-run 2026-12-22; reverted.
 void checkFuseAllowList(const ScratchDir& scratch) {
     const std::string base = canonicalDir(scratch, "fuse-mounts");
     if (base.empty()) {
@@ -672,13 +672,13 @@ void checkFuseAllowList(const ScratchDir& scratch) {
 // WHY-THIS-SHAPE: three tables, each pairing a network mount with a local one so the only thing
 //       that decides the answer is which of the two a lookup reaches. Each is run with the covering
 //       mount removed first, so the network mount is shown to be refused on its own.
-// CONTROL: in renderer/wallpaper_file.cpp, refusedTypeAt() (a) made a longest-prefix matcher (the
+// CONTROL: in shared/refused_filesystem.cpp, refusedTypeAt() (a) made a longest-prefix matcher (the
 //       last mount whose point is the longest prefix of the path) -> "FAIL: a network mount on a
 //       directory beneath a later mount of its parent is not matched (saw 'cifs')" and "FAIL: a
 //       network mount stacked on a local one is matched, though its line comes first (saw '')";
 //       (b) its climb given a `return;` after the first move, one step per directory -> "FAIL: a
 //       network mount covered by a local one stacked on the same directory is not matched (saw
-//       'nfs4')" and the stacked-on-local one. Observed 2026-09-21; reverted. Deleting the climb's
+//       'nfs4')" and the stacked-on-local one. Re-run 2026-12-22; reverted. Deleting the climb's
 //       parent test instead is not a usable control: two mounts on one point then swap for ever
 //       and the probe hangs.
 void checkCoveredMountsAreNotMatched(const ScratchDir& scratch) {
@@ -730,9 +730,9 @@ void checkCoveredMountsAreNotMatched(const ScratchDir& scratch) {
 //       mount point nowhere near its path, so the path walk passes it and only the by-device check
 //       can refuse it. The walk's own answer is asserted to be empty, which is what makes the
 //       refusal attributable to the second check.
-// CONTROL: in renderer/wallpaper_file.cpp, refusedFilesystemOfOpen()'s device loop made to return
+// CONTROL: in shared/refused_filesystem.cpp, refusedTypeOfDevice()'s loop made to return
 //       {} -> "FAIL: a file on a device the mount table lists as a network filesystem is refused
-//       after it is opened", printing "opened". Observed 2026-09-21; reverted.
+//       after it is opened", printing "opened". Re-run 2026-12-22; reverted.
 void checkRefusedByDeviceAfterOpen(const ScratchDir& scratch) {
     const std::string file = scratch.file("on-a-bound-share.png");
     std::ofstream(file) << "bytes";
@@ -764,12 +764,12 @@ void checkRefusedByDeviceAfterOpen(const ScratchDir& scratch) {
 //       shortage cases are the three errnos decision 4 names. FUSE is graded through fuseblk's
 //       magic too, since it is allow-listed by name and must still be refused when no name is
 //       available -- the case that distinguishes "refuse every FUSE" from "refuse unknown FUSE".
-// CONTROL: in renderer/wallpaper_file.cpp, (a) refusedMagic()'s `case FUSE_SUPER_MAGIC:` removed ->
+// CONTROL: (a) in shared/refused_filesystem.cpp, refusedTypeOfMagic()'s `case FUSE_SUPER_MAGIC:` removed ->
 //       exactly "FAIL: with the mount table unreadable, a file on any fuse mount is refused by its
-//       filesystem type (opened)"; (b) the `if (isResourceShortage(err))` in readMountTable() made
+//       filesystem type (opened)"; (b) in renderer/wallpaper_file.cpp, tableAnswer()'s `if (isResourceShortage(type.error()))` made
 //       `if (false)` -> "FAIL: with the mount table unreadable (EMFILE), the answer is the daemon's
-//       shortage, not the file's (opened)", and the same for ENFILE and ENOMEM. Observed
-//       2026-09-21; reverted.
+//       shortage, not the file's (opened)", and the same for ENFILE and ENOMEM. Re-run
+//       2026-12-22; reverted.
 void checkUnreadableMountTable(const ScratchDir& scratch) {
     const std::string file = scratch.file("fallback.png");
     std::ofstream(file) << "bytes";
@@ -871,11 +871,11 @@ void checkShortageOnTheFilesOwnOpen(const ScratchDir& scratch) {
 // WHY-THIS-SHAPE: both are ways a naive prefix test on the path string goes wrong -- the escaped
 //       name never equals the path, and the link's own path is local. The lstat record shows the
 //       link itself was read and its target never touched.
-// CONTROL: in renderer/wallpaper_file.cpp, (a) unescapeMountField() made to return its input
+// CONTROL: in shared/refused_filesystem.cpp, (a) unescapeMountField() made to return its input
 //       unchanged -> exactly "FAIL: a network mount whose name holds a space is matched (saw '')";
-//       (b) in refusedFilesystemOf(), the lstat moved ahead of the refusedTypeAt() check -> "FAIL:
+//       (b) in refusedTypeAtPath(), the lstat moved ahead of the refusedTypeAt() check -> "FAIL:
 //       nothing behind a symlink into a network share is looked up before the refusal", beside the
-//       17 network-type ones above. Observed 2026-09-21; reverted.
+//       17 network-type ones above. Re-run 2026-12-22; reverted.
 void checkEscapedNamesAndSymlinks(const ScratchDir& scratch) {
     const std::string base = canonicalDir(scratch, "odd-paths");
     if (base.empty()) {

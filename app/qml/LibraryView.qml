@@ -10,14 +10,16 @@ import QtQml.Models
 import WallpaperX
 import WallpaperXStyle
 
-// One page, scrolled as a whole: `stage` at its top, then a tab for each kind of wallpaper with a search by title,
-// Import and Settings, then the wallpapers. The tabs stay at the top of the view once the stage has scrolled away. The
+// One page, scrolled as a whole: `stage` at its top, then a tab for each kind of wallpaper and one for the favourites,
+// the order, a search by title, Import and Settings, then the wallpapers in that order. The tabs stay at the top of the view once the stage has scrolled away. The
 // empty parts of both move the window, whose top the view reaches. A click on a wallpaper asks for it to be opened, and
 // a double click for what that opened to be set.
 Item {
     id: root
 
     required property LibraryManager library
+    // Its wallpapers in order, and which are favourites.
+    required property LibraryShelf shelf
     required property Importer importer
     // The names of the screens showing each wallpaper, by its folder.
     required property var showingOn
@@ -44,12 +46,14 @@ Item {
         ? Math.max(0, Math.min(root.stageHeight, grid.contentY - grid.headerItem.y)) : 0
     // Room above the first row of wallpapers, under the tabs.
     readonly property real gridTop: 24
-    // The narrowest that keeps the search, Import and Settings whole, and some of the tabs, an import running included.
-    readonly property real leastWidth: 2 * bar.margin + bar.leastTabs + bar.searchGap + bar.leastSearch + actions.implicitWidth
+    // The narrowest that keeps the order as its icon, the search, Import and Settings whole, and some of the tabs, an import
+    // running included.
+    readonly property real leastWidth: 2 * bar.margin + bar.leastTabs + bar.sortGap + bar.sortIcon + bar.searchGap
+        + bar.leastSearch + actions.implicitWidth
     // The lowest under the stage, that narrow, that keeps the tabs and one whole row of wallpapers.
     readonly property real leastHeight: tabs.height + root.gridTop + grid.tileHeightIn(root.leastWidth)
 
-    // "all", or the type the tab shows.
+    // "all", "favourite", or the type the tab shows.
     property string kind: "all"
     property string search: ""
 
@@ -58,20 +62,34 @@ Item {
         { kind: "all", text: qsTr("All") },
         { kind: "scene", text: qsTr("Scenes") },
         { kind: "video", text: qsTr("Videos") },
-        { kind: "static", text: qsTr("Pictures") }
+        { kind: "static", text: qsTr("Pictures") },
+        { kind: "favourite", text: qsTr("Favourites") }
     ]
-    readonly property var counts: {
+    // The favourites' paths, each true.
+    readonly property var favoured: {
+        const favoured = {};
+        for (const path of root.shelf.favourites)
+            favoured[path] = true;
+        return favoured;
+    }
+    // The library's wallpapers: how many of each kind, and their paths, each true.
+    readonly property var listed: {
         const counts = { all: 0 };
+        const paths = {};
         for (const wallpaper of root.library.wallpapers) {
             counts.all += 1;
             counts[wallpaper.type] = (counts[wallpaper.type] ?? 0) + 1;
+            paths[wallpaper.filePath] = true;
         }
-        return counts;
+        return { counts: counts, paths: paths };
     }
+    // The shelf keeps those gone from the library too.
+    readonly property int favouriteCount: root.shelf.favourites.filter(path => root.listed.paths[path] === true).length
 
     function matches(wallpaper): bool {
         const needle = root.search.trim().toLowerCase();
-        return (root.kind === "all" || wallpaper.type === root.kind)
+        return (root.kind === "all" || wallpaper.type === root.kind
+                || root.kind === "favourite" && root.favoured[wallpaper.filePath] === true)
             && (needle === "" || wallpaper.displayTitle.toLowerCase().includes(needle));
     }
 
@@ -83,20 +101,35 @@ Item {
             row.inMatching = root.matches(row.model.modelData);
         }
     }
+    // Rows are only put in: one unmarked among the favourites stays until the next refilter(), or the next one would come
+    // under the pointer, and a second click unmark that.
+    function addFavoured() {
+        const rows = shownModel.items;
+        for (let i = 0; i < rows.count; ++i) {
+            const row = rows.get(i);
+            if (root.matches(row.model.modelData))
+                row.inMatching = true;
+        }
+    }
 
     onKindChanged: refilter()
     onSearchChanged: refilter()
+    onFavouredChanged: {
+        if (root.kind === "favourite")
+            root.addFavoured();
+    }
 
-    // After the model has taken the new list: rows that came or changed are judged again.
+    // Rows that came or changed are judged again. Not on the library's own wallpapersChanged: QML hears that before the
+    // shelf does, whichever connected first, and the rows are still the old ones.
     Connections {
-        target: root.library
-        function onWallpapersChanged() { root.refilter(); }
+        target: root.shelf
+        function onWallpapersTaken() { root.refilter(); }
     }
 
     DelegateModel {
         id: shownModel
 
-        model: root.library.wallpaperModel
+        model: root.shelf.model
         groups: DelegateModelGroup {
             id: matching
             name: "matching"
@@ -272,7 +305,8 @@ Item {
             font.weight: Font.DemiBold
             font.pixelSize: Theme.subheadingSize
             color: Theme.mutedText
-            text: qsTr("Nothing matches.")
+            text: root.kind === "favourite" && root.favouriteCount === 0
+                  ? qsTr("No favourites yet. Mark one with its heart.") : qsTr("Nothing matches.")
         }
 
         ColumnLayout {
@@ -299,7 +333,7 @@ Item {
                     case LibraryManager.Unavailable:
                         return qsTr("Wallpapers could not be listed. %1").arg(root.library.unavailableReason);
                     default:
-                        return qsTr("No wallpapers yet. Import a .wpx file, or put one in %1.").arg(root.importer.dropDirectory);
+                        return qsTr("No wallpapers yet. Import a video, a picture, a Wallpaper Engine wallpaper or a .wpx file, or drop it on this window. A .wpx put in %1 is imported by itself.").arg(root.importer.dropDirectory);
                     }
                 }
             }
@@ -308,7 +342,7 @@ Item {
                 Layout.topMargin: 6
                 visible: root.library.state === LibraryManager.Ready
                 highlighted: true
-                text: qsTr("Import a .wpx file")
+                text: qsTr("Import a wallpaper")
                 onClicked: root.importRequested()
             }
             Item { Layout.fillHeight: true }
@@ -335,7 +369,9 @@ Item {
         }
 
         // As the view narrows the search gives way first, down to its least; then the room beside the tabs' words; then
-        // the tabs scroll sideways in what is left. Import and Settings never give way.
+        // the order shrinks to its icon; then the tabs scroll sideways in what is left. Import and Settings never give
+        // way. While searched in, or for something, the search grows to its left: over the order, which shrinks to its icon,
+        // then over the gap after the tabs. Nothing else moves, and no tab goes out of view.
         RowLayout {
             id: bar
 
@@ -343,22 +379,54 @@ Item {
             readonly property real roomiestTab: 16
             readonly property real tightestTab: 6
             readonly property real widestSearch: 200
+            readonly property real widestGrown: 320
             // Its placeholder in full.
             readonly property real leastSearch: Math.ceil(searchWord.advanceWidth) + 1 + searchField.leftPadding + searchField.rightPadding
             readonly property real searchGap: 10
             readonly property real leastTabs: 48
+            readonly property real sortGap: 10
+            readonly property real sortIcon: 34
 
-            // For the tabs and the search together.
-            readonly property real room: bar.width - bar.searchGap - actions.implicitWidth - (busyMark.visible ? busyMark.room : 0)
+            // For the tabs, the order and the search together.
+            readonly property real shared: bar.width - bar.sortGap - bar.searchGap - actions.implicitWidth
+                - (busyMark.visible ? busyMark.room : 0)
+            readonly property real restingSort: bar.shared - bar.leastSearch - bar.tabsWidth(bar.tightestTab)
+                >= sortBox.wholeWidth ? sortBox.wholeWidth : bar.sortIcon
+            // For the tabs and the search, that not grown.
+            readonly property real room: bar.shared - bar.restingSort
             readonly property real tabWords: {
                 let words = 0;
                 for (let i = 0; i < tabItems.count; ++i)
                     words += (tabItems.itemAt(i) as T.Button)?.implicitContentWidth ?? 0;
                 return words;
             }
+            // Of all the tabs, with `beside` on either side of each one's words.
+            function tabsWidth(beside: real): real {
+                return bar.tabWords + 2 * beside * root.kinds.length;
+            }
             // On either side of each tab's words.
             readonly property real tabRoom: Math.max(bar.tightestTab, Math.min(bar.roomiestTab,
-                Math.floor((bar.room - bar.leastSearch - bar.tabWords) / (2 * root.kinds.length))))
+                Math.floor((bar.room - bar.leastSearch - bar.tabsWidth(0)) / (2 * root.kinds.length))))
+            readonly property real restingSearch: Math.max(bar.leastSearch, Math.min(bar.widestSearch,
+                bar.room - bar.tabsWidth(bar.roomiestTab)))
+
+            // How far the search has grown, from 0 to 1, and by how many pixels that is.
+            property real growth: 0
+            readonly property real fromSort: bar.restingSort - bar.sortIcon
+            readonly property real fromGap: Math.max(0, Math.floor(bar.room - bar.restingSearch - bar.tabsWidth(bar.tabRoom)))
+            readonly property real grownBy: Math.round(bar.growth * Math.max(0, Math.min(bar.widestGrown - bar.restingSearch,
+                bar.fromSort + bar.fromGap)))
+
+            NumberAnimation {
+                id: growing
+
+                target: bar
+                property: "growth"
+                duration: 150
+                easing.type: Easing.OutCubic
+                // The order moves with the search's edge, so it waits while that is pressed, or its list open.
+                paused: growing.running && (sortBox.pressed || sortBox.popup.visible)
+            }
 
             x: bar.margin
             width: parent.width - 2 * bar.margin
@@ -399,7 +467,8 @@ Item {
 
                             required property var modelData
                             readonly property bool active: root.kind === tab.modelData.kind
-                            readonly property int count: root.counts[tab.modelData.kind] ?? 0
+                            readonly property int count: tab.modelData.kind === "favourite" ? root.favouriteCount
+                                : root.listed.counts[tab.modelData.kind] ?? 0
 
                             height: tabRow.height
                             visible: root.listing
@@ -464,20 +533,97 @@ Item {
                     }
                 }
             }
+            ComboBox {
+                id: sortBox
+
+                readonly property real shownWidth: bar.restingSort - Math.min(bar.fromSort, bar.grownBy)
+
+                glyph: "sort"
+                glyphOnly: sortBox.shownWidth < sortBox.wholeWidth
+
+                Layout.leftMargin: bar.sortGap
+                Layout.preferredWidth: sortBox.shownWidth
+                Layout.preferredHeight: 34
+                // Puts the icon in the middle once there is only that.
+                leftPadding: (bar.sortIcon - sortBox.glyphSize) / 2
+                visible: root.listing
+                textRole: "text"
+                valueRole: "order"
+                readonly property var orders: [
+                    { order: LibraryShelf.Name, text: qsTr("Name") },
+                    { order: LibraryShelf.RecentlyAdded, text: qsTr("Recently added") },
+                    { order: LibraryShelf.RecentlySet, text: qsTr("Recently set") },
+                    { order: LibraryShelf.Kind, text: qsTr("Kind") }
+                ]
+                model: sortBox.orders
+                currentIndex: sortBox.orders.findIndex(entry => entry.order === root.shelf.order)
+                onActivated: index => root.shelf.order = sortBox.orders[index].order
+                Accessible.name: qsTr("Sort by %1").arg(sortBox.displayText)
+                T.ToolTip.visible: sortBox.glyphOnly && sortBox.hovered && !sortBox.popup.visible
+                T.ToolTip.text: qsTr("Sort by %1").arg(sortBox.displayText)
+                // Wider than the box where that is only its icon: every entry on one line, even as the chosen one is drawn.
+                popup.width: Math.max(sortBox.width, sortBox.widestEntry(measureChosen) + 2 * sortBox.entryPadding
+                    + sortBox.popup.leftPadding + sortBox.popup.rightPadding)
+
+                // In the weight the style gives the chosen entry.
+                FontMetrics {
+                    id: measureChosen
+
+                    font.family: sortBox.font.family
+                    font.pixelSize: sortBox.font.pixelSize
+                    font.weight: Font.DemiBold
+                }
+            }
             TextField {
                 id: searchField
 
+                readonly property bool inUse: searchField.activeFocus || searchField.length > 0
+
+                onInUseChanged: {
+                    growing.to = searchField.inUse ? 1 : 0;
+                    growing.restart();
+                }
+
                 Layout.leftMargin: bar.searchGap
-                Layout.preferredWidth: Math.max(bar.leastSearch, Math.min(bar.widestSearch,
-                    bar.room - bar.tabWords - 2 * bar.roomiestTab * root.kinds.length))
+                Layout.preferredWidth: bar.restingSearch + bar.grownBy
                 Layout.preferredHeight: 34
                 visible: root.listing
                 // Room for the magnifier, which takes no press: a click there still reaches the field.
                 leftPadding: 32
+                // Room for the button that clears it, kept while that is hidden, so nothing moves when it shows.
+                rightPadding: clearButton.width
                 placeholderText: qsTr("Search")
                 Accessible.name: qsTr("Search wallpapers")
                 onTextChanged: root.search = searchField.text
+                Keys.onEscapePressed: {
+                    if (searchField.length > 0)
+                        searchField.clear();
+                    else
+                        searchField.focus = false;
+                }
 
+                IconButton {
+                    id: clearButton
+
+                    anchors.right: parent.right
+                    width: 28
+                    height: parent.height
+                    visible: searchField.length > 0
+                    // By the keyboard it is Escape's.
+                    focusPolicy: Qt.NoFocus
+                    glyph: "close"
+                    glyphSize: 14
+                    text: qsTr("Clear search")
+                    onClicked: {
+                        searchField.clear();
+                        searchField.forceActiveFocus();
+                    }
+
+                    // Not the field's, which is for text.
+                    HoverHandler {
+                        cursorShape: Qt.ArrowCursor
+                    }
+                }
                 TextMetrics {
                     id: searchWord
 
@@ -545,6 +691,7 @@ Item {
             required property wallpaper modelData
             readonly property var onScreens: root.showingOn[tile.modelData.filePath] ?? []
             readonly property bool open: root.openPath === tile.modelData.filePath
+            readonly property bool favourite: root.favoured[tile.modelData.filePath] === true
 
             // The tile as drawn: the gaps after it are no tile's, so a click there opens nothing.
             width: grid.tileWidth
@@ -608,7 +755,8 @@ Item {
                             anchors.top: parent.top
                             anchors.right: parent.right
                             anchors.margins: 6
-                            width: Math.min(implicitWidth, parent.width - 12)
+                            // Clear of the heart in the other corner.
+                            width: Math.min(implicitWidth, parent.width - heart.x - heart.width - 12)
                             visible: tile.onScreens.length > 0
                             elide: Text.ElideRight
                             leftPadding: 20
@@ -665,6 +813,18 @@ Item {
                     if (root.library.selectedPath !== "")
                         root.setRequested();
                 }
+            }
+            // On the picture's corner, over the click that opens the tile.
+            HeartButton {
+                id: heart
+
+                x: 6
+                y: 6
+                // Always among the favourites, where a tile just unmarked still shows.
+                visible: tile.favourite || root.kind === "favourite" || hover.hovered || heart.visualFocus
+                onPicture: true
+                marked: tile.favourite
+                onClicked: root.shelf.setFavourite(tile.modelData.filePath, !tile.favourite)
             }
         }
     }

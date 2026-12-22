@@ -14,6 +14,9 @@ Item {
     required property var shown
     required property bool shownKnown
 
+    // As MonitorPicker's.
+    signal selectedAgain
+
     MonitorPicker {
         id: picker
 
@@ -26,6 +29,7 @@ Item {
         kscreen: root.kscreen
         shown: root.shown
         shownKnown: root.shownKnown
+        onSelectedAgain: root.selectedAgain()
     }
     Image {
         id: logo

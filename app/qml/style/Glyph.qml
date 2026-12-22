@@ -3,13 +3,15 @@
 import QtQuick
 import QtQuick.Shapes
 
-// A small line drawing on a 16 px grid, in `color`: "plus", "search", "gear", "screen", "info", a choice box's
-// "chevron", or a window's "minimise", "maximise", "restore" and "close".
+// A small line drawing on a 16 px grid, in `color`: "plus", "search", "gear", "screen", "info", "heart", "sort", a
+// choice box's "chevron", or a window's "minimise", "maximise", "restore" and "close".
 Item {
     id: root
 
     property string kind
     property color color: Theme.text
+    // Its closed shapes filled in `color` too.
+    property bool filled: false
     // In pixels. Set where a glyph is so large that lines grown with it would be too heavy.
     property real lineWidth: (root.kind === "gear" ? 1.6 : root.kind in root.windowKinds ? 1.2 : 1.8) * drawing.scale
     // How wide its lines come out, their own width included: less than the grid.
@@ -28,9 +30,10 @@ Item {
     readonly property var paths: ({
         plus: "M 8 2.5 L 8 13.5 M 2.5 8 L 13.5 8",
         search: "M 11.5 7 A 4.5 4.5 0 1 0 2.5 7 A 4.5 4.5 0 1 0 11.5 7 M 10.3 10.3 L 14 14",
-        gear: root.gear(),
         screen: "M 1.5 2.5 L 14.5 2.5 L 14.5 11 L 1.5 11 Z M 5 14 L 11 14",
         info: "M 14.5 8 A 6.5 6.5 0 1 0 1.5 8 A 6.5 6.5 0 1 0 14.5 8 M 8 7.2 L 8 11.5 M 8 4.6 L 8 4.8",
+        heart: "M 8 13.5 C 5 11.5 1.5 9 1.5 5.75 A 3.25 3.25 0 0 1 8 5.75 A 3.25 3.25 0 0 1 14.5 5.75 C 14.5 9 11 11.5 8 13.5 Z",
+        sort: "M 2.5 4.5 L 13.5 4.5 M 2.5 8 L 10.5 8 M 2.5 11.5 L 7.5 11.5",
         chevron: "M 4 6 L 8 10 L 12 6",
         minimise: "M 3.5 8.5 L 12.5 8.5",
         maximise: "M 3.5 3.5 L 12.5 3.5 L 12.5 12.5 L 3.5 12.5 Z",
@@ -59,12 +62,12 @@ Item {
         ShapePath {
             strokeColor: root.color
             strokeWidth: root.lineWidth / drawing.scale
-            fillColor: "transparent"
+            fillColor: root.filled ? root.color : "transparent"
             capStyle: ShapePath.RoundCap
             joinStyle: ShapePath.RoundJoin
 
             PathSvg {
-                path: root.paths[root.kind] ?? ""
+                path: root.kind === "gear" ? root.gear() : root.paths[root.kind] ?? ""
             }
         }
     }

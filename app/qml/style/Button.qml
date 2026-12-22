@@ -11,9 +11,14 @@ T.Button {
     property bool filled: false
 
     readonly property color accent: control.palette.accent
+    // Already so light that lighter would not show.
+    readonly property bool pale: 0.3 * control.accent.r + 0.59 * control.accent.g + 0.11 * control.accent.b > 0.8
     readonly property color fill: {
-        if (control.highlighted)
-            return control.down ? Qt.darker(control.accent, 1.15) : control.hovered ? Qt.lighter(control.accent, 1.08) : control.accent;
+        // Lighter under the pointer and while pressed, not darker, or the text on it would no longer be read as well.
+        if (control.highlighted) {
+            const by = control.down ? 1.16 : control.hovered ? 1.08 : 1;
+            return control.pale ? Qt.darker(control.accent, by) : Qt.lighter(control.accent, by);
+        }
         return control.down || control.checked ? Theme.edge : control.hovered ? Theme.hover : control.filled ? Theme.field : "transparent";
     }
 

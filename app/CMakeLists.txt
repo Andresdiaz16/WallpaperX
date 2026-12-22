@@ -25,8 +25,12 @@ find_package(sdbus-c++ REQUIRED CONFIG)
 find_package(nlohmann_json REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(LIBZIP REQUIRED IMPORTED_TARGET libzip)
-# Only to tell whether a video has sound, with the FFmpeg the daemon plays it with.
-pkg_check_modules(LIBAV REQUIRED IMPORTED_TARGET libavformat>=61 libavcodec>=61 libavutil>=59)
+# To tell whether a video has sound, and to check one being imported and draw its preview, with the FFmpeg the daemon
+# plays it with.
+pkg_check_modules(LIBAV REQUIRED IMPORTED_TARGET libavformat>=61 libavcodec>=61 libavutil>=59 libswscale>=8)
+# KDE's window library (LGPL), for the desktop's own file window to open as a child of the app's; without it that
+# window stands on its own. 6.28 has exportToplevel().
+find_package(KF6WindowSystem 6.28 CONFIG QUIET)
 # Plasma 6.8 and later list monitors only through libkscreen in-process; without it the app reads
 # KScreen's D-Bus service, which those releases no longer ship.
 find_package(KF6Screen CONFIG QUIET)
@@ -67,9 +71,12 @@ set(WALLPAPERX_APP_KDE_HEADERS
 # The library: wallpaper folders, .wpx archives, Steam's items, and watching them.
 set(WALLPAPERX_APP_LIBRARY_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/library/audio_probe.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/library/frame_look.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/library/media_file.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/library/wpx_package.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../shared/json_document.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../shared/wallpaper_manifest.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../shared/refused_filesystem.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../shared/steam_libraries.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../shared/we_note_addresses.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../shared/we_project.cpp
@@ -81,9 +88,12 @@ set(WALLPAPERX_APP_LIBRARY_SOURCES
 )
 set(WALLPAPERX_APP_LIBRARY_HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/library/audio_probe.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/library/frame_look.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/library/media_file.h
     ${CMAKE_CURRENT_SOURCE_DIR}/library/wpx_package.h
     ${CMAKE_CURRENT_SOURCE_DIR}/../shared/json_document.h
     ${CMAKE_CURRENT_SOURCE_DIR}/../shared/wallpaper_manifest.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../shared/refused_filesystem.h
     ${CMAKE_CURRENT_SOURCE_DIR}/../shared/steam_libraries.h
     ${CMAKE_CURRENT_SOURCE_DIR}/../shared/we_note_addresses.h
     ${CMAKE_CURRENT_SOURCE_DIR}/../shared/we_project.h
@@ -116,6 +126,8 @@ set(WALLPAPERX_APP_APPLY_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/daemon/refresh_rate_reporter.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/daemon/remembered_settings.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/state_file.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/library_shelf.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/file_picker.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/kde/plasma_controller.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/kde/plasma_update.cpp
 )
@@ -125,6 +137,8 @@ set(WALLPAPERX_APP_APPLY_HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/daemon/refresh_rate_reporter.h
     ${CMAKE_CURRENT_SOURCE_DIR}/daemon/remembered_settings.h
     ${CMAKE_CURRENT_SOURCE_DIR}/state_file.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/library_shelf.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/file_picker.h
     ${CMAKE_CURRENT_SOURCE_DIR}/kde/plasma_controller.h
     ${CMAKE_CURRENT_SOURCE_DIR}/kde/plasma_update.h
 )
@@ -142,6 +156,10 @@ target_link_libraries(wallpaperx-app-preview PRIVATE wallpaperx-app-library Qt6:
 add_library(wallpaperx-app-control STATIC ${WALLPAPERX_APP_APPLY_SOURCES} single_instance.cpp window_settings.cpp setup/first_run_setup.cpp)
 target_link_libraries(wallpaperx-app-control PRIVATE
     wallpaperx-app-kde wallpaperx-app-library Qt6::Core Qt6::Concurrent Qt6::Gui Qt6::DBus Qt6::Qml)
+if(KF6WindowSystem_FOUND)
+    target_link_libraries(wallpaperx-app-control PRIVATE KF6::WindowSystem)
+    target_compile_definitions(wallpaperx-app-control PRIVATE WALLPAPERX_HAVE_KWINDOWSYSTEM=1)
+endif()
 
 foreach(library kde library preview control)
     target_include_directories(wallpaperx-app-${library} PRIVATE . kde library daemon setup ../shared)
@@ -200,7 +218,7 @@ target_link_libraries(wallpaperx PRIVATE
 
 # The app's views by name, which the main window's test module loads too.
 set(WALLPAPERX_APP_QML_VIEWS Main WindowButtons WindowHandle WindowState WindowEdges MessageBar ScreenStage MonitorPicker
-                             LibraryView PreviewPicture WallpaperPanel PanelRow ScreenSettings FrameRateChoice SettingChoice
+                             LibraryView HeartButton PreviewPicture WallpaperPanel PanelRow ScreenSettings FrameRateChoice SettingChoice
                              SwitchRow ViewWheel WheelScroll SettingsView Setup)
 set(_wx_qml_files ${WALLPAPERX_APP_QML_VIEWS})
 list(TRANSFORM _wx_qml_files PREPEND qml/)
@@ -290,4 +308,9 @@ elseif(KF6Screen_FOUND)
     message(STATUS "  KF6Screen: ${KF6Screen_VERSION} found, but wayland-client not in the system's pkg-config path -- monitors listed only through KScreen's D-Bus service, which Plasma 6.8 and later do not have")
 else()
     message(STATUS "  KF6Screen: not found -- monitors listed only through KScreen's D-Bus service, which Plasma 6.8 and later do not have")
+endif()
+if(KF6WindowSystem_FOUND)
+    message(STATUS "  KF6WindowSystem: ${KF6WindowSystem_VERSION} -- the desktop's file window opens as a child of the app's")
+else()
+    message(STATUS "  KF6WindowSystem: no 6.28 or later -- the desktop's file window opens on its own")
 endif()

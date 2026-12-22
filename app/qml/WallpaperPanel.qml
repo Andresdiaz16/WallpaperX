@@ -18,6 +18,7 @@ Rectangle {
     id: root
 
     required property LibraryManager library
+    required property LibraryShelf shelf
     required property ApplyController applier
     required property KScreenClient kscreen
     required property DaemonClient daemon
@@ -42,8 +43,6 @@ Rectangle {
     // The chosen screen's own failures, for the window to show while this is hidden.
     readonly property alias screenFailures: screenSettings.failures
 
-    signal closed
-
     readonly property real margin: 22
     // The narrowest that shows every control whole: the widest of them is the row of ways to position a picture, with
     // every one there is.
@@ -55,6 +54,7 @@ Rectangle {
     // The chosen screen shows the open wallpaper, kept in step with these controls.
     readonly property bool here: root.applier.liveOutput !== ""
     readonly property bool applying: root.applier.applyState === ApplyController.Working
+    readonly property bool favoured: root.shelf.favourites.includes(root.chosen.filePath)
     readonly property bool pausable: root.chosen.type === "video" || root.chosen.type === "scene"
     // With no wallpaper to show, why not.
     readonly property string nothingShown: {
@@ -204,23 +204,13 @@ Rectangle {
                     visible: root.showsWallpaper
                     spacing: 0
 
-                    RowLayout {
+                    // Empty over one opened from the library, and as high, so the preview stays in its place.
+                    Caption {
                         Layout.fillWidth: true
-                        Layout.minimumHeight: closeButton.implicitHeight
+                        Layout.minimumHeight: 34
                         Layout.bottomMargin: 12
-
-                        Caption {
-                            Layout.fillWidth: true
-                            text: root.opened ? qsTr("Selected") : qsTr("Showing now")
-                        }
-                        IconButton {
-                            id: closeButton
-
-                            visible: root.opened
-                            glyph: "close"
-                            text: qsTr("Close")
-                            onClicked: root.closed()
-                        }
+                        verticalAlignment: Text.AlignVCenter
+                        text: root.opened ? "" : qsTr("Showing now")
                     }
 
                     Rectangle {
@@ -345,45 +335,57 @@ Rectangle {
                     visible: root.chosen.usable
                     spacing: 0
 
-                    Button {
-                        id: setButton
-
+                    RowLayout {
                         Layout.fillWidth: true
                         Layout.topMargin: 18
-                        implicitHeight: 46
-                        highlighted: !root.here
-                        enabled: root.applier.blockedReason === "" && !root.applying
-                        font.pixelSize: Theme.bodySize
-                        font.weight: Font.DemiBold
-                        // Shown there already, setting it again also switches that desktop to WallpaperX, should it
-                        // not be.
-                        text: root.output === "" ? qsTr("Set on a screen")
-                            : root.here ? qsTr("Set on %1 again").arg(root.screenName)
-                            : qsTr("Set on %1").arg(root.screenName)
-                        onClicked: root.applier.apply()
-                        contentItem: RowLayout {
-                            spacing: 10
+                        spacing: 8
 
-                            Item {
-                                Layout.fillWidth: true
+                        Button {
+                            id: setButton
+
+                            Layout.fillWidth: true
+                            implicitHeight: 46
+                            highlighted: !root.here
+                            enabled: root.applier.blockedReason === "" && !root.applying
+                            font.pixelSize: Theme.bodySize
+                            font.weight: Font.DemiBold
+                            // Shown there already, setting it again also switches that desktop to WallpaperX, should it
+                            // not be.
+                            text: root.output === "" ? qsTr("Set on a screen")
+                                : root.here ? qsTr("Set on %1 again").arg(root.screenName)
+                                : qsTr("Set on %1").arg(root.screenName)
+                            onClicked: root.applier.apply()
+                            contentItem: RowLayout {
+                                spacing: 10
+
+                                Item {
+                                    Layout.fillWidth: true
+                                }
+                                BusyIndicator {
+                                    Layout.preferredWidth: 20
+                                    Layout.preferredHeight: 20
+                                    visible: root.applying
+                                    running: visible
+                                }
+                                Text {
+                                    Layout.maximumWidth: setButton.availableWidth - 30
+                                    elide: Text.ElideRight
+                                    textFormat: Text.PlainText
+                                    font: setButton.font
+                                    color: setButton.highlighted ? Theme.onAccent : Theme.mutedText
+                                    text: setButton.text
+                                }
+                                Item {
+                                    Layout.fillWidth: true
+                                }
                             }
-                            BusyIndicator {
-                                Layout.preferredWidth: 20
-                                Layout.preferredHeight: 20
-                                visible: root.applying
-                                running: visible
-                            }
-                            Text {
-                                Layout.maximumWidth: setButton.availableWidth - 30
-                                elide: Text.ElideRight
-                                textFormat: Text.PlainText
-                                font: setButton.font
-                                color: setButton.highlighted ? Theme.onAccent : Theme.mutedText
-                                text: setButton.text
-                            }
-                            Item {
-                                Layout.fillWidth: true
-                            }
+                        }
+                        HeartButton {
+                            Layout.preferredWidth: setButton.implicitHeight
+                            Layout.preferredHeight: setButton.implicitHeight
+                            glyphSize: 18
+                            marked: root.favoured
+                            onClicked: root.shelf.setFavourite(root.chosen.filePath, !root.favoured)
                         }
                     }
                     // Why it cannot be set, else how the last time went; only that in the failure colour.
@@ -917,6 +919,9 @@ Rectangle {
 
         property string key
 
+        // The overlay's palette is the window's.
+        palette.accent: root.palette.accent
+        palette.highlight: root.palette.highlight
         onPicked: value => root.library.setPropertyValue(colorPicker.key, value)
     }
     // Its key would name a setting of the wallpaper chosen before.

@@ -44,11 +44,8 @@ WallpaperOpen openWallpaper(const std::string& file, const char* component);
 // failure in its own words, and WallpaperContentError, worded by describeRejection(), for a refusal.
 int openWallpaperFile(const std::string& file, const char* component);
 
-// The type of the filesystem holding `path` when wallpapers are not read from it -- a network one
-// such as "nfs4" or "cifs", or any FUSE mount not on a short list of local ones -- or empty when it is
-// read from. Answered from /proc's mount table, and every symlink on the way is resolved against
-// that table before anything inside it is touched, so a mount whose server has gone is refused
-// rather than asked and waited on. Empty when the table cannot be read, since nothing else can
+// refusedTypeAtPath() of shared/refused_filesystem.h: the type of the filesystem holding `path` when
+// wallpapers are not read from it, or empty. Empty when the table cannot be read, since nothing else can
 // answer before the lookup; openWallpaper() then asks the opened file's filesystem its type, and
 // refuses every FUSE mount, since that answer carries no subtype to allow. Throws
 // ResourceExhausted, naming `component`, when that is because the process is out of descriptors

@@ -15,6 +15,7 @@
 #include "../vulkan/shader_module.h"
 #include "../vulkan/staging_guard.h"
 #include "../wallpaper_file.h"
+#include "picture_limits.h"
 
 #define STB_IMAGE_IMPLEMENTATION
 #include <stb_image.h>
@@ -142,28 +143,6 @@ bool StillImage::FileIdentity::operator==(const FileIdentity& other) const {
            same(changed, other.changed);
 }
 
-// Peak host memory allowed for one decode -- the PEAK, not the finished buffer. Several
-// allocations are live at once, so bounding only `w*h*4` lets a 16-bit 8192x8192 PNG sit
-// exactly on a 256 MiB cap and then reach ~1.5 GB.
-//
-// This is the ONLY size gate a JPEG meets before memory is spent: stb's
-// `stbi__mad3sizes_valid` sits after `if (scan != STBI__SCAN_load) return 1;`
-// (stb_image.h:3296-3298), so stbi_info never reaches it. PNG has an IHDR bound that does
-// run at header time, but most wallpapers are JPEG.
-//
-// 768 MiB admits every real geometry (8K ~532 MiB, five 4K panels ~664 MiB), putting the
-// square ceiling near 7094x7094, and stays under the 1.2 GB limit of the original kill.
-constexpr uint64_t kMaxPeakDecodeBytes = 768ull * 1024 * 1024;
-
-// Multiples of the final RGBA buffer live at once, worst case, counted out of stb_image.h:
-// inflated scanline data alongside `a->out`, Adam7's `final` plus its largest pass, and for
-// 16-bit the 2x source buffer plus its 8-bit conversion target. Plus our staging copy.
-//
-// UNVERIFIED as upper bounds -- see GOALS.md S4.10. Interlacing is not probeable through
-// any stb API, so it has to be carried in the factor rather than detected.
-constexpr uint64_t kPeakFactor8Bit = 4;
-constexpr uint64_t kPeakFactor16Bit = 6;
-
 namespace {
 
 // stbi_failure_reason() is NULL until some path calls stbi__err (stb_image.h:970), and
@@ -277,9 +256,8 @@ StillImage::Decoded StillImage::decode(FILE* probe, const std::string& imagePath
     // probeChannels is reported but deliberately not part of the arithmetic: what drives
     // the peak is bit depth and interlacing, not how many channels the source had, and
     // stb converts to 4 channels regardless of it.
-    const uint64_t outputBytes =
-        static_cast<uint64_t>(probeWidth) * static_cast<uint64_t>(probeHeight) * 4;
-    const uint64_t peakBytes = outputBytes * (sixteenBit ? kPeakFactor16Bit : kPeakFactor8Bit);
+    const uint64_t peakBytes =
+        peakDecodeBytes(static_cast<uint32_t>(probeWidth), static_cast<uint32_t>(probeHeight), sixteenBit);
     if (peakBytes > kMaxPeakDecodeBytes) {
         throw WallpaperContentError(describeRejection(
             kComponent,

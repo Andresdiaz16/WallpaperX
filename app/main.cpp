@@ -11,6 +11,7 @@
 #include "library/importer.h"
 #include "library/library_manager.h"
 #include "library/preview_image_provider.h"
+#include "library_shelf.h"
 #include "setup/first_run_setup.h"
 #include "single_instance.h"
 
@@ -43,8 +44,10 @@
 
 namespace {
 
-constexpr const char* kUsage = "Usage: wallpaperx [FILE.wpx...]\n"
-                               "Imports each .wpx into the wallpaper library, into the running WallpaperX if there is one.\n";
+constexpr const char* kUsage = "Usage: wallpaperx [FILE...]\n"
+                               "Imports each FILE into the wallpaper library, into the running WallpaperX if there is one: a .wpx,\n"
+                               "a video, a picture, or a Wallpaper Engine wallpaper's folder or its project.json. Everything is\n"
+                               "copied.\n";
 
 struct Help {};
 struct Refused {
@@ -212,10 +215,16 @@ int main(int argc, char* argv[])
                            LibraryManager::kPollMs, LibraryManager::Watching::Inotify, LibraryManager::kHoldMs,
                            wallpaperx::defaultSteamRoots());
     wallpaperx::Importer importer(libraryDirectory, wallpaperx::wallpapersDirectory(libraryDirectory));
+    importer.setWallpapers([&library] {
+        return library.state() == LibraryManager::State::Loading ? std::nullopt : std::optional(library.wallpapers());
+    });
+    QObject::connect(&library, &LibraryManager::stateChanged, &importer, &wallpaperx::Importer::wallpapersListed);
     QObject::connect(&importer, &wallpaperx::Importer::imported, &library, &wallpaperx::LibraryManager::reveal);
     wallpaperx::DaemonClient daemon(QDBusConnection::sessionBus());
     wallpaperx::PlasmaController plasma(QDBusConnection::sessionBus());
     wallpaperx::ApplyController applier(kscreen, library, daemon, plasma, wallpaperx::defaultRememberedSettingsFile());
+    wallpaperx::LibraryShelf shelf(library, daemon, wallpaperx::defaultLibraryShelfFile());
+    QObject::connect(&applier, &wallpaperx::ApplyController::wallpaperSet, &shelf, &wallpaperx::LibraryShelf::noteSet);
     wallpaperx::RefreshRateReporter refreshRates(kscreen, daemon);
     // The daemon gets the library's scenes ready in the background: told after every scan, and when it starts.
     // Each telling has it go over every scene again, so the signals of one turn of the event loop -- a scan
@@ -299,6 +308,7 @@ int main(int argc, char* argv[])
     };
     const QVariantMap mainProperties{{QStringLiteral("kscreen"), QVariant::fromValue(&kscreen)},
                                      {QStringLiteral("library"), QVariant::fromValue(&library)},
+                                     {QStringLiteral("shelf"), QVariant::fromValue(&shelf)},
                                      {QStringLiteral("importer"), QVariant::fromValue(&importer)},
                                      {QStringLiteral("daemon"), QVariant::fromValue(&daemon)},
                                      {QStringLiteral("applier"), QVariant::fromValue(&applier)},

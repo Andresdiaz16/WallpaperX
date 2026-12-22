@@ -523,8 +523,8 @@ void listing(const QString& base) {
     // GOAL: P4.6 -- a web item is listed, not selectable, keeping its title and preview.
     // CONTROL: app/library/wallpaper_engine.cpp, 2026-12-09, control_batch --phase '^listing$', reverted:
     //       readWorkshopItem()'s unsupported-kind `broken(problem)` made `brokenItem(path, problem, stamp)` -> red,
-    //       ".../2003 is [usable 0, title , problem "Wallpaper Engine web wallpapers are not supported.", preview ]".
-    for (const auto& [path, title, problem] : {std::tuple{s.web, "Page", "Wallpaper Engine web wallpapers are not supported."}}) {
+    //       ".../2003 is [usable 0, title , problem "It is a web wallpaper, which WallpaperX cannot show yet.", preview ]" (re-run 2026-12-22).
+    for (const auto& [path, title, problem] : {std::tuple{s.web, "Page", "It is a web wallpaper, which WallpaperX cannot show yet."}}) {
         const Wallpaper* item = row(list, path);
         expect(item && !item->usable() && item->fromWallpaperEngine() && item->title == QString::fromUtf8(title) &&
                    item->problem == QString::fromUtf8(problem) && !item->previewSource().isEmpty() && !m->select(path),
@@ -788,7 +788,7 @@ void sourceFails(const QString& base) {
     // WHY-THIS-SHAPE: the selection is made before the failure, so a failure that drops the list for
     //       a moment (or for good) shows as a lost selection, not only as a row count.
     // CONTROL: app/library/library_manager.cpp, 2026-11-11, control_batch, reverted: state()'s `||
-    //       !m_model.wallpapers().isEmpty()` deleted -> red, "P4.12: with the .wpx folder a file the
+    //       !m_wallpapers.isEmpty()` deleted (re-run 2026-12-22) -> red, "P4.12: with the .wpx folder a file the
     //       library is state 2, ..."; the scan returning before scanWorkshop when the folder fails -> red, same line.
     //       Both re-run 2026-11-11 on P4-1D's state() and readSources(), same line.
     const QString moved = wpx + QStringLiteral(".moved");

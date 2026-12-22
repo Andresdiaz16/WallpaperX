@@ -5,8 +5,9 @@ pragma Singleton
 import QtQuick
 
 // The app's look in one place: its colours, type and sizes, the same whatever the desktop's theme. The accent is
-// not here: it follows the wallpaper of the chosen screen, and reaches every control as palette.accent, which the
-// window sets; Settings sets logoRed in its place.
+// not here: it is a wallpaper's colour, or logoRed for one with no picture to take it from, and reaches every control as
+// palette.accent. The window sets it from what the chosen screen shows, the side panel from the wallpaper it shows, and
+// Settings sets logoRed.
 QtObject {
     // The red of the app's logo.
     readonly property color logoRed: "#ff4d6d"
@@ -22,8 +23,11 @@ QtObject {
     readonly property color text: "#eef0f3"
     readonly property color secondaryText: "#cfd3d9"
     readonly property color mutedText: "#9aa0a8"
-    // Text on an accent fill, and the accent while the chosen screen's picture is not known.
+    // Around a switch's knob, so it shows on a light accent.
+    readonly property color knobEdge: Qt.rgba(10 / 255, 11 / 255, 13 / 255, 0.55)
+    // Text on an accent fill. preview_color.cpp lets no accent be so dark that white would read better there.
     readonly property color onAccent: "#0a0b0d"
+    // The accent while the chosen screen's picture is not known.
     readonly property color unknownAccent: "#cfd3d9"
     // A failure: its text, and the bar that carries one.
     readonly property color alertText: "#ff9b9b"

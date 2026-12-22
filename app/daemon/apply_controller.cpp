@@ -195,6 +195,7 @@ void ApplyController::apply()
             }
             // Live from here: the daemon holds the wallpaper whatever Plasma answers.
             startLive(Live{0, wallpaper.filePath, wallpaper.type, wallpaper.assetPath, connector, id, values});
+            emit wallpaperSet(wallpaper.filePath, connector);
             m_plasma.activate(this, connector, [=, this](std::expected<int, QString> switched) {
                 if (!switched) {
                     settleApply(Progress::Failed,

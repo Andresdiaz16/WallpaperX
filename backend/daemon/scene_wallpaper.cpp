@@ -4,6 +4,7 @@
 
 #include "ascii_case.h"
 #include "daemon/we_compat/package.h"
+#include "steam_libraries.h"
 #include "unique_fd.h"
 #include "vulkan/gpu_fault.h"
 #include "wallpaper_file.h"
@@ -11,6 +12,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <system_error>
 #include <utility>
@@ -72,11 +74,11 @@ std::filesystem::path realPathOf(int fd, const std::string& file) {
     return real;
 }
 
-// The install's assets folder for a package really at `package`, or empty when that is not inside a
-// Steam library's Workshop folder for Wallpaper Engine. The names as Steam for Linux writes them,
+// The steamapps folder of the Steam library that a package really at `package` is a Workshop item in, or
+// empty when it is in none's folder for Wallpaper Engine. The names as Steam for Linux writes them,
 // but `steamapps` in any letter case: this is the real path, and libraries exist whose folder is
 // "SteamApps" behind a link of the usual name.
-std::filesystem::path assetsFolderFor(const std::filesystem::path& package) {
+std::filesystem::path steamappsHolding(const std::filesystem::path& package) {
     const std::filesystem::path item = package.parent_path();
     const std::filesystem::path app = item.parent_path();
     const std::filesystem::path content = app.parent_path();
@@ -86,26 +88,102 @@ std::filesystem::path assetsFolderFor(const std::filesystem::path& package) {
         !equalsIgnoringAsciiCase(steamapps.filename().native(), "steamapps")) {
         return {};
     }
-    return steamapps / "common" / "wallpaper_engine" / "assets";
+    return steamapps;
 }
 
+// A place that could not be looked in for the install, and why, as the end of a sentence.
+struct Unsearched {
+    std::string file;
+    std::string why;
+};
+
+// The libraries of the Steam in `root`: `root` alone when it has no list, and also when its list cannot be read, which
+// goes to `unsearched` unless that already names a place.
+std::vector<std::string> librariesOf(const std::string& root, std::optional<Unsearched>& unsearched) {
+    const std::string list = steam::libraryListOf(root);
+    const auto unread = [&](std::string why) {
+        if (why.ends_with('.')) why.pop_back();
+        if (!unsearched) unsearched = Unsearched{list, "Steam's list of its libraries cannot be read: " + std::move(why)};
+        return std::vector<std::string>{root};
+    };
+    // O_NONBLOCK: a pipe under the name is refused below instead of blocking the open.
+    const UniqueFd fd(::open(list.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
+    struct stat st {};
+    if (!fd || ::fstat(fd.get(), &st) != 0) {
+        const int failed = errno;
+        if (isResourceShortage(failed)) throwShortage(failed, list);
+        if (failed == ENOENT || failed == ENOTDIR) return {root};
+        return unread(std::strerror(failed));
+    }
+    if (!S_ISREG(st.st_mode)) return unread("not a regular file");
+    const auto text = manifest::readToEnd(fd.get(), steam::kMaxLibraryListBytes);
+    if (!text && isResourceShortage(text.error())) throwShortage(text.error(), list);
+    if (!text) return unread(text.error() == EFBIG ? "larger than any real one" : std::strerror(text.error()));
+    auto libraries = steam::librariesOf(root, *text);
+    return libraries ? std::move(*libraries) : unread(libraries.error());
+}
+
+// The Steam folders this user may have; none without a home folder to look in.
+std::vector<std::string> steamRootsOfUser() {
+    const char* home = std::getenv("HOME");
+    if (home == nullptr || *home != '/') return {};
+    const char* data = std::getenv("XDG_DATA_HOME");
+    return steam::rootCandidates(home, data != nullptr && *data == '/' ? data : std::string(home) + "/.local/share");
+}
+
+// The assets folder for the item in `folder`, whose package is really at `package`: of the item's own library and then
+// each of this user's, the first steam::wallpaperEngineAssetsIn() that Steam records too, or else the first at all.
 UniqueFd openAssets(const std::filesystem::path& package, const std::string& folder) {
-    const std::filesystem::path assets = assetsFolderFor(package);
-    if (assets.empty()) {
-        refuse("the item is not in a Steam library's Workshop folder (steamapps/workshop/content/" + std::string(we::kAppId) +
-                   "), so Wallpaper Engine's own files, which a scene needs, cannot be found from it",
-               folder);
+    std::optional<Unsearched> unsearched;
+    UniqueFd unrecorded;
+    // Before anything inside it is touched: a library may be on a server that no longer answers.
+    const auto local = [&unsearched](const std::string& path) {
+        const std::string type = refusedFilesystemOf(path, kComponent);
+        if (!type.empty() && !unsearched) {
+            unsearched = Unsearched{path, "this Steam library is on a " + type + " filesystem, which is not read from"};
+        }
+        return type.empty();
+    };
+    // Those Steam records in `steamapps`; any others found go to `unrecorded`.
+    const auto recordedIn = [&](const std::string& steamapps) -> UniqueFd {
+        const std::string assets = steam::wallpaperEngineAssetsIn(steamapps);
+        if (!local(assets)) return {};
+        UniqueFd fd(::open(assets.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        if (!fd) {
+            const int failed = errno;
+            if (isResourceShortage(failed)) throwShortage(failed, assets);
+            if (failed != ENOENT && failed != ENOTDIR && !unsearched) {
+                unsearched = Unsearched{assets, std::string("this folder of them cannot be opened (") + std::strerror(failed) + ")"};
+            }
+            return {};
+        }
+        const std::string record = steam::wallpaperEngineRecordIn(steamapps);
+        std::error_code ec;
+        if (local(record) && std::filesystem::is_regular_file(record, ec)) return fd;
+        if (!unrecorded) unrecorded = std::move(fd);
+        return {};
+    };
+
+    const std::filesystem::path beside = steamappsHolding(package);
+    if (!beside.empty()) {
+        if (UniqueFd fd = recordedIn(beside.string())) return fd;
     }
-    if (const std::string type = refusedFilesystemOf(assets.string(), kComponent); !type.empty()) {
-        refuse(refusedFilesystemReason(type), assets.string());
+    for (const std::string& root : steamRootsOfUser()) {
+        if (!local(root)) continue;
+        for (const std::string& library : librariesOf(root, unsearched)) {
+            if (UniqueFd fd = recordedIn(library + "/steamapps")) return fd;
+        }
     }
-    const int fd = ::open(assets.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd >= 0) return UniqueFd(fd);
-    const int failed = errno;
-    if (isResourceShortage(failed)) throwShortage(failed, assets.string());
-    refuse(std::string("Wallpaper Engine's own files, which a scene needs, cannot be opened (") + std::strerror(failed) +
-               "); it must be installed in the Steam library that holds the item",
-           assets.string());
+    if (unrecorded) return unrecorded;
+    if (unsearched) {
+        refuse("Wallpaper Engine's own files, which a scene needs, were not found on this computer, and " + unsearched->why,
+               unsearched->file);
+    }
+    const std::string missing = "Wallpaper Engine's own files, which a scene needs, are in none of this user's Steam libraries";
+    refuse(beside.empty() ? "the item is not in a Steam library's Workshop folder (steamapps/workshop/content/" +
+                                std::string(we::kAppId) + "), and " + missing
+                          : missing + "; it must be installed",
+           folder);
 }
 
 // we::settingValue() of `given`. A colour is passed as its "#rrggbb" text; a position mode is no
