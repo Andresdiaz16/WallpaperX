@@ -19,6 +19,7 @@
 #include "tests/test_phase.h"
 #include "wallpaper_manifest.h"
 #include "we_project.h"
+#include "tests/puppet_file.h"
 #include "tests/test_report.h"
 
 #include "support/gpu_readback.h"
@@ -98,6 +99,7 @@ using wallpaperx::testing::harnessFailure;
 using wallpaperx::testing::KnownFailures;
 using wallpaperx::testing::Refused;
 using wallpaperx::testing::phaseSelected;
+using namespace wallpaperx::testing::puppet_file;
 
 namespace {
 
@@ -153,11 +155,6 @@ fs::path scratchDir()
         return fs::path(pattern);
     }();
     return dir;
-}
-
-void u32(std::string& out, std::uint32_t v)
-{
-    for (int i = 0; i < 4; ++i) out += char((v >> (8 * i)) & 0xff);
 }
 
 void tag(std::string& out, const char* text)
@@ -2439,6 +2436,164 @@ void keyframes()
     }
 }
 
+// The figure every puppet phase draws, on the layer at canvas (50, 25), target (100, 50), two target pixels a unit:
+// part A, red, on bone 0, units x -20..-10; part B, green, on bone 1, x 10..20; both y -5..5. Bone 0 stands at x -15 and
+// bone 1 at x 15 from it, so bone 1 turns B about the layer's middle: by a quarter turn B lies at x -5..5, y 10..20.
+// Bind places that are not the identity make the shader's skin matrices take the inverse of the place at rest.
+constexpr std::uint32_t kPartA[2] = {70, 50}, kPartB[2] = {130, 50}, kTurnedB[2] = {100, 20}, kEighthB[2] = {121, 29},
+                        kApartB[2] = {170, 50};
+
+Files puppetFiles(const std::string& mdl)
+{
+    Files files = {{"shaders/puppet.vert", kSkinnedVertex}, {"shaders/puppet.frag", kPlain}, {"models/p.mdl", mdl},
+                   {"models/puppet.json", R"({"material": "materials/puppet.json", "puppet": "models/p.mdl"})"}};
+    files.emplace_back("materials/puppet.json", R"({"passes": [{"shader": "puppet", "blending": "translucent", "textures": ["quadrants"]}]})");
+    return files;
+}
+
+// The puppet layer (id 1) playing `animationLayers` (a JSON list's insides), and `more` objects after it.
+std::string puppetScene(const std::string& animationLayers, const std::string& more = "")
+{
+    return sceneJson(R"({"id": 1, "image": "models/puppet.json", "origin": "50 25 0", "size": "40 40", "animationlayers": [)" +
+                     animationLayers + "]}" + more);
+}
+
+// GOAL (P4.507, P4.508, P4.513): a puppet is drawn bent by its bones: at rest as its picture, with bone 1 turned the part it
+//       carries is moved and the other is not; between two keyframes it is posed between them (continuous), while an
+//       ordinary keyframed layer beside it holds its frame (stepped); a layer pinned to the attachment on bone 1 follows it.
+// WHY-THIS-SHAPE: pixels at places only one pose covers, so a wrong pose cannot pass by overlap: at a quarter frame (45°)
+//       B's centre lies outside where both neighbouring keyframes (0° and 90°) put it. Two frames within one keyframe
+//       interval must differ as a whole; a stepped puppet draws them alike. Bind places are not the identity, so a skin
+//       matrix missing the inverse of the place at rest moves part A at rest.
+// CONTROL: control_batch.sh 2026-12-20 (T66b), --phase puppetBending, each held and restored green; all in
+//       backend/daemon/we_render/scene_renderer.cpp unless named: posePuppet() skipping every animation layer (p_noanim) ->
+//       "FAIL: a turned bone moves the part it carries"; skin without PuppetBone::unbound (p_unbound) -> "FAIL: a puppet at
+//       rest is drawn as its picture"; posePuppet() reading its playhead stepped (p_stepped) -> "FAIL: a puppet between
+//       two keyframes is posed between them"; backend/daemon/we_compat/playback.h playhead() Continuous for every timing
+//       (p_ordinary) -> "FAIL: an ordinary keyframed layer beside a puppet holds its frame"; pose() pinning to the
+//       attachment's place without its bone (p_pin) -> "FAIL: a layer pinned to a puppet's attachment follows the bone";
+//       posePuppet() giving bone 0 bone 1's skin (p_moveA) -> "FAIL: a turned bone leaves the part on its parent where it
+//       was".
+void puppetBending()
+{
+    const float quarter = float(std::numbers::pi / 2);
+    const std::string mdl = puppetFile(kFigureBones, figureSquares(), {turning(5, 2, 2, [&](std::uint32_t f) { return f * quarter; })},
+                                       {{"A", 1, {15, 0}}});
+    // Stepped, the ordinary layer is at x 10 for frames 0..1 of its 2 a second, target x 16..24; continuous it would have
+    // left by a quarter second.
+    const std::string ordinary = std::format(R"(, {{"id": 3, "image": "models/white.json", "size": "4 4",
+          "origin": {{"animation": {{"c0": [{}], "options": {{"fps": 2, "length": 2, "mode": "loop"}}}}, "value": "10 45 0"}}}})",
+                                             keys({{0, 10}, {2, 30}}));
+    if (auto scene = live(puppetScene(R"({"animation": 5, "visible": true, "blend": 1, "rate": 1})", ordinary), puppetFiles(mdl))) {
+        const Frame rest = scene->at(0);
+        const bool restOk = near(rest.at(kPartA[0], kPartA[1]), kRed) && near(rest.at(kPartB[0], kPartB[1]), kGreen) &&
+                            near(rest.at(kTurnedB[0], kTurnedB[1]), kClear);
+        check(restOk, "a puppet at rest is drawn as its picture");
+        const Frame turned = scene->at(0.5);
+        check(near(turned.at(kTurnedB[0], kTurnedB[1]), kGreen) && near(turned.at(kPartB[0], kPartB[1]), kClear),
+              "a turned bone moves the part it carries");
+        checkPixel(turned, kPartA[0], kPartA[1], kRed, "a turned bone leaves the part on its parent where it was");
+        const Frame eighth = scene->at(0.25);
+        const Frame later = scene->at(0.3);
+        check(near(eighth.at(kEighthB[0], kEighthB[1]), kGreen) && near(eighth.at(kPartB[0], kPartB[1]), kClear) &&
+                  eighth.bgra != later.bgra,
+              "a puppet between two keyframes is posed between them");
+        check(near(eighth.at(20, 10), kWhite) && near(later.at(20, 10), kWhite), "an ordinary keyframed layer beside a puppet holds its frame");
+        if (!restOk || !near(eighth.at(kEighthB[0], kEighthB[1]), kGreen)) {
+            for (const auto* f : {&rest, &turned, &eighth}) {
+                const Rgba a = f->at(kPartA[0], kPartA[1]), b = f->at(kPartB[0], kPartB[1]), t = f->at(kTurnedB[0], kTurnedB[1]),
+                           e = f->at(kEighthB[0], kEighthB[1]);
+                std::fprintf(stderr, "  A %d %d %d, B %d %d %d, turned %d %d %d, eighth %d %d %d\n", a.r, a.g, a.b, b.r, b.g, b.b, t.r,
+                             t.g, t.b, e.r, e.g, e.b);
+            }
+        }
+    }
+
+    const std::string pinned = R"(, {"id": 2, "image": "models/white.json", "parent": 1, "attachment": "A", "origin": "0 0 0", "size": "4 4"})";
+    if (auto scene = live(puppetScene(R"({"animation": 5, "visible": true, "blend": 1, "rate": 1})", pinned), puppetFiles(mdl))) {
+        const Frame rest = scene->at(0);
+        const Frame turned = scene->at(0.5);
+        const bool ok = near(rest.at(kPartB[0], kPartB[1]), kWhite) && near(turned.at(kTurnedB[0], kTurnedB[1]), kWhite) &&
+                        near(turned.at(kPartB[0], kPartB[1]), kClear);
+        check(ok, "a layer pinned to a puppet's attachment follows the bone");
+        if (!ok) {
+            const Rgba r = rest.at(kPartB[0], kPartB[1]), t = turned.at(kTurnedB[0], kTurnedB[1]), b = turned.at(kPartB[0], kPartB[1]);
+            std::fprintf(stderr, "  at rest on B %d %d %d; turned: on turned B %d %d %d, on B's rest %d %d %d\n", r.r, r.g, r.b, t.r,
+                         t.g, t.b, b.r, b.g, b.b);
+        }
+    }
+}
+
+// GOAL (P4.509): the skeleton's second matrix set places the figure before any animation: a mesh laid down with part B
+//       apart from A (x 30..40) draws assembled (x 10..20), and nothing where it was laid.
+// CONTROL: control_batch.sh 2026-12-20 (T66b), --phase puppetPosed, held and restored green:
+//       backend/daemon/we_render/scene_renderer.cpp puppetLayer() starting each bone from PuppetBone::bind, not posed
+//       (p_posed) -> "FAIL: a puppet whose start pose puts it together is drawn assembled".
+void puppetPosed()
+{
+    // Bone 1 at rest at x 25 in the mesh; its start pose puts it at x 5, which moves B by -20.
+    const std::string mdl = puppetFile({{-1, {-15, 0}, {{-15, 0}}}, {0, {40, 0}, {{20, 0}}}}, figureSquares(30, 40), {}, {});
+    if (auto scene = live(puppetScene(""), puppetFiles(mdl))) {
+        const Frame frame = scene->at(0);
+        const bool ok = near(frame.at(kPartB[0], kPartB[1]), kGreen) && near(frame.at(kApartB[0], kApartB[1]), kClear) &&
+                        near(frame.at(kPartA[0], kPartA[1]), kRed);
+        check(ok, "a puppet whose start pose puts it together is drawn assembled");
+        if (!ok) {
+            const Rgba b = frame.at(kPartB[0], kPartB[1]), apart = frame.at(kApartB[0], kApartB[1]);
+            std::fprintf(stderr, "  assembled place %d %d %d, apart place %d %d %d\n", b.r, b.g, b.b, apart.r, apart.g, apart.b);
+        }
+    }
+}
+
+// GOAL (P4.510): a keyframed blend takes effect at its keys and is not clamped at 1 (blend 2 turns the bone twice as far as
+//       the animation does); a keyframed rate is summed over the scene's time, so a renderer built and first drawn at 1.5 s
+//       poses exactly as one drawn from 0 and as the sum says (0.9 s of play by 1 s, then rate 2: 1.9 s, frame 19).
+// WHY-THIS-SHAPE: the rate is checked against an absolute pose (frame 19 is the one quarter turn) and against the run from
+//       0 as whole frames; equality alone would pass if both ignored the rate. A rate read once and multiplied by the time
+//       (the P4-39F bug) gives frame 30, and ignoring it frame 15, each turned well away from the quarter.
+// CONTROL: control_batch.sh 2026-12-20 (T66b), --phase puppetTiming, each held and restored green;
+//       backend/daemon/we_render/scene_renderer.cpp: blend clamped to 1 in posePuppet() (p_clamp) -> "FAIL: a keyframed
+//       blend of 2 turns the bone twice as far"; blend taken as 0 (p_blend0) -> "FAIL: a keyframed blend of 1 poses the
+//       bone as its animation"; followsOf() always Taken (p_taken) -> "FAIL: a renderer built at 1.5 s
+//       poses as one run from 0"; sweep() summing 1 whatever the rate (p_sweep) -> "FAIL: a keyframed rate is summed
+//       over the scene's time".
+void puppetTiming()
+{
+    const float quarter = float(std::numbers::pi / 2);
+    const std::string held = puppetFile(kFigureBones, figureSquares(), {turning(7, 2, 2, [&](std::uint32_t) { return quarter / 2; })}, {});
+    const std::string blend = std::format(R"({{"animation": 7, "visible": true, "rate": 1,
+        "blend": {{"animation": {{"c0": [{}], "options": {{"fps": 10, "length": 10, "mode": "single"}}}}, "value": 1}}}})",
+                                          keys({{0, 1}, {10, 2}}));
+    if (auto scene = live(puppetScene(blend), puppetFiles(held))) {
+        const Frame start = scene->at(0);
+        check(near(start.at(kEighthB[0], kEighthB[1]), kGreen) && near(start.at(kTurnedB[0], kTurnedB[1]), kClear),
+              "a keyframed blend of 1 poses the bone as its animation");
+        const Frame doubled = scene->at(1.0);
+        check(near(doubled.at(kTurnedB[0], kTurnedB[1]), kGreen) && near(doubled.at(kEighthB[0], kEighthB[1]), kClear),
+              "a keyframed blend of 2 turns the bone twice as far");
+    }
+
+    // Frame 19 is the quarter turn; each frame from it turns a further 0.2.
+    const std::string ramp = puppetFile(kFigureBones, figureSquares(), {turning(9, 10, 100, [&](std::uint32_t f) {
+                                            return quarter + (float(f) - 19) * 0.2f;
+                                        })},
+                                        {});
+    const std::string rate = std::format(R"({{"animation": 9, "visible": true, "blend": 1,
+        "rate": {{"animation": {{"c0": [{}], "options": {{"fps": 10, "length": 10, "mode": "single"}}}}, "value": 1}}}})",
+                                         keys({{0, 0}, {10, 2}}));
+    std::optional<Frame> fromStart, built;
+    if (auto scene = live(puppetScene(rate), puppetFiles(ramp))) {
+        for (const double t : {0.0, 0.25, 0.5, 0.75, 1.0, 1.25}) scene->at(t);
+        fromStart = scene->at(1.5);
+    }
+    if (auto scene = live(puppetScene(rate), puppetFiles(ramp))) built = scene->at(1.5);
+    if (!fromStart || !built) return;
+    const bool summed = near(fromStart->at(kTurnedB[0], kTurnedB[1]), kGreen) && near(fromStart->at(kPartB[0], kPartB[1]), kClear);
+    check(summed, "a keyframed rate is summed over the scene's time");
+    check(near(built->at(kTurnedB[0], kTurnedB[1]), kGreen) && built->bgra == fromStart->bgra,
+          "a renderer built at 1.5 s poses as one run from 0");
+}
+
 // A one-level RGBA8 .tex of a `w` x `h` atlas with a TEXS0003 frame table of `frameW` x `frameH` frames,
 // each {image, seconds, x, y, ux, uy, vx, vy}; nearest filter, clamped.
 std::string sheetTexture(std::uint32_t w, std::uint32_t h, const std::vector<Rgba>& pixels, std::uint32_t frameW,
@@ -2688,6 +2843,67 @@ void soundShader()
     checkPixel(scene->at(0.05), 100, 50, {128, 255, 0, 255}, "a sound-reading shader draws the left's and the right's levels apart");
     scene->renderer->setSound({});
     checkPixel(scene->at(0.1), 100, 50, {0, 0, 0, 255}, "a sound-reading shader draws 0 again in silence");
+}
+
+// Both stages declare g_Speed, each under its own setting and default: red is the vertex stage's, green the
+// pixel stage's. kSameSpeed's pixel stage annotates it exactly as the vertex stage does.
+constexpr const char* kSpeedVertex = R"(
+uniform mat4 g_ModelViewProjectionMatrix;
+uniform float g_Speed; // {"material":"speed","default":0.2}
+attribute vec3 a_Position;
+varying float v_Speed;
+void main() {
+    gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+    v_Speed = g_Speed;
+}
+)";
+constexpr const char* kOwnSpeed = R"(
+uniform float g_Speed; // {"material":"speeduv","default":0.6}
+varying float v_Speed;
+void main() {
+    gl_FragColor = vec4(v_Speed, g_Speed, 0.0, 1.0);
+}
+)";
+constexpr const char* kSameSpeed = R"(
+uniform float g_Speed; // {"material":"speed","default":0.2}
+varying float v_Speed;
+void main() {
+    gl_FragColor = vec4(v_Speed, g_Speed, 0.0, 1.0);
+}
+)";
+
+// GOAL (P4.516): a shader whose vertex and pixel stages both declare g_Speed under different settings gets
+//       each stage its own setting's value, and each its own default when nothing sets it.
+// GOAL (P4.517, drawn half): same-named values annotated alike in both stages read the one setting in both.
+// WHY-THIS-SHAPE: the vertex stage's value reaches the pixel through a varying, so one pixel shows both
+//       stages at once; the defaults (0.2, 0.6) and the set values (0.4, 0.8) all differ, so a stage reading
+//       the other's setting, or its default where a value is set, draws a wrong channel.
+// CONTROL (control_batch.sh, we_render --phase stageValues, each restored): backend/daemon/we_compat/
+//       shader_annotations.cpp annotationsOf() never filling fragmentOwn (the old sharing), and
+//       backend/daemon/we_compat/shader_translate.cpp annotationOf() reading annotations.uniforms for both
+//       stages -> "FAIL: each stage of a shader reads its own default for a same-named value" and "FAIL: each
+//       stage of a shader reads its own setting for a same-named value".
+void stageValues()
+{
+    Files extra = {{"shaders/ownspeed.vert", kSpeedVertex}, {"shaders/ownspeed.frag", kOwnSpeed},
+                   {"shaders/samespeed.vert", kSpeedVertex}, {"shaders/samespeed.frag", kSameSpeed}};
+    addLayerKind(extra, "ownunset", R"("shader": "ownspeed", "blending": "normal")");
+    addLayerKind(extra, "ownset", R"("shader": "ownspeed", "blending": "normal", "constantshadervalues": {"speed": 0.4, "speeduv": 0.8})");
+    addLayerKind(extra, "sameset", R"("shader": "samespeed", "blending": "normal", "constantshadervalues": {"speed": 0.4})");
+    auto scene = live(sceneJson(R"(
+        {"id": 1, "image": "models/ownunset.json", "origin": "20 25 0", "size": "10 10"},
+        {"id": 2, "image": "models/ownset.json", "origin": "50 25 0", "size": "10 10"},
+        {"id": 3, "image": "models/sameset.json", "origin": "80 25 0", "size": "10 10"})"),
+                      extra);
+    if (!scene) return;
+    const bool drawn = scene->renderer->notDrawn().empty();
+    check(drawn, "a shader declaring one value in both stages is drawn");
+    for (const NotDrawn& item : scene->renderer->notDrawn()) std::fprintf(stderr, "  %s\n", item.what.c_str());
+    if (!drawn) return;
+    const auto frame = scene->at(0);
+    checkPixel(frame, 40, 50, {51, 153, 0, 255}, "each stage of a shader reads its own default for a same-named value");
+    checkPixel(frame, 100, 50, {102, 204, 0, 255}, "each stage of a shader reads its own setting for a same-named value");
+    checkPixel(frame, 160, 50, {102, 102, 0, 255}, "both stages read the one setting of a same-named value annotated alike");
 }
 
 // Tints its texture by a constant the material sets. The default is green: the written value is blue
@@ -2991,10 +3207,9 @@ void scrollShader()
 }
 
 // GOAL: the curve rules of valueAt() (backend/daemon/we_compat/scene_values.cpp), one line each; see
-//       the messages. The handle rule is the cubic Bezier through each keyframe's handle.
-// WHY-THIS-SHAPE: fields built here and given to valueAt() directly, as stillValues does. The handle
-//       case puts the handles a third of the way along, where the curve's frame runs evenly with
-//       its parameter and the value has a closed form (7.25); a straight line would give 5.
+//       the messages. The handle rule is the cubic Bezier through each keyframe's handle, its x and y
+//       in halves of the gap to the other keyframe.
+// WHY-THIS-SHAPE: fields built here and given to valueAt() directly, as stillValues does.
 //       Every curve's shape is read under Continuous timing (`smooth`), where a time between frames
 //       reads the curve there; under Stepped (`at`, the default) the same time reads the frame
 //       before, which is graded apart, so neither model can pass for the other.
@@ -3038,25 +3253,50 @@ void keyframeValues()
     check(about(smooth(line, 0.25), 2.5) && about(smooth(line, 1.0), 10), "with no handles the value runs straight between keyframes");
     check(about(at(line, 1.5), 10) && about(at(line, 99), 10), "past the last keyframe the last value stands");
 
-    // CONTROL: cubic()'s second term weighted 2 -> "FAIL: enabled handles bend the value along the
-    //       cubic Bezier curve through them".
+    // GOAL (P4.514): handles of x = 1 reach halfway across the gap whatever its length: over 64 frames,
+    //       level handles of x = ±1 put frame 19 at exactly 10 (s = 1/4 of that curve).
+    // WHY-THIS-SHAPE: a quarter point, not the midpoint: every curve symmetric about the middle reads half
+    //       the rise there. Over 64 frames the readings part widely: x in frames 18.81, a third of the
+    //       gap 13.57, the whole gap 2.95, a straight line 19.
+    // CONTROL (control_batch.sh T67a, each held): reach()'s `half` made 1 (x in frames, the old reading)
+    //       and made span / 3 -> "FAIL: handles of x 1 reach halfway across a long gap between keyframes".
+    Animation halfway = line;
+    halfway.channels = {{Keyframe{0, 0.0, {true, 1, 0}, {}}, Keyframe{64, 64.0, {}, {true, -1, 0}}}};
+    halfway.length = 100;
+    check(about(smooth(halfway, 1.9), 10), "handles of x 1 reach halfway across a long gap between keyframes");
+    // GOAL (P4.515): with handles, a keyframed value still steps by whole frames: two times inside frame
+    //       19 read the same value, frame 19's, and the next frame reads another.
+    // WHY-THIS-SHAPE: `==` between the two times, since a value that moves within the frame differs by
+    //       far less than any tolerance would notice; frame 19's value (10) and frame 20's (11.24) tie
+    //       the pair to the right frame, so a reader frozen on one value cannot pass.
+    // CONTROL: backend/daemon/we_compat/playback.h playhead(): `stepped` made false -> "FAIL: a keyframed
+    //       value with handles holds its frame's value through the frame".
+    check(at(halfway, 1.93) == at(halfway, 1.97) && about(at(halfway, 1.93), 10) && !about(at(halfway, 2.03), 10),
+          "a keyframed value with handles holds its frame's value through the frame");
+
+    // WHY-THIS-SHAPE: handles of x ±2/3 (a third of the gap: 10/3 frames) keep the curve's frame running
+    //       evenly with its parameter, so the value has a closed form (7.25 at s = 1/2); y 1.2 is 6 in the
+    //       value's units, which grades y's scale too (INFERRED in scene.h). A straight line gives 5.
+    // CONTROL: cubic()'s second term weighted 2, and reach()'s `half` made 1 -> "FAIL: enabled handles bend
+    //       the value along the cubic Bezier curve through them".
     Animation curved = line;
-    curved.channels[0][0].front = {true, 10.0 / 3, 6};
-    curved.channels[0][1].back = {true, -10.0 / 3, 0};
+    curved.channels[0][0].front = {true, 2.0 / 3, 1.2};
+    curved.channels[0][1].back = {true, -2.0 / 3, 0};
     check(about(smooth(curved, 0.5), 7.25) && about(at(curved, 0.5), 7.25),
           "enabled handles bend the value along the cubic Bezier curve through them");
     Animation off = curved;
     off.channels[0][0].front.enabled = false;
     off.channels[0][1].back.enabled = false;
     check(about(smooth(off, 0.5), 5), "a disabled handle bends nothing");
+    // Level handles reaching halfway; under 2 at a quarter, where handles one frame long give 2.25.
     Animation eased = line;
-    eased.channels[0][0].front = {true, 5, 0};
-    eased.channels[0][1].back = {true, -5, 0};
-    check(about(smooth(eased, 0.5), 5) && smooth(eased, 0.25) < 2.4 && about(smooth(eased, 0.25) + smooth(eased, 0.75), 10),
+    eased.channels[0][0].front = {true, 1, 0};
+    eased.channels[0][1].back = {true, -1, 0};
+    check(about(smooth(eased, 0.5), 5) && smooth(eased, 0.25) < 2 && about(smooth(eased, 0.25) + smooth(eased, 0.75), 10),
           "level handles ease the value in and out, evenly about the middle");
     Animation wide = line;
-    wide.channels[0][0].front = {true, 500, 0};
-    wide.channels[0][1].back = {true, -500, 0};
+    wide.channels[0][0].front = {true, 100, 0};
+    wide.channels[0][1].back = {true, -100, 0};
     double last = smooth(wide, 0);
     bool rising = true;
     for (int i = 1; i <= 100; ++i) {
@@ -3070,13 +3310,14 @@ void keyframeValues()
     //       short at the other keyframe.
     // WHY-THIS-SHAPE: compared with the cut handle written out (a third of x and of y), not with a
     //       number: both go through the same curve, so only the shortening is graded. `bends` keeps a
-    //       reader that drops long handles altogether (a straight line for both) from passing.
+    //       reader that drops long handles altogether (a straight line for both) from passing. In
+    //       halves of the 10-frame gap: x 6 is 30 frames, cut to x 2, the whole gap.
     // CONTROL: reach() shortening x only, y kept -> "FAIL: a handle three times the gap reads as the
     //       same handle cut short at the other keyframe".
     Animation tall = line;
-    tall.channels[0][0].front = {true, 30, 18};
+    tall.channels[0][0].front = {true, 6, 3.6};
     Animation cut = line;
-    cut.channels[0][0].front = {true, 10, 6};
+    cut.channels[0][0].front = {true, 2, 1.2};
     bool sameCurve = true;
     bool bends = false;
     for (int i = 1; i < 10; ++i) {
@@ -3092,8 +3333,8 @@ void keyframeValues()
     // CONTROL: between()'s on-the-line test removed -> "FAIL: handles on the straight line between
     //       two keyframes give exactly the line".
     Animation onLine = line;
-    onLine.channels[0][0].front = {true, 2, 2};
-    onLine.channels[0][1].back = {true, -3, -3};
+    onLine.channels[0][0].front = {true, 0.4, 0.4};
+    onLine.channels[0][1].back = {true, -1.6, -1.6};
     bool exact = true;
     for (int i = 1; i < 10; ++i) {
         const double seconds = i * 0.097;
@@ -6652,6 +6893,7 @@ void realItems()
     int refused = 0;
     int refusedLayers = 0;
     int flat = 0;
+    int flatStarts = 0; // one flat colour at the start only
     // Scenes due another frame at their start, and those of them whose later picture differs.
     int moving = 0;
     int movedOn = 0;
@@ -6698,15 +6940,25 @@ void realItems()
             g->targets.destroy(0);
             moving += due;
             movedOn += due && later != pixels;
-            bool oneColour = pixels.size() >= 4;
-            for (std::size_t at = 4; oneColour && at + 4 <= pixels.size(); at += 4) {
-                oneColour = std::equal(pixels.begin(), pixels.begin() + 4, pixels.begin() + std::ptrdiff_t(at));
-            }
+            // True too for a frame with no pixels, which shows no picture either.
+            const auto oneColour = [](const auto& frame) {
+                for (std::size_t at = 4; at + 4 <= frame.size(); at += 4) {
+                    if (!std::equal(frame.begin(), frame.begin() + 4, frame.begin() + std::ptrdiff_t(at))) return false;
+                }
+                return true;
+            };
             known.graded(Refused::Picture, id);
             if (pixels.size() != 640u * 360u * 4u) {
                 flat += !known.holds(Refused::Picture, id, "", std::format("the frame is the wrong size ({} bytes)", pixels.size()));
-            } else if (oneColour) {
-                flat += !known.holds(Refused::Picture, id, "", "the frame is one flat colour");
+            } else if (oneColour(pixels)) {
+                if (oneColour(later)) {
+                    flat += !known.holds(Refused::Picture, id, "",
+                                         std::format("the frame is one flat colour, at its start and {:.2f} s on", kRealLaterSeconds));
+                } else {
+                    ++flatStarts;
+                    std::printf("we_render_test: %s starts as one flat colour and draws a picture %.2f s on\n", id.c_str(),
+                                kRealLaterSeconds);
+                }
             }
             known.graded(Refused::Texture, id);
             for (const NotDrawn& item : renderer.notDrawn()) {
@@ -6724,8 +6976,8 @@ void realItems()
         }
     }
     std::printf("we_render_test: real items: %d scenes; besides the known ones %d refused, %d layers refused, %d drawn as one flat "
-                "colour\n",
-                scenes, refused, refusedLayers, flat);
+                "colour at both times; %d so at their start only\n",
+                scenes, refused, refusedLayers, flat, flatStarts);
     std::fflush(stdout);
     if (walkEc) {
         harnessFailure("could not list " + library->workshop.string() + " to its end: " + walkEc.message());
@@ -6735,10 +6987,9 @@ void realItems()
         wallpaperx::testing::notVerified("the real-item phase", "the steamapps folder holds no scene packages");
         return;
     }
-    // CONTROL (all four, control_run.sh on the working tree, we_render_real_items): backend/daemon/
+    // CONTROL (all three, control_run.sh on the working tree, we_render_real_items): backend/daemon/
     //       we_render/scene_renderer.cpp -- canvas() throwing for every scene -> "every real scene
-    //       draws"; unsupported() refusing every program -> "no real scene's image layer is refused";
-    //       record()'s vkCmdDraw removed -> "every real scene draws a picture"; and
+    //       draws"; unsupported() refusing every program -> "no real scene's image layer is refused"; and
     //       backend/daemon/we_compat/scene.cpp, readScene refusing a scene with over 40 objects ->
     //       "every real scene draws" with "the scene is not read" lines, not a harness fault. For the list,
     //       see known_real_items.h: with one scene's, one texture's and the picture's row removed, each of
@@ -6746,8 +6997,16 @@ void realItems()
     known.checkAllStillFail();
     check(refused == 0, "every real scene draws");
     check(refusedLayers == 0, "no real scene's image layer is refused");
-    // WHY-THIS-SHAPE: read back, since "did not throw" is all a submitted frame says otherwise. A scene
-    //       that really is one colour would fail this; the item is named above so it can be judged.
+    // GOAL (P4.127): every real scene shows a picture at its start or kRealLaterSeconds on: one flat colour
+    //       at both times fails it.
+    // WHY-THIS-SHAPE: read back, since "did not throw" is all a submitted frame says otherwise. The first
+    //       frame alone fails a scene whose author opens it on black and fades the picture in; the later
+    //       frame alone fails one that has faded out by then. So a fault blanking only a first frame is
+    //       printed above ("so at their start only"), not failed: it looks the same as such an opening.
+    // CONTROL (control_batch.sh, we_render_real_items, T69a; backend/daemon/we_render/scene_renderer.cpp, each
+    //       restored green): record()'s vkCmdDrawIndexed removed -> this line, naming 77 of the 79 scenes
+    //       (one more is the known picture, one is refused before it is drawn); setTime() keeping second 0,
+    //       so the later frame is the first again -> this line, naming the one scene that opens on black.
     check(flat == 0, "every real scene draws a picture, not one flat colour");
     // The floor: this library held 70 scenes when the drawing was accepted, all drawn. Fewer found
     // means the walk or the readers lost some, which the counts above cannot show.
@@ -7709,8 +7968,9 @@ int main(int argc, char** argv)
         {"transforms", transforms},   {"resize", resize},             {"shaderModule", shaderModule},
         {"exhaustion", exhaustion},   {"givenUp", givenUp},   {"identity", identity},         {"comboKeys", comboKeys},
         {"blockTexture", blockTexture}, {"volumeTexture", volumeTexture}, {"keyframes", keyframes},
+        {"puppetBending", puppetBending}, {"puppetPosed", puppetPosed}, {"puppetTiming", puppetTiming},
         {"spriteFrames", spriteFrames}, {"paddedPictures", paddedPictures}, {"shaderTime", shaderTime}, {"soundShader", soundShader},
-        {"liveSettings", liveSettings}, {"recordOnce", recordOnce},     {"ignoredLog", ignoredLog},
+        {"stageValues", stageValues}, {"liveSettings", liveSettings}, {"recordOnce", recordOnce},     {"ignoredLog", ignoredLog},
         {"scrollShader", scrollShader}, {"effectPasses", effectPasses}, {"effectSettings", effectSettings},
         {"effectFailure", effectFailure}, {"effectCanvases", effectCanvases}, {"keptCanvas", keptCanvas},
         {"canvasFootprint", canvasFootprint}, {"screenTexel", screenTexel}, {"keptCanvasResize", keptCanvasResize}, {"deferredFree", deferredFree}, {"offScreenFirst", offScreenFirst},

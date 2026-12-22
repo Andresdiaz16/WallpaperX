@@ -136,6 +136,8 @@ struct WallpaperManager::SceneSession {
     // while one of its screens moves.
     double elapsed = 0;
     std::optional<Clock::time_point> runningSince;
+    // When the clock first ran from 0; nothing while it still stands there, or where it was started past 0.
+    std::optional<Clock::time_point> leftZero;
     // When its scripts last ran, or for the clock when they were due to: what their next run is spaced from.
     Clock::time_point scriptsRan{};
     // When a round first found nothing wanting it: no frame due for any screen, now or ever as things
@@ -154,9 +156,12 @@ struct WallpaperManager::SceneSession {
     double time(Clock::time_point now) const {
         return elapsed + (runningSince ? std::chrono::duration<double>(now - *runningSince).count() : 0.0);
     }
+    // Whether its clock has stood at 0 at `since` or later: it has not left 0, or left it then or after.
+    bool atStartSince(Clock::time_point since) const { return leftZero ? *leftZero >= since : elapsed == 0; }
     void run(Clock::time_point now) {
         if (runningSince) return;
         runningSince = now;
+        if (!leftZero && elapsed == 0) leftZero = now;
         if (we::SceneScripts* scripts = renderer->scripts()) scripts->resume();
     }
     void stop(Clock::time_point now) {
@@ -270,6 +275,8 @@ struct WallpaperManager::SceneOnScreen {
     // The session it takes the place of; nothing where that had been given back before, and the values are
     // then those `properties` give.
     std::optional<uint64_t> session;
+    // That session's, which the build carries on.
+    std::optional<SceneSession::Clock::time_point> leftZero;
     WallpaperProperties properties;
     // It takes less memory than that session.
     bool smaller = false;

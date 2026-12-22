@@ -144,19 +144,6 @@ constexpr std::int32_t kEmbeddedPng = 13;
 constexpr std::string_view kPngSignature = "\x89PNG\r\n\x1a\n";
 constexpr std::string_view kJpegSignature = "\xff\xd8\xff";
 
-// "XXXXnnnn" and a zero byte; the version number, or nothing when the tag does not match.
-std::optional<unsigned> versionTag(ByteCursor& in, std::string_view tag)
-{
-    const auto raw = in.take(9);
-    if (!raw || !raw->starts_with(tag) || raw->back() != '\0') return std::nullopt;
-    unsigned version = 0;
-    for (const char c : raw->substr(4, 4)) {
-        if (c < '0' || c > '9') return std::nullopt;
-        version = version * 10 + unsigned(c - '0');
-    }
-    return version;
-}
-
 struct Raw {
     TextureFormat format;
     // Per block of 4x4 pixels for a block format, else per pixel.

@@ -7,9 +7,10 @@
 // with the install's built-in glow materials, as setPostProcessing() says, the scene's canvas laid onto the
 // target as place() says, as the scene stands at the time setTime() gave and with the settings
 // apply() gave: keyframe animations, sprite sheets and the shaders' g_Time move with the time, bound
-// values with the settings, and what the scene's scripts gave a value stands before either. What it does not
-// draw yet -- particles, sound, puppet warps -- is skipped and listed by notDrawn(), and so is a layer or an
-// effect this renderer refuses; neither fails the scene.
+// values with the settings, and what the scene's scripts gave a value stands before either. A puppet's layer is drawn on
+// its mesh, bent on the GPU by its skeleton as its animation layers pose it. What it does not draw yet -- particles,
+// sound, puppets' morph shapes, a layer on a puppet that cannot be drawn -- is skipped and listed by notDrawn(), and so
+// is a layer or an effect this renderer refuses; neither fails the scene.
 //
 // It starts the scripts (SceneScripting) and draws what they gave; scripts() is for the scene's clock to run
 // them by. Words a script writes are not drawn before it has run, as until then they are a placeholder.
@@ -162,10 +163,12 @@ public:
 
     // What moves in the scene as it stands, for a log or a tally.
     struct Motion {
-        // Values following a keyframe animation that is still playing, and the highest fps among
-        // those animations: the rate they need frames at only while kKeyframeTiming is Stepped.
+        // Values following a keyframe animation that is still playing, and the highest fps among those animations: the rate
+        // they need frames at only while kKeyframeTiming is Stepped.
         std::size_t keyframed = 0;
         double keyframeFps = 0;
+        // Puppets' animation layers playing (kPuppetTiming): continuously, so at whatever rate frames are drawn.
+        std::size_t puppetLayers = 0;
         // Layers showing a timed sprite sheet of more than one frame, and the most frames per second
         // any of them averages.
         std::size_t spriteSheets = 0;
@@ -174,7 +177,7 @@ public:
         // frame to frame: continuously, so at whatever rate frames are drawn.
         std::size_t timeShaders = 0;
 
-        bool still() const { return keyframed == 0 && spriteSheets == 0 && timeShaders == 0; }
+        bool still() const { return keyframed == 0 && puppetLayers == 0 && spriteSheets == 0 && timeShaders == 0; }
     };
 
     // The target the renderer will be drawn on first, laid out as it will be, which the effects'
@@ -199,7 +202,8 @@ public:
     // bounds both for every view, this first one included, one needing more getting fewer pixels than it
     // covers. Throws WallpaperContentError for a scene it cannot draw at all -- no canvas size, or still past
     // the limit with every texture halved that can be, or for HighQuality with the canvases and text alone --
-    // and what the Device and memory throw. `settings`
+    // and what the Device and memory throw. A layer on a puppet that cannot be drawn, or pinned to one, is never a
+    // reason: it is hidden and listed (we::hiddenByPuppet()). `settings`
     // are the item's settings at their current values, which bound values take; the scene starts at time 0.
     // `scene` is not kept. Null `scripting`: its scripts are not run, which notDrawn() says. Their screen is
     // `first`'s target. Reading and unpacking a texture and compiling a program run under `giveWay`'s await(),
@@ -309,9 +313,10 @@ public:
     // stand; ask again after apply(). Nothing: never, so no frame is due until a setting, the placement or the
     // target changes. A time after time(): a keyframe animation's next whole frame on its own fps,
     // until which its values hold, or a sprite sheet's next frame. time() itself: a shader moves with
-    // g_Time, an effect shown carries its picture over from frame to frame (or kKeyframeTiming is
-    // Continuous and an animation plays), so every frame the caller's frame-rate cap allows differs. A second on where the last
-    // prepare() had no memory for a text or an album picture, which the next one then tries again.
+    // g_Time, an effect shown carries its picture over from frame to frame, a puppet's animation plays (or
+    // kKeyframeTiming is Continuous and an animation plays), so every frame the caller's frame-rate cap allows
+    // differs. A second on where the last prepare() had no memory for a text or an album picture, which the next
+    // one then tries again.
     // time() also while the sound moves something seen (setSound()).
     std::optional<double> nextChange() const { return orSooner(nextMove()); }
     // Its two parts: without those second tries, the sound and what follows the pointer, so nothing where motion() is still; and
@@ -464,6 +469,7 @@ private:
     struct AlbumImage;
     struct TextLayer;
     struct TextPlan;
+    struct PuppetLayer;
     class Builder;
     // Width and height per entry of m_canvases.
     using CanvasSizes = std::vector<std::array<std::uint32_t, 2>>;
@@ -604,9 +610,11 @@ private:
     // time() where what follows the pointer has not caught up with it: the camera parallax easing, or a draw reading where it
     // was in the frame before that was not where it is.
     std::optional<double> pointerCatchUp() const;
-    // Every node's transform and visibility and every sprite sheet's frame, unless m_posed.
+    // Every node's transform and visibility, every sprite sheet's frame and every puppet's bones, unless m_posed.
     void pose();
-    template <class OnField, class OnSheet, class OnTime> void eachSource(OnField&& field, OnSheet&& sheet, OnTime&& time) const;
+    void posePuppet(PuppetLayer& puppet, const Moment& at);
+    template <class OnField, class OnSheet, class OnTime, class OnPuppet>
+    void eachSource(OnField&& field, OnSheet&& sheet, OnTime&& time, OnPuppet&& puppet) const;
     void fillUniforms(const Region* region, const OffscreenTarget& target, std::uint8_t* blocks) const;
     void releaseFraming(Framing& framing) noexcept;
     void releaseCanvases(std::vector<Canvas>& canvases, AllocatedMemory& memory) noexcept;
@@ -641,6 +649,8 @@ private:
     std::vector<std::unique_ptr<Compiled>> m_programs;
     // The objects the draws hang from, each after its parent.
     std::vector<Node> m_nodes;
+    // Of every node with a skeleton, by Node::puppet.
+    std::vector<PuppetLayer> m_puppets;
     std::vector<Draw> m_draws;
     std::vector<Item> m_items;
     std::vector<EffectLayer> m_effectLayers;
@@ -760,6 +770,8 @@ private:
     // Indexed by clear.
     std::array<VkRenderPass, 2> m_canvasPasses{};
     AllocatedBuffer m_vertices;
+    // 16-bit, every quad's first and then each puppet mesh's.
+    AllocatedBuffer m_indices;
     VkDeviceSize m_uniformAlignment = 256;
 
     std::vector<std::unique_ptr<Framing>> m_framings;

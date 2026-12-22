@@ -658,8 +658,17 @@ std::expected<Program, std::string> translateProgram(const ProgramInput& input)
         }
 
         // One uniform buffer for both stages, each declaring only its own members at the shared offsets.
-        // By name, the parameter's index.
+        // By name, the parameter's index; a name the fragment stage annotates as its own (Annotations::fragmentOwn) is a
+        // parameter of its own there, at its own offset, keyed by its name and " (fragment)".
         std::map<std::string, std::size_t> valueIndex;
+        const auto keyOf = [&](const Stage& stage, const std::string& name) {
+            return stage.kind == shaderc_fragment_shader && annotations.fragmentOwn.contains(name) ? name + " (fragment)" : name;
+        };
+        const auto annotationOf = [&](const std::string& key, const std::string& name) {
+            const auto& from = key == name ? annotations.uniforms : annotations.fragmentOwn;
+            const auto found = from.find(name);
+            return found != from.end() ? &found->second : nullptr;
+        };
         std::map<std::uint32_t, Sampler> samplers;
         std::map<std::string, const Declaration*> varyings;
         // What each name is, so one the stages give different kinds is refused. Vertex inputs are left
@@ -711,7 +720,8 @@ std::expected<Program, std::string> translateProgram(const ProgramInput& input)
                     }
                     continue;
                 }
-                if (const auto known = valueIndex.find(d.name); known != valueIndex.end()) {
+                const std::string key = keyOf(stage, d.name);
+                if (const auto known = valueIndex.find(key); known != valueIndex.end()) {
                     const Parameter& first = program.parameters[known->second];
                     if (first.type != *d.type.value || first.arraySize != d.arraySize) {
                         throw Refusal{std::format("gives the stages' {} different types", d.name)};
@@ -729,11 +739,11 @@ std::expected<Program, std::string> translateProgram(const ProgramInput& input)
                                               shader_layout::kMaxUniformBytes)};
                 }
                 uniformEnd = std::uint32_t(end);
-                if (const auto a = annotations.uniforms.find(d.name); a != annotations.uniforms.end()) {
-                    p.material = stringOf(a->second.json, "material");
-                    p.defaultValue = defaultOf(d.name, a->second.json);
+                if (const Annotations::Uniform* a = annotationOf(key, d.name)) {
+                    p.material = stringOf(a->json, "material");
+                    p.defaultValue = defaultOf(d.name, a->json);
                 }
-                valueIndex.emplace(d.name, program.parameters.size());
+                valueIndex.emplace(key, program.parameters.size());
                 program.parameters.push_back(std::move(p));
             }
         }
@@ -783,7 +793,7 @@ std::expected<Program, std::string> translateProgram(const ProgramInput& input)
                         prologue += std::format("layout(set = {}, binding = {}) uniform {} {};\n", shader_layout::kSet,
                                                 shader_layout::textureBinding(*textureSlot(d.name)), d.typeName, name);
                     } else {
-                        const std::uint32_t offset = program.parameters[valueIndex.at(d.name)].offset;
+                        const std::uint32_t offset = program.parameters[valueIndex.at(keyOf(stage, d.name))].offset;
                         members[offset] = std::format("    layout(offset = {}) {} {}{};\n", offset, d.typeName, name,
                                                       arraySuffix(d.arraySize));
                     }

@@ -181,6 +181,7 @@ void WallpaperManager::logSceneGivenBack(const SceneSession& session, const std:
             case SceneGivenBack::Failed: return "failed";
             case SceneGivenBack::Textures: return "texture resolution";
             case SceneGivenBack::Copies: return "compressed pictures";
+            case SceneGivenBack::Restarted: return "restarted";
         }
         return "";
     };
@@ -614,6 +615,7 @@ WallpaperManager::SceneSessionRef WallpaperManager::retakeCopiesLocked(SceneSess
         const auto carryOn = [](SceneSession& made, const SceneSession& old) {
             made.elapsed = old.elapsed;
             made.runningSince = old.runningSince;
+            made.leftZero = old.leftZero;
             made.idleSince = old.idleSince;
             made.lastDrawn = old.lastDrawn;
             made.scriptsRan = old.scriptsRan;
@@ -818,6 +820,7 @@ std::vector<WallpaperManager::SceneOnScreen> WallpaperManager::scenesToChangeLoc
         scene.smaller = at(under, to) < at(under, from);
         scene.build.path = session.path;
         scene.build.settings = session.settings;
+        scene.leftZero = session.leftZero;
         for (const SceneSession::Member& member : session.members) {
             const auto it = m_monitors.find(member.monitorId);
             if (it == m_monitors.end() || it->second.wallpaperSeq != member.wallpaperSeq) continue;
@@ -916,6 +919,7 @@ void WallpaperManager::rebuildSceneLocked(SceneOnScreen& scene, TextureResolutio
     made.emplace(++m_scenes->lastSessionId, buildSceneLocked(scene.build, drawnOn, breaks, [&](SceneSession& built) {
                      built.members = scene.members;
                      built.startAt(place());
+                     built.leftZero = scene.leftZero;
                      prepareScreensLocked(built);
                  }));
 }
@@ -929,7 +933,54 @@ std::optional<double> WallpaperManager::placeInSceneLocked(int monitorId, uint64
     const auto it = m_monitors.find(monitorId);
     if (it == m_monitors.end()) return std::nullopt;
     const auto& left = it->second.sceneLeftAt;
-    return left && left->forSeq == wallpaperSeq ? std::optional(left->seconds) : std::nullopt;
+    return left && left->forSeq == wallpaperSeq ? left->seconds : std::nullopt;
+}
+
+void WallpaperManager::restartAppliedSceneLocked(int monitorId, const std::string& path, const WallpaperProperties& properties,
+                                                 SteadyTime requested, PassBreaks& breaks) {
+    // What a screen with no session opens when it is next drawn. Read as a build reads it; first, as relief and the
+    // breaks may change what is drawn.
+    std::vector<we::Setting> current;
+    retryOnShortageLocked(Relief::KeptStillsThenIdleSession, [&] {
+        const ApplyingRecord reading(m_config.stateDir, monitorId, "scene", path);
+        breaks.await([&](std::stop_token) { current = sceneDeclaredSettings(path); });
+    });
+
+    // Everything else that can throw comes next, so a failure gives nothing back and forgets no place.
+    const auto applied = [&](const std::vector<we::Setting>& declared) {
+        int ignored = 0;
+        return sceneSettings(declared, properties, ignored);
+    };
+    std::vector<uint64_t> drawing;
+    for (const auto& [id, session] : m_scenes->sessions) {
+        if (session.path == path && session.settings == applied(session.declared) && !session.atStartSince(requested)) {
+            drawing.push_back(id);
+        }
+    }
+    // Each screen by its own values: a session's member may be one kept there with others while it waits for its own.
+    std::vector<SceneSession::Member> restarting;
+    {
+        std::lock_guard<std::mutex> stateLock(m_stateMutex);
+        for (const auto& [id, state] : m_monitors) {
+            if (drawableType(state.type) != Drawable::Scene || state.path != path) continue;
+            SceneSession* session = sceneSessionOfLocked(id).session;
+            if (session != nullptr && session->member(id)->wallpaperSeq != state.wallpaperSeq) session = nullptr;
+            const std::vector<we::Setting>& declared = session != nullptr ? session->declared : current;
+            int ignored = 0;
+            if (sceneSettings(declared, state.properties, ignored) == applied(declared)) {
+                restarting.push_back(SceneSession::Member{id, state.wallpaperSeq});
+            }
+        }
+    }
+
+    for (const uint64_t id : drawing) releaseSceneSessionLocked(id, SceneGivenBack::Restarted);
+    std::lock_guard<std::mutex> stateLock(m_stateMutex);
+    for (const SceneSession::Member& screen : restarting) {
+        const auto it = m_monitors.find(screen.monitorId);
+        if (it == m_monitors.end() || it->second.wallpaperSeq != screen.wallpaperSeq) continue;
+        std::optional<MonitorState::SceneLeftAt>& left = it->second.sceneLeftAt;
+        if (left && left->forSeq == screen.wallpaperSeq) left->seconds.reset();
+    }
 }
 
 WallpaperManager::SettingCommit WallpaperManager::changeTexturesLocked(TextureResolution to, OtherWork* other,
@@ -978,8 +1029,8 @@ WallpaperManager::SettingCommit WallpaperManager::changeTexturesLocked(TextureRe
                 // until then.
                 for (const SceneSession::Member& member : session.members) {
                     const auto& left = m_monitors.at(member.monitorId).sceneLeftAt;
-                    if (!left || left->forSeq != member.wallpaperSeq) continue;
-                    session.startAt(left->seconds);
+                    if (!left || left->forSeq != member.wallpaperSeq || !left->seconds) continue;
+                    session.startAt(*left->seconds);
                     break;
                 }
             }

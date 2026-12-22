@@ -9,6 +9,7 @@
 // every count and size is bounded, and a malformed file refuses the scene with a reason.
 
 #include "playback.h"
+#include "puppet.h"
 #include "scene_files.h"
 
 #include <array>
@@ -16,10 +17,12 @@
 #include <cstdint>
 #include <expected>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <variant>
 #include <vector>
 
@@ -68,7 +71,9 @@ struct Binding {
 };
 
 struct Keyframe {
-    // A Bezier-style tangent: x in frames, y in the value's units.
+    // A Bezier-style tangent, x and y in halves of the frames to the keyframe it reaches toward: x 1 reaches halfway, and
+    // y / x is the slope, in the value's units a frame. y's scale is INFERRED: only handles with y 0 have been checked
+    // against Wallpaper Engine.
     struct Handle {
         bool enabled = false;
         double x = 0;
@@ -181,7 +186,7 @@ struct Model {
     std::optional<Vec2> cropOffset;
     // Width and height, where the file gives them.
     std::optional<Vec2> size;
-    // A .mdl mesh replacing the plain quad; empty for none. Not drawn before stage 5.
+    // A .mdl mesh replacing the plain quad, its key in Scene::puppets; empty for none.
     std::string puppet;
 };
 
@@ -263,10 +268,17 @@ struct EffectInstance {
     std::string name;
 };
 
-// One of a layer's puppet-warp animations: what a script may be bound to or turn off. Not drawn.
+// One of a layer's puppet animations playing, in the order they apply: each moves the bones from where those before left
+// them towards its own pose by `blend`, but one `additive` after the first shown by its own movement since its first frame
+// times `blend`.
 struct AnimationLayer {
     std::string name;
     Field<bool> visible{true};
+    // PuppetAnimation::id; nothing where the entry gives none, which plays nothing.
+    std::optional<std::uint32_t> animation;
+    Field<double> rate{1.0};
+    Field<double> blend{1.0};
+    bool additive = false;
 };
 
 struct ImageObject {
@@ -287,8 +299,6 @@ struct ImageObject {
     std::vector<EffectInstance> effects;
     // An entry that does not read is left at its defaults, so the others keep their places.
     std::vector<AnimationLayer> animationLayers;
-    // A large figure in pieces (puppet_mesh.h) that the scene begins with hidden: not drawn, whatever shows it later.
-    bool inPieces = false;
 };
 
 // The kinds below are recognised and kept, with the file each names, but not drawn in stage 2.
@@ -375,6 +385,9 @@ struct SceneObject {
     Field<Vec2> parallaxDepth{{1.0, 1.0}};
     // Its scripts are told of the pointer over it ("Enable click events"). Taken as on where not written plainly.
     bool solid = true;
+    // The point of its parent's puppet it is pinned to (PuppetAttachment::name), which its transform then composes with
+    // after the parent's; empty for none. One its parent's puppet does not have is as none, and notDrawn() lists it.
+    std::string attachment;
     std::variant<ImageObject, ParticleObject, TextObject, SoundObject, MeshObject, GroupObject, UnknownObject> content;
 };
 
@@ -441,7 +454,23 @@ struct Scene {
     // Every effect file an image layer, or a text layer that is read, names: read, or why not, a sentence.
     // One not read is not drawn, and costs the scene nothing else.
     std::map<std::string, std::expected<Effect, std::string>> effects;
+    // Every puppet a model that draws its own picture names: read, or why not, a sentence. puppetOf() says what is drawn.
+    std::map<std::string, std::expected<std::shared_ptr<const Puppet>, std::string>> puppets;
 };
+
+// What a layer of `model` is drawn on: its rectangle (null), its puppet's mesh, or nothing at all, and why, a sentence naming
+// the file. Its picture alone would show the loose parts the puppet puts together, so where the puppet cannot be drawn,
+// neither is the layer. The scene still plays.
+std::expected<std::shared_ptr<const Puppet>, std::string> puppetOf(const Scene& scene, const Model& model);
+
+// Why `object` is not drawn for a puppet that cannot be: its own layer's (puppetOf()'s sentence), or that of a layer it, or
+// one it hangs from, is pinned to by an attachment, as it would be drawn out of place ("models/a.mdl (attachment eyes)").
+// Nothing otherwise. notDrawn() lists it; the renderer does not draw it. `byId` holds every object of the scene's.
+using ObjectsById = std::unordered_map<std::int64_t, const SceneObject*>;
+ObjectsById objectsById(const Scene& scene);
+std::optional<std::string> hiddenByPuppet(const Scene& scene, const SceneObject& object, const ObjectsById& byId);
+// The same for one object alone, which builds the lookup.
+std::optional<std::string> hiddenByPuppet(const Scene& scene, const SceneObject& object);
 
 // The bloomthreshold that makes the built-in glow's first pass take from a pixel of full brightness, the
 // most a frame holds, what the install's HDR pass takes from it. From any darker pixel it then takes no
@@ -477,8 +506,11 @@ struct NotDrawn {
     Kind kind = Kind::Particles;
     // The object's id; nothing for the scene's own settings.
     std::optional<std::int64_t> object;
-    // The file; for a script the field it drives; for an unknown kind its UnknownObject::member; for a
-    // refused layer the reason, a sentence; for an effect not drawn its file, a colon and the reason;
+    // The file; for a puppet drawn but for some of it, what that is, "models/a.mdl (morph shapes, animation 7)", and the
+    // same of its parent's for a layer pinned to a point that puppet does not have, "models/a.mdl (attachment eyes)"; for an
+    // object not drawn for a puppet, hiddenByPuppet(), its only Puppet entry; for a script the field it drives; for an
+    // unknown kind its UnknownObject::member; for a refused layer the reason, a sentence; for an effect not drawn its file,
+    // a colon and the reason;
     // for bloom and HDR, either kind, the member of general; for an animation
     // the field and the outermost ignoredAnimation, "alpha: fps is outside 0.001 to 1000". For media, the
     // field of a script that is not run, or a system texture that is no album picture. For sound-reactive content, a

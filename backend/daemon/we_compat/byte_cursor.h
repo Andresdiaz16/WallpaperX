@@ -49,9 +49,44 @@ public:
         return value ? std::optional(std::bit_cast<float>(*value)) : std::nullopt;
     }
 
+    // Up to a zero byte, which is passed.
+    std::optional<std::string_view> text()
+    {
+        const std::size_t end = m_bytes.find('\0', m_at);
+        if (end == m_bytes.npos) return std::nullopt;
+        const std::string_view out = m_bytes.substr(m_at, end - m_at);
+        m_at = end + 1;
+        return out;
+    }
+
 private:
     std::string_view m_bytes;
     std::size_t m_at = 0;
 };
+
+// How Wallpaper Engine's files mark themselves and their parts: four letters, four digits and a zero byte, "TEXV0005".
+struct VersionTag {
+    std::string_view kind;
+    unsigned version = 0;
+};
+
+inline std::optional<VersionTag> versionTag(ByteCursor& in)
+{
+    const auto raw = in.take(9);
+    if (!raw || raw->back() != '\0') return std::nullopt;
+    unsigned version = 0;
+    for (const char c : raw->substr(4, 4)) {
+        if (c < '0' || c > '9') return std::nullopt;
+        version = version * 10 + unsigned(c - '0');
+    }
+    return VersionTag{raw->substr(0, 4), version};
+}
+
+// The version of a tag of that kind; nothing for any other.
+inline std::optional<unsigned> versionTag(ByteCursor& in, std::string_view kind)
+{
+    const auto tag = versionTag(in);
+    return tag && tag->kind == kind ? std::optional(tag->version) : std::nullopt;
+}
 
 } // namespace wallpaperx::we

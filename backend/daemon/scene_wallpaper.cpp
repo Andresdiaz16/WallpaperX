@@ -131,19 +131,43 @@ std::string inFolder(const std::string& folder, std::string_view name) {
     return file;
 }
 
+struct SceneProject {
+    FileIdentity identity;
+    we::Project project;
+};
+
+// `folder`'s project.json, refused unless it describes a scene.
+SceneProject readSceneProject(const std::string& folder) {
+    const std::string projectFile = inFolder(folder, we::kProjectName);
+    const UniqueFd projectFd = openItemFile(projectFile);
+    const FileIdentity identity = identityOf(projectFd.get(), projectFile);
+    auto project = we::parseProject(readProject(projectFd.get(), projectFile));
+    if (!project) refuse(project.error(), projectFile);
+    if (project->kind != we::Project::Kind::Scene) refuse("the item is not a scene", projectFile);
+    return {identity, std::move(*project)};
+}
+
+std::vector<we::Setting> holdingValues(std::vector<we::Setting> settings) {
+    std::vector<we::Setting> held;
+    for (we::Setting& setting : settings) {
+        if (we::holdsValue(setting.type)) held.push_back(std::move(setting));
+    }
+    return held;
+}
+
 }  // namespace
 
 std::string sceneProjectFile(const std::string& folder) { return inFolder(folder, we::kProjectName); }
 
+std::vector<we::Setting> sceneDeclaredSettings(const std::string& folder) {
+    return holdingValues(readSceneProject(folder).project.settings);
+}
+
 SceneItem openSceneItem(const std::string& folder) {
     const std::string projectFile = sceneProjectFile(folder);
-    const UniqueFd projectFd = openItemFile(projectFile);
-    const FileIdentity projectIdentity = identityOf(projectFd.get(), projectFile);
-    auto project = we::parseProject(readProject(projectFd.get(), projectFile));
-    if (!project) refuse(project.error(), projectFile);
-    if (project->kind != we::Project::Kind::Scene) refuse("the item is not a scene", projectFile);
+    SceneProject read = readSceneProject(folder);
     // "scene.json" in scene.pkg, "gifscene.json" in gifscene.pkg: the package is named after the file.
-    const std::string& sceneFile = project->file;
+    const std::string& sceneFile = read.project.file;
     const std::optional<std::string> packageName = we::scenePackageName(sceneFile);
     if (!packageName) refuse("project.json does not name the scene's file as a .json file in its package", projectFile);
     const std::string packageFile = inFolder(folder, *packageName);
@@ -154,12 +178,8 @@ SceneItem openSceneItem(const std::string& folder) {
     if (!package) refuse(package.error(), packageFile);
     UniqueFd assets = openAssets(realPackage, folder);
 
-    SceneItem item{{projectIdentity, packageIdentity}, {}, sceneFile,
-                   we::SceneFiles(std::move(*package), std::move(assets))};
-    for (we::Setting& setting : project->settings) {
-        if (we::holdsValue(setting.type)) item.declared.push_back(std::move(setting));
-    }
-    return item;
+    return SceneItem{{read.identity, packageIdentity}, holdingValues(std::move(read.project.settings)), sceneFile,
+                     we::SceneFiles(std::move(*package), std::move(assets))};
 }
 
 we::Scene readSceneOf(const SceneItem& item, const std::string& folder) {

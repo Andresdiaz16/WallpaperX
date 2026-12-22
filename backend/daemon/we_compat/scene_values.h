@@ -72,6 +72,8 @@ public:
 
     // Gives the setting of this name the value, adding it if there is none. Whether its value changed.
     bool set(const Setting& setting);
+    // How many set() calls changed a value: what was worked out from the values is current while this is.
+    std::uint64_t changes() const { return m_changes; }
 
     struct Held {
         std::string name;
@@ -90,6 +92,7 @@ public:
 
 private:
     std::vector<Held> m_held;
+    std::uint64_t m_changes = 0;
 };
 
 struct Moment {
@@ -149,8 +152,9 @@ private:
 // counts from where, when and how fast a script last had it play (playhead()).
 //
 // Between two keyframes the value follows the cubic Bezier curve from the first, through the first's
-// front handle and the second's back handle (each an offset from its keyframe, x in frames and y in
-// the value's units; a disabled handle is no offset), to the second, read at the playhead's frame. On
+// front handle and the second's back handle (each an offset from its keyframe in halves of the frames
+// between the two, Keyframe::Handle; a disabled handle is no offset), to the second, read at the
+// playhead's frame. The usual handles, x 1 and y 0, ease out of the one and into the other. On
 // a keyframe's frame the value is that keyframe's exactly. A handle reaching past the other keyframe
 // is shortened along its own direction to end at it, and one pointing away from it is stood upright,
 // so the curve has one value per frame. Keyframes sharing a frame are a step: before the frame the
@@ -215,6 +219,14 @@ template <class T> bool fixed(const Field<T>& field)
         if (!std::holds_alternative<Fixed>(layer.source)) return false;
     }
     return true;
+}
+
+inline Track trackOf(const PuppetAnimation& animation) { return {double(animation.frames), animation.fps, animation.mode}; }
+// A puppet's animation layer's rate written plainly is its playback's own, which scripts read and set; one a setting or
+// keyframes give multiplies the playback's instead, as it goes.
+inline Playback playbackOf(const AnimationLayer& layer)
+{
+    return {.rate = fixed(layer.rate) ? std::clamp(layer.rate.value, -kMaxPlaybackRate, kMaxPlaybackRate) : 1.0};
 }
 
 // Whether the field, or one written inside it, is both bound to a setting and animated.

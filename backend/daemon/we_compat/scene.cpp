@@ -3,7 +3,6 @@
 #include "scene.h"
 
 #include "json_document.h"
-#include "puppet_mesh.h"
 #include "shader_program.h"
 #include "we_numbers.h"
 #include "daemon/log_escape.h"
@@ -98,6 +97,17 @@ Read<std::string> name(const Json& value)
     if (text.size() > kMaxPackageNameBytes) return fail(std::format("is longer than {} bytes", kMaxPackageNameBytes));
     return text;
 }
+
+// As name(), but empty for none.
+Read<std::string> nameOrNone(const Json& value)
+{
+    if (value.is_string() && value.get_ref<const std::string&>().empty()) return std::string();
+    return name(value);
+}
+
+// A layer of it is drawn in its own rectangle, which a puppet's mesh may take the place of: not one covering the whole scene,
+// nor one passing on what is behind it.
+bool bendable(const Model& model) { return !model.fullscreen && !model.passthrough; }
 
 Read<bool> flag(const Json& value)
 {
@@ -348,6 +358,12 @@ std::vector<AnimationLayer> animationLayers(const Json& layers)
         if (!layer.is_object()) continue;
         if (const Json& label = member(layer, "name"); label.is_string()) read.name = label.get<std::string>();
         (void)readMember(layer, "visible", read.visible, boolField);
+        if (const auto id = whole(member(layer, "animation")); id && *id >= 0 && *id <= std::numeric_limits<std::uint32_t>::max()) {
+            read.animation = std::uint32_t(*id);
+        }
+        (void)readMember(layer, "rate", read.rate, numberField);
+        (void)readMember(layer, "blend", read.blend, numberField);
+        read.additive = member(layer, "additive") == true;
     }
     return out;
 }
@@ -741,6 +757,7 @@ Read<SceneObject> objectFields(const Json& object)
     if (auto why = readMember(object, "visible", out.visible, boolField)) return fail(std::move(*why));
     if (auto why = readMember(object, "parallaxDepth", out.parallaxDepth, vec2Field)) return fail(std::move(*why));
     out.solid = member(object, "solid") != false;
+    if (auto why = readMember(object, "attachment", out.attachment, nameOrNone)) return fail(std::move(*why));
     return out;
 }
 
@@ -845,11 +862,20 @@ public:
             scene.glowPasses = glowPasses();
         }
         // Last, so a mesh is read with what the files drawn from leave of the budget.
-        const auto figure = looseFigure(scene, byId);
-        if (!figure) return std::unexpected(figure.error());
-        if (*figure != nullptr) {
-            return refuse(std::format("object {} is a figure in pieces, which only puppet animation puts together, and puppet animation "
-                                      "is not drawn yet", (*figure)->id));
+        for (const auto& [file, model] : scene.models) {
+            if (model.puppet.empty() || !bendable(model) || scene.puppets.contains(model.puppet)) continue;
+            auto read = m_files.read(model.puppet, kMaxPuppetBytes);
+            if (!read) {
+                scene.puppets.emplace(model.puppet, std::unexpected(std::move(read.error().reason)));
+                continue;
+            }
+            if (auto why = count(model.puppet, read->bytes.size())) return std::unexpected(std::move(*why));
+            auto puppet = readPuppet(read->bytes);
+            if (!puppet) {
+                scene.puppets.emplace(model.puppet, std::unexpected(std::format("{}: {}.", shown(model.puppet), puppet.error())));
+            } else {
+                scene.puppets.emplace(model.puppet, std::make_shared<const Puppet>(std::move(*puppet)));
+            }
         }
         return scene;
     }
@@ -1079,41 +1105,6 @@ private:
         return std::nullopt;
     }
 
-    // A layer that shows, as the scene is written, the loose pieces of a figure (figureInPieces()) covering much of it, which is
-    // then nothing to look at; null for none. One it hides is marked to be left out, as a setting or a script may show it. A
-    // small one, as the eyes of a face are, leaves the rest worth showing. `byId` as parentsProblem() left it, with no problem.
-    FileRead<const SceneObject*> looseFigure(Scene& scene, const std::unordered_map<std::int64_t, const SceneObject*>& byId)
-    {
-        constexpr double kMuch = 0.1;
-        if (!scene.canvas) return nullptr;
-        std::map<std::string, std::optional<Vec2>> figures;
-        for (SceneObject& object : scene.objects) {
-            auto* image = std::get_if<ImageObject>(&object.content);
-            if (image == nullptr) continue;
-            const std::string& puppet = scene.models.at(image->model).puppet;
-            if (puppet.empty()) continue;
-            const auto [figure, fresh] = figures.try_emplace(puppet);
-            if (fresh) {
-                // One that cannot be read is taken for whole.
-                if (const auto mesh = m_files.read(puppet, kMaxPuppetBytes)) {
-                    if (auto why = count(puppet, mesh->bytes.size())) return std::unexpected(std::move(*why));
-                    figure->second = figureInPieces(mesh->bytes);
-                }
-            }
-            if (!figure->second) continue;
-            double area = (*figure->second)[0] * (*figure->second)[1];
-            bool shown = true;
-            for (const SceneObject* at = &object; at != nullptr; at = at->parent ? byId.at(*at->parent) : nullptr) {
-                area *= std::abs(at->scale.value[0] * at->scale.value[1]);
-                shown = shown && at->visible.value;
-            }
-            if (area < kMuch * double(scene.canvas->width) * double(scene.canvas->height)) continue;
-            if (shown) return &object;
-            image->inPieces = true;
-        }
-        return nullptr;
-    }
-
     const SceneFiles& m_files;
     const std::string m_sceneFile;
     std::size_t m_read = 0;
@@ -1156,6 +1147,54 @@ const ImageObject* lookOf(const SceneObject& object)
     if (const auto* image = std::get_if<ImageObject>(&object.content)) return image;
     const auto* text = std::get_if<TextObject>(&object.content);
     return text != nullptr && text->error.empty() ? &text->look : nullptr;
+}
+
+std::expected<std::shared_ptr<const Puppet>, std::string> puppetOf(const Scene& scene, const Model& model)
+{
+    if (model.puppet.empty()) return nullptr;
+    if (!bendable(model)) {
+        return std::unexpected(std::format("{}: its layer covers the whole scene or passes on what is behind it, which WallpaperX does not "
+                                           "bend on a puppet.", shown(model.puppet)));
+    }
+    const auto read = scene.puppets.find(model.puppet);
+    if (read == scene.puppets.end()) return std::unexpected(std::format("{}: it was not read.", shown(model.puppet)));
+    return read->second;
+}
+
+ObjectsById objectsById(const Scene& scene)
+{
+    ObjectsById out;
+    out.reserve(scene.objects.size());
+    for (const SceneObject& object : scene.objects) out.emplace(object.id, &object);
+    return out;
+}
+
+std::optional<std::string> hiddenByPuppet(const Scene& scene, const SceneObject& object)
+{
+    return hiddenByPuppet(scene, object, objectsById(scene));
+}
+
+std::optional<std::string> hiddenByPuppet(const Scene& scene, const SceneObject& object, const ObjectsById& byId)
+{
+    const auto modelOf = [&scene](const SceneObject& of) -> const Model* {
+        const auto* image = std::get_if<ImageObject>(&of.content);
+        const auto model = image != nullptr ? scene.models.find(image->model) : scene.models.end();
+        return model != scene.models.end() ? &model->second : nullptr;
+    };
+    if (const Model* own = modelOf(object)) {
+        if (auto drawnOn = puppetOf(scene, *own); !drawnOn) return std::move(drawnOn.error());
+    }
+    // The reader refuses loops.
+    for (const SceneObject* at = &object; at->parent;) {
+        const auto parent = byId.find(*at->parent);
+        if (parent == byId.end()) break;
+        const Model* model = modelOf(*parent->second);
+        if (!at->attachment.empty() && model != nullptr && !model->puppet.empty() && !puppetOf(scene, *model)) {
+            return std::format("{} (attachment {})", model->puppet, at->attachment);
+        }
+        at = parent->second;
+    }
+    return std::nullopt;
 }
 
 double hdrGlowThreshold(double threshold, double feather)
@@ -1403,15 +1442,12 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
     if (!plainlyOff(scene.hdr)) out.push_back({NotDrawn::Kind::Hdr, std::nullopt, "hdr"});
     // What a drawn layer hangs from, whose transform and visibility it is drawn with.
     std::set<std::int64_t> carried;
-    {
-        std::map<std::int64_t, const SceneObject*> byId;
-        for (const SceneObject& object : scene.objects) byId.emplace(object.id, &object);
-        for (const SceneObject& object : scene.objects) {
-            if (lookOf(object) == nullptr) continue;
-            for (std::optional<std::int64_t> parent = object.parent; parent && carried.insert(*parent).second;) {
-                const auto found = byId.find(*parent);
-                parent = found != byId.end() ? found->second->parent : std::nullopt;
-            }
+    const ObjectsById byId = objectsById(scene);
+    for (const SceneObject& object : scene.objects) {
+        if (lookOf(object) == nullptr) continue;
+        for (std::optional<std::int64_t> parent = object.parent; parent && carried.insert(*parent).second;) {
+            const auto found = byId.find(*parent);
+            parent = found != byId.end() ? found->second->parent : std::nullopt;
         }
     }
     for (const SceneObject& object : scene.objects) {
@@ -1423,6 +1459,19 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
         scripted(object.scale, id, "scale", unseen);
         scripted(object.angles, id, "angles", unseen);
         scripted(object.visible, id, "visible", unseen);
+        const std::optional<std::string> hidden = hiddenByPuppet(scene, object, byId);
+        if (hidden) {
+            out.push_back({NotDrawn::Kind::Puppet, id, *hidden});
+        } else if (!object.attachment.empty() && object.parent) {
+            const auto parent = byId.find(*object.parent);
+            const auto* image = parent != byId.end() ? std::get_if<ImageObject>(&parent->second->content) : nullptr;
+            if (const Model* model = image != nullptr ? &scene.models.at(image->model) : nullptr; model != nullptr && !model->puppet.empty()) {
+                // Drawn where it stands, unpinned.
+                if (const auto on = puppetOf(scene, *model); on && (*on)->attachment(object.attachment) == nullptr) {
+                    out.push_back({NotDrawn::Kind::Puppet, id, std::format("{} (attachment {})", model->puppet, object.attachment)});
+                }
+            }
+        }
         if (look != nullptr) {
             if (look->size) unrun(*look->size, id, "size");
             scripted(look->alpha, id, "alpha");
@@ -1462,7 +1511,23 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
             // A text layer has no model: the renderer draws its words itself.
             if (text == nullptr) {
                 const Model& model = scene.models.at(look->model);
-                if (!model.puppet.empty()) out.push_back({NotDrawn::Kind::Puppet, id, model.puppet});
+                if (const auto drawnOn = puppetOf(scene, model); !hidden && drawnOn && *drawnOn != nullptr) {
+                    // Drawn but for what it leaves out, and the animations it is to play that it has not.
+                    std::string parts;
+                    const auto add = [&parts](std::string_view part) { parts += std::format("{}{}", parts.empty() ? "" : ", ", part); };
+                    for (const std::string& part : (*drawnOn)->leftOut) add(part);
+                    for (const AnimationLayer& animation : look->animationLayers) {
+                        if (animation.animation && (*drawnOn)->animation(*animation.animation) == nullptr) {
+                            add(std::format("animation {}", *animation.animation));
+                        }
+                    }
+                    if (!parts.empty()) out.push_back({NotDrawn::Kind::Puppet, id, std::format("{} ({})", model.puppet, parts)});
+                }
+                for (const AnimationLayer& animation : look->animationLayers) {
+                    scripted(animation.visible, id, "animation visible");
+                    unrun(animation.rate, id, "animation rate");
+                    unrun(animation.blend, id, "animation blend");
+                }
                 const Material& material = scene.materials.at(model.material);
                 if (look->instance) mediaOf(look->instance->userTextures);
                 const bool listed = !seen.insert(&material).second;

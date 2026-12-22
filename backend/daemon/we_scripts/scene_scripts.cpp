@@ -317,7 +317,10 @@ std::string SceneScripts::layersJson(const Scene& scene) const
             continue;
         }
         for (const EffectInstance& effect : look->effects) layer["effects"].push_back({{"name", effect.name}, {"materials", materialsOf(scene, effect)}});
-        for (const AnimationLayer& animation : look->animationLayers) layer["animationLayers"].push_back(animation.name);
+        for (std::size_t a = 0; a < look->animationLayers.size(); ++a) {
+            Json& animation = layer["animationLayers"].emplace_back(Json{{"name", look->animationLayers[a].name}});
+            if (const auto run = m_puppetRuns.find({i, a}); run != m_puppetRuns.end()) animation["run"] = run->second;
+        }
         layer["alignment"] = alignmentName(look->alignment);
 
         std::optional<Vec2> size = i < m_setup.sizes.size() ? m_setup.sizes[i] : std::nullopt;
@@ -373,6 +376,10 @@ std::vector<std::optional<std::size_t>> SceneScripts::findRuns(const Scene& scen
             m_sheetRuns.emplace(layer, m_runs.size());
             m_runs.push_back({.track = sheetTrack(sheet.ends.back()), .timing = kSheetTiming, .sheet = s});
         }
+    }
+    for (const Setup::Puppet& puppet : m_setup.puppets) {
+        m_puppetRuns.emplace(std::pair{puppet.layer, puppet.item}, m_runs.size());
+        m_runs.push_back({.track = puppet.track, .timing = kPuppetTiming, .name = puppet.name, .made = puppet.playback, .said = {.playback = puppet.playback}});
     }
     return out;
 }
@@ -726,7 +733,8 @@ std::string SceneScripts::startMessage(double seconds)
     for (const Run& run : m_runs) {
         const Playback& said = run.said.playback;
         Json& written = runs.emplace_back(Json{{"length", run.track.length}, {"fps", run.track.fps}, {"mode", int(run.track.mode)},
-                                               {"stepped", run.timing == KeyframeTiming::Stepped}, {"name", run.name}, {"plays", run.made.playing},
+                                               {"stepped", run.timing == KeyframeTiming::Stepped}, {"name", run.name},
+                                               {"made", Json::array({run.made.playing, run.made.from, run.made.at, run.made.rate})},
                                                {"playing", said.playing}, {"from", said.from}, {"at", said.at}, {"rate", said.rate}});
         if (run.sheet) written["sheet"] = *run.sheet;
     }
