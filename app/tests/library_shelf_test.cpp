@@ -2,7 +2,7 @@
 
 // app/library_shelf.cpp over a real library folder and a stand-in for the daemon on the private bus: the four orders,
 // and what is kept in library.json between starts. The heart, the tab and the sort list are app_library_view's.
-// Goals S15.1314-S15.1317 in GOALS.md.
+// Goals S15.1314-S15.1317 and S15.1373 in GOALS.md.
 
 #include "daemon_client.h"
 #include "fake_kscreen.h"
@@ -14,6 +14,8 @@
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QTemporaryDir>
 #include <QThread>
 #include <QThreadPool>
@@ -34,7 +36,7 @@ using wallpaperx::testing::notVerified;
 
 namespace {
 
-constexpr const char* kGoals = "S15.1314-S15.1317";
+constexpr const char* kGoals = "S15.1314-S15.1317, S15.1373";
 constexpr int kWaitMs = 5000;
 
 using Order = LibraryShelf::Order;
@@ -193,6 +195,24 @@ void orders(const QString& scratch) {
     shelf->noteSet(s.path("Dahlia"), QStringLiteral("DP-1"));
     step("with Dahlia set again", true, "Dahlia, Aspen, Cedar, Birch");
     step("with Birch in Dahlia's place", s.put(0, "Birch"), "Birch, Aspen, Dahlia, Cedar");
+
+    // GOAL: S15.1373 -- a wallpaper set on every screen is listed once by Recently set, first, and kept as set once.
+    // WHY-THIS-SHAPE: noted for each screen, as ApplyController::wallpaperSet is said for each, once the daemon shows it on both;
+    //       the file is read too, as an entry of it for each screen would show in no list and grow with every Set.
+    // CONTROL: test7b-kit, control_batch.sh 2026-12-22, app/library_shelf.cpp noteSet() also dating `filePath + connector`, reverted
+    //       -> red here alone, "S15.1373: with Cedar set on both screens".
+    const bool everywhere = s.put(0, "Cedar") && s.put(1, "Cedar");
+    pump(3);
+    shelf->noteSet(s.path("Cedar"), QStringLiteral("DP-1"));
+    shelf->noteSet(s.path("Cedar"), QStringLiteral("DP-2"));
+    const QString is = shown(*shelf);
+    QStringList kept = QJsonDocument::fromJson(readBytes(s.file).value_or(QByteArray())).object().value(QStringLiteral("set")).toObject().keys();
+    QStringList want{s.path("Aspen"), s.path("Birch"), s.path("Cedar"), s.path("Dahlia")};
+    kept.sort();
+    want.sort();
+    expect(everywhere && is == u"Cedar, Birch, Dahlia, Aspen" && kept == want,
+           QStringLiteral("S15.1373: with Cedar set on both screens (done %1) the library is [%2], and library.json dates [%3]")
+               .arg(everywhere).arg(is, kept.join(u", ")));
 }
 
 void kept(const QString& scratch) {

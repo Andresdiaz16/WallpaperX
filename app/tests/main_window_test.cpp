@@ -5,7 +5,7 @@
 // DaemonClient and ApplyController talking to stand-ins for the daemon and plasmashell. Each phase has a
 // window and stand-ins of its own (App below), so it finds alone what it finds in the whole run. Goals
 // S15.54, S15.55, S15.82, S15.243, S15.245, S15.248-S15.250, S15.483-S15.486, S15.913, S15.1262-S15.1272, S15.1274, S15.1275,
-// S15.1280-S15.1284, S15.1290-S15.1294 and P4.382-P4.384 in GOALS.md, and those named below. Moving and resizing the window, the blur and the glow are the
+// S15.1280-S15.1284, S15.1290-S15.1294, S15.1350-S15.1356 and P4.382-P4.384 in GOALS.md, and those named below. Moving and resizing the window, the blur and the glow are the
 // live desktop's.
 
 #include "apply_controller.h"
@@ -105,7 +105,7 @@ using wallpaperx::testing::notVerified;
 
 namespace {
 
-constexpr const char* kGoals = "S15.54, S15.55, S15.82, S15.243, S15.245, S15.248-S15.250, S15.483-S15.486, S15.913, S15.1262-S15.1272, S15.1274, S15.1275, S15.1280-S15.1284, S15.1290-S15.1294, P4.18, P4.30, "
+constexpr const char* kGoals = "S15.54, S15.55, S15.82, S15.243, S15.245, S15.248-S15.250, S15.483-S15.486, S15.913, S15.1262-S15.1272, S15.1274, S15.1275, S15.1280-S15.1284, S15.1290-S15.1294, S15.1350-S15.1356, P4.18, P4.30, "
                                "P4.382-P4.384, P4.400, P4.416, P4.419, P4.420, P4.432, P4.435, P4.436, P4.443, P4.451, P4.452, P4.471, P4.475";
 constexpr int kWaitMs = 5000;
 
@@ -221,6 +221,8 @@ bool settle(QQuickWindow& window) {
 void clickOn(QQuickWindow& window, QQuickItem* item) {
     QTest::mouseClick(&window, Qt::LeftButton, {}, item->mapToScene(QPointF(item->width() / 2, item->height() / 2)).toPoint());
 }
+
+const QString kSetOnEvery = QStringLiteral("Set on every screen");
 
 struct Screen {
     const char* name;
@@ -527,7 +529,8 @@ public:
 
     // What the panel says it is about, in its own order: "Showing now" where the wallpaper is the screen's, its title, the Set
     // button, the screen, and what that screen has where there is no wallpaper to show. "Selected" and "x", a button that closes
-    // it, are looked for because the panel must have neither: every phase that opens a wallpaper compares the whole.
+    // it, are looked for because the panel must have neither: every phase that opens a wallpaper compares the whole. "Set on every
+    // screen" is left out: which screens there are and what they show decide it, not what the panel is about (setButtons).
     QString panelSays() const {
         settle(*window);
         QQuickItem* const panel = viewIn(root(), "WallpaperPanel");
@@ -538,6 +541,7 @@ public:
         for (const Wallpaper& w : library->wallpapers()) titles.append(w.displayTitle());
         QStringList out;
         for (const QString& text : textsUnder(panel)) {
+            if (text == kSetOnEvery) continue;
             if (titles.contains(text) || text.startsWith(u"On ") || text.startsWith(u"Set on ") || text.startsWith(u"Choose a screen") || text.contains(u" shows ")) {
                 out.append(text);
             }
@@ -676,14 +680,14 @@ void screenFollowed(const QString& scratch) {
 
     // GOAL: S15.1262 -- while the user has opened nothing, choosing a screen turns the panel to what that screen has, one after another;
     //       none of them counts as opened. A wallpaper the user opened stays, whatever other screen is chosen, with no "Selected" over it
-    //       and no button to close it.
+    //       and no button to close it; on a screen that shows it, it is under "Showing now".
     // WHY-THIS-SHAPE: what a following that counts as opening breaks is only the next choice, so three are made in a row; screens and
     //       wallpapers are clicked, and the panel is read as the user reads it. River is opened with Dell chosen and is what Studio shows,
-    //       so "stays open" is not taken for "follows".
+    //       and Beamer, which shows nothing, comes after it, so "stays open" is not taken for "follows".
     // CONTROL: app/qml/Main.qml, control_batch.sh 2026-12-22, each alone, reverted: onSelectionChanged opening whatever the library has
     //       selected, wanted or not -> red, "S15.1262: choosing Studio, Beamer and Dell"; chosenFolder's `?.folder` made `?.none` -> red,
     //       the same; openedPath emptied whenever another screen is chosen -> red, "S15.1262: River opened, then Studio and Beamer
-    //       chosen"; app/qml/WallpaperPanel.qml's caption saying "Selected" over an opened one -> red, "the panel says [Selected|River";
+    //       chosen"; the panel's `opened` made `window.openedPath !== ""` -> red, the same; app/qml/WallpaperPanel.qml's caption saying "Selected" over an opened one -> red, "the panel says [Selected|River";
     //       a button "Close" shown there with one opened -> red, "the panel says [River|Set on Dell|On Dell|x]".
     app.click(app.screen("DP-1"), "Studio");
     const QString studio = app.panelSays();
@@ -699,7 +703,7 @@ void screenFollowed(const QString& scratch) {
     const QString openedStudio = app.panelSays();
     app.click(app.screen("DP-3"), "Beamer");
     const QString openedBeamer = app.panelSays();
-    expect(opened == u"River|Set on Dell|On Dell" && openedStudio == u"River|Set on Studio again|On Studio" && openedBeamer == u"River|Set on Beamer|On Beamer",
+    expect(opened == u"River|Set on Dell|On Dell" && openedStudio == studio && openedBeamer == u"River|Set on Beamer|On Beamer",
            QStringLiteral("S15.1262: River opened, then Studio and Beamer chosen, the panel says [%1], [%2] and [%3]").arg(opened, openedStudio, openedBeamer));
 
     // GOAL: S15.1290 -- with a wallpaper opened, a click on the screen already chosen, a click on the wallpaper that screen shows, and a
@@ -753,10 +757,13 @@ void screenFollowed(const QString& scratch) {
     //       is forgotten, and the panel is back on the chosen screen's.
     // CONTROL: app/qml/Main.qml, control_batch.sh 2026-12-22, each alone, reverted: panelWallpaper always the library's selected one ->
     //       red, "S15.1262: the broken one opened"; onOpenedWallpaperChanged's `window.openedPath = ""` deleted -> red, "S15.1262: the
-    //       broken one gone from the library".
+    //       broken one gone from the library"; app/qml/WallpaperPanel.qml, the Set buttons' column visible whatever is chosen -> red, "Set on
+    //       Dell|On Dell], and "Set on every screen" 1".
     app.click(app.tile("fort"), "the broken wallpaper");
     const QString broken = app.panelSays();
-    expect(broken == u"fort|WallpaperX cannot show this one|On Dell", QStringLiteral("S15.1262: the broken one opened, the panel says [%1]").arg(broken));
+    const bool every = buttonNamed(app.root(), kSetOnEvery) != nullptr;
+    expect(broken == u"fort|WallpaperX cannot show this one|On Dell" && !every,
+           QStringLiteral("S15.1262: the broken one opened, the panel says [%1], and \"Set on every screen\" %2").arg(broken).arg(every));
     const bool gone = QDir(app.folderOf("fort")).removeRecursively() && waitFor([&] { return app.library->wallpapers().size() == 3; }, kWaitMs);
     const QString after = app.panelSays();
     expect(gone && after == now && now.startsWith(u"Showing now|Night"), QStringLiteral("S15.1262: the broken one gone from the library (%1), the panel says [%2]").arg(gone).arg(after));
@@ -2177,7 +2184,7 @@ void setOnScreen(const QString& scratch) {
     //       and pressing it sets it there; for a shader it cannot be pressed and the window says why.
     // WHY-THIS-SHAPE: the real Main.qml, so the binding that decides is the one the app runs; the
     //       press is a click on the button, graded by the daemon stand-in receiving the wallpaper.
-    // CONTROL: control_batch.sh 2026-12-20, each alone, reverted: app/daemon/apply_controller.cpp, blockedReason()'s shader branch deleted ->
+    // CONTROL: control_batch.sh 2026-12-22, each alone, reverted: app/daemon/apply_controller.cpp, wallpaperBlock()'s shader branch deleted ->
     //       red, "S15.243: with the shader open Set is enabled and the reason is shown 0 time(s)";
     //       app/qml/WallpaperPanel.qml Set's `onClicked: root.applier.apply()` made `{}` -> red,
     //       "S15.243: Set for ocean on DP-1 is enabled; clicking it sent []".
@@ -2316,10 +2323,10 @@ void scopedMessages(App& app) {
     // GOAL: S15.250 -- the panel says a wallpaper was set only while that wallpaper is open and the screen it went to chosen.
     // WHY-THIS-SHAPE: wallpapers and screens are clicked and the sentence is counted among what the window shows, so one left under
     //       River or HDMI-A-1 is caught as the user would see it.
-    // CONTROL: app/daemon/apply_controller.cpp, applyMessage()'s `selected` made `true` (control_batch.sh 2026-12-20, reverted) -> red,
-    //       "S15.250: in the window, "Ocean Waves is on DP-1." shows there 1, with River 1". Deleting `emit applyChanged();` from
-    //       either selection handler stays green (2026-10-04): the same handler emits blockedReasonChanged, and the label's binding reads
-    //       applyMessage again on that.
+    // CONTROL: app/daemon/apply_controller.cpp, applyMessage()'s `selected` made `true`, or `emit applyChanged();` deleted from the
+    //       library's selectionChanged handler (control_batch.sh 2026-12-22, each alone, reverted) -> red, "S15.250: in the window, "Ocean Waves is
+    //       on DP-1." shows there 1, with River 1". Deleted from the KScreen one it stays green here, where the wallpaper changes with the
+    //       screen; lookDuringSet sees that.
     const auto shown = [&] { return timesShown(app.root(), QStringLiteral("Ocean Waves is on DP-1.")); };
     open("ocean");
     app.click(buttonNamed(app.root(), QStringLiteral("Set on DP-1 again")), "Set on DP-1 again");
@@ -2638,6 +2645,334 @@ void serviceAway(App& app) {
     const QString after = shows();
     expect(back && after == u"Pause \"While a window has the focus\", Frame rate \"30 frames a second\", Sound off",
            QStringLiteral("S15.1271: with the service back (%1) the panel shows %2").arg(back).arg(after));
+}
+
+// The panel's two ways to set the wallpaper it shows, each "on" or "off" as it can be pressed or not, or "none" where it is not shown.
+QString setButtons(App& app) {
+    settle(*app.window);
+    QString chosen = QStringLiteral("none");
+    QString every = chosen;
+    for (const QQuickItem* button : allInheriting(viewIn(app.root(), "WallpaperPanel"), "QQuickAbstractButton")) {
+        const QString text = button->property("text").toString();
+        if (!button->isVisible() || !text.startsWith(u"Set on ")) continue;
+        (text == kSetOnEvery ? every : chosen) = button->isEnabled() ? QStringLiteral("on") : QStringLiteral("off");
+    }
+    return QStringLiteral("chosen %1, every %2").arg(chosen, every);
+}
+
+// "Set on every screen" pressed with a click; true once the daemon holds back its answers for `screens` of them.
+bool pressEvery(App& app, qsizetype screens) {
+    app.daemonFake->hold = {QStringLiteral("SetWallpaperWithProperties")};
+    app.click(buttonNamed(app.root(), kSetOnEvery), "\"Set on every screen\"");
+    return waitFor([&] { return app.daemonFake->held.size() == screens; }, kWaitMs) && settle(*app.window);
+}
+// The answers held back given, the last of them handled.
+bool answerAll(App& app) {
+    app.daemonFake->hold.clear();
+    app.daemonFake->release();
+    return waitFor([&] { return app.applier->applyState() != ApplyController::Progress::Working; }, kWaitMs) && readAnew(app);
+}
+// Then all but `connector`'s, which is refused; the stand-in keeps there what it had, as a daemon that refuses does.
+bool answerAllBut(App& app, const char* connector, const FakeDaemon::Shown& had) {
+    FakeDaemon& fake = *app.daemonFake;
+    const int id = fake.outputs.value(QLatin1String(connector), -1);
+    for (qsizetype i = 0; i < fake.held.size(); ++i) {
+        if (fake.held[i].arguments().value(2).toInt() != id) continue;
+        fake.screens.insert(id, had);
+        fake.refuseAt(i, kRefusal.first, kRefusal.second);
+        return answerAll(app);
+    }
+    return false;
+}
+
+void everyScreen(const QString& scratch) {
+    // GOAL: S15.1350 -- the panel has "Set on every screen" with two or more screens a wallpaper can be set on, and with fewer not; a
+    //       screen mirroring another is not one.
+    // CONTROL: app/qml/WallpaperPanel.qml, control_batch.sh 2026-12-22, each alone, reverted: the button always visible -> red, "S15.1350:
+    //       with one screen the panel's Set buttons are: chosen on, every on"; severalScreens counting every monitor, selectable or not ->
+    //       red, "S15.1350: with one and its mirror the panel's Set buttons are: chosen on, every on".
+    // COVERAGE-ASSERT: all three layouts were graded.
+    struct Layout {
+        const char* what;
+        QList<Screen> screens;
+        const char* want;
+    };
+    const Layout layouts[] = {
+        {"one screen", {{"DP-1", 1, 0, 0, 1920, 1080, {}, 1, "Studio"}}, "chosen on, every none"},
+        {"one and its mirror", {{"DP-1", 1, 0, 0, 1920, 1080, {}, 1, "Studio"}, {"DP-2", 2, 0, 0, 1920, 1080, qlonglong(1), 2, "Dell"}}, "chosen on, every none"},
+        {"two screens", twoScreens(), "chosen on, every on"},
+    };
+    int graded = 0;
+    for (const Layout& layout : layouts) {
+        App app(scratch + QStringLiteral("/every-%1").arg(graded), {.screens = layout.screens, .wallpapers = someWallpapers()});
+        if (!app.ok()) return;
+        app.click(app.tile("river"), "River");
+        const QString buttons = setButtons(app);
+        expect(buttons == QLatin1String(layout.want), QStringLiteral("S15.1350: with %1 the panel's Set buttons are: %2").arg(QLatin1String(layout.what), buttons));
+        ++graded;
+    }
+    expect(graded == 3, QStringLiteral("S15.1350: %1 of 3 layouts were graded").arg(graded));
+
+    App app(scratch + QStringLiteral("/every"),
+            {.screens = twoScreens(), .wallpapers = someWallpapers(),
+             .showing = {{QStringLiteral("DP-1"), QStringLiteral("ocean")}, {QStringLiteral("DP-2"), QStringLiteral("night")}}});
+    if (!app.ok()) return;
+    FakeDaemon& fake = *app.daemonFake;
+    // What the daemon holds for each screen: the wallpaper and its Position.
+    const auto holds = [&] {
+        QStringList out;
+        for (const int id : {0, 1}) {
+            const FakeDaemon::Shown shown = fake.screens.value(id);
+            out.append(shown.path.section(u'/', -3, -3) + u' ' + shown.properties.value(QString::fromLatin1(kPositionKey)).toString());
+        }
+        return out.join(u", ");
+    };
+    // GOAL: S15.1351 -- "Set on every screen" sets the opened wallpaper, with the settings the panel shows, on every one of them, once each.
+    //       The panel then says so and is on "Showing now".
+    // WHY-THIS-SHAPE: Position is changed first, and to a value that is no default, so a Set with the wallpaper's defaults is seen; what
+    //       counts is what the daemon holds afterwards, not the panel's sentence.
+    // CONTROL: control_batch.sh 2026-12-22, each alone, reverted: app/qml/WallpaperPanel.qml, its onClicked calling apply() -> red,
+    //       "S15.1351: ... the daemon was sent [river on 0] and holds [river stretch, night ]"; app/daemon/apply_controller.cpp, applyTo()
+    //       sending the wallpaper's defaults -> red, "and holds [river stretch, river cover]".
+    // GOAL: S15.1352 -- it cannot be pressed while a Set runs, nor once every screen shows the wallpaper with these settings; one screen's
+    //       settings changed, it can be again.
+    // WHY-THIS-SHAPE: the daemon's answers are held, so "while a Set runs" is a state and not a moment. Off is read with the other button
+    //       on, and on again after it, so a button that is always off, or a panel with both off, does not pass.
+    // CONTROL: app/daemon/apply_controller.cpp, control_batch.sh 2026-12-22, each alone, reverted: canApplyToEveryScreen() without its Working
+    //       test -> red, "while it runs (held 1): chosen off, every on"; without holdsOpen() -> red, "after it: chosen on, every on"; holdsOpen()
+    //       not comparing the settings -> red, "S15.1352: Position changed on Dell alone ... the buttons are: chosen on, every off".
+    app.click(app.tile("river"), "River");
+    app.click(buttonNamed(app.root(), QStringLiteral("Stretch")), "Stretch");
+    const QString before = setButtons(app);
+    const qsizetype from = fake.calls.size();
+    const bool held = pressEvery(app, 2);
+    const QString during = setButtons(app);
+    const bool ended = answerAll(app);
+    QStringList sent = app.sentSince(from).split(QStringLiteral(", "));
+    sent.sort();
+    const QString after = setButtons(app);
+    const QString says = app.panelSays();
+    const int said = timesShown(app.root(), QStringLiteral("River is on every screen."));
+    expect(held && ended && sent.join(u", ") == u"river on 0, river on 1" && holds() == u"river stretch, river stretch" && said == 1 &&
+               says == u"Showing now|River|Set on Studio again|On Studio",
+           QStringLiteral("S15.1351: River set with Position on Stretch, the daemon was sent [%1] and holds [%2]; the panel says [%3], and that it is on every screen %4 time(s)")
+               .arg(sent.join(u", "), holds(), says).arg(said));
+    expect(before == u"chosen on, every on" && held && during == u"chosen off, every off" && after == u"chosen on, every off",
+           QStringLiteral("S15.1352: before the Set the buttons are: %1; while it runs (held %2): %3; after it: %4").arg(before).arg(held).arg(during, after));
+    app.click(app.screen("DP-2"), "Dell");
+    app.click(buttonNamed(app.root(), QStringLiteral("Fit")), "Fit");
+    const bool changed = waitFor([&] { return holds() == u"river stretch, river fit"; }, kWaitMs) && readAnew(app);
+    const QString differs = setButtons(app);
+    expect(changed && differs == u"chosen on, every on",
+           QStringLiteral("S15.1352: Position changed on Dell alone (the daemon holds [%1]), the buttons are: %2").arg(holds(), differs));
+
+    // GOAL: S15.1352 -- after a Set that left the desktops themselves not switched to WallpaperX it stays on, though every screen has the
+    //       wallpaper; pressed again, with the desktops switched, it is off.
+    // WHY-THIS-SHAPE: the daemon holds the wallpaper with these settings on both, checked, so nothing but the desktops keeps it on.
+    // CONTROL: app/daemon/apply_controller.cpp, control_batch.sh 2026-12-22, each alone, reverted: `m_notSwitched.insert(connector);` deleted
+    //       -> red, "S15.1352: no desktop switched ... the buttons are: chosen on, every off"; `m_notSwitched.remove(connector);` deleted -> red,
+    //       "pressed again and switched: chosen on, every on".
+    app.shellFake->state.widgetsLocked = true;
+    const bool pressed = pressEvery(app, 2) && answerAll(app);
+    const QString locked = setButtons(app);
+    const int why = timesShown(app.root(), QStringLiteral("but the desktop there was not switched to WallpaperX."));
+    const QString held2 = holds();
+    app.shellFake->state.widgetsLocked = false;
+    const bool again = pressEvery(app, 2) && answerAll(app);
+    const QString unlocked = setButtons(app);
+    expect(pressed && held2 == u"river fit, river fit" && locked == u"chosen on, every on" && why == 1 && again && unlocked == u"chosen on, every off",
+           QStringLiteral("S15.1352: no desktop switched (said %1 time(s), the daemon holds [%2]), the buttons are: %3; pressed again and switched: %4")
+               .arg(why).arg(held2, locked, unlocked));
+}
+
+void everyScreenRefused(const QString& scratch) {
+    QList<Screen> screens = twoScreens();
+    screens.append({"DP-3", 3, 3840, 0, 1920, 1080, {}, 3, "Beamer"});
+    App app(scratch + QStringLiteral("/every-refused"),
+            {.screens = screens, .wallpapers = someWallpapers(),
+             .showing = {{QStringLiteral("DP-1"), QStringLiteral("ocean")}, {QStringLiteral("DP-2"), QStringLiteral("night")}}});
+    if (!app.ok()) return;
+    const FakeDaemon::Shown night = app.daemonFake->screens.value(1);
+    // The panel's sentence on a refusal, as often as it is shown: the screen and the reason, no other screen named.
+    const auto refusals = [&](const QString& title) {
+        settle(*app.window);
+        return int(std::ranges::count_if(textsUnder(app.root()), [&](const QString& text) {
+            return text.startsWith(title + QStringLiteral(" was not applied to Dell. ")) && text.endsWith(kRefusal.second);
+        }));
+    };
+    // GOAL: S15.1353 -- a screen that refuses is named with its reason, once, and keeps none of the others from being set.
+    // GOAL: S15.1354 -- the wallpaper opened for the chosen screen, which refused it, stays open there across a look at another screen that
+    //       took it, after the Set or while it runs. On that other screen the panel says "Showing now".
+    // WHY-THIS-SHAPE: the refusing screen is the chosen one and the others take the wallpaper, so a panel that counts any screen's yes as
+    //       this one's closes it; the one looked at answers last, whose yes such a panel would keep. The daemon's answers are held, so
+    //       the look falls inside the Set for certain.
+    // CONTROL: control_batch.sh 2026-12-22, each alone, reverted: app/daemon/apply_controller.cpp, the refusing screen named by its connector,
+    //       or its reason left out -> red, "S15.1353: refused by Dell alone, the panel names it with the reason 0 time(s)"; applyTo() stopping
+    //       after the first screen -> red, "and the others have [river ]"; app/qml/Main.qml, onWallpaperSet taking any screen's yes, with
+    //       onChosenScreenChanged deleted -> red, "S15.1354: refused by Dell, Beamer looked at after the Set: ... [Showing now|Night|Set on Dell
+    //       again|On Dell] back on Dell"; onWallpaperSet asking for the screen chosen now, not at the press -> red, the same "while it runs";
+    //       the panel's `opened` made `window.openedPath !== ""` -> red, "[River|Set on Beamer again|On Beamer] on Beamer".
+    // COVERAGE-ASSERT: both looks were graded.
+    struct Look {
+        const char* what;
+        const char* folder;
+        QString title;
+        bool during;
+    };
+    const Look looks[] = {{"after the Set", "river", QStringLiteral("River"), false}, {"while it runs", "ocean", QStringLiteral("Ocean Waves"), true}};
+    int graded = 0;
+    for (const Look& look : looks) {
+        app.click(app.screen("DP-2"), "Dell");
+        app.click(app.tile(look.folder), look.folder);
+        const QString opened = app.panelSays();
+        const bool held = pressEvery(app, 3);
+        if (look.during) app.click(app.screen("DP-3"), "Beamer");
+        const bool ended = answerAllBut(app, "DP-2", night);
+        if (!look.during) {
+            const int said = refusals(look.title);
+            const QString others = app.daemonFake->screens.value(0).path.section(u'/', -3, -3) + u' ' + app.daemonFake->screens.value(2).path.section(u'/', -3, -3);
+            expect(held && ended && said == 1 && others == u"river river",
+                   QStringLiteral("S15.1353: refused by Dell alone, the panel names it with the reason %1 time(s) and the others have [%2]").arg(said).arg(others));
+            app.click(app.screen("DP-3"), "Beamer");
+        }
+        const QString there = app.panelSays();
+        app.click(app.screen("DP-2"), "Dell");
+        const QString back = app.panelSays();
+        const int still = refusals(look.title);
+        expect(held && ended && opened == look.title + u"|Set on Dell|On Dell" && there == u"Showing now|" + look.title + u"|Set on Beamer again|On Beamer" &&
+                   back == opened && still == 1,
+               QStringLiteral("S15.1354: refused by Dell, Beamer looked at %1: the panel says [%2] before, [%3] on Beamer and [%4] back on Dell, with the refusal %5 time(s)")
+                   .arg(QLatin1String(look.what), opened, there, back).arg(still));
+        ++graded;
+    }
+    expect(graded == 2, QStringLiteral("S15.1354: %1 of 2 looks were graded").arg(graded));
+
+    // GOAL: S15.1353 -- it can be pressed and says the same with no screen chosen, beside what "Set on a screen" waits for.
+    // WHY-THIS-SHAPE: the screen the user chose is unplugged, the way the app comes to have none chosen while there are others.
+    // CONTROL: control_batch.sh 2026-12-22, each alone, reverted: app/qml/WallpaperPanel.qml, the outcome shown only while nothing blocks the
+    //       chosen screen's Set, or app/daemon/apply_controller.cpp's applyMessage() without `m_applyOutputs.size() > 1` -> red, "S15.1353: with
+    //       no screen chosen ... the panel names it with the reason 0 time(s)".
+    app.click(app.screen("DP-3"), "Beamer");
+    app.fake->config = layoutOf(twoScreens());
+    app.client->refresh();
+    if (!waitFor([&] { return app.client->monitors().size() == 2 && app.client->selectedOutput().isEmpty(); }, kWaitMs)) {
+        testing::harnessFailure("S15.1353: Beamer unplugged, a screen is still chosen, so the case cannot start");
+        return;
+    }
+    app.click(app.tile("river"), "River");
+    const QString buttons = setButtons(app);
+    const bool ended = pressEvery(app, 2) && answerAllBut(app, "DP-2", night);
+    const int choose = timesShown(app.root(), QStringLiteral("Choose a screen at the top to set it on."));
+    const int said = refusals(QStringLiteral("River"));
+    expect(buttons == u"chosen off, every on" && ended && choose == 1 && said == 1,
+           QStringLiteral("S15.1353: with no screen chosen the buttons are: %1; refused by Dell alone (ended %2), the panel names it with the reason %3 time(s) and says to choose a screen %4")
+               .arg(buttons).arg(ended).arg(said).arg(choose));
+}
+
+void lookDuringSet(const QString& scratch) {
+    App app(scratch + QStringLiteral("/look-during-set"),
+            {.screens = twoScreens(), .wallpapers = someWallpapers(),
+             .showing = {{QStringLiteral("DP-1"), QStringLiteral("ocean")}, {QStringLiteral("DP-2"), QStringLiteral("night")}}});
+    if (!app.ok()) return;
+    // GOAL: S15.1355 -- a wallpaper set on the chosen screen is under "Showing now" there once the service says so, also where the user
+    //       looked at another screen before that. For that other screen it stays open, as the user may want it there too.
+    // WHY-THIS-SHAPE: the service's status after the Set is held back, so the look falls before it for certain; it comes with the user back
+    //       on the screen, or still on the other, which end in the same panels by different ways. The Set's own answer is held first: it
+    //       reads the status before it sends, and would never be sent.
+    // CONTROL: app/qml/Main.qml, control_batch.sh 2026-12-22, each alone, reverted: the panel's `opened` made `window.openedPath !== ""` ->
+    //       red, "then [River|Set on Studio again|On Studio] on Studio"; onChosenScreenChanged deleted -> red, "and [Showing now|Night|Set on
+    //       Dell again|On Dell] on Dell".
+    // GOAL: S15.250 -- that it was set is said on that screen only, the wallpaper staying open while another is chosen.
+    // WHY-THIS-SHAPE: scopedMessages' wallpaper is the screen's own and goes with it, so what it sees there comes of the wallpaper changing.
+    // CONTROL: app/daemon/apply_controller.cpp, `emit applyChanged();` deleted from the KScreen selectionChanged handler (control_batch.sh 2026-12-22,
+    //       reverted) -> red, "S15.250: River set on Studio, the panel says so there 1 time(s) and 1 on Dell".
+    // COVERAGE-ASSERT: both ways were graded.
+    struct Way {
+        const char* what;
+        const char* folder;
+        QString title;
+        bool backFirst;
+    };
+    const Way ways[] = {{"back before the status", "river", QStringLiteral("River"), true}, {"back after it", "ocean", QStringLiteral("Ocean Waves"), false}};
+    int graded = 0;
+    for (const Way& way : ways) {
+        FakeDaemon& fake = *app.daemonFake;
+        app.click(app.screen("DP-1"), "Studio");
+        app.click(app.tile(way.folder), way.folder);
+        fake.hold = {QStringLiteral("SetWallpaperWithProperties")};
+        app.click(buttonNamed(app.root(), QStringLiteral("Set on Studio")), "\"Set on Studio\"");
+        const bool sent = waitFor([&] { return fake.held.size() == 1; }, kWaitMs);
+        fake.hold = {QStringLiteral("GetStatus")};
+        fake.release();
+        const bool held = sent && waitFor([&] { return app.applier->applyState() == ApplyController::Progress::Done && !fake.held.isEmpty(); }, kWaitMs);
+        app.click(app.screen("DP-2"), "Dell");
+        if (way.backFirst) app.click(app.screen("DP-1"), "Studio");
+        const QString unread = app.panelSays();
+        fake.hold.clear();
+        fake.release();
+        const bool read = readAnew(app);
+        if (!way.backFirst) app.click(app.screen("DP-1"), "Studio");
+        const auto said = [&] { return timesShown(app.root(), way.title + QStringLiteral(" is on Studio.")); };
+        const QString there = app.panelSays();
+        const int saidThere = said();
+        app.click(app.screen("DP-2"), "Dell");
+        const QString other = app.panelSays();
+        const int saidOther = said();
+        expect(saidThere == 1 && saidOther == 0,
+               QStringLiteral("S15.250: %1 set on Studio, the panel says so there %2 time(s) and %3 on Dell").arg(way.title).arg(saidThere).arg(saidOther));
+        const QString wantUnread = way.title + (way.backFirst ? u"|Set on Studio|On Studio" : u"|Set on Dell|On Dell");
+        expect(held && read && unread == wantUnread && there == u"Showing now|" + way.title + u"|Set on Studio again|On Studio" && other == way.title + u"|Set on Dell|On Dell",
+               QStringLiteral("S15.1355: %1 set on Studio and Dell looked at, %2: the panel says [%3] before the status (held %4), then [%5] on Studio and [%6] on Dell")
+                   .arg(way.title, QLatin1String(way.what), unread).arg(held).arg(there, other));
+        ++graded;
+    }
+    expect(graded == 2, QStringLiteral("S15.1355: %1 of 2 ways were graded").arg(graded));
+}
+
+void setWithoutService(App& app) {
+    FakeDaemon& fake = *app.daemonFake;
+    // GOAL: S15.1356 -- while the WallpaperX service is not running neither Set button can be pressed; the panel says why once, with no
+    //       outcome of an earlier Set beside it, whether that failed or worked. Once the service is back, both can be pressed.
+    // WHY-THIS-SHAPE: each earlier outcome is seen in the panel before the service goes. After one that worked, the panel shows nothing
+    //       while the service is away, so the wallpaper is opened again: the outcome is that one's. The reason is counted as a line of its
+    //       own, since the Pause setting says it too, about itself.
+    // CONTROL: control_batch.sh 2026-12-22, each alone, reverted: app/daemon/apply_controller.cpp, wallpaperBlock() without isAway() -> red,
+    //       "The service gone (1): chosen on, every on; the reason 0"; statusChanged not connected to blockedReasonChanged -> red, "chosen on,
+    //       every off; the reason 0" and, after the Set that worked, "Back (1): chosen off, every on, the reason 1"; not connected to
+    //       everyScreenChanged -> red, "chosen off, every on; the reason 1" and "Back (1): chosen on, every off"; app/qml/WallpaperPanel.qml, the
+    //       outcome shown whether the service is away or not -> red, "the reason 1, the outcome 1"; the reason in the outcome's line too ->
+    //       red, "the reason 2, the outcome 0".
+    // COVERAGE-ASSERT: both outcomes were graded.
+    const QString reason = QStringLiteral("The WallpaperX service (wallpaperx-daemon) is not running.");
+    int graded = 0;
+    for (const bool works : {false, true}) {
+        const QString outcome = works ? QStringLiteral("River is on DP-1.") : QStringLiteral("River was not applied to DP-1.");
+        const auto now = [&] {
+            const QString buttons = setButtons(app);
+            return QStringLiteral("%1; the reason %2, the outcome %3").arg(buttons).arg(textsUnder(app.root()).count(reason)).arg(timesShown(app.root(), outcome));
+        };
+        app.click(app.tile("river"), "River");
+        if (!works) fake.refuse.insert(QStringLiteral("SetWallpaperWithProperties"), kRefusal);
+        app.click(buttonNamed(app.root(), QStringLiteral("Set on DP-1")), "\"Set on DP-1\"");
+        const auto wanted = works ? ApplyController::Progress::Done : ApplyController::Progress::Failed;
+        const bool ended = waitFor([&] { return app.applier->applyState() == wanted; }, kWaitMs) && readAnew(app);
+        fake.refuse.clear();
+        const QString before = now();
+        fake.stop();
+        const bool gone = waitFor([&] { return app.daemon->state() == DaemonClient::State::Unavailable; }, kWaitMs) && settle(*app.window);
+        if (works) app.click(app.tile("river"), "River");
+        const QString without = now();
+        const QString why = fake.start();
+        const bool back = why.isEmpty() && waitFor([&] { return app.daemon->state() == DaemonClient::State::Ready; }, kWaitMs);
+        const QString after = setButtons(app);
+        const auto reasons = textsUnder(app.root()).count(reason);
+        expect(ended && before == u"chosen on, every on; the reason 0, the outcome 1" && gone && without == u"chosen off, every off; the reason 1, the outcome 0" && back &&
+                   after == u"chosen on, every on" && reasons == 0,
+               QStringLiteral("S15.1356: after a Set that %1 (ended %2): %3. The service gone (%4): %5. Back (%6): %7, the reason %8")
+                   .arg(works ? QStringLiteral("worked") : QStringLiteral("failed")).arg(ended).arg(before).arg(gone).arg(without).arg(back).arg(after).arg(reasons));
+        ++graded;
+    }
+    expect(graded == 2, QStringLiteral("S15.1356: %1 of 2 outcomes were graded").arg(graded));
 }
 
 void pausedSwitch(App& app) {
@@ -4021,6 +4356,8 @@ int main(int argc, char* argv[]) {
         {"panelWidth", panelWidth},               {"screensFit", screensFit},
         {"mirrorWords", mirrorWords},             {"wallpapersInView", wallpapersInView},
         {"percentInName", percentInName},         {"setOnScreen", setOnScreen},
+        {"everyScreen", everyScreen},             {"everyScreenRefused", everyScreenRefused},
+        {"lookDuringSet", lookDuringSet},
     };
     for (const auto& [name, phase] : windowPhases) {
         runPhase(name, [&] { phase(scratch); });
@@ -4046,6 +4383,7 @@ int main(int argc, char* argv[]) {
     settingsPhase("soundSwitches", soundSwitches);
     settingsPhase("frameRateControls", frameRateControls);
     settingsPhase("serviceAway", serviceAway);
+    settingsPhase("setWithoutService", setWithoutService);
     settingsPhase("pausedSwitch", pausedSwitch, [](Given& given) { given.showing.insert(QStringLiteral("HDMI-A-1"), QStringLiteral("ocean")); });
     settingsPhase("frameRateQuestion", frameRateQuestion);
     settingsPhase("otherAppFullscreen", [](App& app) {

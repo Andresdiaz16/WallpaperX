@@ -35,9 +35,12 @@
 
 extern "C" {
 #include <libavcodec/avcodec.h>
+#include <libavcodec/bsf.h>
+#include <libavformat/avformat.h>
 #include <libavutil/error.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_vulkan.h>
+#include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
 #include <libavutil/pixfmt.h>
 #ifdef WALLPAPERX_HAVE_SWSCALE
@@ -2936,6 +2939,286 @@ void runPlacementRefusals(Device& device, OffscreenTargetManager& targets, const
     targets.destroy(30);
 }
 
+// ------------------------------------------------------------------------- //
+// Which way up -- a file marked to be shown turned or mirrored
+// ------------------------------------------------------------------------- //
+
+// How a picture is shown: the first four numbers of the file's mark, {a, b, c, d}, a step (x, y) in the stored picture being
+// (a*x + c*y, b*x + d*y) on the screen, y down; and, written out for each rather than worked out from those, the stored
+// position that is shown at (u, v), the stored picture being w by h.
+struct Turned {
+    const char* name;
+    std::array<int, 4> mark;
+    bool onItsSide;
+    std::array<double, 2> (*stored)(double u, double v, double w, double h);
+};
+const Turned kTurned[] = {
+    {"unmarked", {1, 0, 0, 1}, false, [](double u, double v, double, double) { return std::array{u, v}; }},
+    {"a quarter turn clockwise", {0, 1, -1, 0}, true, [](double u, double v, double, double h) { return std::array{v, h - u}; }},
+    {"a half turn", {-1, 0, 0, -1}, false, [](double u, double v, double w, double h) { return std::array{w - u, h - v}; }},
+    {"a quarter turn anticlockwise", {0, -1, 1, 0}, true, [](double u, double v, double w, double) { return std::array{w - v, u}; }},
+    {"mirrored left to right", {-1, 0, 0, 1}, false, [](double u, double v, double w, double) { return std::array{w - u, v}; }},
+    {"mirrored top to bottom", {1, 0, 0, -1}, false, [](double u, double v, double, double h) { return std::array{u, h - v}; }},
+    {"mirrored and a quarter turn", {0, 1, 1, 0}, true, [](double u, double v, double, double) { return std::array{v, u}; }},
+    {"mirrored and a quarter turn the other way", {0, -1, -1, 0}, true,
+     [](double u, double v, double w, double h) { return std::array{w - v, h - u}; }},
+};
+constexpr int kTurnedCount = static_cast<int>(std::size(kTurned));
+
+struct CloseInput {
+    void operator()(AVFormatContext* format) const { avformat_close_input(&format); }
+};
+struct CloseOutput {
+    void operator()(AVFormatContext* format) const {
+        avio_closep(&format->pb);
+        avformat_free_context(format);
+    }
+};
+struct FreeBsf {
+    void operator()(AVBSFContext* bsf) const { av_bsf_free(&bsf); }
+};
+struct FreePacket {
+    void operator()(AVPacket* packet) const { av_packet_free(&packet); }
+};
+
+// `from`'s video in an MP4 at `to`, its packets as they are: marked as `turned` says, in the file; or, with `insideOf` a packet's
+// number, with a mark of a quarter turn inside that coded H.264 picture alone. Empty on success.
+std::string writeMarked(const std::string& from, const std::string& to, const Turned& turned, int insideOf = -1) {
+    AVFormatContext* opened = nullptr;
+    if (avformat_open_input(&opened, from.c_str(), nullptr, nullptr) < 0) return from + " could not be opened";
+    const std::unique_ptr<AVFormatContext, CloseInput> in(opened);
+    if (avformat_find_stream_info(in.get(), nullptr) < 0 || in->nb_streams != 1) return from + " is not one stream";
+    AVFormatContext* made = nullptr;
+    if (avformat_alloc_output_context2(&made, nullptr, "mp4", to.c_str()) < 0) return "no MP4 could be made";
+    const std::unique_ptr<AVFormatContext, CloseOutput> out(made);
+    const AVStream* source = in->streams[0];
+    AVStream* stream = avformat_new_stream(out.get(), nullptr);
+    if (stream == nullptr || avcodec_parameters_copy(stream->codecpar, source->codecpar) < 0) return "no stream could be made";
+    stream->codecpar->codec_tag = 0;
+    stream->time_base = source->time_base;
+    if (const auto [a, b, c, d] = turned.mark; turned.mark != kTurned[0].mark) {
+        const int32_t mark[9] = {a * 65536, b * 65536, 0, c * 65536, d * 65536, 0, 0, 0, 1 << 30};
+        AVPacketSideData* held =
+            av_packet_side_data_new(&stream->codecpar->coded_side_data, &stream->codecpar->nb_coded_side_data,
+                                    AV_PKT_DATA_DISPLAYMATRIX, sizeof mark, 0);
+        if (held == nullptr) return "no memory for the mark";
+        std::memcpy(held->data, mark, sizeof mark);
+    }
+    std::unique_ptr<AVBSFContext, FreeBsf> marker;
+    if (insideOf >= 0) {
+        AVBSFContext* bsf = nullptr;
+        const AVBitStreamFilter* filter = av_bsf_get_by_name("h264_metadata");
+        if (filter == nullptr || av_bsf_alloc(filter, &bsf) < 0) return "FFmpeg has no h264_metadata";
+        marker.reset(bsf);
+        bsf->time_base_in = source->time_base;
+        if (avcodec_parameters_copy(bsf->par_in, source->codecpar) < 0 ||
+            av_opt_set(bsf->priv_data, "display_orientation", "insert", 0) < 0 ||
+            av_opt_set(bsf->priv_data, "rotate", "90", 0) < 0 || av_bsf_init(bsf) < 0) {
+            return "h264_metadata takes no display orientation";
+        }
+    }
+    if (avio_open(&out->pb, to.c_str(), AVIO_FLAG_WRITE) < 0 || avformat_write_header(out.get(), nullptr) < 0) {
+        return to + " could not be begun";
+    }
+    const std::unique_ptr<AVPacket, FreePacket> packet(av_packet_alloc());
+    bool grew = false;
+    for (int i = 0; av_read_frame(in.get(), packet.get()) >= 0; ++i) {
+        if (i == insideOf) {
+            const int before = packet->size;
+            if (av_bsf_send_packet(marker.get(), packet.get()) < 0 || av_bsf_receive_packet(marker.get(), packet.get()) < 0) {
+                return "the picture could not be marked";
+            }
+            grew = packet->size > before;
+        }
+        av_packet_rescale_ts(packet.get(), source->time_base, stream->time_base);
+        packet->stream_index = 0;
+        packet->pos = -1;
+        if (av_interleaved_write_frame(out.get(), packet.get()) < 0) return "a packet could not be written";
+    }
+    if (av_write_trailer(out.get()) < 0) return to + " could not be finished";
+    return insideOf < 0 || grew ? std::string() : "no picture was marked";
+}
+
+// Where each Position puts a picture w by h on a target, written out here and never through placedRegion(): the target
+// pixel of its corner and the target pixels to one of its own, across and down.
+struct Spread {
+    double left, top, perX, perY;
+};
+Spread spreadOf(const wallpaperx::Placement& placement, double w, double h, double targetW, double targetH) {
+    const double cover = std::max(targetW / w, targetH / h);
+    const double fit = std::min(targetW / w, targetH / h);
+    const auto centred = [&](double scale) { return Spread{(targetW - w * scale) / 2, (targetH - h * scale) / 2, scale, scale}; };
+    switch (placement.mode) {
+        case wallpaperx::PositionMode::Stretch: return {0, 0, targetW / w, targetH / h};
+        case wallpaperx::PositionMode::Fit: return centred(fit);
+        case wallpaperx::PositionMode::Centre: return centred(1);
+        case wallpaperx::PositionMode::Free: {
+            Spread spread = centred(cover * placement.zoom);
+            spread.left += placement.x * targetW;
+            spread.top += placement.y * targetH;
+            return spread;
+        }
+        default: return centred(cover);
+    }
+}
+
+struct UprightReport {
+    int compared = 0, right = 0, bars = 0, blackBars = 0;
+    double worst = 0;
+};
+
+// A 9x9 grid of the target's pixels: the stored position each one's colour names against the one that belongs there, to
+// sampleCover()'s tolerance, and black where no picture is. Pixels at an edge of the picture are left out.
+UprightReport sampleUpright(const std::vector<uint8_t>& pixels, const Turned& turned, VkExtent2D stored, const Spread& at,
+                            uint32_t targetWidth, uint32_t targetHeight) {
+    UprightReport report;
+    const double shownW = turned.onItsSide ? stored.height : stored.width;
+    const double shownH = turned.onItsSide ? stored.width : stored.height;
+    const double alongX = turned.onItsSide ? 1 / at.perY : 1 / at.perX;
+    const double alongY = turned.onItsSide ? 1 / at.perX : 1 / at.perY;
+    const double toleranceX = 1.5 + alongX + 0.5 * (stored.width - 1) / 255.0;
+    const double toleranceY = 1.5 + alongY + 0.5 * (stored.height - 1) / 255.0;
+    for (int row = 0; row <= 8; ++row) {
+        for (int column = 0; column <= 8; ++column) {
+            const uint32_t x = column * (targetWidth - 1) / 8, y = row * (targetHeight - 1) / 8;
+            const size_t offset = (static_cast<size_t>(y) * targetWidth + x) * 4;
+            if (offset + 4 > pixels.size()) return report;
+            const double insideX = std::min(x + 0.5 - at.left, at.left + shownW * at.perX - x - 0.5);
+            const double insideY = std::min(y + 0.5 - at.top, at.top + shownH * at.perY - y - 0.5);
+            const double inside = std::min(insideX, insideY);
+            if (std::abs(inside) < 2) continue;
+            if (inside < 0) {
+                ++report.bars;
+                if (std::max({pixels[offset], pixels[offset + 1], pixels[offset + 2]}) <= 4) ++report.blackBars;
+                continue;
+            }
+            const auto [wantX, wantY] =
+                turned.stored((x + 0.5 - at.left) / at.perX, (y + 0.5 - at.top) / at.perY, stored.width, stored.height);
+            const double missX = std::abs(pixels[offset + 2] * (stored.width - 1) / 255.0 - (wantX - 0.5));
+            const double missY = std::abs(pixels[offset + 1] * (stored.height - 1) / 255.0 - (wantY - 0.5));
+            ++report.compared;
+            report.worst = std::max({report.worst, missX, missY});
+            if (missX <= toleranceX && missY <= toleranceY && std::abs(pixels[offset] - kRampBlue) <= 4) ++report.right;
+        }
+    }
+    return report;
+}
+
+void gradeUpright(Device& device, const std::string& label, const ScratchDir& scratch) {
+    const std::pair<const char*, wallpaperx::Placement> positions[] = {
+        {"cover", {}},
+        {"fit", {wallpaperx::PositionMode::Fit}},
+        {"center", {wallpaperx::PositionMode::Centre}},
+        {"stretch", {wallpaperx::PositionMode::Stretch}},
+        {"free", {wallpaperx::PositionMode::Free, 1.5, 0.2, -0.1}},
+    };
+    const VkExtent2D screens[] = {{96, 64}, {64, 96}};
+    OffscreenTargetManager targets(device);
+    int graded = 0, bars = 0;
+    for (const Turned& turned : kTurned) {
+        const std::string file = scratch.file("turned.mp4");
+        if (const std::string why = writeMarked(asset("ramp_512x256.mp4"), file, turned); !why.empty()) {
+            fail("a marked copy of ramp_512x256.mp4 could not be written: " + why);
+            return;
+        }
+        const std::unique_ptr<Ramp> ramp = openRamp(device, label, file.c_str());
+        if (!ramp) return;
+        int wrong = 0;
+        for (const auto& [position, placement] : positions) {
+            for (const VkExtent2D screen : screens) {
+                ramp->renderer->place(placement);
+                const OffscreenTarget& target = targets.create(40, screen.width, screen.height);
+                targets.render(*ramp->renderer, target);
+                const std::vector<uint8_t> pixels = wallpaperx::testing::reclaimAndReadback(device, targets, target);
+                targets.destroy(40);
+                const double shownW = turned.onItsSide ? ramp->size.height : ramp->size.width;
+                const double shownH = turned.onItsSide ? ramp->size.width : ramp->size.height;
+                const UprightReport report = sampleUpright(pixels, turned, ramp->size,
+                                                           spreadOf(placement, shownW, shownH, screen.width, screen.height),
+                                                           screen.width, screen.height);
+                ++graded;
+                bars += report.bars;
+                if (report.compared >= 9 && report.right == report.compared && report.blackBars == report.bars) continue;
+                ++wrong;
+                std::fprintf(stderr, "  %s on %ux%u: %d of %d pixels show what belongs there (worst miss %.1f), %d of %d beside the picture are black\n",
+                             position, screen.width, screen.height, report.right, report.compared, report.worst, report.blackBars,
+                             report.bars);
+            }
+        }
+        // GOAL: V.60 -- a video whose file says it is shown turned or mirrored, as a phone's does, is drawn upright, in the shape it
+        //       then has, in every Position, decoded by the card or by the processor; an unmarked one is drawn as it is stored.
+        // WHY-THIS-SHAPE: the ramp's colours name the stored position each pixel came from, so a picture turned the wrong way, or
+        //       laid out by its stored shape, misses by tens of pixels. Which way each mark turns is written out in kTurned, not
+        //       worked out from the mark, or a sign wrong in both would pass.
+        // CONTROL: test7b-kit, control_batch.sh 2026-12-22, on the card by both paths and on Lavapipe, each reverted:
+        //       renderer/video/video_decoder.cpp next() not setting m_orientation, or its move constructor not taking it -> red on
+        //       every mark, "1 of 63 pixels show what belongs there (worst miss 229.3)"; renderer/video/ycbcr_renderer.cpp
+        //       record()'s `shown` made `stored` -> red on every quarter turn; the shader's swapsAxes given VK_FALSE -> the same;
+        //       srcOffset[0]'s `stored.width` left out -> red on the half turn; alongY taken from a and b -> red on both quarter
+        //       turns.
+        // COVERAGE-ASSERT: at least nine pixels of each draw, every draw, and some black beside a fitted picture.
+        check(wrong == 0, std::string("a video marked \"") + turned.name + "\" is drawn upright in every Position, decoded on the " +
+                              pathName(ramp->opened.decoder->path()) + " path");
+    }
+    check(graded == kTurnedCount * 10 && bars > 0, "every mark was drawn in every Position on both screens, some with bars");
+}
+
+void gradeMarkInside(Device& device, const std::string& label, const ScratchDir& scratch) {
+    const auto drawAll = [&](const std::string& file) {
+        std::vector<std::vector<uint8_t>> drawn;
+        VideoDecoder decoder(device, file);
+        while (std::optional<DecodedFrame> frame = decoder.next()) drawn.push_back(drawAndRead(device, std::move(*frame)));
+        std::printf("%s: %zu pictures decoded on the %s path\n", label.c_str(), drawn.size(), pathName(decoder.path()));
+        return drawn;
+    };
+    const std::string plain = asset("conv_709_tv.mp4"), marked = scratch.file("inside.mp4");
+    if (const std::string why = writeMarked(plain, marked, kTurned[0], 4); !why.empty()) {
+        fail("a copy of conv_709_tv.mp4 with a mark inside one picture could not be written: " + why);
+        return;
+    }
+    // GOAL: V.61 -- a mark that only a coded picture carries changes nothing: every picture is drawn as without it, so the
+    //       video never jumps from one way up to another.
+    // WHY-THIS-SHAPE: one picture of ten is marked, and each is compared with the unmarked file's, every byte: following the mark
+    //       turns that one alone, which a look at the first would miss.
+    // CONTROL: test7b-kit, control_batch.sh 2026-12-22, on the card by both paths and on Lavapipe, each reverted:
+    //       renderer/video/video_decoder.cpp next() taking the picture's own AV_FRAME_DATA_DISPLAYMATRIX where it has one -> red,
+    //       "9 of 10 pictures are as without it".
+    // COVERAGE-ASSERT: all ten pictures of both were drawn.
+    const auto want = drawAll(plain), is = drawAll(marked);
+    if (want.size() != 10 || is.size() != 10) {
+        fail("conv_709_tv.mp4 and its copy with a mark inside gave " + std::to_string(want.size()) + " and " +
+             std::to_string(is.size()) + " pictures, not ten each");
+        return;
+    }
+    size_t same = 0;
+    for (size_t i = 0; i < std::min(want.size(), is.size()); ++i) same += !want[i].empty() && want[i] == is[i] ? 1 : 0;
+    check(same == want.size(), "a mark inside a coded picture turns none of the video's pictures: " + label);
+    if (same != want.size()) std::fprintf(stderr, "  %zu of %zu pictures are as without it\n", same, want.size());
+}
+
+void runOrientationChecks(Device& device, const std::string& label) {
+    if (!haveAsset("conv_709_tv.mp4", label)) return;
+    const ScratchDir scratch("wpx-turned");
+    if (!scratch.ok()) {
+        fail("no temporary folder for the marked copies");
+        return;
+    }
+    gradeUpright(device, label, scratch);
+    gradeMarkInside(device, label, scratch);
+    // Without a decoder on the card that was the processor's path already.
+    if (device.info().videoDecodeOps == 0) return;
+    std::optional<Device> software;
+    {
+        HiddenVideoExtensions hidden;
+        software.emplace(/*enableValidation=*/false);
+    }
+    const std::string onProcessor = label + ", decoded by the processor";
+    std::printf("%s:\n", onProcessor.c_str());
+    gradeUpright(*software, onProcessor, scratch);
+    gradeMarkInside(*software, onProcessor, scratch);
+    software->waitForSubmissions();
+}
+
 void runPlacementChecks(Device& device, const std::string& label) {
     for (const char* file : kRampFiles) {
         if (!haveAsset(file, label)) return;
@@ -2944,6 +3227,7 @@ void runPlacementChecks(Device& device, const std::string& label) {
     runPlacementGeometry(device, targets, label);
     runPlacementRepeat(device, targets, label);
     runPlacementRefusals(device, targets, label);
+    runOrientationChecks(device, label);
 }
 
 }  // namespace

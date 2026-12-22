@@ -19,6 +19,7 @@ extern "C" {
 #include <QPainter>
 #include <QSize>
 
+#include <array>
 #include <functional>
 #include <memory>
 
@@ -79,6 +80,9 @@ struct VideoSpec {
     AVColorTransferCharacteristic transfer = AVCOL_TRC_UNSPECIFIED;
     // What the file says its size is, where that is not the pictures' own.
     QSize said;
+    // The first four numbers of the mark that says which way up it is shown: a step (x, y) in the pictures, y down, is
+    // (a*x + c*y, b*x + d*y) on the screen. Not written where it changes nothing.
+    std::array<int, 4> turn{1, 0, 0, 1};
     // The packet of every frame it answers true for is overwritten past its start code.
     std::function<bool(int)> damaged;
 };
@@ -131,6 +135,15 @@ struct VideoSpec {
         stream->codecpar->color_trc = spec.transfer;
         stream->codecpar->color_primaries = AVCOL_PRI_BT2020;
         stream->codecpar->color_space = AVCOL_SPC_BT2020_NCL;
+    }
+    if (const auto [a, b, c, d] = spec.turn; spec.turn != VideoSpec().turn) {
+        const int32_t mark[9] = {a * 65536, b * 65536, 0, c * 65536, d * 65536, 0, 0, 0, 1 << 30};
+        AVPacketSideData* held = av_packet_side_data_new(&stream->codecpar->coded_side_data, &stream->codecpar->nb_coded_side_data,
+                                                         AV_PKT_DATA_DISPLAYMATRIX, sizeof mark, 0);
+        if (held == nullptr) {
+            return QStringLiteral("no memory for the mark");
+        }
+        std::memcpy(held->data, mark, sizeof mark);
     }
     if (avio_open(&format->pb, name.constData(), AVIO_FLAG_WRITE) < 0 || avformat_write_header(format.get(), nullptr) < 0) {
         return QStringLiteral("%1 could not be begun").arg(path);

@@ -60,7 +60,7 @@ float chromaScale(uint32_t shift) { return 1.0f / static_cast<float>(1u << shift
 YcbcrRenderer::Shape YcbcrRenderer::shapeOf(const DecodedFrame& frame) {
     const bool onDevice = frame.storage() == DecodedFrame::Storage::DeviceImage;
     return Shape{frame.storage(), frame.pixelFormat(), frame.extent(), frame.visible(),
-                 onDevice ? frame.imageExtent() : VkExtent2D{}};
+                 onDevice ? frame.imageExtent() : VkExtent2D{}, frame.orientation()};
 }
 
 bool YcbcrRenderer::readsDeviceImage(const Device& device, AVPixelFormat swFormat, VkFormat imageFormat) {
@@ -127,6 +127,7 @@ YcbcrRenderer::YcbcrRenderer(Device& device, DecodedFrame&& first, const std::st
         {chromaMinX + static_cast<float>(m_chromaRegion.extent.width) - 1.0f,
          chromaMinY + static_cast<float>(m_chromaRegion.extent.height) - 1.0f},
         {1.0f / static_cast<float>(chromaImage.extent.width), 1.0f / static_cast<float>(chromaImage.extent.height)},
+        m_shape.orientation.swapsAxes(),
     };
     if (!(formatFeatures(m_device.physicalDevice(), OffscreenTargetManager::kFormat, VK_IMAGE_TILING_OPTIMAL) &
           VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT)) {
@@ -250,9 +251,9 @@ void YcbcrRenderer::createPipeline(const std::string& shaderDir, const Constants
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
     stages[1].module = fragModule.get();
     stages[1].pName = "main";
-    // ycbcr_draw.frag's constant_id 0 to 13, in the order Constants holds them.
-    static_assert(sizeof(Constants) == 14 * sizeof(float));
-    std::array<VkSpecializationMapEntry, 14> entries{};
+    // ycbcr_draw.frag's constant_id 0 to 14, in the order Constants holds them.
+    static_assert(sizeof(Constants) == 15 * sizeof(float) && sizeof(VkBool32) == sizeof(float));
+    std::array<VkSpecializationMapEntry, 15> entries{};
     for (uint32_t i = 0; i < entries.size(); ++i) entries[i] = {i, i * uint32_t{sizeof(float)}, sizeof(float)};
     const VkSpecializationInfo specialization{static_cast<uint32_t>(entries.size()), entries.data(), sizeof(Constants),
                                               &constants};
@@ -582,9 +583,11 @@ VkImageLayout YcbcrRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
                              nullptr, 0, nullptr, 1, &toSampled);
     }
 
-    const VkRect2D visible = m_shape.visible;
+    const VkExtent2D stored = m_shape.visible.extent;
+    const Orientation turned = m_shape.orientation;
+    const VkExtent2D shown = turned.swapsAxes() ? VkExtent2D{stored.height, stored.width} : stored;
     const std::optional<Region> region =
-        placedRegion(m_placement, visible.extent.width, visible.extent.height, target.width, target.height);
+        placedRegion(m_placement, shown.width, shown.height, target.width, target.height);
     const bool covers = region && region->target.x0 == 0 && region->target.y0 == 0 &&
                         region->target.x1 == static_cast<int32_t>(target.width) &&
                         region->target.y1 == static_cast<int32_t>(target.height);
@@ -611,10 +614,18 @@ VkImageLayout YcbcrRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
         DrawPush push{};
         std::memcpy(push.matrix, m_colour.matrix, sizeof push.matrix);
         std::memcpy(push.offset, m_colour.offset, sizeof push.offset);
-        push.srcPerDst[0] = static_cast<float>(perDstX);
-        push.srcPerDst[1] = static_cast<float>(perDstY);
-        push.srcOffset[0] = static_cast<float>(from.x0 - to.x0 * perDstX);
-        push.srcOffset[1] = static_cast<float>(from.y0 - to.y0 * perDstY);
+        // From the target to the shown picture, each axis on its own, then to the stored one: along the same axis or
+        // the other, and from its far edge where it runs the other way.
+        const double offsetX = from.x0 - to.x0 * perDstX;
+        const double offsetY = from.y0 - to.y0 * perDstY;
+        const int alongX = turned.a + turned.b;
+        const int alongY = turned.c + turned.d;
+        push.srcPerDst[0] = static_cast<float>(alongX * (turned.swapsAxes() ? perDstY : perDstX));
+        push.srcPerDst[1] = static_cast<float>(alongY * (turned.swapsAxes() ? perDstX : perDstY));
+        push.srcOffset[0] =
+            static_cast<float>(alongX * (turned.swapsAxes() ? offsetY : offsetX) + (alongX < 0 ? stored.width : 0));
+        push.srcOffset[1] =
+            static_cast<float>(alongY * (turned.swapsAxes() ? offsetX : offsetY) + (alongY < 0 ? stored.height : 0));
         push.chromaShift[0] = m_chromaShift[0];
         push.chromaShift[1] = m_chromaShift[1];
 

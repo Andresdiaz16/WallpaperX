@@ -24,6 +24,8 @@ layout(constant_id = 10) const float chromaMaxX = 0.5;
 layout(constant_id = 11) const float chromaMaxY = 0.5;
 layout(constant_id = 12) const float chromaInvX = 1.0;
 layout(constant_id = 13) const float chromaInvY = 1.0;
+// Whether the picture is shown a quarter turn from how it is stored: across the target then runs down the picture.
+layout(constant_id = 14) const bool swapsAxes = false;
 
 // What each picture and each target changes. Offsets are explicit so the host struct and this
 // block cannot disagree on padding.
@@ -32,7 +34,7 @@ layout(push_constant) uniform Push {
     layout(offset = 0) mat3 matrix;
     layout(offset = 48) vec3 offset;
     // The picture position a fragment shows, in luma pixels from the visible picture's corner:
-    // gl_FragCoord.xy * srcPerDst + srcOffset.
+    // gl_FragCoord.xy, or .yx where swapsAxes, * srcPerDst + srcOffset.
     layout(offset = 64) vec2 srcPerDst;
     layout(offset = 72) vec2 srcOffset;
     // Chroma image texels are position * chromaScale + chromaShift; the shift carries the
@@ -43,7 +45,7 @@ layout(push_constant) uniform Push {
 layout(location = 0) out vec4 outColor;
 
 void main() {
-    const vec2 position = gl_FragCoord.xy * push.srcPerDst + push.srcOffset;
+    const vec2 position = (swapsAxes ? gl_FragCoord.yx : gl_FragCoord.xy) * push.srcPerDst + push.srcOffset;
     const vec2 lumaTexel = clamp(position, vec2(0.5), vec2(lumaMaxX, lumaMaxY)) + vec2(lumaShiftX, lumaShiftY);
     const vec2 chromaTexel = clamp(position * vec2(chromaScaleX, chromaScaleY) + push.chromaShift,
                                    vec2(chromaMinX, chromaMinY), vec2(chromaMaxX, chromaMaxY));

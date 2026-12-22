@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // app/library/importer.cpp's importAny() and app/library/media_file.cpp: videos, pictures and Wallpaper Engine folders
-// brought into the library. A .wpx is importer_test.cpp's. No bus. Goals S15.1330-S15.1340 in GOALS.md.
+// brought into the library. A .wpx is importer_test.cpp's. No bus. Goals S15.1330-S15.1340 and S15.1375 in GOALS.md.
 
 #include "importer.h"
 #include "media_file.h"
@@ -297,6 +297,54 @@ void previews(const QString& root) {
     expect(r.outcome == ImportResult::Outcome::Imported && !previewOf(readWallpaperFolder(r.folderPath)).isNull(),
            QStringLiteral("S15.1331: a video black throughout gave %1").arg(describe(r)));
     expect(graded == 7, QStringLiteral("S15.1331: %1 of 7 videos were graded").arg(graded));
+}
+
+// S15.1375
+void turned(const QString& root) {
+    const Place place(root + QStringLiteral("/turned"));
+    QImage stored = scenePicture(kSea);
+    QPainter(&stored).fillRect(0, 0, 60, 70, Qt::white);
+    struct Turn {
+        const char* what;
+        const char* ending;
+        std::array<int, 4> mark;
+        QTransform shown;
+    };
+    const Turn turns[] = {
+        {"a quarter turn clockwise", "mp4", {0, 1, -1, 0}, QTransform().rotate(90)},
+        {"a quarter turn clockwise", "mov", {0, 1, -1, 0}, QTransform().rotate(90)},
+        {"a half turn", "mp4", {-1, 0, 0, -1}, QTransform().rotate(180)},
+        {"a quarter turn anticlockwise", "mp4", {0, -1, 1, 0}, QTransform().rotate(270)},
+        {"mirrored left to right", "mp4", {-1, 0, 0, 1}, QTransform().scale(-1, 1)},
+    };
+    int graded = 0;
+    for (const Turn& turn : turns) {
+        const QString file = place.at(QStringLiteral("turn%1.%2").arg(graded).arg(QLatin1StringView(turn.ending)));
+        if (const QString why = writeVideo(file, {.muxer = turn.ending, .frames = 20, .picture = [&stored](int) { return stored; }, .turn = turn.mark});
+            !why.isEmpty()) {
+            fault("S15.1375", QStringLiteral("%1: %2").arg(QLatin1StringView(turn.what), why));
+            continue;
+        }
+        // GOAL: S15.1375 -- a video whose file says it is shown turned or mirrored, as a phone's does, has a preview that is upright.
+        // WHY-THIS-SHAPE: compared with the picture turned by Qt from the words of the row, and with every other way up, so a
+        //       preview turned the wrong way is red and a picture that looks alike two ways up cannot pass.
+        // CONTROL: test7b-kit, control_batch.sh 2026-12-22, each reverted: app/library/media_file.cpp smallPictureOf()'s `turned`
+        //       made Orientation{} -> red on every one; its transform given turned.c and turned.b in each other's place -> red on
+        //       both quarter turns; renderer/video/video_orientation.h orientationFrom()'s `across > 0 ? 1 : -1` made 1 -> red on
+        //       the mirrored, the half turn and the clockwise.
+        const ImportResult r = place.import(file);
+        const QImage preview = previewOf(readWallpaperFolder(r.folderPath));
+        const double away = pictureDistance(preview, stored.transformed(turn.shown));
+        double nearest = pictureDistance(preview, stored);
+        for (const Turn& other : turns) {
+            if (other.mark != turn.mark) nearest = std::min(nearest, pictureDistance(preview, stored.transformed(other.shown)));
+        }
+        expect(r.outcome == ImportResult::Outcome::Imported && away < 8 && nearest > 20,
+               QStringLiteral("S15.1375: a %1 marked %2 gave %3, its preview %4x%5, %6 away from its picture upright and %7 from the nearest other way up")
+                   .arg(QLatin1StringView(turn.ending), QLatin1StringView(turn.what), describe(r)).arg(preview.width()).arg(preview.height()).arg(away).arg(nearest));
+        ++graded;
+    }
+    expect(graded == 5, QStringLiteral("S15.1375: %1 of 5 videos were graded").arg(graded));
 }
 
 // S15.1332
@@ -723,7 +771,7 @@ int main(int argc, char* argv[]) {
     wallpaperx::testing::g_testName = "import_media";
     QTemporaryDir scratch;
     if (!scratch.isValid()) {
-        notVerified("S15.1330-S15.1340", "no temporary folder could be made");
+        notVerified("S15.1330-S15.1340, S15.1375", "no temporary folder could be made");
         return wallpaperx::testing::reportNotVerifiedOrPassed();
     }
     isolateXdg(scratch.path());
@@ -733,6 +781,7 @@ int main(int argc, char* argv[]) {
     runPhase("kinds", [&] { kinds(root); });
     runPhase("names", [&] { names(root); });
     runPhase("previews", [&] { previews(root); });
+    runPhase("turned", [&] { turned(root); });
     runPhase("refusals", [&] { refusals(root); });
     runPhase("damaged", [&] { damaged(root); });
     runPhase("anyDamage", [&] { anyDamage(root); });

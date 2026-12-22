@@ -365,6 +365,7 @@ DecodedFrame::DecodedFrame(DecodedFrame&& other) noexcept
     : m_device(other.m_device),
       m_frame(std::exchange(other.m_frame, nullptr)),
       m_colour(other.m_colour),
+      m_orientation(other.m_orientation),
       m_presentation(other.m_presentation),
       m_duration(other.m_duration),
       m_position(other.m_position),
@@ -378,6 +379,7 @@ DecodedFrame& DecodedFrame::operator=(DecodedFrame&& other) noexcept {
         m_device = other.m_device;
         m_frame = std::exchange(other.m_frame, nullptr);
         m_colour = other.m_colour;
+        m_orientation = other.m_orientation;
         m_presentation = other.m_presentation;
         m_duration = other.m_duration;
         m_position = other.m_position;
@@ -1771,6 +1773,7 @@ std::variant<std::optional<DecodedFrame>, VideoDecoder::Dropping> VideoDecoder::
             av_frame_move_ref(out, m_frame);
             DecodedFrame frame(m_device, out);
             const AVStream& stream = *m_format->streams[m_stream];
+            frame.m_orientation = orientationOf(*stream.codecpar);
             frame.m_presentation = inNanoseconds(timestamp, stream.time_base);
             frame.m_duration = out->duration > 0 ? inNanoseconds(out->duration, stream.time_base)
                                                  : nominalInterval(stream);

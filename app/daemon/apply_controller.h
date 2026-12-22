@@ -6,7 +6,9 @@
 
 #include <QHash>
 #include <QObject>
+#include <QSet>
 #include <QString>
+#include <QStringList>
 #include <QTimer>
 #include <QVariant>
 #include <QVariantMap>
@@ -22,8 +24,9 @@ class DaemonClient;
 class KScreenClient;
 class LibraryManager;
 class PlasmaController;
+struct Wallpaper;
 
-// Puts the wallpaper open in the library on the monitor selected in the picker, keeps the selected
+// Puts the wallpaper open in the library on the monitor selected in the picker, or on every monitor, keeps the selected
 // monitor's copy of its settings in step while that monitor shows it, and sets the selected monitor's
 // pause mode, sound and frame rate, and for every screen sound, frame rate and what another application
 // being fullscreen or playing audio, a display's sleep or the battery does, and how Wallpaper Engine
@@ -41,10 +44,13 @@ class ApplyController : public QObject {
     QML_UNCREATABLE("Created by the application with the clients it should use.")
     Q_PROPERTY(Progress applyState READ applyState NOTIFY applyChanged)
     // What the running Apply is doing; once it ends, how it went, but only while the wallpaper and
-    // screen it was for are the ones selected. Else empty.
+    // screen it was for are the ones selected, any screen for one to every screen. Else empty.
     Q_PROPERTY(QString applyMessage READ applyMessage NOTIFY applyChanged)
     // Why Apply cannot run for what is selected now, or empty when it can.
     Q_PROPERTY(QString blockedReason READ blockedReason NOTIFY blockedReasonChanged)
+    // Whether applyToEveryScreen() can run and would change what some screen shows: by what the daemon says, or as
+    // Plasma last failed to switch the desktop there.
+    Q_PROPERTY(bool canApplyToEveryScreen READ canApplyToEveryScreen NOTIFY everyScreenChanged)
     // The selected screen, while the open wallpaper's settings are kept in step on it; else empty.
     Q_PROPERTY(QString liveOutput READ liveOutput NOTIFY liveChanged)
     // Why the last change sent there was refused, or empty.
@@ -130,6 +136,7 @@ public:
     Progress applyState() const { return m_apply; }
     QString applyMessage() const;
     QString blockedReason() const;
+    bool canApplyToEveryScreen() const;
     QString liveOutput() const { return m_live ? m_live->connector : QString(); }
     QString liveError() const { return m_liveError; }
     Progress pauseState() const { return m_pause.state; }
@@ -182,6 +189,9 @@ public:
 
     // Does nothing while blockedReason() is not empty or an Apply is running.
     Q_INVOKABLE void apply();
+    // Apply on every selectable monitor, with the values the controls hold now. One that refuses keeps none of the
+    // others from it. Does nothing unless canApplyToEveryScreen().
+    Q_INVOKABLE void applyToEveryScreen();
     // Sets the selected monitor's pause mode, one of the daemon's four names. Does nothing while a
     // change is running, with no monitor selected, or for any other name. Fails at once for a
     // monitor the daemon cannot be given.
@@ -222,6 +232,7 @@ signals:
     // The daemon took the wallpaper `filePath` for the screen `connector`, whatever Plasma answers next.
     void wallpaperSet(const QString& filePath, const QString& connector);
     void blockedReasonChanged();
+    void everyScreenChanged();
     void liveChanged();
     void pauseChanged();
     void screenSoundChanged();
@@ -251,6 +262,14 @@ private:
         QVariant value;
         // Counts a global setting's changes: only the answer to the latest settles it.
         quint64 attempt = 0;
+    };
+    // An Apply that failed on `screens`, by the names the user knows: at the daemon, or, once that held the wallpaper,
+    // at Plasma.
+    struct ApplyFailure {
+        enum class At { Daemon, Plasma };
+        At at;
+        QString why;
+        QStringList screens;
     };
     using ChangeSignal = void (ApplyController::*)();
 
@@ -301,6 +320,15 @@ private:
         std::optional<Queued> next;
     };
 
+    // Why the open wallpaper can be applied nowhere now, or empty.
+    QString wallpaperBlock() const;
+    // Whether the daemon says `connector` shows `open` with `values`, every one it has, and drew it.
+    bool holdsOpen(const QString& connector, const Wallpaper& open, const QVariantMap& values) const;
+    void applyTo(const QStringList& connectors);
+    // The Apply on `connector`, named `where` when it was asked for, has ended, `failure` the refusal, if any; the last
+    // one settles the whole.
+    void endApplyOn(const QString& connector, const QString& title, const QString& where,
+                    std::optional<ApplyFailure> failure);
     // Leaving Working follows the selection again, which an Apply to it held back.
     void settleApply(Progress state, QString message);
     // Gives `live` a new id and links it, unless another wallpaper or screen is selected by now.
@@ -326,6 +354,8 @@ private:
     enum class Refused { Keep, Forget };
     // Records the controls' values as the selected pair's, once linkSelected() has made them its.
     void remember(Refused refused = Refused::Keep);
+    // Records them as `connector`'s for `open`, the open wallpaper.
+    void rememberOn(const QString& connector, const Wallpaper& open, Refused refused);
     void sendLive();
     // Sends `values` to `to`'s screen, by monitor once it is known to hold the wallpaper, else by wallpaper.
     void sendTo(const Live& to, const QVariantMap& values);
@@ -337,9 +367,14 @@ private:
 
     Progress m_apply = Progress::Idle;
     QString m_applyMessage;
-    // What the last Apply was for: the wallpaper's path and the connector.
+    // What the last Apply was for: the wallpaper's path and the connectors, those of them it has not ended on, and how
+    // it failed on others.
     QString m_applyWallpaper;
-    QString m_applyOutput;
+    QStringList m_applyOutputs;
+    QStringList m_applying;
+    QList<ApplyFailure> m_applyFailures;
+    // The connectors whose desktop Plasma did not switch when last asked to, until it does.
+    QSet<QString> m_notSwitched;
     std::optional<Live> m_live;
     // The screen and wallpaper the controls hold values for, linked or not.
     struct DraftFor {

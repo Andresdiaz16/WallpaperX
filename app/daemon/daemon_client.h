@@ -150,6 +150,7 @@ class DaemonClient : public QObject {
     QML_UNCREATABLE("Created by the application with the bus it should use.")
     Q_PROPERTY(State state READ state NOTIFY statusChanged)
     Q_PROPERTY(QString unavailableReason READ unavailableReason NOTIFY statusChanged)
+    Q_PROPERTY(bool away READ isAway NOTIFY statusChanged)
     // Connector name to pause mode, for every named screen; "" for a mode this app does not know.
     // A screen with no entry plays.
     Q_PROPERTY(QVariantMap pauseModes READ pauseModes NOTIFY statusChanged)
@@ -223,6 +224,9 @@ public:
 
     State state() const { return m_state; }
     QString unavailableReason() const { return m_unavailableReason; }
+    // Whether it is Unavailable because no daemon runs. Any other failure to read it can have passed by now, and the
+    // next call finds out.
+    bool isAway() const;
     QVariantMap pauseModes() const;
     QVariantMap screenWallpapers() const;
     bool sound() const { return m_status.sound; }

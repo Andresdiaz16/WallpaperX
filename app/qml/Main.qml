@@ -99,25 +99,40 @@ ApplicationWindow {
             window.library.clearSelection();
     }
 
-    // The screen and the wallpaper of the last Set the daemon took while the wallpaper was open; how Plasma answers is
-    // said in the panel still. It is no longer opened once the daemon says the screen shows it, and not before, or the panel
-    // would turn to what was there until then.
+    // The screen chosen when Set was last pressed, for it alone or for every screen. Taken as the Set starts:
+    // applyChanged comes during it too.
+    property string setFor: ""
+    readonly property bool setting: window.applier.applyState === ApplyController.Working
+    onSettingChanged: {
+        if (window.setting)
+            window.setFor = window.kscreen.selectedOutput;
+    }
+    // That screen and the wallpaper, once the daemon has taken a Set of the opened one there; how Plasma answers is said in
+    // the panel still. It is no longer opened once the daemon says the screen shows it, and not before, or the panel would
+    // turn to what was there until then. Choosing another screen or opening another wallpaper ends the wait for that, for
+    // good: what is open then is wanted elsewhere.
     property string justSet: ""
     Connections {
         target: window.applier
         function onWallpaperSet(filePath, connector) {
-            if (filePath === window.openedPath)
+            if (filePath === window.openedPath && connector === window.setFor)
                 window.justSet = connector + "\n" + filePath;
         }
     }
+    function forgetSet() {
+        window.setFor = "";
+        window.justSet = "";
+    }
+    onOpenedPathChanged: window.forgetSet()
+    // A property of its own: selectionChanged() also comes when the same screen is only renamed.
+    readonly property string chosenScreen: window.kscreen.selectedOutput
+    onChosenScreenChanged: window.forgetSet()
     readonly property bool setShown: window.openedPath !== "" && window.openedPath === window.chosenFolder
         && window.justSet === window.kscreen.selectedOutput + "\n" + window.openedPath
     onSetShownChanged: Qt.callLater(window.followSet)
     function followSet() {
-        if (!window.setShown)
-            return;
-        window.justSet = "";
-        window.openedPath = "";
+        if (window.setShown)
+            window.openedPath = "";
     }
 
     // What the library is to have selected, which the panel's controls edit and the applier sets: the opened
@@ -374,7 +389,7 @@ ApplicationWindow {
                 shown: window.shown
                 shownKnown: window.daemon.state === DaemonClient.Ready
                 chosen: window.panelWallpaper
-                opened: window.openedPath !== ""
+                opened: window.openedPath !== "" && window.openedPath !== window.chosenFolder
             }
             // The line between the library and the panel: dragged, it makes the panel wider or narrower, and a double click
             // brings back its usual width. It lies on both sides of the line, clear of the library's scroll bar and within

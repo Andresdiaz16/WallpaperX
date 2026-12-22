@@ -3,11 +3,13 @@
 #pragma once
 
 #include <QDBusConnection>
+#include <QElapsedTimer>
 #include <QList>
 #include <QObject>
 #include <QPointer>
 #include <QString>
 #include <QStringList>
+#include <QTimer>
 #include <QUrl>
 #include <QVariantMap>
 #include <QWindow>
@@ -31,7 +33,8 @@ public:
     bool isOpen() const { return m_step != Step::Closed; }
 
     // Opens it over `over`, for one or more files. `nameFilters` as QML's FileDialog takes them, "Videos (*.mp4 *.webm)",
-    // the first one chosen. Does nothing while one is open.
+    // the first one chosen. While one is open does nothing, but for one asked for 30 s ago or more that has never had the
+    // focus: that is closed, seen or not, as nothing tells the two apart, and unavailable() said.
     Q_INVOKABLE void open(QWindow* over, const QString& title, const QStringList& nameFilters);
 
 signals:
@@ -56,6 +59,10 @@ private:
     void ask(const QString& parentWindow, const QString& title, const QStringList& nameFilters);
     // Has the portal's answer to the request at `path` come to onResponse(), or no longer.
     void listen(const QString& path, bool on);
+    // Has the portal close the window of the request at that path, or never open it.
+    void withdraw(const QString& request);
+    // Waits no longer for the request under way: withdraws it, and gives up.
+    void abandon();
     void close();
     void giveUp();
 
@@ -68,6 +75,10 @@ private:
     // The request under way: its number, so an answer to one given up is known, and its object on the bus.
     int m_turn = 0;
     QString m_request;
+    // Since the portal was asked.
+    QElapsedTimer m_asked;
+    // Runs while the portal has not answered the call.
+    QTimer m_unanswered;
     // The window named to the compositor, until the portal's is closed.
     QPointer<QWindow> m_over;
 };

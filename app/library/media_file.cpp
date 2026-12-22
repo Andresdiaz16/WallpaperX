@@ -7,6 +7,7 @@
 
 #include "../../renderer/video/accepted_video.h"
 #include "../../renderer/video/ffmpeg_fd_io.h"
+#include "../../renderer/video/video_orientation.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -18,6 +19,7 @@ extern "C" {
 
 #include <QFile>
 #include <QImageReader>
+#include <QTransform>
 
 #include <algorithm>
 #include <cstring>
@@ -383,7 +385,8 @@ QString refusalOf(const AVFrame& frame)
                : QStringLiteral("Its colours are of a kind WallpaperX cannot show, such as those made for HDR.");
 }
 
-QImage smallPictureOf(const AVFrame& frame)
+// As the daemon shows it: turned as the file says.
+QImage smallPictureOf(const AVFrame& frame, const AVCodecParameters& stream)
 {
     const QSize size = fitting({frame.width, frame.height}, kPreviewSide);
     QImage image(size, QImage::Format_RGB32);
@@ -410,7 +413,8 @@ QImage smallPictureOf(const AVFrame& frame)
             pixel |= 0xff000000u;
         }
     }
-    return image;
+    const Orientation turned = orientationOf(stream);
+    return turned == Orientation{} ? image : image.transformed(QTransform(turned.a, turned.b, turned.c, turned.d, 0, 0));
 }
 
 std::expected<MediaRead, QString> readVideo(int fd, const MediaFormat& format, const std::atomic<bool>& cancelled)
@@ -519,7 +523,7 @@ std::expected<MediaRead, QString> readVideo(int fd, const MediaFormat& format, c
             if (const QString why = refusalOf(*video.frame); !why.isEmpty()) {
                 return refusal(why);
             }
-            QImage picture = smallPictureOf(*video.frame);
+            QImage picture = smallPictureOf(*video.frame, *stream.codecpar);
             if (picture.isNull()) {
                 continue;
             }

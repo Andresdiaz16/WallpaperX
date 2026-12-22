@@ -3319,11 +3319,12 @@ void panelOnScreens(QQmlEngine& engine, QQuickWindow& window, const QString& scr
     expect(!now && shows(QStringLiteral("Ocean Waves")) && std::abs(previewTop() - taken) < 0.5,
            QStringLiteral("S15.1252: opened, the panel says Showing now %1 and its preview is at %2, not %3").arg(now).arg(previewTop()).arg(taken));
 
-    // GOAL: S15.1253 -- top to bottom the panel has the Set button; then the chosen screen's section, with how the wallpaper shows
-    //       there and that screen's own settings; then "This wallpaper", its Reset at the right of that very line, and its settings.
-    // CONTROL: app/qml/WallpaperPanel.qml, control_batch.sh 2026-12-20, each alone, reverted: the screen's settings moved under the
-    //       wallpaper's -> red, "S15.1253: from the top the panel has Set on M27Q P (1), On M27Q P (1), Paused, Position, This
-    //       wallpaper"; Reset moved to a line under its heading -> red, "S15.1253: Reset is not on the line of".
+    // GOAL: S15.1253 -- top to bottom the panel has the Set button and "Set on every screen"; then the chosen screen's section, with how
+    //       the wallpaper shows there and that screen's own settings; then "This wallpaper", its Reset at the right of that very line, and its settings.
+    // CONTROL: app/qml/WallpaperPanel.qml, control_batch.sh 2026-12-22, each alone, reverted: the screen's settings moved under the
+    //       wallpaper's -> red, "S15.1253: from the top the panel has Set on M27Q P (1), Set on every screen, On M27Q P (1), Paused,
+    //       Position, This wallpaper"; "Set on every screen" moved over the other -> red, "has Set on every screen, Set on M27Q P (1)"; and
+    //       2026-12-20: Reset moved to a line under its heading -> red, "S15.1253: Reset is not on the line of".
     struct Part {
         const char* name;
         QQuickItem* item;
@@ -3332,6 +3333,7 @@ void panelOnScreens(QQmlEngine& engine, QQuickWindow& window, const QString& scr
     QQuickItem* own = textReading(view.get(), QStringLiteral("This wallpaper"));
     QQuickItem* reset = buttonNamed(view.get(), QStringLiteral("Reset to defaults"));
     const std::vector<Part> order{{"Set on M27Q P (1)", set},
+                                  {"Set on every screen", buttonNamed(view.get(), QStringLiteral("Set on every screen"))},
                                   {"On M27Q P (1)", textReading(view.get(), QStringLiteral("On M27Q P (1)"))},
                                   {"Paused", rowNamed(view.get(), QStringLiteral("Paused"))},
                                   {"Position", rowNamed(view.get(), QStringLiteral("Position"))},

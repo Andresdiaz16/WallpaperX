@@ -21,8 +21,9 @@ namespace wallpaperx {
 
 // Draws decoded Y'CbCr pictures straight onto offscreen targets: one draw per target samples each
 // plane through a view of its own, scales, converts colour and writes the target, laid out as
-// place() says. Scaling filters the planes before converting, so a scaled picture can differ from
-// converting at full size and then scaling, at sharp saturated edges; at 1:1 the two agree.
+// place() says, turned and mirrored as the picture says it is shown. Scaling filters the planes
+// before converting, so a scaled picture can differ from converting at full size and then scaling,
+// at sharp saturated edges; at 1:1 the two agree.
 //
 // A device picture is read where the decoder wrote it, which must be an optimally tiled image.
 // Each image of the decoder's pool gets plane views and a descriptor set the first time it is
@@ -52,13 +53,15 @@ public:
         VkRect2D visible{};
         // DecodedFrame::imageExtent(); zero for host pictures.
         VkExtent2D imageExtent{};
+        Orientation orientation;
 
         bool operator==(const Shape& other) const {
             return storage == other.storage && format == other.format && extent.width == other.extent.width &&
                    extent.height == other.extent.height && visible.offset.x == other.visible.offset.x &&
                    visible.offset.y == other.visible.offset.y && visible.extent.width == other.visible.extent.width &&
                    visible.extent.height == other.visible.extent.height &&
-                   imageExtent.width == other.imageExtent.width && imageExtent.height == other.imageExtent.height;
+                   imageExtent.width == other.imageExtent.width && imageExtent.height == other.imageExtent.height &&
+                   orientation == other.orientation;
         }
     };
     static Shape shapeOf(const DecodedFrame& frame);
@@ -136,6 +139,7 @@ private:
         float chromaMin[2];
         float chromaMax[2];
         float chromaInv[2];
+        VkBool32 swapsAxes;
     };
     void createPipeline(const std::string& shaderDir, const Constants& constants);
     void createUploadPlanes();

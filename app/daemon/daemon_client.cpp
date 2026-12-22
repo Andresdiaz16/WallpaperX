@@ -351,6 +351,11 @@ DaemonClient::DaemonClient(QDBusConnection bus, QString service, DaemonTimeouts 
                   QStringLiteral("ConfigChanged"), this, SLOT(refresh()));
 }
 
+bool DaemonClient::isAway() const
+{
+    return m_state == State::Unavailable && m_unavailableReason == notRunning();
+}
+
 QVariantMap DaemonClient::pauseModes() const
 {
     QVariantMap modes;

@@ -29,6 +29,10 @@ constexpr QLatin1StringView kFileChooser("org.freedesktop.portal.FileChooser");
 constexpr QLatin1StringView kRequest("org.freedesktop.portal.Request");
 // The portal answers at once with the request's name; the bus may have to start it first.
 constexpr int kCallMs = 25000;
+// How long a call given up on by then is still listened to: past the 120 s the bus gives a service to start.
+constexpr int kLateAnswerMs = 180000;
+// Past kCallMs: by then the portal has taken the request, so there is one to close.
+constexpr int kNoWindowMs = 30000;
 #ifdef WALLPAPERX_HAVE_KWINDOWSYSTEM
 // The compositor names a window at once; without a name the portal's only opens unattached to it.
 constexpr int kNamingMs = 1000;
@@ -109,7 +113,8 @@ FilePicker::FilePicker(QDBusConnection bus, QObject* parent) : QObject(parent), 
         if (oldOwner.isEmpty() || !isAsked()) {
             return;
         }
-        if (m_step == Step::Showing) {
+        // With the call unanswered there is no window yet: the focus went elsewhere.
+        if (m_step == Step::Showing && !m_unanswered.isActive()) {
             close();
         } else {
             giveUp();
@@ -120,6 +125,9 @@ FilePicker::FilePicker(QDBusConnection bus, QObject* parent) : QObject(parent), 
             m_step = Step::Showing;
         }
     });
+    m_unanswered.setSingleShot(true);
+    m_unanswered.setInterval(kCallMs);
+    connect(&m_unanswered, &QTimer::timeout, this, &FilePicker::abandon);
 }
 
 FilePicker::~FilePicker() = default;
@@ -127,6 +135,10 @@ FilePicker::~FilePicker() = default;
 void FilePicker::open(QWindow* over, const QString& title, const QStringList& nameFilters)
 {
     if (isOpen()) {
+        // The portal may have taken the request and the desktop behind it hang, which nothing ever tells.
+        if (m_step == Step::Asked && m_asked.hasExpired(kNoWindowMs)) {
+            abandon();
+        }
         return;
     }
     ++m_turn;
@@ -152,6 +164,7 @@ void FilePicker::open(QWindow* over, const QString& title, const QStringList& na
 void FilePicker::ask(const QString& parentWindow, const QString& title, const QStringList& nameFilters)
 {
     m_step = QGuiApplication::applicationState() == Qt::ApplicationActive ? Step::Asked : Step::Showing;
+    m_asked.start();
     // The request's name is made of the caller's and of this, so its answer can be listened for before it is made.
     const QString token = QStringLiteral("wallpaperx%1").arg(QRandomGenerator::system()->generate());
     const QString caller = m_bus.baseService().mid(1).replace(u'.', u'_');
@@ -170,28 +183,24 @@ void FilePicker::ask(const QString& parentWindow, const QString& title, const QS
     }
     QDBusMessage call = QDBusMessage::createMethodCall(kPortal, kPortalPath, kFileChooser, QStringLiteral("OpenFile"));
     call.setArguments({parentWindow, title, options});
-    whenAnswered(this, m_bus.asyncCall(call, kCallMs), [this, turn = m_turn](const QDBusMessage& reply) {
-        if (turn != m_turn || !isAsked()) {
-            return;
-        }
-        if (reply.type() == QDBusMessage::ErrorMessage) {
-            // Any other error is a refusal: no window was opened.
-            const QDBusError error(reply);
-            const bool lost = isNoAnswer(error) || error.type() == QDBusError::Disconnected;
-            if (lost) {
-                // One that only took too long must not open its window beside the one that opens now.
-                m_bus.send(QDBusMessage::createMethodCall(kPortal, m_request, kRequest, QStringLiteral("Close")));
-            }
-            // The bus may say this before it says the portal is gone: as there, one that may be showing gets no second.
-            if (lost && m_step == Step::Showing) {
-                close();
-            } else {
-                giveUp();
-            }
-            return;
-        }
+    m_unanswered.start();
+    whenAnswered(this, m_bus.asyncCall(call, kLateAnswerMs), [this, turn = m_turn](const QDBusMessage& reply) {
+        const bool refused = reply.type() == QDBusMessage::ErrorMessage;
         // Portals before 0.9 name the request their own way.
-        const QString named = reply.arguments().value(0).value<QDBusObjectPath>().path();
+        const QString named = refused ? QString() : reply.arguments().value(0).value<QDBusObjectPath>().path();
+        if (turn != m_turn || !isAsked()) {
+            // Given up before the portal had made the request, so there was none to close then.
+            if (!named.isEmpty()) {
+                withdraw(named);
+            }
+            return;
+        }
+        m_unanswered.stop();
+        if (refused) {
+            // Refused, or the portal died first: the request is answered before its window opens, so there is none.
+            giveUp();
+            return;
+        }
         if (!named.isEmpty() && named != m_request) {
             listen(m_request, false);
             listen(named, true);
@@ -231,6 +240,18 @@ void FilePicker::onResponse(uint response, const QVariantMap& results)
     }
 }
 
+void FilePicker::withdraw(const QString& request)
+{
+    m_bus.send(QDBusMessage::createMethodCall(kPortal, request, kRequest, QStringLiteral("Close")));
+}
+
+void FilePicker::abandon()
+{
+    // Its window must not open beside the one that opens now.
+    withdraw(m_request);
+    giveUp();
+}
+
 void FilePicker::giveUp()
 {
     // Closed first: whoever is told may ask isOpen.
@@ -240,6 +261,7 @@ void FilePicker::giveUp()
 
 void FilePicker::close()
 {
+    m_unanswered.stop();
     if (!m_request.isEmpty()) {
         listen(std::exchange(m_request, QString()), false);
     }

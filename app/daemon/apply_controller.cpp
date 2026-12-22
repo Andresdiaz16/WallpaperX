@@ -8,6 +8,7 @@
 #include "library_manager.h"
 #include "plasma_controller.h"
 
+#include <QLocale>
 #include <QScopeGuard>
 
 #include <algorithm>
@@ -49,6 +50,34 @@ std::optional<int> showing(const DaemonStatus& status, const QString& connector,
     return *id;
 }
 
+// Every value `wallpaper` shows with once given `values`: what they leave out, or it refuses, at its default.
+QVariantMap wholeValues(const Wallpaper& wallpaper, const QVariantMap& values)
+{
+    QVariantMap whole = wallpaper.defaultValues();
+    // Pause has no default in defaultValues(), which the daemon is sent; unpaused is its default here.
+    if (const QString paused = QString::fromLatin1(kPausedKey); wallpaper.accept(paused, false)) {
+        whole.insert(paused, false);
+    }
+    for (auto it = values.cbegin(); it != values.cend(); ++it) {
+        if (const auto value = wallpaper.accept(it.key(), it.value())) {
+            whole.insert(it.key(), *value);
+        }
+    }
+    return whole;
+}
+
+// The monitors a wallpaper can be set on, by connector.
+QStringList settableOutputs(const KScreenClient& kscreen)
+{
+    QStringList outputs;
+    for (const Monitor& monitor : kscreen.monitors()) {
+        if (monitor.selectable()) {
+            outputs.append(monitor.outputName);
+        }
+    }
+    return outputs;
+}
+
 // What the daemon says in `note` of the selected screen, while it shows the scene open in the library; else empty.
 QString selectedSceneNote(const LibraryManager& library, const DaemonClient& daemon, const KScreenClient& kscreen,
                           QString DaemonStatus::Shown::* note)
@@ -84,6 +113,11 @@ ApplyController::ApplyController(KScreenClient& kscreen, LibraryManager& library
         remember();
         sendLive();
     });
+    // Whatever canApplyToEveryScreen() is read from. A new selection in the library comes through applyChanged.
+    connect(&m_library, &LibraryManager::propertyValuesChanged, this, &ApplyController::everyScreenChanged);
+    connect(&m_kscreen, &KScreenClient::monitorsChanged, this, &ApplyController::everyScreenChanged);
+    connect(&m_daemon, &DaemonClient::statusChanged, this, &ApplyController::everyScreenChanged);
+    connect(this, &ApplyController::applyChanged, this, &ApplyController::everyScreenChanged);
     connect(&m_library, &LibraryManager::propertyValuesReset, this, [this] { remember(Refused::Forget); });
     connect(&m_daemon, &DaemonClient::serviceStarted, this, [this] {
         if (m_live) {
@@ -107,6 +141,7 @@ ApplyController::ApplyController(KScreenClient& kscreen, LibraryManager& library
         emit processorNoticeChanged();
         emit shownNoticeChanged();
     });
+    connect(&m_daemon, &DaemonClient::statusChanged, this, &ApplyController::blockedReasonChanged);
     connect(&m_daemon, &DaemonClient::statusChanged, this, &ApplyController::processorNoticeChanged);
     connect(&m_daemon, &DaemonClient::statusChanged, this, &ApplyController::shownNoticeChanged);
     connect(&m_daemon, &DaemonClient::statusRead, this, &ApplyController::followStatus);
@@ -124,7 +159,8 @@ ApplyController::ApplyController(KScreenClient& kscreen, LibraryManager& library
 
 QString ApplyController::applyMessage() const
 {
-    const bool selected = m_library.selectedPath() == m_applyWallpaper && m_kscreen.selectedOutput() == m_applyOutput;
+    const bool here = m_applyOutputs.size() > 1 || m_applyOutputs.contains(m_kscreen.selectedOutput());
+    const bool selected = m_library.selectedPath() == m_applyWallpaper && here;
     return m_apply == Progress::Working || selected ? m_applyMessage : QString();
 }
 
@@ -133,7 +169,7 @@ bool ApplyController::forSelected(const Change& change) const
     return change.everyScreen || m_kscreen.selectedOutput() == change.output;
 }
 
-QString ApplyController::blockedReason() const
+QString ApplyController::wallpaperBlock() const
 {
     const Wallpaper wallpaper = m_library.selectedWallpaper();
     if (!wallpaper.usable()) {
@@ -146,26 +182,67 @@ QString ApplyController::blockedReason() const
     if (wallpaper.assetPath.isEmpty()) {
         return tr("This wallpaper has no file on disk to show.");
     }
+    return m_daemon.isAway() ? m_daemon.unavailableReason() : QString();
+}
+
+QString ApplyController::blockedReason() const
+{
+    if (const QString block = wallpaperBlock(); !block.isEmpty()) {
+        return block;
+    }
     if (m_kscreen.selectedOutput().isEmpty()) {
         return tr("Choose a screen at the top to set it on.");
     }
     return outputRefusal(m_kscreen.selectedOutput());
 }
 
+bool ApplyController::holdsOpen(const QString& connector, const Wallpaper& open, const QVariantMap& values) const
+{
+    const DaemonStatus& status = m_daemon.status();
+    const auto id = showing(status, connector, open.type, open.assetPath);
+    if (!id) {
+        return false;
+    }
+    const DaemonStatus::Shown shown = status.wallpapers.value(*id);
+    return shown.lastError.isEmpty() && wholeValues(open, shown.properties) == values;
+}
+
+bool ApplyController::canApplyToEveryScreen() const
+{
+    if (m_apply == Progress::Working || !wallpaperBlock().isEmpty()) {
+        return false;
+    }
+    const Wallpaper open = m_library.selectedWallpaper();
+    const QVariantMap values = wholeValues(open, m_library.propertyValues());
+    return std::ranges::any_of(settableOutputs(m_kscreen), [&](const QString& connector) {
+        return outputRefusal(connector).isEmpty()
+               && (m_notSwitched.contains(connector) || !holdsOpen(connector, open, values));
+    });
+}
+
 void ApplyController::apply()
 {
-    if (m_apply == Progress::Working || !blockedReason().isEmpty()) {
-        return;
+    if (m_apply != Progress::Working && blockedReason().isEmpty()) {
+        applyTo({m_kscreen.selectedOutput()});
     }
+}
+
+void ApplyController::applyToEveryScreen()
+{
+    if (canApplyToEveryScreen()) {
+        applyTo(settableOutputs(m_kscreen));
+    }
+}
+
+void ApplyController::applyTo(const QStringList& connectors)
+{
     const Wallpaper wallpaper = m_library.selectedWallpaper();
-    const QString connector = m_kscreen.selectedOutput();
     const QVariantMap values = m_library.sentValues();
     const QString title = wallpaper.displayTitle();
-    const QString where = m_kscreen.screenName(connector);
 
     // Values queued on a link that has ended there would land after this Apply, on what it puts there.
     for (InFlight& inFlight : m_sending) {
-        if (inFlight.next && inFlight.next->live.connector == connector &&
+        if (inFlight.next && connectors.contains(inFlight.next->live.connector) &&
             !(m_live && inFlight.next->live.id == m_live->id)) {
             inFlight.next.reset();
         }
@@ -173,40 +250,104 @@ void ApplyController::apply()
     // What is live stays live until this Apply takes effect (startLive): until then the daemon still
     // shows it there.
     m_applyWallpaper = wallpaper.filePath;
-    m_applyOutput = connector;
-    settleApply(Progress::Working, tr("Applying %1 to %2…").arg(title, where));
-    m_daemon.bindMonitor(this, connector, [=, this](std::expected<int, QString> monitorId) {
-        if (!monitorId) {
-            settleApply(Progress::Failed, tr("%1 was not applied to %2. %3").arg(title, where, monitorId.error()));
-            return;
+    m_applyOutputs = connectors;
+    m_applying = connectors;
+    m_applyFailures.clear();
+    settleApply(Progress::Working, connectors.size() > 1
+                                       ? tr("Applying %1 to every screen…").arg(title)
+                                       : tr("Applying %1 to %2…").arg(title, m_kscreen.screenName(connectors.first())));
+    for (const QString& connector : connectors) {
+        const QString where = m_kscreen.screenName(connector);
+        const auto refused = [this, title, connector, where](ApplyFailure::At at, const QString& why) {
+            endApplyOn(connector, title, where, ApplyFailure{at, why, {where}});
+        };
+        if (const QString refusal = outputRefusal(connector); !refusal.isEmpty()) {
+            refused(ApplyFailure::At::Daemon, refusal);
+            continue;
         }
-        m_daemon.setWallpaper(this, wallpaper.type, wallpaper.assetPath, *monitorId, values,
-                              [=, this, id = *monitorId](std::expected<void, QString> set) {
-            if (!set) {
-                settleApply(Progress::Failed, tr("%1 was not applied to %2. %3").arg(title, where, set.error()));
+        // Its own from here, as the selected screen's are already: chosen before the daemon answers, it shows these.
+        const QVariantMap before = m_remembered.values(connector, wallpaper.filePath);
+        rememberOn(connector, wallpaper, Refused::Keep);
+        const QVariantMap given = m_remembered.values(connector, wallpaper.filePath);
+        // Refused, it has back what it had, unless they were edited there meanwhile.
+        const auto refusedByDaemon = [=, this](const QString& why) {
+            if (before != given && m_remembered.values(connector, wallpaper.filePath) == given) {
+                m_remembered.remember(connector, wallpaper.filePath, before);
+                if (m_draftFor == DraftFor{connector, wallpaper.filePath}) {
+                    // The controls hold what it was given: endApplyOn() starts them afresh.
+                    m_draftFor.reset();
+                }
+            }
+            refused(ApplyFailure::At::Daemon, why);
+        };
+        m_daemon.bindMonitor(this, connector, [=, this](std::expected<int, QString> monitorId) {
+            if (!monitorId) {
+                refusedByDaemon(monitorId.error());
                 return;
             }
-            // The daemon holds this Apply's values there now, so nothing queued for that screen before it may
-            // land after it, the current link's included: startLive() queues the controls' values afresh.
-            for (auto inFlight = m_sending.begin(); inFlight != m_sending.end(); ++inFlight) {
-                if (inFlight->next && (inFlight.key() == id || inFlight->next->live.connector == connector)) {
-                    inFlight->next.reset();
-                }
-            }
-            // Live from here: the daemon holds the wallpaper whatever Plasma answers.
-            startLive(Live{0, wallpaper.filePath, wallpaper.type, wallpaper.assetPath, connector, id, values});
-            emit wallpaperSet(wallpaper.filePath, connector);
-            m_plasma.activate(this, connector, [=, this](std::expected<int, QString> switched) {
-                if (!switched) {
-                    settleApply(Progress::Failed,
-                                tr("WallpaperX has %1 ready for %2, but the desktop there was not switched to WallpaperX. %3")
-                                    .arg(title, where, switched.error()));
+            m_daemon.setWallpaper(this, wallpaper.type, wallpaper.assetPath, *monitorId, values,
+                                  [=, this, id = *monitorId](std::expected<void, QString> set) {
+                if (!set) {
+                    refusedByDaemon(set.error());
                     return;
                 }
-                settleApply(Progress::Done, tr("%1 is on %2.").arg(title, where));
+                // The daemon holds this Apply's values there now, so nothing queued for that screen before it may
+                // land after it, the current link's included: startLive() queues the controls' values afresh.
+                for (auto inFlight = m_sending.begin(); inFlight != m_sending.end(); ++inFlight) {
+                    if (inFlight->next && (inFlight.key() == id || inFlight->next->live.connector == connector)) {
+                        inFlight->next.reset();
+                    }
+                }
+                // Live from here: the daemon holds the wallpaper whatever Plasma answers.
+                startLive(Live{0, wallpaper.filePath, wallpaper.type, wallpaper.assetPath, connector, id, values});
+                emit wallpaperSet(wallpaper.filePath, connector);
+                m_plasma.activate(this, connector, [=, this](std::expected<int, QString> switched) {
+                    if (!switched) {
+                        m_notSwitched.insert(connector);
+                        refused(ApplyFailure::At::Plasma, switched.error());
+                        return;
+                    }
+                    m_notSwitched.remove(connector);
+                    endApplyOn(connector, title, where, std::nullopt);
+                });
             });
         });
-    });
+    }
+}
+
+void ApplyController::endApplyOn(const QString& connector, const QString& title, const QString& where,
+                                 std::optional<ApplyFailure> failure)
+{
+    if (failure) {
+        // Screens that failed alike are named together.
+        const auto alike = std::ranges::find_if(m_applyFailures, [&](const ApplyFailure& other) {
+            return other.at == failure->at && other.why == failure->why;
+        });
+        if (alike != m_applyFailures.end()) {
+            alike->screens += failure->screens;
+        } else {
+            m_applyFailures.append(*std::move(failure));
+        }
+    }
+    m_applying.removeOne(connector);
+    if (!m_applying.isEmpty()) {
+        // Chosen meanwhile, it was not linked while this could make GetStatus stale.
+        linkSelected();
+        return;
+    }
+    if (m_applyFailures.isEmpty()) {
+        settleApply(Progress::Done, m_applyOutputs.size() > 1 ? tr("%1 is on every screen.").arg(title)
+                                                              : tr("%1 is on %2.").arg(title, where));
+        return;
+    }
+    QStringList sentences;
+    for (const ApplyFailure& failed : std::as_const(m_applyFailures)) {
+        const QString sentence = failed.at == ApplyFailure::At::Daemon
+            ? tr("%1 was not applied to %2. %3")
+            : tr("WallpaperX has %1 ready for %2, but the desktop there was not switched to WallpaperX. %3");
+        sentences.append(sentence.arg(title, QLocale().createSeparatedList(failed.screens), failed.why));
+    }
+    settleApply(Progress::Failed, sentences.join(u'\n'));
 }
 
 void ApplyController::setPauseMode(const QString& mode)
@@ -609,7 +750,7 @@ void ApplyController::linkSelected()
     }
     // An Apply there links as it lands; the pair's values are what it sent and any edit made since.
     const bool applying =
-        m_apply == Progress::Working && m_applyOutput == connector && m_applyWallpaper == open.filePath;
+        m_apply == Progress::Working && m_applying.contains(connector) && m_applyWallpaper == open.filePath;
     if (applying) {
         draft();
         return;
@@ -650,23 +791,24 @@ void ApplyController::remember(Refused refused)
     if (m_draftFor != selected || selected.connector.isEmpty() || !open.usable()) {
         return;
     }
+    rememberOn(selected.connector, open, refused);
+}
+
+void ApplyController::rememberOn(const QString& connector, const Wallpaper& open, Refused refused)
+{
     QVariantMap changed = m_library.propertyValues();
-    QVariantMap defaults = open.defaultValues();
-    // Pause has no default in defaultValues(), which the daemon is sent; unpaused is its default here.
-    if (const QString paused = QString::fromLatin1(kPausedKey); open.accept(paused, false)) {
-        defaults.insert(paused, false);
-    }
+    const QVariantMap defaults = wholeValues(open, {});
     changed.removeIf([&defaults](const QVariantMap::iterator& it) { return defaults.value(it.key()) == it.value(); });
     if (refused == Refused::Keep) {
         // Never in the controls, so they cannot say what it should be now.
-        const QVariantMap held = m_remembered.values(selected.connector, selected.wallpaperPath);
+        const QVariantMap held = m_remembered.values(connector, open.filePath);
         for (auto it = held.cbegin(); it != held.cend(); ++it) {
             if (!changed.contains(it.key()) && !open.accept(it.key(), it.value())) {
                 changed.insert(it.key(), it.value());
             }
         }
     }
-    m_remembered.remember(selected.connector, selected.wallpaperPath, changed);
+    m_remembered.remember(connector, open.filePath, changed);
 }
 
 void ApplyController::sendLive()

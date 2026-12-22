@@ -6,6 +6,7 @@
 #include "ffmpeg_file.h"
 #include "picture_skip.h"
 #include "stream_position.h"
+#include "video_orientation.h"
 
 extern "C" {
 #include <libavutil/pixfmt.h>
@@ -76,6 +77,8 @@ public:
     VkExtent2D extent() const;
     VkRect2D visible() const;
     const FrameColour& colour() const { return m_colour; }
+    // Which way up it is shown. extent() and visible() are of the picture as stored.
+    Orientation orientation() const { return m_orientation; }
 
     // When this picture is shown, on the stream's own timeline, whose origin is arbitrary: only
     // differences between pictures of one stream mean anything. Empty when the stream carries no
@@ -163,6 +166,7 @@ private:
     Device* m_device = nullptr;
     AVFrame* m_frame = nullptr;
     FrameColour m_colour;
+    Orientation m_orientation;
     std::optional<std::chrono::nanoseconds> m_presentation;
     std::optional<std::chrono::nanoseconds> m_duration;
     std::optional<StreamPosition> m_position;

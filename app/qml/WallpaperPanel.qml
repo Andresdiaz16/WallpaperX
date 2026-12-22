@@ -31,7 +31,7 @@ Rectangle {
     // The wallpaper opened from the library, whether it can be used or not, else the chosen screen's; blank for
     // neither.
     required property wallpaper chosen
-    // Whether `chosen` was opened from the library, rather than taken from the chosen screen.
+    // Whether `chosen` was opened from the library and is not what the chosen screen shows.
     required property bool opened
     // Whether WallpaperX is the program in use, rather than another. The preview plays only then, or under the pointer.
     property bool inUse: true
@@ -54,6 +54,8 @@ Rectangle {
     // The chosen screen shows the open wallpaper, kept in step with these controls.
     readonly property bool here: root.applier.liveOutput !== ""
     readonly property bool applying: root.applier.applyState === ApplyController.Working
+    // More than one that a wallpaper can be set on, which one mirroring another is not.
+    readonly property bool severalScreens: root.kscreen.monitors.filter(monitor => monitor.selectable).length > 1
     readonly property bool favoured: root.shelf.favourites.includes(root.chosen.filePath)
     readonly property bool pausable: root.chosen.type === "video" || root.chosen.type === "scene"
     // With no wallpaper to show, why not.
@@ -388,12 +390,23 @@ Rectangle {
                             onClicked: root.shelf.setFavourite(root.chosen.filePath, !root.favoured)
                         }
                     }
-                    // Why it cannot be set, else how the last time went; only that in the failure colour.
+                    Button {
+                        Layout.fillWidth: true
+                        Layout.topMargin: 8
+                        implicitHeight: 34
+                        visible: root.severalScreens
+                        enabled: root.applier.canApplyToEveryScreen
+                        text: qsTr("Set on every screen")
+                        onClicked: root.applier.applyToEveryScreen()
+                    }
+                    // Why it cannot be set on the chosen screen, and how the last time went, which may have been for others.
+                    // Not with the service gone: that is the reason already, and what was said may hold no longer.
                     Note {
-                        readonly property bool blocked: root.applier.blockedReason !== "" && !root.applying
-
-                        failure: !blocked && root.applier.applyState === ApplyController.Failed
-                        text: blocked ? root.applier.blockedReason : root.applier.applyMessage
+                        text: root.applying ? "" : root.applier.blockedReason
+                    }
+                    Note {
+                        failure: root.applier.applyState === ApplyController.Failed
+                        text: root.daemon.away && !root.applying ? "" : root.applier.applyMessage
                     }
                     Note {
                         text: root.here ? qsTr("Changes to these settings reach %1 as you make them.").arg(root.screenName)
