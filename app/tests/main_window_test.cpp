@@ -4,8 +4,9 @@
 // on a private bus, a real LibraryManager and Importer over scratch folders, and the real
 // DaemonClient and ApplyController talking to stand-ins for the daemon and plasmashell. Each phase has a
 // window and stand-ins of its own (App below), so it finds alone what it finds in the whole run. Goals
-// S15.54, S15.55, S15.82, S15.243, S15.245, S15.248-S15.250, S15.483-S15.486, S15.913, S15.1262-S15.1272, S15.1274, S15.1275 and
-// P4.382-P4.384 in GOALS.md, and those named below. Moving and resizing the window, the blur and the glow are the live desktop's.
+// S15.54, S15.55, S15.82, S15.243, S15.245, S15.248-S15.250, S15.483-S15.486, S15.913, S15.1262-S15.1272, S15.1274, S15.1275,
+// S15.1280-S15.1284 and P4.382-P4.384 in GOALS.md, and those named below. Moving and resizing the window, the blur and the glow are the
+// live desktop's.
 
 #include "apply_controller.h"
 #include "daemon_client.h"
@@ -27,6 +28,8 @@
 #include "wpx_fixtures.h"
 
 #include <QGuiApplication>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QQmlComponent>
 #include <QQmlContext>
 #include <QQmlEngine>
@@ -59,7 +62,7 @@ using wallpaperx::testing::notVerified;
 
 namespace {
 
-constexpr const char* kGoals = "S15.54, S15.55, S15.82, S15.243, S15.245, S15.248-S15.250, S15.483-S15.486, S15.913, S15.1262-S15.1272, S15.1274, S15.1275, P4.18, P4.30, "
+constexpr const char* kGoals = "S15.54, S15.55, S15.82, S15.243, S15.245, S15.248-S15.250, S15.483-S15.486, S15.913, S15.1262-S15.1272, S15.1274, S15.1275, S15.1280-S15.1284, P4.18, P4.30, "
                                "P4.382-P4.384, P4.400, P4.416, P4.419, P4.420, P4.432, P4.435, P4.436, P4.443, P4.451, P4.452, P4.471, P4.475";
 constexpr int kWaitMs = 5000;
 
@@ -658,7 +661,7 @@ QString shownEverywhere(App& app) {
     for (QQuickItem* image : allInheriting(app.root(), "QQuickImage")) {
         bool ofAView = false;
         for (const QQuickItem* above = image; above != nullptr; above = above->parentItem()) {
-            ofAView = ofAView || isView(above, "LibraryView") || isView(above, "WallpaperPanel") || isView(above, "TopBar") || isView(above, "SettingsView");
+            ofAView = ofAView || isView(above, "LibraryView") || isView(above, "WallpaperPanel") || isView(above, "SettingsView");
         }
         if (!ofAView) out.append(QStringLiteral("tint [%1]").arg(pictureOf(image)));
     }
@@ -851,6 +854,8 @@ void importOpens(const QString& scratch) {
     expect(graded == 5, QStringLiteral("S15.1265: %1 of 5 cases were graded").arg(graded));
 }
 
+QString rectText(const QRectF& r);
+
 // The bar across the window whose text holds `sentence`, or null.
 QQuickItem* barSaying(QQuickItem* root, const QString& sentence) {
     for (QQuickItem* item : allInheriting(root, "QQuickRectangle")) {
@@ -913,6 +918,27 @@ void importMessages(const QString& scratch) {
     const int successSaid = said(success);
     expect(imported && successSaid == 1 && said(failure) == 1,
            QStringLiteral("S15.1266: the import that worked is said %1 time(s) beside the other's failure %2 (imported %3)").arg(successSaid).arg(said(failure)).arg(imported));
+
+    // GOAL: S15.1284 -- the window's messages are across its bottom, one above the other and the lowest at the window's edge, under the
+    //       library and the panel, never over them, nor over the window's buttons or the logo.
+    // WHY-THIS-SHAPE: two at once, so a stack that grows upwards over the page shows; what lies over what is read from where each is drawn.
+    // CONTROL: app/qml/Main.qml, the import's two message bars moved above the library and the panel in its column (control_batch.sh
+    //       2026-12-21, reverted) -> red, "S15.1284: the messages are at".
+    {
+        settle(*app.window);
+        const QQuickItem* const failed = barSaying(app.root(), failure);
+        const QQuickItem* const worked = barSaying(app.root(), success);
+        const QQuickItem* const panel = viewIn(app.root(), "WallpaperPanel");
+        const QQuickItem* const library = viewIn(app.root(), "LibraryView");
+        const QRectF one = failed != nullptr ? sceneRect(failed) : QRectF();
+        const QRectF other = worked != nullptr ? sceneRect(worked) : QRectF();
+        const QRectF bars = one | other;
+        const double above = std::max(panel != nullptr ? sceneRect(panel).bottom() : 1e9, library != nullptr ? sceneRect(library).bottom() : 1e9);
+        expect(!one.isEmpty() && !other.isEmpty() && !one.intersects(other) && std::abs(bars.bottom() - app.window->height()) < 0.5 &&
+                   std::abs(bars.height() - one.height() - other.height()) < 0.5 && above <= bars.top() + 0.5,
+               QStringLiteral("S15.1284: the messages are at %1 and %2 in a window %3 high, the library and the panel ending at %4")
+                   .arg(rectText(one), rectText(other)).arg(app.window->height()).arg(above));
+    }
     const auto dismiss = [&](const QString& sentence) {
         QQuickItem* const bar = barSaying(app.root(), sentence);
         return bar != nullptr && app.click(buttonNamed(bar, QStringLiteral("Dismiss")), "Dismiss");
@@ -1267,79 +1293,328 @@ void screenFailureOnce(const QString& scratch) {
                .arg(failed).arg(inPanel).arg(inSettings).arg(after).arg(sentence));
 }
 
+QString rectText(const QRectF& r) {
+    return QStringLiteral("%1,%2 %3x%4").arg(std::round(r.x())).arg(std::round(r.y())).arg(std::round(r.width())).arg(std::round(r.height()));
+}
+
+// The window's own buttons shown, by name, in their order.
+QString windowButtonsOf(App& app) {
+    settle(*app.window);
+    QStringList names;
+    QQuickItem* const row = viewIn(app.root(), "WindowButtons");
+    for (const QQuickItem* button : row != nullptr ? allInheriting(row, "QQuickAbstractButton") : QList<QQuickItem*>{}) {
+        if (button->isVisible()) names.append(button->property("text").toString());
+    }
+    return names.join(u'|');
+}
+
+bool becomes(App& app, QWindow::Visibility v) {
+    return waitFor([&] { return app.window->visibility() == v; }, kWaitMs) && settle(*app.window);
+}
+
 void windowButtons(const QString& scratch) {
-    // GOAL: S15.1268 -- the window has none of the system's frame but its own Minimise, Maximise and Close, in its top bar, each doing that;
-    //       a maximised one has Restore in Maximise's place, which brings it back, as does a double click on the empty bar. Ctrl+Q quits.
-    //       Where the desktop cannot minimise there is no Minimise, and the others stay.
-    // CONTROL: control_batch.sh 2026-12-20, each alone, reverted: app/qml/Main.qml, `flags` deleted -> red, "S15.1268: the window has the system's
-    //       frame"; app/qml/TopBar.qml, Minimise's onClicked made `{}` -> red, "S15.1268: Minimise 0"; Maximise's -> red, "S15.1268: Maximise 0"; restoring made maximising -> red, "S15.1268: Maximise 1, Restore 0"; Close's ->
-    //       red, "S15.1268: Close 0"; its text always "Maximise" -> red, "S15.1268: maximised, the bar has Minimise|Maximise|Close"; the bar's TapHandler
-    //       deleted -> red, "S15.1268: a double click on the bar 0"; Main.qml's `canMinimise: window.canMinimise` deleted -> red, "S15.1268: where the
-    //       desktop cannot minimise the bar has Minimise|Maximise|Close"; its Ctrl+Q shortcut deleted -> red, "S15.1268: Ctrl+Q asked to quit 0".
-    const auto buttons = [](App& app) {
-        settle(*app.window);
-        QStringList names;
-        QQuickItem* const bar = viewIn(app.root(), "TopBar");
-        for (const QQuickItem* button : bar != nullptr ? allInheriting(bar, "QQuickAbstractButton") : QList<QQuickItem*>{}) {
-            if (button->isVisible()) names.append(button->property("text").toString());
-        }
-        return names.join(u'|');
-    };
+    // GOAL: S15.1268 -- the window has none of the system's frame but its own Minimise, Maximise and Close, in its top-right corner over
+    //       the panel, each doing that, Close also from the corner's last pixel; a maximised one has Restore in Maximise's place, which
+    //       brings it back. Ctrl+Q quits. Where the desktop cannot minimise there is no Minimise, and the others stay.
+    // WHY-THIS-SHAPE: each button is clicked where it is drawn, so one under the window's resize edges, or under another item, fails as it
+    //       would for the user; Close is clicked at the window's very corner, where the resize edges meet. Maximising is graded by the
+    //       window's own state.
+    // CONTROL: control_batch.sh 2026-12-21, each alone, reverted: app/qml/Main.qml, `flags` deleted -> red, "S15.1268: the window has the
+    //       system's frame"; WindowButtons' `anchors.right` deleted -> red, "S15.1268: the window's buttons are at 0,0"; app/qml/WindowButtons.qml,
+    //       Minimise's onClicked made `{}` -> red, "S15.1268: Minimise 0"; Maximise's -> red, "S15.1268: Maximise 0"; Close's -> red, "S15.1268:
+    //       Close from the corner's last pixel 0"; Maximise's text always "Maximise" -> red, "S15.1268: maximised, the window has
+    //       Minimise|Maximise|Close"; app/qml/WindowState.qml, toggleMaximised() always maximising -> red, "S15.1268: Maximise 1, Restore 0";
+    //       app/qml/WindowEdges.qml's strips taking the left button -> red, "S15.1268: Close from the corner's last pixel 0"; Main.qml's
+    //       `canMinimise: window.canMinimise` deleted -> red, "S15.1268: where the desktop cannot minimise the window has
+    //       Minimise|Maximise|Close"; its Ctrl+Q shortcut deleted -> red, "S15.1268: Ctrl+Q asked to quit 0".
     {
         App app(scratch + QStringLiteral("/window-buttons"), {.screens = twoScreens()});
         if (!app.ok()) return;
-        const auto becomes = [&](QWindow::Visibility v) { return waitFor([&] { return app.window->visibility() == v; }, kWaitMs) && settle(*app.window); };
-        QQuickItem* const bar = viewIn(app.root(), "TopBar");
-        const auto press = [&](const char* name) { return app.click(buttonNamed(bar, QString::fromLatin1(name)), name); };
-        const auto twice = [&] {
-            QTest::mouseDClick(app.window, Qt::LeftButton, {}, sceneRect(bar).center().toPoint());
-            return true;
-        };
-        const QString atStart = buttons(app);
+        QQuickItem* const row = viewIn(app.root(), "WindowButtons");
+        const auto press = [&](const char* name) { return app.click(buttonNamed(row, QString::fromLatin1(name)), name); };
+        const QString atStart = windowButtonsOf(app);
         expect(app.window->flags().testFlag(Qt::FramelessWindowHint) && atStart == u"Minimise|Maximise|Close",
-               QStringLiteral("S15.1268: the window has the system's frame, or its bar has %1").arg(atStart));
-        const bool maximised = press("Maximise") && becomes(QWindow::Maximized);
-        const QString then = buttons(app);
-        const bool restored = press(maximised ? "Restore" : "Maximise") && becomes(QWindow::Windowed);
-        expect(then == u"Minimise|Restore|Close" || !maximised, QStringLiteral("S15.1268: maximised, the bar has %1").arg(then));
+               QStringLiteral("S15.1268: the window has the system's frame, or its buttons are %1").arg(atStart));
+        const QRectF buttonsAt = row != nullptr ? sceneRect(row) : QRectF();
+        const QQuickItem* const panel = viewIn(app.root(), "WallpaperPanel");
+        expect(!buttonsAt.isEmpty() && panel != nullptr && std::abs(buttonsAt.right() - app.window->width()) < 0.5 && std::abs(buttonsAt.top()) < 0.5 &&
+                   buttonsAt.left() >= sceneRect(panel).left(),
+               QStringLiteral("S15.1268: the window's buttons are at %1, not in its top-right corner over the panel, which starts at %2")
+                   .arg(rectText(buttonsAt)).arg(panel != nullptr ? sceneRect(panel).left() : -1));
+        const bool maximised = press("Maximise") && becomes(app, QWindow::Maximized);
+        const QString then = windowButtonsOf(app);
+        const bool restored = press(maximised ? "Restore" : "Maximise") && becomes(app, QWindow::Windowed);
+        expect(then == u"Minimise|Restore|Close" || !maximised, QStringLiteral("S15.1268: maximised, the window has %1").arg(then));
         expect(maximised && restored, QStringLiteral("S15.1268: Maximise %1, Restore %2").arg(maximised).arg(restored));
-        const bool byBar = twice() && becomes(QWindow::Maximized);
-        const bool backByBar = twice() && becomes(QWindow::Windowed);
-        expect(byBar && backByBar, QStringLiteral("S15.1268: a double click on the bar %1, and another %2").arg(byBar).arg(backByBar));
-        const bool minimised = press("Minimise") && becomes(QWindow::Minimized);
+        const bool minimised = press("Minimise") && becomes(app, QWindow::Minimized);
         app.window->showNormal();
-        const bool shownAgain = becomes(QWindow::Windowed);
+        const bool shownAgain = becomes(app, QWindow::Windowed);
         expect(minimised && shownAgain, QStringLiteral("S15.1268: Minimise %1 (shown again %2)").arg(minimised).arg(shownAgain));
         // Not press(): nothing is laid out any more once the window is gone.
-        if (QQuickItem* const close = buttonNamed(bar, QStringLiteral("Close"))) clickOn(*app.window, close);
+        QTest::mouseClick(app.window, Qt::LeftButton, {}, QPoint(app.window->width() - 1, 0));
         const bool closes = waitFor([&] { return !app.window->isVisible(); }, kWaitMs);
-        expect(closes, QStringLiteral("S15.1268: Close %1").arg(closes));
+        expect(closes, QStringLiteral("S15.1268: Close from the corner's last pixel %1").arg(closes));
     }
     App app(scratch + QStringLiteral("/window-buttons-no-minimise"), {.screens = twoScreens(), .canMinimise = false});
     if (!app.ok()) return;
-    const QString without = buttons(app);
-    expect(without == u"Maximise|Close", QStringLiteral("S15.1268: where the desktop cannot minimise the bar has %1").arg(without));
+    const QString without = windowButtonsOf(app);
+    expect(without == u"Maximise|Close", QStringLiteral("S15.1268: where the desktop cannot minimise the window has %1").arg(without));
     QSignalSpy quits(app.engine.get(), &QQmlEngine::quit);
     QTest::keyClick(app.window, Qt::Key_Q, Qt::ControlModifier);
     settle(*app.window);
     expect(quits.size() == 1, QStringLiteral("S15.1268: Ctrl+Q asked to quit %1 time(s)").arg(quits.size()));
 }
 
-QString rectText(const QRectF& r) {
-    return QStringLiteral("%1,%2 %3x%4").arg(std::round(r.x())).arg(std::round(r.y())).arg(std::round(r.width())).arg(std::round(r.height()));
+// The logo in the window's corner, over the screens' glow; empty where it is not shown.
+QRectF logoAt(App& app) {
+    QQuickItem* const stage = viewIn(app.root(), "ScreenStage");
+    for (QQuickItem* child : stage != nullptr ? stage->childItems() : QList<QQuickItem*>{}) {
+        if (child->isVisible() && child->inherits("QQuickImage")) return sceneRect(child);
+    }
+    return {};
+}
+
+void emptyParts(const QString& scratch) {
+    App app(scratch + QStringLiteral("/empty-parts"), {.screens = twoScreens(), .wallpapers = someWallpapers(), .showing = {{QStringLiteral("DP-1"), QStringLiteral("ocean")}}});
+    if (!app.ok()) return;
+    const auto twiceAt = [&](QPointF at) {
+        QTest::mouseDClick(app.window, Qt::LeftButton, {}, at.toPoint());
+        return settle(*app.window);
+    };
+    // Near the top-left of a view that reaches the window's top, under the resize edge and left of the window's buttons.
+    const auto viewTop = [&](const char* view) -> std::optional<QPointF> {
+        const QQuickItem* const in = viewIn(app.root(), view);
+        if (in == nullptr || !in->isVisible()) return std::nullopt;
+        return sceneRect(in).topLeft() + QPointF(40, 20);
+    };
+    // GOAL: S15.1280 -- a double click on an empty part of the window maximises it, and another restores it: on the glow beside the logo,
+    //       on the panel's top beside the window's buttons and on the settings' top.
+    // WHY-THIS-SHAPE: each part is found where the user sees it, not by the item that serves it -- next to the logo, which the screens keep
+    //       clear of; 20 px down and 40 in from the panel's and the settings' top-left corners -- and clicked there, so a control or an edge lying over it takes the click as it would
+    //       from the user. The second double click is made in the maximised window.
+    // CONTROL: control_batch.sh 2026-12-21, each alone, reverted: app/qml/WindowHandle.qml's TapHandler deleted -> red, "S15.1280: a double
+    //       click on the glow beside the logo maximises 0"; app/qml/LibraryView.qml's stage handle made a plain Item -> red, the same;
+    //       app/qml/WallpaperPanel.qml's top handle so -> red, "S15.1280: a double click on the panel's top maximises 0";
+    //       app/qml/SettingsView.qml's -> red, "S15.1280: a double click on the settings' top maximises 0".
+    // COVERAGE-ASSERT: all three parts were graded.
+    struct Part {
+        const char* name;
+        std::function<std::optional<QPointF>()> at;
+        bool inSettings;
+    };
+    const Part parts[] = {
+        {"the glow beside the logo", [&]() -> std::optional<QPointF> {
+             const QRectF logo = logoAt(app);
+             if (logo.isEmpty()) return std::nullopt;
+             return QPointF(logo.right() + 8, logo.center().y());
+         }, false},
+        {"the panel's top", [&] { return viewTop("WallpaperPanel"); }, false},
+        {"the settings' top", [&] { return viewTop("SettingsView"); }, true},
+    };
+    int graded = 0;
+    for (const Part& part : parts) {
+        everyScreenSettings(*app.window, part.inSettings);
+        const auto at = part.at();
+        if (!at) {
+            expect(false, QStringLiteral("S15.1280: the window shows no %1").arg(QLatin1String(part.name)));
+            continue;
+        }
+        const bool maximises = twiceAt(*at) && becomes(app, QWindow::Maximized);
+        const auto again = part.at();
+        const bool restores = maximises && again && twiceAt(*again) && becomes(app, QWindow::Windowed);
+        expect(maximises && restores, QStringLiteral("S15.1280: a double click on %1 maximises %2, and another restores it %3").arg(QLatin1String(part.name)).arg(maximises).arg(restores));
+        if (app.window->visibility() != QWindow::Windowed) {
+            app.window->showNormal();
+            becomes(app, QWindow::Windowed);
+        }
+        ++graded;
+    }
+    expect(graded == 3, QStringLiteral("S15.1280: %1 of 3 empty parts were graded").arg(graded));
+    everyScreenSettings(*app.window, false);
+
+    // GOAL: S15.1280 -- two clicks in quick succession, the first on a control and the second on the empty glow beside it, do not maximise
+    //       the window: no double click began on the empty part.
+    // WHY-THIS-SHAPE: the two clicks are 3 px apart and within the double-click time, so the system makes a double click of them; the first
+    //       is seen to reach the screen it was on (Studio becomes chosen). That nothing happened is not waited for: a real double click at the
+    //       same point follows, and the window must then be maximised -- were the pair taken for one, it would be restored again.
+    // CONTROL: app/qml/WindowHandle.qml's TapHandler replaced by `onDoubleClicked: windowState.toggleMaximised()` (control_batch.sh
+    //       2026-12-21, reverted) -> red, "S15.1280: a click on Studio and then one beside it, chosen DP-1, leave the window maximised 1; a
+    //       double click there after them maximises it 0".
+    app.client->select(QStringLiteral("DP-2"));
+    settle(*app.window);
+    QQuickItem* const studio = app.screen("DP-1");
+    const QRectF studioAt = studio != nullptr ? sceneRect(studio) : QRectF();
+    const QPoint on(qRound(studioAt.left()) + 1, qRound(studioAt.center().y()));
+    const QPoint beside = on - QPoint(3, 0);
+    QList<QQuickItem*> screens;
+    collect<Monitor>(app.root(), screens);
+    const bool clear = beside.x() > 12 && std::ranges::none_of(screens, [&](const QQuickItem* s) { return sceneRect(s).contains(beside); });
+    if (studio == nullptr || !studio->isVisible() || !clear) {
+        expect(false, QStringLiteral("S15.1280: Studio is at %1, with no empty glow left of it").arg(rectText(studioAt)));
+        return;
+    }
+    QTest::mouseClick(app.window, Qt::LeftButton, {}, on);
+    QTest::lastMouseTimestamp -= QTest::mouseDoubleClickInterval;
+    QTest::mouseClick(app.window, Qt::LeftButton, {}, beside);
+    settle(*app.window);
+    const QString chosen = app.client->selectedOutput();
+    const bool pairMaximised = app.window->visibility() == QWindow::Maximized;
+    const bool thenMaximised = twiceAt(beside) && becomes(app, QWindow::Maximized);
+    expect(chosen == u"DP-1" && !pairMaximised && thenMaximised,
+           QStringLiteral("S15.1280: a click on Studio and then one beside it, chosen %1, leave the window maximised %2; a double click there "
+                          "after them maximises it %3")
+               .arg(chosen).arg(pairMaximised).arg(thenMaximised));
+}
+
+// Where the window keeps the panel's width, read anew: the number, -1 for a file with none, -2 for no file.
+QString windowFile() {
+    return qEnvironmentVariable("XDG_STATE_HOME") + QStringLiteral("/wallpaperx/window.json");
+}
+double keptWidth() {
+    QFile file(windowFile());
+    if (!file.open(QIODevice::ReadOnly)) return -2;
+    const QJsonValue width = QJsonDocument::fromJson(file.readAll()).object().value(QStringLiteral("panel_width"));
+    return width.isDouble() ? width.toDouble() : -1;
+}
+
+// The line between the library and the panel, pressed and pulled to `x` as the user does, and let go.
+void pullLine(App& app, double x) {
+    settle(*app.window);
+    QQuickItem* const panel = viewIn(app.root(), "WallpaperPanel");
+    if (panel == nullptr) return;
+    const QPoint from(qRound(sceneRect(panel).left()), app.window->height() / 2);
+    const QPoint to(qRound(x), from.y());
+    QTest::mousePress(app.window, Qt::LeftButton, {}, from);
+    for (int i = 1; i <= 4; ++i) QTest::mouseMove(app.window, from + (to - from) * i / 4);
+    QTest::mouseRelease(app.window, Qt::LeftButton, {}, to);
+    settle(*app.window);
+}
+
+void panelWidth(const QString& scratch) {
+    const Given given{.screens = twoScreens(), .wallpapers = someWallpapers(), .showing = {{QStringLiteral("DP-1"), QStringLiteral("ocean")}}};
+    // Every window of this file reads the same file: none is left for the phases after this one.
+    struct Forget {
+        ~Forget() { QFile::remove(windowFile()); }
+    } forget;
+    if (QFile::exists(windowFile()) && !QFile::remove(windowFile())) {
+        testing::harnessFailure("S15.1281: " + windowFile().toStdString() + " could not be removed");
+        return;
+    }
+    const auto widthOf = [](App& app) {
+        settle(*app.window);
+        const QQuickItem* const panel = viewIn(app.root(), "WallpaperPanel");
+        return panel != nullptr ? panel->width() : -1;
+    };
+    // Each start a lambda: one that cannot go on still leaves the next to be graded.
+    [&] {
+        App app(scratch + QStringLiteral("/panel-width"), given);
+        if (!app.ok()) return;
+        QQuickItem* const panel = viewIn(app.root(), "WallpaperPanel");
+        QQuickItem* const library = viewIn(app.root(), "LibraryView");
+        const auto left = [&] { return sceneRect(panel).left(); };
+        // GOAL: S15.1281 -- the line between the library and the panel, pulled, makes the panel as much wider or narrower, and what it comes
+        //       to is kept; never wider than 640 px nor narrower than the panel's controls need; a double click on it brings back the usual
+        //       360 px and keeps none.
+        // WHY-THIS-SHAPE: pulled with the pointer from where the line is drawn, and the kept file read from the disk, so a drag that only moves
+        //       the picture, or a width that never reaches the file, shows. The least is the panel's own, whatever the text size makes it.
+        // CONTROL: control_batch.sh 2026-12-21, each alone, reverted, in app/qml/Main.qml: the line's onPositionChanged made `{}` -> red, "S15.1281:
+        //       pulled 100 px left, the panel is 360 px wide"; onReleased not keeping it -> red, "pulled 100 px left, the panel is 360 px wide and -2 is kept"; the panel's `Theme.widestPanel`
+        //       deleted -> red, "S15.1281: pulled to the window's left"; its `Math.max(leastWidth,` deleted -> red, "S15.1281: pulled to the
+        //       window's right"; the TapHandler's double tap made `{}` -> red, "S15.1281: a double click on the line".
+        const double usual = widthOf(app);
+        const double least = panel != nullptr ? panel->property("leastWidth").toDouble() : 0;
+        if (panel == nullptr || library == nullptr || least < 200 || least >= usual) {
+            expect(false, QStringLiteral("S15.1281: the panel is %1 px wide at the start, its least %2").arg(usual).arg(least));
+            return;
+        }
+        pullLine(app, left() - 100);
+        const double wider = widthOf(app);
+        const double keptWider = keptWidth();
+        expect(usual == 360 && wider == 460 && keptWider == 460,
+               QStringLiteral("S15.1281: at the start the panel is %1 px wide; pulled 100 px left, the panel is %2 px wide and %3 is kept").arg(usual).arg(wider).arg(keptWider));
+        pullLine(app, 30);
+        const double widest = widthOf(app);
+        expect(widest == 640 && keptWidth() == 640, QStringLiteral("S15.1281: pulled to the window's left, the panel is %1 px wide and %2 is kept").arg(widest).arg(keptWidth()));
+        pullLine(app, app.window->width() - 30);
+        const double narrowest = widthOf(app);
+        expect(narrowest == least && keptWidth() == least,
+               QStringLiteral("S15.1281: pulled to the window's right, the panel is %1 px wide, its least %2, and %3 is kept").arg(narrowest).arg(least).arg(keptWidth()));
+        QTest::mouseDClick(app.window, Qt::LeftButton, {}, QPoint(qRound(left()), app.window->height() / 2));
+        const double back = widthOf(app);
+        expect(back == usual && keptWidth() == -1, QStringLiteral("S15.1281: a double click on the line makes the panel %1 px wide and keeps %2").arg(back).arg(keptWidth()));
+
+        // GOAL: S15.1281 -- in a window too narrow for the panel's kept width beside the library at its least, the panel gives way, down to
+        //       its own least, the library keeping its least; a wider window gives it back that width, which stays kept throughout.
+        // CONTROL: app/qml/Main.qml, control_batch.sh 2026-12-21, reverted: the panel's `body.width - libraryView.leastWidth` deleted -> red,
+        //       "S15.1281: kept at 520 px, in a window 700 px wide the panel is 520".
+        // COVERAGE-ASSERT: the window narrow enough that the panel had to give way, and at the window's least, were each graded.
+        pullLine(app, left() - 160);
+        const double kept = widthOf(app);
+        QStringList sizes;
+        int graded = 0;
+        for (const int w : {700, app.window->minimumWidth(), 1280}) {
+            app.window->resize(w, 800);
+            if (!waitFor([&] { return app.window->width() == w; }, kWaitMs) || !settle(*app.window)) {
+                testing::harnessFailure("S15.1281: the offscreen window was not resized");
+                return;
+            }
+            const double now = widthOf(app);
+            const double libraryLeast = library->property("leastWidth").toDouble();
+            const bool givesWay = w == 1280 ? now == kept : std::abs(now - std::max(least, w - libraryLeast)) < 0.5 && now < kept;
+            const bool libraryWhole = sceneRect(library).width() >= libraryLeast - 0.5 && std::abs(sceneRect(panel).right() - w) < 0.5;
+            graded += givesWay && w != 1280 ? 1 : 0;
+            expect(givesWay && libraryWhole && keptWidth() == kept,
+                   QStringLiteral("S15.1281: kept at %1 px, in a window %2 px wide the panel is %3, the library %4 of its least %5, and %6 is kept")
+                       .arg(kept).arg(w).arg(now).arg(sceneRect(library).width()).arg(libraryLeast).arg(keptWidth()));
+        }
+        expect(kept == 520 && graded == 2, QStringLiteral("S15.1281: the panel was pulled to %1 px, and gave way in %2 of 2 narrow windows").arg(kept).arg(graded));
+    }();
+
+    // GOAL: S15.1281 -- the panel's width is the one kept when the app starts again.
+    // CONTROL: app/window_settings.cpp, the constructor reading nothing (control_batch.sh 2026-12-21, reverted) -> red, "S15.1281: started again
+    //       with 520 kept, the panel is 360 px wide".
+    [&] {
+        App app(scratch + QStringLiteral("/panel-width-again"), given);
+        if (!app.ok()) return;
+        const double kept = keptWidth();
+        const double now = widthOf(app);
+        expect(kept == 520 && now == 520, QStringLiteral("S15.1281: started again with %1 kept, the panel is %2 px wide").arg(kept).arg(now));
+    }();
+
+    // GOAL: S15.1282 -- a kept file that is damaged, or holds no width the panel can have, gives the panel its usual 360 px at the start.
+    // WHY-THIS-SHAPE: four ways the file can be wrong, each a start of its own, and the file is checked to be there as written before each.
+    // CONTROL: app/qml/Main.qml's `windowSettings.panelWidth > 0` made `>= 0` (control_batch.sh 2026-12-21, reverted) -> red, "S15.1282: with
+    //       the file holding [not json{], the panel is".
+    // COVERAGE-ASSERT: all four were graded.
+    int graded = 0;
+    int started = 0;
+    for (const QByteArray& damaged : {QByteArray("not json{"), QByteArray("[520]"), QByteArray(R"({"panel_width": "wide"})"), QByteArray(R"({"panel_width": -520})")}) {
+        if (!QDir().mkpath(QFileInfo(windowFile()).path()) || !writeBytes(windowFile(), damaged)) {
+            testing::harnessFailure("S15.1282: " + windowFile().toStdString() + " could not be written");
+            return;
+        }
+        App app(scratch + QStringLiteral("/panel-damaged-%1").arg(started++), given);
+        if (!app.ok()) continue;
+        const double now = widthOf(app);
+        expect(now == 360, QStringLiteral("S15.1282: with the file holding [%1], the panel is %2 px wide").arg(QString::fromUtf8(damaged)).arg(now));
+        ++graded;
+    }
+    expect(graded == 4, QStringLiteral("S15.1282: %1 of 4 damaged files were graded").arg(graded));
 }
 
 void screensFit(const QString& scratch) {
-    // GOAL: S15.54 -- at any size of the window every screen is whole in view, under the top bar and above the tabs, with its name in it, a
-    //       mirror's band and the chosen one's mark too; and a larger window draws them larger.
+    // GOAL: S15.54 -- at any size of the window every screen is whole in view, clear of the logo, beside the panel and above the tabs, with its
+    //       name in it, a mirror's band and the chosen one's mark too; and a larger window draws them larger.
     // WHY-THIS-SHAPE: the window itself, since what the drawing is given comes from Main.qml, the stage and the library's page; the drawing's
     //       own arithmetic is app_monitor_picker's. Beside a portrait screen the height binds, four in a row the width, and the stacked pair
-    //       with a mirror is the highest. The lowest is chosen, its mark hanging below it.
-    // CONTROL: control_batch.sh 2026-12-20, each alone, reverted: app/qml/ScreenStage.qml, the drawing twice as high as its place -> red, "S15.54:
-    //       landscape beside portrait at 1280x800: "; app/qml/Main.qml, stageHeight always the least -> red, "S15.54: four in a row, or the
-    //       others, no larger in a larger window"; app/qml/LibraryView.qml, the tabs drawn half a stage higher -> red, "is not between
-    //       the top bar and the tabs"; app/qml/MonitorPicker.qml, a name only on a screen drawn 200 high -> red, "does not say its name".
-    // COVERAGE-ASSERT: every screen of every layout was measured at every size.
+    //       with a mirror is the highest. The lowest is chosen, so its mark, drawn apart from it, hangs below it.
+    // CONTROL: control_batch.sh 2026-12-21, each alone, reverted: app/qml/ScreenStage.qml, the drawing twice as high as its place -> red, "S15.54:
+    //       landscape beside portrait at 1280x800: "; its `corner` given no size -> red, "S15.54: landscape beside portrait at 700x480: DP-1, at
+    //       24,33 187x105, lies over the logo, at 24,21 125x22"; app/qml/Main.qml, stageHeight always the least -> red, "S15.54: four in a row, or
+    //       the others, no larger in a larger window"; app/qml/LibraryView.qml, the tabs drawn half a stage higher -> red, "is not above the tabs
+    //       and beside the panel, 0,0 340x138"; app/qml/MonitorPicker.qml, a name only on a screen drawn 200 high -> red, "does not say its name";
+    //       the chosen one's mark 30 px lower -> red, "DP-2, at 207,63 95x205, is not above the tabs and beside the panel".
+    // COVERAGE-ASSERT: every screen of every layout was measured at every size, and the chosen one's mark with it.
     struct Layout {
         const char* name;
         QList<Screen> screens;
@@ -1358,17 +1633,24 @@ void screensFit(const QString& scratch) {
     if (!app.ok()) return;
     Window w = app.view();
     int measured = 0;
+    int marks = 0;
     for (const Layout& layout : layouts) {
         QList<double> widths;
         for (const QSize size : {QSize(700, 480), QSize(1280, 800), QSize(1280, 2000), QSize(2560, 1400)}) {
             const QString at = QStringLiteral("S15.54: %1 at %2x%3: ").arg(QLatin1String(layout.name)).arg(size.width()).arg(size.height());
-            if (w.show("S15.54", layoutOf(layout.screens), size) == nullptr || !w.client.select(QLatin1String(layout.chosen)) || !settle(w.window)) {
+            QQuickItem* const picker = w.show("S15.54", layoutOf(layout.screens), size);
+            if (picker == nullptr || !w.client.select(QLatin1String(layout.chosen)) || !settle(w.window)) {
                 expect(false, at + QStringLiteral("the screens were never shown with one chosen"));
                 return;
             }
-            const QRectF bar = sceneRect(viewIn(app.root(), "TopBar"));
             const QQuickItem* const gear = buttonNamed(app.root(), QStringLiteral("Settings"));
-            const QRectF room(QPointF(0, bar.bottom()), QPointF(w.window.width(), gear != nullptr ? sceneRect(gear).top() : 0));
+            const QQuickItem* const panel = viewIn(app.root(), "WallpaperPanel");
+            const QRectF room(QPointF(0, 0), QPointF(panel != nullptr ? sceneRect(panel).left() : 0, gear != nullptr ? sceneRect(gear).top() : 0));
+            const QRectF logo = logoAt(app);
+            QRectF mark;
+            for (QQuickItem* part : allInheriting(picker, "QQuickItem")) {
+                if (part->isVisible() && isView(part, "AccentMark")) mark = sceneRect(part);
+            }
             for (const Screen& s : layout.screens) {
                 const QQuickItem* const tile = app.screen(s.name);
                 if (tile == nullptr || !tile->isVisible()) {
@@ -1376,11 +1658,13 @@ void screensFit(const QString& scratch) {
                     continue;
                 }
                 QRectF whole = sceneRect(tile);
-                for (const QQuickItem* part : tile->childItems()) {
-                    if (part->isVisible() && isView(part, "AccentMark")) whole |= sceneRect(part);
+                if (QLatin1String(s.name) == QLatin1String(layout.chosen) && !mark.isEmpty()) {
+                    whole |= mark;
+                    ++marks;
                 }
                 expect(room.adjusted(-0.5, -0.5, 0.5, 0.5).contains(whole),
-                       at + QStringLiteral("%1, at %2, is not between the top bar and the tabs, %3").arg(QLatin1String(s.name), rectText(whole), rectText(room)));
+                       at + QStringLiteral("%1, at %2, is not above the tabs and beside the panel, %3").arg(QLatin1String(s.name), rectText(whole), rectText(room)));
+                expect(!logo.isEmpty() && !logo.intersects(whole), at + QStringLiteral("%1, at %2, lies over the logo, at %3").arg(QLatin1String(s.name), rectText(whole), rectText(logo)));
                 // A mirror's band may be too low for any words: mirrorWords() has those.
                 expect(s.mirrorOf.isValid() || textsUnder(const_cast<QQuickItem*>(tile)).contains(QLatin1String(s.name)),
                        at + QStringLiteral("%1 does not say its name").arg(QLatin1String(s.name)));
@@ -1392,73 +1676,87 @@ void screensFit(const QString& scratch) {
                QStringLiteral("S15.54: four in a row, or the others, no larger in a larger window: %1 is %2, %3 and %4 px wide")
                    .arg(QLatin1String(layout.name)).arg(widths.value(0)).arg(widths.value(1)).arg(widths.value(3)));
     }
-    expect(measured == 36, QStringLiteral("S15.54: %1 screens were measured, not 36").arg(measured));
+    expect(measured == 36 && marks == 12, QStringLiteral("S15.54: %1 screens were measured, not 36, and %2 marks, not 12").arg(measured).arg(marks));
 }
 
 void mirrorWords(const QString& scratch) {
-    // GOAL: S15.54 -- a mirror's band shows its name where that fits in it, and under it what it mirrors where both fit, and no line it would cut
-    //       off. Whatever it shows, what a screen reader is given names the screen and the one it mirrors.
-    // WHY-THIS-SHAPE: a phase of its own, over window heights with room for neither line, for one and for both; two sizes, one of each kind,
-    //       would not show a line dropped too early. What a line needs is its own height as it is in the highest window, never whether it is
-    //       shown. LIMIT: a band within 4 px of what a line needs may do either.
+    // GOAL: S15.54 -- a mirror's band shows its name where that fits in it below the chosen screen's mark, and under it what it mirrors where
+    //       both fit, and no line it would cut off. Whatever it shows, what a screen reader is given names the screen and the one it mirrors.
+    // WHY-THIS-SHAPE: a small screen mirrored beside a large one, so the band is low enough for no line at the smaller windows; window sizes
+    //       from those to ones with room for both, so a line dropped too early shows. What a line needs is its own height as it is in the
+    //       largest window, and its room the band below the mark of the screen it mirrors, which is chosen, never whether it is shown.
+    //       LIMIT: a band within 1.5 px of what a line needs may do either.
     // CONTROL: app/qml/MonitorPicker.qml, control_batch.sh 2026-12-21, each alone, reverted: the name shown whatever the room -> red, "S15.54: in a
-    //       window 800 high the mirror's band is 11.5 high and says [HDMI-A-1], cut off 1"; the line under it so -> red, "and says
-    //       [HDMI-A-1|mirrors DP-2], cut off 1"; the name only where twice its height fits -> red, "and says [], cut off 0; its name needs"; the line
-    //       under it given room for two -> red, "and says [HDMI-A-1], cut off 0; its name needs"; the name never shown -> red, "S15.54: in a window
-    //       2000 high the mirror's band, "; the accessible name "" while the name is not shown -> red, "a screen reader is told "" of the mirror's
-    //       band, which says []".
-    // COVERAGE-ASSERT: heights showing no line, the name alone and both were each met.
+    //       window 1280x640 the mirror's band has 15 px below the mark (at 647,236 45x3) and says [HDMI-A-1], cut off 1"; the line under it so ->
+    //       red, "says [HDMI-A-1|mirrors DP-2], cut off 1"; the name only where twice its height fits -> red, "and says [], cut off 0; its name
+    //       needs"; the line under it given room for two -> red, "says [HDMI-A-1], cut off 0; its name needs"; the room not counting the mark ->
+    //       red, "has 29 px below the mark (at 767,547 74x3) and says [HDMI-A-1|mirrors DP-2], cut off 1"; the name never shown -> red, "S15.54: in a window 2560x2400 the mirror's band"; the accessible name "" while the name is not shown -> red, "a screen
+    //       reader is told "" of the mirror's band".
+    // COVERAGE-ASSERT: sizes showing no line, the name alone and both were each met.
     App app(scratch + QStringLiteral("/mirror"),
-            {.screens = {{"DP-1", 1, 0, 0, 1920, 1080}, {"DP-2", 2, 0, 1080, 1920, 1080}, {"HDMI-A-1", 3, 0, 1080, 1920, 1080, qlonglong(2)}}});
-    if (!app.ok()) return;
+            {.screens = {{"DP-1", 1, 0, 0, 3840, 2160, {}, 1}, {"DP-2", 2, 3840, 1560, 1024, 600}, {"HDMI-A-1", 3, 3840, 1560, 1024, 600, qlonglong(2)}}});
+    if (!app.ok() || !app.client->select(QStringLiteral("DP-2"))) return;
     const QStringList both{QStringLiteral("HDMI-A-1"), QStringLiteral("mirrors DP-2")};
     double nameNeeds = 0;
     double bothNeed = 0;
     int counts[3] = {0, 0, 0};
-    for (int height = 2000; height >= 480; height -= 40) {
-        app.window->resize(1280, height);
-        const bool sized = waitFor([&] { return app.window->height() == height; }, kWaitMs) && settle(*app.window);
+    QList<QSize> sizes{QSize(2560, 2400)};
+    for (int height = 2000; height >= 480; height -= 40) sizes.append(QSize(1280, height));
+    for (int width = 2500; width >= 1300; width -= 60) sizes.append(QSize(width, 1400));
+    for (int width = 1200; width >= 600; width -= 50) sizes.append(QSize(width, 480));
+    for (const QSize size : sizes) {
+        const QString in = QStringLiteral("S15.54: in a window %1x%2").arg(size.width()).arg(size.height());
+        app.window->resize(size);
+        const bool sized = waitFor([&] { return app.window->size() == size; }, kWaitMs) && settle(*app.window);
         QQuickItem* const band = app.screen("HDMI-A-1");
         if (!sized || band == nullptr || !band->isVisible()) {
-            expect(false, QStringLiteral("S15.54: in a window %1 high (sized %2) the mirror has no band").arg(height).arg(sized));
+            expect(false, in + QStringLiteral(" (sized %1) the mirror has no band").arg(sized));
             return;
         }
         QList<QQuickItem*> lines = allInheriting(band, "QQuickText");
         lines.removeIf([](const QQuickItem* line) { return !line->isVisible(); });
         const QStringList says = textsUnder(band);
-        if (height == 2000) {
+        if (sizes.indexOf(size) == 0) {
             if (says != both) {
-                expect(false, QStringLiteral("S15.54: in a window 2000 high the mirror's band, %1 high, says [%2]").arg(band->height()).arg(says.join(u'|')));
+                expect(false, in + QStringLiteral(" the mirror's band, %1 high, says [%2]").arg(band->height()).arg(says.join(u'|')));
                 return;
             }
             nameNeeds = lines[0]->implicitHeight();
             bothNeed = nameNeeds + lines[1]->implicitHeight();
         }
-        const QRectF room = sceneRect(band).adjusted(0, -0.5, 0, 0.5);
-        double above = room.top();
+        QRectF mark;
+        for (QQuickItem* part : allInheriting(viewIn(app.root(), "MonitorPicker"), "QQuickItem")) {
+            if (part->isVisible() && isView(part, "AccentMark")) mark = sceneRect(part);
+        }
+        const QRectF bandAt = sceneRect(band);
+        // Below the mark where it hangs into the band, and inside the band's 1 px border.
+        const double top = std::max(bandAt.top(), mark.isEmpty() ? bandAt.top() : mark.bottom());
+        const double bottom = bandAt.bottom() - 1;
+        double above = top;
         bool cut = false;
         for (const QQuickItem* line : std::as_const(lines)) {
-            const double top = sceneRect(line).top();
-            const double bottom = top + std::max(line->height(), line->implicitHeight());
-            cut = cut || top < above - 0.5 || bottom > room.bottom();
-            above = bottom;
+            const double lineTop = sceneRect(line).top();
+            const double lineBottom = lineTop + std::max(line->height(), line->implicitHeight());
+            cut = cut || lineTop < above - 0.5 || lineBottom > bottom + 0.5;
+            above = lineBottom;
         }
-        const double high = band->height();
-        const bool enough = says == both.first(says.size()) && (says.size() >= 1 || high < nameNeeds + 4) && (says.size() >= 2 || high < bothNeed + 4);
-        expect(!cut && enough, QStringLiteral("S15.54: in a window %1 high the mirror's band is %2 high and says [%3], cut off %4; its name needs %5 and both lines %6")
-                                   .arg(height).arg(high).arg(says.join(u'|')).arg(cut).arg(nameNeeds).arg(bothNeed));
+        const double room = bottom - top;
+        const bool enough = says == both.first(says.size()) && (says.size() >= 1 || room < nameNeeds + 1.5) && (says.size() >= 2 || room < bothNeed + 1.5);
+        expect(!mark.isEmpty() && !cut && enough,
+               in + QStringLiteral(" the mirror's band has %1 px below the mark (at %2) and says [%3], cut off %4; its name needs %5 and both lines %6")
+                        .arg(room).arg(rectText(mark)).arg(says.join(u'|')).arg(cut).arg(nameNeeds).arg(bothNeed));
         QQmlExpression name(qmlContext(band), band, QStringLiteral("Accessible.name"));
         const QString read = name.evaluate().toString();
-        expect(read == u"HDMI-A-1, mirrors DP-2", QStringLiteral("S15.54: in a window %1 high a screen reader is told \"%2\" of the mirror's band, which says [%3]").arg(height).arg(read, says.join(u'|')));
+        expect(read == u"HDMI-A-1, mirrors DP-2", in + QStringLiteral(" a screen reader is told \"%1\" of the mirror's band, which says [%2]").arg(read, says.join(u'|')));
         ++counts[std::min<qsizetype>(says.size(), 2)];
     }
     expect(counts[0] > 0 && counts[1] > 0 && counts[2] > 0,
-           QStringLiteral("S15.54: the mirror's band said nothing at %1 heights, its name alone at %2 and both lines at %3").arg(counts[0]).arg(counts[1]).arg(counts[2]));
+           QStringLiteral("S15.54: the mirror's band said nothing at %1 sizes, its name alone at %2 and both lines at %3").arg(counts[0]).arg(counts[1]).arg(counts[2]));
 }
 
 void wallpapersInView(const QString& scratch) {
     // GOAL: P4.436 -- at 1280x800 with two monitors, one chosen, a whole row of wallpapers is in view under the tabs.
-    // CONTROL: app/qml/style/Theme.qml, control_batch.sh 2026-12-20, reverted: stageShare 0.25 made 0.7 -> red, "P4.436: the first wallpaper is at".
+    // CONTROL: app/qml/style/Theme.qml, control_batch.sh 2026-12-21, reverted: stageShare 1 / 3 made 0.7 -> red, "P4.436: the first wallpaper is at".
     App app(scratch + QStringLiteral("/row"),
             {.screens = {{"DP-1", 1, 0, 0, 2560, 1440}, {"DP-2", 2, 2560, 0, 1440, 2560}}, .wallpapers = someWallpapers()});
     if (!app.ok()) return;
@@ -2502,7 +2800,7 @@ void otherAppChoice(App& app, const OtherAppSetting& setting) {
     }
 
     // GOAL: P4.400, P4.416, P4.435, P4.443, P4.471 -- a refused change says so at its setting, with the reason, and the selector goes
-    //       back to the choice in force; refused once the settings are closed, the window says so across its top, until Dismiss.
+    //       back to the choice in force; refused once the settings are closed, the window says so across its bottom, until Dismiss.
     // CONTROL: control_batch.sh 2026-12-20, each alone, reverted: app/qml/PanelRow.qml, its failure's text made "" -> red, "P4.400: a refused
     //       choice (failed 1) is said 0 at it, 0 in all"; in app/qml/SettingsView.qml, the audio, the battery and the display-asleep setting given the
     //       fullscreen one's message -> red, "P4.416: a refused choice (failed 1) is said 0 at it", "P4.443: a refused choice (failed 1) is said 0 at it" and
@@ -2610,8 +2908,8 @@ void leastWidth(App& app) {
     // CONTROL: control_batch.sh 2026-12-21, each alone, reverted: app/qml/Main.qml's minimumWidth deleted -> red, "S15.1274: the least width the window
     //       gives the desktop is 0"; without the panel's width -> red, "out of reach: [the search from"; app/qml/LibraryView.qml's leastWidth without
     //       the room for Import and Settings -> red, "out of reach: [Settings from"; without that for the word "Search" -> red, "the search says
-    //       "Search" cut off"; its leastTabs 0 -> red, "S15.1274: as narrow, while an import runs, out of reach: [Settings from"; 400 -> red,
-    //       "S15.1274: the least width the window gives the desktop is 969"; the search given `enabled: false` -> red, "the search took """.
+    //       "Search" cut off"; its leastTabs 0 -> red, "S15.1274: as narrow, while an import runs, out of reach: [Settings from"; 500 -> red,
+    //       "S15.1274: the least width the window gives the desktop is 1022"; the search given `enabled: false` -> red, "the search took """.
     const int least = app.window->minimumWidth();
     expect(least > 0 && least <= 960, QStringLiteral("S15.1274: the least width the window gives the desktop is %1").arg(least));
     if (least <= 0) return;
@@ -2979,7 +3277,7 @@ void presets(App& app) {
            QStringLiteral("P4.432: picking Medium (held %1) sent [%2], showed %3 meanwhile; done %4, then %5").arg(held).arg(sent.join(u','), during).arg(set).arg(after));
 
     // GOAL: P4.432, P4.435 -- a preset refused says so at its setting, with the reason, and the one in force shows chosen, not the one
-    //       picked; refused once the settings are closed, the window says so across its top, until Dismiss.
+    //       picked; refused once the settings are closed, the window says so across its bottom, until Dismiss.
     // CONTROL: control_batch.sh 2026-12-20, each alone, reverted: app/qml/SettingsView.qml, the row's `failure` made "" -> red, "P4.432: Ultra refused (failed 1) is said 0 at it";
     //       app/qml/style/SegmentedChoice.qml, the pressed one left chosen -> red, "P4.432: Ultra refused (failed 1) is said 1 at it, 1 in all, showing
     //       Medium+Ultra"; app/qml/Main.qml, the bar without presetMessage -> red, "P4.432: refused late, it is said 0 before, 0 after".
@@ -3147,6 +3445,52 @@ void settingsWheel(App& app) {
            QStringLiteral("P4.436: the sideways wheel over a selector scrolls the settings %1 px, keeps its value %2 and sends nothing %3").arg(movedSideways).arg(keptSideways).arg(nothingSideways));
 }
 
+// The colour a switch is drawn in while on, and the accent a popup's controls take.
+QString trackColour(const QQuickItem* toggle) {
+    const auto* track = toggle != nullptr ? toggle->property("indicator").value<QQuickItem*>() : nullptr;
+    return track != nullptr ? track->property("color").value<QColor>().name() : QStringLiteral("(none)");
+}
+QString accentIn(QObject* popup) {
+    if (popup == nullptr || qmlContext(popup) == nullptr) return QStringLiteral("(none)");
+    QQmlExpression accent(qmlContext(popup), popup, QStringLiteral("palette.accent"));
+    return accent.evaluate().value<QColor>().name();
+}
+
+void settingsRed(App& app) {
+    // GOAL: S15.1283 -- the settings for every screen are drawn in the logo's red (#ff4d6d), their question before a heavier frame rate too;
+    //       the panel and its own question keep the colour of the chosen screen's wallpaper, the window's, also once the settings are closed.
+    // WHY-THIS-SHAPE: a switch that is on is drawn in the accent, so its track is read in both places; the question opens on the window's
+    //       overlay, outside the settings, so its own accent is read for each selector that asks it. The window's colour is checked not to be
+    //       the red, or the panel's could not tell.
+    // CONTROL: control_batch.sh 2026-12-21, each alone, reverted: app/qml/SettingsView.qml's `palette.accent` deleted -> red, "S15.1283: in the
+    //       settings a switch is drawn"; app/qml/FrameRateChoice.qml's question without `palette.accent: root.palette.accent` -> red, "S15.1283: in the
+    //       settings a switch is drawn #ff4d6d and their question #5896e0"; app/qml/Main.qml's `accent` made `Theme.logoRed` -> red, "S15.1283: the window's colour is #ff4d6d".
+    const QString red = QStringLiteral("#ff4d6d");
+    // Theme.unknownAccent, until the chosen screen's picture is read.
+    if (!waitFor([&] { return app.window->property("accent").value<QColor>().name() != u"#cfd3d9"; }, kWaitMs) || !settle(*app.window)) {
+        testing::harnessFailure("S15.1283: the colour of the chosen screen's wallpaper never came");
+        return;
+    }
+    QQuickItem* const own = switchNamed(app.root(), "Sound on this screen");
+    QQuickItem* const ownBox = boxNamed(app.root(), "Frame rate");
+    const QString windowColour = app.window->property("accent").value<QColor>().name();
+    const QString inPanel = trackColour(own);
+    const QString panelQuestion = accentIn(ownBox != nullptr ? RateBoxes::questionOf(ownBox) : nullptr);
+    everyScreenSettings(*app.window, true);
+    QQuickItem* const every = switchNamed(app.root(), "Sound on every screen");
+    QQuickItem* const everyBox = boxNamed(app.root(), "Frame rate");
+    const QString inSettings = trackColour(every);
+    const QString settingsQuestion = accentIn(everyBox != nullptr ? RateBoxes::questionOf(everyBox) : nullptr);
+    everyScreenSettings(*app.window, false);
+    const QString after = trackColour(own);
+    const bool on = own != nullptr && every != nullptr && own->property("checked").toBool() && every->property("checked").toBool();
+    expect(on && windowColour != red && inPanel == windowColour && panelQuestion == windowColour && after == windowColour,
+           QStringLiteral("S15.1283: the window's colour is %1; in the panel a switch that is on (%2) is drawn %3 and its question %4, and %5 once the "
+                          "settings are closed").arg(windowColour).arg(on).arg(inPanel, panelQuestion, after));
+    expect(inSettings == red && settingsQuestion == red,
+           QStringLiteral("S15.1283: in the settings a switch is drawn %1 and their question %2, not the logo's %3").arg(inSettings, settingsQuestion, red));
+}
+
 // P4.419, P4.420: the line that asks to restart Plasma. No systemd is on this bus, so a restart fails at once.
 void plasmaNotice(Window& w, QQuickItem* root, FakeDaemon& fake, PlasmaUpdate& update) {
     const QString ask = QStringLiteral("Restart Plasma to finish the update. The panels and the desktop disappear for a few seconds, then come back.");
@@ -3227,7 +3571,8 @@ int main(int argc, char* argv[]) {
         {"importMessages", importMessages},       {"unlistedMessage", unlistedMessage},
         {"screenFailureOnce", screenFailureOnce}, {"settingsScreen", settingsScreen},
         {"settingsKeepPlace", settingsKeepPlace}, {"resizedInPlace", resizedInPlace},
-        {"windowButtons", windowButtons},        {"screensFit", screensFit},
+        {"windowButtons", windowButtons},        {"emptyParts", emptyParts},
+        {"panelWidth", panelWidth},               {"screensFit", screensFit},
         {"mirrorWords", mirrorWords},             {"wallpapersInView", wallpapersInView},
         {"percentInName", percentInName},         {"setOnScreen", setOnScreen},
     };
@@ -3282,6 +3627,7 @@ int main(int argc, char* argv[]) {
                              &FakeDaemon::displayAsleep, &FakeDaemon::reportsDisplayAsleep, &ApplyController::displayAsleepState,
                              {{"pause", "Pause"}, {"stop", "Stop (free memory)"}}, namesIn(kDisplayAsleepActions)});
     });
+    settingsPhase("settingsRed", settingsRed);
     settingsPhase("gearInReach", gearInReach);
     settingsPhase("leastWidth", leastWidth);
     settingsPhase("sceneSections", sceneSections);

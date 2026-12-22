@@ -2,13 +2,7 @@
 
 #include "remembered_settings.h"
 
-#include <QDir>
-#include <QFile>
-#include <QFileInfo>
-#include <QJsonDocument>
-#include <QJsonObject>
-#include <QSaveFile>
-#include <QStandardPaths>
+#include "../state_file.h"
 
 #include <utility>
 
@@ -27,22 +21,7 @@ RememberedSettings::RememberedSettings(QString file)
     m_saveDue.setInterval(kSaveDelayMs);
     QObject::connect(&m_saveDue, &QTimer::timeout, &m_saveDue, [this] { save(); });
 
-    QFile in(m_file);
-    if (!in.open(QIODevice::ReadOnly)) {
-        if (in.exists()) {
-            qWarning("wallpaperx: %s could not be read: %s", qUtf8Printable(m_file), qUtf8Printable(in.errorString()));
-        }
-        return;
-    }
-    QJsonParseError error;
-    const QJsonDocument doc = QJsonDocument::fromJson(in.readAll(), &error);
-    if (!doc.isObject()) {
-        // Started afresh; the next change overwrites it.
-        qWarning("wallpaperx: %s is not a settings file (%s); starting without it", qUtf8Printable(m_file),
-                 qUtf8Printable(error.errorString()));
-        return;
-    }
-    const QJsonObject screens = doc.object();
+    const QJsonObject screens = readStateFile(m_file);
     for (auto screen = screens.begin(); screen != screens.end(); ++screen) {
         const QJsonObject wallpapers = screen->toObject();
         for (auto wallpaper = wallpapers.begin(); wallpaper != wallpapers.end(); ++wallpaper) {
@@ -93,18 +72,12 @@ void RememberedSettings::save()
         }
         screens.insert(screen.key(), wallpapers);
     }
-    QDir().mkpath(QFileInfo(m_file).path());
-    QSaveFile out(m_file);
-    if (!out.open(QIODevice::WriteOnly) || out.write(QJsonDocument(screens).toJson(QJsonDocument::Compact)) < 0 ||
-        !out.commit()) {
-        qWarning("wallpaperx: %s could not be written: %s", qUtf8Printable(m_file), qUtf8Printable(out.errorString()));
-    }
+    writeStateFile(m_file, screens);
 }
 
 QString defaultRememberedSettingsFile()
 {
-    return QStandardPaths::writableLocation(QStandardPaths::GenericStateLocation) +
-           QStringLiteral("/wallpaperx/screen-settings.json");
+    return stateFilePath(QLatin1StringView("screen-settings.json"));
 }
 
 } // namespace wallpaperx

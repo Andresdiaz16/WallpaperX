@@ -8,7 +8,7 @@ import QtQuick.Layouts
 import WallpaperX
 import WallpaperXStyle
 
-// A daemon's setting that is one of a few choices, shown as the daemon has it; `wide`, the box fills the row.
+// A daemon's setting that is one of a few choices, shown as the daemon has it.
 PanelRow {
     id: root
 
@@ -38,8 +38,8 @@ PanelRow {
     ComboBox {
         id: box
 
-        Layout.preferredWidth: root.wide ? -1 : 220
-        Layout.fillWidth: root.wide
+        Layout.fillWidth: true
+        Layout.preferredWidth: 220
         textRole: "text"
         valueRole: "action"
         model: root.actions.map(action => ({ action: action, text: root.labels[action] ?? action }))

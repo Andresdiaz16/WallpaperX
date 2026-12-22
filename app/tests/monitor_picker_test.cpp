@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // app/qml/MonitorPicker.qml, driven offscreen by a real KScreenClient reading a fake KScreen on a
-// private bus. Goals S15.13, S15.17, S15.24, S15.26, S15.55 and S15.1257-S15.1259 in GOALS.md.
+// private bus. Goals S15.13, S15.17, S15.24, S15.26, S15.55 and S15.1257-S15.1259 in GOALS.md. The screens clear of the logo
+// beside them are app_library_view's (stageClearOfLogo), where the logo is.
 //
 // Layout on the offscreen platform is the same arithmetic as on a display: item geometry is
 // computed by QML bindings, not by the window system. Pictures are grabbed as Qt's software renderer draws
@@ -120,9 +121,6 @@ struct Picker {
     KScreenClient& client;
     FakeKScreen& fake;
 
-    // How much smaller each tile is drawn than its screen's rectangle, on both sides together.
-    double inset() const { return 2 * root->property("gap").toDouble(); }
-
     Tiles tiles() const {
         Tiles found;
         collectTiles(root, found);
@@ -235,17 +233,16 @@ void realLayout(Picker& p) {
     //       portrait at the left edge, DP-4 landscape to its right and 761 logical pixels lower,
     //       both sized in proportion.
     // WHY-THIS-SHAPE: relative positions and sizes, measured in the tiles' own scale (DP-3's
-    //       height over 2560), so the check survives any window size or margin; the picker's own `gap`
-    //       adds back the room each tile keeps clear and the 2 px tolerance absorbs rounding only.
-    // CONTROL: app/qml/MonitorPicker.qml, control_batch.sh 2026-12-20, each alone, reverted: the tile's y made
-    //       `root.originY + root.gap` -> red, "DP-4 should sit 761 lower"; its height taken from
-    //       `tile.placement.area.width` -> red, "DP-3 should be portrait"; its x made `root.originX + root.gap` ->
-    //       red, "DP-4 should sit 1440 right".
-    const double s = (dp3->height() + p.inset()) / 2560.0;
+    //       height over 2560), so the check survives any window size or margin; the 2 px tolerance absorbs
+    //       the rounding of each edge only.
+    // CONTROL: app/qml/MonitorPicker.qml, control_batch.sh 2026-12-21, each alone, reverted: the tile's `y: tile.at.y` made
+    //       `tile.at.y / 2` -> red, "S15.13: DP-4 should sit 761 lower than DP-3"; its height made `tile.at.width` -> red, "S15.13:
+    //       DP-3 should be portrait"; its x made `tile.at.x * 1.1` -> red, "S15.13: DP-4 should sit 1440 right of DP-3".
+    const double s = dp3->height() / 2560.0;
     expect(s > 0.05, QStringLiteral("S15.13: the tiles are drawn at scale %1, too small to measure").arg(s));
-    expect(dp3->height() > dp3->width() && std::abs((dp3->width() + p.inset()) - 1440 * s) < 2,
+    expect(dp3->height() > dp3->width() && std::abs(dp3->width() - 1440 * s) < 2,
            QStringLiteral("S15.13: DP-3 should be portrait, 1440x2560 at scale %1; its tile is %2").arg(s).arg(rectOf(dp3)));
-    expect(std::abs((dp4->width() + p.inset()) - 2560 * s) < 2 && std::abs((dp4->height() + p.inset()) - 1440 * s) < 2,
+    expect(std::abs(dp4->width() - 2560 * s) < 2 && std::abs(dp4->height() - 1440 * s) < 2,
            QStringLiteral("S15.13: DP-4 should be 2560x1440 at scale %1; its tile is %2").arg(s).arg(rectOf(dp4)));
     expect(std::abs((dp4->x() - dp3->x()) - 1440 * s) < 2,
            QStringLiteral("S15.13: DP-4 should sit 1440 right of DP-3; tiles %1 and %2").arg(rectOf(dp3), rectOf(dp4)));
@@ -302,6 +299,54 @@ void overlappingScreens(Picker& p) {
         p.expectEachClickSelectsItself(c.scenario, *tiles, c.clickable);
     }
 
+    // GOAL: S15.17 -- screens drawn side by side because they overlap each show their whole name, inside their own tile.
+    // WHY-THIS-SHAPE: Qt's own `truncated` on the name, and the name's box inside both the tile and the words' clipping
+    //       column, since a name can be cut by the elide, by the column's clip or by the tile's edge. Two portraits and
+    //       four identical screens added to the three cases above, the four giving the narrowest strips.
+    // CONTROL: app/qml/MonitorPicker.qml, control_batch.sh 2026-12-21, each alone, reverted: the words' `width: tile.width -
+    //       2 * words.inset` made `30` -> red, "S15.17 four: HDMI-A-1's name is cut: truncated 1" (`tile.width / 4` stays green:
+    //       the strips are wide enough); the words' `height: Math.min(implicitHeight, tile.height - 2)` made `4` -> red, "S15.17
+    //       identical: DP-3's name is cut: truncated 0, at (12,466 226x18) in the tile (0,198 250x282) and its words (12,466 226x4)".
+    // COVERAGE-ASSERT: every tile of all five cases was read, 14 names.
+    const Case readable[] = {
+        cases[0], cases[1], cases[2],
+        {"S15.17 portraits",
+         {output({.name = QStringLiteral("DP-1"), .id = 1, .width = qlonglong(1440), .height = qlonglong(2560)}),
+          output({.name = QStringLiteral("HDMI-A-1"), .id = 2, .width = qlonglong(1440), .height = qlonglong(2560)})},
+         {QStringLiteral("DP-1"), QStringLiteral("HDMI-A-1")}},
+        {"S15.17 four",
+         {at("DP-1", 1, 0, 0), at("DP-2", 2, 0, 0), at("HDMI-A-1", 3, 0, 0), at("HDMI-A-2", 4, 0, 0)},
+         {QStringLiteral("DP-1"), QStringLiteral("DP-2"), QStringLiteral("HDMI-A-1"), QStringLiteral("HDMI-A-2")}},
+    };
+    int names = 0;
+    for (const Case& c : readable) {
+        const auto tiles = p.show(c.scenario, configOf(c.outputs), c.clickable);
+        if (!tiles) {
+            continue;
+        }
+        p.expectNoOverlap(c.scenario, *tiles);
+        for (const QString& name : c.clickable) {
+            QQuickItem* tile = tiles->screens.value(name);
+            QQuickItem* label = nullptr;
+            for (QQuickItem* text : tile ? allInheriting(tile, "QQuickText") : QList<QQuickItem*>{}) {
+                if (text->isVisible() && text->property("text").toString() == name) label = text;
+            }
+            if (label == nullptr) {
+                expect(false, QStringLiteral("%1: %2's tile shows no name").arg(QLatin1String(c.scenario), name));
+                continue;
+            }
+            ++names;
+            const QRectF box = sceneRect(label).adjusted(0.5, 0.5, -0.5, -0.5);
+            const bool whole = !label->property("truncated").toBool() && sceneRect(tile).contains(box) &&
+                               sceneRect(label->parentItem()).contains(box);
+            expect(whole, QStringLiteral("%1: %2's name is cut: truncated %3, at %4 in the tile %5 and its words %6")
+                              .arg(QLatin1String(c.scenario), name)
+                              .arg(label->property("truncated").toBool())
+                              .arg(rectOf(label), rectOf(tile), rectOf(label->parentItem())));
+        }
+    }
+    expect(names == 14, QStringLiteral("S15.17: %1 of 14 names of overlapping screens were read").arg(names));
+
     // GOAL: S15.17 -- a tile sharing its area says so: "same area as" the other screen's name.
     // CONTROL: app/qml/MonitorPicker.qml, control_batch.sh 2026-12-20, reverted: the tile's sharedLabel given `visible:
     //       false` -> red, "DP-3's tile does not say it shares its area".
@@ -329,8 +374,8 @@ void overlappingScreens(Picker& p) {
         if (!dp1 || !dp2) {
             expect(false, QStringLiteral("S15.17 fractional: no DP-1 and DP-2 tiles; got %1").arg(keys(tiles->screens)));
         } else {
-            const double s = (dp2->height() + p.inset()) / 1080.0;
-            expect(std::abs((dp1->width() + p.inset()) - (2560 / 1.5) * s) < 2 && std::abs((dp2->width() + p.inset()) - 1920 * s) < 2,
+            const double s = dp2->height() / 1080.0;
+            expect(std::abs(dp1->width() - (2560 / 1.5) * s) < 2 && std::abs(dp2->width() - 1920 * s) < 2,
                    QStringLiteral("S15.17 fractional: DP-1 should be 1706.67 wide and DP-2 1920 at scale %1; tiles %2 and %3")
                        .arg(s)
                        .arg(rectOf(dp1), rectOf(dp2)));
@@ -338,6 +383,78 @@ void overlappingScreens(Picker& p) {
                    QStringLiteral("S15.17 fractional: DP-2 should sit 1706 right of DP-1; tiles %1 and %2").arg(rectOf(dp1), rectOf(dp2)));
         }
     }
+}
+
+QString sizeText(QSize size) {
+    return QStringLiteral("%1x%2").arg(size.width()).arg(size.height());
+}
+
+// Screens that touch on the desktop.
+void touchingScreens(Picker& p) {
+    struct Touch {
+        const char* first;
+        const char* second;
+        bool across;  // `second` to the right of `first`; otherwise under it
+    };
+    struct Case {
+        const char* scenario;
+        QVariantList outputs;
+        QStringList names;
+        QList<Touch> touches;
+    };
+    const auto at = [](const char* name, qlonglong id, qlonglong x, qlonglong y, qlonglong w = 1920, qlonglong h = 1080) {
+        return output({.name = QString::fromLatin1(name), .id = id, .x = x, .y = y, .width = w, .height = h});
+    };
+    const Case cases[] = {
+        {"S15.13 touching in a row", {at("DP-1", 1, 0, 0), at("DP-2", 2, 1920, 0)}, {QStringLiteral("DP-1"), QStringLiteral("DP-2")},
+         {{"DP-1", "DP-2", true}}},
+        {"S15.13 touching in a column", {at("DP-1", 1, 0, 0), at("DP-2", 2, 0, 1080)}, {QStringLiteral("DP-1"), QStringLiteral("DP-2")},
+         {{"DP-1", "DP-2", false}}},
+        {"S15.13 touching, a portrait beside a lower one", {at("DP-3", 1, 0, 0, 1440, 2560), at("DP-4", 2, 1440, 761, 2560, 1440)},
+         {QStringLiteral("DP-3"), QStringLiteral("DP-4")}, {{"DP-3", "DP-4", true}}},
+        {"S15.13 touching in an L",
+         {at("DP-1", 1, 0, 0, 2560, 1440), at("DP-2", 2, 2560, 0, 1440, 2560), at("DP-3", 3, 0, 1440)},
+         {QStringLiteral("DP-1"), QStringLiteral("DP-2"), QStringLiteral("DP-3")}, {{"DP-1", "DP-2", true}, {"DP-1", "DP-3", false}}},
+    };
+    // GOAL: S15.13 -- screens that touch on the desktop are drawn touching, at any size of the drawing: no gap and no overlap
+    //       between their tiles.
+    // WHY-THIS-SHAPE: the shared edge of each touching pair, compared within half a pixel, at sizes whose scales round each
+    //       edge differently (777x333 is no round fraction of any of them); tiles rounded by size rather than by edge would
+    //       open or close a pixel at some of them. The no-overlap check alone would pass tiles kept apart.
+    // CONTROL: app/qml/MonitorPicker.qml, control_batch.sh 2026-12-21, each alone, reverted: drawn() giving each tile 3 px
+    //       less on every side -> red, "S15.13 touching in a row: at 1000x700 DP-1 ends at 497 and DP-2 starts at 503"; drawn()
+    //       rounding the width and height rather than the far edges -> red, "S15.13 touching, a portrait beside a lower one: at
+    //       777x333 DP-3 ends at 321 and DP-4 starts at 320".
+    // COVERAGE-ASSERT: 5 pairs at 5 sizes, 25 shared edges, were measured.
+    int edges = 0;
+    for (const Case& c : cases) {
+        if (!p.show(c.scenario, configOf(c.outputs), c.names)) {
+            continue;
+        }
+        for (const QSize size : {QSize(1000, 700), QSize(1232, 166), QSize(300, 700), QSize(2100, 520), QSize(777, 333)}) {
+            p.resize(size);
+            const Tiles tiles = p.tiles();
+            for (const Touch& t : c.touches) {
+                QQuickItem* a = tiles.screens.value(QString::fromLatin1(t.first));
+                QQuickItem* b = tiles.screens.value(QString::fromLatin1(t.second));
+                if (!a || !b) {
+                    expect(false, QStringLiteral("%1: at %2 no tile for %3 or %4").arg(QLatin1String(c.scenario), sizeText(size), QLatin1String(t.first), QLatin1String(t.second)));
+                    continue;
+                }
+                ++edges;
+                const QRectF ra = sceneRect(a);
+                const QRectF rb = sceneRect(b);
+                const double end = t.across ? ra.right() : ra.bottom();
+                const double start = t.across ? rb.left() : rb.top();
+                expect(std::abs(end - start) < 0.5,
+                       QStringLiteral("%1: at %2 %3 ends at %4 and %5 starts at %6; they touch on the desktop (tiles %7 and %8)")
+                           .arg(QLatin1String(c.scenario), sizeText(size), QLatin1String(t.first)).arg(end)
+                           .arg(QLatin1String(t.second)).arg(start).arg(rectOf(a), rectOf(b)));
+            }
+        }
+    }
+    p.resize(QSize(1000, 700));
+    expect(edges == 25, QStringLiteral("S15.13: %1 of 25 shared edges were measured").arg(edges));
 }
 
 // S15.24: replicas.
@@ -497,18 +614,24 @@ void percentInNames(Picker& p) {
            QStringLiteral("S15.55: the footer reads \"%1\"").arg(footer != lines.end() ? *footer : QStringLiteral("(no footer)")));
 }
 
-// `tile`'s mark, the accent line under the chosen screen, shown or not; null when it has none.
-QQuickItem* markOf(const QQuickItem* tile) {
-    for (QQuickItem* child : tile->childItems()) {
-        if (QLatin1String(child->metaObject()->className()).startsWith(QLatin1String("AccentMark"))) {
-            return child;
+// The picker's mark, the accent line drawn under the chosen screen, shown or not; null when it has none.
+QQuickItem* markIn(QQuickItem* root) {
+    for (QQuickItem* item : allInheriting(root, "QQuickItem")) {
+        if (QLatin1String(item->metaObject()->className()).startsWith(QLatin1String("AccentMark"))) {
+            return item;
         }
     }
     return nullptr;
 }
 
-QString sizeText(QSize size) {
-    return QStringLiteral("%1x%2").arg(size.width()).arg(size.height());
+// Whether `mark` is shown under `tile`: across its middle, its lower edge at most a few pixels from the tile's.
+bool markUnder(const QQuickItem* mark, const QQuickItem* tile) {
+    if (mark == nullptr || !mark->isVisible() || mark->width() < 1) {
+        return false;
+    }
+    const QRectF m = sceneRect(mark);
+    const QRectF t = sceneRect(tile);
+    return m.center().x() > t.left() && m.center().x() < t.right() && m.bottom() >= t.bottom() - 4 && m.bottom() <= t.bottom() + 12;
 }
 
 // S15.1257: the drawing at the sizes the app's window gives it.
@@ -528,10 +651,11 @@ void wholeAtAnySize(Picker& p) {
     //       height at another; the lowest screen is the chosen one, since its mark hangs lowest. Sizes are the ones the
     //       window gives: its least height and width, a tall narrow one and a large one. The share is a floor and not a
     //       size: a drawing that never grew would fit every time.
-    // CONTROL: app/qml/MonitorPicker.qml, control_batch.sh 2026-12-20, each alone, reverted: layoutScale from the width alone
-    //       -> red, "S15.1257: at 1232x166 DP-1's tile"; from the height alone -> red, "S15.1257: at 300x700 DP-1's tile";
-    //       a scale of 0.03 -> red, "the drawing takes"; the tile's name label shown only from 200 px of tile height on ->
-    //       red, "at 1232x166 DP-1's tile does not say its name".
+    // CONTROL: app/qml/MonitorPicker.qml, control_batch.sh 2026-12-21, each alone, reverted: layoutScale made `width /
+    //       bounds.width` -> red, "S15.1257: at 1232x166 DP-1's tile (0,-644 788x443) is not whole"; made `ground / bounds.height`
+    //       -> red, "S15.1257: at 300x700 DP-1's tile"; made `0.03` -> red, "at 1232x166 the drawing takes 120x81"; the name
+    //       label shown only from 200 px of tile height on -> red, "at 1232x166 DP-1's tile does not say its name"; the mark's
+    //       `visible` made `false` -> red, "at 1232x166 the chosen DP-3 has no mark under it".
     int graded = 0;
     for (const QSize size : {QSize(1232, 166), QSize(300, 700), QSize(2100, 520), QSize(1000, 700)}) {
         p.resize(size);
@@ -545,8 +669,10 @@ void wholeAtAnySize(Picker& p) {
                 continue;
             }
             QRectF whole = sceneRect(tile);
-            if (const QQuickItem* mark = markOf(tile); mark && mark->isVisible()) {
-                whole |= sceneRect(mark);
+            if (name == p.client.selectedOutput()) {
+                const QQuickItem* mark = markIn(p.root);
+                expect(markUnder(mark, tile), QStringLiteral("S15.1257: at %1 the chosen %2 has no mark under it").arg(sizeText(size), name));
+                if (mark != nullptr) whole |= sceneRect(mark);
             }
             drawn |= whole;
             expect(room.adjusted(-0.5, -0.5, 0.5, 0.5).contains(whole),
@@ -636,9 +762,9 @@ void screensAndWallpapers(Picker& p) {
     };
     const auto marks = [&] {
         QString out;
+        const QQuickItem* mark = markIn(p.root);
         for (QQuickItem* tile : {first, second, third}) {
-            const QQuickItem* mark = markOf(tile);
-            out += mark == nullptr ? u'?' : mark->isVisible() ? u'1' : u'0';
+            out += mark == nullptr ? u'?' : markUnder(mark, tile) ? u'1' : u'0';
         }
         return out;
     };
@@ -665,10 +791,11 @@ void screensAndWallpapers(Picker& p) {
     // WHY-THIS-SHAPE: the window is grabbed, so what is graded is the picture drawn at the place of its screen, bright for the
     //       chosen one and dark for the other; the previews' status alone would pass two screens with swapped pictures. The
     //       opacities are waited for because they fade; a fade that never ends fails.
-    // CONTROL: app/qml/MonitorPicker.qml, control_batch.sh 2026-12-20, each alone, reverted: the tile's opacity made 1 -> red,
-    //       "S15.1259: with the first chosen"; the mark's `visible: tile.selected` made `visible: true` -> red, "marks 111"; the
-    //       picture's source taken from `root.shown[root.kscreen.selectedOutput]` -> red, "S15.1258: with the first chosen the
-    //       pictures are bright red, dim red".
+    // CONTROL: app/qml/MonitorPicker.qml, control_batch.sh 2026-12-21, each alone, reverted: the tile's opacity made 1 -> red,
+    //       "S15.1259: with the first chosen it is bright and the others dimmed 0"; the mark placed under the first screen whatever
+    //       is chosen (`root.tiles[root.placed[0].outputName]`) -> red, "S15.1259: after a click on the second ... marks 100"; the
+    //       picture taken from `root.shown[root.kscreen.selectedOutput]` -> red, "S15.1258: with the first chosen the pictures are
+    //       bright red, dim red".
     // COVERAGE-ASSERT: both pictures were loaded before the first grab.
     const auto loaded = [&] {
         int ready = 0;
@@ -793,7 +920,7 @@ int main(int argc, char* argv[]) {
     const std::pair<const char*, void (*)(Picker&)> phases[] = {
         {"realLayout", realLayout},         {"overlappingScreens", overlappingScreens}, {"mirroredScreens", mirroredScreens},
         {"emptyConnector", emptyConnector}, {"percentInNames", percentInNames},         {"wholeAtAnySize", wholeAtAnySize},
-        {"screensAndWallpapers", screensAndWallpapers},
+        {"screensAndWallpapers", screensAndWallpapers}, {"touchingScreens", touchingScreens},
     };
     for (const auto& [name, phase] : phases) {
         if (wallpaperx::testing::phaseSelected(name)) wallpaperx::testing::guardedPhase(name, [&] { phase(p); });

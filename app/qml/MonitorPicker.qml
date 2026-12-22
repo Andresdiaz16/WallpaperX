@@ -10,8 +10,8 @@ import QtQuick.Templates as T
 import WallpaperX
 import WallpaperXStyle
 
-// The monitors laid out as KScreen places them, as large as fit, each showing what it shows now under its name and
-// that wallpaper's title; clicking one selects it on the client.
+// The monitors laid out as KScreen places them, as large as fit clear of `corner`, each showing what it shows now under
+// its name and that wallpaper's title; clicking one selects it on the client.
 Item {
     id: root
 
@@ -22,6 +22,8 @@ Item {
     // screen missing from it shows nothing set.
     required property var shown
     required property bool shownKnown
+    // Its top-left corner, where something else is drawn and no screen ever is.
+    property size corner: Qt.size(0, 0)
 
     // `template` with %1, %2... filled from `values` in one pass: chained arg() would also fill a
     // "%2" that a monitor's name brought in.
@@ -41,12 +43,11 @@ Item {
                                                             && !mirrors.some(r => r.outputName === m.outputName))
 
     // Where each tile goes, in logical coordinates, by connector name: { area, sharedWith }.
-    // Placed monitors whose areas overlap split their combined box into strips, one each, so none
-    // hides another; the rest keep their own. A replica takes a band along the bottom of its
-    // source's area, so it sits with the picture it shows and covers nothing clickable.
+    // Placed monitors whose areas overlap split their combined box into strips, one each, so none hides another or its
+    // name; the rest keep their own, and touch where they touch on the desktop. A replica takes a band along the bottom
+    // of its source's area, so it sits with the picture it shows and covers nothing clickable.
     readonly property var tiles: {
-        // More than a pixel each way, so fractional scaling's rounding between neighbours is not
-        // taken for overlap.
+        // More than a pixel each way, so fractional scaling's rounding between neighbours is not taken for overlap.
         const overlaps = (a, b) => Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x) > 1
             && Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y) > 1;
         const union = (a, b) => {
@@ -113,23 +114,44 @@ Item {
         return Qt.rect(left, top, right - left, bottom - top);
     }
 
-    readonly property real margin: 12
-    // Each screen keeps this much clear on every side, so neighbours are twice it apart.
-    readonly property real gap: 6
-    // How far below its screen the chosen one's mark reaches: within the gap, short of a screen below or a mirror's
-    // band.
-    readonly property real markDrop: 2 * gap - 1
+    // How far under the chosen screen's edge its mark reaches, over whatever is drawn there.
+    readonly property real markDrop: 6
+    // Kept clear under the screens for the lowest one's mark and its glow.
+    readonly property real markRoom: markDrop + Theme.markGlow
+    readonly property real ground: height - markRoom - footer.height
+    // Under the corner, or in the middle beside it, whichever draws them larger.
     readonly property real layoutScale: bounds.width > 0 && bounds.height > 0
-        ? Math.min((width - 2 * margin) / bounds.width, (height - 2 * margin - markDrop - footer.height) / bounds.height)
-        : 0
+        ? Math.max(0, scaleIn(width, ground - corner.height), scaleIn(width - 2 * corner.width, ground)) : 0
     readonly property real originX: (width - bounds.width * layoutScale) / 2
-    readonly property real originY: (height - markDrop - footer.height - bounds.height * layoutScale) / 2
+    // In the middle under the corner while they are low enough for that. Higher ones, which are beside it, stand on the
+    // same ground and reach up past it, so they move smoothly from one to the other as the room changes.
+    readonly property real originY: {
+        const left = ground - bounds.height * layoutScale;
+        return left - Math.max(0, (left - corner.height) / 2);
+    }
+
+    // The largest scale at which every screen fits in `across` by `down`.
+    function scaleIn(across: real, down: real): real {
+        return Math.min(across / bounds.width, down / bounds.height);
+    }
+
+    // Where `area` is drawn. Its edges are rounded, not its size, so screens that touch on the desktop touch here.
+    function drawn(area: rect): rect {
+        const across = x => Math.round(root.originX + (x - root.bounds.x) * root.layoutScale);
+        const down = y => Math.round(root.originY + (y - root.bounds.y) * root.layoutScale);
+        const left = across(area.x), top = down(area.y);
+        return Qt.rect(left, top, Math.max(1, across(area.x + area.width) - left), Math.max(1, down(area.y + area.height) - top));
+    }
 
     Item {
         id: desk
         anchors.fill: parent
         visible: root.kscreen.state === KScreenClient.Ready && root.placed.length > 0
 
+        // Under every screen, so none shades its neighbour's picture.
+        Item {
+            id: shadows
+        }
         Repeater {
             model: root.placed
 
@@ -141,18 +163,21 @@ Item {
                 readonly property bool selected: tile.output === root.kscreen.selectedOutput
                 // The fallback covers a delegate evaluated before `tiles` has caught up with `placed`.
                 readonly property var placement: root.tiles[tile.output] ?? { area: tile.modelData.geometry, sharedWith: [] }
+                readonly property rect at: root.drawn(tile.placement.area)
                 readonly property var showing: root.shown[tile.output] ?? null
                 readonly property url picture: tile.showing?.preview ?? ""
                 readonly property string name: root.nameOf(tile.output)
-                // Drawn beside others it overlaps, so it says so on itself.
+                // Drawn beside others it overlaps on the desktop, so it says so on itself.
                 readonly property string sharedText: tile.placement.sharedWith.length > 0
                     ? qsTr("same area as %1").arg(tile.placement.sharedWith.map(output => root.nameOf(output)).join(", "))
                     : ""
 
-                x: root.originX + (tile.placement.area.x - root.bounds.x) * root.layoutScale + root.gap
-                y: root.originY + (tile.placement.area.y - root.bounds.y) * root.layoutScale + root.gap
-                width: Math.max(tile.placement.area.width * root.layoutScale - 2 * root.gap, 1)
-                height: Math.max(tile.placement.area.height * root.layoutScale - 2 * root.gap, 1)
+                x: tile.at.x
+                y: tile.at.y
+                // The focus ring over the neighbours.
+                z: tile.visualFocus ? 1 : 0
+                width: tile.at.width
+                height: tile.at.height
                 // The chosen screen bright, the others dimmed, less so under the pointer or the keyboard's focus.
                 opacity: tile.selected ? 1 : tile.hovered || tile.visualFocus ? 0.9 : 0.5
                 hoverEnabled: true
@@ -194,7 +219,12 @@ Item {
                 }
 
                 RectangularShadow {
-                    anchors.fill: parent
+                    parent: shadows
+                    x: tile.x
+                    y: tile.y
+                    width: tile.width
+                    height: tile.height
+                    opacity: tile.opacity
                     offset.y: 18
                     blur: 40
                     radius: Theme.screenRadius
@@ -210,9 +240,8 @@ Item {
                         shown: tile.visualFocus
                     }
                 }
-                // A fixed size, so resizing the window does not decode it again, large enough for the stage of a
-                // window 2400 high. Drawn through the rounded mask below; itself, square-cornered, where effects
-                // cannot be drawn (Qt's software renderer).
+                // Drawn through the rounded mask below; itself, square-cornered, where effects cannot be drawn (Qt's
+                // software renderer).
                 Image {
                     id: picture
 
@@ -220,7 +249,7 @@ Item {
                     visible: tile.GraphicsInfo.api === GraphicsInfo.Software
                     asynchronous: true
                     fillMode: Image.PreserveAspectCrop
-                    sourceSize: Qt.size(960, 540)
+                    sourceSize: Theme.screenPictureSize
                     source: tile.picture
                 }
                 MultiEffect {
@@ -267,7 +296,7 @@ Item {
                 }
                 // The name always, cut by the screen where it is too small for it; the lines under it only where they
                 // fit, the title dropped before the overlap, which corrects the drawing. The screen itself does not
-                // clip, or its shadow and mark would go too.
+                // clip, or its focus ring would go too.
                 ColumnLayout {
                     id: words
 
@@ -315,13 +344,6 @@ Item {
                         text: tile.sharedText
                     }
                 }
-                AccentMark {
-                    visible: tile.selected
-                    x: tile.width * 0.3
-                    y: tile.height + root.markDrop - height
-                    width: tile.width * 0.4
-                    height: 3
-                }
             }
         }
 
@@ -335,11 +357,12 @@ Item {
                 required property monitor modelData
                 readonly property var placement: root.tiles[copy.modelData.outputName]
                     ?? { area: Qt.rect(0, 0, 0, 0), sharedWith: [] }
+                readonly property rect at: root.drawn(copy.placement.area)
 
-                x: root.originX + (copy.placement.area.x - root.bounds.x) * root.layoutScale + root.gap
-                y: root.originY + (copy.placement.area.y - root.bounds.y) * root.layoutScale + root.gap
-                width: Math.max(copy.placement.area.width * root.layoutScale - 2 * root.gap, 1)
-                height: Math.max(copy.placement.area.height * root.layoutScale - 2 * root.gap, 1)
+                x: copy.at.x
+                y: copy.at.y
+                width: copy.at.width
+                height: copy.at.height
                 radius: Theme.screenRadius
                 clip: true
                 color: Theme.ground
@@ -350,13 +373,15 @@ Item {
                 Accessible.name: root.fill(qsTr("%1, mirrors %2"),
                                            [root.nameOf(copy.modelData.outputName), root.nameOf(copy.modelData.mirrorOf)])
 
-                // Each line only where it fits inside the band's edge with those above it, so none in the lowest.
+                // Between its source's mark and the band's lower edge, each line only where it fits there with those
+                // above it, so none in the lowest.
                 ColumnLayout {
                     id: copyWords
 
-                    readonly property real room: copy.height - 2 * copy.border.width
+                    readonly property real room: copy.height - root.markDrop - copy.border.width
 
-                    anchors.centerIn: parent
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    y: root.markDrop + (copyWords.room - height) / 2
                     width: parent.width - 8
                     spacing: 0
 
@@ -383,6 +408,19 @@ Item {
                 }
             }
         }
+
+        // Over every screen, so that one lying directly under the chosen one does not cover it.
+        AccentMark {
+            readonly property var chosen: root.tiles[root.kscreen.selectedOutput]
+            readonly property rect at: root.drawn(chosen?.area ?? Qt.rect(0, 0, 0, 0))
+
+            x: at.x + at.width * 0.3
+            y: at.y + at.height + root.markDrop - height
+            z: 2
+            width: at.width * 0.4
+            height: 3
+            visible: chosen !== undefined
+        }
     }
 
     Caption {
@@ -390,6 +428,7 @@ Item {
         anchors.bottom: parent.bottom
         anchors.horizontalCenter: parent.horizontalCenter
         width: Math.min(implicitWidth, parent.width)
+        bottomPadding: 10
         elide: Text.ElideRight
         visible: root.kscreen.state === KScreenClient.Ready && root.unplaced.length > 0
         height: visible ? implicitHeight : 0
@@ -400,6 +439,7 @@ Item {
 
     ColumnLayout {
         anchors.centerIn: parent
+        anchors.verticalCenterOffset: root.corner.height / 2
         visible: !desk.visible
         spacing: 10
 
@@ -410,7 +450,7 @@ Item {
         }
         Label {
             Layout.alignment: Qt.AlignHCenter
-            Layout.maximumWidth: root.width - 2 * root.margin
+            Layout.maximumWidth: root.width
             wrapMode: Text.Wrap
             horizontalAlignment: Text.AlignHCenter
             color: Theme.secondaryText

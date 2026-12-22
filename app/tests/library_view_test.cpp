@@ -4,7 +4,8 @@
 // LibraryManager over a scratch library of wallpaper folders and a real Importer, and served
 // previews by the real PreviewImageProvider. The panel's screens and daemon are stand-ins on the private
 // bus, or services nobody owns there. What Main.qml wires between the two is app_main_window's. Goals S15.45,
-// S15.46, S15.52, S15.55, S15.82, S15.1250-S15.1256, S15.1260, S15.1261 and S15.1273 in GOALS.md, and those named below.
+// S15.46, S15.52, S15.55, S15.82, S15.1250-S15.1256, S15.1260, S15.1261, S15.1273, S15.1281-S15.1283 and P4.250 in GOALS.md, and
+// those named below.
 
 #include "animated_preview.h"
 #include "apply_controller.h"
@@ -47,6 +48,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <memory>
 #include <optional>
 
@@ -62,9 +64,9 @@ using wallpaperx::testing::notVerified;
 
 namespace {
 
-constexpr const char* kGoals = "S15.45, S15.46, S15.52, S15.55, S15.82, S15.1250-S15.1256, S15.1260, S15.1261, S15.1273";
+constexpr const char* kGoals = "S15.45, S15.46, S15.52, S15.55, S15.82, S15.1250-S15.1256, S15.1260, S15.1261, S15.1273, S15.1281-S15.1283, P4.250";
 constexpr int kWaitMs = 5000;
-// The width the app gives the panel (Theme.panelWidth), so what fits beside what is as the user has it.
+// The width the app gives the panel at first (Theme.panelWidth); the user can make it wider or narrower.
 constexpr double kPanelWidth = 360;
 
 // Qt answers a platform plugin it cannot load with qFatal, which aborts before this file can
@@ -494,8 +496,8 @@ void detail(QQmlEngine& engine, QQuickWindow& window, LibraryManager& library, c
     //       wallpaper.json calls them, and the volume shows as a whole percentage: 100 % at 1, 25 % at
     //       0.25; the speed row shows its label and its three choices, and no number; any other float
     //       (zoom) shows its value as held, without trailing zeros: 1.25 at its default, 0.5 at 0.5.
-    // CONTROL: app/qml/WallpaperPanel.qml, control_batch.sh 2026-12-20, each alone, reverted: the volume's percentage made
-    //       `Number(row.current).toFixed(2)` -> red, "the volume row [Volume, 1.00] at 1 and [Volume, 0.25] at 0.25"; the label
+    // CONTROL: app/qml/WallpaperPanel.qml, control_batch.sh 2026-12-21, each alone, reverted: the row's shown() writing the
+    //       volume as `x.toFixed(2)` -> red, "the volume row [Volume, 1.00] at 1 and [Volume, 0.25] at 0.25"; the row's label
     //       made `row.modelData.label` -> red, "S15.482: the mute row reads [Mute]"; the speed's `text: qsTr("%1×").arg(speed)`
     //       made `qsTr("%1").arg(speed)` -> red, "the speed row [Speed, 0.5, 1, 2]".
     {
@@ -518,9 +520,10 @@ void detail(QQmlEngine& engine, QQuickWindow& window, LibraryManager& library, c
         //       as "0.004", 0.1 + 0.2 (binary noise) as "0.3", 2.5 as "2.5" with its whole-number digit.
         // WHY-THIS-SHAPE: read off the shown Label, since the label is computed in QML; the three values
         //       each fail a different simpler label (fixed decimals, precision digits, raw String()).
-        // CONTROL: app/qml/WallpaperPanel.qml, control_batch.sh 2026-12-20, each alone, reverted: `decimals`'
-        //       `row.decimalsOf(...)` made `2` -> red, "0 at 0.004"; the label made `String(Number(row.current))` -> red,
-        //       "0.30000000000000004 at 0.1+0.2"; made `toPrecision(1)` -> red, "S15.482: the zoom row reads [Zoom, 1] at 1.25".
+        // CONTROL: app/qml/WallpaperPanel.qml, control_batch.sh 2026-12-21, each alone, reverted, in the number's text:
+        //       `row.shown(held, row.decimalsOf(held))` made `row.shown(held, 2)` -> red, "0 at 0.004"; the text made
+        //       `String(held)` -> red, "0.30000000000000004 at 0.1+0.2"; made `held.toPrecision(1)` -> red, "S15.482: the zoom row
+        //       reads [Zoom, 1] at 1.25".
         const auto zoomAt = [&](double v) {
             const bool taken = library.setPropertyValue(QStringLiteral("zoom"), v);
             settleEvents(window);
@@ -1171,9 +1174,10 @@ void pageScrolls(QQmlEngine& engine, QQuickWindow& window, const QString& root) 
     //       still work.
     // WHY-THIS-SHAPE: a wallpaper is first shown to lie under the very point pressed, or a press there would open none whatever the
     //       row does.
-    // CONTROL: app/qml/LibraryView.qml, control_batch.sh 2026-12-20, each alone, reverted: the MouseArea under the row's controls
-    //       given `enabled: false` -> red, "S15.1255: a press on the tab row opened 1 wallpaper(s)"; the tab's onClicked made `{}` ->
-    //       red, "S15.1255: a click on Videos, scrolled up, shows the kind "all"".
+    // CONTROL: app/qml/LibraryView.qml, control_batch.sh 2026-12-21, each alone, reverted: the WindowHandle under the row's
+    //       controls removed -> red, "S15.1255: a press on the tab row opened 1 wallpaper(s) lying under it"; the row's `z: 1` made
+    //       `-1` -> red, the same. Given `enabled: false` it stays green: a disabled handle still keeps the press from the tile.
+    //       The tab's onClicked made `{}` -> red, "S15.1255: a click on Videos, scrolled up, shows the kind "all"" (2026-12-20).
     QSignalSpy opened(view.get(), SIGNAL(opened(QString)));
     const double gap = (tab->mapToScene(QPointF(tab->width(), 0)).x() + 120 + search->mapToScene(QPointF(0, 0)).x()) / 2;
     const auto tileAt = [&](QPointF at) {
@@ -1613,9 +1617,9 @@ qreal drawnOpacity(const QQuickItem* item) {
     return opacity;
 }
 
-// A GIF preview plays only under the pointer, on a tile and in the panel; it is not there otherwise. Not checked: the pixels
-// updatePaintNode() draws (nothing here grabs the window), so a player that is "shown" but draws nothing or draws wrongly passes.
-// GOAL: AnimatedPreview (app/library/animated_preview.cpp, app/qml/LibraryView.qml) exists on a tile
+// A tile's GIF preview plays only under the pointer; it is not there otherwise. Not checked here: the pixels updatePaintNode()
+// draws, so a player that is "shown" but draws nothing or draws wrongly passes (panelPreview grabs them for the panel).
+// GOAL: AnimatedPreview (app/library/animated_preview.cpp, app/qml/PreviewPicture.qml, app/qml/LibraryView.qml) exists on a tile
 //       only while the pointer is over it, plays there (`shown`, set when the first frame decodes),
 //       hides the still under it while playing and gives it back after, and keeps an unusable tile's
 //       faded look while playing.
@@ -1623,13 +1627,13 @@ qreal drawnOpacity(const QQuickItem* item) {
 //       checked to be on no tile, since Qt Quick re-delivers hover to new items under a pointer left
 //       by earlier tests. Two tiles, one usable and one faded (a Steam web item with a GIF preview),
 //       since the fade lives on an item the GIF shares and a usable tile cannot show it is lost.
-// CONTROL: control_batch.sh, re-run 2026-12-20, each alone, reverted, in app/qml/LibraryView.qml: the Loader's `active` without
-//       `hover.hovered` -> red, "P4-9A: a tile not pointed at has a GIF player"; `active: false` -> red, "P4-9A: the tile under
-//       the pointer does not play its GIF (usable)"; the Image's `visible` line removed -> red, "P4-9A: the still preview shows
-//       under the playing GIF (usable)"; the fade moved from the wrapping Item to the Image -> red, "P4-9A: the faded tile's
-//       GIF plays unfaded"; the Image's `visible` made `false` -> red, "P4-9A: the still preview stays hidden after the GIF
-//       stops (usable)"; the HoverHandler's answer kept once the pointer has come -> red, "P4-9A: the GIF player outlives the
-//       pointer leaving its tile (usable)".
+// CONTROL: control_batch.sh 2026-12-21, each alone, reverted. app/qml/LibraryView.qml: the tile's `playing: hover.hovered` made
+//       `true` -> red, "P4-9A: a tile not pointed at has a GIF player"; the tile's fade (`opacity:` on its PreviewPicture)
+//       removed -> red, "P4-9A: the faded tile's GIF plays unfaded (1)"; `playing` made `false` and set true by the HoverHandler
+//       once the pointer came -> red, "P4-9A: the GIF player outlives the pointer leaving its tile (usable)".
+//       app/qml/PreviewPicture.qml: the Loader's `active` made `false` -> red, "P4-9A: the tile under the pointer does not play
+//       its GIF (usable)"; the still's `visible` line removed -> red, "P4-9A: the still preview shows under the playing GIF
+//       (usable)"; made `false` -> red, "P4-9A: the still preview stays hidden after the GIF stops (usable)".
 void animatedPreviews(QQmlEngine& engine, QQuickWindow& window, const QString& scratchPath) {
     constexpr const char* goals = "P4-9A (animated previews)";
     const QString dir = scratchPath + QStringLiteral("/gifs");
@@ -1712,56 +1716,6 @@ void animatedPreviews(QQmlEngine& engine, QQuickWindow& window, const QString& s
                    QStringLiteral("P4-9A: the still preview stays hidden after the GIF stops (%1)").arg(which));
         }
     }
-    Unserved unserved(library, scratchPath + QStringLiteral("/gif-screen-settings.json"));
-    if (!library.select(dir + QStringLiteral("/moving"))) {
-        harnessFailure(std::string(goals) + ": the GIF wallpaper could not be opened");
-        return;
-    }
-    const auto view = loadPanel(engine, window, library, unserved.kscreen, unserved.daemon, unserved.applier);
-    if (!view || !settleEvents(window)) {
-        notVerified(goals, "the panel did not load or was never laid out");
-        return;
-    }
-    // GOAL: P4-9A -- the panel's preview is still until the pointer is on it, plays then with its still hidden, and stops when the
-    //       pointer leaves or the panel is hidden.
-    // WHY-THIS-SHAPE: the panel is always shown, so a preview that played whenever it is shown would never stop; it is looked for
-    //       before the pointer comes, and the player gone is waited for each time, its absence the failure.
-    // CONTROL: app/qml/WallpaperPanel.qml, control_batch.sh 2026-12-20, each alone, reverted: the Loader's `active` without
-    //       `previewHover.hovered` -> red, "P4-9A: the panel plays its GIF with the pointer elsewhere"; without `root.visible &&`, and
-    //       with the HoverHandler's answer kept while the panel is hidden -> red, "P4-9A: the panel's GIF player outlives the panel
-    //       being hidden" (the first alone stays green: a hidden panel loses the pointer too); that answer kept once the pointer
-    //       has come -> red, "P4-9A: the panel's GIF player outlives the pointer leaving its preview"; the Image's `visible` line removed -> red, "P4-9A:
-    //       the panel's still preview shows under the playing GIF".
-    const QUrl previewUrl = library.selectedWallpaper().previewSource();
-    QQuickItem* still = nullptr;
-    for (QQuickItem* image : allInheriting(view.get(), "QQuickImage")) {
-        if (image->property("source").toUrl() == previewUrl) still = image;
-    }
-    if (still == nullptr || !waitUntil([&] { return still->property("status").toInt() == 1; }, kWaitMs)) {
-        harnessFailure(std::string(goals) + ": the panel shows no loaded Image of the open wallpaper's preview");
-        return;
-    }
-    settleEvents(window);
-    expect(players(view.get()).isEmpty(), QStringLiteral("P4-9A: the panel plays its GIF with the pointer elsewhere"));
-    QTest::mouseMove(&window, centreOf(still));
-    const bool plays = playing(view.get());
-    expect(plays, QStringLiteral("P4-9A: the panel's preview under the pointer does not play its GIF"));
-    if (plays) {
-        expect(!still->isVisible(), QStringLiteral("P4-9A: the panel's still preview shows under the playing GIF"));
-    }
-    QTest::mouseMove(&window, away);
-    expect(waitUntil([&] { return players(view.get()).isEmpty() && still->isVisible(); }, kWaitMs),
-           QStringLiteral("P4-9A: the panel's GIF player outlives the pointer leaving its preview"));
-    QTest::mouseMove(&window, centreOf(still));
-    if (!playing(view.get())) {
-        expect(false, QStringLiteral("P4-9A: the panel does not play its GIF again once pointed at"));
-        return;
-    }
-    view->setVisible(false);
-    // The Loader's own state: a hidden panel's items are looked for whatever their visibility.
-    expect(waitUntil([&] { return players(view.get()).isEmpty(); }, kWaitMs),
-           QStringLiteral("P4-9A: the panel's GIF player outlives the panel being hidden"));
-    QTest::mouseMove(&window, away);
 }
 
 // The GIF colour table of the black-led fixtures; an index is its colour.
@@ -2006,6 +1960,520 @@ void blackLedPreviews(const QString& scratchPath) {
         expect(fixture.loop.size() == 1 || loops >= 2,
                QStringLiteral("P4.480: hovering \"%1\" was seen through %2 of 2 loops in 8 s (drawn: %3)").arg(name).arg(loops).arg(colourNames(drawn)));
     }
+}
+
+QRectF sceneBox(const QQuickItem* item) {
+    return item->mapRectToScene(QRectF(0, 0, item->width(), item->height()));
+}
+
+QString boxText(const QRectF& r) {
+    return QStringLiteral("(%1,%2 %3x%4)").arg(r.x()).arg(r.y()).arg(r.width()).arg(r.height());
+}
+
+// P4.250: the panel's moving preview, a GIF of six colours, 150 ms each, read off the window.
+// GOAL: P4.250 -- the panel's preview (app/qml/WallpaperPanel.qml, app/qml/PreviewPicture.qml, app/library/animated_preview.cpp)
+//       plays with the pointer away, opened or the chosen screen's; while another program is in use it stands on its frame,
+//       goes on from there under the pointer, stands again when the pointer leaves, and goes on from where it stood once
+//       WallpaperX is in use again.
+// WHY-THIS-SHAPE: the colour at the preview's middle is grabbed after every pass of the event loop: "stands" is no new colour
+//       for a second (six frame times), "goes on" is the next colour one to three frames ahead and never the first, which is
+//       what a restart draws. The pause is set in the same pass that saw the frame, so the frame it stands on is known.
+//       `shown` alone would pass a player that kept its picture but went on decoding.
+// CONTROL: control_batch.sh 2026-12-21, each alone, reverted. app/qml/WallpaperPanel.qml: the preview's `playing: true` made
+//       `root.opened` -> red, "P4.250: with nothing opened, with the pointer away, the panel's preview drew [] in 3 s"; `paused:
+//       !root.inUse && !previewHover.hovered` made `false` -> red, "P4.250: while another program is in use, the panel's preview
+//       drew [2, 3, 4, 5, 0, ..."; made `!root.inUse` -> red, "...with another program in use and the pointer on it, the panel's
+//       preview drew [2]". app/library/animated_preview.cpp: setPaused() calling letGo() when paused -> red, "...while another
+//       program is in use, the panel's preview drew [0] in 1 s from frame 2 (its picture dropped 1)"; follow() jumping to frame 0
+//       as it goes on -> red, "...and the pointer on it, the panel's preview drew [0, 1] from frame 2".
+// COVERAGE-ASSERT: playing is graded as at least four frames drawn, so a preview drawing its first frame and stopping fails.
+void panelPreview(QQmlEngine& engine, QQuickWindow& window, const QString& scratchPath) {
+    constexpr const char* goals = "P4.250 (the panel's moving preview)";
+    const std::vector<GifColour> colours{kRed, kGreen, kBlue, kYellow, kWhite, kBright};
+    std::vector<GifFrame> frames;
+    for (GifColour c : colours) frames.push_back({c});
+    const QString dir = scratchPath + QStringLiteral("/panel-gif");
+    OrderedJson manifest = planManifest();
+    manifest["preview"] = "preview.gif";
+    Entries entries = planEntries(jsonBytes(manifest));
+    entries.append({QStringLiteral("preview.gif"), gifOf(frames)});
+    if (!writeFolder(dir + QStringLiteral("/moving"), entries).isEmpty()) {
+        harnessFailure(std::string(goals) + ": the wallpaper folder could not be written");
+        return;
+    }
+    LibraryManager library(dir, 30);
+    library.rescan();
+    if (!waitUntil([&] { return library.state() == LibraryManager::State::Ready && library.wallpapers().size() == 1; }, kWaitMs) ||
+        !library.select(dir + QStringLiteral("/moving"))) {
+        harnessFailure(std::string(goals) + ": the GIF wallpaper was never listed and opened");
+        return;
+    }
+    const QPoint away(window.width() - 2, window.height() - 2);
+    QTest::mouseMove(&window, away);
+    Unserved unserved(library, scratchPath + QStringLiteral("/panel-gif-settings.json"));
+    const auto view = loadPanel(engine, window, library, unserved.kscreen, unserved.daemon, unserved.applier, false);
+    if (!view || !settleEvents(window)) {
+        notVerified(goals, "the panel did not load or was never laid out");
+        return;
+    }
+    QQuickItem* preview = nullptr;
+    for (QQuickItem* item : allInheriting(view.get(), "QQuickItem")) {
+        if (QLatin1String(item->metaObject()->className()).startsWith(QLatin1String("PreviewPicture"))) preview = item;
+    }
+    QQuickItem* still = preview ? firstInheriting(preview, "QQuickImage") : nullptr;
+    if (still == nullptr || !waitUntil([&] { return still->property("status").toInt() == 1; }, kWaitMs) ||
+        sceneBox(preview).contains(QPointF(away))) {
+        harnessFailure(std::string(goals) + ": the panel shows no loaded preview, or the \"away\" corner lies on it");
+        return;
+    }
+    const auto player = [&]() -> AnimatedPreview* {
+        const auto found = allInheriting(view.get(), "wallpaperx::AnimatedPreview");
+        return found.size() == 1 ? qobject_cast<AnimatedPreview*>(found.front()) : nullptr;
+    };
+    const auto shown = [&] { AnimatedPreview* p = player(); return p != nullptr && p->shown(); };
+    // The frame drawn at the preview's middle; -1 for none of them, -2 when the window cannot be grabbed.
+    const auto frameNow = [&]() -> int {
+        const QImage grab = window.grabWindow();
+        if (grab.isNull()) return -2;
+        const QPointF at = preview->mapToScene(QPointF(preview->width() / 2, preview->height() / 2)) * (double(grab.width()) / window.width());
+        const QRgb drawn = grab.pixel(at.toPoint());
+        for (size_t i = 0; i < colours.size(); ++i) {
+            if (sameColour(drawn, kGifColours[colours[i]].rgb)) return int(i);
+        }
+        return -1;
+    };
+    // Steps the event loop for up to `ms`, asking `done` after each step; whether it said yes.
+    const auto within = [&](int ms, const auto& done) {
+        QElapsedTimer clock;
+        clock.start();
+        while (clock.elapsed() < ms) {
+            QTest::qWait(5);
+            if (done()) return true;
+        }
+        return false;
+    };
+    // The frames drawn, repeats merged, over `ms` or until `enough` of them.
+    const auto drawnFor = [&](int ms, qsizetype enough = 100) {
+        QList<int> seen;
+        within(ms, [&] {
+            const int now = frameNow();
+            if (now >= 0 && (seen.isEmpty() || seen.back() != now)) seen.append(now);
+            return seen.size() >= enough;
+        });
+        return seen;
+    };
+    const auto listed = [](const QList<int>& drawn) {
+        QStringList out;
+        for (int f : drawn) out.append(QString::number(f));
+        return out.join(u", ");
+    };
+    // One to three frames on from `from`, and not the first: going on, not starting over.
+    const auto onFrom = [&](int from, int to) {
+        const int ahead = (to - from + int(colours.size())) % int(colours.size());
+        return ahead >= 1 && ahead <= 3 && to != 0;
+    };
+    const auto waitFrame = [&](int frame) { return within(3000, [&] { return frameNow() == frame; }); };
+
+    for (const bool opened : {false, true}) {
+        view->setProperty("opened", opened);
+        settleEvents(window);
+        const QString which = opened ? QStringLiteral("opened") : QStringLiteral("with nothing opened");
+        const bool plays = waitUntil(shown, kWaitMs);
+        const QList<int> drawn = plays ? drawnFor(3000, 4) : QList<int>{};
+        expect(plays && drawn.size() >= 4 && !still->isVisible(),
+               QStringLiteral("P4.250: %1, with the pointer away, the panel's preview drew [%2] in 3 s (playing %3, still shown %4)")
+                   .arg(which, listed(drawn)).arg(plays).arg(still->isVisible()));
+    }
+    if (!waitFrame(2)) {
+        expect(false, QStringLiteral("P4.250: the panel's preview never drew its third frame in 3 s"));
+        return;
+    }
+    view->setProperty("inUse", false);
+    const QPointer<AnimatedPreview> kept = player();
+    bool dropped = false;
+    const auto holds = [&] { dropped = dropped || kept.isNull() || player() != kept || !shown() || still->isVisible(); };
+    QList<int> standing = drawnFor(1000);
+    holds();
+    expect(!dropped && standing == QList<int>{2},
+           QStringLiteral("P4.250: while another program is in use, the panel's preview drew [%1] in 1 s from frame 2 (its picture dropped %2)")
+               .arg(listed(standing)).arg(dropped));
+    QTest::mouseMove(&window, centreOf(preview));
+    const QList<int> pointed = drawnFor(2000, 2);
+    holds();
+    expect(!dropped && pointed.size() == 2 && onFrom(2, pointed[1]),
+           QStringLiteral("P4.250: with another program in use and the pointer on it, the panel's preview drew [%1] from frame 2 (its "
+                          "picture dropped %2)").arg(listed(pointed)).arg(dropped));
+    const bool atGreen = waitFrame(1);
+    QTest::mouseMove(&window, away);
+    settleEvents(window);
+    const int left = frameNow();
+    standing = drawnFor(1000);
+    holds();
+    expect(atGreen && !dropped && standing == QList<int>{left},
+           QStringLiteral("P4.250: the pointer gone, with another program in use, the panel's preview drew [%1] in 1 s from frame %2 "
+                          "(its picture dropped %3)").arg(listed(standing)).arg(left).arg(dropped));
+    view->setProperty("inUse", true);
+    const QList<int> back = drawnFor(2000, 2);
+    holds();
+    expect(!dropped && back.size() == 2 && back[0] == left && onFrom(left, back[1]),
+           QStringLiteral("P4.250: WallpaperX in use again, the panel's preview drew [%1] from frame %2 (its picture dropped %3)")
+               .arg(listed(back)).arg(left).arg(dropped));
+
+    // GOAL: P4.250 -- out of sight (the panel hidden, or its preview scrolled away) the preview stands on its frame and goes on
+    //       from there when seen again within a moment, as after a stall of the desktop; out of sight for seconds it lets go of
+    //       its picture, and begins again at its first frame once seen.
+    // WHY-THIS-SHAPE: the short absence is half a second and is graded only if it lasted under 2.9 s by the wall clock, since
+    //       the let-go waits three; a slower run is reported as not verified, never as the code's fault. The long one waits up
+    //       to 10 s for `shown` to drop, its absence the failure. The frame after coming back is grabbed as `shown` rises, as
+    //       a later grab could be past it. Only `shown` is seen of the let-go: that the file's bytes are freed is not.
+    // CONTROL: control_batch.sh 2026-12-21, each alone, reverted. app/library/animated_preview.cpp: kLetGoAfterMs 3000 made 0 ->
+    //       red, "P4.250: hidden for 502 ms, the panel's preview kept its picture 0 and then drew [0, ..."; the timer's letGo()
+    //       removed -> red, "P4.250: hidden for seconds, the panel's preview still held its picture after 10 s"; follow()'s `seen`
+    //       without `isVisible() &&` -> red, the same line; the timer clearing the frame and keeping the movie in place of letGo()
+    //       -> red, "P4.250: hidden for seconds and seen again, the panel's preview began on frame 2, not 0".
+    //       app/qml/WallpaperPanel.qml: the preview's `visible: picture.inView` made `true` -> red, "P4.250: scrolled out of view
+    //       for seconds, the panel's preview still held its picture after 10 s".
+    if (!waitFrame(2)) {
+        expect(false, QStringLiteral("P4.250: the panel's preview never drew its third frame again in 3 s"));
+        return;
+    }
+    QElapsedTimer clock;
+    clock.start();
+    view->setVisible(false);
+    within(500, [] { return false; });
+    const bool heldHidden = player() == kept && shown();
+    view->setVisible(true);
+    const qint64 absent = clock.elapsed();
+    settleEvents(window);
+    const QList<int> again = drawnFor(2000, 2);
+    if (absent >= 2900) {
+        notVerified(goals, "the half-second absence took " + std::to_string(absent) + " ms, past the 3 s the preview waits to let go");
+    } else {
+        expect(heldHidden && player() == kept && again.size() == 2 && (again[0] == 2 || onFrom(2, again[0])),
+               QStringLiteral("P4.250: hidden for %1 ms, the panel's preview kept its picture %2 and then drew [%3] from frame 2")
+                   .arg(absent).arg(heldHidden).arg(listed(again)));
+    }
+    const auto letGoAndBack = [&](const QString& how, const std::function<void(bool)>& hide) {
+        if (player() == nullptr || !waitFrame(2)) {
+            expect(false, QStringLiteral("P4.250: %1, the panel's preview was not playing to begin with").arg(how));
+            return;
+        }
+        hide(true);
+        const bool letGo = waitUntil([&] { AnimatedPreview* now = player(); return now != nullptr && !now->shown(); }, 10000);
+        expect(letGo, QStringLiteral("P4.250: %1, the panel's preview still held its picture after 10 s").arg(how));
+        AnimatedPreview* now = player();
+        if (!letGo || now == nullptr) {
+            hide(false);
+            return;
+        }
+        int first = -3;
+        const QMetaObject::Connection watch = QObject::connect(now, &AnimatedPreview::shownChanged, now, [&] {
+            if (now->shown() && first == -3) first = frameNow();
+        });
+        hide(false);
+        within(kWaitMs, [&] { return first != -3; });
+        QObject::disconnect(watch);
+        expect(first == 0, QStringLiteral("P4.250: %1 and seen again, the panel's preview began on frame %2, not 0").arg(how).arg(first));
+    };
+    letGoAndBack(QStringLiteral("hidden for seconds"), [&](bool hidden) {
+        view->setVisible(!hidden);
+        settleEvents(window);
+    });
+    QQuickItem* flick = scrolledBy(preview);
+    if (flick == nullptr) {
+        harnessFailure(std::string(goals) + ": the panel's preview is in no scrolling view");
+        return;
+    }
+    view->setHeight(260);
+    settleEvents(window);
+    bool scrolledAway = true;
+    letGoAndBack(QStringLiteral("scrolled out of view for seconds"), [&](bool hidden) {
+        const double most = std::max(0.0, flick->property("contentHeight").toDouble() - flick->height());
+        flick->setProperty("contentY", hidden ? most : 0.0);
+        settleEvents(window);
+        if (hidden) scrolledAway = sceneBox(preview).bottom() <= sceneBox(flick).top() + 0.5;
+    });
+    if (!scrolledAway) {
+        harnessFailure(std::string(goals) + ": the panel could not be scrolled until its preview was out of view");
+    }
+    view->setHeight(window.height());
+}
+
+// A slider row of the panel, by its name: its boxes in the window, and whether its controls are beside the name.
+struct SliderRow {
+    QString label;
+    QRectF row;
+    QRectF slider;
+    QRectF value;
+    bool beside = false;
+};
+
+// Every shown PanelRow holding a shown slider, top to bottom, its boxes in the scrolled page's own coordinates, so a scroll
+// is not taken for a row moving.
+QList<SliderRow> sliderRowsOf(QQuickItem* view) {
+    QList<SliderRow> out;
+    for (QQuickItem* row : allInheriting(view, "QQuickColumnLayout")) {
+        if (!row->isVisible() || !row->property("beside").isValid()) continue;
+        QQuickItem* slider = nullptr;
+        QQuickItem* value = nullptr;
+        for (QQuickItem* item : allInheriting(row, "QQuickItem")) {
+            if (!item->isVisible()) continue;
+            if (item->inherits("QQuickSlider")) slider = item;
+            if (item->property("widest").isValid()) value = item;
+        }
+        if (slider == nullptr || value == nullptr) continue;
+        QQuickItem* flick = scrolledBy(row);
+        QQuickItem* page = flick ? flick->property("contentItem").value<QQuickItem*>() : nullptr;
+        const auto box = [&](const QQuickItem* item) {
+            return page ? item->mapRectToItem(page, QRectF(0, 0, item->width(), item->height())) : sceneBox(item);
+        };
+        out.append({row->property("label").toString(), box(row), box(slider), box(value), row->property("beside").toBool()});
+    }
+    std::ranges::sort(out, {}, [](const SliderRow& r) { return r.row.top(); });
+    return out;
+}
+
+// "" when every row is where it was, else the first that moved and how.
+QString movedRow(const QList<SliderRow>& before, const QList<SliderRow>& now) {
+    const auto same = [](const QRectF& a, const QRectF& b) {
+        return std::abs(a.left() - b.left()) < 0.5 && std::abs(a.top() - b.top()) < 0.5 && std::abs(a.right() - b.right()) < 0.5 &&
+               std::abs(a.bottom() - b.bottom()) < 0.5;
+    };
+    if (before.size() != now.size()) return QStringLiteral("%1 slider rows became %2").arg(before.size()).arg(now.size());
+    for (qsizetype i = 0; i < before.size(); ++i) {
+        const SliderRow& a = before[i];
+        const SliderRow& b = now[i];
+        if (a.label != b.label || a.beside != b.beside || !same(a.row, b.row) || !same(a.slider, b.slider) || !same(a.value, b.value)) {
+            return QStringLiteral("%1 (beside its name %2, row %3, slider %4, number %5) became %6 (%7, %8, %9, %10)")
+                .arg(a.label).arg(a.beside).arg(boxText(a.row), boxText(a.slider), boxText(a.value))
+                .arg(b.label).arg(b.beside).arg(boxText(b.row), boxText(b.slider), boxText(b.value));
+        }
+    }
+    return {};
+}
+
+// GOAL: S15.1281 -- dragging a slider moves nothing in the panel: no slider row changes place or size, the dragged one's
+//       number included, also when the value held before was written wider than any the slider gives (1234.56789 on a
+//       slider of tenths, -1000 % on an offset). The rows of a wallpaper do not depend on the one opened before.
+// WHY-THIS-SHAPE: a real mouse drag on the handle, every row's slider, number and box compared after each step, since the
+//       number shrinks at the first step and a check only at the end could see the row back in place. The steps must change
+//       the number at least three times, or the drag graded nothing. Copper is read first and again after Amber, with
+//       Amber's wide values dragged, so room kept from Amber would show in Copper's rows.
+// CONTROL: app/qml/WallpaperPanel.qml, control_batch.sh 2026-12-21, each alone, reverted: the scene slider's `valueShown.roomKept =
+//       room;` removed -> red, "S15.1281: dragging Level of the light in the far window moved Level of the light in the far window
+//       (beside its name ..."; the offset's `offsetShown.roomKept = room;` removed -> red, "S15.1281: dragging Horizontal moved
+//       Horizontal"; SliderValue's `onTextChanged: sliderValue.roomKept = 0` removed -> red, "S15.1281: Copper opened after Amber
+//       has Level of the light in the far window (beside its name 1, ...) became ... (0, ...".
+// COVERAGE-ASSERT: each drag changed the dragged number at least three times.
+void sliderRows(QQmlEngine& engine, QQuickWindow& window, const QString& scratchPath) {
+    constexpr const char* goals = "S15.1281, S15.1282 (the panel's slider rows)";
+    const QString steam = scratchPath + QStringLiteral("/rows-steam");
+    const QString dir = scratchPath + QStringLiteral("/rows-library");
+    const char* properties = R"({
+        "level":{"order":1,"text":"Level of the light in the far window","type":"slider","value":1000,"min":0,"max":2000,"step":0.1},
+        "rate":{"order":2,"text":"Rate","type":"slider","value":100,"min":0,"max":200,"step":1},
+        "glow":{"order":3,"text":"Glow","type":"bool","value":true}})";
+    OrderedJson still = planManifest();
+    still["type"] = "static";
+    still.erase("properties");
+    if (!writeSteamRoot(steam, {steam}).isEmpty() ||
+        !writeItem(steam, QStringLiteral("8001"), sceneItemWith(QStringLiteral("Amber"), properties)).isEmpty() ||
+        !writeItem(steam, QStringLiteral("8002"), sceneItemWith(QStringLiteral("Copper"), properties)).isEmpty() ||
+        !writeFolder(dir + QStringLiteral("/art"), planEntries(jsonBytes(still))).isEmpty()) {
+        harnessFailure(std::string(goals) + ": the wallpapers could not be written");
+        return;
+    }
+    LibraryManager library(dir, 30, 200, LibraryManager::Watching::Inotify, 2000, {steam});
+    library.rescan();
+    const QString amber = steamItemFolder(steam) + QStringLiteral("/8001");
+    const QString copper = steamItemFolder(steam) + QStringLiteral("/8002");
+    if (!waitUntil([&] { return library.state() == LibraryManager::State::Ready && library.wallpapers().size() == 3; }, kWaitMs) ||
+        !library.select(copper)) {
+        harnessFailure(std::string(goals) + ": the wallpapers were never listed, or Copper could not be opened");
+        return;
+    }
+    Unserved unserved(library, scratchPath + QStringLiteral("/rows-settings.json"));
+    const auto view = loadPanel(engine, window, library, unserved.kscreen, unserved.daemon, unserved.applier);
+    if (!view || !settleEvents(window)) {
+        notVerified(goals, "the panel did not load or was never laid out");
+        return;
+    }
+    const auto rows = [&] {
+        settleEvents(window);
+        return sliderRowsOf(view.get());
+    };
+    // Long enough to need the least room PanelRow keeps for a name, so a wider number puts its slider under it.
+    const QString level = QStringLiteral("Level of the light in the far window");
+    // The number shown in `label`'s row.
+    const auto numberOf = [&](const QString& label) {
+        QQuickItem* row = rowNamed(view.get(), label);
+        for (QQuickItem* item : row ? allInheriting(row, "QQuickItem") : QList<QQuickItem*>{}) {
+            if (item->isVisible() && item->property("widest").isValid()) return item->property("text").toString();
+        }
+        return QString();
+    };
+    // Drags `label`'s slider by `step` px at a time, comparing every row after each step with how they were before the drag.
+    const auto drag = [&](const QString& label, int step) {
+        QQuickItem* row = rowNamed(view.get(), label);
+        QQuickItem* slider = row ? firstInheriting(row, "QQuickSlider") : nullptr;
+        QQuickItem* handle = slider ? slider->property("handle").value<QQuickItem*>() : nullptr;
+        QQuickItem* scroll = slider ? scrolledBy(slider) : nullptr;
+        if (handle == nullptr || (scroll != nullptr && !bringIntoView(scroll, slider)) || !settleEvents(window)) {
+            harnessFailure(std::string(goals) + ": no slider with a handle in view for " + label.toStdString());
+            return;
+        }
+        const QList<SliderRow> before = rows();
+        const QPoint from = centreOf(handle);
+        QStringList numbers{numberOf(label)};
+        QString moved;
+        QTest::mousePress(&window, Qt::LeftButton, {}, from);
+        for (int i = 1; i <= 12 && moved.isEmpty(); ++i) {
+            QTest::mouseMove(&window, from + QPoint(i * step, 0));
+            moved = movedRow(before, rows());
+            if (numbers.back() != numberOf(label)) numbers.append(numberOf(label));
+        }
+        QTest::mouseRelease(&window, Qt::LeftButton, {}, from + QPoint(12 * step, 0));
+        if (moved.isEmpty()) moved = movedRow(before, rows());
+        expect(moved.isEmpty() && numbers.size() >= 4,
+               QStringLiteral("S15.1281: dragging %1 moved %2 (it showed %3)")
+                   .arg(label, moved.isEmpty() ? QStringLiteral("nothing") : moved, numbers.join(u", ")));
+    };
+
+    const QList<SliderRow> copperFirst = rows();
+    if (copperFirst.size() != 2 || !library.select(amber) || !library.setPropertyValue(QStringLiteral("scene.level"), 1234.56789) ||
+        !library.setPropertyValue(QStringLiteral("scene.rate"), 123.4567)) {
+        harnessFailure(std::string(goals) + ": Copper did not show two slider rows, or Amber could not be opened and given its values");
+        return;
+    }
+    settleEvents(window);
+    if (numberOf(level) != u"1234.56789") {
+        harnessFailure(std::string(goals) + ": Amber's Level shows " + numberOf(level).toStdString() + ", not 1234.56789");
+        return;
+    }
+    drag(level, 4);
+    drag(QStringLiteral("Rate"), -4);
+    if (!library.select(copper)) {
+        harnessFailure(std::string(goals) + ": Copper could not be opened again");
+        return;
+    }
+    const QString copperChanged = movedRow(copperFirst, rows());
+    expect(copperChanged.isEmpty(), QStringLiteral("S15.1281: Copper opened after Amber has %1").arg(copperChanged));
+
+    if (!library.select(dir + QStringLiteral("/art")) || !library.setPropertyValue(QStringLiteral("position"), QStringLiteral("free")) ||
+        !library.setPropertyValue(QStringLiteral("position.x"), -10.0)) {
+        harnessFailure(std::string(goals) + ": the picture could not be opened and given a free position 10 screens to the left");
+        return;
+    }
+    settleEvents(window);
+    drag(QStringLiteral("Horizontal"), 4);
+
+    // GOAL: S15.1282 -- a slider under its name fills the row: the slider starts at the row's left edge and its number ends
+    //       at the right edge.
+    // WHY-THIS-SHAPE: Amber's wide number in a 318 px panel puts its row under its name; at least one row must be, or nothing
+    //       was graded, which fails as the harness's fault. Rows beside their names are not graded here.
+    // CONTROL: control_batch.sh 2026-12-21, reverted: app/qml/PanelRow.qml, the controls' `Layout.fillWidth: !root.beside` made
+    //       `false` -> red, "S15.1282: under its name, Level of the light in the far window's slider (67,653 130x22) and number".
+    if (!library.select(amber) || !library.setPropertyValue(QStringLiteral("scene.level"), 1234.56789)) {
+        harnessFailure(std::string(goals) + ": Amber could not be opened again");
+        return;
+    }
+    view->setWidth(318);
+    int under = 0;
+    for (const SliderRow& r : rows()) {
+        if (r.beside) continue;
+        ++under;
+        expect(std::abs(r.slider.left() - r.row.left()) < 0.5 && std::abs(r.value.right() - r.row.right()) < 0.5,
+               QStringLiteral("S15.1282: under its name, %1's slider %2 and number %3 do not fill its row %4")
+                   .arg(r.label, boxText(r.slider), boxText(r.value), boxText(r.row)));
+    }
+    if (under == 0) {
+        harnessFailure(std::string(goals) + ": in a 318 px panel no slider row of Amber went under its name");
+    }
+    view->setWidth(kPanelWidth);
+}
+
+// GOAL: S15.1283 -- the screens are drawn clear of the logo in the window's corner, at every size the library gives them and
+//       for layouts that fill the room across or down.
+// WHY-THIS-SHAPE: ScreenStage (app/qml/ScreenStage.qml) is loaded whole, so its real logo is what the screens must miss, and
+//       the logo is checked to be drawn before anything is graded. Many heights at each width, since whether a layout reaches
+//       the corner depends on how its shape matches the room's.
+// CONTROL: control_batch.sh 2026-12-21, each alone, reverted: app/qml/ScreenStage.qml, the picker's `corner:` line removed -> red,
+//       "S15.1283: at 360x254, one screen's screen (24,38 312x176) covers the logo at (24,21 125x22)"; app/qml/MonitorPicker.qml,
+//       layoutScale's `scaleIn(width, ground - corner.height)` made `scaleIn(width, ground)` -> red, "S15.1283: at 520x254".
+// COVERAGE-ASSERT: every layout was measured at every size.
+void stageClearOfLogo(QQmlEngine& engine, QQuickWindow& window) {
+    constexpr const char* goals = "S15.1283 (the screens and the logo)";
+    FakeKScreen screens(QStringLiteral("io.wallpaperx.test.KScreen.stage"));
+    if (const QString fault = screens.start(); !fault.isEmpty()) {
+        notVerified(goals, "the stand-in KScreen could not stand up: " + fault.toStdString());
+        return;
+    }
+    KScreenClient kscreen(dbusSource(screens.service()));
+    const auto view = load(engine, window, "ScreenStage",
+                           {{QStringLiteral("kscreen"), QVariant::fromValue(&kscreen)}, {QStringLiteral("shown"), QVariantMap{}},
+                            {QStringLiteral("shownKnown"), false}});
+    if (!view || !settleEvents(window)) {
+        notVerified(goals, "the screens' stage did not load or was never laid out");
+        return;
+    }
+    QQuickItem* logo = nullptr;
+    for (QQuickItem* child : view->childItems()) {
+        if (child->inherits("QQuickImage")) logo = child;
+    }
+    if (logo == nullptr || !waitUntil([&] { return logo->property("status").toInt() == 1 && logo->width() > 0; }, kWaitMs)) {
+        notVerified(goals, "the logo was not drawn (Qt's SVG image plugin missing?), so nothing can be measured against it");
+        return;
+    }
+    struct Layout {
+        const char* name;
+        QVariantList outputs;
+    };
+    const auto at = [](const char* name, qlonglong id, qlonglong x, qlonglong y, qlonglong w = 1920, qlonglong h = 1080) {
+        return output({.name = QString::fromLatin1(name), .id = id, .x = x, .y = y, .width = w, .height = h});
+    };
+    const Layout layouts[] = {
+        {"one screen", {at("DP-1", 1, 0, 0)}},
+        {"two in a row", {at("DP-1", 1, 0, 0), at("DP-2", 2, 1920, 0)}},
+        {"three in a row", {at("DP-1", 1, 0, 0), at("DP-2", 2, 1920, 0), at("DP-3", 3, 3840, 0)}},
+        {"a portrait beside a lower one", {at("DP-3", 1, 0, 0, 1440, 2560), at("DP-4", 2, 1440, 761, 2560, 1440)}},
+        {"two stacked", {at("DP-1", 1, 0, 0), at("DP-2", 2, 0, 1080)}},
+    };
+    const QList<int> widths{360, 520, 700, 1000, 1400};
+    int measured = 0;
+    for (const Layout& layout : layouts) {
+        screens.config = configOf(layout.outputs);
+        kscreen.refresh();
+        if (!waitUntil([&] { return kscreen.state() == KScreenClient::State::Ready && kscreen.monitors().size() == layout.outputs.size(); },
+                       kWaitMs)) {
+            harnessFailure(std::string(goals) + ": the stand-in's screens for " + layout.name + " never came");
+            continue;
+        }
+        settleEvents(window);
+        for (const int width : widths) {
+            for (int height = 254; height <= 700; height += 6) {
+                view->setSize(QSizeF(width, height));
+                settleEvents(window);
+                QList<QQuickItem*> tiles;
+                collect<Monitor>(view.get(), tiles);
+                if (tiles.size() != layout.outputs.size()) {
+                    expect(false, QStringLiteral("S15.1283: %1 at %2x%3 shows %4 screens")
+                                      .arg(QLatin1String(layout.name)).arg(width).arg(height).arg(tiles.size()));
+                    continue;
+                }
+                ++measured;
+                const QRectF mark = sceneBox(logo);
+                for (QQuickItem* tile : tiles) {
+                    const QRectF both = sceneBox(tile).intersected(mark);
+                    expect(both.width() * both.height() < 0.5,
+                           QStringLiteral("S15.1283: at %1x%2, %3's screen %4 covers the logo at %5")
+                               .arg(width).arg(height).arg(QLatin1String(layout.name), boxText(sceneBox(tile)), boxText(mark)));
+                }
+            }
+        }
+    }
+    const int sizes = int(widths.size()) * ((700 - 254) / 6 + 1);
+    expect(measured == sizes * int(std::size(layouts)),
+           QStringLiteral("S15.1283: %1 of %2 layouts and sizes were measured").arg(measured).arg(sizes * int(std::size(layouts))));
 }
 
 // GOAL: P4-10A, P4.259 -- the panel (app/qml/WallpaperPanel.qml) lays out a scene's settings as its author did:
@@ -2619,6 +3087,9 @@ int main(int argc, char* argv[]) {
             runPhase("sourceProblems", [&] { sourceProblems(engine, window, scratch.path()); });
             runPhase("animatedPreviews", [&] { animatedPreviews(engine, window, scratch.path()); });
             runPhase("blackLedPreviews", [&] { blackLedPreviews(scratch.path()); });
+            runPhase("panelPreview", [&] { panelPreview(engine, window, scratch.path()); });
+            runPhase("sliderRows", [&] { sliderRows(engine, window, scratch.path()); });
+            runPhase("stageClearOfLogo", [&] { stageClearOfLogo(engine, window); });
             runPhase("scenePage", [&] { scenePage(engine, window, scratch.path()); });
             runPhase("controlsWrite", [&] { controlsWrite(engine, window, scratch.path()); });
             runPhase("panelOnScreens", [&] { panelOnScreens(engine, window, scratch.path()); });

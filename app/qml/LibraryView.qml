@@ -11,8 +11,9 @@ import WallpaperX
 import WallpaperXStyle
 
 // One page, scrolled as a whole: `stage` at its top, then a tab for each kind of wallpaper with a search by title,
-// Import and Settings, then the wallpapers. The tabs stay at the top of the view once the stage has scrolled away. A
-// click on a wallpaper asks for it to be opened, and a double click for what that opened to be set.
+// Import and Settings, then the wallpapers. The tabs stay at the top of the view once the stage has scrolled away. The
+// empty parts of both move the window, whose top the view reaches. A click on a wallpaper asks for it to be opened, and
+// a double click for what that opened to be set.
 Item {
     id: root
 
@@ -25,8 +26,12 @@ Item {
     // Drawn across the top of the page, `stageHeight` high.
     property Component stage: null
     property real stageHeight: 0
-    // How far the window's own resize edges reach into the view at its bottom, which the scroll bar keeps clear of.
-    property real windowEdgeBottom: 0
+    // What the scroll bar keeps clear of: how far the window's own resize edges reach into the view at its top and its
+    // bottom, and the panel's edge at its right.
+    property real windowEdge: 0
+    property real rightEdge: 0
+    // As WindowHandle takes it. The page does not scroll by that press either.
+    property bool edgeHeld: false
 
     signal opened(string filePath)
     // The second click of a double click, on whatever the first opened and the library now has selected.
@@ -41,6 +46,8 @@ Item {
     readonly property real gridTop: 24
     // The narrowest that keeps the search, Import and Settings whole, and some of the tabs, an import running included.
     readonly property real leastWidth: 2 * bar.margin + bar.leastTabs + bar.searchGap + bar.leastSearch + actions.implicitWidth
+    // The lowest under the stage, that narrow, that keeps the tabs and one whole row of wallpapers.
+    readonly property real leastHeight: tabs.height + root.gridTop + grid.tileHeightIn(root.leastWidth)
 
     // "all", or the type the tab shows.
     property string kind: "all"
@@ -110,15 +117,27 @@ Item {
         readonly property real gapX: 18
         readonly property real gapY: 28
         readonly property real room: width - leftMargin - rightMargin
-        readonly property int columns: Math.max(1, Math.floor(room / (minimumTile + gapX)))
-        readonly property real tileWidth: Math.floor(room / columns) - gapX
+        readonly property int columns: columnsIn(width)
+        readonly property real tileWidth: tileWidthIn(width)
         // Under each picture: its title, then what it is, each this far below what is above it.
         readonly property real titleGap: 10
         readonly property real captionGap: 4
         // A tile with its words, the cell without the gaps after it.
-        readonly property real tileHeight: tileWidth * 9 / 16 + titleGap + Math.ceil(titleMetrics.height) + captionGap
-                                           + Math.ceil(captionMetrics.height)
+        readonly property real tileHeight: tileHeightIn(width)
 
+        // The same in a view `across` wide.
+        function columnsIn(across: real): int {
+            return Math.max(1, Math.floor((across - leftMargin - rightMargin) / (minimumTile + gapX)));
+        }
+        function tileWidthIn(across: real): real {
+            return Math.floor((across - leftMargin - rightMargin) / columnsIn(across)) - gapX;
+        }
+        function tileHeightIn(across: real): real {
+            return tileWidthIn(across) * 9 / 16 + titleGap + Math.ceil(titleMetrics.height) + captionGap
+                + Math.ceil(captionMetrics.height);
+        }
+
+        // The tiles' words are drawn in these too.
         FontMetrics {
             id: titleMetrics
 
@@ -194,28 +213,49 @@ Item {
         cellHeight: tileHeight + gapY
         model: shownModel
 
-        header: Item {
+        component PageHead: Item {
+            // Its empty part is pressed, to move the window by.
+            property bool held
+        }
+        // The page would otherwise take that drag, or one of the window's edge, and scroll.
+        interactive: !root.edgeHeld && !(grid.headerItem as PageHead)?.held
+        header: PageHead {
             id: head
 
+            held: stageHandle.pressed
             width: grid.room
             height: root.stageHeight + tabs.height + (root.listing ? root.gridTop : 0)
 
             // Across the whole view, its margins included.
-            Loader {
+            Item {
                 x: grid.contentX - head.x
                 width: grid.width
                 height: root.stageHeight
-                sourceComponent: root.stage
+
+                WindowHandle {
+                    id: stageHandle
+
+                    anchors.fill: parent
+                    edgeHeld: root.edgeHeld
+                }
+                Loader {
+                    anchors.fill: parent
+                    sourceComponent: root.stage
+                }
             }
         }
 
         ScrollBar.vertical: ScrollBar {
             parent: root
             z: 3
-            anchors.top: parent.top
-            anchors.right: parent.right
-            anchors.bottom: parent.bottom
-            anchors.bottomMargin: root.windowEdgeBottom
+            anchors {
+                top: parent.top
+                topMargin: root.windowEdge
+                right: parent.right
+                rightMargin: root.rightEdge
+                bottom: parent.bottom
+                bottomMargin: root.windowEdge
+            }
         }
     }
 
@@ -286,12 +326,12 @@ Item {
         height: Theme.tabRowHeight + 1
         color: Theme.ground
 
-        // Over the wallpapers scrolled under it, so none of them takes a press, the pointer or its shape from here.
-        MouseArea {
+        // Also over the wallpapers scrolled under it, so none of them takes a press, the pointer or its shape from here.
+        WindowHandle {
             anchors.fill: parent
             hoverEnabled: true
             acceptedButtons: Qt.AllButtons
-            cursorShape: Qt.ArrowCursor
+            edgeHeld: root.edgeHeld
         }
 
         // As the view narrows the search gives way first, down to its least; then the room beside the tabs' words; then
@@ -378,6 +418,15 @@ Item {
                             onVisualFocusChanged: {
                                 if (tab.visualFocus)
                                     tabStrip.reveal(tab);
+                            }
+                            // At the window's top it reaches past that, as WindowButtons' do; under the stage it does not,
+                            // where that would be the stage's empty part.
+                            containmentMask: Item {
+                                readonly property int past: tabs.y > 0 ? 0 : Qt.styleHints.startDragDistance
+
+                                y: -past
+                                width: tab.width
+                                height: tab.height + past
                             }
 
                             Accessible.name: qsTr("%1, %2").arg(tab.text).arg(tab.count)
@@ -536,33 +585,16 @@ Item {
                         clip: true
                         color: Theme.field
 
-                        Item {
+                        // Moving only under the pointer.
+                        PreviewPicture {
+                            id: preview
+
                             anchors.fill: parent
                             // One WallpaperX cannot show is faded, its picture too where it has one.
                             opacity: tile.modelData.usable ? 1 : 0.35
-
-                            Image {
-                                id: preview
-                                anchors.fill: parent
-                                // Hidden under a moving GIF, which would show it through its clear areas.
-                                visible: !(player.item && player.item.shown)
-                                asynchronous: true
-                                fillMode: Image.PreserveAspectCrop
-                                // Fixed, so resizing the window does not decode every preview again.
-                                sourceSize: Qt.size(480, 270)
-                                source: tile.modelData.previewSource
-                            }
-                            // A GIF preview moves only while the pointer is over its tile; leaving
-                            // destroys the player, which stops decoding and frees the file.
-                            Loader {
-                                id: player
-                                anchors.fill: parent
-                                active: hover.hovered && root.visible && preview.status === Image.Ready
-                                sourceComponent: AnimatedPreview {
-                                    crop: true
-                                    source: tile.modelData.previewSource
-                                }
-                            }
+                            source: tile.modelData.previewSource
+                            readSize: Theme.tilePictureSize
+                            playing: hover.hovered
                         }
                         Label {
                             anchors.centerIn: parent
@@ -605,8 +637,7 @@ Item {
                     Layout.fillWidth: true
                     Layout.topMargin: grid.titleGap
                     elide: Text.ElideRight
-                    font.pixelSize: Theme.smallSize
-                    font.weight: Font.Medium
+                    font: titleMetrics.font
                     color: tile.open ? tile.palette.accent : tile.modelData.usable ? Theme.text : Theme.mutedText
                     text: tile.modelData.displayTitle
                 }
@@ -615,7 +646,8 @@ Item {
                     Layout.fillWidth: true
                     Layout.topMargin: grid.captionGap
                     elide: Text.ElideRight
-                    font.pixelSize: Theme.tinySize
+                    font.family: captionMetrics.font.family
+                    font.pixelSize: captionMetrics.font.pixelSize
                     font.capitalization: tile.modelData.usable ? Font.AllUppercase : Font.MixedCase
                     text: !tile.modelData.usable ? tile.modelData.problem
                         : tile.modelData.fromWallpaperEngine ? qsTr("%1 · Wallpaper Engine").arg(Theme.kindName(tile.modelData.type))

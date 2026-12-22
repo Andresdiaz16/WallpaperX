@@ -12,7 +12,8 @@ import WallpaperXStyle
 // Beside the library, always: the wallpaper opened from it, or else what the chosen screen shows, with its settings
 // live there. Its preview and what it is, the button that sets it on the chosen screen and how that went, then how it
 // shows on that screen and the screen's own settings, then a control per property writing to the library. For one
-// that cannot be used, why, in place of what is its own. What a change led to stays in view under the scroll.
+// that cannot be used, why, in place of what is its own. What a change led to stays in view under the scroll. It
+// reaches the window's top, where it is empty for the window's buttons and to move the window by.
 Rectangle {
     id: root
 
@@ -31,13 +32,22 @@ Rectangle {
     required property wallpaper chosen
     // Whether `chosen` was opened from the library, rather than taken from the chosen screen.
     required property bool opened
+    // Whether WallpaperX is the program in use, rather than another. The preview plays only then, or under the pointer.
+    property bool inUse: true
     // As WheelScroll takes it.
     property real windowEdgeRight: 0
+    // As WindowHandle takes it.
+    property bool edgeHeld: false
 
     // The chosen screen's own failures, for the window to show while this is hidden.
     readonly property alias screenFailures: screenSettings.failures
 
     signal closed
+
+    readonly property real margin: 22
+    // The narrowest that shows every control whole: the widest of them is the row of ways to position a picture, with
+    // every one there is.
+    readonly property real leastWidth: positions.widthFor(Object.values(root.modeNames)) + 2 * root.margin + side.width
 
     readonly property string output: root.kscreen.selectedOutput
     readonly property string screenName: root.kscreen.screenNames[root.output] ?? root.output
@@ -131,29 +141,57 @@ Rectangle {
     color: Theme.panel
 
     Rectangle {
+        id: side
+
         width: 1
         height: parent.height
         color: Theme.glassEdge
     }
 
-    // A slider's value beside it.
+    // A slider's value beside it, in the room for the widest the slider can bring it to, so dragging never moves the row.
     component SliderValue: Label {
-        Layout.minimumWidth: 36
+        id: sliderValue
+
+        required property string widest
+        readonly property real room: Math.max(36, Math.ceil(widestText.advanceWidth), Math.ceil(sliderValue.implicitWidth),
+                                              sliderValue.roomKept)
+        // A value set elsewhere may have more decimals than the slider's own. Its room is kept, set here, by the moves of
+        // the slider that replace it, and given up at any other change of the value.
+        property real roomKept: 0
+
+        Layout.preferredWidth: sliderValue.room
+        onTextChanged: sliderValue.roomKept = 0
         horizontalAlignment: Text.AlignRight
         font.family: Theme.monoFamily
         font.pixelSize: Theme.captionSize
         color: Theme.mutedText
+
+        TextMetrics {
+            id: widestText
+
+            font: sliderValue.font
+            text: sliderValue.widest
+        }
     }
 
     ColumnLayout {
         anchors.fill: parent
-        anchors.leftMargin: 1
+        anchors.leftMargin: side.width
         spacing: 0
 
+        // Outside the scroll, so nothing passes under the window's buttons.
+        WindowHandle {
+            Layout.fillWidth: true
+            Layout.preferredHeight: Theme.underWindowButtons
+            edgeHeld: root.edgeHeld
+        }
         WheelScroll {
+            id: scroll
+
             Layout.fillWidth: true
             Layout.fillHeight: true
-            padding: 22
+            padding: root.margin
+            topPadding: 0
             windowEdgeRight: root.windowEdgeRight
 
             ColumnLayout {
@@ -186,34 +224,45 @@ Rectangle {
                     }
 
                     Rectangle {
+                        id: picture
+
+                        // Whether the scroll shows any of it.
+                        readonly property bool inView: {
+                            const view = scroll.contentItem as Flickable;
+                            // What mapToItem() depends on, which it does not tell a binding.
+                            void picture.y;
+                            const top = picture.mapToItem(view.contentItem, 0, 0).y - view.contentY;
+                            return top + picture.height > 0 && top < view.height;
+                        }
+
                         Layout.fillWidth: true
                         Layout.preferredHeight: width * 9 / 16
                         clip: true
                         color: Theme.field
 
+                        // Hidden once scrolled away, as it is with the panel, so its moving picture is let go of.
+                        PreviewPicture {
+                            id: preview
+
+                            anchors.fill: parent
+                            visible: picture.inView
+                            source: root.chosen.previewSource
+                            // As large as the panel can be made, so it is never drawn larger than it is read.
+                            readSize: Qt.size(Theme.widestPanel, Theme.widestPanel * 9 / 16)
+                            playing: true
+                            paused: !root.inUse && !previewHover.hovered
+                        }
                         HoverHandler {
                             id: previewHover
                         }
+                        // In its place for as long as it takes to read. At the size of the library's tile, or of the
+                        // screen's picture, which has most often been read already, so it is there at once.
                         Image {
-                            id: preview
                             anchors.fill: parent
-                            // Hidden under a moving GIF, which would show it through its clear areas.
-                            visible: !(player.item && player.item.shown)
                             asynchronous: true
                             fillMode: Image.PreserveAspectCrop
-                            sourceSize: Qt.size(640, 360)
-                            source: root.chosen.previewSource
-                        }
-                        // A GIF preview moves only under the pointer, as the library's tiles do: the panel is always
-                        // shown, and nothing in it moves by itself.
-                        Loader {
-                            id: player
-                            anchors.fill: preview
-                            active: previewHover.hovered && root.visible && preview.status === Image.Ready
-                            sourceComponent: AnimatedPreview {
-                                crop: true
-                                source: root.chosen.previewSource
-                            }
+                            sourceSize: root.opened ? Theme.tilePictureSize : Theme.screenPictureSize
+                            source: preview.status === Image.Loading ? root.chosen.previewSource : ""
                         }
                         Label {
                             anchors.centerIn: parent
@@ -421,6 +470,8 @@ Rectangle {
                         wide: true
 
                         SegmentedChoice {
+                            id: positions
+
                             Layout.fillWidth: true
                             Accessible.name: qsTr("Position")
                             options: root.chosen.positionModes.map(mode => ({ value: mode, text: root.modeNames[mode] ?? mode }))
@@ -430,10 +481,17 @@ Rectangle {
                     }
                     // On a log scale, so 1, Cover's size, sits halfway between 0.1 and 10.
                     PanelRow {
+                        id: zoomRow
+
+                        function shown(zoom: real): string {
+                            return qsTr("%1×").arg(zoom.toFixed(2));
+                        }
+
                         visible: root.positionMode === "free"
                         label: qsTr("Zoom")
 
                         Slider {
+                            Layout.fillWidth: true
                             Layout.preferredWidth: 130
                             from: Math.log10(Positioning.minimumZoom)
                             to: Math.log10(Positioning.maximumZoom)
@@ -442,7 +500,8 @@ Rectangle {
                             Accessible.name: qsTr("Zoom")
                         }
                         SliderValue {
-                            text: qsTr("%1×").arg(root.zoom.toFixed(2))
+                            text: zoomRow.shown(root.zoom)
+                            widest: zoomRow.shown(Positioning.maximumZoom)
                         }
                     }
                     Repeater {
@@ -458,19 +517,34 @@ Rectangle {
                             required property var modelData
                             readonly property real offset: Number(root.values[offsetRow.modelData.key] ?? 0)
 
+                            function shown(offset: real): string {
+                                return qsTr("%1 %").arg(Math.round(offset * 100));
+                            }
+
                             visible: root.positionMode === "free"
                             label: offsetRow.modelData.label
 
                             Slider {
+                                Layout.fillWidth: true
                                 Layout.preferredWidth: 130
                                 from: -root.offsetReach(root.zoom)
                                 to: root.offsetReach(root.zoom)
                                 value: offsetRow.offset
-                                onMoved: root.library.setPropertyValue(offsetRow.modelData.key, value)
+                                // A stored offset can lie past the slider's reach, and be written wider than any it
+                                // brings.
+                                onMoved: {
+                                    const room = offsetShown.room;
+                                    root.library.setPropertyValue(offsetRow.modelData.key, value);
+                                    offsetShown.roomKept = room;
+                                }
                                 Accessible.name: offsetRow.modelData.label
                             }
                             SliderValue {
-                                text: qsTr("%1 %").arg(Math.round(offsetRow.offset * 100))
+                                id: offsetShown
+
+                                text: offsetRow.shown(offsetRow.offset)
+                                // At any zoom, so dragging that does not move this either.
+                                widest: offsetRow.shown(-root.offsetReach(Positioning.maximumZoom))
                             }
                         }
                     }
@@ -670,10 +744,6 @@ Rectangle {
                                     readonly property bool isSlider: row.modelData.type === "float" && !row.isChoice
                                     // As many as the author asks for, trailing zeros kept.
                                     readonly property bool authorDecimals: entry.modelData.decimals >= 0
-                                    // Otherwise from the value held, not the step: a default or a value set
-                                    // elsewhere need not lie on the step's grid.
-                                    readonly property int decimals: row.authorDecimals ? entry.modelData.decimals
-                                                                                       : row.decimalsOf(Number(row.current))
 
                                     // Up to six; a binary rounding error such as 0.30000000000000004's is not a decimal.
                                     function decimalsOf(x) {
@@ -684,12 +754,28 @@ Rectangle {
                                         }
                                         return 6
                                     }
+                                    // A slider's value with `decimals` decimals, and every digit before the point.
+                                    function shown(x: real, decimals: int): string {
+                                        return row.isVolume ? qsTr("%1 %").arg(Math.round(x * 100)) : x.toFixed(decimals);
+                                    }
+                                    // The longest a slider's value is written: at its ends or its default, with the most
+                                    // decimals dragging it, or a reset, can bring.
+                                    readonly property string widest: {
+                                        if (!row.isSlider)
+                                            return "";
+                                        const setting = row.modelData;
+                                        const ends = [setting.minimum, setting.maximum, Number(setting.defaultValue)];
+                                        const decimals = row.authorDecimals ? entry.modelData.decimals
+                                            : setting.step > 0 ? Math.max(...ends.concat(setting.step).map(row.decimalsOf)) : 6;
+                                        return ends.map(end => row.shown(end, decimals)).reduce((a, b) => b.length > a.length ? b : a);
+                                    }
 
                                     label: row.isMute ? qsTr("Sound") : row.isVolume ? qsTr("Volume") : row.modelData.label
                                     wide: row.isChoice && row.modelData.choices.length > 4
                                     note: textValue.refusal
 
                                     Slider {
+                                        Layout.fillWidth: true
                                         Layout.preferredWidth: 130
                                         visible: row.isSlider
                                         from: row.modelData.minimum
@@ -698,20 +784,30 @@ Rectangle {
                                         snapMode: row.modelData.step > 0 ? Slider.SnapAlways : Slider.NoSnap
                                         // Undefined for the moment a newly chosen page is shown with the last values.
                                         value: row.isSlider ? row.current ?? 0 : 0
-                                        onMoved: root.library.setPropertyValue(row.modelData.key, value)
+                                        onMoved: {
+                                            const room = valueShown.room;
+                                            root.library.setPropertyValue(row.modelData.key, value);
+                                            // Last: the new text has just given it up.
+                                            valueShown.roomKept = room;
+                                        }
                                         Accessible.name: row.label
                                     }
                                     SliderValue {
+                                        id: valueShown
+
+                                        readonly property real held: Number(row.current)
+
                                         visible: row.isSlider
-                                        // The value held with its decimals, up to six, and every digit before
-                                        // the point.
+                                        // Without the author's word for them, the decimals of the value held, not the
+                                        // step's: a default or a value set elsewhere need not lie on the step's grid.
                                         text: !row.isSlider ? ""
-                                            : row.isVolume ? qsTr("%1 %").arg(Math.round(Number(row.current) * 100))
-                                            : row.authorDecimals ? Number(row.current).toFixed(row.decimals)
-                                            : String(Number(Number(row.current).toFixed(row.decimals)))
+                                            : row.isVolume || row.authorDecimals ? row.shown(held, entry.modelData.decimals)
+                                            : String(Number(row.shown(held, row.decimalsOf(held))))
+                                        widest: row.widest
                                     }
                                     // A scene's choice: one of its options, by value.
                                     ComboBox {
+                                        Layout.fillWidth: true
                                         Layout.preferredWidth: Math.min(190, implicitWidth)
                                         visible: row.modelData.type === "choice"
                                         model: row.modelData.options
@@ -732,6 +828,7 @@ Rectangle {
                                         readonly property string refusal: row.modelData.type === "text"
                                             ? row.modelData.textRefusal(text) : ""
 
+                                        Layout.fillWidth: true
                                         Layout.preferredWidth: 150
                                         visible: row.modelData.type === "text"
                                         text: held
@@ -749,7 +846,7 @@ Rectangle {
                                         }
                                     }
                                     SegmentedChoice {
-                                        Layout.fillWidth: row.wide
+                                        Layout.fillWidth: true
                                         visible: row.isChoice
                                         Accessible.name: row.label
                                         options: row.modelData.choices.map(speed => ({ value: speed, text: qsTr("%1×").arg(speed) }))
@@ -797,8 +894,8 @@ Rectangle {
         // What a change made here led to, in view however far the settings are scrolled.
         ColumnLayout {
             Layout.fillWidth: true
-            Layout.leftMargin: 22
-            Layout.rightMargin: 22
+            Layout.leftMargin: root.margin
+            Layout.rightMargin: root.margin
             Layout.bottomMargin: 16
             visible: root.chosen.usable && (root.applier.liveError !== "" || root.applier.failedNotice !== "")
             spacing: 0

@@ -17,7 +17,23 @@ Rectangle {
 
     signal chosen(var value)
 
-    implicitWidth: row.implicitWidth + 2
+    // On either side of each choice's words.
+    readonly property real beside: 8
+
+    // The least width that would show `texts` whole as its choices.
+    function widthFor(texts: var): real {
+        return texts.reduce((across, text) => across + Math.ceil(measure.advanceWidth(text)) + 2 * root.beside, 2 * row.anchors.margins);
+    }
+
+    // The choices' words are drawn in it too.
+    FontMetrics {
+        id: measure
+
+        font.family: Theme.bodyFamily
+        font.pixelSize: Theme.noteSize
+    }
+
+    implicitWidth: row.implicitWidth + 2 * row.anchors.margins
     implicitHeight: 32
     radius: Theme.radius
     color: "transparent"
@@ -49,10 +65,10 @@ Rectangle {
                 implicitWidth: implicitContentWidth + leftPadding + rightPadding
                 implicitHeight: implicitContentHeight + topPadding + bottomPadding
                 padding: 6
-                leftPadding: 8
-                rightPadding: 8
+                leftPadding: root.beside
+                rightPadding: root.beside
                 hoverEnabled: true
-                font.pixelSize: Theme.noteSize
+                font: measure.font
                 text: segment.modelData.text
                 checkable: true
                 checked: segment.modelData.value === root.current

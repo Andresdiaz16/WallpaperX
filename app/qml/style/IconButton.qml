@@ -8,6 +8,10 @@ T.Button {
     id: control
 
     property string glyph
+    // Of the glyph's whole grid, which its lines do not fill.
+    property real glyphSize: 16
+    property alias lineWidth: drawing.lineWidth
+    readonly property alias drawnWidth: drawing.drawnWidth
 
     implicitWidth: 34
     implicitHeight: 34
@@ -20,7 +24,11 @@ T.Button {
 
     contentItem: Item {
         Glyph {
+            id: drawing
+
             anchors.centerIn: parent
+            implicitWidth: control.glyphSize
+            implicitHeight: control.glyphSize
             kind: control.glyph
             color: control.down || control.hovered || control.checked ? Theme.text : Theme.mutedText
         }

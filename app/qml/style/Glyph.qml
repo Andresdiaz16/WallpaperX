@@ -10,6 +10,10 @@ Item {
 
     property string kind
     property color color: Theme.text
+    // In pixels. Set where a glyph is so large that lines grown with it would be too heavy.
+    property real lineWidth: (root.kind === "gear" ? 1.6 : root.kind in root.windowKinds ? 1.2 : 1.8) * drawing.scale
+    // How wide its lines come out, their own width included: less than the grid.
+    readonly property real drawnWidth: drawing.boundingRect.width * drawing.scale
 
     // A ring with eight teeth and a hub.
     function gear(): string {
@@ -42,6 +46,8 @@ Item {
 
     // Drawn on its grid and scaled as a whole: paths scaled to the item's size fed back into that size.
     Shape {
+        id: drawing
+
         x: (root.width - width * scale) / 2
         y: (root.height - height * scale) / 2
         width: 16
@@ -52,7 +58,7 @@ Item {
 
         ShapePath {
             strokeColor: root.color
-            strokeWidth: root.kind === "gear" ? 1.6 : root.kind in root.windowKinds ? 1.2 : 1.8
+            strokeWidth: root.lineWidth / drawing.scale
             fillColor: "transparent"
             capStyle: ShapePath.RoundCap
             joinStyle: ShapePath.RoundJoin

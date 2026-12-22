@@ -5,7 +5,7 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import WallpaperXStyle
 
-// A line across the top of the window, shown while it has text: something to act on, or a failure, marked as one.
+// A line across the bottom of the window, shown while it has text: something to act on, or a failure, marked as one.
 // The controls it is given sit at its right, then Dismiss when `dismissible`.
 Rectangle {
     id: root
@@ -24,7 +24,6 @@ Rectangle {
     color: root.failure ? Theme.alertBar : Theme.bar
 
     Rectangle {
-        anchors.bottom: parent.bottom
         width: parent.width
         height: 1
         color: root.failure ? Theme.alertEdge : Theme.edge
@@ -40,20 +39,24 @@ Rectangle {
         anchors.bottomMargin: 10
         spacing: 14
 
-        Rectangle {
-            Layout.alignment: Qt.AlignTop
-            Layout.topMargin: 5
-            visible: root.failure
-            implicitWidth: 8
-            implicitHeight: 8
-            radius: 4
-            color: Theme.alertMark
-        }
         Label {
+            id: words
+
             Layout.fillWidth: true
+            leftPadding: root.failure ? 22 : 0
             wrapMode: Text.Wrap
             font.pixelSize: Theme.smallSize
             text: root.text
+
+            // On the first line, however many there are and however high the controls beside them.
+            Rectangle {
+                y: (words.contentHeight / words.lineCount - height) / 2
+                visible: root.failure
+                width: 8
+                height: 8
+                radius: 4
+                color: Theme.alertMark
+            }
         }
         RowLayout {
             id: slot

@@ -11,9 +11,10 @@ import QtQuick.Shapes
 import WallpaperX
 import WallpaperXStyle
 
-// One window, with no frame of the system's: its own top bar, bars under it saying what needs doing, then the
-// screens over the library as one page, or the settings in their place, and beside them the panel: the wallpaper
-// opened from the library, else what the chosen screen shows.
+// One window, with no frame of the system's: the screens over the library as one page, or the settings in their place,
+// and beside them the panel: the wallpaper opened from the library, else what the chosen screen shows. All reach the
+// window's top, with its own buttons in the corner over the panel or the settings. Bars across its bottom say what needs
+// doing.
 ApplicationWindow {
     id: window
 
@@ -28,8 +29,10 @@ ApplicationWindow {
 
     width: 1280
     height: 800
-    // Any narrower and Import and Settings would lie behind the panel.
-    minimumWidth: libraryView.leastWidth + Theme.panelWidth
+    // Any narrower and Import and Settings would lie behind the panel at its narrowest.
+    minimumWidth: libraryView.leastWidth + panel.leastWidth
+    // Any lower and the screens would leave no whole row of wallpapers in view.
+    minimumHeight: Theme.leastStageHeight + libraryView.leastHeight
     visible: true
     flags: Qt.Window | Qt.FramelessWindowHint
     title: qsTr("WallpaperX")
@@ -143,8 +146,20 @@ ApplicationWindow {
     // wallpaper open beside the library, which changes nothing until it is set.
     readonly property url chosenPicture: window.shown[window.kscreen.selectedOutput]?.preview ?? ""
 
-    readonly property real stageHeight: Math.max(Theme.leastStageHeight, Math.round(window.height * Theme.stageShare))
+    readonly property real stageHeight: Math.max(Theme.leastStageHeight,
+                                                 Theme.logoRowHeight + Math.round(window.height * Theme.stageShare))
     readonly property bool windowed: window.visibility === Window.Windowed
+    // Whether WallpaperX is the program in use, any window of it. The import's file dialog counts as its own, though on
+    // some desktops another program draws it.
+    readonly property bool inUse: Application.state === Qt.ApplicationActive || importDialog.visible
+
+    // How wide the user wants the panel, whether or not it can be: as being dragged, else as kept, else the usual.
+    readonly property real wantedPanel: panelEdge.dragged
+        ?? (windowSettings.panelWidth > 0 ? windowSettings.panelWidth : Theme.panelWidth)
+
+    WindowSettings {
+        id: windowSettings
+    }
 
     PreviewColor {
         id: chosenColor
@@ -152,88 +167,220 @@ ApplicationWindow {
         source: window.chosenPicture
     }
 
-    // Behind the top bar, the bars under it and the screens, moved up as the screens scroll away, so the top bar
-    // keeps its last part. Blurred from a small still: the blur runs again only when the picture or the size changes,
-    // never as the page scrolls.
-    Item {
-        id: tint
-
-        y: -(window.settingsOpen ? window.stageHeight : libraryView.stageScrolled)
-        width: parent.width
-        height: body.y + window.stageHeight
-        clip: true
-        visible: tintPicture.status === Image.Ready
-
-        Item {
-            x: -140
-            y: -140
-            width: tint.width + 280
-            height: tint.height + 280
-
-            Image {
-                id: tintPicture
-
-                anchors.fill: parent
-                visible: false
-                asynchronous: true
-                fillMode: Image.PreserveAspectCrop
-                sourceSize: Qt.size(96, 54)
-                source: window.chosenPicture
-            }
-            MultiEffect {
-                anchors.fill: parent
-                source: tintPicture
-                autoPaddingEnabled: false
-                blurEnabled: true
-                blur: 1
-                blurMax: 64
-                blurMultiplier: 0.5
-                saturation: 0.1
-            }
-        }
-        // Darker towards the edges: a circle's gradient on a square, stretched over the tint, is an ellipse's.
-        Shape {
-            width: 100
-            height: 100
-            transform: Scale {
-                xScale: tint.width / 100
-                yScale: tint.height / 100
-            }
-
-            ShapePath {
-                strokeWidth: -1
-                fillGradient: RadialGradient {
-                    centerX: 50
-                    centerY: 45
-                    centerRadius: 85
-                    focalX: 50
-                    focalY: 45
-
-                    GradientStop {
-                        position: 0
-                        color: Theme.stageShadeMiddle
-                    }
-                    GradientStop {
-                        position: 1
-                        color: Theme.stageShadeEdge
-                    }
-                }
-
-                PathRectangle {
-                    width: 100
-                    height: 100
-                }
-            }
-        }
+    WindowButtons {
+        anchors.top: parent.top
+        anchors.right: parent.right
+        z: 1
+        canMinimise: window.canMinimise
     }
-
     ColumnLayout {
         anchors.fill: parent
         spacing: 0
 
-        TopBar {
+        // Placed by hand: a layout would give the library the hidden panel's room.
+        Item {
+            id: body
+
             Layout.fillWidth: true
-            canMinimise: window.canMinimise
+            Layout.fillHeight: true
+
+            // Behind the screens and the logo, on the part of the page they still take: gone once they have scrolled
+            // away.
+            Item {
+                id: tint
+
+                width: parent.width
+                height: window.stageHeight - libraryView.stageScrolled
+                clip: true
+                visible: !window.settingsOpen && tintPicture.status === Image.Ready
+
+                // Under the panel too, and blurred from a small still: the blur runs again only when the picture or the
+                // window's size changes, never as the page scrolls or the panel's edge is dragged.
+                Item {
+                    id: glow
+
+                    y: -libraryView.stageScrolled
+                    width: tint.width
+                    height: window.stageHeight
+
+                    Item {
+                        x: -140
+                        y: -140
+                        width: glow.width + 280
+                        height: glow.height + 280
+
+                        Image {
+                            id: tintPicture
+
+                            anchors.fill: parent
+                            visible: false
+                            asynchronous: true
+                            fillMode: Image.PreserveAspectCrop
+                            sourceSize: Qt.size(96, 54)
+                            source: window.chosenPicture
+                        }
+                        MultiEffect {
+                            anchors.fill: parent
+                            source: tintPicture
+                            autoPaddingEnabled: false
+                            blurEnabled: true
+                            blur: 1
+                            blurMax: 64
+                            blurMultiplier: 0.5
+                            saturation: 0.1
+                        }
+                    }
+                    // Darker towards the edges: a circle's gradient on a square, stretched over the glow, is an ellipse's.
+                    Shape {
+                        width: 100
+                        height: 100
+                        transform: Scale {
+                            xScale: glow.width / 100
+                            yScale: glow.height / 100
+                        }
+
+                        ShapePath {
+                            strokeWidth: -1
+                            fillGradient: RadialGradient {
+                                centerX: 50
+                                centerY: 45
+                                centerRadius: 85
+                                focalX: 50
+                                focalY: 45
+
+                                GradientStop {
+                                    position: 0
+                                    color: Theme.stageShadeMiddle
+                                }
+                                GradientStop {
+                                    position: 1
+                                    color: Theme.stageShadeEdge
+                                }
+                            }
+
+                            PathRectangle {
+                                width: 100
+                                height: 100
+                            }
+                        }
+                    }
+                }
+            }
+            LibraryView {
+                id: libraryView
+
+                width: panel.x
+                height: parent.height
+                visible: !window.settingsOpen
+                library: window.library
+                importer: window.importer
+                showingOn: window.showingOn
+                openPath: window.panelWallpaper.filePath
+                stageHeight: window.stageHeight
+                windowEdge: window.windowed ? 2 * windowEdges.reach : 0
+                rightEdge: panelEdge.intoLibrary
+                edgeHeld: windowEdges.held
+                stage: ScreenStage {
+                    kscreen: window.kscreen
+                    shown: window.shown
+                    shownKnown: window.daemon.state === DaemonClient.Ready
+                }
+                onImportRequested: importDialog.open()
+                onSettingsRequested: window.toggleSettings()
+                // Asked of the library even where the selection stays as it was: what the user opens replaces an
+                // import still waiting to be opened.
+                onOpened: filePath => {
+                    window.openedPath = filePath;
+                    if (!window.library.select(filePath))
+                        window.library.clearSelection();
+                }
+                // Nothing to set where the screen shows it already; the panel's "Set on ... again" is for that.
+                onSetRequested: {
+                    if (window.applier.liveOutput === "")
+                        window.applier.apply();
+                }
+            }
+            SettingsView {
+                anchors.fill: parent
+                visible: window.settingsOpen
+                library: window.library
+                importer: window.importer
+                daemon: window.daemon
+                applier: window.applier
+                everyScreenFrameRate: window.shownFrameRate
+                windowEdgeRight: window.windowed ? windowEdges.reach : 0
+                edgeHeld: windowEdges.held
+                onCloseRequested: window.toggleSettings()
+            }
+            WallpaperPanel {
+                id: panel
+
+                x: parent.width - width
+                // In a window too narrow for that beside the library at its least, it gives way, down to its own least.
+                width: Math.max(leastWidth, Math.min(window.wantedPanel, Theme.widestPanel, body.width - libraryView.leastWidth))
+                height: parent.height
+                // Always beside the library, so the library never changes width under the pointer.
+                visible: window.panelShown
+                library: window.library
+                applier: window.applier
+                kscreen: window.kscreen
+                daemon: window.daemon
+                everyScreenFrameRate: window.shownFrameRate
+                inUse: window.inUse
+                windowEdgeRight: window.windowed ? windowEdges.reach : 0
+                edgeHeld: windowEdges.held
+                shown: window.shown
+                shownKnown: window.daemon.state === DaemonClient.Ready
+                chosen: window.panelWallpaper
+                opened: window.openedPath !== ""
+                onClosed: window.openedPath = ""
+            }
+            // The line between the library and the panel: dragged, it makes the panel wider or narrower, and a double click
+            // brings back its usual width. It lies on both sides of the line, clear of the library's scroll bar and within
+            // the panel's margin.
+            MouseArea {
+                id: panelEdge
+
+                readonly property int intoLibrary: 4
+                // The width asked of the panel while it is dragged; what it came to is kept when the drag ends.
+                property var dragged
+                // How far right of the line it is held.
+                property real held
+
+                x: panel.x - intoLibrary
+                width: 12
+                height: parent.height
+                visible: window.panelShown
+                cursorShape: Qt.SplitHCursor
+                onPressed: mouse => panelEdge.held = panelEdge.x + mouse.x - panel.x
+                onPositionChanged: mouse => panelEdge.dragged = Math.round(body.width - (panelEdge.x + mouse.x - panelEdge.held))
+                onReleased: {
+                    if (panelEdge.dragged === undefined)
+                        return;
+                    windowSettings.panelWidth = panel.width;
+                    panelEdge.dragged = undefined;
+                }
+                // Taken over by the window's own edge at its top or bottom, or gone: no drag of the panel.
+                onCanceled: panelEdge.dragged = undefined
+
+                // As WindowHandle's: both clicks on it, and the button let go. onReleased, which may come after, then has
+                // nothing to keep.
+                TapHandler {
+                    onDoubleTapped: {
+                        panelEdge.dragged = undefined;
+                        windowSettings.panelWidth = 0;
+                    }
+                }
+
+                // The pointer's shape all through a drag, which the line follows a little behind.
+                MouseArea {
+                    parent: body
+                    anchors.fill: parent
+                    visible: panelEdge.dragged !== undefined
+                    acceptedButtons: Qt.NoButton
+                    cursorShape: panelEdge.cursorShape
+                }
+            }
         }
 
         MessageBar {
@@ -302,78 +449,6 @@ ApplicationWindow {
             failure: true
             text: window.panelShown ? "" : panel.screenFailures.join("\n")
         }
-
-        // Placed by hand: a layout would give the library the hidden panel's room.
-        Item {
-            id: body
-
-            Layout.fillWidth: true
-            Layout.fillHeight: true
-
-            LibraryView {
-                id: libraryView
-
-                width: panel.x
-                height: parent.height
-                visible: !window.settingsOpen
-                library: window.library
-                importer: window.importer
-                showingOn: window.showingOn
-                openPath: window.panelWallpaper.filePath
-                stageHeight: window.stageHeight
-                windowEdgeBottom: window.windowed ? 2 * windowEdges.reach : 0
-                stage: ScreenStage {
-                    kscreen: window.kscreen
-                    shown: window.shown
-                    shownKnown: window.daemon.state === DaemonClient.Ready
-                }
-                onImportRequested: importDialog.open()
-                onSettingsRequested: window.toggleSettings()
-                // Asked of the library even where the selection stays as it was: what the user opens replaces an
-                // import still waiting to be opened.
-                onOpened: filePath => {
-                    window.openedPath = filePath;
-                    if (!window.library.select(filePath))
-                        window.library.clearSelection();
-                }
-                // Nothing to set where the screen shows it already; the panel's "Set on ... again" is for that.
-                onSetRequested: {
-                    if (window.applier.liveOutput === "")
-                        window.applier.apply();
-                }
-            }
-            SettingsView {
-                anchors.fill: parent
-                visible: window.settingsOpen
-                library: window.library
-                importer: window.importer
-                daemon: window.daemon
-                applier: window.applier
-                everyScreenFrameRate: window.shownFrameRate
-                windowEdgeRight: window.windowed ? windowEdges.reach : 0
-                onCloseRequested: window.toggleSettings()
-            }
-            WallpaperPanel {
-                id: panel
-
-                x: parent.width - width
-                width: Theme.panelWidth
-                height: parent.height
-                // Always beside the library, so the library never changes width under the pointer.
-                visible: window.panelShown
-                library: window.library
-                applier: window.applier
-                kscreen: window.kscreen
-                daemon: window.daemon
-                everyScreenFrameRate: window.shownFrameRate
-                windowEdgeRight: window.windowed ? windowEdges.reach : 0
-                shown: window.shown
-                shownKnown: window.daemon.state === DaemonClient.Ready
-                chosen: window.panelWallpaper
-                opened: window.openedPath !== ""
-                onClosed: window.openedPath = ""
-            }
-        }
     }
 
     // The window's own outline and edges, where it has no frame of the system's to show them.
@@ -390,6 +465,7 @@ ApplicationWindow {
         anchors.fill: parent
         z: 3
         visible: window.windowed
+        divider: panelEdge
     }
 
     // Not StandardKey.Quit, which has no keys under a platform theme with Windows' key scheme, the default where none

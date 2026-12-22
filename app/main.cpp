@@ -37,6 +37,7 @@
 #include <utility>
 #include <variant>
 
+#include <malloc.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -153,6 +154,12 @@ void quitOnSignals(QCoreApplication& app)
 
 int main(int argc, char* argv[])
 {
+    // A block this large, as a preview's file can be, goes back to the system when it is freed. By itself glibc raises that
+    // size to the largest block freed so far, and keeps what is smaller for the thread that had it. The second is twice the
+    // first, as glibc sets it.
+    ::mallopt(M_MMAP_THRESHOLD, 4 << 20);
+    ::mallopt(M_TRIM_THRESHOLD, 8 << 20);
+
     // Qt takes its own options (-reverse, -platform X, ...) out of argv and knows no "--", so it is
     // shown only what comes before one; it rewrites nothing past the count it is given.
     const int operandsAt = int(std::find_if(argv + 1, argv + argc, [](const char* a) { return std::strcmp(a, "--") == 0; }) - argv);

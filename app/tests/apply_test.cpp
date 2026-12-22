@@ -4096,9 +4096,8 @@ void rememberedSettings() {
     // GOAL: S15.1194 (D15-c) -- a controller built again on the same file shows what DP-1 last had for Ocean.
     // WHY-THIS-SHAPE: the controls are reset to the defaults before the new controller reads anything, and DP-1 is reached
     //       through HDMI-A-1, so the values can only come from the file.
-    // CONTROL: control_batch 2026-10-28 (the remember() break re-run 2026-10-31, held), each reverted -> red, "S15.1194: after
-    //       the controller was built again, DP-1 showed
-    //       {..., speed=1(double), ...}": app/daemon/remembered_settings.cpp's constructor never opening the file; and
+    // CONTROL: control_batch 2026-12-21, each reverted -> red, "S15.1194: after the controller was built again, DP-1 showed
+    //       {..., speed=1(double), ...}": app/state_file.cpp readStateFile() returning `{}` in place of the file's object; and
     //       app/daemon/apply_controller.cpp remember()'s `m_draftFor != selected` test deleted (the new controller then
     //       records the reset under DP-1 before any selection has made the controls DP-1's).
     rig.startApplier();
@@ -4221,9 +4220,10 @@ void rememberedSettings() {
     // WHY-THIS-SHAPE: the corrupt text is a valid entry for DP-1 cut short by one brace, so a reader that recovered part
     //       of it would show speed 2.
     // CONTROL: harness side, by hand, 2026-10-28, reverted: the brace put back -> red, "S15.1199: built on a corrupt file, the
-    //       controller warned [], DP-1 showed {..., speed=2(double), ...}". Production, control_batch 2026-10-28, each reverted, in
-    //       app/daemon/remembered_settings.cpp: the "is not a settings file" qWarning deleted -> red, "S15.1199: ... warned []
-    //       ..."; the destructor's save deleted -> red, the corrupt file never replaced.
+    //       controller warned [], DP-1 showed {..., speed=2(double), ...}". Production, control_batch 2026-12-21, each reverted:
+    //       app/state_file.cpp, readStateFile()'s "is not a settings file" qWarning deleted -> red, "S15.1199: built on a corrupt
+    //       file, the controller warned [], ..."; app/daemon/remembered_settings.cpp, the destructor's save() deleted -> red,
+    //       "S15.1199: built on a corrupt file, ... and after an edit the file held {} (it is not a JSON object: ...".
     rig.applier.reset();
     const QByteArray whole = QJsonDocument(QJsonObject{{dpName, QJsonObject{{rig.ocean, QJsonObject{{speedKey, 2}}}}}})
                                  .toJson(QJsonDocument::Compact);

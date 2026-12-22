@@ -11,6 +11,9 @@ import QtQuick.Templates as T
 T.ComboBox {
     id: control
 
+    // Drawn in place of `displayText` where the box has not the room for that; with none, that is cut short.
+    property string briefText: ""
+
     readonly property int chevronSize: 12
     readonly property int gap: 6
     // The widest of the entries and the text shown, which may be none of them.
@@ -54,7 +57,7 @@ T.ComboBox {
             Layout.fillWidth: true
             color: Theme.text
             font: control.font
-            text: control.displayText
+            text: control.briefText !== "" && measure.advanceWidth(control.displayText) > width ? control.briefText : control.displayText
             textFormat: Text.PlainText
             elide: Text.ElideRight
         }

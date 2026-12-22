@@ -25,6 +25,6 @@ Item {
         shadowColor: root.palette.accent
         shadowBlur: 1
         shadowOpacity: 0.9
-        blurMax: 16
+        blurMax: Theme.markGlow
     }
 }

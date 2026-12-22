@@ -22,8 +22,14 @@ Item {
     required property int everyScreenFrameRate
     // As WheelScroll takes it.
     property real windowEdgeRight: 0
+    // As WindowHandle takes it.
+    property bool edgeHeld: false
 
     signal closeRequested
+
+    // The app's own red, not the wallpaper's colour: these settings are for every screen.
+    palette.accent: Theme.logoRed
+    palette.highlight: Theme.logoRed
 
     readonly property bool scenes: root.library.holdsScenes
     readonly property string preset: root.applier.pendingPreset ?? root.daemon.preset
@@ -91,7 +97,8 @@ Item {
 
         property string full: fact.text
 
-        Layout.maximumWidth: 260
+        Layout.fillWidth: true
+        Layout.preferredWidth: Math.min(260, Math.ceil(fact.implicitWidth))
         elide: Text.ElideMiddle
         font.family: Theme.monoFamily
         font.pixelSize: Theme.captionSize
@@ -104,37 +111,52 @@ Item {
         ToolTip.text: fact.full
     }
 
+    // The empty top of the page, the window's buttons in its corner.
+    WindowHandle {
+        width: root.width
+        height: header.y + header.height
+        edgeHeld: root.edgeHeld
+    }
+
     // Above the scroll, so the close stays in reach; as wide as the columns under it.
     RowLayout {
         id: header
 
         x: (root.width - width) / 2
-        y: 34
+        y: Theme.underWindowButtons
         width: Math.min(1100, root.width - 48)
-        spacing: 18
+        spacing: 0
 
-        Label {
-            Layout.alignment: Qt.AlignBottom
-            font.family: Theme.headingFamily
-            font.weight: Font.DemiBold
-            font.pixelSize: Theme.pageTitleSize
-            font.letterSpacing: -0.8
-            Accessible.role: Accessible.Heading
-            text: qsTr("Settings")
-        }
-        Caption {
-            Layout.alignment: Qt.AlignBottom
-            Layout.bottomMargin: 8
-            text: qsTr("For every screen")
+        RowLayout {
+            spacing: 18
+
+            Label {
+                Layout.alignment: Qt.AlignBottom
+                font.family: Theme.headingFamily
+                font.weight: Font.DemiBold
+                font.pixelSize: Theme.pageTitleSize
+                font.letterSpacing: -0.8
+                Accessible.role: Accessible.Heading
+                text: qsTr("Settings")
+            }
+            Caption {
+                Layout.alignment: Qt.AlignBottom
+                Layout.bottomMargin: 8
+                text: qsTr("For every screen")
+            }
         }
         Item {
             Layout.fillWidth: true
         }
+        // As high as the title's capitals, on their line. Its × ends where the columns under it do, the room around that
+        // reaching past them.
         IconButton {
-            Layout.alignment: Qt.AlignTop
-            implicitWidth: 40
-            implicitHeight: 40
+            Layout.rightMargin: (drawnWidth - width) / 2
             glyph: "close"
+            glyphSize: Math.round(Theme.pageTitleSize * 1.2)
+            lineWidth: Theme.pageTitleSize * 0.06
+            implicitWidth: Math.round(Theme.pageTitleSize * 4 / 3)
+            implicitHeight: implicitWidth
             text: qsTr("Close settings")
             onClicked: root.closeRequested()
         }
@@ -235,6 +257,7 @@ Item {
                                 ultra: qsTr("Ultra")
                             })
 
+                            Layout.fillWidth: true
                             Layout.preferredWidth: 270
                             Accessible.name: qsTr("Preset")
                             enabled: root.daemon.knowsPostProcessing && root.applier.presetState !== ApplyController.Working
@@ -252,6 +275,7 @@ Item {
                         FrameRateChoice {
                             id: frameRate
 
+                            Layout.fillWidth: true
                             Layout.preferredWidth: 300
                             Accessible.name: qsTr("Frame rate on every screen")
                             daemon: root.daemon

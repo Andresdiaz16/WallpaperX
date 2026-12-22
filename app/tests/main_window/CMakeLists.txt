@@ -10,9 +10,10 @@ qt_add_qml_module(wallpaperx-main-window-test
     URI WallpaperX
     VERSION 1.0
     SOURCES ${WALLPAPERX_APP_KDE_HEADERS} ${WALLPAPERX_APP_LIBRARY_HEADERS} ${WALLPAPERX_APP_PREVIEW_HEADERS}
-            ${WALLPAPERX_APP_APPLY_HEADERS}
+            ${WALLPAPERX_APP_APPLY_HEADERS} ${WALLPAPERX_APP_TESTS_DIR}/../window_settings.h
     QML_FILES ${view_files}
 )
+target_include_directories(wallpaperx-main-window-test PRIVATE ${WALLPAPERX_APP_TESTS_DIR}/..)
 wallpaperx_app_test_target(wallpaperx-main-window-test)
 wallpaperx_app_library_test_target(wallpaperx-main-window-test)
 target_link_libraries(wallpaperx-main-window-test PRIVATE wallpaperx-test-daemon-rules wallpaperx-test-open-counter wallpaperx-app-control

@@ -89,6 +89,16 @@ QThreadPool* readers()
 AnimatedPreview::AnimatedPreview(QQuickItem* parent) : QQuickItem(parent)
 {
     setFlag(ItemHasContents);
+    // Well past the 100 ms without a frame callback after which Qt on Wayland calls a window unexposed.
+    constexpr int kLetGoAfterMs = 3000;
+    m_unseen.setSingleShot(true);
+    m_unseen.setInterval(kLetGoAfterMs);
+    connect(&m_unseen, &QTimer::timeout, this, [this] {
+        // A read that ended Still holds nothing, and kept would spare reading it again.
+        if (!std::holds_alternative<Still>(m_state)) {
+            letGo();
+        }
+    });
 }
 
 AnimatedPreview::~AnimatedPreview() = default;
@@ -100,7 +110,8 @@ void AnimatedPreview::setSource(const QUrl& source)
     }
     m_source = source;
     emit sourceChanged();
-    start();
+    letGo();
+    follow();
 }
 
 void AnimatedPreview::setCrop(bool crop)
@@ -113,22 +124,58 @@ void AnimatedPreview::setCrop(bool crop)
     update();
 }
 
+void AnimatedPreview::setPaused(bool paused)
+{
+    if (paused == m_paused) {
+        return;
+    }
+    m_paused = paused;
+    emit pausedChanged();
+    follow();
+}
+
 bool AnimatedPreview::shown() const
 {
     const auto* playing = std::get_if<std::unique_ptr<Playing>>(&m_state);
     return playing != nullptr && !(*playing)->frame.isNull();
 }
 
-void AnimatedPreview::start()
+void AnimatedPreview::follow()
+{
+    const bool seen = isVisible() && window() != nullptr && window()->isExposed();
+    const bool holding = !std::holds_alternative<Idle>(m_state) && !std::holds_alternative<Still>(m_state);
+    if (seen || !holding) {
+        m_unseen.stop();
+    } else if (!m_unseen.isActive()) {
+        m_unseen.start();
+    }
+    const bool standing = m_paused || !seen;
+    if (const auto* playing = std::get_if<std::unique_ptr<Playing>>(&m_state)) {
+        QMovie& movie = (*playing)->movie;
+        // Asked of its state: a movie past its last loop would start again.
+        if (movie.state() == (standing ? QMovie::Running : QMovie::Paused)) {
+            movie.setPaused(standing);
+        }
+    } else if (std::holds_alternative<Idle>(m_state) && !standing) {
+        read();
+    }
+}
+
+void AnimatedPreview::letGo()
 {
     const bool wasShown = shown();
-    m_state = std::monostate{};
+    m_state = Idle{};
     if (wasShown) {
         emit shownChanged();
         update();
     }
+}
+
+void AnimatedPreview::read()
+{
     auto source = sourceOf(m_source);
     if (!source) {
+        m_state = Still{};
         return;
     }
     auto reading = std::make_unique<Reading>();
@@ -137,7 +184,7 @@ void AnimatedPreview::start()
         // Freed later, not here: it is still emitting.
         Reading* watcher = std::get<std::unique_ptr<Reading>>(m_state).release();
         watcher->deleteLater();
-        m_state = std::monostate{};
+        m_state = Still{};
         if (auto loaded = watcher->result()) {
             play(std::move(loaded->bytes), loaded->start);
         }
@@ -195,6 +242,34 @@ void AnimatedPreview::play(QByteArray bytes, AnimationStart start)
     });
     m_state = std::move(playing);
     std::get<std::unique_ptr<Playing>>(m_state)->movie.start();
+    // Paused while the file was read.
+    follow();
+}
+
+void AnimatedPreview::itemChange(ItemChange change, const ItemChangeData& data)
+{
+    QQuickItem::itemChange(change, data);
+    if (change == ItemSceneChange) {
+        if (m_watched) {
+            m_watched->removeEventFilter(this);
+        }
+        m_watched = data.window;
+        if (m_watched) {
+            m_watched->installEventFilter(this);
+        }
+    }
+    if (change == ItemSceneChange || change == ItemVisibleHasChanged) {
+        follow();
+    }
+}
+
+// Not QWindow::visibility: on Wayland it never says minimised, while the window is no longer exposed.
+bool AnimatedPreview::eventFilter(QObject* watched, QEvent* event)
+{
+    if (event->type() == QEvent::Expose) {
+        follow();
+    }
+    return QQuickItem::eventFilter(watched, event);
 }
 
 void AnimatedPreview::geometryChange(const QRectF& now, const QRectF& before)

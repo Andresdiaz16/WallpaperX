@@ -108,12 +108,14 @@ set(WALLPAPERX_APP_PREVIEW_HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/library/preview_color.h
 )
 
-# Applying: the daemon and Plasma clients, and what drives them from the picker and the library.
+# Applying: the daemon and Plasma clients, and what drives them from the picker and the library. state_file is here
+# because remembered_settings needs it; window_settings, in none of these lists, keeps its own file by it too.
 set(WALLPAPERX_APP_APPLY_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/daemon/daemon_client.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/daemon/apply_controller.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/daemon/refresh_rate_reporter.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/daemon/remembered_settings.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/state_file.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/kde/plasma_controller.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/kde/plasma_update.cpp
 )
@@ -122,6 +124,7 @@ set(WALLPAPERX_APP_APPLY_HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/daemon/apply_controller.h
     ${CMAKE_CURRENT_SOURCE_DIR}/daemon/refresh_rate_reporter.h
     ${CMAKE_CURRENT_SOURCE_DIR}/daemon/remembered_settings.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/state_file.h
     ${CMAKE_CURRENT_SOURCE_DIR}/kde/plasma_controller.h
     ${CMAKE_CURRENT_SOURCE_DIR}/kde/plasma_update.h
 )
@@ -136,7 +139,7 @@ target_link_libraries(wallpaperx-app-library PRIVATE
 add_library(wallpaperx-app-preview STATIC ${WALLPAPERX_APP_PREVIEW_SOURCES})
 target_link_libraries(wallpaperx-app-preview PRIVATE wallpaperx-app-library Qt6::Quick)
 
-add_library(wallpaperx-app-control STATIC ${WALLPAPERX_APP_APPLY_SOURCES} single_instance.cpp setup/first_run_setup.cpp)
+add_library(wallpaperx-app-control STATIC ${WALLPAPERX_APP_APPLY_SOURCES} single_instance.cpp window_settings.cpp setup/first_run_setup.cpp)
 target_link_libraries(wallpaperx-app-control PRIVATE
     wallpaperx-app-kde wallpaperx-app-library Qt6::Core Qt6::Concurrent Qt6::Gui Qt6::DBus Qt6::Qml)
 
@@ -154,6 +157,7 @@ add_subdirectory(qml/style)
 qt_add_executable(wallpaperx
     main.cpp
     single_instance.h
+    window_settings.h
     kde/dbus_reply.h
     # Not in a library: which sources of the monitor list it holds is this build's choice (below).
     kde/kscreen_source.cpp
@@ -177,7 +181,7 @@ if(WALLPAPERX_KSCREEN_LIBRARY)
 endif()
 
 # The generated QML type registration includes these headers by bare name.
-target_include_directories(wallpaperx PRIVATE kde library daemon setup)
+target_include_directories(wallpaperx PRIVATE . kde library daemon setup)
 # The headers the daemon includes too.
 target_include_directories(wallpaperx PRIVATE ../shared)
 
@@ -195,8 +199,9 @@ target_link_libraries(wallpaperx PRIVATE
 )
 
 # The app's views by name, which the main window's test module loads too.
-set(WALLPAPERX_APP_QML_VIEWS Main TopBar WindowEdges MessageBar ScreenStage MonitorPicker LibraryView WallpaperPanel PanelRow
-                             ScreenSettings FrameRateChoice SettingChoice SwitchRow ViewWheel WheelScroll SettingsView Setup)
+set(WALLPAPERX_APP_QML_VIEWS Main WindowButtons WindowHandle WindowState WindowEdges MessageBar ScreenStage MonitorPicker
+                             LibraryView PreviewPicture WallpaperPanel PanelRow ScreenSettings FrameRateChoice SettingChoice
+                             SwitchRow ViewWheel WheelScroll SettingsView Setup)
 set(_wx_qml_files ${WALLPAPERX_APP_QML_VIEWS})
 list(TRANSFORM _wx_qml_files PREPEND qml/)
 list(TRANSFORM _wx_qml_files APPEND .qml)

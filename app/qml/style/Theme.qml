@@ -6,8 +6,10 @@ import QtQuick
 
 // The app's look in one place: its colours, type and sizes, the same whatever the desktop's theme. The accent is
 // not here: it follows the wallpaper of the chosen screen, and reaches every control as palette.accent, which the
-// window sets.
+// window sets; Settings sets logoRed in its place.
 QtObject {
+    // The red of the app's logo.
+    readonly property color logoRed: "#ff4d6d"
     readonly property color ground: "#0a0b0d"
     readonly property color panel: "#101215"
     readonly property color field: "#14161a"
@@ -65,13 +67,24 @@ QtObject {
     readonly property real captionSpacing: 1.5 * textScale
     readonly property int radius: 4
     readonly property int screenRadius: 7
+    // How far the glow around an accent mark reaches.
+    readonly property int markGlow: 16
 
+    // The side panel's usual width, and the widest it can be made. Its picture is read at the widest.
     readonly property int panelWidth: 360
-    readonly property int topBarHeight: 64
-    // The screens take this share of the window's height, and never less than the least.
-    readonly property real stageShare: 0.25
-    readonly property int leastStageHeight: 190
+    readonly property int widestPanel: 640
+    readonly property int windowButtonHeight: 32
+    // Where what is under the window's buttons begins, with room between the two for a tooltip of either.
+    readonly property int underWindowButtons: windowButtonHeight + Math.round(34 * textScale)
+    // The screens take this share of the window's height, and never less than the least, besides the logo's row.
+    readonly property int logoRowHeight: 64
+    readonly property real stageShare: 1 / 3
+    readonly property int leastStageHeight: logoRowHeight + 190
     readonly property int tabRowHeight: 56
+    // The size a wallpaper's picture is read at for its tile in the library, and for a screen that shows it. Fixed, so
+    // resizing the window does not read them again; the screen's is large enough for a 16:9 one in a window 2090 high.
+    readonly property size tilePictureSize: Qt.size(480, 270)
+    readonly property size screenPictureSize: Qt.size(1280, 720)
 
     // The logo, white and grey for the app's own window; in colour for the first run's.
     readonly property url appLogo: Qt.resolvedUrl("logo-app.svg")

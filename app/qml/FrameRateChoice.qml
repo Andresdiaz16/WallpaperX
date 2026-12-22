@@ -29,11 +29,11 @@ ComboBox {
     // Not `output` itself: going from one screen to another leaves the list as it is.
     readonly property bool forOneScreen: root.output !== ""
     readonly property int shown: root.forOneScreen ? root.ownSetting : root.everyScreen
+    // `brief` leaves out the warning, which is for whoever is choosing.
     readonly property var rates: root.daemon.frameRateChoices.map(choice => {
-        const text = choice.rate < 0 ? qsTr("As fast as your screen (heavier on your PC)")
-                   : choice.heavier ? qsTr("%1 frames a second (heavier on your PC)").arg(choice.rate)
-                                    : qsTr("%1 frames a second").arg(choice.rate);
-        return { rate: choice.rate, heavier: choice.heavier, text: text };
+        const brief = choice.rate < 0 ? qsTr("As fast as your screen") : qsTr("%1 frames a second").arg(choice.rate);
+        const text = choice.heavier ? qsTr("%1 (heavier on your PC)").arg(brief) : brief;
+        return { rate: choice.rate, heavier: choice.heavier, text: text, brief: brief };
     })
 
     // Not indexOfValue(), which finds nothing until the box is complete and is then not asked again.
@@ -57,6 +57,7 @@ ComboBox {
     // Nothing while no daemon's settings are read, as the other settings show.
     displayText: root.daemon.state !== DaemonClient.Ready ? ""
         : root.currentIndex < 0 ? qsTr("Set by a newer WallpaperX") : root.currentText
+    briefText: root.model[root.currentIndex]?.brief ?? ""
     onActivated: index => {
         const rate = root.model[index].rate;
         // The choice shows only once the daemon has it, through the binding.
@@ -88,6 +89,9 @@ ComboBox {
 
         parent: Overlay.overlay
         anchors.centerIn: parent
+        // The overlay's palette is the window's; the question takes the accent of where it was asked.
+        palette.accent: root.palette.accent
+        palette.highlight: root.palette.highlight
         width: Math.min(480, (parent?.width ?? 480) - 32)
         modal: true
         title: qsTr("Use more of your PC?")
