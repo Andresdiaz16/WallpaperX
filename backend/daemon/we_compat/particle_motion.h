@@ -21,6 +21,9 @@
 // whatever the frame rate, and no part of the way is left out or gone twice. What was not there, or was silent, gives nothing off
 // for the time before it came.
 //
+// Behind the particles of a rope trail the places they were at are kept, at even times of the system's own (ParticleSprite::Rope::Trail),
+// so that the way does not depend on the frames either, stands while its time does, and is there at once after a late start or a gap.
+//
 // Two rules bound a scene, whatever its files say:
 // - The systems share kMaxSceneParticles by how many each can have alive (count()). Where that is more, one past its even share
 //   runs as if its file asked for as much less: of all it would give off and may hold, the same part.
@@ -117,10 +120,17 @@ struct ParticleLook {
     float sheet = 0;
 };
 
+// A place a particle was at, in its layer's space, so many seconds of its system's ago.
+struct ParticlePast {
+    ParticleVec position{};
+    double ago = 0;
+};
+
 class ParticleMotion {
 public:
-    // `sheetFrames`: of the sprite sheet it is drawn with, 1 for a plain picture.
-    ParticleMotion(std::shared_ptr<const ParticleSystem> system, std::uint64_t seed, std::uint32_t sheetFrames);
+    // `sheetFrames`: of the sprite sheet it is drawn with, 1 for a plain picture. `written`: the layer's count and lifetime as its file has them,
+    // whatever a setting, an animation or a script makes of them later.
+    ParticleMotion(std::shared_ptr<const ParticleSystem> system, std::uint64_t seed, std::uint32_t sheetFrames, const ParticleFactors& written = {});
 
     // How many it can have alive then: what its emitters give off in the longest life, with what they give off at once, or what
     // lives if that is more; no more than maxcount and kMaxLiveParticles. Emitters that give off nothing more, or are paused, count
@@ -145,6 +155,19 @@ public:
 
     // The i-th alive as advance() left it, oldest first; `brightness` multiplies its colour.
     ParticleLook look(std::size_t i, const ParticleSpace& space, double brightness = 1) const;
+    // The way the i-th went that one of its system's rope trails shows, from where `now` has it to where it was so long ago, or was born:
+    // in no more parts than ParticleSystem::quadsEach() counts for that rope.
+    void way(std::size_t i, const ParticleLook& now, const ParticleSprite::Rope::Trail& trail, const ParticleSpace& space,
+             std::vector<ParticlePast>& out) const;
+    // How long the i-th has lived, in seconds of its system's.
+    double age(std::size_t i) const { return m_clock - m_particles[i].born; }
+    // Of a system with a rope through its particles: how far along that the i-th is, 0 at the newest and 1 at the oldest. `smooth`: by
+    // their ages rather than by counting them, so that it does not jump as one comes or goes.
+    double alongRope(std::size_t i, bool smooth) const;
+    // And where it is on a picture that moves along with them and goes by once in ParticleSystem::ropeRepeat() times
+    // `uvScale` of them: in repeats, the newest's within one of 0 and the older ones' further on. But for whole repeats, which do not show, it
+    // keeps its place whatever comes or goes.
+    double onPicture(std::size_t i, double uvScale) const;
 
 private:
     struct Particle {
@@ -214,7 +237,7 @@ private:
         double next() const { return since + emits + rests; }
     };
 
-    std::uint32_t places() const { return std::min(m_system->maxCount, kMaxLiveParticles); }
+    std::uint32_t places() const { return m_places; }
     // Each within what a factor may be, and those the system does not take left out.
     ParticleFactors taken(ParticleFactors factors) const;
     // The point it starts from is there; and was since the advance() before.
@@ -259,6 +282,23 @@ private:
              ParticleVec& velocity, double& smaller) const;
     // One of a system that is not stepped.
     void move(Particle& particle, double seconds, double speed, const ParticleSpace& space) const;
+    // Its movement alone.
+    void fall(Particle& particle, const ParticleMovement& movement, double seconds, double speed, const ParticleSpace& space) const;
+    // `position`, in the layer's space, moved off by what swings it at that age.
+    ParticleVec swung(const Particle& particle, ParticleVec position, const ParticleVec& velocity, double age) const;
+
+    using Place = std::array<float, 3>;
+    // The places kept of the i-th's way, m_kept of them, the n-th even time's at n modulo that; null without any. Room is made for a new one.
+    Place* pastOf(std::size_t i);
+    // Calls `keep` for each even time after `from`, and up to `to`, that is still kept by then.
+    template <class Keep> void eachKept(double from, double to, Keep&& keep) const;
+    // Of a particle as it was at `at`: where it was then, in the space it is held in.
+    void remember(Place* past, std::int64_t time, const Particle& particle, const ParticleVec& position, const ParticleVec& velocity, double at,
+                  const ParticleSpace& space) const;
+    // Where it is born, which its way ends at.
+    void rememberBirth(Place* past, const Particle& particle, const ParticleSpace& space) const;
+    // Of a system that is not stepped, on from `at` to the clock.
+    void rememberWay(Place* past, const Particle& particle, double at, double speed, const ParticleSpace& space) const;
 
     // particle_steps.cpp. Puts the clock's points and sound in m_around, which it was `from` before; with `fresh`, nothing was before.
     void lookAround(const ParticleFactors& factors, const ParticleSpace& space, double from, bool fresh);
@@ -273,13 +313,14 @@ private:
     // sees what was at its beginning, as it does the points.
     void makeRoom(double most, std::size_t looks);
     // By its steps to the one past the clock.
-    void follow(Particle& particle, Stepping& stepping, double speed, const ParticleSpace& space, std::size_t& looks);
+    void follow(Particle& particle, Stepping& stepping, Place* past, double speed, const ParticleSpace& space, std::size_t& looks);
     void fasten(Going& at, const Particle& particle) const;
     void step(Going& at, Particle& particle, double from, double to, double speed, const ParticleSpace& space) const;
 
     std::shared_ptr<const ParticleSystem> m_system;
     std::uint64_t m_seed;
     std::uint32_t m_sheetFrames;
+    std::uint32_t m_places;
     double m_longestLife;
     // What the file's parts make of it: goes by steps, the first of its movements, how many forces it has, hears the sound, which
     // points are used, and whether by more than emitters that start from one that stays.
@@ -293,6 +334,13 @@ private:
     bool m_byPoints = false;
     // Something counts from each period's start.
     bool m_restarts = false;
+    // Something swings its particles' places.
+    bool m_swings = false;
+    // A rope goes through its particles.
+    bool m_roped = false;
+    // Of rope trails: ParticleSystem::trailEvery, the even times a place is kept at, and how many of them are; none without a rope trail.
+    double m_every = 0;
+    std::uint32_t m_kept = 0;
     // The scene's time last asked for, nothing before the first; and the system's own, which starts at 0 and runs at `rate`.
     std::optional<double> m_seconds;
     double m_clock = 0;
@@ -306,6 +354,16 @@ private:
     std::vector<Particle> m_particles;
     // Of a stepped system, one for each of them.
     std::vector<Stepping> m_stepping;
+    // Of a system with rope trails, m_kept for each of them, in the space they are held in.
+    std::vector<Place> m_past;
+    // Of a system with a rope through them, each one's number among all given off, those that were dead before they were seen too, and the next
+    // one's; ParticleSystem::ropeRepeat(); when the first of those the rope has gone through since it was last empty was born, and when the last
+    // of them dies.
+    std::vector<std::uint64_t> m_onRope;
+    std::uint64_t m_nextOnRope = 0;
+    double m_ropeRepeat = 2;
+    double m_ropeBegan = 0;
+    double m_ropeEnds = 0;
     std::vector<Emission> m_emissions;
     // One, once the system needs it; most do not.
     std::vector<Around> m_around;
@@ -315,6 +373,14 @@ private:
     // By operator, 1 for one that does not listen; nothing for a system without any.
     std::vector<double> m_loud;
 };
+
+template <class Keep> void ParticleMotion::eachKept(double from, double to, Keep&& keep) const
+{
+    const auto last = std::int64_t(std::floor(to / m_every));
+    for (std::int64_t time = std::max(std::int64_t(std::floor(from / m_every)) + 1, last - std::int64_t(m_kept) + 1); time <= last; ++time) {
+        keep(time, std::clamp(double(time) * m_every, from, to));
+    }
+}
 
 // The most each may take for all of them to fit in `whole`: those of `counts` at or below it have all of theirs, whatever their
 // order, and the rest as much as each other, one at least. Infinite where they all fit. Sorts `counts`.

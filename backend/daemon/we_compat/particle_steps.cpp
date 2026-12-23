@@ -28,11 +28,6 @@ constexpr double kNear = 16;
 // gravity's. All of them step 1/20 s; that it is the same at other frame rates is INFERRED.
 constexpr double kForce = 0.616;
 
-double smooth(double share)
-{
-    const double t = std::clamp(share, 0.0, 1.0);
-    return t * t * (3 - 2 * t);
-}
 PuppetMatrix between(const PuppetMatrix& a, const PuppetMatrix& b, double by)
 {
     PuppetMatrix out;
@@ -43,7 +38,7 @@ PuppetMatrix between(const PuppetMatrix& a, const PuppetMatrix& b, double by)
 double between(double distance, double inner, double outer, double from, double to)
 {
     if (distance <= inner) return from;
-    return distance >= outer ? to : std::lerp(from, to, smooth((distance - inner) / (outer - inner)));
+    return distance >= outer ? to : std::lerp(from, to, eased((distance - inner) / (outer - inner)));
 }
 
 // Nearer than this, in units, a particle is in the very middle of what it is held about, and in no direction from it.
@@ -217,7 +212,7 @@ double ParticleMotion::loud(const ParticleHearing& hearing, ParticleSound Around
     }
     const double level = sum / double(hearing.to - hearing.from + 1);
     const double wide = hearing.bounds[1] - hearing.bounds[0];
-    const double share = wide > 0 ? smooth((level - hearing.bounds[0]) / wide) : double(level >= hearing.bounds[0]);
+    const double share = wide > 0 ? eased((level - hearing.bounds[0]) / wide) : double(level >= hearing.bounds[0]);
     // A power of 0 would make silence loud.
     return share > 0 ? std::pow(share, hearing.exponent) : 0;
 }
@@ -237,7 +232,7 @@ void ParticleMotion::makeRoom(double most, std::size_t looks)
     for (const ParticleOperator& each : m_system->operators) m_loud.push_back(std::visit(level, each));
 }
 
-void ParticleMotion::follow(Particle& particle, Stepping& stepping, double speed, const ParticleSpace& space, std::size_t& looks)
+void ParticleMotion::follow(Particle& particle, Stepping& stepping, Place* past, double speed, const ParticleSpace& space, std::size_t& looks)
 {
     const std::int64_t last = std::int64_t(std::floor(m_clock * kSteps)) + 1;
     if (stepping.to == particle.born) stepping.next = std::int64_t(std::floor(particle.born * kSteps)) + 1;
@@ -266,6 +261,17 @@ void ParticleMotion::follow(Particle& particle, Stepping& stepping, double speed
             now = {bounded(now.position), bounded(now.velocity), bounded(now.rotation), bounded(now.turning)};
             stepping.to = to;
             if (m_allowed > 0) m_unpaid += m_forces;
+            if (past != nullptr) {
+                eachKept(stepping.from, to, [&](std::int64_t time, double when) {
+                    const double along = (when - stepping.from) / (to - stepping.from);
+                    ParticleVec place = mix(before.position, now.position, along), moving = mix(before.velocity, now.velocity, along);
+                    if (m_system->worldSpace) {
+                        place = applied(space.toScene, place, 1);
+                        moving = applied(space.toScene, moving, 0);
+                    }
+                    remember(past, time, particle, place, moving, when, space);
+                });
+            }
         }
         stepping.next += taken;
     }
@@ -315,7 +321,7 @@ void ParticleMotion::step(Going& at, Particle& particle, double from, double to,
     bool plain = true;
     if (m_movement != nullptr) {
         gravity = m_movement->gravity * (m_movement->term.ownSpeed ? 1 : speed);
-        if (m_movement->worldGravity) gravity = applied(*space.toLayer, gravity, 0);
+        if (m_system->worldSpace || m_movement->worldGravity) gravity = applied(*space.toLayer, gravity, 0);
         plain = m_movement->gravityLimit == 0 && !m_movement->onlyMoving;
     }
     const Glide half(moves / 2, m_movement != nullptr ? m_movement->drag : 0);

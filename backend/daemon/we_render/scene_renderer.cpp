@@ -93,8 +93,33 @@ constexpr Input kParticleInputs[] = {
     {"a_TexCoordVec4C1", offsetof(ParticleVertex, velocityLifetime), 4},
     {"a_TexCoordC2", offsetof(ParticleVertex, rotation), 2},
 };
+// A corner of a rope's piece, for the install's genericropeparticle.vert where it is given no geometry shader. That puts a corner at
+// `start` + across x `size` x 2 x `u` - 1, so it is handed each one where it belongs, all but without a size of its own.
+struct RopeVertex {
+    float start[3];
+    float size;
+    // `toward`, less `start`, is what `across` comes from. Its fourth and the last of `before`: 1 less that is the place lengthwise.
+    float toward[3];
+    float length;
+    float before[3];
+    float along;
+    float u;
+    float color[4];
+};
+static_assert(sizeof(RopeVertex) == sizeof(ParticleVertex));
+constexpr Input kRopeInputs[] = {
+    {"a_PositionVec4", offsetof(RopeVertex, start), 4},
+    {"a_TexCoordVec4", offsetof(RopeVertex, toward), 4},
+    {"a_TexCoordVec4C1", offsetof(RopeVertex, before), 4},
+    {"a_TexCoordVec3C2", offsetof(RopeVertex, toward), 3},
+    // Its second, how far along the piece, stays 0: a corner is always at its start.
+    {"a_TexCoordC3", offsetof(RopeVertex, u), 1},
+    {"a_Color", offsetof(RopeVertex, color), 4},
+};
 // Every quad's two triangles, from its first vertex: the start of the index buffer.
 constexpr std::array<std::uint16_t, 6> kQuadIndices{0, 1, 2, 2, 1, 3};
+// By SceneRenderer::Vertices.
+constexpr std::array<std::span<const Input>, 3> kInputsOf{kInputs, kParticleInputs, kRopeInputs};
 // The compile switches a puppet's skinned draw is given, as the install's image shaders test them.
 constexpr std::string_view kSkinning = "SKINNING";
 constexpr std::string_view kBoneCount = "BONECOUNT";
@@ -108,8 +133,12 @@ constexpr std::string_view kTrail = "TRAILRENDERER";
 // That of particles that bend what is behind them.
 constexpr std::string_view kRefract = "REFRACT";
 
-// How many a framing holds room for with this many alive: a quarter more, as their number wavers from frame to frame.
-std::uint32_t particleRoomFor(std::uint32_t alive) { return std::min(std::max(alive + alive / 4, 64u), kMaxSceneParticles); }
+// The shader particles are drawn with, and the one ropes are where a material names that.
+constexpr std::string_view kSpriteShader = "genericparticle";
+constexpr std::string_view kRopeShader = "genericropeparticle";
+
+// How many a framing holds room for with this many to draw: a quarter more, as their number wavers from frame to frame.
+std::uint32_t particleRoomFor(std::uint32_t quads) { return std::min(std::max(quads + quads / 4, 64u), kMaxSceneParticles); }
 // What the buffer for this many takes, a place for each of the frames that may be in flight.
 std::uint64_t particleBytes(std::uint32_t room)
 {
@@ -135,6 +164,28 @@ bool turnedOver(const PuppetMatrix& space, const ParticleSprite& facing)
 // INFERRED: how near the camera, in shares of its distance from the scene's plane, a particle begins to fade, as the install's
 // geometry shader has particles do before a plane it is given (g_ParticleNearFadePlane).
 constexpr double kNearFade = 0.2;
+double nearFade(const PuppetMatrix& space, const ParticleVec& at, double cameraDistance)
+{
+    const double left = 1 - applied(space, at, 1)[2] / cameraDistance;
+    return left > 0 ? eased(left / kNearFade) : 0;
+}
+// How far a rope's curve reaches on past a point, of the way from the one before it to the one after, as the install's geometry shader has it.
+constexpr double kRopeBend = 0.15;
+// Nearer than this, in the layer's units, one point of a rope is the same as the next, which gives it no direction.
+constexpr double kRopeApart = 1e-4;
+// A part of a rope is not divided finer than into pieces this long, in shares of the canvas's height: on a screen that is about two pixels.
+constexpr double kRopeFinest = 1.0 / 500;
+
+// Asked of draws in order: whether the frame is copied before one that reads it, or shows the copy made for that number (Draw::sharedCopy).
+struct FrameCopies {
+    std::uint32_t last = 0;
+    bool before(bool reads, std::uint32_t number)
+    {
+        if (!reads) return false;
+        const std::uint32_t held = std::exchange(last, number);
+        return number == 0 || number != held;
+    }
+};
 
 // Column-major, as GLSL holds a mat4.
 using Mat4 = std::array<double, 16>;
@@ -171,6 +222,22 @@ Transform scaling(double x, double y, double z)
 Transform rotation(int axis, double radians) { return {rotationMatrix(axis, radians), rotationMatrix(axis, -radians)}; }
 
 Transform affine(const Mat4& m) { return {m, we::affineInverse(m)}; }
+
+// The right and up of what faces so, in the space it is drawn in.
+std::pair<ParticleVec, ParticleVec> facingIn(const ParticleSprite& facing, const Transform& space)
+{
+    if (!facing.inScene || !space.inverse) return {facing.right, facing.up};
+    return {wayThrough(*space.inverse, facing.right), wayThrough(*space.inverse, facing.up)};
+}
+
+// Which way out of a rope's face the shader is told is away from the eye, in the scene, of particles drawn in `space`.
+ParticleVec forwardOf(const ParticleSprite& facing, const Transform& space)
+{
+    // Into the scene, which is what the eye looks along.
+    if (!facing.rope->turned) return {0, 0, -1};
+    const auto [right, up] = facingIn(facing, space);
+    return cross(up, right);
+}
 
 // The scene as a camera `distance` before its plane, over (x, y), sees it: on the plane nothing moves, nearer things are larger.
 Mat4 seenFrom(double x, double y, double distance)
@@ -1061,6 +1128,41 @@ struct SceneRenderer::PuppetLayer {
     bool carriesParticles = false;
 };
 
+// Those one draw takes of what is left to draw: which, as stepParticles() left them; then how many of them fillParticles() wrote for the
+// frame being recorded, and the first one's first corner in the buffer.
+struct SceneRenderer::ParticleQuads {
+    std::uint32_t first = 0;
+    std::uint32_t count = 0;
+    std::uint32_t drawn = 0;
+    std::uint32_t firstVertex = 0;
+};
+// What one rope renderer draws, in the space its particles are drawn in.
+struct SceneRenderer::ParticleRope {
+    ParticleSprite sprite;
+    struct Point {
+        ParticleVec position;
+        // The particle's size, which a rope is twice as wide as.
+        double width;
+        std::array<float, 4> color;
+        // Where it is on the picture, lengthwise.
+        double along;
+        // Of the part from it to the next point; 0 at the last of a ribbon.
+        std::uint32_t pieces;
+    };
+    // Ribbon after ribbon.
+    std::vector<Point> points;
+    // Between points, over all ribbons; and pieces besides, were each part divided as it is to be.
+    double parts = 0;
+    double further = 0;
+    ParticleQuads quads;
+
+    void clear()
+    {
+        points.clear();
+        parts = further = 0;
+        quads = {};
+    }
+};
 // One system of a particle layer.
 struct SceneRenderer::ParticleLayer {
     // The layer's "instanceoverride", which its children take too (INFERRED); nothing for what it does not set.
@@ -1081,6 +1183,18 @@ struct SceneRenderer::ParticleLayer {
         {
             const Numbers read = this->read(which, at);
             return read.count > 0 ? read.values[0] : 1;
+        }
+        // The count and the lifetime as the file has them.
+        ParticleFactors written() const
+        {
+            const auto first = [this](ParticleOverride which) {
+                const auto& value = given[std::size_t(which)];
+                return value && !unset[std::size_t(which)] && !value->field().value.empty() ? value->field().value.front() : 1;
+            };
+            ParticleFactors out;
+            out.count = first(ParticleOverride::Count);
+            out.lifetime = first(ParticleOverride::Lifetime);
+            return out;
         }
         ParticleFactors at(const Moment& at) const
         {
@@ -1125,17 +1239,17 @@ struct SceneRenderer::ParticleLayer {
     bool followsPointer = false;
     ParticlePoints points;
     // As stepParticles() left them: what it is given, its space against the scene's, that of the space its particles are drawn in as the
-    // camera parallax has it, and which of all the scene's particles are its own.
+    // camera parallax has it, and what it draws.
     ParticleFactors factors;
     ParticleSpace space;
     Transform seen;
     // They are drawn in the scene's own space: they stay there, so its layer's scale and turn are not theirs.
     bool inScene = false;
-    std::uint32_t first = 0;
-    std::uint32_t alive = 0;
-    // Of `alive`, those fillParticles() wrote for the frame being recorded, and the first one's first corner in the buffer.
-    std::uint32_t drawn = 0;
-    std::uint32_t firstVertex = 0;
+    ParticleQuads sprites;
+    // Of its rope renderers, in order.
+    std::vector<ParticleRope> ropes;
+
+    const ParticleQuads& quads(const std::optional<std::size_t>& rope) const { return rope ? ropes[*rope].quads : sprites; }
 };
 // A particle layer some of whose systems go by control points it may place: what it gives them, `now` as stepParticles() left it.
 struct SceneRenderer::ParticleOwner {
@@ -1305,14 +1419,16 @@ struct SceneRenderer::Draw {
     // Of a particle system, in m_particleLayers: as many quads as it has alive, from the framing's particles, facing so.
     std::optional<std::size_t> particles;
     ParticleSprite facing;
+    std::optional<std::size_t> rope;
     // A pass that shows album pictures is a draw for each of those being there or not, as what stands in for one is a texture of
     // another format, a sprite sheet or a canvas; this is the one drawn while of `ofAlbums` just `albums` are, a bit each.
     std::uint8_t ofAlbums = 0;
     std::uint8_t albums = 0;
     bool readsFrame = false;
-    // It has the frame drawn so far copied first: one that reads it, but where a particle system's sprites repeat one pass of its material,
-    // which then show one another no more than the particles of one draw do. What another pass drew, a pass that shows the frame must.
-    bool copiesFrame = false;
+    // Which copy of the frame drawn so far it reads, if it does: those in a row with the same number share theirs, which the first of them that
+    // reads it and is drawn that frame has made (FrameCopies). They are what a particle system's renderers draw by one pass of its material, and show one
+    // another no more than the particles of one draw do. What another pass drew, a pass that shows the frame must. 0: its own.
+    std::uint32_t sharedCopy = 0;
     std::array<Slot, kSlots> slots{};
     // The sprite sheet in slot 0, whose frame the shader is given; nothing for a plain picture.
     const Uploaded* sheet = nullptr;
@@ -1612,8 +1728,8 @@ private:
         // As Draw's.
         std::optional<std::size_t> particles;
         ParticleSprite facing;
-        // It is drawn right after another sprite of the same particles by the same pass.
-        bool repeats = false;
+        std::optional<std::size_t> rope;
+        std::uint32_t sharedCopy = 0;
         bool cullsBack = false;
         // Set by flatten() for every pass of a layer with effects.
         std::optional<std::size_t> layer;
@@ -1622,8 +1738,6 @@ private:
         {
             return std::ranges::any_of(slots, [](const Source& s) { return s.kind == Source::Kind::Frame; });
         }
-        // As Draw's.
-        bool copiesFrame() const { return readsFrame() && !repeats; }
         // Picture: the layer's, cut as its texture holds it. Whole: the layer's rectangle with all of
         // texture 0. Clip: what it draws into, whole.
         enum class Quad { Picture, Whole, Clip };
@@ -2321,15 +2435,17 @@ private:
         for (std::size_t place = 0; place < placed.size(); ++place) {
             const std::shared_ptr<const ParticleSystem>& system = placed[place].system;
             if (system == nullptr || !system->shown()) continue;
-            // Of the plain sprites, and of those drawn along their way.
-            std::array<std::vector<Pending>, 2> passes;
+            // Of the plain sprites, of those drawn along their way, and of ropes.
+            enum : std::size_t { Plain, Along, Roped, Kinds };
+            const auto kindOf = [](const ParticleSprite& sprite) { return sprite.rope ? Roped : sprite.trail ? Along : Plain; };
+            std::array<std::vector<Pending>, Kinds> passes;
             std::string why;
             std::uint32_t frames = 1;
-            for (const bool trail : {false, true}) {
-                if (std::ranges::none_of(system->sprites, [trail](const ParticleSprite& sprite) { return sprite.trail.has_value() == trail; })) continue;
+            for (std::size_t kind = 0; kind < Kinds; ++kind) {
+                if (std::ranges::none_of(system->sprites, [&](const ParticleSprite& sprite) { return kindOf(sprite) == kind; })) continue;
                 for (const MaterialPass& pass : m_scene.materials.at(system->material).passes) {
                     if (!pass.colorWrite) continue;
-                    auto made = particlePass(*system, pass, trail, frames);
+                    auto made = particlePass(*system, pass, kind == Along, kind == Roped, frames);
                     if (!made) {
                         why = std::format("{}: {}", shown(placed[place].file), made.error());
                         break;
@@ -2340,20 +2456,31 @@ private:
                     made->particles = r.m_particleLayers.size();
                     // One that shows the frame behind it bent lays that over the frame as any other its own colour.
                     made->blend = blendOf(pass.blending);
-                    made->cullsBack = pass.cullsBack;
-                    passes[trail].push_back(std::move(*made));
+                    // A ribbon has no back: it is laid to face the eye.
+                    made->cullsBack = pass.cullsBack && kind != Roped;
+                    passes[kind].push_back(std::move(*made));
                 }
                 if (!why.empty()) break;
             }
             std::vector<Pending> draws;
+            // At most, as each may be the first of its number that is drawn.
             std::size_t copies = 0;
+            FrameCopies counted;
+            std::vector<ParticleRope> ropes;
             for (const ParticleSprite& facing : system->sprites) {
-                for (const Pending& pass : passes[facing.trail.has_value()]) {
+                std::optional<std::size_t> rope;
+                if (facing.rope) {
+                    rope = ropes.size();
+                    ropes.push_back({.sprite = facing});
+                }
+                for (const Pending& pass : passes[kindOf(facing)]) {
                     const bool repeats = !draws.empty() && draws.back().pass == pass.pass;
                     Pending& draw = draws.emplace_back(pass);
                     draw.facing = facing;
-                    draw.repeats = repeats;
-                    copies += draw.copiesFrame();
+                    draw.rope = rope;
+                    if (!repeats) ++m_sharedCopies;
+                    draw.sharedCopy = m_sharedCopies;
+                    copies += counted.before(draw.readsFrame(), draw.sharedCopy);
                 }
             }
             if (why.empty() && copies > kMaxSceneFrameCopies - m_particleCopies) {
@@ -2367,8 +2494,9 @@ private:
             m_particleCopies += copies;
             std::ranges::move(draws, std::back_inserter(plan.plain));
             if (r.m_device == nullptr) continue;
-            ParticleLayer made{.node = node(object), .running = running({object.id, place, placed[place].file}, system, frames), .system = system,
-                               .place = affine(placed[place].place), .values = valuesOf(object, layer, place == 0), .pointed = pointed(place)};
+            ParticleLayer::Values values = valuesOf(object, layer, place == 0);
+            ParticleLayer made{.node = node(object), .running = running({object.id, place, placed[place].file}, system, frames, values.written()), .system = system,
+                               .place = affine(placed[place].place), .values = std::move(values), .pointed = pointed(place), .ropes = std::move(ropes)};
             // A point it uses is at the pointer, or copies one of a parent's that is, whether or not that parent uses it.
             made.followsPointer = system->followsPointer();
             std::array<bool, kControlPoints> used = system->pointsUsed();
@@ -2414,7 +2542,7 @@ private:
     // The system as it runs: as the renderer before this one handed it on, or from its start. Listed in r.m_particles once the
     // build is done (build()), as the renderer before may draw until then.
     std::shared_ptr<SceneParticles::Running> running(SceneParticles::Key key, const std::shared_ptr<const ParticleSystem>& system,
-                                                     std::uint32_t frames)
+                                                     std::uint32_t frames, const ParticleFactors& written)
     {
         if (!r.m_particles) {
             if (m_scripting != nullptr && m_scripting->particles) {
@@ -2430,11 +2558,11 @@ private:
         const auto known = std::ranges::find_if(before, same);
         const std::uint64_t seed = std::uint64_t(key.object) * kMaxLayerSystems + key.place;
         return m_running.emplace_back(known != before.end() ? *known
-                                                            : std::make_shared<SceneParticles::Running>(std::move(key), ParticleMotion(system, seed, frames)));
+                                                            : std::make_shared<SceneParticles::Running>(std::move(key), ParticleMotion(system, seed, frames, written)));
     }
 
     // The pass over the system's particles; `frames` becomes those of its sprite sheet, 1 for a plain picture.
-    std::expected<Pending, std::string> particlePass(const ParticleSystem& system, const MaterialPass& pass, bool trail, std::uint32_t& frames)
+    std::expected<Pending, std::string> particlePass(const ParticleSystem& system, const MaterialPass& pass, bool trail, bool rope, std::uint32_t& frames)
     {
         SlotNames slots;
         for (std::uint32_t slot = 0; slot < kSlots; ++slot) {
@@ -2449,6 +2577,7 @@ private:
             request.combos.insert_or_assign(std::string(kThickFormat), 1);
             request.combos.insert_or_assign(std::string(kTrail), 1);
         }
+        if (rope && request.shader == kSpriteShader) request.shader = kRopeShader;
         if (const auto refracts = request.combos.find(std::string(kRefract)); refracts != request.combos.end() && refracts->second != 0) {
             request.symbols.fragmentAsHlsl = true;
         }
@@ -2459,11 +2588,13 @@ private:
             if (picture->images.size() > 1) return std::unexpected(std::string("its sprite sheet is in several pictures"));
             if (!(table.front().ux > 0) || !(table.front().vy > 0)) return std::unexpected(std::string("its sprite sheet's frames are turned"));
             frames = std::uint32_t(table.size());
+            // The install's rope shader knows no frames: a rope shows the whole of the picture.
+            if (rope) return preparePass(std::move(request), slots, Vertices::Ropes);
             request.combos.insert_or_assign(std::string(kThickFormat), 1);
             if (system.blendFrames) request.combos.insert_or_assign(std::string(kSheetBlend), 1);
             if (picture->pictureWidth < picture->images.front().levels.front().width) request.combos.insert_or_assign(std::string(kSheetPadded), 1);
         }
-        return preparePass(std::move(request), slots, Vertices::Particles);
+        return preparePass(std::move(request), slots, rope ? Vertices::Ropes : Vertices::Particles);
     }
 
     // A program drawing on `mesh` with its skeleton's bones; any other as it is.
@@ -3126,14 +3257,16 @@ private:
                 return std::format("its shader's vertex input {} is past this GPU's {} inputs", shown(attribute.name),
                                    m_limits.maxVertexInputAttributes);
             }
-            const std::span<const Input> inputs = vertices == Vertices::Particles ? std::span<const Input>(kParticleInputs) : kInputs;
+            const std::span<const Input> inputs = kInputsOf[std::size_t(vertices)];
             const bool supplied = std::ranges::any_of(inputs, [&](const Input& input) {
                 return attribute.name == input.name && attribute.type.base == input.base && attribute.type.columns == 1 &&
                        (skinned || !input.skinning);
             });
             if (!supplied) {
                 return std::format("its shader takes the vertex input {}, which {}", shown(attribute.name),
-                                   vertices == Vertices::Particles ? "particles do not supply" : "only puppets and particles supply");
+                                   vertices == Vertices::Ropes       ? "ropes do not supply"
+                                   : vertices == Vertices::Particles ? "particles do not supply"
+                                                                     : "only puppets and particles supply");
             }
         }
         for (const Sampler& sampler : program.samplers) {
@@ -3339,6 +3472,7 @@ private:
             draw.albums = pending.albums;
             draw.particles = pending.particles;
             draw.facing = pending.facing;
+            draw.rope = pending.rope;
             r.m_showsAlbums = r.m_showsAlbums || draw.ofAlbums != 0;
             r.m_readsSound = r.m_readsSound || draw.compiled->readsSound;
             for (std::uint32_t slot = 0; slot < kSlots; ++slot) {
@@ -3371,9 +3505,12 @@ private:
                     break;
                 }
             }
-            draw.copiesFrame = pending.copiesFrame();
+            draw.sharedCopy = pending.sharedCopy;
             draw.pipeline = r.pipelineFor(*pending.compiled, pending.blend, pending.attachment,
-                                            pending.particles ? Vertices::Particles : Vertices::Quads, pending.cullsBack);
+                                            pending.rope        ? Vertices::Ropes
+                                            : pending.particles ? Vertices::Particles
+                                                                : Vertices::Quads,
+                                            pending.cullsBack);
             r.m_layersReadFrame = r.m_layersReadFrame || (draw.readsFrame && draw.part != Draw::Part::Glow);
             r.m_draws.push_back(draw);
             m_giveWay.step();
@@ -3661,7 +3798,11 @@ private:
     void particleIndices()
     {
         std::uint32_t quads = 0;
-        for (const ParticleLayer& layer : r.m_particleLayers) quads = std::max(quads, std::min(layer.system->maxCount, kMaxLiveParticles));
+        for (const ParticleLayer& layer : r.m_particleLayers) {
+            std::uint64_t most = 1;
+            for (const ParticleRope& rope : layer.ropes) most = std::max(most, std::uint64_t(layer.system->quadsEach(*rope.sprite.rope)) * (rope.sprite.rope->subdivision + 1));
+            quads = std::uint32_t(std::max(std::uint64_t(quads), std::min<std::uint64_t>(most * layer.system->maxCount, kMaxLiveParticles)));
+        }
         if (quads == 0) return;
         r.m_particleIndices = r.m_device->memory().createBuffer(VkDeviceSize(quads) * kQuadIndices.size() * sizeof(std::uint16_t),
                                                                 VK_BUFFER_USAGE_INDEX_BUFFER_BIT, HostAccess::Write, "scene-particle-indices");
@@ -3670,6 +3811,7 @@ private:
             for (const std::uint16_t corner : kQuadIndices) *index++ = std::uint16_t(quad * kQuadVertices + corner);
         }
         r.m_device->memory().flushForHostWrite(r.m_particleIndices);
+        r.m_particleIndexQuads = quads;
     }
 
     // A picture draw of a layer that has plain ones, whose values are theirs again.
@@ -3796,8 +3938,10 @@ private:
     // Each object's place in the renderer's nodes.
     std::unordered_map<std::int64_t, std::size_t> m_node;
     std::size_t m_movingSizes = 0;
-    // How often a frame is copied for the particle systems taken in so far (Draw::copiesFrame), kMaxSceneFrameCopies at most.
+    // How often a frame is copied for the particle systems taken in so far, at most: kMaxSceneFrameCopies.
     std::size_t m_particleCopies = 0;
+    // The last Draw::sharedCopy given.
+    std::uint32_t m_sharedCopies = 0;
     std::vector<Parsed> m_parsed;
     // The file each was read from, by index.
     std::vector<std::string> m_parsedName;
@@ -4974,14 +5118,14 @@ SceneRenderer::Pipeline SceneRenderer::pipelineFor(Compiled& compiled, Blend ble
     stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fragment.get(),
                  "main", nullptr};
 
-    const bool particles = vertices == Vertices::Particles;
-    const VkVertexInputBindingDescription binding{0, particles ? std::uint32_t(sizeof(ParticleVertex)) : std::uint32_t(sizeof(Vertex)),
+    const VkVertexInputBindingDescription binding{0, std::uint32_t(vertices == Vertices::Quads ? sizeof(Vertex) : sizeof(ParticleVertex)),
                                                   VK_VERTEX_INPUT_RATE_VERTEX};
     std::vector<VkVertexInputAttributeDescription> attributes;
     for (const Attribute& attribute : program.attributes) {
-        for (const Input& input : particles ? std::span<const Input>(kParticleInputs) : std::span<const Input>(kInputs)) {
+        for (const Input& input : kInputsOf[std::size_t(vertices)]) {
             if (attribute.name != input.name) continue;
             const VkFormat format = input.base == GlslType::Base::UInt ? VK_FORMAT_R32G32B32A32_UINT
+                                    : input.components == 1            ? VK_FORMAT_R32_SFLOAT
                                     : input.components == 2            ? VK_FORMAT_R32G32_SFLOAT
                                     : input.components == 3            ? VK_FORMAT_R32G32B32_SFLOAT
                                                                        : VK_FORMAT_R32G32B32A32_SFLOAT;
@@ -5138,9 +5282,9 @@ void SceneRenderer::keep(std::span<const View> views)
         return true;
     });
     // Room for particles long gone, as after a burst. Where there is no memory for less, all of it stays.
-    const std::uint32_t room = m_particlesAlive > 0 ? particleRoomFor(m_particlesAlive) : 0;
+    const std::uint32_t room = m_particleQuads > 0 ? particleRoomFor(m_particleQuads) : 0;
     for (const auto& framing : m_framings) {
-        if (framing->particleRoom <= 2 * particleRoomFor(m_particlesAlive)) continue;
+        if (framing->particleRoom <= 2 * particleRoomFor(m_particleQuads)) continue;
         fits(CanvasShortfall::DrawSmaller, [&] { makeParticles(*framing, room); }, [](const char*) {});
     }
     // Before the shrink, so it has the whole room.
@@ -5658,7 +5802,7 @@ bool SceneRenderer::drawn(const Draw& draw) const
 
 bool SceneRenderer::recorded(const Draw& draw) const
 {
-    return drawn(draw) && (!draw.particles || m_particleLayers[*draw.particles].drawn > 0);
+    return drawn(draw) && (!draw.particles || m_particleLayers[*draw.particles].quads(draw.rope).drawn > 0);
 }
 
 bool SceneRenderer::albumSeen() const
@@ -5777,7 +5921,7 @@ std::optional<double> SceneRenderer::orSooner(std::optional<double> next) const
     if (m_textShortAt && *m_textShortAt != kUntried) take(*m_textShortAt + 1);
     if (m_albumsShort && albumSeen()) takeAgain(m_albumsShort->at);
     for (const auto& framing : m_framings) {
-        if (framing->particlesShortAt && m_particlesAlive > framing->particleRoom) takeAgain(*framing->particlesShortAt);
+        if (framing->particlesShortAt && m_particleQuads > framing->particleRoom) takeAgain(*framing->particlesShortAt);
     }
     if (m_sound.moves() && soundSeen()) take(m_seconds);
     if (const auto catchUp = pointerCatchUp()) take(*catchUp);
@@ -5919,23 +6063,27 @@ void SceneRenderer::posePuppet(PuppetLayer& puppet, const Moment& at)
 
 void SceneRenderer::stepParticles(const Moment& at)
 {
-    m_particlesAlive = 0;
+    m_particleQuads = 0;
     m_particleCounts.clear();
     for (ParticleOwner& owner : m_particleOwners) owner.now = owner.values.at(at);
     for (ParticleLayer& layer : m_particleLayers) {
         layer.factors = layer.owner ? m_particleOwners[*layer.owner].now : layer.values.at(at);
-        m_particleCounts.push_back(layer.running->motion.count(m_seconds, layer.factors));
+        m_particleCounts.push_back(layer.running->motion.count(m_seconds, layer.factors) * layer.system->quadsEach());
     }
     const double share = evenShare(m_particleCounts, kMaxSceneParticles);
     std::size_t looks = kMaxSceneLooks;
+    const auto take = [this](ParticleQuads& quads, std::size_t wanted) {
+        quads = {m_particleQuads, std::uint32_t(std::min<std::size_t>(wanted, kMaxSceneParticles - m_particleQuads))};
+        m_particleQuads += quads.count;
+    };
     ParticleSound sound;
     for (std::size_t band = 0; band < sound.left.size(); ++band) {
         sound.left[band] = SoundLevels::band(m_sound.left, sound.left.size(), band);
         sound.right[band] = SoundLevels::band(m_sound.right, sound.right.size(), band);
     }
     for (ParticleLayer& layer : m_particleLayers) {
-        layer.first = m_particlesAlive;
-        layer.alive = 0;
+        layer.sprites = {};
+        for (ParticleRope& rope : layer.ropes) rope.clear();
         const Node& node = m_nodes[layer.node];
         ParticleMotion& motion = layer.running->motion;
         layer.seen = node.world * layer.place;
@@ -5950,12 +6098,102 @@ void SceneRenderer::stepParticles(const Moment& at)
             layer.points = pointsOf(layer);
             layer.space.points = &layer.points;
         }
-        motion.advance(m_seconds, layer.factors, layer.space, share, looks);
+        motion.advance(m_seconds, layer.factors, layer.space, std::max(share / layer.system->quadsEach(), 1.0), looks);
         layer.space.sound = nullptr;
-        if (!node.shown) continue;
-        layer.alive = std::uint32_t(std::min<std::size_t>(motion.alive(), kMaxSceneParticles - m_particlesAlive));
-        m_particlesAlive += layer.alive;
+        if (node.shown && layer.ropes.size() < layer.system->sprites.size()) take(layer.sprites, motion.alive());
     }
+    // Of ropes, undivided, once every sprite has its quad. A system may hold one particle however little its share is, so many of long trails come
+    // to more than the scene may draw: no more are laid then.
+    double laid = 0;
+    for (ParticleLayer& layer : m_particleLayers) {
+        if (m_particleQuads + laid >= kMaxSceneParticles) break;
+        if (m_nodes[layer.node].shown && !layer.ropes.empty()) laid += layRopes(layer, at);
+    }
+    // What is left once every rope has its undivided parts is for dividing them: first as much as each system has room for, all its ropes by
+    // the same part; and where that is more than the scene has, of each the same part again.
+    const auto divided = [](const ParticleLayer& layer) {
+        double parts = layer.sprites.count, further = 0;
+        for (const ParticleRope& rope : layer.ropes) {
+            parts += rope.parts;
+            further += rope.further;
+        }
+        return further > 0 ? std::pair(further, std::min(std::max(kMaxLiveParticles - parts, 0.0) / further, 1.0)) : std::pair(0.0, 0.0);
+    };
+    double wanted = 0;
+    for (const ParticleLayer& layer : m_particleLayers) {
+        const auto [further, own] = divided(layer);
+        wanted += further * own;
+    }
+    const double left = wanted > 0 ? std::min(std::max(kMaxSceneParticles - m_particleQuads - laid, 0.0) / wanted, 1.0) : 0;
+    for (ParticleLayer& layer : m_particleLayers) {
+        const double part = divided(layer).second * left;
+        for (ParticleRope& rope : layer.ropes) {
+            if (rope.parts == 0) continue;
+            std::size_t quads = 0;
+            for (ParticleRope::Point& point : rope.points) {
+                if (point.pieces > 1) point.pieces = 1 + std::uint32_t((point.pieces - 1) * part);
+                quads += point.pieces;
+            }
+            take(rope.quads, quads);
+        }
+    }
+}
+
+double SceneRenderer::layRopes(ParticleLayer& layer, const Moment& at)
+{
+    // Seen edge on it shows nothing.
+    if (!layer.seen.inverse) return 0;
+    double laid = 0;
+    const ParticleMotion& motion = layer.running->motion;
+    const std::size_t count = motion.alive();
+    const double brightness = layer.values.one(ParticleOverride::Brightness, at);
+    const ParticleSpace space = layer.inScene ? ParticleSpace{} : layer.space;
+    const double finest = m_canvasHeight * kRopeFinest;
+    for (ParticleRope& rope : layer.ropes) {
+        const ParticleSprite::Rope& how = *rope.sprite.rope;
+        // Ends the ribbon that began at `begin`; one point alone is none.
+        const auto end = [&](std::size_t begin) {
+            if (rope.points.size() - begin < 2) return rope.points.resize(begin);
+            for (std::size_t i = begin; i + 1 < rope.points.size(); ++i) {
+                const ParticleVec way = applied(layer.seen.matrix, rope.points[i + 1].position - rope.points[i].position, 0);
+                const double pieces = std::clamp(std::ceil(length(way) / finest), 1.0, double(how.subdivision + 1));
+                rope.points[i].pieces = std::uint32_t(pieces);
+                rope.further += pieces - 1;
+            }
+            rope.parts += double(rope.points.size() - begin - 1);
+        };
+        const auto add = [&](std::size_t begin, const ParticleLook& look, const ParticleVec& position, double along) {
+            if (rope.points.size() > begin && length(position - rope.points.back().position) < kRopeApart) return;
+            rope.points.push_back({position, look.width, {look.color[0], look.color[1], look.color[2], look.color[3]}, along, 0});
+        };
+        if (!how.trail) {
+            for (std::size_t i = 0; i < count; ++i) {
+                const ParticleLook look = motion.look(i, space, brightness);
+                add(0, look, exact(look.position), how.uvScrolls ? motion.onPicture(i, how.uvScale) : motion.alongRope(i, how.uvSmooth) / how.uvScale);
+            }
+            end(0);
+            laid += rope.parts;
+            continue;
+        }
+        const ParticleSprite::Rope::Trail& trail = *how.trail;
+        for (std::size_t i = 0; i < count; ++i) {
+            const std::size_t begin = rope.points.size();
+            const ParticleLook look = motion.look(i, space, brightness);
+            motion.way(i, look, trail, space, m_way);
+            const double span = std::max(m_way.back().ago, 1e-6), cover = std::max(trail.length * how.uvScale, 1e-6);
+            const double turns = std::fmod(motion.age(i) / cover, 1.0);
+            for (const ParticlePast& past : m_way) {
+                const float there = float(std::sin(std::clamp(past.ago / std::max(trail.length, 1e-6), 0.0, 1.0) * std::numbers::pi));
+                ParticleLook then = look;
+                if (trail.fadesAlpha) then.color[3] *= there;
+                if (trail.fadesSize) then.width *= there;
+                add(begin, then, past.position, how.uvScrolls ? turns - past.ago / cover : past.ago / (span * how.uvScale));
+            }
+            end(begin);
+        }
+        laid += rope.parts;
+    }
+    return laid;
 }
 
 // Down from the layer's own system, each one's by its parent's. The camera parallax has them all drawn elsewhere together, so the
@@ -5996,44 +6234,57 @@ void SceneRenderer::makeParticles(Framing& framing, std::uint32_t room)
 void SceneRenderer::growParticles(Framing& framing, CanvasShortfall shortfall)
 {
     std::optional<double>& shortAt = framing.particlesShortAt;
-    if (m_particlesAlive <= framing.particleRoom) return;
+    if (m_particleQuads <= framing.particleRoom) return;
     if (shortAt && shortfall == CanvasShortfall::DrawSmaller && std::abs(m_seconds - *shortAt) < 1) return;
     const auto fellShort = [&](const char* why) {
         if (!shortAt) std::fprintf(stderr, "SceneRenderer: no memory for all of the scene's particles, tried again: %s\n", why);
         shortAt = m_seconds;
     };
-    if (fits(shortfall, [&] { makeParticles(framing, particleRoomFor(m_particlesAlive)); }, fellShort)) shortAt.reset();
+    if (fits(shortfall, [&] { makeParticles(framing, particleRoomFor(m_particleQuads)); }, fellShort)) shortAt.reset();
 }
 
 void SceneRenderer::fillParticles(const Framing& framing)
 {
-    if (m_particlesAlive == 0) {
-        for (ParticleLayer& layer : m_particleLayers) layer.drawn = 0;
+    if (m_particleQuads == 0) {
+        for (ParticleLayer& layer : m_particleLayers) {
+            layer.sprites.drawn = 0;
+            for (ParticleRope& rope : layer.ropes) rope.quads.drawn = 0;
+        }
         return;
     }
     auto* const all = static_cast<ParticleVertex*>(framing.particles.mapped);
     const Moment at = now();
     std::uint32_t written = 0;
+    // Where those there is room for go; null for none.
+    const auto place = [&](ParticleQuads& quads) -> ParticleVertex* {
+        quads.drawn = std::min({quads.count, framing.particleRoom - std::min(quads.first, framing.particleRoom), m_particleIndexQuads});
+        if (quads.count > m_particleIndexQuads && !std::exchange(m_saidMiscount, true)) {
+            std::fprintf(stderr, "SceneRenderer: a fault of its own: %u particle quads in one draw, counted as %u at most; the rest are not drawn\n", quads.count,
+                         m_particleIndexQuads);
+        }
+        if (quads.drawn == 0) return nullptr;
+        written += quads.drawn;
+        quads.firstVertex = (framing.slot * framing.particleRoom + quads.first) * kQuadVertices;
+        return all + quads.firstVertex;
+    };
     for (ParticleLayer& layer : m_particleLayers) {
-        layer.drawn = std::min(layer.alive, framing.particleRoom - std::min(layer.first, framing.particleRoom));
-        if (layer.drawn == 0) continue;
-        written += layer.drawn;
-        layer.firstVertex = (framing.slot * framing.particleRoom + layer.first) * kQuadVertices;
-        ParticleVertex* corner = all + layer.firstVertex;
+        for (ParticleRope& rope : layer.ropes) {
+            if (ParticleVertex* corner = place(rope.quads)) fillRope(layer, rope, corner);
+        }
+        ParticleVertex* corner = place(layer.sprites);
+        if (corner == nullptr) continue;
         const ParticleMotion& motion = layer.running->motion;
         const double brightness = layer.values.one(ParticleOverride::Brightness, at);
         const Mat4& m = layer.seen.matrix;
         const ParticleSpace space = layer.inScene ? ParticleSpace{} : layer.space;
         const bool trails = std::ranges::any_of(layer.system->sprites, [](const ParticleSprite& sprite) { return sprite.trail.has_value(); });
-        for (std::size_t i = 0; i < layer.drawn; ++i) {
+        for (std::size_t i = 0; i < layer.sprites.drawn; ++i) {
             ParticleLook look = motion.look(i, space, brightness);
             // Along no way at all a trail has no direction: one that stands stands upright.
             if (trails && look.velocity[0] == 0 && look.velocity[1] == 0) look.velocity[1] = 1e-6f;
             if (layer.system->perspective) {
-                const auto& p = look.position;
-                const double left = 1 - (m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14]) / m_cameraDistance;
-                const double near = left > 0 ? std::min(left / kNearFade, 1.0) : 0;
-                look.color[3] *= float(near * near * (3 - 2 * near));
+                const double near = nearFade(m, exact(look.position), m_cameraDistance);
+                look.color[3] *= float(near);
                 if (near == 0) look.width = 0;
             }
             for (std::uint32_t c = 0; c < kQuadVertices; ++c) {
@@ -6046,6 +6297,83 @@ void SceneRenderer::fillParticles(const Framing& framing)
         }
     }
     if (written > 0) m_device->memory().flushForHostWrite(framing.particles);
+}
+
+// As the install's geometry shader lays one: across it at a point is square to the way from the point before to the one after, and between
+// two points it runs on a curve while its width and colour go over evenly.
+void SceneRenderer::fillRope(const ParticleLayer& layer, const ParticleRope& rope, void* corners) const
+{
+    const PuppetMatrix& inverse = *layer.seen.inverse;
+    const bool perspective = layer.system->perspective && !rope.sprite.rope->turned;
+    const ParticleVec eye = applied(inverse, {m_canvasWidth / 2.0, m_canvasHeight / 2.0, m_cameraDistance}, 1);
+    // What the shader makes of forwardOf(), and the same for its own corners.
+    const ParticleVec away = applied(inverse, forwardOf(rope.sprite, layer.seen), 0);
+    auto* out = static_cast<RopeVertex*>(corners);
+    struct Edge {
+        ParticleVec middle;
+        ParticleVec side;
+        std::array<double, 4> color;
+        double along;
+    };
+    const auto put = [&](const Edge& edge) {
+        const double wide = length(edge.side);
+        // Of a side that is not across what the shader looks along, that much of it is: only which way the frame behind is bent goes by it.
+        const ParticleVec aim = wide > 0 ? cross(edge.side * (1 / wide), away) : ParticleVec{};
+        const double aimed = length(aim);
+        const ParticleVec lead = aimed > 1e-9 ? aim * (1 / aimed) : std::abs(away[0]) < std::abs(away[1]) ? ParticleVec{1, 0, 0} : ParticleVec{0, 1, 0};
+        for (const double u : {0.0, 1.0}) {
+            const ParticleVec at = edge.middle + edge.side * (2 * u - 1) + ParticleVec{1, 1, 1};
+            const ParticleVec to = at + lead * (1 + length(at));
+            const std::array<float, 3> start = we::kept(at);
+            *out++ = {{start[0], start[1], start[2]}, 1e-5f, {float(to[0]), float(to[1]), float(to[2])}, 2, {start[0], start[1], start[2]}, float(1 - edge.along), float(u),
+                      {float(edge.color[0]), float(edge.color[1]), float(edge.color[2]), float(edge.color[3])}};
+        }
+    };
+    std::uint32_t left = rope.quads.drawn;
+    std::size_t begin = 0;
+    ParticleVec across{};
+    // At a point: its middle, and its side.
+    const auto edgeAt = [&](std::size_t i) {
+        const ParticleRope::Point& point = rope.points[i];
+        const bool last = point.pieces == 0;
+        ParticleVec way = rope.points[last ? i : i + 1].position - rope.points[i > begin ? i - 1 : i].position;
+        if (length(way) < kRopeApart) way = point.position - rope.points[i - 1].position;
+        const ParticleVec square = cross(perspective ? point.position - eye : away, way);
+        // Coming straight at the eye it goes on as it was.
+        if (length(square) > 0) across = normalized(square);
+        const double near = layer.system->perspective ? nearFade(layer.seen.matrix, point.position, m_cameraDistance) : 1;
+        return Edge{point.position, across * (near > 0 ? point.width : 0), {point.color[0], point.color[1], point.color[2], point.color[3] * near}, point.along};
+    };
+    while (begin < rope.points.size() && left > 0) {
+        Edge from = edgeAt(begin);
+        std::size_t i = begin;
+        for (; rope.points[i].pieces > 0; ++i) {
+            const Edge to = edgeAt(i + 1);
+            const ParticleVec before = rope.points[i > begin ? i - 1 : i].position;
+            const ParticleVec after = rope.points[rope.points[i + 1].pieces > 0 ? i + 2 : i + 1].position;
+            const ParticleVec leaves = from.middle + (to.middle - before) * kRopeBend;
+            const ParticleVec arrives = to.middle - (after - from.middle) * kRopeBend;
+            Edge last = from;
+            const std::uint32_t pieces = rope.points[i].pieces;
+            for (std::uint32_t piece = 1; piece <= pieces; ++piece) {
+                if (left == 0) return;
+                --left;
+                Edge next = to;
+                if (piece < pieces) {
+                    const double t = eased(double(piece) / pieces), s = 1 - t;
+                    next.middle = from.middle * (s * s * s) + leaves * (3 * t * s * s) + arrives * (3 * t * t * s) + to.middle * (t * t * t);
+                    next.side = mix(from.side, to.side, t);
+                    for (std::size_t c = 0; c < next.color.size(); ++c) next.color[c] = std::lerp(from.color[c], to.color[c], t);
+                    next.along = std::lerp(from.along, to.along, t);
+                }
+                put(last);
+                put(next);
+                last = next;
+            }
+            from = to;
+        }
+        begin = i + 1;
+    }
 }
 
 // One frame's uniforms into `blocks`, for the draws pose() left shown.
@@ -6248,14 +6576,14 @@ void SceneRenderer::fillUniforms(const Region* region, const OffscreenTarget& ta
             case Role::FacingUp:
             case Role::FacingForward: {
                 if (particles == nullptr) break;
-                ParticleVec a = draw.facing.right;
-                ParticleVec b = draw.facing.up;
-                if (draw.facing.inScene && world.inverse) {
-                    for (ParticleVec* way : {&a, &b}) *way = wayThrough(*world.inverse, *way);
+                if (draw.rope) {
+                    values = Values(std::span<const double>(forwardOf(draw.facing, world)));
+                    break;
                 }
-                const ParticleVec forward = cross(a, b);
+                const auto [right, up] = facingIn(draw.facing, world);
+                const ParticleVec forward = cross(right, up);
                 const Role role = draw.compiled->roles[i];
-                values = Values(std::span<const double>(role == Role::FacingRight ? a : role == Role::FacingUp ? b : forward));
+                values = Values(std::span<const double>(role == Role::FacingRight ? right : role == Role::FacingUp ? up : forward));
                 break;
             }
             case Role::SheetFrames: {
@@ -6386,10 +6714,11 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
     // effects.
     std::size_t splitsLeft = 0;
     if (region) {
+        FrameCopies copies;
         for (const Item& item : m_items) {
             if (item.kind == Item::Kind::Draw) {
                 const Draw& draw = m_draws[item.index];
-                splitsLeft += draw.copiesFrame && recorded(draw);
+                splitsLeft += recorded(draw) && copies.before(draw.readsFrame, draw.sharedCopy);
                 continue;
             }
             const EffectLayer& layer = m_effectLayers[item.index];
@@ -6398,7 +6727,7 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
                 ++splitsLeft;
                 continue;
             }
-            for (std::size_t d = layer.plainBegin; d < layer.plainEnd; ++d) splitsLeft += m_draws[d].copiesFrame && recorded(m_draws[d]);
+            for (std::size_t d = layer.plainBegin; d < layer.plainEnd; ++d) splitsLeft += recorded(m_draws[d]) && copies.before(m_draws[d].readsFrame, m_draws[d].sharedCopy);
         }
         if (m_glow && m_glow->shown) ++splitsLeft;
     }
@@ -6476,7 +6805,8 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
                 const ParticleLayer& layer = m_particleLayers[*draw.particles];
                 vkCmdBindVertexBuffers(cmd, 0, 1, &framing.particles.buffer, &zero);
                 vkCmdBindIndexBuffer(cmd, m_particleIndices.buffer, 0, VK_INDEX_TYPE_UINT16);
-                vkCmdDrawIndexed(cmd, layer.drawn * std::uint32_t(kQuadIndices.size()), 1, 0, std::int32_t(layer.firstVertex), 0);
+                const ParticleQuads& quads = layer.quads(draw.rope);
+                vkCmdDrawIndexed(cmd, quads.drawn * std::uint32_t(kQuadIndices.size()), 1, 0, std::int32_t(quads.firstVertex), 0);
                 return;
             }
             vkCmdBindVertexBuffers(cmd, 0, 1, &m_vertices.buffer, &zero);
@@ -6484,9 +6814,10 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
             const std::uint32_t first = draw.firstVertex + (draw.quadPerFrame ? std::uint32_t(draw.frame) * kQuadVertices : 0);
             vkCmdDrawIndexed(cmd, draw.indexCount, 1, draw.firstIndex, std::int32_t(first), 0);
         };
+        FrameCopies copies;
         const auto onTarget = [&](const Draw& draw) {
             if (!recorded(draw)) return;
-            if (draw.copiesFrame) {
+            if (copies.before(draw.readsFrame, draw.sharedCopy)) {
                 --splitsLeft;
                 vkCmdEndRenderPass(cmd);
                 copyFrame();

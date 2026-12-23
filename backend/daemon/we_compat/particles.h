@@ -36,6 +36,12 @@ inline constexpr std::uint32_t kMaxSceneParticles = 4 * kMaxLiveParticles;
 // of periodic emitters, several to one. A scene seen late looks at as many as live, and at more where they wait for one another's places:
 // near kMaxSceneParticles, its last systems may start thin for about a second.
 inline constexpr std::size_t kMaxSceneLooks = 2 * kMaxSceneParticles;
+// Of a rope trail, how many places of a particle's way are kept, and pieces between two particles or places a rope is divided into, at
+// most. A rope takes a quad a piece: a system as many as kMaxLiveParticles and a scene as many as kMaxSceneParticles, ropes and sprites
+// together. How many particles may live is cut to fit, by what each takes undivided (ParticleSystem::quadsEach()); the dividing takes
+// what is left.
+inline constexpr std::uint32_t kMaxTrailPlaces = 128;
+inline constexpr std::uint32_t kMaxRopePieces = 101;
 // Copies of the frame drawn so far that all of them may take in one frame, shown or not, for the sprites that show it bent: one for each
 // system that does, in the files there are. One with which it would be more is not drawn.
 inline constexpr std::size_t kMaxSceneFrameCopies = 32;
@@ -242,7 +248,7 @@ struct ParticleMovement {
     ParticleVec gravity{};
     // The share of its speed a particle loses, a second: v' = gravity - drag * v. Less than 0, it gains it.
     double drag = 0;
-    // Gravity pulls along the scene's axes, not the layer's.
+    // Gravity pulls along the scene's axes, not the layer's; where the particles stay in the scene it does so without this too.
     bool worldGravity = false;
     // How fast gravity makes a particle, at most; 0 for no limit.
     double gravityLimit = 0;
@@ -388,7 +394,8 @@ inline bool isForce(const ParticleOperator& each)
     return std::visit([](const auto& part) { return part.kForce; }, each);
 }
 
-// How a sprite faces: its right and up, in the layer's axes, or the scene's.
+// How particles are drawn: each as a sprite, or as a rope through or behind them. How a sprite faces: its right and up, in the layer's
+// axes, or the scene's.
 struct ParticleSprite {
     ParticleVec right{1, 0, 0};
     ParticleVec up{0, 1, 0};
@@ -401,6 +408,31 @@ struct ParticleSprite {
         double least = 0;
     };
     std::optional<Trail> trail;
+    // Not a sprite but a ribbon twice as wide as the particles are given, facing the viewer, or for one that is `turned` as the sprite would.
+    struct Rope {
+        // Behind each particle along the way it went, as far back as `length` seconds of its system's, by places it was at
+        // (ParticleSystem::trailEvery). Nothing: one rope through all of the system's particles in the order they were given off.
+        struct Trail {
+            double length = 0;
+            // Towards both ends, transparent and thin.
+            bool fadesAlpha = false;
+            bool fadesSize = false;
+
+            bool fades() const { return fadesAlpha || fadesSize; }
+        };
+        std::optional<Trail> trail;
+        // Between one particle or place and the next, on a curve.
+        std::uint32_t subdivision = 0;
+        // How much of the rope the picture covers, lengthwise.
+        double uvScale = 1;
+        // The picture's place goes by the particles' ages, so it does not jump as one comes or goes.
+        bool uvSmooth = true;
+        // The picture moves along with the particles, or stays where a trail was laid, over and over.
+        bool uvScrolls = false;
+        bool turned = false;
+    };
+    // Never with `trail`.
+    std::optional<Rope> rope;
 };
 
 struct ParticleChild {
@@ -431,6 +463,9 @@ struct ParticleSystem {
     std::vector<ParticleOperator> operators;
     // Each draws every particle.
     std::vector<ParticleSprite> sprites;
+    // How many seconds apart the places are that all of its rope trails are laid by: the finest that one of them asks for, as far as
+    // kMaxTrailPlaces reach along the longest. 0 without one.
+    double trailEvery = 0;
     // Those that run beside it from its start, not those its particles set off.
     std::vector<ParticleChild> children;
     // Files of the children its particles set off.
@@ -452,11 +487,24 @@ struct ParticleSystem {
     // What it is drawn without: parts of its motion by name, "turbulence", and what its file writes that is not known, "a
     // sprite's flags 1".
     std::vector<std::string> leftOut;
-    // Why it is not drawn at all, a phrase: "its rope renderer"; empty when it is.
+    // Why it is not drawn at all, a phrase: "its beam renderer"; empty when it is.
     std::string hidden;
 
     // Whether anything of it is ever drawn; one that holds no particle is not, by its author's choice.
     bool shown() const { return hidden.empty() && maxCount > 0; }
+    // Of those places, how many reach along that one of its trails.
+    std::uint32_t trailPlaces(const ParticleSprite::Rope::Trail& trail) const;
+    // The most a particle takes to draw but for the dividing of ropes: in that one of its ropes; and in all, which is one for all sprite
+    // renderers, and each rope's.
+    std::uint32_t quadsEach(const ParticleSprite::Rope& rope) const { return rope.trail ? trailPlaces(*rope.trail) + 1 : 1; }
+    std::uint32_t quadsEach() const;
+    // How many particles go by for one repeat of a picture that moves along with a rope through them, its uvScale besides: as many as can be alive of
+    // emitters that last; else of those that end; else as are given off at once; else as may live. A source of fewer than two is passed over, as no
+    // rope comes of it alone. A whole number, 2 at least, and the file's alone, so nothing that changes later moves the picture.
+    // `count` and `lifetime`: what the layer is written to multiply those by.
+    double ropeRepeat(double count, double lifetime) const;
+    // How many may live at once.
+    std::uint32_t places() const { return std::min(maxCount, kMaxLiveParticles / quadsEach()); }
     // The longest any particle of it lives.
     double longestLife() const;
     // Something of it follows the sound.

@@ -34,6 +34,22 @@ double factor(double value) { return std::isfinite(value) ? std::clamp(value, 0.
 // Whether anything of a particle given off with these is ever seen.
 bool seen(const ParticleFactors& factors) { return factors.alpha > 0 && factors.lifetime > 0; }
 
+// A swing of one particle at an age: how far it has turned, in radians, how far it swings, and its head start.
+struct SwingNow {
+    double turns;
+    double scale;
+    double phase;
+
+    SwingNow(const ParticleSwing& swing, std::uint64_t seed, double age)
+    {
+        Dice dice(seed);
+        const double fast = dice.even();
+        turns = std::lerp(swing.frequencyMin, swing.frequencyMax, fast) * age;
+        scale = std::lerp(swing.scaleMin, swing.scaleMax, fast);
+        phase = dice.between(swing.phaseMin, swing.phaseMax);
+    }
+};
+
 // How far a count has come round, 0 to 1, or there and back.
 double roundOf(double turns, bool backAndForth)
 {
@@ -45,10 +61,10 @@ double roundOf(double turns, bool backAndForth)
 
 } // namespace
 
-ParticleMotion::ParticleMotion(std::shared_ptr<const ParticleSystem> system, std::uint64_t seed, std::uint32_t sheetFrames)
-    : m_system(std::move(system)), m_seed(mixed(seed + 0x9e3779b97f4a7c15ull)), m_sheetFrames(std::max(sheetFrames, 1u)),
+ParticleMotion::ParticleMotion(std::shared_ptr<const ParticleSystem> system, std::uint64_t seed, std::uint32_t sheetFrames, const ParticleFactors& written)
+    : m_system(std::move(system)), m_seed(mixed(seed + 0x9e3779b97f4a7c15ull)), m_sheetFrames(std::max(sheetFrames, 1u)), m_places(m_system->places()),
       m_longestLife(m_system->longestLife()), m_stepped(m_system->stepped()), m_hears(m_system->hears()), m_points(m_system->pointsUsed()),
-      m_emissions(m_system->emitters.size())
+      m_every(m_system->trailEvery), m_emissions(m_system->emitters.size())
 {
     for (const ParticleOperator& each : m_system->operators) {
         if (const auto* movement = std::get_if<ParticleMovement>(&each); movement != nullptr && m_movement == nullptr) m_movement = movement;
@@ -74,6 +90,18 @@ ParticleMotion::ParticleMotion(std::shared_ptr<const ParticleSystem> system, std
         const auto* line = std::get_if<ParticleLine>(&given.placing);
         return line != nullptr && line->restarts;
     });
+    m_swings = std::ranges::any_of(m_system->operators, [](const ParticleOperator& each) {
+        const auto* swing = std::get_if<ParticleSwing>(&each);
+        return swing != nullptr && swing->of == ParticleSwing::Of::Position;
+    });
+    for (const ParticleSprite& sprite : m_system->sprites) {
+        if (!sprite.rope) continue;
+        m_roped = m_roped || !sprite.rope->trail;
+        // As far back as the longest, one past it for the last piece, and those a step ahead of the clock.
+        if (sprite.rope->trail) m_kept = std::max(m_kept, m_system->trailPlaces(*sprite.rope->trail) + 4);
+    }
+    const ParticleFactors given = taken(written);
+    m_ropeRepeat = m_system->ropeRepeat(given.count, given.lifetime);
 }
 
 ParticleFactors ParticleMotion::taken(ParticleFactors factors) const
@@ -168,6 +196,10 @@ void ParticleMotion::advance(double seconds, const ParticleFactors& factors, con
     if (fresh) {
         m_particles.clear();
         m_stepping.clear();
+        m_past.clear();
+        m_onRope.clear();
+        m_nextOnRope = 0;
+        m_ropeEnds = 0;
         std::ranges::fill(m_emissions, Emission{});
         m_behind.reset();
         m_burstEnds = 0;
@@ -203,7 +235,104 @@ void ParticleMotion::advance(double seconds, const ParticleFactors& factors, con
     if (m_particles.capacity() > 4 * m_particles.size()) {
         m_particles.shrink_to_fit();
         m_stepping.shrink_to_fit();
+        m_past.shrink_to_fit();
+        m_onRope.shrink_to_fit();
     }
+}
+
+ParticleMotion::Place* ParticleMotion::pastOf(std::size_t i)
+{
+    if (m_kept == 0) return nullptr;
+    if (m_past.size() < (i + 1) * m_kept) m_past.resize((i + 1) * m_kept);
+    return m_past.data() + i * m_kept;
+}
+
+void ParticleMotion::remember(Place* past, std::int64_t time, const Particle& particle, const ParticleVec& position, const ParticleVec& velocity,
+                              double at, const ParticleSpace& space) const
+{
+    ParticleVec place = position;
+    if (m_swings) {
+        const ParticleVec speed = m_system->worldSpace && space.toLayer ? applied(*space.toLayer, velocity, 0) : velocity;
+        const ParticleVec off = swung(particle, {}, speed, at - particle.born);
+        place = place + (m_system->worldSpace ? applied(space.toScene, off, 0) : off);
+    }
+    past[std::size_t(time % std::int64_t(m_kept))] = kept(place);
+}
+
+void ParticleMotion::rememberBirth(Place* past, const Particle& particle, const ParticleSpace& space) const
+{
+    remember(past, std::int64_t(std::floor(particle.born / m_every)), particle, exact(particle.position), exact(particle.velocity), particle.born, space);
+}
+
+void ParticleMotion::rememberWay(Place* past, const Particle& particle, double at, double speed, const ParticleSpace& space) const
+{
+    eachKept(at, m_clock, [&](std::int64_t time, double when) {
+        Particle then = particle;
+        if (m_movement != nullptr && when > at) fall(then, *m_movement, when - at, speed, space);
+        remember(past, time, particle, exact(then.position), exact(then.velocity), when, space);
+    });
+}
+
+void ParticleMotion::way(std::size_t i, const ParticleLook& now, const ParticleSprite::Rope::Trail& trail, const ParticleSpace& space,
+                         std::vector<ParticlePast>& out) const
+{
+    const double length = trail.length;
+    // One that fades is laid at even times of the trail's own, as many as reach along it: were it by the places kept, which slide along it from frame
+    // to frame, how much of it is seen would go up and down with them.
+    const std::uint32_t places = m_system->trailPlaces(trail), parts = trail.fades() ? places + 1 : 0;
+    out.clear();
+    out.push_back({exact(now.position), 0});
+    const Particle& particle = m_particles[i];
+    const Place* const past = m_past.data() + i * m_kept;
+    std::int64_t time = std::int64_t(std::floor(m_clock / m_every));
+    // Of one that fades, the place last read.
+    ParticlePast before = out.front();
+    // One place more than reach along it, for a clock between two of their times: as many parts as ParticleSystem::quadsEach() counts.
+    for (std::uint32_t n = 0; n <= places && out.back().ago < length; ++n, --time) {
+        const double when = double(time) * m_every;
+        const double ago = m_clock - std::max(when, particle.born);
+        ParticleVec place = exact(past[std::size_t(time % std::int64_t(m_kept))]);
+        if (m_system->worldSpace && space.toLayer) place = applied(*space.toLayer, place, 1);
+        if (parts > 0) {
+            // The last place may lie short of the length by a rounding.
+            const double reached = ago + 1e-6 * m_every;
+            for (double at = 0; out.size() <= parts && ago > before.ago && (at = length * double(out.size()) / parts) <= reached;) {
+                out.push_back({mix(before.position, place, (at - before.ago) / (ago - before.ago)), at});
+            }
+            before = {place, ago};
+            if (when > particle.born) continue;
+            if (out.size() <= parts && ago > out.back().ago) out.push_back(before);
+            break;
+        }
+        const ParticlePast& after = out.back();
+        if (ago > length) out.push_back({mix(after.position, place, (length - after.ago) / (ago - after.ago)), length});
+        else if (ago > after.ago) out.push_back({place, ago});
+        if (when <= particle.born) break;
+    }
+}
+
+double ParticleMotion::onPicture(std::size_t i, double uvScale) const
+{
+    // Counted back from the newest, and that one's place without its whole repeats, so that it is as exact after months as at first.
+    const double repeat = m_ropeRepeat * uvScale;
+    return (double(m_onRope.back() - m_onRope[i]) - std::fmod(double(m_onRope.back()), repeat)) / repeat;
+}
+
+double ParticleMotion::alongRope(std::size_t i, bool smooth) const
+{
+    const std::size_t count = m_particles.size();
+    if (count < 2) return 0;
+    const double newer = double(count - 1 - i), all = double(count - 1);
+    if (!smooth) return newer / all;
+    const Particle& oldest = m_particles.front();
+    const double span = m_particles.back().born - oldest.born;
+    // The rope's end is where the oldest dies, or was born, for those it began with.
+    const double end = oldest.born > m_ropeBegan ? std::max(double(oldest.life), age(0)) : age(0);
+    // Longer without a new one than usual, it stops moving on.
+    const double begin = std::max(age(count - 1) - span / all, 0.0);
+    // Those given off at once are told apart by their number alone.
+    constexpr double kApart = 1e-6;
+    return std::clamp((age(i) - begin + newer * kApart) / std::max(end - begin + all * kApart, kApart), 0.0, 1.0);
 }
 
 void ParticleMotion::moveAll(double seconds, double speed, const ParticleSpace& space, std::size_t& looks, std::size_t first)
@@ -211,8 +340,12 @@ void ParticleMotion::moveAll(double seconds, double speed, const ParticleSpace& 
     if (!(seconds > 0)) return;
     for (std::size_t i = first; i < m_particles.size(); ++i) {
         if (!(m_particles[i].end() > m_clock)) continue;
-        if (m_stepped) follow(m_particles[i], m_stepping[i], speed, space, looks);
-        else move(m_particles[i], seconds, speed, space);
+        if (m_stepped) {
+            follow(m_particles[i], m_stepping[i], pastOf(i), speed, space, looks);
+            continue;
+        }
+        if (Place* past = pastOf(i)) rememberWay(past, m_particles[i], m_clock - seconds, speed, space);
+        move(m_particles[i], seconds, speed, space);
     }
 }
 
@@ -228,11 +361,15 @@ void ParticleMotion::bury(std::size_t most)
         if (held != i) {
             m_particles[held] = m_particles[i];
             if (m_stepped) m_stepping[held] = m_stepping[i];
+            if (m_kept > 0) std::copy_n(m_past.data() + i * m_kept, m_kept, m_past.data() + held * m_kept);
+            if (m_roped) m_onRope[held] = m_onRope[i];
         }
         ++held;
     }
     m_particles.resize(held);
     if (m_stepped) m_stepping.resize(held);
+    m_past.resize(held * m_kept);
+    if (m_roped) m_onRope.resize(held);
 }
 
 bool ParticleMotion::goesOn(const ParticleFactors& factors) const
@@ -298,15 +435,27 @@ double ParticleMotion::giveOne(std::size_t emitter, std::uint64_t number, std::u
                                const ParticleFactors& factors, const ParticleSpace& space, std::size_t& looks)
 {
     looks -= std::min(looks, m_each);
+    const std::uint64_t onRope = m_nextOnRope++;
     Particle particle = made(emitter, number, at, factors, space, place);
     if (!(particle.end() > until)) return particle.end();
     Stepping stepping{.from = at, .to = at};
-    if (m_stepped) follow(particle, stepping, factors.speed, space, looks);
-    else if (seconds > 0) move(particle, seconds, factors.speed, space);
+    Place* const past = pastOf(m_particles.size());
+    if (past != nullptr) rememberBirth(past, particle, space);
+    if (m_stepped) {
+        follow(particle, stepping, past, factors.speed, space, looks);
+    } else if (seconds > 0) {
+        if (past != nullptr) rememberWay(past, particle, at, factors.speed, space);
+        move(particle, seconds, factors.speed, space);
+    }
     // A pull may delete it on the way.
     if (particle.end() > until) {
         m_particles.push_back(particle);
         if (m_stepped) m_stepping.push_back(stepping);
+        if (m_roped) {
+            m_onRope.push_back(onRope);
+            if (m_onRope.size() == 1 || particle.born >= m_ropeEnds) m_ropeBegan = particle.born;
+            m_ropeEnds = std::max(m_ropeEnds, particle.end());
+        }
     }
     return particle.end();
 }
@@ -323,7 +472,10 @@ void ParticleMotion::burst(double at, double to, const ParticleSpace& space, std
         if (emitter.instantaneous == 0 || m_emissions[i].burst || !here(emitter)) continue;
         m_emissions[i].burst = true;
         m_burstEnds = std::max(m_burstEnds, ends);
-        if (to >= ends) continue;
+        if (to >= ends) {
+            m_nextOnRope += std::min<std::size_t>(emitter.instantaneous, room);
+            continue;
+        }
         owed += emitter.instantaneous * part;
         for (std::uint64_t n = 0; owed >= 1 && room > 0 && looks > 0; ++n, --owed, --room) giveOne(i, kAgain + n, n, at, 0, at, m_factors, space, looks);
     }
@@ -390,9 +542,14 @@ void ParticleMotion::emit(double from, double to, double behind, const ParticleF
     const double begin = to - m_longestLife * factors.lifetime;
     double due = double(m_particles.size());
     for (std::size_t i = 0; i < emitters;) {
-        if (begin > from && !pending[i].skip(begin)) {
-            drop(i);
-            continue;
+        if (begin > from) {
+            const std::uint64_t number = pending[i].number;
+            const bool more = pending[i].skip(begin);
+            m_nextOnRope += pending[i].number - number;
+            if (!more) {
+                drop(i);
+                continue;
+            }
         }
         due += double(pending[i].last - pending[i].number + 1);
         ++i;
@@ -692,31 +849,39 @@ ParticleMotion::Particle ParticleMotion::made(std::size_t emitter, std::uint64_t
     return out;
 }
 
+namespace {
+
+void glide(std::array<float, 3>& place, std::array<float, 3>& velocity, const ParticleVec& pull, double drag, double seconds)
+{
+    const Glide over(seconds, drag);
+    for (std::size_t axis = 0; axis < 3; ++axis) {
+        double at = place[axis];
+        double moving = velocity[axis];
+        over.apply(at, moving, pull[axis]);
+        place[axis] = kept(at);
+        velocity[axis] = kept(moving);
+    }
+}
+
+} // namespace
+
+void ParticleMotion::fall(Particle& particle, const ParticleMovement& movement, double seconds, double speed, const ParticleSpace& space) const
+{
+    ParticleVec pull = movement.gravity;
+    if (!movement.term.ownSpeed) {
+        for (double& axis : pull) axis *= speed;
+    }
+    // Particles that stay in the scene are pulled along its axes, however their layer is turned.
+    if (!m_system->worldSpace && movement.worldGravity && space.toLayer) pull = applied(*space.toLayer, pull, 0);
+    glide(particle.position, particle.velocity, pull, movement.drag, seconds);
+}
+
 void ParticleMotion::move(Particle& particle, double seconds, double speed, const ParticleSpace& space) const
 {
     // Without its operator nothing moves or turns, whatever it was given.
-    const auto glide = [seconds](std::array<float, 3>& place, std::array<float, 3>& velocity, const ParticleVec& pull, double drag) {
-        const Glide over(seconds, drag);
-        for (std::size_t axis = 0; axis < 3; ++axis) {
-            double at = place[axis];
-            double moving = velocity[axis];
-            over.apply(at, moving, pull[axis]);
-            place[axis] = kept(at);
-            velocity[axis] = kept(moving);
-        }
-    };
     const Overloaded run{
-        [&](const ParticleMovement& movement) {
-            ParticleVec pull = movement.gravity;
-            if (!movement.term.ownSpeed) {
-                for (double& axis : pull) axis *= speed;
-            }
-            // From the axes gravity is given along to those the particle is held in.
-            if (m_system->worldSpace && !movement.worldGravity) pull = applied(space.toScene, pull, 0);
-            if (!m_system->worldSpace && movement.worldGravity && space.toLayer) pull = applied(*space.toLayer, pull, 0);
-            glide(particle.position, particle.velocity, pull, movement.drag);
-        },
-        [&](const ParticleTurning& turning) { glide(particle.rotation, particle.turning, turning.force, turning.drag); },
+        [&](const ParticleMovement& movement) { fall(particle, movement, seconds, speed, space); },
+        [&](const ParticleTurning& turning) { glide(particle.rotation, particle.turning, turning.force, turning.drag, seconds); },
         // What only its age decides is worked out as it is looked at.
         [](const auto&) {}};
     for (const ParticleOperator& each : m_system->operators) std::visit(run, each);
@@ -731,6 +896,27 @@ double evenShare(std::vector<double>& counts, double whole)
         whole -= counts[i];
     }
     return std::numeric_limits<double>::infinity();
+}
+
+ParticleVec ParticleMotion::swung(const Particle& particle, ParticleVec position, const ParticleVec& velocity, double age) const
+{
+    const double part = std::clamp(age / particle.life, 0.0, 1.0);
+    std::uint64_t which = 0;
+    for (const ParticleOperator& each : m_system->operators) {
+        ++which;
+        const auto* swing = std::get_if<ParticleSwing>(&each);
+        if (swing == nullptr || swing->of != ParticleSwing::Of::Position) continue;
+        const SwingNow now(*swing, particle.seed ^ mixed(which), age);
+        // y has twice the phase of x, and z three times (INFERRED).
+        for (std::size_t axis = 0; axis < 3; ++axis) {
+            double off = swing->mask[axis] * now.scale * std::sin(now.turns + now.phase * double(axis + 1));
+            if (!swing->term.always()) off *= swing->term.at(part);
+            // INFERRED: it dies down over the last unit a second, or it would leap to where the particle rests.
+            if (swing->onlyMoving) off *= std::min(length(velocity), 1.0);
+            position[axis] += off;
+        }
+    }
+    return position;
 }
 
 ParticleLook ParticleMotion::look(std::size_t i, const ParticleSpace& space, double brightness) const
@@ -752,6 +938,7 @@ ParticleLook ParticleMotion::look(std::size_t i, const ParticleSpace& space, dou
         position = applied(*space.toLayer, position, 1);
         velocity = applied(*space.toLayer, velocity, 0);
     }
+    if (m_swings) position = swung(particle, position, velocity, age);
     double alpha = particle.alpha;
     double size = particle.size;
     ParticleVec color = exact(particle.color);
@@ -775,25 +962,10 @@ ParticleLook ParticleMotion::look(std::size_t i, const ParticleSpace& space, dou
             }
         },
         [&](const ParticleSwing& swing) {
-            Dice dice(particle.seed ^ mixed(which));
-            const double fast = dice.even();
-            const double turns = std::lerp(swing.frequencyMin, swing.frequencyMax, fast) * age;
-            const double scale = std::lerp(swing.scaleMin, swing.scaleMax, fast);
-            const double phase = dice.between(swing.phaseMin, swing.phaseMax);
-            switch (swing.of) {
-            case ParticleSwing::Of::Alpha: alpha *= reached(swing.term, std::lerp(swing.scaleMin, scale, 0.5 + std::sin(turns + phase) / 2)); break;
-            case ParticleSwing::Of::Size: size *= reached(swing.term, std::lerp(swing.scaleMin, scale, 0.5 + std::sin(turns + phase) / 2)); break;
-            case ParticleSwing::Of::Position:
-                // y has twice the phase of x, and z three times (INFERRED).
-                for (std::size_t axis = 0; axis < 3; ++axis) {
-                    double off = swing.mask[axis] * scale * std::sin(turns + phase * double(axis + 1));
-                    if (!swing.term.always()) off *= swing.term.at(part);
-                    // INFERRED: it dies down over the last unit a second, or it would leap to where the particle rests.
-                    if (swing.onlyMoving) off *= std::min(length(velocity), 1.0);
-                    position[axis] += off;
-                }
-                break;
-            }
+            if (swing.of == ParticleSwing::Of::Position) return;
+            const SwingNow now(swing, particle.seed ^ mixed(which), age);
+            double& swings = swing.of == ParticleSwing::Of::Alpha ? alpha : size;
+            swings *= reached(swing.term, std::lerp(swing.scaleMin, now.scale, 0.5 + std::sin(now.turns + now.phase) / 2));
         },
         [](const auto&) {}};
     for (const ParticleOperator& each : m_system->operators) {
