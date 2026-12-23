@@ -13,4 +13,14 @@ namespace wallpaperx::we {
 // material, empty then.
 ParticleSystem readParticleSystem(const nlohmann::ordered_json& file);
 
+// Of what a file writes for a key. What it stands at: itself, or what it is given beside a setting, an animation or a script; one
+// given nothing beside them stays as it is.
+const nlohmann::ordered_json& plainValue(const nlohmann::ordered_json& written);
+// Off, 0 or empty.
+bool isOff(const nlohmann::ordered_json& value);
+// A setting, an animation or a script changes it.
+bool isDriven(const nlohmann::ordered_json& written);
+// Whether it matters that it is passed over.
+inline bool saysSomething(const nlohmann::ordered_json& written) { return isDriven(written) || !isOff(plainValue(written)); }
+
 } // namespace wallpaperx::we

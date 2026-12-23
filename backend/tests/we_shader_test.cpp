@@ -791,7 +791,7 @@ void headerMacros()
 
 // GOAL (P4.263): the translator's scalar helper overloads (max(float,vecN), min, pow(vecN,float)) are
 //       left out where the shader defines the same signature itself, or has a file-scope variable of
-//       that name, so such a shader compiles as written; and a compiler request is tagged WPXSHIN2, one
+//       that name, so such a shader compiles as written; and a compiler request is tagged WPXSHIN3, one
 //       carrying another tag being refused by its tag.
 // WHY-THIS-SHAPE: each shader is one GLSL refuses if the helper is added beside it (a second
 //       definition of one signature; a function sharing a variable's name), or left out. Compiling is not
@@ -805,7 +805,7 @@ void headerMacros()
 //       variable named pow compiles as written"; the pow(vec3,float) helper removed -> "FAIL: a shader calling
 //       pow(vec3,float) without defining it compiles through the helper".
 //       backend/daemon/we_compat/shader_program.cpp kInputMagic made "WPXSHIN1" -> "FAIL: a compiler request
-//       is tagged WPXSHIN2" and "FAIL: a request tagged WPXSHIN1 is refused by its tag".
+//       is tagged WPXSHIN3" (T71a) and "FAIL: a request tagged WPXSHIN1 is refused by its tag".
 void overloadsAndTag()
 {
     const auto asWritten = [](const std::string& globals, const std::string& colour, const char* what) {
@@ -825,7 +825,7 @@ void overloadsAndTag()
     asWritten("", "pow(vec3(0.5), 2.0)", "a shader calling pow(vec3,float) without defining it compiles through the helper");
 
     std::string bytes = encodeInput(minimal("void main() { gl_FragColor = vec4(1.0); }\n"));
-    check(bytes.starts_with("WPXSHIN2"), "a compiler request is tagged WPXSHIN2");
+    check(bytes.starts_with("WPXSHIN3"), "a compiler request is tagged WPXSHIN3");
     check(decodeInput(bytes).has_value(), "the tagged request decodes");
     bytes.replace(0, 8, "WPXSHIN1");
     const auto other = decodeInput(bytes);

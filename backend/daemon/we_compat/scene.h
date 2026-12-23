@@ -168,6 +168,10 @@ struct MaterialPass {
     std::map<std::string, std::int64_t> combos;
     // Shader parameters by the material name in the uniform's annotation.
     std::map<std::string, Field<Constant>> constants;
+    // Heeded for particles alone. Off, it draws nothing: in a flat scene there is no depth for it to leave behind.
+    bool colorWrite = true;
+    // What is seen from behind is not drawn.
+    bool cullsBack = false;
 };
 
 struct Material {
@@ -310,6 +314,8 @@ struct ParticleObject {
     // The documented ones its scripts may set and the file leaves out, as they read until then. The reader leaves it empty; the
     // renderer fills it in for what scripts reach.
     std::map<std::string, Field<Constant>> unset;
+    // Members of its "instanceoverride" that hold something else, which are drawn as if they were not there.
+    std::vector<std::string> unread;
 };
 // A text layer. Its stored box (`size`) is the editor's own measure of the words, so it is not kept.
 struct TextObject {
@@ -520,7 +526,7 @@ struct NotDrawn {
     // The object's id; nothing for the scene's own settings.
     std::optional<std::int64_t> object;
     // The file; for a particle system not drawn its file, a colon and the reason, and for one drawn without some of its motion what
-    // that is, "particles/a.json (turbulence, a sprite's flags 1, the layer's controlpoint1)"; for a puppet drawn but for some of it, what that is, "models/a.mdl (morph shapes, animation 7)", and the
+    // that is, "particles/a.json (turbulence, a sprite's flags 1)", or what its layer writes, "particles/a.json (the layer's controlpoint1)"; for a puppet drawn but for some of it, what that is, "models/a.mdl (morph shapes, animation 7)", and the
     // same of its parent's for a layer pinned to a point that puppet does not have, "models/a.mdl (attachment eyes)"; for an
     // object not drawn for a puppet, hiddenByPuppet(), its only Puppet entry; for a script the field it drives; for an
     // unknown kind its UnknownObject::member; for a refused layer the reason, a sentence; for an effect not drawn its file,

@@ -7,7 +7,7 @@
 //
 // In process, as other_app_fullscreen_test, beside a PipeWire server each phase starts for itself. The other
 // applications are streams this test plays on that server under names of their own, all of silence, since what a
-// stream holds is not read. Whether one is running, how many clients the server has and what its output does are
+// stream holds is not read, but in particlesHear. Whether one is running, how many clients the server has and what its output does are
 // read from the server, never from the code under test. startOverBus drives the real daemon.
 
 #include "daemon/render_worker.h"
@@ -116,7 +116,7 @@ namespace {
 // the daemon's: two made at once race in libpipewire's user name lookup.
 class OtherPrograms {
 public:
-    enum class Kind { Plays, Records, PassesOn };
+    enum class Kind { Plays, Records, PassesOn, Noise };
 
     OtherPrograms() {
         pw_init(nullptr, nullptr);
@@ -186,6 +186,7 @@ public:
             stream->stream = pw_stream_new(m_core, name.c_str(), props);
             stream->name = name;
             stream->plays = kind != Kind::Records;
+            stream->noise = kind == Kind::Noise;
             static const pw_stream_events events = [] {
                 pw_stream_events e{};
                 e.version = PW_VERSION_STREAM_EVENTS;
@@ -258,6 +259,9 @@ private:
         spa_hook listener{};
         std::string name;
         bool plays = true;
+        // Of every pitch alike, half as loud as can be; silence without it.
+        bool noise = false;
+        uint32_t last = 1;
     };
     struct Node {
         std::string name;
@@ -282,6 +286,12 @@ private:
             constexpr uint32_t kStride = 2 * sizeof(float);
             const uint32_t frames = std::min<uint32_t>(d.maxsize / kStride, buffer->requested != 0 ? buffer->requested : 1024);
             std::memset(d.data, 0, std::size_t(frames) * kStride);
+            for (uint32_t i = 0; stream.noise && i < frames; ++i) {
+                stream.last = stream.last * 1664525u + 1013904223u;
+                const float level = float(int32_t(stream.last)) / 2147483648.0f / 2;
+                float* to = static_cast<float*>(d.data) + std::size_t(i) * 2;
+                to[0] = to[1] = level;
+            }
             d.chunk->offset = 0;
             d.chunk->stride = kStride;
             d.chunk->size = frames * kStride;
@@ -340,6 +350,79 @@ bool awaitConnected(const Desk& d, bool want) {
 bool staysAway(Desk& d, Millis span) { return d.settle() && !waitFor(span, [&] { return acting(d); }) && !acting(d); }
 
 constexpr const char* kOurs = "wallpaperx";  // what PipeWire calls a wallpaper's stream
+
+// GOAL (P4.559): on screen, an emitter that follows the sound gives off particles while another program sounds, and none while it plays
+//       silence or has ended.
+// WHY-THIS-SHAPE: noise on the sound server and the pictures handed out, so the daemon's own listening, its choice to listen for particles
+//       alone and the telling of each frame are all between the two. A stream of silence runs first, as a daemon that takes any
+//       running stream for sound would pass without it. A dot lives a fifth of a second, so one seen 1 s after the end is a new one.
+// CONTROL: control_batch.sh 2026-12-22 (T71b), NVIDIA, restored green, --phase particlesHear:
+//       backend/daemon/we_render/scene_renderer.cpp soundSeen() not counting particles (s_unseen) -> "... gives off particles while a program sounds"; setSound() not
+//       taking silence after a sound (s_kept) -> "... rests once the sound has ended"; backend/daemon/we_compat/particle_steps.cpp loud()
+//       always full (s_always) -> "... gives off nothing while a program plays silence".
+// COVERAGE-ASSERT: the silent stretches are judged by 20 pictures' looks each, and the noise between them is seen.
+void particlesHear(const Wallpapers& w) {
+    const char* kGoals = "P4.559 (particles follow the sound)";
+    const std::string scene = w.library.item("140").string();
+    const we_item::Files files = {{"shaders/dot.vert", R"(
+uniform mat4 g_ModelViewProjectionMatrix;
+attribute vec3 a_Position;
+attribute vec4 a_TexCoordVec4;
+void main() {
+    vec3 p = a_Position + vec3((a_TexCoordVec4.x * 2.0 - 1.0) * a_TexCoordVec4.w, (a_TexCoordVec4.y * 2.0 - 1.0) * a_TexCoordVec4.w, 0.0);
+    gl_Position = mul(vec4(p, 1.0), g_ModelViewProjectionMatrix);
+}
+)"},
+                                  {"shaders/dot.frag", "uniform sampler2D g_Texture0;\nvoid main() { gl_FragColor = texSample2D(g_Texture0, vec2(0.5, 0.5)); }\n"},
+                                  {"materials/white.tex", we_item::texture({255, 255, 255, 255})},
+                                  {"materials/dot.json", R"({"passes": [{"shader": "dot", "blending": "translucent", "textures": ["white"]}]})"},
+                                  {"particles/hears.json", R"({"material": "materials/dot.json", "maxcount": 100, "emitter": [{"name": "sphererandom", "rate": 200,
+            "distancemin": 0, "distancemax": 0, "audioprocessingmode": 3, "audioprocessingbounds": "0.001 0.01", "audioprocessingfrequencystart": 0,
+            "audioprocessingfrequencyend": 15}], "initializer": [{"name": "lifetimerandom", "min": 0.2, "max": 0.2}, {"name": "sizerandom", "min": 30, "max": 30}],
+            "renderer": [{"name": "sprite"}]})"}};
+    if (!w.library.addItem("140", R"({"type": "scene", "file": "scene.json", "title": "Hears"})", files,
+                           we_item::sceneJson(R"({"id": 1, "particle": "particles/hears.json", "origin": "50 25 0"})"))) {
+        return harnessFailure("the scene that hears could not be written");
+    }
+    SoundServer server(kGoals);
+    OtherPrograms programs;
+    if (!server.ready || !programs.connect()) return;
+    Desk d(config());
+    d.screen(0, "DP-1", kSizes[0]);
+    d.wallpaper(0, "scene", scene);
+    if (!drawn(d, {0}, kGoals)) return;
+    int asked = 0;
+    const auto dotShown = [&]() -> std::optional<bool> {
+        const std::string client = ":1." + std::to_string(500 + ++asked);
+        const Desk::Handed handed = d.hand(0, client.c_str(), true);
+        d.manager.forgetHeldBuffers(client);
+        if (!handed.centre) return std::nullopt;
+        return handed.centre->r > 200;
+    };
+    if (!dotShown()) return notVerified(kGoals, "the pictures handed out cannot be read here");
+    const auto rests = [&] {
+        int looks = 0, lit = 0;
+        for (const auto until = Clock::now() + 1s; Clock::now() < until || looks < 20; ++looks) {
+            lit += dotShown().value_or(true) ? 1 : 0;
+            std::this_thread::sleep_for(20ms);
+        }
+        return lit == 0;
+    };
+    if (!programs.start("quiet")) return;
+    std::this_thread::sleep_for(500ms);
+    check(rests(), "an emitter that follows the sound gives off nothing while a program plays silence");
+    if (!programs.start("noisy", OtherPrograms::Kind::Noise)) return;
+    const bool came = waitFor(10s, [&] { return dotShown().value_or(false); });
+    if (!came) {
+        std::fprintf(stderr, "  the daemon has %d streams that hear, %d of them running\n", programs.present("wallpaperx-hears"),
+                     programs.running("wallpaperx-hears"));
+    }
+    check(came, "an emitter that follows the sound gives off particles while a program sounds");
+    programs.end("noisy");
+    if (!waitFor(5s, [&] { return programs.present("noisy") == 0; })) return harnessFailure("the noise ended stayed on the server");
+    std::this_thread::sleep_for(1s);
+    check(came && rests(), "an emitter that follows the sound rests once the sound has ended");
+}
 
 // GOAL (P4.408): while another program's playback stream runs, keep running changes nothing, mute silences every
 //       screen while all go on moving, pause stops every screen; and all move and sound again once it has ended.
@@ -854,6 +937,7 @@ int main() {
         notVerified("P4.408 to P4.413", "the video fixtures were not generated");
     } else {
         if (phaseSelected("choices")) guardedPhase("choices", [&] { choices(w); });
+        if (phaseSelected("particlesHear")) guardedPhase("particlesHear", [&] { particlesHear(w); });
         if (phaseSelected("settling")) guardedPhase("settling", [&] { settling(); });
         if (phaseSelected("counts")) guardedPhase("counts", [&] { counts(); });
         if (phaseSelected("connection")) guardedPhase("connection", [&] { connection(); });

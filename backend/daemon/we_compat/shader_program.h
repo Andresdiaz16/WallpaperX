@@ -42,6 +42,9 @@ struct ProgramSymbols {
     bool hdr = false;
     // The slot 0 texture is animated: SPRITESHEET is 1. Otherwise the material's value stands.
     bool spriteSheet = false;
+    // HLSL, for the fragment stage alone: its pictures begin at the top as the drawing's do. For the stock particle shaders, which
+    // else turn what they bend over at the end; their vertex stage would turn the place as well.
+    bool fragmentAsHlsl = false;
 
     bool operator==(const ProgramSymbols&) const = default;
 };

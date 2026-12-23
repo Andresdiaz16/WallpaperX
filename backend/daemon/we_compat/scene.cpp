@@ -338,14 +338,19 @@ Read<Field<Constant>> constantField(const Json& value)
     return readField<Constant>(value, constant, "one to four numbers");
 }
 
-// The members of an object a layer carries for what is not drawn: one that does not read is passed over.
-std::map<std::string, Field<Constant>> readableConstants(const Json& values)
+// The members of a particle layer's "instanceoverride": one that does not read is passed over, its name in `unread` where it says
+// something.
+std::map<std::string, Field<Constant>> readableConstants(const Json& values, std::vector<std::string>& unread)
 {
     std::map<std::string, Field<Constant>> out;
-    if (!values.is_object() || values.size() > kMaxPassValues) return out;
+    if (!values.is_object() || values.size() > kMaxPassValues) {
+        if (!isOff(values)) unread.push_back("instanceoverride");
+        return out;
+    }
     for (const auto& [key, value] : values.items()) {
-        if (!usableName(key)) continue;
-        if (auto field = constantField(value)) out.insert_or_assign(key, std::move(*field));
+        auto field = usableName(key) ? constantField(value) : std::unexpected(std::string());
+        if (field) out.insert_or_assign(key, std::move(*field));
+        else if (key != "id" && saysSomething(value)) unread.push_back(sanitizeForLog(key, 64, LogFraming::Bare));
     }
     return out;
 }
@@ -461,6 +466,8 @@ Read<MaterialPass> readPass(const Json& pass)
     if (auto why = readMember(pass, "usertextures", out.userTextures, readUserTextures)) return fail(std::move(*why));
     if (auto why = readMember(pass, "combos", out.combos, readCombos)) return fail(std::move(*why));
     if (auto why = readMember(pass, "constantshadervalues", out.constants, readConstants)) return fail(std::move(*why));
+    out.colorWrite = member(pass, "colorwrite") != "disabled";
+    out.cullsBack = member(pass, "cullmode") == "normal";
     return out;
 }
 
@@ -980,7 +987,9 @@ private:
             std::string file;
             if (auto why = readMember(object, kind, file, name)) return refuse(*why);
             if (key == "particle") {
-                out->content = ParticleObject{std::move(file), readableConstants(member(object, "instanceoverride"))};
+                ParticleObject layer{.file = std::move(file)};
+                layer.overrides = readableConstants(member(object, "instanceoverride"), layer.unread);
+                out->content = std::move(layer);
             } else if (key == "model") {
                 out->content = MeshObject{std::move(file)};
             } else {
@@ -1132,18 +1141,18 @@ private:
         const auto json = parse(file, kMaxScenePartBytes);
         if (!json) return std::unexpected(json.error().text);
         ParticleSystem out = readParticleSystem(*json);
-        if (out.shown()) out.hidden = hiddenByMaterial(out.material, scene);
+        if (out.shown()) out.hidden = hiddenByMaterial(out, scene);
         return std::make_shared<const ParticleSystem>(std::move(out));
     }
 
-    // Reads the material of a particle system; why the system is not drawn with it, empty when it is.
-    std::string hiddenByMaterial(const std::string& file, Scene& scene)
+    // Reads the material of a particle system; why the system is not drawn with it, empty when it is. One no pass of which writes
+    // colour holds no particle, as its author has it.
+    std::string hiddenByMaterial(ParticleSystem& system, Scene& scene)
     {
-        if (file.empty()) return "it names no material";
-        if (auto missing = material(file, scene)) return std::move(missing->text);
-        // What such a pass shows is the frame behind it, bent.
-        const bool bends = std::ranges::any_of(scene.materials.at(file).passes, [](const MaterialPass& pass) { return comboOn(pass.combos, "REFRACT"); });
-        return bends ? "its refraction" : "";
+        if (system.material.empty()) return "it names no material";
+        if (auto missing = material(system.material, scene)) return std::move(missing->text);
+        if (std::ranges::none_of(scene.materials.at(system.material).passes, &MaterialPass::colorWrite)) system.maxCount = 0;
+        return "";
     }
 
     // Every parent is another object of the scene, and following parents never comes back round. Fills `byId`.
@@ -1469,14 +1478,13 @@ std::string partlySupported(const std::vector<NotDrawn>& items)
     return text;
 }
 
-// Whether a renderer passes over what a particle layer overrides and the system would show it.
-// `child`: the system is not the layer's own, whose control points are the ones it places.
-static bool unusedOverride(const ParticleSystem& system, bool child, std::string_view name, const Field<Constant>& field)
+// Whether a renderer passes over what a particle layer overrides.
+static bool unusedOverride(std::string_view name, const Field<Constant>& field)
 {
     // The editor's own number for it.
-    if (name == "id" || std::ranges::contains(kParticleOverrides, name)) return false;
-    static_assert(kControlPoints <= 10);
-    if (name.size() == kPointAngle.size() + 1 && name.starts_with(kPointAngle) && (child || !system.startsFrom(std::size_t(name.back() - '0')))) return false;
+    if (name == "id") return false;
+    const std::size_t known = std::size_t(std::ranges::find(kParticleOverrides, name) - kParticleOverrides.begin());
+    if (known < std::size_t(ParticleOverride::Color) || (known < kParticleOverrides.size() && field.value.size() == 3)) return false;
     return varies(field) || std::ranges::any_of(field.value, [](double number) { return number != 0; });
 }
 
@@ -1530,9 +1538,7 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
             tell(NotDrawn::Kind::Particles, std::format("{}: {}", shown(file), why));
         };
         std::set<const Material*> looked;
-        const std::vector<PlacedParticles> systems = placedParticles(scene.particles, layer.file);
-        const std::shared_ptr<const ParticleSystem> own = systems.empty() ? nullptr : systems.front().system;
-        for (const PlacedParticles& placed : systems) {
+        for (const PlacedParticles& placed : placedParticles(scene.particles, layer.file)) {
             if (placed.system == nullptr) {
                 missing(placed.file, placed.error);
                 continue;
@@ -1545,9 +1551,6 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
             std::string parts;
             const auto add = [&parts](const std::string& part) { parts += (parts.empty() ? "" : ", ") + part; };
             for (const std::string& part : placed.system->leftOut) add(part);
-            for (const auto& [name, field] : layer.overrides) {
-                if (unusedOverride(*placed.system, placed.system != own, name, field)) add("the layer's " + shown(name));
-            }
             const Material& material = scene.materials.at(placed.system->material);
             const bool fresh = looked.insert(&material).second;
             const bool listed = !seen.insert(&material).second;
@@ -1567,7 +1570,17 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
             }
             if (!parts.empty()) tell(NotDrawn::Kind::ParticleMotion, std::format("{} ({})", shown(placed.file), parts));
         }
-        return shows;
+        if (!shows) return false;
+        // What the layer writes, once for all of its systems.
+        std::vector<std::string> passed = layer.unread;
+        for (const auto& [name, field] : layer.overrides) {
+            if (unusedOverride(name, field)) passed.push_back(shown(name));
+        }
+        std::string names;
+        for (std::size_t i = 0; i < std::min(passed.size(), kMostLeftOut); ++i) names += (i > 0 ? ", the layer's " : "the layer's ") + passed[i];
+        if (passed.size() > kMostLeftOut) names += ", more";
+        if (!names.empty()) tell(NotDrawn::Kind::ParticleMotion, std::format("{} ({})", shown(layer.file), names));
+        return true;
     };
     // Those that show something.
     std::set<std::int64_t> drawnLayers;

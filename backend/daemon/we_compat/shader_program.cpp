@@ -18,7 +18,7 @@ constexpr std::uint32_t kMaxListed = 4096;
 // Why an include is unavailable: gatherProgramInput() writes a sentence around a name cut to 256.
 constexpr std::size_t kMaxReasonBytes = 4096;
 // Named anew with every change to the request's layout, so a compiler from another build refuses it.
-constexpr std::string_view kInputMagic = "WPXSHIN2";
+constexpr std::string_view kInputMagic = "WPXSHIN3";
 constexpr std::string_view kProgramMagic = "WPXSHPR1";
 constexpr std::uint32_t kSpirvMagic = 0x07230203;
 
@@ -271,6 +271,7 @@ void writeRequest(Writer& w, const ProgramRequest& request, bool withSpellings)
     for (const auto& format : request.symbols.textureFormats) w.u8(format ? std::uint8_t(1 + int(*format)) : 0);
     w.u8(request.symbols.hdr ? 1 : 0);
     w.u8(request.symbols.spriteSheet ? 1 : 0);
+    w.u8(request.symbols.fragmentAsHlsl ? 1 : 0);
 }
 
 std::string writeInput(const ProgramInput& input, bool withSpellings)
@@ -333,6 +334,7 @@ std::expected<ProgramInput, std::string> decodeInput(std::string_view bytes)
         }
         request.symbols.hdr = r.u8() != 0;
         request.symbols.spriteSheet = r.u8() != 0;
+        request.symbols.fragmentAsHlsl = r.u8() != 0;
         input.vertex = readFile(r);
         input.fragment = readFile(r);
         const std::uint32_t includes = r.count(kMaxIncludeFiles, "include files");

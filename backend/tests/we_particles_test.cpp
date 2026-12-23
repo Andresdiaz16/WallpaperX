@@ -4,7 +4,7 @@
 // alone, as the renderer steps them. No device, no scene file; the scene's side is in we_scene_test.cpp.
 //
 // Every control named here ran through control_batch.sh on 2026-12-21 (T70a) with --phase the phase it stands over, went red
-// on the line quoted, and was restored green. Unless said, the file broken is backend/daemon/we_compat/particle_motion.cpp.
+// on the line quoted, and was restored green; T71a ran again on 2026-12-22 those on code the forces rounds touched. Unless said, the file broken is backend/daemon/we_compat/particle_motion.cpp.
 
 #include "daemon/we_compat/particle_motion.h"
 #include "daemon/we_compat/particle_reader.h"
@@ -157,13 +157,12 @@ void anyFrameRate()
     }
 }
 
-// GOAL (P4.525): a rate of 0 holds every particle where it is, and 1 again goes on from there; and a layer whose rate is raised
-//       while it is hidden is found, once shown, where one shown all along is: the time before the change is lived at the old rate.
-// WHY-THIS-SHAPE: the hidden system is stepped as the renderer does, passed over while canWait(); stepped every frame like the
-//       shown one it could not leap. The reference is a system at rate 1 at the time the rates add up to, so both wrong alike fails.
+// GOAL (P4.525): a rate of 0 holds every particle where it is, and 1 again goes on from there; and where the rate is raised after
+//       a time without frames, the time before the change is lived at the old rate, as where every frame was drawn.
+// WHY-THIS-SHAPE: a hidden system is stepped every frame like a shown one, so only a time in which the scene draws no frames leaves
+//       one to catch up. The reference is a system at rate 1 at the time the rates add up to, so both wrong alike fails.
 // CONTROL: clockAt() leaving the rate out (rate_ignored) -> "FAIL: a rate of 0 holds the particles"; advance() taking the time
-//       up to now at the new rate (new_rate_back) -> "FAIL: a rate raised while hidden is found as when shown"; canWait() not
-//       asking whether the values changed (wait_blind) -> the same line.
+//       up to now at the new rate (new_rate_back) -> "FAIL: a rate raised after a time without frames is found as when shown" (T71a).
 void held()
 {
     const std::string text = everything(kResting);
@@ -184,20 +183,20 @@ void held()
         checkSame(looks(plain), looks(motion), "a rate back at 1 carries on");
     }
     for (const auto& [first, then] : {std::pair{0.0, 1.0}, std::pair{1.0, 3.0}}) {
-        ParticleMotion shown = running(text), hidden = running(text), plain = running(text);
-        std::size_t waited = 0;
+        ParticleMotion shown = running(text), seldom = running(text), plain = running(text);
+        std::size_t passedOver = 0;
         for (int frame = 0; frame <= 360; ++frame) {
             const double seconds = frame / 30.0;
             ParticleFactors factors;
             factors.rate = seconds < 2 ? 1 : seconds < 10 ? first : then;
             to(shown, seconds, factors);
-            const bool seen = seconds < 3 || frame == 360;
-            if (!seen && hidden.canWait(seconds, factors, kAll)) ++waited;
-            else to(hidden, seconds, factors);
+            // No frame is drawn between these; the one at 10 s is that of the change.
+            if (seconds < 3 || frame == 300 || frame == 360) to(seldom, seconds, factors);
+            else ++passedOver;
         }
-        check(waited > 200, "the hidden system waits, as the renderer lets it");
+        check(passedOver == 269, "no frames are drawn for most of the time, before the change and after it");
         to(plain, 2 + 8 * first + 2 * then);
-        checkSame(looks(shown), looks(hidden), "a rate raised while hidden is found as when shown");
+        checkSame(looks(shown), looks(seldom), "a rate raised after a time without frames is found as when shown");
         checkSame(looks(plain), looks(shown), "a rate raised counts from when it is raised");
     }
 }
@@ -298,7 +297,9 @@ void modules()
         return std::format(R"({}, "frequencymin": {}, "frequencymax": {}, "phasemin": 0, "phasemax": 0}})", rest, std::numbers::pi, std::numbers::pi);
     };
     const std::string pulsing = one(4, "", swinging(R"({"name": "oscillatesize", "scalemin": 1, "scalemax": 2)"));
-    check(near(at(pulsing, 0.5).width, 20, 0.01) && near(at(pulsing, 1.5).width, 10, 0.01), "oscillatesize swings");
+    // Each particle's height is its own, between the two; at rest it is halfway there.
+    const double height = at(pulsing, 0.5).width;
+    check(height > 11 && height <= 20 && near(at(pulsing, 1.5).width, 10, 0.01) && near(at(pulsing, 1).width, (10 + height) / 2, 0.01), "oscillatesize swings");
     const std::string swaying = one(4, "", swinging(R"({"name": "oscillateposition", "scalemin": 10, "scalemax": 10, "mask": "0 1 0")"));
     check(near(at(swaying, 0.5).position[1], 10, 0.01) && near(at(swaying, 1.5).position[1], -10, 0.01) && near(at(swaying, 0.5).position[0], 0, 1e-6),
           "oscillateposition swings");
@@ -487,9 +488,10 @@ bool ends(unsigned seconds, const std::function<void()>& run)
 //       system after it running.
 // WHY-THIS-SHAPE: in a child under an alarm, as an endless frame would hang the test too. The frames take milliseconds and have 20
 //       seconds, so no load of the machine reaches the limit; a frame time asserted would be the machine's. The 4096 emitters' particles
-//       die nearly at once: ones that live hold the places, and the work is short without any limit.
-// CONTROL: emit() not counting what it looks at (no_looks) -> "FAIL: a file with a day's rest ends its frames" and "FAIL: 4096
-//       emitters at the most they may ask for end their frames", each by the alarm. The resting system using up all the looks of
+//       die nearly at once: ones that live hold the places, and the work is short without any limit; and their frames are a second apart,
+//       so that each has a second's particles to look at (T71a: at 30 a second only the first had, which ended in 14 s with no limit, and so did 10 of these).
+// CONTROL: emit() not counting what a rest passes over (no_looks) -> "FAIL: a file with a day's rest ends its frames"; giveOne() not
+//       counting what it gives off (no_looks_many) -> "FAIL: 4096 emitters at the most they may ask for end their frames"; each by the alarm (T71a). The resting system using up all the looks of
 //       every frame (lost_calm) -> "FAIL: a calm system beside it goes on".
 void bounded()
 {
@@ -519,7 +521,7 @@ void bounded()
     check(ends(20, [&] {
               Together scene;
               for (int i = 0; i < 64; ++i) scene.add(fast);
-              for (int frame = 0; frame <= 10; ++frame) scene.frame(100 + frame / 30.0, most);
+              for (int frame = 0; frame <= 50; ++frame) scene.frame(100 + frame, most);
           }),
           "4096 emitters at the most they may ask for end their frames");
 }
@@ -571,12 +573,12 @@ std::string joined(const std::vector<std::string>& parts)
 
 // GOAL (P4.530): what a file holds that is not known costs it that part alone: the rest is drawn, and each such part is listed once. A
 //       key that is off, 0 or empty, and the editor's own "id" and "name", are not listed; one a setting changes is. A system only a
-//       rope or a trail draws is hidden, saying so; a 17th operator is left out and said.
+//       rope draws is hidden, saying so, and a sprite trail is drawn; a 17th operator is left out and said.
 // WHY-THIS-SHAPE: the whole list is asserted, so an entry too many, said twice or missing all fail.
 // CONTROL: backend/daemon/we_compat/particle_reader.cpp: an unknown operator hiding its system (r_hides) -> "FAIL: a system with
 //       parts not known is drawn"; leaveOut() not asking whether it is there already (r_twice), eachUnread() not asking off()
 //       (r_off) and not passing over "id" and "name" (r_editor) -> "FAIL: what is not known is listed once ..."; settle() not hiding for
-//       the renderer (r_rope) -> "FAIL: a rope is hidden and said"; the steps limit left at 64 (r_steps) -> "FAIL: a 17th
+//       the renderer (r_rope) -> "FAIL: a rope is hidden and said"; a sprite trail not known (r_trail, T71a) -> "FAIL: a sprite trail is drawn as one"; the steps limit left at 64 (r_steps) -> "FAIL: a 17th
 //       operator is left out and said".
 void unknownParts()
 {
@@ -594,10 +596,12 @@ void unknownParts()
     check(parts == "an emitter's changing rate;an emitter's wobble;glowrandom;shimmer;movement's bounce;glitter renderer;",
           ("what is not known is listed once, and nothing that is off or the editor's: " + parts).c_str());
 
-    for (const auto& [name, what] : {std::pair{"rope", "a rope is hidden and said"}, std::pair{"spritetrail", "a trail is hidden and said"}}) {
-        const ParticleSystem drawnBy = read(std::format(R"({{"material": "m", "maxcount": 9, "emitter": [{{"name": "sphererandom"}}], "renderer": [{{"name": "{}"}}]}})", name));
-        check(!drawnBy.shown() && drawnBy.hidden == std::format("its {} renderer", name), what);
-    }
+    const auto drawnBy = [](const char* name) {
+        return read(std::format(R"({{"material": "m", "maxcount": 9, "emitter": [{{"name": "sphererandom"}}], "renderer": [{{"name": "{}"}}]}})", name));
+    };
+    const ParticleSystem rope = drawnBy("rope"), trail = drawnBy("spritetrail");
+    check(!rope.shown() && rope.hidden == "its rope renderer", "a rope is hidden and said");
+    check(trail.shown() && trail.leftOut.empty() && trail.sprites.size() == 1 && trail.sprites[0].trail, "a sprite trail is drawn as one");
 
     // Each of the 17 doubles the size: the 17th, left out, would come to 2^17.
     std::string doubles;
@@ -755,6 +759,607 @@ void scriptRun()
     }
 }
 
+// ---- forces, control points, sound (T71a) ----------------------------------------------------------
+// Controls named from here on: control_batch.sh 2026-12-22 (T71a), --phase the phase they stand over, each restored green.
+
+// What is round a system at a moment: how far along x its layer stands, the pointer in the scene, and how loud every band is.
+struct Round {
+    double layer = 0;
+    std::optional<ParticleVec> pointer;
+    float loud = 0;
+};
+using RoundAt = std::function<Round(double seconds)>;
+
+// A system and what the renderer would work out round it.
+struct Placed {
+    std::shared_ptr<const ParticleSystem> system;
+    ParticleMotion motion;
+    ParticleSpace space;
+
+    explicit Placed(const std::string& text) : system(std::make_shared<const ParticleSystem>(read(text))), motion(system, 7, 1) {}
+
+    // How many looks it took.
+    std::size_t to(double seconds, const Round& round)
+    {
+        space = {translationMatrix(round.layer, 0, 0), translationMatrix(-round.layer, 0, 0)};
+        std::optional<ParticleVec> pointer = round.pointer;
+        if (pointer) (*pointer)[0] -= round.layer;
+        const ParticlePoints points = particlePoints(*system, {}, space, pointer, nullptr, {});
+        ParticleSound sound;
+        sound.left.fill(round.loud);
+        sound.right.fill(round.loud);
+        space.points = &points;
+        space.sound = &sound;
+        std::size_t left = kMaxSceneLooks;
+        motion.advance(seconds, {}, space, kAll, left);
+        space.points = nullptr;
+        space.sound = nullptr;
+        return kMaxSceneLooks - left;
+    }
+    void play(double from, double until, double rate, const RoundAt& round)
+    {
+        for (double frame = std::ceil(from * rate); frame / rate < until; ++frame) to(frame / rate, round(frame / rate));
+        to(until, round(until));
+    }
+    std::vector<ParticleLook> looks() const
+    {
+        std::vector<ParticleLook> out;
+        for (std::size_t i = 0; i < motion.alive(); ++i) out.push_back(motion.look(i, space));
+        return out;
+    }
+};
+
+// 20 a second within 200 of control point 0, which `points` may place, living 2 to 3 s.
+std::string pushed(const std::string& operators, const std::string& top = "")
+{
+    return R"({"material": "m", "maxcount": 1000, )" + top + R"("emitter": [{"name": "sphererandom", "rate": 20, "distancemin": 20, "distancemax": 200}],
+        "initializer": [{"name": "lifetimerandom", "min": 2, "max": 3}, {"name": "velocityrandom"}],
+        "operator": [{"name": "movement", "drag": 0.5}, )" + operators + R"(], "renderer": [{"name": "sprite"}]})";
+}
+
+// GOAL (P4.545): what a force does to a particle does not depend on the frame rate: with its point still, with its point circling as the
+//       pointer does, and where its particles stay in the scene while their layer moves, 30 and 144 frames a second show the same ones.
+// WHY-THIS-SHAPE: the tolerance. With all still the frames give a system nothing different, so it is that of differs(): 0.05 units. A
+//       point is known at the frames alone and taken to go straight between them: at 30 a second the circle (120 units, 2 radians a second)
+//       is cut by 0.07 units and the layer's way by 0.04, which a force may spread; P4-42D measured 0.03 at the median and up to 0.13 for 95
+//       in 100. So a median of 0.1 and 0.5 for 95 in 100; with the way lost between frames it was 6 to 72 at the median. A turbulence on a moving
+//       layer has more: its noise goes with the layer, whose place it takes once a frame, up to 6.5 units off here at 30 a second; P4-42D
+//       gives 1.8 and 2.7 for the stock systems on such a layer, and those are asked of it. The largest is not asked for: one that brushes past a point may leave it on the other side.
+// CONTROL: backend/daemon/we_compat/particle_steps.cpp follow() ending a step at the frame (a_frame_steps) -> "FAIL: vortex with all
+//       still: 30 and 144 frames ..."; lookAround() taking the point to be known up to now (a_point_now) -> "FAIL: tether with its point
+//       circling: ..."; not carrying the points' way into the scene (a_layer_way, a_layer_way_t) -> "FAIL: vortex that keeps its distance with its layer
+//       moving: ..." and "FAIL: turbulence with its layer moving: ...".
+// COVERAGE-ASSERT: at least 40 particles are compared in each of the 18 cases.
+void forcesAnyRate()
+{
+    const double end = 12.0123;
+    const std::string still, pointer = R"("controlpoint": [{"id": 0, "locktopointer": true}], )", stays = R"("flags": 1, )";
+    struct Way {
+        const char* name;
+        std::string top;
+        RoundAt round;
+        bool exact;
+    };
+    const Way ways[] = {
+        {"with all still", still, [](double) { return Round{}; }, true},
+        {"with its point circling", pointer, [](double t) { return Round{.pointer = ParticleVec{120 * std::cos(2 * t), 120 * std::sin(2 * t), 0}}; }, false},
+        {"with its layer moving", stays, [](double t) { return Round{.layer = 150 * std::sin(1.3 * t)}; }, false},
+    };
+    const std::pair<const char*, const char*> forces[] = {
+        {"turbulence", R"({"name": "turbulence", "speedmin": 100, "speedmax": 300})"},
+        {"pull", R"({"name": "controlpointattract", "scale": 300, "threshold": 500})"},
+        {"vortex", R"({"name": "vortex", "speedinner": 400, "speedouter": 100, "distanceinner": 100, "distanceouter": 300})"},
+        {"second vortex", R"({"name": "vortex_v2", "speedinner": 400})"},
+        {"vortex that keeps its distance", R"({"name": "vortex_v2", "speedinner": 400, "flags": 2})"},
+        {"tether", R"({"name": "maintaindistancetocontrolpoint", "distance": 100})"},
+    };
+    std::size_t cases = 0;
+    for (const auto& [force, operators] : forces) {
+        for (const Way& way : ways) {
+            const std::string text = pushed(operators, way.top);
+            Placed slow(text), fast(text);
+            slow.play(0, end, 30, way.round);
+            fast.play(0, end, 144, way.round);
+            const auto a = slow.looks(), b = fast.looks();
+            const std::string what = std::format("{} {}", force, way.name);
+            check(a.size() >= 40, std::format("{}: at least 40 particles are compared, not {}", what, a.size()).c_str());
+            cases += a.size() >= 40;
+            const std::string same = what + ": 30 and 144 frames a second show the same particles";
+            if (way.exact) {
+                checkSame(a, b, same);
+                continue;
+            }
+            std::vector<double> apart;
+            for (std::size_t i = 0; i < std::min(a.size(), b.size()); ++i) {
+                apart.push_back(std::hypot(a[i].position[0] - b[i].position[0], a[i].position[1] - b[i].position[1]));
+            }
+            std::ranges::sort(apart);
+            const double middle = apart.empty() ? 0 : apart[apart.size() / 2], most = apart.empty() ? 0 : apart[apart.size() * 95 / 100];
+            const bool looser = std::string_view(force) == "turbulence" && std::string_view(way.name) == "with its layer moving";
+            check(a.size() == b.size() && middle <= (looser ? 1.8 : 0.1) && most <= (looser ? 2.7 : 0.5), same.c_str());
+            std::printf("  %s: %zu and %zu particles, %.4f apart at the median, 95 in 100 within %.4f\n", what.c_str(), a.size(), b.size(), middle, most);
+        }
+    }
+    check(cases == 18, "6 forces are each compared in 3 ways");
+}
+
+// GOAL (P4.546): each force does to one particle what P4-42B measured in Wallpaper Engine's clips: 0.616 of the speed a second a pull or a
+//       vortex is written with; a pull less, evenly, up to its distance; a vortex clockwise, the second version as strong at 100 as at 300;
+//       one that keeps its particles at their distance does (its speed: keepsDistance()); a tether at 200, going each 60th of a
+//       second its strength times that time of the way left (P4-42H); no faster than the cap; turbulence 0.262 of its speed an axis at the root mean square.
+// WHY-THIS-SHAPE: the particle starts right of the point, at rest, and is looked at after a moment too short for it to get elsewhere, so
+//       each number expected is one product of the file's by those shares. The turbulence is of 1,000 particles far apart, as one's is chance.
+// CONTROL: backend/daemon/we_compat/particle_steps.cpp kForce 1 (b_force) -> "FAIL: a pull is as strong as measured"; the pull as
+//       strong at any distance (b_even) -> "FAIL: a pull weakens evenly up to its distance"; the vortex's cross product the other way
+//       round (b_round) -> "FAIL: a vortex turns clockwise, as strongly as measured"; weaker with the distance (b_wide) -> "FAIL: a vortex is as strong at
+//       300 ..."; at one speed (b_outer) -> "FAIL: a vortex has its inner speed ..."; not keeping (b_unkept) -> "FAIL: a vortex keeps the
+//       distance ..."; fasten() to twice the distance (b_hold) -> "FAIL: a tether without a strength holds from the start";
+//       its strength not divided by the steps (b_tether2, T71b) -> "FAIL: a tether draws in as fast as measured"; to half its distance (b_settle) -> "FAIL: a tether settles
+//       ..."; the cap not asked (b_cap) -> "FAIL: a cap holds the speed", or always (b_cap_all) -> "FAIL: a cap leaves slower ones be"; particle_noise.cpp's noise at half its reach (b_noise) -> "FAIL: turbulence pushes as strongly as measured".
+void forces()
+{
+    const auto after = [](const std::string& operators, double from, double seconds, const std::string& initializers = "") {
+        const ParticleMotion motion = [&] {
+            ParticleMotion made = running(one(10, initializers, R"({"name": "movement"}, )" + operators, std::format(R"(, "origin": "{} 0 0")", from)));
+            play(made, 0, seconds, 30);
+            return made;
+        }();
+        check(motion.alive() == 1, "a worked example has its one particle");
+        return motion.alive() == 1 ? motion.look(0, kFlat) : ParticleLook{};
+    };
+    const auto told = [](bool held, const char* what, double a, double b) { check(held, std::format("{} ({:.4f}, {:.4f})", what, a, b).c_str()); };
+
+    // 100 * 0.616 * (1 - 100 / 400) for a tenth of a second, then with 300 and 450 for the 100.
+    const std::string pull = R"({"name": "controlpointattract", "flags": 0, "scale": 100, "threshold": 400})";
+    const ParticleLook close = after(pull, 100, 0.1), far = after(pull, 300, 0.1), past = after(pull, 450, 0.1);
+    told(near(close.velocity[0], -4.62, 0.03) && near(close.velocity[1], 0, 1e-6), "a pull is as strong as measured", close.velocity[0], close.velocity[1]);
+    told(near(far.velocity[0], -1.54, 0.01) && past.velocity[0] == 0, "a pull weakens evenly up to its distance", far.velocity[0], past.velocity[0]);
+
+    // 2500 * 0.616 for a 20th of a second, downwards from the right.
+    const std::string vortex = R"({"name": "vortex_v2"})";
+    const ParticleLook turned = after(vortex, 100, 0.05), wide = after(vortex, 300, 0.05);
+    told(near(turned.velocity[1], -77, 0.8), "a vortex turns clockwise, as strongly as measured", turned.velocity[0], turned.velocity[1]);
+    told(near(wide.velocity[1], -77, 0.8), "a vortex is as strong at 300 as at 100", wide.velocity[0], wide.velocity[1]);
+    // The first version, its two speeds within its two distances and past them: 1000 and 200 * 0.616.
+    const std::string first = R"({"name": "vortex", "speedinner": 1000, "speedouter": 200, "distanceinner": 150, "distanceouter": 300})";
+    const double inside = after(first, 100, 0.05).velocity[1], outside = after(first, 400, 0.05).velocity[1];
+    told(near(inside, -30.8, 0.4) && near(outside, -6.16, 0.1), "a vortex has its inner speed up to one distance and its outer from the other", inside, outside);
+    const std::string keeps = R"({"name": "vortex_v2", "flags": 2})";
+    const ParticleLook third = after(keeps, 100, 3), fourth = after(keeps, 100, 4);
+    const auto away = [](const ParticleLook& look) { return std::hypot(look.position[0], look.position[1]); };
+    told(near(away(third), 100, 2) && near(away(fourth), 100, 2), "a vortex keeps the distance where its file says so", away(third), away(fourth));
+
+    const ParticleLook held = after(R"({"name": "maintaindistancetocontrolpoint"})", 100, 0);
+    told(near(held.position[0], 200, 0.01), "a tether without a strength holds from the start", held.position[0], held.position[1]);
+    const std::string draws = R"({"name": "maintaindistancetocontrolpoint", "variablestrength": 5})";
+    const ParticleLook drawn = after(draws, 100, 0.05), settled = after(draws, 100, 2);
+    // Three steps of a 60th of a second, each a twelfth of the way left.
+    told(near(drawn.position[0], 200 - 100 * std::pow(1 - 5.0 / 60, 3), 0.01), "a tether draws in as fast as measured", drawn.position[0], drawn.position[1]);
+    told(near(settled.position[0], 200, 0.01), "a tether settles at its distance", settled.position[0], settled.position[1]);
+
+    const auto thrown = [](int fast) { return std::format(R"(, {{"name": "velocityrandom", "min": "{} 0 0", "max": "{} 0 0"}})", fast, fast); };
+    const std::string cap = R"({"name": "capvelocity", "maxspeed": 50})";
+    const ParticleLook capped = after(cap, 0, 1, thrown(200)), slow = after(cap, 0, 1, thrown(30));
+    // What it goes before its first step has reached it is at most 200 / 60.
+    told(near(capped.velocity[0], 50, 0.01) && capped.position[0] > 49 && capped.position[0] < 54, "a cap holds the speed", capped.velocity[0], capped.position[0]);
+    told(near(slow.velocity[0], 30, 0.01) && near(slow.position[0], 30, 0.01), "a cap leaves slower ones be", slow.velocity[0], slow.position[0]);
+
+    ParticleMotion crowd = running(R"({"material": "m", "maxcount": 1000, "emitter": [{"name": "boxrandom", "rate": 0, "instantaneous": 1000,
+        "distancemax": "3000 3000 0"}], "initializer": [{"name": "lifetimerandom", "min": 10, "max": 10}],
+        "operator": [{"name": "movement"}, {"name": "turbulence", "speedmin": 225, "speedmax": 225}], "renderer": [{"name": "sprite"}]})");
+    to(crowd, 0);
+    to(crowd, 0.1);
+    double x = 0, y = 0;
+    for (const ParticleLook& look : looks(crowd)) {
+        x += double(look.velocity[0]) * look.velocity[0] / 1000;
+        y += double(look.velocity[1]) * look.velocity[1] / 1000;
+    }
+    // 59 a second along each axis; 1,000 throws of it are within a tenth.
+    check(crowd.alive() == 1000, "1000 particles are pushed by a turbulence");
+    told(near(std::sqrt(x), 5.9, 0.6) && near(std::sqrt(y), 5.9, 0.6), "turbulence pushes as strongly as measured", std::sqrt(x), std::sqrt(y));
+}
+
+// GOAL (P4.546): a vortex that keeps its particles at their distance does not turn them ever faster: at 100 units they level off at 970 a
+//       second, which the model P4-42B fitted to the clips (hold.py, within 2% of them at 20 frames a second) comes to at 60.
+// WHY-THIS-SHAPE: after 3 s and again after 4, so that one still gaining speed as it passes 970 fails.
+// CONTROL: control_batch.sh 2026-12-22 (T71b), restored green: backend/daemon/we_compat/particle_steps.cpp hold() taking only the slowed part
+//       from the speed, which puts what it lost back (v_back) -> "FAIL: a vortex that keeps the distance levels off ... (2365.3394, 2369.2290)".
+void keepsDistance()
+{
+    Placed kept(one(10, "", R"({"name": "movement"}, {"name": "vortex_v2", "flags": 2})", R"(, "origin": "100 0 0")"));
+    const auto speedAt = [&](double from, double until) {
+        kept.play(from, until, 30, [](double) { return Round{}; });
+        const auto all = kept.looks();
+        return all.size() == 1 ? std::hypot(all[0].velocity[0], all[0].velocity[1]) : 0;
+    };
+    const double third = speedAt(0, 3), fourth = speedAt(3.01, 4);
+    check(near(third, 970, 50) && near(fourth, 970, 50),
+          std::format("a vortex that keeps the distance levels off at 970 a second ({:.4f}, {:.4f})", third, fourth).c_str());
+}
+
+// GOAL (P4.547): a control point locked to the pointer is not there while the pointer is away: nothing starts from it and what acts by
+//       it does not act; those alive live on; when the pointer comes back, also after a minute without a frame, its particles start from
+//       none; and what another emitter gives off, steadily or at once, is not held back.
+// WHY-THIS-SHAPE: the other emitter stands 5,000 units up, so whose each particle is shows in its place. The pointer comes back in the
+//       first frame after a minute: frames in between would hide a minute's particles given off at once.
+// CONTROL: backend/daemon/we_compat/particle_steps.cpp particlePoints() leaving a missing pointer's point where the file has it (c_stands)
+//       -> "FAIL: nothing starts from the pointer before it comes", or elsewhere (c_stands_pull) -> "FAIL: a pull by the pointer does not act ..."; lookAround()'s
+//       `stayed` not asking for the time before (c_all_at_once) -> "FAIL: its particles start from none as the pointer comes back";
+//       particle_motion.cpp bury() taking those of an emitter whose point is gone (c_dies) -> "FAIL: those alive live on ...";
+//       burst() ending at the first emitter without its point (c_holds) -> "FAIL: an emitter that does not use the point gives off its own at once";
+//       the pointer's point never there (c_never, c_never_again, c_never_pull, c_never_burst) -> "FAIL: particles start from the pointer",
+//       "... they start again ...", "... a pull by the pointer acts while it is there", "... at once at the pointer comes with it";
+//       emit() ending as burst() (c_holds_rate) -> "FAIL: an emitter that does not use the point gives off as ever".
+void pointer()
+{
+    const std::string locked = R"("controlpoint": [{"id": 1, "locktopointer": true}], )";
+    const std::string text = R"({"material": "m", "maxcount": 1000, )" + locked + R"("emitter": [
+        {"name": "sphererandom", "rate": 50, "controlpoint": 1, "distancemax": 5}, {"name": "sphererandom", "rate": 10, "origin": "0 5000 0", "distancemax": 5}],
+        "initializer": [{"name": "lifetimerandom", "min": 3, "max": 3}], "operator": [{"name": "movement"}, {"name": "controlpointattract", "controlpoint": 1,
+        "scale": 1, "threshold": 10}], "renderer": [{"name": "sprite"}]})";
+    const Round away, there{.pointer = ParticleVec{300, 0, 0}};
+    Placed trail(text);
+    const auto counts = [&] {
+        std::pair<int, int> out;
+        for (const ParticleLook& look : trail.looks()) ++(look.position[1] > 4000 ? out.second : out.first);
+        return out;
+    };
+    const auto after = [&](double from, double until, const Round& round) {
+        trail.play(from, until, 30, [&](double) { return round; });
+        return counts();
+    };
+    const auto within = [](int n, int expected) { return std::abs(n - expected) <= 2; };
+    const auto before = after(0, 5.01, away);
+    check(before.first == 0, std::format("nothing starts from the pointer before it comes ({})", before.first).c_str());
+    const auto here = after(5.02, 10.01, there);
+    check(within(here.first, 150), std::format("particles start from the pointer ({} of 150)", here.first).c_str());
+    const auto left = after(10.02, 11.01, away);
+    check(within(left.first, 100), std::format("those alive live on as the pointer leaves, and none are added ({} of 100)", left.first).c_str());
+    const auto gone = after(11.02, 15.01, away);
+    check(gone.first == 0, std::format("nothing starts while the pointer is away ({})", gone.first).c_str());
+    trail.to(75, there);
+    const auto back = counts();
+    check(back.first == 0, std::format("its particles start from none as the pointer comes back ({})", back.first).c_str());
+    const auto again = after(75.01, 76, there);
+    check(within(again.first, 50), std::format("they start again from then on ({} of 50)", again.first).c_str());
+    bool others = true;
+    for (const auto& each : {before, here, left, gone, back, again}) others = others && within(each.second, 30);
+    check(others, "an emitter that does not use the point gives off as ever");
+
+    Placed pulled(R"({"material": "m", "maxcount": 9, )" + locked + R"("emitter": [{"name": "sphererandom", "rate": 0, "instantaneous": 1, "distancemax": 0}],
+        "initializer": [{"name": "lifetimerandom", "min": 10, "max": 10}], "operator": [{"name": "movement"},
+        {"name": "controlpointattract", "controlpoint": 1, "scale": 500, "threshold": 1000}], "renderer": [{"name": "sprite"}]})");
+    pulled.play(0, 1, 30, [&](double) { return away; });
+    const auto rest = pulled.looks();
+    check(rest.size() == 1 && rest[0].velocity[0] == 0 && rest[0].velocity[1] == 0, "a pull by the pointer does not act while it is away");
+    pulled.play(1.01, 1.5, 30, [&](double) { return there; });
+    const auto moved = pulled.looks();
+    check(moved.size() == 1 && moved[0].velocity[0] > 50, "a pull by the pointer acts while it is there");
+
+    Placed bursts(R"({"material": "m", "maxcount": 100, )" + locked + R"("emitter": [{"name": "sphererandom", "rate": 0, "instantaneous": 7, "controlpoint": 1},
+        {"name": "sphererandom", "rate": 0, "instantaneous": 5}], "initializer": [{"name": "lifetimerandom", "min": 100, "max": 100}], "renderer": [{"name": "sprite"}]})");
+    bursts.to(0, away);
+    check(bursts.motion.alive() == 5, std::format("an emitter that does not use the point gives off its own at once ({} of 5)", bursts.motion.alive()).c_str());
+    bursts.play(0.01, 2, 30, [&](double) { return away; });
+    bursts.to(2.1, there);
+    check(bursts.motion.alive() == 12, std::format("what is given off at once at the pointer comes with it ({} of 12)", bursts.motion.alive()).c_str());
+}
+
+std::string bursting(int most, double rate, const std::string& times)
+{
+    return std::format(R"({{"material": "m", "maxcount": {}, "emitter": [{{"name": "boxrandom", "rate": {}, "instantaneous": 20, "distancemax": "200 50 0",
+        "flags": 4, {}}}], "initializer": [{{"name": "lifetimerandom", "min": 1, "max": 3}}, {{"name": "velocityrandom"}}],
+        "operator": [{{"name": "movement", "gravity": "0 -40 0"}}, {{"name": "sizechange", "startvalue": 1, "endvalue": 0}}], "renderer": [{{"name": "sprite"}}]}})",
+                       most, rate, times);
+}
+
+// GOAL (P4.548): what a periodic emitter gives off at once each time is found after a gap, or in a system first seen late, as where it was
+//       watched: the same particles in the same places while there is room; and where there is not, as many and as old.
+// WHY-THIS-SHAPE: where there is no room, which ones were held back follows from the history, by design, so there the crowd is compared:
+//       how many and how far through their lives, their size falling evenly to nothing, summed over 40 moments: one moment is chance.
+//       Within a tenth, as in settles(): one brought up to date begins one longest life back with room for all, so its first burst fills it at
+//       once and they die together; that leaves it 3 to 7 in 100 fewer (T71a), about one particle of these.
+// CONTROL: emit() giving off a period's burst at the end of the time it runs over (d_moment) -> "FAIL: 30 and 144 frames ..."; a gap's
+//       periods followed for its last second only (d_followed) -> "FAIL: repeated bursts are found after a gap ..."; its `begin` half a longest life back (d_late) -> "... found late ..."; what is due
+//       ending where a burst (d_no_room), or a steady one (d_no_room_rate), finds no room -> "FAIL: in a full system repeated bursts are found late as when watched".
+// COVERAGE-ASSERT: at least 30 particles are compared each time, and the full system is full.
+void burstsAgain()
+{
+    const std::string times = R"("minperiodicdelay": 0.3, "maxperiodicdelay": 0.6, "minperiodicduration": 0.2, "maxperiodicduration": 0.5)";
+    for (const double until : {20.0123, 100.0123}) {
+        const std::string text = bursting(1000, 13.117, times);
+        ParticleMotion slow = running(text), fast = running(text), late = running(text), gap = running(text);
+        play(slow, 0, until, 30);
+        play(fast, 0, until, 144);
+        to(late, until);
+        play(gap, 0, 3.1, 30);
+        to(gap, until);
+        const auto shown = looks(slow);
+        check(shown.size() >= 30, std::format("at least 30 particles of repeated bursts are compared, not {}", shown.size()).c_str());
+        checkSame(shown, looks(fast), "30 and 144 frames a second show the same repeated bursts");
+        checkSame(shown, looks(gap), "repeated bursts are found after a gap as when watched");
+        checkSame(shown, looks(late), "repeated bursts are found late as when watched");
+    }
+
+    // They give off more than they have room for: by bursts alone, each of which fills it, and with steady ones among them.
+    for (const auto& [most, rate] : {std::pair{15, 0.0}, std::pair{40, 13.117}}) {
+        const std::string full = bursting(most, rate, times);
+        ParticleMotion watched = running(full);
+        std::array<double, 3> many{}, wide{};
+        const auto add = [&](std::size_t which, const ParticleMotion& motion) {
+            many[which] += double(motion.alive());
+            for (const ParticleLook& look : looks(motion)) wide[which] += look.width;
+        };
+        double at = 0;
+        for (int i = 0; i < 40; ++i) {
+            const double next = 20.0123 + 1.37 * i;
+            play(watched, at, next, 30);
+            at = next + 1e-6;
+            add(0, watched);
+            ParticleMotion gap = running(full), late = running(full);
+            play(gap, 0, 3.1, 30);
+            to(gap, next);
+            add(1, gap);
+            to(late, next);
+            add(2, late);
+        }
+        std::printf("  a full system: %.1f, %.1f and %.1f alive, %.1f, %.1f and %.1f wide together, watched, after a gap and late\n", many[0] / 40, many[1] / 40,
+                    many[2] / 40, wide[0] / 40, wide[1] / 40, wide[2] / 40);
+        check(many[0] / 40 >= 0.8 * most, "the full system is full");
+        const auto alike = [&](std::size_t which) { return near(many[which] / many[0], 1, 0.1) && near(wide[which] / wide[0], 1, 0.1); };
+        check(alike(1), "in a full system repeated bursts are found after a gap as when watched");
+        check(alike(2), "in a full system repeated bursts are found late as when watched");
+    }
+}
+
+// GOAL (P4.548): the particles a system starts with are not copies of the steady ones after them: none has the size and the opacity of one.
+// CONTROL: burst() numbering its own as the steady ones are (d_copies) -> "FAIL: the first burst's particles are not copies ... (10 are)".
+void burstOwn()
+{
+    ParticleMotion motion = running(R"({"material": "m", "maxcount": 100, "emitter": [{"name": "sphererandom", "rate": 10, "instantaneous": 10}],
+        "initializer": [{"name": "lifetimerandom", "min": 100, "max": 100}, {"name": "sizerandom", "min": 10, "max": 1000}, {"name": "alpharandom"}],
+        "renderer": [{"name": "sprite"}]})");
+    to(motion, 0);
+    to(motion, 1.05);
+    const auto all = looks(motion);
+    check(all.size() == 20, "10 given off at once and 10 steady ones are compared");
+    int copies = 0;
+    for (std::size_t i = 0; i < std::min<std::size_t>(all.size(), 10); ++i) {
+        for (std::size_t j = 10; j < all.size(); ++j) copies += near(all[i].width, all[j].width, 1e-3) && near(all[i].color[3], all[j].color[3], 1e-5);
+    }
+    check(copies == 0, std::format("the first burst's particles are not copies of the steady ones ({} are)", copies).c_str());
+}
+
+const std::string kHears = R"("audioprocessingmode": 3, "audioprocessingbounds": "0 1", "audioprocessingfrequencyend": 15)";
+
+// GOAL (P4.549): an emitter and a force that follow the sound go by the level that held for each stretch of time, at any frame rate; in
+//       silence nothing is given off and nothing is pushed.
+// WHY-THIS-SHAPE: the levels change at sixths of a second, which are frames of both rates, so both are told the same sound; at other moments
+//       the rates themselves would hear different ones. The system starts 7 ms in, so no change falls on the very end of a step, where the
+//       last bit of a sum would decide which side it is on.
+// CONTROL: particle_motion.cpp emit() going by the sound from now on (e_emits_now) -> "FAIL: an emitter gives off as much as the sound of
+//       each stretch says ..."; particle_steps.cpp makeRoom() the same (e_pushes_now) -> "FAIL: a force that hears: 30 and 144 ...";
+//       loud() a fifth louder than it is (e_never_silent, e_never_rests) -> "FAIL: nothing is given off in silence" and "FAIL: a force that hears rests in silence";
+//       never loud (e_deaf) -> "FAIL: a force that hears pushes with the sound".
+void sound()
+{
+    const std::string start = R"("starttime": 0.007, )";
+    const std::string emitter = R"({"material": "m", "maxcount": 1000, )" + start + R"("emitter": [{"name": "sphererandom", "rate": 100.3, )" + kHears +
+                                R"(}], "initializer": [{"name": "lifetimerandom", "min": 100, "max": 100}], "renderer": [{"name": "sprite"}]})";
+    // At half the level half the rate, so 50 in the second second; 100 in the fourth. The rate is not even, or the last of a stretch would
+    // be due on its very end.
+    const RoundAt twice = [](double t) { return Round{.loud = t < 1 || (t >= 2 && t < 3) || t >= 4 ? 0.0f : t < 2 ? 0.5f : 1.0f}; };
+    std::vector<ParticleLook> ends[2];
+    for (const double rate : {30.0, 144.0}) {
+        Placed heard(emitter);
+        heard.play(0, 0.99, rate, twice);
+        check(heard.motion.alive() == 0, std::format("nothing is given off in silence ({})", heard.motion.alive()).c_str());
+        heard.play(1, 2.5, rate, twice);
+        const std::size_t half = heard.motion.alive();
+        heard.play(2.51, 5, rate, twice);
+        const std::size_t both = heard.motion.alive();
+        check(near(double(half), 50, 1) && near(double(both), 150, 1),
+              std::format("an emitter gives off as much as the sound of each stretch says at {} frames a second: 50 and 150, not {} and {}", rate, half, both).c_str());
+        ends[rate == 144] = heard.looks();
+    }
+    checkSame(ends[0], ends[1], "an emitter that hears: 30 and 144 frames a second show the same particles");
+
+    const RoundAt beat = [](double t) { return Round{.loud = float(std::int64_t(std::floor(t * 6 + 1e-6)) % 4) / 3}; };
+    for (const char* force : {R"("name": "vortex_v2", "speedinner": 400)", R"("name": "turbulence", "speedmin": 100, "speedmax": 300)"}) {
+        const std::string text = pushed(std::format("{{{}, {}}}", force, kHears), start);
+        Placed slow(text), fast(text), silent(text);
+        slow.play(0, 6.0123, 30, beat);
+        fast.play(0, 6.0123, 144, beat);
+        silent.play(0, 6.0123, 30, [](double) { return Round{}; });
+        check(slow.motion.alive() >= 40, "at least 40 particles that hear are compared");
+        checkSame(slow.looks(), fast.looks(), "a force that hears: 30 and 144 frames a second show the same particles");
+        check(!differs(slow.looks(), silent.looks()).empty(), "a force that hears pushes with the sound");
+    }
+    Placed resting(one(10, "", std::format(R"({{"name": "movement"}}, {{"name": "vortex_v2", {}}})", kHears), R"(, "origin": "100 0 0")"));
+    resting.play(0, 3, 30, [](double) { return Round{}; });
+    const auto rest = resting.looks();
+    check(rest.size() == 1 && rest[0].position[0] == 100 && rest[0].velocity[1] == 0, "a force that hears rests in silence");
+}
+
+// GOAL (P4.550): a system with forces first seen late, or after a long gap, is not played through: no particle takes more than 128 steps
+//       and one; and its crowd is as settled as one watched all along.
+// WHY-THIS-SHAPE: steps are counted by what they take of the frame's looks (a turbulence is 3 forces, 4 forces a look), not timed. 100
+//       particles that live 100 s are 300,000 steps to play through. The crowd is compared as a whole, as single ones in a turbulence end
+//       elsewhere with longer steps: as many alive, how far from the middle and how fast they are at the root mean square within a tenth.
+// CONTROL: particle_steps.cpp kMostSteps 100000 (f_replays) -> "FAIL: a system first seen late takes no more than 129 steps a particle", and
+//       "... seen after a long gap ..." (f_replays_gap); 1 (f_one_step, f_one_gap) -> "FAIL: a crowd first seen late is as one watched" and
+//       "FAIL: a crowd seen after a gap is as one watched"; makeRoom() allowing none (f_unforced) -> "FAIL: a system ... is moved by its forces".
+// COVERAGE-ASSERT: at least 50 steps a particle are taken, so that going without forces does not pass; over 200 particles are compared.
+void settles()
+{
+    const std::string turbulence = R"({"name": "turbulence", "speedmin": 200, "speedmax": 400})";
+    Placed longLived(R"({"material": "m", "maxcount": 1000, "emitter": [{"name": "sphererandom", "rate": 1}], "initializer": [{"name": "lifetimerandom",
+        "min": 100, "max": 100}], "operator": [{"name": "movement", "drag": 1}, )" + turbulence + R"(], "renderer": [{"name": "sprite"}]})");
+    for (const auto& [seconds, what] : {std::pair{1000.0, "first seen late"}, std::pair{5000.0, "seen after a long gap"}}) {
+        const std::size_t taken = longLived.to(seconds, {});
+        const double alive = double(longLived.motion.alive());
+        check(near(alive, 100, 1), "100 particles are brought up to date");
+        const double steps = alive > 0 ? (double(taken) - alive) * double(kForcesALook) / 3 / alive : 0;
+        check(steps <= 129.5, std::format("a system {} takes no more than 129 steps a particle, not {:.0f}", what, steps).c_str());
+        check(steps >= 50, std::format("a system {} is moved by its forces ({:.0f} steps)", what, steps).c_str());
+    }
+
+    const std::string text = R"({"material": "m", "maxcount": 1000, "emitter": [{"name": "sphererandom", "rate": 50, "distancemax": 100}],
+        "initializer": [{"name": "lifetimerandom", "min": 4, "max": 8}], "operator": [{"name": "movement", "drag": 1}, )" + turbulence +
+                             R"(, {"name": "controlpointattract", "scale": 200, "threshold": 600}], "renderer": [{"name": "sprite"}]})";
+    const double until = 60.0123;
+    ParticleMotion watched = running(text), late = running(text), gap = running(text);
+    play(watched, 0, until, 30);
+    to(late, until);
+    play(gap, 0, 3, 30);
+    to(gap, until);
+    const auto crowd = [](const ParticleMotion& motion) {
+        std::array<double, 3> out{double(motion.alive()), 0, 0};
+        for (const ParticleLook& look : looks(motion)) {
+            out[1] += std::pow(look.position[0], 2) + std::pow(look.position[1], 2);
+            out[2] += std::pow(look.velocity[0], 2) + std::pow(look.velocity[1], 2);
+        }
+        return std::array{out[0], std::sqrt(out[1] / out[0]), std::sqrt(out[2] / out[0])};
+    };
+    const auto seen = crowd(watched);
+    check(seen[0] >= 200, "at least 200 particles are compared as a crowd");
+    for (const auto& [motion, what] : {std::pair{&late, "a crowd first seen late is as one watched"}, std::pair{&gap, "a crowd seen after a gap is as one watched"}}) {
+        const auto found = crowd(*motion);
+        check(found[0] == seen[0] && near(found[1] / seen[1], 1, 0.1) && near(found[2] / seen[2], 1, 0.1), what);
+        std::printf("  %s: %.0f and %.0f alive, %.1f and %.1f from the middle, %.1f and %.1f a second\n", what, found[0], seen[0], found[1], seen[1], found[2],
+                    seen[2]);
+    }
+}
+
+// GOAL (P4.551): forces and repeated bursts cannot take a frame: a full system with forces leaves a third of the frame's looks to the
+//       others however long the gap; emitters whose duration is long over take next to none after a gap; and 64 systems that burst 20 times a
+//       second with 15 turbulences end their frames, though each is a second after the one before.
+// WHY-THIS-SHAPE: looks are what the work is counted in. The last case is in a child under an alarm, as in bounded(): what is broken there
+//       is that a turn of the loop takes no look, which no count shows.
+// CONTROL: particle_steps.cpp makeRoom() without its limit (g_all_looks) -> "FAIL: a full system with forces leaves looks for others";
+//       particle_motion.cpp emit() following the periods past an emitter's duration (g_long_over) -> "FAIL: emitters long over take next to
+//       nothing"; giveOne() taking no look (g_no_looks) -> "FAIL: 64 systems of repeated bursts and forces end their frames", by the alarm.
+void boundedForces()
+{
+    Placed heavy(R"({"material": "m", "maxcount": 16384, "emitter": [{"name": "sphererandom", "rate": 10000}], "initializer": [{"name": "lifetimerandom",
+        "min": 2, "max": 2}], "operator": [{"name": "movement"}, {"name": "vortex"}, {"name": "vortex_v2"}], "renderer": [{"name": "sprite"}]})");
+    heavy.play(0, 3, 30, [](double) { return Round{}; });
+    const std::size_t taken = heavy.to(4, {});
+    check(heavy.motion.alive() == 16384, "the system with forces is full");
+    check(taken > 10000 && taken <= kMaxSceneLooks * 2 / 3, std::format("a full system with forces leaves looks for others: it took {} of {}", taken, kMaxSceneLooks).c_str());
+
+    const auto emitters = [](const std::string& rest) {
+        std::string out;
+        for (int i = 0; i < 64; ++i) {
+            out += (i ? ", " : "") + std::string(R"({"name": "sphererandom", "rate": 0, "instantaneous": 16384, "flags": 4, "maxperiodicdelay": 0.001)") + rest + "}";
+        }
+        return out;
+    };
+    Placed over(R"({"material": "m", "maxcount": 100, "emitter": [)" + emitters(R"(, "duration": 1)") + R"(], "initializer": [{"name": "lifetimerandom",
+        "min": 0.1, "max": 0.1}], "renderer": [{"name": "sprite"}]})");
+    over.play(0, 3, 30, [](double) { return Round{}; });
+    const std::size_t rest = over.to(5000, {});
+    check(rest <= 1000, std::format("emitters long over take next to nothing after a gap: {} looks", rest).c_str());
+
+    std::string turbulences;
+    for (int i = 0; i < 15; ++i) turbulences += R"(, {"name": "turbulence"})";
+    const std::string storm = R"({"material": "m", "maxcount": 100000, "emitter": [)" + emitters("") + R"(], "initializer": [{"name":
+        "lifetimerandom", "min": 0, "max": 1, "exponent": 1000}], "operator": [{"name": "movement"})" + turbulences + R"(], "renderer": [{"name": "sprite"}]})";
+    check(ends(20, [&] {
+              Together scene;
+              for (int i = 0; i < 64; ++i) scene.add(storm);
+              for (int frame = 0; frame <= 10; ++frame) scene.frame(frame);
+          }),
+          "64 systems of repeated bursts and forces end their frames");
+}
+
+// GOAL (P4.551): with every force at its largest, and a drag that drives on (-1000) over a gap of most of a day, all a particle is drawn with is finite.
+// CONTROL: particle_math.h bounded() passing its number on as it is (h_not_bounded) -> "FAIL: every number drawn with forces is finite".
+// COVERAGE-ASSERT: the particles looked at are counted.
+void finiteForces()
+{
+    const std::string forces[] = {
+        "", R"(, {"name": "turbulence", "speedmin": 1e6, "speedmax": 1e6, "scale": 1e6, "timescale": 1e6})",
+        R"(, {"name": "controlpointattract", "scale": 1e6, "threshold": 1e6, "flags": 0}, {"name": "controlpointattract", "scale": -1e6, "threshold": 1e6})",
+        R"(, {"name": "vortex", "speedinner": 1e6, "speedouter": -1e6}, {"name": "vortex_v2", "speedinner": 1e6, "flags": 6, "ringpullforce": 1e6})",
+        R"(, {"name": "maintaindistancetocontrolpoint", "distance": 1e6, "variablestrength": 1e6}, {"name": "reducemovementnearcontrolpoint", "reductioninner": 1e6})",
+        R"(, {"name": "maintaindistancebetweencontrolpoints"}, {"name": "capvelocity", "maxspeed": 1e6})"};
+    std::size_t looked = 0;
+    std::string bad;
+    for (const std::string& force : forces) {
+        Placed driven(R"({"material": "m", "maxcount": 20, "emitter": [{"name": "boxrandom", "rate": 1, "distancemax": "1e6 1e6 1e6", "speedmin": 1e6, "speedmax": 1e6}],
+            "initializer": [{"name": "lifetimerandom", "min": 86400, "max": 86400}], "operator": [{"name": "movement", "gravity": "1e6 -1e6 1e6", "drag": -1000},
+            {"name": "angularmovement", "force": "1e6 1e6 1e6", "drag": -1000})" + force + R"(], "renderer": [{"name": "sprite"}]})");
+        for (const double seconds : {0.0, 1.0, 50.0, 50.5, 80000.0}) {
+            driven.to(seconds, {});
+            for (const ParticleLook& look : driven.looks()) {
+                ++looked;
+                for (const auto& three : {look.position, look.rotation, look.velocity}) {
+                    if (bad.empty() && !std::ranges::all_of(three, [](float v) { return std::isfinite(v); })) bad = std::format("at {} s with{}", seconds, force);
+                }
+            }
+        }
+    }
+    check(looked >= 300, std::format("the particles of six driven systems are looked at ({})", looked).c_str());
+    check(bad.empty(), "every number drawn with forces is finite");
+    if (!bad.empty()) std::fprintf(stderr, "  first %s\n", bad.c_str());
+}
+
+// GOAL (P4.552): a file that names a control point there is not costs what it must: the system is hidden, saying so, where that part places
+//       its particles, or is a pull that would have carried them away from one another, and drawn without it otherwise; a point whose
+//       number does not read is none, not point 0; a rest or a stretch with its least above its most is put in order; and what is off
+//       or done as written is not listed.
+// WHY-THIS-SHAPE: the pull is read three times, one thing changed each time, so hiding always and hiding never both fail.
+// CONTROL: backend/daemon/we_compat/particle_reader.cpp: a missing placing part not hiding (i_bright) -> "FAIL: a system whose placing part
+//       names a missing point is hidden"; a missing tether taken to carry nothing (i_tether) -> "FAIL: a system a missing tether ...";
+//       hiding what spreads by itself (i_always) -> "FAIL: a missing pull hides nothing that spreads by itself"; settle() not asking for a movement (i_unmoved) -> "FAIL: a missing pull without a
+//       movement hides nothing"; never hiding for what is missing (i_never) -> "FAIL: a missing pull hides what it would have carried";
+//       point() taking what does not read as the one meant without it (i_first) -> "FAIL: a number that does not read is no point"; the
+//       periods as written (i_order) -> "FAIL: periods with their least above their most are put in order"; eachUnread() listing the
+//       sound's settings with the sound off (i_silent) and locktopointer not read (i_lock) -> "FAIL: what is off or done is not listed: ...".
+//       What is missing not said: by still() (i_unsaid), by placing() (i_unsaid_place), by point() (i_unsaid_point) -> the "... is listed" lines.
+void points()
+{
+    const auto spot = [](const std::string& initializers, const std::string& operators) { return read(one(4, initializers, operators)); };
+    const auto lists = [](const ParticleSystem& system, const std::string& part) { return std::ranges::contains(system.leftOut, part); };
+    for (const char* name : {"mapsequencearoundcontrolpoint", "mapsequencebetweencontrolpoints"}) {
+        const ParticleSystem placed = spot(std::format(R"(, {{"name": "{}", "controlpoint": 9, "controlpointend": 9}})", name), "");
+        check(!placed.shown() && placed.hidden == std::format("its {} initializer", name), "a system whose placing part names a missing point is hidden");
+        check(lists(placed, std::string(name) + "'s control point"), "the missing point of a placing part is listed");
+    }
+    const std::string tether = R"({"name": "maintaindistancetocontrolpoint", "controlpoint": 9})";
+    check(!spot("", tether).shown() && lists(spot("", tether), "maintaindistancetocontrolpoint's control point"), "a system a missing tether would have placed is hidden and listed");
+
+    const std::string moves = R"({"name": "movement"}, )", pull = R"({"name": "controlpointattract", "scale": 500, "controlpoint": 9})";
+    const ParticleSystem carried = spot("", moves + pull), unmoved = spot("", pull), spread = read(R"({"material": "m", "maxcount": 9, "emitter": [{"name": "sphererandom", "distancemax": 200}],
+        "operator": [)" + moves + pull + R"(], "renderer": [{"name": "sprite"}]})");
+    const std::string part = "controlpointattract's control point";
+    check(!carried.shown() && carried.hidden == "the " + part + " that spreads it", "a missing pull hides what it would have carried");
+    check(unmoved.shown(), "a missing pull without a movement hides nothing");
+    check(spread.shown(), "a missing pull hides nothing that spreads by itself");
+    check(lists(carried, part) && lists(unmoved, part) && lists(spread, part), "a missing pull is listed each time");
+
+    const ParticleSystem unread = read(R"({"material": "m", "maxcount": 9, "controlpoint": [{"id": 0, "offset": "10 0 0"}, {"id": "first", "offset": "70 0 0"}],
+        "emitter": [{"name": "sphererandom", "controlpoint": "first"}, {"name": "sphererandom"}], "renderer": [{"name": "sprite"}]})");
+    check(unread.controlPoints[0][0] == 10 && unread.emitters.size() == 2 && !unread.emitters[0].controlPoint && unread.emitters[1].controlPoint == 0u,
+          "a number that does not read is no point");
+    check(joined(unread.leftOut) == "an emitter's controlpoint;", ("a point that does not read is listed: " + joined(unread.leftOut)).c_str());
+
+    const ParticleSystem turned = read(R"({"material": "m", "maxcount": 9, "emitter": [{"name": "sphererandom", "flags": 4, "minperiodicdelay": 5,
+        "maxperiodicdelay": 1, "minperiodicduration": 3, "maxperiodicduration": 2}], "renderer": [{"name": "sprite"}]})");
+    const auto& periodic = turned.emitters.at(0).periodic;
+    check(periodic && periodic->delayMin == 1 && periodic->delayMax == 5 && periodic->durationMin == 2 && periodic->durationMax == 3,
+          "periods with their least above their most are put in order");
+
+    const ParticleSystem honoured = read(R"({"material": "m", "maxcount": 9, "flags": 5, "controlpoint": [{"id": 1, "flags": 17, "locktopointer": true},
+        {"id": 2, "flags": 2, "offset": "1 2 3", "angles": "0 0 1"}, {"id": 3, "wobble": 1}], "emitter": [{"name": "sphererandom", "controlpoint": 1,
+        "audioprocessingmode": 0, "audioprocessingbounds": "0.2 0.9", "audioprocessingexponent": 2}, {"name": "sphererandom", "controlpoint": 2, )" + kHears + R"(}],
+        "operator": [{"name": "movement", "gravity": "0 -1 0", "flags": 1, "gravityspeedlimit": 100}, {"name": "turbulence", "blendinstart": 0.1, "blendinend": 0.2,
+        "audioprocessingmode": 0, "audioprocessingfrequencyend": 9}, {"name": "vortex_v2", "flags": 7, "ringradius": 90, "centerforce": 0.5}],
+        "renderer": [{"name": "spritetrail", "length": 0.1, "maxlength": 20, "minlength": 1}]})");
+    check(honoured.shown() && honoured.leftOut.empty(), ("what is off or done is not listed: " + joined(honoured.leftOut)).c_str());
+}
+
 } // namespace
 
 int main()
@@ -763,7 +1368,10 @@ int main()
     using Phase = std::pair<const char*, void (*)()>;
     for (const auto& [name, run] : {Phase{"anyFrameRate", anyFrameRate}, Phase{"held", held}, Phase{"atOnce", atOnce}, Phase{"modules", modules},
                                     Phase{"overrides", overrides}, Phase{"limits", limits}, Phase{"bounded", bounded}, Phase{"finite", finite},
-                                    Phase{"unknownParts", unknownParts}, Phase{"children", children}, Phase{"scriptRun", scriptRun}}) {
+                                    Phase{"unknownParts", unknownParts}, Phase{"children", children}, Phase{"scriptRun", scriptRun},
+                                    Phase{"forcesAnyRate", forcesAnyRate}, Phase{"forces", forces}, Phase{"keepsDistance", keepsDistance}, Phase{"pointer", pointer},
+                                    Phase{"burstsAgain", burstsAgain}, Phase{"burstOwn", burstOwn}, Phase{"sound", sound}, Phase{"settles", settles},
+                                    Phase{"boundedForces", boundedForces}, Phase{"finiteForces", finiteForces}, Phase{"points", points}}) {
         if (!phaseSelected(name)) continue;
         try {
             guardedPhase(name, run);

@@ -76,6 +76,7 @@
 #include "daemon/crash_record.h"
 #include "daemon/dbus_service.h"
 #include "daemon/render_worker.h"
+#include "daemon/scene_sessions.h"
 #include "daemon/wallpaper_manager.h"
 
 #include "vulkan/frame_export.h"
@@ -13816,6 +13817,7 @@ void runSceneGrowthShortfallChecks(const WallpaperManager::Config& base) {
     // COVERAGE-ASSERT: at least one failure spent, so the pass met a failed growth and did not skip it; this line
     //       has no control of its own.
     g_failImageCreates.store(kArmed);
+    const Clock::time_point asked = Clock::now();
     const bool zoomOwed = manager.setWallpaperProperties(0, {{"position", wallpaperx::PositionMode::Free}, {"position.zoom", 4.0}});
     const bool drawn = manager.renderPending(0).rendered;
     const int passAttempts = spent();
@@ -13827,22 +13829,31 @@ void runSceneGrowthShortfallChecks(const WallpaperManager::Config& base) {
 
     // GOAL: P4.285 -- under DrawSmaller a growth that fell short is not tried again on every frame: across many
     //       clock frames with nothing changed it is tried at most once (the first prepare() after the pass's
-    //       keep(), which clears the shortfall). False if each clock frame retries the growth.
+    //       keep(), which clears the shortfall), and once more at most as the exact refit, kCanvasSettle after the size
+    //       was asked (P4.514). False if clock frames retry either.
     // WHY-THIS-SHAPE: counted as failures spent while every creation still fails, so a retry is visible however
-    //       it ends; "at most one" and not an exact figure, since whether the pass's commit ran keep() is not this
-    //       check's business.
-    // CONTROL: control_batch.sh, --phase '^sceneGrowthShortfall$', NVIDIA, T37b, re-run T40b, restored green:
-    //       backend/daemon/we_render/scene_renderer.cpp growCanvases(), the early `return;` for an unchanged need
-    //       and room made a no-op -> this line alone.
+    //       it ends. Two in all alone would pass a growth tried twice at once, so the rounds that ended before the
+    //       refit can be due, reckoned from before the zoom was asked, are held to one; "at most", since whether the
+    //       pass's commit ran keep() is not this check's business.
+    // CONTROL: control_batch.sh 2026-12-22 (T71b), Lavapipe, restored green, --phase sceneGrowthShortfall, both in
+    //       backend/daemon/we_render/scene_renderer.cpp: growCanvases(), the early `return;` for an unchanged need and room made a no-op (g_every), and
+    //       unfittedNeed() asking for the refit again after it fell short (g_refit) -> this line each.
     // COVERAGE-ASSERT: at least five clock frames of the scene shown, so "at most one" is out of five or more.
     const int beforeClock = spent();
     int shown = 0;
+    int earlyAttempts = 0;
+    std::string when;
     for (const Clock::time_point until = Clock::now() + std::chrono::milliseconds(1500); Clock::now() < until;) {
+        const int before = spent();
         for (const auto& s : manager.advanceVideo(Clock::now()).shown) shown += s.monitorId == 0;
+        const auto since = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - asked);
+        if (spent() > before) when += (when.empty() ? "" : ", ") + std::to_string(spent() - before) + " at " + std::to_string(since.count()) + " ms";
+        if (since < wallpaperx::kCanvasSettle) earlyAttempts = spent() - beforeClock;
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     const int clockAttempts = spent() - beforeClock;
-    std::printf("video_wallpaper_test: sceneGrowthShortfall: %d clock frame(s), %d growth attempt(s) among them\n", shown, clockAttempts);
+    std::printf("video_wallpaper_test: sceneGrowthShortfall: %d clock frame(s), %d growth attempt(s) among them: %s\n", shown, clockAttempts,
+                when.c_str());
     // GOAL: P4.285 -- the clock round's growth (DrawSmaller) that fails keeps the screen drawn: frames shown, no
     //       last_error. False if the clock round's prepare() throws the shortage.
     // CONTROL: control_batch.sh, --phase '^sceneGrowthShortfall$', NVIDIA, T37b, re-run T40b and T50a, restored green:
@@ -13852,8 +13863,9 @@ void runSceneGrowthShortfallChecks(const WallpaperManager::Config& base) {
     reportUnless(shown >= 5 && clocked && clocked->hasFrame && clocked->lastError.empty(),
                  "the effect scene's clock draws frames with its canvases short of the zoom",
                  std::to_string(shown) + " frame(s); " + describeScreen(clocked));
-    reportUnless(clockAttempts <= 1, "a growth that fell short is not tried again on every clock frame",
-                 std::to_string(clockAttempts) + " attempt(s) in " + std::to_string(shown) + " frame(s)");
+    reportUnless(earlyAttempts <= 1 && clockAttempts <= 2, "a growth that fell short is not tried again on every clock frame",
+                 std::to_string(earlyAttempts) + " attempt(s) before the exact refit, " + std::to_string(clockAttempts) + " in all, in " +
+                     std::to_string(shown) + " frame(s): " + when);
 
     // GOAL: P4.285 -- a change of the asked scale tries the growth again: a zoom of 3 after the shortfall at 4
     //       meets a failed creation again. False if a shortfall, once recorded, stops every later growth.

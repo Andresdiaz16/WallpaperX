@@ -277,11 +277,12 @@ public:
     bool followsSound() const { return (m_scripts && m_scripts->hears() && m_scripts->nextChange()) || soundSeen(); }
     // The same, shown now or not: setSound() changes nothing in one that does not.
     bool takesSound() const { return (m_scripts && m_scripts->hears()) || m_readsSound; }
-    // A draw shown now reads the sound.
+    // A draw shown now reads the sound, or shows particles that follow it.
     bool soundSeen() const;
 
     // Whether the pointer can change what it shows or what its scripts are told, with the settings it has now: a draw that
-    // reads it and that they do not hide for good, camera parallax they have on, or a script (SceneScripts::followsPointer()).
+    // reads it, or shows particles that go by it, and that they do not hide for good, camera parallax they have on, or a script
+    // (SceneScripts::followsPointer()).
     // Changed by apply() and by the scripts, either way. Such a renderer is drawn for one screen, whose pointer it follows.
     bool followsPointer() const;
     // Where the pointer went over that screen, `width` by `height` pixels with the canvas laid on it as place() left it, at the
@@ -462,6 +463,7 @@ public:
 
 private:
     struct Uploaded;
+    struct Pipeline;
     struct Compiled;
     struct Node;
     struct Draw;
@@ -477,6 +479,7 @@ private:
     struct TextPlan;
     struct PuppetLayer;
     struct ParticleLayer;
+    struct ParticleOwner;
     class Builder;
     // Width and height per entry of m_canvases.
     using CanvasSizes = std::vector<std::array<std::uint32_t, 2>>;
@@ -500,7 +503,8 @@ private:
     SceneRenderer(NoDevice, const Scene& scene, std::span<const Setting> settings);
 
     void createLayouts();
-    VkPipeline pipelineFor(Compiled& compiled, Blend blend, Attachment attachment, Vertices vertices);
+    // `cullsBack`: what faces away is left out.
+    Pipeline pipelineFor(Compiled& compiled, Blend blend, Attachment attachment, Vertices vertices, bool cullsBack);
     VkRenderPass renderPass(bool first, bool last);
     // Clearing a canvas first, or drawing over its picture; either leaves it ready to sample.
     VkRenderPass canvasPass(bool clear);
@@ -626,9 +630,17 @@ private:
     // Every node's transform and visibility, every sprite sheet's frame and every puppet's bones, unless m_posed.
     void pose();
     void posePuppet(PuppetLayer& puppet, const Moment& at);
-    // Every particle system of a layer shown brought to time(). One of a hidden layer is left where it is while canWait() allows,
-    // and caught up once shown.
+    // Every particle system brought to time(), those of hidden layers too, so that they are found where they would be once shown.
     void stepParticles(const Moment& at);
+    // Where the control points of that system are now, whatever they go by.
+    ParticlePoints pointsOf(const ParticleLayer& layer) const;
+    // Particles shown go by the pointer.
+    bool particlesFollowPointer() const;
+    // Where in the scene's units a pointer over its screen is, as the canvas is laid there now.
+    Vec2 pointerInScene(const PointerOver& state) const;
+    // And in its pixels.
+    Vec2 pointerOnScreen(const PointerOver& state) const;
+    void tellScripts(const Pointer& state, double seconds);
     // Room for that many particles, or none, in place of what the framing has, which goes to m_retired. A throw changes nothing.
     void makeParticles(Framing& framing, std::uint32_t room);
     // Room for the particles pose() left; where memory is short of it for DrawSmaller, as it was, and the rest are not drawn.
@@ -677,6 +689,7 @@ private:
     std::vector<PuppetLayer> m_puppets;
     // The systems drawn, by Draw::particles, and where they stand, by ParticleLayer::running.
     std::vector<ParticleLayer> m_particleLayers;
+    std::vector<ParticleOwner> m_particleOwners;
     std::shared_ptr<SceneParticles> m_particles;
     // As stepParticles() left them alive, over every system shown.
     std::uint32_t m_particlesAlive = 0;
@@ -702,7 +715,7 @@ private:
     // counted in the limit, and the MediaState::pictureSerial they are of.
     bool m_showsAlbums = false;
     std::shared_ptr<const MediaState> m_media;
-    // Some draw's program reads the sound, shown or not.
+    // Some draw's program reads the sound, or its particles follow it, shown or not.
     bool m_readsSound = false;
     // As setSound() gave it, and how many times other levels were.
     SoundLevels m_sound;
@@ -766,7 +779,7 @@ private:
     // A layer's draw, shown or not, reads the frame drawn so far.
     bool m_layersReadFrame = false;
 
-    // A draw, shown or not, reads the pointer or where it was in the frame before.
+    // A draw, shown or not, reads the pointer or where it was in the frame before, or shows particles that go by it.
     bool m_readsPointer = false;
     // The scene's camera parallax, where it can be on: easing from `from` towards `aim` since the scene's time `since`, each
     // way -1 to 1 from the middle, y up. The aim is the pointer's place times the mouse influence, or the middle while it is
@@ -785,6 +798,10 @@ private:
     // it was in the last frame and in the one before it, which g_PointerPositionLast reads.
     PointerOver m_pointer;
     Pointer m_pointerTold;
+    // The screen it is over, as last told or prepared for; and where in the scene's units its scripts last heard it was, which moves
+    // with the canvas on the screen too.
+    std::array<std::uint32_t, 2> m_pointerScreen{};
+    Vec2 m_pointerHeard{};
     std::array<double, 2> m_pointerDrawn{0.5, 0.5};
     std::array<double, 2> m_pointerBefore{0.5, 0.5};
     std::uint64_t m_pointerRevision = 0;

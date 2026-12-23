@@ -414,7 +414,8 @@ SceneScripts::SceneScripts(const Scene& scene, std::span<const Setting> settings
         if constexpr (!std::is_same_v<T, std::string>) {
             if (run) field.animation = animationOf(written)->name;
         }
-        field.degrees = target.owner == Owner::Layer && target.name == "angles";
+        field.degrees = (target.owner == Owner::Layer && target.name == "angles") ||
+                        (target.owner == Owner::ParticleInstance && target.name.starts_with("controlpointangle"));
         field.constant = fixed(written);
         std::tie(field.script, field.properties) = scriptOf(written);
         field.base = baseOf(field, 0);

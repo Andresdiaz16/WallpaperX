@@ -515,9 +515,11 @@ void scanStage(Stage& stage)
     });
 }
 
-std::string preprocessSource(std::string_view text)
+std::string preprocessSource(std::string_view text, bool asHlsl)
 {
     std::string out = "#version 450\n";
+    // Whatever a combo of that name made it.
+    if (asHlsl) out += "#undef HLSL\n#define HLSL 1\n";
     out += dialectHeader();
     out += "#line 1\n";
     out += prepareSource(text);
@@ -649,7 +651,8 @@ std::expected<Program, std::string> translateProgram(const ProgramInput& input)
         for (Stage& stage : stages) {
             IncludeState state{&input, {stage.file->name}, 0};
             shaderc_compile_options_set_include_callbacks(preprocessing.options, resolveInclude, releaseInclude, &state);
-            const std::string source = preprocessSource(stage.file->bytes);
+            const bool asHlsl = stage.kind == shaderc_fragment_shader && input.request.symbols.fragmentAsHlsl;
+            const std::string source = preprocessSource(stage.file->bytes, asHlsl);
             const Result pre{shaderc_compile_into_preprocessed_text(compiler.compiler, source.data(), source.size(), stage.kind,
                                                                     stage.file->name.c_str(), "main", preprocessing.options)};
             if (!pre.ok()) throw Refusal{std::format("does not preprocess: {}", pre.error())};
