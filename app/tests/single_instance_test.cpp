@@ -2,21 +2,24 @@
 
 // app/main.cpp and app/single_instance.cpp: the app built from this tree, run as separate
 // processes on a private bus, handing a second launch's files to the first over
-// org.freedesktop.Application. Goals S15.83, S15.84, S15.93-S15.95 in GOALS.md.
+// org.freedesktop.Application. Goals S15.83, S15.84, S15.93-S15.95, S15.1460, S15.1461 in GOALS.md.
 
 #include "fake_kscreen.h"
 #include "fake_wallpaperx.h"
+#include "kscreen_fixtures.h"
 #include "single_instance.h"
 #include "we_fixtures.h"
 #include "wpx_fixtures.h"
 #include "wpx_package.h"
 
+#include <QBuffer>
 #include <QCoreApplication>
 #include <QDBusConnection>
 #include <QDBusConnectionInterface>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QImage>
 #include <QProcess>
 #include <QRandomGenerator>
 #include <QTemporaryDir>
@@ -724,6 +727,121 @@ void tellsScenes(const QString& scratch) {
            QStringLiteral("P4.452: the scenes are told once each time, twice as the whole library and twice as a part: [%1]").arg(got.join(u',')));
 }
 
+// What a picture of the app's window is mostly of: the wallpaper of the screen chosen, which its panel shows large and its tint is from.
+struct Drawn {
+    int red = 0;
+    int blue = 0;
+    QString text() const { return QStringLiteral("%1 red and %2 blue points").arg(red).arg(blue); }
+};
+
+// S15.1460, S15.1461: the variable Plasma's settings page starts the app with, in the real app.
+// GOAL: S15.1460 -- the app started with WALLPAPERX_SCREEN=DP-2 has DP-2 chosen, though DP-1 is the primary; started without one, or for a
+//       hostile name that begins like a screen's, it has DP-1, and still opens. S15.1461: a second launch for DP-1 ends, and the open app
+//       has DP-1.
+// WHY-THIS-SHAPE: the real app, since app/main.cpp alone reads the variable and hands it on, and nothing on the bus says which screen is
+//       chosen. So it is read off the window: Qt's `minimal` platform writes each picture it is given to a file, drawn on the processor, and
+//       the chosen screen's wallpaper, red or blue, is the panel's. Its screens come from the stand-in through libkscreen 6.7.5, which asks
+//       the bus; the installed one asks the compositor. That the window is raised is the live desktop's.
+// CONTROL: control_batch.sh 2026-12-22, each alone, reverted: app/main.cpp, `kscreen.ask(askedScreen);` deleted -> red, "S15.1460: started
+//       for DP-2 the app draws"; app/kde/kscreen_client.cpp, the primary not looked for -> red, "S15.1460: started for no screen"; ask()
+//       taking the name's first four letters -> red, "S15.1460: started for a screen there is none of". Red with "S15.1461: a second launch
+//       for DP-1 (ended 1)": app/main.cpp, the handler's `kscreen.ask(screen);` deleted, or claimOrHandOver() not given the screen;
+//       app/single_instance.cpp, ownPlatformData() leaving the screen out, or Activate() not reading it.
+void screenAsked(const QString& scratch) {
+    constexpr const char* goals = "S15.1460, S15.1461 (the screen asked for, in the real app)";
+    const QString oldKScreen = QCoreApplication::applicationDirPath() + QStringLiteral("/libkscreen-6.7.5/usr/lib");
+    if (WALLPAPERX_APP_HAS_BUNDLE || !QFileInfo::exists(oldKScreen + QStringLiteral("/libKF6Screen.so.8"))) {
+        notVerified(goals, WALLPAPERX_APP_HAS_BUNDLE ? "this app was built with a bundle, so its setup stands in the main window's place"
+                                                     : "no libkscreen 6.7.5 is unpacked beside this test (WALLPAPERX_OLD_KSCREEN_PACKAGE)");
+        return;
+    }
+    const QString root = scratch + QStringLiteral("/asked");
+    const QString wallpapers = root + QStringLiteral("/xdg/XDG_DATA_HOME/wallpaperx/wallpapers/");
+    const auto written = [&](const char* name, QRgb colour) {
+        QImage image(128, 72, QImage::Format_RGB32);
+        image.fill(colour);
+        Entries entries = planEntries(titled(name));
+        QBuffer buffer(&entries[1].second);
+        return buffer.open(QIODevice::WriteOnly | QIODevice::Truncate) && image.save(&buffer, "PNG") &&
+               writeFolder(wallpapers + QLatin1String(name), entries).isEmpty();
+    };
+    if (!written("Red", qRgb(200, 30, 30)) || !written("Blue", qRgb(30, 30, 200))) {
+        harnessFailure("S15.1460: the two wallpapers could not be written");
+        return;
+    }
+    // The names the app itself asks for, on this entry's private bus.
+    FakeKScreen screens(QStringLiteral("org.kde.KScreen"));
+    FakeDaemon daemon(QStringLiteral("io.wallpaperx.Daemon"), nullptr);
+    screens.edidMode = FakeKScreen::Mode::Hold;
+    // DP-1, the primary, listed last.
+    screens.config = configOf({output({.name = QStringLiteral("DP-2"), .id = 2, .x = qlonglong(1920)}),
+                               output({.name = QStringLiteral("DP-1"), .id = 1, .priority = 1})});
+    for (int i = 0; i < 2; ++i) {
+        daemon.outputs.insert(QStringLiteral("DP-%1").arg(i + 1), i);
+        daemon.wallpapers.insert(i);
+        daemon.screens.insert(i, {QStringLiteral("video"), wallpapers + (i == 0 ? QStringLiteral("Red") : QStringLiteral("Blue")) + QStringLiteral("/assets/video.mp4"), {}});
+    }
+    if (const QString why = screens.start() + daemon.start(); !why.isEmpty()) {
+        notVerified(goals, why.toStdString());
+        return;
+    }
+    const auto start = [&](QProcess& app, const QString& folder, const QString& screen) {
+        startApp(app, root, folder, QStringLiteral("exec env QT_QPA_PLATFORM=minimal QT_QUICK_BACKEND=software QT_DEBUG_BACKINGSTORE=1 "
+                                                   "LD_LIBRARY_PATH='%1' WALLPAPERX_SCREEN='%2' \"$0\"").arg(oldKScreen, screen));
+    };
+    // The last whole picture in `folder`, until it is mostly red, or blue.
+    const auto draws = [&](QProcess& app, const QString& folder, bool blue, Drawn& last) {
+        return waitFor([&] {
+            QStringList pictures = QDir(folder).entryList({QStringLiteral("output*.png")}, QDir::Files);
+            std::ranges::sort(pictures);
+            for (qsizetype i = pictures.size() - 1; i >= 0; --i) {
+                QFile file(folder + u'/' + pictures[i]);
+                const QByteArray bytes = file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+                // The app may still be writing it.
+                if (!bytes.endsWith("IEND\xae\x42\x60\x82")) continue;
+                const QImage image = QImage::fromData(bytes, "PNG");
+                last = {};
+                for (int y = 0; y < image.height(); y += 4) {
+                    for (int x = 0; x < image.width(); x += 4) {
+                        const QRgb p = image.pixel(x, y);
+                        last.red += qRed(p) > 150 && qBlue(p) < 80 && qGreen(p) < 80;
+                        last.blue += qBlue(p) > 150 && qRed(p) < 80 && qGreen(p) < 80;
+                    }
+                }
+                break;
+            }
+            const int most = blue ? last.blue : last.red, least = blue ? last.red : last.blue;
+            return (most > 200 && most > 2 * least) || app.state() == QProcess::NotRunning;
+        }, 10000) && app.state() == QProcess::Running;
+    };
+    struct Start {
+        const char* what;
+        QString screen;
+        bool blue;
+    };
+    int graded = 0;
+    for (const Start& given : {Start{"for no screen", {}, false}, Start{"for DP-2", QStringLiteral("DP-2"), true},
+                               Start{"for a screen there is none of", QStringLiteral("DP-2 $(touch evil)"), false}}) {
+        const QString folder = root + QStringLiteral("/start-%1").arg(graded++);
+        QDir().mkpath(folder);
+        QProcess app;
+        start(app, folder, given.screen);
+        Drawn last;
+        const bool drawn = draws(app, folder, given.blue, last);
+        expect(drawn, QStringLiteral("S15.1460: started %1 the app draws %2; it said: %3")
+                          .arg(QLatin1StringView(given.what), last.text(), QString::fromLocal8Bit(app.readAll()).trimmed().right(500)));
+        if (given.blue && drawn) {
+            QProcess again;
+            start(again, root, QStringLiteral("DP-1"));
+            const bool gone = exitsWithin(again, kHandOverMs);
+            const bool turned = draws(app, folder, false, last);
+            expect(gone && again.exitCode() == 0 && turned,
+                   QStringLiteral("S15.1461: a second launch for DP-1 (ended %1) leaves the open app drawing %2").arg(gone).arg(last.text()));
+        }
+        stop(app);
+    }
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -757,6 +875,7 @@ int main(int argc, char* argv[]) {
     runPhase("quitSignals", [&] { quitSignals(root); });
     runPhase("asksAboutPlasma", [&] { asksAboutPlasma(root); });
     runPhase("tellsScenes", [&] { tellsScenes(root); });
+    runPhase("screenAsked", [&] { screenAsked(root); });
 
     const bool failed = wallpaperx::testing::reportCheckFailures();
     const bool faulted = wallpaperx::testing::reportHarnessFaults("in this test file or its fixtures, not in the app");

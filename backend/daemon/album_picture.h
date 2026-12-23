@@ -3,7 +3,9 @@
 #pragma once
 
 // Album pictures are strangers' files -- a browser writes what a web page gave it -- so each is read and decoded by a
-// process of its own, wallpaperx-album-picture, which can do nothing else by then.
+// process of its own, wallpaperx-album-picture, which can do nothing else by then. A wallpaper's preview is its author's
+// file, and Plasma's settings page has it read here too (wallpaperStill()). PNG, JPEG and GIF; of a moving one, the frame
+// the app shows (preview_start.h).
 //
 //   standard input    a stream socket: the file's path, until the daemon closes its side of it; none when the memory file
 //                     holds the picture
@@ -13,6 +15,7 @@
 //   exit status       an AlbumPictureExit
 
 #include "unique_fd.h"
+#include "wallpaper_manifest.h"
 #include "we_scripts/media_state.h"
 
 #include <chrono>
@@ -30,8 +33,9 @@ namespace wallpaperx {
 // A larger picture is made smaller, keeping its shape, until no side is longer.
 inline constexpr std::uint32_t kAlbumSide = 1024;
 // The file as it is stored.
-inline constexpr std::size_t kMaxAlbumFileBytes = 16u << 20;
-inline constexpr std::size_t kMaxAlbumBase64Bytes = (kMaxAlbumFileBytes + 2) / 3 * 4;
+inline constexpr std::size_t kMaxAlbumFileBytes = manifest::kMaxPreviewBytes;
+// Of a picture of 16 MiB: it comes in a message.
+inline constexpr std::size_t kMaxAlbumBase64Bytes = ((16u << 20) + 2) / 3 * 4;
 
 // Any other is a failure too.
 enum class AlbumPictureExit : int { Read = 0, Failed = 1, NotFound = 2, NotAFile = 3, TooLarge = 4, NotAPicture = 5 };

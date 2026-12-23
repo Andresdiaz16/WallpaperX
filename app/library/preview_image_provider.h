@@ -12,14 +12,7 @@
 
 namespace wallpaperx {
 
-// Where an animation's hover starts: frames before `frame` are never drawn.
-struct AnimationStart {
-    int frame = 0;
-    // The search reached its bounds with every frame read blank: `frame` is the first it did not read, and
-    // the start is the first frame from there that previewFrameBlank() does not call blank.
-    bool unfinished = false;
-};
-
+// An `unfinished` start is the first frame from there that previewFrameBlank() does not call blank.
 struct PreviewStart {
     AnimationStart start;
     // The still: the start frame at the animation's own size, or the first frame if unfinished; null if

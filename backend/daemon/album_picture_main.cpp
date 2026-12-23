@@ -4,6 +4,7 @@
 
 #include "album_picture.h"
 
+#include "preview_start.h"
 #include "wallpaper_file.h"
 #include "we_compat/confinement.h"
 
@@ -17,6 +18,7 @@
 #include <array>
 #include <cerrno>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -31,6 +33,7 @@
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_PNG
 #define STBI_ONLY_JPEG
+#define STBI_ONLY_GIF
 #define STBI_NO_STDIO
 #define STBI_NO_LINEAR
 #define STBI_NO_HDR
@@ -86,6 +89,168 @@ Pixels shrunk(const std::uint8_t* from, std::uint32_t width, std::uint32_t heigh
         }
     }
     return out;
+}
+
+// No side longer than `most`, its shape kept.
+Pixels fitted(const std::uint8_t* from, std::uint32_t width, std::uint32_t height, std::uint32_t most)
+{
+    const double scale = std::min(1.0, double(most) / std::max(width, height));
+    const auto side = [scale](std::uint32_t length) { return std::uint32_t(std::max(1L, std::lround(length * scale))); };
+    return shrunk(from, width, height, side(width), side(height));
+}
+
+// ---- a GIF -----------------------------------------------------------------------------------------
+
+// One frame at a time by stb_image's own steps, as stbi_load_gif_from_memory() keeps every frame of the file at once.
+class GifFrames {
+public:
+    explicit GifFrames(std::span<const std::uint8_t> bytes) : m_gif(static_cast<stbi__gif*>(std::calloc(1, sizeof(stbi__gif))))
+    {
+        if (m_gif == nullptr) throw std::bad_alloc();
+        stbi__start_mem(&m_context, bytes.data(), int(bytes.size()));
+    }
+    ~GifFrames()
+    {
+        std::free(m_gif->out);
+        std::free(m_gif->background);
+        std::free(m_gif->history);
+        std::free(m_gif);
+    }
+    GifFrames(const GifFrames&) = delete;
+    GifFrames& operator=(const GifFrames&) = delete;
+
+    // Nothing at the end, and at a broken frame.
+    std::optional<TimedFrame<Pixels>> next()
+    {
+        const bool first = m_gif->out == nullptr;
+        int channels = 0;
+        // Null for the picture two frames back: what was there before the last frame, kept as the background, is the same.
+        const stbi_uc* const out = stbi__gif_load_next(&m_context, m_gif, &channels, STBI_rgb_alpha, nullptr);
+        // Its mark for the end is the context's own address.
+        if (out == nullptr || out == reinterpret_cast<const stbi_uc*>(&m_context)) return std::nullopt;
+        const std::size_t size = std::size_t(m_gif->w) * std::size_t(m_gif->h) * 4;
+        // stb_image fills what the first frame leaves out with the background colour, its red and blue swapped, and not when
+        // that is the table's first; here it is clear, and filled below.
+        for (std::size_t i = 0; first && i < size / 4; ++i) {
+            if (m_gif->history[i] == 0) std::memset(m_gif->out + i * 4, 0, 4);
+        }
+        Pixels frame{std::uint32_t(m_gif->w), std::uint32_t(m_gif->h), {out, out + size}};
+        // As Qt has it for the app: without a transparent colour, what no frame covers is the background colour. A table of
+        // the whole file's, which that colour is from, is flag 0x80.
+        m_transparent |= m_gif->transparent >= 0;
+        if (!m_transparent && (m_gif->flags & 0x80) != 0) {
+            // Blue first.
+            const stbi_uc* const color = m_gif->pal[m_gif->bgindex];
+            const std::array<std::uint8_t, 4> background{color[2], color[1], color[0], 255};
+            for (std::size_t i = 0; i < size; i += 4) {
+                if (frame.rgba[i + 3] == 0) std::ranges::copy(background, frame.rgba.begin() + std::ptrdiff_t(i));
+            }
+        }
+        return TimedFrame<Pixels>{std::move(frame), shownForMs(m_gif->delay)};
+    }
+
+private:
+    stbi__context m_context{};
+    stbi__gif* m_gif;
+    // Whether a frame so far had a transparent colour.
+    bool m_transparent = false;
+};
+
+bool isGif(std::span<const std::uint8_t> bytes)
+{
+    const std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    return text.starts_with("GIF87a") || text.starts_with("GIF89a");
+}
+
+// ---- a JPEG's turn ---------------------------------------------------------------------------------
+
+// The orientation its Exif tag gives, 1 to 8 as Exif numbers them: 1, upright, without one.
+int orientationOf(std::span<const std::uint8_t> jpeg)
+{
+    if (jpeg.size() < 2 || jpeg[0] != 0xFF || jpeg[1] != 0xD8) return 1;
+    for (std::size_t at = 2; at + 4 <= jpeg.size() && jpeg[at] == 0xFF;) {
+        const std::uint8_t marker = jpeg[at + 1];
+        // One fill byte more.
+        if (marker == 0xFF) {
+            ++at;
+            continue;
+        }
+        const std::size_t length = std::size_t(jpeg[at + 2]) << 8 | jpeg[at + 3];
+        // The picture itself begins, or it is broken.
+        if (marker == 0xDA || length < 2 || length > jpeg.size() - at - 2) return 1;
+        std::span<const std::uint8_t> tiff = jpeg.subspan(at + 4, length - 2);
+        at += 2 + length;
+        constexpr std::string_view kExif("Exif\0\0", 6);
+        if (marker != 0xE1 || tiff.size() < kExif.size() + 8 || std::memcmp(tiff.data(), kExif.data(), kExif.size()) != 0) continue;
+        tiff = tiff.subspan(kExif.size());
+        const bool little = tiff[0] == 'I';
+        // Zero past the end.
+        const auto number = [&](std::size_t from, std::size_t bytes) {
+            std::uint32_t value = 0;
+            for (std::size_t i = 0; i < bytes; ++i) {
+                const std::size_t place = from + (little ? bytes - 1 - i : i);
+                value = value << 8 | (place < tiff.size() ? tiff[place] : 0u);
+            }
+            return value;
+        };
+        const std::size_t entries = number(4, 4);
+        const std::size_t count = number(entries, 2);
+        for (std::size_t i = 0; i < count; ++i) {
+            const std::size_t entry = entries + 2 + i * 12;
+            // Tag 0x0112, one 16-bit number.
+            if (number(entry, 2) != 0x0112 || number(entry + 2, 2) != 3) continue;
+            const std::uint32_t value = number(entry + 8, 2);
+            return value >= 1 && value <= 8 ? int(value) : 1;
+        }
+        return 1;
+    }
+    return 1;
+}
+
+// `picture`, stored with this orientation, as it is to be seen.
+Pixels upright(Pixels picture, int orientation)
+{
+    if (orientation == 1) return picture;
+    const bool swapped = orientation >= 5;
+    const bool fromRight = orientation == 2 || orientation == 3 || orientation == 7 || orientation == 8;
+    const bool fromBottom = orientation == 3 || orientation == 4 || orientation == 6 || orientation == 7;
+    Pixels out{swapped ? picture.height : picture.width, swapped ? picture.width : picture.height, std::vector<std::uint8_t>(picture.rgba.size())};
+    std::uint8_t* to = out.rgba.data();
+    for (std::uint32_t y = 0; y < out.height; ++y) {
+        for (std::uint32_t x = 0; x < out.width; ++x, to += 4) {
+            const std::uint32_t u = swapped ? y : x;
+            const std::uint32_t v = swapped ? x : y;
+            std::memcpy(to, picture.at(fromRight ? picture.width - 1 - u : u, fromBottom ? picture.height - 1 - v : v), 4);
+        }
+    }
+    return out;
+}
+
+// The picture `bytes` hold, no side longer than kAlbumSide; empty when they hold none, and stbi_failure_reason() then says
+// why.
+Pixels decoded(std::span<const std::uint8_t> bytes)
+{
+    if (isGif(bytes)) {
+        GifFrames frames(bytes);
+        std::optional<TimedFrame<Pixels>> first = frames.next();
+        if (!first) return {};
+        const std::int64_t size = std::int64_t(first->image.width) * first->image.height;
+        const auto look = [](const Pixels& frame) {
+            return lookOf(int(frame.width), int(frame.height), [&frame](int x, int y) {
+                const std::uint8_t* p = frame.at(std::uint32_t(x), std::uint32_t(y));
+                return std::uint32_t(p[3]) << 24 | std::uint32_t(p[0]) << 16 | std::uint32_t(p[1]) << 8 | p[2];
+            });
+        };
+        const Pixels start = startOfAnimation(std::move(*first), size, [&frames] { return frames.next(); }, look).second;
+        return fitted(start.rgba.data(), start.width, start.height, kAlbumSide);
+    }
+    int width = 0;
+    int height = 0;
+    int channels = 0;
+    const std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> pixels(
+        stbi_load_from_memory(bytes.data(), int(bytes.size()), &width, &height, &channels, STBI_rgb_alpha), &stbi_image_free);
+    if (!pixels) return {};
+    return upright(fitted(pixels.get(), std::uint32_t(width), std::uint32_t(height), kAlbumSide), orientationOf(bytes));
 }
 
 // ---- its colours -----------------------------------------------------------------------------------
@@ -277,22 +442,12 @@ AlbumPictureExit serve()
         bytes = std::move(*given);
     }
     if (bytes.empty()) return Exit::NotAPicture;
-    int width = 0;
-    int height = 0;
-    int channels = 0;
-    const std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> decoded(
-        stbi_load_from_memory(bytes.data(), int(bytes.size()), &width, &height, &channels, STBI_rgb_alpha), &stbi_image_free);
-    if (!decoded) {
+    Pixels level = decoded(bytes);
+    if (level.rgba.empty()) {
         const char* why = stbi_failure_reason();
         return why != nullptr && std::string_view(why) == "too large" ? Exit::TooLarge : Exit::NotAPicture;
     }
 
-    const auto fitted = [](const std::uint8_t* from, std::uint32_t width, std::uint32_t height, std::uint32_t most) {
-        const double scale = std::min(1.0, double(most) / std::max(width, height));
-        const auto side = [scale](std::uint32_t length) { return std::uint32_t(std::max(1L, std::lround(length * scale))); };
-        return shrunk(from, width, height, side(width), side(height));
-    };
-    Pixels level = fitted(decoded.get(), std::uint32_t(width), std::uint32_t(height), kAlbumSide);
     AlbumPictureHeader header{level.width, level.height, {}};
     const std::array<Color, 5> colors = colorsOf(fitted(level.rgba.data(), level.width, level.height, 128));
     for (std::size_t i = 0; i < colors.size(); ++i) std::ranges::copy(colors[i], header.colors[i]);

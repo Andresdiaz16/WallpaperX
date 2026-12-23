@@ -28,8 +28,9 @@ class ApplicationService : public QObject {
 
 public:
     // `paths` empty: only come forward. `activationToken`: what the launcher gave the second
-    // instance to raise a window with, or empty.
-    using Handler = std::function<void(const QStringList& paths, const QByteArray& activationToken)>;
+    // instance to raise a window with, or empty. `screen`: the connector name of the screen to choose, or empty; anyone
+    // on the bus can send it.
+    using Handler = std::function<void(const QStringList& paths, const QByteArray& activationToken, const QString& screen)>;
 
     using QObject::QObject;
     void setHandler(Handler handler) { m_handler = std::move(handler); }
@@ -65,7 +66,8 @@ struct Claim {
 };
 
 // Serves `service` on `bus` under kApplicationBusName, or, when another instance already does,
-// hands it `paths` (absolute, raw bytes).
-Claim claimOrHandOver(QDBusConnection bus, ApplicationService& service, const QList<QByteArray>& paths);
+// hands it `paths` (absolute, raw bytes) and `screen`, the one to choose, or empty.
+Claim claimOrHandOver(QDBusConnection bus, ApplicationService& service, const QList<QByteArray>& paths,
+                      const QString& screen = {});
 
 } // namespace wallpaperx

@@ -2,15 +2,11 @@
 
 #pragma once
 
+#include "preview_start.h"
+
 #include <QImage>
 
 namespace wallpaperx {
-
-struct FrameLook {
-    bool blank;
-    // Of opaque points on a fixed grid; only compared between frames of one animation or video.
-    double brightness;
-};
 
 FrameLook frameLook(const QImage& frame);
 

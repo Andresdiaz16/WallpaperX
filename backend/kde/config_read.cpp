@@ -122,7 +122,7 @@ ConfigWatch::ConfigWatch(QObject* parent) : QObject(parent) {
 
 // The engine drops a file no item uses and reads it again when one does. After an update that would be
 // the new package's, in a Plasma that keeps this library until it restarts: a component held here is never
-// read twice. Not config.qml, which uses nothing of this library.
+// read twice. Not config.qml, which asks for fetchLabel() before it uses it and so fits any version of this.
 void ConfigWatch::componentComplete() {
     QQmlEngine* const engine = qmlEngine(this);
     const QQmlContext* const context = qmlContext(this);
@@ -143,9 +143,13 @@ bool ConfigWatch::daemonAbsent() const {
     return daemon.lifetime != 0 && daemon.owner.empty();
 }
 
-ConfigRead* ConfigWatch::fetch(const QString& output) {
-    auto* read = new ConfigRead(output, this);
-    // Not left to the collector: main.qml's handler captures the read, and a JavaScript function
+ConfigRead* ConfigWatch::fetch(const QString& output) { return read(ConfigRead::Question::Config, output); }
+
+ConfigRead* ConfigWatch::fetchLabel(const QString& output) { return read(ConfigRead::Question::Label, output); }
+
+ConfigRead* ConfigWatch::read(ConfigRead::Question question, const QString& output) {
+    auto* read = new ConfigRead(question, output, this);
+    // Not left to the collector: the caller's handler captures the read, and a JavaScript function
     // connected to a signal is a root the collector never sees past, so it would never be freed.
     QJSEngine::setObjectOwnership(read, QJSEngine::CppOwnership);
     return read;
@@ -180,12 +184,13 @@ bool isStatusError(QNetworkReply::NetworkError error) {
 
 }  // namespace
 
-ConfigRead::ConfigRead(const QString& output, QObject* parent) : QObject(parent) {
+ConfigRead::ConfigRead(Question question, const QString& output, QObject* parent)
+    : QObject(parent), m_maxBodyBytes(question == Question::Label ? kMaxLabelBytes : kMaxBodyBytes) {
     QUrl target;
     target.setScheme(QStringLiteral("http"));
     target.setHost(QString::fromLatin1(HttpServer::kLoopbackHost));
     target.setPort(HttpServer::kDefaultPort);
-    target.setPath(QStringLiteral("/config"));
+    target.setPath(question == Question::Label ? QStringLiteral("/wallpaper") : QStringLiteral("/config"));
     // Every byte but the unreserved ones encoded, '+' included, which the daemon would read as a
     // space. The timestamp defeats any cache between here and the daemon: a wallpaper the user just
     // chose must not wait on a stale 200.
@@ -193,7 +198,6 @@ ConfigRead::ConfigRead(const QString& output, QObject* parent) : QObject(parent)
                         QStringLiteral("&t=") + QString::number(QDateTime::currentMSecsSinceEpoch()),
                     QUrl::StrictMode);
     QNetworkRequest request(target);
-    request.setTransferTimeout(kTimeoutMs);
     m_reply = configNetwork()->get(request);
     // The body is taken in as it arrives, so the reply's own buffer stays small and its HTTP thread
     // stops reading the socket while it is full.
@@ -205,9 +209,11 @@ ConfigRead::ConfigRead(const QString& output, QObject* parent) : QObject(parent)
         takeArrived();
         complete();
     });
+    // Not setTransferTimeout(), which every byte that arrives begins again. Goes with the reply.
+    QTimer::singleShot(kTimeoutMs, m_reply.data(), &QNetworkReply::abort);
 }
 
-// A reply left here is a plugin unloaded mid-read: it ends unheard.
+// A reply left here is a read cancelled, or a plugin unloaded, midway: it ends unheard.
 ConfigRead::~ConfigRead() {
     if (m_reply.isNull()) return;
     m_reply->disconnect(this);
@@ -216,9 +222,9 @@ ConfigRead::~ConfigRead() {
 }
 
 bool ConfigRead::takeArrived() {
-    // Not open once Qt has ended the transfer itself, as its timeout does; reading then only warns.
-    if (m_reply->isOpen() && m_received.size() <= kMaxBodyBytes) m_received += m_reply->readAll();
-    return m_received.size() <= kMaxBodyBytes;
+    // Not open once the reply has been aborted, as at its time limit; reading then only warns.
+    if (m_reply->isOpen() && m_received.size() <= m_maxBodyBytes) m_received += m_reply->readAll();
+    return m_received.size() <= m_maxBodyBytes;
 }
 
 void ConfigRead::complete() {
@@ -233,15 +239,15 @@ void ConfigRead::complete() {
     reply->deleteLater();
     const std::optional<qint64> declaredLength =
         length.isValid() ? std::optional<qint64>(length.toLongLong()) : std::nullopt;
-    finish(ending(error, status, declaredLength, std::exchange(m_received, QByteArray())));
+    finish(ending(error, status, declaredLength, std::exchange(m_received, QByteArray()), m_maxBodyBytes));
 }
 
 ConfigRead::Ending ConfigRead::ending(QNetworkReply::NetworkError error, int status,
-                                      std::optional<qint64> declaredLength, const QByteArray& received) {
-    if (received.size() > kMaxBodyBytes) return {Outcome::Answered, status, QString()};
-    // Our own aborts never reach here (complete() reads the error first, the destructor's is
-    // unhooked), so a cancelled reply was ended by Qt -- its transfer timeout, or the manager's
-    // teardown.
+                                      std::optional<qint64> declaredLength, const QByteArray& received,
+                                      qint64 maxBodyBytes) {
+    if (received.size() > maxBodyBytes) return {Outcome::Answered, status, QString()};
+    // Of our own aborts only the time limit's reaches here (complete() reads the error first, the
+    // destructor's is unhooked); the manager's teardown cancels a reply too.
     if (error == QNetworkReply::TimeoutError || error == QNetworkReply::OperationCanceledError) {
         return {Outcome::TimedOut, 0, QString()};
     }

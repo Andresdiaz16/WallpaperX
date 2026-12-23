@@ -6,7 +6,8 @@
 //
 // What this file does NOT cover, so nobody reads it as covering more than it does: S11.3 (no
 // control writes wallpaper state) and S11.5 (no KConfigXT schema) are claims about the package
-// as shipped, not about a loaded instance, and are graded in kpackage_metadata_test.cpp.
+// as shipped, not about a loaded instance, and are graded in kpackage_metadata_test.cpp. The desktop's own dialog,
+// the picture as drawn and a hostile server are in config_pane_desktop_test.cpp.
 
 import QtQuick
 import QtTest
@@ -16,6 +17,12 @@ TestCase {
     id: suite
 
     name: "WallpaperXConfigPane"
+
+    // Shown, and only then run: what a case reads of an item's `visible`, clicks and draws is of a real window.
+    visible: true
+    when: windowShown
+    width: 600
+    height: 400
 
     // Through a Loader for the reason the states harness uses one: the pane imports Kirigami and
     // Plasma5Support, and a failed import inside a Component surfaces as a Loader status rather
@@ -39,10 +46,13 @@ TestCase {
         return item;
     }
 
+    // At any depth: the page lays its parts out in columns.
     function heading(item) {
         for (let i = 0; i < item.children.length; ++i) {
-            if (item.children[i].objectName === "wallpaperxConfigHeading") {
-                return item.children[i];
+            const child = item.children[i];
+            const found = child.objectName === "wallpaperxConfigHeading" ? child : heading(child);
+            if (found !== null) {
+                return found;
             }
         }
         return null;
@@ -55,10 +65,8 @@ TestCase {
     //       so adding a row above it is not a failure; and the text is asserted to name the app
     //       rather than merely to be non-empty, because a pane that said "..." would pass the
     //       weaker form while telling the user nothing.
-    // CONTROL: `text:` deleted from the Kirigami.Heading in
-    //       backend/kde/kpackage/contents/ui/config.qml -> red, observed 2026-08-20 on a since-removed
-    //       non-empty check; that it reddens "the heading names the app" is not yet re-observed.
-    //       Reverted.
+    // CONTROL: `text:` deleted from the Kirigami.Heading in backend/kde/kpackage/contents/ui/config.qml ->
+    //       "the heading names the app" red. control_batch.sh 2026-12-22, reverted.
     function test_the_pane_says_where_wallpapers_are_configured() {
         const item = loadPane();
         const title = heading(item);
@@ -78,10 +86,10 @@ TestCase {
     //       statements and the binding is asked to re-evaluate: only a qsTr binding moves.
     //       No assertion runs between installing and removing it, deliberately -- a failure
     //       there would leave every later case in this process reading rewritten strings.
-    // CONTROL: `qsTr(...)` on the Kirigami.Heading in config.qml replaced by the bare string ->
+    // CONTROL: `qsTr(...)` on the Kirigami.Heading in config.qml, of the text for no one screen, replaced by the bare string ->
     //       "FAIL: the heading is translated text, not a string written into the file: it did
-    //       not change when a translation was loaded", that check alone. Observed 2026-08-21.
-    //       Reverted.
+    //       not change when a translation was loaded", that check alone. Re-observed 2026-12-22,
+    //       reverted.
     function test_the_heading_is_translated_text() {
         const item = loadPane();
         const title = heading(item);
@@ -112,7 +120,7 @@ TestCase {
     // CONTROL: `color: "#ffffff"` added to the Kirigami.Heading in config.qml -- which is
     //       the exact defect the pane shipped with, so this check would have caught it -> "FAIL:
     //       the heading's colour is the theme's text colour, not one written into the file", one
-    //       red in the run, no skips. Observed 2026-08-20. Reverted.
+    //       red in the run, no skips. Re-observed 2026-12-22, reverted.
     function test_the_heading_takes_its_colour_from_the_theme() {
         const item = loadPane();
         const title = heading(item);
@@ -135,12 +143,12 @@ TestCase {
     //       it ended a command that had not finished. Unbounded, the likeliest failure of all
     //       would produce no exit code at all and the pane would stay silent forever.
     // CONTROL: `if (code === 127)` changed to `if (false)` in config.qml's
-    //       launchFailureMessage() -> a missing launcher reported as a missing app; one red, no
-    //       skips. Observed 2026-08-20 against the then-two-arm form. Reverted.
+    //       launchFailureMessage() -> "a missing launcher and a failed start are told apart" red.
+    //       Re-observed 2026-12-22, reverted.
     // CONTROL: `if (code === 124)` changed to `if (false)` -> "FAIL: 'an app that never appeared
     //       and a failed start are told apart: [The WallpaperX app could not be started.] vs
-    //       [the same again]' returned FALSE", one red in the run, no skips. Observed
-    //       2026-08-20. Reverted.
+    //       [the same again]' returned FALSE", one red in the run, no skips. Re-observed
+    //       2026-12-22, reverted.
     function test_a_failed_launch_is_reported() {
         const item = loadPane();
 
@@ -194,9 +202,8 @@ TestCase {
     //       DataSource is pointed at an engine that does not exist first, so the command is
     //       composed and recorded WITHOUT being run: launching for real would either start the
     //       app on the developer's desktop or block this case for the full timeout.
-    // CONTROL: the "timeout N " prefix removed from connectSource() in config.qml -> "FAIL: the
-    //       command the pane runs is bounded by a timeout: [kstart --application
-    //       com.wallpaperx.app]", that check alone. Observed 2026-08-21. Reverted.
+    // CONTROL: the "timeout N" prefix removed from connectSource() in config.qml -> "the command the
+    //       pane runs is bounded by a timeout" red. Re-observed 2026-12-22, reverted.
     // COVERAGE-ASSERT: exactly one command is asserted to have been requested, so a launcher
     //       that was neutered into connecting nothing fails here rather than reading an empty
     //       list and finding nothing wrong with it.
@@ -215,5 +222,413 @@ TestCase {
                "the command the pane runs is bounded by a timeout: [" + command + "]");
         verify(command.indexOf("kstart") !== -1,
                "the command launches through the desktop launcher: [" + command + "]");
+    }
+
+    // ---------------------------------------------------------------------------------- //
+    // What the page says of its screen. The service is played by standInWatch, which takes the place of the
+    // change watch: its module cannot load on this harness. The retry timer is fired by hand once its own
+    // interval has been read, so no case waits it out.
+    // ---------------------------------------------------------------------------------- //
+
+    readonly property string isShown: "WallpaperX's wallpaper for this screen:"
+    // A whole preview of one colour, as the service sends it: 448 x 252 pixels, blue, green, red, in base64.
+    readonly property string bluePixels: "/wAA".repeat(448 * 252)
+    readonly property string greenPixels: "AP8A".repeat(448 * 252)
+
+    Component {
+        id: namedScreen
+        QtObject {
+            property string name
+        }
+    }
+
+    Component {
+        id: settingsDialog
+        QtObject {
+            property bool allScreens: false
+            property var screens: [1, 2]
+        }
+    }
+
+    Component {
+        id: standInRead
+        QtObject {
+            property string output
+            property string outcome
+            property int status
+            property string responseText
+            property bool cancelled: false
+            signal finished()
+            function cancel() { cancelled = true; }
+        }
+    }
+
+    Component {
+        id: standInWatch
+        Item {
+            id: played
+            property bool absent: false
+            property var reads: []
+            signal configChanged()
+            function daemonAbsent() { return absent; }
+            function fetchLabel(output) {
+                const read = standInRead.createObject(played, { output: output });
+                reads.push(read);
+                return read;
+            }
+        }
+    }
+
+    // The library of a WallpaperX from before the page, still loaded by a Plasma that was not restarted.
+    Component {
+        id: olderWatch
+        Item {
+            signal configChanged()
+            function daemonAbsent() { return false; }
+        }
+    }
+
+    // The plugin's own read, against whatever answers on the service's port.
+    Component {
+        id: realWatch
+        Item {
+            signal configChanged()
+            readonly property QtObject real: readProbe.watchFor(this)
+            function daemonAbsent() { return false; }
+            function fetchLabel(output) { return real.fetchLabel(output); }
+        }
+    }
+
+    function dataWith(item, member) {
+        for (let i = 0; i < item.data.length; ++i) {
+            if (item.data[i][member] !== undefined)
+                return item.data[i];
+        }
+        return null;
+    }
+
+    function screenCalled(name) { return createTemporaryObject(namedScreen, suite, { name: name }); }
+
+    // The page as System Settings opens it on the screen `name`; "" for the lock screen's settings, which give none.
+    // `watchComponent` plays the change watch: standInWatch unless given, null to leave the one that cannot load.
+    function pageFor(name, watchComponent) {
+        const item = loadPane();
+        const watch = dataWith(item, "sourceComponent");
+        verify(watch !== null, "the page has a change watch");
+        compare(watch.status, Loader.Error, "the real change watch cannot load on this harness");
+        if (name !== "")
+            item.screen = screenCalled(name);
+        if (watchComponent !== null)
+            watch.sourceComponent = watchComponent === undefined ? standInWatch : watchComponent;
+        return item;
+    }
+
+    function readsOf(item) { return item.watchItem.reads; }
+    function lastRead(item) { return readsOf(item)[readsOf(item).length - 1]; }
+
+    function finish(read, outcome, status, body) {
+        read.outcome = outcome;
+        read.status = status;
+        read.responseText = body;
+        read.finished();
+    }
+
+    function answer(item, told) { finish(lastRead(item), "answered", 200, JSON.stringify(told)); }
+
+    function called(title, picture, preview) {
+        return { set: true, title: title, picture: picture, picture_of: preview === undefined ? "preview 1" : preview,
+                 failed: false };
+    }
+
+    function retryOf(item) { return dataWith(item, "triggeredOnStart"); }
+
+    // Asks again as the retry timer does once `ms` have passed, which has to be the wait it is on.
+    function passWait(item, ms) {
+        const timer = retryOf(item);
+        verify(timer.running, "the page will ask again");
+        compare(timer.interval, ms, "the wait before asking again");
+        const before = readsOf(item).length;
+        timer.stop();
+        timer.triggered();
+        compare(readsOf(item).length, before + 1, "the page asked again");
+    }
+
+    function everyItemIn(item) {
+        let all = [item];
+        for (let i = 0; i < item.children.length; ++i)
+            all = all.concat(everyItemIn(item.children[i]));
+        return all;
+    }
+
+    function part(item) {
+        return everyItemIn(item).find(function (i) { return i.objectName === "wallpaperxScreenShows"; });
+    }
+
+    // The lines of text a user can see about the screen.
+    function saysOf(item) {
+        return everyItemIn(part(item)).filter(function (i) { return i.visible && typeof i.text === "string" && i.text !== ""; })
+                                      .map(function (i) { return i.text; });
+    }
+
+    function buttonOf(item) {
+        return everyItemIn(item).find(function (i) { return typeof i.clicked === "function" && i.text.indexOf("Open WallpaperX") === 0; });
+    }
+
+    // What a click on the page's button would run; nothing runs, for the reason the launch command check gives.
+    function commandOf(item) {
+        const launcher = launcherOf(item);
+        launcher.engine = "wallpaperx-no-such-engine";
+        mouseClick(buttonOf(item));
+        compare(launcher.connectedSources.length, 1, "the button asked to run exactly one command");
+        return launcher.connectedSources[0];
+    }
+
+    // GOAL: S15.1430 -- in System Settings the page asks about the chosen screen, and shows that screen's title and
+    //       picture. False if it asks about another, or shows no picture, or another one.
+    // WHY-THIS-SHAPE: the picture is graded by its address here: this engine refuses to load any, as the lock screen's does.
+    //       That it is drawn is graded in config_pane_desktop_test.cpp.
+    // CONTROL: control_batch.sh 2026-12-22, each reverted, in config.qml: fetchLabel() asked about "DP-9" -> "about the chosen
+    //       screen"; the title's `text: root.title` made "" -> "the title of the screen's wallpaper"; previewSource
+    //       always "" -> "and its picture".
+    function test_the_chosen_screens_title_and_picture_are_shown() {
+        const item = pageFor("DP-1");
+        compare(readsOf(item).length, 1, "the page asked once");
+        compare(lastRead(item).output, "DP-1", "about the chosen screen");
+        compare(saysOf(item), [], "nothing is said before the answer");
+
+        answer(item, called("Rainy Street", suite.bluePixels));
+        compare(saysOf(item), [suite.isShown, "Rainy Street"], "the title of the screen's wallpaper");
+        verify(item.previewSource.toString().endsWith(suite.bluePixels), "and its picture");
+        compare(heading(item).text, "This screen's wallpaper is chosen in WallpaperX", "the heading is of this screen");
+        compare(buttonOf(item).text, "Open WallpaperX for this screen", "and so is the button");
+    }
+
+    // GOAL: S15.1431 -- after a switch to another screen the page shows that one's, and nothing of the earlier screen:
+    //       not what was shown, and not an answer that comes late. False if either stays or appears.
+    // CONTROL: control_batch.sh 2026-12-22, each reverted, in config.qml: `root.answer = null;` deleted from onConnectorChanged ->
+    //       "what was shown of the first screen is gone at once"; the `root.pending !== request` return deleted ->
+    //       "the first screen's late answer is not shown".
+    function test_a_switch_shows_nothing_of_the_earlier_screen() {
+        const item = pageFor("DP-1");
+        answer(item, called("Rainy Street", suite.bluePixels));
+        item.watchItem.configChanged();
+        const late = lastRead(item);
+        compare(readsOf(item).length, 2, "a second question about the first screen is under way");
+
+        item.screen = screenCalled("DP-2");
+        compare(saysOf(item), [], "what was shown of the first screen is gone at once");
+        verify(late.cancelled, "its question is given up");
+        compare(lastRead(item).output, "DP-2", "the second screen is asked about at once");
+        finish(late, "answered", 200, JSON.stringify(called("Late Street", suite.bluePixels)));
+        compare(saysOf(item), [], "the first screen's late answer is not shown");
+        answer(item, called("Calm Lake", suite.greenPixels));
+        compare(saysOf(item), [suite.isShown, "Calm Lake"], "the second screen's is");
+        compare(readsOf(item).length, 3, "and no more was asked");
+    }
+
+    // GOAL: S15.1432 -- for all screens together, and in the lock screen's settings, the page asks about no screen, names no
+    //       wallpaper, and its button opens the app without one. False if it says what one screen shows.
+    // CONTROL: control_batch.sh 2026-12-22, each reverted, in config.qml: everyScreen made false -> "no screen is asked about";
+    //       connector "DP-1" where neither a screen nor a desktop is known -> the lock screen row red; the button's
+    //       text always "for this screen" -> "the button names no screen".
+    function test_no_one_screen_names_no_wallpaper_data() {
+        return [{ tag: "all screens", screen: "DP-1", all: true }, { tag: "lock screen", screen: "", all: false }];
+    }
+    function test_no_one_screen_names_no_wallpaper(row) {
+        const item = pageFor(row.screen);
+        if (row.all) {
+            answer(item, called("Rainy Street", suite.bluePixels));
+            compare(saysOf(item).length, 2, "one screen's wallpaper is named until all are chosen");
+            item.configDialog = createTemporaryObject(settingsDialog, suite, { allScreens: true });
+        }
+        const asked = readsOf(item).length;
+        item.watchItem.configChanged();
+        compare(readsOf(item).length, asked, "no screen is asked about");
+        compare(saysOf(item), [], "no wallpaper is named");
+        compare(heading(item).text, "Each screen's wallpaper is chosen in WallpaperX", "the heading is of every screen");
+        compare(buttonOf(item).text, "Open WallpaperX", "the button names no screen");
+        compare(commandOf(item), "timeout 20 kstart --application com.wallpaperx.app", "and just opens the app");
+    }
+
+    // GOAL: S15.1433 -- each thing that can be wrong is said in its own words. False if one is said as another: a user told
+    //       the service is not running, for one that is busy, starts what is already up.
+    // CONTROL: control_batch.sh 2026-12-22, each reverted, in config.qml: the test behind each reason made false (the text of
+    //       "no answer in time" made "") -> that reason's own row red, all 8. Busy no longer told apart -> "no two
+    //       reasons read the same" too. Test-side: a row deleted -> "every reason was compared".
+    // COVERAGE-ASSERT: the sentences are compared with each other too, and their number asserted.
+    function reasons() {
+        const none = JSON.stringify({ set: false });
+        const failed = JSON.stringify(Object.assign(called("Rainy Street", ""), { failed: true }));
+        return [
+            { tag: "none set", outcome: "answered", status: 200, body: none, says: "No wallpaper is chosen for this screen yet." },
+            { tag: "not drawn", outcome: "answered", status: 200, body: failed, says: "could not be drawn", title: "Rainy Street" },
+            { tag: "not running", outcome: "none", status: 0, body: "", absent: true, says: "service is not running" },
+            { tag: "busy", outcome: "answered", status: 503, body: "{}", says: "service is busy", again: true },
+            { tag: "older service", outcome: "answered", status: 404, body: "{}", says: "is an older one" },
+            { tag: "no answer in time", outcome: "timedOut", status: 0, body: "", says: "did not say what this screen shows", again: true },
+            { tag: "part missing", watch: null, says: "a part of WallpaperX could not be loaded" },
+            { tag: "updated", watch: olderWatch, says: "Log out and in again" }
+        ];
+    }
+    function saidFor(row) {
+        const item = pageFor("DP-1", row.watch);
+        if (row.outcome !== undefined) {
+            item.watchItem.absent = row.absent === true;
+            finish(lastRead(item), row.outcome, row.status, row.body);
+            compare(retryOf(item).running, row.again === true, "asked again only where that can help: " + row.tag);
+        }
+        return saysOf(item);
+    }
+    function test_each_reason_is_said_plainly_data() { return reasons(); }
+    function test_each_reason_is_said_plainly(row) {
+        const says = saidFor(row);
+        compare(says.length, row.title === undefined ? 1 : 2, "the lines shown: " + says);
+        verify(says[0].indexOf(row.says) !== -1, "it says why -- looked for [" + row.says + "] in [" + says[0] + "]");
+        if (row.title !== undefined)
+            compare(says[1], row.title, "and which wallpaper it is");
+    }
+    function test_no_two_reasons_read_the_same() {
+        const said = reasons().map(function (row) { return saidFor(row)[0]; });
+        compare(said.length, 8, "every reason was compared");
+        compare(new Set(said).size, said.length, "no two reasons read the same: " + said.join(" | "));
+    }
+
+    // GOAL: S15.1434 -- one question without an answer, whatever the way, takes nothing away; a second in a row does, and
+    //       says so; and the next answer is shown. False if a single slow moment empties the page, or if what may no longer
+    //       be true stays for good.
+    // CONTROL: control_batch.sh 2026-12-22, each reverted, in config.qml: `failedReads > 1` made `> 0` -> "one lost answer keeps
+    //       what is shown", made `> 99` -> "a second takes it away"; take()'s last askLater() deleted -> "the page will
+    //       ask again".
+    function test_one_lost_answer_keeps_what_is_shown_data() {
+        return [{ tag: "nothing in time", outcome: "timedOut", status: 0, says: "did not say" },
+                { tag: "closed", outcome: "none", status: 0, says: "did not say" },
+                { tag: "cut short", outcome: "unreadable", status: 200, says: "did not say" },
+                { tag: "server error", outcome: "answered", status: 500, says: "did not say" },
+                { tag: "busy", outcome: "answered", status: 503, says: "is busy" }];
+    }
+    function test_one_lost_answer_keeps_what_is_shown(row) {
+        const item = pageFor("DP-1");
+        answer(item, called("Rainy Street", suite.bluePixels));
+        item.watchItem.configChanged();
+        finish(lastRead(item), row.outcome, row.status, "");
+        compare(saysOf(item), [suite.isShown, "Rainy Street"], "one lost answer keeps what is shown");
+        verify(item.previewSource.toString() !== "", "the picture included");
+        passWait(item, 2000);
+        finish(lastRead(item), row.outcome, row.status, "");
+        const says = saysOf(item);
+        compare(says.length, 1, "a second takes it away: " + says);
+        verify(says[0].indexOf(row.says) !== -1, "and it is said: [" + says[0] + "]");
+        passWait(item, 4000);
+        answer(item, called("Calm Lake", suite.greenPixels));
+        compare(saysOf(item), [suite.isShown, "Calm Lake"], "the next answer is shown");
+        verify(!retryOf(item).running, "and nothing more is asked");
+    }
+
+    // GOAL: S15.1435 -- a picture that could not be made is asked for again, three times at most, and appears once it can
+    //       be. False if the page never asks, or never stops.
+    // CONTROL: control_batch.sh 2026-12-22, each reverted, in config.qml: `failedPictures < 3` made `< 99` -> "after three more times
+    //       the page stops asking", made false -> "the page will ask again".
+    function test_a_failed_picture_is_asked_for_three_times_at_most() {
+        const item = pageFor("DP-1");
+        const waits = [2000, 4000, 8000];
+        for (let i = 0; i < waits.length; ++i) {
+            answer(item, called("Rainy Street", null));
+            compare(saysOf(item), [suite.isShown, "Rainy Street"], "the title is shown without it");
+            passWait(item, waits[i]);
+        }
+        answer(item, called("Rainy Street", null));
+        verify(!retryOf(item).running, "after three more times the page stops asking");
+        compare(readsOf(item).length, 4, "four questions in all");
+
+        item.watchItem.configChanged();
+        answer(item, called("Rainy Street", null));
+        passWait(item, 2000);
+        answer(item, called("Rainy Street", suite.bluePixels));
+        verify(item.previewSource.toString().endsWith(suite.bluePixels), "a picture that works the second time is shown");
+        verify(!retryOf(item).running, "and not asked for again");
+    }
+
+    // GOAL: S15.1436 -- while a picture cannot be made, the one shown stays if it is of the same preview, and goes if it is
+    //       of another. False if a wallpaper is shown with the earlier one's picture.
+    // CONTROL: control_batch.sh 2026-12-22, each reverted, in config.qml's take(): the pictureOf comparison made true -> "another
+    //       preview's does not"; keeping the picture made never -> "the same preview's picture stays".
+    function test_a_picture_shown_stays_only_for_its_own_preview() {
+        const item = pageFor("DP-1");
+        answer(item, called("Rainy Street", suite.bluePixels, "preview 1"));
+        const shown = item.previewSource.toString();
+        verify(shown !== "", "a picture is shown");
+        item.watchItem.configChanged();
+        answer(item, called("Rainy Street", null, "preview 1"));
+        compare(item.previewSource.toString(), shown, "the same preview's picture stays");
+        item.watchItem.configChanged();
+        answer(item, called("Calm Lake", null, "preview 2"));
+        compare(item.previewSource.toString(), "", "another preview's does not");
+    }
+
+    // GOAL: S15.1437 -- whatever is on the port, Plasma opens no file and no address for it: a picture is taken as pixels of
+    //       the exact length or not at all, and a title is plain characters. False if a name sent as a picture reaches the
+    //       picture's address, or a title's markup is read, whose images Plasma would load.
+    // WHY-THIS-SHAPE: a name filled up to the exact length is among them: a page that checks the length alone and hands the
+    //       text on passes every other row.
+    // CONTROL: control_batch.sh 2026-12-22, each reverted, in config.qml: any length above 0 taken -> "there is no picture to
+    //       open"; previewSource made the bare text -> "the picture is still only pixels"; the title's PlainText
+    //       deleted -> "and read as plain characters".
+    function test_a_picture_that_is_a_name_opens_nothing_data() {
+        const whole = suite.bluePixels;
+        return [{ tag: "file", picture: "file:///etc/hostname" }, { tag: "path", picture: "/etc/hostname" },
+                { tag: "address", picture: "http://127.0.0.1:18462/config" },
+                { tag: "other picture", picture: "data:image/svg+xml,<svg/>" },
+                { tag: "one short", picture: whole.substring(1) }, { tag: "one long", picture: whole + "A" },
+                { tag: "number", picture: 7 }, { tag: "object", picture: { length: whole.length } },
+                { tag: "name of the exact length", picture: ("file:///etc/hostname?" + whole).substring(0, whole.length), exact: true }];
+    }
+    function test_a_picture_that_is_a_name_opens_nothing(row) {
+        const title = "<img src='http://127.0.0.1:18462/config'>";
+        const item = pageFor("DP-1");
+        answer(item, called(title, row.picture));
+        const address = item.previewSource.toString();
+        if (row.exact === true)
+            compare(address.substring(0, 22), "data:image/bmp;base64,", "the picture is still only pixels");
+        else
+            compare(address, "", "there is no picture to open");
+        compare(saysOf(item), [suite.isShown, title], "the title is shown as it was sent");
+        const lines = everyItemIn(part(item)).filter(function (i) { return i.textFormat !== undefined; });
+        compare(lines.length, 2, "both lines are looked at");
+        for (let i = 0; i < lines.length; ++i)
+            compare(lines[i].textFormat, Text.PlainText, "and read as plain characters: [" + lines[i].text + "]");
+    }
+
+    // GOAL: S15.1438 -- through the plugin's own read, a service from before the page, which has no such address, is said to
+    //       be an older one. False if the page cannot use the read the plugin gives it.
+    // WHY-THIS-SHAPE: the cases above play the read; this one alone shows that the page and the real one fit together.
+    // CONTROL: control_batch.sh 2026-12-22, reverted: ConfigWatch::fetchLabel() in backend/kde/config_read.cpp asking for /config
+    //       -> "an older service is named".
+    function test_an_older_service_is_told_through_the_real_read() {
+        if (!stubDaemon.available())
+            skip(stubDaemon.unavailableReason());
+        const item = pageFor("DP-1", realWatch);
+        verify(item.pending !== null, "the page asked");
+        tryVerify(function () { return item.pending === null; }, 5000, "the read ended");
+        const says = saysOf(item);
+        compare(says.length, 1, "one line: " + says);
+        verify(says[0].indexOf("is an older one") !== -1, "an older service is named: [" + says[0] + "]");
+    }
+
+    // GOAL: S15.1439 -- the button opens the app on the page's screen, and a screen name that a shell would read as anything
+    //       but a name never enters the command. False if it does: whoever names a screen would run what they like as the user.
+    // CONTROL: control_batch.sh 2026-12-22, each reverted, in config.qml's launch(): any name but "" taken -> the "second command"
+    //       row and 7 more red; {0,63} made {0,64} -> the "65 characters" row; the screen never put in -> the "DP-1" row.
+    function test_only_a_harmless_screen_name_enters_the_command_data() {
+        const most = "D".repeat(64);
+        return [{ tag: "DP-1", name: "DP-1", taken: true }, { tag: "HDMI-A-1", name: "HDMI-A-1", taken: true },
+                { tag: "64 characters", name: most, taken: true }, { tag: "65 characters", name: most + "D" },
+                { tag: "second command", name: "DP-1;touch x" }, { tag: "substitution", name: "$(touch x)" },
+                { tag: "space", name: "DP-1 sh" }, { tag: "new line", name: "DP-1\ntouch x" },
+                { tag: "last new line", name: "DP-1\n" }, { tag: "option", name: "-S" }, { tag: "quote", name: "DP-1'" }];
+    }
+    function test_only_a_harmless_screen_name_enters_the_command(row) {
+        const carried = row.taken === true ? " env WALLPAPERX_SCREEN=" + row.name : "";
+        compare(commandOf(pageFor(row.name)), "timeout 20" + carried + " kstart --application com.wallpaperx.app",
+                "the command for this screen name");
     }
 }

@@ -2469,11 +2469,12 @@ void blackLedPreviews(const QString& scratchPath) {
     // WHY-THIS-SHAPE: the provider is asked first, as a tile asks before anyone hovers, so the hover below reads
     //       the start the still remembered, as in the app. The fade has a dark frame before its bright one, so a
     //       still taken at the first frame that is not black is told from the right one.
-    // CONTROL: control_batch.sh, app_library_view, T61a 2026-12-17 and re-run 2026-12-20, each alone, restored, in
-    //       app/library/preview_image_provider.cpp: requestImage()'s `if (reader.supportsAnimation())` made false
-    //       -> "FAIL: P4.479: the still of "black with a mark, then a fade in" shows black, not bright grey"; lookOf()'s
-    //       lit mask 0x00E0E0E0 made 0x00C0C0C0 -> "FAIL: P4.479: the still of "a dark picture first" shows yellow,
-    //       not dark grey". The still picture's row has no break of its own: no change here alters it.
+    // CONTROL: control_batch.sh, app_library_view, re-run 2026-12-22, each alone, restored. app/library/preview_image_provider.cpp:
+    //       requestImage()'s `if (reader.supportsAnimation())` made false -> "FAIL: P4.479: the still of "black with a mark, then a fade
+    //       in" shows black, not bright grey". shared/preview_start.h, whose rule the daemon's still for Plasma's settings follows too:
+    //       lookOf()'s lit mask 0x00E0E0E0 made 0x00C0C0C0 -> "FAIL: P4.479: the still of "a dark picture first" shows yellow, not dark
+    //       grey"; startOfAnimation() keeping the frames of a fade darker than kNearBrightest -> "... "black with a mark, then a fade in"
+    //       shows dark grey, not bright grey". The still picture's row has no break of its own: no change here alters it.
     PreviewImageProvider provider;
     for (qsizetype i = 0; i < qsizetype(fixtures.size()); ++i) {
         QSize size;
@@ -2500,14 +2501,14 @@ void blackLedPreviews(const QString& scratchPath) {
     //       arrives, since a frame passed over at speed is held for 0 ms: waiting on a timer and grabbing would
     //       miss one wrongly drawn. Grabs are compared against the colours the loop may draw, not an exact
     //       sequence, since a slow pass may miss a 150 ms frame; the window's own magenta shows a clear frame.
-    // CONTROL: control_batch.sh, app_library_view, T61a 2026-12-17 and re-run 2026-12-20, each alone, restored. In
+    // CONTROL: control_batch.sh, app_library_view, re-run 2026-12-22, each alone, restored. In
     //       app/library/animated_preview.cpp: Playing's `first(start.frame), looking(start.unfinished)` made
     //       `first(0), looking(true)` -> "FAIL: P4.480: hovering "black with a mark, then a fade in" starts on dark
-    //       grey, not on bright grey"; `bool drawn = frame >= current.first` made `true` -> "... "clear, then black"
-    //       draws a frame before its start (drawn: green, blue, nothing, black, green, ...)", the frames before the
-    //       start seen on each loop; made `|| !current.frame.isNull()` (loops only) -> the same line for both. In
-    //       app/library/preview_image_provider.cpp: previewStartOf()'s `!ended &&` dropped and `<` made `<=` ->
-    //       "FAIL: P4.480: hovering "black throughout" draws nothing in 8 s".
+    //       grey, not on bright grey"; `bool drawn = frame >= current.first` made `true`, or given `|| !current.frame.isNull()` (loops only)
+    //       -> "... "clear, then black" draws a frame before its start". The end of the file missed, by shared/preview_start.h's
+    //       startOfAnimation() calling every search without a start unfinished (`ended` not asked) and
+    //       app/library/preview_image_provider.cpp's previewStartOf() asking `start.frame > reader.imageCount()` for `>=` -> "FAIL: P4.480:
+    //       hovering "black throughout" draws nothing in 8 s".
     // COVERAGE-ASSERT: two loops are seen wrapping back to the start for each animation of several colours, so
     //       the "every loop" half is graded, and a player stuck before its start fails rather than passes.
     for (qsizetype i = 0; i < qsizetype(fixtures.size()); ++i) {

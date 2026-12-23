@@ -49,6 +49,11 @@ constexpr const char* kUsage = "Usage: wallpaperx [FILE...]\n"
                                "a video, a picture, or a Wallpaper Engine wallpaper's folder or its project.json. Everything is\n"
                                "copied.\n";
 
+// The connector name of the screen to choose, from Plasma's settings page (backend/kde/kpackage/contents/ui/config.qml).
+// The environment, not an option: kstart starts the desktop entry, whose command it cannot add to, and an app that does
+// not know the variable still opens.
+constexpr const char* kScreenVariable = "WALLPAPERX_SCREEN";
+
 struct Help {};
 struct Refused {
     QByteArray argument;
@@ -191,8 +196,13 @@ int main(int argc, char* argv[])
     }
     const auto* files = std::get_if<QList<QByteArray>>(&commandLine);
 
+    const QString askedScreen = qEnvironmentVariable(kScreenVariable);
+    // Not for the programs this one starts.
+    qunsetenv(kScreenVariable);
+
     wallpaperx::ApplicationService service;
-    switch (const auto claim = wallpaperx::claimOrHandOver(QDBusConnection::sessionBus(), service, *files); claim.result) {
+    switch (const auto claim = wallpaperx::claimOrHandOver(QDBusConnection::sessionBus(), service, *files, askedScreen);
+            claim.result) {
     case wallpaperx::Claim::Result::First:
         break;
     case wallpaperx::Claim::Result::HandedOver:
@@ -358,10 +368,12 @@ int main(int argc, char* argv[])
     }
     }
 
-    service.setHandler([&front, &importer](const QStringList& paths, const QByteArray& activationToken) {
+    service.setHandler([&front, &importer, &kscreen](const QStringList& paths, const QByteArray& activationToken,
+                                                     const QString& screen) {
         for (const QString& path : paths) {
             importer.importPath(path);
         }
+        kscreen.ask(screen);
         QWindow* window = front;
         if (window == nullptr) {
             return;
@@ -378,6 +390,7 @@ int main(int argc, char* argv[])
     for (const QByteArray& file : *files) {
         importer.importPath(wallpaperx::decodeFileName(file));
     }
+    kscreen.ask(askedScreen);
     kscreen.refresh();
     daemon.refresh();
     plasmaUpdate.check();

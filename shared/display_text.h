@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <string_view>
 
 namespace wallpaperx {
@@ -97,6 +98,25 @@ inline bool isValidUtf8(std::string_view text) {
         i += scalar.length;
     }
     return true;
+}
+
+// `text` as one line for a person to read, valid UTF-8 of at most `most` bytes: a run of control characters and of bytes
+// that are no text is one space, and a mark that only turns the direction, which takes no room, is left out.
+inline std::string oneLine(std::string_view text, std::size_t most) {
+    std::string out;
+    for (std::size_t i = 0; i < text.size() && out.size() < most;) {
+        const utf8::Utf8Scalar scalar = utf8::decodeUtf8(text, i);
+        const std::uint32_t code = scalar.code;
+        if (scalar.valid && !utf8::isControl(code)) {
+            out += text.substr(i, scalar.length);
+        } else if (scalar.valid && code > 0x9F && code != 0x2028 && code != 0x2029) {
+            // One of isDisplayControl()'s marks.
+        } else if (!out.empty() && out.back() != ' ') {
+            out += ' ';
+        }
+        i += scalar.length;
+    }
+    return std::string(utf8::cut(out, most));
 }
 
 // Whether sanitizeForLog() would escape nothing in `text` but a quote or a backslash, which JSON

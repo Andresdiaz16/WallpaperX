@@ -89,6 +89,7 @@ set(WALLPAPERX_APP_LIBRARY_SOURCES
 set(WALLPAPERX_APP_LIBRARY_HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/library/audio_probe.h
     ${CMAKE_CURRENT_SOURCE_DIR}/library/frame_look.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../shared/preview_start.h
     ${CMAKE_CURRENT_SOURCE_DIR}/library/media_file.h
     ${CMAKE_CURRENT_SOURCE_DIR}/library/wpx_package.h
     ${CMAKE_CURRENT_SOURCE_DIR}/../shared/json_document.h

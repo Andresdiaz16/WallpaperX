@@ -64,11 +64,10 @@ private:
     int m_failedAsks = 0;
 };
 
-// One GET of the daemon's /config about one screen, answered once through finished(). Made with this
+// One GET of the daemon's /config or /wallpaper about one screen, answered once through finished(). Made with this
 // plugin's own network manager, not QML's XMLHttpRequest: the lock screen gives its QML engine a
 // manager that refuses every request, and the screen there would read as having no daemon. It asks
-// only the daemon's /config and follows no redirect, so the lock screen's engine gains no other way
-// out. GUI thread.
+// only those two and follows no redirect, so the lock screen's engine gains no other way out. GUI thread.
 class ConfigRead : public QObject {
     Q_OBJECT
     QML_ANONYMOUS
@@ -79,11 +78,11 @@ class ConfigRead : public QObject {
     //   "unreadable" -- a status line came, then nothing known whole: cut short, malformed,
     //                   undecodable, or a 4xx/5xx declaring no length;
     //   "none"       -- nothing answered: refused, or closed before a status line;
-    //   "timedOut"   -- nothing arrived for kTimeoutMs.
+    //   "timedOut"   -- no end of an answer within kTimeoutMs.
     Q_PROPERTY(QString outcome READ outcome NOTIFY finished)
     // The HTTP status when one came, else 0. A timed-out read reports 0 whatever arrived before.
     Q_PROPERTY(int status READ status NOTIFY finished)
-    // An answered read's body. Empty for every other outcome, and for a body past kMaxBodyBytes,
+    // An answered read's body. Empty for every other outcome, and for a body past the question's bound,
     // which still counts as answered.
     Q_PROPERTY(QString responseText READ responseText NOTIFY finished)
 
@@ -91,9 +90,12 @@ public:
     // The most of a body taken in. Whatever holds the port sends it and the shell parses it, so past
     // this the transfer is stopped rather than buffered.
     static constexpr qint64 kMaxBodyBytes = 65536;
+    // Of /wallpaper's answer, which holds a small picture's pixels (config.qml).
+    static constexpr qint64 kMaxLabelBytes = 512 * 1024;
 
-    // How long the read waits with nothing arriving. The daemon answers from memory; a server that
-    // accepts and never answers would otherwise hold main.qml's one read slot for good.
+    // The longest a whole read takes, however the bytes come. The daemon answers /config from memory and /wallpaper within
+    // some 3 seconds; a server that never ends its answer would otherwise hold the one read slot main.qml and
+    // config.qml each have for good.
     static constexpr int kTimeoutMs = 5000;
 
     enum class Outcome { Unfinished, Answered, Unreadable, None, TimedOut };
@@ -106,14 +108,18 @@ public:
     };
 
     // How a read ended, from what Qt reported: its error, the HTTP status (0 for none), the
-    // Content-Length it kept (none when absent), and every byte taken in. A body past kMaxBodyBytes
+    // Content-Length it kept (none when absent), and every byte taken in. A body past `maxBodyBytes`
     // is still an answer, kept empty. A 4xx/5xx is a whole answer only when its declared length
     // arrived exactly, since Qt can report one cut short as the status's own error.
     static Ending ending(QNetworkReply::NetworkError error, int status, std::optional<qint64> declaredLength,
-                         const QByteArray& received);
+                         const QByteArray& received, qint64 maxBodyBytes);
 
-    ConfigRead(const QString& output, QObject* parent);
+    enum class Question { Config, Label };
+    ConfigRead(Question question, const QString& output, QObject* parent);
     ~ConfigRead() override;
+
+    // For an answer nobody waits for any more: ends the transfer, and finished() may never come. While unfinished only.
+    Q_INVOKABLE void cancel() { deleteLater(); }
 
     QString outcome() const;
     int status() const { return m_status; }
@@ -124,12 +130,13 @@ signals:
     void finished();
 
 private:
-    // Moves what has arrived into m_received; false once that is past kMaxBodyBytes.
+    // Moves what has arrived into m_received; false once that is past m_maxBodyBytes.
     bool takeArrived();
     // Ends the transfer, keeping what it established, and finishes.
     void complete();
     void finish(const Ending& ending);
 
+    const qint64 m_maxBodyBytes;
     QPointer<QNetworkReply> m_reply;
     QByteArray m_received;
     Outcome m_outcome = Outcome::Unfinished;
@@ -158,6 +165,8 @@ public:
     // finished() handlers have run; unanswered, it goes with this watch. Read its properties inside
     // the handler, never after.
     Q_INVOKABLE wallpaperx::ConfigRead* fetch(const QString& output);
+    // The same of that screen's wallpaper: its title and preview.
+    Q_INVOKABLE wallpaperx::ConfigRead* fetchLabel(const QString& output);
 
     void classBegin() override {}
     // Keeps the QML files beside the one this was made in loaded for as long as the engine lives.
@@ -165,6 +174,9 @@ public:
 
 signals:
     void configChanged();
+
+private:
+    ConfigRead* read(ConfigRead::Question question, const QString& output);
 };
 
 }  // namespace wallpaperx

@@ -17,16 +17,26 @@ namespace {
 
 constexpr const char* kInterface = "org.freedesktop.Application";
 constexpr int kHandOverTimeoutMs = 10000;
+// Beside the spec's own keys, so an instance from before it only comes forward.
+constexpr const char* kScreenKey = "wallpaperx-screen";
 
 QByteArray activationToken(const QVariantMap& platformData)
 {
     return platformData.value(QStringLiteral("activation-token")).toString().toUtf8();
 }
 
-// What this launch was given to raise a window with, passed on under the spec's keys.
-QVariantMap ownPlatformData()
+QString screenOf(const QVariantMap& platformData)
+{
+    return platformData.value(QString::fromLatin1(kScreenKey)).toString();
+}
+
+// What this launch was given to raise a window with, passed on under the spec's keys, and the screen to choose.
+QVariantMap ownPlatformData(const QString& screen)
 {
     QVariantMap data;
+    if (!screen.isEmpty()) {
+        data.insert(QString::fromLatin1(kScreenKey), screen);
+    }
     if (const QByteArray token = qgetenv("XDG_ACTIVATION_TOKEN"); !token.isEmpty()) {
         data.insert(QStringLiteral("activation-token"), QString::fromUtf8(token));
     }
@@ -41,7 +51,7 @@ QVariantMap ownPlatformData()
 void ApplicationService::Activate(const QVariantMap& platformData)
 {
     if (m_handler) {
-        m_handler({}, activationToken(platformData));
+        m_handler({}, activationToken(platformData), screenOf(platformData));
     }
 }
 
@@ -56,7 +66,7 @@ void ApplicationService::Open(const QStringList& uris, const QVariantMap& platfo
         }
     }
     if (m_handler) {
-        m_handler(paths, activationToken(platformData));
+        m_handler(paths, activationToken(platformData), screenOf(platformData));
     }
 }
 
@@ -76,7 +86,8 @@ std::optional<QString> pathOfFileUri(const QString& uri)
     return path ? std::optional<QString>(decodeFileName(*path)) : std::nullopt;
 }
 
-Claim claimOrHandOver(QDBusConnection bus, ApplicationService& service, const QList<QByteArray>& paths)
+Claim claimOrHandOver(QDBusConnection bus, ApplicationService& service, const QList<QByteArray>& paths,
+                      const QString& screen)
 {
     if (!bus.isConnected() || bus.interface() == nullptr) {
         return {Claim::Result::Alone, QStringLiteral("there is no session bus")};
@@ -106,9 +117,9 @@ Claim claimOrHandOver(QDBusConnection bus, ApplicationService& service, const QL
         QDBusMessage call = QDBusMessage::createMethodCall(name, path, QString::fromLatin1(kInterface),
                                                            uris.isEmpty() ? QStringLiteral("Activate") : QStringLiteral("Open"));
         if (uris.isEmpty()) {
-            call << ownPlatformData();
+            call << ownPlatformData(screen);
         } else {
-            call << uris << ownPlatformData();
+            call << uris << ownPlatformData(screen);
         }
         const QDBusMessage reply = bus.call(call, QDBus::Block, kHandOverTimeoutMs);
         if (reply.type() == QDBusMessage::ReplyMessage) {

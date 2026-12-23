@@ -39,7 +39,7 @@ const char* name(Outcome outcome) {
 void row(const char* what, Error error, int status, std::optional<qint64> declared, const QByteArray& received,
          Outcome outcome, int keptStatus, const QString& body) {
     ++g_rows;
-    const ConfigRead::Ending got = ConfigRead::ending(error, status, declared, received);
+    const ConfigRead::Ending got = ConfigRead::ending(error, status, declared, received, ConfigRead::kMaxBodyBytes);
     if (got.outcome != outcome || got.status != keptStatus || got.body != body) {
         ++g_failures;
         std::printf("FAIL: %s -- got %s, status %d, body of %lld chars; expected %s, status %d, body of %lld chars\n",
@@ -141,7 +141,7 @@ int main() {
     // GOAL: S15.1229 -- more than kMaxBodyBytes ends answered with an empty body, status kept, whatever the
     //       error, a timeout included; exactly kMaxBodyBytes is still an ordinary answer. False if an
     //       oversized read is taken for a timeout, or its body is kept.
-    // CONTROL: control_batch.sh 2026-11-03, each reverted, in ending(): `received.size() > kMaxBodyBytes`
+    // CONTROL: control_batch.sh 2026-12-22, each reverted, in ending() (backend/kde/config_read.cpp): `received.size() > maxBodyBytes`
     //       made `false` -> "FAIL: oversized, NoError" red; the first return made `Outcome::TimedOut` ->
     //       "FAIL: oversized, NoError" red; `>` made `>=` -> "FAIL: exactly kMaxBodyBytes" red.
     const QByteArray oversized(ConfigRead::kMaxBodyBytes + 1, 'a');

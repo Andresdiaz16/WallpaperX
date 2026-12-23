@@ -123,6 +123,7 @@ void KScreenClient::settleReady(QList<Monitor> answer)
     m_unavailableReason.clear();
     m_answer = std::move(answer);
     settled(before);
+    ask(std::exchange(m_asked, {}));
 }
 
 void KScreenClient::rename(int kscreenId, const QString& modelName)
@@ -178,6 +179,18 @@ bool KScreenClient::select(const QString& outputName)
         emit selectionChanged();
     }
     return true;
+}
+
+void KScreenClient::ask(const QString& outputName)
+{
+    if (outputName.isEmpty()) {
+        return;
+    }
+    if (m_state != State::Ready) {
+        m_asked = outputName;
+    } else if (select(outputName)) {
+        emit askedFor();
+    }
 }
 
 } // namespace wallpaperx

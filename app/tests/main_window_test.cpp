@@ -5,7 +5,7 @@
 // DaemonClient and ApplyController talking to stand-ins for the daemon and plasmashell. Each phase has a
 // window and stand-ins of its own (App below), so it finds alone what it finds in the whole run. Goals
 // S15.54, S15.55, S15.82, S15.243, S15.245, S15.248-S15.250, S15.483-S15.486, S15.913, S15.1262-S15.1272, S15.1274, S15.1275,
-// S15.1280-S15.1284, S15.1290-S15.1294, S15.1350-S15.1356 and P4.382-P4.384 in GOALS.md, and those named below. Moving and resizing the window, the blur and the glow are the
+// S15.1280-S15.1284, S15.1290-S15.1294, S15.1350-S15.1356, S15.1460-S15.1462, S15.1465 and P4.382-P4.384 in GOALS.md, and those named below. Moving and resizing the window, the blur and the glow are the
 // live desktop's.
 
 #include "apply_controller.h"
@@ -105,7 +105,7 @@ using wallpaperx::testing::notVerified;
 
 namespace {
 
-constexpr const char* kGoals = "S15.54, S15.55, S15.82, S15.243, S15.245, S15.248-S15.250, S15.483-S15.486, S15.913, S15.1262-S15.1272, S15.1274, S15.1275, S15.1280-S15.1284, S15.1290-S15.1294, S15.1350-S15.1356, S15.1380-S15.1386, P4.18, P4.30, "
+constexpr const char* kGoals = "S15.54, S15.55, S15.82, S15.243, S15.245, S15.248-S15.250, S15.483-S15.486, S15.913, S15.1262-S15.1272, S15.1274, S15.1275, S15.1280-S15.1284, S15.1290-S15.1294, S15.1350-S15.1356, S15.1380-S15.1386, S15.1460-S15.1462, S15.1465, P4.18, P4.30, "
                                "P4.382-P4.384, P4.400, P4.416, P4.419, P4.420, P4.432, P4.435, P4.436, P4.443, P4.451, P4.452, P4.471, P4.475";
 constexpr int kWaitMs = 5000;
 
@@ -296,6 +296,8 @@ struct Given {
     bool canMinimise = true;
     // The daemon has its name and answers no GetStatus, until a phase releases them. It then has nothing to be read.
     bool daemonHangs = false;
+    // The screen the app is started for, asked for before anything is read, as main.cpp does.
+    QString asked = {};
 };
 
 // Every value a colour of the window has had, from before anything was read: one of a moment is among them.
@@ -408,6 +410,7 @@ public:
             notVerified(kGoals, "the offscreen window was never exposed and active");
             return;
         }
+        client->ask(given.asked);
         client->refresh();
         const auto want = parseKScreenConfig(fake->config.toMap());
         const auto screensRead = [&] {
@@ -814,6 +817,85 @@ QString accentOf(QRgb colour) {
     image.fill(colour);
     const auto accent = pictureColor(image);
     return accent ? accent->name() : QStringLiteral("(none)");
+}
+
+// GOAL: S15.1460 -- started for a screen that is not the primary, the window comes up on it and its wallpaper. S15.1461: a screen asked for of
+//       the open window closes the settings and shows that screen, also when it was the chosen one; with none open they stay closed.
+//       S15.1462: a name that is no screen here leaves the settings open and the screen as it was.
+// WHY-THIS-SHAPE: asked of the KScreenClient, as main.cpp's handler does; how the name gets there is app_single_instance's (screenAsked).
+//       Each row starts from the settings as given, so that one which only turns them over is caught where none were open.
+// CONTROL: control_batch.sh 2026-12-22, each alone, reverted: app/kde/kscreen_client.cpp, settleReady()'s ask() deleted -> red, "S15.1460:
+//       started for DP-2 the window has [DP-1"; ask() saying so whatever select() answers -> red, "S15.1462: asked for one there is none of";
+//       app/qml/Main.qml, onAskedFor() emptied -> red, "S15.1461: asked for DP-1, the settings open 1"; its test of settingsOpen removed ->
+//       red, "S15.1461: asked for DP-1, no settings open"; made onSelectionChanged() -> red, "S15.1461: asked for DP-1, the chosen one".
+void screenAskedFor(const QString& scratch) {
+    Given given{.screens = twoScreens(), .wallpapers = someWallpapers(),
+                .showing = {{QStringLiteral("DP-1"), QStringLiteral("river")}, {QStringLiteral("DP-2"), QStringLiteral("ocean")}}};
+    given.asked = QStringLiteral("DP-2");
+    App app(scratch + QStringLiteral("/asked"), given);
+    if (!app.ok()) return;
+    const QString studio = QStringLiteral("DP-1, settings 0, Showing now|River|Set on Studio again|On Studio");
+    const QString dell = QStringLiteral("DP-2, settings 0, Showing now|Ocean Waves|Set on Dell again|On Dell");
+    const auto seen = [&] {
+        settle(*app.window);
+        const QQuickItem* const settings = viewIn(app.root(), "SettingsView");
+        const bool open = settings != nullptr && settings->isVisible();
+        return QStringLiteral("%1, settings %2, %3").arg(app.client->selectedOutput()).arg(open).arg(open ? QString() : app.panelSays());
+    };
+    const QString atStart = seen();
+    expect(atStart == dell, QStringLiteral("S15.1460: started for DP-2 the window has [%1]").arg(atStart));
+
+    struct Row {
+        const char* id;
+        const char* what;
+        QString name;
+        bool settings;
+        QString want;
+    };
+    const QString inSettings = QStringLiteral("DP-1, settings 1, ");
+    for (const Row& row : {Row{"S15.1461", "DP-1", QStringLiteral("DP-1"), true, studio}, Row{"S15.1461", "DP-1, the chosen one", QStringLiteral("DP-1"), true, studio},
+                           Row{"S15.1461", "DP-1, no settings open", QStringLiteral("DP-1"), false, studio},
+                           Row{"S15.1462", "one there is none of", QStringLiteral("DP-9"), true, inSettings}, Row{"S15.1462", "none", {}, true, inSettings},
+                           Row{"S15.1462", "a hostile one", QStringLiteral("DP-2\n<b>%1</b>; rm -rf ~"), true, inSettings},
+                           Row{"S15.1461", "DP-2", QStringLiteral("DP-2"), true, dell}}) {
+        everyScreenSettings(*app.window, row.settings);
+        app.client->ask(row.name);
+        const QString now = seen();
+        expect(now == row.want, QStringLiteral("%1: asked for %2, the settings open %3, the window has [%4]")
+                                    .arg(QLatin1String(row.id), QLatin1String(row.what)).arg(row.settings).arg(now));
+    }
+
+    // GOAL: S15.1465 -- with a wallpaper opened from the library, a screen asked for has the panel show what it has, whether it is the chosen
+    //       one or another, and with the settings open too. A name that is no screen here leaves the opened one, and so does a click on
+    //       another screen in the window.
+    // WHY-THIS-SHAPE: the rows above open nothing, so the panel follows the screen there whatever the request does. Here Night, which no
+    //       screen shows, is opened anew before each row, checked, or a row could pass on what the one before left.
+    // CONTROL: control_batch.sh 2026-12-22, each alone, reverted: app/qml/Main.qml, onAskedFor() without its window.open() -> red, "S15.1465:
+    //       Night opened and the chosen screen asked for"; opening only where the screen stayed the same -> red, "another screen asked
+    //       for"; opening only where no settings were closed -> red, "a screen asked for from the settings"; onChosenScreenChanged
+    //       emptying openedPath -> red, "another screen clicked"; app/kde/kscreen_client.cpp, ask() saying so whatever select()
+    //       answers -> red, "an unknown screen asked for".
+    struct Request {
+        const char* what;
+        bool settings;
+        std::function<void()> act;
+        QString want;
+    };
+    const auto ask = [&](const char* name) { return [&app, name] { app.client->ask(QLatin1String(name)); }; };
+    for (const Request& row : {Request{"the chosen screen asked for", false, ask("DP-2"), dell}, Request{"another screen asked for", false, ask("DP-1"), studio},
+                               Request{"a screen asked for from the settings", true, ask("DP-2"), dell},
+                               Request{"an unknown screen asked for", false, ask("DP-9"), QStringLiteral("DP-2, settings 0, Night|Set on Dell|On Dell")},
+                               Request{"another screen clicked", false, [&app] { app.click(app.screen("DP-1"), "Studio"); },
+                                       QStringLiteral("DP-1, settings 0, Night|Set on Studio|On Studio")}}) {
+        everyScreenSettings(*app.window, false);
+        app.click(app.tile("night"), "Night");
+        const QString before = seen();
+        everyScreenSettings(*app.window, row.settings);
+        row.act();
+        const QString now = seen();
+        expect(before.contains(u"settings 0, Night|Set on ") && now == row.want,
+               QStringLiteral("S15.1465: Night opened and %1, the window had [%2], then [%3]").arg(QLatin1String(row.what), before, now));
+    }
 }
 
 void openingChangesNothing(const QString& scratch) {
@@ -4569,6 +4651,7 @@ int main(int argc, char* argv[]) {
     // The window: what it shows, opens, says and closes.
     const std::pair<const char*, void (*)(const QString&)> windowPhases[] = {
         {"screenFollowed", screenFollowed},       {"openingChangesNothing", openingChangesNothing},
+        {"screenAskedFor", screenAskedFor},
         {"doubleClick", doubleClick},             {"importOpens", importOpens},
         {"importWindow", importWindow},           {"droppedFiles", droppedFiles},
         {"panelColour", panelColour},

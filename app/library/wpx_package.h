@@ -257,7 +257,7 @@ public:
 
 inline constexpr const char* kPreviewProviderId = "wallpaperx-preview";
 inline constexpr qint64 kMaxManifestBytes = qint64(manifest::kMaxManifestBytes);
-inline constexpr qint64 kMaxPreviewBytes = 32 << 20;
+inline constexpr qint64 kMaxPreviewBytes = qint64(manifest::kMaxPreviewBytes);
 constexpr const char* kPausedKey = manifest::kPausedKey;
 
 // The manifest fields of a wallpaper.json; the file fields are left empty. The error is a

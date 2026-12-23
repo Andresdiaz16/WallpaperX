@@ -182,6 +182,16 @@ ApplicationWindow {
         window.applier.forgetEveryScreenFailures();
     }
 
+    // Another program asked for a screen: what it has is to be seen, as after a click on the chosen screen.
+    Connections {
+        target: window.kscreen
+        function onAskedFor() {
+            if (window.settingsOpen)
+                window.toggleSettings();
+            window.open(window.chosenFolder);
+        }
+    }
+
     // What the chosen screen shows: its colour is the window's accent, and the window's tint is made from it. Never the
     // wallpaper open beside the library, whose colour is only the panel's.
     readonly property url chosenPicture: window.shown[window.kscreen.selectedOutput]?.preview ?? ""

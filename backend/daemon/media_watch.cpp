@@ -72,20 +72,7 @@ constexpr const char* kOwnerRule =
     "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',"
     "member='NameOwnerChanged',arg0namespace='org.mpris.MediaPlayer2'";
 
-// One line of at most kMaxTextBytes.
-std::string cleaned(std::string_view text) {
-    std::string out;
-    for (std::size_t i = 0; i < text.size() && out.size() < kMaxTextBytes;) {
-        const utf8::Utf8Scalar scalar = utf8::decodeUtf8(text, i);
-        if (scalar.valid && !utf8::isControl(scalar.code)) {
-            out += text.substr(i, scalar.length);
-        } else if (!out.empty() && out.back() != ' ') {
-            out += ' ';
-        }
-        i += scalar.length;
-    }
-    return std::string(utf8::cut(out, kMaxTextBytes));
-}
+std::string cleaned(std::string_view text) { return oneLine(text, kMaxTextBytes); }
 
 // What a player says of itself in one message.
 struct Said {

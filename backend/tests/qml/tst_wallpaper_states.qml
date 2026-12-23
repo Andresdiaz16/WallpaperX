@@ -251,7 +251,7 @@ TestCase {
     //       replaced by `false` reds row 5-unknown with 'the state this drive derives. Actual
     //       (): unset. Expected (): unknown'; the unreadable arm of describe() made to return
     //       the not-running text reds both row 4s on the message half instead, with 'looked for
-    //       [cannot read] in [WallpaperX is not running....]'. Per-cause list in the report.
+    //       [cannot read] in [<the not-running text>]'. Per-cause list in the report.
     function test_each_cause_is_told_apart(testCase) {
         const item = drivenPlugin(testCase);
         compare(item.screenState, testCase.state, "the state this drive derives");
@@ -266,9 +266,9 @@ TestCase {
     //       service that is already up, while the daemon had supplied the real reason.
     // WHY-THIS-SHAPE: every pair, not just the refused/unreachable pair the defect came from;
     //       a per-pair loop is what makes a *future* collapse of any other two arms fail here.
-    // CONTROL: the unreadable arm of describe() changed to return the not-running string -- red
-    //       with 'two causes share one message: 2-unreachable and 4-unreadable-not-json both
-    //       show [WallpaperX is not running.\nStart the wallpaperx-daemon service.]'. Reverted.
+    // CONTROL: the unreadable arm of describe() changed to return the unreachable arm's string --
+    //       red with 'two causes share one message: 2-unreachable and 4-unreadable-not-json both
+    //       show [...]', and that string. Reverted.
     // COVERAGE-ASSERT: the pair count is asserted, so trimming the case table (or a `continue`
     //       that skips rows) fails instead of quietly comparing less. Seen red by shortening
     //       the inner loop by one: 'every distinct-cause pair was compared. Actual (): 26.
@@ -562,9 +562,8 @@ TestCase {
     //       is kept alive to the end, so its watch -- the reads' parent -- cannot be what freed them.
     // CONTROL: control_batch.sh 2026-11-02, reverted: `deleteLater();` deleted from ConfigRead::finish()
     //       (backend/kde/config_read.cpp) -> "every answered read was freed while its plugin lives.
-    //       Actual (): 11 Expected (): 0". A second break, fetch() making the read with no parent, no C++
-    //       ownership and no deleteLater -> the same line. Both re-run on config_read.cpp,
-    //       control_batch.sh 2026-11-02, both red on that line.
+    //       Actual (): 11 Expected (): 0". A second break, ConfigWatch::read() making the read with no
+    //       parent and no C++ ownership, and no deleteLater -> the same line, re-run 2026-12-22.
     // COVERAGE-ASSERT: each refresh is required to have made exactly one read, and all N to be answered
     //       and applied, so the count is graded over N handled reads and not over none.
     function test_every_handled_read_is_freed() {
@@ -644,9 +643,9 @@ TestCase {
     //       The wait is bounded well below the read's own timeout and the read must never have
     //       finished: a read that outlived its plugin is ended by that timeout and frees itself, so a
     //       5 s wait on the live count alone passes for it.
-    // CONTROL: control_batch.sh 2026-11-03, reverted: ConfigWatch::fetch() in backend/kde/config_read.cpp making the read with no
+    // CONTROL: control_batch.sh 2026-12-22, reverted: ConfigWatch::read() in backend/kde/config_read.cpp making the read with no
     //       parent -> "a read held unanswered is freed with its plugin. Actual (): 1 Expected (): 0" red.
-    //       Test-side, same batch: boundMs made 6000 -> "the wait (6000 ms) ends well before a read's own
+    //       Test-side, 2026-11-03: boundMs made 6000 -> "the wait (6000 ms) ends well before a read's own
     //       timeout (5000 ms)" red.
     // COVERAGE-ASSERT: the wait bound is asserted to be below ConfigRead::kTimeoutMs, read off the
     //       constant, so raising the bound or lowering the timeout fails here instead of going vacuous.
@@ -682,7 +681,7 @@ TestCase {
     //       practice, be read first. That ordering is across two connections, so this is a strong
     //       window rather than a proof. The plugin's watch going away is the wait, not the read's
     //       freeing, so this case does not depend on the one above passing.
-    // CONTROL: control_batch.sh 2026-11-02, reverted: ConfigWatch::fetch() (backend/kde/
+    // CONTROL: control_batch.sh 2026-12-22, reverted: ConfigWatch::read() (backend/kde/
     //       config_read.cpp) making the read with no parent -> "no read finished for the answer that
     //       reached a destroyed plugin. Actual (): 2 Expected (): 1" red.
     function test_an_answer_after_the_plugin_is_destroyed_runs_nothing() {
@@ -728,10 +727,10 @@ TestCase {
     //       unreadable. A check driven with garbage would be satisfied by the JSON parser and
     //       would say nothing about the bound. Served chunked, so no declared length is involved;
     //       the case below serves the same body with one.
-    // CONTROL: control_batch.sh 2026-11-03, reverted, ConfigRead in backend/kde/config_read.cpp:
+    // CONTROL: control_batch.sh 2026-12-22, reverted, ConfigRead in backend/kde/config_read.cpp:
     //       takeArrived() always taking the bytes and returning true, and ending()'s
-    //       `received.size() > kMaxBodyBytes` test made `false` -> "an oversized reply with no declared
-    //       length is unreadable" red. Not taken for a timeout (S15.1229): control_batch.sh 2026-11-03,
+    //       `received.size() > maxBodyBytes` test made `false` -> "an oversized reply with no declared
+    //       length is unreadable" red. Not taken for a timeout (S15.1229): the same day,
     //       reverted, ending()'s first return made `Outcome::TimedOut` (status kept) -> "the plugin
     //       made exactly one request" red in this, the declared-length and the endless case: the kept
     //       answer is retried. The state line stays green under that break, since the retry's unkept
@@ -766,7 +765,7 @@ TestCase {
     //       Under the defect this does not fail, it ABORTS -- and a crash in a shared function
     //       destroys the other row's diagnostics too. Kept apart so a regression prints as one
     //       named case dying rather than as the file going silent.
-    // CONTROL: control_batch.sh 2026-11-03, reverted: the break named on the chunked case above
+    // CONTROL: control_batch.sh 2026-12-22, reverted: the break named on the chunked case above
     //       (backend/kde/config_read.cpp) -> "an oversized reply that declares its length is
     //       unreadable" red. The crash half is graded by the endless case below, where the read is
     //       certain to stop inside readyRead; a 70,000-byte body may have finished before it is read.
@@ -857,9 +856,10 @@ TestCase {
     // WHY-THIS-SHAPE: timed from the refresh and bounded on both sides: an upper bound alone would
     //       pass a read ended at once by any failure, which is not the timeout. The stub stalls for up
     //       to 12 s, past the wait, so its own 503 cannot be what ends the read.
-    // CONTROL: control_batch.sh 2026-11-03, reverted, each, backend/kde/config_read.cpp/.h and main.qml:
-    //       `request.setTransferTimeout(kTimeoutMs);` deleted -> "'a read nobody answers ends' returned
-    //       FALSE"; kTimeoutMs made 1000 -> "a read nobody answers ends in about 5 s (took 1006 ms)" red;
+    // CONTROL: control_batch.sh 2026-12-22, reverted, each, backend/kde/config_read.cpp/.h:
+    //       the `QTimer::singleShot(kTimeoutMs, ...)` in ConfigRead's constructor deleted -> "'a read nobody
+    //       answers ends' returned FALSE"; kTimeoutMs made 1000 -> "a read nobody answers ends in about 5 s
+    //       (took 1... ms)" red. 2026-11-03, reverted, backend/kde/kpackage/contents/ui/main.qml:
     //       main.qml's `const keep = ...` made `false` -> "and the last answer stays on screen",
     //       'Actual (): unreachable'. The later-notice half has no control of its own.
     function test_a_server_that_never_answers_ends_the_read_in_about_5_s() {
@@ -2013,6 +2013,8 @@ TestCase {
     // CONTROL: the `if (notice.status === Loader.Error)` branch deleted from describe() in
     //       backend/kde/kpackage/contents/ui/main.qml -> "an unloadable change watch is named as the
     //       cause" red, showing "does not know this screen". Re-observed 2026-11-05.
+    //       That arm made to add "Start the wallpaperx-daemon service" -> "and not a cause it could no
+    //       longer follow" red, 2026-12-22, reverted.
     function test_an_unloadable_watch_is_named_as_the_cause() {
         const item = loadHost().item;
         const watch = childNamed(item, "wallpaperxConfigWatch");
@@ -2028,7 +2030,7 @@ TestCase {
             const shown = item.describe();
             verify(shown.indexOf("cannot follow changes") !== -1,
                    "an unloadable change watch is named as the cause [" + shown + "]");
-            verify(shown.indexOf("does not know this screen") === -1 && shown.indexOf("is not running") === -1,
+            verify(shown.indexOf("does not know this screen") === -1 && shown.indexOf(suite.unreachableFragment) === -1,
                    "and not a cause it could no longer follow [" + shown + "]");
         }
     }

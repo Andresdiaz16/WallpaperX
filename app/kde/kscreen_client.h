@@ -58,8 +58,13 @@ public:
     Q_INVOKABLE void refresh();
     // False, changing nothing, unless `outputName` is a selectable monitor.
     Q_INVOKABLE bool select(const QString& outputName);
+    // select() for a request from outside the app, any text: made at the next answer while there is none yet, and dropped
+    // when that lists no such screen. Empty asks nothing.
+    void ask(const QString& outputName);
 
 signals:
+    // An ask() chose its screen, also when that was the chosen one already.
+    void askedFor();
     void stateChanged();
     void monitorsChanged();
     void selectionChanged();
@@ -93,6 +98,8 @@ private:
     // whatever this names. A failed or pending read is not an answer and keeps it.
     QString m_selection;
     bool m_userChose = false;
+    // ask()'s screen while no answer is there to look for it in; else empty.
+    QString m_asked;
 };
 
 } // namespace wallpaperx

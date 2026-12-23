@@ -76,6 +76,10 @@ private:
     WallpaperManager& m_manager;
     int m_port;
 
+    // Readable once the destructor has begun, for an answer that waits; -1 if it could not be made. Closed once the thread
+    // has ended.
+    const int m_stopFd;
+
     // By pointer so httplib.h -- 700 KB header-only -- is compiled once, here.
     std::unique_ptr<httplib::Server> m_server;
 

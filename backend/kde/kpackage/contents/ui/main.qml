@@ -25,8 +25,8 @@ WallpaperItem {
     // The request still awaiting a reply, and whether something said the answer may have changed
     // since it was sent: that change may postdate its answer, so one more read follows it. However
     // many arrive meanwhile, that is one read, so the notices' sender cannot pile requests up. Never
-    // abandoned here: a replacement would wait on the same server. The read gives up on its own after
-    // a few seconds with nothing arriving.
+    // abandoned here: a replacement would wait on the same server. The read ends on its own within a
+    // few seconds, however the bytes come.
     property var pending: null
     property bool askAgain: false
 
@@ -144,7 +144,7 @@ WallpaperItem {
             return qsTr("WallpaperX cannot follow changes on this screen:\nits module could not be loaded.");
         }
         if (root.screenState === "unreachable") {
-            return qsTr("WallpaperX is not running.\nStart the wallpaperx-daemon service.");
+            return qsTr("WallpaperX did not answer; it may not be running.\nStart the wallpaperx-daemon service if it is not.");
         }
         if (root.screenState === "refused") {
             return qsTr("WallpaperX is running, but refused this screen's request:\n%1")

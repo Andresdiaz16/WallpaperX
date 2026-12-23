@@ -30,6 +30,8 @@ namespace wallpaperx::manifest {
 
 inline constexpr const char* kManifestName = "wallpaper.json";
 inline constexpr std::size_t kMaxManifestBytes = 1 << 20;
+// The largest preview picture shown, by the app and in Plasma's settings alike.
+inline constexpr std::size_t kMaxPreviewBytes = 32 << 20;
 inline constexpr double kMaxVolume = 1.0;
 
 inline constexpr const char* kSpeedKey = "speed";

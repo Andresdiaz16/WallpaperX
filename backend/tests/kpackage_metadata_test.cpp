@@ -19,7 +19,7 @@
 // It grades one Step 10 fact for the same reason, added in the same shape: the address the
 // wallpaper QML asks the daemon at (S10.11). The plugin builds that address from
 // HttpServer::kDefaultPort; a second copy written into main.qml could disagree with it, and the
-// plugin would then report "WallpaperX is not running" on a machine where it is running.
+// plugin would then report "WallpaperX did not answer" on a machine where it is running.
 //
 // Its own target rather than a phase of an existing test, and deliberately outside the
 // if(WALLPAPERX_BUILD_KDE_PLUGIN) guard: everything here is text in the source tree, so it
@@ -1087,12 +1087,9 @@ void runNoWallpaperSettingsChecks() {
     //       dozen more). Searched as text because the claim is about the file that ships: a
     //       build that loaded it and inspected properties would answer for one instance under
     //       one Plasma version.
-    // WHAT THIS DOES NOT COVER: the CONVENTIONAL writer, not every writer. A pane that POSTed to
-    //       the daemon's HTTP endpoint, called it over DBus, or assigned into
-    //       WallpaperItem.configuration directly would write wallpaper state and carry no `cfg_`
-    //       anywhere. This check would pass. S11.3 is therefore established against the route a
-    //       Plasma config page actually takes, and asserted by reading rather than by test
-    //       against the rest.
+    // WHAT THIS DOES NOT COVER: this check, the CONVENTIONAL writer only. A pane sending a request of its
+    //       own is graded below; one that called the daemon over DBus, or assigned into
+    //       WallpaperItem.configuration directly, would carry neither and pass both.
     // CONTROL: `property string cfg_WallpaperPath` added to config.qml's root -> "FAIL: the
     //       settings pane declares no cfg_ property, so it writes no wallpaper state",
     //       printing "contents/ui/config.qml carries a config-writing property at byte 1122:
@@ -1109,6 +1106,23 @@ void runNoWallpaperSettingsChecks() {
         std::fprintf(stderr, "  contents/ui/config.qml carries a config-writing property at byte %zu: %s\n",
                      at, text->substr(at, 40).c_str());
     }
+
+    // GOAL: S11.3 -- the pane sends no request of its own, so nothing it does can set a wallpaper through the
+    //       daemon's port: what it knows it asks through the plugin's read, which can only ask. False if it holds
+    //       an XMLHttpRequest, or an address outside comments.
+    // WHY-THIS-SHAPE: S10.11's two broad scans, for the reason given there. Watching a loaded pane instead would show
+    //       only that it sent nothing in the states that were driven.
+    // CONTROL: control_batch.sh 2026-12-22, each reverted: a function returning `new XMLHttpRequest()` added to backend/kde/
+    //       kpackage/contents/ui/config.qml -> "the settings pane makes no XMLHttpRequest of its own"; a property
+    //       "http://localhost:1/config" -> "the settings pane names no address outside comments".
+    if (!urlScannerWorks()) {
+        harnessFailure("this file's URL scanner failed its own cases, so whether config.qml sends requests is not graded");
+        return;
+    }
+    check(blankComments(*text, StringBodies::Blank).find("XMLHttpRequest") == std::string::npos,
+          "the settings pane makes no XMLHttpRequest of its own");
+    check(blankComments(*text, StringBodies::Keep).find("://") == std::string::npos,
+          "the settings pane names no address outside comments");
 
     // GOAL: S11.5 -- the package declares no KConfigXT schema, deliberately.
     //       WallpaperItem.configuration is a KConfigPropertyMap built from contents/config/
@@ -1171,7 +1185,7 @@ void runDaemonPortChecks() {
     //       agree as long as main.qml keeps no copy of its own. False if main.qml spells a loopback
     //       URL: that copy is written in another language in another file, nothing makes it agree,
     //       and when it disagrees every request fails to connect, which the plugin renders as
-    //       "WallpaperX is not running" on a machine where the daemon is running fine.
+    //       "WallpaperX did not answer; it may not be running" where the daemon is running fine.
     // WHY-THIS-SHAPE: the QML side has to be read as text (nothing here can run a QML engine), and an
     //       absence check passes over every spelling its scanner cannot see. So beside the self-tested
     //       loopback-URL scanner, two broad scans grade what would reach the daemon whatever its

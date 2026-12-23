@@ -612,6 +612,7 @@ constexpr ProbeType kConfigProbeTypes[] = {
     {"ColumnLayout", "QtQuick.Layouts"},
     {"Heading", "org.kde.kirigami"},
     {"DataSource", "org.kde.plasma.plasma5support"},
+    {"WallpaperItem", "org.kde.plasma.plasmoid"},
 };
 constexpr ProbeType kWindowsProbeTypes[] = {
     {"Item", "QtQuick"},
@@ -644,9 +645,12 @@ constexpr PackageQmlFile kPackageQml[] = {
     //       copy; re-observed 2026-11-05 via control_batch.sh.
     {"contents/ui/ConfigWatch.qml", "import \"WallpaperXPlugin\"\n", kWatchProbeTypes, std::size(kWatchProbeTypes), "watch",
      true},
+    // CONTROL: test-side, by hand 2026-12-22: a stand-in linter, real qmllint but blind to this row's plasmoid
+    //       probe -> config.qml's verdict withheld, naming org.kde.plasma.plasmoid; with that probe dropped from
+    //       kConfigProbeTypes the same stand-in called config.qml clean.
     {"contents/ui/config.qml",
      "import QtQuick\nimport QtQuick.Controls\nimport QtQuick.Layouts\n"
-     "import org.kde.kirigami\nimport org.kde.plasma.plasma5support\n",
+     "import org.kde.kirigami\nimport org.kde.plasma.plasma5support\nimport org.kde.plasma.plasmoid\n",
      kConfigProbeTypes, std::size(kConfigProbeTypes), "config", false},
     // GOAL: the window watcher's QML is linted like the rest of the package, with the linter proven
     //       to read Plasma's task manager and KWindowSystem types first.

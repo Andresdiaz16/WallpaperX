@@ -4902,7 +4902,7 @@ void runAgreementChecks(httplib::Client& cli, sdbus::IProxy& proxy, WallpaperMan
         } catch (const std::exception& e) {
             rejected = e.what();
         }
-        // CONTROL: backend/daemon/http_server.cpp:284, /config publishes `it->second.path` raw, control_batch
+        // CONTROL: backend/daemon/http_server.cpp, /config publishes `it->second.path` raw, control_batch
         //       2026-10-15, http_config_lavapipe -> "FAIL: the display-escaped path a client reads from `path` is
         //       refused by SetWallpaper", with the agreement, escaping and "different strings" lines; restored, green.
         check(!rejected.empty(), "the display-escaped path a client reads from `path` is refused by SetWallpaper");

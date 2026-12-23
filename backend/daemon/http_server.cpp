@@ -4,6 +4,7 @@
 
 #include "ascii_case.h"
 #include "log_escape.h"
+#include "wallpaper_label.h"
 #include "wallpaper_manager.h"
 
 #include <httplib.h>
@@ -16,13 +17,18 @@
 #include <cstring>
 #include <utility>
 #include <exception>
+#include <functional>
+#include <optional>
+#include <semaphore>
 #include <stdexcept>
 #include <thread>
 #include <string>
 #include <string_view>
 #include <system_error>
 
+#include <sys/eventfd.h>
 #include <sys/socket.h>
+#include <unistd.h>
 
 #ifndef WALLPAPERX_VERSION
 // From CMake's project(... VERSION), so /health cannot report a version the build isn't.
@@ -43,7 +49,8 @@ constexpr size_t kMaxPayloadBytes = 8 * 1024;
 // restarts it, so it bounds a silent client rather than a slow one. It also bounds shutdown,
 // since Server::stop() closes only the listening socket -- a connection that goes quiet holds
 // the serving thread this long and the destructor joins it. Sub-second because the traffic is
-// loopback, GET-only and 8 kB-capped.
+// loopback, GET-only and 8 kB-capped. The one answer that waits longer, for a preview, is ended
+// by m_stopFd.
 constexpr time_t kIoTimeoutSeconds = 0;
 constexpr time_t kIoTimeoutMicroseconds = 500000;
 
@@ -114,6 +121,18 @@ bool parseIdentity(const httplib::Request& req, IdentityKind& outKind, std::stri
     return true;
 }
 
+// /wallpaper waits for a disk and for a process, on a thread that /config needs too, so few are answered at once.
+std::counting_semaphore<2> labelTurns{2};
+struct LabelTurn {
+    const bool taken = labelTurns.try_acquire();
+    LabelTurn() = default;
+    LabelTurn(const LabelTurn&) = delete;
+    LabelTurn& operator=(const LabelTurn&) = delete;
+    ~LabelTurn() {
+        if (taken) labelTurns.release();
+    }
+};
+
 // Whether a request's Host line names this computer's own loopback address, with or without a port.
 bool namesThisComputer(std::string_view host) {
     if (const std::size_t colon = host.rfind(':'); colon != std::string_view::npos) {
@@ -146,6 +165,7 @@ HttpServer::HttpServer(WallpaperManager& manager, int port)
     : m_registration(manager, port),
       m_manager(manager),
       m_port(port),
+      m_stopFd(::eventfd(0, EFD_CLOEXEC)),
       m_server(std::make_unique<httplib::Server>()) {
     m_server->set_payload_max_length(kMaxPayloadBytes);
     m_server->set_read_timeout(kIoTimeoutSeconds, kIoTimeoutMicroseconds);
@@ -243,8 +263,11 @@ HttpServer::HttpServer(WallpaperManager& manager, int port)
 
 HttpServer::~HttpServer() {
     m_stopping.store(true, std::memory_order_release);
+    // Never read back, so an answer that begins to wait after this ends too.
+    if (m_stopFd >= 0) (void)::eventfd_write(m_stopFd, 1);
     m_server->stop();
     if (m_thread.joinable()) m_thread.join();
+    if (m_stopFd >= 0) ::close(m_stopFd);
 }
 
 void HttpServer::registerRoutes() {
@@ -321,6 +344,46 @@ void HttpServer::registerRoutes() {
             if (it->second.pointerRate) out["pointer_rate"] = *it->second.pointerRate;
         }
 
+        sendJson(res, out);
+    });
+
+    // What a screen's wallpaper is called and its preview picture, for Plasma's settings page. Apart from /config, which
+    // answers from memory: this reads the wallpaper's folder. The picture itself, not its path, so that Plasma opens and
+    // decodes nothing of the author's.
+    m_server->Get("/wallpaper", [this](const httplib::Request& req, httplib::Response& res) {
+        IdentityKind kind = IdentityKind::Default;
+        std::string outputName;
+        std::string error;
+        if (!parseIdentity(req, kind, outputName, error)) {
+            sendJson(res, nlohmann::json{{"error", error}}, 400);
+            return;
+        }
+        if (kind != IdentityKind::Output) {
+            sendJson(res, nlohmann::json{{"error", "output is required: the screen's connector name"}}, 400);
+            return;
+        }
+        // An unnamed screen and one with no wallpaper answer the same: neither has one.
+        nlohmann::json out{{"set", false}};
+        const WallpaperManager::Snapshot snap = m_manager.snapshot();
+        if (const auto bound = snap.outputs.find(outputName); bound != snap.outputs.end()) {
+            if (const auto it = snap.monitors.find(bound->second); it != snap.monitors.end() && !it->second.path.empty()) {
+                const LabelTurn turn;
+                if (!turn.taken) {
+                    sendJson(res, nlohmann::json{{"error", "busy with other questions about wallpapers"}}, 503);
+                    return;
+                }
+                const WallpaperLabel label = wallpaperLabel(it->second.type, it->second.path);
+                const WallpaperStill still = label.preview.empty()
+                                                 ? WallpaperStill{{}, std::string()}
+                                                 : wallpaperStill(label.preview, m_stopFd, req.is_connection_closed);
+                // `picture`: empty where there is no preview, null where none could be made this time.
+                out = {{"set", true},
+                       {"title", label.title},
+                       {"picture", still.pixels ? nlohmann::json(*still.pixels) : nlohmann::json(nullptr)},
+                       {"picture_of", still.of},
+                       {"failed", !it->second.lastError.empty() || !isRenderableType(it->second.type)}};
+            }
+        }
         sendJson(res, out);
     });
 

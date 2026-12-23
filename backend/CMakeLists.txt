@@ -148,6 +148,7 @@ add_library(wallpaperx-daemon-lib STATIC
     daemon/scene_wallpaper.cpp
     daemon/sound_spectrum.cpp
     daemon/sound_watch.cpp
+    daemon/wallpaper_label.cpp
     daemon/wallpaper_manager.cpp
     daemon/wallpaper_manager_scenes.cpp
     daemon/wallpaper_properties.cpp
@@ -1158,6 +1159,19 @@ if(Qt6QuickTest_FOUND AND Qt6Network_FOUND AND Qt6DBus_FOUND)
         Qt6::Qml Qt6::Network Qt6::DBus wallpaperx-log-escape Threads::Threads)
     target_include_directories(wallpaperx-config-read-ending-test PRIVATE ${HTTPLIB_INCLUDE_DIR} ${CMAKE_CURRENT_SOURCE_DIR})
     set_target_properties(wallpaperx-config-read-ending-test PROPERTIES AUTOMOC ON)
+    # The settings page in the dialog Plasma itself opens it in, its reads answered by a stub on the daemon's port.
+    if(WALLPAPERX_BUILD_KDE_PLUGIN)
+        find_package(PlasmaQuick QUIET)
+    endif()
+    if(PlasmaQuick_FOUND)
+        add_executable(wallpaperx-config-pane-desktop-test tests/config_pane_desktop_test.cpp)
+        target_link_libraries(wallpaperx-config-pane-desktop-test PRIVATE
+            wallpaperx-test-config-read wallpaperx-buffer-claims Plasma::Plasma Plasma::PlasmaQuick KF6::Package
+            Qt6::Quick Qt6::Qml Qt6::Network Qt6::DBus wallpaperx-log-escape Threads::Threads)
+        target_include_directories(wallpaperx-config-pane-desktop-test PRIVATE ${HTTPLIB_INCLUDE_DIR} ${CMAKE_CURRENT_SOURCE_DIR})
+        target_compile_definitions(wallpaperx-config-pane-desktop-test PRIVATE
+            WALLPAPERX_CONFIG_QML="${CMAKE_CURRENT_SOURCE_DIR}/kde/kpackage/contents/ui/config.qml")
+    endif()
 else()
     message(STATUS "  QML state tests: disabled (no Qt6 QuickTest module) -- S10.10 stays uncovered here")
 endif()
@@ -2146,7 +2160,11 @@ set_tests_properties(qml_lint_surface PROPERTIES LABELS "novulkan"
 # left to the environment: with a real display the plugin would open a window on the developer's
 # desktop, and on a host with none the run would fail for a reason unrelated to the checks.
 if(TARGET wallpaperx-qml-states-test)
-    wallpaperx_add_test(NAME qml_states COMMAND $<TARGET_FILE:wallpaperx-qml-states-test>)
+    # One entry for each file under tests/qml: the settings page, and the wallpaper itself.
+    wallpaperx_add_test(NAME qml_states COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/qml_phase_entry.sh
+                        $<TARGET_FILE:wallpaperx-qml-states-test> ${CMAKE_CURRENT_SOURCE_DIR}/tests/qml/tst_wallpaper_states.qml)
+    wallpaperx_add_test(NAME qml_config_pane COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/qml_phase_entry.sh
+                        $<TARGET_FILE:wallpaperx-qml-states-test> ${CMAKE_CURRENT_SOURCE_DIR}/tests/qml/tst_config_pane.qml)
     # No lock although it binds 127.0.0.1:18462, the daemon's port, which the plugin's read asks: every
     # entry runs in a network namespace of its own, so no other entry's port can collide with it.
     #
@@ -2163,13 +2181,19 @@ if(TARGET wallpaperx-qml-states-test)
     # file's cases pass. That is the runtime dying, not a report, so nothing in tsan.supp can
     # reach it; and because it lands after one file, the sanitizer tier was already grading
     # only that file. The entry runs in full in the unsanitized trees.
-    set_tests_properties(qml_states PROPERTIES LABELS "novulkan;no-tsan"
-                         ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+    # Drawn by the processor, whatever graphics card the host has.
+    set_tests_properties(qml_states qml_config_pane PROPERTIES LABELS "novulkan;no-tsan"
+                         ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software"
                          SKIP_REGULAR_EXPRESSION "wallpaperx-qml-states: NO STUB DAEMON --")
 endif()
 if(TARGET wallpaperx-config-read-ending-test)
     wallpaperx_add_test(NAME config_read_ending COMMAND $<TARGET_FILE:wallpaperx-config-read-ending-test>)
     set_tests_properties(config_read_ending PROPERTIES LABELS "novulkan")
+endif()
+if(TARGET wallpaperx-config-pane-desktop-test)
+    wallpaperx_add_test(NAME config_pane_desktop COMMAND $<TARGET_FILE:wallpaperx-config-pane-desktop-test>)
+    # no-tsan: Qt Quick, for the reason qml_states gives.
+    set_tests_properties(config_pane_desktop PROPERTIES LABELS "novulkan;no-tsan" TIMEOUT 90)
 endif()
 
 # The entries below need a session bus, which wallpaperx_add_test() gives each run through
@@ -2619,6 +2643,22 @@ if(WALLPAPERX_DBUS_RUN_SESSION)
     endif()
     wallpaperx_add_phase_tests(BASE scene_scripts TARGET wallpaperx-scene-scripts-test
         SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/tests/scene_scripts_test.cpp TIMEOUT 240)
+
+    # What Plasma's settings page is told of a screen's wallpaper, in process over HTTP with the real picture helper, and
+    # what songs share with it; stopDuringPreview runs a copy of the daemon. The little that is drawn is drawn by Lavapipe.
+    add_executable(wallpaperx-wallpaper-label-test tests/wallpaper_label_test.cpp)
+    target_link_libraries(wallpaperx-wallpaper-label-test PRIVATE wallpaperx-daemon-lib ${CMAKE_DL_LIBS})
+    target_include_directories(wallpaperx-wallpaper-label-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../renderer/tests)
+    target_compile_definitions(wallpaperx-wallpaper-label-test PRIVATE
+        WALLPAPERX_TEST_SHADER_DIR="${WALLPAPERX_SHADER_OUTPUT_DIR}"
+        WALLPAPERX_DAEMON_BINARY="$<TARGET_FILE:wallpaperx-daemon>")
+    add_dependencies(wallpaperx-wallpaper-label-test wallpaperx-daemon wallpaperx-album-picture)
+    set_target_properties(wallpaperx-wallpaper-label-test PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+    if(WALLPAPERX_LAVAPIPE_ICD)
+        wallpaperx_add_phase_tests(BASE wallpaper_label TARGET wallpaperx-wallpaper-label-test
+            SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/tests/wallpaper_label_test.cpp TIMEOUT 90
+            ENVIRONMENT "VK_ICD_FILENAMES=${WALLPAPERX_LAVAPIPE_ICD}" LABELS lavapipe)
+    endif()
 
     # What they do while on battery, against a system bus and a UPower stand-in of each phase's own. noStart's bus
     # may start services, from one build-tree directory holding a stand-in that only counts its starts.

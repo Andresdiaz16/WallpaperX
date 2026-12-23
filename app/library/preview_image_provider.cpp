@@ -10,37 +10,12 @@
 #include <QImageReader>
 #include <QMutex>
 
-#include <algorithm>
-#include <deque>
 #include <optional>
 #include <utility>
 
 namespace wallpaperx {
 
 namespace {
-
-// How far into an animation the start may be: by its own timing, and by pixels decoded, which bounds
-// the work for a large GIF.
-constexpr int kStartWithinMs = 3000;
-constexpr qint64 kStartWithinPixels = 32 << 20;
-constexpr int kFadeMs = 1000;
-// A frame this close to the brightest of the fade window ends the fade.
-constexpr double kNearBrightest = 0.9;
-// Frames kept while a fade is read. Past it the earliest are let go, so the start moves later in the fade.
-constexpr qint64 kKeptPixels = 8 << 20;
-
-// Of the frame just read. Browsers show a frame given no length, or 10 ms or less, for 100 ms.
-int lengthOf(const QImageReader& reader)
-{
-    const int ms = reader.nextImageDelay();
-    return ms <= 10 ? 100 : ms;
-}
-
-struct Candidate {
-    int frame;
-    double brightness;
-    QImage image;
-};
 
 // The id's file stamp is from the last library scan, so a file rewritten since keeps its id: a start is
 // kept with the contents it was worked out from.
@@ -77,10 +52,6 @@ void remember(const QString& id, size_t contents, AnimationStart start)
 
 } // namespace
 
-// Reads on for kFadeMs after the first frame that is not blank, far enough to finish a fade, whose
-// brightness rises in steps with plateaus between, so "the first frame no brighter than the one before"
-// would stop inside it. Starting on the first frame near the brightest rather than on the brightest keeps
-// a scene that only varies a little from losing its first second on every loop.
 PreviewStart previewStartOf(const QByteArray& bytes)
 {
     QBuffer buffer;
@@ -88,48 +59,24 @@ PreviewStart previewStartOf(const QByteArray& bytes)
     buffer.open(QIODevice::ReadOnly);
     QImageReader reader(&buffer);
     reader.setAutoTransform(true);
-    PreviewStart first{{}, reader.read()};
-    if (first.image.isNull() || !reader.supportsAnimation() || !frameLook(first.image).blank) {
-        return first;
+    QImage first = reader.read();
+    if (first.isNull() || !reader.supportsAnimation()) {
+        return {{}, std::move(first)};
     }
-    const qint64 framePixels = qint64(first.image.width()) * first.image.height();
-    qint64 decoded = framePixels;
-    int startsAt = lengthOf(reader);
-    std::optional<int> litAt;
-    // The frames that can still be the start, in order: each brighter than every lit frame before it, and
-    // all within kNearBrightest of the last, the brightest so far. The start is the first left.
-    std::deque<Candidate> candidates;
-    int frame = 1;
-    bool ended = false;
-    for (; startsAt <= kStartWithinMs && decoded + framePixels <= kStartWithinPixels &&
-           (!litAt || startsAt <= *litAt + kFadeMs);
-         ++frame) {
+    const qint64 framePixels = qint64(first.width()) * first.height();
+    const auto next = [&reader]() -> std::optional<TimedFrame<QImage>> {
         QImage image = reader.read();
         if (image.isNull()) {
-            ended = true;
-            break;
+            return std::nullopt;
         }
-        decoded += framePixels;
-        const int at = std::exchange(startsAt, startsAt + lengthOf(reader));
-        const FrameLook look = frameLook(image);
-        if (look.blank || (!candidates.empty() && look.brightness <= candidates.back().brightness)) {
-            continue;
-        }
-        litAt = litAt.value_or(at);
-        while (!candidates.empty() && (candidates.front().brightness < kNearBrightest * look.brightness ||
-                                       qint64(candidates.size() + 1) * framePixels > kKeptPixels)) {
-            candidates.pop_front();
-        }
-        candidates.push_back({frame, look.brightness, std::move(image)});
-    }
-    if (!candidates.empty()) {
-        return {{candidates.front().frame}, std::move(candidates.front().image)};
-    }
+        return TimedFrame<QImage>{std::move(image), shownForMs(reader.nextImageDelay())};
+    };
+    auto [start, image] = startOfAnimation(TimedFrame<QImage>{std::move(first), shownForMs(reader.nextImageDelay())}, framePixels, next, frameLook);
     // A bound can stop it just after the last frame, which ends the file as surely as a failed read.
-    if (!ended && frame < reader.imageCount()) {
-        first.start = {frame, true};
+    if (start.unfinished && start.frame >= reader.imageCount()) {
+        start = {};
     }
-    return first;
+    return {start, std::move(image)};
 }
 
 AnimationStart animationStartOf(const QString& id, const QByteArray& bytes)

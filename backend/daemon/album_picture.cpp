@@ -46,7 +46,7 @@ bool readAt(int file, void* into, std::size_t size, off_t offset)
 std::expected<AlbumPictureLoad, std::string> AlbumPictureLoad::start(From from, std::string_view text)
 {
     const auto broken = [](std::string_view what, int error) {
-        return std::unexpected("album pictures cannot be read: " + std::string(what) + " (" + manifest::systemError(error) + ")");
+        return std::unexpected("pictures cannot be read: " + std::string(what) + " (" + manifest::systemError(error) + ")");
     };
     AlbumPictureLoad load;
     UniqueFd file(::memfd_create("album-picture", MFD_CLOEXEC));
@@ -113,7 +113,7 @@ std::expected<std::shared_ptr<const we::MediaPicture>, std::string_view> AlbumPi
         case AlbumPictureExit::NotFound: return std::unexpected("its file is not found");
         case AlbumPictureExit::NotAFile: return std::unexpected("it is not a file that can be read here");
         case AlbumPictureExit::TooLarge: return std::unexpected("it is too large");
-        case AlbumPictureExit::NotAPicture: return std::unexpected("it is not a PNG or JPEG, or a broken one");
+        case AlbumPictureExit::NotAPicture: return std::unexpected("it is not a PNG, JPEG or GIF, or a broken one");
         default: return std::unexpected(kFailed);
     }
     // Its word is a stranger's too.

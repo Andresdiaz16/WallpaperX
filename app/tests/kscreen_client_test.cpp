@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // KScreenClient (app/kde/kscreen_client.cpp) against a fake KScreen on a private bus. Goals
-// S15.6-S15.12, S15.14, S15.16, S15.18-S15.20, S15.23, S15.25, S15.26, S15.28 and S15.1246 in GOALS.md.
+// S15.6-S15.12, S15.14, S15.16, S15.18-S15.20, S15.23, S15.25, S15.26, S15.28, S15.1246 and S15.1460-S15.1464 in GOALS.md.
 //
 // Every phase stands up its own fake under its own name, never org.kde.KScreen, on a bus that
 // can start nothing (renderer/tests/support/isolated_session.conf; refuseUnlessPrivateBus proves both). The
@@ -579,6 +579,98 @@ void appsOwnChoice() {
         }
     }
     expect(graded == steps && graded == 13, QStringLiteral("S15.8: %1 of %2 answers graded, expected 13").arg(graded).arg(steps));
+}
+
+// S15.1460-S15.1464: a screen asked for by another program.
+void screenAskedFor() {
+    // GOAL: S15.1460 -- a screen asked for before the screens are known is chosen once they are, also when the first read fails or the app
+    //       is started again without one meanwhile. S15.1461: asked for later it is chosen at once, and that is said each time, also of the
+    //       screen already chosen. S15.1462: an unknown name, an unplugged or copying screen, an empty or a hostile text changes nothing and
+    //       says nothing, now or when such a screen appears later, and the choice stays the app's own. S15.1463: without one the primary is
+    //       chosen. S15.1464: the user's pick afterwards stays, through new answers and a failed read.
+    // WHY-THIS-SHAPE: whole histories over a scripted source, every step graded by the screen chosen and by how often it was said: "kept
+    //       for later" and "dropped" look alike until the next answer. The primary is not listed first.
+    // CONTROL: control_batch.sh 2026-12-22, each alone, reverted, app/kde/kscreen_client.cpp, each red at the step named. settleReady()'s
+    //       ask() deleted -> "asked before the screens are known, step 2: "DP-1" is chosen, not "DP-2""; the asked screen forgotten when a
+    //       read fails -> "asked before a first read that fails, step 3"; ask()'s test for an empty name removed -> "started again without
+    //       a screen meanwhile, step 3"; only a changed choice said -> "asked of an open app, twice, step 3"; said before it is chosen ->
+    //       "twice, step 2"; said whatever select() answers -> "for none it can choose, step 2"; select() taking a screen that is off ->
+    //       "step 3"; a refused name kept for the next answer -> "asked first for one that is plugged in later, step 3"; a refused name
+    //       counted as the user's choice -> "the choice is still the app's own, step 4"; the primary not looked for -> "never asked, step 1";
+    //       the asked screen not forgotten once chosen -> "the user picks another after it, step 4".
+    // COVERAGE-ASSERT: the number of steps graded is asserted.
+    enum class Do { Answer, Fail, Ask, Pick };
+    struct Step {
+        Do what;
+        QList<Monitor> answer = {};
+        QString name = {};
+        QString want = {};
+        // How many times askedFor() came with it.
+        int asked = 0;
+    };
+    const auto primary = [](Monitor m) { m.primary = true; return m; };
+    const auto off = [](Monitor m) { m.enabled = false; return m; };
+    const auto copying = [](Monitor m, const QString& source) { m.mirrorOf = source; return m; };
+    const QString one = QStringLiteral("DP-1"), two = QStringLiteral("DP-2"), three = QStringLiteral("DP-3");
+    const Monitor dp1 = primary(listed(one, 1)), dp2 = listed(two, 2, 1920), dp3 = listed(three, 3, 3840);
+    // The primary not first.
+    const QList<Monitor> all{dp2, dp1, dp3};
+    QString hostile = QStringLiteral("DP-2");
+    hostile += QChar(0);
+    hostile += QStringLiteral("\n; rm -rf ~ %1 ") + QString(100000, u'A');
+    struct History {
+        const char* id;
+        const char* what;
+        QList<Step> steps;
+    };
+    const QList<History> histories{
+        {"S15.1460", "asked before the screens are known",
+         {{Do::Ask, {}, two, {}}, {Do::Answer, all, {}, two, 1}, {Do::Answer, all, {}, two}}},
+        {"S15.1460", "asked before a first read that fails",
+         {{Do::Ask, {}, two, {}}, {Do::Fail}, {Do::Answer, all, {}, two, 1}}},
+        {"S15.1460", "started again without a screen meanwhile",
+         {{Do::Ask, {}, two, {}}, {Do::Ask, {}, {}, {}}, {Do::Answer, all, {}, two, 1}}},
+        {"S15.1461", "asked of an open app, twice",
+         {{Do::Answer, all, {}, one}, {Do::Ask, {}, two, two, 1}, {Do::Ask, {}, two, two, 1}, {Do::Ask, {}, three, three, 1}}},
+        {"S15.1462", "asked of an open app for none it can choose",
+         {{Do::Answer, {dp1, off(dp2), copying(dp3, one)}, {}, one}, {Do::Ask, {}, QStringLiteral("DP-9"), one}, {Do::Ask, {}, two, one},
+          {Do::Ask, {}, three, one}, {Do::Ask, {}, {}, one}, {Do::Ask, {}, hostile, one}, {Do::Answer, all, {}, one}}},
+        {"S15.1462", "asked first for one that is plugged in later",
+         {{Do::Ask, {}, two, {}}, {Do::Answer, {dp1, dp3}, {}, one}, {Do::Answer, all, {}, one}}},
+        {"S15.1462", "asked for an unknown one, the choice is still the app's own",
+         {{Do::Ask, {}, hostile, {}}, {Do::Answer, all, {}, one}, {Do::Ask, {}, QStringLiteral("DP-9"), one}, {Do::Answer, {dp2, dp3}, {}, two}}},
+        {"S15.1463", "never asked", {{Do::Answer, all, {}, one}, {Do::Ask, {}, {}, one}, {Do::Answer, all, {}, one}}},
+        {"S15.1464", "the user picks another after it",
+         {{Do::Ask, {}, two, {}}, {Do::Answer, all, {}, two, 1}, {Do::Pick, {}, three, three}, {Do::Answer, all, {}, three}, {Do::Fail},
+          {Do::Answer, all, {}, three}}},
+    };
+    int graded = 0;
+    for (const History& history : histories) {
+        auto owned = std::make_unique<ScriptedSource>();
+        ScriptedSource* source = owned.get();
+        KScreenClient c(std::move(owned));
+        int asked = 0;
+        // The screen chosen as askedFor() came: the window looks at it then.
+        QString chosenThen;
+        QObject::connect(&c, &KScreenClient::askedFor, [&] { ++asked; chosenThen = c.selectedOutput(); });
+        int at = 0;
+        for (const Step& step : history.steps) {
+            const int before = asked;
+            switch (step.what) {
+            case Do::Answer: emit source->answered(step.answer); break;
+            case Do::Fail: emit source->unavailable(QStringLiteral("no answer")); break;
+            case Do::Ask: c.ask(step.name); break;
+            case Do::Pick: static_cast<void>(c.select(step.name)); break;
+            }
+            ++at;
+            expect(c.selectedOutput() == step.want && asked - before == step.asked && (step.asked == 0 || chosenThen == step.want),
+                   QStringLiteral("%1: %2, step %3: \"%4\" is chosen, not \"%5\", and it was said %6 time(s), not %7")
+                       .arg(QLatin1StringView(history.id), QLatin1StringView(history.what)).arg(at)
+                       .arg(c.selectedOutput(), step.want).arg(asked - before).arg(step.asked));
+            ++graded;
+        }
+    }
+    expect(graded == 36, QStringLiteral("S15.1460: %1 steps graded, expected 36").arg(graded));
 }
 
 // S15.1246
@@ -1580,6 +1672,7 @@ int main(int argc, char* argv[]) {
     unavailableStates();
     selection();
     appsOwnChoice();
+    screenAskedFor();
     screensToldApart();
     choiceSurvivesOutage();
     separateTimeouts();
