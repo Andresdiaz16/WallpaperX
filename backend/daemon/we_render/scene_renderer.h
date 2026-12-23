@@ -479,6 +479,8 @@ private:
     struct TextPlan;
     struct PuppetLayer;
     struct ParticleLayer;
+    struct ParticleRope;
+    struct ParticleQuads;
     struct ParticleOwner;
     class Builder;
     // Width and height per entry of m_canvases.
@@ -490,7 +492,7 @@ private:
     // effects and the layer's blending read.
     enum class Attachment { Target, Canvas };
     // What a program's vertex inputs are read from: m_vertices, or a framing's particles.
-    enum class Vertices { Quads, Particles };
+    enum class Vertices { Quads, Particles, Ropes };
     // In record()'s order: one draw, or a layer with effects, which draws its own when none is shown.
     struct Item {
         enum class Kind { Draw, EffectLayer };
@@ -634,6 +636,10 @@ private:
     void stepParticles(const Moment& at);
     // Where the control points of that system are now, whatever they go by.
     ParticlePoints pointsOf(const ParticleLayer& layer) const;
+    // A system's ropes as its particles stand, undivided but for how many pieces each part is to have. How many parts that is.
+    double layRopes(ParticleLayer& layer, const Moment& at);
+    // One's quads, `drawn` of them, into the buffer.
+    void fillRope(const ParticleLayer& layer, const ParticleRope& rope, void* corners) const;
     // Particles shown go by the pointer.
     bool particlesFollowPointer() const;
     // Where in the scene's units a pointer over its screen is, as the canvas is laid there now.
@@ -691,10 +697,12 @@ private:
     std::vector<ParticleLayer> m_particleLayers;
     std::vector<ParticleOwner> m_particleOwners;
     std::shared_ptr<SceneParticles> m_particles;
-    // As stepParticles() left them alive, over every system shown.
-    std::uint32_t m_particlesAlive = 0;
+    // What stepParticles() left to draw, over every system shown: one a sprite, and one a piece of a rope.
+    std::uint32_t m_particleQuads = 0;
     // stepParticles()'s, by system.
     std::vector<double> m_particleCounts;
+    // layRopes()'s, of one particle.
+    std::vector<ParticlePast> m_way;
     // How far the camera of what has a depth stands before the scene's plane.
     double m_cameraDistance = 1;
     std::vector<Draw> m_draws;
@@ -826,6 +834,9 @@ private:
     AllocatedBuffer m_indices;
     // 16-bit, the two triangles of quad after quad, for as many particles as one system may have; nothing without any.
     AllocatedBuffer m_particleIndices;
+    // The most one draw of particles takes, which that has room for; and whether it was said that one took more.
+    std::uint32_t m_particleIndexQuads = 0;
+    bool m_saidMiscount = false;
     VkDeviceSize m_uniformAlignment = 256;
 
     std::vector<std::unique_ptr<Framing>> m_framings;

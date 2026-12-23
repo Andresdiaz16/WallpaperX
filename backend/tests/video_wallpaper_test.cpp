@@ -13717,6 +13717,17 @@ bool shareScene(WallpaperManager& manager, const std::string& item) {
     return true;
 }
 
+// Runs rounds until the start-up battery hold is over; false after 10 s of it. Until then a scene draws nothing, and a round names a
+// due 30 s out.
+bool batteryHoldEnds(WallpaperManager& manager) {
+    for (const Clock::time_point until = Clock::now() + std::chrono::seconds(10); Clock::now() < until;) {
+        manager.advanceVideo(Clock::now());
+        if (!manager.snapshot().onBattery.onBattery) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return false;
+}
+
 // Runs clock rounds until one draws nothing and names when the next frame is due. Nothing after 5 s.
 std::optional<Clock::time_point> sceneFrameDue(WallpaperManager& manager) {
     for (const Clock::time_point deadline = Clock::now() + std::chrono::seconds(5); Clock::now() < deadline;) {
@@ -14456,13 +14467,7 @@ void runSceneCleanPlayChecks(const WallpaperManager::Config& base) {
         //       backend/daemon/wallpaper_manager.cpp settleBatteryLocked() never following the watch -> this line;
         //       yieldToBatteryLocked() pausing under Pause with the hold ended -> "FAIL: a scene that changes less
         //       often than its frame rate has an old crash forgiven by clean play", so that line grades the release.
-        bool held = true;
-        for (const Clock::time_point until = Clock::now() + std::chrono::seconds(10); held && Clock::now() < until;) {
-            manager.advanceVideo(Clock::now());
-            held = manager.snapshot().onBattery.onBattery;
-            if (held) std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        }
-        if (held) {
+        if (!batteryHoldEnds(manager)) {
             grade.expectNoDevice();
             check(false, std::string(name) + ": the start-up battery hold ends on mains power");
             return;
@@ -14718,8 +14723,8 @@ void runSceneBlameChecks(const WallpaperManager::Config& base, const std::string
     //       ran late, or a count already gone, is reported not verified: the credit depends on the frame
     //       being on time, which is the machine's to decide.
     // CONTROL: backend/daemon/wallpaper_manager_scenes.cpp, control_batch.sh, --phase '^sceneBlame$', 2026-12-08
-    //       (T32e), NVIDIA, restored: advanceScenesLocked() made to hand its credits to `playedClean` only after
-    //       the try block, so a throw drops them -> this line.
+    //       (T32e), NVIDIA, and 2026-12-22 (T72a, b_credit), Lavapipe, restored: advanceScenesLocked() made to hand its credits to
+    //       `playedClean` only after the try block, so a throw drops them -> this line.
     {
         const std::filesystem::path dir = library.scratch.path() / "throw";
         writeConfig(dir / "config.json", {{kMonitorBlamed, "scene", blamed}});
@@ -14738,6 +14743,17 @@ void runSceneBlameChecks(const WallpaperManager::Config& base, const std::string
         } disarm;
         manager.restoreSaved();
         manager.recordStartingVideos();
+        // GOAL: the start-up battery hold is over before the rounds below, which a held one would not draw in.
+        // WHY-THIS-SHAPE: red, not a skip: as one this phase graded nothing from 2026-12-14, when the hold came, to 2026-12-22. The watch's
+        //       word ends it, so it takes rounds and not one wait.
+        // CONTROL: control_batch.sh 2026-12-22 (T72a), Lavapipe, --phase '^sceneBlame$', restored green: backend/daemon/wallpaper_manager.cpp
+        //       settleBatteryLocked() never following the watch, but in the children (b_held) -> this line. Never following
+        //       it anywhere stops those children, staged first, and is said as a harness failure.
+        if (!batteryHoldEnds(manager)) {
+            grade.expectNoDevice();
+            check(false, "the start-up battery hold ends before the failing round is staged");
+            return;
+        }
         const auto counted = [&] {
             const std::optional<wallpaperx::PlayingHistory> record = wallpaperx::readPlayingRecord(dir / "state");
             if (!record) return -1;
@@ -14770,7 +14786,9 @@ void runSceneBlameChecks(const WallpaperManager::Config& base, const std::string
                 const bool fired = g_submitFailAfter.exchange(-1) == -1;
                 const std::optional<wallpaperx::MonitorStatus> second = monitorStatus(manager, kMonitorBystander);
                 if (!fired || !has(failing, 0) || !second || second->lastError.empty()) {
-                    premise = "the second clock round did not draw monitor 0 and fail monitor 1's frame";
+                    premise = std::string("the second clock round did not draw monitor 0 and fail monitor 1's frame (failure ") +
+                              (fired ? "reached" : "not reached") + ", monitor 0 " + (has(failing, 0) ? "shown" : "not shown") + ", monitor 1 " +
+                              (has(failing, 1) ? "shown" : "not shown") + ", its error '" + (second ? second->lastError : "unknown") + "')";
                 } else if (Clock::now() - at > std::chrono::milliseconds(8)) {
                     premise = "the failing round ran late, so its frame may not have counted as clean play";
                 }

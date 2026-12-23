@@ -573,12 +573,13 @@ std::string joined(const std::vector<std::string>& parts)
 
 // GOAL (P4.530): what a file holds that is not known costs it that part alone: the rest is drawn, and each such part is listed once. A
 //       key that is off, 0 or empty, and the editor's own "id" and "name", are not listed; one a setting changes is. A system only a
-//       rope draws is hidden, saying so, and a sprite trail is drawn; a 17th operator is left out and said.
+//       renderer not known draws is hidden, saying so; a sprite trail, a rope and a rope trail are drawn, each as that; a 17th operator is left out and said.
 // WHY-THIS-SHAPE: the whole list is asserted, so an entry too many, said twice or missing all fail.
 // CONTROL: backend/daemon/we_compat/particle_reader.cpp: an unknown operator hiding its system (r_hides) -> "FAIL: a system with
 //       parts not known is drawn"; leaveOut() not asking whether it is there already (r_twice), eachUnread() not asking off()
 //       (r_off) and not passing over "id" and "name" (r_editor) -> "FAIL: what is not known is listed once ..."; settle() not hiding for
-//       the renderer (r_rope) -> "FAIL: a rope is hidden and said"; a sprite trail not known (r_trail, T71a) -> "FAIL: a sprite trail is drawn as one"; the steps limit left at 64 (r_steps) -> "FAIL: a 17th
+//       the renderer (r_beam, T72a) -> "FAIL: a beam is hidden and said"; a rope not known (r_rope, T72a) -> "FAIL: a rope is drawn as one"; a rope trail read as a
+//       rope (r_behind, T72a) -> "FAIL: a rope trail is drawn as one"; a sprite trail not known (r_trail, T71a) -> "FAIL: a sprite trail is drawn as one"; the steps limit left at 64 (r_steps) -> "FAIL: a 17th
 //       operator is left out and said".
 void unknownParts()
 {
@@ -599,8 +600,11 @@ void unknownParts()
     const auto drawnBy = [](const char* name) {
         return read(std::format(R"({{"material": "m", "maxcount": 9, "emitter": [{{"name": "sphererandom"}}], "renderer": [{{"name": "{}"}}]}})", name));
     };
-    const ParticleSystem rope = drawnBy("rope"), trail = drawnBy("spritetrail");
-    check(!rope.shown() && rope.hidden == "its rope renderer", "a rope is hidden and said");
+    const ParticleSystem beam = drawnBy("beam"), rope = drawnBy("rope"), behind = drawnBy("ropetrail"), trail = drawnBy("spritetrail");
+    check(!beam.shown() && beam.hidden == "its beam renderer", "a beam is hidden and said");
+    const auto roped = [](const ParticleSystem& system) { return system.shown() && system.leftOut.empty() && system.sprites.size() == 1 && system.sprites[0].rope && !system.sprites[0].trail; };
+    check(roped(rope) && !rope.sprites[0].rope->trail, "a rope is drawn as one");
+    check(roped(behind) && behind.sprites[0].rope->trail, "a rope trail is drawn as one");
     check(trail.shown() && trail.leftOut.empty() && trail.sprites.size() == 1 && trail.sprites[0].trail, "a sprite trail is drawn as one");
 
     // Each of the 17 doubles the size: the 17th, left out, would come to 2^17.
@@ -1360,6 +1364,321 @@ void points()
     check(honoured.shown() && honoured.leftOut.empty(), ("what is off or done is not listed: " + joined(honoured.leftOut)).c_str());
 }
 
+// ---- ropes and rope trails (T72a) ------------------------------------------------------------------
+// Controls named from here on: control_batch.sh 2026-12-22 (T72a), --phase the phase they stand over, each restored green.
+
+// Particles that `renderers` draw, given off as `emitter` says from the layer's middle, living `life` seconds, of sizes that tell them apart.
+std::string roped(const std::string& renderers, const std::string& emitter = R"("rate": 20)", double life = 3, const std::string& operators = "",
+                  int most = 500, int flags = 0)
+{
+    return std::format(R"({{"material": "m", "maxcount": {}, "flags": {}, "emitter": [{{"name": "sphererandom", "distancemin": 0, "distancemax": 50, {}}}],
+        "initializer": [{{"name": "lifetimerandom", "min": {}, "max": {}}}, {{"name": "sizerandom", "min": 10, "max": 1000}},
+        {{"name": "velocityrandom", "min": "20 60 0", "max": "80 90 0"}}],
+        "operator": [{{"name": "movement", "gravity": "0 -50 0", "drag": 0.3}}{}], "renderer": [{}]}})",
+                       most, flags, emitter, life, life, operators, renderers);
+}
+
+std::vector<ParticlePast> wayOf(const ParticleMotion& motion, std::size_t i, const ParticleSystem& system, std::size_t sprite = 0, const ParticleSpace& space = kFlat)
+{
+    std::vector<ParticlePast> out;
+    motion.way(i, motion.look(i, space), *system.sprites.at(sprite).rope->trail, space, out);
+    return out;
+}
+
+// GOAL (P4.562): a rope trail lies where its particle has been, back to the three quarters of its file's length its 4 segments reach, or to
+//       where the particle was born; and it is the same at 30 and at 144 frames a second, after a gap and after a late start.
+// WHY-THIS-SHAPE: each place is held against a second run of the system asked for the time that place says it is of, so that a way of the
+//       right length laid elsewhere fails; the ages alone would not show it. The last place lies between two that are kept, on the straight
+//       line there, so it is left out of that. Plain motion and one that goes by steps keep their places in two different ways.
+// CONTROL: backend/daemon/we_compat/particle_motion.cpp: rememberWay() keeping where the particle is at the frame, not at the even time
+//       (w_frame) -> "FAIL: plain: a trail lies where its particle was"; backend/daemon/we_compat/particle_steps.cpp follow() keeping the
+//       step's end (w_step) -> "FAIL: by steps: a trail lies where its particle was"; giveOne() not keeping the way up to the frame
+//       (w_late) -> "FAIL: plain: a trail is the same after a late start"; moveAll() keeping one place a frame, where the particle is by then
+//       (w_gap) -> "FAIL: plain: a trail is the same at 144 frames a second"; particle_reader.cpp's length not one segment short (w_long) ->
+//       "FAIL: plain: a trail reaches back as far as its file says"; way() not taking the places from the scene back to the layer (w_layer) ->
+//       "FAIL: a trail that stays in the scene stays as its layer moves".
+// COVERAGE-ASSERT: at least 100 places are held against the second run, and 50 ways compared each time.
+void ropeWay()
+{
+    const double end = 12.0123;
+    for (const auto& [kind, operators] : {std::pair<std::string, std::string>{"plain", ""}, {"by steps", R"(, {"name": "vortex_v2", "speedinner": 200})"}}) {
+        // Its places are 0.275 s apart: 16 and a half steps, so that every other one is kept from within a step.
+        const std::string text = roped(R"({"name": "ropetrail", "length": 1.1, "segments": 4})", R"("rate": 20)", 3, operators);
+        const ParticleSystem system = read(text);
+        ParticleMotion slow = running(text), fast = running(text), gap = running(text), late = running(text);
+        play(slow, 0, end, 30);
+        play(fast, 0, end, 144);
+        play(gap, 0, 2, 30);
+        to(gap, end);
+        to(late, end);
+        std::size_t places = 0, whole = 0, longest = 0;
+        double off = 0;
+        for (std::size_t i = 0; i < slow.alive(); ++i) {
+            const auto way = wayOf(slow, i, system);
+            const double reach = std::min(0.825, slow.age(i));
+            whole += near(way.back().ago, reach, 1e-6);
+            longest += reach == 0.825;
+            for (std::size_t n = 1; n + 1 < way.size(); ++n) {
+                ParticleMotion then = running(text);
+                to(then, end - way[n].ago);
+                for (std::size_t j = 0; j < then.alive(); ++j) {
+                    if (!near(then.age(j), slow.age(i) - way[n].ago, 1e-6)) continue;
+                    const ParticleLook was = then.look(j, kFlat);
+                    ++places;
+                    off = std::max(off, std::hypot(was.position[0] - way[n].position[0], was.position[1] - way[n].position[1]));
+                }
+            }
+        }
+        check(places >= 100, std::format("{}: at least 100 places of trails are held against where the particle was, not {}", kind, places).c_str());
+        check(off < 0.5, (kind + ": a trail lies where its particle was").c_str());
+        check(whole == slow.alive() && longest > 30 && longest < slow.alive(), (kind + ": a trail reaches back as far as its file says").c_str());
+        if (!(off < 0.5) || whole != slow.alive()) std::fprintf(stderr, "  up to %.3f units off; %zu of %zu reach as far\n", off, whole, slow.alive());
+        for (const auto& [other, what] : {std::pair<const ParticleMotion*, const char*>{&fast, "at 144 frames a second"}, {&gap, "after a gap"}, {&late, "after a late start"}}) {
+            double most = 0;
+            std::size_t compared = 0;
+            for (std::size_t i = 0; i < slow.alive() && slow.alive() == other->alive(); ++i) {
+                const auto a = wayOf(slow, i, system), b = wayOf(*other, i, system);
+                if (a.size() != b.size()) {
+                    most = std::numeric_limits<double>::infinity();
+                    continue;
+                }
+                ++compared;
+                for (std::size_t n = 0; n < a.size(); ++n) {
+                    most = std::max(most, std::hypot(a[n].position[0] - b[n].position[0], a[n].position[1] - b[n].position[1]) + std::abs(a[n].ago - b[n].ago));
+                }
+            }
+            // One that goes by steps catches up in no more than 129 of them, longer than when watched (P4.550); P4-43A gives 0.2 units.
+            const double bound = kind == "by steps" && other != &fast ? 0.25 : 0.1;
+            check(compared >= 50 && most < bound, std::format("{}: a trail is the same {}", kind, what).c_str());
+            if (compared < 50 || !(most < bound)) std::fprintf(stderr, "  %zu ways, up to %.4f apart\n", compared, most);
+        }
+    }
+
+    // One that stays in the scene: its layer goes 100 to the right between two frames, and what lies behind it does not. No place is kept between
+    // the two, so the same one comes first in both.
+    Placed stays(roped(R"({"name": "ropetrail", "length": 1})", R"("rate": 20)", 3, "", 500, 1));
+    stays.play(0, 5.1, 30, [](double) { return Round{}; });
+    const std::size_t alive = stays.motion.alive();
+    std::vector<std::vector<ParticlePast>> before;
+    for (std::size_t i = 0; i < alive; ++i) before.push_back(wayOf(stays.motion, i, *stays.system, 0, stays.space));
+    stays.to(5.101, Round{.layer = 100});
+    double moved = 0;
+    std::size_t compared = 0;
+    for (std::size_t i = 0; i < std::min(alive, stays.motion.alive()); ++i) {
+        const auto way = wayOf(stays.motion, i, *stays.system, 0, stays.space);
+        if (way.size() < 3 || before[i].size() < 3) continue;
+        ++compared;
+        moved = std::max(moved, std::abs(way[1].position[0] + 100 - before[i][1].position[0]));
+    }
+    check(compared >= 40 && moved < 0.01, "a trail that stays in the scene stays as its layer moves");
+    if (compared < 40 || !(moved < 0.01)) std::fprintf(stderr, "  %zu ways, up to %.4f units off\n", compared, moved);
+}
+
+// GOAL (P4.565): a picture that scrolls along a rope moves with the particles: each keeps its place on the picture, but for whole
+//       repeats, from frame to frame, also as emission ends, a burst comes, a script pauses it or asks for more, or the count changes;
+//       and a rope at a steady rate shows about one repeat. One that does not scroll moves no faster than its particles grow old.
+// WHY-THIS-SHAPE: every living particle's place is held against its own a frame before. How many repeats show is asked too, as a picture
+//       that stands at one place for all would leap nowhere. Particles are told apart by their sizes, which are random and kept.
+// CONTROL: particle_motion.cpp: onPicture() counting repeats by those alive now (p_alive) -> "FAIL: emission ends: a scrolling picture keeps
+//       its place at every particle"; or counting from the newest alive (p_number) -> "FAIL: steady: a scrolling picture ..."; particle_reader.cpp
+//       ropeRepeat() always the 500 places there are (p_most) -> "FAIL: a steady rope shows one repeat of a scrolling picture"; alongRope() always counting
+//       (p_count) -> "FAIL: a picture that does not scroll moves evenly as particles come and go".
+// COVERAGE-ASSERT: at least 5,000 places are compared in each case.
+void ropePicture()
+{
+    using Factors = std::function<ParticleFactors(double)>;
+    struct Case {
+        const char* name;
+        std::string emitter;
+        Factors factors;
+    };
+    const Factors plain = [](double) { return ParticleFactors{}; };
+    const std::string steady = R"("rate": 20)";
+    const Case cases[] = {
+        {"steady", steady, plain},
+        {"emission ends", steady + R"(, "duration": 5)", plain},
+        {"a burst besides", steady + R"(, "instantaneous": 30)", plain},
+        {"a script pauses it", steady, [](double t) { ParticleFactors f; f.run.playing = t < 5; return f; }},
+        {"a script asks for more", steady, [](double t) { ParticleFactors f; f.run.asked = std::uint64_t(t * 3); return f; }},
+        {"the count changes", steady, [](double t) { ParticleFactors f; f.count = t < 4 ? 1 : t < 6 ? 2 : 0.3; return f; }}};
+    for (const Case& each : cases) {
+        ParticleMotion motion = running(roped(R"({"name": "rope", "uvscrolling": true})", each.emitter));
+        std::vector<std::pair<float, double>> before;
+        double leap = 0, shown = 0;
+        std::size_t compared = 0;
+        for (int frame = 0; frame <= 9 * 60; ++frame) {
+            const double seconds = frame / 60.0;
+            to(motion, seconds, each.factors(seconds));
+            std::vector<std::pair<float, double>> now;
+            for (std::size_t i = 0; i < motion.alive(); ++i) now.emplace_back(motion.look(i, kFlat).width, motion.onPicture(i, 1));
+            for (const auto& [size, place] : now) {
+                const auto was = std::ranges::find(before, size, &std::pair<float, double>::first);
+                if (was == before.end()) continue;
+                ++compared;
+                leap = std::max(leap, std::abs(std::remainder(place - was->second, 1.0)));
+            }
+            before = std::move(now);
+            if (frame == 4 * 60 && motion.alive() > 1) shown = motion.onPicture(0, 1) - motion.onPicture(motion.alive() - 1, 1);
+        }
+        const std::string name = each.name;
+        check(compared >= 5000, (name + ": at least 5000 places on a scrolling picture are compared").c_str());
+        check(leap < 1e-6, (name + ": a scrolling picture keeps its place at every particle").c_str());
+        if (!(leap < 1e-6)) std::fprintf(stderr, "  leaps by up to %.4f of the picture\n", leap);
+        if (name == "steady") {
+            check(shown > 0.9 && shown < 1.1, "a steady rope shows one repeat of a scrolling picture");
+            if (!(shown > 0.9 && shown < 1.1)) std::fprintf(stderr, "  shows %.3f\n", shown);
+        }
+    }
+    // Not scrolling: a frame is a 180th of a life, and a place moves on by no more than one and a half of that.
+    ParticleMotion motion = running(roped(R"({"name": "rope"})"));
+    std::vector<std::pair<float, double>> before;
+    double step = 0;
+    std::size_t compared = 0;
+    for (int frame = 4 * 60; frame <= 9 * 60; ++frame) {
+        to(motion, frame / 60.0);
+        std::vector<std::pair<float, double>> now;
+        for (std::size_t i = 0; i < motion.alive(); ++i) now.emplace_back(motion.look(i, kFlat).width, motion.alongRope(i, true));
+        for (const auto& [size, place] : now) {
+            const auto was = std::ranges::find(before, size, &std::pair<float, double>::first);
+            if (was == before.end()) continue;
+            ++compared;
+            step = std::max(step, std::abs(place - was->second));
+        }
+        before = std::move(now);
+    }
+    check(compared >= 5000 && step < 1.5 / 180, "a picture that does not scroll moves evenly as particles come and go");
+    if (compared < 5000 || !(step < 1.5 / 180)) std::fprintf(stderr, "  %zu places, by up to %.4f a frame\n", compared, step);
+}
+
+// GOAL (P4.566): a trail that fades towards its ends is as visible at one frame as at the next, the shortest one too.
+// WHY-THIS-SHAPE: what is seen is its opacity summed along it as it is drawn, straight between its places, over 600 frames at 61 a second,
+//       which no kept time falls in with; the number of places alone does not show one whose every place is at a clear end.
+// CONTROL: particle_motion.cpp way() laying one that fades by the places kept (f_kept_places) -> "FAIL: a fading trail of 0 s is as visible at
+//       every frame", and the other lengths'.
+void ropeFades()
+{
+    for (const double length : {0.0, 0.02, 0.05, 0.2}) {
+        const std::string text = roped(std::format(R"({{"name": "ropetrail", "length": {}, "uvscrolling": true, "fadealpha": true}})", length), R"("rate": 0, "instantaneous": 1)", 100);
+        const ParticleSystem system = read(text);
+        const double reach = system.sprites.at(0).rope->trail->length;
+        ParticleMotion motion = running(text);
+        double least = std::numeric_limits<double>::infinity(), most = 0;
+        for (int frame = 0; frame < 600; ++frame) {
+            to(motion, 1 + frame / 61.0);
+            const auto way = wayOf(motion, 0, system);
+            const auto opacity = [reach](double ago) { return std::sin(std::clamp(ago / reach, 0.0, 1.0) * std::numbers::pi); };
+            double seen = 0;
+            for (std::size_t n = 0; n + 1 < way.size(); ++n) seen += (opacity(way[n].ago) + opacity(way[n + 1].ago)) / 2 * (way[n + 1].ago - way[n].ago) / reach;
+            least = std::min(least, seen);
+            most = std::max(most, seen);
+        }
+        check(least > 0.4 && most - least < 0.01, std::format("a fading trail of {} s is as visible at every frame", length).c_str());
+        if (!(least > 0.4 && most - least < 0.01)) std::fprintf(stderr, "  %.3f to %.3f of it is seen\n", least, most);
+    }
+}
+
+// GOAL (P4.567): gravity pulls particles that stay in the scene down the scene however their layer is turned, by the plain way and by
+//       steps; those held in the layer it pulls along the layer's own down.
+// WHY-THIS-SHAPE: a quarter turn, so the two directions are square to each other, and where the particle is in the scene is asked. A force
+//       that never acts (a cap far off) is what makes a system go by steps.
+// CONTROL: backend/daemon/we_compat/particle_motion.cpp fall() turning gravity with the layer (g_plain) -> "FAIL: plain: gravity pulls down the scene
+//       ..."; backend/daemon/we_compat/particle_steps.cpp step() leaving it in the layer (g_stepped) -> "FAIL: by steps: gravity pulls down
+//       the scene ..."; fall() and step() taking every system's for the scene's (g_held, g_held_steps) -> "FAIL: plain:
+//       gravity turns with the layer ..." and "FAIL: by steps: gravity turns with the layer ...".
+void sceneGravity()
+{
+    ParticleSpace turned;
+    turned.toScene = rotationMatrix(2, std::numbers::pi / 2);
+    turned.toLayer = rotationMatrix(2, -std::numbers::pi / 2);
+    const std::string falls = R"({"name": "movement", "gravity": "0 -100 0"})";
+    for (const auto& [kind, operators] : {std::pair<std::string, std::string>{"plain", falls}, {"by steps", falls + R"(, {"name": "capvelocity", "maxspeed": 100000})"}}) {
+        for (const bool stays : {true, false}) {
+            std::string text = one(10, "", operators);
+            text.insert(1, std::format(R"("flags": {}, )", int(stays)));
+            ParticleMotion motion = running(text);
+            for (int frame = 0; frame <= 30; ++frame) {
+                std::size_t left = kMaxSceneLooks;
+                motion.advance(frame / 30.0, {}, turned, kAll, left);
+            }
+            if (motion.alive() != 1) {
+                check(false, "the falling particle lives");
+                continue;
+            }
+            const auto at = motion.look(0, turned).position;
+            const PuppetMatrix& m = turned.toScene;
+            const double x = m[0] * at[0] + m[4] * at[1], y = m[1] * at[0] + m[5] * at[1];
+            const bool ok = stays ? near(x, 0, 0.1) && near(y, -50, 0.5) : near(x, 50, 0.5) && near(y, 0, 0.1);
+            check(ok, (kind + (stays ? ": gravity pulls down the scene what stays in it, however its layer is turned" : ": gravity turns with the layer for what is held in it")).c_str());
+            if (!ok) std::fprintf(stderr, "  at %.2f, %.2f in the scene\n", x, y);
+        }
+    }
+}
+
+// GOAL (P4.563, P4.568): whatever a rope's file says, a system holds only as many particles as its trails leave quads for, 16,384 in all, and what
+//       that cuts is listed; a trail has no more parts than are counted for it, and every number of it is finite.
+// WHY-THIS-SHAPE: the parts laid are held against the count the index buffer is made by, for trails of two spacings in one system: counted
+//       at one spacing and laid at another, 1,290 pieces went into a buffer for 600.
+// CONTROL: particles.h quadsEach() counting 4 places for every trail (h_spacing) -> "FAIL: a trail has no more parts than
+//       are counted for it"; places() without quadsEach() (h_places) -> "FAIL: a system of trails holds no more than its quads";
+//       particle_reader.cpp: subdivision not bounded (h_divides) -> "FAIL: a rope is not divided past its limit"; what is cut listed by the 16,384 alone (h_untold) ->
+//       "FAIL: the particles a trail leaves no quads for are listed"; an uvscale of 0 let through (h_zero) -> "FAIL: every number of a rope is finite".
+// COVERAGE-ASSERT: 400 ways at least are looked at.
+void ropeHostile()
+{
+    const auto file = [](const std::string& renderers, int most, double life) {
+        return std::format(R"({{"material": "m", "maxcount": {}, "emitter": [{{"name": "boxrandom", "rate": 1e5, "distancemax": "1e6 1e6 1e6", "speedmin": 1e6,
+            "speedmax": 1e6}}], "initializer": [{{"name": "lifetimerandom", "min": {}, "max": {}}}, {{"name": "sizerandom", "min": 1e6, "max": 1e6}}],
+            "operator": [{{"name": "movement", "gravity": "1e6 1e6 1e6", "drag": -1e6}}, {{"name": "oscillateposition", "scalemax": 1e6}}], "renderer": [{}]}})",
+                           most, life, life, renderers);
+    };
+    const std::string coarse = R"({"name": "ropetrail", "length": 100, "segments": 2, "subdivision": 0})", fine = R"({"name": "ropetrail", "length": 1, "segments": 60, "subdivision": 0})";
+    std::string many;
+    for (int i = 0; i < 64; ++i) many += std::string(i ? ", " : "") + R"({"name": "ropetrail", "length": 86400, "segments": 1e9, "subdivision": 1e9})";
+    const std::string files[] = {
+        file(coarse + ", " + fine, 500, 100),
+        file(many, 1000000000, 86400),
+        file(R"({"name": "ropetrail", "length": -5, "segments": -1, "subdivision": -4, "uvscale": 0, "uvscrolling": true, "fadealpha": true, "fadesize": true})", 1000000000, 0.5),
+        file(R"({"name": "ropetrail", "length": 0, "segments": 0, "uvscale": -1, "uvscrolling": true}, {"name": "rope", "uvscale": 0, "uvscrolling": true, "subdivision": 1e300}, {"name": "rope", "uvscale": -7})", 3, 86400),
+        file(R"({"name": "ropetrail", "length": "x", "segments": [], "subdivision": {}, "uvscale": "0 0 0"}, {"name": "sprite"})", 1000000000, 1e-9)};
+    std::size_t ways = 0;
+    bool finite = true, counted = true, held = true, divided = true;
+    for (const std::string& text : files) {
+        const ParticleSystem system = read(text);
+        check(system.shown(), "a crafted rope file is drawn");
+        for (const ParticleSprite& sprite : system.sprites) divided = divided && (!sprite.rope || sprite.rope->subdivision < kMaxRopePieces);
+        ParticleMotion motion = running(text);
+        for (const double seconds : {0.0, 0.02, 50.0, 80000.0, 80000.02}) {
+            to(motion, seconds);
+            held = held && motion.alive() * system.quadsEach() <= kMaxLiveParticles;
+            for (std::size_t i = 0; i < motion.alive(); i += 1 + motion.alive() / 20) {
+                for (std::size_t s = 0; s < system.sprites.size(); ++s) {
+                    if (!system.sprites[s].rope) continue;
+                    if (!system.sprites[s].rope->trail) {
+                        finite = finite && std::isfinite(motion.alongRope(i, true)) && std::isfinite(motion.onPicture(i, system.sprites[s].rope->uvScale));
+                        continue;
+                    }
+                    const auto way = wayOf(motion, i, system, s);
+                    ++ways;
+                    counted = counted && way.size() <= system.quadsEach(*system.sprites[s].rope) + 1;
+                    for (const ParticlePast& past : way) {
+                        finite = finite && std::isfinite(past.ago) && std::ranges::all_of(past.position, [](double v) { return std::isfinite(v); });
+                    }
+                }
+            }
+        }
+    }
+    check(ways >= 400, std::format("the ways of crafted rope files are looked at, {} of them", ways).c_str());
+    check(divided, "a rope is not divided past its limit");
+    check(held, "a system of trails holds no more than its quads");
+    check(counted, "a trail has no more parts than are counted for it");
+    check(finite, "every number of a rope is finite");
+
+    const ParticleSystem past = read(file(coarse + ", " + fine, 500, 100)), fits = read(file(coarse + ", " + fine, 10, 100));
+    check(past.places() < 500 && std::ranges::contains(past.leftOut, std::format("more than {} particles at once", past.places())),
+          "the particles a trail leaves no quads for are listed");
+    check(fits.places() == 10 && fits.leftOut.empty(), "a system of trails that fits lists nothing");
+}
+
 } // namespace
 
 int main()
@@ -1371,7 +1690,9 @@ int main()
                                     Phase{"unknownParts", unknownParts}, Phase{"children", children}, Phase{"scriptRun", scriptRun},
                                     Phase{"forcesAnyRate", forcesAnyRate}, Phase{"forces", forces}, Phase{"keepsDistance", keepsDistance}, Phase{"pointer", pointer},
                                     Phase{"burstsAgain", burstsAgain}, Phase{"burstOwn", burstOwn}, Phase{"sound", sound}, Phase{"settles", settles},
-                                    Phase{"boundedForces", boundedForces}, Phase{"finiteForces", finiteForces}, Phase{"points", points}}) {
+                                    Phase{"boundedForces", boundedForces}, Phase{"finiteForces", finiteForces}, Phase{"points", points},
+                                    Phase{"ropeWay", ropeWay}, Phase{"ropePicture", ropePicture}, Phase{"ropeFades", ropeFades}, Phase{"sceneGravity", sceneGravity},
+                                    Phase{"ropeHostile", ropeHostile}}) {
         if (!phaseSelected(name)) continue;
         try {
             guardedPhase(name, run);

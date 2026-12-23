@@ -1371,11 +1371,12 @@ void puppets()
 }
 
 // GOAL (P4.530): a scene draws a particle layer without what is not known of it and says what, once for the layer; a system that is not
-//       drawn -- a rope, a child not read or set off by other particles -- is listed with its reason, and costs neither its parent
-//       nor the scene; one whose material bends the picture behind it is drawn. A layer value for a point nothing starts from is not listed.
+//       drawn -- by a renderer not known, a child not read or set off by other particles -- is listed with its reason, and costs neither its parent
+//       nor the scene; a rope and one whose material bends the picture behind it are drawn. A layer value for a point nothing starts from is not listed.
 // WHY-THIS-SHAPE: the exact list of a whole scene, so an entry too many fails as one missing does.
 // CONTROL: control_batch.sh 2026-12-21 (T70a), --phase ^particles$, each restored green, backend/daemon/we_compat/scene.cpp:
 //       hiddenByMaterial() hiding a material with REFRACT (s_refract, T71a) -> "FAIL: a system that bends the picture behind it is drawn";
+//       particle_reader.cpp not knowing a rope (r_rope, T72a) -> "FAIL: a rope is drawn", settle() not hiding for a renderer not known (r_beam, T72a) -> "FAIL: a system of a renderer not known is not drawn";
 //       what the layer writes told for each of its systems (s_each, T71a) -> "FAIL: what of the particles is not drawn is listed: ...";
 //       particles() not reading a system's children (s_children) -> "FAIL: a child is read with its parent"; systemsOf() not asking
 //       what it told already (s_twice), and unusedOverride() listing the instance members the daemon applies, a control point among them (s_point2, T70c) -> "FAIL: what of the particles is not drawn is listed: ...".
@@ -1391,6 +1392,7 @@ void particles()
                          {"name": "particles/splash.json", "type": "eventdeath"}]})"},
         {"particles/spark.json", head + sprite + R"("material": "materials/dot.json", "operator": [{"name": "turbulence", "speedmax": 1}, {"name": "sway"}]})"},
         {"particles/rope.json", head + R"("renderer": [{"name": "rope"}], "material": "materials/dot.json"})"},
+        {"particles/beam.json", head + R"("renderer": [{"name": "beam"}], "material": "materials/dot.json"})"},
         {"particles/heat.json", head + sprite + R"("material": "materials/bend.json"})"},
     };
     Json scene = baseScene();
@@ -1399,6 +1401,7 @@ void particles()
         "instanceoverride": {"id": 7, "alpha": 0.5, "count": 2, "controlpoint3": "10 0 0", "shine": 0, "glimmer": 2}})"));
     scene["objects"].push_back(fixture(R"({"id": 3, "particle": "particles/rope.json"})"));
     scene["objects"].push_back(fixture(R"({"id": 4, "particle": "particles/heat.json"})"));
+    scene["objects"].push_back(fixture(R"({"id": 5, "particle": "particles/beam.json"})"));
     const auto read = readFrom(scene, files);
     check(read.has_value(), "a scene with particles that are not all drawn is read");
     if (!read) {
@@ -1411,7 +1414,8 @@ void particles()
     };
     check(shows("particles/fog.json"), "a particle layer is drawn without what is not known of it");
     check(shows("particles/spark.json"), "a child is read with its parent");
-    check(!shows("particles/rope.json"), "a rope is not drawn");
+    check(shows("particles/rope.json"), "a rope is drawn");
+    check(!shows("particles/beam.json"), "a system of a renderer not known is not drawn");
     check(shows("particles/heat.json"), "a system that bends the picture behind it is drawn");
     const std::string what = listed(*read);
     check(what == "particles:\"particles/splash.json\": other particles set it off;"
@@ -1419,7 +1423,7 @@ void particles()
                   "particle-motion:\"particles/spark.json\" (sway);"
                   "particles:\"particles/gone.json\": \"particles/gone.json\" is in neither the package nor the built-in assets.;"
                   "particle-motion:\"particles/fog.json\" (the layer's \"glimmer\");"
-                  "particles:\"particles/rope.json\": its rope renderer;",
+                  "particles:\"particles/beam.json\": its beam renderer;",
           ("what of the particles is not drawn is listed: " + what).c_str());
 }
 

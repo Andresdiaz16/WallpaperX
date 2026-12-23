@@ -55,6 +55,12 @@ inline ParticleVec normalized(const ParticleVec& v)
     return {v[0] / l, v[1] / l, v[2] / l};
 }
 inline ParticleVec mix(const ParticleVec& a, const ParticleVec& b, double by) { return a + (b - a) * by; }
+// From 0 to 1 as `share` goes there, setting off and arriving gently.
+inline double eased(double share)
+{
+    const double t = std::clamp(share, 0.0, 1.0);
+    return t * t * (3 - 2 * t);
+}
 
 inline ParticleVec placeOf(const PuppetMatrix& m) { return {m[12], m[13], m[14]}; }
 // Turned as the matrix turns things, not scaled.

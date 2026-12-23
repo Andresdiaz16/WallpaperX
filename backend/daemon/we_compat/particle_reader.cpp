@@ -27,6 +27,12 @@ constexpr double kMost = 1e6;
 constexpr double kMostSeconds = 86400;
 constexpr double kMostRate = 1e5;
 constexpr double kTurn = 6.283185307179586;
+// Of a rope trail: Wallpaper Engine keeps a place of the way no more than once a frame, taken as a 60th of a second, so that its shortest
+// trail, whatever the file says, reaches back to the frame before (INFERRED).
+constexpr double kTrailStep = 1.0 / 60;
+// A trail that fades is laid by places of its own between those kept (ParticleMotion::way()), so it keeps this many at least, as far as a frame
+// allows: its bends are not cut short, and its fade is round.
+constexpr double kFadeParts = 8;
 
 // The bits of a system's "flags" (INFERRED from which stock systems carry them: trails and splashes; lightning and ash,
 // whose frames are pictures apart; leaves, snow and rain with a depth).
@@ -676,7 +682,8 @@ private:
         const std::string name = module.name("unnamed");
         ++m_renderers;
         const bool trail = name == "spritetrail";
-        if (name != "sprite" && !trail) {
+        const bool ropeTrail = name == "ropetrail", rope = ropeTrail || name == "rope";
+        if (name != "sprite" && !trail && !rope) {
             leaveOut(name + " renderer");
             m_otherRenderer = name;
             return;
@@ -706,7 +713,31 @@ private:
             along.least = module.number("minlength", along.least, 0);
             out.trail = along;
         }
-        listUnread(module, trail ? "a sprite trail's" : "a sprite's");
+        if (rope) {
+            ParticleSprite::Rope laid;
+            // 4 without a number, as measured on its clip.
+            laid.subdivision = std::uint32_t(module.number("subdivision", 4, 0, kMaxRopePieces - 1));
+            laid.uvScale = module.number("uvscale", 1, 1e-3);
+            const Json& smooth = module.member("uvsmoothing");
+            laid.uvSmooth = smooth.is_null() || !isOff(smooth);
+            laid.uvScrolls = module.on("uvscrolling");
+            laid.turned = !orientation.empty() && orientation != "screen";
+            if (ropeTrail) {
+                ParticleSprite::Rope::Trail behind;
+                const double whole = module.number("length", 1, 0, kMostSeconds);
+                // As measured on its clips, one with no number of its own has 4; and it reaches back one short of them, as the shader counts.
+                const double segment = whole / std::floor(module.number("segments", 4, 2, kMaxTrailPlaces));
+                behind.length = std::max(whole - segment, kTrailStep);
+                // The documentation has both only where the picture scrolls, and so has the install's shader.
+                behind.fadesAlpha = module.on("fadealpha") && laid.uvScrolls;
+                behind.fadesSize = module.on("fadesize") && laid.uvScrolls;
+                const double every = std::max(behind.fades() ? std::min(segment, behind.length / kFadeParts) : segment, kTrailStep);
+                m_out.trailEvery = m_out.trailEvery > 0 ? std::min(m_out.trailEvery, every) : every;
+                laid.trail = behind;
+            }
+            out.rope = laid;
+        }
+        listUnread(module, rope ? ropeTrail ? "a rope trail's" : "a rope's" : trail ? "a sprite trail's" : "a sprite's");
         m_out.sprites.push_back(out);
     }
 
@@ -748,13 +779,17 @@ private:
         m_out.ignored.lifetime = m_out.ignored.lifetime || own(ParticleInitializer::Kind::Lifetime);
         m_out.ignored.size = m_out.ignored.size || own(ParticleInitializer::Kind::Size);
         m_out.ignored.color = m_out.ignored.color || own(ParticleInitializer::Kind::Color);
+        // Before anything asks for places().
+        for (const ParticleSprite& sprite : m_out.sprites) {
+            if (sprite.rope && sprite.rope->trail) m_out.trailEvery = std::max(m_out.trailEvery, sprite.rope->trail->length / kMaxTrailPlaces);
+        }
         double most = 0;
         for (ParticleEmitter& emitter : m_out.emitters) {
             most += emitter.mostAlive(m_out.longestLife(), 1) + (emitter.burstsAgain() ? 0 : emitter.instantaneous);
             // Only now that what the file asks for is weighed.
             emitter.instantaneous = std::min(emitter.instantaneous, kMaxLiveParticles);
         }
-        if (std::min(most, double(m_out.maxCount)) > kMaxLiveParticles) leaveOut(std::format("more than {} particles at once", kMaxLiveParticles));
+        if (const std::uint32_t places = m_out.places(); std::min(most, double(m_out.maxCount)) > places) leaveOut(std::format("more than {} particles at once", places));
         // Without the missing motion they would lie on one another as a bright spot, where the author's spread out.
         const bool moves = m_ownPlaces || (m_moves && std::max(m_ownSpeed, m_pushes) > 0);
         const auto& [places, speeds] = m_missing;
@@ -865,6 +900,33 @@ double ParticleEmitter::mostAlive(double life, double count) const
     // As many bursts as may begin while the first one's particles live.
     if (burstsAgain()) most += instantaneous * (std::floor(lasts / std::max(periodic->durationMin + periodic->delayMin, kShortestPeriod)) + 1);
     return most;
+}
+
+std::uint32_t ParticleSystem::trailPlaces(const ParticleSprite::Rope::Trail& trail) const
+{
+    return std::uint32_t(std::min(std::ceil(trail.length / trailEvery - 1e-6), double(kMaxTrailPlaces)));
+}
+
+std::uint32_t ParticleSystem::quadsEach() const
+{
+    std::uint32_t each = std::ranges::any_of(sprites, [](const ParticleSprite& sprite) { return !sprite.rope; });
+    for (const ParticleSprite& sprite : sprites) {
+        if (sprite.rope) each += quadsEach(*sprite.rope);
+    }
+    return std::clamp(each, 1u, kMaxLiveParticles);
+}
+
+double ParticleSystem::ropeRepeat(double count, double lifetime) const
+{
+    double lasting = 0, ending = 0, once = 0;
+    for (const ParticleEmitter& emitter : emitters) {
+        (emitter.duration > 0 ? ending : lasting) += emitter.mostAlive(longestLife() * lifetime, count);
+        if (!emitter.burstsAgain()) once += emitter.instantaneous;
+    }
+    for (const double source : {lasting, ending, once}) {
+        if (source >= 2) return std::max(std::min<double>(source, places()), 2.0);
+    }
+    return std::max<double>(places(), 2.0);
 }
 
 double ParticleSystem::longestLife() const

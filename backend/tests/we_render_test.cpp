@@ -75,6 +75,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -964,6 +965,8 @@ struct Work {
     Counts frame{};
     std::map<VkImage, Image> images;
 } g_work;
+// The indices of each draw, one after another, while a scene is being recorded.
+std::vector<std::uint32_t> g_indexCounts;
 
 // GOAL: a ShaderModule made from an empty word list throws a plain std::runtime_error saying so, and
 //       the empty module never reaches vkCreateShaderModule.
@@ -2657,10 +2660,10 @@ void particleDrawing()
 // GOAL (P4.543): a renderer built again without one of a layer's particle systems lets the layer report finished once those left have
 //       ended, so that its script can play it again.
 // WHY-THIS-SHAPE: the layer's own system gives off one particle living half a second and its child's lives on, so with both running the
-//       layer does not finish, which is seen first. The next build finds the child a rope, which is not drawn, as an item changed
+//       layer does not finish, which is seen first. The next build finds the child drawn by a renderer not known, so not at all, as an item changed
 //       on disk or a program that no longer builds leaves it. The script plays the layer again once isPlaying() says it is over:
 //       the particle there again is the layer having reported it.
-// CONTROL: control_batch.sh 2026-12-22 (T70e, f_kept again T71b with the rope), restored green, --phase particleFinished: backend/daemon/we_render/scene_renderer.cpp build() keeping the systems the
+// CONTROL: control_batch.sh 2026-12-22 (T70e, f_kept again T72a with the beam), restored green, --phase particleFinished: backend/daemon/we_render/scene_renderer.cpp build() keeping the systems the
 //       renderer before ran beside its own in SceneParticles (f_kept) -> "FAIL: a layer built again ...".
 void particleFinished()
 {
@@ -2676,7 +2679,7 @@ void particleFinished()
                                       {"particles/child.json", dotFile("-30 0 0")}});
     Files one = both;
     std::string& child = one.back().second;
-    child.replace(child.find(R"("sprite")"), 8, R"("rope")");
+    child.replace(child.find(R"("sprite")"), 8, R"("beam")");
     auto drawn = live(scene, both);
     if (!drawn) return;
     Gpu* g = gpu();
@@ -3034,6 +3037,7 @@ Files wayFiles(Files more)
     files.insert(files.end(), more.begin(), more.end());
     return files;
 }
+Files ropeFiles(Files more);
 std::string wayLayer(int id, const std::string& file, const std::string& origin, const std::string& more = "")
 {
     return std::format(R"({}{{"id": {}, "particle": "particles/{}.json", "origin": "{} 0"{}}})", id > 1 ? ", " : "", id, file, origin, more);
@@ -3212,6 +3216,15 @@ void particleHidden()
                                                     keys({{0, 20}, {59, 20}, {60, 80}, {200, 80}})));
     twins(jumps, wayFiles({{"particles/trail.json", trail}}), {{{40, 50}, {160, 50}}}, "a hidden layer that rests, jumps and is shown again");
 
+    // GOAL (P4.569): a rope and rope trails of a layer hidden for a while look as those of one never hidden once it is shown again.
+    // CONTROL: control_batch.sh 2026-12-22 (T72a), Lavapipe, restored green, --phase particleHidden: h_rests as above -> "FAIL: a hidden layer with ropes that
+    //       rests, jumps and is shown again looks as one never hidden".
+    const std::string ropes = R"({"material": "materials/rope.json", "maxcount": 200, "flags": 1, "emitter": [{"name": "boxrandom", "rate": 30,
+        "distancemin": "0 0 0", "distancemax": "1 1 0"}], "initializer": [{"name": "lifetimerandom", "min": 3, "max": 3},
+        {"name": "sizerandom", "min": 4, "max": 4}, {"name": "colorrandom", "min": "255 0 0", "max": "255 0 0"}, {"name": "velocityrandom", "min": "0 5 0", "max": "0 5 0"}],
+        "operator": [{"name": "movement"}], "renderer": [{"name": "rope"}, {"name": "ropetrail", "length": 2}]})";
+    twins(jumps, ropeFiles({{"particles/trail.json", ropes}}), {{{40, 35}, {160, 48}}}, "a hidden layer with ropes that rests, jumps and is shown again");
+
     // The bone turns by a quarter in half a second and stands: the trail's end goes from (65, 25) round to (50, 40).
     const float quarter = float(std::numbers::pi / 2);
     const std::string mdl = puppetFile(kFigureBones, figureSquares(), {turning(5, 1, 4, [&](std::uint32_t f) { return f < 2 ? 0 : quarter; })}, {{"A", 1, {15, 0}}});
@@ -3230,7 +3243,7 @@ void particleHidden()
 // CONTROL: control_batch.sh 2026-12-22 (T71b), Lavapipe with the validation layer off (it then warned there of particle draws), restored green, --phase particleFacing; all in
 //       backend/daemon/we_render/scene_renderer.cpp: turnedOver() false for sprites (n_sprite) -> "a mirrored layer shows its particles", false for trails (n_trail) -> "a mirrored layer
 //       shows its trails", trails judged as sprites (n_asflat) -> "a layer turned round shows its trails"; particleLayer() not taking the
-//       material's cullsBack (n_both) -> "a particle turned away by itself is not shown".
+//       material's cullsBack (n_both, again T72a) -> "a particle turned away by itself is not shown".
 void particleFacing()
 {
     const std::string turned = R"(, {"name": "rotationrandom", "min": "0 3.1415927 0", "max": "0 3.1415927 0"})";
@@ -3253,6 +3266,366 @@ void particleFacing()
     checkPixel(f, 40, 24, kRed, "a trail that faces the viewer is drawn");
     checkPixel(f, 100, 24, kRed, "a mirrored layer shows its trails");
     checkPixel(f, 160, 24, kRed, "a layer turned round shows its trails");
+}
+
+// ---- ropes and rope trails (T72a) ------------------------------------------------------------------
+// Controls named from here on: control_batch.sh 2026-12-22 (T72a), Lavapipe with the validation layer on, --phase the phase they stand over, each
+// restored green; the file broken is backend/daemon/we_render/scene_renderer.cpp unless said.
+
+// A made-up program for ropes: each corner is handed over where it belongs but for one unit an axis, as production takes the install's to
+// have it, and how far along the picture it is comes as 1 less that. With STRIPES the first half of each repeat is dark; with REFRACT
+// it shows, times its colour, the frame a tenth of its width to the right.
+constexpr const char* kRopeVertex = R"(
+uniform mat4 g_ModelViewProjectionMatrix;
+attribute vec4 a_PositionVec4;
+attribute vec4 a_TexCoordVec4C1;
+attribute vec2 a_TexCoordC3;
+attribute vec4 a_Color;
+varying vec4 v_Color;
+varying vec2 v_Place;
+varying vec3 v_ScreenCoord;
+void main() {
+    vec3 at = a_PositionVec4.xyz - vec3(1.0, 1.0, 1.0);
+    gl_Position = mul(vec4(at, 1.0), g_ModelViewProjectionMatrix);
+    v_Color = a_Color;
+    v_Place = vec2(a_TexCoordC3.x, 1.0 - a_TexCoordVec4C1.w);
+    v_ScreenCoord = gl_Position.xyw;
+}
+)";
+constexpr const char* kRopeFragment = R"(
+uniform sampler2D g_Texture0;
+#if REFRACT
+uniform sampler2D g_Texture1; // {"hidden":true,"default":"_rt_FullFrameBuffer"}
+#endif
+varying vec4 v_Color;
+varying vec2 v_Place;
+varying vec3 v_ScreenCoord;
+void main() {
+    vec4 c = v_Color * texSample2D(g_Texture0, vec2(0.5, 0.5));
+#if STRIPES
+    c.rgb *= step(0.5, frac(v_Place.y));
+#endif
+#if REFRACT
+    vec2 at = v_ScreenCoord.xy / v_ScreenCoord.z * vec2(0.5, 0.5) + vec2(0.5, 0.5);
+    c.rgb *= texSample2D(g_Texture1, at + vec2(0.1, 0.0)).rgb;
+#endif
+    gl_FragColor = c;
+}
+)";
+// For sprites, reading the frame only as a trail.
+constexpr const char* kTrailBends = R"(
+uniform sampler2D g_Texture0;
+#if TRAILRENDERER
+uniform sampler2D g_Texture1; // {"hidden":true,"default":"_rt_FullFrameBuffer"}
+#endif
+varying vec4 v_Color;
+varying vec3 v_ScreenCoord;
+void main() {
+    vec4 c = v_Color * texSample2D(g_Texture0, vec2(0.5, 0.5));
+#if TRAILRENDERER
+    vec2 at = v_ScreenCoord.xy / v_ScreenCoord.z * vec2(0.5, 0.5) + vec2(0.5, 0.5);
+    c.rgb *= texSample2D(g_Texture1, at + vec2(0.1, 0.0)).rgb;
+#endif
+    gl_FragColor = c;
+}
+)";
+
+// Materials name the sprites' shader, as the items' do; ropes find the other.
+Files ropeFiles(Files more)
+{
+    const auto material = [](const std::string& more, const std::string& shader = "genericparticle") {
+        return R"({"passes": [{"shader": ")" + shader + R"(", "blending": "translucent", "textures": ["white"])" + more + "}]}";
+    };
+    Files files = wayFiles({{"shaders/genericparticle.vert", kWayVertex}, {"shaders/genericparticle.frag", kWayFragment},
+                            {"shaders/genericropeparticle.vert", kRopeVertex}, {"shaders/genericropeparticle.frag", kRopeFragment},
+                            {"shaders/trailbends.vert", kWayVertex}, {"shaders/trailbends.frag", kTrailBends},
+                            {"materials/rope.json", material("")},
+                            {"materials/ropeside.json", material(R"(, "cullmode": "normal")")},
+                            {"materials/ropestripes.json", material(R"(, "combos": {"STRIPES": 1})")},
+                            {"materials/ropebends.json", material(R"(, "combos": {"REFRACT": 1})")},
+                            {"materials/trailbends.json", material("", "trailbends")}});
+    files.insert(files.end(), more.begin(), more.end());
+    return files;
+}
+
+// A system that gives off one particle from each of these places at its start, in that order, which stay there.
+struct RopeDots {
+    std::vector<std::array<int, 2>> at;
+    std::string renderer = R"({"name": "rope", "subdivision": 0})";
+    std::string sizes = R"("min": 4, "max": 4)";
+    std::string colors = R"("min": "255 0 0", "max": "255 0 0")";
+    std::string lives = R"("min": 100, "max": 100)";
+    std::string material = "rope";
+    std::string more = "";
+};
+std::string ropeFile(const RopeDots& dots)
+{
+    std::string emitters;
+    for (const auto& [x, y] : dots.at) {
+        emitters += std::format(R"({}{{"name": "sphererandom", "rate": 0, "instantaneous": 1, "distancemin": 0, "distancemax": 0, "origin": "{} {} 0"}})",
+                                emitters.empty() ? "" : ", ", x, y);
+    }
+    return R"({"material": "materials/)" + dots.material + R"(.json", "maxcount": 100, "emitter": [)" + emitters +
+           R"(], "initializer": [{"name": "lifetimerandom", )" + dots.lives + R"(}, {"name": "sizerandom", )" + dots.sizes + R"(}, {"name": "colorrandom", )" +
+           dots.colors + "}" + dots.more + R"(], "renderer": [)" + dots.renderer + "]}";
+}
+
+bool allClear(const Frame& f)
+{
+    for (std::uint32_t y = 0; y < f.height; ++y) {
+        for (std::uint32_t x = 0; x < f.width; ++x) {
+            if (!near(f.at(x, y), kClear)) return false;
+        }
+    }
+    return true;
+}
+const ParticleMotion* onlyMotion(const Live& drawn)
+{
+    const auto shared = drawn.renderer->sharedParticles();
+    return shared && shared->systems.size() == 1 ? &shared->systems.front()->motion : nullptr;
+}
+
+// GOAL (P4.560): a rope is one ribbon through a system's living particles in the order they were given off, as wide as each particle's size,
+//       with its colour and opacity, at each; one that dies in the middle leaves it whole; one particle alone, or all at one point, draws
+//       nothing and breaks nothing. Its picture scrolls with the particles where the file says so.
+// WHY-THIS-SHAPE: what each particle was given is random, so width and colour are held against what the renderer's own system says of
+//       it, after seeing that the particles differ. The order is seen on three sides of a square: any other order crosses its middle or
+//       closes the fourth. Stripes show which half of the picture lies where; a rope drawn plain shows the same whatever its place.
+// CONTROL: fillRope() with the first particle's width all along (d_width) -> "FAIL: a rope is as wide as each particle at it"; layRopes() with
+//       every colour white and opaque (d_color) -> "FAIL: a rope has each particle's colour and opacity at it"; the second and the
+//       last particle changed about (d_order) -> "FAIL: a rope goes through the particles in the order given off"; the rope begun
+//       anew where one is missing (d_gap) -> "FAIL: a rope stays whole as particles in its middle die"; a ribbon of one point given a second
+//       beside it (d_one, d_heap) -> "FAIL: a rope of one particle or none draws nothing" and "FAIL: a rope whose particles are all at one point ...";
+//       onPicture() never asked (d_scroll) -> "FAIL: a picture that scrolls lies along the rope by its particles' numbers", or always (d_stands) ->
+//       "FAIL: a picture that does not scroll ...".
+// COVERAGE-ASSERT: the particles' widths differ by 4 pixels, and a middle one is seen to die while both ends live.
+void ropeDrawing()
+{
+    {
+        const Files files = ropeFiles({{"particles/four.json", ropeFile({.at = {{-40, 0}, {-15, 0}, {15, 0}, {40, 0}}, .sizes = R"("min": 6, "max": 24)",
+                                                                       .colors = R"("min": "255 0 0", "max": "0 0 255")",
+                                                                       .more = R"(, {"name": "alpharandom", "min": 0.4, "max": 1})"})}});
+        auto drawn = live(sceneJson(wayLayer(1, "four", "50 25")), files);
+        if (!drawn) return;
+        const Frame f = drawn->at(0.5);
+        const ParticleMotion* motion = onlyMotion(*drawn);
+        if (motion == nullptr || motion->alive() != 4) return harnessFailure("the rope's four particles are not all there");
+        bool wide = true, colored = true;
+        float least = 1e9f, most = 0;
+        for (std::size_t i = 0; i < 4; ++i) {
+            const auto look = motion->look(i, {});
+            const auto px = std::uint32_t(std::lround(100 + 2 * look.position[0]));
+            least = std::min(least, look.width);
+            most = std::max(most, look.width);
+            if (i == 1 || i == 2) {
+                int lit = 0;
+                for (std::uint32_t y = 0; y < 100; ++y) lit += !near(f.at(px, y), kClear, 2);
+                wide = wide && std::abs(lit - 4 * look.width) <= 2;
+                if (std::abs(lit - 4 * look.width) > 2) std::fprintf(stderr, "  %d pixels high at a particle whose rope is %.1f\n", lit, 4 * look.width);
+            }
+            const auto over = [&](std::size_t c, int clear) { return std::uint8_t(std::lround(255 * look.color[c] * look.color[3] + clear * (1 - look.color[3]))); };
+            const Rgba want{over(0, 26), over(1, 51), over(2, 77), 255}, got = f.at(i == 3 ? px - 1 : px, 50);
+            colored = colored && near(got, want, 12);
+            if (!near(got, want, 12)) std::fprintf(stderr, "  %d %d %d at a particle of %d %d %d\n", got.r, got.g, got.b, want.r, want.g, want.b);
+        }
+        check(4 * (most - least) >= 4, "the rope's particles differ in width");
+        check(wide, "a rope is as wide as each particle at it");
+        check(colored, "a rope has each particle's colour and opacity at it");
+    }
+    {
+        const Files files = ropeFiles({{"particles/sides.json", ropeFile({.at = {{-30, -15}, {30, -15}, {30, 15}, {-30, 15}}})}});
+        auto drawn = live(sceneJson(wayLayer(1, "sides", "50 25")), files);
+        if (!drawn) return;
+        const Frame f = drawn->at(0.5);
+        const bool three = near(f.at(100, 80), kRed) && near(f.at(160, 50), kRed) && near(f.at(100, 20), kRed);
+        check(three && near(f.at(40, 50), kClear) && near(f.at(100, 50), kClear), "a rope goes through the particles in the order given off");
+    }
+    {
+        std::vector<std::array<int, 2>> line;
+        for (int i = 0; i < 9; ++i) line.push_back({-40 + 10 * i, 0});
+        auto drawn = live(sceneJson(wayLayer(1, "line", "50 25")), ropeFiles({{"particles/line.json", ropeFile({.at = line, .lives = R"("min": 0.5, "max": 6)"})}}));
+        if (!drawn) return;
+        int gaps = 0, ones = 0, nones = 0;
+        bool whole = true, empty = true;
+        for (int frame = 0; frame <= 70; ++frame) {
+            const Frame f = drawn->at(frame / 10.0);
+            const ParticleMotion* motion = onlyMotion(*drawn);
+            if (motion == nullptr) return harnessFailure("the rope's system is not there");
+            const std::size_t alive = motion->alive();
+            if (alive < 2) {
+                (alive == 1 ? ones : nones) += 1;
+                empty = empty && allClear(f);
+                continue;
+            }
+            const auto x = [&](std::size_t i) { return int(std::lround(100 + 2 * motion->look(i, {}).position[0])); };
+            gaps += x(alive - 1) - x(0) > 20 * int(alive - 1);
+            for (int px = x(0) + 1; px < x(alive - 1) - 1; ++px) whole = whole && near(f.at(std::uint32_t(px), 50), kRed);
+        }
+        check(gaps > 0 && ones > 0 && nones > 0, "a particle in the middle of the rope dies, then all but one, then that");
+        check(whole, "a rope stays whole as particles in its middle die");
+        check(empty, "a rope of one particle or none draws nothing");
+    }
+    {
+        // All at one point, beside a layer.
+        auto drawn = live(sceneJson(R"({"id": 1, "image": "models/yellow.json", "origin": "20 25 0", "size": "10 10"})" + wayLayer(2, "heap", "70 25")),
+                          ropeFiles({{"particles/heap.json", ropeFile({.at = {{0, 0}, {0, 0}, {0, 0}}, .sizes = R"("min": 20, "max": 20)"})}}));
+        if (!drawn) return;
+        const Frame f = drawn->at(0.5);
+        checkPixel(f, 40, 50, kYellow, "the layer beside a rope at one point is drawn");
+        checkPixel(f, 140, 50, kClear, "a rope whose particles are all at one point draws nothing");
+    }
+    {
+        // Four particles: of a picture that scrolls the k-th newest is at k less 4 quarters, of one that does not at k thirds.
+        const auto file = [](const std::string& more) {
+            return ropeFile({.at = {{-40, 0}, {-10, 0}, {10, 0}, {40, 0}}, .renderer = R"({"name": "rope", "subdivision": 0)" + more + "}", .material = "ropestripes"});
+        };
+        auto drawn = live(sceneJson(wayLayer(1, "scrolls", "50 38") + wayLayer(2, "stands", "50 12")),
+                          ropeFiles({{"particles/scrolls.json", file(R"(, "uvscrolling": true)")}, {"particles/stands.json", file("")}}));
+        if (!drawn) return;
+        const Frame f = drawn->at(0.5);
+        const Rgba black{0, 0, 0, 255};
+        const bool scrolls = near(f.at(40, 24), kRed) && near(f.at(112, 24), kRed) && near(f.at(140, 24), black);
+        check(scrolls, "a picture that scrolls lies along the rope by its particles' numbers");
+        const bool stands = near(f.at(40, 76), kRed) && near(f.at(112, 76), black) && near(f.at(140, 76), black);
+        check(stands, "a picture that does not scroll lies along the rope once");
+        if (!scrolls || !stands) std::fprintf(stderr, "  red at 40, 112 and 140: %d %d %d, and %d %d %d\n", f.at(40, 24).r, f.at(112, 24).r, f.at(140, 24).r, f.at(40, 76).r, f.at(112, 76).r, f.at(140, 76).r);
+    }
+}
+
+// GOAL (P4.561): with a subdivision a rope bends in a curve through its particles; with 0 it goes straight from one to the next.
+// WHY-THIS-SHAPE: read where the two are 7 pixels apart half way up the first leg, each seen there and not at the other's place, so a
+//       divided rope laid straight fails; and at the middle particle, which a curve that cuts corners misses.
+// CONTROL: fillRope() with no bend (c_straight) -> "FAIL: a divided rope bends in a curve"; layRopes() dividing by 10 more than the
+//       file says (c_divides) -> "FAIL: an undivided rope goes straight".
+void ropeCurve()
+{
+    const auto file = [](int divided) {
+        return ropeFile({.at = {{-40, -15}, {0, 15}, {40, -15}}, .renderer = std::format(R"({{"name": "rope", "subdivision": {}}})", divided), .sizes = R"("min": 2, "max": 2)"});
+    };
+    const Files files = ropeFiles({{"particles/straight.json", file(0)}, {"particles/bent.json", file(10)}});
+    // The way from (10, 10) to (50, 40) of the canvas passes (27.75, 23.3) straight and (27.75, 26.7) on the curve.
+    for (const bool bent : {false, true}) {
+        auto drawn = live(sceneJson(wayLayer(1, bent ? "bent" : "straight", "50 25")), files);
+        if (!drawn) return;
+        const Frame f = drawn->at(0.5);
+        const bool onCurve = near(f.at(55, 46), kRed, 60), onLine = near(f.at(55, 53), kRed, 60);
+        check(bent ? onCurve && near(f.at(55, 53), kClear) : onLine && near(f.at(55, 46), kClear), bent ? "a divided rope bends in a curve" : "an undivided rope goes straight");
+        if (bent ? !onCurve : !onLine) std::fprintf(stderr, "  red there %d, at the other's %d\n", f.at(55, bent ? 46 : 53).r, f.at(55, bent ? 53 : 46).r);
+        check(near(f.at(100, 21), kRed, 60), bent ? "a divided rope goes through its particles" : "an undivided rope goes through its particles");
+    }
+}
+
+// GOAL (P4.564): a refracting system whose first renderer has nothing to draw, or does not read the frame, still shows the picture
+//       behind it as it is by then.
+// WHY-THIS-SHAPE: a refracting system below takes a copy of the frame before the yellow layer is drawn, so a system that takes none of
+//       its own shows clear colour where yellow is due, and not whatever memory held.
+// CONTROL: FrameCopies::before() taking the number of a draw that reads nothing (e_reads) -> "FAIL: a refracting trail after a sprite that does not
+//       read the frame shows ..."; record() asking it before whether the draw is recorded (e_drawn) -> "FAIL: a refracting sprite after a rope of one particle ...".
+void ropeRefract()
+{
+    const auto made = [](const std::string& material, const std::string& renderer) {
+        return wayFile({.material = material, .size = 20, .color = "255 255 255", .more = goes("20 0 0"), .renderer = renderer});
+    };
+    const std::string sprite = R"({"name": "sprite"})";
+    const Files files = ropeFiles({{"particles/below.json", made("bends", sprite)},
+                                   {"particles/ropefirst.json", made("ropebends", R"({"name": "rope"}, )" + sprite)},
+                                   {"particles/spritefirst.json", made("trailbends", sprite + ", " + trailing(10, 1))}});
+    for (const auto& [file, what] : {std::pair<const char*, const char*>{"ropefirst", "a refracting sprite after a rope of one particle shows the picture behind it as it is"},
+                                     {"spritefirst", "a refracting trail after a sprite that does not read the frame shows the picture behind it as it is"}}) {
+        auto drawn = live(sceneJson(wayLayer(1, "below", "15 25") + R"(, {"id": 2, "image": "models/yellow.json", "origin": "77.5 25 0", "size": "45 50"})" +
+                                    wayLayer(3, file, "50 25")),
+                          files);
+        if (!drawn) return;
+        const Frame f = drawn->at(0.5);
+        if (std::string_view(file) == "ropefirst") {
+            checkPixel(f, 98, 50, kYellow, what);
+            checkPixel(f, 86, 50, kClear, "a refracting sprite after a rope of one particle shows clear colour where that is behind it");
+        } else {
+            // The sprite, white from 80 to 120, is behind the trail, which goes from 60 to 140.
+            checkPixel(f, 112, 50, kYellow, what);
+            checkPixel(f, 70, 50, kWhite, "a refracting trail after a sprite that does not read the frame shows that sprite");
+        }
+    }
+}
+
+// GOAL (P4.563): what ropes draw fits the buffers made for them, whatever the file; and one system's ropes take no more than 16,384 pieces, so
+//       another rope of the scene keeps every piece of its own.
+// WHY-THIS-SHAPE: the validation layer says what reaches past a buffer, asked right here so that its word names ropes; the pieces of each draw
+//       are counted where production's draw call lands. The other rope is held against itself alone, by its pieces and its picture.
+// CONTROL: backend/daemon/we_compat/particles.h quadsEach() counting 4 places for every trail, with fillParticles() not held to the index buffer (l_index)
+//       -> "FAIL: ropes of crafted files raise no validation message"; stepParticles() without a system's own limit (l_own, l_other) -> "FAIL: one system of ropes
+//       draws no more than its 16384 pieces" and "FAIL: a rope beside a system past its limit keeps all its pieces".
+// COVERAGE-ASSERT: the large system draws at least 12,000 pieces and the other one more than 300.
+void ropeLimits()
+{
+    const auto many = [](const std::string& renderers, int most, double life, const std::string& spread) {
+        return std::format(R"({{"material": "materials/rope.json", "maxcount": {}, "emitter": [{{"name": "boxrandom", "rate": 0, "instantaneous": {}, "distancemax": "{}",
+            "speedmin": 5, "speedmax": 20}}], "initializer": [{{"name": "lifetimerandom", "min": {}, "max": {}}}, {{"name": "sizerandom", "min": 2, "max": 2}}],
+            "operator": [{{"name": "movement"}}], "renderer": [{}]}})",
+                           most, most, spread, life, life, renderers);
+    };
+    const std::string coarse = R"({"name": "ropetrail", "length": 100, "segments": 2, "subdivision": 0})", fine = R"({"name": "ropetrail", "length": 1, "segments": 60, "subdivision": 0})";
+    std::string hostile;
+    for (int i = 0; i < 40; ++i) hostile += std::string(i ? ", " : "") + R"({"name": "ropetrail", "length": 86400, "segments": 1e9, "subdivision": 1e9, "uvscale": 0, "uvscrolling": true, "fadesize": true})";
+    std::string four;
+    for (int i = 0; i < 4; ++i) four += R"({"name": "rope", "subdivision": 100}, )";
+    const Files files = ropeFiles({{"particles/two.json", many(coarse + ", " + fine, 10, 100, "20 20 0")}, {"particles/past.json", many(coarse + ", " + fine, 500, 100, "20 20 0")},
+                                   {"particles/hostile.json", many(hostile, 1000000, 86400, "1e6 1e6 1e6")}, {"particles/four.json", many(four + R"({"name": "sprite"})", 400, 100, "3000 3000 0")},
+                                   {"particles/other.json", ropeFile({.at = {{-40, -15}, {-20, 15}, {0, -15}, {20, 15}, {40, -15}}, .renderer = R"({"name": "rope", "subdivision": 100})"})}});
+    const auto messages = gpu() != nullptr ? gpu()->device.validationCounter() : nullptr;
+    if (messages == nullptr) return;
+    const int before = messages->load();
+    for (const char* file : {"two", "past", "hostile"}) {
+        auto drawn = live(sceneJson(R"({"id": 1, "image": "models/yellow.json", "origin": "5 25 0", "size": "10 10"})" + wayLayer(2, file, "60 25")), files);
+        if (!drawn) return;
+        Frame f;
+        for (const double seconds : {0.0, 90.0, 90.03}) f = drawn->at(seconds);
+        checkPixel(f, 10, 50, kYellow, std::string("the layer beside the ropes of ") + file + " is drawn");
+    }
+    if (gpu()->device.validationLayerActive()) {
+        check(messages->load() == before, "ropes of crafted files raise no validation message");
+        if (messages->load() != before) std::fprintf(stderr, "  %d of them\n", messages->load() - before);
+    } else {
+        wallpaperx::testing::notVerified("P4.563 (nothing past a buffer)", "the validation layer is not there");
+    }
+
+    const auto pieces = [&](const std::string& objects, Frame& f) -> std::optional<std::vector<std::uint32_t>> {
+        auto drawn = live(sceneJson(objects), files);
+        if (!drawn) return std::nullopt;
+        g_indexCounts.clear();
+        g_work.counting = true;
+        f = drawn->at(0.5);
+        g_work.counting = false;
+        for (std::uint32_t& each : g_indexCounts) each /= 6;
+        return g_indexCounts;
+    };
+    // The large system lies far off the picture.
+    Frame alone, beside;
+    const auto one = pieces(wayLayer(1, "other", "50 25"), alone), both = pieces(wayLayer(1, "other", "50 25") + wayLayer(2, "four", "90000 25"), beside);
+    if (!one || !both) return;
+    if (one->size() != 1 || both->size() != 6) return harnessFailure(std::format("{} and {} draws, not the rope's one and that with five", one->size(), both->size()));
+    const std::uint32_t large = std::accumulate(both->begin() + 1, both->end(), 0u);
+    check(large <= kMaxLiveParticles && large >= 12000, "one system of ropes draws no more than its 16384 pieces");
+    check(one->front() > 300 && both->front() == one->front(), "a rope beside a system past its limit keeps all its pieces");
+    if (large > kMaxLiveParticles || large < 12000 || both->front() != one->front()) std::fprintf(stderr, "  %u pieces; %u beside it, %u alone\n", large, both->front(), one->front());
+    check(alone.bgra == beside.bgra && !allClear(alone), "a rope beside a system past its limit looks as it does alone");
+}
+
+// GOAL (P4.569): a mirrored layer and one turned round still show their rope, where the material draws one side only.
+// WHY-THIS-SHAPE: a layer turned as it is made is beside them, so that a rope never drawn is told from one left out for its side.
+// CONTROL: particleLayer() leaving a rope out by its material's cullmode (m_side) -> "FAIL: a layer turned round shows its rope"; with record() not
+//       turning its front over besides (m_mirror) -> "FAIL: a mirrored layer shows its rope".
+void ropeFacing()
+{
+    const Files files = ropeFiles({{"particles/line.json", ropeFile({.at = {{-10, 0}, {10, 0}}, .sizes = R"("min": 8, "max": 8)", .material = "ropeside"})}});
+    auto drawn = live(sceneJson(wayLayer(1, "line", "15 25") + wayLayer(2, "line", "50 25", R"(, "scale": "-1 1 1")") +
+                                wayLayer(3, "line", "85 25", R"(, "angles": "0 3.1415927 0")")),
+                      files);
+    if (!drawn) return;
+    const Frame f = drawn->at(0.5);
+    checkPixel(f, 30, 50, kRed, "a layer as it is shows its rope");
+    checkPixel(f, 100, 50, kRed, "a mirrored layer shows its rope");
+    checkPixel(f, 170, 50, kRed, "a layer turned round shows its rope");
 }
 
 // A one-level RGBA8 .tex of a `w` x `h` atlas with a TEXS0003 frame table of `frameW` x `frameH` frames,
@@ -8591,7 +8964,10 @@ extern "C" void vkCmdDrawIndexed(VkCommandBuffer cmd, uint32_t indices, uint32_t
 {
     using Fn = void (*)(VkCommandBuffer, uint32_t, uint32_t, uint32_t, int32_t, uint32_t);
     static const Fn real = realSymbol<Fn>("vkCmdDrawIndexed");
-    if (g_work.counting) ++g_work.frame[Draws];
+    if (g_work.counting) {
+        ++g_work.frame[Draws];
+        g_indexCounts.push_back(indices);
+    }
     if (real != nullptr) real(cmd, indices, instances, firstIndex, vertexOffset, firstInstance);
 }
 
@@ -8659,6 +9035,7 @@ int main(int argc, char** argv)
         {"particleDrawing", particleDrawing}, {"particleSharing", particleSharing}, {"particleFinished", particleFinished},
         {"particleTrail", particleTrail}, {"particleRefract", particleRefract}, {"particleCopies", particleCopies},
         {"particleHidden", particleHidden}, {"particleFacing", particleFacing},
+        {"ropeDrawing", ropeDrawing}, {"ropeCurve", ropeCurve}, {"ropeRefract", ropeRefract}, {"ropeLimits", ropeLimits}, {"ropeFacing", ropeFacing},
         {"puppetBending", puppetBending}, {"puppetPosed", puppetPosed}, {"puppetTiming", puppetTiming},
         {"spriteFrames", spriteFrames}, {"paddedPictures", paddedPictures}, {"shaderTime", shaderTime}, {"soundShader", soundShader},
         {"stageValues", stageValues}, {"liveSettings", liveSettings}, {"recordOnce", recordOnce},     {"ignoredLog", ignoredLog},
