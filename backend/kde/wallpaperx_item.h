@@ -102,6 +102,9 @@ class WallpaperXItem : public QQuickItem {
     // unavailableReason does not mean this: it is also empty before the first frame arrives,
     // which is a window where the desktop shows neither a wallpaper nor a message.
     Q_PROPERTY(bool frameShown READ frameShown NOTIFY frameShownChanged)
+    // The number of the picture on the screen, as FrameReady numbers them; 0 while it is not known. For Plasma's settings page,
+    // which tells by it whether the desktop shows this wallpaper yet.
+    Q_PROPERTY(quint64 shownGeneration READ shownGeneration NOTIFY shownGenerationChanged)
     // Properties rather than plain accessors because the only readers outside this process load
     // the item through its QML module and have no other way to ask. One change signal for all
     // three, emitted after every picture drawn or failed, on the hop to this thread that each
@@ -179,6 +182,7 @@ public:
 
     QString unavailableReason() const { return m_unavailableReason; }
     bool frameShown() const { return m_frameShown; }
+    quint64 shownGeneration();
 
     // How many pictures this item drew through an import it had to make, and how many through one
     // it already held. Both count drawn pictures and nothing else, so their sum is what reached
@@ -212,6 +216,7 @@ signals:
     void pointerRateChanged();
     void unavailableReasonChanged();
     void frameShownChanged();
+    void shownGenerationChanged();
     // The daemon answered that this screen's wallpaper failed, or is a type it cannot draw.
     void pictureFailed();
     void importCountsChanged();
@@ -590,6 +595,7 @@ private:
     QString m_fetchReason;         // GUI thread only
     QString m_unavailableReason;   // GUI thread only, what QML reads
     bool m_frameShown = false;     // GUI thread only, derived from m_nodeHasFrame in publishReason()
+    quint64 m_publishedGeneration = 0;  // GUI thread only, the m_shownGeneration last signalled by publishReason()
 
     std::mutex m_pendingMutex;
     std::optional<PendingFrame> m_pending;  // guarded by m_pendingMutex

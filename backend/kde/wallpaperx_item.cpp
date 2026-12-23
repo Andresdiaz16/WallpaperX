@@ -1930,20 +1930,28 @@ void WallpaperXItem::setRenderReason(const QString& reason) {
     QMetaObject::invokeMethod(this, [this] { publishReason(); }, Qt::QueuedConnection);
 }
 
+quint64 WallpaperXItem::shownGeneration() {
+    std::lock_guard<std::mutex> lock(m_importedMutex);
+    return m_shownGeneration;
+}
+
 void WallpaperXItem::publishReason() {
     QString render;
     bool shown = false;
+    quint64 generation = 0;
     {
         std::lock_guard<std::mutex> lock(m_importedMutex);
         render = m_renderReason;
+        generation = m_shownGeneration;
         // Derived, never stored twice: a hand-maintained copy has to be cleared again on every
         // teardown path, and missing one leaves the desktop claiming a frame it no longer has.
         shown = m_nodeHasFrame;
     }
-    if (m_frameShown != shown) {
-        m_frameShown = shown;
-        emit frameShownChanged();
-    }
+    // Both before either signal, so a handler sees the two agree.
+    const bool generationChanged = std::exchange(m_publishedGeneration, generation) != generation;
+    const bool shownChanged = std::exchange(m_frameShown, shown) != shown;
+    if (shownChanged) emit frameShownChanged();
+    if (generationChanged) emit shownGenerationChanged();
     // The fetch side wins: it describes the newer observation, and a frame that cannot be
     // imported matters less than not having reached the daemon at all.
     QString settled = m_fetchReason.isEmpty() ? render : m_fetchReason;

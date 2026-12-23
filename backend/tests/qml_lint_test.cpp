@@ -606,6 +606,9 @@ constexpr ProbeType kSurfaceProbeTypes[] = {
 constexpr ProbeType kWatchProbeTypes[] = {
     {"WallpaperXConfigWatch", "WallpaperXPlugin"},
 };
+constexpr ProbeType kPictureProbeTypes[] = {
+    {"WallpaperXDesktopPicture", "WallpaperXPlugin"},
+};
 constexpr ProbeType kConfigProbeTypes[] = {
     {"Item", "QtQuick"},
     {"Control", "QtQuick.Controls"},
@@ -645,6 +648,10 @@ constexpr PackageQmlFile kPackageQml[] = {
     //       copy; re-observed 2026-11-05 via control_batch.sh.
     {"contents/ui/ConfigWatch.qml", "import \"WallpaperXPlugin\"\n", kWatchProbeTypes, std::size(kWatchProbeTypes), "watch",
      true},
+    // CONTROL: control_batch.sh 2026-12-23, restored green: a bogus root property added to backend/kde/kpackage/contents/ui/
+    //       DesktopPicture.qml (q_lint) -> "FAIL: ... DesktopPicture.qml passes qmllint -W0" in qml_lint_surface.
+    {"contents/ui/DesktopPicture.qml", "import \"WallpaperXPlugin\"\n", kPictureProbeTypes, std::size(kPictureProbeTypes),
+     "picture", true},
     // CONTROL: test-side, by hand 2026-12-22: a stand-in linter, real qmllint but blind to this row's plasmoid
     //       probe -> config.qml's verdict withheld, naming org.kde.plasma.plasmoid; with that probe dropped from
     //       kConfigProbeTypes the same stand-in called config.qml clean.

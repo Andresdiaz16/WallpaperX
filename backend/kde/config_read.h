@@ -90,8 +90,10 @@ public:
     // The most of a body taken in. Whatever holds the port sends it and the shell parses it, so past
     // this the transfer is stopped rather than buffered.
     static constexpr qint64 kMaxBodyBytes = 65536;
-    // Of /wallpaper's answer, which holds a small picture's pixels (config.qml).
-    static constexpr qint64 kMaxLabelBytes = 512 * 1024;
+    // Of /wallpaper's answer, which holds a picture's pixels: 1 MiB and some (config.qml).
+    static constexpr qint64 kMaxLabelBytes = 1280 * 1024;
+    // The longest `held` that is sent. It came from whatever holds the port; the daemon's own are 20 characters at most.
+    static constexpr qsizetype kMaxHeldLength = 64;
 
     // The longest a whole read takes, however the bytes come. The daemon answers /config from memory and /wallpaper within
     // some 3 seconds; a server that never ends its answer would otherwise hold the one read slot main.qml and
@@ -115,7 +117,8 @@ public:
                          const QByteArray& received, qint64 maxBodyBytes);
 
     enum class Question { Config, Label };
-    ConfigRead(Question question, const QString& output, QObject* parent);
+    // `held` is for Question::Label: fetchPicture().
+    ConfigRead(Question question, const QString& output, const QString& held, QObject* parent);
     ~ConfigRead() override;
 
     // For an answer nobody waits for any more: ends the transfer, and finished() may never come. While unfinished only.
@@ -165,8 +168,10 @@ public:
     // finished() handlers have run; unanswered, it goes with this watch. Read its properties inside
     // the handler, never after.
     Q_INVOKABLE wallpaperx::ConfigRead* fetch(const QString& output);
-    // The same of that screen's wallpaper: its title and preview.
-    Q_INVOKABLE wallpaperx::ConfigRead* fetchLabel(const QString& output);
+    // The same of that screen's wallpaper: its title and preview. `held` is the answer's own word for the preview the caller
+    // has already, whose pixels are then left out; empty for none. config.qml knows by this name that the loaded plugin takes
+    // in the whole answer, so an answer that grows past kMaxLabelBytes needs another.
+    Q_INVOKABLE wallpaperx::ConfigRead* fetchPicture(const QString& output, const QString& held);
 
     void classBegin() override {}
     // Keeps the QML files beside the one this was made in loaded for as long as the engine lives.
@@ -176,7 +181,7 @@ signals:
     void configChanged();
 
 private:
-    ConfigRead* read(ConfigRead::Question question, const QString& output);
+    ConfigRead* read(ConfigRead::Question question, const QString& output, const QString& held = QString());
 };
 
 }  // namespace wallpaperx

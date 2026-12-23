@@ -122,7 +122,7 @@ ConfigWatch::ConfigWatch(QObject* parent) : QObject(parent) {
 
 // The engine drops a file no item uses and reads it again when one does. After an update that would be
 // the new package's, in a Plasma that keeps this library until it restarts: a component held here is never
-// read twice. Not config.qml, which asks for fetchLabel() before it uses it and so fits any version of this.
+// read twice. Not config.qml, which asks for fetchPicture() before it uses it and so fits any version of this.
 void ConfigWatch::componentComplete() {
     QQmlEngine* const engine = qmlEngine(this);
     const QQmlContext* const context = qmlContext(this);
@@ -145,10 +145,12 @@ bool ConfigWatch::daemonAbsent() const {
 
 ConfigRead* ConfigWatch::fetch(const QString& output) { return read(ConfigRead::Question::Config, output); }
 
-ConfigRead* ConfigWatch::fetchLabel(const QString& output) { return read(ConfigRead::Question::Label, output); }
+ConfigRead* ConfigWatch::fetchPicture(const QString& output, const QString& held) {
+    return read(ConfigRead::Question::Label, output, held);
+}
 
-ConfigRead* ConfigWatch::read(ConfigRead::Question question, const QString& output) {
-    auto* read = new ConfigRead(question, output, this);
+ConfigRead* ConfigWatch::read(ConfigRead::Question question, const QString& output, const QString& held) {
+    auto* read = new ConfigRead(question, output, held, this);
     // Not left to the collector: the caller's handler captures the read, and a JavaScript function
     // connected to a signal is a root the collector never sees past, so it would never be freed.
     QJSEngine::setObjectOwnership(read, QJSEngine::CppOwnership);
@@ -184,7 +186,7 @@ bool isStatusError(QNetworkReply::NetworkError error) {
 
 }  // namespace
 
-ConfigRead::ConfigRead(Question question, const QString& output, QObject* parent)
+ConfigRead::ConfigRead(Question question, const QString& output, const QString& held, QObject* parent)
     : QObject(parent), m_maxBodyBytes(question == Question::Label ? kMaxLabelBytes : kMaxBodyBytes) {
     QUrl target;
     target.setScheme(QStringLiteral("http"));
@@ -194,9 +196,12 @@ ConfigRead::ConfigRead(Question question, const QString& output, QObject* parent
     // Every byte but the unreserved ones encoded, '+' included, which the daemon would read as a
     // space. The timestamp defeats any cache between here and the daemon: a wallpaper the user just
     // chose must not wait on a stale 200.
-    target.setQuery(QStringLiteral("output=") + QString::fromLatin1(QUrl::toPercentEncoding(output)) +
-                        QStringLiteral("&t=") + QString::number(QDateTime::currentMSecsSinceEpoch()),
-                    QUrl::StrictMode);
+    QString query = QStringLiteral("output=") + QString::fromLatin1(QUrl::toPercentEncoding(output)) +
+                    QStringLiteral("&t=") + QString::number(QDateTime::currentMSecsSinceEpoch());
+    if (!held.isEmpty() && held.size() <= kMaxHeldLength) {
+        query += QStringLiteral("&held=") + QString::fromLatin1(QUrl::toPercentEncoding(held));
+    }
+    target.setQuery(query, QUrl::StrictMode);
     QNetworkRequest request(target);
     m_reply = configNetwork()->get(request);
     // The body is taken in as it arrives, so the reply's own buffer stays small and its HTTP thread

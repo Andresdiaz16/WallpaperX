@@ -7,7 +7,7 @@
 // What this file does NOT cover, so nobody reads it as covering more than it does: S11.3 (no
 // control writes wallpaper state) and S11.5 (no KConfigXT schema) are claims about the package
 // as shipped, not about a loaded instance, and are graded in kpackage_metadata_test.cpp. The desktop's own dialog,
-// the picture as drawn and a hostile server are in config_pane_desktop_test.cpp.
+// the picture taken of the desktop, what is drawn and a hostile server are in config_pane_desktop_test.cpp.
 
 import QtQuick
 import QtTest
@@ -65,8 +65,8 @@ TestCase {
     //       so adding a row above it is not a failure; and the text is asserted to name the app
     //       rather than merely to be non-empty, because a pane that said "..." would pass the
     //       weaker form while telling the user nothing.
-    // CONTROL: `text:` deleted from the Kirigami.Heading in backend/kde/kpackage/contents/ui/config.qml ->
-    //       "the heading names the app" red. control_batch.sh 2026-12-22, reverted.
+    // CONTROL: the heading's text for no one screen made "..." in backend/kde/kpackage/contents/ui/config.qml ->
+    //       "the heading names the app" red. control_batch.sh 2026-12-23, reverted.
     function test_the_pane_says_where_wallpapers_are_configured() {
         const item = loadPane();
         const title = heading(item);
@@ -86,10 +86,9 @@ TestCase {
     //       statements and the binding is asked to re-evaluate: only a qsTr binding moves.
     //       No assertion runs between installing and removing it, deliberately -- a failure
     //       there would leave every later case in this process reading rewritten strings.
-    // CONTROL: `qsTr(...)` on the Kirigami.Heading in config.qml, of the text for no one screen, replaced by the bare string ->
-    //       "FAIL: the heading is translated text, not a string written into the file: it did
-    //       not change when a translation was loaded", that check alone. Re-observed 2026-12-22,
-    //       reverted.
+    // CONTROL: `qsTr(...)` of the heading in config.qml, of the text for no one screen, replaced by the bare string ->
+    //       "the heading is translated text, not a string written into the file: it did not change when a
+    //       translation was loaded". Re-observed 2026-12-23, reverted.
     function test_the_heading_is_translated_text() {
         const item = loadPane();
         const title = heading(item);
@@ -117,10 +116,9 @@ TestCase {
     //       "not white". A not-white check passes for any other hardcoded colour, including one
     //       that happens to match this theme and no other; equality with the theme's own value
     //       is the property that actually holds across themes.
-    // CONTROL: `color: "#ffffff"` added to the Kirigami.Heading in config.qml -- which is
-    //       the exact defect the pane shipped with, so this check would have caught it -> "FAIL:
-    //       the heading's colour is the theme's text colour, not one written into the file", one
-    //       red in the run, no skips. Re-observed 2026-12-22, reverted.
+    // CONTROL: the heading's colour made "#ffffff" in config.qml whatever is behind it -- the exact defect the pane shipped
+    //       with -> "the heading's colour is the theme's text colour, not one written into the file". Re-observed
+    //       2026-12-23, reverted. Over a picture it is white: config_pane_desktop_test.cpp, phase preview.
     function test_the_heading_takes_its_colour_from_the_theme() {
         const item = loadPane();
         const title = heading(item);
@@ -230,10 +228,11 @@ TestCase {
     // interval has been read, so no case waits it out.
     // ---------------------------------------------------------------------------------- //
 
-    readonly property string isShown: "WallpaperX's wallpaper for this screen:"
-    // A whole preview of one colour, as the service sends it: 448 x 252 pixels, blue, green, red, in base64.
-    readonly property string bluePixels: "/wAA".repeat(448 * 252)
-    readonly property string greenPixels: "AP8A".repeat(448 * 252)
+    // A whole preview of one colour, as the service sends it: 512 x 512 pixels, blue, green, red, in base64.
+    readonly property string bluePixels: "/wAA".repeat(512 * 512)
+    readonly property string greenPixels: "AP8A".repeat(512 * 512)
+    // And the blur of one, 48 x 48.
+    readonly property string blurPixels: "/wAA".repeat(48 * 48)
 
     Component {
         id: namedScreen
@@ -254,6 +253,7 @@ TestCase {
         id: standInRead
         QtObject {
             property string output
+            property string held
             property string outcome
             property int status
             property string responseText
@@ -271,8 +271,8 @@ TestCase {
             property var reads: []
             signal configChanged()
             function daemonAbsent() { return absent; }
-            function fetchLabel(output) {
-                const read = standInRead.createObject(played, { output: output });
+            function fetchPicture(output, held) {
+                const read = standInRead.createObject(played, { output: output, held: held });
                 reads.push(read);
                 return read;
             }
@@ -295,7 +295,7 @@ TestCase {
             signal configChanged()
             readonly property QtObject real: readProbe.watchFor(this)
             function daemonAbsent() { return false; }
-            function fetchLabel(output) { return real.fetchLabel(output); }
+            function fetchPicture(output, held) { return real.fetchPicture(output, held); }
         }
     }
 
@@ -335,12 +335,19 @@ TestCase {
 
     function answer(item, told) { finish(lastRead(item), "answered", 200, JSON.stringify(told)); }
 
-    function called(title, picture, preview) {
-        return { set: true, title: title, picture: picture, picture_of: preview === undefined ? "preview 1" : preview,
-                 failed: false };
+    // `width` by `height` of the square is the preview; all of it unless given.
+    function called(title, picture, preview, width, height) {
+        const none = typeof picture !== "string" || picture === "";
+        return { set: true, title: title, picture: picture, picture_width: none ? 0 : width ?? 512, picture_height: none ? 0 : height ?? 512,
+                 backdrop: none ? "" : suite.blurPixels, picture_of: preview === undefined ? "preview 1" : preview,
+                 wallpaper: 1, drawn_from: 1, failed: false };
     }
 
-    function retryOf(item) { return dataWith(item, "triggeredOnStart"); }
+    // What the page says of the screen whose model is not known, as none is on this platform.
+    function lineFor(name) { return "WallpaperX's wallpaper for " + name; }
+
+    // The last of the page's timers. passWait() goes red on any other: that one asks for nothing.
+    function retryOf(item) { return Array.from(item.data).filter(function (i) { return i.triggeredOnStart !== undefined; }).pop(); }
 
     // Asks again as the retry timer does once `ms` have passed, which has to be the wait it is on.
     function passWait(item, ms) {
@@ -360,19 +367,21 @@ TestCase {
         return all;
     }
 
-    function part(item) {
-        return everyItemIn(item).find(function (i) { return i.objectName === "wallpaperxScreenShows"; });
+    // The page's own lines about the screen: the message, what it shows, and which screen it is.
+    function linesOf(item) {
+        return ["wallpaperxProblem", "wallpaperxConfigHeading", "wallpaperxOnScreen"].map(function (name) {
+            return everyItemIn(item).find(function (i) { return i.objectName === name; });
+        });
     }
 
-    // The lines of text a user can see about the screen.
+    // Those a user can see, without the heading that says no more than where wallpapers are chosen.
     function saysOf(item) {
-        return everyItemIn(part(item)).filter(function (i) { return i.visible && typeof i.text === "string" && i.text !== ""; })
-                                      .map(function (i) { return i.text; });
+        return linesOf(item).filter(function (i) { return i.visible && i.text !== "" && i.text.indexOf("is chosen in WallpaperX") === -1; })
+                            .map(function (i) { return i.text; });
     }
 
-    function buttonOf(item) {
-        return everyItemIn(item).find(function (i) { return typeof i.clicked === "function" && i.text.indexOf("Open WallpaperX") === 0; });
-    }
+    function partOf(item, name) { return everyItemIn(item).find(function (i) { return i.objectName === name; }); }
+    function buttonOf(item) { return partOf(item, "wallpaperxOpenApp"); }
 
     // What a click on the page's button would run; nothing runs, for the reason the launch command check gives.
     function commandOf(item) {
@@ -384,12 +393,12 @@ TestCase {
     }
 
     // GOAL: S15.1430 -- in System Settings the page asks about the chosen screen, and shows that screen's title and
-    //       picture. False if it asks about another, or shows no picture, or another one.
+    //       preview. False if it asks about another, or shows no preview, or another one.
     // WHY-THIS-SHAPE: the picture is graded by its address here: this engine refuses to load any, as the lock screen's does.
     //       That it is drawn is graded in config_pane_desktop_test.cpp.
-    // CONTROL: control_batch.sh 2026-12-22, each reverted, in config.qml: fetchLabel() asked about "DP-9" -> "about the chosen
-    //       screen"; the title's `text: root.title` made "" -> "the title of the screen's wallpaper"; previewSource
-    //       always "" -> "and its picture".
+    // CONTROL: control_batch.sh 2026-12-23, each reverted, in config.qml: fetchPicture() asked about "DP-9" -> "about the chosen
+    //       screen"; the heading's `root.title` made "" -> "the title of the screen's wallpaper"; previewSource
+    //       always "" -> "and its preview".
     function test_the_chosen_screens_title_and_picture_are_shown() {
         const item = pageFor("DP-1");
         compare(readsOf(item).length, 1, "the page asked once");
@@ -397,15 +406,14 @@ TestCase {
         compare(saysOf(item), [], "nothing is said before the answer");
 
         answer(item, called("Rainy Street", suite.bluePixels));
-        compare(saysOf(item), [suite.isShown, "Rainy Street"], "the title of the screen's wallpaper");
-        verify(item.previewSource.toString().endsWith(suite.bluePixels), "and its picture");
-        compare(heading(item).text, "This screen's wallpaper is chosen in WallpaperX", "the heading is of this screen");
-        compare(buttonOf(item).text, "Open WallpaperX for this screen", "and so is the button");
+        compare(saysOf(item), ["Rainy Street", suite.lineFor("DP-1")], "the title of the screen's wallpaper");
+        verify(item.previewSource.toString().endsWith(suite.bluePixels), "and its preview");
+        compare(buttonOf(item).text, "Change it in WallpaperX", "and the button is of it");
     }
 
     // GOAL: S15.1431 -- after a switch to another screen the page shows that one's, and nothing of the earlier screen:
     //       not what was shown, and not an answer that comes late. False if either stays or appears.
-    // CONTROL: control_batch.sh 2026-12-22, each reverted, in config.qml: `root.answer = null;` deleted from onConnectorChanged ->
+    // CONTROL: control_batch.sh 2026-12-23, each reverted, in config.qml: `root.answer = null;` deleted from onConnectorChanged ->
     //       "what was shown of the first screen is gone at once"; the `root.pending !== request` return deleted ->
     //       "the first screen's late answer is not shown".
     function test_a_switch_shows_nothing_of_the_earlier_screen() {
@@ -422,15 +430,15 @@ TestCase {
         finish(late, "answered", 200, JSON.stringify(called("Late Street", suite.bluePixels)));
         compare(saysOf(item), [], "the first screen's late answer is not shown");
         answer(item, called("Calm Lake", suite.greenPixels));
-        compare(saysOf(item), [suite.isShown, "Calm Lake"], "the second screen's is");
+        compare(saysOf(item), ["Calm Lake", suite.lineFor("DP-2")], "the second screen's is");
         compare(readsOf(item).length, 3, "and no more was asked");
     }
 
     // GOAL: S15.1432 -- for all screens together, and in the lock screen's settings, the page asks about no screen, names no
     //       wallpaper, and its button opens the app without one. False if it says what one screen shows.
-    // CONTROL: control_batch.sh 2026-12-22, each reverted, in config.qml: everyScreen made false -> "no screen is asked about";
+    // CONTROL: control_batch.sh 2026-12-23, each reverted, in config.qml: everyScreen made false -> "no screen is asked about";
     //       connector "DP-1" where neither a screen nor a desktop is known -> the lock screen row red; the button's
-    //       text always "for this screen" -> "the button names no screen".
+    //       last text made "Change it in WallpaperX" -> "the button names no screen".
     function test_no_one_screen_names_no_wallpaper_data() {
         return [{ tag: "all screens", screen: "DP-1", all: true }, { tag: "lock screen", screen: "", all: false }];
     }
@@ -452,43 +460,51 @@ TestCase {
 
     // GOAL: S15.1433 -- each thing that can be wrong is said in its own words. False if one is said as another: a user told
     //       the service is not running, for one that is busy, starts what is already up.
-    // CONTROL: control_batch.sh 2026-12-22, each reverted, in config.qml: the test behind each reason made false (the text of
-    //       "no answer in time" made "") -> that reason's own row red, all 8. Busy no longer told apart -> "no two
-    //       reasons read the same" too. Test-side: a row deleted -> "every reason was compared".
+    // CONTROL: control_batch.sh 2026-12-23, each reverted, in config.qml: the test behind each reason made false (the text of
+    //       "no answer in time" made "", what cannot be parsed taken for "none set") -> that reason's own row red, all 10.
+    //       Busy no longer told apart -> "no two reasons read the same" too; none chosen with "Open WallpaperX" on the
+    //       button -> "the button fits it". Test-side: the "updated" row deleted -> "every reason was compared".
     // COVERAGE-ASSERT: the sentences are compared with each other too, and their number asserted.
     function reasons() {
         const none = JSON.stringify({ set: false });
         const failed = JSON.stringify(Object.assign(called("Rainy Street", ""), { failed: true }));
+        const before = called("Rainy Street", "/wAA".repeat(448 * 252));
+        delete before.picture_width;
         return [
-            { tag: "none set", outcome: "answered", status: 200, body: none, says: "No wallpaper is chosen for this screen yet." },
+            { tag: "none set", outcome: "answered", status: 200, body: none, says: "No WallpaperX wallpaper for this screen yet", button: "Choose one in WallpaperX" },
             { tag: "not drawn", outcome: "answered", status: 200, body: failed, says: "could not be drawn", title: "Rainy Street" },
             { tag: "not running", outcome: "none", status: 0, body: "", absent: true, says: "service is not running" },
             { tag: "busy", outcome: "answered", status: 503, body: "{}", says: "service is busy", again: true },
             { tag: "older service", outcome: "answered", status: 404, body: "{}", says: "is an older one" },
             { tag: "no answer in time", outcome: "timedOut", status: 0, body: "", says: "did not say what this screen shows", again: true },
             { tag: "part missing", watch: null, says: "a part of WallpaperX could not be loaded" },
-            { tag: "updated", watch: olderWatch, says: "Log out and in again" }
+            { tag: "updated", watch: olderWatch, says: "Log out and in again" },
+            // Two more ways to an answer above.
+            { tag: "older service that has the page", like: true, outcome: "answered", status: 200, body: JSON.stringify(before), says: "is an older one" },
+            { tag: "empty answer", like: true, outcome: "answered", status: 200, body: "", says: "did not say what this screen shows" }
         ];
     }
-    function saidFor(row) {
+    function pageTold(row) {
         const item = pageFor("DP-1", row.watch);
         if (row.outcome !== undefined) {
             item.watchItem.absent = row.absent === true;
             finish(lastRead(item), row.outcome, row.status, row.body);
             compare(retryOf(item).running, row.again === true, "asked again only where that can help: " + row.tag);
         }
-        return saysOf(item);
+        return item;
     }
     function test_each_reason_is_said_plainly_data() { return reasons(); }
     function test_each_reason_is_said_plainly(row) {
-        const says = saidFor(row);
-        compare(says.length, row.title === undefined ? 1 : 2, "the lines shown: " + says);
+        const item = pageTold(row);
+        const says = saysOf(item);
+        compare(says.length, row.title === undefined ? 1 : 3, "the lines shown: " + says);
         verify(says[0].indexOf(row.says) !== -1, "it says why -- looked for [" + row.says + "] in [" + says[0] + "]");
+        compare(buttonOf(item).text, row.title !== undefined ? "Change it in WallpaperX" : row.button ?? "Open WallpaperX", "the button fits it");
         if (row.title !== undefined)
             compare(says[1], row.title, "and which wallpaper it is");
     }
     function test_no_two_reasons_read_the_same() {
-        const said = reasons().map(function (row) { return saidFor(row)[0]; });
+        const said = reasons().filter(function (row) { return row.like !== true; }).map(function (row) { return saysOf(pageTold(row))[0]; });
         compare(said.length, 8, "every reason was compared");
         compare(new Set(said).size, said.length, "no two reasons read the same: " + said.join(" | "));
     }
@@ -496,7 +512,7 @@ TestCase {
     // GOAL: S15.1434 -- one question without an answer, whatever the way, takes nothing away; a second in a row does, and
     //       says so; and the next answer is shown. False if a single slow moment empties the page, or if what may no longer
     //       be true stays for good.
-    // CONTROL: control_batch.sh 2026-12-22, each reverted, in config.qml: `failedReads > 1` made `> 0` -> "one lost answer keeps
+    // CONTROL: control_batch.sh 2026-12-23, each reverted, in config.qml: `failedReads > 1` made `> 0` -> "one lost answer keeps
     //       what is shown", made `> 99` -> "a second takes it away"; take()'s last askLater() deleted -> "the page will
     //       ask again".
     function test_one_lost_answer_keeps_what_is_shown_data() {
@@ -511,7 +527,7 @@ TestCase {
         answer(item, called("Rainy Street", suite.bluePixels));
         item.watchItem.configChanged();
         finish(lastRead(item), row.outcome, row.status, "");
-        compare(saysOf(item), [suite.isShown, "Rainy Street"], "one lost answer keeps what is shown");
+        compare(saysOf(item), ["Rainy Street", suite.lineFor("DP-1")], "one lost answer keeps what is shown");
         verify(item.previewSource.toString() !== "", "the picture included");
         passWait(item, 2000);
         finish(lastRead(item), row.outcome, row.status, "");
@@ -520,20 +536,20 @@ TestCase {
         verify(says[0].indexOf(row.says) !== -1, "and it is said: [" + says[0] + "]");
         passWait(item, 4000);
         answer(item, called("Calm Lake", suite.greenPixels));
-        compare(saysOf(item), [suite.isShown, "Calm Lake"], "the next answer is shown");
+        compare(saysOf(item), ["Calm Lake", suite.lineFor("DP-1")], "the next answer is shown");
         verify(!retryOf(item).running, "and nothing more is asked");
     }
 
     // GOAL: S15.1435 -- a picture that could not be made is asked for again, three times at most, and appears once it can
     //       be. False if the page never asks, or never stops.
-    // CONTROL: control_batch.sh 2026-12-22, each reverted, in config.qml: `failedPictures < 3` made `< 99` -> "after three more times
+    // CONTROL: control_batch.sh 2026-12-23, each reverted, in config.qml: `failedPictures < 3` made `< 99` -> "after three more times
     //       the page stops asking", made false -> "the page will ask again".
     function test_a_failed_picture_is_asked_for_three_times_at_most() {
         const item = pageFor("DP-1");
         const waits = [2000, 4000, 8000];
         for (let i = 0; i < waits.length; ++i) {
             answer(item, called("Rainy Street", null));
-            compare(saysOf(item), [suite.isShown, "Rainy Street"], "the title is shown without it");
+            compare(saysOf(item), ["Rainy Street", suite.lineFor("DP-1")], "the title is shown without it");
             passWait(item, waits[i]);
         }
         answer(item, called("Rainy Street", null));
@@ -548,21 +564,82 @@ TestCase {
         verify(!retryOf(item).running, "and not asked for again");
     }
 
-    // GOAL: S15.1436 -- while a picture cannot be made, the one shown stays if it is of the same preview, and goes if it is
-    //       of another. False if a wallpaper is shown with the earlier one's picture.
-    // CONTROL: control_batch.sh 2026-12-22, each reverted, in config.qml's take(): the pictureOf comparison made true -> "another
-    //       preview's does not"; keeping the picture made never -> "the same preview's picture stays".
+    // GOAL: S15.1436, S15.1481 -- the page says which preview it holds; when the service then leaves the pixels out, or could not
+    //       make them, the one held stays shown if it is of the same preview, and is not asked for again; it goes if the answer is
+    //       of another. False if a megabyte is sent at each change for nothing, or a wallpaper is shown with the earlier one's.
+    // CONTROL: control_batch.sh 2026-12-23, each reverted, in config.qml: previewShown's comparison of the two previews made true
+    //       -> "another preview's does not"; take()'s `?? root.still` deleted -> "the same preview's picture stays"; "" handed to
+    //       fetchPicture() as the one held -> "then it says which it holds"; `!root.previewShown` deleted from noPicture ->
+    //       "and is not asked for again".
     function test_a_picture_shown_stays_only_for_its_own_preview() {
         const item = pageFor("DP-1");
         answer(item, called("Rainy Street", suite.bluePixels, "preview 1"));
         const shown = item.previewSource.toString();
         verify(shown !== "", "a picture is shown");
+        compare(lastRead(item).held, "", "at first the page holds none");
         item.watchItem.configChanged();
+        compare(lastRead(item).held, "preview 1", "then it says which it holds");
         answer(item, called("Rainy Street", null, "preview 1"));
         compare(item.previewSource.toString(), shown, "the same preview's picture stays");
+        verify(!retryOf(item).running, "and is not asked for again");
         item.watchItem.configChanged();
         answer(item, called("Calm Lake", null, "preview 2"));
         compare(item.previewSource.toString(), "", "another preview's does not");
+    }
+
+    // GOAL: S15.1479 -- where there is no picture of the desktop, as in System Settings, the preview is shown whole, as large as
+    //       there is room for above the words but never over 1.5 times its size, over its blur, which fills the picture's place.
+    //       False if it is cropped, squeezed, blown up, under the words, or shown with the black that fills up its square.
+    // WHY-THIS-SHAPE: by the items' places, as this engine loads no picture; that it is drawn is in config_pane_desktop_test.cpp.
+    //       "As large as there is room" as well as the limits, or a page that shows it tiny passes.
+    // CONTROL: control_batch.sh 2026-12-23, each reverted, in config.qml's wallpaperxPreview and wallpaperxBackdrop: 1.5 made 3 ->
+    //       "at most 1.5 times its size", made 1 -> "as large as there is room for"; its height made from the width -> "in its
+    //       own shape"; sourceClipRect deleted -> "all of it, and nothing of the square around it"; the page's height in
+    //       place of words.y -> "and clear of the words"; x at the right edge -> "inside the picture's place"; the blur not
+    //       anchored -> "its blur fills the place", without a source -> "and is the one sent with it".
+    function test_the_preview_is_whole_and_not_blown_up_data() {
+        return [{ tag: "small", width: 100, height: 60 }, { tag: "wide", width: 512, height: 100 }, { tag: "tall", width: 100, height: 512 },
+                { tag: "square", width: 512, height: 512 }];
+    }
+    function test_the_preview_is_whole_and_not_blown_up(row) {
+        const item = pageFor("DP-1");
+        answer(item, called("Rainy Street", suite.bluePixels, "preview 1", row.width, row.height));
+        const preview = partOf(item, "wallpaperxPreview"), area = partOf(item, "wallpaperxScreenShows"), blur = partOf(item, "wallpaperxBackdrop");
+        const words = buttonOf(item).parent;
+        waitForPolish(suite.Window.window);
+        verify(preview.width > 0 && preview.height > 0, "it has a size: " + preview.width + " x " + preview.height);
+        const scale = preview.width / row.width;
+        verify(scale <= 1.51, "at most 1.5 times its size: " + scale);
+        fuzzyCompare(preview.height / row.height, scale, 0.02, "in its own shape");
+        compare(preview.sourceClipRect, Qt.rect(0, 0, row.width, row.height), "all of it, and nothing of the square around it");
+        verify(preview.x >= 0 && preview.y >= 0 && preview.x + preview.width <= area.width, "inside the picture's place");
+        verify(preview.y + preview.height <= words.y, "and clear of the words: " + (preview.y + preview.height) + ", they begin at " + words.y);
+        const room = 2 * Kirigami.Units.gridUnit + 2;
+        verify(scale >= 1.49 || preview.width >= area.width - room || preview.height >= words.y - room, "as large as there is room for: " + scale);
+        compare(Qt.size(blur.width, blur.height), Qt.size(area.width, area.height), "its blur fills the place");
+        verify(blur.source.toString().endsWith(suite.blurPixels), "and is the one sent with it");
+    }
+
+    // GOAL: S15.1480 -- with no picture to show, the words and the button stand in the middle; over a picture they are at its foot.
+    //       False if a page without a picture is an empty area with its words at the edge.
+    // CONTROL: control_batch.sh 2026-12-23, each reverted: hero.plain in config.qml always false -> "in the middle, off by", always
+    //       true -> "at the foot, off the middle".
+    function test_words_without_a_picture_are_in_the_middle_data() {
+        return [{ tag: "none chosen", told: { set: false }, middle: true }, { tag: "no picture", told: called("Rainy Street", null), middle: true },
+                { tag: "failed", told: Object.assign(called("Rainy Street", null), { failed: true }), middle: true },
+                { tag: "a picture", told: called("Rainy Street", suite.bluePixels), middle: false }];
+    }
+    function test_words_without_a_picture_are_in_the_middle(row) {
+        const item = pageFor("DP-1");
+        answer(item, row.told);
+        waitForPolish(suite.Window.window);
+        const area = partOf(item, "wallpaperxScreenShows"), words = buttonOf(item).parent;
+        const off = words.y + words.height / 2 - area.height / 2;
+        verify(words.height > 0 && area.height > words.height, "there is room to tell: " + words.height + " in " + area.height);
+        if (row.middle)
+            verify(Math.abs(off) <= 1, "in the middle, off by " + off);
+        else
+            verify(words.y + words.height > area.height - 2 * Kirigami.Units.gridUnit, "at the foot, off the middle by " + off);
     }
 
     // GOAL: S15.1437 -- whatever is on the port, Plasma opens no file and no address for it: a picture is taken as pixels of
@@ -570,9 +647,9 @@ TestCase {
     //       picture's address, or a title's markup is read, whose images Plasma would load.
     // WHY-THIS-SHAPE: a name filled up to the exact length is among them: a page that checks the length alone and hands the
     //       text on passes every other row.
-    // CONTROL: control_batch.sh 2026-12-22, each reverted, in config.qml: any length above 0 taken -> "there is no picture to
-    //       open"; previewSource made the bare text -> "the picture is still only pixels"; the title's PlainText
-    //       deleted -> "and read as plain characters".
+    // CONTROL: control_batch.sh 2026-12-23, each reverted, in config.qml: any length above 0 taken, in stillFrom() and pixels()
+    //       both -> "there is no picture to open", in pixels() alone -> "nor is the blur behind it"; pixels() made to return the
+    //       bare text -> "the picture is still only pixels"; the title's PlainText deleted -> "and read as plain characters".
     function test_a_picture_that_is_a_name_opens_nothing_data() {
         const whole = suite.bluePixels;
         return [{ tag: "file", picture: "file:///etc/hostname" }, { tag: "path", picture: "/etc/hostname" },
@@ -591,18 +668,21 @@ TestCase {
             compare(address.substring(0, 22), "data:image/bmp;base64,", "the picture is still only pixels");
         else
             compare(address, "", "there is no picture to open");
-        compare(saysOf(item), [suite.isShown, title], "the title is shown as it was sent");
-        const lines = everyItemIn(part(item)).filter(function (i) { return i.textFormat !== undefined; });
-        compare(lines.length, 2, "both lines are looked at");
-        for (let i = 0; i < lines.length; ++i)
+        compare(saysOf(item), [title, suite.lineFor("DP-1")], "the title is shown as it was sent");
+        item.watchItem.configChanged();
+        const name48 = ("file:///etc/hostname?" + suite.blurPixels).substring(0, suite.blurPixels.length);
+        answer(item, Object.assign(called(title, suite.greenPixels, "preview 2"), { backdrop: row.exact === true ? name48 : row.picture }));
+        compare(item.backdropSource.toString().substring(0, 22), row.exact === true ? "data:image/bmp;base64," : "", "nor is the blur behind it");
+        const lines = linesOf(item);
+        for (let i = 1; i < lines.length; ++i)
             compare(lines[i].textFormat, Text.PlainText, "and read as plain characters: [" + lines[i].text + "]");
     }
 
     // GOAL: S15.1438 -- through the plugin's own read, a service from before the page, which has no such address, is said to
     //       be an older one. False if the page cannot use the read the plugin gives it.
     // WHY-THIS-SHAPE: the cases above play the read; this one alone shows that the page and the real one fit together.
-    // CONTROL: control_batch.sh 2026-12-22, reverted: ConfigWatch::fetchLabel() in backend/kde/config_read.cpp asking for /config
-    //       -> "an older service is named".
+    // CONTROL: control_batch.sh 2026-12-23, reverted: ConfigRead in backend/kde/config_read.cpp asking for /config where the page
+    //       asks -> "an older service is named".
     function test_an_older_service_is_told_through_the_real_read() {
         if (!stubDaemon.available())
             skip(stubDaemon.unavailableReason());

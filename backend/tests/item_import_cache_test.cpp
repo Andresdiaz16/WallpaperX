@@ -357,6 +357,37 @@ public:
     std::map<std::string, int> byKind;
 };
 
+// What a QML reader in another file is told of the number of the picture on the screen, as config.qml hears it: the number read
+// at each signal, and the one it is now.
+class NumberHeard {
+public:
+    explicit NumberHeard(Scene& scene) : m_item(scene.item), m_component(&scene.engine) {
+        m_component.setData(R"(import QtQuick
+Connections {
+    property var heard: []
+    function onShownGenerationChanged() { heard = heard.concat([Number(target.shownGeneration)]); }
+})", QUrl());
+        m_heard.reset(m_component.createWithInitialProperties({{QStringLiteral("target"), QVariant::fromValue<QObject*>(m_item)}}));
+        if (m_heard == nullptr) throw std::runtime_error("the listener did not load: " + m_component.errorString().toStdString());
+    }
+    std::vector<quint64> heard() const {
+        std::vector<quint64> out;
+        for (const QVariant& one : m_heard->property("heard").toList()) out.push_back(one.toULongLong());
+        return out;
+    }
+    quint64 now() const { return m_item->property("shownGeneration").toULongLong(); }
+    std::string words() const {
+        std::string out;
+        for (const quint64 one : heard()) out += " " + std::to_string(one);
+        return "it is " + std::to_string(now()) + ", heard:" + (out.empty() ? " nothing" : out);
+    }
+
+private:
+    QQuickItem* m_item;
+    QQmlComponent m_component;
+    std::unique_ptr<QObject> m_heard;
+};
+
 // Draws round the ring until every one of its images has been on the screen, watching each
 // texture. Returns false, having reported why, when the ring was never covered.
 bool importWholeRing(Scene& scene, ExportingStub& stub, QDBusConnection& bus, TextureWatch& watch, size_t ringSize) {
@@ -1274,6 +1305,11 @@ bool runPhase(const PhaseName& which) {
                 const size_t destroyed0 = watch.destroyed();
                 check(destroyed0 == 0, "every image of the ring is still imported before anything goes stale (" +
                                            std::to_string(destroyed0) + " freed)");
+                const NumberHeard number(scene);
+                if (number.now() == 0) {
+                    wallpaperx::testing::harnessFailure("no picture's number was known before anything went stale");
+                    return true;
+                }
 
                 if (phase == Phase::StaleDaemon) {
                     // GOAL: S13.204, a daemon that leaves -- when the daemon's bus name goes away and
@@ -1331,6 +1367,20 @@ bool runPhase(const PhaseName& which) {
                           (watch.isDestroyed(drawn) ? "freed" : "kept") + ")");
                 check(claimsFrameShown(scene.item) && itemTexture(scene.item) == drawn,
                       "and the picture on the screen stays");
+                // GOAL: S15.1503, the reset -- with the service gone, or the item on another monitor, the number of the
+                //       picture on the screen is not known any more, and the page is told. False if it still goes by the
+                //       old number: it would take the picture on the screen for the new service's or the new monitor's
+                //       wallpaper.
+                // WHY-THIS-SHAPE: the picture stays on the screen, so frameShownChanged says nothing here; what is
+                //       listened to is the number's own signal, by a QML reader, as config.qml's binding is.
+                // CONTROL: control_batch.sh 2026-12-23, restored green in both phases, drawn by the processor:
+                //       discardHeldFrame() (backend/kde/wallpaperx_item.cpp) keeping m_shownGeneration (r_daemon,
+                //       r_monitor) -> "with the daemon gone the page is told ... (it is 5, heard: 5)" and "on
+                //       another monitor the page is told ...".
+                (void)pumpUntil([&] { return !number.heard().empty() && number.heard().back() == 0; }, 1000);
+                check(number.now() == 0 && !number.heard().empty() && number.heard().back() == 0,
+                      std::string(phase == Phase::StaleDaemon ? "with the daemon gone" : "on another monitor") +
+                          " the page is told that the picture's number is not known (" + number.words() + ")");
                 if (phase == Phase::StaleMonitor) {
                     stub.refuseFurtherWith(QStringLiteral("io.wallpaperx.Error.NoFrame"));
                     stub.sendHeldReply();
@@ -1471,6 +1521,8 @@ bool runPhase(const PhaseName& which) {
                                                         "picture that changes nothing could not be driven");
                     return true;
                 }
+                const NumberHeard number(scene);
+                const quint64 numberBefore = number.now();
                 MetaCallCounter counter;
                 scene.item->installEventFilter(&counter);
                 const int reasonSignals0 = scene.root->property("reasonSignals").toInt();
@@ -1503,15 +1555,29 @@ bool runPhase(const PhaseName& which) {
                 //       (m_unavailableReason == settled) return;` deleted -> "FAIL: a picture that
                 //       changes nothing emits no reason or frameShown change", printing "24 reason,
                 //       0 frameShown" -- two per picture, the fetch reply's publish and the draw's. And
-                //       the `if (m_frameShown != shown)` guard made unconditional -> the same line,
-                //       "0 reason, 24 frameShown". Re-run 2026-10-06 on the NVIDIA entry via
-                //       control_batch.sh. Reverted.
+                //       the `if (shownChanged)` before frameShownChanged() dropped -> the same line,
+                //       "0 reason, 24 frameShown". Both again 2026-12-23 via control_batch.sh, drawn by
+                //       the processor. Reverted.
                 const int reasonSignals = scene.root->property("reasonSignals").toInt() - reasonSignals0;
                 const int shownSignals = scene.root->property("frameShownSignals").toInt() - shownSignals0;
                 check(reasonSignals == 0 && shownSignals == 0,
                       "a picture that changes nothing emits no reason or frameShown change (" +
                           std::to_string(reasonSignals) + " reason, " + std::to_string(shownSignals) +
                           " frameShown, over " + std::to_string(drawn) + " picture(s))");
+
+                // GOAL: S15.1503 -- the page is told each time the number of the picture on the screen changes. False
+                //       if a new picture comes up unsaid: the page would wait for this wallpaper for good.
+                // WHY-THIS-SHAPE: how many of the numbers are heard is the event queue's affair, as one telling may
+                //       cover two pictures; the last one heard has to be the one on the screen, none is heard twice,
+                //       and there must be more than one.
+                // CONTROL: control_batch.sh 2026-12-23, each alone, restored green, drawn by the processor,
+                //       backend/kde/wallpaperx_item.cpp publishReason(): shownGenerationChanged() never sent
+                //       (n_unsaid), or sent each time (n_always) -> "the page is told of each new number ...".
+                (void)pumpUntil([&] { return !number.heard().empty() && number.heard().back() == number.now(); }, 1000);
+                const std::vector<quint64> heard = number.heard();
+                const bool rising = std::adjacent_find(heard.begin(), heard.end(), std::greater_equal<>()) == heard.end();
+                check(number.now() > numberBefore && heard.size() > 1 && heard.back() == number.now() && rising,
+                      "the page is told of each new number of the picture on the screen (" + number.words() + ")");
 
                 // GOAL: S13.212's cost half -- a drawn picture posts ONE queued call to the item's
                 //       thread, the one that announces the counts and publishes; not a second hop for

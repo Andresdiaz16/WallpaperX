@@ -724,7 +724,7 @@ if(WALLPAPERX_BUILD_KDE_PLUGIN)
             # WallpaperXRenderer never gets registered and nothing instantiates.
             NO_PLUGIN_OPTIONAL
             SOURCES kde/wallpaperx_item.cpp kde/wallpaperx_item.h kde/config_read.cpp kde/config_read.h
-                    kde/buffer_claims.h
+                    kde/desktop_picture.cpp kde/desktop_picture.h kde/buffer_claims.h
             OUTPUT_DIRECTORY ${_wx_plugin_module_dir})
         target_include_directories(wallpaperxplugin PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../shared)
         target_link_libraries(wallpaperxplugin PRIVATE
@@ -1159,18 +1159,20 @@ if(Qt6QuickTest_FOUND AND Qt6Network_FOUND AND Qt6DBus_FOUND)
         Qt6::Qml Qt6::Network Qt6::DBus wallpaperx-log-escape Threads::Threads)
     target_include_directories(wallpaperx-config-read-ending-test PRIVATE ${HTTPLIB_INCLUDE_DIR} ${CMAKE_CURRENT_SOURCE_DIR})
     set_target_properties(wallpaperx-config-read-ending-test PROPERTIES AUTOMOC ON)
-    # The settings page in the dialog Plasma itself opens it in, its reads answered by a stub on the daemon's port.
-    if(WALLPAPERX_BUILD_KDE_PLUGIN)
+    # The settings page in the dialog Plasma itself opens it in, from the package as built, with a stub on the daemon's port.
+    if(WALLPAPERX_BUILD_KDE_PLUGIN AND WALLPAPERX_HAVE_FRAME_IMPORT)
         find_package(PlasmaQuick QUIET)
     endif()
     if(PlasmaQuick_FOUND)
         add_executable(wallpaperx-config-pane-desktop-test tests/config_pane_desktop_test.cpp)
         target_link_libraries(wallpaperx-config-pane-desktop-test PRIVATE
-            wallpaperx-test-config-read wallpaperx-buffer-claims Plasma::Plasma Plasma::PlasmaQuick KF6::Package
-            Qt6::Quick Qt6::Qml Qt6::Network Qt6::DBus wallpaperx-log-escape Threads::Threads)
+            Plasma::Plasma Plasma::PlasmaQuick KF6::Package Qt6::Quick Qt6::Qml Qt6::DBus Threads::Threads ${CMAKE_DL_LIBS})
         target_include_directories(wallpaperx-config-pane-desktop-test PRIVATE ${HTTPLIB_INCLUDE_DIR} ${CMAKE_CURRENT_SOURCE_DIR})
         target_compile_definitions(wallpaperx-config-pane-desktop-test PRIVATE
-            WALLPAPERX_CONFIG_QML="${CMAKE_CURRENT_SOURCE_DIR}/kde/kpackage/contents/ui/config.qml")
+            WALLPAPERX_PACKAGE_BUILD_DIR="${WALLPAPERX_PACKAGE_BUILD_DIR}")
+        # Its own QQuickItem::grabToImage() and QScreen::model() are what Qt Quick and the plugin are to call.
+        set_target_properties(wallpaperx-config-pane-desktop-test PROPERTIES ENABLE_EXPORTS ON)
+        add_dependencies(wallpaperx-config-pane-desktop-test wallpaperxplugin wallpaperx-plasma-package)
     endif()
 else()
     message(STATUS "  QML state tests: disabled (no Qt6 QuickTest module) -- S10.10 stays uncovered here")
@@ -2193,7 +2195,7 @@ endif()
 if(TARGET wallpaperx-config-pane-desktop-test)
     wallpaperx_add_test(NAME config_pane_desktop COMMAND $<TARGET_FILE:wallpaperx-config-pane-desktop-test>)
     # no-tsan: Qt Quick, for the reason qml_states gives.
-    set_tests_properties(config_pane_desktop PROPERTIES LABELS "novulkan;no-tsan" TIMEOUT 90)
+    set_tests_properties(config_pane_desktop PROPERTIES LABELS "novulkan;no-tsan" TIMEOUT 240)
 endif()
 
 # The entries below need a session bus, which wallpaperx_add_test() gives each run through
@@ -2949,6 +2951,18 @@ if(WALLPAPERX_DBUS_RUN_SESSION)
             ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_NO_XDG_DESKTOP_PORTAL=1"
             LABELS "novulkan"
             SKIP_RETURN_CODE 77)
+
+        # The picture the settings page takes of the desktop: its two QML engines and windows, drawn by the processor on a
+        # thread for each window. The test sets Qt's platform itself, for the monitors it makes up.
+        add_executable(wallpaperx-desktop-picture-test tests/desktop_picture_test.cpp)
+        target_link_libraries(wallpaperx-desktop-picture-test PRIVATE Qt6::Core Qt6::Gui Qt6::Qml Qt6::Quick Threads::Threads)
+        target_include_directories(wallpaperx-desktop-picture-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+        target_compile_definitions(wallpaperx-desktop-picture-test PRIVATE
+            WALLPAPERX_PACKAGE_BUILD_DIR="${WALLPAPERX_PACKAGE_BUILD_DIR}")
+        add_dependencies(wallpaperx-desktop-picture-test wallpaperxplugin wallpaperx-plasma-package)
+        wallpaperx_add_test(NAME desktop_picture COMMAND $<TARGET_FILE:wallpaperx-desktop-picture-test>)
+        # no-tsan: Qt Quick, for the reason qml_states gives.
+        set_tests_properties(desktop_picture PROPERTIES LABELS "novulkan;no-tsan" TIMEOUT 120 SKIP_RETURN_CODE 77)
 
         # ScreenWindows.qml against Plasma's real task manager model, on the nested KWin the display
         # form starts -- with two outputs, and with KWin's permission checks off so this process may

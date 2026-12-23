@@ -12,6 +12,7 @@
 #include "we_project.h"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -22,6 +23,7 @@
 #include <optional>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include <fcntl.h>
 #include <poll.h>
@@ -72,25 +74,36 @@ constexpr std::chrono::milliseconds kStillWait{3000};
 // How often that wait looks whether its asker has gone: the server gives no descriptor to wait on.
 constexpr std::chrono::milliseconds kAskerLook{100};
 
-// The middle of `picture`, as wallpaperStill() answers it.
-std::string pixelsOf(const we::MediaPicture& picture) {
+// Red, green and blue of every pixel, the top row first.
+struct Drawn {
+    int width;
+    int height;
+    std::vector<double> rgb;
+    std::size_t place(int x, int y, int channel) const {
+        return (std::size_t(y) * std::size_t(width) + std::size_t(x)) * 3 + std::size_t(channel);
+    }
+    double& at(int x, int y, int channel) { return rgb[place(x, y, channel)]; }
+    double at(int x, int y, int channel) const { return rgb[place(x, y, channel)]; }
+};
+
+// All of `picture` at this size.
+Drawn drawnAt(const we::MediaPicture& picture, int toWidth, int toHeight) {
     // The smallest level that need not be made larger, or the first.
     const std::uint8_t* level = picture.levels.data();
     std::uint32_t width = picture.width;
     std::uint32_t height = picture.height;
-    while (width / 2 >= std::uint32_t(kStillWidth) && height / 2 >= std::uint32_t(kStillHeight)) {
+    while (width / 2 >= std::uint32_t(toWidth) && height / 2 >= std::uint32_t(toHeight)) {
         level += std::size_t(width) * height * 4;
         width /= 2;
         height /= 2;
     }
-    const double scale = std::min(double(width) / kStillWidth, double(height) / kStillHeight);
     struct At {
         std::uint32_t first;
         std::uint32_t second;
         double share;
     };
-    const auto at = [scale](int i, int most, std::uint32_t length) {
-        const double place = std::clamp((length - most * scale) / 2 + (i + 0.5) * scale - 0.5, 0.0, double(length - 1));
+    const auto at = [](int i, int most, std::uint32_t length) {
+        const double place = std::clamp((i + 0.5) * length / most - 0.5, 0.0, double(length - 1));
         const auto first = std::uint32_t(place);
         return At{first, std::min(first + 1, length - 1), place - first};
     };
@@ -99,23 +112,74 @@ std::string pixelsOf(const we::MediaPicture& picture) {
         const std::uint8_t* pixel = level + (std::size_t(y) * width + x) * 4;
         return pixel[channel] * pixel[3] / 255.0;
     };
-
-    constexpr std::string_view kDigits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out;
-    out.reserve(kStillTextBytes);
-    for (int row = kStillHeight - 1; row >= 0; --row) {
-        const At y = at(row, kStillHeight, height);
-        for (int column = 0; column < kStillWidth; ++column) {
-            const At x = at(column, kStillWidth, width);
-            std::uint32_t three = 0;
-            for (const int channel : {2, 1, 0}) {
+    Drawn out{toWidth, toHeight, std::vector<double>(std::size_t(toWidth) * std::size_t(toHeight) * 3)};
+    for (int row = 0; row < toHeight; ++row) {
+        const At y = at(row, toHeight, height);
+        for (int column = 0; column < toWidth; ++column) {
+            const At x = at(column, toWidth, width);
+            for (const int channel : {0, 1, 2}) {
                 const double above = std::lerp(shade(x.first, y.first, channel), shade(x.second, y.first, channel), x.share);
                 const double below = std::lerp(shade(x.first, y.second, channel), shade(x.second, y.second, channel), x.share);
-                three = three << 8 | std::uint32_t(std::lround(std::lerp(above, below, y.share)));
+                out.at(column, row, channel) = std::lerp(above, below, y.share);
+            }
+        }
+    }
+    return out;
+}
+
+// Enough that no pixel of the square shows once it is spread over the page.
+Drawn blurred(Drawn picture) {
+    constexpr double kSpread = 3.0;
+    constexpr int kReach = 9;
+    std::array<double, 2 * kReach + 1> weights;
+    double total = 0;
+    for (int i = -kReach; i <= kReach; ++i) total += weights[std::size_t(i + kReach)] = std::exp(-i * i / (2 * kSpread * kSpread));
+    for (double& weight : weights) weight /= total;
+    for (const bool across : {true, false}) {
+        const Drawn from = picture;
+        for (int y = 0; y < from.height; ++y) {
+            for (int x = 0; x < from.width; ++x) {
+                for (const int channel : {0, 1, 2}) {
+                    double sum = 0;
+                    for (int i = -kReach; i <= kReach; ++i) {
+                        const int u = across ? std::clamp(x + i, 0, from.width - 1) : x;
+                        const int v = across ? y : std::clamp(y + i, 0, from.height - 1);
+                        sum += weights[std::size_t(i + kReach)] * from.at(u, v, channel);
+                    }
+                    picture.at(x, y, channel) = sum;
+                }
+            }
+        }
+    }
+    return picture;
+}
+
+// A square of `side` with `picture` in its top left corner, as StillPixels has it.
+std::string squareText(const Drawn& picture, int side) {
+    constexpr std::string_view kDigits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(squareTextBytes(side));
+    for (int y = side - 1; y >= 0; --y) {
+        for (int x = 0; x < side; ++x) {
+            std::uint32_t three = 0;
+            for (const int channel : {2, 1, 0}) {
+                const bool inside = x < picture.width && y < picture.height;
+                three = three << 8 | std::uint32_t(inside ? std::lround(picture.at(x, y, channel)) : 0);
             }
             for (const int shift : {18, 12, 6, 0}) out += kDigits[three >> shift & 63];
         }
     }
+    return out;
+}
+
+StillPixels pixelsOf(const we::MediaPicture& picture) {
+    const double scale = std::min(1.0, double(kStillSide) / std::max(picture.width, picture.height));
+    const auto side = [scale](std::uint32_t length) { return std::max(1, int(std::lround(length * scale))); };
+    StillPixels out;
+    out.width = side(picture.width);
+    out.height = side(picture.height);
+    out.picture = squareText(drawnAt(picture, out.width, out.height), kStillSide);
+    out.backdrop = squareText(blurred(drawnAt(picture, kBackdropSide, kBackdropSide)), kBackdropSide);
     return out;
 }
 
@@ -179,9 +243,11 @@ WallpaperLabel wallpaperLabel(const std::string& type, const std::string& path) 
     return label;
 }
 
-WallpaperStill wallpaperStill(const std::string& preview, int stopFd, const std::function<bool()>& askerGone) {
+WallpaperStill wallpaperStill(const std::string& preview, const std::string& held, int stopFd,
+                              const std::function<bool()>& askerGone) {
     // Before the read, so what is read is never older than what this names.
     WallpaperStill still{stillOf(preview), std::nullopt};
+    if (still.of == held) return still;
     {
         const std::lock_guard<std::mutex> lock(kept.mutex);
         if (kept.still.of == still.of) return kept.still;

@@ -373,14 +373,23 @@ void HttpServer::registerRoutes() {
                     return;
                 }
                 const WallpaperLabel label = wallpaperLabel(it->second.type, it->second.path);
-                const WallpaperStill still = label.preview.empty()
-                                                 ? WallpaperStill{{}, std::string()}
-                                                 : wallpaperStill(label.preview, m_stopFd, req.is_connection_closed);
-                // `picture`: empty where there is no preview, null where none could be made this time.
+                // `held`: the `picture_of` of the preview the page has already. Only ever compared.
+                const WallpaperStill still =
+                    label.preview.empty()
+                        ? WallpaperStill{{}, StillPixels{}}
+                        : wallpaperStill(label.preview, req.get_param_value("held"), m_stopFd, req.is_connection_closed);
+                // `picture`: empty where there is no preview, null where the page holds it or none could be made this time.
+                // `wallpaper`: another number each time the screen is given one. `drawn_from`: the first picture of this
+                // one, as FrameReady numbers them, so the page can tell whether the desktop still shows the one before.
                 out = {{"set", true},
                        {"title", label.title},
-                       {"picture", still.pixels ? nlohmann::json(*still.pixels) : nlohmann::json(nullptr)},
+                       {"picture", still.pixels ? nlohmann::json(still.pixels->picture) : nlohmann::json(nullptr)},
+                       {"picture_width", still.pixels ? still.pixels->width : 0},
+                       {"picture_height", still.pixels ? still.pixels->height : 0},
+                       {"backdrop", still.pixels ? still.pixels->backdrop : std::string()},
                        {"picture_of", still.of},
+                       {"wallpaper", it->second.wallpaperSeq},
+                       {"drawn_from", it->second.drawnFrom},
                        {"failed", !it->second.lastError.empty() || !isRenderableType(it->second.type)}};
             }
         }

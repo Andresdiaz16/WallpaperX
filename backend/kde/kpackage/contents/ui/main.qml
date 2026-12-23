@@ -103,6 +103,8 @@ WallpaperItem {
     // never name, so nothing read through them can be checked here.
     readonly property var watchItem: notice.item
     readonly property var rendererItem: surface.item
+    // The same for config.qml, by a type: it is in another QML engine, and what a var holds is this one's.
+    readonly property QtObject shownBy: surface.item
 
     // Why the renderer is not drawing, when it has loaded and still is not. Kept on root rather
     // than read through surface.item, which qmllint can only see as a QtObject.
@@ -112,6 +114,10 @@ WallpaperItem {
     // same claim: it is also empty between the module loading and the first frame arriving, and
     // hiding the backdrop then leaves the desktop showing neither a wallpaper nor a message.
     property bool rendererDrawing: false
+
+    // Whether the wallpaper is what this screen shows, and not the message below. config.qml takes its picture by it.
+    readonly property bool wallpaperShown:
+        surface.status === Loader.Ready && root.screenState === "set" && root.rendererReason === "" && root.rendererDrawing
 
     // Plasma keeps its login splash up while this is true. Derived from a timer nothing starts twice, so
     // once let go it stays so for this item.
@@ -369,8 +375,7 @@ WallpaperItem {
         // transparent plugin that failed is indistinguishable from no plugin at all. So it is
         // hidden rather than drawn under the wallpaper, and shown again the moment anything goes
         // wrong -- keyed on the renderer drawing, not merely on its module having loaded.
-        visible: !(surface.status === Loader.Ready && root.screenState === "set" && root.rendererReason === "" &&
-                   root.rendererDrawing)
+        visible: !root.wallpaperShown
         color: "#1b1b1b"
 
         Text {

@@ -16,6 +16,6 @@ namespace wallpaperx {
 //
 // The plugin carries it in its file name, where the daemon finds it also after the file is replaced.
 // backend/CMakeLists.txt reads this line for that name.
-inline constexpr int kPluginCompatibility = 2;
+inline constexpr int kPluginCompatibility = 3;
 
 }  // namespace wallpaperx

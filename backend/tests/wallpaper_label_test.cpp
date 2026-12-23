@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// What Plasma's settings page is told of a screen's wallpaper (goals S15.1410 to S15.1418): /wallpaper?output=NAME, its
-// title, its picture, and what a bad, slow or changed preview does to it. Then the pictures and titles of songs, which the
-// same picture helper and the same cleaning give.
+// What Plasma's settings page is told of a screen's wallpaper (goals S15.1410 to S15.1418, S15.1500 to S15.1502):
+// /wallpaper?output=NAME, its title, its picture, what a bad, slow or changed preview does to it, and from which picture of the
+// desktop's on it is this wallpaper's. Then the pictures and titles of songs, which the same picture helper and the same
+// cleaning give.
 //
 // In process: the manager and its HTTP server, with the real picture helper. Nothing is drawn but the one unreadable
-// wallpaper of `kinds`. A preview that takes long is a helper of this test's own started in its place, see spawns.
+// wallpaper of `kinds` and the few of `drawnFrom`. A preview that takes long is a helper of this test's own started in its place, see spawns.
 // stopDuringPreview drives a copy of the real daemon, beside a helper that never answers.
 
 #include "daemon/http_server.h"
@@ -117,8 +118,8 @@ namespace {
 void check(bool ok, const std::string& what) { wallpaperx::testing::check(ok, what.c_str()); }
 
 // As the page draws it (config.qml), so written out here and not taken from the daemon.
-constexpr int kWidth = 448;
-constexpr int kHeight = 252;
+constexpr int kSide = 512;
+constexpr int kBackdropSide = 48;
 
 struct Colour {
     int r = 0, g = 0, b = 0;
@@ -213,34 +214,25 @@ std::string gif(int width, int height, const std::array<Colour, 4>& table, int b
 
 // ---- the server ---------------------------------------------------------------------------------------------
 
-struct Picture {
+// One of the squares sent, unpacked.
+struct Square {
+    int side = 0;
     std::string bgr;
     // Counted from the top left, as it is seen; what is sent has its bottom row first.
     Colour at(int x, int y) const {
-        const std::size_t i = (std::size_t(kHeight - 1 - y) * kWidth + std::size_t(x)) * 3;
+        const std::size_t i = (std::size_t(side - 1 - y) * std::size_t(side) + std::size_t(x)) * 3;
         const auto byte = [&](std::size_t k) { return int(static_cast<unsigned char>(bgr[i + k])); };
         return {byte(2), byte(1), byte(0)};
     }
-    // The colour every pixel has, nothing when they differ.
-    std::optional<Colour> all() const {
-        for (int y = 0; y < kHeight; ++y) {
-            for (int x = 0; x < kWidth; ++x) {
-                if (!close(at(x, y), at(0, 0))) return std::nullopt;
-            }
-        }
-        return at(0, 0);
-    }
-    // The middles of its quarters: top left, top right, bottom left, bottom right.
-    std::array<Colour, 4> corners() const {
-        return {at(kWidth / 4, kHeight / 4), at(kWidth * 3 / 4, kHeight / 4), at(kWidth / 4, kHeight * 3 / 4), at(kWidth * 3 / 4, kHeight * 3 / 4)};
-    }
 };
-std::optional<Picture> decoded(const nlohmann::json& picture) {
-    if (!picture.is_string()) return std::nullopt;
-    const std::string& base64 = picture.get_ref<const std::string&>();
-    if (base64.size() != std::size_t(kWidth) * kHeight * 4) return std::nullopt;
+// Nothing unless it is text of the one length a square of that side has.
+std::optional<Square> unpacked(const nlohmann::json& answer, const char* field, int side) {
+    if (!answer.contains(field) || !answer[field].is_string()) return std::nullopt;
+    const std::string& base64 = answer[field].get_ref<const std::string&>();
+    if (base64.size() != std::size_t(side) * std::size_t(side) * 4) return std::nullopt;
     constexpr std::string_view kDigits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    Picture out;
+    Square out{side, {}};
+    out.bgr.reserve(base64.size() / 4 * 3);
     for (std::size_t i = 0; i < base64.size(); i += 4) {
         std::uint32_t three = 0;
         for (std::size_t k = 0; k < 4; ++k) {
@@ -253,6 +245,35 @@ std::optional<Picture> decoded(const nlohmann::json& picture) {
     return out;
 }
 
+struct Picture {
+    // How much of `square`, from its top left corner, is the preview.
+    Square square, backdrop;
+    int width = 0;
+    int height = 0;
+    Colour at(int x, int y) const { return square.at(x, y); }
+    // The colour every pixel has, nothing when they differ.
+    std::optional<Colour> all() const {
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                if (!close(at(x, y), at(0, 0))) return std::nullopt;
+            }
+        }
+        return at(0, 0);
+    }
+    // The middles of its quarters: top left, top right, bottom left, bottom right.
+    std::array<Colour, 4> corners() const {
+        return {at(width / 4, height / 4), at(width * 3 / 4, height / 4), at(width / 4, height * 3 / 4), at(width * 3 / 4, height * 3 / 4)};
+    }
+};
+std::optional<Picture> decoded(const nlohmann::json& answer) {
+    auto square = unpacked(answer, "picture", kSide);
+    auto backdrop = unpacked(answer, "backdrop", kBackdropSide);
+    if (!square || !backdrop) return std::nullopt;
+    Picture out{std::move(*square), std::move(*backdrop), answer.value("picture_width", 0), answer.value("picture_height", 0)};
+    if (out.width < 1 || out.width > kSide || out.height < 1 || out.height > kSide) return std::nullopt;
+    return out;
+}
+
 struct Answer {
     HttpReply reply;
     bool set() const { return reply.ok() && reply.json.value("set", false); }
@@ -260,7 +281,7 @@ struct Answer {
     std::optional<bool> failed() const {
         return set() && reply.json.contains("failed") && reply.json["failed"].is_boolean() ? std::optional(reply.json["failed"].get<bool>()) : std::nullopt;
     }
-    std::optional<Picture> picture() const { return set() && reply.json.contains("picture") ? decoded(reply.json["picture"]) : std::nullopt; }
+    std::optional<Picture> picture() const { return set() && reply.json.contains("picture") ? decoded(reply.json) : std::nullopt; }
     // Told that there is none, as "" or null; not merely no answer.
     bool saysNoPicture() const {
         return set() && reply.json.contains("picture") && (reply.json["picture"].is_null() || reply.json["picture"] == std::string());
@@ -274,7 +295,8 @@ struct Answer {
 };
 
 struct Service {
-    Service() : manager(config()) {
+    // Its wallpapers are kept in `configFile`, or nowhere.
+    explicit Service(const fs::path& configFile = {}) : manager(config(configFile)) {
         for (int attempt = 0; attempt < 8 && !server; ++attempt) {
             HeldPort held;
             if (!held.open(INADDR_LOOPBACK)) continue;
@@ -286,17 +308,19 @@ struct Service {
         }
         if (!server) throw std::runtime_error("no config server could be started");
     }
-    static WallpaperManager::Config config() {
+    static WallpaperManager::Config config(const fs::path& configFile) {
         WallpaperManager::Config c;
+        c.configFile = configFile;
         c.width = 64;
         c.height = 36;
         return c;
     }
     void screen(int id, const char* name) { nameScreen(manager, id, name); }
     void set(int id, const char* type, const fs::path& path) { manager.requestWallpaper(type, path.string(), id); }
-    Answer ask(const std::string& name) const {
+    // `held` as it stands in the address, so already encoded.
+    Answer ask(const std::string& name, const std::string& held = {}) const {
         httplib::Client cli = makeClient(port);
-        return {get(cli, "/wallpaper?output=" + name)};
+        return {get(cli, "/wallpaper?output=" + name + (held.empty() ? "" : "&held=" + held))};
     }
 
     WallpaperManager manager;
@@ -393,17 +417,22 @@ void kinds(const fs::path& dir) {
     check(got.failed() == true && got.title() == "effect.frag", "a wallpaper of a kind that cannot be drawn is said to have failed" + got.words());
 }
 
-// GOAL: S15.1413 -- whatever its file's shape and kind the picture is 448 by 252, filled from the middle of the preview; a GIF
-//       starts at its first frame that is not black, with its background where no frame is; a JPEG is upright.
-// WHY-THIS-SHAPE: a preview far wider or taller than the picture has another colour outside its middle, so one squeezed or
-//       with bars shows it. The background is asked with a colour whose red and blue differ, as the table's first and not, and
-//       with a transparent colour: each is a case of its own in the reader. All eight turns are asked, on four colours.
-// CONTROL: control_batch.sh 2026-12-22, each alone, restored green, --phase pictures: backend/daemon/wallpaper_label.cpp pixelsOf() fitting the whole
-//       preview in (p_squeezed) or taking its start (p_side) -> "a very wide ...", "a very tall ..."; wallpaper_label.h 450 wide
-//       (p_size) -> "a preview of one pixel ..."; shared/preview_start.h taking the first frame always (p_black) -> "a GIF that
-//       begins black ...". backend/daemon/album_picture_main.cpp: no background (p_clear), its red and blue swapped (p_swapped),
-//       none when it is the table's first (p_tablefirst), one in spite of a transparent colour (p_transparent) -> the check of
-//       each; no JPEG turned (p_turn) -> "orientation 2"; number 8 not mirrored (p_eight) -> "orientation 8".
+// GOAL: S15.1413 and S15.1500 -- whatever its file's shape and kind the picture is the whole preview, neither side over 512, never
+//       enlarged, in the corner of a square that is black around it, with its width and height; behind it goes a blur of the whole
+//       preview; and both texts are always as long. A GIF starts at its first frame that is not black, with its background where no
+//       frame is; a JPEG is upright, its width and height those it is seen in.
+// WHY-THIS-SHAPE: a wide or a tall preview has another colour at each end, so one cropped or squeezed shows it, and the blur is
+//       asked at its ends too. The one length is asked of every answer here, in unpacked(). The background is asked with a colour
+//       whose red and blue differ, as the table's first and not, and with a transparent colour: each is a case of its own in the
+//       reader. All eight turns are asked, on four colours.
+// CONTROL: control_batch.sh 2026-12-23, each alone, restored green, --phase pictures: backend/daemon/wallpaper_label.cpp: as high as wide
+//       (p_squeezed), the start of it alone (p_cropped), only the preview's rows sent (p_length) -> "a very wide preview is all there";
+//       fitted whatever its size (p_enlarged) -> "a small preview is not enlarged"; white outside it (p_around) -> "... with black around it"; no blur (p_sharp) -> "what lies behind is a blur"; the blur
+//       in the preview's shape (p_behind) -> "... and all of it behind". backend/daemon/album_picture_main.cpp: no side of at least 1 (p_row) ->
+//       "a preview of one row keeps it"; no JPEG turned (p_turn) -> "orientation 6"; number 8 not mirrored (p_eight) -> "orientation 8". 2026-12-22: shared/preview_start.h taking the first frame
+//       always (p_black) -> "a GIF that begins black ..."; backend/daemon/album_picture_main.cpp: no background (p_clear), its red and
+//       blue swapped (p_swapped), none when it is the table's first (p_tablefirst), one in spite of a transparent colour
+//       (p_transparent) -> the check of each.
 void pictures(const fs::path& dir) {
     Service s;
     s.screen(0, "DP-1");
@@ -418,9 +447,36 @@ void pictures(const fs::path& dir) {
         const auto colour = seen ? seen->all() : std::nullopt;
         check(colour && close(*colour, want), what + got.words());
     };
-    oneColour(png(3000, 300, [](int x, int) { return x >= 1000 && x < 2000 ? kGreen : kRed; }), "p.png", kGreen, "a very wide preview fills the picture from its middle");
-    oneColour(png(300, 3000, [](int, int y) { return y >= 1000 && y < 2000 ? kGreen : kRed; }), "p.png", kGreen, "a very tall preview fills the picture from its middle");
-    oneColour(png(1, 1, [](int, int) { return kOrange; }), "p.png", kOrange, "a preview of one pixel fills the picture");
+    const auto whole = [&](std::string_view preview, int width, int height, std::array<Colour, 3> along, const std::string& what) {
+        const Answer got = of(preview, "p.png");
+        const auto seen = got.picture();
+        bool right = seen && seen->width == width && seen->height == height;
+        for (int i = 0; right && i < 3; ++i) right = close(seen->at(width * (2 * i + 1) / 6, height * (2 * i + 1) / 6), along[std::size_t(i)]);
+        check(right, std::format("{} (seen {}x{}){}", what, seen ? seen->width : 0, seen ? seen->height : 0, got.words()));
+        if (!seen) return;
+        // One step outside it, and the square's far corner.
+        bool black = true;
+        if (width < kSide) black = black && close(seen->at(width, 0), kBlack);
+        if (height < kSide) black = black && close(seen->at(0, height), kBlack);
+        if (width < kSide || height < kSide) black = black && close(seen->at(kSide - 1, kSide - 1), kBlack);
+        check(black, what + ", with black around it");
+        // At its two ends, where the middle colour does not reach, along the diagonal.
+        const Colour first = seen->backdrop.at(0, 0), last = seen->backdrop.at(kBackdropSide - 1, kBackdropSide - 1);
+        check(close(first, along[0]) && close(last, along[2]), std::format("{}, and all of it behind (from {} to {})", what, text(first), text(last)));
+    };
+    whole(png(3000, 300, [](int x, int) { return x < 1000 ? kRed : x < 2000 ? kGreen : kBlue; }), 512, 51, {kRed, kGreen, kBlue}, "a very wide preview is all there");
+    whole(png(300, 3000, [](int, int y) { return y < 1000 ? kRed : y < 2000 ? kGreen : kBlue; }), 51, 512, {kRed, kGreen, kBlue}, "a very tall preview is all there");
+    whole(png(90, 60, [](int x, int) { return x < 30 ? kRed : x < 60 ? kGreen : kBlue; }), 90, 60, {kRed, kGreen, kBlue}, "a small preview is not enlarged");
+    whole(png(1, 1, [](int, int) { return kOrange; }), 1, 1, {kOrange, kOrange, kOrange}, "a preview of one pixel stays one");
+    whole(png(3000, 1, [](int, int) { return kOrange; }), 512, 1, {kOrange, kOrange, kOrange}, "a preview of one row keeps it");
+    {
+        // Hard stripes two pixels of the small square wide, which its blur must not show, but near an edge, whose colour goes on.
+        const Answer got = of(png(480, 480, [](int x, int) { return x / 20 % 2 == 0 ? kWhite : kBlack; }), "p.png");
+        const auto seen = got.picture();
+        int least = 255, most = 0;
+        for (int x = 12; seen && x < 36; ++x) least = std::min(least, seen->backdrop.at(x, 24).g), most = std::max(most, seen->backdrop.at(x, 24).g);
+        check(seen && least > 90 && most < 165, std::format("what lies behind is a blur (from {} to {})", least, most));
+    }
 
     const std::array<Colour, 4> table{kBlack, kRed, kGreen, kBlue};
     oneColour(gif(64, 36, table, 0, {{64, 0}, {64, 0}, {64, 1}, {64, 1}}), "p.gif", kRed, "a GIF that begins black starts at its first frame that is not");
@@ -441,9 +497,11 @@ void pictures(const fs::path& dir) {
         const Answer got = of(jpeg(640, 360, turn, quarters(640, 360)), "p.jpg");
         const auto seen = got.picture();
         const auto c = seen ? seen->corners() : std::array<Colour, 4>{};
-        bool right = seen.has_value();
+        const int width = turn < 5 ? 512 : 288, height = turn < 5 ? 288 : 512;
+        bool right = seen && seen->width == width && seen->height == height;
         for (std::size_t i = 0; i < 4; ++i) right = right && close(c[i], upright[std::size_t(turn - 1)][i]);
-        check(right, std::format("a JPEG with orientation {} is upright (seen {} {} / {} {}{})", turn, text(c[0]), text(c[1]), text(c[2]), text(c[3]), seen ? "" : ", no picture"));
+        check(right, std::format("a JPEG with orientation {} is upright (seen {} {} / {} {}, {}x{})", turn, text(c[0]), text(c[1]), text(c[2]), text(c[3]),
+                                 seen ? seen->width : 0, seen ? seen->height : 0));
     }
 }
 
@@ -454,7 +512,7 @@ void pictures(const fs::path& dir) {
 // CONTROL: control_batch.sh 2026-12-22, each alone, restored green, --phase badPreviews: shared/wallpaper_manifest.cpp openRegularBeneath() without
 //       O_NONBLOCK (b_pipe, b_pipe2) -> both pipe checks, "(status 0)"; backend/daemon/album_picture_main.cpp without the size
 //       limit (b_huge) -> "a preview over 32 MiB ..."; backend/daemon/http_server.cpp answering 500 where no picture could be
-//       made (b_broken) -> "a broken preview ...".
+//       made (b_broken, again 2026-12-23) -> "a broken preview ...".
 void badPreviews(const fs::path& dir) {
     Service s;
     s.screen(0, "DP-1");
@@ -492,7 +550,7 @@ void badPreviews(const fs::path& dir) {
 //       the helper itself, so it is always before the answer; whichever half the helper then reads, no picture is right, as it
 //       cannot be told which file it is of. Asked first is that the same preview is not read twice: else each question reads
 //       anew, and the rest proves nothing about what is kept.
-// CONTROL: control_batch.sh 2026-12-22, each alone, restored green, --phase changed: backend/daemon/wallpaper_label.cpp stillOf() without the time of
+// CONTROL: control_batch.sh 2026-12-23, each alone, restored green, --phase changed: backend/daemon/wallpaper_label.cpp stillOf() without the time of
 //       change (c_time) -> "a preview changed in place shows anew"; nothing kept (c_kept) -> "... is not read again"; the kept
 //       one given for any file (c_any) -> "another wallpaper's preview ..."; no second look at the file after the read (c_during)
 //       -> "a preview that changed while it was read is not given".
@@ -542,6 +600,121 @@ void changed(const fs::path& dir) {
     }
     check(during.title() == "Two" && during.saysNoPicture(), "a preview that changed while it was read is not given" + during.words());
     is(kWhite, "it is shown at the next question");
+}
+
+// GOAL: S15.1501 -- a page that says it holds the very preview gets the title and no pixels, and the file is not read; once the file
+//       has changed the same words get the new pixels; and words that are unknown, another preview's, very long or odd get the
+//       pixels, and do the service no harm.
+// WHY-THIS-SHAPE: the service keeps the last preview it read, which it could give without a read. So another screen's is read in
+//       between, and what is then not read is not read for `held` alone.
+// CONTROL: control_batch.sh 2026-12-23, each alone, restored green, --phase held, backend/daemon/wallpaper_label.cpp wallpaperStill(): `held` not
+//       looked at (h_sent) -> "a page that holds the preview gets no pixels"; its reader started first (h_read) -> "and the preview is
+//       not read for it"; any word taken for the preview's (h_any) -> "after a change of the file ..."; one it begins with (h_begun), one
+//       that begins with it (h_longer), one over 64 bytes (h_long), one with a zero byte (h_odd) -> the check of each.
+// COVERAGE-ASSERT: without `held` the same question has to start a reader.
+void held(const fs::path& dir) {
+    Service s;
+    s.screen(0, "DP-1");
+    s.screen(1, "DP-2");
+    s.set(0, "static", pictureFolder(dir / "one", "One", png(kRed)));
+    s.set(1, "static", pictureFolder(dir / "two", "Two", png(kGreen)));
+    const auto is = [](const Answer& got, Colour want) {
+        const auto seen = got.picture();
+        const auto colour = seen ? seen->all() : std::nullopt;
+        return colour && close(*colour, want);
+    };
+    const std::string one = s.ask("DP-1").of(), two = s.ask("DP-2").of();
+    if (one.empty() || two.empty() || one == two) return check(false, "the two previews are told apart (\"" + one + "\", \"" + two + "\")");
+
+    int read = spawns::g_started.load();
+    Answer got = s.ask("DP-1", one);
+    check(got.title() == "One" && got.saysNoPicture() && got.of() == one, "a page that holds the preview gets no pixels" + got.words());
+    check(got.set() && got.reply.body.size() < 1000, std::format("and a short answer ({} bytes)", got.reply.body.size()));
+    check(spawns::g_started.load() == read, "and the preview is not read for it");
+    read = spawns::g_started.load();
+    if (!is(s.ask("DP-1"), kRed) || spawns::g_started.load() == read) return harnessFailure("the preview was still kept, so not reading it says nothing");
+
+    write(dir / "one/preview.png", png(kBlue));
+    got = s.ask("DP-1", one);
+    check(is(got, kBlue) && got.of() != one, "after a change of the file the page gets the new preview" + got.words());
+
+    const struct {
+        const char* what;
+        std::string held;
+    } odd[] = {{"unknown", "12345"}, {"another preview's", two}, {"one longer than its own", got.of() + "0"}, {"its own begun", got.of().substr(0, 5)},
+               {"odd", "%00%22%0A%27..%2F%F0%9F"}, {"very long", std::string(6000, '7')}};
+    for (const auto& o : odd) {
+        const Answer answer = s.ask("DP-1", o.held);
+        check(is(answer, kBlue) && answer.title() == "One", std::format("a word that is {} gets the pixels{}", o.what, answer.words()));
+    }
+}
+
+// GOAL: S15.1502 -- `drawn_from` is the number of the wallpaper's first picture: known before that is drawn, the same however often
+//       it is drawn again, and past every picture of the wallpaper before once another is set, or the same again; also for the
+//       wallpaper a restarted service restores, and one set after that.
+// WHY-THIS-SHAPE: the page takes the desktop to show this wallpaper from that number on, so it is compared with the numbers of
+//       pictures really drawn, before and after each. More than one picture of the earlier wallpaper is drawn, else a number that
+//       merely counts wallpapers is right too.
+// CONTROL: control_batch.sh 2026-12-23, each alone, restored green, --phase drawnFrom: backend/daemon/wallpaper_manager.cpp: every picture noted as
+//       the first (w_each) -> "... the number stays that of its first picture"; the last picture's number until one is drawn (w_before)
+//       -> "another wallpaper: no picture before it ..."; the wallpaper before's kept until then (w_kept) -> also "one set after the
+//       restart ..."; restoreSaved() not counting the wallpaper (w_restore) -> "a restored wallpaper ...".
+//       backend/daemon/http_server.cpp: `wallpaper` always 1 (w_same) -> "... it is told to be another wallpaper".
+// COVERAGE-ASSERT: every picture asked for has to be drawn and numbered one higher, or the host cannot say.
+void drawnFrom(const fs::path& dir) {
+    constexpr const char* kGoal = "S15.1502";
+    const auto told = [](const Service& s, const char* field) { return s.ask("DP-1").reply.json.value(field, std::uint64_t(0)); };
+    // The number of the picture drawn now; nothing when none was.
+    const auto draw = [](Service& s) -> std::optional<std::uint64_t> {
+        const std::uint64_t before = s.manager.snapshot().monitors.at(0).generation;
+        (void)s.manager.renderPending(0);
+        const std::uint64_t after = s.manager.snapshot().monitors.at(0).generation;
+        return after == before + 1 ? std::optional(after) : std::nullopt;
+    };
+    const auto resized = [](Service& s, std::uint32_t width) {
+        std::vector<int> redraw;
+        s.manager.setOutputSize("DP-1", width, 36, redraw);
+    };
+    const fs::path settings = dir / "config.json";
+    fs::create_directories(dir);
+    std::uint64_t shown = 0;
+    {
+        Service s(settings);
+        s.screen(0, "DP-1");
+        std::uint64_t wallpaper = 0;
+        // One wallpaper's whole life, two pictures long.
+        const auto life = [&](const fs::path& file, const std::string& what) {
+            s.set(0, "static", file);
+            const std::uint64_t from = told(s, "drawn_from"), is = told(s, "wallpaper");
+            check(from > shown, std::format("{}: no picture before it counts as its own (from {}, {} shown)", what, from, shown));
+            check(is != wallpaper, what + ": it is told to be another wallpaper");
+            wallpaper = is;
+            const auto first = draw(s);
+            const std::uint64_t after = told(s, "drawn_from");
+            resized(s, 65 + std::uint32_t(shown));
+            const auto second = first ? draw(s) : std::nullopt;
+            if (!second) return notVerified(kGoal, what + ": this host did not draw it twice");
+            check(from == *first && after == *first && told(s, "drawn_from") == *first,
+                  std::format("{}: the number stays that of its first picture ({}; told {}, {}, {})", what, *first, from, after, told(s, "drawn_from")));
+            shown = *second;
+        };
+        const fs::path one = pictureFolder(dir / "one", "One", png(kRed)), two = pictureFolder(dir / "two", "Two", png(kGreen));
+        life(one, "a first wallpaper");
+        life(two, "another wallpaper");
+        life(two, "the same set again");
+        if (shown != 6) return;
+    }
+    Service s(settings);
+    if (s.manager.restoreSaved() != std::vector<int>{0}) return harnessFailure("the restarted service restored nothing");
+    const std::uint64_t from = told(s, "drawn_from");
+    const auto first = draw(s);
+    resized(s, 90);
+    const auto second = first ? draw(s) : std::nullopt;
+    if (!second) return notVerified(kGoal, "this host did not draw the restored wallpaper twice");
+    check(from == *first && told(s, "drawn_from") == *first,
+          std::format("a restored wallpaper: the number is that of its first picture ({}; told {}, {})", *first, from, told(s, "drawn_from")));
+    s.set(0, "static", dir / "one/picture.png");
+    check(told(s, "drawn_from") > *second, std::format("one set after the restart: no picture before it counts as its own (from {}, {} shown)", told(s, "drawn_from"), *second));
 }
 
 // One question on a connection of its own, which this side can leave.
@@ -606,7 +779,7 @@ bool waitFor(std::chrono::milliseconds most, Until until) {
 // CONTROL: control_batch.sh 2026-12-22, each alone, restored green, --phase busy: backend/daemon/http_server.cpp labelTurns of 4096 (y_many) ->
 //       "FAIL: /config answers ..."; of 3 (y_third) -> "every question beyond two ..."; backend/daemon/wallpaper_label.cpp
 //       wallpaperStill() not asking whether its asker is gone (y_leave) -> "one that leaves ..."; its limit a minute later
-//       (y_long) -> "a preview that takes too long ...".
+//       (y_long) -> "a preview that takes too long ...". The last two again 2026-12-23.
 // COVERAGE-ASSERT: two helpers must have been started and held, or the phase is the harness's failure.
 void busy(const fs::path& dir) {
     Service s;
@@ -815,6 +988,8 @@ int main() {
         if (phaseSelected("pictures")) guardedPhase("pictures", [&] { pictures(dir / "pictures"); });
         if (phaseSelected("badPreviews")) guardedPhase("badPreviews", [&] { badPreviews(dir / "bad"); });
         if (phaseSelected("changed")) guardedPhase("changed", [&] { changed(dir / "changed"); });
+        if (phaseSelected("held")) guardedPhase("held", [&] { held(dir / "held"); });
+        if (phaseSelected("drawnFrom")) guardedPhase("drawnFrom", [&] { drawnFrom(dir / "drawn"); });
         if (phaseSelected("busy")) guardedPhase("busy", [&] { busy(dir / "busy"); });
         if (phaseSelected("songs")) guardedPhase("songs", [&] { songs(dir / "songs"); });
         if (phaseSelected("stopDuringPreview")) guardedPhase("stopDuringPreview", [&] { stopDuringPreview(dir / "stop"); });

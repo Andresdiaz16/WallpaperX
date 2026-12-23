@@ -22,22 +22,35 @@ struct WallpaperLabel {
 // file system wallpapers are not read from, where a server that stopped answering would hold the caller.
 WallpaperLabel wallpaperLabel(const std::string& type, const std::string& path);
 
-// The size of a preview in Plasma's settings page. The page (config.qml) holds the same numbers, in its picture's header.
-inline constexpr int kStillWidth = 448;
-inline constexpr int kStillHeight = 252;
-inline constexpr std::size_t kStillTextBytes = std::size_t(kStillWidth) * kStillHeight * 4;
+// The sides of the two squares Plasma's settings page is sent of a preview: the one it is shown in, and the small blurred one
+// spread behind it. The page (config.qml) holds the same numbers, in its pictures' headers. Both divide by 4, as a BMP file's
+// rows must.
+inline constexpr int kStillSide = 512;
+inline constexpr int kBackdropSide = 48;
+constexpr std::size_t squareTextBytes(int side) { return std::size_t(side) * std::size_t(side) * 4; }
+
+// Pixels in base64, bottom row first, blue green red, so of one length whatever the file holds.
+struct StillPixels {
+    // squareTextBytes(kStillSide): the whole preview in the top left corner, `width` by `height` of it, black around it. Made
+    // smaller to fit, never larger.
+    std::string picture;
+    int width = 0;
+    int height = 0;
+    // squareTextBytes(kBackdropSide): the preview stretched over all of it.
+    std::string backdrop;
+};
 
 struct WallpaperStill {
     // Which file it is of, as opaque text that says nothing of where: another at the same path, or a change to it, differs.
     std::string of;
-    // Bare pixels in base64, bottom row first, blue green red, so kStillTextBytes whatever the file holds. Nothing when
-    // none could be made this time.
-    std::optional<std::string> pixels;
+    // Nothing when the asker holds them, or none could be made this time.
+    std::optional<StillPixels> pixels;
 };
 
-// The picture file `preview` as a still of that size, cropped to fill it; of a moving picture, the frame the app shows.
+// The picture file `preview` as those two squares; of a moving picture, the frame the app shows. Without pixels, and without
+// a read, when `held` is what WallpaperStill::of says of it now.
 // Read by a process of its own (album_picture.h), waited for here, unless it is the one made last and has not changed. The
 // wait ends early when `stopFd` becomes readable, and soon after `askerGone` says that nobody waits for the answer.
-WallpaperStill wallpaperStill(const std::string& preview, int stopFd, const std::function<bool()>& askerGone);
+WallpaperStill wallpaperStill(const std::string& preview, const std::string& held, int stopFd, const std::function<bool()>& askerGone);
 
 }  // namespace wallpaperx

@@ -3866,6 +3866,7 @@ AudioTrack* WallpaperManager::loopParkedSoundLocked(int monitorId, VideoSession&
 uint64_t WallpaperManager::commitFrameLocked(MonitorState& state, const OffscreenTarget& target,
                                              const Placement& drawnWith) {
     ++state.generation;
+    if (state.firstDrawn.forSeq != state.wallpaperSeq) state.firstDrawn = {state.wallpaperSeq, state.generation};
     const bool hadFrame = state.hasFrame;
     state.hasFrame = true;
     state.shownPlacement = drawnWith;
@@ -5765,6 +5766,8 @@ WallpaperManager::Snapshot WallpaperManager::snapshot() const {
         entry.properties = state.properties;
         entry.generation = state.generation;
         entry.hasFrame = state.hasFrame;
+        entry.wallpaperSeq = state.wallpaperSeq;
+        entry.drawnFrom = state.firstDrawn.forSeq == state.wallpaperSeq ? state.firstDrawn.generation : state.generation + 1;
         entry.lastError = state.lastError;
         entry.lastErrorIsDaemonFault = state.lastErrorFault != Fault::File;
         entry.renderOutstanding = state.requestSeq != state.servicedSeq;

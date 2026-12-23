@@ -1616,10 +1616,9 @@ TestCase {
     // CONTROL: in backend/kde/kpackage/contents/ui/main.qml, the Loader's `active` put back to
     //       `root.screenState === "set" && root.monitorId >= 0` -> "FAIL!: 'a known screen with no
     //       wallpaper loads the renderer, so its size is reported before the first wallpaper'
-    //       returned FALSE", that check alone. And the backdrop's `visible` binding replaced by
-    //       `!surface.active` -> "'the message stays over the renderer until a frame is shown'
-    //       returned FALSE", beside four older checks that read the same binding. Observed
-    //       2026-09-21. Reverted.
+    //       returned FALSE", that check alone. And the backdrop's `visible: !root.wallpaperShown`
+    //       made `!surface.active` -> "'the message stays over the renderer until a frame is shown'
+    //       returned FALSE". Observed 2026-09-21, the second again 2026-12-23. Reverted.
     function test_a_known_screen_with_no_wallpaper_loads_the_renderer_under_its_message() {
         const item = loadPlugin(suite.namedScreen);
         const surface = childNamed(item, "wallpaperxSurface");
@@ -1649,9 +1648,9 @@ TestCase {
     //       whatever main.qml says. Measured, not argued -- with `visible: true` written into
     //       main.qml the entire suite stayed green, including both S12.6 checks. Only the module
     //       is stood in for; `active` and `visible` are still main.qml's own bindings.
-    // CONTROL: `visible:` on the backdrop replaced by `true` in main.qml -> "FAIL: the message
-    //       stops covering the wallpaper once one is being drawn", that check alone. Observed
-    //       2026-08-21. Reverted.
+    // CONTROL: the backdrop's `visible: !root.wallpaperShown` in main.qml made `true` -> "the message
+    //       stops covering the wallpaper once one is being drawn". Observed 2026-08-21, again
+    //       2026-12-23. Reverted.
     // COVERAGE-ASSERT: the stand-in is asserted to have actually loaded. Without that, a Loader
     //       that refused the component would leave the backdrop legitimately visible and the
     //       check would grade nothing -- which is precisely how it reads today without the
@@ -1810,12 +1809,13 @@ TestCase {
     //       the backdrop binding, and the defect was that nothing carried the renderer's property
     //       across at all. Both directions are driven on ONE instance, because a fresh plugin per
     //       direction cannot show a stale reason outliving itself.
-    // CONTROL: `&& root.rendererReason === ""` deleted from the backdrop's `visible` in main.qml
+    // CONTROL: `&& root.rendererReason === ""` deleted from `wallpaperShown` in main.qml, by which
+    //       the backdrop is shown,
     //       -> "FAIL!: 'a renderer that loaded and cannot draw is covered by the message again'
     //       returned FALSE". The clearing half seen red separately, with main.qml's
     //       onUnavailableReasonChanged made conditional on a non-empty reason -> "FAIL!: 'a
     //       renderer that recovers does not leave the desktop covered' returned FALSE". Observed
-    //       2026-08-21. Both reverted.
+    //       2026-08-21, the first again 2026-12-23. Both reverted.
     function test_a_loaded_renderer_that_cannot_draw_brings_the_message_back() {
         const drawn = drawnScreenWithStandIn();
         const reason = "the scene graph is not on OpenGL";

@@ -195,6 +195,11 @@ struct MonitorStatus {
     uint32_t height = 0;
     uint64_t generation = 0;
     bool hasFrame = false;
+    // Counts the times this monitor was given a wallpaper.
+    uint64_t wallpaperSeq = 0;
+    // The generation of the present wallpaper's first picture, or the one it will have. The same for as long as the
+    // wallpaper is set.
+    uint64_t drawnFrom = 0;
 
     // What the next render draws at: the size this monitor's screen reported, or the configured
     // default until one has.
@@ -1417,6 +1422,11 @@ private:
         } relaid;
 
         uint64_t generation = 0;
+        // The generation of the first picture of the wallpaper `forSeq` names; of an earlier one until the present has a picture.
+        struct FirstDrawn {
+            uint64_t forSeq = 0;
+            uint64_t generation = 0;
+        } firstDrawn;
         bool hasFrame = false;
         // The layout the committed frame was drawn with. Meaningless unless hasFrame.
         Placement shownPlacement;
