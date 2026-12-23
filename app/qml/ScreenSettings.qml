@@ -43,14 +43,13 @@ ColumnLayout {
         return rate === undefined ? 0 : rate;
     }
     // While a screen is selected, a sentence each: why the last change of each of these failed; and, about the
-    // daemon's settings as a whole, why they cannot be shown and why they may not be on disk. Kept apart, since the
-    // settings of every screen say the second themselves.
+    // daemon's settings as a whole, why they may not be on disk. Kept apart, since the settings of every screen say the
+    // second themselves. That the daemon does not answer, the panel or the window says.
     readonly property var failures: {
         if (root.output === "")
             return [];
         return [
-            root.daemon.state !== DaemonClient.Unavailable && root.applier.pauseState === ApplyController.Failed
-                ? root.applier.pauseMessage : "",
+            root.applier.pauseState === ApplyController.Failed ? root.applier.pauseMessage : "",
             root.applier.screenSoundState === ApplyController.Failed ? root.applier.screenSoundMessage : "",
             root.applier.screenFrameRateState === ApplyController.Failed ? root.applier.screenFrameRateMessage : ""
         ].filter(message => message !== "");
@@ -58,11 +57,7 @@ ColumnLayout {
     readonly property var daemonMessages: {
         if (root.output === "")
             return [];
-        return [
-            root.daemon.state === DaemonClient.Unavailable
-                ? qsTr("The pause setting cannot be shown. %1").arg(root.daemon.unavailableReason) : "",
-            root.daemon.persistenceProblem
-        ].filter(message => message !== "");
+        return [root.daemon.persistenceProblem].filter(message => message !== "");
     }
     readonly property var messages: root.failures.concat(root.daemonMessages)
 

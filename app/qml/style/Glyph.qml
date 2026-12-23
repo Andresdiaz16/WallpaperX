@@ -3,8 +3,8 @@
 import QtQuick
 import QtQuick.Shapes
 
-// A small line drawing on a 16 px grid, in `color`: "plus", "search", "gear", "screen", "info", "heart", "sort", a
-// choice box's "chevron", or a window's "minimise", "maximise", "restore" and "close".
+// A small line drawing on a 16 px grid, in `color`: "plus", "search", "gear", "screen", "info", "heart", "sort",
+// "check", a choice box's "chevron", or a window's "minimise", "maximise", "restore" and "close".
 Item {
     id: root
 
@@ -35,6 +35,7 @@ Item {
         heart: "M 8 13.5 C 5 11.5 1.5 9 1.5 5.75 A 3.25 3.25 0 0 1 8 5.75 A 3.25 3.25 0 0 1 14.5 5.75 C 14.5 9 11 11.5 8 13.5 Z",
         sort: "M 2.5 4.5 L 13.5 4.5 M 2.5 8 L 10.5 8 M 2.5 11.5 L 7.5 11.5",
         chevron: "M 4 6 L 8 10 L 12 6",
+        check: "M 3 8.5 L 6.5 12 L 13 4.5",
         minimise: "M 3.5 8.5 L 12.5 8.5",
         maximise: "M 3.5 3.5 L 12.5 3.5 L 12.5 12.5 L 3.5 12.5 Z",
         restore: "M 3.5 5.5 L 10.5 5.5 L 10.5 12.5 L 3.5 12.5 Z M 5.5 5.5 L 5.5 3.5 L 12.5 3.5 L 12.5 10.5 L 10.5 10.5",

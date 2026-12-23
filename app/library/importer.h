@@ -92,8 +92,8 @@ class Importer : public QObject {
     QML_ELEMENT
     QML_UNCREATABLE("Created by the application with the folders it imports from and into.")
     Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
-    // One sentence per import that did not end in the library, and one at each scan while the drop
-    // folder's record cannot be read; until dismissed.
+    // One sentence per import that did not end in the library, one at each scan while the drop
+    // folder's record cannot be read, and why openWallpapersFolder() could not; until dismissed.
     Q_PROPERTY(QStringList problems READ problems NOTIFY problemsChanged)
     // One sentence per wallpaper imported from the drop folder, until dismissed.
     Q_PROPERTY(QStringList notices READ notices NOTIFY noticesChanged)
@@ -129,6 +129,9 @@ public:
     // Reads the drop folder now, importing each file not yet dealt with, a failed one included.
     // The drop folder is neither listed nor watched before the first call.
     Q_INVOKABLE void rescan();
+    // Shows the library's folder, where imports go, in the desktop's file manager. Made first if it is missing, as an
+    // import does: a missing one is an empty library.
+    Q_INVOKABLE void openWallpapersFolder();
 
 signals:
     void busyChanged();

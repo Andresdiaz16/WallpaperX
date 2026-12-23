@@ -4,9 +4,10 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 import QtQuick.Templates as T
+import WallpaperXStyle
 
-// The window's edges and corners, the window having no frame of the system's: dragged, they hand the resize to the
-// compositor; a control that reaches into them still lights up and takes a click there. Laid over the whole window.
+// The window's outline, edges and corners, the window having no frame of the system's: dragged, they hand the resize to
+// the compositor; a control that reaches into them still lights up and takes a click there. Laid over the whole window.
 Item {
     id: root
 
@@ -35,6 +36,11 @@ Item {
         return false;
     }
 
+    Rectangle {
+        anchors.fill: parent
+        color: "transparent"
+        border.color: Theme.edge
+    }
     Repeater {
         model: [
             { edges: Qt.TopEdge | Qt.LeftEdge, cursor: Qt.SizeFDiagCursor },

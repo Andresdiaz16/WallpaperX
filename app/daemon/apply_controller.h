@@ -34,7 +34,8 @@ struct Wallpaper;
 //
 // Apply asks the daemon first, which is what decides the picture, then Plasma, which only switches
 // the desktop to the plugin that draws it. Every failure ends in a state with a sentence saying
-// which half failed and why. All four objects given must outlive this one.
+// which half failed and why; but where the daemon was not running, only what was not done, which stays true once it is
+// back: DaemonClient::unavailableReason() says the rest while it lasts. All four objects given must outlive this one.
 //
 // What each wallpaper last had on each screen is kept in `rememberedFile`, so a screen not showing the
 // open wallpaper starts from what it last had there, or from its defaults.
@@ -281,7 +282,7 @@ private:
         return change.state == Progress::Working && forSelected(change) ? change.value : QVariant();
     }
     void settle(Change& change, ChangeSignal changed, Progress state, QString message);
-    // Sends a setting for every screen; `what` is the failure sentence's start.
+    // Sends a setting for every screen; `what` is the sentence saying it was not changed.
     void changeGlobalSetting(Change& change, ChangeSignal changed, const QVariant& value, const QString& what,
                              std::function<void(std::function<void(std::expected<void, QString>)>)> send);
     // The same for one that is an action's name, which does nothing for any other name; `set` is its setter.

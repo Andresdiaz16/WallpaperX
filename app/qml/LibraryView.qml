@@ -41,9 +41,9 @@ Item {
     signal importRequested
     signal settingsRequested
 
-    // How much of the stage has scrolled out of the view, from none to all of it.
-    readonly property real stageScrolled: grid.headerItem
-        ? Math.max(0, Math.min(root.stageHeight, grid.contentY - grid.headerItem.y)) : 0
+    // How far the page is scrolled, and how much of the stage has gone out of the view by it, from none to all of it.
+    readonly property real pageScrolled: grid.headerItem ? Math.max(0, grid.contentY - grid.headerItem.y) : 0
+    readonly property real stageScrolled: Math.min(root.stageHeight, root.pageScrolled)
     // Room above the first row of wallpapers, under the tabs.
     readonly property real gridTop: 24
     // The narrowest that keeps the order as its icon, the search, Import and Settings whole, and some of the tabs, an import
@@ -152,6 +152,7 @@ Item {
         readonly property real room: width - leftMargin - rightMargin
         readonly property int columns: columnsIn(width)
         readonly property real tileWidth: tileWidthIn(width)
+        readonly property real pictureHeight: pictureHeightIn(width)
         // Under each picture: its title, then what it is, each this far below what is above it.
         readonly property real titleGap: 10
         readonly property real captionGap: 4
@@ -165,8 +166,11 @@ Item {
         function tileWidthIn(across: real): real {
             return Math.floor((across - leftMargin - rightMargin) / columnsIn(across)) - gapX;
         }
+        function pictureHeightIn(across: real): real {
+            return tileWidthIn(across) * 9 / 16;
+        }
         function tileHeightIn(across: real): real {
-            return tileWidthIn(across) * 9 / 16 + titleGap + Math.ceil(titleMetrics.height) + captionGap
+            return pictureHeightIn(across) + titleGap + Math.ceil(titleMetrics.height) + captionGap
                 + Math.ceil(captionMetrics.height);
         }
 
@@ -257,7 +261,8 @@ Item {
 
             held: stageHandle.pressed
             width: grid.room
-            height: root.stageHeight + tabs.height + (root.listing ? root.gridTop : 0)
+            // With what is said instead of the wallpapers, so the page scrolls to all of it.
+            height: root.stageHeight + tabs.height + (root.listing ? root.gridTop : empty.visible ? empty.implicitHeight : 0)
 
             // Across the whole view, its margins included.
             Item {
@@ -292,15 +297,62 @@ Item {
         }
     }
 
-    // What the library says instead of wallpapers, under the stage and the tabs.
+    // What is there instead of wallpapers, under the stage and the tabs.
     Item {
+        id: instead
+
         y: root.stageHeight + tabs.height - root.stageScrolled
         width: root.width
         height: Math.max(0, root.height - y)
+        clip: true
+
+        // While the library is read: a still, faint tile in each place in view where one will be, so nothing moves when
+        // they come. What is awaited is said in the row of the tabs.
+        Repeater {
+            model: root.library.state === LibraryManager.Loading
+                ? grid.columns * Math.ceil(Math.max(0, instead.height - root.gridTop) / grid.cellHeight) : 0
+
+            delegate: Item {
+                id: place
+
+                required property int index
+
+                x: grid.leftMargin + (place.index % grid.columns) * grid.cellWidth
+                y: root.gridTop + Math.floor(place.index / grid.columns) * grid.cellHeight
+                width: grid.tileWidth
+                height: grid.tileHeight
+
+                Rectangle {
+                    id: placePicture
+
+                    width: parent.width
+                    height: grid.pictureHeight
+                    color: Theme.field
+                }
+                // Its title's line and its caption's, each in the middle of where the words will be.
+                Rectangle {
+                    y: placePicture.height + grid.titleGap + (Math.ceil(titleMetrics.height) - height) / 2
+                    width: parent.width * 0.6
+                    height: 10
+                    radius: 2
+                    color: Theme.field
+                }
+                Rectangle {
+                    y: parent.height - (Math.ceil(captionMetrics.height) + height) / 2
+                    width: parent.width * 0.35
+                    height: 7
+                    radius: 2
+                    color: Theme.field
+                }
+            }
+        }
 
         Label {
             anchors.centerIn: parent
+            width: Math.min(implicitWidth, root.width - 48)
             visible: root.listing && matching.count === 0
+            wrapMode: Text.Wrap
+            horizontalAlignment: Text.AlignHCenter
             font.family: Theme.headingFamily
             font.weight: Font.DemiBold
             font.pixelSize: Theme.subheadingSize
@@ -310,40 +362,80 @@ Item {
         }
 
         ColumnLayout {
-            anchors.fill: parent
-            visible: !root.listing
+            id: empty
+
+            // In the middle of the room there is. With too little, scrolled with the page, on past the stage.
+            y: root.stageScrolled - root.pageScrolled
+            width: parent.width
+            height: Math.max(parent.height, implicitHeight)
+            visible: !root.listing && root.library.state !== LibraryManager.Loading
             spacing: 12
 
+            readonly property real widest: Math.min(520, root.width - 48)
+
             Item { Layout.fillHeight: true }
-            BusyIndicator {
+            Label {
                 Layout.alignment: Qt.AlignHCenter
-                visible: root.library.state === LibraryManager.Loading
-                running: visible
+                Layout.maximumWidth: empty.widest
+                visible: root.library.state === LibraryManager.Ready
+                wrapMode: Text.Wrap
+                horizontalAlignment: Text.AlignHCenter
+                font.family: Theme.headingFamily
+                font.weight: Font.DemiBold
+                font.pixelSize: Theme.titleSize
+                text: qsTr("No wallpapers yet")
             }
             Label {
                 Layout.alignment: Qt.AlignHCenter
-                Layout.maximumWidth: Math.min(520, root.width - 48)
+                Layout.maximumWidth: empty.widest
                 wrapMode: Text.Wrap
                 horizontalAlignment: Text.AlignHCenter
+                lineHeight: 1.2
                 color: Theme.mutedText
-                text: {
-                    switch (root.library.state) {
-                    case LibraryManager.Loading:
-                        return qsTr("Looking for wallpapers…");
-                    case LibraryManager.Unavailable:
-                        return qsTr("Wallpapers could not be listed. %1").arg(root.library.unavailableReason);
-                    default:
-                        return qsTr("No wallpapers yet. Import a video, a picture, a Wallpaper Engine wallpaper or a .wpx file, or drop it on this window. A .wpx put in %1 is imported by itself.").arg(root.importer.dropDirectory);
-                    }
-                }
+                text: root.library.state === LibraryManager.Unavailable
+                    ? qsTr("Wallpapers could not be listed. %1").arg(root.library.unavailableReason)
+                    : qsTr("Wallpapers you subscribe to in Wallpaper Engine on Steam show up here by themselves. You can also import a video, a picture, a Wallpaper Engine wallpaper or a .wpx file, or drop it on this window.")
             }
-            Button {
+            // Side by side, or one over the other, as wide, where that is too wide.
+            GridLayout {
                 Layout.alignment: Qt.AlignHCenter
+                Layout.fillWidth: false
+                Layout.maximumWidth: empty.widest
                 Layout.topMargin: 6
                 visible: root.library.state === LibraryManager.Ready
-                highlighted: true
-                text: qsTr("Import a wallpaper")
-                onClicked: root.importRequested()
+                columns: importButton.implicitWidth + columnSpacing + openButton.implicitWidth <= empty.widest ? 2 : 1
+                columnSpacing: 10
+                rowSpacing: 10
+
+                Button {
+                    id: importButton
+
+                    Layout.fillWidth: true
+                    large: true
+                    highlighted: true
+                    palette.accent: Theme.logoRed
+                    text: qsTr("Import a wallpaper")
+                    onClicked: root.importRequested()
+                }
+                Button {
+                    id: openButton
+
+                    Layout.fillWidth: true
+                    large: true
+                    text: qsTr("Open the library folder")
+                    onClicked: root.importer.openWallpapersFolder()
+                }
+            }
+            Label {
+                Layout.alignment: Qt.AlignHCenter
+                Layout.maximumWidth: empty.widest
+                Layout.topMargin: 6
+                visible: root.library.state === LibraryManager.Ready
+                wrapMode: Text.Wrap
+                horizontalAlignment: Text.AlignHCenter
+                font.pixelSize: Theme.noteSize
+                color: Theme.mutedText
+                text: qsTr("A .wpx put in %1 is imported by itself.").arg(root.importer.dropDirectory)
             }
             Item { Layout.fillHeight: true }
         }
@@ -368,6 +460,16 @@ Item {
             edgeHeld: root.edgeHeld
         }
 
+        // Where the tabs will be.
+        Caption {
+            x: 24
+            height: Theme.tabRowHeight
+            width: Math.min(implicitWidth, parent.width - 2 * x - actions.width)
+            visible: root.library.state === LibraryManager.Loading
+            verticalAlignment: Text.AlignVCenter
+            elide: Text.ElideRight
+            text: qsTr("Looking for wallpapers…")
+        }
         // As the view narrows the search gives way first, down to its least; then the room beside the tabs' words; then
         // the order shrinks to its icon; then the tabs scroll sideways in what is left. Import and Settings never give
         // way. While searched in, or for something, the search grows to its left: over the order, which shrinks to its icon,
@@ -543,7 +645,7 @@ Item {
 
                 Layout.leftMargin: bar.sortGap
                 Layout.preferredWidth: sortBox.shownWidth
-                Layout.preferredHeight: 34
+                Layout.preferredHeight: Math.max(34, sortBox.implicitHeight)
                 // Puts the icon in the middle once there is only that.
                 leftPadding: (bar.sortIcon - sortBox.glyphSize) / 2
                 visible: root.listing
@@ -586,7 +688,7 @@ Item {
 
                 Layout.leftMargin: bar.searchGap
                 Layout.preferredWidth: bar.restingSearch + bar.grownBy
-                Layout.preferredHeight: 34
+                Layout.preferredHeight: Math.max(34, searchField.implicitHeight)
                 visible: root.listing
                 // Room for the magnifier, which takes no press: a click there still reaches the field.
                 leftPadding: 32
@@ -715,7 +817,7 @@ Item {
 
                 Item {
                     Layout.fillWidth: true
-                    Layout.preferredHeight: grid.tileWidth * 9 / 16
+                    Layout.preferredHeight: grid.pictureHeight
 
                     // Picked: the accent around it, a little apart.
                     Rectangle {

@@ -5,7 +5,7 @@
 // the private bus (fake_wallpaperx.h), with a real KScreenClient reading a fake KScreen and a real
 // LibraryManager over a scratch library. The plasmashell stand-in runs the activation script it
 // receives against a model of Plasma 6.7.5's scripting API. Goals S15.226-S15.253, S15.256-S15.264,
-// S15.912-S15.913, S15.1370-S15.1372 and S15.1374 in GOALS.md.
+// S15.912-S15.913, S15.1370-S15.1372, S15.1374 and S15.1400-S15.1401 in GOALS.md.
 // Built with AddressSanitizer, so a reply that reaches a destroyed caller aborts the run (S15.247).
 
 #include "apply_controller.h"
@@ -109,16 +109,17 @@ PlasmaState twoScreenPlasma() {
 const QStringList kAfterDp1{kImage, kWx, kWx, kImage, kImage, kImage, kWx};
 const QStringList kAfterHdmi{kWx, kImage, kImage, kWx, kImage, kImage, kImage};
 
-// The stand-in, that refuses to set a wallpaper on some of the monitors.
+// The stand-in, that refuses to set a wallpaper on some of the monitors, with the error named here.
 class ChoosyDaemon : public FakeDaemon {
 public:
     using FakeDaemon::FakeDaemon;
     QSet<int> refusing;
+    QString refusal = QStringLiteral("org.freedesktop.DBus.Error.InvalidArgs");
 
 protected:
     Outcome accept(const FakeCall& call) override {
         if (call.member == u"SetWallpaperWithProperties" && refusing.contains(call.args.value(2).toInt())) {
-            return Outcome{std::pair{QStringLiteral("org.freedesktop.DBus.Error.InvalidArgs"), QStringLiteral("no")}, false};
+            return Outcome{std::pair{refusal, QStringLiteral("no")}, false};
         }
         return FakeDaemon::accept(call);
     }
@@ -1356,9 +1357,10 @@ void failureSentences() {
     if (!build(rig, goals, QStringLiteral("errors"), {1500}, 1500)) {
         return;
     }
-    // GOAL: S15.244, S15.231 -- Apply's failure says which half failed and why, as one sentence:
-    //       the daemon not running, not answering, older than the app, refusing the values; Plasma
-    //       not running, its widgets locked, the plugin missing, the switch unconfirmed. A failed
+    // GOAL: S15.244, S15.231 -- Apply's failure says which half failed and why:
+    //       the daemon not answering, older than the app, refusing the values; Plasma
+    //       not running, its widgets locked, the plugin missing, the switch unconfirmed. With the daemon not
+    //       running it says only what was not done, since the sentence stays up once it is back. A failed
     //       daemon half leaves whatever was live as it was; a failed Plasma half leaves the screen live.
     // WHY-THIS-SHAPE: the whole sentence is compared, so a reason dropped, or the wrong half named,
     //       goes red; each row restores the stand-ins first, so one row's state cannot pass another.
@@ -1377,6 +1379,9 @@ void failureSentences() {
     //       row now stores another speed for DP-1 in the stand-in, which only a rebuilt link adopts; re-run
     //       (control_batch T7a and 2026-12-22, reverted) -> red, all four daemon rows, e.g. "S15.244: daemon refusing gave "..."
     //       (state 3, live on "DP-1" before "DP-1", panel speed 0.5 before 2, marked 1)".
+    //       control_batch.sh 2026-12-22 (test8b), reverted: app/daemon/daemon_client.cpp describe() not knowing isUnreachable() -> red,
+    //       "S15.244: daemon not running gave "... could not do it: The name ... was not provided by any .service files""; app/daemon/
+    //       apply_controller.cpp endApplyOn() joining the reason without withReason() -> red, the same row, "... is not running."".
     // COVERAGE-ASSERT: all eight rows ran.
     const QString daemonHalf = QStringLiteral("Ocean Waves was not applied to DP-1. ");
     const QString plasmaHalf = QStringLiteral("WallpaperX has Ocean Waves ready for DP-1, but the desktop there was not switched to WallpaperX. ");
@@ -1397,7 +1402,7 @@ void failureSentences() {
         {"switch unconfirmed", [&] { s.state.printReaches = false; },
          plasmaHalf + QStringLiteral("Plasma ran the script that switches the desktop but did not say it had."), true},
         // It goes as Set is pressed, before the app can know: gone for longer, Set is off (S15.1374).
-        {"daemon not running", [&] { d.stop(); }, daemonHalf + QStringLiteral("The WallpaperX service (wallpaperx-daemon) is not running."), false},
+        {"daemon not running", [&] { d.stop(); }, daemonHalf.trimmed(), false},
         {"daemon not answering", [&] { d.hold.insert(QStringLiteral("SetWallpaperWithProperties")); },
          daemonHalf + QStringLiteral("The WallpaperX service did not answer."), false},
         {"daemon older", [&] { d.refuse.insert(QStringLiteral("SetWallpaperWithProperties"), {QStringLiteral("org.freedesktop.DBus.Error.UnknownMethod"), QStringLiteral("no")}); },
@@ -2145,7 +2150,7 @@ void screensNamedInSentences() {
     // CONTROL: app/daemon/apply_controller.cpp, control_batch 2026-12-20, each alone, restored: `where` made
     //       `connector` in applyTo() (re-run 2026-12-22) -> red, "S15.1247: an Apply to the first of two M27Q P reads "Ocean Waves is on
     //       DP-1.""; in changeScreenSetting() -> red, "S15.1247: a refused pause change on
-    //       the second reads "The pause setting for HDMI-A-1 was not changed. ..."".
+    //       the second reads "The pause setting for HDMI-A-1 was not changed. ..."" (re-run 2026-12-22, test8b).
     const bool applied = rig.apply();
     const QString worked = rig.applier->applyMessage();
     rig.kscreen->select(hdmiName);
@@ -3297,18 +3302,19 @@ void errorText() {
     }
     const QString noOwner = QStringLiteral("org.freedesktop.DBus.Error.NameHasNoOwner");
 
-    // GOAL: S15.261 -- a NameHasNoOwner error reads as the service not running, for the daemon and
-    //       for Plasma (KScreen's is in kscreen_client_test).
+    // GOAL: S15.261 -- a NameHasNoOwner error reads as the service not running, for the daemon, whose failed
+    //       change then says only what was not done, and for Plasma (KScreen's is in kscreen_client_test).
     // WHY-THIS-SHAPE: the private bus answers a call to an absent name with ServiceUnknown, so the
     //       stand-ins send NameHasNoOwner themselves; otherwise only ServiceUnknown is ever graded.
     // CONTROL: app/kde/dbus_reply.h, `|| error.name() == u"org.freedesktop.DBus.Error.NameHasNoOwner"`
     //       deleted from isUnreachable (control_batch, 2026-10-04) -> red, "S15.261: the daemon's
-    //       NameHasNoOwner reads "... could not do it: gone"" and the Plasma line.
+    //       NameHasNoOwner reads "... could not do it: gone"" and the Plasma line; re-run 2026-12-22 (test8b) -> red, both. Then too,
+    //       app/daemon/apply_controller.cpp changeScreenSetting() joining the reason without withReason() -> red, "... is not running."".
     rig.daemonFake->refuse.insert(QStringLiteral("SetMonitorPause"), {noOwner, QStringLiteral("gone")});
     rig.applier->setPauseMode(QStringLiteral("always_paused"));
     const bool pauseFailed = waitUntil([&] { return rig.applier->pauseState() == Progress::Failed; }, kWaitMs);
     rig.daemonFake->refuse.clear();
-    const QString daemonWant = QStringLiteral("The pause setting for DP-1 was not changed. The WallpaperX service (wallpaperx-daemon) is not running.");
+    const QString daemonWant = QStringLiteral("The pause setting for DP-1 was not changed.");
     expect(pauseFailed && rig.applier->pauseMessage() == daemonWant,
            QStringLiteral("S15.261: the daemon's NameHasNoOwner reads \"%1\"").arg(rig.applier->pauseMessage()));
     rig.shellFake->refuse.insert(QStringLiteral("evaluateScript"), {noOwner, QStringLiteral("gone")});
@@ -3330,6 +3336,172 @@ void errorText() {
     expect(refused && shown == u"The pause setting for DP-1 was not changed. The WallpaperX service refused it: speed must be in (0, 2]",
            QStringLiteral("S15.262: a refusal padded with whitespace reads \"%1\"")
                .arg(shown.replace(u'\n', QStringLiteral("\\n")).replace(u'\t', QStringLiteral("\\t"))));
+}
+
+// Each change the app makes to the daemon outside Apply, failing: a screen's settings, every screen's, a live edit.
+void failedChanges() {
+    constexpr const char* goals = "S15.1400";
+    Rig rig;
+    if (!build(rig, goals, QStringLiteral("failedchanges"))) {
+        return;
+    }
+    FakeDaemon& d = *rig.daemonFake;
+    ApplyController& a = *rig.applier;
+    if (!rig.apply() || a.liveOutput() != u"DP-1") {
+        harnessFailure("S15.1400: the Apply this phase starts from did not leave DP-1 live");
+        return;
+    }
+    struct Changed {
+        const char* setting;  // the controller's <setting>State and <setting>Message
+        const char* call;
+        std::function<void()> make;
+        const char* notDone;
+    };
+    const Changed changes[] = {
+        {"pause", "SetMonitorPause", [&] { a.setPauseMode(QStringLiteral("always_paused")); }, "The pause setting for DP-1 was not changed."},
+        {"screenSound", "SetMonitorSound", [&] { a.setScreenSound(false); }, "The sound setting for DP-1 was not changed."},
+        {"screenFrameRate", "SetMonitorFrameRate", [&] { a.setScreenFrameRate(60); }, "The frame rate for DP-1 was not changed."},
+        {"sound", "SetSound", [&] { a.setSound(false); }, "Sound was not changed for every screen."},
+        {"frameRate", "SetFrameRate", [&] { a.setFrameRate(30); }, "The frame rate was not changed for every screen."},
+        {"otherAppFullscreen", "SetOtherAppFullscreen", [&] { a.setOtherAppFullscreen(QStringLiteral("stop")); },
+         "What a fullscreen application does was not changed."},
+        {"otherAppAudio", "SetOtherAppAudio", [&] { a.setOtherAppAudio(QStringLiteral("mute")); }, "What another application's audio does was not changed."},
+        {"displayAsleep", "SetDisplayAsleep", [&] { a.setDisplayAsleep(QStringLiteral("pause")); },
+         "What the wallpapers do while a display is asleep was not changed."},
+        {"onBattery", "SetOnBattery", [&] { a.setOnBattery(QStringLiteral("keep_running")); }, "What the wallpapers do on battery was not changed."},
+        {"preset", "SetPreset", [&] { a.setPreset(QStringLiteral("low")); }, "The preset was not set."},
+        {"postProcessing", "SetPostProcessing", [&] { a.setPostProcessing(QStringLiteral("disabled")); }, "Post-processing was not changed."},
+        {"textureResolution", "SetTextureResolution", [&] { a.setTextureResolution(QStringLiteral("automatic")); }, "The texture resolution was not changed."},
+        {"pictureCompression", "SetPictureCompression", [&] { a.setPictureCompression(QStringLiteral("off")); }, "Picture compression was not changed."},
+        {"mediaIntegration", "SetMediaIntegration", [&] { a.setMediaIntegration(QStringLiteral("off")); },
+         "Whether scenes show the music playing was not changed."},
+    };
+    // GOAL: S15.1400 -- a change that failed says what was not done, with the service's refusal or that it did not answer; with the
+    //       service not running it says what was not done alone, and still so once the service is back.
+    // WHY-THIS-SHAPE: whole sentences, and every setting, since each has its own words and the four kinds of change each join the reason
+    //       on their own; the service goes just before the changes, so they are sent before the app can know. Read again after its return
+    //       for the settings only: a live change is then sent anew and its sentence cleared (S15.647).
+    // CONTROL: control_batch.sh 2026-12-22 (test8b), app/daemon/apply_controller.cpp, each alone, reverted, the reason joined without withReason():
+    //       in changeGlobalSetting() -> red, "S15.1400: SetSound with the service gone says "Sound was not changed for every screen. The
+    //       WallpaperX service (wallpaperx-daemon) is not running."", and the other ten; in changeScreenSetting() -> red, SetMonitorPause's
+    //       and the other two; in sendTo() -> red, the live change's. withReason() never giving the reason -> red, all 30 refused and
+    //       unanswered.
+    // COVERAGE-ASSERT: 14 settings and the live change, three times each.
+    const struct {
+        const char* what;
+        const char* error;  // null: the service leaves the bus
+        const char* reason;
+        double speed;
+    } endings[] = {{"refused", "org.freedesktop.DBus.Error.InvalidArgs", " The WallpaperX service refused it: no", 2.0},
+                   {"without an answer", "org.freedesktop.DBus.Error.NoReply", " The WallpaperX service did not answer.", 0.5},
+                   {"with the service gone", nullptr, "", 2.0}};
+    int graded = 0;
+    for (const auto& ending : endings) {
+        for (const Changed& change : changes) {
+            if (ending.error != nullptr) d.refuse.insert(QString::fromLatin1(change.call), {QString::fromLatin1(ending.error), QStringLiteral("no")});
+        }
+        if (ending.error != nullptr) {
+            d.refuse.insert(QStringLiteral("SetWallpaperProperties"), {QString::fromLatin1(ending.error), QStringLiteral("no")});
+        } else {
+            d.stop();
+        }
+        for (const Changed& change : changes) change.make();
+        rig.library->setPropertyValue(QStringLiteral("speed"), ending.speed);
+        const QString wantLive = QStringLiteral("A change was not applied to DP-1.") + QLatin1StringView(ending.reason);
+        const auto state = [&](const Changed& change) { return a.property((QByteArray(change.setting) + "State").constData()).value<Progress>(); };
+        const auto message = [&](const Changed& change) { return a.property((QByteArray(change.setting) + "Message").constData()).toString(); };
+        const bool over = waitUntil([&] {
+            return std::ranges::none_of(changes, [&](const Changed& change) { return state(change) == Progress::Working; }) && a.liveError() == wantLive;
+        }, kWaitMs);
+        expect(over, QStringLiteral("S15.1400: a live change %1 says \"%2\"; expected \"%3\"").arg(QLatin1StringView(ending.what), a.liveError(), wantLive));
+        ++graded;
+        d.refuse.clear();
+        if (ending.error == nullptr) {
+            const QString back = d.start();
+            if (!back.isEmpty() || !waitUntil([&] { return rig.client->state() == DaemonClient::State::Ready; }, kWaitMs) || !rig.settled()) {
+                harnessFailure("S15.1400: the service could not be brought back: " + back.toStdString());
+                return;
+            }
+        }
+        for (const Changed& change : changes) {
+            const QString want = QLatin1StringView(change.notDone) + QString::fromLatin1(ending.reason);
+            expect(state(change) == Progress::Failed && message(change) == want,
+                   QStringLiteral("S15.1400: %1 %2 says \"%3\" (state %4); expected \"%5\"")
+                       .arg(QLatin1StringView(change.call), QLatin1StringView(ending.what), message(change)).arg(int(state(change))).arg(want));
+            ++graded;
+        }
+    }
+    expect(graded == 45, QStringLiteral("S15.1400: %1 of 45 failures were graded").arg(graded));
+}
+
+// One call the daemon never answers, while it answers the rest.
+void oneCallUnanswered() {
+    constexpr const char* goals = "S15.1401";
+    Rig rig;
+    if (!build(rig, goals, QStringLiteral("unanswered"))) {
+        return;
+    }
+    ChoosyDaemon& d = *rig.daemonFake;
+    const QString dpName = QStringLiteral("DP-1"), hdmiName = QStringLiteral("HDMI-A-1"), speedKey = QStringLiteral("speed");
+    const QString noReply = QStringLiteral("org.freedesktop.DBus.Error.NoReply");
+    rig.kscreen->select(hdmiName);
+    bool staged = rig.library->select(rig.river) && rig.settled() && rig.apply() && rig.applier->applyState() == Progress::Done;
+    rig.kscreen->select(dpName);
+    staged = staged && rig.library->select(rig.ocean) && rig.settled() && rig.library->setPropertyValue(speedKey, 2.0) && rig.reread() &&
+             d.outputs.contains(hdmiName);
+    if (!staged) {
+        harnessFailure("S15.1401: River on HDMI-A-1, and Ocean open for DP-1, could not be staged");
+        return;
+    }
+    int lost = 0;
+    const auto watched = QObject::connect(rig.client.get(), &DaemonClient::statusChanged, [&] {
+        lost += rig.client->state() == DaemonClient::State::Unavailable ? 1 : 0;
+    });
+    const auto unwatched = qScopeGuard([&] { QObject::disconnect(watched); });
+
+    // GOAL: S15.1401 -- one call the service does not answer is that change's failure alone: the service still counts as read, what the
+    //       app shows of it stays, the other screens take what they were given, and the next change works.
+    // WHY-THIS-SHAPE: the app's state is watched all through, not read at the end, when a later read would have put it right.
+    //       NoReply is what QtDBus itself gives a call that ran out of time.
+    // CONTROL: control_batch.sh 2026-12-22 (test8b), app/daemon/daemon_client.cpp, each alone, reverted, `settle(State::Unavailable, reply.error(), {});`
+    //       added to a failed call: in sendCall() -> red, "S15.1401: with HDMI-A-1's Set unanswered ... lost the service 1 times"; in
+    //       sendSetting() -> red, "S15.1401: with DP-1's pause ... kept 0, the service lost 1 times".
+    d.refusing = {d.outputs.value(hdmiName)};
+    d.refusal = noReply;
+    rig.applier->applyToEveryScreen();
+    const bool ended = waitUntil([&] { return rig.applier->applyState() != Progress::Working; }, kWaitMs) && rig.reread();
+    d.refusing.clear();
+    const DaemonStatus after = rig.client->status();
+    const QString shownOnHdmi = after.wallpapers.value(after.outputs.value(hdmiName, -1)).path;
+    const auto heldAt = [&](const QString& connector) {
+        const FakeDaemon::Shown held = d.screens.value(d.outputs.value(connector, -1));
+        return held.path.section(u'/', -3, -3) + u'@' + held.properties.value(speedKey).toString();
+    };
+    expect(ended && lost == 0 && rig.applier->applyMessage() == u"Ocean Waves was not applied to HDMI-A-1. The WallpaperX service did not answer." &&
+               heldAt(dpName) == u"ocean@2" && shownOnHdmi.startsWith(rig.river) && rig.applier->blockedReason().isEmpty() &&
+               rig.applier->canApplyToEveryScreen(),
+           QStringLiteral("S15.1401: with HDMI-A-1's Set unanswered the app says \"%1\", lost the service %2 times, DP-1 holds %3, HDMI-A-1 is shown "
+                          "with %4, Set is blocked by \"%5\"")
+               .arg(rig.applier->applyMessage()).arg(lost).arg(heldAt(dpName), shownOnHdmi, rig.applier->blockedReason()));
+
+    lost = 0;
+    d.refuse.insert(QStringLiteral("SetMonitorPause"), {noReply, QStringLiteral("no")});
+    d.refuse.insert(QStringLiteral("SetSound"), {noReply, QStringLiteral("no")});
+    const DaemonStatus before = rig.client->status();
+    rig.applier->setPauseMode(QStringLiteral("always_paused"));
+    rig.applier->setSound(false);
+    const bool bothFailed = waitUntil([&] { return rig.applier->pauseState() == Progress::Failed && rig.applier->soundState() == Progress::Failed; }, kWaitMs);
+    const bool kept = rig.client->status() == before;
+    d.refuse.clear();
+    rig.kscreen->select(hdmiName);
+    const QString onHdmi = rig.applier->pauseMessage();
+    rig.applier->setPauseMode(QStringLiteral("always_paused"));
+    const bool other = waitUntil([&] { return rig.applier->pauseState() == Progress::Done; }, kWaitMs) &&
+                       d.pause.value(d.outputs.value(hdmiName)) == QJsonValue(QStringLiteral("always_paused"));
+    expect(bothFailed && kept && lost == 0 && onHdmi.isEmpty() && other,
+           QStringLiteral("S15.1401: with DP-1's pause and every screen's sound unanswered (both failed %1) what the app shows was kept %2, the service "
+                          "lost %3 times; HDMI-A-1 says \"%4\" and takes its own pause %5")
+               .arg(bothFailed).arg(kept).arg(lost).arg(onHdmi).arg(other));
 }
 
 // ---- how long a status read may take ----------------------------------------------------------
@@ -4779,6 +4951,8 @@ int main(int argc, char* argv[]) {
     runPhase("applyReopen", applyReopen);
     runPhase("bindReadFails", bindReadFails);
     runPhase("errorText", errorText);
+    runPhase("failedChanges", failedChanges);
+    runPhase("oneCallUnanswered", oneCallUnanswered);
     runPhase("slowStatusRefresh", slowStatusRefresh);
     runPhase("slowStatusBind", slowStatusBind);
     runPhase("statusNoAnswer", statusNoAnswer);

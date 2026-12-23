@@ -33,6 +33,13 @@ Rectangle {
     required property wallpaper chosen
     // Whether `chosen` was opened from the library and is not what the chosen screen shows.
     required property bool opened
+    // The window says itself that the service does not answer, so the panel does not; nor where one of its own failures
+    // ends with that.
+    property bool serviceSaid: false
+    readonly property string serviceProblem: root.daemon.state === DaemonClient.Unavailable && !root.serviceSaid
+        && ![root.applier.applyMessage, root.applier.liveError, ...root.screenFailures]
+            .some(failure => failure.endsWith(root.daemon.unavailableReason))
+        ? root.daemon.unavailableReason : ""
     // Whether WallpaperX is the program in use, rather than another. The preview plays only then, or under the pointer.
     property bool inUse: true
     // As WheelScroll takes it.
@@ -346,7 +353,7 @@ Rectangle {
                             id: setButton
 
                             Layout.fillWidth: true
-                            implicitHeight: 46
+                            verticalPadding: 13
                             highlighted: !root.here
                             enabled: root.applier.blockedReason === "" && !root.applying
                             font.pixelSize: Theme.bodySize
@@ -360,8 +367,10 @@ Rectangle {
                             contentItem: RowLayout {
                                 spacing: 10
 
+                                // The spinner's height also without it, so the button keeps its own.
                                 Item {
                                     Layout.fillWidth: true
+                                    implicitHeight: 20
                                 }
                                 BusyIndicator {
                                     Layout.preferredWidth: 20
@@ -393,20 +402,26 @@ Rectangle {
                     Button {
                         Layout.fillWidth: true
                         Layout.topMargin: 8
-                        implicitHeight: 34
+                        verticalPadding: 9
                         visible: root.severalScreens
                         enabled: root.applier.canApplyToEveryScreen
                         text: qsTr("Set on every screen")
                         onClicked: root.applier.applyToEveryScreen()
                     }
                     // Why it cannot be set on the chosen screen, and how the last time went, which may have been for others.
-                    // Not with the service gone: that is the reason already, and what was said may hold no longer.
+                    // The service's own reason is said once, here or by the window, and the wallpaper's beside it. That it was
+                    // not applied stays true; that it is on a screen is only known while the service can be read.
                     Note {
-                        text: root.applying ? "" : root.applier.blockedReason
+                        text: root.applying || root.applier.blockedReason === root.daemon.unavailableReason ? ""
+                            : root.applier.blockedReason
+                    }
+                    Note {
+                        text: root.applying ? "" : root.serviceProblem
                     }
                     Note {
                         failure: root.applier.applyState === ApplyController.Failed
-                        text: root.daemon.away && !root.applying ? "" : root.applier.applyMessage
+                        text: root.applier.applyState !== ApplyController.Done || root.daemon.state === DaemonClient.Ready
+                            ? root.applier.applyMessage : ""
                     }
                     Note {
                         text: root.here ? qsTr("Changes to these settings reach %1 as you make them.").arg(root.screenName)
@@ -461,6 +476,12 @@ Rectangle {
                     Layout.topMargin: 0
                     Layout.bottomMargin: 10
                     text: root.nothingShown
+                }
+                // With no Set button to say it under.
+                Note {
+                    Layout.topMargin: 0
+                    Layout.bottomMargin: 10
+                    text: root.chosen.usable ? "" : root.serviceProblem
                 }
                 ColumnLayout {
                     Layout.fillWidth: true
@@ -619,7 +640,6 @@ Rectangle {
                             id: resetButton
 
                             flat: true
-                            implicitHeight: 26
                             leftPadding: 8
                             rightPadding: 8
                             font.pixelSize: Theme.noteSize

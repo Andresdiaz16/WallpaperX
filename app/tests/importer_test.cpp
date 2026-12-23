@@ -3,7 +3,7 @@
 // app/library/importer.cpp: unpacking a .wpx into a wallpaper folder (atomic, refusing what could
 // reach outside it, bounded, named from its bytes), and the Importer that imports what the user
 // names and what finishes arriving in the drop folder, once, links in it included. No bus. Goals
-// S15.58, S15.75-S15.81, S15.89-S15.93 in GOALS.md.
+// S15.58, S15.75-S15.81, S15.89-S15.93, S15.1402-S15.1403 in GOALS.md.
 
 #include "importer.h"
 #include "open_counter.h"
@@ -12,8 +12,10 @@
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
+#include <QDesktopServices>
 #include <QDir>
 #include <QFileInfo>
+#include <QGuiApplication>
 #include <QProcess>
 #include <QRegularExpression>
 #include <QScopeGuard>
@@ -3986,6 +3988,93 @@ void bytesThroughListedFolder(const QString& root) {
     }
 }
 
+// Takes the addresses the desktop is asked to open while alive, so that no file manager is.
+class OpenedAddresses : public QObject {
+    Q_OBJECT
+public:
+    OpenedAddresses() { QDesktopServices::setUrlHandler(QStringLiteral("file"), this, "take"); }
+    ~OpenedAddresses() override { QDesktopServices::unsetUrlHandler(QStringLiteral("file")); }
+    QStringList taken;
+
+public slots:
+    void take(const QUrl& address) { taken.append(address.toString()); }
+};
+
+// S15.1402, S15.1403: "Open the library folder".
+void opensLibraryFolder(const QString& root) {
+    const QString base = root + QStringLiteral("/open-folder");
+    if (!QDir().mkpath(base) || qobject_cast<QGuiApplication*>(QCoreApplication::instance()) != nullptr) {
+        fault("S15.1402", QStringLiteral("no folder to work in, or an application that could start a file manager"));
+        return;
+    }
+    // GOAL: S15.1402 -- opening the library folder makes it first where it, or what it lies in, is missing, then asks for that folder; one
+    //       that is there is opened as it is. Nothing is said.
+    // CONTROL: control_batch.sh 2026-12-22 (test8b), app/library/importer.cpp openWallpapersFolder() not calling openLibraryFolder(), reverted -> red,
+    //       "S15.1402: opening a missing library folder made it 0".
+    const QString missing = base + QStringLiteral("/data/wallpaperx/wallpapers");
+    const QString note = missing + QStringLiteral("/note");
+    {
+        const OpenedAddresses opened;
+        Session s(base + QStringLiteral("/drop"), missing);
+        const bool before = QFileInfo::exists(base + QStringLiteral("/data"));
+        s.importer().openWallpapersFolder();
+        const bool made = QFileInfo(missing).isDir();
+        const bool noted = writeBytes(note, "kept");
+        s.importer().openWallpapersFolder();
+        const QString address = QStringLiteral("file://") + missing;
+        expect(!before && made && noted && readBytes(note) == QByteArrayLiteral("kept") && opened.taken == QStringList{address, address} &&
+                   s.importer().problems().isEmpty(),
+               QStringLiteral("S15.1402: opening a missing library folder made it %1 (there before %2) and, twice, asked for [%3]; it said [%4]")
+                   .arg(made).arg(before).arg(opened.taken.join(u" | "), s.importer().problems().join(u" | ")));
+    }
+
+    // GOAL: S15.1403 -- where it cannot be opened the problem says which folder and why: it cannot be made, a file is in its place, or no
+    //       file manager could be started; for the first two nothing is asked of the desktop.
+    // WHY-THIS-SHAPE: a QCoreApplication has no platform to start a file manager with, so without the handler Qt itself answers that none
+    //       could be.
+    // CONTROL: control_batch.sh 2026-12-22 (test8b), app/library/importer.cpp, each alone, reverted: openWallpapersFolder()'s `addProblem(folder.error())` deleted ->
+    //       red, "S15.1403: with a file in the library folder's place it says []" and where it cannot be made; openUrl()'s answer ignored
+    //       -> red, "S15.1403: with no file manager it says []"; openLibraryFolder() ignoring makePath()'s error -> red, "S15.1403: where the
+    //       library folder cannot be made it says [... cannot be opened: No such file or directory.]".
+    const auto said = [&](const QString& folder, QStringList& asked) {
+        const OpenedAddresses opened;
+        Session s(base + QStringLiteral("/drop"), folder);
+        s.importer().openWallpapersFolder();
+        asked = opened.taken;
+        return s.importer().problems();
+    };
+    QStringList asked;
+    const QString file = base + QStringLiteral("/file");
+    if (!writeBytes(file, "a file")) {
+        fault("S15.1403", QStringLiteral("the file in the folder's place could not be written"));
+        return;
+    }
+    const QStringList inPlace = said(file, asked);
+    expect(inPlace == QStringList{file + QStringLiteral(" cannot be opened: Not a directory.")} && asked.isEmpty() &&
+               readBytes(file) == QByteArrayLiteral("a file"),
+           QStringLiteral("S15.1403: with a file in the library folder's place it says [%1] and asked for [%2]").arg(inPlace.join(u" | "), asked.join(u" | ")));
+    {
+        Session s(base + QStringLiteral("/drop"), missing);
+        s.importer().openWallpapersFolder();
+        expect(s.importer().problems() == QStringList{missing + QStringLiteral(" cannot be opened: no file manager could be started.")},
+               QStringLiteral("S15.1403: with no file manager it says [%1]").arg(s.importer().problems().join(u" | ")));
+    }
+    if (::geteuid() == 0) {
+        notVerified("S15.1403 (a folder that cannot be made)", "running as root, which can write in a mode-555 folder");
+        return;
+    }
+    const QString locked = base + QStringLiteral("/locked");
+    if (!QDir().mkpath(locked) || !setMode(locked, 0555)) {
+        fault("S15.1403", QStringLiteral("the folder that takes nothing new could not be made"));
+        return;
+    }
+    const QString inside = locked + QStringLiteral("/wallpapers");
+    const QStringList refused = said(inside, asked);
+    const bool unlocked = setMode(locked, 0755);
+    expect(unlocked && refused == QStringList{inside + QStringLiteral(" cannot be created: Permission denied.")} && asked.isEmpty(),
+           QStringLiteral("S15.1403: where the library folder cannot be made it says [%1] and asked for [%2]").arg(refused.join(u" | "), asked.join(u" | ")));
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -4039,7 +4128,10 @@ int main(int argc, char* argv[]) {
     runPhase("dropFolderUnreadable", [&] { dropFolderUnreadable(root); });
     runPhase("recordOwedKept", [&] { recordOwedKept(root); });
     runPhase("bytesThroughListedFolder", [&] { bytesThroughListedFolder(root); });
+    runPhase("opensLibraryFolder", [&] { opensLibraryFolder(root); });
     // No import may still be writing into the scratch folder when it is removed.
     static_cast<void>(QThreadPool::globalInstance()->waitForDone(30000));
     return verdict();
 }
+
+#include "importer_test.moc"

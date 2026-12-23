@@ -29,15 +29,10 @@ constexpr const char* kErrorSavePending = "io.wallpaperx.Daemon.Error.SavePendin
 constexpr int kSaveAttempts = 5;
 constexpr int kSaveRetryMs = 1000;
 
-QString notRunning()
-{
-    return QStringLiteral("The WallpaperX service (wallpaperx-daemon) is not running.");
-}
-
 QString describe(const QDBusError& error, const QString& method)
 {
     if (isUnreachable(error)) {
-        return notRunning();
+        return DaemonClient::notRunning();
     }
     if (isNoAnswer(error)) {
         return QStringLiteral("The WallpaperX service did not answer.");
@@ -349,6 +344,11 @@ DaemonClient::DaemonClient(QDBusConnection bus, QString service, DaemonTimeouts 
     // and a render that failed after its SetWallpaper was answered.
     m_bus.connect(m_service, QString::fromLatin1(kObjectPath), QString::fromLatin1(kInterface),
                   QStringLiteral("ConfigChanged"), this, SLOT(refresh()));
+}
+
+QString DaemonClient::notRunning()
+{
+    return QStringLiteral("The WallpaperX service (wallpaperx-daemon) is not running.");
 }
 
 bool DaemonClient::isAway() const

@@ -10,6 +10,7 @@
 
 #include <QBuffer>
 #include <QCryptographicHash>
+#include <QDesktopServices>
 #include <QDir>
 #include <QFileInfo>
 #include <QFuture>
@@ -581,19 +582,32 @@ struct Arrival {
     std::function<std::optional<ImportResult>(int root)> fill;
 };
 
+// The library's folder, made first where there is none; else why not, as a sentence for the user.
+std::expected<UniqueFd, QString> openLibraryFolder(const QString& directory)
+{
+    const QByteArray path = encodeFileName(directory);
+    if (const int made = makePath(path); made != 0) {
+        return std::unexpected(QStringLiteral("%1 cannot be created: %2.").arg(directory, systemError(made)));
+    }
+    // makePath() is content with a file in its place, which O_DIRECTORY refuses.
+    UniqueFd folder(::open(path.constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (!folder) {
+        return std::unexpected(QStringLiteral("%1 cannot be opened: %2.").arg(directory, systemError(errno)));
+    }
+    return folder;
+}
+
 // Puts `arrival` in `wallpapersDirectory` as unpackPackage() describes.
 ImportResult land(const Arrival& arrival, const QString& wallpapersDirectory, const std::atomic<bool>& cancelled)
 {
     const QByteArray record = "sha256:" + arrival.sha256.toHex() + '\n';
     const QString directory = QDir::cleanPath(QDir(wallpapersDirectory).absolutePath());
     const QByteArray directoryBytes = encodeFileName(directory);
-    if (const int made = makePath(directoryBytes); made != 0) {
-        return failed(QStringLiteral("%1 cannot be created: %2.").arg(directory, systemError(made)));
+    auto opened = openLibraryFolder(directory);
+    if (!opened) {
+        return failed(opened.error());
     }
-    const UniqueFd dirFd(::open(directoryBytes.constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-    if (!dirFd) {
-        return failed(QStringLiteral("%1 cannot be opened: %2.").arg(directory, systemError(errno)));
-    }
+    const UniqueFd dirFd = std::move(*opened);
     removeStaleImports(dirFd.get());
 
     const auto folderPath = [&directory](const QByteArray& name) { return directory + u'/' + QString::fromLatin1(name); };
@@ -1219,6 +1233,17 @@ void Importer::dismissNotices()
 void Importer::rescan()
 {
     scanDropFolder();
+}
+
+void Importer::openWallpapersFolder()
+{
+    if (const auto folder = openLibraryFolder(m_wallpapersDirectory); !folder) {
+        addProblem(folder.error());
+        return;
+    }
+    if (!QDesktopServices::openUrl(QUrl::fromLocalFile(m_wallpapersDirectory))) {
+        addProblem(tr("%1 cannot be opened: no file manager could be started.").arg(m_wallpapersDirectory));
+    }
 }
 
 Importer::DroppedKey Importer::keyOf(const FileStamp& stamp)

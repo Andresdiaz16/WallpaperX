@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// S16.1-S16.34: app/setup/first_run_setup.cpp end to end, in this run's private home and on its
+// S16.1-S16.34, S15.1404-S15.1406: app/setup/first_run_setup.cpp and its window end to end, in this run's private home and on its
 // private bus, with a stand-in for systemd's user manager that owns org.freedesktop.systemd1 itself
 // (the bus can start nothing). The files, the `current` link, the unit and the calls are checked.
 //
@@ -15,6 +15,7 @@
 #include "first_run_setup.h"
 #include "wpx_fixtures.h"
 
+#include <QAccessible>
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDBusConnection>
@@ -24,14 +25,16 @@
 #include <QDBusVariant>
 #include <QDBusVirtualObject>
 #include <QDir>
-#include <QCloseEvent>
 #include <QDirIterator>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
+#include <QMouseEvent>
 #include <QMutex>
 #include <QProcess>
+#include <QQmlApplicationEngine>
+#include <QQmlListReference>
 #include <QRegularExpression>
 #include <QStandardPaths>
 #include <QTemporaryDir>
@@ -45,6 +48,8 @@
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <functional>
+#include <memory>
 #include <string_view>
 #include <thread>
 
@@ -111,7 +116,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
-constexpr const char* kGoals = "S16.1-S16.34 first-run setup";
+constexpr const char* kGoals = "S16.1-S16.34, S15.1404-S15.1406 first-run setup";
 constexpr const char* kVersion = "9.9.9-test";
 constexpr const char* kOld = "0.0.1";
 constexpr int kRunMs = 45000; // above setup's 30-second daemon limit
@@ -2293,17 +2298,224 @@ void quitDuringStep(bool duringWrite) {
     }
 }
 
-// S16.13: closing the last window, and quit(), while a run is under way. Needs QGuiApplication (main()).
-class ClosableWindow : public QWindow {
+// The setup window itself, app/qml/Setup.qml, drawn without the graphics card, and read as a screen reader reads it: what is shown,
+// by role and name. It, the views beside it and the style are the source's own files.
+class SetupWindow {
 public:
-    bool refuseClose = false;
-
-protected:
-    void closeEvent(QCloseEvent* event) override {
-        if (refuseClose) event->ignore();
+    // Null, a check failed or a fault reported, where the window could not be loaded.
+    static std::unique_ptr<SetupWindow> load(FirstRunSetup& setup, bool blocking) {
+        const QString modules = g_scratch + QStringLiteral("/qml");
+        if (!layStyle(modules + QStringLiteral("/WallpaperXStyle"))) {
+            fault(kGoals, QStringLiteral("the app's style could not be laid out from its source and this build tree's qmldir"));
+            return nullptr;
+        }
+        [[maybe_unused]] static const int registered = qmlRegisterUncreatableType<FirstRunSetup>("WallpaperX", 1, 0, "FirstRunSetup", QStringLiteral("made by the test"));
+        // Before the window, whose labels take a name for a screen reader as they are made.
+        QAccessible::setActive(true);
+        auto made = std::make_unique<SetupWindow>();
+        // Not this folder, where the other tests' copies of the views are.
+        QStringList paths = made->m_engine.importPathList();
+        paths.removeIf([](const QString& path) { return path.startsWith(QCoreApplication::applicationDirPath()); });
+        made->m_engine.setImportPathList(QStringList{modules} + paths);
+        QStringList warnings;
+        const auto warned = QObject::connect(&made->m_engine, &QQmlEngine::warnings, [&](const QList<QQmlError>& errors) {
+            for (const QQmlError& error : errors) warnings << error.toString();
+        });
+        made->m_engine.setInitialProperties({{QStringLiteral("setup"), QVariant::fromValue(&setup)}, {QStringLiteral("blocking"), blocking}});
+        made->m_engine.load(QUrl::fromLocalFile(source("qml/Setup.qml")));
+        made->m_window = made->m_engine.rootObjects().isEmpty() ? nullptr : qobject_cast<QWindow*>(made->m_engine.rootObjects().constFirst());
+        const bool up = made->m_window != nullptr && waitUntil([&] { return made->m_window->isExposed(); }, 5000);
+        QObject::disconnect(warned);
+        expect(up, QStringLiteral("the setup window loads and is shown: %1").arg(warnings.join(u" | ")));
+        return up ? std::move(made) : nullptr;
     }
+
+    QWindow& window() { return *m_window; }
+    QStringList texts() const { return names(QAccessible::StaticText); }
+    // The buttons but for the window's own.
+    QStringList buttons() const {
+        QStringList out = names(QAccessible::Button);
+        for (const char* own : {"Minimise", "Maximise", "Restore"}) out.removeAll(QString::fromLatin1(own));
+        // The window's own Close comes with it, a Close of the page's beside it.
+        out.removeOne(QStringLiteral("Close"));
+        return out;
+    }
+    // Each step's name and state, and the mark drawn before it.
+    QStringList steps() const {
+        QStringList out;
+        for (QAccessibleInterface* at : shown(QAccessible::ListItem)) out << at->text(QAccessible::Name) + QStringLiteral(" [%1]").arg(markOf(at->object()));
+        return out;
+    }
+    // A click of the left button in the middle of the button called `name`; false where none is shown.
+    bool click(const QString& name) {
+        QRect at;
+        const bool there = waitUntil([&] {
+            for (QAccessibleInterface* button : shown(QAccessible::Button)) {
+                if (button->text(QAccessible::Name) == name) at = button->rect();
+            }
+            return !at.isEmpty() && m_window->geometry().contains(at);
+        }, 5000);
+        if (!there) return false;
+        const QPointF global = QRectF(at).center();
+        const QPointF local = m_window->mapFromGlobal(global);
+        QMouseEvent press(QEvent::MouseButtonPress, local, local, global, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(m_window, &press);
+        QMouseEvent release(QEvent::MouseButtonRelease, local, local, global, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(m_window, &release);
+        return true;
+    }
+
+private:
+    static QString source(const char* path) { return QDir::cleanPath(QStringLiteral(WALLPAPERX_APP_TEST_DATA "/../../") + QString::fromLatin1(path)); }
+    // The style as a module on disk: the source's files under the qmldir the build wrote, without its line sending the engine to
+    // the resources of the library this test does not link.
+    static bool layStyle(const QString& at) {
+        if (QFileInfo::exists(at + QStringLiteral("/qmldir"))) return true;
+        QStringList lines = readAll(QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../WallpaperXStyle/qmldir"))).split(u'\n');
+        lines.removeIf([](const QString& line) { return line.startsWith(QLatin1String("prefer ")) || line.startsWith(QLatin1String("typeinfo ")); });
+        bool ok = lines.contains(QStringLiteral("module WallpaperXStyle")) && QDir().mkpath(at);
+        const QFileInfoList views = QDir(source("qml/style")).entryInfoList({QStringLiteral("*.qml")}, QDir::Files);
+        for (const QFileInfo& view : views) ok = ok && QFile::link(view.filePath(), at + u'/' + view.fileName());
+        for (const char* logo : {"logo.svg", "logo-app.svg"}) {
+            ok = ok && QFile::link(source("icons/") + u'/' + QString::fromLatin1(logo), at + u'/' + QString::fromLatin1(logo));
+        }
+        return ok && !views.isEmpty() && writeFile(at + QStringLiteral("/qmldir"), lines.join(u'\n').toUtf8());
+    }
+    QList<QAccessibleInterface*> shown(QAccessible::Role role) const {
+        QList<QAccessibleInterface*> out;
+        const std::function<void(QAccessibleInterface*)> visit = [&](QAccessibleInterface* at) {
+            if (at == nullptr || !at->isValid() || at->state().invisible) return;
+            if (at->role() == role) out << at;
+            for (int i = 0; i < at->childCount(); ++i) visit(at->child(i));
+        };
+        visit(QAccessible::queryAccessibleInterface(m_window));
+        return out;
+    }
+    QStringList names(QAccessible::Role role) const {
+        QStringList out;
+        for (QAccessibleInterface* at : shown(role)) out << at->text(QAccessible::Name);
+        return out;
+    }
+    // Glyph.qml says which it draws, `kind`; the turning mark is the one with `running`; the dot is neither.
+    static QString markOf(QObject* row) {
+        QStringList marks;
+        const std::function<void(QObject*)> visit = [&](QObject* item) {
+            QQmlListReference children(item, "children");
+            for (qsizetype i = 0; i < children.count(); ++i) {
+                QObject* child = children.at(i);
+                if (!child->property("visible").toBool()) continue;
+                if (child->property("kind").isValid()) marks << child->property("kind").toString();
+                else if (child->property("running").isValid()) marks << QStringLiteral("turning");
+                else if (child->property("radius").isValid()) marks << QStringLiteral("dot");
+                else if (!child->property("text").isValid()) visit(child);
+            }
+        };
+        visit(row);
+        return marks.join(u'+');
+    }
+
+    QQmlApplicationEngine m_engine;
+    QWindow* m_window = nullptr;
 };
 
+const QString kTryAgain = QStringLiteral("Try again");
+
+// S15.1404, S15.1405: what the setup window shows of a run, and Try again.
+void setupWindow() {
+    const QStringList firstRun{QStringLiteral("Create the wallpaper library"), QStringLiteral("Copy the WallpaperX service"),
+                               QStringLiteral("Install and start the service"), QStringLiteral("Install the Plasma wallpaper plugin"),
+                               QStringLiteral("Finish")};
+    // The rows with the one at `at` as `state`, those before it done and those after it to do.
+    const auto rows = [](const QStringList& names, qsizetype at, const QString& state) {
+        QStringList out;
+        for (qsizetype i = 0; i < names.size(); ++i) {
+            out << names[i] + (i < at ? QStringLiteral(", done [check]") : i > at ? QStringLiteral(", to do [dot]") : state);
+        }
+        return out;
+    };
+    const QString underWay = QStringLiteral(", under way [turning]"), broken = QStringLiteral(", failed [close]");
+    const auto install = freshInstall(QStringLiteral("window"));
+    if (!install) return;
+    StandInSystemd systemd(install->unitFile(), install->runtime(), {.restartErrors = true});
+    if (!systemd.own()) {
+        notVerified(kGoals, "the stand-in could not own org.freedesktop.systemd1 on this bus");
+        return;
+    }
+    {
+        FirstRunSetup setup(QDBusConnection::sessionBus(), install->paths, asSource(QString::fromLatin1(kVersion)), plasmaWayland());
+        const auto window = SetupWindow::load(setup, true);
+        if (!window) return;
+        QStringList during, duringButtons, duringTexts;
+        systemd.onRestart = [&] {
+            during = window->steps();
+            duringButtons = window->buttons();
+            duringTexts = window->texts();
+        };
+        // GOAL: S15.1404 -- the setup window lists each step and how it stands: done, under way, to do, and the one that failed; under
+        //   way it offers no button, and once failed the reason setup gives, Try again, and Quit on a first run.
+        // WHY-THIS-SHAPE: read while systemd is being asked to restart, the one moment the step under way is known without racing the
+        //   run. The mark is read beside the words, since only the mark is seen and only the words are read out.
+        // CONTROL: control_batch.sh 2026-12-22 (test8b), app/qml/Setup.qml, each alone, reverted: `at` finding the step after -> red, "S15.1404: with the service
+        //   being started the window shows [... Install and start the service, done [check] | Install the Plasma wallpaper plugin, under way
+        //   [turning] ..."; the failed mark drawn as a tick, the reason's text emptied, and Try again never visible -> red, each "S15.1404:
+        //   failed (...) the window shows ...".
+        const bool failed = runToEnd(setup) && setup.state() == FirstRunSetup::State::Failed;
+        expect(during == rows(firstRun, 2, underWay) && duringButtons.isEmpty() && duringTexts.contains(QStringLiteral("Setting up WallpaperX")),
+               QStringLiteral("S15.1404: with the service being started the window shows [%1], the buttons [%2] and the words [%3]")
+                   .arg(during.join(u" | "), duringButtons.join(u" | "), duringTexts.join(u" | ")));
+        expect(failed && window->steps() == rows(firstRun, 2, broken) && window->buttons() == QStringList{kTryAgain, QStringLiteral("Quit")} &&
+                   window->texts().contains(QStringLiteral("Setup did not finish")) && setup.message().contains(QLatin1String("could not restart")) &&
+                   window->texts().contains(setup.message()),
+               QStringLiteral("S15.1404: failed (%1), the window shows [%2], the buttons [%3] and the words [%4]")
+                   .arg(describe(setup), window->steps().join(u" | "), window->buttons().join(u" | "), window->texts().join(u" | ")));
+
+        // GOAL: S15.1405 -- Try again runs setup again, on to the end: every step done, the reason and Try again gone.
+        // CONTROL: control_batch.sh 2026-12-22 (test8b), app/qml/Setup.qml, Try again's `window.setup.start()` deleted, reverted -> red, "S15.1405: after Try again
+        //   (clicked 1), state 4".
+        const QString reason = setup.message();
+        systemd.onRestart = {};
+        systemd.behaviour.restartErrors = false;
+        bool ended = false;
+        QObject::connect(&setup, &FirstRunSetup::finished, &window->window(), [&] { ended = true; });
+        const bool clicked = window->click(kTryAgain);
+        const bool finished = clicked && waitUntil([&] { return ended; }, kRunMs);
+        expect(finished && setup.state() == FirstRunSetup::State::Done && QFileInfo::exists(install->stamp()) &&
+                   window->steps() == rows(firstRun, firstRun.size(), {}) && window->buttons() == QStringList{QStringLiteral("Quit")} &&
+                   window->texts().contains(QStringLiteral("WallpaperX is set up")) && !window->texts().contains(reason),
+               QStringLiteral("S15.1405: after Try again (clicked %1), %2, the window shows [%3], the buttons [%4] and the words [%5]")
+                   .arg(clicked).arg(describe(setup), window->steps().join(u" | "), window->buttons().join(u" | "), window->texts().join(u" | ")));
+    }
+    // GOAL: S15.1404 -- an update's window lists the previous copy's removal too, and its last button closes it; a session that cannot run
+    //   WallpaperX is told why, without steps or Try again.
+    // CONTROL: control_batch.sh 2026-12-22 (test8b), app/qml/Setup.qml, each alone, reverted: the previous copy never listed -> red, "S15.1404: a failed update
+    //   (...)"; the steps shown when refused too -> red, "S15.1404: refused (...), the window shows [Create the wallpaper library, under way".
+    {
+        QStringList update = firstRun;
+        update.insert(3, QStringLiteral("Remove the previous copy"));
+        systemd.behaviour.restartErrors = true;
+        FirstRunSetup setup(QDBusConnection::sessionBus(), install->paths, asSource(QStringLiteral("9.9.10-test")), plasmaWayland());
+        const auto window = SetupWindow::load(setup, false);
+        if (!window) return;
+        const bool ended = runToEnd(setup);
+        expect(ended && window->steps() == rows(update, 2, broken) && window->buttons() == QStringList{kTryAgain, QStringLiteral("Close")},
+               QStringLiteral("S15.1404: a failed update (%1) shows [%2] and the buttons [%3]")
+                   .arg(describe(setup), window->steps().join(u" | "), window->buttons().join(u" | ")));
+    }
+    {
+        QProcessEnvironment gnome = plasmaWayland();
+        gnome.insert(QStringLiteral("XDG_CURRENT_DESKTOP"), QStringLiteral("GNOME"));
+        FirstRunSetup setup(QDBusConnection::sessionBus(), install->paths, asSource(QString::fromLatin1(kVersion)), gnome);
+        const auto window = SetupWindow::load(setup, true);
+        if (!window) return;
+        setup.start();
+        expect(setup.state() == FirstRunSetup::State::Refused && window->steps().isEmpty() && window->buttons() == QStringList{QStringLiteral("Quit")} &&
+                   window->texts().contains(QStringLiteral("WallpaperX cannot run here")) && window->texts().contains(setup.message()),
+               QStringLiteral("S15.1404: refused (%1), the window shows [%2], the buttons [%3] and the words [%4]")
+                   .arg(describe(setup), window->steps().join(u" | "), window->buttons().join(u" | "), window->texts().join(u" | ")));
+    }
+}
+
+// S16.13, S15.1406: closing the setup window, the last one, and quit(). Needs QGuiApplication (main()).
 void closeMidRun() {
     {
         const auto install = freshInstall(QStringLiteral("close-mid-run"));
@@ -2315,14 +2527,14 @@ void closeMidRun() {
             return;
         }
         FirstRunSetup setup(QDBusConnection::sessionBus(), install->paths, asSource(kNewCurrent), plasmaWayland());
-        ClosableWindow window;
-        window.show();
+        const auto window = SetupWindow::load(setup, true);
+        if (!window) return;
         bool closedWhileRunning = false;
         bool finishedSeen = false;
         bool timedOut = false;
         systemd.onRestart = [&] {
             closedWhileRunning = setup.state() == FirstRunSetup::State::Running;
-            window.close();
+            window->window().close();
         };
         QObject::connect(&setup, &FirstRunSetup::finished, [&] { finishedSeen = true; });
         QTimer guard;
@@ -2338,8 +2550,9 @@ void closeMidRun() {
         //   application; it ends once the run has ended.
         // WHY-THIS-SHAPE: a real exec() under QGuiApplication, since only a running event loop quits
         //   for its last window; waitUntil()'s processEvents never does.
-        // CONTROL: 2026-11-06, app/setup/first_run_setup.cpp setState() never taking m_keepAlive: red,
-        //   "FAIL: closing the last window mid-run ended the app only after the run ended".
+        // CONTROL: control_batch.sh 2026-12-22 (test8b), reverted: app/setup/first_run_setup.cpp setState() never taking m_keepAlive -> red, "closing the last window
+        //   mid-run ended the app only after the run ended: state 1"; app/qml/Setup.qml refusing its close (onClosing) -> red, the same line,
+        //   "(the app never quit)".
         if (!closedWhileRunning) {
             fault(kGoals, QStringLiteral("the window was not closed while setup ran: %1").arg(describe(setup)));
         } else {
@@ -2357,8 +2570,8 @@ void closeMidRun() {
             return;
         }
         FirstRunSetup setup(QDBusConnection::sessionBus(), install->paths, asSource(kNewCurrent), plasmaWayland());
-        ClosableWindow window;
-        window.show();
+        const auto window = SetupWindow::load(setup, true);
+        if (!window) return;
         bool timedOut = false;
         systemd.onRestart = [&] { QTimer::singleShot(0, qApp, &QCoreApplication::quit); };
         QTimer guard;
@@ -2373,11 +2586,42 @@ void closeMidRun() {
         // GOAL: S16.13 -- quit() ends the application while setup runs and a window is shown.
         // WHY-THIS-SHAPE: Qt 6's quit() asks every window to close and gives up if one refuses, so the
         //   check is that exec() returned before the run ended, with the window still up when asked.
-        // CONTROL: 2026-11-06, test-side: the window refusing its close event (refuseClose = true): red,
-        //   "FAIL: quit() ended the app while setup ran". No production change in FirstRunSetup can make
-        //   this false; Setup.qml, which once refused closes, is not loaded here.
+        // CONTROL: control_batch.sh 2026-12-22 (test8b), app/qml/Setup.qml refusing its close (onClosing), reverted -> red, "quit() ended the app while setup ran:
+        //   state 1, ... (the app never quit)". No change in FirstRunSetup can make this false.
         expect(!timedOut && setup.state() == FirstRunSetup::State::Running,
                QStringLiteral("quit() ended the app while setup ran: %1%2").arg(describe(setup), timedOut ? QStringLiteral(" (the app never quit)") : QString()));
+    }
+    {
+        const auto install = freshInstall(QStringLiteral("quit-after-failure"));
+        if (!install) return;
+        StandInSystemd systemd(install->unitFile(), install->runtime(), {.restartErrors = true});
+        if (!systemd.own()) {
+            notVerified(kGoals, "the stand-in could not own org.freedesktop.systemd1 on this bus");
+            return;
+        }
+        FirstRunSetup setup(QDBusConnection::sessionBus(), install->paths, asSource(kNewCurrent), plasmaWayland());
+        const auto window = SetupWindow::load(setup, true);
+        if (!window) return;
+        bool timedOut = false;
+        bool clicked = false;
+        QObject::connect(&setup, &FirstRunSetup::finished, &window->window(), [&] {
+            QTimer::singleShot(0, &window->window(), [&] { clicked = window->click(QStringLiteral("Quit")); });
+        });
+        QTimer guard;
+        guard.setSingleShot(true);
+        QObject::connect(&guard, &QTimer::timeout, [&] {
+            timedOut = true;
+            QCoreApplication::exit(2);
+        });
+        guard.start(20000);
+        QTimer::singleShot(0, &setup, &FirstRunSetup::start);
+        QGuiApplication::exec();
+        // GOAL: S15.1406 -- after a first run that failed, Quit closes the window and with it the application.
+        // CONTROL: control_batch.sh 2026-12-22 (test8b), app/qml/Setup.qml, Quit's `window.close()` deleted, reverted -> red, "S15.1406: Quit after a failure
+        //   (clicked 1, ...) closed the window 0 and ended the app 0".
+        expect(clicked && !timedOut && setup.state() == FirstRunSetup::State::Failed && !window->window().isVisible(),
+               QStringLiteral("S15.1406: Quit after a failure (clicked %1, %2) closed the window %3 and ended the app %4")
+                   .arg(clicked).arg(describe(setup)).arg(!window->window().isVisible()).arg(!timedOut));
     }
 }
 
@@ -2394,6 +2638,9 @@ int main(int argc, char* argv[]) {
     isolateXdg(scratch.path());
     // A GUI application on the offscreen platform, for close_mid_run: only it quits on its last window.
     qputenv("QT_QPA_PLATFORM", "offscreen");
+    // The setup window: on the processor, and in the app's own style, as main.cpp sets it.
+    qputenv("QT_QUICK_BACKEND", "software");
+    qputenv("QT_QUICK_CONTROLS_STYLE", "WallpaperXStyle");
     QGuiApplication app(argc, argv);
     if (const auto refusedHere = refuseUnlessPrivateBus()) return *refusedHere;
     g_scratch = scratch.path();
@@ -2441,6 +2688,7 @@ int main(int argc, char* argv[]) {
     runPhase("early_main_pid_error", [&] { earlyMainPidError(); });
     runPhase("quit_during_copy", [&] { quitDuringStep(false); });
     runPhase("quit_during_write", [&] { quitDuringStep(true); });
+    runPhase("setup_window", [&] { setupWindow(); });
     // Last: it runs exec() and quits the application.
     runPhase("close_mid_run", [&] { closeMidRun(); });
     const bool failed = wallpaperx::testing::reportCheckFailures();

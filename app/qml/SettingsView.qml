@@ -20,6 +20,8 @@ Item {
     required property ApplyController applier
     // The frame rate of every screen that has none of its own, as being set or else as the daemon has it.
     required property int everyScreenFrameRate
+    // As the panel's, which these hide.
+    property bool serviceSaid: false
     // As WheelScroll takes it.
     property real windowEdgeRight: 0
     // As WindowHandle takes it.
@@ -194,7 +196,7 @@ Item {
                 wrapMode: Text.Wrap
                 font.pixelSize: Theme.smallSize
                 color: Theme.alertText
-                text: root.daemon.state === DaemonClient.Unavailable
+                text: root.daemon.state === DaemonClient.Unavailable && !root.serviceSaid
                     ? qsTr("These settings cannot be shown. %1").arg(root.daemon.unavailableReason) : root.daemon.persistenceProblem
             }
 
@@ -446,10 +448,9 @@ Item {
                             text: root.library.directory
                         }
                         Button {
-                            implicitHeight: 30
                             text: qsTr("Open")
                             Accessible.name: qsTr("Open the library folder")
-                            onClicked: Qt.openUrlExternally("file://" + root.library.directory.split("/").map(encodeURIComponent).join("/"))
+                            onClicked: root.importer.openWallpapersFolder()
                         }
                     }
                     PanelRow {
@@ -468,7 +469,6 @@ Item {
                         label: qsTr("Look for new wallpapers")
 
                         Button {
-                            implicitHeight: 30
                             text: qsTr("Rescan")
                             onClicked: {
                                 root.library.rescan();

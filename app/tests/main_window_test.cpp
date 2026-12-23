@@ -105,7 +105,7 @@ using wallpaperx::testing::notVerified;
 
 namespace {
 
-constexpr const char* kGoals = "S15.54, S15.55, S15.82, S15.243, S15.245, S15.248-S15.250, S15.483-S15.486, S15.913, S15.1262-S15.1272, S15.1274, S15.1275, S15.1280-S15.1284, S15.1290-S15.1294, S15.1350-S15.1356, P4.18, P4.30, "
+constexpr const char* kGoals = "S15.54, S15.55, S15.82, S15.243, S15.245, S15.248-S15.250, S15.483-S15.486, S15.913, S15.1262-S15.1272, S15.1274, S15.1275, S15.1280-S15.1284, S15.1290-S15.1294, S15.1350-S15.1356, S15.1380-S15.1386, P4.18, P4.30, "
                                "P4.382-P4.384, P4.400, P4.416, P4.419, P4.420, P4.432, P4.435, P4.436, P4.443, P4.451, P4.452, P4.471, P4.475";
 constexpr int kWaitMs = 5000;
 
@@ -294,6 +294,8 @@ struct Given {
     // Listed as a Workshop item.
     QList<QPair<QString, Entries>> items = {};
     bool canMinimise = true;
+    // The daemon has its name and answers no GetStatus, until a phase releases them. It then has nothing to be read.
+    bool daemonHangs = false;
 };
 
 // Every value a colour of the window has had, from before anything was read: one of a moment is among them.
@@ -372,7 +374,7 @@ public:
             if (beforeReveal) beforeReveal();
             library->reveal(path);
         });
-        daemon = std::make_unique<DaemonClient>(QDBusConnection::sessionBus(), daemonFake->service(), DaemonTimeouts{2000, 1500});
+        daemon = std::make_unique<DaemonClient>(QDBusConnection::sessionBus(), daemonFake->service(), DaemonTimeouts{given.daemonHangs ? 600000 : 2000, 1500});
         plasma = std::make_unique<PlasmaController>(QDBusConnection::sessionBus(), shellFake->service(), 2000);
         applier = std::make_unique<ApplyController>(*client, *library, *daemon, *plasma, folder + QStringLiteral("/screen-settings.json"));
         shelf = std::make_unique<LibraryShelf>(*library, *daemon, folder + QStringLiteral("/library.json"));
@@ -414,7 +416,8 @@ public:
                        return s.model == nullptr || client->screenName(QString::fromUtf8(s.name)) == QLatin1String(s.model);
                    });
         };
-        const auto daemonRead = [&] { return daemon->state() == DaemonClient::State::Ready; };
+        if (given.daemonHangs) daemonFake->hold = {QStringLiteral("GetStatus")};
+        const auto daemonRead = [&] { return given.daemonHangs ? !daemonFake->held.isEmpty() : daemon->state() == DaemonClient::State::Ready; };
         const auto libraryRead = [&] {
             return library->state() != LibraryManager::State::Loading && library->wallpapers().size() == given.wallpapers.size() + given.items.size();
         };
@@ -1013,10 +1016,9 @@ void importMessages(const QString& scratch) {
     const QString wallpapers = app.library->directory();
 
     // GOAL: S15.82 -- the window's empty library names the folder the window's importer reads.
-    // CONTROL: app/qml/LibraryView.qml, control_batch.sh 2026-12-22, reverted: the sentence given the library's folder -> red, "S15.82:
-    //       the window's empty library does not say".
-    const QString empty = QStringLiteral("No wallpapers yet. Import a video, a picture, a Wallpaper Engine wallpaper or a .wpx file, or drop it on this window. "
-                                         "A .wpx put in %1 is imported by itself.").arg(drop);
+    // CONTROL: app/qml/LibraryView.qml, control_batch.sh 2026-12-22, reverted: the note's `.arg(root.importer.dropDirectory)` made the library's folder -> red,
+    //       "S15.82: the window's empty library does not say".
+    const QString empty = QStringLiteral("A .wpx put in %1 is imported by itself.").arg(drop);
     expect(timesShown(app.root(), empty) == 1, QStringLiteral("S15.82: the window's empty library does not say \"%1\" once").arg(empty));
 
     // GOAL: S15.82, S15.1266 -- an import that failed and one that worked are each said once in the whole window, with the settings for every
@@ -1135,7 +1137,7 @@ void unlistedMessage(const QString& scratch) {
     app.library->rescan();
     const bool steamOnly = waitFor([&] { return app.library->state() == LibraryManager::State::Ready && app.library->wallpapers().isEmpty() &&
                                                 app.library->problems().size() == 1; }, kWaitMs);
-    const int instructions = said(QStringLiteral("No wallpapers yet. Import a video, "));
+    const int instructions = said(QStringLiteral("You can also import a video, "));
     const int steamSaid = said(heading + u'\n' + app.library->problems().value(0));
     expect(steamOnly && instructions == 1 && steamSaid == 1,
            QStringLiteral("P4.30: an empty library with only a Steam problem (reached %1) shows how to import %2 time(s) and says the problem %3")
@@ -2929,27 +2931,227 @@ void lookDuringSet(const QString& scratch) {
     expect(graded == 2, QStringLiteral("S15.1355: %1 of 2 ways were graded").arg(graded));
 }
 
+// The window's bar about the WallpaperX service, and the timer it waits on.
+struct ServiceBar {
+    QQuickItem* bar = nullptr;
+    QObject* patience = nullptr;
+
+    bool found() const { return bar != nullptr && patience != nullptr; }
+    bool waiting() const { return patience->property("running").toBool(); }
+    // What it says; empty while it is not shown.
+    QString text() const { return bar->isVisible() ? bar->property("text").toString() : QString(); }
+    // The rest of its wait over at once: a new interval starts a running QML Timer's wait anew. Nothing where it waits for nothing.
+    bool lapse() const {
+        const QVariant whole = patience->property("interval");
+        patience->setProperty("interval", 1);
+        const bool came = waitFor([&] { return !waiting(); }, kWaitMs);
+        patience->setProperty("interval", whole);
+        return came;
+    }
+    // Never over by itself, for a phase about the time before it is.
+    void holdOff() const { patience->setProperty("interval", 600000); }
+};
+ServiceBar serviceBarOf(const App& app) {
+    for (QObject* timer : app.window->findChildren<QObject*>()) {
+        if (!timer->inherits("QQmlTimer")) continue;
+        for (QObject* up = timer->parent(); up != nullptr; up = up->parent()) {
+            auto* const item = qobject_cast<QQuickItem*>(up);
+            if (item != nullptr && isView(item, "MessageBar")) return {item, timer};
+        }
+    }
+    testing::harnessFailure("the window's bar about the service, a MessageBar with a Timer in it, could not be found");
+    return {};
+}
+
+const QString kNotRunning = QStringLiteral("The WallpaperX service (wallpaperx-daemon) is not running.");
+const QString kNoAnswer = QStringLiteral("The WallpaperX service did not answer.");
+const auto kNoReply = QPair{QStringLiteral("org.freedesktop.DBus.Error.NoReply"), QStringLiteral("no reply")};
+
+// How often each of the three places that can say `reason` does.
+QString placesSaying(App& app, const ServiceBar& service, const QString& reason) {
+    settle(*app.window);
+    return QStringLiteral("bar %1, panel %2, Settings %3").arg(service.text().count(reason))
+        .arg(timesShown(viewIn(app.root(), "WallpaperPanel"), reason)).arg(timesShown(viewIn(app.root(), "SettingsView"), reason));
+}
+bool daemonBecomes(App& app, DaemonClient::State state) {
+    return waitFor([&] { return app.daemon->state() == state; }, kWaitMs) && settle(*app.window);
+}
+// The service back on the bus and answering nothing: its status is being waited for.
+bool startHung(App& app) {
+    FakeDaemon& fake = *app.daemonFake;
+    fake.hold.clear();
+    fake.release();
+    fake.hold = {QStringLiteral("GetStatus")};
+    return fake.start().isEmpty() && waitFor([&] { return !fake.held.isEmpty(); }, kWaitMs) && daemonBecomes(app, DaemonClient::State::Loading);
+}
+
+void serviceBar(App& app) {
+    FakeDaemon& fake = *app.daemonFake;
+    const ServiceBar service = serviceBarOf(app);
+    if (!service.found()) return;
+    // GOAL: S15.1380 -- the bar about the service waits 5 seconds: a service gone and back before that never brings it. Until it comes the
+    //       panel says the reason, once, and the settings instead while they are open.
+    // WHY-THIS-SHAPE: the 5 seconds are read off the bar's timer, not waited out; back in time is then that nothing is waited for any more,
+    //       which no later moment can undo. Looking for the bar after a real 3 s would show the same and cost them.
+    // CONTROL: control_batch.sh 2026-12-22, each alone, reverted: app/qml/Main.qml, `patience.stop()` deleted -> red, "in time, the bar still
+    //       waits 1"; the timer's 5000 made 3000 -> red, "the bar waits 3000 ms"; the bar's text given without waiting -> red, "not running is said
+    //       by bar 1, panel 1"; app/qml/WallpaperPanel.qml, the note where there is no Set button emptied -> red, "bar 0, panel 0, Settings 0";
+    //       app/qml/SettingsView.qml, the reason taken out -> red, "and with the settings open by bar 0, panel 0, Settings 0".
+    const int whole = service.patience->property("interval").toInt();
+    fake.stop();
+    const bool gone = daemonBecomes(app, DaemonClient::State::Unavailable);
+    const QString first = placesSaying(app, service, kNotRunning);
+    const bool waits = service.waiting();
+    everyScreenSettings(*app.window, true);
+    const QString inSettings = placesSaying(app, service, kNotRunning);
+    everyScreenSettings(*app.window, false);
+    const bool back = fake.start().isEmpty() && daemonBecomes(app, DaemonClient::State::Ready);
+    const QString after = placesSaying(app, service, kNotRunning);
+    expect(whole == 5000 && gone && waits && first == u"bar 0, panel 1, Settings 0" && inSettings == u"bar 0, panel 0, Settings 1",
+           QStringLiteral("S15.1380: the service gone (%1), the bar waits %2 ms (waiting %3); not running is said by %4, and with the settings open by %5")
+               .arg(gone).arg(whole).arg(waits).arg(first, inSettings));
+    expect(back && !service.waiting() && after == u"bar 0, panel 0, Settings 0" && service.text().isEmpty(),
+           QStringLiteral("S15.1380: the service back (%1) in time, the bar still waits %2, says [%3], and not running is said by %4")
+               .arg(back).arg(service.waiting()).arg(service.text(), after));
+
+    // GOAL: S15.1381 -- restarts and re-reads before the bar has come do not put it off, and once it has come they do not take it away: it
+    //       says what is wrong then, alone, until the status is read.
+    // WHY-THIS-SHAPE: every change the timer and the bar make is counted, so one stopped and started again within a step, which ends in
+    //       the same picture, is seen.
+    // CONTROL: app/qml/Main.qml, control_batch.sh 2026-12-22, each alone, reverted: `patience.start()` made `restart()` -> red, "its wait
+    //       started or stopped 9 time(s)"; follow() ending the wait at any state but Unavailable -> red, "5 time(s)"; the bar empty while the status
+    //       is awaited -> red, "the bar came or went 5 time(s)"; `serviceSaid` not given to the panel -> red, "said by bar 1, panel 1"; not given to
+    //       the settings -> red, "with the settings open by bar 1, panel 0, Settings 1".
+    QSignalSpy timed(service.patience, SIGNAL(runningChanged()));
+    fake.stop();
+    bool reached = daemonBecomes(app, DaemonClient::State::Unavailable);
+    for (int i = 0; i < 2; ++i) {
+        reached = reached && startHung(app);
+        fake.stop();
+        reached = reached && daemonBecomes(app, DaemonClient::State::Unavailable);
+    }
+    expect(reached && service.waiting() && timed.size() == 1 && service.text().isEmpty(),
+           QStringLiteral("S15.1381: two restarts later (reached %1) the bar waits %2, its wait started or stopped %3 time(s), and it says [%4]")
+               .arg(reached).arg(service.waiting()).arg(timed.size()).arg(service.text()));
+    QSignalSpy shown(service.bar, SIGNAL(visibleChanged()));
+    const bool lapsed = service.lapse();
+    const QString late = placesSaying(app, service, kNotRunning);
+    everyScreenSettings(*app.window, true);
+    const QString lateSettings = placesSaying(app, service, kNotRunning);
+    everyScreenSettings(*app.window, false);
+    const bool tryAway = buttonNamed(service.bar, QStringLiteral("Try again")) != nullptr;
+    expect(lapsed && late == u"bar 1, panel 0, Settings 0" && lateSettings == late && !tryAway,
+           QStringLiteral("S15.1381: the wait over (%1), not running is said by %2, and with the settings open by %3; \"Try again\" %4")
+               .arg(lapsed).arg(late, lateSettings).arg(tryAway));
+    const bool hung = startHung(app);
+    const QString waitingSays = service.text();
+    fake.stop();
+    const bool goneAgain = daemonBecomes(app, DaemonClient::State::Unavailable);
+    const QString goneSays = placesSaying(app, service, kNotRunning);
+    const bool hungAgain = startHung(app);
+    fake.refuseAt(0, kNoReply.first, kNoReply.second);
+    const bool silent = daemonBecomes(app, DaemonClient::State::Unavailable);
+    const QString silentSays = placesSaying(app, service, kNoAnswer);
+    expect(hung && goneAgain && hungAgain && silent && shown.size() == 1 && waitingSays == u"Waiting for the WallpaperX service to answer…" &&
+               goneSays == u"bar 1, panel 0, Settings 0" && silentSays == goneSays,
+           QStringLiteral("S15.1381: through a restart (%1), its end (%2) and one that answers nothing (%3, %4) the bar came or went %5 time(s); it said [%6], "
+                          "then not running by %7, no answer by %8")
+               .arg(hung).arg(goneAgain).arg(hungAgain).arg(silent).arg(shown.size()).arg(waitingSays, goneSays, silentSays));
+
+    // GOAL: S15.1382 -- a click on the bar's "Try again" asks the service for its status, once; it cannot be pressed while that is awaited,
+    //       and the bar goes once it is read.
+    // CONTROL: app/qml/Main.qml, control_batch.sh 2026-12-22, each alone, reverted: the button's onClicked made `{}` -> red, "asked 0
+    //       time(s)"; its `enabled` deleted -> red, "can be pressed meanwhile 1".
+    const auto asked = [&] { return fake.named(QStringLiteral("GetStatus")).size(); };
+    const qsizetype before = asked();
+    app.click(buttonNamed(service.bar, QStringLiteral("Try again")), "\"Try again\"");
+    const bool asks = waitFor([&] { return asked() > before && !fake.held.isEmpty(); }, kWaitMs) && settle(*app.window);
+    const QQuickItem* const again = buttonNamed(service.bar, QStringLiteral("Try again"));
+    const bool pressable = again != nullptr && again->isEnabled();
+    const QString asking = service.text();
+    const qsizetype times = asked() - before;
+    fake.hold.clear();
+    fake.release();
+    const bool read = daemonBecomes(app, DaemonClient::State::Ready);
+    expect(asks && times == 1 && !pressable && asking == waitingSays && read && service.text().isEmpty() && !service.waiting(),
+           QStringLiteral("S15.1382: \"Try again\" asked %1 time(s), can be pressed meanwhile %2, the bar saying [%3]; the status read (%4), it says [%5]")
+               .arg(times).arg(pressable).arg(asking).arg(read).arg(service.text()));
+}
+
+void serviceHungFromStart(App& app) {
+    FakeDaemon& fake = *app.daemonFake;
+    const ServiceBar service = serviceBarOf(app);
+    if (!service.found()) return;
+    // GOAL: S15.1383 -- a service that answers nothing from the app's start brings the bar too, after the same 5 seconds.
+    // WHY-THIS-SHAPE: the status has been awaited since before the window was, so nothing changes that the bar could go by; a phase that
+    //       starts with a service read, as every other does, cannot see that.
+    // CONTROL: app/qml/Main.qml, the bar's Component.onCompleted deleted (control_batch.sh 2026-12-22, reverted) -> red, "the bar waits 5 s
+    //       for it 0, then (1) says []".
+    const bool loading = app.daemon->state() == DaemonClient::State::Loading;
+    const bool waits = service.waiting() && service.patience->property("interval").toInt() == 5000 && service.text().isEmpty();
+    const bool lapsed = service.lapse() && settle(*app.window);
+    const QString says = service.text();
+    fake.hold.clear();
+    fake.release();
+    const bool read = daemonBecomes(app, DaemonClient::State::Ready);
+    expect(loading && waits && lapsed && says == u"Waiting for the WallpaperX service to answer…" && read && service.text().isEmpty(),
+           QStringLiteral("S15.1383: a service hung from the start (awaited %1): the bar waits 5 s for it %2, then (%3) says [%4], and once it is read (%5) [%6]")
+               .arg(loading).arg(waits).arg(lapsed).arg(says).arg(read).arg(service.text()));
+}
+
+void ownReasonBesideService(App& app) {
+    const ServiceBar service = serviceBarOf(app);
+    if (!service.found()) return;
+    // GOAL: S15.1384 -- why a wallpaper itself cannot be set is said while the service is away too: beside the service's reason in the
+    //       panel, and alone there once the bar says that.
+    // CONTROL: control_batch.sh 2026-12-22, each alone, reverted: app/qml/WallpaperPanel.qml, the wallpaper's note empty while the service's
+    //       has text, or app/daemon/apply_controller.cpp, wallpaperBlock() asking isAway() first -> red, "the wallpaper's own reason is said by bar
+    //       0, panel 0, Settings 0".
+    const QString own = QStringLiteral("WallpaperX cannot draw shader wallpapers yet, so this one cannot be applied.");
+    app.click(app.tile("glow"), "the shader wallpaper");
+    app.daemonFake->stop();
+    const bool gone = daemonBecomes(app, DaemonClient::State::Unavailable);
+    const QString ownFirst = placesSaying(app, service, own);
+    const QString first = placesSaying(app, service, kNotRunning);
+    const bool lapsed = service.lapse();
+    const QString ownLate = placesSaying(app, service, own);
+    const QString late = placesSaying(app, service, kNotRunning);
+    expect(gone && ownFirst == u"bar 0, panel 1, Settings 0" && first == ownFirst && lapsed && ownLate == ownFirst && late == u"bar 1, panel 0, Settings 0",
+           QStringLiteral("S15.1384: the service gone (%1), the wallpaper's own reason is said by %2, the service's by %3; with the bar there (%4) by %5 and %6")
+               .arg(gone).arg(ownFirst, first).arg(lapsed).arg(ownLate, late));
+}
+
 void setWithoutService(App& app) {
     FakeDaemon& fake = *app.daemonFake;
-    // GOAL: S15.1356 -- while the WallpaperX service is not running neither Set button can be pressed; the panel says why once, with no
-    //       outcome of an earlier Set beside it, whether that failed or worked. Once the service is back, both can be pressed.
+    const ServiceBar service = serviceBarOf(app);
+    if (!service.found()) return;
+    service.holdOff();
+    // GOAL: S15.1356 -- while the WallpaperX service is not running neither Set button can be pressed and the panel says why, once. Once it
+    //       is back, both can be pressed.
+    // GOAL: S15.1385 -- that a Set failed stays in the panel while the service is away and once it is back, for its own wallpaper alone; that
+    //       one worked is not said while the service, which knows, is away.
     // WHY-THIS-SHAPE: each earlier outcome is seen in the panel before the service goes. After one that worked, the panel shows nothing
-    //       while the service is away, so the wallpaper is opened again: the outcome is that one's. The reason is counted as a line of its
-    //       own, since the Pause setting says it too, about itself.
+    //       while the service is away, so the wallpaper is opened again: the outcome is that one's. The reason is counted over the window.
     // CONTROL: control_batch.sh 2026-12-22, each alone, reverted: app/daemon/apply_controller.cpp, wallpaperBlock() without isAway() -> red,
-    //       "The service gone (1): chosen on, every on; the reason 0"; statusChanged not connected to blockedReasonChanged -> red, "chosen on,
-    //       every off; the reason 0" and, after the Set that worked, "Back (1): chosen off, every on, the reason 1"; not connected to
-    //       everyScreenChanged -> red, "chosen off, every on; the reason 1" and "Back (1): chosen on, every off"; app/qml/WallpaperPanel.qml, the
-    //       outcome shown whether the service is away or not -> red, "the reason 1, the outcome 1"; the reason in the outcome's line too ->
-    //       red, "the reason 2, the outcome 0".
+    //       "The service gone (1): chosen on, every on"; statusChanged not connected to blockedReasonChanged -> red, "chosen on, every off"; not to
+    //       everyScreenChanged -> red, "chosen off, every on"; app/qml/WallpaperPanel.qml, the service's note under the Set buttons emptied -> red,
+    //       "the reason 0"; the note above it saying the service's reason too -> red, "the reason 2".
+    // CONTROL: control_batch.sh 2026-12-22, each alone, reverted: app/qml/WallpaperPanel.qml, the outcome hidden while the service is away ->
+    //       red, "The service gone (1): chosen off, every off; the reason 1, the outcome 0"; shown whatever it is -> red, after the Set that worked,
+    //       "the reason 1, the outcome 1"; app/daemon/apply_controller.cpp, applyMessage() giving a failure for any wallpaper -> red, "River was not
+    //       is said 1 time(s), and 1 with the service back"; the outcome dropped on serviceStarted -> red, "River opened again: chosen on, every on;
+    //       the reason 0, the outcome 0".
     // COVERAGE-ASSERT: both outcomes were graded.
-    const QString reason = QStringLiteral("The WallpaperX service (wallpaperx-daemon) is not running.");
     int graded = 0;
     for (const bool works : {false, true}) {
         const QString outcome = works ? QStringLiteral("River is on DP-1.") : QStringLiteral("River was not applied to DP-1.");
+        const auto outcomes = [&] {
+            settle(*app.window);
+            return timesShown(app.root(), outcome);
+        };
         const auto now = [&] {
             const QString buttons = setButtons(app);
-            return QStringLiteral("%1; the reason %2, the outcome %3").arg(buttons).arg(textsUnder(app.root()).count(reason)).arg(timesShown(app.root(), outcome));
+            return QStringLiteral("%1; the reason %2, the outcome %3").arg(buttons).arg(timesShown(app.root(), kNotRunning)).arg(outcomes());
         };
         app.click(app.tile("river"), "River");
         if (!works) fake.refuse.insert(QStringLiteral("SetWallpaperWithProperties"), kRefusal);
@@ -2959,20 +3161,41 @@ void setWithoutService(App& app) {
         fake.refuse.clear();
         const QString before = now();
         fake.stop();
-        const bool gone = waitFor([&] { return app.daemon->state() == DaemonClient::State::Unavailable; }, kWaitMs) && settle(*app.window);
+        const bool gone = daemonBecomes(app, DaemonClient::State::Unavailable);
         if (works) app.click(app.tile("river"), "River");
         const QString without = now();
-        const QString why = fake.start();
-        const bool back = why.isEmpty() && waitFor([&] { return app.daemon->state() == DaemonClient::State::Ready; }, kWaitMs);
-        const QString after = setButtons(app);
-        const auto reasons = textsUnder(app.root()).count(reason);
-        expect(ended && before == u"chosen on, every on; the reason 0, the outcome 1" && gone && without == u"chosen off, every off; the reason 1, the outcome 0" && back &&
-                   after == u"chosen on, every on" && reasons == 0,
-               QStringLiteral("S15.1356: after a Set that %1 (ended %2): %3. The service gone (%4): %5. Back (%6): %7, the reason %8")
-                   .arg(works ? QStringLiteral("worked") : QStringLiteral("failed")).arg(ended).arg(before).arg(gone).arg(without).arg(back).arg(after).arg(reasons));
+        app.click(app.tile("ocean"), "Ocean Waves");
+        const int otherAway = outcomes();
+        const bool back = fake.start().isEmpty() && daemonBecomes(app, DaemonClient::State::Ready);
+        const int otherBack = outcomes();
+        app.click(app.tile("river"), "River");
+        const QString after = now();
+        const auto want = [](const char* buttons, int reason, int said) {
+            return QStringLiteral("%1; the reason %2, the outcome %3").arg(QLatin1String(buttons)).arg(reason).arg(said);
+        };
+        expect(ended && before == want("chosen on, every on", 0, 1) && gone && without == want("chosen off, every off", 1, works ? 0 : 1) && back &&
+                   after.startsWith(u"chosen on, every on; the reason 0"),
+               QStringLiteral("S15.1356: after a Set that %1 (ended %2): %3. The service gone (%4): %5. Back (%6): %7")
+                   .arg(works ? QStringLiteral("worked") : QStringLiteral("failed")).arg(ended).arg(before).arg(gone).arg(without).arg(back).arg(after));
+        expect(otherAway == 0 && otherBack == 0 && (works || after.endsWith(u"the outcome 1")),
+               QStringLiteral("S15.1385: with Ocean Waves opened, that River %1 is said %2 time(s), and %3 with the service back; River opened again: %4")
+                   .arg(works ? QStringLiteral("was set") : QStringLiteral("was not")).arg(otherAway).arg(otherBack).arg(after));
         ++graded;
     }
     expect(graded == 2, QStringLiteral("S15.1356: %1 of 2 outcomes were graded").arg(graded));
+
+    // GOAL: S15.1386 -- a Set the service did not answer ends with that reason, and the panel then says it once, not again about the service.
+    // CONTROL: app/qml/WallpaperPanel.qml, serviceProblem without its test of the panel's own failures (control_batch.sh 2026-12-22, reverted)
+    //       -> red, "the reason is said by bar 0, panel 2".
+    fake.refuse = {{QStringLiteral("GetStatus"), kNoReply}};
+    app.click(app.tile("night"), "Night");
+    app.click(buttonNamed(app.root(), QStringLiteral("Set on DP-1")), "\"Set on DP-1\"");
+    const bool failed = waitFor([&] { return app.applier->applyState() == ApplyController::Progress::Failed; }, kWaitMs) &&
+                        daemonBecomes(app, DaemonClient::State::Unavailable);
+    const int sentence = timesShown(app.root(), QStringLiteral("Night was not applied to DP-1. ") + kNoAnswer);
+    const QString places = placesSaying(app, service, kNoAnswer);
+    expect(failed && sentence == 1 && places == u"bar 0, panel 1, Settings 0",
+           QStringLiteral("S15.1386: a Set not answered (failed %1) says so with the reason %2 time(s); the reason is said by %3").arg(failed).arg(sentence).arg(places));
 }
 
 void pausedSwitch(App& app) {
@@ -4383,7 +4606,12 @@ int main(int argc, char* argv[]) {
     settingsPhase("soundSwitches", soundSwitches);
     settingsPhase("frameRateControls", frameRateControls);
     settingsPhase("serviceAway", serviceAway);
-    settingsPhase("setWithoutService", setWithoutService);
+    settingsPhase("serviceBar", serviceBar);
+    settingsPhase("serviceHungFromStart", serviceHungFromStart, [](Given& given) { given.daemonHangs = true; });
+    settingsPhase("ownReasonBesideService", ownReasonBesideService,
+                  [](Given& given) { given.wallpapers.append({QStringLiteral("glow"), planEntries(shaderManifest())}); });
+    settingsPhase("setWithoutService", setWithoutService,
+                  [](Given& given) { given.wallpapers.append({QStringLiteral("night"), videoOf("Night", kBlue)}); });
     settingsPhase("pausedSwitch", pausedSwitch, [](Given& given) { given.showing.insert(QStringLiteral("HDMI-A-1"), QStringLiteral("ocean")); });
     settingsPhase("frameRateQuestion", frameRateQuestion);
     settingsPhase("otherAppFullscreen", [](App& app) {

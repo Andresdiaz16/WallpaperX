@@ -34,7 +34,7 @@ Rectangle {
     }
 
     implicitWidth: row.implicitWidth + 2 * row.anchors.margins
-    implicitHeight: 32
+    implicitHeight: Math.max(32, row.implicitHeight + 2 * row.anchors.margins)
     radius: Theme.radius
     color: "transparent"
     border.color: Theme.edge

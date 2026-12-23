@@ -362,6 +362,7 @@ ApplicationWindow {
                 daemon: window.daemon
                 applier: window.applier
                 everyScreenFrameRate: window.shownFrameRate
+                serviceSaid: serviceBar.lasted
                 windowEdgeRight: window.windowed ? windowEdges.reach : 0
                 edgeHeld: windowEdges.held
                 onCloseRequested: window.toggleSettings()
@@ -383,6 +384,7 @@ ApplicationWindow {
                 kscreen: window.kscreen
                 daemon: window.daemon
                 everyScreenFrameRate: window.shownFrameRate
+                serviceSaid: serviceBar.lasted
                 inUse: window.inUse
                 windowEdgeRight: window.windowed ? windowEdges.reach : 0
                 edgeHeld: windowEdges.held
@@ -439,6 +441,62 @@ ApplicationWindow {
             }
         }
 
+        // Says what is wrong with the service once its status has not been read for a while, so its restarts do not flash the
+        // bar; until then the panel or the settings do. One that is not running is noticed as it comes back, so there is only
+        // something to press where it runs and could not be read.
+        MessageBar {
+            id: serviceBar
+
+            readonly property bool asking: window.daemon.state === DaemonClient.Loading
+            // Not read for that long, whether it was away, did not answer or is being waited for. Only its status, read,
+            // ends it.
+            property bool lasted: false
+
+            function follow() {
+                if (window.daemon.state === DaemonClient.Ready) {
+                    patience.stop();
+                    serviceBar.lasted = false;
+                } else if (!serviceBar.lasted) {
+                    // Nothing to one already running.
+                    patience.start();
+                }
+            }
+
+            Component.onCompleted: serviceBar.follow()
+            // The button's height, and MessageBar's margins, also without it, so the page stays still while the service
+            // comes and goes.
+            Layout.minimumHeight: askAgain.implicitHeight + 20
+            failure: true
+            text: !serviceBar.lasted ? ""
+                : serviceBar.asking ? qsTr("Waiting for the WallpaperX service to answer…")
+                : window.daemon.away ? qsTr("%1 You can look around, but nothing can be set until it is back.").arg(window.daemon.unavailableReason)
+                : window.daemon.unavailableReason
+
+            Connections {
+                target: window.daemon
+                function onStatusChanged() { serviceBar.follow(); }
+            }
+            Timer {
+                id: patience
+
+                interval: 5000
+                onTriggered: serviceBar.lasted = true
+            }
+            BusyIndicator {
+                Layout.preferredHeight: 26
+                Layout.preferredWidth: 26
+                visible: serviceBar.asking
+                running: visible
+            }
+            Button {
+                id: askAgain
+
+                visible: !window.daemon.away
+                enabled: !serviceBar.asking
+                text: qsTr("Try again")
+                onClicked: window.daemon.refresh()
+            }
+        }
         MessageBar {
             visible: window.plasmaUpdate.state !== PlasmaUpdate.UpToDate
             failure: window.plasmaUpdate.state === PlasmaUpdate.Failed
@@ -507,14 +565,7 @@ ApplicationWindow {
         }
     }
 
-    // The window's own outline and edges, where it has no frame of the system's to show them.
-    Rectangle {
-        anchors.fill: parent
-        z: 2
-        visible: window.windowed
-        color: "transparent"
-        border.color: Theme.edge
-    }
+    // Not while maximised or full screen, with nothing to drag or to set apart.
     WindowEdges {
         id: windowEdges
 

@@ -30,6 +30,12 @@ QString outputRefusal(const QString& connector)
     return {};
 }
 
+// `sentence`, which stays up after the daemon is back, and `why`, unless that is only true until then.
+QString withReason(const QString& sentence, const QString& why)
+{
+    return why == DaemonClient::notRunning() ? sentence : sentence + u' ' + why;
+}
+
 bool shows(const DaemonStatus::Shown& shown, const QString& type, const QString& path)
 {
     return shown.path == path && shown.type == type;
@@ -343,9 +349,9 @@ void ApplyController::endApplyOn(const QString& connector, const QString& title,
     QStringList sentences;
     for (const ApplyFailure& failed : std::as_const(m_applyFailures)) {
         const QString sentence = failed.at == ApplyFailure::At::Daemon
-            ? tr("%1 was not applied to %2. %3")
-            : tr("WallpaperX has %1 ready for %2, but the desktop there was not switched to WallpaperX. %3");
-        sentences.append(sentence.arg(title, QLocale().createSeparatedList(failed.screens), failed.why));
+            ? tr("%1 was not applied to %2.")
+            : tr("WallpaperX has %1 ready for %2, but the desktop there was not switched to WallpaperX.");
+        sentences.append(withReason(sentence.arg(title, QLocale().createSeparatedList(failed.screens)), failed.why));
     }
     settleApply(Progress::Failed, sentences.join(u'\n'));
 }
@@ -387,8 +393,7 @@ void ApplyController::setFrameRate(int rate)
 
 template <class Action>
 void ApplyController::changeChoice(Change& change, ChangeSignal changed, const QString& action, const QString& what,
-                                   void (DaemonClient::*set)(QObject*, const QString&,
-                                                             std::function<void(std::expected<void, QString>)>))
+                                   void (DaemonClient::*set)(QObject*, const QString&, DaemonClient::Done))
 {
     if (!actionFrom<Action>(action.toStdString())) {
         return;
@@ -583,7 +588,7 @@ QString ApplyController::failedNotice() const
 
 void ApplyController::changeGlobalSetting(Change& change, ChangeSignal changed, const QVariant& value,
                                           const QString& what,
-                                          std::function<void(std::function<void(std::expected<void, QString>)>)> send)
+                                          std::function<void(DaemonClient::Done)> send)
 {
     if (change.state == Progress::Working) {
         return;
@@ -597,7 +602,7 @@ void ApplyController::changeGlobalSetting(Change& change, ChangeSignal changed, 
             return;
         }
         if (!set) {
-            settle(change, changed, Progress::Failed, QStringLiteral("%1 %2").arg(what, set.error()));
+            settle(change, changed, Progress::Failed, withReason(what, set.error()));
             return;
         }
         settle(change, changed, Progress::Done, {});
@@ -606,7 +611,7 @@ void ApplyController::changeGlobalSetting(Change& change, ChangeSignal changed, 
 
 void ApplyController::changeScreenSetting(
     Change& change, ChangeSignal changed, const QVariant& value, const QString& what,
-    std::function<void(int monitorId, std::function<void(std::expected<void, QString>)>)> send)
+    std::function<void(int monitorId, DaemonClient::Done)> send)
 {
     const QString connector = m_kscreen.selectedOutput();
     if (change.state == Progress::Working || connector.isEmpty()) {
@@ -622,7 +627,7 @@ void ApplyController::changeScreenSetting(
     settle(change, changed, Progress::Working, {});
     // `change` is a member, so it lives as long as the replies, which run only while this does.
     const auto fail = [this, &change, changed, what, where](const QString& why) {
-        settle(change, changed, Progress::Failed, tr("%1 for %2 was not changed. %3").arg(what, where, why));
+        settle(change, changed, Progress::Failed, withReason(tr("%1 for %2 was not changed.").arg(what, where), why));
     };
     m_daemon.bindMonitor(this, connector,
                          [this, &change, changed, fail, send = std::move(send)](std::expected<int, QString> monitorId) {
@@ -842,8 +847,8 @@ void ApplyController::sendTo(const Live& to, const QVariantMap& values)
     const bool announced = !to.sent;
     auto done = [this, id, monitorId, values, announced](std::expected<void, QString> set) {
         if (m_live && m_live->id == id) {
-            const QString error = set ? QString()
-                                      : tr("A change was not applied to %1. %2").arg(m_live->connector, set.error());
+            const QString error =
+                set ? QString() : withReason(tr("A change was not applied to %1.").arg(m_live->connector), set.error());
             if (set) {
                 m_live->sent = values;
             }

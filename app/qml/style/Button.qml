@@ -4,11 +4,13 @@ import QtQuick
 import QtQuick.Templates as T
 
 // Outlined; `highlighted` fills it with the accent, for the one thing a place is for; `flat` has no outline; `filled`
-// gives it a field's colour, for a ground as light as the outline, which does not show there.
+// gives it a field's colour, for a ground as light as the outline, which does not show there; `large` is for the few
+// that are all a page or a window has to press.
 T.Button {
     id: control
 
     property bool filled: false
+    property bool large: false
 
     readonly property color accent: control.palette.accent
     // Already so light that lighter would not show.
@@ -52,8 +54,8 @@ T.Button {
     }
 
     // Never so small as to be hard to press.
-    verticalPadding: 6
-    horizontalPadding: 12
+    verticalPadding: control.large ? 11 : 6
+    horizontalPadding: control.large ? 16 : 12
     implicitWidth: Math.max(64, control.implicitContentWidth + control.leftPadding + control.rightPadding)
     implicitHeight: Math.max(30, control.implicitContentHeight + control.topPadding + control.bottomPadding)
 }

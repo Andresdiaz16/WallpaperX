@@ -27,6 +27,7 @@
 #include "wpx_package.h"
 
 #include <QBuffer>
+#include <QDesktopServices>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFont>
@@ -67,7 +68,7 @@ using wallpaperx::testing::notVerified;
 
 namespace {
 
-constexpr const char* kGoals = "S15.45, S15.46, S15.52, S15.55, S15.82, S15.1250-S15.1256, S15.1260, S15.1261, S15.1273, S15.1281-S15.1283, S15.1310-S15.1313, S15.1318-S15.1320, P4.250";
+constexpr const char* kGoals = "S15.45, S15.46, S15.52, S15.55, S15.82, S15.1250-S15.1256, S15.1260, S15.1261, S15.1273, S15.1281-S15.1283, S15.1310-S15.1313, S15.1318-S15.1320, S15.1387-S15.1389, P4.250";
 constexpr int kWaitMs = 5000;
 // The width the app gives the panel at first (Theme.panelWidth); the user can make it wider or narrower.
 constexpr double kPanelWidth = 360;
@@ -1663,6 +1664,185 @@ void pageScrolls(QQmlEngine& engine, QQuickWindow& window, const QString& root) 
     QGuiApplication::styleHints()->setWheelScrollLines(lines);
 }
 
+// What the page of an empty library says, top to bottom, the buttons between the last two.
+QStringList emptyPageSays(const Importer& importer) {
+    return {QStringLiteral("No wallpapers yet"),
+            QStringLiteral("Wallpapers you subscribe to in Wallpaper Engine on Steam show up here by themselves. You can also import a video, a picture, "
+                           "a Wallpaper Engine wallpaper or a .wpx file, or drop it on this window."),
+            QStringLiteral("A .wpx put in %1 is imported by itself.").arg(importer.dropDirectory())};
+}
+
+// Where the page draws a rectangle as wide and high as a tile's picture, outside every tile.
+QList<QRectF> placeholderPictures(QQuickItem* view) {
+    QList<QRectF> out;
+    const QList<QQuickItem*> tiles = tilesOf(view);
+    for (const QQuickItem* item : allInheriting(view, "QQuickRectangle")) {
+        const QRectF r = rectOf(item);
+        const bool inTile = std::ranges::any_of(tiles, [&](const QQuickItem* tile) { return tile->isAncestorOf(item); });
+        if (item->isVisible() && !inTile && r.width() > 100 && std::abs(r.width() * 9 / 16 - r.height()) < 1 &&
+            item->property("color").value<QColor>().alpha() > 0) {
+            out.append(r);
+        }
+    }
+    return out;
+}
+
+void whileReading(QQmlEngine& engine, QQuickWindow& window, const QString& root) {
+    const QString dir = longLibrary(root);
+    const QString none = root + QStringLiteral("/nothing-yet");
+    if (dir.isEmpty() || !QDir().mkpath(none)) {
+        harnessFailure("S15.1387: the libraries could not be built");
+        return;
+    }
+    // GOAL: S15.1387 -- until the library has been read its page has a placeholder where each picture will be, over all of the view, and says
+    //       it is looking for wallpapers; not that there are none. The wallpapers then come exactly there.
+    // GOAL: S15.1388 -- the page of an empty library comes only once the library was read and is empty.
+    // WHY-THIS-SHAPE: a library nobody has asked to scan is still being read, for as long as the check looks. Each placeholder is compared
+    //       with a picture of a tile, so one a few pixels off, which would jump, is seen.
+    // CONTROL: app/qml/LibraryView.qml, control_batch.sh 2026-12-22, each alone, reverted: the placeholders 4 px lower -> red, "S15.1387: once
+    //       read (1), 0 of 16 placeholders"; one row of them -> red, "has 4 placeholders"; the "Looking for wallpapers…" line hidden -> red, "says
+    //       it is looking 0"; the empty page without its test of Loading -> red, "S15.1388: an empty library being read (1) shows 1 of 5 parts";
+    //       never shown -> red, "read (1), 0, with 0 placeholders".
+    // COVERAGE-ASSERT: the placeholders reach the bottom of the view, at least two rows of them, and as many were compared.
+    const QString looking = QStringLiteral("Looking for wallpapers…");
+    for (const QString& folder : {dir, none}) {
+        const bool empty = folder == none;
+        LibraryManager library(folder, 30);
+        Importer importer(root + QStringLiteral("/reading-drop"), folder, 30);
+        const auto view = loadLibrary(engine, window, library, importer);
+        if (!view || !settleEvents(window)) {
+            notVerified("S15.1387", "the library view did not load or was never laid out");
+            return;
+        }
+        // How many of the empty page's three texts and two buttons are shown.
+        const auto saysEmpty = [&] {
+            const auto texts = std::ranges::count_if(emptyPageSays(importer), [&](const QString& text) { return textReading(view.get(), text) != nullptr; });
+            return int(texts + std::ranges::count_if(QStringList{QStringLiteral("Import a wallpaper"), QStringLiteral("Open the library folder")}, [&](const QString& name) {
+                const QQuickItem* const button = buttonNamed(view.get(), name);
+                return button != nullptr && button->isVisible();
+            }));
+        };
+        const bool reading = library.state() == LibraryManager::State::Loading;
+        const QList<QRectF> places = placeholderPictures(view.get());
+        const bool looks = textReading(view.get(), looking) != nullptr;
+        const int emptyEarly = saysEmpty();
+        double lowest = 0;
+        double highest = 1e9;
+        for (const QRectF& r : places) {
+            lowest = std::max(lowest, r.bottom());
+            highest = std::min(highest, r.top());
+        }
+        library.rescan();
+        const bool read = waitUntil([&] { return library.state() == LibraryManager::State::Ready && (empty ? library.wallpapers().isEmpty() : library.wallpapers().size() >= kPackages); }, kWaitMs) &&
+                          settleEvents(window);
+        const qsizetype left = placeholderPictures(view.get()).size();
+        const bool stillLooks = textReading(view.get(), looking) != nullptr;
+        if (empty) {
+            expect(reading && emptyEarly == 0 && read && saysEmpty() == 5 && left == 0 && !stillLooks,
+                   QStringLiteral("S15.1388: an empty library being read (%1) shows %2 of 5 parts of the empty page; read (%3), %4, with %5 placeholders, still looking %6")
+                       .arg(reading).arg(emptyEarly).arg(read).arg(saysEmpty()).arg(left).arg(stillLooks));
+            continue;
+        }
+        QList<QRectF> pictures;
+        for (QQuickItem* tile : tilesOf(view.get())) {
+            for (const QQuickItem* item : allInheriting(tile, "QQuickItem")) pictures.append(rectOf(item));
+        }
+        const auto same = [](const QRectF& a, const QRectF& b) {
+            return std::abs(a.left() - b.left()) < 1 && std::abs(a.top() - b.top()) < 1 && std::abs(a.width() - b.width()) < 1 && std::abs(a.height() - b.height()) < 1;
+        };
+        const auto kept = std::ranges::count_if(places, [&](const QRectF& place) { return std::ranges::any_of(pictures, [&](const QRectF& r) { return same(place, r); }); });
+        const bool filled = lowest >= view->height() - 100 && highest < lowest - 200;
+        expect(reading && looks && emptyEarly == 0 && filled, QStringLiteral("S15.1387: being read (%1) the page says it is looking %2, shows %3 parts of the empty page, and has %4 placeholders from %5 to %6 of %7")
+                                                              .arg(reading).arg(looks).arg(emptyEarly).arg(places.size()).arg(highest).arg(lowest).arg(view->height()));
+        expect(read && !places.isEmpty() && kept == places.size() && left == 0 && !stillLooks,
+               QStringLiteral("S15.1387: once read (%1), %2 of %3 placeholders have a wallpaper's picture in their place; %4 are left, still looking %5")
+                   .arg(read).arg(kept).arg(places.size()).arg(left).arg(stillLooks));
+    }
+}
+
+void emptyPageInReach(QQmlEngine& engine, QQuickWindow& window, const QString& root) {
+    // Long, so the note naming it makes the page longer than the window even with the screens scrolled away.
+    const QString folder = root + QStringLiteral("/empty page #1") + QStringLiteral("/a folder with a long name").repeated(30);
+    const QString wallpapers = folder + QStringLiteral("/wallpapers");
+    QQmlComponent given(&engine);
+    given.setData(QByteArrayLiteral("import QtQuick\nimport WallpaperXStyle\nItem { readonly property real least: Theme.leastStageHeight\n signal openedByDesktop(url where) }"),
+                  QUrl(QStringLiteral("given.qml")));
+    const std::unique_ptr<QObject> desktop(given.create());
+    if (!QDir().mkpath(wallpapers) || !desktop) {
+        harnessFailure("S15.1389: the empty library, or what reads the style's least height, could not be made: " + given.errorString().toStdString());
+        return;
+    }
+    LibraryManager library(wallpapers, 30);
+    Importer importer(folder, wallpapers, 30);
+    library.rescan();
+    const double stage = desktop->property("least").toDouble();
+    const auto view = loadLibrary(engine, window, library, importer, {{QStringLiteral("stageHeight"), stage}});
+    if (!view || !waitUntil([&] { return library.state() == LibraryManager::State::Ready; }, kWaitMs)) {
+        expect(!view, QStringLiteral("S15.1389: the empty library was never read"));
+        return;
+    }
+    view->setSize(QSizeF(view->property("leastWidth").toDouble(), stage + view->property("leastHeight").toDouble()));
+    settleEvents(window);
+    // GOAL: S15.1389 -- at the window's least size the wheel brings every line and both buttons of an empty library's page into view, between
+    //       the tab row and the bottom; "Import a wallpaper" asks to import, "Open the library folder" shows it in the file manager, once.
+    // WHY-THIS-SHAPE: the view at the sizes Main.qml's minimumWidth and minimumHeight are made of, where the page has more than its room even past the
+    //       screens, which is checked. A line can be higher than that room, so its top and its bottom are each looked for; a button must be whole, and is
+    //       clicked where it is seen. The folder's name holds what a hand-made file: link gets wrong.
+    // CONTROL: control_batch.sh 2026-12-22, each alone, reverted: app/qml/LibraryView.qml, the page's head without the empty page's height, or
+    //       the empty page staying in its place past the screens (`y: 0`) -> red, "notches of the wheel show 5 of 8" and "7 of 8"; either button's
+    //       onClicked made `{}` -> red, "asked to import 0" and "opened 0 folder(s)"; app/library/importer.cpp, the folder's address written as
+    //       "file://" and the path -> red, "empty page #1" unescaped.
+    // COVERAGE-ASSERT: five parts, together higher than the view under its tab row.
+    QList<std::pair<QString, QQuickItem*>> parts;
+    for (const QString& text : emptyPageSays(importer)) parts.append({text.left(24), textReading(view.get(), text)});
+    parts.insert(2, {QStringLiteral("Import a wallpaper"), buttonNamed(view.get(), QStringLiteral("Import a wallpaper"))});
+    parts.insert(3, {QStringLiteral("Open the library folder"), buttonNamed(view.get(), QStringLiteral("Open the library folder"))});
+    QQuickItem* const gear = buttonNamed(view.get(), QStringLiteral("Settings"));
+    QQuickItem* const gridView = firstInheriting(view.get(), "QQuickGridView");
+    if (gear == nullptr || gridView == nullptr || std::ranges::any_of(parts, [](const auto& part) { return part.second == nullptr; })) {
+        expect(false, QStringLiteral("S15.1389: the empty library's page lacks a part: it reads [%1]").arg(textsUnder(view.get())));
+        return;
+    }
+    QSignalSpy toImport(view.get(), SIGNAL(importRequested()));
+    QSignalSpy opened(desktop.get(), SIGNAL(openedByDesktop(QUrl)));
+    QDesktopServices::setUrlHandler(QStringLiteral("file"), desktop.get(), "openedByDesktop");
+    const double bottom = rectOf(view.get()).bottom();
+    const bool beyond = rectOf(parts.last().second).bottom() - rectOf(parts.first().second).top() > view->height() - gear->height();
+    QSet<QString> seen;
+    double last = -1e9;
+    int notches = 0;
+    for (; notches < 100 && gridView->property("contentY").toDouble() > last; ++notches) {
+        last = gridView->property("contentY").toDouble();
+        const double top = rectOf(gear).bottom();
+        const auto inView = [&](double y) { return y >= top - 1 && y <= bottom + 1; };
+        for (const auto& [name, item] : parts) {
+            const QRectF r = rectOf(item);
+            const bool whole = inView(r.top()) && inView(r.bottom());
+            if (item->inherits("QQuickAbstractButton")) {
+                if (whole && !seen.contains(name)) {
+                    seen.insert(name);
+                    click(window, item);
+                }
+                continue;
+            }
+            if (inView(r.top())) seen.insert(name + QStringLiteral(" (top)"));
+            if (inView(r.bottom())) seen.insert(name + QStringLiteral(" (bottom)"));
+        }
+        wheelOver(window, view.get(), QPoint(0, -120));
+        settleEvents(window);
+    }
+    QDesktopServices::unsetUrlHandler(QStringLiteral("file"));
+    const QUrl where = opened.isEmpty() ? QUrl() : opened.first().value(0).toUrl();
+    QStringList inReach(seen.begin(), seen.end());
+    inReach.sort();
+    expect(beyond && seen.size() == 8,
+           QStringLiteral("S15.1389: at %1x%2 (its page longer than that %3), %4 notches of the wheel show %5 of 8: %6")
+               .arg(view->width()).arg(view->height()).arg(beyond).arg(notches).arg(seen.size()).arg(inReach.join(u", ")));
+    expect(toImport.size() == 1 && opened.size() == 1 && where == QUrl::fromLocalFile(wallpapers) && importer.problems().isEmpty(),
+           QStringLiteral("S15.1389: the buttons asked to import %1 time(s) and opened %2 folder(s), \"%3\"; problems [%4]")
+               .arg(toImport.size()).arg(opened.size()).arg(where.toString(), importer.problems().join(u'|')));
+}
+
 // S15.82: importing, as the library view offers it.
 void importerViews(QQmlEngine& engine, QQuickWindow& window, const QString& root) {
     const QString drop = root + QStringLiteral("/view-drop");
@@ -1685,13 +1865,12 @@ void importerViews(QQmlEngine& engine, QQuickWindow& window, const QString& root
     //       to import there and at the end of the tab row; Settings is there too. Each button asks for what it says, once a press.
     // WHY-THIS-SHAPE: pressed with real clicks, which also shows each is visible and enabled, and every request counted. The bars that
     //       tell how an import went, and Rescan, are Main.qml's and SettingsView.qml's.
-    // CONTROL: app/qml/LibraryView.qml, control_batch.sh 2026-12-22, each alone, reverted: the empty sentence's
+    // CONTROL: app/qml/LibraryView.qml, control_batch.sh 2026-12-22, each alone, reverted: the last note's
     //       `.arg(root.importer.dropDirectory)` made `.arg(root.library.directory)` -> red, "S15.82: the empty library reads"; the
     //       plus given `visible: root.listing` -> red, "S15.82: the empty library's buttons asked to import [1, 0]"; the gear's
     //       onClicked calling importRequested() -> red, "and for the settings 0".
-    const QString sentence = QStringLiteral("No wallpapers yet. Import a video, a picture, a Wallpaper Engine wallpaper or a .wpx file, or drop it on this window. "
-                                            "A .wpx put in %1 is imported by itself.").arg(importer.dropDirectory());
-    expect(textsUnder(view.get()).contains(sentence), QStringLiteral("S15.82: the empty library reads [%1], not \"%2\"").arg(textsUnder(view.get()), sentence));
+    const bool says = std::ranges::all_of(emptyPageSays(importer), [&](const QString& text) { return textReading(view.get(), text) != nullptr; });
+    expect(says, QStringLiteral("S15.82: the empty library reads [%1], not \"%2\"").arg(textsUnder(view.get()), emptyPageSays(importer).join(u'|')));
     QSignalSpy toImport(view.get(), SIGNAL(importRequested()));
     QSignalSpy toSettings(view.get(), SIGNAL(settingsRequested()));
     click(window, buttonNamed(view.get(), QStringLiteral("Import a wallpaper")));
@@ -2018,9 +2197,8 @@ void sourceProblems(QQmlEngine& engine, QQuickWindow& window, const QString& roo
     library.rescan();
     const bool steamOnly = waitUntil([&] { return library.state() == LibraryManager::State::Ready && library.wallpapers().isEmpty() && library.problems().size() == 1; }, kWaitMs) &&
                            settleEvents(window);
-    const QString none = QStringLiteral("No wallpapers yet. Import a video, a picture, a Wallpaper Engine wallpaper or a .wpx file, or drop it on this window. "
-                                            "A .wpx put in %1 is imported by itself.").arg(importer.dropDirectory());
-    expect(steamOnly && textReading(view.get(), none),
+    const bool says = std::ranges::all_of(emptyPageSays(importer), [&](const QString& text) { return textReading(view.get(), text) != nullptr; });
+    expect(steamOnly && says,
            QStringLiteral("P4.30: an empty library with only a Steam problem (reached %1) reads [%2]").arg(steamOnly).arg(textsUnder(view.get())));
 }
 
@@ -3518,6 +3696,8 @@ int main(int argc, char* argv[]) {
             runPhase("searchBox", [&] { searchBox(engine, window, scratch.path()); });
             runPhase("narrowTabs", [&] { narrowTabs(engine, window, scratch.path()); });
             runPhase("pageScrolls", [&] { pageScrolls(engine, window, scratch.path()); });
+            runPhase("whileReading", [&] { whileReading(engine, window, scratch.path()); });
+            runPhase("emptyPageInReach", [&] { emptyPageInReach(engine, window, scratch.path()); });
             runPhase("importerViews", [&] { importerViews(engine, window, scratch.path()); });
             runPhase("positionControls", [&] { positionControls(engine, window, scratch.path()); });
             runPhase("sourceProblems", [&] { sourceProblems(engine, window, scratch.path()); });

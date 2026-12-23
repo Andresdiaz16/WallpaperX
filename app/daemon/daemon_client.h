@@ -224,6 +224,9 @@ public:
 
     State state() const { return m_state; }
     QString unavailableReason() const { return m_unavailableReason; }
+    // Why every read and call fails while no daemon runs. Untrue once one does, so a sentence that is still shown then
+    // must not hold it.
+    static QString notRunning();
     // Whether it is Unavailable because no daemon runs. Any other failure to read it can have passed by now, and the
     // next call finds out.
     bool isAway() const;

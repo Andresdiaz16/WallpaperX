@@ -315,7 +315,8 @@ int main(int argc, char* argv[])
                                      {QStringLiteral("plasmaUpdate"), QVariant::fromValue(&plasmaUpdate)},
                                      {QStringLiteral("canMinimise"), desktopMinimises()}};
     const auto setupProperties = [&setup](bool blocking) {
-        return QVariantMap{{QStringLiteral("setup"), QVariant::fromValue(&setup)}, {QStringLiteral("blocking"), blocking}};
+        return QVariantMap{{QStringLiteral("setup"), QVariant::fromValue(&setup)}, {QStringLiteral("blocking"), blocking},
+                           {QStringLiteral("canMinimise"), desktopMinimises()}};
     };
     // The window a launch handing its files over raises.
     QPointer<QWindow> front;
