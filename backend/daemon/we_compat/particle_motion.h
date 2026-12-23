@@ -9,7 +9,7 @@
 // particles are does not depend on how often advance() is called; and a system started late, or left standing for longer than
 // a particle lives, is brought up to date by emitting only those that may still be alive, never by running through the time
 // between. Where maxcount holds particles back, which of them were held back follows from the history, so a system taken over
-// by another renderer is handed over whole (SceneParticles).
+// by another renderer is handed over whole (SceneParticles, particle_copies.h).
 //
 // Forces that depend on where a particle is or how fast it goes have no closed form. A system with any (ParticleSystem::stepped()) takes steps, of its
 // own time and never of the frames': each particle is held at the step past the clock and the one before, and shown between them
@@ -27,8 +27,9 @@
 // Two rules bound a scene, whatever its files say:
 // - The systems share kMaxSceneParticles by how many each can have alive (count()). Where that is more, one past its even share
 //   runs as if its file asked for as much less: of all it would give off and may hold, the same part.
-// - In a frame no more than kMaxSceneLooks emissions are looked at, counted as it is done. What a frame does not come to is
-//   never given off. Forces are counted among them, kForcesALook to one; as they run out steps grow longer, and then go without.
+// - In a frame no more than kMaxSceneLooks emissions are looked at, and kMaxUnseenLooks of systems that are only run, counted as it is done.
+//   What a frame does not come to is never given off. Forces are counted among them, kForcesALook to one; as they run out steps grow longer,
+//   and then go without.
 
 #include "particles.h"
 
@@ -43,10 +44,13 @@
 namespace wallpaperx::we {
 
 class Dice;
+class ParticleMotion;
 
 // As many of a stepped system's forces on one particle take about as long as giving one off; a turbulence and a vortex count for
 // three.
 inline constexpr std::size_t kForcesALook = 4;
+// And of particles or copies that are only counted through.
+inline constexpr std::size_t kCountedALook = 16;
 
 // What a scene's scripts last had a layer's systems do; as made, what runs from the scene's start, untouched.
 struct ParticleRun {
@@ -84,10 +88,72 @@ struct ParticleFactors {
 // Where a system's control points are in its layer's space and how they are turned, and past them the pointer. Nothing: it is not there,
 // so what starts from it gives nothing off, and what acts by it does not act.
 using ParticlePoints = std::array<std::optional<PuppetMatrix>, kControlPoints + 1>;
+using ParticlePointsUsed = std::array<bool, kControlPoints + 1>;
 // The sound's levels in 16 bands, the lowest first, 0 to 1.
 struct ParticleSound {
     std::array<float, 16> left{};
     std::array<float, 16> right{};
+};
+
+// What a particle is to the systems it sets off, as it is seen; its velocity and place in its layer's space, or for one that stays in the
+// scene in that.
+struct ParticleGiven {
+    ParticleVec position{};
+    ParticleVec velocity{};
+    ParticleVec rotation{};
+    ParticleVec turning{};
+    ParticleVec color{1, 1, 1};
+    double alpha = 1;
+    double size = 0;
+};
+// The one that set a system off, in that system's space, at two times of that system's own.
+struct ParticleHeritage {
+    ParticleGiven was;
+    ParticleGiven now;
+    double wasAt = 0;
+    double nowAt = 0;
+    // Whether it still did at the later of them.
+    bool lives = true;
+
+    ParticleGiven at(double time) const;
+};
+// Of a system that is to tell (ParticleTelling): a particle came to be, or died, at that time of the system's own.
+struct ParticleEvent {
+    enum class What { Birth, Death };
+    What what = What::Birth;
+    double at = 0;
+    // The particle's own number (ParticleMotion::id()), the same whatever the frame rate.
+    std::uint64_t by = 0;
+    // Of a birth: when it is to die.
+    double ends = 0;
+    ParticleGiven given;
+};
+struct ParticleTelling {
+    bool births = false;
+    bool deaths = false;
+    // All of what a particle is; else where it is alone, the rest of ParticleEvent::given as it is made.
+    bool whole = false;
+    // For how long after a particle's death what it set off may still be seen: so far back they are told of after a late start or a gap.
+    double reach = 0;
+};
+// A period of an emitter began, at that time of the system's own; `by` a number of its own, the same whatever the frame rate.
+struct ParticlePeriod {
+    double at = 0;
+    std::uint64_t by = 0;
+
+    auto operator<=>(const ParticlePeriod&) const = default;
+};
+// How a system that runs beside its parent begins, as the files have it.
+struct ParticleBeginning {
+    // That something does, by its system's seed (ParticleMotion's).
+    struct Turn {
+        std::uint64_t seed = 0;
+        double probability = 1;
+    };
+    // Its own, and those of all it runs beside: where one of them does not come, neither does this. It gives nothing off until the next time then.
+    std::vector<Turn> turns;
+    // It begins again with each of its parent's periods, not before the first: the shortest time between two. 0 for one that begins once.
+    double every = 0;
 };
 
 // A layer's space against the scene's, and what of the scene reaches its systems.
@@ -99,13 +165,28 @@ struct ParticleSpace {
     const ParticlePoints* points = nullptr;
     // Null for silence.
     const ParticleSound* sound = nullptr;
+    // Null for a system no particle set off.
+    const ParticleHeritage* heritage = nullptr;
+    // Of one with ParticleBeginning::every: its parent, brought up to date before it. Null for any other.
+    const ParticleMotion* parent = nullptr;
 };
+
+// Gives back what a burst took, once it is over.
+template <class T> void giveBack(std::vector<T>& held)
+{
+    constexpr std::size_t kSmall = 32;
+    if (held.capacity() > kSmall && held.capacity() > 4 * held.size()) held.shrink_to_fit();
+}
+
+// As a system takes them: each within what a factor may be, and those its file passes over left out.
+ParticleFactors takenBy(const ParticleSystem& system, ParticleFactors factors);
 
 // The points of a system there, its space's own `points` not asked. `pointer`: in the layer's space, nothing while it is not over the
 // scene's screen. `parent`: those of the system it is a child of, `fromParent` leading from that one's space to this one's; null for
-// a layer's own.
+// a layer's own. `used`: only those, null for all of them; the others are not there.
 ParticlePoints particlePoints(const ParticleSystem& system, const ParticleFactors& factors, const ParticleSpace& space,
-                              const std::optional<ParticleVec>& pointer, const ParticlePoints* parent, const PuppetMatrix& fromParent);
+                              const std::optional<ParticleVec>& pointer, const ParticlePoints* parent, const PuppetMatrix& fromParent,
+                              const ParticlePointsUsed* used = nullptr);
 
 // A particle as it is drawn: every number finite.
 struct ParticleLook {
@@ -130,7 +211,10 @@ class ParticleMotion {
 public:
     // `sheetFrames`: of the sprite sheet it is drawn with, 1 for a plain picture. `written`: the layer's count and lifetime as its file has them,
     // whatever a setting, an animation or a script makes of them later.
-    ParticleMotion(std::shared_ptr<const ParticleSystem> system, std::uint64_t seed, std::uint32_t sheetFrames, const ParticleFactors& written = {});
+    ParticleMotion(std::shared_ptr<const ParticleSystem> system, std::uint64_t seed, std::uint32_t sheetFrames, const ParticleFactors& written = {},
+                   const ParticleBeginning& beginning = {});
+    // Another of the same system, from its beginning; of one not advanced yet.
+    ParticleMotion another(std::uint64_t seed, std::uint32_t sheetFrames) const;
 
     // How many it can have alive then: what its emitters give off in the longest life, with what they give off at once, or what
     // lives if that is more; no more than maxcount and kMaxLiveParticles. Emitters that give off nothing more, or are paused, count
@@ -145,13 +229,42 @@ public:
     // The scene's time it stands at; 0 before the first advance().
     double time() const { return m_seconds.value_or(0); }
     std::size_t alive() const { return m_particles.size(); }
+    // Whether it was advanced at all; the system's own time; and that at a moment of the scene from there on, with those factors for the first.
+    bool begun() const { return m_seconds.has_value(); }
+    double clock() const { return m_clock; }
+    double clockAt(double seconds, const ParticleFactors& first) const { return ownTime(seconds, begun() ? m_factors : takenBy(*m_system, first)); }
+    // Its own time as it was first seen, or again after a script cleared it or a period of its parent's began it anew: what it gave off before that was
+    // never seen to come.
+    double shown() const { return m_shown; }
+    // How long nothing of it is left after it began, with those factors.
+    double lasts() const { return spanOf(*m_system, m_factors.lifetime).lasts; }
+    // Which points its particles go by, the pointer last.
+    const ParticlePointsUsed& pointsUsed() const { return m_points; }
+    // As advance() was last given them.
+    const ParticleFactors& factors() const { return m_factors; }
+
+    // What it is to tell from now on, and what it told since that was last cleared: births in the order they are given off, as the particles are.
+    void tell(const ParticleTelling& telling) { m_telling = telling; }
+    std::vector<ParticleEvent>& told() { return m_told; }
+    const std::vector<ParticleEvent>& told() const { return m_told; }
+    // Periods are kept for a child that begins again with them: the latest, and those that ended no longer ago than its particles live, `life` of the
+    // layer's lifetime.
+    void keepPeriods(double life);
+    // Whether one more may begin; and whether none was to by then, at least not where it stood since.
+    bool periodsToCome(const ParticleFactors& factors) const;
+    bool periodsOver(double seconds) const;
+    // The i-th's own number, which no other of its system has.
+    std::uint64_t id(std::size_t i) const { return m_particles[i].seed; }
+    // Where alone it is, unless `whole`.
+    ParticleGiven given(std::size_t i, const ParticleHeritage* heritage, bool whole) const;
     // Whether a later moment looks otherwise with these factors: something lives, may be emitted, or was asked for.
-    bool goesOn(const ParticleFactors& factors) const;
+    // `again`: it is to begin with one more of its parent's periods.
+    bool goesOn(const ParticleFactors& factors, bool again = false) const;
     // The scripts' word advance() last followed.
     const ParticleRun& run() const { return m_factors.run; }
     // Whether it has come to its end by itself by then: its emitters' durations are over, it gives nothing off at once any more,
-    // and nothing lives. An emission a layer's `count` holds at 0 may go on, and is not over.
-    bool finished(double seconds) const;
+    // and nothing lives. An emission a layer's `count` holds at 0 may go on, and is not over. `again` as for goesOn().
+    bool finished(double seconds, bool again = false) const;
 
     // The i-th alive as advance() left it, oldest first; `brightness` multiplies its colour.
     ParticleLook look(std::size_t i, const ParticleSpace& space, double brightness = 1) const;
@@ -186,6 +299,8 @@ private:
         std::uint64_t seed = 0;
 
         double end() const { return born + double(life); }
+        // How much of its life is over at that age.
+        double part(double age) const { return life > 0 ? std::clamp(age / life, 0.0, 1.0) : 1.0; }
     };
     // Of one of a stepped system: it is as at `to`, and was so at `from`; then the number of the step after.
     struct Stepping {
@@ -212,6 +327,8 @@ private:
         std::array<double, 3> times{};
         std::array<ParticlePoints, 3> way;
         std::array<bool, kControlPoints + 1> moves{};
+        // Each stood where the file puts it at all three: until the layer moves they stay so.
+        bool settled = false;
         // From the layer's space, which all these are in, to the scene's; nothing where the layer was squashed flat.
         std::optional<PuppetMatrix> toScene;
         // Until then, and from then on.
@@ -238,13 +355,11 @@ private:
     };
 
     std::uint32_t places() const { return m_places; }
-    // Each within what a factor may be, and those the system does not take left out.
-    ParticleFactors taken(ParticleFactors factors) const;
     // The point it starts from is there; and was since the advance() before.
     bool here(const ParticleEmitter& emitter) const { return !emitter.controlPoint || m_around.empty() || m_around.front().given[*emitter.controlPoint]; }
     bool stayed(const ParticleEmitter& emitter) const { return !emitter.controlPoint || m_around.empty() || m_around.front().stayed[*emitter.controlPoint]; }
     // The system's own time at the scene's `seconds`, which `held` lead up to.
-    double clockAt(double seconds, const ParticleFactors& held) const;
+    double ownTime(double seconds, const ParticleFactors& held) const;
     // Nothing of before is left with these: the first ones, or a script cleared it since.
     bool anew(const ParticleFactors& factors) const { return !m_seconds || factors.run.clears != m_factors.run.clears; }
     // How long it has given off particles by `clock` where it begins then: as long as the scene has run, for one no script
@@ -254,15 +369,28 @@ private:
     // How many each emitter is asked for with these that it has not given off.
     std::uint64_t askedFor(const ParticleFactors& factors) const;
 
+    // Whether what begins with that period, or 0, is not its turn.
+    bool refused(std::uint64_t by) const;
+    // Whether it is not its turn now; with `again`, whether it never is in any period to come.
+    bool passedOver(bool again) const;
+    // Its parent's periods it has not begun with yet, and when they are of its own time; but for those of which nothing can be left. Of those at once the
+    // last.
+    struct Again {
+        double at;
+        ParticlePeriod with;
+    };
+    std::vector<Again> beginnings(const ParticleSpace& space, double lifetime) const;
+    // Its emission begins, so long ago, and is brought to where it was `rests` ago.
+    void begin(double ago, double rests, const ParticleSpace& space, std::size_t most, double part, std::size_t& looks);
     // What each emitter gives off at once, that part of it, born at `at`, unless it was already. That is as the system starts;
     // where nothing would have been seen of it then, its layer being at no opacity or lifetime or its point not there, as soon as
     // something is. None is made that is dead by `to`, unless others still live then.
     void burst(double at, double to, const ParticleSpace& space, std::size_t most, double part, std::size_t& looks);
     // So many from each emitter now, in turn, that part of them.
     void giveOff(std::uint64_t each, const ParticleSpace& space, std::size_t most, double part, std::size_t& looks);
-    // Emits what falls between two times of the emission's, `behind` the system's, that part of it, moved to the later one: in the
+    // Emits what falls between two times of the emission's, `behind` the system's, that part of it, moved to the clock, `now` of the emission's: in the
     // order it is born, what periodic emitters give off at once as their periods begin among the rest.
-    void emit(double from, double to, double behind, const ParticleFactors& factors, const ParticleSpace& space, std::size_t most, double part,
+    void emit(double from, double to, double now, double behind, const ParticleFactors& factors, const ParticleSpace& space, std::size_t most, double part,
               std::size_t& looks);
     // One particle, born at `at` and moved on by `seconds`; held if it lives on after `until`. When it dies.
     double giveOne(std::size_t emitter, std::uint64_t number, std::uint64_t place, double at, double seconds, double until,
@@ -286,6 +414,21 @@ private:
     void fall(Particle& particle, const ParticleMovement& movement, double seconds, double speed, const ParticleSpace& space) const;
     // `position`, in the layer's space, moved off by what swings it at that age.
     ParticleVec swung(const Particle& particle, ParticleVec position, const ParticleVec& velocity, double age) const;
+
+    // Of one at `clock`: where it is seen, look(), and what it is to those it sets off; `stepping` null for one that stands where it is held.
+    Going seenAt(const Particle& particle, const Stepping* stepping, double clock, const ParticleSpace& space) const;
+    ParticleLook lookOf(const Particle& particle, const Stepping* stepping, double clock, const ParticleSpace& space, double brightness) const;
+    ParticleGiven givenOf(const Particle& particle, const Stepping* stepping, double clock, const ParticleHeritage* heritage, bool whole) const;
+    void tellBirth(const Particle& particle, const ParticleSpace& space, std::size_t& looks);
+    // Of one that is held as it was at `at` and dies by the clock, or that is brought to its end already.
+    void tellDeath(Particle particle, Stepping stepping, double at, double speed, const ParticleSpace& space, std::size_t& looks);
+    // Keeps the periods begun by then that nothing was due in yet.
+    void passPeriods(double until, std::size_t& looks);
+    bool keepsPeriods(const ParticleEmitter& emitter) const { return m_keeps && emitter.periodic; }
+    // Those added to the first `sorted` of them take their places, and those long gone go.
+    void sortPeriods(std::size_t sorted);
+    // Whether one may begin once it has given off particles for so long.
+    bool periodsAfter(double emitted) const;
 
     using Place = std::array<float, 3>;
     // The places kept of the i-th's way, m_kept of them, the n-th even time's at n modulo that; null without any. Room is made for a new one.
@@ -314,23 +457,28 @@ private:
     void makeRoom(double most, std::size_t looks);
     // By its steps to the one past the clock.
     void follow(Particle& particle, Stepping& stepping, Place* past, double speed, const ParticleSpace& space, std::size_t& looks);
+    // Of one of a layer that is not squashed flat.
+    Going goingOf(const Particle& particle, const ParticleSpace& space) const;
     void fasten(Going& at, const Particle& particle) const;
     void step(Going& at, Particle& particle, double from, double to, double speed, const ParticleSpace& space) const;
 
     std::shared_ptr<const ParticleSystem> m_system;
+    // Of the system, and of what it gives off and when, which is another one with each period it begins again with.
     std::uint64_t m_seed;
+    std::uint64_t m_giving;
     std::uint32_t m_sheetFrames;
+    ParticleBeginning m_beginning;
     std::uint32_t m_places;
     double m_longestLife;
     // What the file's parts make of it: goes by steps, the first of its movements, how many forces it has, hears the sound, which
-    // points are used, and whether by more than emitters that start from one that stays.
+    // points are used, the pointer last, and whether by more than emitters that start from one that stays.
     bool m_stepped;
     const ParticleMovement* m_movement = nullptr;
     std::size_t m_forces = 0;
     // What giving one particle off counts for among the looks.
     std::size_t m_each = 1;
     bool m_hears;
-    std::array<bool, kControlPoints> m_points;
+    ParticlePointsUsed m_points{};
     bool m_byPoints = false;
     // Something counts from each period's start.
     bool m_restarts = false;
@@ -347,6 +495,11 @@ private:
     // How far behind it the emission's time is, which stands while paused and starts over after a clear, and is what durations and
     // periods count; nothing until it begins.
     std::optional<double> m_behind;
+    double m_shown = 0;
+    // It was not its turn as it last began.
+    bool m_refused = false;
+    // The last of its parent's periods it began with, of that one's time.
+    std::optional<double> m_beganWith;
     // As last given, each within what a factor may be.
     ParticleFactors m_factors;
     // Of the system's time, when the last of what was given off at once as it started can be dead.
@@ -365,6 +518,18 @@ private:
     double m_ropeBegan = 0;
     double m_ropeEnds = 0;
     std::vector<Emission> m_emissions;
+    ParticleTelling m_telling;
+    std::vector<ParticleEvent> m_told;
+    // keepPeriods(), and since when they are.
+    struct Keeping {
+        double life;
+        double since;
+    };
+    std::optional<Keeping> m_keeps;
+    // In the order they began. One that was going already when the system was first shown, or again, began then.
+    std::vector<ParticlePeriod> m_periods;
+    // Every point used stands where the file puts it, unless a layer puts it elsewhere.
+    bool m_ownPoints = true;
     // One, once the system needs it; most do not.
     std::vector<Around> m_around;
     // Of an advance(): how many steps a particle may take, 0 for no forces, and the forces run that no look was taken for yet.
@@ -385,30 +550,5 @@ template <class Keep> void ParticleMotion::eachKept(double from, double to, Keep
 // The most each may take for all of them to fit in `whole`: those of `counts` at or below it have all of theirs, whatever their
 // order, and the rest as much as each other, one at least. Infinite where they all fit. Sorts `counts`.
 double evenShare(std::vector<double>& counts, double whole);
-
-// The systems of a scene, held apart from what draws them so that another renderer of the same scene goes on with them: those
-// its latest renderer runs, which a renderer before it may share.
-struct SceneParticles {
-    struct Key {
-        std::int64_t object = 0;
-        // Among the layer's (placedParticles()).
-        std::size_t place = 0;
-        std::string file;
-        bool operator==(const Key&) const = default;
-    };
-    struct Running {
-        Key key;
-        ParticleMotion motion;
-    };
-    std::vector<std::shared_ptr<Running>> systems;
-
-    // The latest scene time any of them stands at. None goes back, so the clock of whoever goes on with them starts no earlier.
-    double time() const
-    {
-        double latest = 0;
-        for (const auto& each : systems) latest = std::max(latest, each->motion.time());
-        return latest;
-    }
-};
 
 } // namespace wallpaperx::we

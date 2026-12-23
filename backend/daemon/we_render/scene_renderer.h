@@ -42,7 +42,7 @@
 // Descriptor sets of its own on every descriptor tier, with the binding layout shader_layout.h gives.
 // GPU thread only, destruction included; must be destroyed before the Device.
 
-#include "daemon/we_compat/particle_motion.h"
+#include "daemon/we_compat/particle_copies.h"
 #include "daemon/we_compat/scene.h"
 #include "daemon/we_compat/scene_files.h"
 #include "daemon/we_compat/scene_values.h"
@@ -636,6 +636,8 @@ private:
     void stepParticles(const Moment& at);
     // Where the control points of that system are now, whatever they go by.
     ParticlePoints pointsOf(const ParticleLayer& layer) const;
+    // The pointer in what is seen so; nothing while it is away.
+    std::optional<ParticleVec> pointerIn(const PuppetMatrix& seen, const std::optional<PuppetMatrix>& inverse) const;
     // A system's ropes as its particles stand, undivided but for how many pieces each part is to have. How many parts that is.
     double layRopes(ParticleLayer& layer, const Moment& at);
     // One's quads, `drawn` of them, into the buffer.
@@ -699,8 +701,11 @@ private:
     std::shared_ptr<SceneParticles> m_particles;
     // What stepParticles() left to draw, over every system shown: one a sprite, and one a piece of a rope.
     std::uint32_t m_particleQuads = 0;
-    // stepParticles()'s, by system.
-    std::vector<double> m_particleCounts;
+    // stepParticles()'s, by system: of those drawn, and of those that are only run.
+    std::array<std::vector<double>, 2> m_particleCounts;
+    // The same of the copies that particles set off, by child; and what each of those may hold, by layer.
+    std::vector<double> m_copyCounts;
+    std::vector<ParticleCopies::Room> m_particleRooms;
     // layRopes()'s, of one particle.
     std::vector<ParticlePast> m_way;
     // How far the camera of what has a depth stands before the scene's plane.

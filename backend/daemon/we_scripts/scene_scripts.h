@@ -13,6 +13,7 @@
 #include "pointer.h"
 #include "script_protocol.h"
 #include "sound_levels.h"
+#include "daemon/we_compat/particle_copies.h"
 #include "daemon/we_compat/scene.h"
 #include "daemon/we_compat/scene_values.h"
 #include "unique_fd.h"

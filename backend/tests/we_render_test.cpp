@@ -2663,7 +2663,7 @@ void particleDrawing()
 //       layer does not finish, which is seen first. The next build finds the child drawn by a renderer not known, so not at all, as an item changed
 //       on disk or a program that no longer builds leaves it. The script plays the layer again once isPlaying() says it is over:
 //       the particle there again is the layer having reported it.
-// CONTROL: control_batch.sh 2026-12-22 (T70e, f_kept again T72a with the beam), restored green, --phase particleFinished: backend/daemon/we_render/scene_renderer.cpp build() keeping the systems the
+// CONTROL: control_batch.sh 2026-12-22 (T70e, f_kept and f_any again 2026-12-23, T73b), restored green, --phase particleFinished: backend/daemon/we_render/scene_renderer.cpp build() keeping the systems the
 //       renderer before ran beside its own in SceneParticles (f_kept) -> "FAIL: a layer built again ...".
 void particleFinished()
 {
@@ -2719,7 +2719,7 @@ void particleFinished()
 // WHY-THIS-SHAPE: read from the systems the renderer ran (sharedParticles()), after drawing, so it is its own stepParticles() that
 //       is graded, not a copy; five bursts of 16,384 and one of 10 are past 65,536 by 16,394, which an uncut scene or one cut
 //       evenly with the small one would fail. The target is 8 x 8 to keep the card's memory small.
-// CONTROL: control_batch.sh 2026-12-21 (T70b), again 2026-12-22 (T71b), --phase particleSharing, backend/daemon/we_render/scene_renderer.cpp stepParticles() and running(), named
+// CONTROL: control_batch.sh 2026-12-21 (T70b), again 2026-12-23 (T73b, NVIDIA), --phase particleSharing, backend/daemon/we_render/scene_renderer.cpp stepParticles() and running(), named
 //       below.
 // GOAL (P4.536): a renderer built again as the scene plays (as for a new texture resolution) goes on with the same running
 //       systems, and draws the particles where they were.
@@ -3123,8 +3123,8 @@ void particleRefract()
 // WHY-THIS-SHAPE: copies are counted where production's vkCmdCopyImage lands, less those of the same scene with no particle, so the
 //       limit is of what the card is asked, not of what is listed. Each of the 40 is looked at, as a count alone does not say which.
 // CONTROL: control_batch.sh 2026-12-22 (T71b), Lavapipe with the validation layer off (it then warned there of particle draws), restored green, --phase particleCopies; all in
-//       backend/daemon/we_render/scene_renderer.cpp particleLayer(): no limit (c_nolimit) -> "the frame is copied 32 times ..."; a limit of 31 (c_drawn) -> "the first 32 ... are drawn";
-//       one left out not listed (c_untold) -> "each refracting system left out is listed".
+//       backend/daemon/we_render/scene_renderer.cpp particleDraws(), again 2026-12-23 (T73b, NVIDIA): no limit (c_nolimit) -> "the frame is copied 32 times ..."; a limit of 31 (c_drawn) -> "the first 32 ... are drawn";
+//       particleLayer() not listing one left out (c_untold) -> "each refracting system left out is listed".
 // COVERAGE-ASSERT: 32 seen and 8 not, of 40 places looked at.
 void particleCopies()
 {
@@ -3164,7 +3164,7 @@ void particleCopies()
 //       later: a trail in the scene keeps for its 3 s where it was laid, so a system left standing and caught up in one go strews it
 //       along the jump. A frame is drawn every 30th of a second in both: where none is drawn the jump is spread by design (P4-42F).
 // CONTROL: control_batch.sh 2026-12-22 (T71b), Lavapipe with the validation layer off (it then warned there of particle draws), restored green, --phase particleHidden; all in
-//       backend/daemon/we_render/scene_renderer.cpp: stepParticles() passing over hidden layers before advance() (h_rests) -> "a hidden layer that rests, jumps ... looks as one never
+//       backend/daemon/we_render/scene_renderer.cpp: stepParticles() passing over hidden layers before advance() (h_rests, h_unposed, again T73b) -> "a hidden layer that rests, jumps ... looks as one never
 //       hidden"; posePuppet() without carriesParticles (h_unposed) -> "a layer pinned to a puppet hidden with it looks as ..."; showNodes() ignoring
 //       `visible` (h_shown) -> "... the hidden one is not drawn meanwhile".
 // COVERAGE-ASSERT: the trail is looked for at both ends of the jump, or round the turn; the hidden one is seen to be hidden.
@@ -3242,8 +3242,8 @@ void particleHidden()
 //       not for how it is written. Without the mirrored ones a renderer that never leaves anything out would need no telling apart.
 // CONTROL: control_batch.sh 2026-12-22 (T71b), Lavapipe with the validation layer off (it then warned there of particle draws), restored green, --phase particleFacing; all in
 //       backend/daemon/we_render/scene_renderer.cpp: turnedOver() false for sprites (n_sprite) -> "a mirrored layer shows its particles", false for trails (n_trail) -> "a mirrored layer
-//       shows its trails", trails judged as sprites (n_asflat) -> "a layer turned round shows its trails"; particleLayer() not taking the
-//       material's cullsBack (n_both, again T72a) -> "a particle turned away by itself is not shown".
+//       shows its trails", trails judged as sprites (n_asflat) -> "a layer turned round shows its trails"; particleDraws() not taking the
+//       material's cullsBack (n_both, again T73b) -> "a particle turned away by itself is not shown".
 void particleFacing()
 {
     const std::string turned = R"(, {"name": "rotationrandom", "min": "0 3.1415927 0", "max": "0 3.1415927 0"})";
@@ -3270,7 +3270,8 @@ void particleFacing()
 
 // ---- ropes and rope trails (T72a) ------------------------------------------------------------------
 // Controls named from here on: control_batch.sh 2026-12-22 (T72a), Lavapipe with the validation layer on, --phase the phase they stand over, each
-// restored green; the file broken is backend/daemon/we_render/scene_renderer.cpp unless said.
+// restored green; the file broken is backend/daemon/we_render/scene_renderer.cpp unless said. Again 2026-12-23 (T73b, NVIDIA), as
+// layRopes() goes copy by copy now: d_color, d_order, d_gap, d_scroll, d_stands, m_side, m_mirror.
 
 // A made-up program for ropes: each corner is handed over where it belongs but for one unit an axis, as production takes the install's to
 // have it, and how far along the picture it is comes as 1 less that. With STRIPES the first half of each repeat is dark; with REFRACT
@@ -3626,6 +3627,564 @@ void ropeFacing()
     checkPixel(f, 30, 50, kRed, "a layer as it is shows its rope");
     checkPixel(f, 100, 50, kRed, "a mirrored layer shows its rope");
     checkPixel(f, 170, 50, kRed, "a layer turned round shows its rope");
+}
+
+// ---- systems set off by particles, as the renderer joins and draws them (T73b) -----------------------
+// Controls named from here on: control_batch.sh 2026-12-23 (T73b), the entry we_render on the card it finds, --phase the phase they stand over, each
+// restored green; the file broken is backend/daemon/we_render/scene_renderer.cpp unless said.
+
+// A made-up system: at its start one particle on its own place, unless said otherwise, which is as wide as it says and drawn in its colour.
+struct Sys {
+    std::string color = "255 0 0";
+    double life = 100;
+    double size = 6;
+    // Of its emitter besides its shape and its distances of 0; where it is empty, one at once.
+    std::string gives = "";
+    // More of its initializers, each with a comma before it; its operators and children.
+    std::string more = "";
+    std::string operators = "";
+    std::string children = "";
+    int flags = 0;
+    int most = 100;
+    bool seen = true;
+    // More of the file itself, each with a comma before it.
+    std::string rest = "";
+    std::string renderer = R"({"name": "sprite"})";
+    std::string material = "oneside";
+
+    operator std::string() const
+    {
+        return std::format(R"({{"material": "materials/{}.json", "maxcount": {}, "flags": {}, "emitter": [{{"name": "sphererandom", "distancemin": 0, "distancemax": 0, {}}}],
+            "initializer": [{{"name": "lifetimerandom", "min": {}, "max": {}}}, {{"name": "sizerandom", "min": {}, "max": {}}}, {{"name": "colorrandom", "min": "{}", "max": "{}"}}{}],
+            "operator": [{}], "renderer": [{}], "children": [{}]{}}})",
+                           material, most, flags, gives.empty() ? std::string(R"("rate": 0, "instantaneous": 1)") : gives, life, life, size, size, color, color, more, operators,
+                           seen ? renderer : "", children, rest);
+    }
+};
+// Emitting from a place, at once; at a rate; and in periods of `on` and `off` seconds, at once as each begins.
+std::string onceAt(const std::string& place, int many = 1) { return std::format(R"("rate": 0, "instantaneous": {}, "origin": "{}")", many, place); }
+std::string steadily(double rate, const std::string& more = "") { return std::format(R"("rate": {}{})", rate, more); }
+std::string inPeriods(double on, double off, const std::string& more = "")
+{
+    return std::format(R"("rate": 0, "instantaneous": 1, "flags": 4, "minperiodicdelay": {1}, "maxperiodicdelay": {1}, "minperiodicduration": {0}, "maxperiodicduration": {0}{2})", on, off,
+                       more);
+}
+// `type` empty for one that runs beside its parent.
+std::string kid(const std::string& file, const std::string& type, const std::string& origin = "0 0 0", const std::string& more = R"(, "maxcount": 1000)")
+{
+    return std::format(R"({{"name": "particles/{}.json", "type": "{}", "origin": "{}"{}}})", file, type.empty() ? "static" : type, origin, more);
+}
+Files systems(const std::vector<std::pair<std::string, std::string>>& named)
+{
+    Files files;
+    for (const auto& [name, text] : named) files.emplace_back("particles/" + name + ".json", text);
+    return ropeFiles(files);
+}
+Frame framesTo(Live& scene, double from, double until, double rate = 30)
+{
+    for (double frame = std::ceil(from * rate); frame / rate < until - 1e-9; ++frame) scene.at(frame / rate);
+    return scene.at(until);
+}
+
+// GOAL (P4.580): a child set off at a birth, at a death, going along, and beside its parent is drawn at its parent's particle, where the layer puts that, in a
+//       plain layer, a turned one and a mirrored one, for children that move with the layer and that stay in the scene; a parent with no renderer is not
+//       drawn itself and what it sets off is, the same. A rope of each copy lies at that copy's own place, none from one to the next.
+// WHY-THIS-SHAPE: pixels at places worked out from the files: the parent goes from 10 to 20 units along its layer in half a second and dies, and each kind of child
+//       stands aside of another point of that way, so one drawn at the layer's middle, at the parent's present place, or in the scene's axes misses
+//       its place in the turned or the mirrored layer. The children's material shows one side alone, so a copy whose space is not known to be mirrored
+//       is not there. The child at the birth is scaled twice, and seen 2.5 units off its middle, past its own 1.5.
+// CONTROL: eachMotion() giving every copy no origin of its own (d_origin) -> "FAIL: plain layer, parent drawn: what is set off at a birth is where that was";
+//       stepParticles() drawing copies without the layer (d_space) -> the same of the turned layer, taking one that stays in the scene for one that does not
+//       (d_stays) -> the same of the turned layer, staying in the scene; issue() never taking a layer for mirrored (d_facing) -> the same of the mirrored
+//       layer; copies drawn without what their file scales them by (d_linear) -> "... a child is drawn as large as its file says"; the layer put without its
+//       system's place (d_beside) -> "... what runs beside its parent is at that one's place"; backend/daemon/we_compat/particle_copies.cpp bringUp() leaving
+//       a follower where it began (d_goes) -> "... what goes along with a particle is at it", setOff() not told where a particle died (d_dies) -> "... what
+//       is set off at a death is where that was"; particleLayer() drawing a system without a renderer (d_parent) -> "FAIL: a parent with no renderer is not
+//       drawn"; stepParticles() not running one that is not drawn (d_unrun) -> "FAIL: plain layer, parent not drawn: what is set off at a birth ...";
+//       layRopes() leaving a copy's origin out (d_rope) -> "FAIL: a rope of each copy lies at its own place, none between two".
+void childDrawing()
+{
+    struct Layered {
+        const char* name;
+        const char* origin;
+        const char* more;
+        // To the canvas.
+        std::array<double, 2> (*at)(double x, double y);
+    };
+    static const Layered layers[] = {
+        {"plain layer", "12 25", "", [](double x, double y) { return std::array{12 + x, 25 + y}; }},
+        {"turned layer", "58 12", R"(, "angles": "0 0 1.5707963267949")", [](double x, double y) { return std::array{58 - y, 12 + x}; }},
+        {"mirrored layer", "96 25", R"(, "scale": "-1 1 1")", [](double x, double y) { return std::array{96 - x, 25 + y}; }},
+    };
+    for (const bool unseen : {false, true}) {
+        for (const int stays : {0, 1}) {
+            const auto child = [&](const char* color, double size = 6) { return std::string(Sys{.color = color, .size = size, .flags = stays}); };
+            const Files files = systems({
+                {"parent", Sys{.life = 0.5, .gives = onceAt("10 0 0"), .more = goes("20 0 0"), .operators = R"({"name": "movement"})",
+                               .children = kid("born", "eventspawn", "0 8 0", R"(, "scale": "2 2 1")") + ", " + kid("died", "eventdeath", "0 8 0") + ", " +
+                                           kid("goes", "eventfollow", "0 -8 0") + ", " + kid("beside", "", "0 -8 0"),
+                               .seen = !unseen}},
+                {"born", child("0 255 0", 3)}, {"died", child("0 0 255")}, {"goes", child("255 255 0")}, {"beside", child("255 255 255")}});
+            std::string objects;
+            int id = 0;
+            for (const Layered& layer : layers) {
+                ++id;
+                objects += wayLayer(id, "parent", layer.origin, layer.more);
+            }
+            auto drawn = live(sceneJson(objects), files);
+            if (!drawn) return;
+            const Frame early = framesTo(*drawn, 0, 0.25), late = framesTo(*drawn, 0.26, 1);
+            const auto sees = [&](const Frame& frame, const Layered& layer, double x, double y, Rgba want, const std::string& what) {
+                const auto [cx, cy] = layer.at(x, y);
+                checkPixel(frame, std::uint32_t(std::lround(2 * cx)), std::uint32_t(std::lround(100 - 2 * cy)), want, what);
+            };
+            for (const Layered& layer : layers) {
+                const std::string of = std::string(layer.name) + (unseen ? ", parent not drawn" : ", parent drawn") + (stays ? ", staying in the scene: " : ": ");
+                if (unseen) sees(early, layer, 15, 0, kClear, "a parent with no renderer is not drawn");
+                else sees(early, layer, 15, 0, kRed, of + "the parent's particle is drawn on its way");
+                sees(early, layer, 10, 8, kGreen, of + "what is set off at a birth is where that was");
+                // One that stays in the scene is as large as itself alone, as other systems that do are in a scaled layer.
+                if (!stays) sees(early, layer, 12.2, 8, kGreen, of + "a child is drawn as large as its file says");
+                sees(early, layer, 20, 8, kClear, of + "nothing is set off at a death before it");
+                // One that stays in the scene stays where it was given off, as its follower goes on.
+                sees(early, layer, stays ? 10 : 15, -8, kYellow, of + "what goes along with a particle is at it");
+                sees(late, layer, 20, 0, kClear, of + "the parent's particle is gone");
+                sees(late, layer, 20, 8, kBlue, of + "what is set off at a death is where that was");
+                sees(late, layer, stays ? 10 : 20, -8, kYellow, of + "what went along with a particle is where that died");
+                sees(late, layer, 0, -8, kWhite, of + "what runs beside its parent is at that one's place");
+            }
+        }
+    }
+
+    const std::string rope = ropeFile({.at = {{-6, 0}, {6, 0}}});
+    const std::string two = R"("rate": 0, "instantaneous": 1, "origin": "-20 0 0"}, {"name": "sphererandom", "distancemin": 0, "distancemax": 0, "rate": 0, "instantaneous": 1, "origin": "20 0 0")";
+    auto drawn = live(sceneJson(wayLayer(1, "parent", "50 25")), systems({{"parent", Sys{.gives = two, .children = kid("rope", "eventspawn"), .seen = false}}, {"rope", rope}}));
+    if (!drawn) return;
+    const Frame f = framesTo(*drawn, 0, 0.5);
+    const bool each = near(f.at(60, 50), kRed) && near(f.at(52, 50), kRed) && near(f.at(140, 50), kRed) && near(f.at(148, 50), kRed);
+    check(each && near(f.at(100, 50), kClear) && near(f.at(76, 50), kClear), "a rope of each copy lies at its own place, none between two");
+}
+
+// GOAL (P4.581): forty copies of one child take one draw, as one copy does, with the particles of every copy in it.
+// WHY-THIS-SHAPE: draws are counted where production's vkCmdDrawIndexed lands, for one copy and for forty of the same scene, so what else a scene draws counts in both; and each of
+//       the 80 particles is looked for at its own place, as a count alone passes with 39 of the copies missing. The file says a copy holds 2, so an index buffer made for
+//       one copy alone would be short of quads.
+// CONTROL: issue() drawing particles a quad at a time (m_each) -> "FAIL: forty copies of a child take as many draws as one"; ParticleLayer::alive() counting
+//       the first copy alone (m_first) -> "FAIL: the particles of every copy are drawn"; particleIndices() making the indices for one copy (v_index) -> the same line. P4.588, on
+//       we_render_lavapipe: issue() setting a line width no device feature allows for what copies draw (v_state) -> "FAIL: the drawing raised no Vulkan validation message".
+// COVERAGE-ASSERT: 80 places are looked at, 40 between them are clear.
+void childOneDraw()
+{
+    const auto place = [](int i) { return std::array<int, 2>{5 + 10 * (i % 10), 44 - 12 * (i / 10)}; };
+    const auto recorded = [&](int copies, Frame& f) -> std::optional<std::uint64_t> {
+        std::string gives;
+        for (int i = 0; i < copies; ++i) {
+            const auto [x, y] = place(i);
+            gives += (i > 0 ? std::string(R"(}, {"name": "sphererandom", "distancemin": 0, "distancemax": 0, )") : "") + onceAt(std::format("{} {} 0", x - 50, y - 25));
+        }
+        const std::string pair = onceAt("-2.5 0 0") + R"(}, {"name": "sphererandom", "distancemin": 0, "distancemax": 0, )" + onceAt("2.5 0 0");
+        auto drawn = live(sceneJson(wayLayer(1, "parent", "50 25")),
+                          systems({{"parent", Sys{.gives = gives, .children = kid("two", "eventspawn"), .most = 40, .seen = false}}, {"two", Sys{.size = 3, .gives = pair, .most = 2}}}));
+        if (!drawn) return std::nullopt;
+        drawn->at(0);
+        g_work.frame = {};
+        g_work.counting = true;
+        f = drawn->at(0.5);
+        g_work.counting = false;
+        return g_work.frame[Draws];
+    };
+    Frame one, many;
+    const auto alone = recorded(1, one), all = recorded(40, many);
+    if (!alone || !all) return;
+    check(*alone > 0, "one copy of a child takes a draw");
+    checkCount(*all, *alone, "forty copies of a child take as many draws as one");
+    int there = 0, between = 0;
+    for (int i = 0; i < 40; ++i) {
+        const auto [x, y] = place(i);
+        for (const int side : {-5, 5}) there += near(many.at(std::uint32_t(2 * x + side), std::uint32_t(100 - 2 * y)), kRed);
+        between += near(many.at(std::uint32_t(2 * x), std::uint32_t(100 - 2 * y)), kClear);
+    }
+    checkCount(there, 80, "the particles of every copy are drawn");
+    checkCount(between, 40, "nothing is drawn between a copy's two particles");
+}
+
+// GOAL (P4.582): in a layer whose particles set others off, the layer's size counts twice for systems that stay in the scene and once for those that move with the
+//       layer; in any other layer, also one with a child beside, it counts once.
+// WHY-THIS-SHAPE: INFERRED, not documented: read off recordings of Wallpaper Engine's stock power up (layer size 0.51) and rain splashes (1.59), so what is held here is our rule, not a
+//       fact about Wallpaper Engine. Widths are counted in pixels for a size of 2, where once and twice are 16 and 32; one width alone would pass with the size
+//       doubled everywhere or nowhere.
+// CONTROL: backend/daemon/we_compat/particle_copies.cpp: sized() never counting it twice (z_once, z_once_child) -> "FAIL: size, a parent that stays, its
+//       child too: the parent" and "FAIL: size, a parent that moves, its child stays: the child"; ParticleCopies() taking every parent for one that stays
+//       (z_parent) -> "FAIL: size, a parent that moves, its child stays: the parent", or every child (z_child) -> "FAIL: size, a parent that stays, its child
+//       moves: the child"; stepParticles() giving any system that stays the size twice (z_any, z_any_alone) -> "FAIL: size, a child beside, both stay: the
+//       parent" and "FAIL: size, a system alone that stays".
+void childSizes()
+{
+    const auto over = [](int stays, const std::string& child, const char* type) {
+        return std::string(Sys{.size = 4, .gives = onceAt("0 0 0"), .children = kid(child, type, "0 -24 0"), .flags = stays});
+    };
+    struct Case {
+        const char* name;
+        std::string file;
+        int parent;
+        int child;
+    };
+    const Case cases[] = {{"a parent that stays, its child too", over(1, "stays", "eventspawn"), 32, 32},
+                          {"a parent that moves, its child stays", over(0, "stays", "eventspawn"), 16, 32},
+                          {"a parent that stays, its child moves", over(1, "moves", "eventspawn"), 32, 16},
+                          {"both move", over(0, "moves", "eventspawn"), 16, 16},
+                          {"a child beside, both stay", over(1, "stays", ""), 16, 16},
+                          {"a system alone that stays", Sys{.size = 4, .flags = 1}, 16, 0}};
+    std::vector<std::pair<std::string, std::string>> named = {{"stays", Sys{.color = "0 255 0", .size = 4, .flags = 1}}, {"moves", Sys{.color = "0 255 0", .size = 4}}};
+    std::string objects;
+    for (std::size_t i = 0; i < std::size(cases); ++i) {
+        named.emplace_back(std::format("case{}", i), cases[i].file);
+        objects += wayLayer(int(i) + 1, std::format("case{}", i), std::format("{} 38", 8.5 + 16.5 * double(i)), R"(, "instanceoverride": {"size": 2})");
+    }
+    auto drawn = live(sceneJson(objects), systems(named));
+    if (!drawn) return;
+    const Frame f = framesTo(*drawn, 0, 0.5);
+    for (std::size_t i = 0; i < std::size(cases); ++i) {
+        // Upwards, where nothing else is.
+        const auto high = [&](double y, Rgba color) {
+            int lit = 0;
+            for (std::uint32_t row = 0; row < 100; ++row) lit += std::abs(double(row) - (100 - 2 * y)) < 24 && near(f.at(std::uint32_t(17 + 33 * i), row), color);
+            return lit;
+        };
+        const std::string of = std::format("size, {}", cases[i].name);
+        const auto wide = [&](int got, int want, const std::string& what) {
+            check(std::abs(got - want) <= 1, what.c_str());
+            if (std::abs(got - want) > 1) std::fprintf(stderr, "  %d pixels, wanted %d\n", got, want);
+        };
+        wide(high(38, kRed), cases[i].parent, cases[i].child == 0 ? of : of + ": the parent");
+        if (cases[i].child > 0) wide(high(14, kGreen), cases[i].child, of + ": the child");
+    }
+}
+
+// GOAL (P4.583): a scene asks for no more frames once nothing seen will move: with a child beside that begins again but can show nothing (its opacity, lifetime, count or
+//       probability 0), and with a system not drawn that nothing seen goes by, or whose follower by control points is over. One with a period, a birth or a death still to come goes on asking.
+// WHY-THIS-SHAPE: nextChange() after a second and more of frames, as the daemon asks it. Each kind that rests stands beside one that does not, with the same parent, as a renderer
+//       that asks for ever, or never, is right for half of them. Every parent is one that is not drawn and never ends, so it is only the child that could ask.
+// CONTROL: backend/daemon/we_compat/particle_motion.cpp: goesOn() not asking whether anything shows (q_shows, q_lives) -> "FAIL: rest: a child begun again of
+//       no opacity" and "... no lifetime", nor the count (q_count) -> "... no count", nor whether a burst is over (q_over) -> "FAIL: rest: what a death set
+//       off is over"; passedOver() passing no one over that begins again (q_roll) -> "... of probability 0"; periodsToCome() without the emitter's end
+//       (q_last) -> "... after its parent's last period". backend/daemon/we_compat/particle_copies.cpp Running::goesOn() without its parent's periods
+//       (q_period, q_rate) -> "FAIL: goes on: a period to come" and "... gives off at a rate", without its copies (q_alive) -> "FAIL: goes on: what was set
+//       off lives after its parent's last particle". ParticleLayer::goesOn() asking a child's own copies alone (q_birth, q_death) -> "FAIL: goes on: a birth
+//       to come" and "... a death to come"; eachSource() asking the parent of one that goes by points too (q_unseen) -> "FAIL: rest: a child over, by the
+//       particles of one not drawn"; every system run, backend/daemon/we_compat/particle_reader.cpp needOf(), and asked (q_nothing) -> "FAIL: rest: a child
+//       over, beside one not drawn".
+void childRest()
+{
+    struct Case {
+        const char* name;
+        bool goes;
+        // Until when frames are drawn.
+        double until;
+        std::string parent;
+        std::string child;
+        std::string layer = "";
+    };
+    const auto unseen = [](std::string gives, const std::string& child, double life = 0.2) { return std::string(Sys{.life = life, .gives = std::move(gives), .children = child, .seen = false}); };
+    const std::string again = inPeriods(0.5, 0.5), restarts = kid("child", "", "0 0 0", R"(, "flags": 2)");
+    const Sys brief{.life = 0.2};
+    const std::string pulled = R"({"name": "controlpointattract", "controlpoint": 1, "scale": 10})";
+    const Case cases[] = {
+        {"goes on: a period to come", true, 1.6, unseen(again, restarts), brief},
+        {"rest: a child begun again of no opacity", false, 1.6, unseen(again, restarts), brief, R"(, "instanceoverride": {"alpha": 0})"},
+        {"rest: a child begun again of no lifetime", false, 1.6, unseen(again, restarts), brief, R"(, "instanceoverride": {"lifetime": 0})"},
+        {"goes on: a child begun again that gives off at a rate", true, 1.6, unseen(again, restarts), Sys{.life = 0.2, .gives = steadily(10, R"(, "duration": 0.1)")}},
+        {"rest: a child begun again of no count", false, 1.6, unseen(again, restarts), Sys{.life = 0.2, .gives = steadily(10, R"(, "duration": 0.1)")}, R"(, "instanceoverride": {"count": 0})"},
+        {"rest: a child begun again of probability 0", false, 1.6, unseen(again, kid("child", "", "0 0 0", R"(, "flags": 2, "probability": 0)")), brief},
+        {"rest: a child begun again, after its parent's last period", false, 4, unseen(inPeriods(0.5, 0.5, R"(, "duration": 2)"), restarts), brief},
+        {"goes on: a birth to come", true, 3.2, unseen(steadily(0.4), kid("child", "eventspawn")), brief},
+        {"goes on: a death to come", true, 1, unseen("", kid("child", "eventdeath"), 2), brief},
+        {"rest: what a death set off is over", false, 3, unseen("", kid("child", "eventdeath"), 2), brief},
+        {"goes on: what was set off lives after its parent's last particle", true, 1, unseen("", kid("child", "eventdeath"), 0.5), Sys{.life = 2}},
+        {"rest: a child over, beside one not drawn", false, 1, unseen(steadily(10), kid("child", "")), brief},
+        {"rest: a child over, by the particles of one not drawn", false, 1, unseen(steadily(10), kid("child", "", "0 0 0", R"(, "flags": 1, "controlpointstartindex": 1)")),
+         Sys{.life = 0.2, .operators = pulled}},
+    };
+    for (const Case& each : cases) {
+        auto drawn = live(sceneJson(wayLayer(1, "parent", "50 25", each.layer)), systems({{"parent", each.parent}, {"child", each.child}}));
+        if (!drawn) return;
+        framesTo(*drawn, 0, each.until, 20);
+        const auto next = drawn->renderer->nextChange();
+        if (each.goes) check(next.has_value(), each.name);
+        else checkNotDue(next, each.name);
+    }
+}
+
+// GOAL (P4.584): what follows the pointer or the sound only by way of its parent, set off by its particles or going by them with a control point, moves with it, whether that parent is
+//       drawn or not, and the scene asks for the pointer or the sound for it; a scene where only a system not seen does, whose periods alone a child goes by, asks for neither.
+// WHY-THIS-SHAPE: the child's own file names neither pointer nor sound. The layer is turned, so points taken in the scene's axes miss. That the scene asks is held apart from that it moves: this
+//       test tells it the pointer whatever it asks, the daemon does not. The scene that asks for neither has a parent that does follow both, so one that asks for any system there is fails.
+// CONTROL: backend/daemon/we_compat/particle_reader.cpp needOf(): what set a child off passing nothing on (f_origin, f_origin_sound) -> "FAIL: pointer, set
+//       off, parent not drawn: the scene asks for the pointer" and "FAIL: sound, ...: the scene asks for the sound"; the particles its points go by passing
+//       nothing on (f_led, f_led_sound) -> the same of "by its points"; periods passing it on (f_all, f_all_sound, f_all_due) -> "FAIL: only periods: the
+//       scene asks for no pointer", "... no sound" and "... makes no frame due". pointerIn() giving none (f_nopointer) -> "FAIL: pointer, set off, parent not
+//       drawn: the child goes to the pointer"; stepParticles() not placing points at the parent's particles (f_points) -> the same of "by its points, parent
+//       drawn", nor telling the sound (f_silent) -> "FAIL: sound, set off, parent not drawn: the child comes with the sound"; particlesFollowPointer() false
+//       (f_due) -> "... the pointer's going makes a frame due"; soundSeen() asking the system's own file (f_deaf) -> "FAIL: sound, set off, parent not drawn:
+//       the scene asks for the sound".
+void childFollows()
+{
+    const std::string turned = R"(, "angles": "0 0 1.5707963267949")";
+    const std::string points = R"(, "controlpoint": [{"id": 1, "flags": 1, "offset": "0 0 0"}])";
+    const auto over = [](double x, double y) {
+        Pointer out;
+        out.emplace();
+        out->x = x;
+        out->y = y;
+        return out;
+    };
+    const std::string child = Sys{.color = "0 255 0", .life = 0.1}, led = Sys{.color = "0 255 0", .life = 0.1, .gives = steadily(60, R"(, "controlpoint": 1)")};
+    const std::string byPoints = R"(, "flags": 1, "controlpointstartindex": 1)";
+    for (const bool seen : {true, false}) {
+        for (const bool set : {true, false}) {
+            const std::string of = std::string(set ? "set off, " : "by its points, ") + (seen ? "parent drawn: " : "parent not drawn: ");
+            const std::string kids = set ? kid("child", "eventspawn") : kid("child", "", "0 0 0", byPoints);
+            {
+                const std::string parent = Sys{.life = 0.1, .size = 10, .gives = steadily(30, R"(, "controlpoint": 1)"), .children = kids, .seen = seen, .rest = points};
+                auto drawn = live(sceneJson(wayLayer(1, "parent", "50 25", turned)), systems({{"parent", parent}, {"child", set ? child : led}}));
+                if (!drawn) return;
+                check(drawn->renderer->followsPointer(), ("pointer, " + of + "the scene asks for the pointer").c_str());
+                const Pointer first = over(0.2, 0.3), then = over(0.8, 0.7);
+                drawn->at(0);
+                drawn->renderer->point({&first, 1}, 200, 100, 0);
+                const Frame before = framesTo(*drawn, 0.01, 0.8);
+                const std::uint64_t revision = drawn->renderer->pointerRevision();
+                drawn->renderer->point({&then, 1}, 200, 100, 0.8);
+                check(drawn->renderer->pointerRevision() != revision, ("pointer, " + of + "the pointer's going makes a frame due").c_str());
+                const Frame after = framesTo(*drawn, 0.81, 1.6);
+                checkPixel(before, 40, 30, kGreen, "pointer, " + of + "the child is at the pointer");
+                checkPixel(after, 160, 70, kGreen, "pointer, " + of + "the child goes to the pointer");
+                checkPixel(after, 40, 30, kClear, "pointer, " + of + "nothing is left where the pointer was");
+            }
+            {
+                const std::string hears = R"(, "audioprocessingmode": 3, "audioprocessingbounds": "0 1", "audioprocessingfrequencyend": 15)";
+                const std::string parent = Sys{.life = 0.1, .size = 10, .gives = steadily(30, hears), .children = kids, .seen = seen};
+                // By its points it is where the parent's particle is, 10 units up; without one its point is on its own middle.
+                std::string moved = parent;
+                moved.replace(moved.find(R"("rate")"), 6, R"("origin": "10 0 0", "rate")");
+                auto drawn = live(sceneJson(wayLayer(1, "parent", "50 25", turned)), systems({{"parent", moved}, {"child", set ? child : led}}));
+                if (!drawn) return;
+                check(drawn->renderer->takesSound() && drawn->renderer->followsSound(), ("sound, " + of + "the scene asks for the sound").c_str());
+                checkPixel(framesTo(*drawn, 0, 0.5), 100, 30, kClear, "sound, " + of + "in silence nothing is there");
+                SoundLevels loud;
+                loud.left.fill(1);
+                loud.right.fill(1);
+                drawn->renderer->setSound(loud);
+                checkPixel(framesTo(*drawn, 0.51, 1.2), 100, 30, kGreen, "sound, " + of + "the child comes with the sound");
+            }
+        }
+    }
+    const std::string both = inPeriods(0.3, 0.3, R"(, "controlpoint": 1, "audioprocessingmode": 3)");
+    auto drawn = live(sceneJson(wayLayer(1, "parent", "50 25")),
+                      systems({{"parent", Sys{.life = 0.1, .gives = both, .children = kid("child", "", "0 0 0", R"(, "flags": 2)"), .seen = false, .rest = points}}, {"child", Sys{.color = "0 255 0", .life = 1}}}));
+    if (!drawn) return;
+    checkPixel(framesTo(*drawn, 0, 0.5), 100, 50, kGreen, "only periods: the child is drawn");
+    check(!drawn->renderer->followsPointer(), "only periods: the scene asks for no pointer");
+    check(!drawn->renderer->takesSound() && !drawn->renderer->followsSound(), "only periods: the scene asks for no sound");
+    const std::uint64_t revision = drawn->renderer->pointerRevision();
+    const Pointer there = over(0.2, 0.3);
+    drawn->renderer->point({&there, 1}, 200, 100, 0.5);
+    check(drawn->renderer->pointerRevision() == revision, "only periods: the pointer's going makes no frame due");
+}
+
+// GOAL (P4.585): systems that are only run take no room and no looks from those drawn: four that hold all they may and look a lot, not seen, leave the drawn ones of the scene as they are without them.
+// WHY-THIS-SHAPE: whole pictures and counts of the scene with and without them, first drawn five seconds late, where most is looked for at once, and some frames on. The drawn ones
+//       ask for nearly all a scene may hold, so any part the others took would show; those are before them in the scene, so they would be served first. They have a child that is seen but
+//       never comes (probability 0), as without one they would not be run at all: that they are run is counted.
+// CONTROL: stepParticles() counting them among those drawn (u_room), or taking their looks from the same (u_looks) -> "FAIL: systems only run leave the drawn
+//       ones all their particles", the last also (u_picture) -> "FAIL: systems only run leave the picture as it is without them".
+// COVERAGE-ASSERT: the hostile ones are seen to hold 40,000 particles at least.
+void childUnseen()
+{
+    std::string force;
+    for (int i = 0; i < 4; ++i) force += std::string(i > 0 ? ", " : "") + R"({"name": "turbulence", "speedmin": 30, "speedmax": 60})";
+    const std::string hog = Sys{.gives = steadily(16000), .operators = force, .children = kid("never", "eventspawn", "0 0 0", R"(, "maxcount": 1, "probability": 0)"), .most = 16384, .seen = false};
+    std::string shortLived = hog;
+    shortLived.replace(shortLived.find(R"("min": 100, "max": 100)"), 22, R"("min": 1, "max": 1)");
+    const std::string crowd = R"({"material": "materials/way.json", "maxcount": 16384, "emitter": [{"name": "boxrandom", "rate": 0, "instantaneous": 16384, "distancemax": "12 20 0"}],
+        "initializer": [{"name": "lifetimerandom", "min": 100, "max": 100}, {"name": "sizerandom", "min": 1, "max": 1}], "renderer": [{"name": "sprite"}]})";
+    struct Seen {
+        Frame late, after;
+        std::size_t drawn = 0, unseen = 0;
+    };
+    const auto played = [&](bool hostile) -> std::optional<Seen> {
+        std::string objects = R"({"id": 1, "image": "models/yellow.json", "origin": "3 3 0", "size": "2 2"})";
+        for (int id = 2; hostile && id < 6; ++id) objects += wayLayer(id, "hog", "50 25");
+        for (int id = 6; id < 9; ++id) objects += wayLayer(id, "crowd", std::format("{} 25", 20 + 30 * (id - 6)));
+        auto drawn = live(sceneJson(objects), systems({{"hog", shortLived}, {"never", Sys{}}, {"crowd", crowd}}));
+        if (!drawn) return std::nullopt;
+        Seen out;
+        out.late = drawn->at(5);
+        const auto shared = drawn->renderer->sharedParticles();
+        if (!shared) return std::nullopt;
+        for (const auto& each : shared->systems) out.drawn += each->key.object >= 6 ? each->motion.alive() : 0;
+        out.after = framesTo(*drawn, 5.01, 6);
+        for (const auto& each : shared->systems) out.unseen += each->key.object < 6 ? each->motion.alive() : 0;
+        return out;
+    };
+    const auto without = played(false), with = played(true);
+    if (!without || !with) return harnessFailure("the scene's particles are not there");
+    check(with->unseen >= 40000, std::format("the hostile systems are run, {} particles of them", with->unseen).c_str());
+    checkCount(without->drawn, 3 * 16384, "the drawn systems fit without them");
+    checkCount(with->drawn, without->drawn, "systems only run leave the drawn ones all their particles");
+    check(with->late.bgra == without->late.bgra && with->after.bgra == without->after.bgra, "systems only run leave the picture as it is without them");
+}
+
+// A parent that flies and dies, with a child of every kind, each in a colour of its own.
+Files familyFiles()
+{
+    return systems({{"parent", Sys{.life = 0.61, .gives = steadily(7.3), .more = goes("20 6 0"), .operators = R"({"name": "movement"})",
+                                             .children = kid("born", "eventspawn", "0 12 0") + ", " + kid("died", "eventdeath", "0 -6 0") + ", " + kid("goes", "eventfollow", "0 6 0") + ", " +
+                                                         kid("beside", "", "-20 -10 0") + ", " + kid("points", "", "0 0 0", R"(, "flags": 1, "controlpointstartindex": 1)")}},
+                               {"born", Sys{.color = "0 255 0", .life = 0.7, .size = 3}}, {"died", Sys{.color = "0 0 255", .life = 0.9, .size = 3, .flags = 1}},
+                               {"goes", Sys{.color = "255 255 0", .life = 0.4, .size = 2, .gives = steadily(23)}},
+                               {"beside", Sys{.color = "255 255 255", .life = 0.5, .gives = steadily(3.1), .more = goes("9 0 0"), .operators = R"({"name": "movement"})"}},
+                               {"points", Sys{.color = "255 0 255", .life = 0.05, .size = 2, .gives = steadily(200, R"(, "controlpoint": 1)")}}});
+}
+
+// GOAL (P4.586): as a script pauses a layer, stops it and plays it, its children go as the rules say: paused, what runs beside gives nothing more off, while what was set off stays, and a particle dying then still sets
+//       off its child; stopped, nothing is left; played, all of it comes anew. A layer is not over for its script while what it set off lives.
+// GOAL (P4.587): a scene of every kind of child first drawn late looks as one that ran from its start.
+// WHY-THIS-SHAPE: through the scripts' own process, as the renderer's part is that every system of the layer hears the same word. Each kind has a colour and a place of its own. That the
+//       layer is not over is seen by a script that plays it again when it is: the parent's particle must not be there again while the child lives, and must be after. Late against
+//       run, whole pictures are held, at the places and colours of children living 100 s and short ones alike.
+// CONTROL: valuesOf() keeping the script's word from all but the layer's own system (w_word) -> "FAIL: paused: what runs beside gives off nothing more".
+//       backend/daemon/we_compat/particle_copies.cpp stepTo(): copies cleared as the layer pauses (w_pause) -> "FAIL: paused: what was set off stays",
+//       nothing set off while it is paused (w_dies) -> "FAIL: paused: a particle that dies sets off its child", copies not cleared (w_stop) -> "FAIL:
+//       stopped: nothing is left", nothing set off once it was stopped (w_anew, w_anew_dies) -> "FAIL: played again: each child is there anew" and "... sets
+//       off its child"; Running::finished() never true (w_never) -> "FAIL: a layer is over once what it set off is".
+//       backend/daemon/we_scripts/scene_scripts.cpp withFinished() asking the layer's own particles alone (w_over) -> "FAIL: a layer is not over while what
+//       it set off lives". backend/daemon/we_compat/particle_motion.cpp and particle_copies.cpp not going back for deaths before a late start (w_late) -> "FAIL: a scene shown late
+//       looks as one that ran".
+void childScripts()
+{
+    const auto scripted = [](const std::string& script, const Files& files) -> std::pair<std::unique_ptr<Live>, std::shared_ptr<SceneScripts>> {
+        const std::string scene = sceneJson(wayLayer(1, "parent", "50 25", R"(, "name": "burst")") +
+                                            R"(, {"id": 2, "name": "asks", "image": "models/white.json", "origin": "5 5 0", "size": "4 4", "alpha": {"value": 1, "script": ")" + script + R"("}})");
+        auto drawn = live(scene, files);
+        if (!drawn) return {};
+        Gpu* g = gpu();
+        drawn->renderer.reset();
+        const auto read = fixtureScene(drawn->files, scene, files);
+        if (!read) return {};
+        SceneScripting scripting;
+        scripting.program = WALLPAPERX_SCENE_SCRIPTS_PATH;
+        scripting.wait = std::chrono::seconds(10);
+        drawn->renderer.emplace(g->device, *read, *drawn->files, *g->compiler, std::span<const Setting>{}, std::nullopt, wallpaperx::GiveWay::inPlace(),
+                                wallpaperx::we::SceneMemory{kLiveLimit, wallpaperx::TextureResolution::Automatic}, &scripting);
+        if (!scripting.scripts) {
+            harnessFailure("the scene's script was not started");
+            return {};
+        }
+        return {std::move(drawn), scripting.scripts};
+    };
+    const auto step = [](Live& drawn, SceneScripts& scripts, int tenth) {
+        scripts.update(tenth / 10.0, std::chrono::seconds(10));
+        return drawn.at(tenth / 10.0);
+    };
+    {
+        const std::string children = kid("born", "eventspawn", "0 10 0") + ", " + kid("died", "eventdeath", "15 10 0") + ", " + kid("beside", "", "15 0 0");
+        const Files files = systems({{"parent", Sys{.life = 1, .children = children}}, {"born", Sys{.color = "0 255 0"}}, {"died", Sys{.color = "0 0 255"}},
+                                     {"beside", Sys{.color = "255 255 255", .life = 0.15, .gives = steadily(30)}}});
+        auto [drawn, scripts] = scripted("let n = 0; export function update() { const b = thisScene.getLayer('burst'); if (n == 5) b.pause(); if (n == 20) b.stop(); if (n == 25) b.play(); n++; }", files);
+        if (!drawn) return;
+        std::vector<Frame> frames;
+        for (int tenth = 0; tenth <= 40; ++tenth) frames.push_back(step(*drawn, *scripts, tenth));
+        if (scripts->ended() || scripts->pending()) return harnessFailure("the scene's script did not answer");
+        const auto sees = [&](int tenth, bool parent, bool born, bool died, bool beside) {
+            const Frame& f = frames[std::size_t(tenth)];
+            return std::array{near(f.at(100, 50), parent ? kRed : kClear), near(f.at(100, 30), born ? kGreen : kClear), near(f.at(130, 30), died ? kBlue : kClear),
+                              near(f.at(130, 50), beside ? kWhite : kClear)};
+        };
+        check(std::ranges::all_of(sees(4, true, true, false, true), std::identity()), "playing: each child is there as its file says");
+        const auto paused = sees(18, false, true, true, false);
+        check(paused[1], "paused: what was set off stays");
+        check(paused[2], "paused: a particle that dies sets off its child");
+        check(paused[3], "paused: what runs beside gives off nothing more");
+        check(std::ranges::all_of(sees(23, false, false, false, false), std::identity()), "stopped: nothing is left");
+        check(std::ranges::all_of(sees(29, true, true, false, true), std::identity()), "played again: each child is there anew");
+        check(sees(40, false, true, true, true)[2], "played again: a particle that dies sets off its child");
+    }
+    {
+        const Files files = systems({{"parent", Sys{.life = 0.5, .children = kid("died", "eventdeath", "15 10 0")}}, {"died", Sys{.color = "0 0 255", .life = 1}}});
+        auto [drawn, scripts] = scripted("export function update() { const b = thisScene.getLayer('burst'); if (!b.isPlaying()) b.play(); }", files);
+        if (!drawn) return;
+        bool early = false, again = false, lives = false;
+        for (int tenth = 0; tenth <= 22; ++tenth) {
+            const Frame f = step(*drawn, *scripts, tenth);
+            const bool there = near(f.at(100, 50), kRed);
+            if (tenth >= 7 && tenth <= 14) early = early || there;
+            if (tenth == 10) lives = near(f.at(130, 30), kBlue);
+            if (tenth >= 16) again = again || there;
+        }
+        if (scripts->ended() || scripts->pending()) return harnessFailure("the scene's script did not answer");
+        check(lives, "what the layer's last particle set off lives on");
+        check(!early, "a layer is not over while what it set off lives");
+        check(again, "a layer is over once what it set off is");
+    }
+
+    const Files all = familyFiles();
+    std::optional<Frame> ran, late;
+    if (auto drawn = live(sceneJson(wayLayer(1, "parent", "40 25")), all)) ran = framesTo(*drawn, 0, 3);
+    if (auto drawn = live(sceneJson(wayLayer(1, "parent", "40 25")), all)) late = drawn->at(3);
+    if (!ran || !late) return;
+    // Where a particle lies a hair off, its edge falls on the pixel beside: that much is let pass, a particle more or less, or two pixels aside, is not.
+    const auto has = [](const Frame& f, std::uint32_t x, std::uint32_t y, Rgba want) {
+        for (std::uint32_t py = y - 1; py <= y + 1; ++py) {
+            for (std::uint32_t px = x - 1; px <= x + 1; ++px) {
+                if (near(f.at(px, py), want)) return true;
+            }
+        }
+        return false;
+    };
+    int apart = 0;
+    std::array<int, 5> shown{};
+    const std::array<Rgba, 5> colors = {kRed, kGreen, kBlue, kYellow, kWhite};
+    for (std::uint32_t y = 1; y < 99; ++y) {
+        for (std::uint32_t x = 1; x < 199; ++x) {
+            const Rgba a = ran->at(x, y), b = late->at(x, y);
+            apart += !has(*late, x, y, a) || !has(*ran, x, y, b);
+            for (std::size_t i = 0; i < colors.size(); ++i) shown[i] += near(a, colors[i]);
+        }
+    }
+    check(std::ranges::all_of(shown, [](int many) { return many >= 10; }), "the scene that ran shows its parent and each kind of child");
+    checkCount(apart, 0, "a scene shown late looks as one that ran");
+}
+
+// GOAL (P4.586): a layer hidden for a while, whose place jumps meanwhile, draws its children when shown again as one never hidden.
+// WHY-THIS-SHAPE: whole pictures of two renderers given the same times, at once as it is shown and later; the child set off at a death stays in the scene, so one caught up in one go
+//       would strew it along the jump. Both draw a frame every 30th of a second (P4.556).
+// CONTROL: stepParticles() passing over hidden layers before advance() (h_kids) -> "FAIL: a hidden layer shown again draws its children as one never hidden".
+// COVERAGE-ASSERT: the hidden one is seen to be hidden, and the other not.
+void childHidden()
+{
+    const std::string scene = sceneJson(std::format(R"({{"id": 1, "particle": "particles/parent.json", "visible": {{"user": "show", "value": true}},
+        "origin": {{"animation": {{"c0": [{}], "options": {{"fps": 30, "length": 200, "mode": "single"}}}}, "value": "25 25 0"}}}})",
+                                                    keys({{0, 25}, {70, 25}, {71, 70}, {200, 70}})));
+    const Files files = familyFiles();
+    const auto played = [&](bool hides) {
+        const Setting on[] = {setting("show", Setting::Type::Bool, true)}, off[] = {setting("show", Setting::Type::Bool, false)};
+        std::vector<Frame> out;
+        auto drawn = live(scene, files, on);
+        for (int i = 0; drawn && i <= 100; ++i) {
+            if (hides && i == 15) drawn->renderer->apply(off);
+            if (hides && i == 75) drawn->renderer->apply(on);
+            Frame f = drawn->at(i / 30.0);
+            if (i >= 74) out.push_back(std::move(f));
+        }
+        return out;
+    };
+    const std::vector<Frame> never = played(false), hidden = played(true);
+    if (never.empty() || hidden.empty()) return;
+    check(allClear(hidden[0]) && !allClear(never[0]), "the hidden layer is not drawn meanwhile, the other is");
+    int differ = 0;
+    for (std::size_t i = 1; i < never.size(); ++i) differ += never[i].bgra != hidden[i].bgra;
+    checkCount(differ, 0, "a hidden layer shown again draws its children as one never hidden");
 }
 
 // A one-level RGBA8 .tex of a `w` x `h` atlas with a TEXS0003 frame table of `frameW` x `frameH` frames,
@@ -9036,6 +9595,8 @@ int main(int argc, char** argv)
         {"particleTrail", particleTrail}, {"particleRefract", particleRefract}, {"particleCopies", particleCopies},
         {"particleHidden", particleHidden}, {"particleFacing", particleFacing},
         {"ropeDrawing", ropeDrawing}, {"ropeCurve", ropeCurve}, {"ropeRefract", ropeRefract}, {"ropeLimits", ropeLimits}, {"ropeFacing", ropeFacing},
+        {"childDrawing", childDrawing}, {"childOneDraw", childOneDraw}, {"childSizes", childSizes}, {"childRest", childRest}, {"childFollows", childFollows},
+        {"childUnseen", childUnseen}, {"childScripts", childScripts}, {"childHidden", childHidden},
         {"puppetBending", puppetBending}, {"puppetPosed", puppetPosed}, {"puppetTiming", puppetTiming},
         {"spriteFrames", spriteFrames}, {"paddedPictures", paddedPictures}, {"shaderTime", shaderTime}, {"soundShader", soundShader},
         {"stageValues", stageValues}, {"liveSettings", liveSettings}, {"recordOnce", recordOnce},     {"ignoredLog", ignoredLog},
