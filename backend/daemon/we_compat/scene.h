@@ -468,7 +468,7 @@ struct Scene {
     // Every effect file an image layer, or a text layer that is read, names: read, or why not, a sentence.
     // One not read is not drawn, and costs the scene nothing else.
     std::map<std::string, std::expected<Effect, std::string>> effects;
-    // Every particle system a layer, or another as its child from the start, names: read, or why not, a sentence. One not read is not
+    // Every particle system a layer, or another as its child, names: read, or why not, a sentence. One not read is not
     // drawn, and costs the scene nothing else; one whose material is not is `hidden`. placedParticles() lays out a layer's.
     ParticleSystems particles;
     // Every puppet a model that draws its own picture names: read, or why not, a sentence. puppetOf() says what is drawn.
@@ -539,6 +539,8 @@ struct NotDrawn {
     std::string what;
 };
 std::vector<NotDrawn> notDrawn(const Scene& scene);
+// The last step of whoever makes such a list, as names of a file's are put into it raw: every `what` is one line of valid UTF-8 from then on.
+void makePrintable(std::vector<NotDrawn>& items);
 // Whether a script has one of the functions that are told of the music playing.
 bool callsMedia(std::string_view script);
 // Whether a script asks for the sound's levels.

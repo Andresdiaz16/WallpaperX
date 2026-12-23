@@ -32,10 +32,12 @@ inline constexpr std::size_t kMaxParticleSteps = 16;
 inline constexpr std::uint32_t kMaxLiveParticles = 16384;
 // Alive at once in all of a scene's systems, shown or not, which share them (ParticleMotion::count()).
 inline constexpr std::uint32_t kMaxSceneParticles = 4 * kMaxLiveParticles;
-// Looked at in a frame by all of them to give particles off: each one due, whether it comes to live or not, and the stretches
+// Looked at in a frame by all of those drawn to give particles off: each one due, whether it comes to live or not, and the stretches
 // of periodic emitters, several to one. A scene seen late looks at as many as live, and at more where they wait for one another's places:
-// near kMaxSceneParticles, its last systems may start thin for about a second.
+// near kMaxSceneParticles, its last systems may start thin for about a second. Those that are only run have looks of their own, so that they
+// take none from what is seen.
 inline constexpr std::size_t kMaxSceneLooks = 2 * kMaxSceneParticles;
+inline constexpr std::size_t kMaxUnseenLooks = kMaxSceneParticles;
 // Of a rope trail, how many places of a particle's way are kept, and pieces between two particles or places a rope is divided into, at
 // most. A rope takes a quad a piece: a system as many as kMaxLiveParticles and a scene as many as kMaxSceneParticles, ropes and sprites
 // together. How many particles may live is cut to fit, by what each takes undivided (ParticleSystem::quadsEach()); the dividing takes
@@ -47,6 +49,10 @@ inline constexpr std::uint32_t kMaxRopePieces = 101;
 inline constexpr std::size_t kMaxSceneFrameCopies = 32;
 // Of what one system, or one layer, leaves out, for a file made to write a great many keys.
 inline constexpr std::size_t kMostLeftOut = 16;
+// Copies at once of a child that its parent's particles set off, and of all of a scene's such children, which share them as they do
+// particles. One past them is not set off, as one past its file's own number is not.
+inline constexpr std::size_t kMaxCopies = 1024;
+inline constexpr std::size_t kMaxSceneCopies = 4 * kMaxCopies;
 // Systems of one layer, children included, and how deep children may nest.
 inline constexpr std::size_t kMaxLayerSystems = 64;
 inline constexpr std::size_t kMaxParticleDepth = 8;
@@ -95,6 +101,7 @@ struct ParticlePointRule {
     std::size_t parent = 0;
     ParticleVec angles{};
 
+    bool ofParent() const { return of == Of::Parent || of == Of::ParentRaw; }
     bool operator==(const ParticlePointRule&) const = default;
 };
 
@@ -110,7 +117,8 @@ struct ParticleEmitter {
     // From the control point it starts from; one of a number there is not stands on the system's own place.
     ParticleVec origin{};
     std::optional<std::size_t> controlPoint;
-    // Scales the place, and the starting speed, axis by axis.
+    // Scales the place axis by axis. A particle starts straight away from the origin, towards where that puts it, at its speed times the largest of
+    // these whichever way that is: seen in the clips of the stock spark and fireworks; that the largest counts is INFERRED.
     ParticleVec directions{1, 1, 0};
     // A sphere's are the first of each.
     ParticleVec distanceMin{};
@@ -206,21 +214,6 @@ struct ParticleStray {
 };
 using ParticlePlacing = std::variant<std::monostate, ParticleGust, ParticleCarry, ParticleRing, ParticleLine, ParticleStray>;
 
-// What a particle is given as it is emitted: a value between `min` and `max`, as min + (max - min) * r^exponent for an even
-// random r. A colour takes one r for its three, the other lists one for each axis.
-struct ParticleInitializer {
-    enum class Kind { Lifetime, Size, Color, Alpha, Velocity, Rotation, AngularVelocity, Placing };
-    Kind kind = Kind::Lifetime;
-    // A Lifetime's, Size's and Alpha's are the first of each; a Color's are 0 to 255; rotations are in radians.
-    ParticleVec min{};
-    ParticleVec max{};
-    double exponent = 1;
-    // Of a Placing, which has none of the above.
-    ParticlePlacing placing;
-    // What the layer gives does not reach it.
-    bool own = false;
-};
-
 // When in a particle's life an operator works, and how the layer reaches it: from nothing at `inStart` to all of it at `inEnd`, and
 // back to nothing between the other two, in shares of the life.
 struct ParticleTerm {
@@ -238,6 +231,36 @@ struct ParticleTerm {
         const double out = part <= outStart ? 1 : part >= outEnd ? 0 : (outEnd - part) / (outEnd - outStart);
         return std::min(in, out);
     }
+};
+
+// Takes a value of the particle that set its system off, as that one is seen: once as a particle is emitted, or for as long as that
+// one lives, and then as it was last. Nothing in a system no particle set off.
+struct ParticleInherit {
+    static constexpr bool kForce = false;
+    enum class What { Color, Opacity, Size, Velocity, Rotation, AngularVelocity };
+    enum class By { Set, Multiply, Add };
+    What what = What::Color;
+    By by = By::Set;
+    ParticleTerm term;
+
+    // What a particle's own value becomes.
+    double of(double own, double given) const { return by == By::Set ? given : by == By::Multiply ? own * given : own + given; }
+};
+
+// What a particle is given as it is emitted: a value between `min` and `max`, as min + (max - min) * r^exponent for an even
+// random r. A colour takes one r for its three, the other lists one for each axis.
+struct ParticleInitializer {
+    enum class Kind { Lifetime, Size, Color, Alpha, Velocity, Rotation, AngularVelocity, Placing, Inherit };
+    Kind kind = Kind::Lifetime;
+    // A Lifetime's, Size's and Alpha's are the first of each; a Color's are 0 to 255; rotations are in radians.
+    ParticleVec min{};
+    ParticleVec max{};
+    double exponent = 1;
+    // Of a Placing, and of an Inherit, which have none of the above.
+    ParticlePlacing placing;
+    ParticleInherit inherit;
+    // What the layer gives does not reach it.
+    bool own = false;
 };
 
 // The operators run in the file's order. Times are shares of a particle's life. `kForce`: what it does depends on where a particle is
@@ -388,7 +411,7 @@ struct ParticleCap {
     ParticleTerm term;
 };
 using ParticleOperator = std::variant<ParticleMovement, ParticleTurning, ParticleFade, ParticleChange, ParticleSwing, ParticleTurbulence,
-                                      ParticlePull, ParticleVortex, ParticleTether, ParticleStretch, ParticleBrake, ParticleCap>;
+                                      ParticlePull, ParticleVortex, ParticleTether, ParticleStretch, ParticleBrake, ParticleCap, ParticleInherit>;
 inline bool isForce(const ParticleOperator& each)
 {
     return std::visit([](const auto& part) { return part.kForce; }, each);
@@ -437,8 +460,21 @@ struct ParticleSprite {
 
 struct ParticleChild {
     std::string file;
-    // In its parent's space.
+    // In its parent's space; of a copy, from where it is set off, along its parent's axes.
     Pose pose;
+    // Beside: runs beside its parent, as its parent does. The others are set off by each of its parent's particles, a copy each: one that goes with
+    // the particle and stops giving off as that dies, or one that stays where the particle came to be, or died.
+    enum class How { Beside, Follows, AtBirth, AtDeath };
+    How how = How::Beside;
+    // Of those set off: copies at once. One more is not set off, nor later. 10 is what re-saved copies of stock files write.
+    std::uint32_t most = 10;
+    // That it is set off, each time.
+    double probability = 1;
+    // Its control points from this one on are where its parent's particles are, but for those its file places by the pointer, the scene or a
+    // point of the parent's (INFERRED: the stock thunderbolt's follower would lose the point it is pulled to).
+    std::optional<std::size_t> pointsFrom;
+    // Begins anew as each period of its parent's emitters does. As placedParticles() has it: only where that is supported, and there are periods.
+    bool restarts = false;
 };
 
 struct ParticleSystem {
@@ -466,10 +502,7 @@ struct ParticleSystem {
     // How many seconds apart the places are that all of its rope trails are laid by: the finest that one of them asks for, as far as
     // kMaxTrailPlaces reach along the longest. 0 without one.
     double trailEvery = 0;
-    // Those that run beside it from its start, not those its particles set off.
     std::vector<ParticleChild> children;
-    // Files of the children its particles set off.
-    std::vector<std::string> eventChildren;
 
     // Where the file puts each, and what that is relative to.
     std::array<ParticleVec, kControlPoints> controlPoints{};
@@ -487,11 +520,19 @@ struct ParticleSystem {
     // What it is drawn without: parts of its motion by name, "turbulence", and what its file writes that is not known, "a
     // sprite's flags 1".
     std::vector<std::string> leftOut;
+    // The same of its list of children, which matters whether or not anything of the system itself does.
+    std::vector<std::string> childrenLeftOut;
     // Why it is not drawn at all, a phrase: "its beam renderer"; empty when it is.
     std::string hidden;
+    // It has no renderer, or no pass of its material writes colour, by its author's choice.
+    bool unseen = false;
 
     // Whether anything of it is ever drawn; one that holds no particle is not, by its author's choice.
-    bool shown() const { return hidden.empty() && maxCount > 0; }
+    bool shown() const { return hidden.empty() && !unseen && maxCount > 0; }
+    // Its particles would not be where its file has them, or none of its emitters is known, so what goes by them would not be either.
+    bool astray = false;
+    // Whether it has particles, drawn or not, which may set off its children.
+    bool runs() const { return maxCount > 0 && !emitters.empty() && !astray; }
     // Of those places, how many reach along that one of its trails.
     std::uint32_t trailPlaces(const ParticleSprite::Rope::Trail& trail) const;
     // The most a particle takes to draw but for the dividing of ropes: in that one of its ropes; and in all, which is one for all sprite
@@ -507,6 +548,14 @@ struct ParticleSystem {
     std::uint32_t places() const { return std::min(maxCount, kMaxLiveParticles / quadsEach()); }
     // The longest any particle of it lives.
     double longestLife() const;
+    // The most it gives off within so long, its rate `count` times what the file says.
+    double givenIn(double seconds, double count) const;
+    // The most of it alive at once, its rate and its lifetimes so many times what the file says.
+    double livesAtOnce(double count, double lifetime) const { return std::min<double>(givenIn(longestLife() * lifetime, count), places()); }
+    // How long after its emission's start nothing of it is left, its lifetimes multiplied; infinite for one that goes on by itself.
+    double lasts(double lifetime) const;
+    // The shortest time between two periods, of all its emitters together; 0 without a periodic one.
+    double periodsEvery() const;
     // Something of it follows the sound.
     bool hears() const;
     std::array<bool, kControlPoints> pointsUsed() const;
@@ -527,10 +576,46 @@ struct PlacedParticles {
     PuppetMatrix place{};
     // The one it is a child of, among these; nothing for the layer's own.
     std::optional<std::size_t> parent;
+    // As its parent's file has it; as made for the layer's own.
+    ParticleChild child{};
+    // It is there in copies (particle_copies.h): particles set it off, or one it is a child of. Its `place` counts for nothing then.
+    bool copied = false;
+    // How many of those may be there at once by its files, before copiesHeld(); 1 for any other.
+    double copies = 1;
+    // Whatever sets it off and places it runs, and as its files have it.
+    bool reached = true;
+    // Its parent's file has it begin again with periods where that is not supported.
+    bool restartLeftOut = false;
 };
+// How long nothing of a system is left after it is first shown, and after it stops giving off, at the latest: with all that runs beside it.
+struct ParticleSpan {
+    double lasts = 0;
+    double lingers = 0;
+
+    void join(const ParticleSpan& other) { *this = {std::max(lasts, other.lasts), std::max(lingers, other.lingers)}; }
+};
+ParticleSpan spanOf(const ParticleSystem& system, double lifetime);
+// Copies of a child there may be at once for each of its parent there is, the parent's count and lifetime as given: the file's own number at most, and no
+// more than the parent can set off while one lasts. One that goes on by itself stays (INFERRED).
+double copiesEach(const ParticleSystem& parent, const ParticleChild& child, const ParticleSpan& own, double count, double lifetime);
+// How many copies of a system there is room for, all together no more particles than one system may have; one at least.
+double copiesHeld(const ParticleSystem& system, double count, double lifetime);
 // The system of `file`, then each of its children with theirs, in drawing order (INFERRED: a child over its parent). A file among
 // its own children is taken once. Past the kMaxLayerSystems there is room for, one entry without a system stands for the rest;
 // after them all comes one for each file not read or nested too deep, which takes no system's place, as many at most.
 std::vector<PlacedParticles> placedParticles(const ParticleSystems& systems, const std::string& file);
+
+// What one system of a layer is to what is seen of all of them.
+struct ParticleNeed {
+    // It is seen, or something seen goes by its particles or its periods.
+    bool runs = false;
+    // A control point, its own or one a child takes from it, is where its parent's particles are.
+    bool led = false;
+    // Where its particles are and what they look like follows these: by itself, or by way of the particles that set it off or place it.
+    bool pointer = false;
+    bool sound = false;
+};
+// `seen`: which of them are drawn, no one that is not `reached`.
+std::vector<ParticleNeed> needOf(const std::vector<PlacedParticles>& placed, const std::vector<bool>& seen);
 
 } // namespace wallpaperx::we

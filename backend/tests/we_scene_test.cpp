@@ -1371,13 +1371,14 @@ void puppets()
 }
 
 // GOAL (P4.530): a scene draws a particle layer without what is not known of it and says what, once for the layer; a system that is not
-//       drawn -- by a renderer not known, a child not read or set off by other particles -- is listed with its reason, and costs neither its parent
-//       nor the scene; a rope and one whose material bends the picture behind it are drawn. A layer value for a point nothing starts from is not listed.
+//       drawn -- by a renderer not known, a child not read -- is listed with its reason, and costs neither its parent nor the scene; a child
+//       other particles set off, a rope and one whose material bends the picture behind it are drawn. A layer value for a point nothing starts from is not listed.
 // WHY-THIS-SHAPE: the exact list of a whole scene, so an entry too many fails as one missing does.
 // CONTROL: control_batch.sh 2026-12-21 (T70a), --phase ^particles$, each restored green, backend/daemon/we_compat/scene.cpp:
 //       hiddenByMaterial() hiding a material with REFRACT (s_refract, T71a) -> "FAIL: a system that bends the picture behind it is drawn";
 //       particle_reader.cpp not knowing a rope (r_rope, T72a) -> "FAIL: a rope is drawn", settle() not hiding for a renderer not known (r_beam, T72a) -> "FAIL: a system of a renderer not known is not drawn";
 //       what the layer writes told for each of its systems (s_each, T71a) -> "FAIL: what of the particles is not drawn is listed: ...";
+//       particle_reader.cpp not knowing one set off at a death (s_death, T73a) -> "FAIL: a child other particles set off is read with its parent";
 //       particles() not reading a system's children (s_children) -> "FAIL: a child is read with its parent"; systemsOf() not asking
 //       what it told already (s_twice), and unusedOverride() listing the instance members the daemon applies, a control point among them (s_point2, T70c) -> "FAIL: what of the particles is not drawn is listed: ...".
 void particles()
@@ -1391,6 +1392,7 @@ void particles()
             "children": [{"name": "particles/spark.json"}, {"name": "particles/spark.json"}, {"name": "particles/gone.json"},
                          {"name": "particles/splash.json", "type": "eventdeath"}]})"},
         {"particles/spark.json", head + sprite + R"("material": "materials/dot.json", "operator": [{"name": "turbulence", "speedmax": 1}, {"name": "sway"}]})"},
+        {"particles/splash.json", head + sprite + R"("material": "materials/dot.json"})"},
         {"particles/rope.json", head + R"("renderer": [{"name": "rope"}], "material": "materials/dot.json"})"},
         {"particles/beam.json", head + R"("renderer": [{"name": "beam"}], "material": "materials/dot.json"})"},
         {"particles/heat.json", head + sprite + R"("material": "materials/bend.json"})"},
@@ -1414,12 +1416,12 @@ void particles()
     };
     check(shows("particles/fog.json"), "a particle layer is drawn without what is not known of it");
     check(shows("particles/spark.json"), "a child is read with its parent");
+    check(shows("particles/splash.json"), "a child other particles set off is read with its parent");
     check(shows("particles/rope.json"), "a rope is drawn");
     check(!shows("particles/beam.json"), "a system of a renderer not known is not drawn");
     check(shows("particles/heat.json"), "a system that bends the picture behind it is drawn");
     const std::string what = listed(*read);
-    check(what == "particles:\"particles/splash.json\": other particles set it off;"
-                  "particle-motion:\"particles/fog.json\" (shimmer);"
+    check(what == "particle-motion:\"particles/fog.json\" (shimmer);"
                   "particle-motion:\"particles/spark.json\" (sway);"
                   "particles:\"particles/gone.json\": \"particles/gone.json\" is in neither the package nor the built-in assets.;"
                   "particle-motion:\"particles/fog.json\" (the layer's \"glimmer\");"
@@ -1490,6 +1492,101 @@ void particleBudget()
           "a puppet past the reading limit is hidden and listed once with why");
 }
 
+// GOAL (P4.589): what of a layer's children is not drawn as its files say is listed: a restart in a place not supported as "a child's flags 2" of the parent's file, a child that goes by particles that would be misplaced,
+//       and what a system not seen itself leaves out where something seen goes by it. A child drawn as its files say lists nothing, nor does what no one can see.
+// WHY-THIS-SHAPE: the exact list of a whole scene for each case, so an entry too many fails as one missing does; each form left out stands beside the nearest one that is drawn: the same flag
+//       in its simple place, the same parent well placed, the same unseen system with nothing that goes by it.
+// CONTROL: control_batch.sh 2026-12-23 (T73b), --phase childLists, each restored green. backend/daemon/we_compat/particle_reader.cpp place(): no restart said
+//       to be left out (l_restart) -> "FAIL: list: a restart of a child that is set off", every one said to be (l_simple) -> "FAIL: list: a restart in its
+//       simple form", one with a child of its own taken for supported (l_deep) -> "FAIL: list: a restart of a child with a child"; placedParticles() taking
+//       no particles for misplaced (l_led) -> "FAIL: list: a child by misplaced particles", or their children for there (l_set) -> "FAIL: list: a child set
+//       off by misplaced particles"; child() not knowing one that follows (l_kind) -> "FAIL: list: a child of every kind drawn as its files say".
+//       backend/daemon/we_compat/scene.cpp notDrawn() listing the parts of systems drawn alone (l_unseen, l_unseen_led) -> "FAIL: list: what an unseen system
+//       leaves out, with a child set off" and "... by its points", or of every one (l_all) -> "... nothing going by it".
+void childLists()
+{
+    const auto file = [](const std::string& more, const std::string& children = "", bool seen = true, const std::string& emitter = "") {
+        return std::format(R"({{"maxcount": 10, "material": "materials/dot.json", "emitter": [{{"name": "sphererandom"{}}}], "renderer": [{}]{}, "children": [{}]}})", emitter,
+                           seen ? R"({"name": "sprite"})" : "", more, children);
+    };
+    const std::string periods = R"(, "flags": 4, "minperiodicdelay": 1, "maxperiodicdelay": 1, "minperiodicduration": 1, "maxperiodicduration": 1)";
+    const std::string leaves = R"(, "operator": [{"name": "shimmer"}])", led = R"({"name": "particles/a.json", "flags": 1, "controlpointstartindex": 1})";
+    const auto child = [](const std::string& type, int flags = 0) { return std::format(R"({{"name": "particles/a.json", "type": "{}", "flags": {}}})", type, flags); };
+    const std::string byPoint = R"(, "operator": [{"name": "controlpointattract", "controlpoint": 1, "scale": 10}])";
+    struct Case {
+        const char* name;
+        std::string top;
+        std::string a;
+        std::string want;
+    };
+    const Case cases[] = {
+        {"a child of every kind drawn as its files say", file("", child("static") + ", " + child("eventspawn") + ", " + child("eventdeath") + ", " + child("eventfollow") + ", " + led), file(byPoint), ""},
+        {"a restart in its simple form", file("", child("static", 2), true, periods), file(""), ""},
+        {"a restart of a child that is set off", file("", child("eventspawn", 2), true, periods), file(""), "particle-motion:\"particles/top.json\" (a child's flags 2);"},
+        {"a restart of a child with a child", file("", child("static", 2), true, periods), file("", R"({"name": "particles/b.json"})"), "particle-motion:\"particles/top.json\" (a child's flags 2);"},
+        {"a child by misplaced particles", file(R"(, "initializer": [{"name": "mapsequencenotknown"}])", led), file(byPoint),
+         "particles:\"particles/top.json\": its mapsequencenotknown initializer;particles:\"particles/a.json\": the particles it goes by are not run;"},
+        {"a child set off by misplaced particles", file(R"(, "initializer": [{"name": "mapsequencenotknown"}])", child("eventspawn")), file(""),
+         "particles:\"particles/top.json\": its mapsequencenotknown initializer;particles:\"particles/a.json\": the particles that set it off are not run;"},
+        {"what an unseen system leaves out, with a child set off", file(leaves, child("eventspawn"), false), file(""), "particle-motion:\"particles/top.json\" (shimmer);"},
+        {"what an unseen system leaves out, with a child by its points", file(leaves, led, false), file(byPoint), "particle-motion:\"particles/top.json\" (shimmer);"},
+        {"what an unseen system leaves out, nothing going by it", file(leaves, child("static"), false), file(""), ""},
+    };
+    for (const Case& each : cases) {
+        Json scene = baseScene();
+        scene["objects"][0].erase("effects");
+        scene["objects"].push_back(fixture(R"({"id": 2, "particle": "particles/top.json"})"));
+        const auto read = readFrom(scene, {{"materials/dot.json", R"({"passes": [{"shader": "genericparticle", "blending": "additive", "textures": ["dot"]}]})"},
+                                           {"particles/top.json", each.top}, {"particles/a.json", each.a}, {"particles/b.json", file("")}});
+        const std::string got = read ? listed(*read) : "refused: " + read.error();
+        check(got == each.want, (std::string("list: ") + each.name).c_str());
+        if (got != each.want) std::fprintf(stderr, "  got %s\n", got.c_str());
+    }
+}
+
+// GOAL (P4.590): a name of a file in the list for the user is one printable line, whatever the file makes of it, and an ordinary one, accents, spaces and quotes included, stands as it is written.
+// WHY-THIS-SHAPE: the same scene is read twice, with a name that breaks the line, colours a terminal and turns the direction, and with an ordinary one, put where the list takes names from by ways of
+//       their own: a child, a puppet and what a layer is pinned to, the last raw. The ordinary one is held as it is written, as cleaning all alike would pass the first half.
+// CONTROL: control_batch.sh 2026-12-23 (T73b), --phase listedNames, each restored green: backend/daemon/we_compat/scene.cpp makePrintable() leaving all as
+//       they are (l_raw) -> "FAIL: every listed name is one printable line"; cleaning every entry again (l_twice) -> "FAIL: an ordinary name is listed as it
+//       is written".
+// COVERAGE-ASSERT: the names are found in 3 entries at least of either list.
+void listedNames()
+{
+    const auto entries = [](const std::string& name) -> std::optional<std::vector<std::string>> {
+        Json scene = baseScene();
+        scene["objects"][0].erase("effects");
+        scene["objects"].push_back(Json{{"id", 2}, {"particle", "particles/top.json"}});
+        scene["objects"].push_back(Json{{"id", 3}, {"image", "models/puppet.json"}, {"origin", "960 540 0"}, {"size", "10 10"}});
+        scene["objects"].push_back(Json{{"id", 4}, {"image", "models/bg.json"}, {"parent", 3}, {"attachment", name}, {"size", "10 10"}});
+        Json top = fixture(R"({"maxcount": 10, "material": "materials/bg.json", "emitter": [{"name": "sphererandom"}]})");
+        top["children"] = Json::array({Json{{"name", "particles/" + name + ".json"}, {"type", "eventspawn"}}});
+        const Json puppet = {{"material", "materials/bg.json"}, {"puppet", "models/" + name + ".mdl"}};
+        const auto read = readFrom(scene, {{"particles/top.json", top.dump()}, {"models/puppet.json", puppet.dump()}});
+        check(read.has_value(), "a scene that names files not there is read");
+        if (!read) return std::nullopt;
+        std::vector<std::string> out;
+        for (const NotDrawn& item : notDrawn(*read)) {
+            if (contains(item.what, "lamp")) out.push_back(item.what);
+        }
+        return out;
+    };
+    const auto hostile = entries("lamp\n\x1b[31m\x7f\xe2\x80\xaex"), ordinary = entries("lamp \xc3\x84ste \"one\"");
+    if (!hostile || !ordinary) return;
+    check(hostile->size() >= 3 && ordinary->size() >= 3, "the names are listed");
+    const bool printable = std::ranges::none_of(*hostile, [](const std::string& what) {
+        return contains(what, "\xe2\x80\xae") || std::ranges::any_of(what, [](unsigned char c) { return c < 0x20 || c == 0x7f; });
+    });
+    check(printable, "every listed name is one printable line");
+    const bool written = std::ranges::all_of(*ordinary, [](const std::string& what) {
+        // Where an entry has the name in quotes, its own are marked, once.
+        const bool once = contains(what, R"(lamp Äste \"one\")") && !contains(what, R"(\\)");
+        return once || contains(what, R"(lamp Äste "one")");
+    });
+    check(written, "an ordinary name is listed as it is written");
+    if (!written) for (const std::string& what : *ordinary) std::fprintf(stderr, "  %s\n", what.c_str());
+}
+
 } // namespace
 
 // No argument: the synthetic phases. "real-items": the user's items alone, a separate entry so a host
@@ -1503,6 +1600,7 @@ int main(int argc, char** argv)
         {"fieldForms", fieldForms}, {"refusals", refusals}, {"numberLists", numberLists},
         {"bounds", bounds},         {"openers", openers},   {"textFields", textFields},
         {"puppets", puppets},       {"particles", particles}, {"particleBudget", particleBudget},
+        {"childLists", childLists}, {"listedNames", listedNames},
     };
     const std::vector<Phase> real = {{"realItems", realItems}};
     const bool realOnly = argc > 1 && std::string_view(argv[1]) == "real-items";

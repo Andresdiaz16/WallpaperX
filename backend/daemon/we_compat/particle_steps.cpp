@@ -28,12 +28,6 @@ constexpr double kNear = 16;
 // gravity's. All of them step 1/20 s; that it is the same at other frame rates is INFERRED.
 constexpr double kForce = 0.616;
 
-PuppetMatrix between(const PuppetMatrix& a, const PuppetMatrix& b, double by)
-{
-    PuppetMatrix out;
-    for (std::size_t i = 0; i < out.size(); ++i) out[i] = std::lerp(a[i], b[i], by);
-    return out;
-}
 // From one value up to `inner` to another from `outer` on.
 double between(double distance, double inner, double outer, double from, double to)
 {
@@ -87,12 +81,16 @@ void hold(ParticleVec& place, ParticleVec& speed, const ParticleVec& was, const 
 } // namespace
 
 ParticlePoints particlePoints(const ParticleSystem& system, const ParticleFactors& factors, const ParticleSpace& space,
-                              const std::optional<ParticleVec>& pointer, const ParticlePoints* parent, const PuppetMatrix& fromParent)
+                              const std::optional<ParticleVec>& pointer, const ParticlePoints* parent, const PuppetMatrix& fromParent,
+                              const ParticlePointsUsed* used)
 {
     using enum ParticlePointRule::Of;
     ParticlePoints out;
-    if (pointer) out[kControlPoints] = translationMatrix((*pointer)[0], (*pointer)[1], (*pointer)[2]);
+    std::optional<PuppetMatrix> under;
+    if (pointer) under = translationMatrix((*pointer)[0], (*pointer)[1], (*pointer)[2]);
+    if (used == nullptr || (*used)[kControlPoints]) out[kControlPoints] = under;
     for (std::size_t i = 0; i < kControlPoints; ++i) {
+        if (used != nullptr && !(*used)[i]) continue;
         const ParticlePointRule& rule = system.pointRules[i];
         const bool layers = rule.of == System || rule.of == Scene;
         const PuppetMatrix own = poseMatrix({.position = layers ? factors.points[i].value_or(system.controlPoints[i]) : system.controlPoints[i],
@@ -103,7 +101,7 @@ ParticlePoints particlePoints(const ParticleSystem& system, const ParticleFactor
             if (space.toLayer) out[i] = product(*space.toLayer, own);
             break;
         case Pointer:
-            if (pointer) out[i] = product(*out[kControlPoints], own);
+            if (under) out[i] = product(*under, own);
             break;
         case Parent:
         case ParentRaw:
@@ -119,36 +117,58 @@ ParticlePoints particlePoints(const ParticleSystem& system, const ParticleFactor
 void ParticleMotion::lookAround(const ParticleFactors& factors, const ParticleSpace& space, double from, bool fresh)
 {
     const auto given = [&](std::size_t i) { return m_points[i] && (factors.points[i] || factors.angles[i]); };
-    bool needed = m_byPoints || m_hears || !m_around.empty();
-    for (std::size_t i = 0; i < kControlPoints && !needed; ++i) needed = given(i);
-    if (!needed) return;
+    bool put = false;
+    for (std::size_t i = 0; i < kControlPoints && !put; ++i) put = given(i);
+    if (!m_byPoints && !m_hears && m_around.empty() && !put) return;
     const bool first = m_around.empty();
     if (first) m_around.emplace_back();
     Around& around = m_around.front();
-    const ParticleSound sound = space.sound != nullptr ? *space.sound : ParticleSound{};
-    around.heard = first || fresh ? sound : around.sound;
-    around.sound = sound;
-
-    const ParticlePoints now = space.points != nullptr ? *space.points : particlePoints(*m_system, factors, space, std::nullopt, nullptr, {});
-    // Particles that stay in the scene as the layer moves find there the way the points went too. From a layer squashed flat there is no
-    // way back, and each point begins anew.
-    const bool lost = m_system->worldSpace && (!around.toScene || !space.toLayer);
-    if (m_system->worldSpace && !lost && *around.toScene != space.toScene) {
-        const PuppetMatrix moved = product(*space.toLayer, *around.toScene);
-        for (ParticlePoints* points : {&around.given, &around.way[0], &around.way[1], &around.way[2]}) {
-            for (auto& point : *points) {
-                if (point) point = product(moved, *point);
-            }
-        }
+    if (m_hears) {
+        const ParticleSound sound = space.sound != nullptr ? *space.sound : ParticleSound{};
+        around.heard = first || fresh ? sound : around.sound;
+        around.sound = sound;
     }
-    around.toScene = space.toLayer ? std::optional(space.toScene) : std::nullopt;
 
     // Where a step ends the points are found as they were at its beginning, the last of these times to have passed.
     const double lag = m_stepped ? 1 / kSteps : 0;
     const double known = m_stepped ? std::floor(m_clock * kSteps) / kSteps : m_clock;
     const bool on = !m_stepped || known + lag > around.times[2];
+    const auto goOn = [&] {
+        if (on) around.times = {around.times[2] - lag, around.times[2], known + lag};
+    };
+    // What most of many copies come to: nothing they go by went anywhere.
+    const bool own = m_ownPoints && !put && space.points == nullptr;
+    if (own && around.settled && !fresh && space.toLayer && around.toScene == space.toScene) {
+        around.stayed = m_points;
+        goOn();
+        return;
+    }
+
+    // One nothing goes by is as if it were not there: the copies of a child each come by here.
+    ParticlePoints now;
+    if (space.points == nullptr) {
+        now = particlePoints(*m_system, factors, space, std::nullopt, nullptr, {}, &m_points);
+    } else {
+        for (std::size_t i = 0; i < now.size(); ++i) {
+            if (m_points[i]) now[i] = (*space.points)[i];
+        }
+    }
+    // Particles that stay in the scene as the layer moves find there the way the points went too. From a layer squashed flat there is no
+    // way back, and each point begins anew.
+    const bool lost = m_system->worldSpace && (!around.toScene || !space.toLayer);
+    if (m_system->worldSpace && !lost && *around.toScene != space.toScene) {
+        const PuppetMatrix back = product(*space.toLayer, *around.toScene);
+        for (ParticlePoints* points : {&around.given, &around.way[0], &around.way[1], &around.way[2]}) {
+            for (auto& point : *points) {
+                if (point) point = product(back, *point);
+            }
+        }
+    }
+    around.toScene = space.toLayer ? std::optional(space.toScene) : std::nullopt;
+
     const double by = m_clock > from ? std::clamp((known - from) / (m_clock - from), 0.0, 1.0) : 1;
     for (std::size_t i = 0; i < now.size(); ++i) {
+        if (!m_points[i]) continue;
         const std::optional<PuppetMatrix>& before = around.given[i];
         auto& way = around.way;
         around.stayed[i] = now[i] && (first || fresh || before);
@@ -162,8 +182,9 @@ void ParticleMotion::lookAround(const ParticleFactors& factors, const ParticleSp
         around.moves[i] = way[0][i] != way[1][i] || way[1][i] != way[2][i];
     }
     if (first || fresh || lost) around.times.fill(known + lag);
-    else if (on) around.times = {around.times[2] - lag, around.times[2], known + lag};
+    else goOn();
     around.given = now;
+    around.settled = own && around.way[0] == now && around.way[1] == now && around.way[2] == now;
 }
 
 ParticleMotion::Along ParticleMotion::along(double time) const
@@ -232,17 +253,23 @@ void ParticleMotion::makeRoom(double most, std::size_t looks)
     for (const ParticleOperator& each : m_system->operators) m_loud.push_back(std::visit(level, each));
 }
 
+ParticleMotion::Going ParticleMotion::goingOf(const Particle& particle, const ParticleSpace& space) const
+{
+    Going out{exact(particle.position), exact(particle.velocity), exact(particle.rotation), exact(particle.turning)};
+    if (m_system->worldSpace) {
+        out.position = applied(*space.toLayer, out.position, 1);
+        out.velocity = applied(*space.toLayer, out.velocity, 0);
+    }
+    return out;
+}
+
 void ParticleMotion::follow(Particle& particle, Stepping& stepping, Place* past, double speed, const ParticleSpace& space, std::size_t& looks)
 {
     const std::int64_t last = std::int64_t(std::floor(m_clock * kSteps)) + 1;
     if (stepping.to == particle.born) stepping.next = std::int64_t(std::floor(particle.born * kSteps)) + 1;
-    // Squashed flat, its layer shows nothing, and there is no way back from the scene.
-    if (stepping.next > last || !space.toLayer) return;
-    Going now{exact(particle.position), exact(particle.velocity), exact(particle.rotation), exact(particle.turning)};
-    if (m_system->worldSpace) {
-        now.position = applied(*space.toLayer, now.position, 1);
-        now.velocity = applied(*space.toLayer, now.velocity, 0);
-    }
+    // Squashed flat, its layer shows nothing, and there is no way back from the scene. One that dies on the step it is held at takes none after it.
+    if (stepping.next > last || !(particle.end() > stepping.to) || !space.toLayer) return;
+    Going now = goingOf(particle, space);
     Going before = now;
     // The last one is of the usual length, so what is shown between its ends does not cut a corner; not where only one is allowed.
     const std::int64_t due = last - stepping.next + 1;
@@ -310,7 +337,7 @@ void ParticleMotion::step(Going& at, Particle& particle, double from, double to,
 {
     const double seconds = to - from;
     const double middle = (from + to) / 2;
-    const double part = particle.life > 0 ? std::clamp((middle - particle.born) / particle.life, 0.0, 1.0) : 1.0;
+    const double part = particle.part(middle - particle.born);
     const bool forces = m_allowed > 0;
     const auto lasting = [&](const ParticleTerm& term) { return seconds * term.at(part); };
     const auto pushing = [&](const ParticleTerm& term) { return lasting(term) * (term.ownSpeed ? 1 : speed); };
@@ -481,9 +508,15 @@ void ParticleMotion::step(Going& at, Particle& particle, double from, double to,
             at.position = mix(at.position, placed, stretch.term.at(part));
         },
         [&](const ParticleTurning& turning) { Glide(lasting(turning.term), turning.drag).apply(at.rotation, at.turning, turning.force); },
+        [&](const ParticleInherit& taken) {
+            if (space.heritage == nullptr || !space.heritage->lives) return;
+            const double works = taken.term.at(part);
+            if (taken.what == ParticleInherit::What::Velocity) at.velocity = mix(at.velocity, space.heritage->now.velocity, works);
+            if (taken.what == ParticleInherit::What::AngularVelocity) at.turning = mix(at.turning, space.heritage->now.turning, works);
+        },
         [](const auto&) {}};
     for (const ParticleOperator& each : m_system->operators) {
-        if (forces || std::holds_alternative<ParticleTurning>(each)) std::visit(settle, each);
+        if (forces || std::holds_alternative<ParticleTurning>(each) || std::holds_alternative<ParticleInherit>(each)) std::visit(settle, each);
     }
 }
 

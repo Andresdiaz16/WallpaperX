@@ -724,7 +724,7 @@ std::string SceneScripts::withFinished(std::string message, double seconds)
         if (found == m_systemOf.end()) continue;
         ++running[found->second];
         const System& system = m_systems[found->second];
-        if (!system.toldFinished && part->motion.run() == system.said.run && part->motion.finished(seconds)) ++ended[found->second];
+        if (!system.toldFinished && part->motion.run() == system.said.run && part->finished(seconds)) ++ended[found->second];
     }
     Json finished = Json::array();
     for (std::size_t i = 0; i < m_systems.size(); ++i) {

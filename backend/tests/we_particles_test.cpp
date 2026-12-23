@@ -4,8 +4,10 @@
 // alone, as the renderer steps them. No device, no scene file; the scene's side is in we_scene_test.cpp.
 //
 // Every control named here ran through control_batch.sh on 2026-12-21 (T70a) with --phase the phase it stands over, went red
-// on the line quoted, and was restored green; T71a ran again on 2026-12-22 those on code the forces rounds touched. Unless said, the file broken is backend/daemon/we_compat/particle_motion.cpp.
+// on the line quoted, and was restored green; T71a ran again on 2026-12-22 those on code the forces rounds touched,
+// and T73a on 2026-12-23 those on code that the systems set off by particles touched. Unless said, the file broken is backend/daemon/we_compat/particle_motion.cpp.
 
+#include "daemon/we_compat/particle_copies.h"
 #include "daemon/we_compat/particle_motion.h"
 #include "daemon/we_compat/particle_reader.h"
 #include "tests/test_phase.h"
@@ -19,8 +21,12 @@
 #include <format>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <numbers>
+#include <optional>
+#include <span>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -161,7 +167,7 @@ void anyFrameRate()
 //       a time without frames, the time before the change is lived at the old rate, as where every frame was drawn.
 // WHY-THIS-SHAPE: a hidden system is stepped every frame like a shown one, so only a time in which the scene draws no frames leaves
 //       one to catch up. The reference is a system at rate 1 at the time the rates add up to, so both wrong alike fails.
-// CONTROL: clockAt() leaving the rate out (rate_ignored) -> "FAIL: a rate of 0 holds the particles"; advance() taking the time
+// CONTROL: ownTime() leaving the rate out (rate_ignored) -> "FAIL: a rate of 0 holds the particles"; advance() taking the time
 //       up to now at the new rate (new_rate_back) -> "FAIL: a rate raised after a time without frames is found as when shown" (T71a).
 void held()
 {
@@ -392,7 +398,7 @@ struct Together {
 //       what there is room for is used.
 // WHY-THIS-SHAPE: a small system is compared particle by particle with one run alone: a thinned one still has particles, so asking
 //       only that would pass. Small ones stand before and after the large, so sharing first come first served fails.
-// CONTROL: particle_motion.h places() without the file's maxcount (no_maxcount) -> "FAIL: a system holds no more than its maxcount";
+// CONTROL: particles.h places() without the file's maxcount (no_maxcount) -> "FAIL: a system holds no more than its maxcount";
 //       without kMaxLiveParticles (no_most) -> "FAIL: a system holds no more than 16384 whatever its maxcount". evenShare() giving an
 //       even split always (split_always) -> "FAIL: in a scene that fits no system is thinned"; giving 40 past the limit (share_40) ->
 //       "FAIL: past the limit small systems keep all of theirs"; not handing on what the small ones leave (share_small) -> "FAIL: past
@@ -1679,6 +1685,749 @@ void ropeHostile()
     check(fits.places() == 10 && fits.leftOut.empty(), "a system of trails that fits lists nothing");
 }
 
+// ---- systems set off by particles (T73a) -----------------------------------------------------------
+// Controls named from here on: control_batch.sh 2026-12-23 (T73a), --phase the phase they stand over, each restored green. The files broken are in
+// backend/daemon/we_compat/.
+
+// A layer's system with its children, stepped as SceneRenderer::stepParticles() does it, all shown at one sprite a particle.
+struct Family {
+    struct One {
+        std::size_t place = 0;
+        std::shared_ptr<SceneParticles::Running> running;
+        // Of one in copies: which child of `running`; of any other, where its children are among `ones`.
+        std::optional<std::size_t> child;
+        std::vector<std::size_t> children;
+        ParticleFactors factors;
+        ParticleSpace space;
+    };
+    std::vector<PlacedParticles> placed;
+    std::vector<One> ones;
+    PuppetMatrix layer = translationMatrix(0, 0, 0);
+    ParticleLooks left;
+
+    explicit Family(const std::vector<std::pair<std::string, std::string>>& files)
+    {
+        ParticleSystems systems;
+        for (const auto& [name, text] : files) systems.emplace(name, std::make_shared<const ParticleSystem>(read(text)));
+        placed = placedParticles(systems, files.front().first);
+        std::erase_if(placed, [](const PlacedParticles& each) { return each.system == nullptr; });
+        const std::vector<ParticleNeed> need = needOf(placed, seen());
+        std::vector<std::size_t> root(placed.size()), made(placed.size());
+        std::vector<std::optional<std::size_t>> child(placed.size());
+        std::vector<std::vector<ParticleCopies::Child>> children(placed.size());
+        for (std::size_t i = 0; i < placed.size(); ++i) {
+            const PlacedParticles& each = placed[i];
+            root[i] = each.copied ? root[*each.parent] : i;
+            if (!each.copied || !need[i].runs) continue;
+            child[i] = children[root[i]].size();
+            children[root[i]].push_back({each.system, each.child, child[*each.parent]});
+        }
+        const auto seed = [](std::size_t place) { return 7 * kMaxLayerSystems + place; };
+        for (std::size_t i = 0; i < placed.size(); ++i) {
+            if (!need[i].runs) continue;
+            made[i] = ones.size();
+            One one{.place = i, .running = {}, .child = child[i], .children = {}, .factors = {}, .space = {}};
+            if (child[i]) {
+                one.running = ones[made[root[i]]].running;
+                ones[made[root[i]]].children.push_back(ones.size());
+            } else {
+                ParticleBeginning beginning;
+                for (std::optional<std::size_t> at = i; at; at = placed[*at].parent) {
+                    if (placed[*at].child.probability < 1) beginning.turns.push_back({seed(*at), placed[*at].child.probability});
+                }
+                std::shared_ptr<SceneParticles::Running> beside;
+                if (placed[i].child.restarts) {
+                    beginning.every = placed[*placed[i].parent].system->periodsEvery();
+                    beside = ones[made[*placed[i].parent]].running;
+                    beside->motion.keepPeriods(placed[i].system->longestLife());
+                }
+                ParticleCopies copies;
+                if (!children[i].empty()) copies = ParticleCopies(placed[i].system, children[i], seed(i), {});
+                one.running = std::make_shared<SceneParticles::Running>(SceneParticles::Key{}, ParticleMotion(placed[i].system, seed(i), 1, {}, beginning),
+                                                                        std::move(copies), beside);
+            }
+            ones.push_back(std::move(one));
+        }
+    }
+    std::vector<bool> seen() const
+    {
+        std::vector<bool> out;
+        for (const PlacedParticles& each : placed) out.push_back(each.reached && each.system->shown());
+        return out;
+    }
+    void to(double seconds, const ParticleFactors& factors = {})
+    {
+        std::vector<double> counts, copyCounts;
+        std::vector<std::vector<ParticleCopies::Room>> rooms(ones.size());
+        for (std::size_t i = 0; i < ones.size(); ++i) {
+            One& one = ones[i];
+            if (one.child) continue;
+            one.factors = factors;
+            counts.push_back(one.running->motion.count(seconds, factors));
+            if (one.children.empty()) continue;
+            rooms[i] = one.running->copies.wanted(factors);
+            for (const ParticleCopies::Room& room : rooms[i]) {
+                counts.push_back(room.particles);
+                copyCounts.push_back(room.copies);
+            }
+        }
+        const double share = std::max(evenShare(counts, kMaxSceneParticles), 1.0), copies = evenShare(copyCounts, kMaxSceneCopies);
+        left = {};
+        for (std::size_t i = 0; i < ones.size(); ++i) {
+            One& one = ones[i];
+            if (one.child) continue;
+            const PlacedParticles& at = placed[one.place];
+            one.space.toScene = product(layer, at.place);
+            one.space.toLayer = affineInverse(one.space.toScene);
+            ParticleMotion& motion = one.running->motion;
+            if (at.parent && at.child.pointsFrom) {
+                const One& above = *std::ranges::find(ones, *at.parent, &One::place);
+                pointsAtParticles(*at.system, *at.child.pointsFrom, std::nullopt, motion, &above.running->motion,
+                                  product(*one.space.toLayer, above.space.toScene), one.factors);
+            }
+            if (one.running->parent) one.space.parent = &one.running->parent->motion;
+            for (ParticleCopies::Room& room : rooms[i]) room = {std::min(room.particles, share), std::min(room.copies, copies), room.each, true};
+            if (rooms[i].empty()) motion.advance(seconds, one.factors, one.space, share, left.drawn);
+            else one.running->copies.advance(motion, true, seconds, one.factors, one.space, share, rooms[i], std::nullopt, left);
+        }
+    }
+    void play(double from, double until, double rate, const ParticleFactors& factors = {})
+    {
+        for (double frame = std::ceil(from * rate); frame / rate < until; ++frame) to(frame / rate, factors);
+        to(until, factors);
+    }
+    // Those of a file, each where it is in the scene, in the order of their sizes, which are random and kept.
+    std::vector<ParticleLook> looks(const std::string& file) const
+    {
+        std::vector<ParticleLook> out;
+        const auto add = [&out](const ParticleMotion& motion, const ParticleSpace& space, const PuppetMatrix& toScene, const ParticleVec& origin) {
+            for (std::size_t i = 0; i < motion.alive(); ++i) {
+                ParticleLook look = motion.look(i, space);
+                const PuppetMatrix& m = toScene;
+                const ParticleVec at{look.position[0] + origin[0], look.position[1] + origin[1], look.position[2] + origin[2]};
+                for (std::size_t c = 0; c < 3; ++c) look.position[c] = float(m[c] * at[0] + m[4 + c] * at[1] + m[8 + c] * at[2] + m[12 + c]);
+                out.push_back(look);
+            }
+        };
+        for (const One& one : ones) {
+            if (placed[one.place].file != file) continue;
+            if (!one.child) {
+                add(one.running->motion, one.space, one.space.toScene, {});
+                continue;
+            }
+            const One& first = *std::ranges::find_if(ones, [&](const One& each) { return !each.child && each.running == one.running; });
+            const bool stays = placed[one.place].system->worldSpace;
+            for (const ParticleCopies::Copy& copy : one.running->copies.of(*one.child)) {
+                ParticleSpace space;
+                space.heritage = copy.heritage ? &*copy.heritage : nullptr;
+                const auto origin = stays ? ParticleVec{} : one.running->copies.originIn(*one.child, copy, first.space).value_or(ParticleVec{});
+                add(copy.motion, space, stays ? space.toScene : product(first.space.toScene, one.running->copies.linear(*one.child)), origin);
+            }
+        }
+        std::ranges::sort(out, {}, &ParticleLook::width);
+        return out;
+    }
+    std::size_t alive(const std::string& file) const { return looks(file).size(); }
+    std::span<const ParticleCopies::Copy> copies(const std::string& file) const
+    {
+        for (const One& one : ones) {
+            if (one.child && placed[one.place].file == file) return one.running->copies.of(*one.child);
+        }
+        return {};
+    }
+    std::vector<double> places(const std::string& file, std::size_t axis = 0) const
+    {
+        std::vector<double> out;
+        for (const ParticleLook& look : looks(file)) out.push_back(look.position[axis]);
+        std::ranges::sort(out);
+        return out;
+    }
+};
+
+// Why they are not at these places; empty when they are.
+std::string notAt(const std::vector<double>& places, std::vector<double> expected, double within)
+{
+    std::ranges::sort(expected);
+    if (places.size() != expected.size()) return std::format("{} particles, not {}", places.size(), expected.size());
+    for (std::size_t i = 0; i < places.size(); ++i) {
+        if (!near(places[i], expected[i], within)) return std::format("one at {:.2f}, not {:.2f}", places[i], expected[i]);
+    }
+    return {};
+}
+void checkAt(const std::vector<double>& places, const std::vector<double>& expected, double within, const std::string& what)
+{
+    const std::string why = notAt(places, expected, within);
+    check(why.empty(), what.c_str());
+    if (!why.empty()) std::fprintf(stderr, "  %s\n", why.c_str());
+}
+void checkMany(bool ok, const std::string& what, std::size_t a, std::size_t b = 0)
+{
+    check(ok, what.c_str());
+    if (!ok) std::fprintf(stderr, "  %zu, %zu\n", a, b);
+}
+
+// From its system's own place, unless `rest` says otherwise.
+std::string gives(const std::string& rest) { return R"({"name": "sphererandom", "distancemin": 0, "distancemax": 0, )" + rest + "}"; }
+std::string atOnceOnly(int many, const std::string& rest = "") { return gives(std::format(R"("rate": 0, "instantaneous": {}{})", many, rest)); }
+const std::string kMoves = R"({"name": "movement"})";
+// It goes by steps, for a force that never acts.
+const std::string kSteps = kMoves + R"(, {"name": "capvelocity", "maxspeed": 100000})";
+
+struct Made {
+    std::string emitters;
+    double life = 1;
+    std::string initializers;
+    std::string operators = kMoves;
+    std::string children;
+    int flags = 0;
+    double most = 1000;
+
+    operator std::string() const
+    {
+        return std::format(R"({{"material": "m", "maxcount": {}, "flags": {}, "emitter": [{}], "initializer": [{{"name": "lifetimerandom", "min": {}, "max": {}}},
+            {{"name": "sizerandom", "min": 10, "max": 1000}}{}], "operator": [{}], "renderer": [{{"name": "sprite"}}], "children": [{}]}})",
+                           most, flags, emitters, life, life, initializers, operators, children);
+    }
+};
+std::string childOf(const std::string& file, const std::string& type, const std::string& rest = R"(, "maxcount": 1000)")
+{
+    return std::format(R"({{"name": "{}", "type": "{}"{}}})", file, type, rest);
+}
+std::string thrown(double x) { return std::format(R"(, {{"name": "velocityrandom", "min": "{} 0 0", "max": "{} 0 0"}})", x, x); }
+
+// GOAL (P4.570): a child set off at birth begins where and when its parent's particle was born, and one set off at death where and when that died, not
+//       at the frame after: at 30 and at 144 frames a second, after a late start and after a gap, for systems that move plainly and by steps.
+// WHY-THIS-SHAPE: the parents go 100 units a second and what they set off 300, and each place expected is worked out from the files' numbers, so one
+//       that begins a 30th of a second late is 10 units off. Runs compared with one another alone would pass with all of them wrong alike. The rate
+//       meets no frame of either.
+// CONTROL: particle_copies.cpp setOff() beginning at the frame, at birth (a_birth) and at death (a_death) -> "FAIL: plain at 30 frames a second: what is set off at
+//       birth ..." and "... at death ..."; particle_motion.cpp tellDeath() telling where one was at the frame before (a_place) -> "FAIL: plain at 30 ...
+//       at death"; its follow() left out alone (a_place_steps) -> "FAIL: by steps at 30 frames ... at death ..."; emit() not going back by the telling's reach (a_reach) -> "FAIL: plain after a
+//       late start: ... at death ..." and (a_reach_gap) "... after a gap ...".
+// COVERAGE-ASSERT: the numbers expected are 6 at least of each kind.
+void setOffTimes()
+{
+    const double rate = 17.3, life = 0.6137, lasts = 0.4, end = 5.0123;
+    std::vector<double> births, deaths;
+    for (int k = 1; k / rate <= end; ++k) {
+        const double born = end - k / rate, died = born - life;
+        if (born < lasts) births.push_back(300 * born);
+        if (died >= 0 && died < lasts) deaths.push_back(100 * life + 300 * died);
+    }
+    check(births.size() >= 6 && deaths.size() >= 6, "at least 6 of each kind are set off");
+    for (const auto& [kind, moves] : {std::pair<std::string, std::string>{"plain", kMoves}, {"by steps", kSteps}}) {
+        const std::string piece = Made{atOnceOnly(1), lasts, thrown(300), moves};
+        const std::vector<std::pair<std::string, std::string>> files = {
+            {"top", Made{gives(std::format(R"("rate": {})", rate)), life, thrown(100), moves, childOf("a", "eventspawn") + ", " + childOf("b", "eventdeath")}},
+            {"a", piece},
+            {"b", piece}};
+        Family slow(files), fast(files), late(files), gap(files);
+        slow.play(0, end, 30);
+        fast.play(0, end, 144);
+        late.to(end);
+        gap.play(0, 1.1, 30);
+        gap.to(end);
+        for (const auto& [family, how] : {std::pair<const Family*, const char*>{&slow, "at 30 frames a second"}, {&fast, "at 144 frames a second"}, {&late, "after a late start"}, {&gap, "after a gap"}}) {
+            checkAt(family->places("a"), births, 0.3, std::format("{} {}: what is set off at birth begins where and when that was", kind, how));
+            checkAt(family->places("b"), deaths, 0.3, std::format("{} {}: what is set off at death begins where and when that was", kind, how));
+        }
+    }
+}
+
+// GOAL (P4.571): a child that follows a particle goes along with it, evenly between frames; when the particle dies it gives off nothing more, and what
+//       is there lives out: also at 10 frames a second, after a late start and after a gap.
+// WHY-THIS-SHAPE: one follower's particles go with it and one's stay in the scene, so that where it is and which way it came are each seen. Every place
+//       expected is worked out from the files. The parent falls as it goes, so that a straight way from one frame to the next, or from a late start, is not the one it went.
+// CONTROL: particle_copies.cpp bringUp() leaving the origin where it was (b_stands) -> "FAIL: plain at 30 frames a second: a follower goes along with its particle";
+//       never stopping (b_goes_on) -> "... stops giving off as its particle dies, and what is there lives out"; stepTo() taking a copy away as it stops
+//       (b_cut) -> the same line; m_byWay never set (b_way) -> "FAIL: plain after a late start: what a follower leaves in the scene bends as the way does".
+void followers()
+{
+    const double fast = 200, falls = 400, parentLives = 1.5137, rate = 50.3, lasts = 0.6;
+    const std::string plainly = R"({"name": "movement", "gravity": "0 -400 0"})";
+    for (const auto& [kind, moves] : {std::pair<std::string, std::string>{"plain", plainly}, {"by steps", plainly + R"(, {"name": "capvelocity", "maxspeed": 100000})"}}) {
+        const std::string smoke = gives(std::format(R"("rate": {})", rate));
+        const std::vector<std::pair<std::string, std::string>> files = {
+            {"top", Made{atOnceOnly(1), parentLives, thrown(fast), moves, childOf("with", "eventfollow") + ", " + childOf("stays", "eventfollow")}},
+            {"with", Made{smoke, lasts}},
+            {"stays", Made{.emitters = smoke, .life = lasts, .flags = 1}}};
+        for (const auto& [how, frames, from] : {std::tuple{"at 30 frames a second", 30.0, 0.0}, {"at 10 frames a second", 10.0, 0.0},
+                                                {"after a late start", 0.0, 0.0}, {"after a gap", 0.0, 0.3}}) {
+            for (const double end : {1.0123, 1.8123, 2.2}) {
+                Family family(files);
+                if (from > 0) family.play(0, from, 30);
+                if (frames > 0) family.play(0, end, frames);
+                else family.to(end);
+                std::vector<double> along, trail, down, trailDown;
+                const auto fallen = [&](double age) { return -falls * age * age / 2; };
+                for (int k = 1; k / rate <= std::min(end, parentLives); ++k) {
+                    if (end - k / rate >= lasts) continue;
+                    along.push_back(fast * std::min(end, parentLives));
+                    trail.push_back(fast * k / rate);
+                    down.push_back(fallen(std::min(end, parentLives)));
+                    trailDown.push_back(fallen(k / rate));
+                }
+                const std::string name = std::format("{} {}: ", kind, how);
+                checkAt(family.places("with", 1), down, 0.3, name + "a follower falls as its particle does");
+                checkAt(family.places("stays", 1), trailDown, 0.3, name + "what a follower leaves in the scene bends as the way does");
+                if (end < parentLives) {
+                    check(along.size() == 30, "30 particles of a follower are looked at");
+                    checkAt(family.places("with"), along, 0.3, name + "a follower goes along with its particle");
+                    checkAt(family.places("stays"), trail, 0.3, name + "what a follower leaves in the scene lies along the way");
+                } else {
+                    checkAt(family.places("with"), along, 0.3, name + "a follower stops giving off as its particle dies, and what is there lives out");
+                    checkAt(family.places("stays"), trail, 0.3, name + "a follower's trail ends where its particle died");
+                }
+            }
+        }
+    }
+}
+
+// GOAL (P4.572): a set-off child is placed, turned and scaled as its parent's file says, comes as often as its probability, and never in more copies at
+//       once than its maxcount, counted for each parent there is.
+// WHY-THIS-SHAPE: the number of copies is asked for one parent and for five: with one alone the room for all of them bounds it too, and a lost count for each
+//       does not show.
+// CONTROL: particle_copies.cpp originFrom() without the offset (c_offset), linearOf() without the angles (c_angles) or the scale (c_scale) -> "FAIL: a child is offset,
+//       turned and scaled as its file says"; begin() not asking refuses() (c_always) -> "FAIL: a child of probability 0.5 comes about half the time" and (c_always0) "FAIL: a child of
+//       probability 0 never comes"; not counting by parent (c_each) -> "FAIL: each of five parents has no more copies than the child's maxcount"; particle_reader.cpp
+//       not reading maxcount (c_most) -> "FAIL: a child is there in no more copies than its maxcount".
+void childSettings()
+{
+    Family put({{"top", Made{atOnceOnly(1, R"(, "origin": "100 0 0")"), 10, "", kMoves,
+                             childOf("a", "eventspawn", R"(, "origin": "10 20 0", "angles": "0 0 1.5707963", "scale": "2 2 2")")}},
+                {"a", Made{atOnceOnly(1), 10, thrown(30)}}});
+    put.play(0, 1, 30);
+    // 100 + 10, and 20 + 2 * 30 a second along what was x.
+    const std::string x = notAt(put.places("a"), {110}, 0.05), y = notAt(put.places("a", 1), {80}, 0.05);
+    check(x.empty() && y.empty(), "a child is offset, turned and scaled as its file says");
+    if (!x.empty() || !y.empty()) std::fprintf(stderr, "  x: %s; y: %s\n", x.c_str(), y.c_str());
+
+    for (const double probability : {0.5, 0.0}) {
+        Family rolls({{"top", Made{atOnceOnly(400), 10, "", kMoves, childOf("a", "eventspawn", std::format(R"(, "maxcount": 1000, "probability": {})", probability))}},
+                      {"a", Made{atOnceOnly(1), 10}}});
+        rolls.play(0, 0.2, 30);
+        const std::size_t came = rolls.alive("a");
+        // 5 standard deviations either way.
+        if (probability > 0) checkMany(came >= 150 && came <= 250, "a child of probability 0.5 comes about half the time", came);
+        else checkMany(came == 0, "a child of probability 0 never comes", came);
+    }
+
+    // At a rate whose particles come to be in no frame, or one copy ends in the very instant another begins.
+    Family two({{"top", Made{gives(R"("rate": 19.7)"), 1, "", kMoves, childOf("a", "eventspawn", R"(, "maxcount": 2)")}}, {"a", Made{atOnceOnly(1), 0.8}}});
+    std::size_t most = 0;
+    for (int frame = 0; frame <= 150; ++frame) {
+        two.to(frame / 30.0);
+        most = std::max(most, two.alive("a"));
+    }
+    checkMany(most == 2, "a child is there in no more copies than its maxcount", most);
+    Family five({{"top", Made{atOnceOnly(5), 10, "", kMoves, childOf("a", "eventspawn")}},
+                 {"a", Made{atOnceOnly(6), 10, "", kMoves, childOf("b", "eventspawn", R"(, "maxcount": 2)")}},
+                 {"b", Made{atOnceOnly(1), 10}}});
+    five.play(0, 0.5, 30);
+    std::size_t right = 0;
+    for (const ParticleCopies::Copy& parent : five.copies("a")) right += std::ranges::count(five.copies("b"), parent.number, &ParticleCopies::Copy::of) == 2;
+    checkMany(five.copies("a").size() == 5 && right == 5, "each of five parents has no more copies than the child's maxcount", five.copies("a").size(), right);
+}
+
+// GOAL (P4.573): what a child takes from its parent's particle (colour, opacity, size, velocity, turn) is what that one had as it set it off; and with the
+//       operator it goes on following it, and keeps the last after it died.
+// WHY-THIS-SHAPE: every value of the parent's changes over its life, by amounts worked out by hand, so that the value of another moment fails: each is asked at birth,
+//       at death, and twice while it is followed.
+// CONTROL: particle_motion.cpp made() not taking the colour, opacity, size, velocity or turn (e_color, e_opacity, e_size, e_velocity, e_turn) -> the "takes the ..." line
+//       of each; tellDeath() telling of the frame before (e_when) -> "FAIL: at death at 30 frames a second: a child takes the size of its parent's particle"; lookOf() not following the
+//       colour, opacity, size or turn (e_on_color, e_on_opacity, e_on_size, e_on_turn), and particle_steps.cpp step() the velocity (e_on_velocity) -> the "goes on following" lines;
+//       particle_copies.cpp bringUp() not asking for the values again (e_once) -> "FAIL: a child goes on following its particle's size"; nor for those it
+//       died with (e_last) -> "FAIL: a child keeps what its particle had last, its size".
+void inherits()
+{
+    // Over its life: 40 wide to three times that, opacity 1 to a half, green 0.2 to 0.1, speed 100 * e^-t, turn 1 + 2 t.
+    const std::string has = R"(, {"name": "sizerandom", "min": 40, "max": 40}, {"name": "colorrandom", "min": "255 51 0", "max": "255 51 0"},
+        {"name": "alpharandom", "min": 1, "max": 1}, {"name": "rotationrandom", "min": "0 0 1", "max": "0 0 1"}, {"name": "angularvelocityrandom", "min": "0 0 2", "max": "0 0 2"})" + thrown(100);
+    const std::string changes = R"({"name": "movement", "drag": 1}, {"name": "angularmovement"}, {"name": "sizechange", "startvalue": 1, "endvalue": 3},
+        {"name": "alphachange", "startvalue": 1, "endvalue": 0.5}, {"name": "colorchange", "startvalue": "1 1 1", "endvalue": "1 0.5 1"})";
+    const std::string inputs[] = {"setcolor", "setopacity", "setsize", "setvelocity", "setrotation"};
+    std::string once, on;
+    for (const std::string& input : inputs) {
+        once += std::format(R"(, {{"name": "inheritinitialvaluefromevent", "input": "{}"}})", input);
+        on += std::format(R"(, {{"name": "inheritvaluefromevent", "input": "{}"}})", input);
+    }
+    const auto grade = [](const Family& family, double part, double age, double fast, const std::string& what) {
+        const auto all = family.looks("a");
+        check(all.size() == 1, (what + "its one particle is there").c_str());
+        if (all.size() != 1) return;
+        const ParticleLook& look = all[0];
+        const auto one = [&](const char* name, double value, double expected, double within) {
+            check(near(value, expected, within), (what + name).c_str());
+            if (!near(value, expected, within)) std::fprintf(stderr, "  %.4f, not %.4f\n", value, expected);
+        };
+        one("colour", look.color[1], 0.2 * (1 - 0.5 * part), 1e-3);
+        one("opacity", look.color[3], 1 - 0.5 * part, 1e-3);
+        one("size", look.width, 20 * (1 + 2 * part), 0.05);
+        one("velocity", look.velocity[0], fast, 0.05 * fast);
+        one("turn", look.rotation[2], 1 + 2 * age, 0.01);
+    };
+    for (const double rate : {30.0, 144.0}) {
+        for (const bool death : {false, true}) {
+            Family family({{"top", Made{atOnceOnly(1), 0.9877, has, changes, childOf("a", death ? "eventdeath" : "eventspawn")}}, {"a", Made{atOnceOnly(1), 5, once}}});
+            family.play(0, 1.5, rate);
+            const double age = death ? 0.9877 : 0;
+            grade(family, death, age, 100 * std::exp(-age), std::format("at {} at {} frames a second: a child takes from its parent's particle its ", death ? "death" : "birth", rate));
+        }
+    }
+    Family family({{"top", Made{atOnceOnly(1), 2, has, changes, childOf("a", "eventfollow")}}, {"a", Made{atOnceOnly(1), 10, "", kMoves + on}}});
+    family.play(0, 0.5, 30);
+    grade(family, 0.25, 0.5, 100 * std::exp(-0.5), "a child goes on following its particle's ");
+    family.play(0.51, 1.5, 30);
+    grade(family, 0.75, 1.5, 100 * std::exp(-1.5), "a second later a child goes on following its particle's ");
+    family.play(1.51, 3, 30);
+    grade(family, 1, 2, 100 * std::exp(-2), "a child keeps what its particle had last, its ");
+}
+
+// GOAL (P4.574): the children of a set-off child appear with it; one that loses its roll brings nothing that runs beside it, among copies and beside the
+//       layer's own system alike; and what runs beside a copy that is gone stops.
+// CONTROL: particle_copies.cpp setOff() passing over what copies told (g_deep) -> "FAIL: what a set-off child's particle sets off appears where that died"; begin() keeping what
+//       lost its roll as one that gives nothing off (g_roll) -> "FAIL: among copies, what lost its roll has nothing beside it"; particle_motion.cpp
+//       refused() rolling for each by its own seed (g_roll_own) -> "FAIL: beside the layer's own system, what lost its roll has nothing beside it"; bringUp() going on where the parent is
+//       gone (g_gone) -> "FAIL: what runs beside a copy that lost its place stops"; stepTo() taking no copy's place (g_room) -> "FAIL: copies lose their places ..."; begin() not told when the copy beside it stops (g_stops) -> "FAIL: what
+//       runs beside a follower stops as that does".
+void grandchildren()
+{
+    Family chain({{"top", Made{atOnceOnly(1), 10, "", kMoves, childOf("a", "eventspawn")}},
+                  {"a", Made{atOnceOnly(1), 1, thrown(100), kMoves, childOf("b", "eventdeath")}},
+                  {"b", Made{atOnceOnly(4), 1}}});
+    chain.play(0, 1.5, 30);
+    checkAt(chain.places("b"), {100, 100, 100, 100}, 0.3, "what a set-off child's particle sets off appears where that died");
+
+    const std::string half = R"(, "probability": 0.5)";
+    Family rolls({{"top", Made{atOnceOnly(400), 10, "", kMoves, childOf("a", "eventspawn")}},
+                  {"a", Made{atOnceOnly(1), 10, "", kMoves, childOf("b", "static", half)}},
+                  {"b", Made{atOnceOnly(1), 10, "", kMoves, childOf("c", "static", "")}},
+                  {"c", Made{atOnceOnly(1), 10}}});
+    rolls.play(0, 0.2, 30);
+    checkMany(rolls.alive("b") >= 150 && rolls.alive("b") <= 250 && rolls.alive("c") == rolls.alive("b"), "among copies, what lost its roll has nothing beside it",
+              rolls.alive("b"), rolls.alive("c"));
+    Family own({{"top", Made{atOnceOnly(1), 10, "", kMoves, childOf("b", "static", half)}},
+                {"b", Made{atOnceOnly(1), 10, "", kMoves, childOf("c", "static", "")}},
+                {"c", Made{atOnceOnly(1), 10}}});
+    std::size_t came = 0, apart = 0;
+    for (int i = 0; i < 60; ++i) {
+        ParticleFactors factors;
+        factors.run.clears = std::uint64_t(i);
+        own.to(0.1 * i, factors);
+        came += own.alive("b");
+        apart += own.alive("b") != own.alive("c");
+    }
+    checkMany(came >= 12 && came <= 48 && apart == 0, "beside the layer's own system, what lost its roll has nothing beside it", came, apart);
+
+    const std::string steady = Made{gives(R"("rate": 20)"), 0.5};
+    Family follows({{"top", Made{atOnceOnly(1), 1, "", kMoves, childOf("a", "eventfollow")}}, {"a", Made{atOnceOnly(1), 10, "", kMoves, childOf("c", "static")}}, {"c", steady}});
+    follows.play(0, 0.9, 30);
+    const std::size_t while1 = follows.alive("c");
+    follows.play(0.91, 2, 30);
+    checkMany(while1 >= 9 && while1 <= 11 && follows.alive("c") == 0, "what runs beside a follower stops as that does", while1, follows.alive("c"));
+
+    // The room of the copies that fill it becomes less as the layer has each give off more.
+    Family crowd({{"top", Made{atOnceOnly(400), 1, "", kMoves, childOf("b", "eventdeath")}},
+                  {"b", Made{gives(R"("rate": 0.2)"), 100, "", kMoves, childOf("c", "static"), 0, 1000}},
+                  {"c", Made{gives(R"("rate": 1)"), 0.5}}});
+    ParticleFactors few, many;
+    few.count = 0.1;
+    many.count = 4;
+    crowd.play(0, 2, 30, few);
+    const std::size_t before = crowd.copies("b").size();
+    crowd.play(2.01, 3, 30, many);
+    const auto going = [&](const std::string& file) { return std::size_t(std::ranges::count(crowd.copies(file), false, &ParticleCopies::Copy::stopped)); };
+    check(before > going("b") && going("b") > 0, "copies lose their places as the room becomes less");
+    checkMany(going("c") <= going("b"), "what runs beside a copy that lost its place stops", going("c"), going("b"));
+}
+
+// GOAL (P4.575): a child beside the layer's own system pauses, stops, plays and gives off on emitParticles() as any system does, also one with its
+//       points at its parent's particles, and differs at each replay; what particles set off before a pause plays on, and stop() clears it.
+// WHY-THIS-SHAPE: the kinds are run through one script; a child with points was once a copy, which no script reached.
+// CONTROL: particle_motion.cpp advance() emitting while paused (s_paused) -> "FAIL: with points: a child beside its parent gives off nothing new while paused"; its
+//       keeping its seed after a clear (s_same) -> "FAIL: plain: a child beside its parent differs at each replay"; giveOff() giving nothing (s_asked) -> "FAIL: plain: ... emitParticles";
+//       particle_copies.cpp giving copies the layer's word (s_word) -> "FAIL: a follower goes on as its layer is paused"; stepTo() clearing them at a pause (s_pause_clears) -> "FAIL: what was
+//       set off before a pause plays on", or not at a stop (s_kept) -> "FAIL: stop() clears what was set off"; particle_motion.cpp not emitting after a pause (s_resume) and not clearing at a stop
+//       (s_noclear) -> "FAIL: plain: ... goes on as the layer plays again" and "... is cleared by stop()".
+void besideScripts()
+{
+    for (const auto& [kind, how] : {std::pair<std::string, std::string>{"plain", ""}, {"with points", R"(, "flags": 1, "controlpointstartindex": 1)"}}) {
+        Family family({{"top", Made{atOnceOnly(1), 100, "", kMoves, childOf("a", "static", how)}}, {"a", Made{gives(R"("rate": 20)"), 1}}});
+        const std::string name = kind + ": a child beside its parent ";
+        family.play(0, 2, 30);
+        const std::size_t playing = family.alive("a");
+        ParticleFactors said;
+        said.run = {false, 0, 0};
+        family.play(2, 2.5, 30, said);
+        const std::size_t paused = family.alive("a");
+        family.play(2.51, 3.1, 30, said);
+        checkMany(playing >= 19 && paused >= 9 && paused <= 11 && family.alive("a") == 0, name + "gives off nothing new while paused", paused, family.alive("a"));
+        said.run.playing = true;
+        family.play(3.11, 3.7, 30, said);
+        checkMany(family.alive("a") >= 10 && family.alive("a") <= 13, name + "goes on as the layer plays again", family.alive("a"));
+        const auto replay = [&](std::uint64_t clears, double at) {
+            said.run = {false, clears, 0};
+            family.to(at, said);
+            checkMany(family.alive("a") == 0, name + "is cleared by stop()", family.alive("a"));
+            said.run.asked = 5;
+            family.to(at + 0.1, said);
+            checkMany(family.alive("a") == 5, name + "gives off what emitParticles() asks for", family.alive("a"));
+            said.run = {true, clears + 1, 0};
+            family.play(at + 0.2, at + 0.7, 30, said);
+            return family.looks("a");
+        };
+        const auto first = replay(1, 4), second = replay(3, 6);
+        checkMany(first.size() >= 9 && first.size() <= 11 && second.size() >= 9 && !differs(first, second).empty(), name + "differs at each replay", first.size(), second.size());
+    }
+    Family family({{"top", Made{atOnceOnly(1), 3, "", kMoves, childOf("a", "eventfollow") + ", " + childOf("b", "eventspawn")}},
+                   {"a", Made{gives(R"("rate": 20)"), 0.5}},
+                   {"b", Made{atOnceOnly(7), 100}}});
+    family.play(0, 0.5, 30);
+    ParticleFactors said;
+    said.run = {false, 0, 0};
+    family.play(0.5, 2, 30, said);
+    checkMany(family.alive("a") >= 9 && family.alive("a") <= 11, "a follower goes on as its layer is paused", family.alive("a"));
+    checkMany(family.alive("b") == 7, "what was set off before a pause plays on", family.alive("b"));
+    said.run = {false, 1, 0};
+    family.to(2.01, said);
+    const std::size_t then = family.alive("a") + family.alive("b");
+    family.play(2.02, 2.5, 30, said);
+    checkMany(then == 0 && family.alive("a") + family.alive("b") == 0, "stop() clears what was set off", then, family.alive("a") + family.alive("b"));
+}
+
+// GOAL (P4.576): a child that begins again with its parent's periods does so as each begins, not at the frame, with several of them after a late
+//       start and after a gap; in any deeper place it runs without beginning again, and that is known to the list.
+// WHY-THIS-SHAPE: its particles go 100 units a second and live through two periods more, so that their places say when each period's began. A period is
+//       1.03 s, whose beginnings fall in no frame of either rate.
+// CONTROL: particle_motion.cpp beginnings() at the frame (r_frame) -> "FAIL: at 30 frames a second: a child begins again with each period"; giving only the last (r_last) -> "FAIL:
+//       after a gap: ..."; nothing for one first seen (r_late) -> "FAIL: after a late start: ..."; particle_reader.cpp place() supporting it anywhere beside (r_deep) -> "FAIL: a
+//       deeper child is not begun again, and is known not to be"; particle_copies.cpp setOff() beginning beside a copy each frame (r_once) -> "FAIL: a deeper child runs once".
+void restarts()
+{
+    const std::string periods = R"(, "flags": 4, "minperiodicduration": 0.53, "maxperiodicduration": 0.53, "minperiodicdelay": 0.5, "maxperiodicdelay": 0.5)";
+    const std::string again = R"(, "flags": 2)";
+    const std::string parent = Made{gives(R"("rate": 1)" + periods), 1, "", kMoves, childOf("a", "static", again)};
+    const std::string piece = Made{atOnceOnly(2), 3.1, thrown(100)};
+    const std::vector<std::pair<std::string, std::string>> files = {{"top", parent}, {"a", piece}};
+    const double end = 7.1123;
+    const std::vector<double> expected = {93.23, 93.23, 196.23, 196.23, 299.23, 299.23};
+    Family slow(files), fast(files), late(files), gap(files);
+    slow.play(0, end, 30);
+    fast.play(0, end, 144);
+    late.to(end);
+    gap.play(0, 1.3, 30);
+    gap.to(end);
+    for (const auto& [family, how] : {std::pair<const Family*, const char*>{&slow, "at 30 frames a second"}, {&fast, "at 144 frames a second"}, {&late, "after a late start"}, {&gap, "after a gap"}}) {
+        checkAt(family->places("a"), expected, 0.3, std::format("{}: a child begins again with each period", how));
+    }
+    Family deep({{"over", Made{atOnceOnly(1), 100, "", kMoves, childOf("top", "eventspawn")}}, {"top", parent}, {"a", Made{atOnceOnly(2), 0.4}}});
+    deep.to(0);
+    deep.to(0.1);
+    const std::size_t first = deep.alive("a");
+    deep.play(0.11, 1.1, 30);
+    const auto placed = std::ranges::find(deep.placed, std::string("a"), &PlacedParticles::file);
+    checkMany(first == 2 && deep.alive("a") == 0, "a deeper child runs once", first, deep.alive("a"));
+    check(placed != deep.placed.end() && !placed->child.restarts && placed->restartLeftOut, "a deeper child is not begun again, and is known not to be");
+}
+
+// GOAL (P4.577): a child's control points from its start index on are where its parent's particles are, as they move, those before it where its file has them; for what
+//       a particle set off that one comes first. What goes by a parent whose particles are misplaced is not drawn; by one that lists no emitter it is.
+// CONTROL: particle_copies.cpp pointsAtParticles() beginning at point 1 always (n_from) -> "FAIL: from index 2: ..."; not passing over the one that set it off (n_itself) -> "FAIL: a set-off
+//       child's second point is at another particle"; that one not first (n_first) -> "FAIL: a set-off child's first point is at the particle that set it off"; keeping the places it had (n_stands) -> "FAIL: a point
+//       goes with its parent's particle"; particle_reader.cpp placedParticles() not asking whether it is wrong (n_wrong) -> "FAIL: a child by misplaced particles is not drawn"; the reader taking no
+//       emitters listed for unknown ones (n_none) -> "FAIL: a child by a parent that lists no emitter is drawn".
+void pointsOfParents()
+{
+    const auto from = [](int point) { return atOnceOnly(1, std::format(R"(, "controlpoint": {})", point)); };
+    const auto at = [](int x) { return atOnceOnly(1, std::format(R"(, "origin": "{} 0 0")", x)); };
+    const std::string three = at(100) + ", " + at(200) + ", " + at(300);
+    const std::string child = Made{from(1) + ", " + from(2) + ", " + from(3), 10};
+    for (const auto& [index, places] : {std::pair<int, std::vector<double>>{1, {100, 200, 300}}, {2, {0, 100, 200}}}) {
+        Family beside({{"top", Made{three, 10, "", kMoves, childOf("a", "static", std::format(R"(, "flags": 1, "controlpointstartindex": {})", index))}}, {"a", child}});
+        beside.play(0, 0.1, 30);
+        checkAt(beside.places("a"), places, 0.01, std::format("from index {}: a child's points are at its parent's particles, in their order", index));
+    }
+    const std::string led = R"(, "flags": 1, "controlpointstartindex": 1)";
+    for (const auto& [point, places, what] : {std::tuple<int, std::vector<double>, const char*>{1, {100, 200, 300}, "a set-off child's first point is at the particle that set it off"},
+                                              {2, {100, 100, 200}, "a set-off child's second point is at another particle"}}) {
+        Family copies({{"top", Made{three, 10, "", kMoves, childOf("a", "eventspawn", led)}}, {"a", Made{from(point), 10}}});
+        copies.play(0, 0.1, 30);
+        checkAt(copies.places("a"), places, 0.01, what);
+    }
+    Family moving({{"top", Made{atOnceOnly(1), 10, thrown(100), kMoves, childOf("a", "static", led)}}, {"a", Made{gives(R"("rate": 50, "controlpoint": 1)"), 0.05}}});
+    moving.play(0, 3, 30);
+    const auto places = moving.places("a");
+    check(places.size() >= 2 && places.front() >= 294.5 && places.back() <= 300.1, "a point goes with its parent's particle");
+    if (!places.empty()) std::printf("  %zu from the point of a parent at 300: %.2f to %.2f\n", places.size(), places.front(), places.back());
+
+    const auto reached = [&](const std::string& emitters, const std::string& initializers) {
+        const Family family({{"top", Made{emitters, 10, initializers, kMoves, childOf("a", "static", led)}}, {"a", Made{from(1), 10}}});
+        return bool(family.placed.at(1).reached);
+    };
+    check(!reached(R"({"name": "conerandom", "rate": 5})", "") && !reached(three, R"(, {"name": "mapsequencenotknown"})"), "a child by misplaced particles is not drawn");
+    check(reached("", "") && reached(three, ""), "a child by a parent that lists no emitter is drawn");
+}
+
+// GOAL (P4.578): an emitter's uneven Directions turn the way its particles start without slowing them: each goes its speed times the largest of them,
+//       flatter where that is less; even ones multiply the speed as before.
+// CONTROL: particle_motion.cpp made() without what it does for uneven ones (z_slow) -> "FAIL: uneven directions do not slow a particle"; taking the way for the whole (z_round) ->
+//       "FAIL: uneven directions press the way flat"; its velocity without the directions (z_even) -> "FAIL: even directions multiply the speed".
+void directions()
+{
+    const auto run = [](const std::string& shape, const std::string& directions) {
+        ParticleMotion motion = running(Made{std::format(R"({{"name": "{}", "rate": 0, "instantaneous": 1000, "distancemin": "10 10 0", "distancemax": "50 50 0", "speedmin": 100, "speedmax": 100,
+            "directions": "{}"}})", shape, directions), 10});
+        to(motion, 0);
+        double least = 1e9, most = 0, x = 0, y = 0;
+        for (const ParticleLook& look : looks(motion)) {
+            const double speed = std::hypot(look.velocity[0], look.velocity[1], look.velocity[2]);
+            least = std::min(least, speed);
+            most = std::max(most, speed);
+            x += std::abs(look.velocity[0]);
+            y += std::abs(look.velocity[1]);
+        }
+        check(motion.alive() == 1000, "1000 particles are sent off");
+        return std::array{least, most, y / x};
+    };
+    const auto all = [](const std::array<double, 3>& speeds, double speed) { return near(speeds[0], speed, 0.01) && near(speeds[1], speed, 0.01); };
+    for (const char* shape : {"sphererandom", "boxrandom"}) {
+        const auto flat = run(shape, "1 0.2 0"), wide = run(shape, "3 1 0"), even = run(shape, "1 1 0"), twice = run(shape, "2 2 0");
+        check(all(flat, 100) && all(wide, 300), std::format("{}: uneven directions do not slow a particle", shape).c_str());
+        check(flat[2] < 0.5 && wide[2] < 0.8, std::format("{}: uneven directions press the way flat", shape).c_str());
+        check(all(even, 100) && all(twice, 200) && even[2] > 0.9 && even[2] < 1.1, std::format("{}: even directions multiply the speed", shape).c_str());
+        std::printf("  %s: %.1f to %.1f at 1 0.2 0, %.1f to %.1f at 2 2 0; y is %.2f, %.2f and %.2f of x\n", shape, flat[0], flat[1], twice[0], twice[1], flat[2], wide[2], even[2]);
+    }
+}
+
+// GOAL (P4.579): systems made to set off as much as they can stay bounded by count, in particles and in copies; what a restart begins is taken from the frame's
+//       looks and leaves some to the others; files whose particles set each other off end; and every number worked out is finite.
+// WHY-THIS-SHAPE: numbers held and looks left are asserted, no time: an endless frame is ended by the entry's own limit. Late starts and gaps are among the frames, as they bring the most at once.
+// CONTROL: particle_copies.cpp begin() and stepTo() without the most copies there may be (x_copies) -> "FAIL: six children of 1 a copy: no more copies than a scene may have"; go() without the share (x_share) -> "FAIL: six children of 16384 a copy: no more
+//       particles than a scene may have"; particle_motion.cpp advance() following every period however few looks are left (x_every) -> "FAIL: a gap of one begun again 1280 times a second leaves looks
+//       for others"; not taking looks for the periods (x_free) -> "FAIL: ... takes looks for what it begins"; particle_reader.cpp place() not asking what stands above (x_ring) -> "FAIL: files that set each other off end";
+//       particle_math.h bounded() passing its number on (x_finite) -> "FAIL: every number of crafted copies is finite".
+// COVERAGE-ASSERT: the crowds come within a tenth of both limits, and at least 10,000 numbers are looked at.
+void hostileCopies()
+{
+    const auto sets = [](int next) {
+        const std::string file = std::format("n{}", next);
+        return childOf(file, "eventspawn", R"(, "maxcount": 4e9)") + ", " + childOf(file + "d", "eventdeath", R"(, "maxcount": 4e9)");
+    };
+    std::vector<std::pair<std::string, std::string>> crowd = {{"n0", Made{gives(R"("rate": 1e5, "instantaneous": 16384)"), 0.5, "", kMoves, sets(1), 0, 1e9}},
+                                                              {"n1", Made{gives(R"("rate": 1000, "instantaneous": 1000)"), 2, "", kMoves, sets(2), 1, 1e9}},
+                                                              {"n1d", Made{atOnceOnly(5), 2, "", kMoves, "", 0, 1e9}},
+                                                              {"n2", Made{atOnceOnly(5), 2, "", kSteps, "", 0, 1e9}},
+                                                              {"n2d", Made{atOnceOnly(5), 2, "", kSteps, "", 0, 1e9}}};
+    std::vector<std::pair<std::string, std::string>> deep;
+    for (int i = 0; i < 8; ++i) {
+        const std::string next = std::format("n{}", i + 1);
+        deep.push_back({std::format("n{}", i), Made{gives(R"("rate": 10, "instantaneous": 4)"), 1, "", i % 2 ? kSteps : kMoves,
+                                                    i < 7 ? childOf(next, i % 3 == 0 ? "eventdeath" : i % 3 == 1 ? "eventspawn" : "eventfollow", R"(, "maxcount": 4e9)") : "", i % 2, 1e9}});
+    }
+    using Files = std::vector<std::pair<std::string, std::string>>;
+    const auto six = [](int each) {
+        std::string below;
+        for (int i = 0; i < 6; ++i) below += (i ? ", " : "") + childOf(std::format("d{}", i), i % 2 ? "eventdeath" : "eventspawn", R"(, "maxcount": 4e9)");
+        Files out = {{"top", Made{gives(R"("rate": 700, "instantaneous": 700)"), 1, "", kMoves, below, 0, 1e9}}};
+        for (int i = 0; i < 6; ++i) out.push_back({std::format("d{}", i), Made{atOnceOnly(each), 2, "", kMoves, "", 0, 1e9}});
+        return out;
+    };
+    std::size_t largest = 0, largestCopies = 0;
+    for (const auto& [name, files] : {std::pair<const char*, Files>{"parents and children by the thousand", crowd}, {"eight deep", deep}, {"six children of 1 a copy", six(1)},
+                                      {"six children of 16 a copy", six(16)}, {"six children of 16384 a copy", six(16384)}}) {
+        std::size_t most = 0, mostCopies = 0, mostOne = 0;
+        Family family(files);
+        for (int frame = 0; frame < 90; ++frame) {
+            family.to(frame < 45 ? 5 + frame / 30.0 : 60 + frame / 30.0);
+            std::size_t all = 0, copies = 0;
+            for (const Family::One& one : family.ones) {
+                if (!one.child) {
+                    all += one.running->motion.alive();
+                    continue;
+                }
+                const auto of = one.running->copies.of(*one.child);
+                copies += of.size();
+                mostOne = std::max(mostOne, of.size());
+                for (const ParticleCopies::Copy& copy : of) all += copy.motion.alive();
+            }
+            most = std::max(most, all);
+            mostCopies = std::max(mostCopies, copies);
+        }
+        std::printf("  %s: %zu particles at most, %zu copies, %zu of one child\n", name, most, mostCopies, mostOne);
+        largest = std::max(largest, most);
+        largestCopies = std::max(largestCopies, mostCopies);
+        check(most <= kMaxSceneParticles, std::format("{}: no more particles than a scene may have", name).c_str());
+        check(mostOne <= kMaxCopies && mostCopies <= kMaxSceneCopies, std::format("{}: no more copies than a scene may have", name).c_str());
+    }
+
+    checkMany(largest >= 0.9 * kMaxSceneParticles && largestCopies >= 0.9 * kMaxSceneCopies, "the crowds come near both limits", largest, largestCopies);
+
+    std::string emitters;
+    for (int i = 0; i < 64; ++i) {
+        emitters += (i ? ", " : "") + gives(std::format(R"("rate": 0, "flags": 4, "minperiodicduration": 0.025, "maxperiodicduration": 0.025, "minperiodicdelay": 0.025,
+            "maxperiodicdelay": {})", i ? 0.03 : 0.025));
+    }
+    Family again({{"top", Made{emitters, 1, "", kMoves, childOf("a", "static", R"(, "flags": 2)")}}, {"a", Made{atOnceOnly(16384), 5, "", kMoves, "", 0, 16384}}});
+    for (const auto& [seconds, what] : {std::pair{5.0, "a late start"}, {60.0, "a gap"}}) {
+        again.to(seconds);
+        const std::size_t taken = kMaxSceneLooks - again.left.drawn;
+        std::printf("  %s of one begun again 1280 times a second: %zu of %zu looks, %zu alive\n", what, taken, kMaxSceneLooks, again.alive("a"));
+        checkMany(again.left.drawn >= kMaxSceneLooks / 8, std::format("{} of one begun again 1280 times a second leaves looks for others", what), again.left.drawn);
+        if (seconds > 5) checkMany(taken >= kMaxSceneLooks / 2, std::format("{} of one begun again 1280 times a second takes looks for what it begins", what), taken);
+    }
+
+    ParticleSystems ring;
+    ring.emplace("a", std::make_shared<const ParticleSystem>(read(Made{atOnceOnly(1), 1, "", kMoves, childOf("b", "eventspawn")})));
+    ring.emplace("b", std::make_shared<const ParticleSystem>(read(Made{atOnceOnly(1), 1, "", kMoves, childOf("a", "static")})));
+    const auto placed = placedParticles(ring, "a");
+    checkMany(placed.size() == 3 && placed[2].system == nullptr && placed[2].error == "its own particles would set it off again", "files that set each other off end, and it is said", placed.size());
+
+    std::size_t looked = 0;
+    std::string bad;
+    const auto finite = [&](double value, const char* what, double seconds) {
+        ++looked;
+        if (bad.empty() && !std::isfinite(value)) bad = std::format("{} at {} s", what, seconds);
+    };
+    std::string takes, on;
+    for (const char* what : {"color", "opacity", "size", "velocity", "rotation", "angularvelocity"}) {
+        takes += std::format(R"(, {{"name": "inheritinitialvaluefromevent", "input": "multiply{}"}})", what);
+        on += std::format(R"(, {{"name": "inheritvaluefromevent", "input": "set{}"}})", what);
+    }
+    const auto wild = [&](const std::string& children, int flags = 0) {
+        return Made{R"({"name": "boxrandom", "rate": 20, "instantaneous": 5, "distancemax": "1e6 1e6 1e6", "speedmin": 1e6, "speedmax": 1e6, "origin": "1e6 1e6 1e6"})", 3,
+                    thrown(1e6) + R"(, {"name": "sizerandom", "min": 1e6, "max": 1e6})" + takes, R"({"name": "movement", "gravity": "1e6 1e6 1e6", "drag": -1e6}, {"name": "angularmovement",
+                    "force": "1e6 1e6 1e6", "drag": -1e6}, {"name": "sizechange", "startvalue": 1e6, "endvalue": 1e6})" + on, children, flags, 100};
+    };
+    const std::string far = R"(, "maxcount": 50, "origin": "1e6 1e6 1e6", "scale": "1e6 0 1e-9", "angles": "1e6 1 1")";
+    Family driven({{"top", wild(childOf("a", "eventfollow", far) + ", " + childOf("b", "eventdeath", far), 1)},
+                   {"a", wild(childOf("c", "eventspawn", far) + ", " + childOf("d", "static", far))}, {"b", wild(childOf("c", "eventdeath", far))}, {"c", wild("")}, {"d", wild("")}});
+    ParticleFactors most;
+    most.size = most.speed = most.alpha = 1e4;
+    for (const double scale : {1.0, 1e305}) {
+        for (double& v : driven.layer) v *= scale;
+        for (int frame = 0; frame < 40; ++frame) {
+            const double seconds = (scale > 1 ? 80000 : 0) + frame / 10.0;
+            driven.to(seconds, most);
+            for (const char* file : {"a", "b", "c", "d"}) {
+                for (const ParticleCopies::Copy& copy : driven.copies(file)) {
+                    for (const double v : copy.origin) finite(v, "an origin", seconds);
+                    ParticleSpace space;
+                    space.heritage = copy.heritage ? &*copy.heritage : nullptr;
+                    for (std::size_t i = 0; i < copy.motion.alive(); ++i) {
+                        const ParticleLook look = copy.motion.look(i, space, 1e4);
+                        finite(look.width, "a size", seconds);
+                        for (const auto& each : {look.position, look.rotation, look.velocity}) std::ranges::for_each(each, [&](float v) { finite(v, "a place, turn or speed", seconds); });
+                        for (const float v : look.color) finite(v, "a colour", seconds);
+                    }
+                }
+            }
+        }
+    }
+    checkMany(looked >= 10000, "the numbers of crafted copies are looked at", looked);
+    check(bad.empty(), "every number of crafted copies is finite");
+    if (!bad.empty()) std::fprintf(stderr, "  first %s\n", bad.c_str());
+}
+
 } // namespace
 
 int main()
@@ -1692,7 +2441,10 @@ int main()
                                     Phase{"burstsAgain", burstsAgain}, Phase{"burstOwn", burstOwn}, Phase{"sound", sound}, Phase{"settles", settles},
                                     Phase{"boundedForces", boundedForces}, Phase{"finiteForces", finiteForces}, Phase{"points", points},
                                     Phase{"ropeWay", ropeWay}, Phase{"ropePicture", ropePicture}, Phase{"ropeFades", ropeFades}, Phase{"sceneGravity", sceneGravity},
-                                    Phase{"ropeHostile", ropeHostile}}) {
+                                    Phase{"ropeHostile", ropeHostile}, Phase{"setOffTimes", setOffTimes}, Phase{"followers", followers},
+                                    Phase{"childSettings", childSettings}, Phase{"inherits", inherits}, Phase{"grandchildren", grandchildren},
+                                    Phase{"besideScripts", besideScripts}, Phase{"restarts", restarts}, Phase{"pointsOfParents", pointsOfParents},
+                                    Phase{"directions", directions}, Phase{"hostileCopies", hostileCopies}}) {
         if (!phaseSelected(name)) continue;
         try {
             guardedPhase(name, run);

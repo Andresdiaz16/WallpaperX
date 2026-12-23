@@ -78,6 +78,9 @@ constexpr std::int64_t kArc = 8;
 constexpr std::int64_t kRestarts = 16;
 // A sprite's.
 constexpr std::int64_t kFacesInScene = 1;
+// A child's: the stock thunderbolt has the first on those that reach between particles, the second on the glow of each of its periods.
+constexpr std::int64_t kPointsAtParticles = 1;
+constexpr std::int64_t kRestartsWithPeriods = 2;
 
 // One object of the file. It remembers what of it was read, so what a file writes and nothing here uses can be listed.
 class Module {
@@ -242,10 +245,11 @@ public:
         if (mode == "randomframe") {
             m_out.sheet = ParticleSystem::Sheet::RandomFrame;
         } else if (!mode.empty() && mode != "sequence") {
-            leaveOut("animationmode " + sanitizeForLog(mode, 64, LogFraming::Bare));
+            leaveOut("animationmode", mode);
         }
         m_out.blendFrames = m_out.sheet == ParticleSystem::Sheet::Sequence && !(flags & kFramesApart);
 
+        // Whether the file lists any.
         const auto each = [&](const char* key, void (Reader::*read)(Module&), std::size_t most = kMaxParticleModules) {
             const Json& list = top.member(key);
             bool cut = !list.is_array() && !isOff(list);
@@ -262,13 +266,19 @@ public:
                 (this->*read)(module);
             }
             if (cut) leaveOut(std::format("part of its {} list", key));
+            return cut || taken > 0;
         };
         each("controlpoint", &Reader::controlPoint);
-        each("emitter", &Reader::emitter);
+        // settle() lists it.
+        m_out.astray = each("emitter", &Reader::emitter) && m_out.emitters.empty();
         each("initializer", &Reader::initializer, kMaxParticleSteps);
         each("operator", &Reader::particleOperator, kMaxParticleSteps);
         each("renderer", &Reader::renderer);
+        // As the clips of the two stock systems with an empty list show: they are there for what they set off.
+        if (const Json& list = top.member("renderer"); list.is_array() && list.empty()) m_out.unseen = true;
+        m_leaves = &m_out.childrenLeftOut;
         each("children", &Reader::child);
+        m_leaves = &m_out.leftOut;
         listUnread(top, "the system's");
         settle();
         return std::move(m_out);
@@ -278,14 +288,21 @@ private:
     // Whether there is room for more.
     bool leaveOut(std::string part)
     {
-        if (m_out.leftOut.size() <= kMostLeftOut && !std::ranges::contains(m_out.leftOut, part)) {
-            m_out.leftOut.push_back(m_out.leftOut.size() < kMostLeftOut ? std::move(part) : "more");
+        if (m_leaves->size() <= kMostLeftOut && !std::ranges::contains(*m_leaves, part)) {
+            m_leaves->push_back(m_leaves->size() < kMostLeftOut ? std::move(part) : "more");
         }
-        return m_out.leftOut.size() <= kMostLeftOut;
+        return m_leaves->size() <= kMostLeftOut;
     }
+    // The same for what the file writes there.
+    void leaveOut(const std::string& part, std::string_view written) { leaveOut(part + " " + sanitizeForLog(written, 64, LogFraming::Bare)); }
     void hide(std::string why)
     {
         if (m_out.hidden.empty()) m_out.hidden = std::move(why);
+    }
+    void astray(std::string why)
+    {
+        m_out.astray = true;
+        hide(std::move(why));
     }
     void listUnread(const Module& module, std::string_view owner)
     {
@@ -396,12 +413,17 @@ private:
             {"angularvelocityrandom", Kind::AngularVelocity, {0, 0, -5}, {0, 0, 5}},
         };
         const std::string name = module.name("unnamed initializer");
+        if (name == "inheritinitialvaluefromevent") {
+            if (const auto taken = inherited(module, name)) m_out.initializers.push_back({.kind = Kind::Inherit, .inherit = *taken});
+            listUnread(module, name + "'s");
+            return;
+        }
         const auto known = std::ranges::find_if(kKnown, [&](const Known& k) { return name == k.name; });
         if (known == std::end(kKnown)) {
             ParticleInitializer out{.kind = Kind::Placing, .placing = placing(module, name)};
             if (std::holds_alternative<std::monostate>(out.placing)) {
                 // Not put one after another, they would lie on one another as a bright spot.
-                if (name.starts_with("mapsequence")) hide("its " + name + " initializer");
+                if (name.starts_with("mapsequence")) astray("its " + name + " initializer");
                 return;
             }
             out.own = module.on("disabledinstanceoverrides");
@@ -424,6 +446,36 @@ private:
         m_out.initializers.push_back(out);
     }
 
+    // What it takes, set where it does not say: the clips of both show the colour. INFERRED, as no file there is writes one: that it is
+    // the documentation's words run together, "multiplysize". Nothing for one not known, which it lists.
+    std::optional<ParticleInherit> inherited(Module& module, const std::string& name)
+    {
+        const std::string written = module.text("input");
+        std::string word;
+        for (const char c : written) {
+            if (c >= 'A' && c <= 'Z') word += char(c - 'A' + 'a');
+            else if (c >= 'a' && c <= 'z') word += c;
+        }
+        ParticleInherit out;
+        if (word.empty()) return out;
+        using enum ParticleInherit::By;
+        for (const auto& [verb, by] : {std::pair(std::string_view("set"), Set), {"multiply", Multiply}, {"add", Add}}) {
+            if (!word.starts_with(verb)) continue;
+            out.by = by;
+            word.erase(0, verb.size());
+            break;
+        }
+        using enum ParticleInherit::What;
+        for (const auto& [noun, what] : {std::pair(std::string_view("color"), Color), {"opacity", Opacity}, {"alpha", Opacity}, {"size", Size},
+                                         {"velocity", Velocity}, {"rotation", Rotation}, {"angularvelocity", AngularVelocity}}) {
+            if (word != noun) continue;
+            out.what = what;
+            return out;
+        }
+        leaveOut(name + "'s input", written);
+        return std::nullopt;
+    }
+
     // Nothing for one that is not run, which it lists.
     ParticlePlacing placing(Module& module, const std::string& name)
     {
@@ -435,7 +487,7 @@ private:
             out.bounds = {bounds[0], bounds[1]};
             const std::string end = module.text("limitbehavior");
             out.backAndForth = end == "mirror";
-            if (!end.empty() && end != "mirror" && end != "repeat") leaveOut(name + "'s limitbehavior " + sanitizeForLog(end, 64, LogFraming::Bare));
+            if (!end.empty() && end != "mirror" && end != "repeat") leaveOut(name + "'s limitbehavior", end);
         };
         const auto missing = [&] {
             leaveOut(name + "'s control point");
@@ -572,7 +624,8 @@ private:
         } else if (name == "sizechange") {
             change(ParticleChange::Of::Size, {});
         } else if (name == "colorchange") {
-            change(ParticleChange::Of::Color, {1, 1, 1});
+            // To black without an end, as the clip of inheritvaluefromevent, the one stock file that has none, shows.
+            change(ParticleChange::Of::Color, {});
         } else if (name == "oscillatealpha") {
             swing({.of = ParticleSwing::Of::Alpha});
         } else if (name == "oscillatesize") {
@@ -669,6 +722,18 @@ private:
         } else if (name == "capvelocity") {
             const ParticleCap out;
             m_out.operators.emplace_back(ParticleCap{module.number("maxspeed", out.speed, 0), termOf(module)});
+        } else if (name == "inheritvaluefromevent") {
+            auto taken = inherited(module, name);
+            using enum ParticleInherit::What;
+            if (taken && (taken->what == Velocity || taken->what == AngularVelocity) && taken->by != ParticleInherit::By::Set) {
+                // Over and over, that would have no end.
+                leaveOut(name + "'s input", module.text("input"));
+                taken.reset();
+            }
+            if (taken) {
+                taken->term = termOf(module);
+                m_out.operators.emplace_back(*taken);
+            }
         } else {
             const std::optional<Carried> by = carries(module, name);
             still(name, by ? module.number("speedmax", kMost) : 0, by.value_or(Carried::Speed));
@@ -703,7 +768,7 @@ private:
             const ParticleVec aside = cross(up, {0, 0, 1});
             if (length(aside) > 1e-6) out = {normalized(aside), up};
         } else if (!orientation.empty() && orientation != "screen") {
-            leaveOut("orientation " + sanitizeForLog(orientation, 64, LogFraming::Bare));
+            leaveOut("orientation", orientation);
         }
         out.inScene = (module.flags(kFacesInScene) & kFacesInScene) != 0;
         if (trail) {
@@ -748,16 +813,20 @@ private:
             leaveOut("a child that names no file");
             return;
         }
+        using enum ParticleChild::How;
+        ParticleChild out{.file = file, .pose = {module.vec("origin", {}), module.vec("angles", {}), module.vec("scale", {1, 1, 1})}};
         const std::string type = module.text("type");
-        if (!type.empty() && type != "static") {
-            m_out.eventChildren.push_back(file);
-            return;
-        }
-        // How many of it other particles may set off at once.
-        (void)module.member("maxcount");
-        if (module.number("probability", 1) != 1) leaveOut("a child's probability");
-        (void)module.flags(0);
-        m_out.children.push_back({file, {module.vec("origin", {}), module.vec("angles", {}), module.vec("scale", {1, 1, 1})}});
+        if (type == "eventfollow") out.how = Follows;
+        else if (type == "eventspawn") out.how = AtBirth;
+        else if (type == "eventdeath") out.how = AtDeath;
+        else if (!type.empty() && type != "static") return leaveOut("a child of type", type);
+        out.most = std::uint32_t(module.number("maxcount", out.most, 0, 4294967295.0));
+        out.probability = module.number("probability", 1, 0, 1);
+        const std::int64_t flags = module.flags(kPointsAtParticles | kRestartsWithPeriods);
+        // Without its flag it is not read, and so is listed.
+        if ((flags & kPointsAtParticles) != 0) out.pointsFrom = module.point("controlpointstartindex");
+        out.restarts = (flags & kRestartsWithPeriods) != 0;
+        m_out.children.push_back(std::move(out));
         listUnread(module, "a child's");
     }
 
@@ -794,11 +863,13 @@ private:
         const bool moves = m_ownPlaces || (m_moves && std::max(m_ownSpeed, m_pushes) > 0);
         const auto& [places, speeds] = m_missing;
         const Missing& missing = m_moves && speeds.reach > places.reach ? speeds : places;
-        if (!moves && m_spread < m_width && missing.reach * m_out.longestLife() > m_width) hide("the " + missing.part + " that spreads it");
+        if (!moves && m_spread < m_width && missing.reach * m_out.longestLife() > m_width) astray("the " + missing.part + " that spreads it");
     }
 
     const Json& m_file;
     ParticleSystem m_out;
+    // Where leaveOut() lists.
+    std::vector<std::string>* m_leaves = &m_out.leftOut;
     // For what of each is not read, listed where something goes by it.
     std::array<std::optional<Module>, kControlPoints> m_points{};
     std::size_t m_renderers = 0;
@@ -828,15 +899,21 @@ PuppetMatrix bounded(PuppetMatrix m)
 }
 
 // `without`: the files that have no system, once each.
-void place(const ParticleSystems& systems, const std::string& file, const PuppetMatrix& at, std::optional<std::size_t> parent,
+void place(const ParticleSystems& systems, const std::string& file, const PuppetMatrix& at, std::optional<std::size_t> parent, const ParticleChild& as,
            std::vector<const std::string*>& above, std::vector<PlacedParticles>& out, std::vector<PlacedParticles>& without)
 {
-    if (std::ranges::any_of(above, [&](const std::string* parent) { return *parent == file; })) return;
     const auto leave = [&](std::string why) {
         if (without.size() > kMaxLayerSystems || std::ranges::contains(without, file, &PlacedParticles::file)) return;
         if (without.size() == kMaxLayerSystems) why = "it and those after it are not drawn either";
         without.push_back({.file = file, .error = std::move(why)});
     };
+    if (std::ranges::any_of(above, [&](const std::string* parent) { return *parent == file; })) {
+        // Beside itself it is there once; where anything on the way round is set off, that would go on.
+        bool sets = as.how != ParticleChild::How::Beside;
+        for (auto on = parent; on && out[*on].file != file; on = out[*on].parent) sets = sets || out[*on].child.how != ParticleChild::How::Beside;
+        if (sets) leave("its own particles would set it off again");
+        return;
+    }
     if (above.size() >= kMaxParticleDepth) return leave(std::format("it is nested more than {} deep", kMaxParticleDepth));
     const auto read = systems.find(file);
     if (read == systems.end()) return leave("it was not read");
@@ -848,12 +925,49 @@ void place(const ParticleSystems& systems, const std::string& file, const Puppet
     }
     const std::shared_ptr<const ParticleSystem>& system = *read->second;
     const std::size_t self = out.size();
-    out.push_back({.file = file, .system = system, .error = {}, .place = at, .parent = parent});
+    PlacedParticles& made = out.emplace_back(PlacedParticles{.file = file, .system = system, .error = {}, .place = at, .parent = parent, .child = as});
+    if (parent) {
+        const PlacedParticles& above = out[*parent];
+        const bool beside = as.how == ParticleChild::How::Beside;
+        made.copied = above.copied || !beside;
+        // Beside the layer's own system, and with nothing that goes by it in turn: all that the stock files have it for.
+        const bool supported = beside && *parent == 0 && system->children.empty();
+        made.child.restarts = as.restarts && supported && above.system->periodsEvery() > 0;
+        made.restartLeftOut = as.restarts && !supported;
+    }
     above.push_back(&file);
     for (const ParticleChild& child : system->children) {
-        place(systems, child.file, bounded(product(at, poseMatrix(child.pose))), self, above, out, without);
+        place(systems, child.file, bounded(product(at, poseMatrix(child.pose))), self, child, above, out, without);
     }
     above.pop_back();
+}
+
+// Whether that place's point is at the pointer; or the system whose particles it is among, and the one of its children that has it there.
+struct PointSource {
+    bool pointer = false;
+    std::optional<std::size_t> particles;
+    std::size_t led = 0;
+};
+PointSource sourceOf(const std::vector<PlacedParticles>& placed, std::size_t place, std::size_t point)
+{
+    for (;;) {
+        const PlacedParticles& at = placed[place];
+        const ParticlePointRule& rule = at.system->pointRules[point];
+        if (!at.parent || !rule.ofParent()) {
+            const bool among = at.parent && rule.of == ParticlePointRule::Of::System && at.child.pointsFrom && point >= *at.child.pointsFrom;
+            return {rule.of == ParticlePointRule::Of::Pointer, among ? at.parent : std::nullopt, place};
+        }
+        place = *at.parent;
+        point = rule.parent;
+    }
+}
+// Calls `each` with the source of each point the particles of that place go by.
+template <class Each> void eachSource(const std::vector<PlacedParticles>& placed, std::size_t place, Each&& each)
+{
+    const std::array<bool, kControlPoints> used = placed[place].system->pointsUsed();
+    for (std::size_t point = 0; point < kControlPoints; ++point) {
+        if (used[point]) each(sourceOf(placed, place, point));
+    }
 }
 
 } // namespace
@@ -929,6 +1043,53 @@ double ParticleSystem::ropeRepeat(double count, double lifetime) const
     return std::max<double>(places(), 2.0);
 }
 
+double ParticleSystem::givenIn(double seconds, double count) const
+{
+    double most = 0;
+    for (const ParticleEmitter& emitter : emitters) most += emitter.mostAlive(seconds, count) + (emitter.burstsAgain() ? 0 : emitter.instantaneous);
+    return most;
+}
+
+ParticleSpan spanOf(const ParticleSystem& system, double lifetime)
+{
+    return {std::max(system.lasts(lifetime) - system.startTime, 0.0), system.longestLife() * lifetime};
+}
+
+double ParticleSystem::periodsEvery() const
+{
+    // A second's of all its emitters.
+    double most = 0;
+    for (const ParticleEmitter& emitter : emitters) {
+        if (emitter.periodic) most += 1 / std::max(emitter.periodic->durationMin + emitter.periodic->delayMin, kShortestPeriod);
+    }
+    return most > 0 ? 1 / most : 0;
+}
+
+double copiesEach(const ParticleSystem& parent, const ParticleChild& child, const ParticleSpan& own, double count, double lifetime)
+{
+    using enum ParticleChild::How;
+    if (child.how == Beside) return 1;
+    // Those that die within a while were given off within that and the longest life before it.
+    const double each = (child.how == Follows ? own.lingers : own.lasts) + (child.how == AtBirth ? 0 : parent.longestLife() * lifetime);
+    return std::min(double(child.most), parent.givenIn(std::min(each, kMostSeconds), count) + 1);
+}
+
+double copiesHeld(const ParticleSystem& system, double count, double lifetime)
+{
+    return std::clamp(std::floor(kMaxLiveParticles / system.quadsEach() / std::max(system.livesAtOnce(count, lifetime), 1.0)), 1.0, double(kMaxCopies));
+}
+
+double ParticleSystem::lasts(double lifetime) const
+{
+    double longest = 0;
+    for (const ParticleEmitter& emitter : emitters) {
+        if (!(emitter.rate > 0) && !emitter.burstsAgain()) continue;
+        if (emitter.duration == 0) return std::numeric_limits<double>::infinity();
+        longest = std::max(longest, emitter.duration);
+    }
+    return longest + longestLife() * lifetime;
+}
+
 double ParticleSystem::longestLife() const
 {
     // The last one is what they are given.
@@ -986,6 +1147,9 @@ bool ParticleSystem::stepped() const
             return movement->gravityLimit > 0 || movement->onlyMoving || !movement->term.always();
         }
         if (const auto* turning = std::get_if<ParticleTurning>(&each)) return !turning->term.always();
+        if (const auto* taken = std::get_if<ParticleInherit>(&each)) {
+            return taken->what == ParticleInherit::What::Velocity || taken->what == ParticleInherit::What::AngularVelocity;
+        }
         return isForce(each);
     });
 }
@@ -997,8 +1161,64 @@ std::vector<PlacedParticles> placedParticles(const ParticleSystems& systems, con
     std::vector<PlacedParticles> out;
     std::vector<PlacedParticles> without;
     std::vector<const std::string*> above;
-    place(systems, file, {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, std::nullopt, above, out, without);
+    place(systems, file, {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, std::nullopt, {}, above, out, without);
+    // Each after its parent: from the last on, what runs beside one is known before that counts.
+    std::vector<ParticleSpan> spans(out.size());
+    for (std::size_t i = out.size(); i-- > 0;) {
+        if (out[i].system == nullptr) continue;
+        spans[i].join(spanOf(*out[i].system, 1));
+        if (out[i].parent && out[i].child.how == ParticleChild::How::Beside) spans[*out[i].parent].join(spans[i]);
+    }
+    // Whether the particles of one are there, and where its files have them. None by its author's choice are no wrong ones.
+    const auto right = [&](std::size_t place) { return out[place].reached && out[place].system->runs(); };
+    const auto wrong = [&](std::size_t place) { return !out[place].reached || (out[place].system->maxCount > 0 && out[place].system->astray); };
+    // Whether a copy is there to be, whatever its own points go by.
+    std::vector<bool> there(out.size(), true);
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        PlacedParticles& each = out[i];
+        if (each.system == nullptr) continue;
+        if (each.copied) {
+            const PlacedParticles& above = out[*each.parent];
+            each.copies = std::min(above.copies * copiesEach(*above.system, each.child, spans[i], 1, 1), 1e9);
+            there[i] = each.child.how == ParticleChild::How::Beside ? there[*each.parent] : right(*each.parent);
+        }
+        each.reached = there[i];
+        eachSource(out, i, [&](const PointSource& source) { each.reached = each.reached && !(source.particles && wrong(*source.particles)); });
+    }
     std::ranges::move(without, std::back_inserter(out));
+    return out;
+}
+
+std::vector<ParticleNeed> needOf(const std::vector<PlacedParticles>& placed, const std::vector<bool>& seen)
+{
+    std::vector<ParticleNeed> out(placed.size());
+    // Each after its parent: from the last on, what goes by one is known before that counts.
+    for (std::size_t i = placed.size(); i-- > 0;) {
+        out[i].runs = out[i].runs || seen[i];
+        if (!out[i].runs) continue;
+        if (placed[i].copied || placed[i].child.restarts) out[*placed[i].parent].runs = true;
+        eachSource(placed, i, [&](const PointSource& source) {
+            if (source.particles) out[source.led].led = out[source.led].runs = out[*source.particles].runs = true;
+        });
+    }
+    // What the origins of one's copies follow, which it shares with what runs beside it.
+    std::vector<ParticleNeed> origins(placed.size());
+    const auto follow = [](ParticleNeed& one, const ParticleNeed& other) {
+        one.pointer = one.pointer || other.pointer;
+        one.sound = one.sound || other.sound;
+    };
+    for (std::size_t i = 0; i < placed.size(); ++i) {
+        const PlacedParticles& each = placed[i];
+        if (each.system == nullptr) continue;
+        if (each.copied) follow(origins[i], each.child.how == ParticleChild::How::Beside ? origins[*each.parent] : out[*each.parent]);
+        follow(out[i], origins[i]);
+        out[i].pointer = out[i].pointer || each.system->followsPointer();
+        out[i].sound = out[i].sound || each.system->hears();
+        eachSource(placed, i, [&](const PointSource& source) {
+            out[i].pointer = out[i].pointer || source.pointer;
+            if (source.particles) follow(out[i], out[*source.particles]);
+        });
+    }
     return out;
 }
 

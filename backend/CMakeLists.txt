@@ -188,6 +188,7 @@ add_library(wallpaperx-we-compat STATIC
     daemon/we_compat/compiler_client.cpp
     daemon/we_compat/helper_process.cpp
     daemon/we_compat/package.cpp
+    daemon/we_compat/particle_copies.cpp
     daemon/we_compat/particle_motion.cpp
     daemon/we_compat/particle_noise.cpp
     daemon/we_compat/particle_reader.cpp

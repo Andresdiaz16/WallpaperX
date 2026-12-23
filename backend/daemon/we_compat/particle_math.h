@@ -28,6 +28,12 @@ private:
     std::uint64_t m_state;
 };
 
+// Whether something with that probability does not come this time, by the seed of what it belongs to and the number of what would set it off.
+inline bool refuses(double probability, std::uint64_t seed, std::uint64_t by)
+{
+    return probability < 1 && !(Dice(mixed(seed + 1) ^ by).even() < probability);
+}
+
 template <class... Each> struct Overloaded : Each... {
     using Each::operator()...;
 };
@@ -60,6 +66,13 @@ inline double eased(double share)
 {
     const double t = std::clamp(share, 0.0, 1.0);
     return t * t * (3 - 2 * t);
+}
+
+inline PuppetMatrix between(const PuppetMatrix& a, const PuppetMatrix& b, double by)
+{
+    PuppetMatrix out;
+    for (std::size_t i = 0; i < out.size(); ++i) out[i] = std::lerp(a[i], b[i], by);
+    return out;
 }
 
 inline ParticleVec placeOf(const PuppetMatrix& m) { return {m[12], m[13], m[14]}; }

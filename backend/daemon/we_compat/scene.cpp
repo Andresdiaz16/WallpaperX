@@ -1145,13 +1145,13 @@ private:
         return std::make_shared<const ParticleSystem>(std::move(out));
     }
 
-    // Reads the material of a particle system; why the system is not drawn with it, empty when it is. One no pass of which writes
-    // colour holds no particle, as its author has it.
+    // Reads the material of a particle system; why the system is not drawn with it, empty when it is, or when its author has
+    // no pass of it write colour.
     std::string hiddenByMaterial(ParticleSystem& system, Scene& scene)
     {
         if (system.material.empty()) return "it names no material";
         if (auto missing = material(system.material, scene)) return std::move(missing->text);
-        if (std::ranges::none_of(scene.materials.at(system.material).passes, &MaterialPass::colorWrite)) system.maxCount = 0;
+        if (std::ranges::none_of(scene.materials.at(system.material).passes, &MaterialPass::colorWrite)) system.unseen = true;
         return "";
     }
 
@@ -1488,6 +1488,14 @@ static bool unusedOverride(std::string_view name, const Field<Constant>& field)
     return varies(field) || std::ranges::any_of(field.value, [](double number) { return number != 0; });
 }
 
+void makePrintable(std::vector<NotDrawn>& items)
+{
+    for (NotDrawn& item : items) {
+        // Cleaned again, a name that is quoted already would read otherwise.
+        if (!showsAsWritten(item.what)) item.what = sanitizeForLog(item.what, item.what.size(), LogFraming::Bare);
+    }
+}
+
 std::vector<NotDrawn> notDrawn(const Scene& scene)
 {
     std::vector<NotDrawn> out;
@@ -1538,37 +1546,62 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
             tell(NotDrawn::Kind::Particles, std::format("{}: {}", shown(file), why));
         };
         std::set<const Material*> looked;
-        for (const PlacedParticles& placed : placedParticles(scene.particles, layer.file)) {
+        const std::vector<PlacedParticles> all = placedParticles(scene.particles, layer.file);
+        std::vector<bool> drawn;
+        for (const PlacedParticles& each : all) drawn.push_back(each.reached && each.system != nullptr && each.system->shown());
+        const std::vector<ParticleNeed> need = needOf(all, drawn);
+        std::vector<bool> restartsLeftOut(all.size());
+        for (std::size_t i = 0; i < all.size(); ++i) {
+            if (all[i].restartLeftOut && need[i].runs) restartsLeftOut[*all[i].parent] = true;
+        }
+        for (std::size_t i = 0; i < all.size(); ++i) {
+            const PlacedParticles& placed = all[i];
             if (placed.system == nullptr) {
                 missing(placed.file, placed.error);
                 continue;
             }
             if (!placed.system->hidden.empty()) missing(placed.file, placed.system->hidden);
-            for (const std::string& child : placed.system->eventChildren) missing(child, "other particles set it off");
-            if (!placed.system->shown()) continue;
-            shows = true;
-            depth = depth || placed.system->perspective;
+            if (!placed.reached && placed.system->shown()) {
+                missing(placed.file, placed.copied ? "the particles that set it off are not run" : "the particles it goes by are not run");
+            }
             std::string parts;
             const auto add = [&parts](const std::string& part) { parts += (parts.empty() ? "" : ", ") + part; };
-            for (const std::string& part : placed.system->leftOut) add(part);
+            // What one that is not drawn leaves out shows on what goes by it.
+            if (need[i].runs) std::ranges::for_each(placed.system->leftOut, add);
+            // A child that is not known could have been seen whatever its parent is.
+            std::ranges::for_each(placed.system->childrenLeftOut, add);
+            // As the reader lists a flag it does not know.
+            if (restartsLeftOut[i]) add("a child's flags 2");
+            if (const double most = copiesHeld(*placed.system, 1, 1); need[i].runs && placed.copies > most) {
+                add(std::format("more than {} copies of it at once", std::uint32_t(most)));
+            }
+            const auto listParts = [&] {
+                if (!parts.empty()) tell(NotDrawn::Kind::ParticleMotion, std::format("{} ({})", shown(placed.file), parts));
+            };
+            if (!drawn[i]) {
+                listParts();
+                continue;
+            }
+            shows = true;
+            depth = depth || placed.system->perspective;
             const Material& material = scene.materials.at(placed.system->material);
             const bool fresh = looked.insert(&material).second;
             const bool listed = !seen.insert(&material).second;
             for (const MaterialPass& pass : material.passes) {
                 for (const auto& [name, constant] : pass.constants) {
-                    if (fresh) unrun(constant, id, "particles' constant " + name, listed);
+                    if (fresh) unrun(constant, id, "particles' constant " + sanitizeForLog(name, 256, LogFraming::Bare), listed);
                 }
                 // Particles show none of these, album pictures neither; a slot that names no other the renderer refuses.
                 for (std::size_t slot = 0; slot < pass.userTextures.size(); ++slot) {
                     const auto* system = std::get_if<SystemTexture>(&pass.userTextures[slot]);
                     if (system != nullptr && system->name.starts_with(kMediaTexturePrefix)) {
-                        tell(NotDrawn::Kind::Media, system->name);
+                        tell(NotDrawn::Kind::Media, sanitizeForLog(system->name, 256, LogFraming::Bare));
                     } else if (!std::holds_alternative<std::monostate>(pass.userTextures[slot]) && slot < pass.textures.size() && pass.textures[slot]) {
                         add(std::format("the user's own texture {}", slot));
                     }
                 }
             }
-            if (!parts.empty()) tell(NotDrawn::Kind::ParticleMotion, std::format("{} ({})", shown(placed.file), parts));
+            listParts();
         }
         if (!shows) return false;
         // What the layer writes, once for all of its systems.
@@ -1720,6 +1753,7 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
     }
     // Drawn as written.
     if (depth && varies(scene.perspectiveFov)) out.push_back({NotDrawn::Kind::ParticleMotion, std::nullopt, "perspectiveoverridefov"});
+    makePrintable(out);
     return out;
 }
 
