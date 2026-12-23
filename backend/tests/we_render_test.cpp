@@ -2524,11 +2524,11 @@ const Rgba kParticleBlue{0, 0, 255, 255};
 // WHY-THIS-SHAPE: the emitter is set off from the layer's middle, up and right, so a particle drawn at the layer's origin or with y
 //       flipped misses (130, 30); edges are read 3 px inside and outside the 20-unit (40 px) width, so a quad of the whole size
 //       as its half width, or of half, fails one side; the shader swaps red and blue, so a built-in particle program draws red.
-// CONTROL: control_batch.sh 2026-12-21 (T70b), --phase particleDrawing, each held and restored green; files in
+// CONTROL: control_batch.sh 2026-12-21 (T70b), and again but for pd_width and pd_exponent 2026-12-22 (T71b), --phase particleDrawing, each held and restored green; files in
 //       backend/daemon/we_render/scene_renderer.cpp unless named backend/daemon/we_compat/particle_motion.cpp; named below.
 // GOAL (P4.533): the layer's colour, brightness and alpha (its instanceoverride) reach the particle; oscillatealpha and an
 //       initializer's exponent shape what is drawn.
-// GOAL (P4.534): a hidden layer, one at alpha 0, and a refracting system draw nothing, while a shown one beside them does.
+// GOAL (P4.534): a hidden layer and one at alpha 0 draw nothing, while a shown one beside them does.
 void particleDrawing()
 {
     {
@@ -2560,7 +2560,8 @@ void particleDrawing()
         checkPixel(drawn->at(0.5), 100, 50, {13, 89, 38, 255}, "the layer's colour, brightness and alpha reach its particles");
     }
     {
-        // An alpha swinging once in 2 s from full (at 0.5 s) to none (at 1.5 s); an alpha drawn as r^1000, nearly 0, and r^0.001,
+        // An alpha swinging once in 2 s from its height (at 0.5 s), which each particle draws between the two scales, over half of that
+        // (at 1 s) to none (at 1.5 s); an alpha drawn as r^1000, nearly 0, and r^0.001,
         // nearly 1, whatever r the particle draws.
         const std::string swing = R"({"name": "oscillatealpha", "frequencymin": 3.14159265358979, "frequencymax": 3.14159265358979,
             "scalemin": 0, "scalemax": 1, "phasemin": 0, "phasemax": 0})";
@@ -2572,9 +2573,17 @@ void particleDrawing()
                                                 {"particles/full.json", dotFile("0 0 0", R"(, {"name": "alpharandom", "min": 0, "max": 1, "exponent": 0.001})")}}));
         if (!drawn) return;
         const Frame high = drawn->at(0.5);
+        const Frame mid = drawn->at(1.0);
         const Frame low = drawn->at(1.5);
-        // CONTROL: look() skipping ParticleSwing::Of::Alpha (pd_swing) -> this line.
-        check(near(high.at(40, 50), kParticleBlue) && near(low.at(40, 50), kClear), "oscillatealpha shows a particle full, then not at all");
+        // GOAL (P4.533): oscillatealpha takes a particle from a height of its own down to the lesser scale and through half the way.
+        // WHY-THIS-SHAPE: the height is the particle's chance, so it is read from the first picture and the second is held to half of it;
+        //       a fixed colour would be of one seed. Read in blue, 77 of the clear colour to 255 of the particle.
+        // CONTROL: control_batch.sh 2026-12-22 (T71b), Lavapipe with the validation layer off (it then warned there of particle draws), restored green, --phase particleDrawing: backend/daemon/we_compat/particle_motion.cpp look()
+        //       leaving the alpha be (pd_swing) -> this line.
+        const auto opaque = [](const Frame& f) { return (f.at(40, 50).b - 77) / 178.0; };
+        const bool swings = opaque(high) > 0.1 && std::abs(opaque(mid) - opaque(high) / 2) < 0.02 && near(low.at(40, 50), kClear);
+        check(swings, "oscillatealpha shows a particle at its height, then at half of it, then not at all");
+        if (!swings) std::fprintf(stderr, "  %.3f, %.3f and %.3f of full\n", opaque(high), opaque(mid), opaque(low));
         // CONTROL: the initializer's exponent ignored (pd_exponent, particle_motion.cpp) -> one of these two.
         checkPixel(high, 100, 50, kClear, "an alpha drawn with a large exponent is nearly none");
         checkPixel(high, 160, 50, kParticleBlue, "an alpha drawn with a small exponent is nearly full");
@@ -2582,10 +2591,8 @@ void particleDrawing()
     {
         const std::string scene = sceneJson(R"({"id": 1, "particle": "particles/dot.json", "origin": "15 25 0", "visible": false},
             {"id": 2, "particle": "particles/dot.json", "origin": "40 25 0", "instanceoverride": {"alpha": 0}},
-            {"id": 3, "particle": "particles/bend.json", "origin": "65 25 0"},
             {"id": 4, "particle": "particles/dot.json", "origin": "90 25 0"})");
-        auto drawn = live(scene, particleFiles({{"particles/dot.json", dotFile()},
-                                                {"particles/bend.json", dotFile("0 0 0", "", "", "materials/bend.json")}}));
+        auto drawn = live(scene, particleFiles({{"particles/dot.json", dotFile()}}));
         if (!drawn) return;
         const Frame f = drawn->at(0.5);
         checkPixel(f, 180, 50, kParticleBlue, "a shown particle layer beside hidden ones is drawn");
@@ -2594,8 +2601,6 @@ void particleDrawing()
         //       The alpha-0 line went red under pd_alpha.
         checkPixel(f, 30, 50, kClear, "a hidden particle layer draws nothing");
         checkPixel(f, 80, 50, kClear, "a particle layer at alpha 0 draws nothing");
-        // CONTROL: particleLayer() drawing systems that are not shown() (pd_refract) -> this line.
-        checkPixel(f, 130, 50, kClear, "a refracting particle system draws nothing");
     }
     {
         const std::string scene = sceneJson(R"({"id": 1, "particle": "particles/plays.json", "origin": "20 25 0"},
@@ -2652,10 +2657,10 @@ void particleDrawing()
 // GOAL (P4.543): a renderer built again without one of a layer's particle systems lets the layer report finished once those left have
 //       ended, so that its script can play it again.
 // WHY-THIS-SHAPE: the layer's own system gives off one particle living half a second and its child's lives on, so with both running the
-//       layer does not finish, which is seen first. The next build finds the child of a kind not drawn, as an item changed
+//       layer does not finish, which is seen first. The next build finds the child a rope, which is not drawn, as an item changed
 //       on disk or a program that no longer builds leaves it. The script plays the layer again once isPlaying() says it is over:
 //       the particle there again is the layer having reported it.
-// CONTROL: control_batch.sh 2026-12-22 (T70e), NVIDIA and Lavapipe, restored green, --phase particleFinished: backend/daemon/we_render/scene_renderer.cpp build() keeping the systems the
+// CONTROL: control_batch.sh 2026-12-22 (T70e, f_kept again T71b with the rope), restored green, --phase particleFinished: backend/daemon/we_render/scene_renderer.cpp build() keeping the systems the
 //       renderer before ran beside its own in SceneParticles (f_kept) -> "FAIL: a layer built again ...".
 void particleFinished()
 {
@@ -2670,7 +2675,8 @@ void particleFinished()
     const Files both = particleFiles({{"particles/burst.json", shortLived(dotFile(), R"(, "children": [{"name": "particles/child.json"}])")},
                                       {"particles/child.json", dotFile("-30 0 0")}});
     Files one = both;
-    one.back().second = dotFile("-30 0 0", "", "", "materials/bend.json");
+    std::string& child = one.back().second;
+    child.replace(child.find(R"("sprite")"), 8, R"("rope")");
     auto drawn = live(scene, both);
     if (!drawn) return;
     Gpu* g = gpu();
@@ -2710,7 +2716,7 @@ void particleFinished()
 // WHY-THIS-SHAPE: read from the systems the renderer ran (sharedParticles()), after drawing, so it is its own stepParticles() that
 //       is graded, not a copy; five bursts of 16,384 and one of 10 are past 65,536 by 16,394, which an uncut scene or one cut
 //       evenly with the small one would fail. The target is 8 x 8 to keep the card's memory small.
-// CONTROL: control_batch.sh 2026-12-21 (T70b), --phase particleSharing, scene_renderer.cpp stepParticles() and running(), named
+// CONTROL: control_batch.sh 2026-12-21 (T70b), again 2026-12-22 (T71b), --phase particleSharing, backend/daemon/we_render/scene_renderer.cpp stepParticles() and running(), named
 //       below.
 // GOAL (P4.536): a renderer built again as the scene plays (as for a new texture resolution) goes on with the same running
 //       systems, and draws the particles where they were.
@@ -2822,7 +2828,7 @@ std::string puppetScene(const std::string& animationLayers, const std::string& m
 //       B's centre lies outside where both neighbouring keyframes (0° and 90°) put it. Two frames within one keyframe
 //       interval must differ as a whole; a stepped puppet draws them alike. Bind places are not the identity, so a skin
 //       matrix missing the inverse of the place at rest moves part A at rest.
-// CONTROL: control_batch.sh 2026-12-20 (T66b), --phase puppetBending, each held and restored green; all in
+// CONTROL: control_batch.sh 2026-12-20 (T66b), again but for p_ordinary 2026-12-22 (T71b), --phase puppetBending, each held and restored green; all in
 //       backend/daemon/we_render/scene_renderer.cpp unless named: posePuppet() skipping every animation layer (p_noanim) ->
 //       "FAIL: a turned bone moves the part it carries"; skin without PuppetBone::unbound (p_unbound) -> "FAIL: a puppet at
 //       rest is drawn as its picture"; posePuppet() reading its playhead stepped (p_stepped) -> "FAIL: a puppet between
@@ -2908,7 +2914,7 @@ void puppetPosed()
 // WHY-THIS-SHAPE: the rate is checked against an absolute pose (frame 19 is the one quarter turn) and against the run from
 //       0 as whole frames; equality alone would pass if both ignored the rate. A rate read once and multiplied by the time
 //       (the P4-39F bug) gives frame 30, and ignoring it frame 15, each turned well away from the quarter.
-// CONTROL: control_batch.sh 2026-12-20 (T66b), --phase puppetTiming, each held and restored green;
+// CONTROL: control_batch.sh 2026-12-20 (T66b), p_clamp and p_blend0 again 2026-12-22 (T71b), --phase puppetTiming, each held and restored green;
 //       backend/daemon/we_render/scene_renderer.cpp: blend clamped to 1 in posePuppet() (p_clamp) -> "FAIL: a keyframed
 //       blend of 2 turns the bone twice as far"; blend taken as 0 (p_blend0) -> "FAIL: a keyframed blend of 1 poses the
 //       bone as its animation"; followsOf() always Taken (p_taken) -> "FAIL: a renderer built at 1.5 s
@@ -2949,6 +2955,304 @@ void puppetTiming()
     check(summed, "a keyframed rate is summed over the scene's time");
     check(near(built->at(kTurnedB[0], kTurnedB[1]), kGreen) && built->bgra == fromStart->bgra,
           "a renderer built at 1.5 s poses as one run from 0");
+}
+
+// A made-up program for particles drawn along the way they move, turned by themselves, or bending what is behind them: along the way
+// its corners lie `g_RenderVar0` times its speed from the middle, held between the two bounds, and it is turned to the eye, as
+// production takes a trail to be; across, half its width, narrowed by its own turn about y; with REFRACT it shows, times its colour, the frame a tenth of its width to the right.
+constexpr const char* kWayVertex = R"(
+uniform mat4 g_ModelViewProjectionMatrix;
+uniform mat4 g_ModelMatrixInverse;
+uniform vec4 g_RenderVar0;
+attribute vec3 a_Position;
+attribute vec4 a_TexCoordVec4;
+attribute vec4 a_Color;
+attribute vec4 a_TexCoordVec4C1;
+attribute vec2 a_TexCoordC2;
+varying vec4 v_Color;
+varying vec3 v_ScreenCoord;
+void main() {
+    vec2 corner = (a_TexCoordVec4.xy * 2.0 - vec2(1.0, 1.0)) * a_TexCoordVec4.w;
+    vec3 right = vec3(cos(a_TexCoordC2.y), 0.0, 0.0);
+    vec3 up = vec3(0.0, 1.0, 0.0);
+#if TRAILRENDERER
+    up = normalize(a_TexCoordVec4C1.xyz);
+    right = normalize(cross(up, mul(vec4(0.0, 0.0, 1.0, 0.0), g_ModelMatrixInverse).xyz));
+    up = up * clamp(length(a_TexCoordVec4C1.xyz) * g_RenderVar0.x, g_RenderVar0.z, g_RenderVar0.y);
+#endif
+    gl_Position = mul(vec4(a_Position + right * corner.x - up * corner.y, 1.0), g_ModelViewProjectionMatrix);
+    v_Color = a_Color;
+    v_ScreenCoord = gl_Position.xyw;
+}
+)";
+constexpr const char* kWayFragment = R"(
+uniform sampler2D g_Texture0;
+#if REFRACT
+uniform sampler2D g_Texture1; // {"hidden":true,"default":"_rt_FullFrameBuffer"}
+#endif
+varying vec4 v_Color;
+varying vec3 v_ScreenCoord;
+void main() {
+    vec4 c = v_Color * texSample2D(g_Texture0, vec2(0.5, 0.5));
+#if REFRACT
+    vec2 at = v_ScreenCoord.xy / v_ScreenCoord.z * vec2(0.5, 0.5) + vec2(0.5, 0.5);
+    c.rgb *= texSample2D(g_Texture1, at + vec2(0.1, 0.0)).rgb;
+#endif
+    gl_FragColor = c;
+}
+)";
+
+// One particle that lives 100 s and stands where it was given off, whatever its speed says.
+struct WayDot {
+    std::string material = "way";
+    int size = 4;
+    std::string color = "255 0 0";
+    // More of its initializers, each with a comma before it.
+    std::string more = "";
+    std::string renderer = R"({"name": "sprite"})";
+    int flags = 0;
+};
+std::string wayFile(const WayDot& dot)
+{
+    return std::format(R"({{"material": "materials/{0}.json", "maxcount": 10, "flags": {5}, "emitter": [{{"name": "sphererandom", "rate": 0,
+        "instantaneous": 1, "distancemin": 0, "distancemax": 0, "origin": "0 0 0"}}], "initializer": [{{"name": "lifetimerandom", "min": 100, "max": 100}},
+        {{"name": "sizerandom", "min": {1}, "max": {1}}}, {{"name": "colorrandom", "min": "{2}", "max": "{2}"}}{3}], "renderer": [{4}]}})",
+                       dot.material, dot.size, dot.color, dot.more, dot.renderer, dot.flags);
+}
+std::string goes(const std::string& speed) { return std::format(R"(, {{"name": "velocityrandom", "min": "{0}", "max": "{0}"}})", speed); }
+std::string trailing(double most, double least) { return std::format(R"({{"name": "spritetrail", "length": 0.1, "maxlength": {}, "minlength": {}}})", most, least); }
+
+Files wayFiles(Files more)
+{
+    const auto material = [](const std::string& more) {
+        return R"({"passes": [{"shader": "way", "blending": "translucent", "textures": ["white"])" + more + "}]}";
+    };
+    Files files = {{"shaders/way.vert", kWayVertex}, {"shaders/way.frag", kWayFragment},
+                   {"materials/way.json", material("")},
+                   {"materials/oneside.json", material(R"(, "cullmode": "normal")")},
+                   {"materials/bends.json", material(R"(, "combos": {"REFRACT": 1})")}};
+    files.insert(files.end(), more.begin(), more.end());
+    return files;
+}
+std::string wayLayer(int id, const std::string& file, const std::string& origin, const std::string& more = "")
+{
+    return std::format(R"({}{{"id": {}, "particle": "particles/{}.json", "origin": "{} 0"{}}})", id > 1 ? ", " : "", id, file, origin, more);
+}
+
+// GOAL (P4.553): a sprite trail is drawn as a streak along the way its particle moves, longer for a faster one, no shorter and no longer
+//       than its file says; one that stays in the scene as its layer turns lies along the way it goes in the scene.
+// WHY-THIS-SHAPE: how far each reaches from its middle, both along and across, in pixels, against the lengths worked out from its
+//       file; "longer than wide" alone passes with any length and with both bounds dropped. How a speed becomes a length is the
+//       item's own shader, here a made-up one: what is graded is that it is told it is a trail, its speed and its file's numbers.
+// CONTROL: control_batch.sh 2026-12-22 (T71b), Lavapipe with the validation layer off (it then warned there of particle draws), restored green, --phase particleTrail; all in
+//       backend/daemon/we_render/scene_renderer.cpp: particlePass() not giving TRAILRENDERER (t_untold) -> "... a streak along the way its particle moves"; the lengths told
+//       (Role::TrailLengths) without the longest (t_most) -> "... no longer than its file says", without the shortest (t_least) -> "... no shorter ...";
+//       fillParticles() giving one speed to all (t_speed) -> "... twice as long", the way's x and y swapped (t_way) -> "... stands upright", the
+//       same for systems that stay in the scene alone (t_stays) -> "... along its way there, not its layer's".
+void particleTrail()
+{
+    const auto trail = [](const std::string& speed, double most, double least, int flags = 0) {
+        return wayFile({.more = goes(speed), .renderer = trailing(most, least), .flags = flags});
+    };
+    const Files files = wayFiles({{"particles/slow.json", trail("20 0 0", 10, 0)}, {"particles/fast.json", trail("40 0 0", 10, 0)},
+                                  {"particles/rises.json", trail("0 40 0", 10, 0)}, {"particles/held.json", trail("40 0 0", 1.5, 0)},
+                                  {"particles/least.json", trail("5 0 0", 10, 3)}, {"particles/stays.json", trail("40 0 0", 10, 0, 1)}});
+    auto drawn = live(sceneJson(wayLayer(1, "slow", "15 42") + wayLayer(2, "fast", "50 42") + wayLayer(3, "rises", "88 25") +
+                                wayLayer(4, "held", "15 20") + wayLayer(5, "least", "45 20") +
+                                wayLayer(6, "stays", "70 20", R"(, "angles": "0 0 1.5707963")")),
+                      files);
+    if (!drawn) return;
+    const Frame f = drawn->at(0.5);
+    // Pixels from the middle at (x, y) of the canvas, to the right, left, up and down.
+    const auto reaches = [&f](int x, int y) {
+        std::array<int, 4> out{};
+        const std::array<std::array<int, 4>, 4> ways = {{{2 * x, 99 - 2 * y, 1, 0}, {2 * x - 1, 99 - 2 * y, -1, 0}, {2 * x, 99 - 2 * y, 0, -1}, {2 * x, 100 - 2 * y, 0, 1}}};
+        for (std::size_t i = 0; i < ways.size(); ++i) {
+            auto [px, py, dx, dy] = ways[i];
+            for (; px >= 0 && px < 200 && py >= 0 && py < 100 && near(f.at(std::uint32_t(px), std::uint32_t(py)), kRed); px += dx, py += dy) ++out[i];
+        }
+        return out;
+    };
+    const auto lies = [&](int x, int y, int along, int up, const char* what) {
+        const std::array<int, 4> got = reaches(x, y), want = {along, along, up, up};
+        const bool ok = std::ranges::equal(got, want, [](int a, int b) { return std::abs(a - b) <= 1; });
+        check(ok, what);
+        if (!ok) std::fprintf(stderr, "  reaches %d, %d, %d and %d pixels right, left, up and down, wanted %d and %d\n", got[0], got[1], got[2], got[3], along, up);
+    };
+    // Half its width is 2 units, 4 pixels; its length, in halves of its width, a tenth of its speed.
+    lies(15, 42, 8, 4, "a trail is a streak along the way its particle moves");
+    lies(50, 42, 16, 4, "a trail twice as fast is twice as long");
+    lies(88, 25, 4, 16, "a trail of a particle that rises stands upright");
+    lies(15, 20, 6, 4, "a trail is no longer than its file says");
+    lies(45, 20, 12, 4, "a trail is no shorter than its file says");
+    lies(70, 20, 4, 16, "a trail that stays in the scene lies along its way there, not its layer's");
+}
+
+// GOAL (P4.554): a particle that refracts shows the picture behind it bent, over what was drawn there, and what a refracting system
+//       below it drew included.
+// WHY-THIS-SHAPE: the made-up shader shows what is 20 pixels to the right, so yellow shows where only clear colour lies, which a
+//       particle drawn plain, or not at all, does not give; its neighbour 10 pixels on must still be clear, or a yellow blot passes. The
+//       upper system reads a place only the lower one darkened: a copy of the frame taken once for both would give bright yellow.
+// CONTROL: control_batch.sh 2026-12-22 (T71b), Lavapipe with the validation layer off (it then warned there of particle draws), restored green, --phase particleRefract; both in
+//       backend/daemon/we_render/scene_renderer.cpp: particlePass() leaving REFRACT out (r_plain) -> "... shows the picture behind it bent"; the last copy of the frame left out
+//       (r_once) -> "... shows what one below it drew".
+void particleRefract()
+{
+    const Files files = wayFiles({{"particles/clear.json", wayFile({.material = "bends", .size = 20, .color = "255 255 255"})},
+                                  {"particles/dark.json", wayFile({.material = "bends", .size = 20, .color = "128 128 128"})}});
+    const std::string yellow = R"({"id": 1, "image": "models/yellow.json", "origin": "77.5 25 0", "size": "45 50"})";
+    if (auto drawn = live(sceneJson(yellow + wayLayer(2, "clear", "50 25")), files)) {
+        const Frame f = drawn->at(0.5);
+        checkPixel(f, 98, 50, kYellow, "a refracting particle shows the picture behind it bent");
+        checkPixel(f, 86, 50, kClear, "a refracting particle bends all of what is behind it alike");
+        checkPixel(f, 98, 20, kClear, "beside a refracting particle the picture is as it was");
+    }
+    if (auto drawn = live(sceneJson(yellow + wayLayer(2, "dark", "80 25") + wayLayer(3, "clear", "64 25")), files)) {
+        const Frame f = drawn->at(0.5);
+        checkPixel(f, 170, 50, {128, 128, 0, 255}, "the lower refracting system is drawn");
+        checkPixel(f, 125, 50, {128, 128, 0, 255}, "a refracting system shows what one below it drew");
+    }
+}
+
+// GOAL (P4.555): of a scene whose particles would have the frame copied more than 32 times a frame, the first ones are drawn, the rest
+//       left out and listed as particles not drawn, and no more than 32 copies are recorded.
+// WHY-THIS-SHAPE: copies are counted where production's vkCmdCopyImage lands, less those of the same scene with no particle, so the
+//       limit is of what the card is asked, not of what is listed. Each of the 40 is looked at, as a count alone does not say which.
+// CONTROL: control_batch.sh 2026-12-22 (T71b), Lavapipe with the validation layer off (it then warned there of particle draws), restored green, --phase particleCopies; all in
+//       backend/daemon/we_render/scene_renderer.cpp particleLayer(): no limit (c_nolimit) -> "the frame is copied 32 times ..."; a limit of 31 (c_drawn) -> "the first 32 ... are drawn";
+//       one left out not listed (c_untold) -> "each refracting system left out is listed".
+// COVERAGE-ASSERT: 32 seen and 8 not, of 40 places looked at.
+void particleCopies()
+{
+    const Files files = wayFiles({{"particles/dark.json", wayFile({.material = "bends", .size = 4, .color = "128 128 128"})}});
+    const std::string under = R"({"id": 1, "image": "models/yellow.json", "origin": "50 25 0", "size": "100 50"})";
+    const auto recorded = [&](const std::string& objects, Frame& f) -> std::optional<std::pair<std::uint64_t, std::vector<NotDrawn>>> {
+        auto drawn = live(sceneJson(objects), files);
+        if (!drawn) return std::nullopt;
+        g_work.frame = {};
+        g_work.counting = true;
+        f = drawn->at(0.5);
+        g_work.counting = false;
+        return std::pair(g_work.frame[Copies], drawn->renderer->notDrawn());
+    };
+    const auto place = [](int i) { return std::array<int, 2>{5 + 10 * (i % 10), 44 - 12 * (i / 10)}; };
+    std::string objects = under;
+    for (int i = 0; i < 40; ++i) objects += wayLayer(i + 2, "dark", std::format("{} {}", place(i)[0], place(i)[1]));
+    Frame without, with;
+    const auto none = recorded(under, without), all = recorded(objects, with);
+    if (!none || !all) return;
+    checkCount(all->first - none->first, 32, "the frame is copied 32 times for a scene's particles and no more");
+    int drawnFirst = 0, drawnLast = 0;
+    for (int i = 0; i < 40; ++i) {
+        const auto [x, y] = place(i);
+        (i < 32 ? drawnFirst : drawnLast) += near(with.at(std::uint32_t(2 * x), std::uint32_t(100 - 2 * y)), {128, 128, 0, 255});
+    }
+    checkCount(drawnFirst, 32, "the first 32 refracting systems of a scene are drawn");
+    checkCount(drawnLast, 0, "the refracting systems past the 32nd are left out");
+    const auto left = std::ranges::count_if(all->second, [](const NotDrawn& each) { return each.kind == NotDrawn::Kind::Particles && each.object >= 34; });
+    checkCount(left, 8, "each refracting system left out is listed");
+    checkCount(all->second.size(), 8, "nothing else of the scene is listed");
+}
+
+// GOAL (P4.556): a particle layer hidden for a while, whose place jumps meanwhile, and one pinned to a puppet hidden with it, whose bone
+//       turns meanwhile, look when shown again as one that was never hidden.
+// WHY-THIS-SHAPE: whole pictures of two renderers given the same times, one of them hidden from 0.5 to 2.5 s, at once when shown and
+//       later: a trail in the scene keeps for its 3 s where it was laid, so a system left standing and caught up in one go strews it
+//       along the jump. A frame is drawn every 30th of a second in both: where none is drawn the jump is spread by design (P4-42F).
+// CONTROL: control_batch.sh 2026-12-22 (T71b), Lavapipe with the validation layer off (it then warned there of particle draws), restored green, --phase particleHidden; all in
+//       backend/daemon/we_render/scene_renderer.cpp: stepParticles() passing over hidden layers before advance() (h_rests) -> "a hidden layer that rests, jumps ... looks as one never
+//       hidden"; posePuppet() without carriesParticles (h_unposed) -> "a layer pinned to a puppet hidden with it looks as ..."; showNodes() ignoring
+//       `visible` (h_shown) -> "... the hidden one is not drawn meanwhile".
+// COVERAGE-ASSERT: the trail is looked for at both ends of the jump, or round the turn; the hidden one is seen to be hidden.
+void particleHidden()
+{
+    const std::string trail = R"({"material": "materials/way.json", "maxcount": 200, "flags": 1, "emitter": [{"name": "boxrandom", "rate": 30,
+        "distancemin": "0 0 0", "distancemax": "2 2 0"}], "initializer": [{"name": "lifetimerandom", "min": 3, "max": 3},
+        {"name": "sizerandom", "min": 4, "max": 4}, {"name": "colorrandom", "min": "255 0 0", "max": "255 0 0"}], "renderer": [{"name": "sprite"}]})";
+    const auto blank = [](const Frame& f) {
+        for (std::uint32_t y = 0; y < f.height; ++y) {
+            for (std::uint32_t x = 0; x < f.width; ++x) {
+                if (!near(f.at(x, y), kClear)) return false;
+            }
+        }
+        return true;
+    };
+    // At 2.5, 2.8 and 4 s, and the last before it is shown.
+    struct Seen {
+        std::vector<Frame> shown;
+        Frame hidden;
+    };
+    const auto played = [](const std::string& scene, const Files& files, bool hides) -> std::optional<Seen> {
+        const Setting on[] = {setting("show", Setting::Type::Bool, true)}, off[] = {setting("show", Setting::Type::Bool, false)};
+        auto drawn = live(scene, files, on);
+        if (!drawn) return std::nullopt;
+        Seen out;
+        for (int i = 0; i <= 120; ++i) {
+            if (hides && i == 15) drawn->renderer->apply(off);
+            if (hides && i == 75) drawn->renderer->apply(on);
+            Frame f = drawn->at(i / 30.0);
+            if (i == 74) out.hidden = std::move(f);
+            else if (i == 75 || i == 84 || i == 120) out.shown.push_back(std::move(f));
+        }
+        return out;
+    };
+    const auto twins = [&](const std::string& scene, const Files& files, const std::array<std::array<std::uint32_t, 2>, 2>& laid, const std::string& what) {
+        const auto never = played(scene, files, false), hidden = played(scene, files, true);
+        if (!never || !hidden) return;
+        for (const auto& [x, y] : laid) checkPixel(never->shown[0], x, y, kRed, what + ": the one never hidden shows a trail at both places");
+        check(blank(hidden->hidden) && !blank(never->hidden), (what + ": the hidden one is not drawn meanwhile").c_str());
+        for (std::size_t i = 0; i < 3; ++i) {
+            const bool same = never->shown[i].bgra == hidden->shown[i].bgra;
+            check(same, (what + " looks as one never hidden").c_str());
+            if (!same) std::fprintf(stderr, "  picture %zu of 3 differs\n", i + 1);
+        }
+    };
+    const std::string jumps = sceneJson(std::format(R"({{"id": 1, "particle": "particles/trail.json", "visible": {{"user": "show", "value": true}},
+        "origin": {{"animation": {{"c0": [{}], "options": {{"fps": 30, "length": 200, "mode": "single"}}}}, "value": "20 25 0"}}}})",
+                                                    keys({{0, 20}, {59, 20}, {60, 80}, {200, 80}})));
+    twins(jumps, wayFiles({{"particles/trail.json", trail}}), {{{40, 50}, {160, 50}}}, "a hidden layer that rests, jumps and is shown again");
+
+    // The bone turns by a quarter in half a second and stands: the trail's end goes from (65, 25) round to (50, 40).
+    const float quarter = float(std::numbers::pi / 2);
+    const std::string mdl = puppetFile(kFigureBones, figureSquares(), {turning(5, 1, 4, [&](std::uint32_t f) { return f < 2 ? 0 : quarter; })}, {{"A", 1, {15, 0}}});
+    Files files = puppetFiles(mdl);
+    for (auto& each : wayFiles({{"particles/trail.json", trail}})) files.push_back(each);
+    twins(sceneJson(R"({"id": 1, "image": "models/puppet.json", "origin": "50 25 0", "size": "40 40", "visible": {"user": "show", "value": true},
+        "animationlayers": [{"animation": 5, "visible": true, "blend": 1, "rate": 1}]},
+        {"id": 2, "particle": "particles/trail.json", "parent": 1, "attachment": "A", "origin": "0 0 0"})"),
+          files, {{{130, 50}, {100, 20}}}, "a layer pinned to a puppet hidden with it");
+}
+
+// GOAL (P4.557): a mirrored or turned layer still shows its particles, plain or trails, where their material draws one side only; a
+//       particle turned away by itself is not shown.
+// WHY-THIS-SHAPE: the particle turned by itself is drawn a second time by a material of both sides, so that it is missing for its side and
+//       not for how it is written. Without the mirrored ones a renderer that never leaves anything out would need no telling apart.
+// CONTROL: control_batch.sh 2026-12-22 (T71b), Lavapipe with the validation layer off (it then warned there of particle draws), restored green, --phase particleFacing; all in
+//       backend/daemon/we_render/scene_renderer.cpp: turnedOver() false for sprites (n_sprite) -> "a mirrored layer shows its particles", false for trails (n_trail) -> "a mirrored layer
+//       shows its trails", trails judged as sprites (n_asflat) -> "a layer turned round shows its trails"; particleLayer() not taking the
+//       material's cullsBack (n_both) -> "a particle turned away by itself is not shown".
+void particleFacing()
+{
+    const std::string turned = R"(, {"name": "rotationrandom", "min": "0 3.1415927 0", "max": "0 3.1415927 0"})";
+    const std::string mirrored = R"(, "scale": "-1 1 1")", about = R"(, "angles": "0 3.1415927 0")";
+    const Files files = wayFiles({{"particles/one.json", wayFile({.material = "oneside", .size = 8})},
+                                  {"particles/away.json", wayFile({.material = "oneside", .size = 8, .more = turned})},
+                                  {"particles/both.json", wayFile({.material = "way", .size = 8, .more = turned})},
+                                  {"particles/trail.json", wayFile({.material = "oneside", .size = 8, .more = goes("20 0 0"), .renderer = trailing(10, 0)})}});
+    auto drawn = live(sceneJson(wayLayer(1, "one", "10 12") + wayLayer(2, "one", "30 12", mirrored) + wayLayer(3, "one", "50 12", about) +
+                                wayLayer(4, "away", "70 12") + wayLayer(5, "both", "90 12") + wayLayer(6, "trail", "20 38") +
+                                wayLayer(7, "trail", "50 38", mirrored) + wayLayer(8, "trail", "80 38", about)),
+                      files);
+    if (!drawn) return;
+    const Frame f = drawn->at(0.5);
+    checkPixel(f, 20, 76, kRed, "a particle that faces the viewer is drawn");
+    checkPixel(f, 60, 76, kRed, "a mirrored layer shows its particles");
+    checkPixel(f, 100, 76, kRed, "a layer turned round shows its particles");
+    checkPixel(f, 140, 76, kClear, "a particle turned away by itself is not shown");
+    checkPixel(f, 180, 76, kRed, "a particle turned away is shown by a material of both sides");
+    checkPixel(f, 40, 24, kRed, "a trail that faces the viewer is drawn");
+    checkPixel(f, 100, 24, kRed, "a mirrored layer shows its trails");
+    checkPixel(f, 160, 24, kRed, "a layer turned round shows its trails");
 }
 
 // A one-level RGBA8 .tex of a `w` x `h` atlas with a TEXS0003 frame table of `frameW` x `frameH` frames,
@@ -8353,6 +8657,8 @@ int main(int argc, char** argv)
         {"exhaustion", exhaustion},   {"givenUp", givenUp},   {"identity", identity},         {"comboKeys", comboKeys},
         {"blockTexture", blockTexture}, {"volumeTexture", volumeTexture}, {"keyframes", keyframes},
         {"particleDrawing", particleDrawing}, {"particleSharing", particleSharing}, {"particleFinished", particleFinished},
+        {"particleTrail", particleTrail}, {"particleRefract", particleRefract}, {"particleCopies", particleCopies},
+        {"particleHidden", particleHidden}, {"particleFacing", particleFacing},
         {"puppetBending", puppetBending}, {"puppetPosed", puppetPosed}, {"puppetTiming", puppetTiming},
         {"spriteFrames", spriteFrames}, {"paddedPictures", paddedPictures}, {"shaderTime", shaderTime}, {"soundShader", soundShader},
         {"stageValues", stageValues}, {"liveSettings", liveSettings}, {"recordOnce", recordOnce},     {"ignoredLog", ignoredLog},

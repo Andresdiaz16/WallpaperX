@@ -860,9 +860,8 @@
     }
 
     const CONTROL_POINTS = 8;
-    const POINT_ANGLES = 'control point angles set by a script';
     // A particle layer's `instance`. The daemon has a field for each member it saw a script name, which takes the place of the
-    // one here (build()); the angles of its control points do nothing all the same.
+    // one here (build()).
     class ParticleInstance extends SceneItem {
         constructor() {
             super();
@@ -871,12 +870,8 @@
             told('colorn', new Vec3(1));
             for (let point = 0; point < CONTROL_POINTS; ++point) {
                 told(`controlpoint${point}`, new Vec3());
-                unheard(this, `controlpointangle${point}`, new Vec3(), POINT_ANGLES);
+                told(`controlpointangle${point}`, new Vec3());
             }
-        }
-        [HOLD](field) {
-            super[HOLD](field);
-            if (field.name.startsWith('controlpointangle')) whenChanged(this, field.name, POINT_ANGLES);
         }
     }
 

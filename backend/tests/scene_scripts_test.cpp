@@ -1868,15 +1868,17 @@ export function update() {
 
 // GOAL (P4.538): what a script gives a particle layer's instance while the scene plays -- alpha, size, colour, brightness, count, a
 //       control point, speed, lifetime, rate -- reaches its new particles, where the scene file writes that member and where it
-//       leaves it out; a control point's angle, which does nothing yet, is reported.
+//       leaves it out. (P4.558) So does the angle of a control point, in degrees: what is given off beside the point goes round it.
 // WHY-THIS-SHAPE: a layer for each member, its particles living a fifth of a second, judged at one place that only that member changes:
 //       beside the dot for the size and the control point, past the end of its track for speed and lifetime. The rate is told by a dot
 //       that comes and goes: held at 0 it does neither. Each place is first seen as the scene has it, so none passes by standing still.
 // CONTROL: control_batch.sh 2026-12-22 (T70d), NVIDIA, each alone, restored green, --phase particleMembers:
 //       backend/daemon/we_render/scene_renderer.cpp ParticleLayer::Values::read() never reading a member the file leaves out (m_unset) ->
-//       each of the nine lines ending "where the scene file leaves it out"; valuesOf() not asking the scripts for one it writes
-//       (m_written) -> each of the nine ending "where the scene file writes it"; backend/daemon/we_scripts/script_library.js
-//       ParticleInstance taking an angle and saying nothing (m_angles) -> "FAIL: a control point's angle a script sets is reported".
+//       each of the ten lines ending "where the scene file leaves it out"; valuesOf() not asking the scripts for one it writes
+//       (m_written) -> each of the ten ending "where the scene file writes it".
+//       Both again for the angle's lines 2026-12-22 (T71b); and its own, held alike: backend/daemon/we_scripts/scene_scripts.cpp not taking
+//       it in degrees (a_degrees) -> "... controlpointangle0 ... where the scene file writes it"; backend/daemon/we_render/scene_renderer.cpp
+//       ParticleLayer::Values::at() not reading angles (a_unread) -> "... where the scene file leaves it out".
 // COVERAGE-ASSERT: the coming and going dot is looked at 20 times or more once its rate is 0.
 void particleMembers(const Scenes& w) {
     constexpr const char* kVertex = R"(
@@ -1900,21 +1902,23 @@ varying vec4 v_Color;
 void main() { gl_FragColor = texSample2D(g_Texture0, v_TexCoord) * v_Color; }
 )";
     // White dots 4 units wide, so many a second, living 0.2 s and going right at `speed` units a second.
-    const auto dots = [](double rate, int speed) {
+    const auto dots = [](double rate, int speed, const char* from = "0 0 0") {
         return std::format(R"({{"material": "materials/dot.json", "maxcount": 500, "controlpoint": [{{"id": 0, "offset": "0 0 0"}}],
-            "emitter": [{{"name": "sphererandom", "rate": {}, "distancemin": 0, "distancemax": 0, "origin": "0 0 0", "controlpoint": 0}}],
+            "emitter": [{{"name": "sphererandom", "rate": {}, "distancemin": 0, "distancemax": 0, "origin": "{}", "controlpoint": 0}}],
             "initializer": [{{"name": "lifetimerandom", "min": 0.2, "max": 0.2}}, {{"name": "sizerandom", "min": 4, "max": 4}},
                 {{"name": "colorrandom", "min": "255 255 255", "max": "255 255 255"}}, {{"name": "velocityrandom", "min": "{} 0 0", "max": "{} 0 0"}}],
-            "operator": [{{"name": "movement"}}], "renderer": [{{"name": "sprite"}}]}})", rate, speed, speed);
+            "operator": [{{"name": "movement"}}], "renderer": [{{"name": "sprite"}}]}})", rate, from, speed, speed);
     };
     const we_item::Files files = {{"shaders/dot.vert", kVertex}, {"shaders/dot.frag", kFragment},
                                   {"materials/dot.json", R"({"passes": [{"shader": "dot", "blending": "translucent", "textures": ["white"]}]})"},
-                                  {"particles/stands.json", dots(100, 0)}, {"particles/goes.json", dots(100, 40)}, {"particles/blinks.json", dots(2.5, 0)}};
+                                  {"particles/stands.json", dots(100, 0)}, {"particles/goes.json", dots(100, 40)}, {"particles/blinks.json", dots(2.5, 0)},
+                                  {"particles/beside.json", dots(100, 0, "8 0 0")}};
     struct Member {
         const char *name, *file, *asWritten, *given;
         // Where the layer is, and how far right of it to look.
         int x, y, right;
         Pixel before, after;
+        int up = 0;
     };
     constexpr Pixel kBlack{0, 0, 0};
     const Member members[] = {
@@ -1926,6 +1930,7 @@ void main() { gl_FragColor = texSample2D(g_Texture0, v_TexCoord) * v_Color; }
         {"controlpoint0", "stands", R"("0 0 0")", "new Vec3(8, 0, 0)", 10, 25, 8, kClear, kWhite},
         {"speed", "goes", "1", "3", 30, 25, 16, kClear, kWhite},
         {"lifetime", "goes", "1", "3", 60, 25, 16, kClear, kWhite},
+        {"controlpointangle0", "beside", R"("0 0 0")", "new Vec3(0, 0, 90)", 60, 8, 0, kClear, kWhite, 8},
         {"rate", "blinks", "1", "0", 10, 10, 0, kWhite, kWhite},
     };
     for (const bool written : {false, true}) {
@@ -1936,13 +1941,12 @@ void main() { gl_FragColor = texSample2D(g_Texture0, v_TexCoord) * v_Color; }
                                    written ? std::format(R"(, "instanceoverride": {{"{}": {}}})", m.name, m.asWritten) : "");
             script += std::format("    thisScene.getLayer('{}').instance.{} = {};\n", m.name, m.name, m.given);
         }
-        if (!written) script += "    thisScene.getLayer('alpha').instance.controlpointangle0 = new Vec3(0, 0, 90);\n";
         objects += layer(20, R"("97 3 0")", "2 2", R"(, "color": )" + scripted(script + "}", R"("1 1 1")"));
         const std::string where = written ? "the scene file writes it" : "the scene file leaves it out";
         const auto d = desk();
         if (!begins(*d, 0, w.write(written ? "625" : "624", objects, "", files), "P4.538")) return;
 
-        const auto at = [&](const Member& m) { return pixelAt(*d, 0, m.x + m.right, m.y); };
+        const auto at = [&](const Member& m) { return pixelAt(*d, 0, m.x + m.right, m.y + m.up); };
         std::optional<Pixel> seen;
         for (const Member& m : members) {
             if (!waitFor(5s, [&] { return scene_rig::near(seen = at(m), m.before, 8); })) {
@@ -1951,7 +1955,6 @@ void main() { gl_FragColor = texSample2D(g_Texture0, v_TexCoord) * v_Color; }
         }
         const Member& rate = members[std::size(members) - 1];
         if (!waitFor(5s, [&] { return scene_rig::near(at(rate), kClear, 8); })) return harnessFailure("the dot that comes and goes does not go");
-        const std::string noteBefore = noteOf(*d, 0);
 
         give(*d, 0, {{"scene.extra", true}});
         for (const Member& m : members) {
@@ -1966,10 +1969,50 @@ void main() { gl_FragColor = texSample2D(g_Texture0, v_TexCoord) * v_Color; }
             std::this_thread::sleep_for(10ms);
         }
         check(lit == 0 || lit == looks, std::format("a script's rate reaches the particles where {} (lit at {} of {} looks)", where, lit, looks));
-        if (written) continue;
-        std::string note;
-        const bool told = waitFor(3s, [&] { return (note = noteOf(*d, 0)).contains("scripted parts"); });
-        check(told && !noteBefore.contains("scripted parts"), "a control point's angle a script sets is reported (\"" + noteBefore + "\", then \"" + note + "\")");
+    }
+}
+
+// GOAL (P4.555): the daemon's status says of a scene with more than 32 refracting particle systems that some particles are not drawn, and
+//       nothing of one with 32.
+// WHY-THIS-SHAPE: we_render particleCopies looks at which are drawn; this at the sentence the application shows. The scene of 32 differs by
+//       one layer alone, so that a sentence for any refracting system fails.
+// CONTROL: control_batch.sh 2026-12-22 (T71b), NVIDIA, restored green, --phase particleLimit; both in backend/daemon/we_render/scene_renderer.cpp
+//       particleLayer(): no limit (c_nolimit2) -> "... with 33 refracting systems names some ..."; a limit of 31 (c_sooner) -> "... with 32 ... names no ...".
+void particleLimit(const Scenes& w) {
+    const we_item::Files files = {{"shaders/bends.vert", R"(
+uniform mat4 g_ModelViewProjectionMatrix;
+attribute vec3 a_Position;
+attribute vec4 a_TexCoordVec4;
+varying vec3 v_ScreenCoord;
+void main() {
+    vec3 p = a_Position + vec3((a_TexCoordVec4.x * 2.0 - 1.0) * a_TexCoordVec4.w, (a_TexCoordVec4.y * 2.0 - 1.0) * a_TexCoordVec4.w, 0.0);
+    gl_Position = mul(vec4(p, 1.0), g_ModelViewProjectionMatrix);
+    v_ScreenCoord = gl_Position.xyw;
+}
+)"},
+                                  {"shaders/bends.frag", R"(
+uniform sampler2D g_Texture0;
+uniform sampler2D g_Texture1; // {"hidden":true,"default":"_rt_FullFrameBuffer"}
+varying vec3 v_ScreenCoord;
+void main() {
+    vec2 at = v_ScreenCoord.xy / v_ScreenCoord.z * vec2(0.5, 0.5) + vec2(0.5, 0.5);
+    gl_FragColor = vec4(1.0 - texSample2D(g_Texture1, at).rgb, 1.0) * texSample2D(g_Texture0, vec2(0.5, 0.5));
+}
+)"},
+                                  {"materials/bends.json", R"({"passes": [{"shader": "bends", "blending": "translucent", "textures": ["white"], "combos": {"REFRACT": 1}}]})"},
+                                  {"particles/drop.json", R"({"material": "materials/bends.json", "maxcount": 1, "emitter": [{"name": "sphererandom", "rate": 0,
+            "instantaneous": 1, "distancemin": 0, "distancemax": 0}], "initializer": [{"name": "lifetimerandom", "min": 100, "max": 100},
+            {"name": "sizerandom", "min": 4, "max": 4}], "renderer": [{"name": "sprite"}]})"}};
+    for (const int systems : {32, 33}) {
+        std::string objects;
+        for (int i = 0; i < systems; ++i) {
+            objects += std::format(R"({}{{"id": {}, "particle": "particles/drop.json", "origin": "{} {} 0"}})", i ? ", " : "", i + 1, 5 + 10 * (i % 10), 44 - 12 * (i / 10));
+        }
+        const auto d = desk();
+        if (!begins(*d, 0, w.write(systems == 32 ? "626" : "627", objects, "", files), "P4.555")) return;
+        const std::string note = noteOf(*d, 0);
+        check(note.contains("some particles") == (systems > 32),
+              std::format("the status of a scene with {} refracting systems {} particles as not drawn (\"{}\")", systems, systems > 32 ? "names some" : "names no", note));
     }
 }
 
@@ -2135,6 +2178,7 @@ int main() {
         if (phaseSelected("pointerRule")) guardedPhase("pointerRule", [&] { pointerRule(w); });
         if (phaseSelected("pausedWaiting")) guardedPhase("pausedWaiting", [&] { pausedWaiting(w); });
         if (phaseSelected("particleMembers")) guardedPhase("particleMembers", [&] { particleMembers(w); });
+        if (phaseSelected("particleLimit")) guardedPhase("particleLimit", [&] { particleLimit(w); });
         if (phaseSelected("pointerShares")) guardedPhase("pointerShares", [&] { pointerShares(w); });
         if (phaseSelected("pointerTrail")) guardedPhase("pointerTrail", [&] { pointerTrail(w); });
         // Last, as it changes the language of this process.

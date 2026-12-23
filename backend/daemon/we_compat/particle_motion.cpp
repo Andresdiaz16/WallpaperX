@@ -2,10 +2,13 @@
 
 #include "particle_motion.h"
 
+#include "particle_math.h"
+
 #include <algorithm>
 #include <cmath>
 #include <functional>
 #include <limits>
+#include <numbers>
 #include <span>
 #include <utility>
 
@@ -15,93 +18,74 @@ namespace {
 
 // Far past any real factor.
 constexpr double kMostFactor = 1e4;
-// The most any number of a particle is kept or drawn at, either way: a float holds it, and what a shader works out from it.
-constexpr double kMostKept = 1e12;
 // As far as a double counts one by one.
 constexpr double kMostGiven = 0x1p53;
-// The shortest stretch and rest of a periodic emitter together, and the longest without a particle its stretches are followed
-// through one by one.
-constexpr double kShortestPeriod = 0.05;
-constexpr double kFollowedFor = 60;
+// The longest a periodic emitter's stretches are followed through one by one to where they are, and how many of them take about as long
+// as giving a particle off.
+constexpr double kFollowedFor = 86400;
+constexpr std::uint64_t kStretchesALook = 16;
+// Added to the numbers of what is given off again as a period begins, and of what a script asks for, so that no two particles have the same.
+// They stay under 2^58, as made() multiplies them.
+constexpr std::uint64_t kAgain = std::uint64_t(1) << 56;
+constexpr std::uint64_t kAsked = std::uint64_t(1) << 57;
 
 double factor(double value) { return std::isfinite(value) ? std::clamp(value, 0.0, kMostFactor) : 1; }
-
-ParticleFactors bounded(ParticleFactors factors)
-{
-    for (double* f : {&factors.alpha, &factors.size, &factors.lifetime, &factors.speed, &factors.count, &factors.rate}) *f = factor(*f);
-    return factors;
-}
 
 // Whether anything of a particle given off with these is ever seen.
 bool seen(const ParticleFactors& factors) { return factors.alpha > 0 && factors.lifetime > 0; }
 
-std::uint64_t mixed(std::uint64_t x)
+// How far a count has come round, 0 to 1, or there and back.
+double roundOf(double turns, bool backAndForth)
 {
-    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
-    x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
-    return x ^ (x >> 31);
+    const double share = turns - std::floor(turns);
+    if (!backAndForth) return share;
+    const double both = turns / 2 - std::floor(turns / 2);
+    return both < 0.5 ? 2 * both : 2 - 2 * both;
 }
-
-// Even numbers that follow from a seed: the n-th asked for is the same whenever it is asked.
-class Dice {
-public:
-    explicit Dice(std::uint64_t seed) : m_state(seed) {}
-
-    std::uint64_t bits() { return mixed(m_state += 0x9e3779b97f4a7c15ull); }
-    // 0 up to 1.
-    double even() { return double(bits() >> 11) * 0x1p-53; }
-    double between(double a, double b) { return a + (b - a) * even(); }
-
-private:
-    std::uint64_t m_state;
-};
-
-template <class... Each> struct Overloaded : Each... {
-    using Each::operator()...;
-};
-
-ParticleVec applied(const PuppetMatrix& m, const ParticleVec& v, double w)
-{
-    ParticleVec out;
-    for (std::size_t r = 0; r < 3; ++r) out[r] = m[r] * v[0] + m[4 + r] * v[1] + m[8 + r] * v[2] + m[12 + r] * w;
-    return out;
-}
-
-// The one way from what is worked out to what a particle keeps or is drawn with: whatever products of the file's numbers, the
-// layer's and its space came to, it is finite.
-float kept(double v) { return std::isnan(v) ? 0.0f : float(std::clamp(v, -kMostKept, kMostKept)); }
-std::array<float, 3> kept(const ParticleVec& v) { return {kept(v[0]), kept(v[1]), kept(v[2])}; }
-ParticleVec exact(const std::array<float, 3>& v) { return {v[0], v[1], v[2]}; }
-
-// Over `seconds` with a constant pull and drag: how far something goes, and what is left of its speed.
-struct Glide {
-    double seconds;
-    double drag;
-    double left;
-    // The integral of the speed left.
-    double span;
-
-    Glide(double seconds, double drag) : seconds(seconds), drag(drag), left(std::exp(-drag * seconds)), span(drag * seconds > 1e-6 ? (1 - left) / drag : seconds) {}
-
-    void apply(double& place, double& speed, double pull) const
-    {
-        if (drag * seconds > 1e-6) {
-            const double settled = pull / drag;
-            place += settled * seconds + (speed - settled) * span;
-            speed = settled + (speed - settled) * left;
-        } else {
-            place += speed * seconds + pull * seconds * seconds / 2;
-            speed += pull * seconds;
-        }
-    }
-};
 
 } // namespace
 
 ParticleMotion::ParticleMotion(std::shared_ptr<const ParticleSystem> system, std::uint64_t seed, std::uint32_t sheetFrames)
     : m_system(std::move(system)), m_seed(mixed(seed + 0x9e3779b97f4a7c15ull)), m_sheetFrames(std::max(sheetFrames, 1u)),
-      m_longestLife(m_system->longestLife()), m_emissions(m_system->emitters.size())
+      m_longestLife(m_system->longestLife()), m_stepped(m_system->stepped()), m_hears(m_system->hears()), m_points(m_system->pointsUsed()),
+      m_emissions(m_system->emitters.size())
 {
+    for (const ParticleOperator& each : m_system->operators) {
+        if (const auto* movement = std::get_if<ParticleMovement>(&each); movement != nullptr && m_movement == nullptr) m_movement = movement;
+        const bool dear = std::holds_alternative<ParticleTurbulence>(each) || std::holds_alternative<ParticleVortex>(each);
+        m_forces += dear ? 3 : isForce(each);
+    }
+    m_forces = std::max<std::size_t>(m_forces, 1);
+    // Placing a particle by a noise of 3 octaves takes about as long as all else a plain one is given.
+    std::size_t octaves = 0;
+    for (const ParticleInitializer& given : m_system->initializers) {
+        if (const auto* stray = std::get_if<ParticleStray>(&given.placing)) octaves += std::size_t(stray->octaves);
+    }
+    m_each = 1 + octaves / 3;
+    // In a system whose particles stay in the scene every point moves as the layer does.
+    m_byPoints = m_stepped || m_system->worldSpace;
+    for (const ParticleEmitter& emitter : m_system->emitters) {
+        const ParticlePointRule rule = emitter.controlPoint ? m_system->pointRules[*emitter.controlPoint] : ParticlePointRule{};
+        m_byPoints = m_byPoints || rule != ParticlePointRule{};
+    }
+    const auto placed = [](const ParticleInitializer& given) { return !std::holds_alternative<std::monostate>(given.placing); };
+    m_byPoints = m_byPoints || std::ranges::any_of(m_system->initializers, placed);
+    m_restarts = std::ranges::any_of(m_system->initializers, [](const ParticleInitializer& given) {
+        const auto* line = std::get_if<ParticleLine>(&given.placing);
+        return line != nullptr && line->restarts;
+    });
+}
+
+ParticleFactors ParticleMotion::taken(ParticleFactors factors) const
+{
+    for (double* f : {&factors.alpha, &factors.size, &factors.lifetime, &factors.speed, &factors.count, &factors.rate}) *f = factor(*f);
+    const ParticleSystem::Ignored& ignored = m_system->ignored;
+    if (ignored.count) factors.count = 1;
+    if (ignored.lifetime) factors.lifetime = 1;
+    if (ignored.size) factors.size = 1;
+    if (ignored.speed) factors.speed = 1;
+    if (ignored.color) factors.color.reset();
+    return factors;
 }
 
 double ParticleMotion::clockAt(double seconds, const ParticleFactors& held) const
@@ -118,7 +102,7 @@ std::uint64_t ParticleMotion::askedFor(const ParticleFactors& factors) const
 
 double ParticleMotion::count(double seconds, const ParticleFactors& factors) const
 {
-    const ParticleFactors given = bounded(factors);
+    const ParticleFactors given = taken(factors);
     const bool fresh = anew(given);
     const ParticleFactors& held = fresh ? given : m_factors;
     const double clock = clockAt(seconds, m_seconds ? m_factors : given);
@@ -132,14 +116,16 @@ double ParticleMotion::count(double seconds, const ParticleFactors& factors) con
         const double behind = begun ? *m_behind : clock - begunFor(clock, given);
         const double from = begun ? m_clock - behind : 0;
         const double to = begun && !held.run.playing ? from : clock - behind;
-        for (const ParticleEmitter& emitter : m_system->emitters) {
+        // Of what is given off at once and was not yet.
+        const double burstEnds = seen(given) ? (begun ? clock : behind) + m_longestLife * given.lifetime : 0;
+        for (std::size_t i = 0; i < m_system->emitters.size(); ++i) {
+            const ParticleEmitter& emitter = m_system->emitters[i];
             const double lasts = emitter.duration > 0 ? emitter.duration : std::numeric_limits<double>::infinity();
-            if (seen(held) && to < lasts + life) (from < lasts ? all : over) += std::ceil(emitter.rate * held.count * std::min(life, lasts));
-        }
-        const bool burst = begun && m_burstEnds;
-        const double burstEnds = burst ? *m_burstEnds : seen(given) ? (begun ? clock : behind) + m_longestLife * given.lifetime : 0;
-        if (clock < burstEnds) {
-            for (const ParticleEmitter& emitter : m_system->emitters) (burst ? over : all) += emitter.instantaneous;
+            const bool goesOn = seen(held) && to < lasts + life;
+            if (goesOn) (from < lasts ? all : over) += emitter.mostAlive(life, held.count);
+            if (goesOn && emitter.burstsAgain()) continue;
+            const bool burst = begun && m_emissions[i].burst;
+            if (clock < (burst ? m_burstEnds : burstEnds)) (burst ? over : all) += emitter.instantaneous;
         }
     } else {
         over = places();
@@ -151,16 +137,11 @@ double ParticleMotion::count(double seconds, const ParticleFactors& factors) con
     return std::max(living, std::min<double>(all + std::min(over, living), places()));
 }
 
-bool ParticleMotion::canWait(double seconds, const ParticleFactors& factors, double share) const
-{
-    return m_seconds && m_factors == bounded(factors) && double(m_particles.size()) <= std::min(share, count(seconds, factors));
-}
-
 void ParticleMotion::advance(double seconds, const ParticleFactors& factors, const ParticleSpace& space, double share, std::size_t& looks)
 {
     const bool first = !m_seconds;
     if (!std::isfinite(seconds) || (!first && seconds < *m_seconds)) return;
-    const ParticleFactors given = bounded(factors);
+    const ParticleFactors given = taken(factors);
     // What was given before held until now.
     const ParticleFactors held = first ? given : m_factors;
     if (!first && seconds == *m_seconds && given.run == held.run) {
@@ -169,11 +150,11 @@ void ParticleMotion::advance(double seconds, const ParticleFactors& factors, con
     }
     std::size_t most = places();
     double part = 1;
-    if (std::isfinite(share)) {
-        if (const double all = count(seconds, factors); all > share) {
-            part = share / all;
-            most = std::size_t(share);
-        }
+    // Of the system as it was until now, which is what count() goes by.
+    const double all = m_stepped || std::isfinite(share) ? count(seconds, factors) : 0;
+    if (all > share) {
+        part = share / all;
+        most = std::size_t(share);
     }
 
     const double from = m_clock;
@@ -186,15 +167,23 @@ void ParticleMotion::advance(double seconds, const ParticleFactors& factors, con
     m_clock = to;
     if (fresh) {
         m_particles.clear();
+        m_stepping.clear();
         std::ranges::fill(m_emissions, Emission{});
         m_behind.reset();
-        m_burstEnds.reset();
+        m_burstEnds = 0;
         // Or it would look the same each time it begins again.
         if (given.run.clears > 0) m_seed = mixed(m_seed + given.run.clears);
-    } else {
-        moveAll(to - from, held.speed, space);
-        if (m_behind && held.run.playing) emit(from - *m_behind, to - *m_behind, *m_behind, held, space, most, part, looks);
-        else if (m_behind) *m_behind += to - from;
+    }
+    lookAround(given, space, from, fresh);
+    // Those past its share are moved once more before they go.
+    if (m_stepped) makeRoom(std::max(std::min(all, double(most)), double(m_particles.size())), looks);
+    if (!fresh) {
+        moveAll(to - from, held.speed, space, looks);
+        if (m_behind && held.run.playing) {
+            emit(from - *m_behind, to - *m_behind, *m_behind, held, space, most, part, looks);
+        } else if (m_behind) {
+            *m_behind += to - from;
+        }
         bury(most);
     }
     if (given.run.playing) {
@@ -203,7 +192,7 @@ void ParticleMotion::advance(double seconds, const ParticleFactors& factors, con
             // Only the burst was given off that long ago: what a script asked for while it stood is where it is.
             const std::size_t asBefore = m_particles.size();
             burst(*m_behind, to, space, most, part, looks);
-            moveAll(begins, given.speed, space, asBefore);
+            moveAll(begins, given.speed, space, looks, asBefore);
             emit(0, begins, *m_behind, given, space, most, part, looks);
             bury(most);
         }
@@ -211,35 +200,58 @@ void ParticleMotion::advance(double seconds, const ParticleFactors& factors, con
     }
     giveOff(asked, space, most, part, looks);
     // What a burst took is given back once it is over.
-    if (m_particles.capacity() > 4 * m_particles.size()) m_particles.shrink_to_fit();
+    if (m_particles.capacity() > 4 * m_particles.size()) {
+        m_particles.shrink_to_fit();
+        m_stepping.shrink_to_fit();
+    }
 }
 
-void ParticleMotion::moveAll(double seconds, double speed, const ParticleSpace& space, std::size_t first)
+void ParticleMotion::moveAll(double seconds, double speed, const ParticleSpace& space, std::size_t& looks, std::size_t first)
 {
     if (!(seconds > 0)) return;
-    for (Particle& particle : std::span(m_particles).subspan(first)) {
-        if (particle.end() > m_clock) move(particle, seconds, speed, space);
+    for (std::size_t i = first; i < m_particles.size(); ++i) {
+        if (!(m_particles[i].end() > m_clock)) continue;
+        if (m_stepped) follow(m_particles[i], m_stepping[i], speed, space, looks);
+        else move(m_particles[i], seconds, speed, space);
     }
 }
 
 // After what was given off until now: until they died, the dead held places among maxcount.
 void ParticleMotion::bury(std::size_t most)
 {
-    std::erase_if(m_particles, [&](const Particle& particle) { return particle.end() <= m_clock; });
-    if (m_particles.size() > most) m_particles.erase(m_particles.begin(), m_particles.end() - std::ptrdiff_t(most));
+    const auto living = [this](const Particle& particle) { return !(particle.end() <= m_clock); };
+    std::size_t over = std::size_t(std::ranges::count_if(m_particles, living));
+    over -= std::min(over, most);
+    std::size_t held = 0;
+    for (std::size_t i = 0; i < m_particles.size(); ++i) {
+        if (!living(m_particles[i]) || (over > 0 && over-- > 0)) continue;
+        if (held != i) {
+            m_particles[held] = m_particles[i];
+            if (m_stepped) m_stepping[held] = m_stepping[i];
+        }
+        ++held;
+    }
+    m_particles.resize(held);
+    if (m_stepped) m_stepping.resize(held);
 }
 
 bool ParticleMotion::goesOn(const ParticleFactors& factors) const
 {
     if (factors.run != m_factors.run) return true;
-    if (factor(factors.rate) == 0) return false;
+    const ParticleFactors given = taken(factors);
+    if (given.rate == 0) return false;
     if (!m_particles.empty()) return true;
-    if (!factors.run.playing || factor(factors.alpha) == 0 || factor(factors.lifetime) == 0) return false;
+    if (!given.run.playing || !seen(given)) return false;
     const double emitted = m_clock - m_behind.value_or(0);
-    return std::ranges::any_of(m_system->emitters, [&](const ParticleEmitter& emitter) {
-        const bool more = emitter.rate * factor(factors.count) > 0 && (emitter.duration == 0 || emitted < emitter.duration);
-        return more || (!m_burstEnds && emitter.instantaneous > 0);
-    });
+    for (std::size_t i = 0; i < m_system->emitters.size(); ++i) {
+        const ParticleEmitter& emitter = m_system->emitters[i];
+        // Nothing comes of it until its point is there or it hears something, and then a frame is due all the same.
+        if (!here(emitter)) continue;
+        const bool steady = emitter.rate * given.count > 0 && (!emitter.hears || loud(*emitter.hears, &Around::sound) > 0);
+        const bool more = (steady || emitter.burstsAgain()) && (emitter.duration == 0 || emitted < emitter.duration);
+        if (more || (!m_emissions[i].burst && emitter.instantaneous > 0)) return true;
+    }
+    return false;
 }
 
 bool ParticleMotion::finished(double seconds) const
@@ -251,45 +263,69 @@ bool ParticleMotion::finished(double seconds) const
     const double life = m_longestLife * m_factors.lifetime;
     const double from = m_clock - *m_behind;
     const double to = m_factors.run.playing ? clock - *m_behind : from;
-    return std::ranges::none_of(m_system->emitters, [&](const ParticleEmitter& emitter) {
-        const bool more = emitter.rate > 0 && (emitter.duration == 0 || (from < emitter.duration && to < emitter.duration + life));
-        return more || (!m_burstEnds && emitter.instantaneous > 0);
-    });
+    for (std::size_t i = 0; i < m_system->emitters.size(); ++i) {
+        const ParticleEmitter& emitter = m_system->emitters[i];
+        const bool more = (emitter.rate > 0 || emitter.burstsAgain()) && (emitter.duration == 0 || (from < emitter.duration && to < emitter.duration + life));
+        if (more || (!m_emissions[i].burst && emitter.instantaneous > 0)) return false;
+    }
+    return true;
 }
 
 bool ParticleMotion::emitting(std::size_t emitter, double at, std::size_t& looks)
 {
-    const auto& periodic = m_system->emitters[emitter].periodic;
-    if (!periodic) return true;
-    Emission& emission = m_emissions[emitter];
-    if (at - emission.since > kFollowedFor + emission.emits + emission.rests) emission.since = at - emission.emits - emission.rests;
-    while (at >= emission.since + emission.emits + emission.rests) {
-        if (looks == 0) return false;
-        --looks;
-        emission.since += emission.emits + emission.rests;
-        Dice dice(m_seed ^ mixed(emitter * 8191 + ++emission.stretch));
-        emission.emits = dice.between(periodic->durationMin, periodic->durationMax);
-        emission.rests = std::max(dice.between(periodic->delayMin, periodic->delayMax), kShortestPeriod - emission.emits);
+    if (!m_system->emitters[emitter].periodic) return true;
+    const Emission& emission = m_emissions[emitter];
+    while (at >= emission.next()) {
+        if (!nextStretch(emitter, at, looks)) return false;
     }
     return at < emission.since + emission.emits;
 }
 
+bool ParticleMotion::nextStretch(std::size_t emitter, double until, std::size_t& looks)
+{
+    if (looks == 0) return false;
+    const ParticleEmitter::Periodic& periodic = *m_system->emitters[emitter].periodic;
+    Emission& emission = m_emissions[emitter];
+    emission.since = std::max(emission.next(), until - kFollowedFor);
+    Dice dice(m_seed ^ mixed(emitter * 8191 + ++emission.stretch));
+    emission.emits = dice.between(periodic.durationMin, periodic.durationMax);
+    emission.rests = std::max(dice.between(periodic.delayMin, periodic.delayMax), kShortestPeriod - emission.emits);
+    if (emission.stretch % kStretchesALook == 0) --looks;
+    return true;
+}
+
+double ParticleMotion::giveOne(std::size_t emitter, std::uint64_t number, std::uint64_t place, double at, double seconds, double until,
+                               const ParticleFactors& factors, const ParticleSpace& space, std::size_t& looks)
+{
+    looks -= std::min(looks, m_each);
+    Particle particle = made(emitter, number, at, factors, space, place);
+    if (!(particle.end() > until)) return particle.end();
+    Stepping stepping{.from = at, .to = at};
+    if (m_stepped) follow(particle, stepping, factors.speed, space, looks);
+    else if (seconds > 0) move(particle, seconds, factors.speed, space);
+    // A pull may delete it on the way.
+    if (particle.end() > until) {
+        m_particles.push_back(particle);
+        if (m_stepped) m_stepping.push_back(stepping);
+    }
+    return particle.end();
+}
+
 void ParticleMotion::burst(double at, double to, const ParticleSpace& space, std::size_t most, double part, std::size_t& looks)
 {
-    if (m_burstEnds || !seen(m_factors)) return;
-    m_burstEnds = at + m_longestLife * m_factors.lifetime;
-    if (to >= *m_burstEnds) return;
+    if (!seen(m_factors)) return;
+    const double ends = at + m_longestLife * m_factors.lifetime;
     std::size_t room = most - std::min(most, m_particles.size());
     // Whole ones, the shares left over going on to the next emitter; the nearest number of them all together.
     double owed = 0.5;
     for (std::size_t i = 0; i < m_system->emitters.size(); ++i) {
-        owed += m_system->emitters[i].instantaneous * part;
-        for (std::uint64_t n = 0; owed >= 1 && room > 0; ++n, --owed, --room) {
-            if (looks == 0) return;
-            --looks;
-            const Particle particle = made(i, (std::uint64_t(1) << 62) + n, at, m_factors, space);
-            if (particle.end() > at) m_particles.push_back(particle);
-        }
+        const ParticleEmitter& emitter = m_system->emitters[i];
+        if (emitter.instantaneous == 0 || m_emissions[i].burst || !here(emitter)) continue;
+        m_emissions[i].burst = true;
+        m_burstEnds = std::max(m_burstEnds, ends);
+        if (to >= ends) continue;
+        owed += emitter.instantaneous * part;
+        for (std::uint64_t n = 0; owed >= 1 && room > 0 && looks > 0; ++n, --owed, --room) giveOne(i, kAgain + n, n, at, 0, at, m_factors, space, looks);
     }
 }
 
@@ -297,13 +333,11 @@ void ParticleMotion::giveOff(std::uint64_t each, const ParticleSpace& space, std
 {
     const std::size_t emitters = m_system->emitters.size();
     if (!seen(m_factors) || emitters == 0) return;
-    // Numbers no other particle of the system has.
-    const std::uint64_t numbers = (std::uint64_t(1) << 57) + (m_factors.run.asked - each);
+    const std::uint64_t numbers = kAsked + (m_factors.run.asked - each);
     const double wanted = std::ceil(double(std::min<std::uint64_t>(each, kMaxLiveParticles)) * double(emitters) * part);
     for (std::uint64_t n = 0; double(n) < wanted && m_particles.size() < most && looks > 0; ++n) {
-        --looks;
-        const Particle particle = made(n % emitters, numbers + n / emitters, m_clock, m_factors, space);
-        if (particle.end() > m_clock) m_particles.push_back(particle);
+        if (here(m_system->emitters[n % emitters])) giveOne(n % emitters, numbers + n / emitters, n / emitters, m_clock, 0, m_clock, m_factors, space, looks);
+        else --looks;
     }
 }
 
@@ -333,17 +367,24 @@ void ParticleMotion::emit(double from, double to, double behind, const ParticleF
     std::array<Next, kMaxParticleModules> pending;
     std::size_t emitters = 0;
     const auto drop = [&](std::size_t i) { pending[i] = pending[--emitters]; };
+    // Those that give off at once again as their periods begin, and how much.
+    std::array<std::size_t, kMaxParticleModules> again;
+    std::size_t bursting = 0;
+    const auto wanted = [&](std::size_t emitter) { return std::ceil(m_system->emitters[emitter].instantaneous * part); };
     for (std::size_t i = 0; i < m_system->emitters.size(); ++i) {
         const ParticleEmitter& emitter = m_system->emitters[i];
-        const double rate = emitter.rate * factors.count * part;
+        if (emitter.burstsAgain() && stayed(emitter)) again[bursting++] = i;
+        double rate = emitter.rate * factors.count * part;
+        if (emitter.hears) rate *= loud(*emitter.hears, &Around::heard);
+        if (emitter.singly) rate = std::min(rate, kMostSingly * part);
         const double until = emitter.duration > 0 ? std::min(to, emitter.duration) : to;
         if (!(rate > 0) || !(until > from)) continue;
         const double before = std::exchange(m_emissions[i].given, std::min(m_emissions[i].given + rate * (until - from), kMostGiven));
         Next next{i, rate, from - before / rate, std::uint64_t(m_emissions[i].given), 0, 0};
-        if (!next.to(std::uint64_t(before) + 1)) continue;
+        if (!next.to(std::uint64_t(before) + 1) || !stayed(emitter)) continue;
         pending[emitters++] = next;
     }
-    if (emitters == 0 || !seen(factors)) return;
+    if (emitters + bursting == 0 || !seen(factors)) return;
 
     // Those before this are dead by now.
     const double begin = to - m_longestLife * factors.lifetime;
@@ -356,6 +397,27 @@ void ParticleMotion::emit(double from, double to, double behind, const ParticleF
         due += double(pending[i].last - pending[i].number + 1);
         ++i;
     }
+    const auto lasts = [&](std::size_t emitter) {
+        const double duration = m_system->emitters[emitter].duration;
+        return duration > 0 ? duration : std::numeric_limits<double>::infinity();
+    };
+    // Whether its next period begins by then, and within its duration.
+    const auto begins = [&](std::size_t emitter, double by) { return m_emissions[emitter].next() <= by && m_emissions[emitter].next() < lasts(emitter); };
+    // Past the periods that begin before then, giving nothing off.
+    const auto pass = [&](double until) {
+        for (const std::size_t emitter : std::span(again).first(bursting)) {
+            const double by = std::min(until, lasts(emitter));
+            while (m_emissions[emitter].next() < by && nextStretch(emitter, by, looks)) {}
+        }
+    };
+    pass(std::max(begin, from));
+    // No fewer than will be: one period more than fit, as their lengths are rounded.
+    for (const std::size_t emitter : std::span(again).first(bursting)) {
+        if (!begins(emitter, to)) continue;
+        const ParticleEmitter::Periodic& periodic = *m_system->emitters[emitter].periodic;
+        const double shortest = std::max(periodic.durationMin + periodic.delayMin, kShortestPeriod);
+        due += wanted(emitter) * (std::ceil((to - m_emissions[emitter].next()) / shortest) + 1);
+    }
 
     // Only then does it matter who dies first.
     const bool full = due > double(most);
@@ -363,6 +425,7 @@ void ParticleMotion::emit(double from, double to, double behind, const ParticleF
     // When those alive die, soonest at the front.
     std::vector<double> ends;
     if (full) {
+        ends.reserve(m_particles.size());
         for (const Particle& particle : m_particles) ends.push_back(particle.end() - behind);
         std::ranges::make_heap(ends, std::greater{});
     }
@@ -371,44 +434,147 @@ void ParticleMotion::emit(double from, double to, double behind, const ParticleF
         ends.pop_back();
         --alive;
     };
-    // Each emitter's `given` and the clock are past them all already: what is left as the looks run out does not come back.
-    while (emitters > 0 && looks > 0) {
+    // With no room left, on to when the next one dies, past all that would have been given off until then; not where none does.
+    const auto onToRoom = [&] {
+        if (looks == 0) return false;
         --looks;
+        if (ends.empty() || ends.front() > to) return false;
+        const double room = ends.front();
+        pass(room);
+        soonestDies();
+        for (std::size_t i = 0; i < emitters;) {
+            if (pending[i].skip(room)) ++i;
+            else drop(i);
+        }
+        return true;
+    };
+    const auto give = [&](std::size_t emitter, std::uint64_t number, std::uint64_t place, double at) {
+        const double dies = giveOne(emitter, number, place, at + behind, to - at, m_clock, factors, space, looks);
+        if (!full) return;
+        ++alive;
+        ends.push_back(dies - behind);
+        std::ranges::push_heap(ends, std::greater{});
+    };
+    // The one whose next period begins soonest, by then; nothing for none.
+    const auto soonestAgain = [&](double by) {
+        std::optional<std::size_t> out;
+        for (const std::size_t emitter : std::span(again).first(bursting)) {
+            if (begins(emitter, by) && (!out || m_emissions[emitter].next() < m_emissions[*out].next())) out = emitter;
+        }
+        return out;
+    };
+    // Each turn gives a particle off or takes a look, but for an emitter's first stretch: what a frame does is bounded by the looks.
+    // Each emitter's `given` and the clock are past them all already: what is left as the looks run out does not come back.
+    while (looks > 0) {
         std::size_t next = 0;
         for (std::size_t i = 1; i < emitters; ++i) {
             if (pending[i].at < pending[next].at) next = i;
         }
-        const double at = std::min(pending[next].at, to);
+        const double at = emitters > 0 ? std::min(pending[next].at, to) : to;
+        // Before what is due as the period begins, which is in it.
+        if (const auto emitter = soonestAgain(at)) {
+            if (!nextStretch(*emitter, at, looks)) return;
+            const Emission& emission = m_emissions[*emitter];
+            // The first is what the system gives off as it starts.
+            if (!(emission.since > 0)) continue;
+            while (full && !ends.empty() && ends.front() <= emission.since) soonestDies();
+            if (full && alive >= most) {
+                if (!onToRoom()) return;
+                continue;
+            }
+            const std::uint64_t numbers = kAgain + emission.stretch * kMaxLiveParticles;
+            const double each = wanted(*emitter);
+            for (std::uint64_t n = 0; double(n) < each && (!full || alive < most) && looks > 0; ++n) give(*emitter, numbers + n, n, emission.since);
+            continue;
+        }
+        if (emitters == 0) return;
         while (full && !ends.empty() && ends.front() <= at) soonestDies();
         if (alive >= most) {
-            // None is given off until the next one dies.
-            if (ends.empty() || ends.front() > to) return;
-            const double room = ends.front();
-            soonestDies();
-            for (std::size_t i = 0; i < emitters;) {
-                if (pending[i].skip(room)) ++i;
-                else drop(i);
-            }
+            if (!onToRoom()) return;
             continue;
         }
         const std::uint64_t number = pending[next].number;
         const std::size_t emitter = pending[next].emitter;
+        const Next last = pending[next];
         if (!pending[next].to(number + 1)) drop(next);
-        if (!emitting(emitter, at, looks)) continue;
-        Particle particle = made(emitter, number, at + behind, factors, space);
-        if (full) {
-            ++alive;
-            ends.push_back(particle.end() - behind);
-            std::ranges::push_heap(ends, std::greater{});
+        if (!emitting(emitter, at, looks)) {
+            looks -= std::min<std::size_t>(looks, 1);
+            continue;
         }
-        if (particle.end() <= m_clock) continue;
-        move(particle, to - at, factors.speed, space);
-        m_particles.push_back(particle);
+        // Its place among those of its emitter, or of its present stretch.
+        std::uint64_t place = number - 1;
+        if (m_restarts && m_system->emitters[emitter].periodic) {
+            place = number - std::min(number, std::uint64_t(std::ceil(std::max((m_emissions[emitter].since - last.zero) * last.rate, 1.0))));
+        }
+        give(emitter, number, place, at);
     }
 }
 
+void ParticleMotion::put(const ParticleInitializer& given, std::size_t emitter, std::uint64_t place, double at, Dice& dice, ParticleVec& position,
+                         ParticleVec& velocity, double& smaller) const
+{
+    const auto each = [&dice](const ParticleVec& min, const ParticleVec& max) {
+        ParticleVec out;
+        for (std::size_t axis = 0; axis < 3; ++axis) out[axis] = dice.between(min[axis], max[axis]);
+        return out;
+    };
+    const Overloaded by{
+        [](const std::monostate&) {},
+        [&](const ParticleGust& gust) {
+            const double wide = (gust.phaseMax - gust.phaseMin) * (gust.hears ? loud(*gust.hears, at < m_clock ? &Around::heard : &Around::sound) : 1);
+            const double turn = simplexNoise(mixed(m_seed + 1), {(at + gust.phaseMin + wide * dice.even()) * gust.timeScale, 0, 0});
+            const double angle = turn * gust.scale * std::numbers::pi + gust.offset;
+            velocity = velocity + turnedAbout(gust.normal, gust.forward, angle) * dice.between(gust.speedMin, gust.speedMax);
+        },
+        [&](const ParticleCarry& carry) { velocity = velocity + speedAt(carry.point, at) * dice.between(carry.min, carry.max); },
+        [&](const ParticleRing& ring) {
+            const auto point = pointAt(ring.point, at);
+            if (!point) return;
+            const ParticleVec axis = turned(*point, ring.axis);
+            // Counted from a quarter before the point's own right, towards it, and from its up for a ring about that (INFERRED).
+            ParticleVec first = cross(axis, turned(*point, {1, 0, 0}));
+            if (length(first) < 1e-6) first = turned(*point, {0, 1, 0});
+            first = normalized(first - axis * dot(first, axis));
+            const double share = std::lerp(ring.bounds[0], ring.bounds[1], roundOf(double(place) / ring.count, ring.backAndForth));
+            const ParticleVec out = turnedAbout(axis, first, -share * 2 * std::numbers::pi);
+            const ParticleVec off = position - placeOf(*point);
+            const double along = dot(off, axis);
+            position = placeOf(*point) + axis * along + out * length(off - axis * along);
+            const ParticleVec speed = each(ring.speedMin, ring.speedMax);
+            velocity = velocity + cross(out, axis) * speed[0] + out * speed[1] + axis * speed[2];
+        },
+        [&](const ParticleLine& line) {
+            const auto from = placeAt(line.from, at), to = placeAt(line.to, at);
+            if (!from || !to) return;
+            // Both ends are among them, so back and forth each is taken once.
+            const double steps = std::max(line.count - 1, 0.0);
+            double share = 0;
+            if (steps > 0) share = line.backAndForth ? roundOf(double(place) / steps, true) : std::min(std::fmod(double(place), line.count) / steps, 1.0);
+            share = std::lerp(line.bounds[0], line.bounds[1], share);
+            // 0 at either end and 1 in the middle.
+            const double middle = std::clamp(4 * share * (1 - share), 0.0, 1.0);
+            const ParticleEmitter& started = m_system->emitters[emitter];
+            const auto start = started.controlPoint ? placeAt(*started.controlPoint, at) : std::nullopt;
+            const ParticleVec off = position - start.value_or(ParticleVec{});
+            const ParticleVec way = *to - *from;
+            position = *from + way * share + off * (line.narrows ? middle : 1) + line.bulge * (line.arc * length(way) * middle);
+            if (line.calms) velocity = velocity * middle;
+            smaller *= 1 - line.shrink * (1 - middle);
+        },
+        [&](const ParticleStray& stray) {
+            const ParticleVec in{position[0] * stray.scale, position[1] * stray.scale, position[2] * stray.scale + at * stray.timeScale};
+            const ParticleVec noise = axisNoise({mixed(m_seed + 2), mixed(m_seed + 3), mixed(m_seed + 4)}, stray.directions, in, stray.octaves);
+            for (std::size_t axis = 0; axis < 3; ++axis) {
+                double off = noise[axis];
+                if (stray.sign[axis] != 0) off = std::abs(off) * stray.sign[axis];
+                position[axis] += off * stray.distance * stray.directions[axis];
+            }
+        }};
+    std::visit(by, given.placing);
+}
+
 ParticleMotion::Particle ParticleMotion::made(std::size_t emitter, std::uint64_t number, double at, const ParticleFactors& factors,
-                                              const ParticleSpace& space) const
+                                              const ParticleSpace& space, std::uint64_t place) const
 {
     const ParticleEmitter& from = m_system->emitters[emitter];
     Particle out;
@@ -417,21 +583,31 @@ ParticleMotion::Particle ParticleMotion::made(std::size_t emitter, std::uint64_t
     Dice dice(out.seed);
 
     ParticleVec origin = from.origin;
+    std::optional<PuppetMatrix> point;
     if (from.controlPoint) {
-        const ParticleVec start = factors.points[*from.controlPoint].value_or(m_system->controlPoints[*from.controlPoint]);
+        ParticleVec start;
+        if (m_around.empty()) {
+            start = m_system->controlPoints[*from.controlPoint];
+        } else {
+            point = pointAt(*from.controlPoint, at);
+            if (point) start = placeOf(*point);
+        }
         for (std::size_t axis = 0; axis < 3; ++axis) origin[axis] += start[axis];
     }
-    // Which way from the origin: evenly round the axes the emitter spreads along (INFERRED), each kept to its side.
+    // Which way from the origin, along the axes the emitter spreads along, each kept to its side.
     ParticleVec way{};
     ParticleVec position{};
     if (from.shape == ParticleEmitter::Shape::Sphere) {
         double length = 0;
-        // A point in a ball, taken again until it is not outside one: no way is likelier than another.
-        for (int tries = 0; tries < 16 && !(length > 1e-3 && length <= 1); ++tries) {
-            for (std::size_t axis = 0; axis < 3; ++axis) way[axis] = from.directions[axis] != 0 ? dice.between(-1, 1) : 0;
-            length = std::hypot(way[0], way[1], way[2]);
+        // A point in a ball, taken again until it is not outside one: no part of it is likelier than another.
+        for (int tries = 0; tries < 16 && !(length > 1e-3); ++tries) {
+            for (double& axis : way) axis = dice.between(-1, 1);
+            const bool inside = std::hypot(way[0], way[1], way[2]) <= 1;
+            for (std::size_t axis = 0; axis < 3; ++axis) way[axis] = from.directions[axis] != 0 ? way[axis] : 0;
+            length = inside ? std::hypot(way[0], way[1], way[2]) : 0;
         }
-        const double distance = dice.between(from.distanceMin[0], from.distanceMax[0]);
+        // What is left of the way to its rim once pressed flat is the way between the two distances.
+        const double distance = std::lerp(from.distanceMin[0], from.distanceMax[0], length);
         for (double& axis : way) axis = length > 0 ? axis / length : 0;
         ParticleVec place = way;
         for (double& axis : place) axis *= distance;
@@ -455,6 +631,14 @@ ParticleMotion::Particle ParticleMotion::made(std::size_t emitter, std::uint64_t
         position[axis] = origin[axis] + position[axis] * from.directions[axis];
         velocity[axis] = way[axis] * from.directions[axis] * speed;
     }
+    // A point that is turned turns what starts from it.
+    if (point) {
+        const PuppetMatrix upright = translationMatrix((*point)[12], (*point)[13], (*point)[14]);
+        if (*point != upright) {
+            position = placeOf(*point) + turned(*point, position - placeOf(*point));
+            velocity = turned(*point, velocity);
+        }
+    }
 
     double life = kDefaultParticleLife;
     double size = kDefaultParticleSize;
@@ -462,6 +646,9 @@ ParticleMotion::Particle ParticleMotion::made(std::size_t emitter, std::uint64_t
     ParticleVec color{255, 255, 255};
     ParticleVec rotation{};
     ParticleVec turning{};
+    // Of the speed, what the layer's does not reach.
+    ParticleVec own{};
+    double smaller = 1;
     for (const ParticleInitializer& given : m_system->initializers) {
         const auto one = [&](double min, double max) {
             const double r = dice.even();
@@ -480,20 +667,22 @@ ParticleMotion::Particle ParticleMotion::made(std::size_t emitter, std::uint64_t
         }
         case ParticleInitializer::Kind::Velocity: {
             const ParticleVec more = each();
-            for (std::size_t axis = 0; axis < 3; ++axis) velocity[axis] += more[axis];
+            for (std::size_t axis = 0; axis < 3; ++axis) (given.own ? own : velocity)[axis] += more[axis];
             break;
         }
+        case ParticleInitializer::Kind::Placing: put(given, emitter, place, at, dice, position, given.own ? own : velocity, smaller); break;
         case ParticleInitializer::Kind::Rotation: rotation = each(); break;
         case ParticleInitializer::Kind::AngularVelocity: turning = each(); break;
         }
     }
     for (double& axis : velocity) axis *= factors.speed;
+    if (own != ParticleVec{}) velocity = velocity + own;
     if (m_system->worldSpace) {
         position = applied(space.toScene, position, 1);
         velocity = applied(space.toScene, velocity, 0);
     }
     out.life = kept(life * factors.lifetime);
-    out.size = kept(size * factors.size);
+    out.size = kept(size * factors.size * smaller);
     out.alpha = kept(alpha * factors.alpha);
     out.position = kept(position);
     out.velocity = kept(velocity);
@@ -519,7 +708,9 @@ void ParticleMotion::move(Particle& particle, double seconds, double speed, cons
     const Overloaded run{
         [&](const ParticleMovement& movement) {
             ParticleVec pull = movement.gravity;
-            for (double& axis : pull) axis *= speed;
+            if (!movement.term.ownSpeed) {
+                for (double& axis : pull) axis *= speed;
+            }
             // From the axes gravity is given along to those the particle is held in.
             if (m_system->worldSpace && !movement.worldGravity) pull = applied(space.toScene, pull, 0);
             if (!m_system->worldSpace && movement.worldGravity && space.toLayer) pull = applied(*space.toLayer, pull, 0);
@@ -527,7 +718,7 @@ void ParticleMotion::move(Particle& particle, double seconds, double speed, cons
         },
         [&](const ParticleTurning& turning) { glide(particle.rotation, particle.turning, turning.force, turning.drag); },
         // What only its age decides is worked out as it is looked at.
-        [](const ParticleFade&) {}, [](const ParticleChange&) {}, [](const ParticleSwing&) {}};
+        [](const auto&) {}};
     for (const ParticleOperator& each : m_system->operators) std::visit(run, each);
 }
 
@@ -549,6 +740,14 @@ ParticleLook ParticleMotion::look(std::size_t i, const ParticleSpace& space, dou
     const double part = std::clamp(age / particle.life, 0.0, 1.0);
     ParticleVec position = exact(particle.position);
     ParticleVec velocity = exact(particle.velocity);
+    ParticleVec rotation = exact(particle.rotation);
+    if (m_stepped && m_stepping[i].to > m_stepping[i].from) {
+        const Stepping& was = m_stepping[i];
+        const double along = std::clamp((m_clock - was.from) / (was.to - was.from), 0.0, 1.0);
+        position = mix(exact(was.wasPosition), position, along);
+        velocity = mix(exact(was.wasVelocity), velocity, along);
+        rotation = mix(exact(was.wasRotation), rotation, along);
+    }
     if (m_system->worldSpace && space.toLayer) {
         position = applied(*space.toLayer, position, 1);
         velocity = applied(*space.toLayer, velocity, 0);
@@ -557,42 +756,46 @@ ParticleLook ParticleMotion::look(std::size_t i, const ParticleSpace& space, dou
     double size = particle.size;
     ParticleVec color = exact(particle.color);
     std::uint64_t which = 0;
+    // What a part of the look is multiplied by, as far as its operator works then.
+    const auto reached = [part](const ParticleTerm& term, double by) { return term.always() ? by : std::lerp(1.0, by, term.at(part)); };
     const Overloaded run{
-        [](const ParticleMovement&) {}, [](const ParticleTurning&) {},
         [&](const ParticleFade& fade) {
-            if (fade.in > 0 && part < fade.in) alpha *= part / fade.in;
-            if (fade.out < 1 && part > fade.out) alpha *= (1 - part) / (1 - fade.out);
+            if (fade.in > 0 && part < fade.in) alpha *= reached(fade.term, part / fade.in);
+            if (fade.out < 1 && part > fade.out) alpha *= reached(fade.term, (1 - part) / (1 - fade.out));
         },
         [&](const ParticleChange& change) {
             const double along = change.end > change.start ? std::clamp((part - change.start) / (change.end - change.start), 0.0, 1.0)
                                                            : double(part >= change.start);
             switch (change.of) {
-            case ParticleChange::Of::Alpha: alpha *= std::lerp(change.from[0], change.to[0], along); break;
-            case ParticleChange::Of::Size: size *= std::lerp(change.from[0], change.to[0], along); break;
+            case ParticleChange::Of::Alpha: alpha *= reached(change.term, std::lerp(change.from[0], change.to[0], along)); break;
+            case ParticleChange::Of::Size: size *= reached(change.term, std::lerp(change.from[0], change.to[0], along)); break;
             case ParticleChange::Of::Color:
-                for (std::size_t c = 0; c < 3; ++c) color[c] *= std::lerp(change.from[c], change.to[c], along);
+                for (std::size_t c = 0; c < 3; ++c) color[c] *= reached(change.term, std::lerp(change.from[c], change.to[c], along));
                 break;
             }
         },
         [&](const ParticleSwing& swing) {
             Dice dice(particle.seed ^ mixed(which));
-            // INFERRED: frequencies are in radians a second. In turns a second, the stock fireflies' 10 to 20 would flicker
-            // faster than most screens show, and falling snow shake.
-            const auto wave = [&] {
-                const double frequency = dice.between(swing.frequencyMin, swing.frequencyMax);
-                return std::sin(frequency * age + dice.between(swing.phaseMin, swing.phaseMax));
-            };
+            const double fast = dice.even();
+            const double turns = std::lerp(swing.frequencyMin, swing.frequencyMax, fast) * age;
+            const double scale = std::lerp(swing.scaleMin, swing.scaleMax, fast);
+            const double phase = dice.between(swing.phaseMin, swing.phaseMax);
             switch (swing.of) {
-            case ParticleSwing::Of::Alpha: alpha *= std::lerp(swing.scaleMin, swing.scaleMax, 0.5 + wave() / 2); break;
-            case ParticleSwing::Of::Size: size *= std::lerp(swing.scaleMin, swing.scaleMax, 0.5 + wave() / 2); break;
+            case ParticleSwing::Of::Alpha: alpha *= reached(swing.term, std::lerp(swing.scaleMin, scale, 0.5 + std::sin(turns + phase) / 2)); break;
+            case ParticleSwing::Of::Size: size *= reached(swing.term, std::lerp(swing.scaleMin, scale, 0.5 + std::sin(turns + phase) / 2)); break;
             case ParticleSwing::Of::Position:
-                // INFERRED: each axis swings by itself, or every particle would swing along the one slant `mask` gives.
+                // y has twice the phase of x, and z three times (INFERRED).
                 for (std::size_t axis = 0; axis < 3; ++axis) {
-                    position[axis] += swing.mask[axis] * dice.between(swing.scaleMin, swing.scaleMax) * wave();
+                    double off = swing.mask[axis] * scale * std::sin(turns + phase * double(axis + 1));
+                    if (!swing.term.always()) off *= swing.term.at(part);
+                    // INFERRED: it dies down over the last unit a second, or it would leap to where the particle rests.
+                    if (swing.onlyMoving) off *= std::min(length(velocity), 1.0);
+                    position[axis] += off;
                 }
                 break;
             }
-        }};
+        },
+        [](const auto&) {}};
     for (const ParticleOperator& each : m_system->operators) {
         ++which;
         std::visit(run, each);
@@ -601,7 +804,7 @@ ParticleLook ParticleMotion::look(std::size_t i, const ParticleSpace& space, dou
     ParticleLook out;
     out.position = kept(position);
     out.velocity = kept(velocity);
-    out.rotation = particle.rotation;
+    out.rotation = kept(rotation);
     out.width = kept(std::max(size, 0.0) / 2);
     for (std::size_t c = 0; c < 3; ++c) out.color[c] = kept(std::max(color[c], 0.0) * factor(brightness));
     out.color[3] = kept(std::max(alpha, 0.0));

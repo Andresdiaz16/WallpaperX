@@ -3,6 +3,7 @@
 #include "particle_reader.h"
 
 #include "package_name.h"
+#include "particle_math.h"
 #include "we_numbers.h"
 #include "daemon/log_escape.h"
 
@@ -12,6 +13,7 @@
 #include <format>
 #include <iterator>
 #include <limits>
+#include <type_traits>
 #include <utility>
 
 namespace wallpaperx::we {
@@ -25,8 +27,6 @@ constexpr double kMost = 1e6;
 constexpr double kMostSeconds = 86400;
 constexpr double kMostRate = 1e5;
 constexpr double kTurn = 6.283185307179586;
-// Of what one system leaves out, for a file made to write a great many keys.
-constexpr std::size_t kMostLeftOut = 16;
 
 // The bits of a system's "flags" (INFERRED from which stock systems carry them: trails and splashes; lightning and ash,
 // whose frames are pictures apart; leaves, snow and rain with a depth).
@@ -34,10 +34,44 @@ constexpr std::int64_t kWorldSpace = 1;
 constexpr std::int64_t kFramesApart = 2;
 constexpr std::int64_t kPerspective = 4;
 
-// The bit known of an emitter's (INFERRED: just the stock ones that are given periods have it), a movement's and a control point's.
+// INFERRED: the five switches the documentation lists after perspective, in its order, as the one stock system that has any has all.
+constexpr std::int64_t kIgnoresColor = 8;
+constexpr std::int64_t kIgnoresCount = 16;
+constexpr std::int64_t kIgnoresLifetime = 32;
+constexpr std::int64_t kIgnoresSize = 64;
+constexpr std::int64_t kIgnoresSpeed = 128;
+
+// The modules' own bits, INFERRED from the stock files that have them beside what the documentation says each switch goes with.
+// An emitter's: one particle a frame, as those of ropes have; periods, as just those that give them have.
+constexpr std::int64_t kSingly = 2;
 constexpr std::int64_t kPeriodic = 4;
+// A movement's: the second is on snow that comes to rest on the ground.
 constexpr std::int64_t kWorldGravity = 1;
-constexpr std::int64_t kFollowsPointer = 1;
+constexpr std::int64_t kGravityOnlyMoving = 2;
+// A control point's: a point that is not its system's has none but the last, which only the editor goes by; 8 is by its place
+// among the documentation's.
+constexpr std::int64_t kAtPointer = 1;
+constexpr std::int64_t kInScene = 2;
+constexpr std::int64_t kFromParent = 4;
+constexpr std::int64_t kRawValue = 8;
+constexpr std::int64_t kHidesGizmo = 16;
+// A pull's: the first is on unless said, the second by elimination; the third goes with a lift.
+constexpr std::int64_t kGentle = 1;
+constexpr std::int64_t kDeletes = 2;
+constexpr std::int64_t kUnderPointer = 4;
+// A vortex's: the first is on a helix, the second took the place of a pull that held particles in; the third by elimination.
+constexpr std::int64_t kEndless = 1;
+constexpr std::int64_t kKeepsDistance = 2;
+constexpr std::int64_t kHoop = 4;
+// Those of the line between two control points: a system without spread or speed has the third alone, the arcs the fourth, a
+// periodic one the fifth.
+constexpr std::int64_t kNarrows = 1;
+constexpr std::int64_t kCalms = 2;
+constexpr std::int64_t kShrinks = 4;
+constexpr std::int64_t kArc = 8;
+constexpr std::int64_t kRestarts = 16;
+// A sprite's.
+constexpr std::int64_t kFacesInScene = 1;
 
 // One object of the file. It remembers what of it was read, so what a file writes and nothing here uses can be listed.
 class Module {
@@ -95,10 +129,12 @@ public:
         return read.empty() ? unnamed : sanitizeForLog(read, 64, LogFraming::Bare);
     }
 
-    // Its "flags" but those of `known`, which are not listed.
-    std::int64_t flags(std::int64_t known)
+    bool on(const char* key) { return !isOff(member(key)); }
+
+    // Its "flags"; those not of `known` are listed.
+    std::int64_t flags(std::int64_t known, std::int64_t otherwise = 0)
     {
-        const std::int64_t read = whole("flags");
+        const std::int64_t read = std::int64_t(number("flags", double(otherwise), 0, 4294967295.0));
         m_unknownFlags = read & ~known;
         return read;
     }
@@ -109,99 +145,72 @@ public:
     template <class Each> void eachUnread(std::string_view owner, Each&& each) const
     {
         if (m_unknownFlags != 0 && !each(std::format("{} flags {}", owner, m_unknownFlags))) return;
+        const bool silent = isOff(find(kSoundMode));
         for (const auto& [key, written] : m_json->items()) {
             // The editor's own.
             if (key == "id" || key == "name") continue;
-            const bool changes = driven(written);
-            const bool read = std::ranges::contains(m_read, std::string_view(key)) || (m_soundAsked && key.starts_with(kSoundKeys));
-            if (!changes && (read || off(plain(written)))) continue;
+            const bool changes = isDriven(written);
+            const bool read = std::ranges::contains(m_read, std::string_view(key)) || (silent && key.starts_with(kSoundKeys));
+            if (!changes && (read || isOff(plainValue(written)))) continue;
             if (!each(std::format("{} {}{}", owner, changes ? "changing " : "", sanitizeForLog(key, 64, LogFraming::Bare)))) return;
         }
     }
 
-    // Whether it is set to follow the sound; its keys for that count as asked for. INFERRED: the mode switches it on, as the
-    // install's shaders' does, and the others say how.
-    bool followsSound()
+    // How it is set to follow the sound. INFERRED: the mode switches it on, as the install's shaders' does, and without it the
+    // others count for nothing, in any module. A mode not known is not on, and is listed.
+    std::optional<ParticleHearing> hearing()
     {
-        m_soundAsked = true;
-        return !off(member("audioprocessingmode"));
+        const Json& mode = find(kSoundMode);
+        if (mode != 1 && mode != 2 && mode != 3) return std::nullopt;
+        ParticleHearing out{.side = ParticleHearing::Side(whole(kSoundMode))};
+        const ParticleVec bounds = vec("audioprocessingbounds", {out.bounds[0], out.bounds[1], 0});
+        out.bounds = {bounds[0], bounds[1]};
+        out.exponent = number("audioprocessingexponent", out.exponent, 0, 100);
+        out.from = std::size_t(number("audioprocessingfrequencystart", double(out.from), 0, 15));
+        out.to = std::max(out.from, std::size_t(number("audioprocessingfrequencyend", double(out.to), 0, 15)));
+        return out;
     }
 
-    static bool off(const Json& value)
+    // The control point `key` names; nothing for one there is not, or for what is no number, which then is not read.
+    std::optional<std::size_t> point(const char* key, std::size_t otherwise = 0)
     {
-        if (value.is_boolean()) return !value.get<bool>();
-        if (value.is_number()) return value.get<double>() == 0;
-        if (!value.is_string()) return value.empty();
-        const auto& written = value.get_ref<const std::string&>();
-        const auto numbers = numberList(written, 4);
-        return written.empty() || (numbers && std::ranges::all_of(*numbers, [](double n) { return n == 0; }));
+        const double id = number(key, isOff(find(key)) ? double(otherwise) : -1, -kMost, kMost);
+        if (id >= 0 && id < double(kControlPoints)) return std::size_t(id);
+        if (!m_read.empty() && m_read.back() == key) m_read.pop_back();
+        return std::nullopt;
     }
 
 private:
     static inline const Json kNull;
+    static constexpr const char* kSoundMode = "audioprocessingmode";
     static constexpr std::string_view kSoundKeys = "audioprocessing";
 
     const Json& find(const char* key) const
     {
         const auto it = m_json->find(key);
-        return it != m_json->end() ? plain(*it) : kNull;
-    }
-    // An object without a value stays as it is, which no reader above takes.
-    static const Json& plain(const Json& written)
-    {
-        const Json* found = &written;
-        while (found->is_object()) {
-            const auto inside = found->find("value");
-            if (inside == found->end()) break;
-            found = &*inside;
-        }
-        return *found;
-    }
-    static bool driven(const Json& written)
-    {
-        const auto within = [](const Json& object, const char* key) {
-            const auto it = object.find(key);
-            return it != object.end() ? &*it : nullptr;
-        };
-        for (const Json* at = &written; at != nullptr && at->is_object(); at = within(*at, "value")) {
-            for (const char* source : {"user", "animation", "script"}) {
-                if (const Json* by = within(*at, source); by != nullptr && !by->is_null()) return true;
-            }
-        }
-        return false;
+        return it != m_json->end() ? plainValue(*it) : kNull;
     }
 
     const Json* m_json;
     // Of the literals the reader asks by, so short whatever the file holds.
     std::vector<std::string_view> m_read;
-    bool m_soundAsked = false;
     std::int64_t m_unknownFlags = 0;
 };
 
-ParticleVec cross(const ParticleVec& a, const ParticleVec& b)
-{
-    return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
-}
+// What carries a particle: its place set for it, or its speed, which takes it nowhere without a movement.
+enum class Carried { Place, Speed };
 
-double length(const ParticleVec& v) { return std::hypot(v[0], v[1], v[2]); }
-
-ParticleVec normalized(const ParticleVec& v)
-{
-    const double l = length(v);
-    return {v[0] / l, v[1] / l, v[2] / l};
-}
-
-// Whether an operator that is not run would carry particles away from where they start; any other only slows, holds or changes
-// them.
-bool carries(Module& module, const std::string& name)
+// How an operator that is not run would carry particles away from where they start; nothing for any other, which only slows, holds or
+// changes them.
+std::optional<Carried> carries(Module& module, const std::string& name)
 {
     if (name == "remapvalue") {
         const std::string output = module.text("output");
-        return output == "velocity" || output == "speed" || output == "position";
+        if (output == "position") return Carried::Place;
+        return output == "velocity" || output == "speed" ? std::optional(Carried::Speed) : std::nullopt;
     }
-    static constexpr std::string_view kCarry[] = {"turbulence", "vortex", "controlpointattract", "boids", "movementpath", "forcepath",
-                                                  "maintaindistance"};
-    return std::ranges::any_of(kCarry, [&](std::string_view known) { return name.starts_with(known); });
+    if (name == "movementpath") return Carried::Place;
+    return name == "boids" || name == "forcepath" ? std::optional(Carried::Speed) : std::nullopt;
 }
 
 class Reader {
@@ -217,7 +226,10 @@ public:
         m_out.maxCount = std::uint32_t(std::max(most, 0.0));
         m_out.startTime = top.number("starttime", 0, 0, kMostSeconds);
         m_out.sequenceMultiplier = top.number("sequencemultiplier", 1, 0, 1000);
-        const std::int64_t flags = top.flags(kWorldSpace | kFramesApart | kPerspective);
+        const std::int64_t flags = top.flags(kWorldSpace | kFramesApart | kPerspective | kIgnoresColor | kIgnoresCount | kIgnoresLifetime |
+                                             kIgnoresSize | kIgnoresSpeed);
+        m_out.ignored = {(flags & kIgnoresColor) != 0, (flags & kIgnoresCount) != 0, (flags & kIgnoresLifetime) != 0,
+                         (flags & kIgnoresSize) != 0, (flags & kIgnoresSpeed) != 0};
         m_out.worldSpace = flags & kWorldSpace;
         m_out.perspective = flags & kPerspective;
         const std::string mode = top.text("animationmode");
@@ -230,7 +242,7 @@ public:
 
         const auto each = [&](const char* key, void (Reader::*read)(Module&), std::size_t most = kMaxParticleModules) {
             const Json& list = top.member(key);
-            bool cut = !list.is_array() && !Module::off(list);
+            bool cut = !list.is_array() && !isOff(list);
             std::size_t taken = 0;
             for (std::size_t i = 0; list.is_array() && i < list.size(); ++i) {
                 const Json& written = list[i];
@@ -275,37 +287,41 @@ private:
     }
 
     // A part of the motion not run, which would have carried a particle `reach` units a second, about.
-    void still(std::string part, double reach)
+    void still(std::string part, double reach, Carried by = Carried::Speed)
     {
-        if (reach > m_missingSpeed) {
-            m_missingSpeed = reach;
-            m_missing = part;
-        }
+        if (Missing& most = m_missing[std::size_t(by)]; reach > most.reach) most = {reach, part};
         leaveOut(std::move(part));
     }
 
     void controlPoint(Module& point)
     {
-        const std::int64_t id = point.whole("id");
-        if (id >= std::int64_t(m_points.size())) return;
-        ControlPoint& out = m_points[std::size_t(id)];
-        m_out.controlPoints[std::size_t(id)] = point.vec("offset", {});
-        out.pointer = (point.flags(kFollowsPointer) & kFollowsPointer) != 0 || !Module::off(point.member("locktopointer"));
-        out.module = point;
+        // One of a number there is not is none; what names it is listed.
+        const std::optional<std::size_t> id = point.point("id");
+        if (!id) return;
+        m_out.controlPoints[*id] = point.vec("offset", {});
+        ParticlePointRule& rule = m_out.pointRules[*id];
+        rule = {.angles = point.vec("angles", {})};
+        const std::int64_t flags = point.flags(kAtPointer | kInScene | kFromParent | kRawValue | kHidesGizmo);
+        const std::optional<std::size_t> parent = point.point("parentcontrolpoint");
+        const bool locked = point.on("locktopointer");
+        using enum ParticlePointRule::Of;
+        if ((flags & kAtPointer) != 0 || locked) {
+            rule.of = Pointer;
+        } else if ((flags & kFromParent) != 0 && parent) {
+            rule.of = (flags & kRawValue) != 0 ? ParentRaw : Parent;
+            rule.parent = *parent;
+        } else if ((flags & kInScene) != 0) {
+            rule.of = Scene;
+        }
+        m_points[*id] = point;
     }
 
-    // The control point `id` an emitter starts from. What is not known of a point matters only here: what else would go by one is
-    // not run.
-    std::optional<std::size_t> startingPoint(std::int64_t id)
+    // The control point `key` names, which something goes by: only then does what is not known of it matter.
+    std::optional<std::size_t> usedPoint(Module& module, const char* key, std::size_t otherwise = 0)
     {
-        if (id >= std::int64_t(m_points.size())) {
-            leaveOut(std::format("control point {}", id));
-            return std::nullopt;
-        }
-        const ControlPoint& point = m_points[std::size_t(id)];
-        if (point.pointer) hide("it follows the pointer");
-        if (point.module) listUnread(*point.module, std::format("control point {}'s", id));
-        return std::size_t(id);
+        const std::optional<std::size_t> id = module.point(key, otherwise);
+        if (id && m_points[*id]) listUnread(*m_points[*id], std::format("control point {}'s", *id));
+        return id;
     }
 
     void emitter(Module& module)
@@ -320,9 +336,9 @@ private:
         }
         const bool box = out.shape == ParticleEmitter::Shape::Box;
         out.rate = module.number("rate", out.rate, 0, kMostRate);
-        out.instantaneous = std::uint32_t(std::min<std::int64_t>(module.whole("instantaneous"), kMaxLiveParticles));
+        out.instantaneous = std::uint32_t(module.whole("instantaneous"));
         out.origin = module.vec("origin", {});
-        out.controlPoint = startingPoint(module.whole("controlpoint"));
+        out.controlPoint = usedPoint(module, "controlpoint");
         out.directions = module.vec("directions", out.directions);
         const auto distance = [&](const char* key, const ParticleVec& otherwise) {
             if (box) return module.vec(key, otherwise);
@@ -332,17 +348,19 @@ private:
         out.distanceMin = distance("distancemin", out.distanceMin);
         out.distanceMax = distance("distancemax", out.distanceMax);
         const ParticleVec sign = module.vec("sign", {});
-        for (std::size_t axis = 0; axis < 3; ++axis) out.sign[axis] = sign[axis] > 0 ? 1 : sign[axis] < 0 ? -1 : 0;
+        for (std::size_t axis = 0; axis < 3; ++axis) out.sign[axis] = signOf(sign[axis]);
         out.speedMin = module.number("speedmin", 0);
         out.speedMax = module.number("speedmax", 0);
         out.duration = module.number("duration", 0, 0, kMostSeconds);
         const auto seconds = [&](const char* key) { return module.number(key, 0, 0, kMostSeconds); };
-        const ParticleEmitter::Periodic periodic{seconds("minperiodicdelay"), seconds("maxperiodicdelay"), seconds("minperiodicduration"),
-                                                 seconds("maxperiodicduration")};
-        if (periodic.delayMax > 0 || periodic.delayMin > 0) out.periodic = periodic;
-        const bool saidPeriodic = (module.flags(kPeriodic) & kPeriodic) != 0;
-        if (saidPeriodic != out.periodic.has_value()) leaveOut("an emitter's periods");
-        if (module.followsSound()) leaveOut("an emitter that follows the sound");
+        // INFERRED: each is drawn from between its two, whichever of them is the longer.
+        const auto [delayMin, delayMax] = std::minmax({seconds("minperiodicdelay"), seconds("maxperiodicdelay")});
+        const auto [durationMin, durationMax] = std::minmax({seconds("minperiodicduration"), seconds("maxperiodicduration")});
+        if (delayMax > 0) out.periodic = ParticleEmitter::Periodic{delayMin, delayMax, durationMin, durationMax};
+        const std::int64_t flags = module.flags(kPeriodic | kSingly);
+        if (((flags & kPeriodic) != 0) != out.periodic.has_value()) leaveOut("an emitter's periods");
+        out.singly = (flags & kSingly) != 0;
+        out.hears = module.hearing();
         listUnread(module, "an emitter's");
         for (std::size_t axis = 0; axis < 3; ++axis) {
             m_spread = std::max(m_spread, std::abs(out.directions[axis] * out.distanceMax[axis]));
@@ -374,17 +392,23 @@ private:
         const std::string name = module.name("unnamed initializer");
         const auto known = std::ranges::find_if(kKnown, [&](const Known& k) { return name == k.name; });
         if (known == std::end(kKnown)) {
-            // Ways of placing particles, which they would look wrong without.
-            if (name.starts_with("mapsequence") || name == "positionoffsetrandom") hide("its " + name + " initializer");
-            const double reach = name == "turbulentvelocityrandom" ? module.number("speedmax", 250) : 0;
-            still(name, std::abs(reach));
+            ParticleInitializer out{.kind = Kind::Placing, .placing = placing(module, name)};
+            if (std::holds_alternative<std::monostate>(out.placing)) {
+                // Not put one after another, they would lie on one another as a bright spot.
+                if (name.starts_with("mapsequence")) hide("its " + name + " initializer");
+                return;
+            }
+            out.own = module.on("disabledinstanceoverrides");
+            listUnread(module, name + "'s");
+            m_out.initializers.push_back(std::move(out));
             return;
         }
         // A turn written as one number is about z (INFERRED from the stock light shafts).
         const std::size_t alone = known->kind == Kind::Rotation || known->kind == Kind::AngularVelocity ? 2 : 0;
         ParticleInitializer out{known->kind, module.vec("min", known->min, alone), module.vec("max", known->max, alone),
                                 module.number("exponent", 1, 0.001, 1000)};
-        settleModule(module, name);
+        out.own = module.on("disabledinstanceoverrides");
+        listUnread(module, name + "'s");
         if (out.kind == Kind::Lifetime) {
             for (ParticleVec* side : {&out.min, &out.max}) (*side)[0] = std::clamp((*side)[0], 0.0, kMostSeconds);
         }
@@ -394,14 +418,121 @@ private:
         m_out.initializers.push_back(out);
     }
 
+    // Nothing for one that is not run, which it lists.
+    ParticlePlacing placing(Module& module, const std::string& name)
+    {
+        const auto number = [&](const char* key, double& value, double least = -kMost, double most = kMost) { value = module.number(key, value, least, most); };
+        // Particles are placed by counting up to it.
+        const auto sequence = [&](auto& out) {
+            number("count", out.count, 1e-3);
+            const ParticleVec bounds = module.vec("bounds", {out.bounds[0], out.bounds[1], 0});
+            out.bounds = {bounds[0], bounds[1]};
+            const std::string end = module.text("limitbehavior");
+            out.backAndForth = end == "mirror";
+            if (!end.empty() && end != "mirror" && end != "repeat") leaveOut(name + "'s limitbehavior " + sanitizeForLog(end, 64, LogFraming::Bare));
+        };
+        const auto missing = [&] {
+            leaveOut(name + "'s control point");
+            return ParticlePlacing{};
+        };
+        if (name == "turbulentvelocityrandom") {
+            ParticleGust out;
+            number("scale", out.scale);
+            number("timescale", out.timeScale);
+            number("offset", out.offset);
+            number("speedmin", out.speedMin);
+            number("speedmax", out.speedMax);
+            number("phasemin", out.phaseMin);
+            number("phasemax", out.phaseMax);
+            if (const ParticleVec read = module.vec("forward", out.forward); length(read) > 0) out.forward = normalized(read);
+            if (const ParticleVec read = module.vec("normal", out.normal); length(read) > 0) out.normal = normalized(read);
+            out.hears = module.hearing();
+            m_ownSpeed = std::max({m_ownSpeed, std::abs(out.speedMin), std::abs(out.speedMax)});
+            return out;
+        }
+        if (name == "inheritcontrolpointvelocity") {
+            ParticleCarry out;
+            const auto point = usedPoint(module, "controlpoint");
+            number("min", out.min);
+            number("max", out.max);
+            if (!point) {
+                still(name + "'s control point", out.min != 0 || out.max != 0 ? kMost : 0);
+                return {};
+            }
+            out.point = *point;
+            return out;
+        }
+        if (name == "mapsequencearoundcontrolpoint") {
+            ParticleRing out;
+            const auto point = usedPoint(module, "controlpoint");
+            if (!point) return missing();
+            out.point = *point;
+            sequence(out);
+            if (const ParticleVec axis = module.vec("axis", out.axis); length(axis) > 0) out.axis = normalized(axis);
+            out.speedMin = module.vec("speedmin", {});
+            out.speedMax = module.vec("speedmax", {});
+            (void)module.flags(0);
+            m_ownSpeed = std::max({m_ownSpeed, length(out.speedMin), length(out.speedMax)});
+            return out;
+        }
+        if (name == "mapsequencebetweencontrolpoints") {
+            ParticleLine out;
+            const auto from = usedPoint(module, "controlpointstart", out.from), to = usedPoint(module, "controlpointend", out.to);
+            if (!from || !to) return missing();
+            out.from = *from;
+            out.to = *to;
+            sequence(out);
+            const std::int64_t flags = module.flags(kNarrows | kCalms | kShrinks | kArc | kRestarts);
+            out.narrows = (flags & kNarrows) != 0;
+            out.calms = (flags & kCalms) != 0;
+            const double shrink = module.number("sizereductionamount", 1, 0, 1), arc = module.number("arcamount", 0);
+            if ((flags & kShrinks) != 0) out.shrink = shrink;
+            if ((flags & kArc) != 0) out.arc = arc;
+            if (const ParticleVec bulge = module.vec("arcdirection", out.bulge); length(bulge) > 0) out.bulge = normalized(bulge);
+            out.restarts = (flags & kRestarts) != 0;
+            m_ownPlaces = true;
+            return out;
+        }
+        if (name == "positionoffsetrandom") {
+            ParticleStray out;
+            out.directions = module.vec("directions", out.directions);
+            const ParticleVec sign = module.vec("sign", {});
+            for (std::size_t axis = 0; axis < 3; ++axis) out.sign[axis] = signOf(sign[axis]);
+            number("distance", out.distance);
+            out.octaves = int(module.number("octaves", out.octaves, 1, 8));
+            number("scale", out.scale);
+            number("timescale", out.timeScale);
+            m_spread = std::max(m_spread, std::abs(out.distance));
+            return out;
+        }
+        leaveOut(name);
+        return {};
+    }
+
+    static int signOf(double value) { return value > 0 ? 1 : value < 0 ? -1 : 0; }
+
+    static ParticleTerm termOf(Module& module)
+    {
+        const auto share = [&](const char* key, double otherwise) { return module.number(key, otherwise, 0, 1); };
+        ParticleTerm out{share("blendinstart", 0), share("blendinend", 0), share("blendoutstart", 1), share("blendoutend", 1),
+                         module.on("disabledinstanceoverrides")};
+        // One written without the other is a switch.
+        out.inEnd = std::max(out.inStart, out.inEnd);
+        out.outStart = std::min(out.outStart, out.outEnd);
+        return out;
+    }
+
     void particleOperator(Module& module)
     {
         const std::string name = module.name("unnamed operator");
         const auto change = [&](ParticleChange::Of of, const ParticleVec& to) {
             ParticleChange out{of, module.number("starttime", 0), module.number("endtime", 1), module.vec("startvalue", {1, 1, 1}),
-                               module.vec("endvalue", to)};
+                               module.vec("endvalue", to), termOf(module)};
             m_out.operators.emplace_back(out);
         };
+        const auto force = [&](double speed) { m_pushes = std::max(m_pushes, std::abs(speed)); };
+        // Without the point it goes by it is not run, which would have carried particles so far a second.
+        const auto missing = [&](double reach, Carried by = Carried::Speed) { still(name + "'s control point", reach, by); };
         const auto swing = [&](ParticleSwing out) {
             out.frequencyMin = module.number("frequencymin", out.frequencyMin);
             out.frequencyMax = module.number("frequencymax", out.frequencyMax);
@@ -410,18 +541,26 @@ private:
             out.phaseMin = module.number("phasemin", out.phaseMin);
             out.phaseMax = module.number("phasemax", out.phaseMax);
             out.mask = module.vec("mask", out.mask);
+            if (out.of == ParticleSwing::Of::Position) out.onlyMoving = module.on("onlywhenmoving");
+            out.term = termOf(module);
             m_out.operators.emplace_back(out);
         };
         if (name == "movement") {
-            const ParticleMovement out{module.vec("gravity", {}), module.number("drag", 0, 0, 1000), (module.flags(kWorldGravity) & kWorldGravity) != 0};
-            m_moves = true;
+            // Wallpaper Engine takes the first alone.
+            if (std::exchange(m_moves, true)) return;
+            ParticleMovement out{.gravity = module.vec("gravity", {}), .drag = module.number("drag", 0, -1000, 1000)};
+            const std::int64_t flags = module.flags(kWorldGravity | kGravityOnlyMoving);
+            out.worldGravity = (flags & kWorldGravity) != 0;
+            out.onlyMoving = (flags & kGravityOnlyMoving) != 0;
+            out.gravityLimit = module.number("gravityspeedlimit", 0, 0);
+            out.term = termOf(module);
             m_ownSpeed = std::max(m_ownSpeed, length(out.gravity));
             m_out.operators.emplace_back(out);
         } else if (name == "angularmovement") {
-            m_out.operators.emplace_back(ParticleTurning{module.vec("force", {}), module.number("drag", 0, 0, 1000)});
+            m_out.operators.emplace_back(ParticleTurning{module.vec("force", {}), module.number("drag", 0, -1000, 1000), termOf(module)});
         } else if (name == "alphafade") {
             const ParticleFade fade;
-            m_out.operators.emplace_back(ParticleFade{module.number("fadeintime", fade.in), module.number("fadeouttime", fade.out)});
+            m_out.operators.emplace_back(ParticleFade{module.number("fadeintime", fade.in), module.number("fadeouttime", fade.out), termOf(module)});
         } else if (name == "alphachange") {
             change(ParticleChange::Of::Alpha, {});
         } else if (name == "sizechange") {
@@ -433,22 +572,111 @@ private:
         } else if (name == "oscillatesize") {
             swing({.of = ParticleSwing::Of::Size});
         } else if (name == "oscillateposition") {
-            swing({.of = ParticleSwing::Of::Position, .scaleMax = 10});
+            swing({.of = ParticleSwing::Of::Position, .frequencyMin = 1, .frequencyMax = 5, .scaleMax = 10});
+        } else if (name == "turbulence") {
+            ParticleTurbulence out;
+            out.scale = module.number("scale", out.scale);
+            out.timeScale = module.number("timescale", out.timeScale);
+            out.speedMin = module.number("speedmin", out.speedMin);
+            out.speedMax = module.number("speedmax", out.speedMax);
+            out.phaseMin = module.number("phasemin", out.phaseMin);
+            out.phaseMax = module.number("phasemax", out.phaseMax);
+            out.mask = module.vec("mask", out.mask);
+            out.hears = module.hearing();
+            out.term = termOf(module);
+            force(out.speedMax);
+            m_out.operators.emplace_back(out);
+        } else if (name == "controlpointattract") {
+            ParticlePull out;
+            const std::int64_t flags = module.flags(kGentle | kDeletes | kUnderPointer, kGentle);
+            out.underPointer = (flags & kUnderPointer) != 0;
+            const auto point = usedPoint(module, "controlpoint");
+            out.strength = module.number("scale", out.strength);
+            if (!point && !out.underPointer) return missing(std::abs(out.strength));
+            out.point = point.value_or(0);
+            out.offset = module.vec("origin", {});
+            out.reach = module.number("threshold", out.reach, 0);
+            out.gentle = (flags & kGentle) != 0;
+            out.lift = module.number("lift", 0);
+            out.fastestFall = module.number("maxdownwardspeed", 0, 0);
+            const double within = module.number("deletionthreshold", 1, 0);
+            if ((flags & kDeletes) != 0) out.deletesWithin = within;
+            out.term = termOf(module);
+            if (!out.underPointer && m_out.pointRules[out.point].of != ParticlePointRule::Of::Pointer) force(out.strength);
+            m_out.operators.emplace_back(out);
+        } else if (name == "vortex" || name == "vortex_v2") {
+            const bool second = name == "vortex_v2";
+            ParticleVortex out;
+            if (second) out.speedInner = 2500;
+            const auto point = usedPoint(module, "controlpoint");
+            out.speedInner = module.number("speedinner", out.speedInner);
+            out.speedOuter = module.number("speedouter", out.speedOuter);
+            const double fastest = std::max(std::abs(out.speedInner), std::abs(out.speedOuter));
+            if (!point) return missing(fastest);
+            out.point = *point;
+            if (const ParticleVec axis = module.vec("axis", out.axis); length(axis) > 0) out.axis = normalized(axis);
+            out.inner = module.number("distanceinner", out.inner, 0);
+            out.outer = module.number("distanceouter", out.outer, 0);
+            const std::int64_t flags = module.flags(second ? kEndless | kKeepsDistance | kHoop : kEndless);
+            out.endless = (flags & kEndless) != 0;
+            if (second) {
+                const double keeps = module.number("centerforce", 1, 0, 1);
+                if ((flags & kKeepsDistance) != 0) out.keeps = keeps;
+                ParticleVortex::Hoop hoop;
+                hoop.radius = module.number("ringradius", hoop.radius, 0);
+                hoop.width = module.number("ringwidth", hoop.width, 0);
+                hoop.reach = module.number("ringpulldistance", hoop.reach, 0);
+                hoop.force = module.number("ringpullforce", hoop.force);
+                if ((flags & kHoop) != 0) out.hoop = hoop;
+            }
+            out.hears = module.hearing();
+            out.term = termOf(module);
+            force(fastest);
+            m_out.operators.emplace_back(out);
+        } else if (name == "maintaindistancetocontrolpoint") {
+            ParticleTether out;
+            const auto point = usedPoint(module, "controlpoint");
+            if (!point) return missing(kMost, Carried::Place);
+            out.point = *point;
+            out.distance = module.number("distance", out.distance, 0);
+            out.strength = module.number("variablestrength", 0, 0);
+            out.term = termOf(module);
+            m_ownPlaces = true;
+            m_out.operators.emplace_back(out);
+        } else if (name == "maintaindistancebetweencontrolpoints") {
+            ParticleStretch out;
+            const auto from = usedPoint(module, "controlpointstart", out.from), to = usedPoint(module, "controlpointend", out.to);
+            // It takes particles along with its points, all alike: none away from another.
+            if (!from || !to) return missing(0);
+            m_out.operators.emplace_back(ParticleStretch{*from, *to, termOf(module)});
+        } else if (name == "reducemovementnearcontrolpoint") {
+            ParticleBrake out;
+            const auto point = usedPoint(module, "controlpoint");
+            if (!point) return missing(0);
+            out.point = *point;
+            out.inner = module.number("distanceinner", out.inner, 0);
+            out.outer = module.number("distanceouter", out.outer, 0);
+            out.reductionInner = module.number("reductioninner", out.reductionInner, 0);
+            out.reductionOuter = module.number("reductionouter", out.reductionOuter, 0);
+            out.term = termOf(module);
+            m_out.operators.emplace_back(out);
+        } else if (name == "capvelocity") {
+            const ParticleCap out;
+            m_out.operators.emplace_back(ParticleCap{module.number("maxspeed", out.speed, 0), termOf(module)});
         } else {
-            // One that keeps particles away from the pointer moves none until it comes near.
-            const std::int64_t point = module.whole("controlpoint");
-            const bool fromPointer = name == "controlpointattract" && point < std::int64_t(m_points.size()) && m_points[std::size_t(point)].pointer;
-            still(name, carries(module, name) && !fromPointer ? module.number("speedmax", kMost) : 0);
+            const std::optional<Carried> by = carries(module, name);
+            still(name, by ? module.number("speedmax", kMost) : 0, by.value_or(Carried::Speed));
             return;
         }
-        settleModule(module, name);
+        listUnread(module, name + "'s");
     }
 
     void renderer(Module& module)
     {
         const std::string name = module.name("unnamed");
         ++m_renderers;
-        if (name != "sprite") {
+        const bool trail = name == "spritetrail";
+        if (name != "sprite" && !trail) {
             leaveOut(name + " renderer");
             m_otherRenderer = name;
             return;
@@ -470,16 +698,16 @@ private:
         } else if (!orientation.empty() && orientation != "screen") {
             leaveOut("orientation " + sanitizeForLog(orientation, 64, LogFraming::Bare));
         }
-        (void)module.flags(0);
-        listUnread(module, "a sprite's");
+        out.inScene = (module.flags(kFacesInScene) & kFacesInScene) != 0;
+        if (trail) {
+            ParticleSprite::Trail along;
+            along.length = module.number("length", along.length);
+            along.most = module.number("maxlength", along.most, 0);
+            along.least = module.number("minlength", along.least, 0);
+            out.trail = along;
+        }
+        listUnread(module, trail ? "a sprite trail's" : "a sprite's");
         m_out.sprites.push_back(out);
-    }
-
-    // One that is run, once read.
-    void settleModule(Module& module, const std::string& name)
-    {
-        if (module.followsSound()) leaveOut(name + " that follows the sound");
-        listUnread(module, name + "'s");
     }
 
     void child(Module& module)
@@ -512,19 +740,32 @@ private:
             hide("its " + m_otherRenderer + " renderer");
         }
         if (m_out.emitters.empty()) hide("it has no emitter that is known");
+        // The last of a kind is what particles are given.
+        const auto own = [&](ParticleInitializer::Kind kind) {
+            const auto last = std::ranges::find(m_out.initializers.rbegin(), m_out.initializers.rend(), kind, &ParticleInitializer::kind);
+            return last != m_out.initializers.rend() && last->own;
+        };
+        m_out.ignored.lifetime = m_out.ignored.lifetime || own(ParticleInitializer::Kind::Lifetime);
+        m_out.ignored.size = m_out.ignored.size || own(ParticleInitializer::Kind::Size);
+        m_out.ignored.color = m_out.ignored.color || own(ParticleInitializer::Kind::Color);
+        double most = 0;
+        for (ParticleEmitter& emitter : m_out.emitters) {
+            most += emitter.mostAlive(m_out.longestLife(), 1) + (emitter.burstsAgain() ? 0 : emitter.instantaneous);
+            // Only now that what the file asks for is weighed.
+            emitter.instantaneous = std::min(emitter.instantaneous, kMaxLiveParticles);
+        }
+        if (std::min(most, double(m_out.maxCount)) > kMaxLiveParticles) leaveOut(std::format("more than {} particles at once", kMaxLiveParticles));
         // Without the missing motion they would lie on one another as a bright spot, where the author's spread out.
-        const bool moves = m_moves && m_ownSpeed > 0;
-        if (!moves && m_spread < m_width && m_missingSpeed * m_out.longestLife() > m_width) hide("the " + m_missing + " that spreads it");
+        const bool moves = m_ownPlaces || (m_moves && std::max(m_ownSpeed, m_pushes) > 0);
+        const auto& [places, speeds] = m_missing;
+        const Missing& missing = m_moves && speeds.reach > places.reach ? speeds : places;
+        if (!moves && m_spread < m_width && missing.reach * m_out.longestLife() > m_width) hide("the " + missing.part + " that spreads it");
     }
 
     const Json& m_file;
     ParticleSystem m_out;
-    struct ControlPoint {
-        bool pointer = false;
-        // For what of it is not read, listed where an emitter starts from it.
-        std::optional<Module> module;
-    };
-    std::array<ControlPoint, kControlPoints> m_points{};
+    // For what of each is not read, listed where something goes by it.
+    std::array<std::optional<Module>, kControlPoints> m_points{};
     std::size_t m_renderers = 0;
     std::string m_otherRenderer;
     bool m_moves = false;
@@ -533,8 +774,15 @@ private:
     double m_width = kDefaultParticleSize / 2;
     double m_spread = 0;
     double m_ownSpeed = 0;
-    double m_missingSpeed = 0;
-    std::string m_missing;
+    // The strongest force on them, and whether something else puts them apart.
+    double m_pushes = 0;
+    bool m_ownPlaces = false;
+    // Of what is not run, the part that would have carried them furthest a second; one for each Carried.
+    struct Missing {
+        double reach = 0;
+        std::string part;
+    };
+    std::array<Missing, 2> m_missing;
 };
 
 // Within what one number of a file may be, as children's places multiply however deep they nest.
@@ -545,8 +793,8 @@ PuppetMatrix bounded(PuppetMatrix m)
 }
 
 // `without`: the files that have no system, once each.
-void place(const ParticleSystems& systems, const std::string& file, const PuppetMatrix& at, std::vector<const std::string*>& above,
-           std::vector<PlacedParticles>& out, std::vector<PlacedParticles>& without)
+void place(const ParticleSystems& systems, const std::string& file, const PuppetMatrix& at, std::optional<std::size_t> parent,
+           std::vector<const std::string*>& above, std::vector<PlacedParticles>& out, std::vector<PlacedParticles>& without)
 {
     if (std::ranges::any_of(above, [&](const std::string* parent) { return *parent == file; })) return;
     const auto leave = [&](std::string why) {
@@ -564,15 +812,60 @@ void place(const ParticleSystems& systems, const std::string& file, const Puppet
         return;
     }
     const std::shared_ptr<const ParticleSystem>& system = *read->second;
-    out.push_back({.file = file, .system = system, .error = {}, .place = at});
+    const std::size_t self = out.size();
+    out.push_back({.file = file, .system = system, .error = {}, .place = at, .parent = parent});
     above.push_back(&file);
     for (const ParticleChild& child : system->children) {
-        place(systems, child.file, bounded(product(at, poseMatrix(child.pose))), above, out, without);
+        place(systems, child.file, bounded(product(at, poseMatrix(child.pose))), self, above, out, without);
     }
     above.pop_back();
 }
 
 } // namespace
+
+const Json& plainValue(const Json& written)
+{
+    const Json* found = &written;
+    while (found->is_object()) {
+        const auto inside = found->find("value");
+        if (inside == found->end()) break;
+        found = &*inside;
+    }
+    return *found;
+}
+
+bool isOff(const Json& value)
+{
+    if (value.is_boolean()) return !value.get<bool>();
+    if (value.is_number()) return value.get<double>() == 0;
+    if (!value.is_string()) return value.empty();
+    const auto& written = value.get_ref<const std::string&>();
+    const auto numbers = numberList(written, 4);
+    return written.empty() || (numbers && std::ranges::all_of(*numbers, [](double n) { return n == 0; }));
+}
+
+bool isDriven(const Json& written)
+{
+    const auto within = [](const Json& object, const char* key) {
+        const auto it = object.find(key);
+        return it != object.end() ? &*it : nullptr;
+    };
+    for (const Json* at = &written; at != nullptr && at->is_object(); at = within(*at, "value")) {
+        for (const char* source : {"user", "animation", "script"}) {
+            if (const Json* by = within(*at, source); by != nullptr && !by->is_null()) return true;
+        }
+    }
+    return false;
+}
+
+double ParticleEmitter::mostAlive(double life, double count) const
+{
+    const double lasts = duration > 0 ? std::min(life, duration) : life;
+    double most = std::ceil((singly ? std::min(rate * count, kMostSingly) : rate * count) * lasts);
+    // As many bursts as may begin while the first one's particles live.
+    if (burstsAgain()) most += instantaneous * (std::floor(lasts / std::max(periodic->durationMin + periodic->delayMin, kShortestPeriod)) + 1);
+    return most;
+}
 
 double ParticleSystem::longestLife() const
 {
@@ -584,6 +877,57 @@ double ParticleSystem::longestLife() const
     return life;
 }
 
+bool ParticleSystem::hears() const
+{
+    const auto listens = [](const auto& part) {
+        if constexpr (requires { part.hears; }) return part.hears.has_value();
+        else return false;
+    };
+    return std::ranges::any_of(emitters, listens) ||
+           std::ranges::any_of(initializers, [&](const ParticleInitializer& given) { return std::visit(listens, given.placing); }) ||
+           std::ranges::any_of(operators, [&](const ParticleOperator& each) { return std::visit(listens, each); });
+}
+
+std::array<bool, kControlPoints> ParticleSystem::pointsUsed() const
+{
+    std::array<bool, kControlPoints> out{};
+    for (const ParticleEmitter& emitter : emitters) {
+        if (emitter.controlPoint) out[*emitter.controlPoint] = true;
+    }
+    const auto uses = [&](const auto& part) {
+        using Part = std::remove_cvref_t<decltype(part)>;
+        if constexpr (std::is_same_v<Part, ParticleLine> || std::is_same_v<Part, ParticleStretch>) out[part.from] = out[part.to] = true;
+        else if constexpr (requires { part.point; }) out[part.point] = true;
+    };
+    for (const ParticleInitializer& given : initializers) std::visit(uses, given.placing);
+    for (const ParticleOperator& each : operators) std::visit(uses, each);
+    return out;
+}
+
+bool ParticleSystem::followsPointer() const
+{
+    const auto under = [](const ParticleOperator& each) {
+        const auto* pull = std::get_if<ParticlePull>(&each);
+        return pull != nullptr && pull->underPointer;
+    };
+    const auto points = pointsUsed();
+    for (std::size_t i = 0; i < kControlPoints; ++i) {
+        if (points[i] && pointRules[i].of == ParticlePointRule::Of::Pointer) return true;
+    }
+    return std::ranges::any_of(operators, under);
+}
+
+bool ParticleSystem::stepped() const
+{
+    return std::ranges::any_of(operators, [](const ParticleOperator& each) {
+        if (const auto* movement = std::get_if<ParticleMovement>(&each)) {
+            return movement->gravityLimit > 0 || movement->onlyMoving || !movement->term.always();
+        }
+        if (const auto* turning = std::get_if<ParticleTurning>(&each)) return !turning->term.always();
+        return isForce(each);
+    });
+}
+
 ParticleSystem readParticleSystem(const Json& file) { return Reader(file).read(); }
 
 std::vector<PlacedParticles> placedParticles(const ParticleSystems& systems, const std::string& file)
@@ -591,7 +935,7 @@ std::vector<PlacedParticles> placedParticles(const ParticleSystems& systems, con
     std::vector<PlacedParticles> out;
     std::vector<PlacedParticles> without;
     std::vector<const std::string*> above;
-    place(systems, file, {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, above, out, without);
+    place(systems, file, {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, std::nullopt, above, out, without);
     std::ranges::move(without, std::back_inserter(out));
     return out;
 }

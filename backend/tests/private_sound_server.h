@@ -28,6 +28,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -308,7 +309,8 @@ private:
             const char* kind = spa_dict_lookup(props, PW_KEY_MEDIA_CLASS);
             if (kind == nullptr) return;
             Node node;
-            node.records = std::strcmp(kind, "Stream/Input/Audio") == 0;
+            // With what follows it too: the daemon's own hearing is a "Stream/Input/Audio/Internal".
+            node.records = std::string_view(kind).starts_with("Stream/Input/Audio");
             if (!node.records && std::strcmp(kind, "Stream/Output/Audio") != 0) return;
             node.proxy = static_cast<pw_proxy*>(pw_registry_bind(self.m_registry, id, PW_TYPE_INTERFACE_Node,
                                                                  PW_VERSION_NODE, 0));

@@ -1371,11 +1371,12 @@ void puppets()
 }
 
 // GOAL (P4.530): a scene draws a particle layer without what is not known of it and says what, once for the layer; a system that is not
-//       drawn -- a rope, one whose material bends the picture behind it, a child not read or set off by other particles -- is listed
-//       with its reason, and costs neither its parent nor the scene. A layer value for a point nothing starts from is not listed.
+//       drawn -- a rope, a child not read or set off by other particles -- is listed with its reason, and costs neither its parent
+//       nor the scene; one whose material bends the picture behind it is drawn. A layer value for a point nothing starts from is not listed.
 // WHY-THIS-SHAPE: the exact list of a whole scene, so an entry too many fails as one missing does.
 // CONTROL: control_batch.sh 2026-12-21 (T70a), --phase ^particles$, each restored green, backend/daemon/we_compat/scene.cpp:
-//       hiddenByMaterial() never naming the refraction (s_refract) -> "FAIL: what of the particles is not drawn is listed: ...";
+//       hiddenByMaterial() hiding a material with REFRACT (s_refract, T71a) -> "FAIL: a system that bends the picture behind it is drawn";
+//       what the layer writes told for each of its systems (s_each, T71a) -> "FAIL: what of the particles is not drawn is listed: ...";
 //       particles() not reading a system's children (s_children) -> "FAIL: a child is read with its parent"; systemsOf() not asking
 //       what it told already (s_twice), and unusedOverride() listing the instance members the daemon applies, a control point among them (s_point2, T70c) -> "FAIL: what of the particles is not drawn is listed: ...".
 void particles()
@@ -1388,7 +1389,7 @@ void particles()
         {"particles/fog.json", head + sprite + R"("material": "materials/dot.json", "operator": [{"name": "shimmer"}, {"name": "movement"}],
             "children": [{"name": "particles/spark.json"}, {"name": "particles/spark.json"}, {"name": "particles/gone.json"},
                          {"name": "particles/splash.json", "type": "eventdeath"}]})"},
-        {"particles/spark.json", head + sprite + R"("material": "materials/dot.json", "operator": [{"name": "turbulence", "speedmax": 1}]})"},
+        {"particles/spark.json", head + sprite + R"("material": "materials/dot.json", "operator": [{"name": "turbulence", "speedmax": 1}, {"name": "sway"}]})"},
         {"particles/rope.json", head + R"("renderer": [{"name": "rope"}], "material": "materials/dot.json"})"},
         {"particles/heat.json", head + sprite + R"("material": "materials/bend.json"})"},
     };
@@ -1410,13 +1411,15 @@ void particles()
     };
     check(shows("particles/fog.json"), "a particle layer is drawn without what is not known of it");
     check(shows("particles/spark.json"), "a child is read with its parent");
-    check(!shows("particles/rope.json") && !shows("particles/heat.json"), "a rope and a refracting system are not drawn");
+    check(!shows("particles/rope.json"), "a rope is not drawn");
+    check(shows("particles/heat.json"), "a system that bends the picture behind it is drawn");
     const std::string what = listed(*read);
     check(what == "particles:\"particles/splash.json\": other particles set it off;"
-                  "particle-motion:\"particles/fog.json\" (shimmer, the layer's \"glimmer\");"
-                  "particle-motion:\"particles/spark.json\" (turbulence, the layer's \"glimmer\");"
+                  "particle-motion:\"particles/fog.json\" (shimmer);"
+                  "particle-motion:\"particles/spark.json\" (sway);"
                   "particles:\"particles/gone.json\": \"particles/gone.json\" is in neither the package nor the built-in assets.;"
-                  "particles:\"particles/rope.json\": its rope renderer;particles:\"particles/heat.json\": its refraction;",
+                  "particle-motion:\"particles/fog.json\" (the layer's \"glimmer\");"
+                  "particles:\"particles/rope.json\": its rope renderer;",
           ("what of the particles is not drawn is listed: " + what).c_str());
 }
 
