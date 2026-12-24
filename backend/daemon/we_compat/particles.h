@@ -28,6 +28,8 @@ namespace wallpaperx::we {
 inline constexpr std::size_t kMaxParticleModules = 64;
 // Initializers, and operators, of one system: each is run for every particle, so these bound what one takes.
 inline constexpr std::size_t kMaxParticleSteps = 16;
+// Of all the remapped noises of one system's operators, which are worked out for each particle every frame.
+inline constexpr int kMaxRemappedNoises = 8;
 // Alive at once in one system, whatever its file's maxcount: a draw of quads under 16-bit indices holds no more.
 inline constexpr std::uint32_t kMaxLiveParticles = 16384;
 // Alive at once in all of a scene's systems, shown or not, which share them (ParticleMotion::count()).
@@ -69,6 +71,9 @@ using ParticleVec = std::array<double, 3>;
 // What a particle has where its system gives it none, in seconds and units (INFERRED).
 inline constexpr double kDefaultParticleLife = 1;
 inline constexpr double kDefaultParticleSize = 20;
+inline constexpr double kDaySeconds = 86400;
+// The longest one lives, whatever its file says.
+inline constexpr double kLongestParticleLife = kDaySeconds;
 
 // What a layer may override of its systems (ParticleObject::overrides), and the names its file gives them, in that order; Point
 // and PointAngle are those of control point 0, the others' following it. From Color on each is three numbers, and passed over otherwise.
@@ -247,18 +252,82 @@ struct ParticleInherit {
     double of(double own, double given) const { return by == By::Set ? given : by == By::Multiply ? own * given : own + given; }
 };
 
+// A value of a particle or of what is round it, led from one range to another through a wave or a noise, and put to a value of the particle: once as
+// it is emitted, or for as long as it lives.
+struct ParticleRemap {
+    // Life: how much of its life is over. Day: of the day. SystemTime: seconds since its system began; Runtime: since the scene did. Between: how far apart
+    // the two points are.
+    enum class Input { Life, Day, Runtime, SystemTime, Speed, Size, Opacity, Color, Position, Velocity, Rotation, AngularVelocity, Point, Distance, Between };
+    // Distance: how far from `to` it is. Lifetime: only as it is emitted.
+    enum class Output { Size, Opacity, Color, Position, Velocity, Speed, Rotation, AngularVelocity, Distance, Lifetime };
+    enum class By { Set, Multiply, Add, Subtract };
+    enum class Wave { None, Sine, Square, Saw, Triangle, Noise, Layered };
+    // All keeps three values apart, which to a single one count as their average.
+    enum class Part { All, X, Y, Z, Sum, Average, Most, Least };
+    Input input = Input::Life;
+    Output output = Output::Size;
+    By by = By::Multiply;
+    Wave wave = Wave::None;
+    Part taken = Part::All;
+    // All, X, Y or Z.
+    Part given = Part::All;
+    // The input's control points, and the output's.
+    std::array<std::size_t, 2> from{0, 1};
+    std::size_t to = 0;
+    double inputMin = 0;
+    double inputMax = 1;
+    // A single value's are the first of each.
+    ParticleVec outputMin{};
+    ParticleVec outputMax{1, 1, 1};
+    double waveScale = 1;
+    int octaves = 3;
+    // Its input is kept within its range; always so for a Lifetime.
+    bool clamps = true;
+    // What is put to the value is kept within 0 and 1.
+    bool limits = false;
+    ParticleTerm term;
+
+    // What is changed is not only what it looks like but where it goes from there.
+    bool carries() const { return output != Output::Size && output != Output::Opacity && output != Output::Color && output != Output::Lifetime; }
+    bool readsLook() const { return input == Input::Size || input == Input::Opacity || input == Input::Color; }
+    bool gives(std::size_t axis) const { return given == Part::All || std::size_t(given) == axis + 1; }
+    bool readsPoint() const { return input == Input::Point || input == Input::Distance || input == Input::Between; }
+    // How many noises it takes.
+    int noises() const { return wave == Wave::Noise ? 1 : wave == Wave::Layered ? octaves : 0; }
+    // The least and the most that a Lifetime's gives a particle only just emitted, whatever the input: no value is outside them.
+    std::array<double, 2> firstBounds() const;
+    // What a particle's own value becomes; `times` over, for one that goes on from what it was.
+    double of(double own, double value, double times = 1) const;
+};
+
+// By hue, saturation and brightness, each by itself from 0 to 1; `steps`: into how many even parts the hues fall, 0 for any hue.
+struct ParticleHues {
+    ParticleVec min{0, 0.5, 0.5};
+    ParticleVec max{1, 1, 1};
+    double steps = 0;
+};
+// One of a few, each of its hue, saturation and brightness moved by up to so much either way.
+struct ParticlePalette {
+    std::array<ParticleVec, 10> colors{};
+    std::size_t count = 0;
+    ParticleVec noise{};
+};
+using ParticleColoring = std::variant<std::monostate, ParticleHues, ParticlePalette>;
+
 // What a particle is given as it is emitted: a value between `min` and `max`, as min + (max - min) * r^exponent for an even
 // random r. A colour takes one r for its three, the other lists one for each axis.
 struct ParticleInitializer {
-    enum class Kind { Lifetime, Size, Color, Alpha, Velocity, Rotation, AngularVelocity, Placing, Inherit };
+    enum class Kind { Lifetime, Size, Color, Alpha, Velocity, Rotation, AngularVelocity, Placing, Inherit, Remap };
     Kind kind = Kind::Lifetime;
     // A Lifetime's, Size's and Alpha's are the first of each; a Color's are 0 to 255; rotations are in radians.
     ParticleVec min{};
     ParticleVec max{};
     double exponent = 1;
-    // Of a Placing, and of an Inherit, which have none of the above.
+    // Of a Placing, an Inherit and a Remap, and of a Color that is not between two; they have none of the above.
     ParticlePlacing placing;
     ParticleInherit inherit;
+    ParticleRemap remap;
+    ParticleColoring coloring;
     // What the layer gives does not reach it.
     bool own = false;
 };
@@ -410,11 +479,54 @@ struct ParticleCap {
     double speed = 1000;
     ParticleTerm term;
 };
-using ParticleOperator = std::variant<ParticleMovement, ParticleTurning, ParticleFade, ParticleChange, ParticleSwing, ParticleTurbulence,
-                                      ParticlePull, ParticleVortex, ParticleTether, ParticleStretch, ParticleBrake, ParticleCap, ParticleInherit>;
+// Particles fly with those near them: towards their middle, as they do, and away from any too near.
+struct ParticleFlocking {
+    static constexpr bool kForce = true;
+    double reach = 100;
+    // INFERRED: a quarter of what is near.
+    double apart = 25;
+    double separation = 1;
+    double cohesion = 1;
+    double alignment = 1;
+    // 0 for no limit.
+    double fastest = 0;
+    ParticleTerm term;
+};
+// Particles do not pass it.
+struct ParticleWall {
+    static constexpr bool kForce = true;
+    // Plane: they stay on the side `normal` points to. Rectangle: from that side alone. Edges: the scene's.
+    enum class Shape { Plane, Rectangle, Sphere, Edges };
+    enum class Then { Bounce, Slide, Stop, Delete };
+    Shape shape = Shape::Plane;
+    Then then = Then::Bounce;
+    // It is where that control point is, and turned with it, its origin too.
+    std::optional<std::size_t> point;
+    ParticleVec normal{0, 1, 0};
+    // Along the rectangle's depth.
+    ParticleVec forward{0, 0, 1};
+    ParticleVec origin{};
+    double distance = 0;
+    double radius = 50;
+    // Width and depth.
+    std::array<double, 2> size{100, 100};
+    // The share of its speed into the wall that a particle leaves it with.
+    double bounce = 0.5;
+    // By their edge, not their middle.
+    bool byEdge = false;
+    bool stopsTurning = false;
+    ParticleTerm term;
+};
+using ParticleOperator = std::variant<ParticleMovement, ParticleTurning, ParticleFade, ParticleChange, ParticleSwing, ParticleTurbulence, ParticlePull,
+                                      ParticleVortex, ParticleTether, ParticleStretch, ParticleBrake, ParticleCap, ParticleInherit, ParticleRemap,
+                                      ParticleFlocking, ParticleWall>;
 inline bool isForce(const ParticleOperator& each)
 {
-    return std::visit([](const auto& part) { return part.kForce; }, each);
+    const auto force = [](const auto& part) {
+        if constexpr (requires { part.carries(); }) return part.carries();
+        else return part.kForce;
+    };
+    return std::visit(force, each);
 }
 
 // How particles are drawn: each as a sprite, or as a rope through or behind them. How a sprite faces: its right and up, in the layer's
@@ -546,7 +658,7 @@ struct ParticleSystem {
     double ropeRepeat(double count, double lifetime) const;
     // How many may live at once.
     std::uint32_t places() const { return std::min(maxCount, kMaxLiveParticles / quadsEach()); }
-    // The longest any particle of it lives.
+    // The longest any particle of it lives; none of its files' numbers makes one outlive it.
     double longestLife() const;
     // The most it gives off within so long, its rate `count` times what the file says.
     double givenIn(double seconds, double count) const;

@@ -66,6 +66,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <ctime>
 #include <filesystem>
 #include <iterator>
 #include <limits>
@@ -636,6 +637,8 @@ private:
     void stepParticles(const Moment& at);
     // Where the control points of that system are now, whatever they go by.
     ParticlePoints pointsOf(const ParticleLayer& layer) const;
+    // How much of it is over by the clock on the wall.
+    double shareOfDay();
     // The pointer in what is seen so; nothing while it is away.
     std::optional<ParticleVec> pointerIn(const PuppetMatrix& seen, const std::optional<PuppetMatrix>& inverse) const;
     // A system's ropes as its particles stand, undivided but for how many pieces each part is to have. How many parts that is.
@@ -677,6 +680,9 @@ private:
     SettingValues m_settings;
     std::shared_ptr<SceneScripts> m_scripts;
     double m_seconds = 0;
+    // How far the clock on the wall is ahead, as asked in that second.
+    std::time_t m_zoneAsked = -1;
+    long m_aheadOfUtc = 0;
     // pose() has run for all it depends on as it stands: the nodes and draws, m_settings, m_seconds,
     // which texts are empty, and the scripts' values. Whatever changes one of them clears this, but for the last:
     // they stood at m_posedRevision.

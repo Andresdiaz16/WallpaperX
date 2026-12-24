@@ -35,17 +35,6 @@ PuppetMatrix linearOf(Pose pose)
     return poseMatrix(pose);
 }
 
-// Turned as it is, with none of its scale; what lies flat stays so.
-PuppetMatrix unscaled(PuppetMatrix matrix)
-{
-    for (std::size_t axis = 0; axis < 3; ++axis) {
-        const double length = std::hypot(matrix[axis * 4], matrix[axis * 4 + 1], matrix[axis * 4 + 2]);
-        if (!(length > 0) || !std::isfinite(length)) continue;
-        for (std::size_t i = 0; i < 3; ++i) matrix[axis * 4 + i] /= length;
-    }
-    return matrix;
-}
-
 } // namespace
 
 class ParticleCopies::Whereabouts {
@@ -226,7 +215,10 @@ void ParticleCopies::advance(ParticleMotion& first, bool draws, double seconds, 
         const int parts = int(std::max(std::min({std::ceil((now - from) / kSlice - 1e-6), kMostSlices, afforded}), 1.0));
         for (int part = fresh || from > before ? 0 : 1; part < parts; ++part) {
             const double clock = std::lerp(from, now, double(part) / parts);
+            const double ago = (now - clock) / rate;
             ParticleSpace then = space;
+            then.scene.runtime -= ago;
+            then.scene.day -= ago / kDaySeconds;
             std::optional<ParticlePoints> points;
             if (!fresh) {
                 const double by = std::clamp((clock - before) / (now - before), 0.0, 1.0);
@@ -242,7 +234,7 @@ void ParticleCopies::advance(ParticleMotion& first, bool draws, double seconds, 
                     then.points = &*points;
                 }
             }
-            stepTo(first, draws, seconds - (now - clock) / rate, held, then, share, pointer, looks);
+            stepTo(first, draws, seconds - ago, held, then, share, pointer, looks);
         }
     }
     stepTo(first, draws, seconds, factors, space, share, pointer, looks);
@@ -451,7 +443,7 @@ void ParticleCopies::go(State& state, Copy& copy, const std::optional<Parent>& p
     looks = less(looks, kLooksACopy);
     const ParticleSystem& system = *state.child.system;
     ParticleSpace space{.toScene = toSceneOf(state, copy), .toLayer = state.toOwn, .points = nullptr, .sound = m_space.sound,
-                        .heritage = copy.heritage ? &*copy.heritage : nullptr};
+                        .heritage = copy.heritage ? &*copy.heritage : nullptr, .scene = m_space.scene};
     if (space.toLayer) {
         const ParticleVec back = bounded(applied(*state.toOwn, placeOf(space.toScene), 0) * -1);
         std::ranges::copy(back, space.toLayer->begin() + 12);

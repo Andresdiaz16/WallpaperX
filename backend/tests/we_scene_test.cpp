@@ -1544,6 +1544,74 @@ void childLists()
     }
 }
 
+// GOAL (P4.607): of colours, linked values, flocks and walls only what is not supported is listed for the user: every word of the documentation's that is supported lists nothing; an input, output, wave or operation that is not known, a sound
+//       key, a colour of a list that follows a setting, a lifetime without its clamp and noise past the limit are listed by name; what is not known of a control point only where the wall goes by it. The six modules left out are listed still.
+// WHY-THIS-SHAPE: the exact list of a whole scene for each case, so an entry too many fails as one missing does.
+// CONTROL: control_batch.sh 2026-12-23 (T74b), --phase linkedLists, each restored green, backend/daemon/we_compat/particle_reader.cpp: remapped() not knowing an input (i_input), an output (i_output) or a wave (i_wave) -> "FAIL: list: every
+//       input", "... every output, flock and wall" and "... every operation, wave and component"; passing over what it does not know (i_unknown; one word alone: i_unknown_output, _wave, _operation) -> "FAIL: list: an input not known" and the three after it; not telling of its unread keys (i_sound) -> "... a sound key", of the clamp
+//       (i_clamp) -> "... a lifetime whose clamp is off", of its noise (i_noise) -> "... noise past the limit"; palette() not telling of a setting (i_setting) -> "... a colour that follows a setting"; wall() asking for its point always (i_point) -> "... a wall's unused
+//       control point", points() never telling (i_point_used) -> "... a wall's control point"; passing over one module left out (i_ and its name, six of them) -> "FAIL: list: " and that name.
+void linkedLists()
+{
+    const auto file = [](const std::string& initializers, const std::string& operators, const std::string& rest = "", const std::string& emitter = "") {
+        return std::format(R"({{"maxcount": 10, "material": "materials/dot.json", "emitter": [{{"name": "sphererandom"}}{}], "initializer": [{}], "operator": [{}], "renderer": [{{"name": "sprite"}}]{}}})", emitter,
+                           initializers, operators, rest);
+    };
+    const auto remaps = [](const std::string& name, const char* key, std::initializer_list<const char*> words, const std::string& more = "") {
+        std::string out;
+        for (const char* word : words) out += std::format(R"({}{{"name": "{}", "{}": "{}"{}}})", out.empty() ? "" : ", ", name, key, word, more);
+        return out;
+    };
+    const auto one = [](const std::string& body) { return R"({"name": "remapvalue", )" + body + "}"; };
+    const std::string walls = R"({"name": "movement"}, {"name": "boids", "neighborthreshold": 50, "separationthreshold": 9, "separationfactor": 2, "cohesionfactor": 2, "alignmentfactor": 2, "maxspeed": 90, "flags": 1},
+        {"name": "collisionplane", "plane": "0 1 0", "distance": 5, "collisionbehavior": "slide", "flags": 13, "controlpoint": 1}, {"name": "collisionquad", "origin": "0 1 0", "plane": "0 1 0", "forward": "0 0 1",
+        "size": "9 9", "collisionbehavior": "stop"}, {"name": "collisionsphere", "origin": "0 1 0", "radius": 9, "bouncefactor": 0.2}, {"name": "collisionbounds", "collisionbehavior": "delete"}, )";
+    const std::string colors = R"({"name": "colorlist", "colors": ["1 0 0", "0 1 0"], "huenoise": 0.1, "saturationnoise": 0.1, "valuenoise": 0.1})";
+    const std::string hues = R"({"name": "hsvcolorrandom", "huemin": 0.1, "huemax": 0.5, "huesteps": 3, "saturationmin": 0.1, "saturationmax": 1, "valuemin": 0.1, "valuemax": 1}, )";
+    const std::string ranges = R"(, "inputrangemin": 1, "inputrangemax": 5, "outputrangemin": "1 1 1", "outputrangemax": 5, "inputcontrolpoint0": 1, "inputcontrolpoint1": 2, "outputcontrolpoint": 1, "flags": 3)";
+    const auto motion = [](const std::string& what) { return "particle-motion:\"particles/top.json\" (" + what + ");"; };
+    const std::string layered = R"("transformfunction": "fbmnoise", "transformoctaves": 5)", shimmers = R"(, "controlpoint": [{"id": 1, "shimmer": 1}])";
+    struct Case {
+        const char* name;
+        std::string top;
+        std::string want;
+    };
+    const Case cases[] = {
+        {"every input", file(hues + remaps("remapinitialvalue", "input", {"lifetime", "timeofday", "runtime", "particlesystemtime", "speed", "size", "opacity", "color", "position", "velocity", "rotation", "angularvelocity",
+                                                                          "controlpoint", "distancetocontrolpoint", "distancebetweencontrolpoints"}, ranges), ""), ""},
+        {"every output, flock and wall", file(colors + R"(, {"name": "remapinitialvalue", "output": "lifetime"})",
+                                              walls + remaps("remapvalue", "output", {"size", "opacity", "color", "position", "velocity", "speed", "rotation", "angularvelocity", "distancetocontrolpoint"}, ranges)), ""},
+        {"every operation, wave and component", file(remaps("remapinitialvalue", "inputcomponent", {"all", "x", "y", "z", "sum", "average", "max", "min"}) + ", " + remaps("remapinitialvalue", "outputcomponent", {"all", "x", "y", "z"}),
+                                                     remaps("remapvalue", "operation", {"assign", "multiply", "add", "subtract"}) + ", " +
+                                                         remaps("remapvalue", "transformfunction", {"none", "sine", "square", "saw", "triangle", "simplexnoise", "fbmnoise"}, R"(, "transforminputscale": 2, "transformoctaves": 3)")), ""},
+        {"an input not known", file("", one(R"("input": "moonphase")")), motion("remapvalue's input moonphase")},
+        {"an output not known", file("", one(R"("output": "glimmer")")), motion("remapvalue's output glimmer")},
+        {"a wave not known", file("", one(R"("transformfunction": "ripple")")), motion("remapvalue's transformfunction ripple")},
+        {"an operation not known", file("", one(R"("operation": "divide")")), motion("remapvalue's operation divide")},
+        {"a sound key", file("", one(R"("audioprocessingmode": 3)")), motion("remapvalue's audioprocessingmode")},
+        {"a colour that follows a setting", file(R"({"name": "colorlist", "colors": ["1 0 0", {"user": "tint", "value": "0 1 0"}]})", ""), motion("colorlist's changing colors")},
+        {"a lifetime whose clamp is off", file(R"({"name": "remapinitialvalue", "output": "lifetime", "flags": 0})", ""), motion("remapinitialvalue's lifetime past its input range")},
+        {"noise past the limit", file("", one(layered) + ", " + one(layered) + ", " + one(R"("output": "opacity")")), motion("the noise of another remapvalue")},
+        {"a wall's unused control point", file("", R"({"name": "collisionplane", "controlpoint": 1})", shimmers), ""},
+        {"a wall's control point", file("", R"({"name": "collisionplane", "controlpoint": 1, "flags": 1})", shimmers), motion("control point 1's shimmer")},
+        {"movementpath", file("", R"({"name": "movementpath"})"), motion("movementpath")},
+        {"forcepath", file("", R"({"name": "forcepath"})"), motion("forcepath")},
+        {"collisionmodel", file("", R"({"name": "collisionmodel"})"), motion("collisionmodel")},
+        {"collisionmodelstatic", file("", R"({"name": "collisionmodelstatic"})"), motion("collisionmodelstatic")},
+        {"layerimage", file("", "", "", R"(, {"name": "layerimage"})"), motion("layerimage emitter")},
+        {"layerpath", file("", "", "", R"(, {"name": "layerpath"})"), motion("layerpath emitter")},
+    };
+    for (const Case& each : cases) {
+        Json scene = baseScene();
+        scene["objects"][0].erase("effects");
+        scene["objects"].push_back(fixture(R"({"id": 2, "particle": "particles/top.json"})"));
+        const auto read = readFrom(scene, {{"materials/dot.json", R"({"passes": [{"shader": "genericparticle", "blending": "additive", "textures": ["dot"]}]})"}, {"particles/top.json", each.top}});
+        const std::string got = read ? listed(*read) : "refused: " + read.error();
+        check(got == each.want, (std::string("list: ") + each.name).c_str());
+        if (got != each.want) std::fprintf(stderr, "  got %s\n", got.c_str());
+    }
+}
+
 // GOAL (P4.590): a name of a file in the list for the user is one printable line, whatever the file makes of it, and an ordinary one, accents, spaces and quotes included, stands as it is written.
 // WHY-THIS-SHAPE: the same scene is read twice, with a name that breaks the line, colours a terminal and turns the direction, and with an ordinary one, put where the list takes names from by ways of
 //       their own: a child, a puppet and what a layer is pinned to, the last raw. The ordinary one is held as it is written, as cleaning all alike would pass the first half.
@@ -1600,7 +1668,7 @@ int main(int argc, char** argv)
         {"fieldForms", fieldForms}, {"refusals", refusals}, {"numberLists", numberLists},
         {"bounds", bounds},         {"openers", openers},   {"textFields", textFields},
         {"puppets", puppets},       {"particles", particles}, {"particleBudget", particleBudget},
-        {"childLists", childLists}, {"listedNames", listedNames},
+        {"childLists", childLists}, {"linkedLists", linkedLists}, {"listedNames", listedNames},
     };
     const std::vector<Phase> real = {{"realItems", realItems}};
     const bool realOnly = argc > 1 && std::string_view(argv[1]) == "real-items";

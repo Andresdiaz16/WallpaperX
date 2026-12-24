@@ -5,9 +5,10 @@
 //
 // Every control named here ran through control_batch.sh on 2026-12-21 (T70a) with --phase the phase it stands over, went red
 // on the line quoted, and was restored green; T71a ran again on 2026-12-22 those on code the forces rounds touched,
-// and T73a on 2026-12-23 those on code that the systems set off by particles touched. Unless said, the file broken is backend/daemon/we_compat/particle_motion.cpp.
+// T73a on 2026-12-23 those on code that the systems set off by particles touched, and T74a the same day those that walls and flocks touched. Unless said, the file broken is backend/daemon/we_compat/particle_motion.cpp.
 
 #include "daemon/we_compat/particle_copies.h"
+#include "daemon/we_compat/particle_math.h"
 #include "daemon/we_compat/particle_motion.h"
 #include "daemon/we_compat/particle_reader.h"
 #include "tests/test_phase.h"
@@ -250,7 +251,7 @@ void atOnce()
 // CONTROL: move() without the pull (no_gravity) -> "FAIL: gravity pulls"; without the drag (no_drag) -> "FAIL: drag slows"; without
 //       the place's change (no_movement) -> "FAIL: an emitter's speed sends a particle out"; moving where no operator says so
 //       (always_moves) -> "FAIL: without a movement operator a particle stays"; not turning (no_turn) -> "FAIL: a particle turns".
-//       look() without the fade in (no_fade_in) or out (no_fade_out) -> "FAIL: alphafade fades in and out"; without the change of size,
+//       dress() without the fade in (no_fade_in) or out (no_fade_out) -> "FAIL: alphafade fades in and out"; without the change of size,
 //       colour or opacity (no_size_change, no_color_change, no_alpha_change), or the swing of size or place (no_swing_size,
 //       no_swing_place) -> the line of each; the size not halved (whole_width) -> "FAIL: a particle has the size, colour and opacity
 //       its file gives". emitting() always true (no_rests) -> "FAIL: a periodic emitter rests"; emit() not asking the emitter's
@@ -327,7 +328,7 @@ void modules()
 //       then on, and those already there keep theirs.
 // CONTROL: made(), each factor left out alone: alpha (f_alpha) -> "FAIL: a layer's opacity reaches ..."; size (f_size), speed
 //       (f_speed) and colour (f_color) -> the same of theirs; lifetime (f_life) -> "FAIL: a layer's lifetime reaches ..."; emit()
-//       without the count (f_count) -> "FAIL: a layer's count reaches ...". look() multiplying alpha by the layer's present one
+//       without the count (f_count) -> "FAIL: a layer's count reaches ...". lookOf() multiplying alpha by the layer's present one
 //       (f_live) -> "FAIL: particles already there keep what they were given".
 void overrides()
 {
@@ -1779,6 +1780,7 @@ struct Family {
             const PlacedParticles& at = placed[one.place];
             one.space.toScene = product(layer, at.place);
             one.space.toLayer = affineInverse(one.space.toScene);
+            one.space.scene = {{1920, 1080}, seconds, std::fmod(0.25 + seconds / 86400, 1.0)};
             ParticleMotion& motion = one.running->motion;
             if (at.parent && at.child.pointsFrom) {
                 const One& above = *std::ranges::find(ones, *at.parent, &One::place);
@@ -2034,7 +2036,7 @@ void childSettings()
 // WHY-THIS-SHAPE: every value of the parent's changes over its life, by amounts worked out by hand, so that the value of another moment fails: each is asked at birth,
 //       at death, and twice while it is followed.
 // CONTROL: particle_motion.cpp made() not taking the colour, opacity, size, velocity or turn (e_color, e_opacity, e_size, e_velocity, e_turn) -> the "takes the ..." line
-//       of each; tellDeath() telling of the frame before (e_when) -> "FAIL: at death at 30 frames a second: a child takes the size of its parent's particle"; lookOf() not following the
+//       of each; tellDeath() telling of the frame before (e_when) -> "FAIL: at death at 30 frames a second: a child takes the size of its parent's particle"; dress() not following the
 //       colour, opacity, size or turn (e_on_color, e_on_opacity, e_on_size, e_on_turn), and particle_steps.cpp step() the velocity (e_on_velocity) -> the "goes on following" lines;
 //       particle_copies.cpp bringUp() not asking for the values again (e_once) -> "FAIL: a child goes on following its particle's size"; nor for those it
 //       died with (e_last) -> "FAIL: a child keeps what its particle had last, its size".
@@ -2428,6 +2430,1367 @@ void hostileCopies()
     if (!bad.empty()) std::fprintf(stderr, "  first %s\n", bad.c_str());
 }
 
+// ---- walls and flocks (T74a) ------------------------------------------------------------------------
+// Controls named from here on: control_batch.sh 2026-12-23 (T74a), --phase the phase they stand over, each restored green. The file broken is
+// backend/daemon/we_compat/particle_steps.cpp unless said.
+
+// A system in a layer that stands, turns or moves in a scene of 1920 by 1080, its control points where `factors` puts them.
+struct Walled {
+    ParticleMotion motion;
+    ParticleSpace space;
+
+    explicit Walled(const std::string& text) : motion(running(text)) {}
+
+    // How many looks it took.
+    std::size_t to(double seconds, const PuppetMatrix& layer = translationMatrix(0, 0, 0), const ParticleFactors& factors = {})
+    {
+        space.toScene = layer;
+        space.toLayer = affineInverse(layer);
+        space.scene.size = {1920, 1080};
+        std::size_t left = kMaxSceneLooks;
+        motion.advance(seconds, factors, space, kAll, left);
+        return kMaxSceneLooks - left;
+    }
+    void play(double from, double until, double rate, const PuppetMatrix& layer = translationMatrix(0, 0, 0), const ParticleFactors& factors = {})
+    {
+        for (double frame = std::ceil(from * rate); frame / rate < until; ++frame) to(frame / rate, layer, factors);
+        to(until, layer, factors);
+    }
+    // In the layer's space.
+    std::vector<ParticleLook> looks() const
+    {
+        std::vector<ParticleLook> out;
+        for (std::size_t i = 0; i < motion.alive(); ++i) out.push_back(motion.look(i, space));
+        return out;
+    }
+    // Of its only one; far away where there is not one.
+    ParticleLook only() const
+    {
+        ParticleLook none{};
+        none.position = none.velocity = {-1e9f, -1e9f, -1e9f};
+        return motion.alive() == 1 ? motion.look(0, space) : none;
+    }
+};
+
+std::string vec(double x, double y, double z = 0) { return std::format("\"{} {} {}\"", x, y, z); }
+std::string wall(const std::string& name, const std::string& then, const std::string& rest, int flags = 0)
+{
+    return std::format(R"({{"name": "{}", "collisionbehavior": "{}", "flags": {}, "bouncefactor": 0.4, {}}})", name, then, flags, rest);
+}
+// Level, that high; the rectangle 3000 by 3000 unless told.
+std::string quadAt(double y, const std::string& then, int flags = 0, const std::string& size = "3000 3000")
+{
+    return wall("collisionquad", then, std::format(R"("origin": "0 {} 0", "size": "{}")", y, size), flags);
+}
+std::string planeAt(double y, const std::string& then, int flags = 0) { return wall("collisionplane", then, std::format(R"("distance": {})", y), flags); }
+
+// One particle, from a place at a speed; `wide` is twice what it is drawn as, so its edge is a quarter of that from its middle.
+struct Sent {
+    ParticleVec from{};
+    ParticleVec speed{};
+    std::string operators;
+    double gravity = 0;
+    double wide = 20;
+    int flags = 0;
+    std::string points;
+    // So many, in a row that wide.
+    int many = 1;
+    double row = 0;
+    std::string initializers;
+
+    operator std::string() const
+    {
+        const std::string going = vec(speed[0], speed[1], speed[2]);
+        return std::format(R"({{"material": "m", "maxcount": {}, "flags": {}, "controlpoint": [{}], "emitter": [{{"name": "boxrandom", "rate": 0, "instantaneous": {}, "origin": {},
+            "distancemax": "{} 0 0", "directions": "1 0 0"}}], "initializer": [{{"name": "lifetimerandom", "min": 1000, "max": 1000}}, {{"name": "sizerandom", "min": {}, "max": {}}},
+            {{"name": "velocityrandom", "min": {}, "max": {}}}{}], "operator": [{{"name": "movement", "gravity": "0 {} 0"}}, {}], "renderer": [{{"name": "sprite"}}]}})",
+                           many, flags, points, many, vec(from[0], from[1], from[2]), row, wide, wide, going, going, initializers, -gravity, operators);
+    }
+};
+const std::string kTwoPoints = R"({"id": 0}, {"id": 1})";
+
+void told(bool held, const std::string& what, double a, double b = 0)
+{
+    check(held, what.c_str());
+    if (!held) std::fprintf(stderr, "  %.4f, %.4f\n", a, b);
+}
+
+// GOAL (P4.591): a plane, a rectangle, a sphere and the scene's edges each stop a particle: with bounce it comes back at the file's factor of its speed, with slide it
+//       goes on along it, with stop it stays, with delete it ends where it hit; a child its death sets off starts there with the look the particle had then.
+//       At 300 a second, and at 30,000, 500 a step, which no wall is as thick as.
+// WHY-THIS-SHAPE: each wall is met at one place, 100 below, so all numbers expected are worked out by hand. "It does not come past" alone would pass for one that only stops.
+// CONTROL: meet() bouncing in full (w_bounce) -> "FAIL: collisionplane at 300 a second: comes back by the file's factor"; stopping where it is to slide (w_slide) -> "... goes on
+//       along it"; sliding where it is to stop (w_stop) -> "... stays where it hit"; not deleting (w_delete) -> "... ends there"; a rectangle that lets go what ends the step 50 past it (w_fast_quad) and a
+//       sphere that asks only where the step ends (w_fast_ball) -> "FAIL: collisionquad at 30000 ..." and "FAIL: collisionsphere at 30000 ..."; without the second of the scene's axes (w_edges) -> "FAIL:
+//       collisionbounds at 300 ..."; the place it hit not kept (w_spot) -> "... its child starts where it hit"; its life made shorter with its end (w_look) -> "... with the look it had".
+void wallsStop()
+{
+    // The scene's lower edge is 100 below its middle.
+    const PuppetMatrix layer = translationMatrix(960, 100, 0);
+    const std::pair<std::string, std::string> shapes[] = {{"collisionplane", R"("distance": -100)"}, {"collisionquad", R"("origin": "0 -100 0", "size": "3000 3000")"},
+                                                           {"collisionsphere", R"("origin": "0 -200 0", "radius": 100)"}, {"collisionbounds", R"("bouncefactor": 0.4)"}};
+    for (const auto& [name, where] : shapes) {
+        const bool ball = name == "collisionsphere";
+        for (const double fast : {300.0, 30000.0}) {
+            const std::string at = std::format("{} at {} a second: ", name, fast);
+            const double hit = 100 / fast;
+            const auto after = [&](const char* then, double aside, double seconds) {
+                Walled run(Sent{.speed = {aside, -fast, 0}, .operators = wall(name, then, where)});
+                run.play(0, hit + seconds, 30, layer);
+                return std::pair(run.motion.alive(), run.only());
+            };
+            const auto [n1, back] = after("bounce", 0, 0.05);
+            told(n1 == 1 && near(back.velocity[1], 0.4 * fast, 0.001 * fast) && near(back.position[1], -100 + 0.4 * fast * 0.05, 0.002 * fast), at + "comes back by the file's factor",
+                 back.position[1], back.velocity[1]);
+            const auto [n2, along] = after("slide", 60, 0.5);
+            // Nothing pulls it, so off a ball it goes straight on, by what of its speed is along it where it hit.
+            double when = hit;
+            ParticleVec way{60, 0, 0};
+            if (ball) {
+                const double a = 3600 + fast * fast, b = 200 * fast;
+                when = (b - std::sqrt(b * b - a * 30000)) / a;
+                const double nx = 60 * when / 100, ny = (200 - fast * when) / 100, into = 60 * nx - fast * ny;
+                way = {60 - into * nx, -fast - into * ny, 0};
+            }
+            const double x = 60 * when + way[0] * (hit + 0.5 - when), y = -fast * when + way[1] * (hit + 0.5 - when);
+            told(n2 == 1 && near(along.position[0], x, 0.2) && near(along.position[1], y, 0.2), at + "goes on along it", along.position[0], along.position[1]);
+            const auto [n3, stays] = after("stop", ball ? 0 : 60, 0.5);
+            told(n3 == 1 && near(stays.position[1], -100, 0.01) && near(stays.position[0], ball ? 0 : 60 * hit, 0.05) && std::hypot(stays.velocity[0], stays.velocity[1]) < 1e-6,
+                 at + "stays where it hit", stays.position[0], stays.position[1]);
+            const std::size_t gone = after("delete", 0, 0.001).first;
+            told(gone == 0, at + "ends there", double(gone));
+        }
+        // Hit at 2 s of a life of 20, its opacity then a tenth. The rate meets no frame of it.
+        const std::string fades = kMoves + R"(, {"name": "alphachange", "startvalue": 0, "endvalue": 1}, )" + wall(name, "delete", where);
+        for (const double rate : {30.0, 144.0}) {
+            Family family({{"top", Made{atOnceOnly(1), 20, R"(, {"name": "velocityrandom", "min": "0 -49.7 0", "max": "0 -49.7 0"})", fades, childOf("a", "eventdeath")}},
+                           {"a", Made{atOnceOnly(1), 100, R"(, {"name": "inheritinitialvaluefromevent", "input": "multiplyopacity"})"}}});
+            family.layer = layer;
+            family.play(0, 3, rate);
+            const auto all = family.looks("a");
+            // In the scene, where the wall is at 0.
+            told(all.size() == 1 && near(all[0].position[1], 0, 0.01), std::format("{} at {} frames a second: its child starts where it hit", name, rate), double(all.size()),
+                 all.empty() ? 0 : all[0].position[1]);
+            told(all.size() == 1 && near(all[0].color[3], 100 / 49.7 / 20, 0.002), std::format("{} at {} frames a second: its child starts with the look it had", name, rate),
+                 all.empty() ? 0 : all[0].color[3]);
+        }
+    }
+}
+
+// GOAL (P4.592): of 200 particles before a rectangle none falls through it: as it turns under them, as its layer rises under ones that stay in the scene, as they grow to five times
+//       their edge on it, in a layer at a 500th of its size far from the scene's corner, and resting on it for two minutes. One that comes from behind passes and lands on it, and
+//       one beside its width or its depth falls past.
+// WHY-THIS-SHAPE: each is asked in every frame, as one that fell through is far below soon after, but one thrown through and back is not. What it may be under the surface is what it moves in the
+//       step the wall is behind by.
+// CONTROL: meet() measuring where the step began by the wall's place at its end (r_turn) -> "FAIL: none falls through a rectangle that turns"; particle_motion.cpp's constructor not following the layer
+//       (r_layer) -> "... whose layer rises"; judging behind by its edge (r_grow) -> "... as it grows"; without the rounding of the place kept (r_small) -> "... in a very small
+//       layer"; without any leeway (r_rest) -> "... resting on it for two minutes"; keeping what comes from behind (r_behind) -> "FAIL: one from behind passes ..."; without its size (r_beside) ->
+//       "FAIL: one beside a rectangle falls past it".
+// COVERAGE-ASSERT: all 200 live in every frame asked.
+void rectangles()
+{
+    const auto row = [](double gravity, const std::string& operators, double scale = 1) {
+        return Sent{.operators = operators, .gravity = gravity, .many = 200, .row = 150 / scale};
+    };
+    // The most of them under it in any frame, or 1000 where some are gone.
+    const auto under = [](const Walled& run, double least, const std::function<double(const ParticleLook&)>& height, std::size_t was) {
+        std::size_t n = 0;
+        for (const ParticleLook& look : run.looks()) n += height(look) < least;
+        return run.motion.alive() == 200 ? std::max(n, was) : std::size_t(1000);
+    };
+    for (const char* then : {"slide", "bounce", "stop"}) {
+        Sent file = row(30, quadAt(-20, then, 1, "3000 100"));
+        file.operators.insert(1, R"("controlpoint": 1, )");
+        file.points = kTwoPoints;
+        Walled run(file);
+        std::size_t past = 0;
+        for (int frame = 0; frame <= 240; ++frame) {
+            const double t = frame / 60.0, angle = 0.3 * std::sin(1.7 * t);
+            ParticleFactors factors;
+            factors.angles[1] = ParticleVec{0, 0, angle};
+            run.to(t, translationMatrix(0, 0, 0), factors);
+            // 0.5 radians a second at 150 from the middle for a step and a half.
+            past = under(run, -3, [&](const ParticleLook& p) { return -std::sin(angle) * p.position[0] + std::cos(angle) * p.position[1] + 20; }, past);
+        }
+        checkMany(past == 0, std::format("none falls through a rectangle that turns ({})", then), past);
+    }
+    const auto level = [](const ParticleLook& p) { return p.position[1] + 20.0; };
+    {
+        Sent file = row(30, quadAt(-20, "slide", 0, "3000 100"));
+        file.flags = 1;
+        Walled run(file);
+        std::size_t past = 0;
+        for (int frame = 0; frame <= 180; ++frame) {
+            const double t = frame / 60.0;
+            run.to(t, translationMatrix(960, 300 + 120 * std::max(t - 1.5, 0.0), 0));
+            past = under(run, -3, level, past);
+        }
+        checkMany(past == 0, "none falls through a rectangle whose layer rises", past);
+    }
+    for (const char* then : {"slide", "bounce", "stop"}) {
+        const std::string grows = R"({"name": "sizechange", "starttime": 0, "endtime": 0.002, "startvalue": 1, "endvalue": 5}, )";
+        Walled run(row(300, grows + quadAt(-20, then, 4)));
+        std::size_t past = 0;
+        for (int frame = 0; frame <= 240; ++frame) {
+            run.to(frame / 60.0);
+            past = under(run, 0, level, past);
+        }
+        checkMany(past == 0, std::format("none falls through a rectangle as it grows ({})", then), past);
+    }
+    for (const double scale : {0.05, 0.002}) {
+        // Leaning, so that its height comes of two places kept each with its own rounding.
+        Sent file = row(30, wall("collisionquad", "slide", R"("origin": "0 -20 0", "plane": "0.3 1 0", "size": "1000000 100")"), scale);
+        file.from = {0, 50 / scale, 0};
+        file.flags = 1;
+        Walled run(file);
+        const PuppetMatrix layer = poseMatrix({.position = {3000, 3000, 0}, .angles = {}, .scale = {scale, scale, 1}});
+        std::size_t past = 0;
+        for (int frame = 0; frame <= 300; ++frame) {
+            run.to(frame / 60.0, layer);
+            // In the scene's units.
+            past = under(run, -0.01, [&](const ParticleLook& p) { return (0.3 * p.position[0] + p.position[1] + 20) * scale; }, past);
+        }
+        checkMany(past == 0, std::format("none falls through a rectangle in a very small layer ({})", scale), past);
+    }
+    {
+        // Level in the scene, along whose axes they fall; its layer is turned.
+        const double up = std::cos(0.7), aside = std::sin(0.7);
+        Sent file = row(300, wall("collisionquad", "slide", std::format(R"("origin": "0 -150.3 0", "plane": {}, "size": "3000 100")", vec(aside, up))));
+        file.flags = 1;
+        Walled run(file);
+        std::size_t past = 0;
+        for (int frame = 0; frame <= 3600; ++frame) {
+            run.to(frame / 30.0, poseMatrix({.position = {1234.567, 987.654, 0}, .angles = {0, 0, 0.7}, .scale = {1, 1, 1}}));
+            past = under(run, -0.01, [&](const ParticleLook& p) { return aside * p.position[0] + up * (p.position[1] + 150.3); }, past);
+        }
+        checkMany(past == 0, "none falls through a rectangle resting on it for two minutes", past);
+    }
+    for (const int flags : {0, 4}) {
+        for (const double fast : {60.0, 400.0}) {
+            Sent file = row(fast * fast / 200, quadAt(50, "slide", flags));
+            file.speed = {0, fast, 0};
+            Walled run(file);
+            double most = 0, leap = 0, was = 0;
+            for (int frame = 0; frame <= 540; ++frame) {
+                run.to(frame / 60.0);
+                const double high = run.motion.alive() == 200 ? run.motion.look(0, run.space).position[1] : -1e9;
+                most = std::max(most, high);
+                leap = std::max(leap, high - was);
+                was = high;
+            }
+            // 100 up without the wall, and by its edge it is 5 above it in the end.
+            told(near(most, 100, 1) && leap < fast / 60 + 0.1 && was > 49.9 && was < 56, std::format("one from behind passes a rectangle and lands on it ({} at {})", flags ? "edge" : "middle", fast), most, was);
+        }
+    }
+    for (const auto& [from, lands] : {std::pair{ParticleVec{40, 0, 0}, true}, {ParticleVec{0, 0, 40}, true}, {ParticleVec{60, 0, 0}, false}, {ParticleVec{0, 0, 60}, false}}) {
+        Walled run(Sent{.from = from, .operators = quadAt(-20, "slide", 0, "100 100"), .gravity = 300});
+        run.play(0, 2, 30);
+        const double high = run.only().position[1];
+        told(lands ? near(high, -20, 0.01) : high < -500, lands ? "one over a rectangle lands on it" : "one beside a rectangle falls past it", high);
+    }
+}
+
+// GOAL (P4.593): a particle whose edge reaches past a rectangle keeps the height it has and slides the full way along it, with a pull and without, at both frame rates; it is pushed out by what
+//       it grew, once; it gets through between two walls nearer than it is wide and out of a corner, along both walls too; and a plane does not push it through a rectangle.
+// WHY-THIS-SHAPE: 200 units in 2 s are asked, not that it moves: what was wrong were steps lost, some or all. "Once" is 40 of height for 40 grown.
+// CONTROL: meet() keeping a rectangle's particle out by its whole edge (e_width) -> "FAIL: at 30 frames a second it slides ...", (e_narrow) "... gets through between two walls" and
+//       (e_corner) "... gets out of a corner"; without what it grew (e_grew) and with twice that (e_twice) -> "... is pushed out once by what it grew"; giving the way up at the second hit (e_hits) -> "... goes along
+//       both walls of a corner"; putting it out at once (e_within) -> "... a plane does not push it through a rectangle".
+void pastItsEdge()
+{
+    const std::string left = wall("collisionquad", "slide", R"("plane": "1 0 0", "size": "3000 3000")", 4), above = wall("collisionquad", "slide", R"("origin": "0 10 0", "plane": "0 -1 0",
+        "size": "3000 3000")", 4);
+    const std::string floor = quadAt(0, "slide", 4), grows = R"({"name": "sizechange", "starttime": 0, "endtime": 0.002, "startvalue": 1, "endvalue": 3}, )";
+    for (const double rate : {30.0, 144.0}) {
+        const std::string at = std::format("at {} frames a second ", rate);
+        const auto after = [&](const Sent& file) {
+            Walled run(file);
+            run.play(0, 2, rate);
+            return run.only().position;
+        };
+        // Its edge is 20 from its middle, which is 5 above.
+        const auto over = [](const std::string& operators, double gravity) { return Sent{.from = {0, 5, 0}, .speed = {100, 0, 0}, .operators = operators, .gravity = gravity, .wide = 80}; };
+        for (const char* then : {"slide", "bounce"}) {
+            for (const double gravity : {0.0, 100.0}) {
+                const auto p = after(over(quadAt(0, then, 4), gravity));
+                told(near(p[0], 200, 0.5) && near(p[1], 5, 0.5), at + std::format("it slides the full way along a rectangle ({}, a pull of {})", then, gravity), p[0], p[1]);
+            }
+        }
+        const auto grown = after(over(grows + floor, 100)), twice = after(over(grows + floor + ", " + floor, 100));
+        told(near(grown[0], 200, 0.5) && near(grown[1], 45, 0.5) && near(twice[1], 45, 0.5), at + "it is pushed out once by what it grew", grown[1], twice[1]);
+        const auto narrow = after(over(floor + ", " + above, 100));
+        told(near(narrow[0], 200, 0.5) && narrow[1] >= -0.01 && narrow[1] <= 10.01, at + "it gets through between two walls", narrow[0], narrow[1]);
+        Sent corner = over(floor + ", " + left, 100);
+        corner.from[0] = 5;
+        const auto out = after(corner);
+        told(near(out[0], 205, 0.5) && near(out[1], 5, 0.5), at + "it gets out of a corner", out[0], out[1]);
+        corner.speed = {-50, 0, 100};
+        const auto deep = after(corner);
+        told(near(deep[2], 200, 0.5) && near(deep[0], 5, 0.5) && near(deep[1], 5, 0.5), at + "it goes along both walls of a corner", deep[2], deep[0]);
+        const auto mixed = after(over(planeAt(0, "slide", 4) + ", " + above, 100));
+        told(near(mixed[0], 200, 0.5) && mixed[1] <= 10.01, at + "a plane does not push it through a rectangle", mixed[0], mixed[1]);
+    }
+}
+
+// GOAL (P4.594): of several walls on a particle's way in one step the one it reaches first acts, in whatever order the file lists them.
+// WHY-THIS-SHAPE: at 20,000 a second one step goes past all of them, and the further one deletes, so what the nearer did shows in whether it lives. Both orders are read, or first in the file would pass as
+//       first on the way.
+// CONTROL: meet() keeping the first it finds, for flat ones (o_flat) -> "FAIL: collisionquad before collisionquad, listed last: the nearer wall acts"; and for spheres (o_ball) -> "FAIL: collisionsphere before ...";
+//       deleting at once when one deletes later (o_last) -> "... listed first: ...".
+void nearestFirst()
+{
+    const std::pair<std::string, std::string> nearer[] = {{"collisionquad", quadAt(-100, "stop")}, {"collisionplane", planeAt(-100, "stop")},
+                                                           {"collisionsphere", wall("collisionsphere", "stop", R"("origin": "0 -150 0", "radius": 50)")}};
+    const std::pair<std::string, std::string> further[] = {{"collisionquad", quadAt(-160, "delete")}, {"collisionplane", planeAt(-160, "delete")},
+                                                            {"collisionsphere", wall("collisionsphere", "delete", R"("origin": "0 -220 0", "radius": 60)")}};
+    for (const auto& [a, first] : nearer) {
+        for (const auto& [b, then] : further) {
+            for (const bool last : {false, true}) {
+                Walled run(Sent{.speed = {0, -20000, 0}, .operators = last ? then + ", " + first : first + ", " + then});
+                run.play(0, 0.5, 30);
+                told(run.motion.alive() == 1 && near(run.only().position[1], -100, 0.01), std::format("{} before {}, listed {}: the nearer wall acts", a, b, last ? "last" : "first"),
+                     double(run.motion.alive()), run.only().position[1]);
+            }
+        }
+    }
+}
+
+// GOAL (P4.595): a plane, a rectangle and a sphere stand where their control point is, turned as it is, their origin too; the same in turned, mirrored and sized layers, and for particles that stay in the
+//       scene; the scene's edges stand where the scene's are, however the layer lies. One that rises takes its particles along at its speed, by its point or by its layer.
+// WHY-THIS-SHAPE: the place a falling particle stops at is worked out from the point's place and angle. It is asked in the layer's space, where it is the same in every layer, so that one that takes the
+//       layer's turn or size for the point's fails in one of them.
+// CONTROL: whereIs() without the point's turn (m_turn) -> "FAIL: collisionplane in a plain layer: ..."; taking the point's place in the scene for that in the layer (m_scene, m_scene_mirrored) -> "FAIL:
+//       collisionquad in a turned layer: ..." and "FAIL: collisionsphere in a mirrored layer, staying in the scene: ..."; meet() not turning a sphere's origin (m_origin) -> "FAIL: collisionsphere in a plain layer: ..."; taking the scene's axes for the layer's (m_edges) -> "FAIL: the scene's edge is where the scene ends in a turned layer"; a wall's own
+//       speed left out (m_carries) -> "FAIL: collisionplane that rises by its point takes its particles along"; particle_motion.cpp's constructor not following the layer (m_layer) -> "... by its layer ...".
+void wallsFollow()
+{
+    const ParticleVec place{10, -60, 0};
+    const double angle = 0.5;
+    const double c = std::cos(angle), s = std::sin(angle);
+    // The surface 20 up from the point along what was its y, and a ball whose middle is 100 along what was its x and whose top is met at x = 0.
+    const auto surface = place[1] + (20 + s * (0 - place[0])) / c;
+    const double ballX = place[0] + 100 * c, ballY = place[1] + 100 * s, ballTop = ballY + std::sqrt(150 * 150 - ballX * ballX);
+    const std::tuple<std::string, std::string, double> shapes[] = {
+        {"collisionplane", R"("controlpoint": 1, "distance": 20)", surface},
+        {"collisionquad", R"("controlpoint": 1, "origin": "0 20 0", "size": "2000 2000")", surface},
+        {"collisionsphere", R"("controlpoint": 1, "origin": "100 0 0", "radius": 150)", ballTop}};
+    const std::pair<const char*, PuppetMatrix> layers[] = {{"a plain layer", translationMatrix(0, 0, 0)},
+                                                           {"a turned layer", poseMatrix({.position = {960, 540, 0}, .angles = {0, 0, 2.1}, .scale = {1, 1, 1}})},
+                                                           {"a mirrored layer", poseMatrix({.position = {960, 540, 0}, .angles = {0, 0, 0.4}, .scale = {-1, 1, 1}})},
+                                                           {"a sized layer", poseMatrix({.position = {960, 540, 0}, .angles = {0, 0, 0}, .scale = {3, 0.5, 1}})}};
+    ParticleFactors put;
+    put.points[1] = place;
+    put.angles[1] = ParticleVec{0, 0, angle};
+    for (const auto& [name, where, height] : shapes) {
+        for (const auto& [kind, layer] : layers) {
+            for (const int stays : {0, 1}) {
+                Walled run(Sent{.from = {0, 300, 0}, .speed = {0, -700, 0}, .operators = wall(name, "stop", where, 1), .flags = stays, .points = kTwoPoints});
+                run.play(0, 2, 30, layer, put);
+                const auto p = run.only().position;
+                told(near(p[0], 0, 0.05) && near(p[1], height, 0.05), std::format("{} in {}{}: it stands as its control point does", name, kind, stays ? ", staying in the scene" : ""), p[1], height);
+            }
+        }
+        for (const bool byLayer : {false, true}) {
+            for (const int stays : {0, 1}) {
+                // One in the layer goes with it, as its walls do.
+                if (byLayer && !stays) continue;
+                // Level, its top at 20 for the plane and the rectangle and at 150 for the ball, whose middle is the point.
+                const bool ball = name == "collisionsphere";
+                const std::string level = ball ? R"("controlpoint": 1, "radius": 150)" : where;
+                const double top = ball ? 150 : 20;
+                Walled run(Sent{.from = {0, top + 10, 0}, .operators = wall(name, "slide", level, byLayer ? 0 : 1), .gravity = 300, .flags = stays, .points = kTwoPoints});
+                double least = 1e9;
+                for (int frame = 0; frame <= 120; ++frame) {
+                    const double t = frame / 60.0, up = 120 * t;
+                    ParticleFactors rises;
+                    if (!byLayer) rises.points[1] = ParticleVec{0, up, 0};
+                    run.to(t, translationMatrix(0, byLayer ? up : 0, 0), rises);
+                    if (t > 1) least = std::min<double>(least, run.only().position[1] - (byLayer ? 0 : up) - top);
+                }
+                // Its speed in the scene, and no more than the step and a half the point is behind by below it.
+                told(near(run.only().velocity[1], 120, 1) && least > -4 && run.only().position[1] - (byLayer ? 0 : 240) - top < 1,
+                     std::format("{} that rises by its {} takes its particles along{}", name, byLayer ? "layer" : "point", stays ? ", staying in the scene" : ""), run.only().velocity[1], least);
+            }
+        }
+    }
+    for (const auto& [kind, layer] : layers) {
+        if (&layer == &layers[0].second) continue;
+        for (const int stays : {0, 1}) {
+            Walled run(Sent{.speed = {300, -900, 0}, .operators = wall("collisionbounds", "stop", R"("maxspeed": 0)"), .flags = stays});
+            run.play(0, 5, 30, layer);
+            const auto p = run.only().position;
+            const double x = layer[0] * p[0] + layer[4] * p[1] + layer[12], y = layer[1] * p[0] + layer[5] * p[1] + layer[13];
+            const double off = std::min({x, y, 1920 - x, 1080 - y});
+            // Straight on the way it was sent.
+            told(near(off, 0, 0.05) && near(p[1], -3 * p[0], 0.05) && p[0] > 1, std::format("the scene's edge is where the scene ends in {}{}", kind, stays ? ", staying in the scene" : ""), off, p[0]);
+        }
+    }
+}
+
+// GOAL (P4.596): collisions are the same at 30 and at 144 frames a second for every shape and behaviour, and after a late start and a gap: to 0.05 units while no more steps are due
+//       than are taken one by one, and past that for those that slide on, stop at or are deleted by a flat wall.
+// WHY-THIS-SHAPE: one that bounces is not asked past 128 steps: P4-45A gives 10 to 170 units for a few there, as its limit. The crowds are compared particle by particle.
+// CONTROL: follow() ending a step at the frame (n_frame, n_frame_dead) -> "FAIL: collisionplane bounce: 30 and 144 frames ..." and "FAIL: collisionquad delete: 30 ..."; kMostSteps 8 (n_strides, n_strides_gap) -> "... a late start ..." and "... a gap
+//       ..."; a rectangle letting go what ends the step 8 past it (n_long) -> "FAIL: collisionquad slide, 10 s: a late start ..." and (n_long_dead) "FAIL: collisionquad delete, 10 s: a gap ...".
+// COVERAGE-ASSERT: at least 30 particles are compared in each of the 20 cases, and of the bouncing ones 5 at least are on their way up.
+void wallsAnyRate()
+{
+    const auto file = [](const std::string& operators, double least, double most, double rate) {
+        return std::format(R"({{"material": "m", "maxcount": 1000, "emitter": [{{"name": "sphererandom", "rate": {}, "distancemin": 0, "distancemax": 60, "origin": "0 100 0"}}], "initializer": [
+            {{"name": "lifetimerandom", "min": {}, "max": {}}}, {{"name": "sizerandom", "min": 5, "max": 20}}, {{"name": "velocityrandom", "min": "-100 -50 0", "max": "100 50 0"}}],
+            "operator": [{{"name": "movement", "gravity": "0 -300 0"}}, {}], "renderer": [{{"name": "sprite"}}]}})", rate, least, most, operators);
+    };
+    const PuppetMatrix layer = translationMatrix(960, 100, 0);
+    const double end = 9.0123;
+    const std::pair<std::string, std::string> shapes[] = {{"collisionplane", R"("distance": -40, "plane": "0.2 1 0")"}, {"collisionquad", R"("origin": "0 -50 0", "plane": "0.2 1 0", "size": "4000 4000")"},
+                                                           {"collisionsphere", R"("origin": "10 -200 0", "radius": 150)"}, {"collisionbounds", R"("maxspeed": 0)"}};
+    std::size_t cases = 0;
+    const auto compare = [&](const std::string& name, const std::string& text, double until, bool byGap) {
+        Walled slow(text), fast(text), late(text), gap(text);
+        slow.play(0, until, 30, layer);
+        fast.play(0, until, 144, layer);
+        late.to(until, layer);
+        gap.play(0, byGap ? 1.0 : until - 1.4, 30, layer);
+        gap.to(until, layer);
+        const auto shown = slow.looks();
+        checkMany(shown.size() >= 30, name + ": at least 30 particles are compared", shown.size());
+        cases += shown.size() >= 30;
+        checkSame(shown, fast.looks(), name + ": 30 and 144 frames a second show the same particles");
+        checkSame(shown, late.looks(), name + ": a late start shows the same particles");
+        checkSame(shown, gap.looks(), name + ": a gap leaves the same particles");
+        return shown;
+    };
+    for (const auto& [name, where] : shapes) {
+        for (const char* then : {"bounce", "slide", "stop", "delete"}) {
+            // They live 2 s at most: 120 steps.
+            const auto shown = compare(std::format("{} {}", name, then), file(wall(name, then, where, 4), 1, 2, std::string(then) == "delete" ? 80 : 40), end, false);
+            std::size_t rising = 0;
+            for (const ParticleLook& look : shown) rising += look.velocity[1] > 0;
+            if (std::string(then) == "bounce") checkMany(rising >= 5, std::format("{}: the bouncing ones have hit", name), rising, shown.size());
+        }
+    }
+    for (const char* name : {"collisionplane", "collisionquad"}) {
+        for (const char* then : {"slide", "delete"}) {
+            // Level, so that one that slides on goes as evenly as before.
+            const std::string level = std::string(name) == "collisionplane" ? planeAt(-40, then) : quadAt(-40, then, 0, "1e5 1e5");
+            compare(std::format("{} {}, 10 s", name, then), file(level, 10, 10, std::string(then) == "delete" ? 60 : 4), 30.0123, true);
+        }
+    }
+    checkMany(cases == 20, "20 kinds of collisions are compared", cases);
+}
+
+// Two emitters' particles, a gap apart along x, the first going at `fast` along it.
+std::string pairOf(double gap, double fast, const std::string& flock)
+{
+    const auto emitter = [](double x, double speed) {
+        return std::format(R"({{"name": "sphererandom", "rate": 0, "instantaneous": 1, "distancemin": 0, "distancemax": 0, "origin": "{} 0 0", "directions": "1 0 0", "sign": "1 0 0",
+            "speedmin": {}, "speedmax": {}}})", x, speed, speed);
+    };
+    return std::format(R"({{"material": "m", "maxcount": 10, "emitter": [{}, {}], "initializer": [{{"name": "lifetimerandom", "min": 100, "max": 100}}],
+        "operator": [{{"name": "movement"}}, {{"name": "boids", {}}}], "renderer": [{{"name": "sprite"}}]}})", emitter(0, fast), emitter(gap, 0), flock);
+}
+
+// GOAL (P4.597): a flock's particles are drawn to those near them, pushed from those too near and take on their speed, each by its own factor, within its own distance of the file's; by a factor of 0 not at all;
+//       none is faster than the file's limit; and those born on one point come apart.
+// WHY-THIS-SHAPE: two particles have a closed form. Drawn together their gap is d cos(sqrt(2 f) t); pushed apart from within a distance a it goes to a by the same; their difference in speed falls by e^(-2 f t).
+//       A whole flock judged by eye or by its size would pass with a wrong factor, or with one part for another.
+// CONTROL: step() without the factor of the middle (f_together), of the push (f_apart) or of the speed (f_alike) -> "FAIL: ... by its factor" of each; particle_flock.cpp near() without the reach (f_reach) ->
+//       "FAIL: those past the neighbours' distance leave one be"; its `apart` that of the reach (f_near) -> "FAIL: those past the distance to keep are not pushed"; step() without the limit (f_limit) -> "FAIL: the speed limit
+//       holds", and with it always (f_limit_always) -> "FAIL: without its flag ..."; near() with no way of its own for those on one place (f_point) -> "FAIL: a flock born on one point comes apart".
+void flock()
+{
+    const auto after = [](double gap, double fast, const std::string& written, double rate) {
+        Walled run(pairOf(gap, fast, written));
+        run.play(0, 0.5, rate);
+        const auto all = run.looks();
+        check(all.size() == 2, "both of a flock of two are there");
+        return all.size() == 2 ? std::pair(double(all[1].position[0] - all[0].position[0]), std::pair(double(all[0].velocity[0]), double(all[1].velocity[0]))) : std::pair(-1e9, std::pair(-1e9, -1e9));
+    };
+    const auto written = [](double together, double apart, double alike, const std::string& rest) {
+        return std::format(R"("cohesionfactor": {}, "separationfactor": {}, "alignmentfactor": {}, {})", together, apart, alike, rest);
+    };
+    for (const double rate : {30.0, 144.0}) {
+        for (const double f : {0.0, 1.0, 4.0}) {
+            // One born as a step begins counts from the next.
+            const double acts = 0.5 - 1 / 60.0, turn = std::cos(std::sqrt(2 * f) * acts);
+            const double together = after(50, 0, written(f, 0, 0, R"("neighborthreshold": 60)"), rate).first;
+            told(near(together, 50 * turn, 1), std::format("a flock keeps together by its factor ({})", f), together, 50 * turn);
+            const double apart = after(20, 0, written(0, f, 0, R"("neighborthreshold": 100, "separationthreshold": 40)"), rate).first;
+            told(near(apart, 40 - 20 * turn, 1), std::format("a flock keeps its distance by its factor ({})", f), apart, 40 - 20 * turn);
+            const auto [first, second] = after(20, 40, written(0, 0, f, R"("neighborthreshold": 100)"), rate).second;
+            const double differ = 40 * std::exp(-2 * f * acts);
+            told(near(first - second, differ, 1.5) && near(first + second, 40, 0.1), std::format("a flock goes the same way by its factor ({})", f), first - second, differ);
+        }
+        const auto far = after(70, 40, written(4, 4, 4, R"("neighborthreshold": 45, "separationthreshold": 45)"), rate);
+        told(near(far.first, 50, 0.01) && near(far.second.first, 40, 0.01), "those past the neighbours' distance leave one be", far.first, far.second.first);
+        const double kept = after(50, 0, written(0, 4, 0, R"("neighborthreshold": 200, "separationthreshold": 45)"), rate).first;
+        told(near(kept, 50, 0.01), "those past the distance to keep are not pushed", kept);
+        const double held = after(500, 400, written(1, 1, 1, R"("flags": 1, "maxspeed": 50)"), rate).second.first;
+        told(near(held, 50, 0.01), "the speed limit holds", held);
+        const double free = after(500, 400, written(1, 1, 1, R"("flags": 0, "maxspeed": 50)"), rate).second.first;
+        told(near(free, 400, 0.01), "without its flag there is no speed limit", free);
+    }
+    Walled spring(R"({"material": "m", "maxcount": 100, "emitter": [{"name": "sphererandom", "rate": 10, "distancemin": 0, "distancemax": 0}], "initializer": [{"name": "lifetimerandom", "min": 5, "max": 5}],
+        "operator": [{"name": "movement"}, {"name": "boids", "separationthreshold": 20}], "renderer": [{"name": "sprite"}]})");
+    spring.play(0, 5, 60);
+    std::vector<std::pair<long, long>> places;
+    for (const ParticleLook& look : spring.looks()) places.push_back({std::lround(look.position[0] * 10), std::lround(look.position[1] * 10)});
+    std::ranges::sort(places);
+    const std::size_t all = places.size();
+    places.erase(std::ranges::unique(places).begin(), places.end());
+    checkMany(all >= 49 && places.size() >= 40, "a flock born on one point comes apart", places.size(), all);
+}
+
+// GOAL (P4.598): a flock seen again after a gap, or first seen late, is as full as one watched and as far on its way, also where a wall deletes it as it goes; with a wall no more than the room it has
+//       is alive, and none is past the wall.
+// WHY-THIS-SHAPE: single ones are not compared: a flock brought up to date is another flock (P4-45A). It has room for fewer than it would give off, so that who died when is what decides how many are there.
+//       "As far" is to 15 in 100: those watched were led by ones that died before the others' time, which one brought up to date does not follow; 11 in 100 were seen.
+// CONTROL: particle_motion.cpp's constructor not noting that the wall deletes flocks (k_deaths) -> "FAIL: a flock at a wall that deletes, after a late start: ..."; advance() not bringing what it gave off up to date
+//       together (k_settle) -> "FAIL: a flock, after a late start: it is as far on its way"; emit()'s `begin` half a longest life back (k_late) -> "FAIL: a flock, after a late start: as many are alive".
+void flockAgain()
+{
+    for (const bool dies : {false, true}) {
+        // 30 wide apart they are given off at 50 a second over a wall 200 below, which they meet after 2 s.
+        const std::string text = std::format(R"({{"material": "m", "maxcount": {}, "emitter": [{{"name": "sphererandom", "rate": 50, "distancemin": 0, "distancemax": 100}}], "initializer": [
+            {{"name": "lifetimerandom", "min": {}, "max": {}}}, {{"name": "velocityrandom", "min": "0 -100 0", "max": "0 -100 0"}}], "operator": [{{"name": "movement"}}, {{"name": "boids"}}{}],
+            "renderer": [{{"name": "sprite"}}]}})", dies ? 100 : 1000, dies ? 10 : 4, dies ? 10 : 4, dies ? ", " + planeAt(-200, "delete") : "");
+        const double end = 30.0123;
+        Walled watched(text), late(text), gap(text);
+        watched.play(0, end, 60);
+        late.to(end);
+        gap.play(0, 3, 60);
+        gap.to(end);
+        const auto height = [](const Walled& run) {
+            double sum = 0;
+            for (const ParticleLook& look : run.looks()) sum += look.position[1];
+            return run.motion.alive() > 0 ? sum / double(run.motion.alive()) : 1e9;
+        };
+        const double many = double(watched.motion.alive()), high = height(watched);
+        const std::string kind = dies ? "a flock at a wall that deletes" : "a flock";
+        told(dies ? many >= 80 && many <= 100 : many == 200, kind + ": it is full as it is watched", many);
+        for (const auto& [run, how] : {std::pair{&late, "after a late start"}, {&gap, "after a gap"}}) {
+            const double alive = double(run->motion.alive());
+            told(dies ? near(alive, many, 10) && alive <= 100 : alive == many, std::format("{}, {}: as many are alive", kind, how), alive, many);
+            told(near(height(*run), high, 0.15 * std::abs(high)), std::format("{}, {}: it is as far on its way", kind, how), height(*run), high);
+            const auto all = run->looks();
+            check(!dies || std::ranges::all_of(all, [](const ParticleLook& look) { return look.position[1] > -200.01; }), (kind + ": none is past the wall").c_str());
+            std::printf("  %s, %s: %.0f alive of %.0f, at %.1f of %.1f\n", kind.c_str(), how, alive, many, height(*run), high);
+        }
+    }
+}
+
+// GOAL (P4.599): the speed velocityrandom gives is turned as the control point its emitter stands on is, once: by the file's angle and by the layer's, also where the layer's speed does not reach it; not by
+//       another point's angle.
+// CONTROL: particle_motion.cpp made() not turning it (t_not) -> "FAIL: velocityrandom turns with its emitter's point (the file's angle)"; twice (t_twice) -> the same line; by the first point there is, whichever the emitter
+//       stands on (t_other) -> "FAIL: velocityrandom does not turn with another point".
+void velocityTurns()
+{
+    const auto file = [](int point, const std::string& angles, const std::string& rest) {
+        return std::format(R"({{"material": "m", "maxcount": 1, "controlpoint": [{{"id": 0}}, {{"id": 1{}}}], "emitter": [{{"name": "sphererandom", "rate": 0, "instantaneous": 1, "distancemin": 0,
+            "distancemax": 0, "controlpoint": {}}}], "initializer": [{{"name": "lifetimerandom", "min": 9, "max": 9}}, {{"name": "velocityrandom", "min": "100 0 0", "max": "100 0 0"{}}}],
+            "operator": [{{"name": "movement"}}], "renderer": [{{"name": "sprite"}}]}})", angles, point, rest);
+    };
+    const std::string half = R"(, "angles": "0 0 0.5235988")";
+    const auto goes = [](const std::string& text, const ParticleFactors& factors) {
+        ParticleMotion motion = running(text);
+        play(motion, 0, 1, 30, factors);
+        return motion.alive() == 1 ? motion.look(0, kFlat).position : std::array<float, 3>{-1e9f, -1e9f, 0};
+    };
+    ParticleFactors layers;
+    layers.angles[1] = ParticleVec{0, 0, 0.5235988};
+    // 30 degrees.
+    const auto led = [](const std::array<float, 3>& p) { return near(p[0], 86.603, 0.01) && near(p[1], 50, 0.01); };
+    const auto one = goes(file(1, half, ""), {}), two = goes(file(1, "", ""), layers), own = goes(file(1, half, R"(, "disabledinstanceoverrides": true)"), {}), other = goes(file(0, half, ""), {});
+    told(led(one), "velocityrandom turns with its emitter's point (the file's angle)", one[0], one[1]);
+    told(led(two), "velocityrandom turns with its emitter's point (the layer's angle)", two[0], two[1]);
+    told(led(own), "velocityrandom turns with its emitter's point (a speed of its own)", own[0], own[1]);
+    told(near(other[0], 100, 0.01) && near(other[1], 0, 0.01), "velocityrandom does not turn with another point", other[0], other[1]);
+}
+
+// GOAL (P4.600): 16,384 particles in one flock, all within one another's reach, on one place or spread, look at no more than 64 others each, and at an even part of those there; with as many walls as a system may
+//       have a particle is followed through no more than 8 hits in a step; and a full flock and a full system of 15 walls each leave a third of the frame's looks to the others.
+// WHY-THIS-SHAPE: others looked at and looks taken are counted, no time. The particles that meet walls are shut in a box a tenth as wide as what they go in a step, by bounces that lose nothing, so without its limit a step would
+//       have hundreds of hits.
+// CONTROL: particle_flock.cpp near() looking at all of them (h_all) -> "FAIL: ... no more than 64 others are looked at"; at half as many (h_few), or at none past 60 of the 90 they are spread over (h_uneven) -> "FAIL: ... an even part ..."; meet() without its limit of
+//       hits (h_hits) -> "FAIL: a particle is followed through no more than 8 hits in a step"; makeRoom() allowing any number (h_room, h_room_walls) -> "FAIL: a full flock leaves looks for others" and "FAIL: a full system of
+//       walls ...".
+// COVERAGE-ASSERT: at least 4 hits a step are counted, so the box is one.
+void hostileWalls()
+{
+    std::vector<ParticleFlock::Member> members;
+    for (const double wide : {0.0, 90.0}) {
+        members.clear();
+        for (std::uint64_t i = 0; i < 16384; ++i) members.push_back({{std::fmod(double(i) * 0.618034, 1) * wide, std::fmod(double(i) * 0.7548777, 1) * wide, 0}, {double(i % 2), 0, 0}, i * 7919});
+        ParticleFlock crowd;
+        crowd.gather(members, 200);
+        std::size_t most = 0, least = 1000;
+        double left = 0;
+        for (std::size_t i = 0; i < members.size(); i += 16) {
+            const auto near = crowd.near(members[i].position, members[i].id, 10);
+            most = std::max(most, near.count);
+            least = std::min(least, near.count);
+            left += near.middle[0] / 1024;
+        }
+        const std::string kind = wide > 0 ? "a crowd spread out" : "a crowd on one place";
+        checkMany(most <= ParticleFlock::kMostNear, kind + ": no more than 64 others are looked at", most);
+        checkMany(least >= 40 && near(left, wide / 2, 5), kind + ": an even part of those there is looked at", least, std::size_t(left));
+    }
+
+    std::string box;
+    for (int i = 0; i < 15; ++i) {
+        const char* const ways[] = {"1 0 0", "-1 0 0", "0 1 0", "0 -1 0"};
+        const ParticleVec at[] = {{-5, 0, 0}, {5, 0, 0}, {0, -5, 0}, {0, 5, 0}};
+        const std::size_t side = std::size_t(i % 4);
+        box += std::format(R"(, {{"name": "collisionquad", "plane": "{}", "origin": {}, "size": "3000 3000", "collisionbehavior": "bounce", "bouncefactor": 1}})", ways[side],
+                           vec(at[side][0], at[side][1], at[side][2]));
+    }
+    const auto file = [](int many, const std::string& operators) {
+        return std::format(R"({{"material": "m", "maxcount": 16384, "emitter": [{{"name": "sphererandom", "rate": 0, "instantaneous": {}, "distancemin": 0, "distancemax": 4, "directions": "1 1 0", "speedmin": 6000,
+            "speedmax": 6000}}], "initializer": [{{"name": "lifetimerandom", "min": 100, "max": 100}}], "operator": [{{"name": "movement"}}{}], "renderer": [{{"name": "sprite"}}]}})", many, operators);
+    };
+    Walled shut(file(1000, box));
+    shut.to(0);
+    shut.to(1 / 60.0);
+    // A step of each: its 15 walls once, and again for each hit; four to one look.
+    const std::size_t taken = shut.to(2 / 60.0);
+    const double hits = double(taken) * double(kForcesALook) / 1000 / 15 - 1;
+    told(shut.motion.alive() == 1000 && hits <= 9, "a particle is followed through no more than 8 hits in a step", hits, double(shut.motion.alive()));
+    told(hits >= 4, "a box as small as a step is hit often", hits);
+    std::printf("  a box as small as a step: %.1f hits a particle\n", hits);
+
+    // Met one after another, not over and over.
+    std::string floors;
+    for (int i = 0; i < 15; ++i) floors += ", " + planeAt(-1000 * i, "slide");
+    for (const auto& [name, operators] : {std::pair<const char*, std::string>{"a full flock", R"(, {"name": "boids"})"}, {"a full system of walls", floors}}) {
+        Walled full(file(16384, operators));
+        full.to(0);
+        std::size_t most = 0;
+        for (const double seconds : {0.0167, 0.05, 1.0, 1.0167, 60.0, 60.0167}) most = std::max(most, full.to(seconds));
+        checkMany(full.motion.alive() == 16384, std::string(name) + " is full", full.motion.alive());
+        checkMany(most <= kMaxSceneLooks * 2 / 3, std::string(name) + " leaves looks for others", most, kMaxSceneLooks);
+        std::printf("  %s: %zu of %zu looks at most\n", name, most, kMaxSceneLooks);
+    }
+}
+
+// GOAL (P4.600): whatever numbers a file, its layer or a control point gives a wall or a flock, all a particle is drawn with is finite.
+// CONTROL: particle_math.h bounded() passing its number on as it is (h_finite) -> "FAIL: every number drawn with walls and flocks is finite".
+// COVERAGE-ASSERT: the particles looked at are counted, and each of the shapes and behaviours runs.
+void finiteWalls()
+{
+    std::size_t looked = 0, runs = 0;
+    std::string bad;
+    const std::string numbers[] = {"1e6", "-1e6", "1e-30", "0", R"("nan")", "[]", "1e300"};
+    const auto drive = [&](const std::string& operators, double gravity, double scale) {
+        Walled run(std::format(R"({{"material": "m", "maxcount": 60, "flags": 1, "controlpoint": [{}], "emitter": [{{"name": "boxrandom", "rate": 20, "distancemax": "1000 1000 1000", "speedmin": 1e6,
+            "speedmax": 1e6}}], "initializer": [{{"name": "lifetimerandom", "min": 3, "max": 3}}, {{"name": "sizerandom", "min": 1e6, "max": 1e6}}],
+            "operator": [{{"name": "movement", "gravity": "{} {} 0", "drag": -1000}}, {}], "renderer": [{{"name": "sprite"}}]}})", kTwoPoints, gravity, -gravity, operators));
+        ++runs;
+        for (const double seconds : {0.0, 0.5, 0.52, 2.0, 30.0, 80000.0}) {
+            ParticleFactors factors;
+            factors.points[1] = ParticleVec{1e6 * std::sin(seconds), -1e6, 0};
+            factors.angles[1] = ParticleVec{0, seconds, seconds * 1e5};
+            run.to(seconds, poseMatrix({.position = {1e6 * seconds, 0, 0}, .angles = {0, 0, seconds}, .scale = {scale, scale, scale}}), factors);
+            for (const ParticleLook& look : run.looks()) {
+                ++looked;
+                for (const auto& three : {look.position, look.rotation, look.velocity}) {
+                    if (bad.empty() && !std::ranges::all_of(three, [](float v) { return std::isfinite(v); })) bad = std::format("at {} s with {}", seconds, operators);
+                }
+                if (bad.empty() && !std::isfinite(look.width)) bad = std::format("its size at {} s with {}", seconds, operators);
+            }
+        }
+    };
+    for (const std::string& n : numbers) {
+        for (const char* name : {"collisionplane", "collisionquad", "collisionsphere", "collisionbounds"}) {
+            for (const char* then : {"bounce", "slide", "stop", "delete"}) {
+                drive(std::format(R"({{"name": "{}", "collisionbehavior": "{}", "flags": 13, "controlpoint": 1, "bouncefactor": {}, "distance": {}, "radius": {}, "origin": "1e6 0 -1e6", "plane": "1e-300 1e6 0",
+                    "forward": "0 1 0", "size": "1e6 0"}})", name, then, n, n, n), 1e6, 1);
+            }
+        }
+        drive(std::format(R"({{"name": "boids", "neighborthreshold": {}, "separationthreshold": {}, "separationfactor": {}, "cohesionfactor": {}, "alignmentfactor": {}, "maxspeed": {}, "flags": 0}})", n, n, n, n, n, n),
+              1e6, 1e-9);
+    }
+    drive(wall("collisionquad", "bounce", R"("size": "1e6 1e6", "controlpoint": 1)", 5) + R"(, {"name": "boids", "neighborthreshold": 1e6})", 1e6, 1e150);
+    checkMany(looked >= 5000 && runs == 120, "the particles of 120 crafted systems are looked at", looked, runs);
+    check(bad.empty(), "every number drawn with walls and flocks is finite");
+    if (!bad.empty()) std::fprintf(stderr, "  first %s\n", bad.c_str());
+}
+
+// ---- colours and linked values (T74b) ----------------------------------------------------------------
+// Controls named from here on: control_batch.sh 2026-12-23 (T74b), --phase the phase they stand over, each restored green. The file broken is
+// backend/daemon/we_compat/particle_motion.cpp unless said.
+
+// Hue, saturation and brightness, 0 to 1.
+std::array<double, 3> huesOf(const ParticleVec& color)
+{
+    const double r = color[0], g = color[1], b = color[2], most = std::max({r, g, b}), wide = most - std::min({r, g, b});
+    if (wide <= 0) return {0, 0, most};
+    const double sixths = most == r ? (g - b) / wide : most == g ? 2 + (b - r) / wide : 4 + (r - g) / wide;
+    return {std::fmod(sixths / 6 + 1, 1.0), wide / most, most};
+}
+
+// A system in a layer that stands, in a scene that has run as long as its time says; or since `runtime`, where that is held.
+struct Timed {
+    ParticleMotion motion;
+    std::optional<double> runtime;
+    double day = 0.25;
+    ParticleSpace space;
+
+    explicit Timed(const std::string& text, std::optional<double> runtime = {}, double day = 0.25) : motion(running(text)), runtime(runtime), day(day) {}
+
+    std::size_t to(double seconds, const ParticleFactors& factors = {})
+    {
+        const double over = day + (runtime ? 0 : seconds / 86400);
+        space.scene = {{1920, 1080}, runtime.value_or(seconds), over - std::floor(over)};
+        std::size_t left = kMaxSceneLooks;
+        motion.advance(seconds, factors, space, kAll, left);
+        return kMaxSceneLooks - left;
+    }
+    void play(double from, double until, double rate, const ParticleFactors& factors = {})
+    {
+        for (double frame = std::ceil(from * rate); frame / rate < until; ++frame) to(frame / rate, factors);
+        to(until, factors);
+    }
+    std::vector<ParticleLook> looks() const
+    {
+        std::vector<ParticleLook> out;
+        for (std::size_t i = 0; i < motion.alive(); ++i) out.push_back(motion.look(i, space));
+        return out;
+    }
+    ParticleGiven given(std::size_t i = 0) const { return motion.given(i, nullptr, true); }
+};
+
+// Particles 40 wide, white and opaque, one at once unless said; its lists each begin with a comma.
+struct Linked {
+    std::string initializers;
+    std::string operators;
+    double life = 4;
+    std::string emitter = R"("rate": 0, "instantaneous": 1)";
+    int most = 1000;
+    std::string rest;
+    std::string renderer = R"({"name": "sprite"})";
+
+    operator std::string() const
+    {
+        return std::format(R"({{"material": "m", "maxcount": {}, "emitter": [{{"name": "sphererandom", "distancemin": 0, "distancemax": 0, {}}}], "initializer": [{{"name": "lifetimerandom",
+            "min": {}, "max": {}}}, {{"name": "sizerandom", "min": 40, "max": 40}}{}], "operator": [{{"name": "movement"}}{}], "renderer": [{}]{}}})",
+                           most, emitter, life, life, initializers, operators, renderer, rest);
+    }
+};
+std::string remap(bool once, const std::string& body) { return std::format(R"(, {{"name": "{}"{}}})", once ? "remapinitialvalue" : "remapvalue", body); }
+
+// GOAL (P4.601): the colours hsvcolorrandom gives lie within the file's hues, saturations and brightnesses, reach both ends of each, and take only as many hues as it says;
+//       those of colorlist are its own, each of them given, or as far off as its noises say, past red to the other side too. A layer's colour takes the place of both, unless
+//       overrides are disabled for it; a child that inherits one has its parent's particle's.
+// WHY-THIS-SHAPE: hue, saturation and brightness are worked back out of 2,000 colours here, and both ends are asked for: "within" alone passes for one colour.
+// CONTROL: coloredBy() going from 0 to the hue's end (c_hue), or taking saturation's range for the brightness (c_value) -> "FAIL: hsvcolorrandom: ... within the file's ranges"; passing
+//       over the steps (c_steps) -> "FAIL: huesteps gives that many hues"; never the last of a list (c_last) -> "FAIL: colorlist gives each of its colours"; the noise one way alone (c_noise) -> "FAIL: colorlist's noises ...";
+//       particle_reader.cpp settle() not asking whose a colour is (c_own) -> "FAIL: hsvcolorrandom: a layer's colour does not reach ..."; made() taking no layer's colour (c_layer) -> "FAIL: hsvcolorrandom: a layer's
+//       colour takes its place"; not taking the parent's (c_child) -> "FAIL: hsvcolorrandom: a child that inherits the colour has it".
+void colors()
+{
+    const auto of = [](const std::string& initializer, const ParticleFactors& factors = {}) {
+        Timed run(Linked{.initializers = ", " + initializer, .emitter = R"("rate": 0, "instantaneous": 2000)", .most = 2000});
+        run.to(0, factors);
+        std::vector<ParticleVec> out;
+        for (std::size_t i = 0; i < run.motion.alive(); ++i) out.push_back(run.given(i).color);
+        checkMany(out.size() == 2000, "2000 coloured particles are there", out.size());
+        return out;
+    };
+    // Every one within, and both ends of each range nearly reached.
+    const auto within = [](const std::vector<ParticleVec>& colors, const ParticleVec& least, const ParticleVec& most, double shift, const std::string& what) {
+        ParticleVec low{9, 9, 9}, high{-9, -9, -9};
+        for (const ParticleVec& color : colors) {
+            auto hues = huesOf(color);
+            hues[0] = std::fmod(hues[0] + shift, 1.0);
+            for (std::size_t i = 0; i < 3; ++i) {
+                low[i] = std::min(low[i], hues[i]);
+                high[i] = std::max(high[i], hues[i]);
+            }
+        }
+        bool held = true;
+        for (std::size_t i = 0; i < 3; ++i) {
+            const double slack = 0.02 * (most[i] - least[i]) + 1e-5;
+            held = held && low[i] >= least[i] - 1e-5 && low[i] <= least[i] + slack && high[i] <= most[i] + 1e-5 && high[i] >= most[i] - slack;
+        }
+        check(held, what.c_str());
+        for (std::size_t i = 0; !held && i < 3; ++i) std::fprintf(stderr, "  %.4f to %.4f, not %.4f to %.4f\n", low[i], high[i], least[i], most[i]);
+    };
+    const std::string hsv = R"({"name": "hsvcolorrandom", "huemin": 0.2, "huemax": 0.45, "saturationmin": 0.3, "saturationmax": 0.6, "valuemin": 0.7, "valuemax": 0.9)";
+    within(of(hsv + "}"), {0.2, 0.3, 0.7}, {0.45, 0.6, 0.9}, 0, "hsvcolorrandom: colours lie within the file's ranges and reach their ends");
+    // Up to 1, which is red again.
+    within(of(R"({"name": "hsvcolorrandom", "huemin": 0.9, "huemax": 1, "saturationmin": 1, "valuemin": 1})"), {0.4, 1, 1}, {0.5, 1, 1}, 0.5, "hsvcolorrandom: hues reach round to red");
+    std::array<int, 4> quarters{};
+    bool only = true;
+    for (const ParticleVec& color : of(R"({"name": "hsvcolorrandom", "huesteps": 4})")) {
+        const double hue = huesOf(color)[0] * 4, nearest = std::round(hue);
+        only = only && near(hue, nearest, 1e-4);
+        ++quarters[std::size_t(nearest) % 4];
+    }
+    told(only && std::ranges::min(quarters) >= 400, "huesteps gives that many hues", std::ranges::min(quarters));
+
+    const std::vector<ParticleVec> listed = {{1, 0, 0}, {0, 0.5, 0}, {0.25, 0, 1}};
+    const std::string list = R"({"name": "colorlist", "colors": ["1 0 0", "0 0.5 0", "0.25 0 1"])";
+    std::array<std::size_t, 4> times{};
+    for (const ParticleVec& color : of(list + "}")) {
+        const auto which = std::ranges::find_if(listed, [&](const ParticleVec& each) { return near(each[0], color[0], 1e-6) && near(each[1], color[1], 1e-6) && near(each[2], color[2], 1e-6); });
+        ++times[std::size_t(which - listed.begin())];
+    }
+    checkMany(times[3] == 0, "colorlist gives none but its colours", times[3]);
+    checkMany(std::min({times[0], times[1], times[2]}) >= 500, "colorlist gives each of its colours", times[0], times[2]);
+    // A hue of 0.02, saturation and brightness of a half.
+    within(of(R"({"name": "colorlist", "colors": ["0.5 0.28 0.25"], "huenoise": 0.1, "saturationnoise": 0.2, "valuenoise": 0.3})"), {0.42, 0.3, 0.2}, {0.62, 0.7, 0.8}, 0.5,
+           "colorlist's noises move a colour as far as they say, past red too");
+
+    ParticleFactors blue;
+    blue.color = ParticleVec{0, 0.25, 1};
+    for (const auto& [name, text] : {std::pair<std::string, std::string>{"hsvcolorrandom", hsv}, {"colorlist", list}}) {
+        const auto painted = [&](const std::string& rest) {
+            return std::ranges::count_if(of(text + rest, blue), [](const ParticleVec& c) { return near(c[0], 0, 1e-6) && near(c[1], 0.25, 1e-6) && near(c[2], 1, 1e-6); });
+        };
+        told(painted("}") == 2000, name + ": a layer's colour takes its place", 0);
+        told(painted(R"(, "disabledinstanceoverrides": true})") == 0, name + ": a layer's colour does not reach one with overrides disabled", 0);
+
+        Family family({{"top", Made{atOnceOnly(20), 5, ", " + text + "}", kMoves, childOf("a", "eventspawn")}},
+                       {"a", Made{atOnceOnly(1), 5, R"(, {"name": "inheritinitialvaluefromevent", "input": "setcolor"})"}}});
+        family.to(0);
+        const auto shown = [&](const char* file) {
+            std::vector<std::array<float, 4>> out;
+            for (const ParticleLook& look : family.looks(file)) out.push_back(look.color);
+            std::ranges::sort(out);
+            return out;
+        };
+        const auto parents = shown("top"), children = shown("a");
+        bool same = parents.size() == 20 && children.size() == 20 && parents.front() != parents.back();
+        for (std::size_t i = 0; same && i < 20; ++i) {
+            for (std::size_t c = 0; c < 3; ++c) same = same && near(parents[i][c], children[i][c], 1e-5);
+        }
+        told(same, name + ": a child that inherits the colour has it", double(parents.size()), double(children.size()));
+    }
+}
+
+// Why one is not what is wanted; empty when it is.
+std::string unlike(const ParticleGiven& got, const ParticleGiven& want)
+{
+    const auto three = [](const char* what, const ParticleVec& a, const ParticleVec& b) {
+        for (std::size_t i = 0; i < 3; ++i) {
+            if (!near(a[i], b[i], 1e-4 * (1 + std::abs(b[i])))) return std::format("its {} {:.4f} {:.4f} {:.4f}, not {:.4f} {:.4f} {:.4f}", what, a[0], a[1], a[2], b[0], b[1], b[2]);
+        }
+        return std::string();
+    };
+    if (!near(got.size, want.size, 1e-3)) return std::format("its size {:.4f}, not {:.4f}", got.size, want.size);
+    if (!near(got.alpha, want.alpha, 1e-5)) return std::format("its opacity {:.4f}, not {:.4f}", got.alpha, want.alpha);
+    for (const auto& [what, a, b] : {std::tuple{"place", got.position, want.position}, {"velocity", got.velocity, want.velocity}, {"rotation", got.rotation, want.rotation},
+                                     {"angular velocity", got.turning, want.turning}, {"colour", got.color, want.color}}) {
+        if (const std::string why = three(what, a, b); !why.empty()) return why;
+    }
+    return {};
+}
+
+// GOAL (P4.602): remapvalue and remapinitialvalue do what the documentation says: each input is what it is called; each output is changed, and nothing else; assign, multiply, add and
+//       subtract; the waves, a sine whole at a scale of 2; ranges, one that runs backwards and one of no width too; the two flags; which component is taken and which is given.
+// WHY-THIS-SHAPE: every number is worked out by hand from the file, and all of a particle is compared, not only what is meant to change. Each row runs as the initializer and as the operator,
+//       which have two ways to put a value. The particle for the system's time is born half a second after the system, so its age is told from it.
+// CONTROL: one break a kind. remapped() taking the particle's age for the system's time (l_system) -> "FAIL: remapvalue: input particlesystemtime", no speed (l_speed) -> "... input speed"; carry() turning for the angular velocity
+//       (particle_steps.cpp, l_turn) -> "FAIL: remapvalue: output angularvelocity"; remapFirst() the same (l_first) -> "FAIL: remapinitialvalue: output angularvelocity"; ParticleRemap::of() adding to subtract
+//       (l_subtract) -> "... operation subtract"; waved() whole at 1 (l_sine) -> "... wave sine", its square upside down (l_square), its saw not beginning again (l_saw), its triangle upside down (l_triangle) -> "... wave square", "saw" and "triangle"; remapped() not turning a range round (l_back) -> "... range 6 to 2", one of no width always 0 (l_flat) -> "... of no width, reached"; never keeping
+//       to the range (l_clamp) or always (l_clamps) -> "... kept in its range" and "... not kept", nor the output to 0 and 1 (l_limit) -> "... limited to 0 and 1"; the sum for the average (l_average) -> "... component average"; ParticleRemap::gives() true for all
+//       (particles.h, l_given) -> "... output component y"; a noise not of each particle (l_noise) -> "FAIL: remapvalue: simplexnoise ...", the layers of fbm left out (l_layers) -> "... fbmnoise is not ..."; its term not asked (l_term) -> "... comes in over the first half of the life".
+void linkedValues()
+{
+    std::size_t rows = 0;
+    // At 1 s of a life of 4. Control point 1 is 40 up, 2 is 30 to the right; the scene has run for `runtime` s, of a day that is 0.3 over.
+    const std::string points = R"(, "controlpoint": [{"id": 1, "offset": "0 40 0"}, {"id": 2, "offset": "30 0 0"}])";
+    struct Has {
+        std::string initializers;
+        std::string emitter;
+        std::string operators;
+    };
+    const auto shown = [&](bool once, const std::string& body, const Has& has, double runtime) -> std::optional<ParticleGiven> {
+        Timed run(Linked{.initializers = has.initializers + (once ? remap(true, body) : ""), .operators = has.operators + (once ? "" : remap(false, body)),
+                         .emitter = has.emitter.empty() ? R"("rate": 0, "instantaneous": 1)" : has.emitter, .most = 1, .rest = points},
+                  runtime, 0.3);
+        run.play(0, 1, 30);
+        if (run.motion.alive() != 1) return std::nullopt;
+        return run.given();
+    };
+    const auto row = [&](bool once, const std::string& what, const std::string& body, const std::function<void(ParticleGiven&)>& changes, const Has& has = {}, double runtime = 5) {
+        // The same without the remap, as it should be changed.
+        ParticleGiven want = shown(once, R"(, "output": "size", "operation": "add", "outputrangemax": 0)", has, runtime).value_or(ParticleGiven{});
+        changes(want);
+        const auto got = shown(once, body, has, runtime);
+        const std::string why = got ? unlike(*got, want) : "it is not there";
+        check(why.empty(), std::format("{}: {}", once ? "remapinitialvalue" : "remapvalue", what).c_str());
+        if (!why.empty()) std::fprintf(stderr, "  %s\n", why.c_str());
+        ++rows;
+    };
+    const auto size = [](double value) { return [value](ParticleGiven& given) { given.size = value; }; };
+    const std::string byRuntime = R"(, "input": "runtime", "inputrangemax": 10)", assigns = R"(, "operation": "assign")";
+    const std::string at = R"("rate": 0, "instantaneous": 1, "origin": "30 60 -15")", aside = R"("rate": 0, "instantaneous": 1, "origin": "30 0 0")";
+    for (const bool once : {false, true}) {
+        // Inputs. How far through its range each is, for the operator and for the initializer.
+        struct In {
+            const char* word;
+            std::string rest;
+            double always;
+            double first;
+            Has has;
+        };
+        const std::string hundred = R"(, "inputrangemax": 100)";
+        for (const In& each : std::initializer_list<In>{
+                 {"lifetime", "", 0.25, 0, {}},
+                 {"timeofday", "", 0.3, 0.3, {}},
+                 {"runtime", R"(, "inputrangemax": 10)", 0.5, 0.5, {}},
+                 {"particlesystemtime", R"(, "inputrangemax": 2)", 0.5, 0.25, {"", R"("rate": 2)", ""}},
+                 {"speed", hundred, 0.5, 0.5, {R"(, {"name": "velocityrandom", "min": "30 40 0", "max": "30 40 0"})", "", ""}},
+                 {"size", hundred, 0.4, 0.4, {}},
+                 {"opacity", "", 0.35, 0.35, {R"(, {"name": "alpharandom", "min": 0.35, "max": 0.35})", "", ""}},
+                 {"color", R"(, "inputcomponent": "x")", 0.2, 0.2, {R"(, {"name": "colorrandom", "min": "51 102 230", "max": "51 102 230"})", "", ""}},
+                 {"position", hundred + R"(, "inputcomponent": "y")", 0.6, 0.6, {"", at, ""}},
+                 {"velocity", hundred + R"(, "inputcomponent": "x")", 0.3, 0.3, {R"(, {"name": "velocityrandom", "min": "30 40 0", "max": "30 40 0"})", "", ""}},
+                 {"rotation", R"(, "inputrangemax": 2, "inputcomponent": "z")", 0.5, 0.5, {R"(, {"name": "rotationrandom", "min": "0 0 1", "max": "0 0 1"})", "", ""}},
+                 {"angularvelocity", R"(, "inputrangemax": 4, "inputcomponent": "z")", 0.25, 0.25, {R"(, {"name": "angularvelocityrandom", "min": "0 0 1", "max": "0 0 1"})", "", ""}},
+                 {"controlpoint", hundred + R"(, "inputcomponent": "y", "inputcontrolpoint0": 1)", 0.4, 0.4, {}},
+                 {"distancetocontrolpoint", hundred + R"(, "inputcontrolpoint0": 1)", 0.5, 0.5, {"", aside, ""}},
+                 {"distancebetweencontrolpoints", hundred + R"(, "inputcontrolpoint0": 1, "inputcontrolpoint1": 2)", 0.5, 0.5, {}}}) {
+            row(once, std::string("input ") + each.word, std::format(R"(, "input": "{}"{}{}, "outputrangemin": 100, "outputrangemax": 300)", each.word, each.rest, assigns),
+                size(100 + 200 * (once ? each.first : each.always)), each.has);
+        }
+
+        // Outputs, each led to half of its range by an opacity of a half, which no moment within a step changes.
+        struct Out {
+            const char* word;
+            std::string range;
+            std::function<void(ParticleGiven&)> changes;
+            Has has;
+        };
+        const std::string wide = R"("100 40 -20")", half = R"(, {"name": "alpharandom", "min": 0.5, "max": 0.5})";
+        const Has plain{half, "", ""}, goes{half + R"(, {"name": "velocityrandom", "min": "60 80 0", "max": "60 80 0"})", "", ""};
+        for (const Out& each : std::initializer_list<Out>{
+                 {"size", "60", size(30), plain},
+                 {"opacity", "0.6", [](ParticleGiven& g) { g.alpha = 0.3; }, plain},
+                 {"color", R"("1 0.5 0.2")", [](ParticleGiven& g) { g.color = {0.5, 0.25, 0.1}; }, plain},
+                 {"position", wide, [](ParticleGiven& g) { g.position = {50, 20, -10}; }, plain},
+                 {"velocity", wide, [](ParticleGiven& g) { g.velocity = {50, 20, -10}, g.position = {50, 20, -10}; }, goes},
+                 // As fast as half of it, the way it went.
+                 {"speed", "100", [](ParticleGiven& g) { g.velocity = {30, 40, 0}, g.position = {30, 40, 0}; }, goes},
+                 {"rotation", R"("0 0 3")", [](ParticleGiven& g) { g.rotation = {0, 0, 1.5}; }, plain},
+                 {"angularvelocity", R"("0 0 3")", [](ParticleGiven& g) { g.turning = {0, 0, 1.5}; }, plain},
+                 // From 50 off the point to 100, the same way.
+                 {"distancetocontrolpoint", R"(200, "outputcontrolpoint": 1)", [](ParticleGiven& g) { g.position = {60, -40, 0}; }, {half, aside, ""}}}) {
+            row(once, std::string("output ") + each.word, std::format(R"(, "input": "opacity"{}, "output": "{}", "outputrangemin": 0, "outputrangemax": {})", assigns, each.word, each.range), each.changes, each.has);
+        }
+
+        for (const auto& [word, value] : {std::pair{"assign", 1.5}, {"multiply", 60.0}, {"add", 41.5}, {"subtract", 38.5}}) {
+            row(once, std::string("operation ") + word, std::format(R"({}, "operation": "{}", "outputrangemax": 3)", byRuntime, word), size(value));
+        }
+
+        struct Wave {
+            const char* word;
+            double scale;
+            // Of its input's range, and what that gives.
+            double through;
+            double value;
+        };
+        for (const Wave& each : std::initializer_list<Wave>{{"none", 3, 0.3, 0.3}, {"sine", 1, 0.5, 1}, {"sine", 2, 0.25, 1}, {"sine", 2, 0.75, -1}, {"square", 1, 0.25, 1}, {"square", 1, 0.75, 0},
+                                                            {"saw", 1, 0.3, 0.3}, {"saw", 2, 0.7, 0.4}, {"triangle", 1, 0.25, 0.5}, {"triangle", 1, 0.5, 1}, {"triangle", 1, 0.75, 0.5}, {"triangle", 2, 0.5, 0}}) {
+            row(once, std::format("wave {}, a scale of {}, at {}", each.word, each.scale, each.through),
+                std::format(R"({}{}, "transformfunction": "{}", "transforminputscale": {}, "outputrangemin": 200, "outputrangemax": 300)", byRuntime, assigns, each.word, each.scale), size(200 + 100 * each.value), {},
+                10 * each.through);
+        }
+
+        const std::string hundreds = R"(, "outputrangemin": 200, "outputrangemax": 300)";
+        const auto ranged = [&](const char* what, double least, double most, const std::string& rest, double runtime, double value) {
+            row(once, what, std::format(R"(, "input": "runtime", "inputrangemin": {}, "inputrangemax": {}{}{})", least, most, assigns, rest), size(value), {}, runtime);
+        };
+        ranged("range 2 to 6", 2, 6, hundreds, 5, 275);
+        ranged("range 6 to 2", 6, 2, hundreds, 5, 225);
+        ranged("range of no width, reached", 5, 5, hundreds, 5, 300);
+        ranged("range of no width, not reached", 5, 5, hundreds, 4, 200);
+        ranged("past its range, kept in its range", 2, 6, hundreds, 8, 300);
+        ranged("before its range, kept in its range", 2, 6, hundreds + R"(, "flags": 1)", 1, 200);
+        ranged("past its range, not kept", 2, 6, hundreds + R"(, "flags": 0)", 8, 350);
+        ranged("before its range, not kept", 2, 6, hundreds + R"(, "flags": 0)", 1, 175);
+        ranged("its output limited to 0 and 1, from above", 2, 6, R"(, "outputrangemax": 4, "flags": 3)", 5, 1);
+        ranged("its output limited to 0 and 1, not from between", 2, 6, R"(, "outputrangemax": 1, "flags": 3)", 5, 0.75);
+        ranged("its output not limited to 0 and 1", 2, 6, R"(, "outputrangemax": 4, "flags": 1)", 5, 3);
+        row(once, "what a file leaves out", "", size(once ? 0 : 10));
+
+        // Components: x a tenth, y two and z six tenths of the range.
+        const Has placed{"", R"("rate": 0, "instantaneous": 1, "origin": "10 20 60")", ""};
+        const std::string byPlace = R"(, "input": "position", "inputrangemax": 100)" + assigns;
+        for (const auto& [word, value] : {std::pair{"x", 10.0}, {"y", 20.0}, {"z", 60.0}, {"sum", 90.0}, {"average", 30.0}, {"max", 60.0}, {"min", 10.0}, {"all", 30.0}}) {
+            row(once, std::string("component ") + word, std::format(R"({}, "inputcomponent": "{}", "outputrangemax": 100)", byPlace, word), size(value), placed);
+        }
+        const auto tints = [](double r, double g, double b) { return [=](ParticleGiven& given) { given.color = {r, g, b}; }; };
+        const std::string colors = R"(, "output": "color")";
+        row(once, "all components to all", byPlace + colors, tints(0.1, 0.2, 0.6), placed);
+        row(once, "one component to all", byPlace + colors + R"(, "inputcomponent": "z")", tints(0.6, 0.6, 0.6), placed);
+        row(once, "output component x", byPlace + colors + R"(, "inputcomponent": "average", "outputcomponent": "x")", tints(0.3, 1, 1), placed);
+        row(once, "output component y", byPlace + colors + R"(, "inputcomponent": "average", "outputcomponent": "y")", tints(1, 0.3, 1), placed);
+        row(once, "output component z", byPlace + colors + R"(, "inputcomponent": "average", "outputcomponent": "z")", tints(1, 1, 0.3), placed);
+    }
+    row(false, "it comes in over the first half of the life", byRuntime + assigns + R"(, "outputrangemax": 0, "blendinend": 0.5)", size(20));
+    checkMany(rows == 131, "131 rows of linked values are compared", rows);
+
+    // Noises: no number of them is the documentation's, so what is asked is that they are noises.
+    for (const bool once : {false, true}) {
+        const std::string name = once ? "remapinitialvalue: " : "remapvalue: ";
+        const auto sizes = [&](const std::string& wave, double runtime) {
+            const std::string body = byRuntime + assigns + std::format(R"(, "transformfunction": {}, "outputrangemin": 100, "outputrangemax": 200)", wave);
+            Timed run(Linked{.initializers = once ? remap(true, body) : "", .operators = once ? "" : remap(false, body), .emitter = R"("rate": 0, "instantaneous": 500)"}, runtime);
+            run.to(0);
+            std::vector<double> out;
+            for (std::size_t i = 0; i < run.motion.alive(); ++i) out.push_back(run.given(i).size);
+            return out;
+        };
+        const auto apart = [](const std::vector<double>& a, const std::vector<double>& b) {
+            double most = a.size() == b.size() ? 0 : 1e9;
+            for (std::size_t i = 0; i < std::min(a.size(), b.size()); ++i) most = std::max(most, std::abs(a[i] - b[i]));
+            return most;
+        };
+        const auto simplex = sizes(R"("simplexnoise")", 5), next = sizes(R"("simplexnoise")", 5.01), on = sizes(R"("simplexnoise")", 9);
+        const auto [low, high] = std::ranges::minmax(simplex);
+        told(simplex.size() == 500 && low >= 100 && high <= 200 && high - low > 50, name + "simplexnoise is each particle's own, within its range", low, high);
+        told(apart(simplex, next) < 2 && apart(simplex, on) > 20, name + "simplexnoise goes smoothly with its input", apart(simplex, next), apart(simplex, on));
+        const auto layered = sizes(R"("fbmnoise")", 5), one = sizes(R"("fbmnoise", "transformoctaves": 1)", 5), eight = sizes(R"("fbmnoise", "transformoctaves": 8)", 5);
+        told(apart(layered, one) > 5 && apart(layered, eight) > 1, name + "fbmnoise is not the same with other octaves", apart(layered, one), apart(layered, eight));
+    }
+}
+
+// GOAL (P4.603): linked values are the same at 30 and at 144 frames a second, after a late start and after a gap. One that goes by the scene's running time is as that was at that moment, 0 before the scene
+//       started, also in what particles set off meanwhile; one that goes by the time of day goes on past midnight.
+// WHY-THIS-SHAPE: the runs are compared particle by particle, and what a particle was given at its birth is worked out from its age, so all of them wrong alike fails too. What is
+//       multiplied over and over through a sine or a triangle is past the limits P4-45A states, and is not here.
+// CONTROL: remapped() taking the scene's present time for the particle's (m_late) -> "FAIL: runtime at 30 frames ..."; letting it go below 0 (m_before) -> "FAIL: runtime ... before the scene started"; the present day
+//       (m_day) -> "FAIL: the time of day ..."; past midnight without going back to 0 (m_midnight) -> "... at a late start, after 7 s ..."; the clock for the particle's moment (m_frame, m_start) -> "FAIL: place by the system's time: ..."; particle_steps.cpp step() putting
+//       half as much of an addition (m_often) -> "FAIL: added over and over at 30 frames ..."; particle_copies.cpp advance() not going back with the scene (m_copies, m_copies_late, m_copies_day) -> "FAIL: set off, after a gap: ..." and "...
+//       late start"; go() telling copies no scene (m_none) -> "FAIL: set off, at 30 ...".
+void linkedAnyRate()
+{
+    const std::string noise = R"(, "transformfunction": "fbmnoise", "transforminputscale": 3)", set = R"(, "operation": "assign")";
+    const std::pair<const char*, std::string> kinds[] = {
+        {"size by the life, a sine", remap(false, R"(, "transformfunction": "sine", "transforminputscale": 3, "outputrangemin": 0.5)")},
+        {"opacity by the running time, noise", remap(false, R"(, "input": "runtime", "output": "opacity")" + noise)},
+        {"colour by the place", remap(false, R"(, "input": "position", "inputrangemin": -50, "inputrangemax": 50, "output": "color")")},
+        {"speed by the life", remap(false, R"(, "output": "speed", "outputrangemin": 100, "outputrangemax": 20)" + set)},
+        {"place by the system's time", remap(false, R"(, "input": "particlesystemtime", "inputrangemax": 10, "output": "position", "outputcomponent": "y", "outputrangemax": 300)" + set)},
+        {"velocity by the running time, added", remap(false, R"(, "input": "runtime", "inputrangemax": 10, "output": "velocity", "operation": "add", "outputrangemin": "-1 0 0", "outputrangemax": "1 2 0")")},
+        {"distance by the life", remap(false, R"(, "output": "distancetocontrolpoint", "outputrangemin": 20, "outputrangemax": 200)" + set)},
+        {"rotation by the life", remap(false, R"(, "output": "rotation", "outputcomponent": "z", "outputrangemax": 6)" + set)},
+        {"life by the running time", remap(true, R"(, "input": "runtime", "inputrangemax": 9, "output": "lifetime", "outputrangemin": 0.6, "outputrangemax": 1.9)" + set)}};
+    const double end = 9.0123;
+    for (const auto& [name, text] : kinds) {
+        const bool once = text.find("remapinitialvalue") != std::string::npos;
+        const std::string file = Linked{.initializers = R"(, {"name": "velocityrandom", "min": "-60 -60 0", "max": "60 60 0"})" + (once ? text : std::string()), .operators = once ? std::string() : text,
+                                        .life = 1.9, .emitter = R"("rate": 37.317, "distancemax": 30)"};
+        Timed slow(file), fast(file), late(file), gap(file);
+        slow.play(0, end, 30);
+        fast.play(0, end, 144);
+        late.to(end);
+        gap.play(0, 3, 30);
+        gap.to(end);
+        const auto all = slow.looks();
+        checkMany(all.size() >= 50, std::string(name) + ": at least 50 particles are compared", all.size());
+        checkSame(all, fast.looks(), std::string(name) + ": 30 and 144 frames a second show the same particles");
+        checkSame(all, late.looks(), std::string(name) + ": a late start shows the same particles");
+        checkSame(all, gap.looks(), std::string(name) + ": a gap leaves the same particles");
+    }
+    for (const double rate : {30.0, 144.0}) {
+        // One unit further 60 times a second, and a fiftieth slower.
+        Timed run(Linked{.operators = remap(false, R"(, "input": "runtime", "output": "position", "outputcomponent": "y", "operation": "add", "outputrangemin": 1)") +
+                                      remap(false, R"(, "input": "runtime", "output": "velocity", "outputrangemin": "0.98 1 1")"),
+                         .emitter = R"("rate": 0, "instantaneous": 1)"});
+        run.play(0, 1, rate);
+        const double high = run.motion.alive() == 1 ? run.given().position[1] : -1e9;
+        told(near(high, 60, 0.05), std::format("added over and over at {} frames a second it is as much as at 60", rate), high);
+    }
+
+    // Its system had run for 3 s as the scene started. Size and opacity as it was born: 10 a second, and a hundredth, both past 1.
+    const std::string born = Linked{.initializers = remap(true, R"(, "input": "runtime", "inputrangemax": 100, "outputrangemin": 10, "outputrangemax": 1010, "flags": 0)" + set) +
+                                                    remap(true, R"(, "input": "timeofday", "inputrangemin": 0, "inputrangemax": 1, "output": "opacity", "outputrangemax": 86400)" + set),
+                                    .life = 4, .emitter = R"("rate": 13.317)", .rest = R"(, "starttime": 3)"};
+    // Midnight comes 5 s after the start.
+    const double before = 1 - 5 / 86400.0;
+    for (const auto& [how, until] : {std::pair{"30 frames a second", 2.0}, {"30 frames a second", 7.0}, {"144 frames a second", 7.0}, {"a late start", 2.0}, {"a late start", 7.0}, {"a gap", 7.0}}) {
+        Timed run(born, {}, before);
+        const std::string way = how;
+        if (way.starts_with("30")) run.play(0, until, 30);
+        else if (way.starts_with("144")) run.play(0, until, 144);
+        else if (way == "a gap") run.play(0, 1, 30);
+        run.to(until);
+        std::size_t early = 0, others = 0;
+        double worst = 0, worstEarly = 0, worstDay = 0;
+        for (std::size_t i = 0; i < run.motion.alive(); ++i) {
+            const double when = until - run.motion.age(i), day = std::fmod(86400 - 5 + when, 86400.0);
+            const ParticleGiven given = run.given(i);
+            (when < 0 ? early : others) += 1;
+            double& off = when < 0 ? worstEarly : worst;
+            off = std::max(off, std::abs(given.size - (10 + 10 * std::max(when, 0.0))));
+            worstDay = std::max(worstDay, std::abs(given.alpha - day));
+        }
+        told(others >= 20 && worst < 0.001, std::format("runtime at {}, after {} s: as it was at each one's birth", how, until), worst, double(others));
+        if (until < 4) told(early >= 20 && worstEarly < 0.001, std::format("runtime at {}: 0 for those born before the scene started", how), worstEarly, double(early));
+        // A float of 86,400 is within 0.004.
+        told(worstDay < 0.01, std::format("the time of day at {}, after {} s: as it was at each one's birth, past midnight too", how, until), worstDay);
+    }
+
+    // Set off four a second, each as wide as the time it was, and as opaque as the day.
+    const std::string child = Made{atOnceOnly(1), 3, remap(true, R"(, "input": "runtime", "inputrangemax": 100, "outputrangemax": 1000)" + set) +
+                                                         remap(true, R"(, "input": "timeofday", "inputrangemin": 0.25, "inputrangemax": 0.2511574074074074, "output": "opacity")" + set)};
+    // A second child follows its particle and leaves its own in the scene, for which time without frames is gone through in slices.
+    const std::string trails = Made{gives(R"("rate": 4)"), 3, remap(true, R"(, "input": "runtime", "inputrangemax": 100, "outputrangemax": 1000)" + set), "", "", 1};
+    std::vector<double> watched;
+    for (const char* how : {"at 30 frames a second", "at 144 frames a second", "after a late start", "after a gap"}) {
+        Family family({{"top", Made{gives(R"("rate": 4)"), 1, "", kMoves, childOf("a", "eventspawn") + ", " + childOf("b", "eventfollow")}}, {"a", child}, {"b", trails}});
+        const std::string way = how;
+        const double until = 11.1;
+        if (way.starts_with("at")) family.play(0, until, way.starts_with("at 30") ? 30 : 144);
+        else if (way == "after a gap") family.play(0, 2, 30);
+        family.to(until);
+        std::vector<double> wide, opaque;
+        for (const ParticleLook& look : family.looks("a")) {
+            wide.push_back(look.width);
+            opaque.push_back(look.color[3] * 100);
+        }
+        std::ranges::sort(opaque);
+        std::vector<double> times;
+        for (double when = 8.25; when < until; when += 0.25) times.push_back(when);
+        std::vector<double> half = times;
+        for (double& each : half) each *= 5;
+        checkAt(wide, half, 0.01, std::string("set off, ") + how + ": each goes by the running time it began at");
+        checkAt(opaque, times, 0.01, std::string("set off, ") + how + ": each goes by the time of day it began at");
+        std::vector<double> left;
+        for (const ParticleLook& look : family.looks("b")) left.push_back(look.width);
+        std::ranges::sort(left);
+        if (watched.empty()) watched = left;
+        checkMany(left.size() >= 20, std::string("left behind, ") + how + ": at least 20 are compared", left.size());
+        // Given off at a frame or at a slice of 1/25 s, so up to that much apart, at 5 a second.
+        checkAt(left, watched, 0.21, std::string("left behind, ") + how + ": each goes by the running time it began at");
+    }
+}
+
+// GOAL (P4.604): a linked lifetime is as long as its file says, for one remap or several in a row, its output limited, a wave that goes below 0, an input past its range, and a control point that is not
+//       there; and longestLife() is no less. What particles with such lives set off, bursts of them, is there as before after a time without frames.
+// WHY-THIS-SHAPE: longestLife() cuts every life, so to compare lives with it alone always passes: a bound too low shows as a life too short. 400 chains of made-up remaps are held against
+//       a second calculation, here, from what the documentation says; those worked out by hand are the ones reviews found wrong.
+// CONTROL: firstBounds() (particle_reader.cpp) not going below 0 for a sine (v_sine) -> "FAIL: life: a sine below 0"; longestLife() counting a chain by its first alone (v_chain) -> "FAIL: life: two in a row"; limiting to a half (v_limit) ->
+//       "FAIL: life: an output limited to 0 and 1"; taking no wave to reach its ends (v_many) -> "FAIL: life: 400 made-up chains ..."; taking a remap by a point for one that runs (v_point) -> "FAIL: life: a point that is not there"; its remapped() keeping no input in its range where the flag is off (v_clamp) ->
+//       "FAIL: life: an input past its range"; longestLife() half as long (v_longest) -> "FAIL: bursts of linked lives ...".
+// COVERAGE-ASSERT: at least 200 of the chains have a life to compare.
+void linkedLives()
+{
+    // Of the first, as it is told of; 0 for one that is never there. Its opacity `alpha`, 40 wide, after 7 s of the scene.
+    const auto lifeOf = [](const std::string& text, bool pointer = false) {
+        ParticleMotion motion = running(text);
+        ParticleTelling telling;
+        telling.births = true;
+        motion.tell(telling);
+        ParticleSpace space;
+        space.scene.runtime = 7;
+        const ParticlePoints points = particlePoints(read(text), {}, space, pointer ? std::optional(ParticleVec{30, 0, 0}) : std::nullopt, nullptr, {});
+        space.points = &points;
+        std::size_t left = kMaxSceneLooks;
+        motion.advance(0, {}, space, kAll, left);
+        const double life = motion.told().empty() ? 0 : motion.told().front().ends - motion.told().front().at;
+        if (read(text).longestLife() < life - 1e-4 * (1 + life)) check(false, "life: none is longer than longestLife()");
+        return life;
+    };
+    const auto file = [](double life, double alpha, const std::string& remaps, const std::string& rest = "") {
+        return std::string(Linked{.initializers = std::format(R"(, {{"name": "alpharandom", "min": {}, "max": {}}})", alpha, alpha) + remaps, .life = life, .rest = rest});
+    };
+    const auto living = [](const std::string& rest) { return remap(true, R"(, "output": "lifetime")" + rest); };
+    const std::string set = R"(, "operation": "assign")", byAlpha = R"(, "input": "opacity")";
+    const std::string far = living(R"(, "input": "distancetocontrolpoint", "inputcontrolpoint0": 1, "inputrangemax": 60, "outputrangemin": 1, "outputrangemax": 3)" + set);
+    const std::string away = R"(, "controlpoint": [{"id": 1, "flags": 1}])";
+    const auto is = [](double life, double want, const char* what) { told(near(life, want, 1e-4), std::string("life: ") + what, life, want); };
+    is(lifeOf(file(4, 1, living(byAlpha + R"(, "outputrangemax": 8, "flags": 3)"))), 4, "an output limited to 0 and 1");
+    is(lifeOf(file(4, 0.75, living(byAlpha + set + R"(, "transformfunction": "sine", "transforminputscale": 2, "outputrangemin": 3, "outputrangemax": 1)"))), 5, "a sine below 0");
+    is(lifeOf(file(0.1, 1, living(byAlpha + R"(, "outputrangemin": 1, "outputrangemax": 10)") + living(byAlpha + R"(, "outputrangemin": 1, "outputrangemax": 5)"))), 5, "two in a row");
+    is(lifeOf(file(4, 0, living(byAlpha + set + R"(, "inputrangemin": 0.5, "outputrangemin": 1, "outputrangemax": 2, "flags": 0)"))), 1, "an input past its range");
+    is(lifeOf(file(5, 1, far, away)), 5, "a point that is not there");
+    is(lifeOf(file(5, 1, far, away), true), 2, "a point that is there");
+
+    Dice dice(20261223);
+    const auto pick = [&](double least, double most) { return std::round(dice.between(least, most) * 100) / 100; };
+    std::size_t compared = 0, wrong = 0;
+    for (int n = 0; n < 400; ++n) {
+        const double alpha = pick(0, 1), base = pick(0, 6);
+        double life = base;
+        std::string remaps;
+        for (std::uint64_t i = 0, chain = 1 + dice.bits() % 3; i < chain; ++i) {
+            const std::pair<const char*, double> inputs[] = {{"opacity", alpha}, {"size", 40}, {"runtime", 7}, {"lifetime", 0}, {"particlesystemtime", 0}};
+            const char* const operations[] = {"assign", "multiply", "add", "subtract"};
+            const char* const waves[] = {"none", "sine", "square", "saw", "triangle"};
+            const auto [input, value] = inputs[dice.bits() % 5];
+            const std::size_t by = dice.bits() % 4, wave = dice.bits() % 5;
+            const double most = value > 1 ? 50 : 1, from = pick(-most, most), to = dice.bits() % 8 == 0 ? from : pick(-most, most), least = pick(-3, 6), last = pick(-3, 6), scale = pick(-2, 3);
+            const bool limits = dice.bits() % 4 == 0;
+            remaps += living(std::format(R"(, "input": "{}", "operation": "{}", "transformfunction": "{}", "transforminputscale": {}, "inputrangemin": {}, "inputrangemax": {}, "outputrangemin": {}, "outputrangemax": {},
+                "flags": {})", input, operations[by], waves[wave], scale, from, to, least, last, (limits ? 2 : 0) + int(dice.bits() % 2)));
+            const double through = from == to ? double(value >= to) : std::clamp((value - from) / (to - from), 0.0, 1.0);
+            const double turns = through * scale, share = turns - std::floor(turns);
+            const double at = wave == 0 ? through : wave == 1 ? std::sin(turns * std::numbers::pi) : wave == 2 ? double(share < 0.5) : wave == 3 ? share : share < 0.5 ? 2 * share : 2 - 2 * share;
+            double given = least + (last - least) * at;
+            if (limits) given = std::clamp(given, 0.0, 1.0);
+            life = std::max(by == 0 ? given : by == 1 ? life * given : by == 2 ? life + given : life - given, 0.0);
+        }
+        const double got = lifeOf(file(base, alpha, remaps));
+        compared += life > 0.1;
+        if (near(got, life, 1e-4 * (1 + life))) continue;
+        if (wrong++ == 0) std::fprintf(stderr, "  %.5f s, not %.5f: %s\n", got, life, remaps.c_str());
+    }
+    checkMany(compared >= 200, "at least 200 chains have a life to compare", compared);
+    checkMany(wrong == 0, "life: 400 made-up chains are as long as their files say", wrong);
+
+    // Of 2 s, linked to an opacity of 1 and written as 0.5: a burst of 50 every quarter of a second. The rate meets no frame.
+    const std::string burst = Made{atOnceOnly(50), 0.5, living(byAlpha + set + R"(, "outputrangemin": 1, "outputrangemax": 2)")};
+    for (const char* how : {"watched", "after a gap", "after a late start"}) {
+        for (const char* type : {"eventspawn", "eventdeath"}) {
+            Family family({{"top", Made{gives(R"("rate": 4)"), 0.5, "", kMoves, childOf("a", type)}}, {"a", burst}});
+            const std::string way = how;
+            if (way == "watched") family.play(0, 60.1, 30);
+            else if (way == "after a gap") family.play(0, 2, 30);
+            family.to(60.1);
+            // Eight births, or deaths, in the last 2 s.
+            checkMany(family.alive("a") == 400, std::format("bursts of linked lives, {}, {}: 8 of them live", type, how), family.alive("a"));
+        }
+    }
+}
+
+// GOAL (P4.605): as a layer's size and opacity change, the particles already there keep those they were given with, in what a remap puts in place of their own, adds or multiplies too, as they do without
+//       one, and new ones have the new. The rope trail of a particle that a remap places begins there, not where it was given off.
+// CONTROL: dress() taking the layer's present size and opacity (k_size, k_alpha) -> "FAIL: assign: ... keeps its size" and "FAIL: add: ... its opacity"; not taking any (k_none) -> "FAIL: assign: a new one ..."; counting it twice as a remap multiplies (k_twice) -> "FAIL: multiply: ... keeps its size"; without a remap (k_live) -> "FAIL: no remap: ... keeps its size"; particle_steps.cpp follow() not
+//       keeping where it was put (k_trail) -> "FAIL: a trail of a placed particle begins where it is put".
+void linkedKeeps()
+{
+    const std::string constant = R"(, "input": "runtime", "inputrangemax": 1000000, "outputrangemin": {0}, "outputrangemax": {0})";
+    for (const auto& [operation, own, given] : {std::tuple{"", 1.0, 0.0}, {"assign", 0.0, 1.0}, {"add", 1.0, 1.0}, {"multiply", 1.5, 0.0}}) {
+        const std::string by = operation;
+        const auto remaps = [&](const char* output, double value) {
+            return by.empty() ? "" : remap(false, std::format(R"(, "input": "runtime", "inputrangemax": 1000000, "outputrangemin": {0}, "outputrangemax": {0}, "output": "{1}", "operation": "{2}")", value, output, by));
+        };
+        Timed run(Linked{.initializers = R"(, {"name": "alpharandom", "min": 0.2, "max": 0.2})", .operators = remaps("size", by == "multiply" ? 1.5 : 30) + remaps("opacity", by == "multiply" ? 1.5 : 0.3),
+                         .life = 100, .emitter = R"("rate": 1)"});
+        ParticleFactors large, small;
+        large.size = 2;
+        large.alpha = 0.5;
+        small.size = 0.25;
+        run.play(0, 1.5, 30, large);
+        run.play(1.51, 2.5, 30, small);
+        const bool there = run.motion.alive() == 2;
+        const std::string name = by.empty() ? "no remap: " : by + ": ";
+        checkMany(there, name + "one from before the change and one from after it", run.motion.alive());
+        if (!there) continue;
+        const ParticleGiven before = run.given(0), after = run.given(1);
+        const double size = 40 * own + 30 * given, alpha = 0.2 * own + 0.3 * given;
+        told(near(before.size, 2 * size, 0.01), name + "one that is there keeps its size", before.size, 2 * size);
+        told(near(before.alpha, 0.5 * alpha, 1e-4), name + "one that is there keeps its opacity", before.alpha, 0.5 * alpha);
+        told(near(after.size, 0.25 * size, 0.01) && near(after.alpha, alpha, 1e-4), name + "a new one has the layer's present size and opacity", after.size, after.alpha);
+    }
+
+    const std::string trail = roped(R"({"name": "ropetrail", "length": 2, "segments": 8})", R"("rate": 10)", 3,
+                                    remap(false, R"(, "output": "position", "operation": "assign", "outputrangemin": "900 0 0", "outputrangemax": "1000 0 0")"));
+    const ParticleSystem system = read(trail);
+    for (const double rate : {30.0, 144.0}) {
+        Timed run(trail);
+        run.play(0, 2, rate);
+        std::size_t laid = 0;
+        double least = 1e9;
+        for (std::size_t i = 0; i < run.motion.alive(); ++i) {
+            const auto way = wayOf(run.motion, i, system);
+            laid += way.size();
+            for (const ParticlePast& each : way) least = std::min(least, each.position[0]);
+        }
+        told(laid >= 60 && least > 899.9, std::format("a trail of a placed particle begins where it is put, at {} frames a second", rate), least, double(laid));
+    }
+}
+
+// GOAL (P4.606): one remap refused for its noise, past the 8 a system may have, is listed and leaves all others working, before and after it; oscillatesize without bounds swings between 0.8 and 1.2 of the size;
+//       whatever numbers a file gives its remaps, what they cost is bounded by count and all a particle is drawn with is finite.
+// WHY-THIS-SHAPE: what is refused stands between two that are not and one that has no noise, as charging for it cost those after it. Noises and looks are counted, no time.
+// CONTROL: particle_reader.cpp remapped() charging for what it refuses (n_charge) -> "FAIL: ... leaves the others working"; refusing none (n_none) -> "FAIL: no system has more than 8 noises ..."; bounds of 0 and 1 (n_swing) ->
+//       "FAIL: oscillatesize without bounds ..."; particle_math.h bounded() passing its number on as it is (n_finite) -> "FAIL: every number drawn with linked values is finite"; particle_steps.cpp makeRoom() allowing any number
+//       (n_room) -> "FAIL: a full system of remaps leaves looks for others".
+// COVERAGE-ASSERT: the particles looked at are counted.
+void linkedRefused()
+{
+    const auto constant = [](const std::string& output, double value, const std::string& wave = "") {
+        return remap(false, std::format(R"(, "input": "runtime", "output": "{0}", "operation": "assign", "outputrangemin": {1}, "outputrangemax": {1}{2})", output, value, wave));
+    };
+    const std::string five = R"(, "transformfunction": "fbmnoise", "transformoctaves": 5)", one = R"(, "transformfunction": "simplexnoise")";
+    const std::string file = Linked{.operators = constant("opacity", 0.5, five) + constant("size", 7, five) + constant("color", 0.25, one) + constant("rotation", 2)};
+    const ParticleSystem system = read(file);
+    check(joined(system.leftOut) == "the noise of another remapvalue;", "a remap refused for its noise is listed, and alone");
+    if (joined(system.leftOut) != "the noise of another remapvalue;") std::fprintf(stderr, "  %s\n", joined(system.leftOut).c_str());
+    Timed run(file);
+    run.play(0, 1, 30);
+    const ParticleGiven given = run.motion.alive() == 1 ? run.given() : ParticleGiven{};
+    told(near(given.size, 40, 1e-3) && near(given.alpha, 0.5, 1e-5) && near(given.color[1], 0.25, 1e-5) && near(given.rotation[0], 2, 1e-5), "a remap refused for its noise leaves the others working", given.alpha,
+         given.rotation[0]);
+
+    Timed swings(Linked{.operators = R"(, {"name": "oscillatesize"})", .life = 100, .emitter = R"("rate": 0, "instantaneous": 300)"});
+    double least = 1e9, most = 0;
+    for (int frame = 0; frame < 150; ++frame) {
+        swings.to(frame / 30.0);
+        for (std::size_t i = 0; i < swings.motion.alive(); ++i) {
+            const double share = swings.given(i).size / 40;
+            least = std::min(least, share);
+            most = std::max(most, share);
+        }
+    }
+    told(least >= 0.7999 && least < 0.81 && most <= 1.2001 && most > 1.19, "oscillatesize without bounds swings between 0.8 and 1.2", least, most);
+
+    std::string layers, carries;
+    for (int i = 0; i < 16; ++i) {
+        layers += remap(false, R"(, "transformfunction": "fbmnoise", "transformoctaves": 3)");
+        carries += remap(false, i % 2 == 0 ? R"(, "output": "speed", "transformfunction": "sine")" : R"(, "output": "position", "operation": "add")");
+    }
+    int noises = 0;
+    for (const ParticleOperator& each : read(Linked{.operators = layers}).operators) {
+        if (const auto* remap = std::get_if<ParticleRemap>(&each)) noises += remap->noises();
+    }
+    checkMany(noises > 0 && noises <= 8, "no system has more than 8 noises in its linked values", std::size_t(noises));
+    Timed full(Linked{.operators = carries, .life = 1000, .emitter = R"("rate": 0, "instantaneous": 16384, "speedmin": 10, "speedmax": 10, "distancemax": 100)", .most = 16384});
+    full.to(0);
+    std::size_t looked = 0;
+    for (const double seconds : {0.0167, 0.05, 1.0, 1.0167, 60.0, 60.0167}) looked = std::max(looked, full.to(seconds));
+    checkMany(full.motion.alive() == 16384 && looked >= 16384, "a full system of remaps is followed", full.motion.alive(), looked);
+    checkMany(looked <= kMaxSceneLooks * 2 / 3, "a full system of remaps leaves looks for others", looked, kMaxSceneLooks);
+
+    std::size_t seen = 0, runs = 0;
+    std::string bad;
+    const char* const outputs[] = {"size", "opacity", "color", "position", "velocity", "speed", "rotation", "angularvelocity", "distancetocontrolpoint", "lifetime"};
+    const char* const inputs[] = {"runtime", "position", "velocity", "speed", "size", "distancebetweencontrolpoints"};
+    const char* const waves[] = {"none", "sine", "saw", "simplexnoise"};
+    for (const char* n : {"1e6", "-1e6", "1e-30", "0", R"("nan")", "[]", "1e300"}) {
+        for (std::size_t out = 0; out < 10; ++out) {
+            for (const char* operation : {"assign", "multiply", "add"}) {
+                const std::string body = std::format(R"(, "input": "{}", "inputcontrolpoint0": 1, "output": "{}", "outputcontrolpoint": 1, "operation": "{}", "transformfunction": "{}", "transforminputscale": {}, "inputrangemin": 0,
+                    "inputrangemax": {}, "outputrangemin": -1e6, "outputrangemax": {}, "flags": 0)", inputs[runs % 6], outputs[out], operation, waves[runs % 4], n, n, n);
+                Timed hostile(Linked{.initializers = R"(, {"name": "velocityrandom", "min": "-1e6 -1e6 0", "max": "1e6 1e6 0"})" + remap(true, body) + remap(true, body), .operators = remap(false, body) + remap(false, body) + remap(false, body),
+                                     .life = 3, .emitter = R"("rate": 20)", .most = 60});
+                ++runs;
+                for (const double seconds : {0.0, 0.5, 0.52, 2.0, 30.0, 80000.0}) {
+                    ParticleFactors factors;
+                    factors.points[1] = ParticleVec{1e6 * std::sin(seconds), -1e6, 0};
+                    factors.size = factors.alpha = factors.speed = 1e4;
+                    hostile.to(seconds, factors);
+                    for (const ParticleLook& look : hostile.looks()) {
+                        ++seen;
+                        bool finite = std::isfinite(look.width);
+                        for (const auto& three : {look.position, look.rotation, look.velocity}) finite = finite && std::ranges::all_of(three, [](float v) { return std::isfinite(v); });
+                        finite = finite && std::ranges::all_of(look.color, [](float v) { return std::isfinite(v); });
+                        if (bad.empty() && !finite) bad = std::format("at {} s with {}", seconds, body);
+                    }
+                }
+            }
+        }
+    }
+    checkMany(seen >= 10000 && runs == 210, "the particles of 210 crafted systems are looked at", seen, runs);
+    check(bad.empty(), "every number drawn with linked values is finite");
+    if (!bad.empty()) std::fprintf(stderr, "  first %s\n", bad.c_str());
+}
+
 } // namespace
 
 int main()
@@ -2444,7 +3807,12 @@ int main()
                                     Phase{"ropeHostile", ropeHostile}, Phase{"setOffTimes", setOffTimes}, Phase{"followers", followers},
                                     Phase{"childSettings", childSettings}, Phase{"inherits", inherits}, Phase{"grandchildren", grandchildren},
                                     Phase{"besideScripts", besideScripts}, Phase{"restarts", restarts}, Phase{"pointsOfParents", pointsOfParents},
-                                    Phase{"directions", directions}, Phase{"hostileCopies", hostileCopies}}) {
+                                    Phase{"directions", directions}, Phase{"hostileCopies", hostileCopies},
+                                    Phase{"wallsStop", wallsStop}, Phase{"rectangles", rectangles}, Phase{"pastItsEdge", pastItsEdge}, Phase{"nearestFirst", nearestFirst},
+                                    Phase{"wallsFollow", wallsFollow}, Phase{"wallsAnyRate", wallsAnyRate}, Phase{"flock", flock}, Phase{"flockAgain", flockAgain},
+                                    Phase{"velocityTurns", velocityTurns}, Phase{"hostileWalls", hostileWalls}, Phase{"finiteWalls", finiteWalls},
+                                    Phase{"colors", colors}, Phase{"linkedValues", linkedValues}, Phase{"linkedAnyRate", linkedAnyRate},
+                                    Phase{"linkedLives", linkedLives}, Phase{"linkedKeeps", linkedKeeps}, Phase{"linkedRefused", linkedRefused}}) {
         if (!phaseSelected(name)) continue;
         try {
             guardedPhase(name, run);

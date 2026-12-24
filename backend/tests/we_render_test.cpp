@@ -72,6 +72,7 @@
 #include <system_error>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -3912,6 +3913,146 @@ void childRest()
         const auto next = drawn->renderer->nextChange();
         if (each.goes) check(next.has_value(), each.name);
         else checkNotDue(next, each.name);
+    }
+}
+
+// GOAL (P4.608): the renderer draws colours of both kinds, and a size, an opacity and a colour that go by the scene's running time, as the time comes; a flock where its particles are, and a particle on the floor it fell on, in a plain layer and in a
+//       turned one. A value linked to the time of day goes by the clock on the wall, within the second and in a time zone changed meanwhile. A scene whose only moving thing is a linked value keeps asking for frames; one whose linked particles are gone does not.
+// WHY-THIS-SHAPE: each value is asked at 2.5 s and at 7.5 s, so one that never hears of the time, or is told it once, fails. The day's seconds are read from the system the renderer runs, as wide as the day is long, and held between this test's own
+//       looks at the clock before and after the frame: whole seconds would lie before the first of them.
+// CONTROL: control_batch.sh 2026-12-23 (T74b), the entry we_render_lavapipe as a game had the card, --phase particleLinked, each restored green; backend/daemon/we_render/scene_renderer.cpp unless said. stepParticles() telling no running time (z_runtime) ->
+//       "FAIL: a size linked to the running time ... no smaller" (z_runtime_opacity and _color: the opacity and the colour), 1.4 times it (z_fast) -> "... no larger"; no day (z_day) -> "FAIL: a value linked to the time of day goes by the clock within the second"; shareOfDay() by whole seconds (z_whole) -> the same; asking for the zone once (z_zone) ->
+//       "... follows a changed time zone"; fillParticles() mirroring each particle's place (z_place, z_place_plain) -> "FAIL: a flock, turned layer: each is drawn where it is" and "plain", twice as wide (z_wide) -> "...
+//       nothing else is drawn"; backend/daemon/we_compat/particle_motion.cpp coloredBy() giving hue, saturation and brightness for red, green and blue (z_hue, z_list) -> "FAIL: a colour by its hue is drawn" and "a colour of a list ..."; backend/daemon/we_compat/particle_steps.cpp
+//       meet() not called (z_floor, z_floor_turned) -> "FAIL: a particle lies on the floor of its layer" and "... of a turned layer"; a flock's centre passed over (z_flock, z_flock_turned) -> "... its particles draw together";
+//       backend/daemon/we_compat/particle_motion.cpp goesOn() false with some alive (z_rests) -> "FAIL: a scene with a linked value alone asks for frames", true with none (z_goes) -> "FAIL: a scene whose linked particles are gone ...".
+void particleLinked()
+{
+    const auto linked = [](const std::string& output, const std::string& least, const std::string& most) {
+        return std::format(R"({{"name": "remapvalue", "input": "runtime", "inputrangemax": 10, "output": "{}", "operation": "assign", "outputrangemin": {}, "outputrangemax": {}}})", output, least, most);
+    };
+    const std::string floor = R"({"name": "movement", "gravity": "0 -200 0"}, {"name": "collisionplane", "plane": "0 1 0", "distance": -10, "collisionbehavior": "slide"})";
+    const std::string turned = R"(, "angles": "0 0 1.5707963267949")";
+    const Rgba red{255, 0, 0, 255}, blue{0, 0, 255, 255};
+    {
+        const Files files = systems({{"hue", Sys{.size = 8, .more = R"(, {"name": "hsvcolorrandom", "huemin": 0.33333333, "huemax": 0.33333333, "saturationmin": 1, "valuemin": 1})"}},
+                                     {"list", Sys{.size = 8, .more = R"(, {"name": "colorlist", "colors": ["0 0 1"]})"}},
+                                     {"size", Sys{.operators = linked("size", "0", "32")}},
+                                     {"opacity", Sys{.size = 8, .operators = linked("opacity", "0", "1")}},
+                                     {"color", Sys{.size = 8, .operators = linked("color", R"("0 0 0")", R"("0 1 0")")}},
+                                     {"floor", Sys{.size = 6, .operators = floor}}});
+        auto drawn = live(sceneJson(wayLayer(1, "hue", "10 40") + wayLayer(2, "list", "30 40") + wayLayer(3, "size", "50 35") + wayLayer(4, "opacity", "10 15") + wayLayer(5, "color", "30 10") +
+                                    wayLayer(6, "floor", "90 35") + wayLayer(7, "floor", "70 10", turned)), files);
+        if (!drawn) return;
+        const Frame early = framesTo(*drawn, 0, 2.5), later = framesTo(*drawn, 2.51, 7.5);
+        checkPixel(early, 20, 20, kGreen, "a colour by its hue is drawn");
+        checkPixel(early, 60, 20, blue, "a colour of a list is drawn");
+        // 8 pixels to either side of (100, 30), then 24.
+        checkPixel(early, 105, 30, red, "a size linked to the running time is what it is at 2.5 s, no smaller");
+        checkPixel(early, 111, 30, kClear, "a size linked to the running time is what it is at 2.5 s, no larger");
+        checkPixel(later, 121, 30, red, "a size linked to the running time is what it is at 7.5 s, no smaller");
+        checkPixel(later, 127, 30, kClear, "a size linked to the running time is what it is at 7.5 s, no larger");
+        // Over (26, 51, 77).
+        checkPixel(early, 20, 70, {83, 38, 58, 255}, "an opacity linked to the running time is what it is at 2.5 s");
+        checkPixel(later, 20, 70, {198, 13, 19, 255}, "an opacity linked to the running time is what it is at 7.5 s");
+        checkPixel(early, 60, 80, {0, 64, 0, 255}, "a colour linked to the running time is what it is at 2.5 s");
+        checkPixel(later, 60, 80, {0, 191, 0, 255}, "a colour linked to the running time is what it is at 7.5 s");
+        // 10 below where each started, which in the turned layer is to the right.
+        checkPixel(early, 180, 50, red, "a particle lies on the floor of its layer");
+        checkPixel(early, 180, 30, kClear, "a particle that fell is not where it started");
+        checkPixel(early, 160, 80, red, "a particle lies on the floor of a turned layer");
+        checkPixel(early, 140, 80, kClear, "a particle that fell in a turned layer is not where it started");
+    }
+    for (const bool turns : {false, true}) {
+        const std::string of = turns ? "a flock, turned layer: " : "a flock, plain layer: ";
+        const std::string pair = Sys{.gives = R"("rate": 0, "instantaneous": 6, "distancemin": 18, "distancemax": 18)",
+                                     .operators = R"({"name": "movement"}, {"name": "boids", "neighborthreshold": 200, "separationfactor": 0, "alignmentfactor": 0, "cohesionfactor": 2})"};
+        auto drawn = live(sceneJson(wayLayer(1, "pair", "60 25", turns ? turned : "")), systems({{"pair", pair}}));
+        if (!drawn) return;
+        const auto places = [&] {
+            std::vector<std::array<float, 3>> out;
+            const ParticleMotion* motion = onlyMotion(*drawn);
+            for (std::size_t i = 0; motion != nullptr && i < motion->alive(); ++i) out.push_back(motion->look(i, {}).position);
+            return out;
+        };
+        const auto wide = [](const std::vector<std::array<float, 3>>& all) {
+            double most = 0;
+            for (const auto& a : all) {
+                for (const auto& b : all) most = std::max(most, std::hypot(double(a[0]) - b[0], double(a[1]) - b[1]));
+            }
+            return most;
+        };
+        drawn->at(0);
+        const double before = wide(places());
+        const Frame f = framesTo(*drawn, 0.01, 0.4);
+        const auto now = places();
+        if (now.size() != 6) return harnessFailure("the flock's six particles are not all there");
+        check(before > 20 && wide(now) < 0.95 * before, (of + "its particles draw together").c_str());
+        if (!(wide(now) < 0.95 * before)) std::fprintf(stderr, "  %.2f wide, %.2f before\n", wide(now), before);
+        bool shown = true;
+        for (const auto& [x, y, z] : now) {
+            const double across = 60 + (turns ? -y : x), up = 25 + (turns ? x : y);
+            const auto px = std::uint32_t(std::clamp(2 * across, 0.0, 199.0)), py = std::uint32_t(std::clamp(100 - 2 * up, 0.0, 99.0));
+            shown = shown && near(f.at(px, py), red);
+        }
+        check(shown, (of + "each is drawn where it is").c_str());
+        int lit = 0;
+        for (std::uint32_t y = 0; y < 100; ++y) {
+            for (std::uint32_t x = 0; x < 200; ++x) lit += near(f.at(x, y), red);
+        }
+        // Each covers 12 by 12.
+        check(lit > 0 && lit <= 6 * 13 * 13, (of + "nothing else is drawn").c_str());
+    }
+    {
+        const char* const written = std::getenv("TZ");
+        struct Zone {
+            std::optional<std::string> before;
+            ~Zone()
+            {
+                if (before) ::setenv("TZ", before->c_str(), 1);
+                else ::unsetenv("TZ");
+                ::tzset();
+            }
+        } const zone{written != nullptr ? std::optional<std::string>(written) : std::nullopt};
+        ::setenv("TZ", "UTC0", 1);
+        const std::string day = Sys{.life = 100000, .operators = R"({"name": "remapvalue", "input": "timeofday", "output": "size", "operation": "assign", "outputrangemin": 0, "outputrangemax": 86400})"};
+        auto drawn = live(sceneJson(wayLayer(1, "day", "50 25")), systems({{"day", day}}));
+        if (!drawn) return;
+        const auto clock = [] {
+            std::timespec now{};
+            ::clock_gettime(CLOCK_REALTIME, &now);
+            return double(now.tv_sec) + double(now.tv_nsec) / 1e9;
+        };
+        const auto goesBy = [&](double seconds, double ahead) {
+            const double before = clock();
+            drawn->at(seconds);
+            const double after = clock();
+            const ParticleMotion* motion = onlyMotion(*drawn);
+            if (motion == nullptr || motion->alive() != 1) return false;
+            // A float this large is within 0.004.
+            const double late = std::fmod(motion->given(0, nullptr, true).size - std::fmod(before + ahead, 86400) + 0.01 + 86400, 86400);
+            if (late <= after - before + 0.02) return true;
+            std::fprintf(stderr, "  %.3f s past the clock before the frame, which took %.3f\n", late - 0.01, after - before);
+            return false;
+        };
+        bool held = true;
+        for (int i = 0; i < 5; ++i) {
+            held = goesBy(0.1 * (i + 1), 0) && held;
+            std::this_thread::sleep_for(std::chrono::milliseconds(130));
+        }
+        check(held, "a value linked to the time of day goes by the clock within the second");
+        ::setenv("TZ", "XYZ-5:30", 1);
+        // It may be asked for once a second.
+        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+        check(goesBy(1, 19800), "a value linked to the time of day follows a changed time zone");
+    }
+    for (const bool lives : {true, false}) {
+        auto drawn = live(sceneJson(wayLayer(1, "one", "50 25")), systems({{"one", Sys{.life = lives ? 100 : 0.2, .operators = linked("size", "4", "40")}}}));
+        if (!drawn) return;
+        framesTo(*drawn, 0, 1, 20);
+        const auto next = drawn->renderer->nextChange();
+        if (lives) check(next.has_value(), "a scene with a linked value alone asks for frames");
+        else checkNotDue(next, "a scene whose linked particles are gone comes to rest");
     }
 }
 
@@ -9593,7 +9734,7 @@ int main(int argc, char** argv)
         {"blockTexture", blockTexture}, {"volumeTexture", volumeTexture}, {"keyframes", keyframes},
         {"particleDrawing", particleDrawing}, {"particleSharing", particleSharing}, {"particleFinished", particleFinished},
         {"particleTrail", particleTrail}, {"particleRefract", particleRefract}, {"particleCopies", particleCopies},
-        {"particleHidden", particleHidden}, {"particleFacing", particleFacing},
+        {"particleHidden", particleHidden}, {"particleFacing", particleFacing}, {"particleLinked", particleLinked},
         {"ropeDrawing", ropeDrawing}, {"ropeCurve", ropeCurve}, {"ropeRefract", ropeRefract}, {"ropeLimits", ropeLimits}, {"ropeFacing", ropeFacing},
         {"childDrawing", childDrawing}, {"childOneDraw", childOneDraw}, {"childSizes", childSizes}, {"childRest", childRest}, {"childFollows", childFollows},
         {"childUnseen", childUnseen}, {"childScripts", childScripts}, {"childHidden", childHidden},

@@ -13,6 +13,9 @@
 #include <format>
 #include <iterator>
 #include <limits>
+#include <numbers>
+#include <span>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -24,7 +27,7 @@ using Json = nlohmann::ordered_json;
 
 // Within these every place, size and time worked out from the file is finite.
 constexpr double kMost = 1e6;
-constexpr double kMostSeconds = 86400;
+constexpr double kMostSeconds = kDaySeconds;
 constexpr double kMostRate = 1e5;
 constexpr double kTurn = 6.283185307179586;
 // Of a rope trail: Wallpaper Engine keeps a place of the way no more than once a frame, taken as a 60th of a second, so that its shortest
@@ -78,6 +81,15 @@ constexpr std::int64_t kArc = 8;
 constexpr std::int64_t kRestarts = 16;
 // A sprite's.
 constexpr std::int64_t kFacesInScene = 1;
+// A remap's: the stock rain on a screen, which stops and goes, has both; one that is to flicker has none, so without flags it has the first.
+constexpr std::int64_t kClampsInput = 1;
+constexpr std::int64_t kLimitsOutput = 2;
+// Of particles that flock.
+constexpr std::int64_t kClampsSpeed = 1;
+// A wall's, in the documentation's order: the last two are on the stock snow that comes to lie on the ground.
+constexpr std::int64_t kAtControlPoint = 1;
+constexpr std::int64_t kByEdge = 4;
+constexpr std::int64_t kStopsTurning = 8;
 // A child's: the stock thunderbolt has the first on those that reach between particles, the second on the glow of each of its periods.
 constexpr std::int64_t kPointsAtParticles = 1;
 constexpr std::int64_t kRestartsWithPeriods = 2;
@@ -119,6 +131,14 @@ public:
         m_read.push_back(key);
         for (double& axis : read) axis = std::isfinite(axis) ? std::clamp(axis, -kMost, kMost) : 0;
         return read;
+    }
+
+    // The same, but one written as a number is every axis's.
+    ParticleVec same(const char* key, const ParticleVec& otherwise)
+    {
+        if (!find(key).is_number()) return vec(key, otherwise);
+        const double one = number(key, 0);
+        return {one, one, one};
     }
 
     std::int64_t whole(const char* key) { return std::int64_t(number(key, 0, 0, 4294967295.0)); }
@@ -211,15 +231,21 @@ enum class Carried { Place, Speed };
 
 // How an operator that is not run would carry particles away from where they start; nothing for any other, which only slows, holds or
 // changes them.
-std::optional<Carried> carries(Module& module, const std::string& name)
+std::optional<Carried> carries(const std::string& name)
 {
-    if (name == "remapvalue") {
-        const std::string output = module.text("output");
-        if (output == "position") return Carried::Place;
-        return output == "velocity" || output == "speed" ? std::optional(Carried::Speed) : std::nullopt;
-    }
     if (name == "movementpath") return Carried::Place;
-    return name == "boids" || name == "forcepath" ? std::optional(Carried::Speed) : std::nullopt;
+    return name == "forcepath" ? std::optional(Carried::Speed) : std::nullopt;
+}
+
+// The small letters of what a file writes: the spellings INFERRED here are the documentation's words run together.
+std::string wordOf(std::string_view written)
+{
+    std::string out;
+    for (const char c : written) {
+        if (c >= 'A' && c <= 'Z') out += char(c - 'A' + 'a');
+        else if (c >= 'a' && c <= 'z') out += c;
+    }
+    return out;
 }
 
 class Reader {
@@ -418,6 +444,17 @@ private:
             listUnread(module, name + "'s");
             return;
         }
+        if (name == "remapinitialvalue") {
+            if (const auto remap = remapped(module, name, true)) m_out.initializers.push_back({.kind = Kind::Remap, .remap = *remap});
+            return;
+        }
+        if (name == "hsvcolorrandom" || name == "colorlist") {
+            ParticleInitializer out{.kind = Kind::Color, .coloring = name == "colorlist" ? palette(module) : hues(module)};
+            out.own = module.on("disabledinstanceoverrides");
+            listUnread(module, name + "'s");
+            if (!std::holds_alternative<std::monostate>(out.coloring)) m_out.initializers.push_back(std::move(out));
+            return;
+        }
         const auto known = std::ranges::find_if(kKnown, [&](const Known& k) { return name == k.name; });
         if (known == std::end(kKnown)) {
             ParticleInitializer out{.kind = Kind::Placing, .placing = placing(module, name)};
@@ -438,7 +475,7 @@ private:
         out.own = module.on("disabledinstanceoverrides");
         listUnread(module, name + "'s");
         if (out.kind == Kind::Lifetime) {
-            for (ParticleVec* side : {&out.min, &out.max}) (*side)[0] = std::clamp((*side)[0], 0.0, kMostSeconds);
+            for (ParticleVec* side : {&out.min, &out.max}) (*side)[0] = std::clamp((*side)[0], 0.0, kLongestParticleLife);
         }
         // The last one is what they are given.
         if (out.kind == Kind::Size) m_width = std::max(std::abs(out.min[0]), std::abs(out.max[0])) / 2;
@@ -451,11 +488,7 @@ private:
     std::optional<ParticleInherit> inherited(Module& module, const std::string& name)
     {
         const std::string written = module.text("input");
-        std::string word;
-        for (const char c : written) {
-            if (c >= 'A' && c <= 'Z') word += char(c - 'A' + 'a');
-            else if (c >= 'a' && c <= 'z') word += c;
-        }
+        std::string word = wordOf(written);
         ParticleInherit out;
         if (word.empty()) return out;
         using enum ParticleInherit::By;
@@ -474,6 +507,160 @@ private:
         }
         leaveOut(name + "'s input", written);
         return std::nullopt;
+    }
+
+    static ParticleColoring hues(Module& module)
+    {
+        // INFERRED: the clips of the two stock files that write next to nothing show any hue, none less than half as strong or bright as it can be.
+        ParticleHues out;
+        const std::array<const char*, 3> least{"huemin", "saturationmin", "valuemin"}, most{"huemax", "saturationmax", "valuemax"};
+        for (std::size_t i = 0; i < 3; ++i) {
+            out.min[i] = module.number(least[i], out.min[i], 0, 1);
+            out.max[i] = module.number(most[i], out.max[i], 0, 1);
+        }
+        out.steps = std::floor(module.number("huesteps", 0, 0));
+        return out;
+    }
+
+    // Nothing without a colour.
+    ParticleColoring palette(Module& module)
+    {
+        ParticlePalette out;
+        const Json& list = module.member("colors");
+        for (std::size_t i = 0; list.is_array() && i < list.size(); ++i) {
+            if (isDriven(list[i])) leaveOut("colorlist's changing colors");
+            const Json& each = plainValue(list[i]);
+            ParticleVec read{};
+            if (out.count == out.colors.size() || !each.is_string() || !readNumbers(each.get_ref<const std::string&>(), read)) {
+                leaveOut("part of colorlist's colors");
+                break;
+            }
+            for (double& c : read) c = std::isfinite(c) ? std::clamp(c, 0.0, 1.0) : 0;
+            out.colors[out.count++] = read;
+        }
+        out.noise = {module.number("huenoise", 0, 0, 1), module.number("saturationnoise", 0, 0, 1), module.number("valuenoise", 0, 0, 1)};
+        if (out.count > 0) return out;
+        leaveOut("colorlist's colors");
+        return {};
+    }
+
+    // Nothing for one that is not run, which it lists. `once`: of an initializer.
+    std::optional<ParticleRemap> remapped(Module& module, const std::string& name, bool once)
+    {
+        ParticleRemap out;
+        std::vector<std::string> unknown;
+        const auto choose = [&](const char* key, auto& value, const auto& words) {
+            const std::string written = module.text(key);
+            if (written.empty()) return;
+            const std::string word = wordOf(written);
+            const auto found = std::ranges::find_if(words, [&](const auto& each) { return word == each.first; });
+            if (found != std::end(words)) value = found->second;
+            else unknown.push_back(name + "'s " + key + " " + sanitizeForLog(written, 64, LogFraming::Bare));
+        };
+        using In = ParticleRemap::Input;
+        // The two that files have are "particlesystemtime" and "distancetocontrolpoint". What it is without one is INFERRED from the stock rain on a screen.
+        static constexpr std::pair<std::string_view, In> kInputs[] = {
+            {"lifetime", In::Life}, {"timeofday", In::Day}, {"daytime", In::Day}, {"runtime", In::Runtime}, {"particlesystemtime", In::SystemTime},
+            {"speed", In::Speed}, {"size", In::Size}, {"opacity", In::Opacity}, {"alpha", In::Opacity}, {"color", In::Color}, {"position", In::Position},
+            {"velocity", In::Velocity}, {"rotation", In::Rotation}, {"angularvelocity", In::AngularVelocity}, {"controlpoint", In::Point},
+            {"controlpointposition", In::Point}, {"distancetocontrolpoint", In::Distance}, {"distancebetweencontrolpoints", In::Between}};
+        choose("input", out.input, kInputs);
+        using Out = ParticleRemap::Output;
+        static constexpr std::pair<std::string_view, Out> kOutputs[] = {
+            {"size", Out::Size}, {"opacity", Out::Opacity}, {"alpha", Out::Opacity}, {"color", Out::Color}, {"position", Out::Position},
+            {"velocity", Out::Velocity}, {"speed", Out::Speed}, {"rotation", Out::Rotation}, {"angularvelocity", Out::AngularVelocity},
+            {"distancetocontrolpoint", Out::Distance}, {"lifetime", Out::Lifetime}};
+        // The last is for what is only just emitted.
+        choose("output", out.output, std::span(kOutputs).first(std::size(kOutputs) - (once ? 0 : 1)));
+        using enum ParticleRemap::By;
+        static constexpr std::pair<std::string_view, ParticleRemap::By> kOperations[] = {
+            {"remap", Set}, {"assign", Set}, {"set", Set}, {"multiply", Multiply}, {"add", Add}, {"subtract", Subtract}};
+        choose("operation", out.by, kOperations);
+        using enum ParticleRemap::Wave;
+        static constexpr std::pair<std::string_view, ParticleRemap::Wave> kWaves[] = {
+            {"none", None}, {"sine", Sine}, {"square", Square}, {"saw", Saw}, {"triangle", Triangle}, {"sinewave", Sine}, {"squarewave", Square},
+            {"sawwave", Saw}, {"trianglewave", Triangle}, {"simplexnoise", Noise}, {"fbmnoise", Layered}};
+        choose("transformfunction", out.wave, kWaves);
+        using enum ParticleRemap::Part;
+        static constexpr std::pair<std::string_view, ParticleRemap::Part> kParts[] = {{"all", All}, {"x", X}, {"y", Y}, {"z", Z}, {"sum", Sum},
+                                                                                       {"average", Average}, {"max", Most}, {"min", Least}};
+        choose("inputcomponent", out.taken, kParts);
+        choose("outputcomponent", out.given, std::span(kParts).first(4));
+        out.inputMin = module.number("inputrangemin", 0);
+        out.inputMax = module.number("inputrangemax", 1);
+        out.outputMin = module.same("outputrangemin", out.outputMin);
+        out.outputMax = module.same("outputrangemax", out.outputMax);
+        out.waveScale = module.number("transforminputscale", 1);
+        out.octaves = int(module.number("transformoctaves", out.octaves, 1, 8));
+        const std::int64_t flags = module.flags(kClampsInput | kLimitsOutput, kClampsInput);
+        // Of a lifetime always: past its range it could be any, and nothing would tell when what goes by it is over.
+        out.clamps = (flags & kClampsInput) != 0 || out.output == Out::Lifetime;
+        out.limits = (flags & kLimitsOutput) != 0;
+        if (!once) out.term = termOf(module);
+        // What only another choice goes by counts for nothing, and is no part that is missing.
+        const auto point = [&](const char* key, std::size_t& value, bool used) {
+            if (!used) return (void)module.member(key);
+            if (const auto id = usedPoint(module, key, value)) value = *id;
+            else unknown.push_back(name + "'s control point");
+        };
+        point("inputcontrolpoint0", out.from[0], out.readsPoint());
+        point("inputcontrolpoint1", out.from[1], out.input == In::Between);
+        point("outputcontrolpoint", out.to, out.output == Out::Distance);
+
+        const double least = length(out.outputMin), most = std::max(least, length(out.outputMax));
+        const bool places = out.output == Out::Position || out.output == Out::Distance, speeds = out.output == Out::Velocity || out.output == Out::Speed;
+        if (!once && unknown.empty() && m_noises + out.noises() > kMaxRemappedNoises) unknown.push_back("the noise of another " + name);
+        for (const std::string& part : unknown) still(part, places ? kMost : speeds ? most : 0, places ? Carried::Place : Carried::Speed);
+        listUnread(module, name + "'s");
+        if (!unknown.empty()) return std::nullopt;
+        if (out.output == Out::Lifetime && (flags & kClampsInput) == 0) leaveOut(name + "'s lifetime past its input range");
+        if (!once) m_noises += out.noises();
+        m_ownPlaces = m_ownPlaces || places;
+        if (speeds) m_pushes = std::max(m_pushes, most);
+        return out;
+    }
+
+    // One of those a particle does not pass.
+    void wall(Module& module, const std::string& name, ParticleWall::Shape shape)
+    {
+        using enum ParticleWall::Shape;
+        ParticleWall out{.shape = shape};
+        const std::string behavior = module.text("collisionbehavior");
+        using enum ParticleWall::Then;
+        static constexpr std::pair<std::string_view, ParticleWall::Then> kThen[] = {{"bounce", Bounce}, {"slide", Slide}, {"stop", Stop}, {"delete", Delete}};
+        const auto then = std::ranges::find(kThen, std::string_view(behavior), &std::pair<std::string_view, ParticleWall::Then>::first);
+        if (then != std::end(kThen)) out.then = then->second;
+        else if (!behavior.empty()) leaveOut(name + "'s collisionbehavior", behavior);
+        const std::int64_t flags = module.flags((shape == Edges ? 0 : kAtControlPoint) | kByEdge | kStopsTurning);
+        out.byEdge = (flags & kByEdge) != 0;
+        out.stopsTurning = (flags & kStopsTurning) != 0;
+        if ((flags & kAtControlPoint) != 0 && shape != Edges) {
+            out.point = usedPoint(module, "controlpoint");
+            if (!out.point) return still(name + "'s control point", 0);
+        } else if (shape != Edges) {
+            // Without its flag it counts for nothing.
+            (void)module.member("controlpoint");
+        }
+        out.bounce = module.number("bouncefactor", out.bounce, 0, 100);
+        const auto way = [&](const char* key, ParticleVec& value) {
+            if (const ParticleVec read = module.vec(key, value); length(read) > 0) value = normalized(read);
+        };
+        if (shape == Plane || shape == Rectangle) way("plane", out.normal);
+        if (shape == Plane) out.distance = module.number("distance", 0);
+        if (shape == Rectangle || shape == Sphere) out.origin = module.vec("origin", {});
+        if (shape == Sphere) out.radius = module.number("radius", out.radius, 0);
+        if (shape == Rectangle) {
+            way("forward", out.forward);
+            const ParticleVec size = module.vec("size", {out.size[0], out.size[1], 0});
+            out.size = {std::abs(size[0]), std::abs(size[1])};
+            // Lies in it; one that points out of it leads nowhere there.
+            const ParticleVec flat = out.forward - out.normal * dot(out.forward, out.normal);
+            const ParticleVec other = cross(out.normal, std::abs(out.normal[2]) < 0.9 ? ParticleVec{0, 0, 1} : ParticleVec{0, 1, 0});
+            out.forward = normalized(length(flat) > 1e-6 ? flat : other);
+        }
+        out.term = termOf(module);
+        m_out.operators.emplace_back(out);
+        listUnread(module, name + "'s");
     }
 
     // Nothing for one that is not run, which it lists.
@@ -629,7 +816,8 @@ private:
         } else if (name == "oscillatealpha") {
             swing({.of = ParticleSwing::Of::Alpha});
         } else if (name == "oscillatesize") {
-            swing({.of = ParticleSwing::Of::Size});
+            // Seen in the clip of the stock light sparkle: every other stock file writes both.
+            swing({.of = ParticleSwing::Of::Size, .scaleMin = 0.8, .scaleMax = 1.2});
         } else if (name == "oscillateposition") {
             swing({.of = ParticleSwing::Of::Position, .frequencyMin = 1, .frequencyMax = 5, .scaleMax = 10});
         } else if (name == "turbulence") {
@@ -734,8 +922,32 @@ private:
                 taken->term = termOf(module);
                 m_out.operators.emplace_back(*taken);
             }
+        } else if (name == "remapvalue") {
+            if (const auto remap = remapped(module, name, false)) m_out.operators.emplace_back(*remap);
+            return;
+        } else if (name == "boids") {
+            ParticleFlocking out;
+            out.reach = module.number("neighborthreshold", out.reach, 0);
+            out.apart = module.number("separationthreshold", out.apart, 0);
+            const auto factor = [&](const char* key, double otherwise) { return module.number(key, otherwise, 0); };
+            out.separation = factor("separationfactor", out.separation);
+            out.cohesion = factor("cohesionfactor", out.cohesion);
+            out.alignment = factor("alignmentfactor", out.alignment);
+            const std::int64_t flags = module.flags(kClampsSpeed, kClampsSpeed);
+            const double fastest = module.number("maxspeed", 1000, 0);
+            if ((flags & kClampsSpeed) != 0) out.fastest = fastest;
+            out.term = termOf(module);
+            m_out.operators.emplace_back(out);
+        } else if (name == "collisionplane") {
+            return wall(module, name, ParticleWall::Shape::Plane);
+        } else if (name == "collisionquad") {
+            return wall(module, name, ParticleWall::Shape::Rectangle);
+        } else if (name == "collisionsphere") {
+            return wall(module, name, ParticleWall::Shape::Sphere);
+        } else if (name == "collisionbounds") {
+            return wall(module, name, ParticleWall::Shape::Edges);
         } else {
-            const std::optional<Carried> by = carries(module, name);
+            const std::optional<Carried> by = carries(name);
             still(name, by ? module.number("speedmax", kMost) : 0, by.value_or(Carried::Speed));
             return;
         }
@@ -883,6 +1095,8 @@ private:
     // The strongest force on them, and whether something else puts them apart.
     double m_pushes = 0;
     bool m_ownPlaces = false;
+    // Those its operators' remaps take so far.
+    int m_noises = 0;
     // Of what is not run, the part that would have carried them furthest a second; one for each Carried.
     struct Missing {
         double reach = 0;
@@ -1090,12 +1304,52 @@ double ParticleSystem::lasts(double lifetime) const
     return longest + longestLife() * lifetime;
 }
 
+std::array<double, 2> ParticleRemap::firstBounds() const
+{
+    constexpr double kEndless = std::numeric_limits<double>::infinity();
+    const double lowest = input == Input::Life || input == Input::Day || input == Input::Runtime || input == Input::SystemTime || input == Input::Speed ||
+                                  input == Input::Distance || input == Input::Between ? 0 : -kEndless;
+    const double highest = input == Input::Life ? 0 : input == Input::Day ? 1 : kEndless;
+    // How far through its range that is.
+    const auto through = [&](double value) {
+        const double wide = inputMax - inputMin;
+        return wide != 0 ? std::clamp((value - inputMin) / wide, 0.0, 1.0) : double(value >= inputMax);
+    };
+    auto [from, to] = std::minmax({through(lowest), through(highest)});
+    if (wave == Wave::Sine) {
+        std::tie(from, to) = waveScale != 0 ? std::minmax({from * waveScale, to * waveScale}) : std::pair(0.0, 0.0);
+        // Its crests are at a half and every second one from there, its troughs at one and a half.
+        const auto passes = [&](double first) { return !(to - from < 2) || std::ceil((from - first) / 2) * 2 + first <= to; };
+        const double a = std::sin(from * std::numbers::pi), b = std::sin(to * std::numbers::pi);
+        const bool falls = passes(1.5), rises = passes(0.5);
+        from = falls ? -1 : std::min(a, b);
+        to = rises ? 1 : std::max(a, b);
+    } else if (wave != Wave::None) {
+        from = 0;
+        to = 1;
+    }
+    const auto given = [&](double at) {
+        const double wide = outputMax[0] - outputMin[0], out = wide != 0 ? std::clamp(outputMin[0] + wide * at, -kMostKept, kMostKept) : outputMin[0];
+        return limits ? std::clamp(out, 0.0, 1.0) : out;
+    };
+    const auto [least, most] = std::minmax({given(from), given(to)});
+    return {least, most};
+}
+
 double ParticleSystem::longestLife() const
 {
     // The last one is what they are given.
     double life = kDefaultParticleLife;
     for (const ParticleInitializer& given : initializers) {
         if (given.kind == ParticleInitializer::Kind::Lifetime) life = std::max(given.min[0], given.max[0]);
+        if (given.kind != ParticleInitializer::Kind::Remap || given.remap.output != ParticleRemap::Output::Lifetime) continue;
+        const ParticleRemap& remap = given.remap;
+        const auto [least, most] = remap.firstBounds();
+        const double after = std::clamp(std::max(remap.of(life, least), remap.of(life, most)), 0.0, kLongestParticleLife);
+        // Where a point it goes by may not be there, it may not be run.
+        const auto stands = [&](std::size_t point) { return pointRules[point].of == ParticlePointRule::Of::System; };
+        const bool runs = !remap.readsPoint() || (stands(remap.from[0]) && (remap.input != ParticleRemap::Input::Between || stands(remap.from[1])));
+        life = runs ? after : std::max(life, after);
     }
     return life;
 }
@@ -1119,10 +1373,19 @@ std::array<bool, kControlPoints> ParticleSystem::pointsUsed() const
     }
     const auto uses = [&](const auto& part) {
         using Part = std::remove_cvref_t<decltype(part)>;
-        if constexpr (std::is_same_v<Part, ParticleLine> || std::is_same_v<Part, ParticleStretch>) out[part.from] = out[part.to] = true;
+        if constexpr (std::is_same_v<Part, ParticleRemap>) {
+            if (part.readsPoint()) out[part.from[0]] = true;
+            if (part.input == ParticleRemap::Input::Between) out[part.from[1]] = true;
+            if (part.output == ParticleRemap::Output::Distance) out[part.to] = true;
+        } else if constexpr (std::is_same_v<Part, ParticleWall>) {
+            if (part.point) out[*part.point] = true;
+        } else if constexpr (std::is_same_v<Part, ParticleLine> || std::is_same_v<Part, ParticleStretch>) out[part.from] = out[part.to] = true;
         else if constexpr (requires { part.point; }) out[part.point] = true;
     };
-    for (const ParticleInitializer& given : initializers) std::visit(uses, given.placing);
+    for (const ParticleInitializer& given : initializers) {
+        std::visit(uses, given.placing);
+        if (given.kind == ParticleInitializer::Kind::Remap) uses(given.remap);
+    }
     for (const ParticleOperator& each : operators) std::visit(uses, each);
     return out;
 }

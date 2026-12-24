@@ -86,6 +86,22 @@ inline ParticleVec turned(const PuppetMatrix& m, const ParticleVec& v)
     }
     return out;
 }
+// Turned as it is, with none of its scale; what lies flat stays so.
+inline PuppetMatrix unscaled(PuppetMatrix matrix)
+{
+    for (std::size_t axis = 0; axis < 3; ++axis) {
+        const double length = std::hypot(matrix[axis * 4], matrix[axis * 4 + 1], matrix[axis * 4 + 2]);
+        if (!(length > 0) || !std::isfinite(length)) continue;
+        for (std::size_t i = 0; i < 3; ++i) matrix[axis * 4 + i] /= length;
+    }
+    return matrix;
+}
+
+// What the matrix's result gains along `way` for each step along its own axes: of a plane's normal past the matrix, the normal before it.
+inline ParticleVec steepest(const PuppetMatrix& m, const ParticleVec& way)
+{
+    return {m[0] * way[0] + m[1] * way[1] + m[2] * way[2], m[4] * way[0] + m[5] * way[1] + m[6] * way[2], m[8] * way[0] + m[9] * way[1] + m[10] * way[2]};
+}
 // `v` turned by so much about `axis`, which has length 1.
 inline ParticleVec turnedAbout(const ParticleVec& axis, const ParticleVec& v, double radians)
 {

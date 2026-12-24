@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <format>
 #include <functional>
 #include <limits>
@@ -161,6 +162,7 @@ bool turnedOver(const PuppetMatrix& space, const ParticleSprite& facing)
     const auto away = [](const ParticleVec& right, const ParticleVec& up) { return cross(right, up)[2] < 0; };
     return away(out(facing.right), out(facing.up)) != away(facing.right, facing.up);
 }
+
 // INFERRED: how near the camera, in shares of its distance from the scene's plane, a particle begins to fade, as the install's
 // geometry shader has particles do before a plane it is given (g_ParticleNearFadePlane).
 constexpr double kNearFade = 0.2;
@@ -6189,6 +6191,7 @@ void SceneRenderer::stepParticles(const Moment& at)
         sound.left[band] = SoundLevels::band(m_sound.left, sound.left.size(), band);
         sound.right[band] = SoundLevels::band(m_sound.right, sound.right.size(), band);
     }
+    const ParticleScene scene{{double(m_canvasWidth), double(m_canvasHeight)}, m_seconds, shareOfDay()};
     for (ParticleLayer& layer : m_particleLayers) {
         layer.sprites = {};
         for (ParticleRope& rope : layer.ropes) rope.clear();
@@ -6202,7 +6205,7 @@ void SceneRenderer::stepParticles(const Moment& at)
         // Particles that stay in the scene as their layer moves move with the camera all the same.
         const bool stays = layer.leaves && (node.shift[0] != 0 || node.shift[1] != 0);
         const Transform space = stays ? translation(-node.shift[0], -node.shift[1], 0) * layer.seen : layer.seen;
-        layer.space = {space.matrix, space.inverse, nullptr, &sound};
+        layer.space = {.toScene = space.matrix, .toLayer = space.inverse, .sound = &sound, .scene = scene};
         const Transform own = layer.seen;
         // A layer squashed flat still shows nothing of them.
         const auto drawIn = [&](ParticleLayer& each, const Transform& seen) {
@@ -6283,6 +6286,19 @@ void SceneRenderer::stepParticles(const Moment& at)
             take(rope.quads, quads);
         }
     }
+}
+
+double SceneRenderer::shareOfDay()
+{
+    std::timespec now{};
+    clock_gettime(CLOCK_REALTIME, &now);
+    if (std::exchange(m_zoneAsked, now.tv_sec) != now.tv_sec) {
+        // localtime_r() alone stays with the time zone the process first read.
+        ::tzset();
+        if (std::tm at{}; localtime_r(&now.tv_sec, &at) != nullptr) m_aheadOfUtc = at.tm_gmtoff;
+    }
+    const double day = (double(now.tv_sec + m_aheadOfUtc) + double(now.tv_nsec) / 1e9) / kDaySeconds;
+    return day - std::floor(day);
 }
 
 double SceneRenderer::layRopes(ParticleLayer& layer, const Moment& at)

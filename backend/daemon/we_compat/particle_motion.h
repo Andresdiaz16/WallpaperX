@@ -31,6 +31,7 @@
 //   What a frame does not come to is never given off. Forces are counted among them, kForcesALook to one; as they run out steps grow longer,
 //   and then go without.
 
+#include "particle_flock.h"
 #include "particles.h"
 
 #include <algorithm>
@@ -86,9 +87,11 @@ struct ParticleFactors {
 };
 
 // Where a system's control points are in its layer's space and how they are turned, and past them the pointer. Nothing: it is not there,
-// so what starts from it gives nothing off, and what acts by it does not act.
-using ParticlePoints = std::array<std::optional<PuppetMatrix>, kControlPoints + 1>;
-using ParticlePointsUsed = std::array<bool, kControlPoints + 1>;
+// so what starts from it gives nothing off, and what acts by it does not act. The last is the layer itself, which ParticleMotion alone follows, for
+// walls among particles that stay in the scene.
+using ParticlePoints = std::array<std::optional<PuppetMatrix>, kControlPoints + 2>;
+using ParticlePointsUsed = std::array<bool, kControlPoints + 2>;
+inline constexpr std::size_t kLayerItself = kControlPoints + 1;
 // The sound's levels in 16 bands, the lowest first, 0 to 1.
 struct ParticleSound {
     std::array<float, 16> left{};
@@ -156,6 +159,15 @@ struct ParticleBeginning {
     double every = 0;
 };
 
+// What of the scene its remapped values and walls go by.
+struct ParticleScene {
+    // Its canvas reaches from 0 to these; none without.
+    std::array<double, 2> size{};
+    // Seconds since it started, and how much of the day is over.
+    double runtime = 0;
+    double day = 0;
+};
+
 // A layer's space against the scene's, and what of the scene reaches its systems.
 struct ParticleSpace {
     PuppetMatrix toScene{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
@@ -169,6 +181,7 @@ struct ParticleSpace {
     const ParticleHeritage* heritage = nullptr;
     // Of one with ParticleBeginning::every: its parent, brought up to date before it. Null for any other.
     const ParticleMotion* parent = nullptr;
+    ParticleScene scene{};
 };
 
 // Gives back what a burst took, once it is over.
@@ -238,7 +251,7 @@ public:
     double shown() const { return m_shown; }
     // How long nothing of it is left after it began, with those factors.
     double lasts() const { return spanOf(*m_system, m_factors.lifetime).lasts; }
-    // Which points its particles go by, the pointer last.
+    // Which points its particles go by.
     const ParticlePointsUsed& pointsUsed() const { return m_points; }
     // As advance() was last given them.
     const ParticleFactors& factors() const { return m_factors; }
@@ -286,7 +299,9 @@ private:
     struct Particle {
         // Of its system's time.
         double born = 0;
+        // As it was given, which what changes it goes by shares of; and until its end, which a wall may bring sooner.
         float life = 0;
+        float lasts = 0;
         float size = 0;
         float alpha = 0;
         // In the scene's space for a system that stays there, else the layer's.
@@ -295,10 +310,13 @@ private:
         std::array<float, 3> rotation{};
         std::array<float, 3> turning{};
         std::array<float, 3> color{};
+        // The layer's factors that are in its size and its alpha.
+        float sizedBy = 1;
+        float fadedBy = 1;
         // What its swings and its frame are drawn from.
         std::uint64_t seed = 0;
 
-        double end() const { return born + double(life); }
+        double end() const { return born + double(lasts); }
         // How much of its life is over at that age.
         double part(double age) const { return life > 0 ? std::clamp(age / life, 0.0, 1.0) : 1.0; }
     };
@@ -322,11 +340,11 @@ private:
     struct Around {
         // The points as given to it, and which of them were there the time before too.
         ParticlePoints given;
-        std::array<bool, kControlPoints + 1> stayed{};
+        ParticlePointsUsed stayed{};
         // Where its particles find each at three times of its own, going evenly from one to the next, and which go anywhere.
         std::array<double, 3> times{};
         std::array<ParticlePoints, 3> way;
-        std::array<bool, kControlPoints + 1> moves{};
+        ParticlePointsUsed moves{};
         // Each stood where the file puts it at all three: until the layer moves they stay so.
         bool settled = false;
         // From the layer's space, which all these are in, to the scene's; nothing where the layer was squashed flat.
@@ -419,6 +437,11 @@ private:
     Going seenAt(const Particle& particle, const Stepping* stepping, double clock, const ParticleSpace& space) const;
     ParticleLook lookOf(const Particle& particle, const Stepping* stepping, double clock, const ParticleSpace& space, double brightness) const;
     ParticleGiven givenOf(const Particle& particle, const Stepping* stepping, double clock, const ParticleHeritage* heritage, bool whole) const;
+    // What the first `operators` of the system make of a particle's look at `clock`.
+    void dress(ParticleGiven& now, const Particle& particle, double clock, const ParticleSpace& space, std::size_t operators) const;
+    // What it gives one that is `now` so, in the layer's space, at `time` of the system's; nothing where a point it goes by is not there.
+    std::optional<ParticleVec> remapped(const ParticleRemap& remap, const ParticleGiven& now, double part, double time, std::uint64_t seed) const;
+    void remapFirst(const ParticleRemap& remap, ParticleGiven& now, ParticleVec& own, double& life, double at, double speed, std::uint64_t seed) const;
     void tellBirth(const Particle& particle, const ParticleSpace& space, std::size_t& looks);
     // Of one that is held as it was at `at` and dies by the clock, or that is brought to its end already.
     void tellDeath(Particle particle, Stepping stepping, double at, double speed, const ParticleSpace& space, std::size_t& looks);
@@ -455,12 +478,28 @@ private:
     // How many steps each of so many particles may take now, and how loud it was for each operator: a step ends past the clock but
     // sees what was at its beginning, as it does the points.
     void makeRoom(double most, std::size_t looks);
-    // By its steps to the one past the clock.
-    void follow(Particle& particle, Stepping& stepping, Place* past, double speed, const ParticleSpace& space, std::size_t& looks);
+    // By its steps to the one past the clock; or by one to `flocks`, for one of a flock.
+    void follow(Particle& particle, Stepping& stepping, Place* past, double speed, const ParticleSpace& space, std::size_t& looks,
+                std::optional<std::int64_t> flocks = {});
+    // All of a system that flocks, together: each step sees where the others were at its beginning.
+    void followAll(double speed, const ParticleSpace& space, std::size_t& looks);
     // Of one of a layer that is not squashed flat.
     Going goingOf(const Particle& particle, const ParticleSpace& space) const;
-    void fasten(Going& at, const Particle& particle) const;
-    void step(Going& at, Particle& particle, double from, double to, double speed, const ParticleSpace& space) const;
+    // Whether a remap put it elsewhere than it was given off.
+    bool fasten(Going& at, const Particle& particle, double speed, const ParticleSpace& space) const;
+    // Until when: sooner than `to` where a wall deleted it on the way.
+    double step(Going& at, Particle& particle, double from, double to, double speed, const ParticleSpace& space);
+    // Of a remap that carries, `times` as often as Wallpaper Engine would in a 60th of a second.
+    void carry(Going& at, const ParticleRemap& remap, const Particle& particle, double time, double times, double speed, const ParticleSpace& space,
+               std::size_t which) const;
+    // Keeps a particle that was `began` so from passing any wall on the straight way it goes, in the order it comes to them. As step().
+    double meet(Going& at, const Going& began, Particle& particle, double from, double to, const ParticleSpace& space);
+    // From where its file has a wall that is not the scene's edges to where it is in the layer's space.
+    std::optional<PuppetMatrix> whereIs(const ParticleWall& wall, double time) const;
+    // Half as wide as one that is `at` so is drawn, by the first `operators`.
+    double edgeOf(const Going& at, const Particle& particle, double time, const ParticleSpace& space, std::size_t operators) const;
+    // How far along `way` one may be from where it was put, by the rounding of what it is kept as.
+    double roundedBy(const ParticleVec& place, const ParticleVec& way, const ParticleSpace& space) const;
 
     std::shared_ptr<const ParticleSystem> m_system;
     // Of the system, and of what it gives off and when, which is another one with each period it begins again with.
@@ -475,6 +514,8 @@ private:
     bool m_stepped;
     const ParticleMovement* m_movement = nullptr;
     std::size_t m_forces = 0;
+    // Of them, its walls.
+    std::size_t m_walls = 0;
     // What giving one particle off counts for among the looks.
     std::size_t m_each = 1;
     bool m_hears;
@@ -528,6 +569,13 @@ private:
     std::optional<Keeping> m_keeps;
     // In the order they began. One that was going already when the system was first shown, or again, began then.
     std::vector<ParticlePeriod> m_periods;
+    // Of a system with a remap: what advance() was last given; and the way back to its layer, for particles that stay in the scene.
+    bool m_remaps = false;
+    ParticleScene m_scene;
+    std::optional<PuppetMatrix> m_toLayer;
+    // One for each operator that flocks, empty but while they are followed together; and whether something may delete one of them.
+    std::vector<ParticleFlock> m_flocks;
+    bool m_flocksDie = false;
     // Every point used stands where the file puts it, unless a layer puts it elsewhere.
     bool m_ownPoints = true;
     // One, once the system needs it; most do not.
