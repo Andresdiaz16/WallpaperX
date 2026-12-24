@@ -11,6 +11,7 @@
 #include "daemon/we_compat/particle_math.h"
 #include "daemon/we_compat/particle_motion.h"
 #include "daemon/we_compat/particle_reader.h"
+#include "daemon/we_compat/texture_plan.h"
 #include "tests/test_phase.h"
 #include "tests/test_report.h"
 
@@ -18,6 +19,8 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
 #include <format>
 #include <functional>
@@ -3178,8 +3181,8 @@ struct Linked {
 };
 std::string remap(bool once, const std::string& body) { return std::format(R"(, {{"name": "{}"{}}})", once ? "remapinitialvalue" : "remapvalue", body); }
 
-// GOAL (P4.601): the colours hsvcolorrandom gives lie within the file's hues, saturations and brightnesses, reach both ends of each, and take only as many hues as it says;
-//       those of colorlist are its own, each of them given, or as far off as its noises say, past red to the other side too. A layer's colour takes the place of both, unless
+// GOAL (P4.601): the colours hsvcolorrandom gives lie within the file's hues, saturations and brightnesses, reach both ends of each, and take one hue more than the steps it says;
+//       those of colorlist are its own, each of them given, or as far off as its noises say, past red to the other side too. A layer's colour takes the place of both, and multiplies them besides, unless
 //       overrides are disabled for it; a child that inherits one has its parent's particle's.
 // WHY-THIS-SHAPE: hue, saturation and brightness are worked back out of 2,000 colours here, and both ends are asked for: "within" alone passes for one colour.
 // CONTROL: coloredBy() going from 0 to the hue's end (c_hue), or taking saturation's range for the brightness (c_value) -> "FAIL: hsvcolorrandom: ... within the file's ranges"; passing
@@ -3226,7 +3229,8 @@ void colors()
         only = only && near(hue, nearest, 1e-4);
         ++quarters[std::size_t(nearest) % 4];
     }
-    told(only && std::ranges::min(quarters) >= 400, "huesteps gives that many hues", std::ranges::min(quarters));
+    // Five hues, of which the first and the last are both red.
+    told(only && std::ranges::min(quarters) >= 340 && quarters[0] >= 680, "huesteps gives that many hues", std::ranges::min(quarters), quarters[0]);
 
     const std::vector<ParticleVec> listed = {{1, 0, 0}, {0, 0.5, 0}, {0.25, 0, 1}};
     const std::string list = R"({"name": "colorlist", "colors": ["1 0 0", "0 0.5 0", "0.25 0 1"])";
@@ -3245,7 +3249,7 @@ void colors()
     blue.color = ParticleVec{0, 0.25, 1};
     for (const auto& [name, text] : {std::pair<std::string, std::string>{"hsvcolorrandom", hsv}, {"colorlist", list}}) {
         const auto painted = [&](const std::string& rest) {
-            return std::ranges::count_if(of(text + rest, blue), [](const ParticleVec& c) { return near(c[0], 0, 1e-6) && near(c[1], 0.25, 1e-6) && near(c[2], 1, 1e-6); });
+            return std::ranges::count_if(of(text + rest, blue), [](const ParticleVec& c) { return near(c[0], 0, 1e-6) && near(c[1], 0.0625, 1e-6) && near(c[2], 1, 1e-6); });
         };
         told(painted("}") == 2000, name + ": a layer's colour takes its place", 0);
         told(painted(R"(, "disabledinstanceoverrides": true})") == 0, name + ": a layer's colour does not reach one with overrides disabled", 0);
@@ -3791,6 +3795,1099 @@ void linkedRefused()
     if (!bad.empty()) std::fprintf(stderr, "  first %s\n", bad.c_str());
 }
 
+// ---- paths, the layer's colour, hues and what is handed on (T75a) --------------------------------------
+// Controls named from here on: control_batch.sh 2026-12-24 (T75a), --phase the phase they stand over, each restored green. The file broken is
+// backend/daemon/we_compat/particle_motion.cpp unless said.
+
+// GOAL (P4.609): a layer's colour multiplies every particle's once, and besides stands in the place of what a colour initializer gives: under .3 .6 1 one with an initializer shows .09 .36 1 whatever
+//       that gives, one without shows .3 .6 1. Without a layer's colour, and for a system that ignores it, all is as the file has it.
+// WHY-THIS-SHAPE: the numbers are those measured on Wallpaper Engine. Each kind of initializer gives a colour that is not white, as white hides whether it was replaced.
+// CONTROL: particle_motion.cpp made() not putting the layer's in its place (a_place) -> "FAIL: layer's colour, colorrandom: ..."; for a colour between two alone (a_two) -> "FAIL: layer's colour, hsvcolorrandom: ...", and for none but a list
+//       (a_list) -> "FAIL: layer's colour, colorrandom: ..."; not multiplying by it (a_times) -> "FAIL: layer's colour, no initializer: ..."; putting white where there is none (a_none) -> "FAIL: no layer's colour, colorrandom: ..."; takenBy() passing it on (a_ignored) -> "FAIL: ignored, colorrandom: ...".
+void layersColor()
+{
+    ParticleFactors layer;
+    layer.color = ParticleVec{0.3, 0.6, 1};
+    struct Case {
+        const char* name;
+        std::string initializers;
+        ParticleVec own;
+        ParticleVec under;
+    };
+    for (const Case& each : {Case{"no initializer", "", {1, 1, 1}, {0.3, 0.6, 1}}, Case{"colorrandom", R"(, {"name": "colorrandom", "min": "255 127.5 51", "max": "255 127.5 51"})", {1, 0.5, 0.2}, {0.09, 0.36, 1}},
+                             Case{"hsvcolorrandom", R"(, {"name": "hsvcolorrandom", "huemin": 0, "huemax": 0, "saturationmin": 0.5, "saturationmax": 0.5, "valuemin": 0.8, "valuemax": 0.8})", {0.8, 0.4, 0.4}, {0.09, 0.36, 1}},
+                             Case{"colorlist", R"(, {"name": "colorlist", "colors": ["0.2 1 0.4"]})", {0.2, 1, 0.4}, {0.09, 0.36, 1}}}) {
+        const auto shows = [&](const ParticleFactors& factors, int flags, const ParticleVec& want, const char* how) {
+            Timed run(Linked{.initializers = each.initializers, .rest = std::format(R"(, "flags": {})", flags)});
+            run.play(0, 0.5, 30, factors);
+            const ParticleVec got = run.motion.alive() == 1 ? run.given().color : ParticleVec{-1, -1, -1};
+            told(near(got[0], want[0], 1e-4) && near(got[1], want[1], 1e-4) && near(got[2], want[2], 1e-4), std::format("{}, {}: it has its colour", how, each.name), got[0], got[1]);
+        };
+        shows({}, 0, each.own, "no layer's colour");
+        shows(layer, 0, each.under, "layer's colour");
+        shows(layer, 8, each.own, "ignored");
+    }
+}
+
+// GOAL (P4.610): hsvcolorrandom without huesteps gives six hues, evenly from huemin to huemax with both among them, .1 .26 .42 .58 .74 .9 from .1 to .9; a written n gives n + 1; a huemin above the huemax gives those of the range all
+//       the same; each of them comes about as often as another.
+// WHY-THIS-SHAPE: the hues are worked back out of 2,000 colours and each is counted, so one too many, one missing at an end and one that seldom comes each fail.
+// CONTROL: particles.h 6 steps for none written (h_none) -> "FAIL: hues: none written, .1 to .9"; particle_motion.cpp coloredBy() never at the last (h_last) -> "FAIL: hues: 4 steps, .1 to .5"; from the lesser to itself (h_turned) -> "FAIL: hues: .9 to .1".
+void hueSteps()
+{
+    const auto hues = [](const std::string& rest, const std::vector<double>& want, const char* name) {
+        Timed run(Linked{.initializers = R"(, {"name": "hsvcolorrandom", "saturationmin": 1, "valuemin": 1, )" + rest + "}", .emitter = R"("rate": 0, "instantaneous": 2000)", .most = 2000});
+        run.to(0);
+        std::vector<std::size_t> times(want.size() + 1);
+        for (std::size_t i = 0; i < run.motion.alive(); ++i) {
+            const double hue = huesOf(run.given(i).color)[0];
+            ++times[std::size_t(std::ranges::find_if(want, [&](double each) { return near(each, hue, 1e-4); }) - want.begin())];
+        }
+        const std::size_t least = *std::min_element(times.begin(), times.end() - 1), even = 2000 / want.size();
+        checkMany(times.back() == 0 && least >= even * 7 / 10, std::string("hues: ") + name, times.back(), least);
+    };
+    const std::vector<double> six{0.1, 0.26, 0.42, 0.58, 0.74, 0.9};
+    hues(R"("huemin": 0.1, "huemax": 0.9)", six, "none written, .1 to .9");
+    hues(R"("huemin": 0.9, "huemax": 0.1)", six, ".9 to .1");
+    hues(R"("huemin": 0.1, "huemax": 0.5, "huesteps": 4)", {0.1, 0.2, 0.3, 0.4, 0.5}, "4 steps, .1 to .5");
+    hues(R"("huemin": 0.1, "huemax": 0.5, "huesteps": 1)", {0.1, 0.5}, "1 step, .1 to .5");
+}
+
+// A system with a path layer beside it, which `at` leads from into the particles' own.
+struct Pathed {
+    ParticleSystem system;
+    ParticleMotion motion;
+    PathLine line;
+    PuppetMatrix at = translationMatrix(0, 0, 0);
+    ParticleSpace space;
+    ParticlePoints points{};
+
+    Pathed(const std::string& text, const std::vector<PathPoint>& path, bool closed = false) : system(read(text)), motion(running(text)), line(path, closed) {}
+    Pathed(const Pathed&) = delete;
+
+    void to(double seconds, const ParticleFactors& factors = {})
+    {
+        space.lent.path = &line;
+        points = particlePoints(system, factors, space, std::nullopt, nullptr, {});
+        points[pointOf(ParticleLoan::Path)] = at;
+        space.points = &points;
+        space.scene = {{1920, 1080}, seconds, 0.25};
+        std::size_t left = kMaxSceneLooks;
+        motion.advance(seconds, factors, space, kAll, left);
+    }
+    void play(double from, double until, double rate)
+    {
+        for (double frame = std::ceil(from * rate); frame / rate < until; ++frame) to(frame / rate);
+        to(until);
+    }
+    std::vector<ParticleLook> looks() const
+    {
+        std::vector<ParticleLook> out;
+        for (std::size_t i = 0; i < motion.alive(); ++i) out.push_back(motion.look(i, space));
+        return out;
+    }
+    // Of its only one; far away where there is not one.
+    ParticleLook only() const
+    {
+        ParticleLook none{};
+        none.position = none.velocity = {-1e9f, -1e9f, -1e9f};
+        return motion.alive() == 1 ? motion.look(0, space) : none;
+    }
+};
+std::vector<PathPoint> corners(const std::vector<ParticleVec>& places)
+{
+    std::vector<PathPoint> out;
+    for (const ParticleVec& place : places) out.push_back({place, {}, {}});
+    return out;
+}
+const std::vector<PathPoint> kSquare = corners({{0, 0, 0}, {100, 0, 0}, {100, 100, 0}, {0, 100, 0}});
+// Its lists each begin with a comma, but for the emitter's own and the operators.
+std::string byPath(const std::string& emitter, const std::string& operators, const std::string& initializers = "", double life = 1000, const std::string& name = "layerpath")
+{
+    return std::format(R"({{"material": "m", "maxcount": 4000, "emitter": [{{"name": "{}", {}}}], "initializer": [{{"name": "lifetimerandom", "min": {}, "max": {}}}, {{"name": "sizerandom", "min": 40, "max": 40}}{}],
+        "operator": [{}], "renderer": [{{"name": "sprite"}}]}})", name, emitter, life, life, initializers, operators);
+}
+const std::string kFirst = R"("rate": 0, "instantaneous": 1, "placement": "sequential")";
+
+// GOAL (P4.611): layerpath starts particles on the path, on a curve as on a line and on the closing part of a closed one, as many on each unit of its length however its points lie; one after another it goes from one end to the
+//       other and back or again, between the file's two shares; they stand still unless a speed is written, which goes on along it, to its left or out of its plane; and where the path layer is, turned and sized is where they start,
+//       each where that was as it was born.
+// WHY-THIS-SHAPE: how far along each lies is measured against a second reckoning of the curve here, in 4,000 pieces a part; "on the path" alone passes with all of them near its points. The first path has four of its five points
+//       in its first tenth.
+// CONTROL: particle_path.cpp, each piece as long as another (p_length) -> "FAIL: open line: ... evenly along its length"; the closing part left out (p_closed) -> "FAIL: closed line: ... evenly ..."; no curve (p_curve) -> "FAIL: open curve: ... on it".
+//       particle_reader.cpp, a speed of up to 100 where none is written (p_still) -> "FAIL: open line: they stand still ...". startOn(): the layer's place passed over (p_place) -> "FAIL: ... a turned, sized path layer", or as it is
+//       now for all (p_moves) -> "FAIL: they start where the path layer was ..."; both ends of a round path taken (p_round) -> "FAIL: one after another: round a closed path"; the ends of an open one not (p_ends) -> "FAIL: one after another: to the end"; never going back (p_mirror) -> "... there and back"; the file's shares passed over (p_shares) ->
+//       "FAIL: one after another: between two shares"; the way along it for each of the three (p_ways) -> "FAIL: a written speed goes to its left".
+void pathStarts()
+{
+    const std::vector<PathPoint> crowded = corners({{0, 0, 0}, {10, 0, 0}, {20, 0, 0}, {30, 0, 0}, {300, 0, 0}});
+    const std::vector<PathPoint> bent = {{{0, 0, 0}, {}, {20, 150, 0}}, {{100, 0, 0}, {-60, 0, 0}, {10, 0, 0}}, {{250, -80, 0}, {0, 120, 0}, {-30, -90, 0}}};
+    for (const auto& [name, path, closed] : {std::tuple{"open line", crowded, false}, {"closed line", kSquare, true}, {"open curve", bent, false}, {"closed curve", bent, true}}) {
+        std::vector<std::pair<ParticleVec, double>> places;
+        double whole = 0;
+        for (std::size_t i = 0; i + (closed ? 0 : 1) < path.size(); ++i) {
+            const PathPoint &a = path[i], &b = path[(i + 1) % path.size()];
+            for (int n = 0; n <= 4000; ++n) {
+                const double t = n / 4000.0, u = 1 - t;
+                ParticleVec at;
+                for (std::size_t c = 0; c < 3; ++c) {
+                    at[c] = u * u * u * a.position[c] + 3 * u * u * t * (a.position[c] + a.outgoing[c]) + 3 * u * t * t * (b.position[c] + b.incoming[c]) + t * t * t * b.position[c];
+                }
+                if (!places.empty()) whole += length(at - places.back().first);
+                places.push_back({at, whole});
+            }
+        }
+        Pathed run(byPath(R"("rate": 0, "instantaneous": 2000)", kMoves), path, closed);
+        run.to(0);
+        const auto first = run.looks();
+        checkMany(first.size() == 2000, std::string(name) + ": 2000 particles are there", first.size());
+        std::vector<double> shares;
+        double furthest = 0;
+        for (const ParticleLook& look : first) {
+            const ParticleVec at = exact(look.position);
+            double least = 1e9, share = 0;
+            for (const auto& [place, along] : places) {
+                if (const double off = length(place - at); off < least) least = off, share = along / whole;
+            }
+            furthest = std::max(furthest, least);
+            shares.push_back(share);
+        }
+        std::ranges::sort(shares);
+        double uneven = 0;
+        for (std::size_t i = 0; i < shares.size(); ++i) uneven = std::max(uneven, std::abs(shares[i] - double(i) / double(shares.size())));
+        // A curve is laid in 32 straight pieces.
+        told(furthest < 0.5, std::string(name) + ": they start on it", furthest);
+        told(uneven < 0.05, std::string(name) + ": they start evenly along its length", uneven);
+        run.play(0, 1, 30);
+        const auto later = run.looks();
+        double went = later.size() == first.size() ? 0 : 1e9;
+        for (std::size_t i = 0; i < std::min(first.size(), later.size()); ++i) went = std::max(went, length(exact(later[i].position) - exact(first[i].position)));
+        told(went < 1e-6, std::string(name) + ": they stand still where no speed is written", went);
+    }
+
+    const std::vector<PathPoint> line = corners({{0, 0, 0}, {100, 0, 0}});
+    const auto row = [](const std::string& rest, const std::vector<PathPoint>& path, bool closed, const std::vector<double>& want, const char* name) {
+        Pathed run(byPath(std::format(R"("rate": 0, "instantaneous": {}, "placement": "sequential", {})", want.size() / 2, rest), kMoves), path, closed);
+        run.to(0);
+        std::string got;
+        bool same = run.motion.alive() * 2 == want.size();
+        for (std::size_t i = 0; i < run.motion.alive(); ++i) {
+            const ParticleLook look = run.motion.look(i, run.space);
+            same = same && near(look.position[0], want[2 * i], 0.01) && near(look.position[1], want[2 * i + 1], 0.01);
+            got += std::format("{:.1f} {:.1f}, ", look.position[0], look.position[1]);
+        }
+        check(same, (std::string("one after another: ") + name).c_str());
+        if (!same) std::fprintf(stderr, "  %s\n", got.c_str());
+    };
+    row(R"("sequencecount": 5)", line, false, {0, 0, 25, 0, 50, 0, 75, 0, 100, 0, 0, 0, 25, 0}, "to the end and again");
+    row(R"("sequencecount": 3, "sequenceend": "mirror")", line, false, {0, 0, 50, 0, 100, 0, 50, 0, 0, 0, 50, 0}, "there and back");
+    row(R"("sequencecount": 5, "start": 0.2, "end": 0.6)", line, false, {20, 0, 30, 0, 40, 0, 50, 0, 60, 0, 20, 0}, "between two shares");
+    row(R"("sequencecount": 4)", kSquare, true, {0, 0, 100, 0, 100, 100, 0, 100, 0, 0}, "round a closed path");
+
+    const auto sent = [&](const std::string& rest, const ParticleVec& want, const std::string& name) {
+        Pathed run(byPath(kFirst + R"(, "speedmin": 40, "speedmax": 40)" + rest, kMoves), line);
+        run.play(0, 1, 30);
+        const ParticleVec at = exact(run.only().position);
+        told(length(at - want) < 0.01, "a written speed goes " + name, at[0], at[1]);
+    };
+    sent("", {40, 0, 0}, "on along the path");
+    sent(R"(, "along": 0, "side": 1)", {0, 40, 0}, "to its left");
+    sent(R"(, "along": 0, "depth": 1)", {0, 0, 40}, "out of its plane");
+
+    // From 100, 50 up to 100, 250.
+    Pathed placed(byPath(R"("rate": 0, "instantaneous": 500)", kMoves), line);
+    placed.at = poseMatrix({.position = {100, 50, 0}, .angles = {0, 0, std::numbers::pi / 2}, .scale = {2, 2, 1}});
+    placed.to(0);
+    double aside = 0, low = 1e9, high = -1e9;
+    for (const ParticleLook& look : placed.looks()) {
+        aside = std::max(aside, std::abs(look.position[0] - 100.0));
+        low = std::min<double>(low, look.position[1]);
+        high = std::max<double>(high, look.position[1]);
+    }
+    told(aside < 0.01 && low >= 49.99 && low < 55 && high <= 250.01 && high > 245, "they start on a turned, sized path layer", low, high);
+
+    Pathed moves(byPath(R"("rate": 13.317, "placement": "sequential", "sequencecount": 1)", kMoves), line);
+    double worst = 0;
+    for (int frame = 0; frame <= 60; ++frame) {
+        moves.at = translationMatrix(0, 100 * frame / 30.0, 0);
+        moves.to(frame / 30.0);
+    }
+    for (std::size_t i = 0; i < moves.motion.alive(); ++i) worst = std::max(worst, std::abs(moves.motion.look(i, moves.space).position[1] - 100 * (2 - moves.motion.age(i))));
+    told(moves.motion.alive() == 26 && worst < 0.01, "they start where the path layer was as each was born", worst, double(moves.motion.alive()));
+}
+
+// GOAL (P4.612): movementpath takes a particle to the path and along it, at 100 units a second where nothing is written: on an open one it stops at the end and stays, on a closed one it goes round again. What is written counts:
+//       the speed, by distance, in hundredths of the way or in laps of its life; the end it has: stop, repeat, mirror, delete, release; the shares it goes between, backwards too; and besides the particle's own movement in place of it.
+//       It goes along the path as its layer turns and sizes it.
+// WHY-THIS-SHAPE: each row is one particle on a line of 300, its three points uneven, or a square of 400 round, and its place and speed at one time are worked out by hand. It is given off elsewhere, so that it lies on the path at all is seen.
+// CONTROL: particles.h: a speed of 50 (t_speed), endOn() always again (t_again) or always at the end (t_stops) -> "FAIL: along a path: as it is", "... an open path ends" and "... a closed path, past its start". particle_steps.cpp travel(): the hundredths taken whole (t_hundredths) ->
+//       "... hundredths of the way"; one lap whatever is written (t_laps) -> "... laps of its life"; mirror as again (t_mirror) -> "... there and back"; delete as stop (t_delete) -> "... deleted at the end"; the rest of the step not
+//       given back as it is let go (t_release) -> "... let go within a step"; the whole path whatever the shares (t_shares) -> "... between two shares"; its speed told as if it went onward (t_back) -> "... backwards"; the loose one held to the path (t_loose) -> "... besides its own movement"; the layer's turn passed over (t_turned) ->
+//       "... of a turned, sized layer".
+void pathTravel()
+{
+    const std::vector<PathPoint> line = corners({{0, 0, 0}, {60, 0, 0}, {300, 0, 0}});
+    struct Row {
+        const char* name;
+        std::string rest;
+        double seconds;
+        // Not a number where it is gone by then.
+        ParticleVec place;
+        ParticleVec velocity;
+        bool closed = false;
+    };
+    const auto goes = [](const Row& row, const std::vector<PathPoint>& path, const PuppetMatrix& at) {
+        Pathed run(byPath(R"("rate": 0, "instantaneous": 1, "distancemin": 0, "distancemax": 0, "origin": "0 50 0")", R"({"name": "movementpath")" + row.rest + "}",
+                          R"(, {"name": "velocityrandom", "min": "0 30 0", "max": "0 30 0"})", 4, "sphererandom"), path, row.closed);
+        run.at = at;
+        run.play(0, row.seconds, 30);
+        const std::string name = std::string("along a path: ") + row.name;
+        if (std::isnan(row.place[0])) return checkMany(run.motion.alive() == 0, name, run.motion.alive());
+        const ParticleLook look = run.only();
+        const double off = length(exact(look.position) - row.place), wrong = length(exact(look.velocity) - row.velocity);
+        told(off < 0.05 && wrong < 0.05, name, look.position[0], look.position[1]);
+        if (!(off < 0.05 && wrong < 0.05)) std::fprintf(stderr, "  wanted %.2f, %.2f, going %.2f, %.2f\n", row.place[0], row.place[1], row.velocity[0], row.velocity[1]);
+    };
+    const double gone = std::nan("");
+    const PuppetMatrix still = translationMatrix(0, 0, 0);
+    for (const Row& row : {Row{"as it is", "", 1, {100, 0, 0}, {100, 0, 0}}, Row{"an open path ends", "", 3.5, {300, 0, 0}, {0, 0, 0}}, Row{"a written speed", R"(, "speedmin": 60, "speedmax": 60)", 2, {120, 0, 0}, {60, 0, 0}},
+                           Row{"again and again", R"(, "endbehavior": 2)", 3.5, {50, 0, 0}, {100, 0, 0}}, Row{"there and back", R"(, "endbehavior": 3)", 3.5, {250, 0, 0}, {-100, 0, 0}}, Row{"not yet deleted", R"(, "endbehavior": 4)", 2.9, {290, 0, 0}, {100, 0, 0}},
+                           Row{"deleted at the end", R"(, "endbehavior": 4)", 3.1, {gone, 0, 0}, {0, 0, 0}}, Row{"let go at the end", R"(, "endbehavior": 5)", 3.5, {350, 0, 0}, {100, 0, 0}},
+                           Row{"let go within a step", R"(, "endbehavior": 5, "speedmin": 97, "speedmax": 97)", 3.5, {339.5, 0, 0}, {97, 0, 0}},
+                           Row{"hundredths of the way", R"(, "travelmode": 1, "speedmin": 50, "speedmax": 50)", 1, {150, 0, 0}, {150, 0, 0}}, Row{"laps of its life", R"(, "travelmode": 2, "endbehavior": 2, "laps": 2)", 3, {150, 0, 0}, {150, 0, 0}},
+                           Row{"between two shares", R"(, "start": 0.25, "end": 0.75)", 1, {175, 0, 0}, {100, 0, 0}}, Row{"backwards", R"(, "start": 1, "end": 0)", 1, {200, 0, 0}, {-100, 0, 0}},
+                           Row{"again between two shares", R"(, "start": 0.25, "end": 0.75, "endbehavior": 2)", 2, {125, 0, 0}, {100, 0, 0}},
+                           Row{"besides its own movement", R"(, "mode": 1)", 1, {100, 80, 0}, {0, 30, 0}}}) {
+        goes(row, line, still);
+    }
+    goes({"a closed path goes round", "", 1.5, {100, 50, 0}, {0, 100, 0}, true}, kSquare, still);
+    goes({"a closed path goes round again", "", 3.9, {0, 10, 0}, {0, -100, 0}, true}, kSquare, still);
+    goes({"a closed path, past its start", R"(, "speedmin": 200, "speedmax": 200)", 2.25, {50, 0, 0}, {200, 0, 0}, true}, kSquare, still);
+    goes({"a closed path that says stop", R"(, "endbehavior": 1, "speedmin": 200, "speedmax": 200)", 2.25, {0, 0, 0}, {0, 0, 0}, true}, kSquare, still);
+    goes({"of a turned, sized layer", "", 1, {10, 220, 0}, {0, 200, 0}}, line, poseMatrix({.position = {10, 20, 0}, .angles = {0, 0, std::numbers::pi / 2}, .scale = {2, 2, 1}}));
+}
+
+// GOAL (P4.613): forcepath draws a particle to the nearest place of the path by 10 for each unit it is away and drives it along it by 10, where nothing is written; "attraction" and "damping" change it; past "radius" it does nothing, and
+//       less the nearer to that; only the shares written count, and from the greater to the lesser it drives back; it goes by the path as its layer turns it. "tangentstrength" is listed and changes nothing.
+// WHY-THIS-SHAPE: over a line without end a dot is a damped spring, and one that is driven: y0 e^(-d t / 2) (cos w t + d / 2 w sin w t), with w^2 = a - d^2 / 4, and b / d (t - (1 - e^(-d t)) / d). So every number is worked out by hand; "nearer than before" would pass with the wrong strength.
+// CONTROL: particles.h an attraction of 2 (f_draws) -> "FAIL: a path's force: as it is", a push of 20 (f_along) -> "... driven along it"; particle_steps.cpp step() without the damping (f_damps) -> "... damped"; not asking the radius (f_radius) -> "... past its radius"; asking it as a wall (f_nearness) -> "... within its
+//       radius"; always onward (f_back) -> "... from the greater share to the lesser"; the whole path (f_shares) -> "... only its shares count"; the layer's turn passed over (f_turned) -> "... of a turned layer"; particle_reader.cpp
+//       taking the strength along from "tangentstrength" (f_tangent) -> "... tangentstrength changes nothing", reading and dropping it (f_tangent_listed) -> "FAIL: tangentstrength is listed".
+void pathForces()
+{
+    const std::vector<PathPoint> endless = corners({{-10000, 0, 0}, {10000, 0, 0}});
+    const auto dot = [](const std::string& rest, const ParticleVec& from, double seconds, const ParticleVec& want, double within, const std::string& name, const std::vector<PathPoint>& path, const PuppetMatrix& at = translationMatrix(0, 0, 0)) {
+        Pathed run(byPath(std::format(R"("rate": 0, "instantaneous": 1, "distancemin": 0, "distancemax": 0, "origin": {})", vec(from[0], from[1], from[2])), kMoves + R"(, {"name": "forcepath")" + rest + "}", "", 1000, "sphererandom"), path);
+        run.at = at;
+        run.play(0, seconds, 30);
+        const ParticleVec is = exact(run.only().position);
+        told(length(is - want) < within, "a path's force: " + name, is[0], is[1]);
+        if (!(length(is - want) < within)) std::fprintf(stderr, "  wanted %.4f, %.4f\n", want[0], want[1]);
+    };
+    const auto spring = [](double a, double d, double t) {
+        const double w = std::sqrt(a - d * d / 4);
+        return std::exp(-d * t / 2) * (std::cos(w * t) + d / (2 * w) * std::sin(w * t));
+    };
+    const auto driven = [](double b, double d, double t) { return b / d * (t - (1 - std::exp(-d * t)) / d); };
+    dot("", {0, 100, 0}, 0.25, {5 * 0.0625, 100 * std::cos(std::sqrt(10) * 0.25), 0}, 0.5, "as it is", endless);
+    dot(R"(, "damping": 2)", {0, 100, 0}, 0.5, {driven(10, 2, 0.5), 100 * spring(10, 2, 0.5), 0}, 1, "damped", endless);
+    dot(R"(, "damping": 2)", {0, 0, 0}, 3, {driven(10, 2, 3), 0, 0}, 0.1, "driven along it", endless);
+    dot(R"(, "damping": 2, "tangentstrength": 90)", {0, 0, 0}, 3, {driven(10, 2, 3), 0, 0}, 0.1, "tangentstrength changes nothing", endless);
+    dot(R"(, "damping": 2, "attraction": 40)", {0, 100, 0}, 0.25, {driven(10, 2, 0.25), 100 * spring(40, 2, 0.25), 0}, 1, "a written attraction", endless);
+    dot(R"(, "radius": 50)", {0, 60, 0}, 1, {0, 60, 0}, 1e-6, "past its radius", endless);
+    // A fifth as strong: 80 a second a second, for a tenth of a second.
+    dot(R"(, "radius": 50)", {0, 40, 0}, 0.1, {0.01, 39.6, 0}, 0.05, "within its radius", endless);
+    dot(R"(, "damping": 2, "start": 1, "end": 0)", {0, 0, 0}, 3, {-driven(10, 2, 3), 0, 0}, 0.1, "from the greater share to the lesser", endless);
+    // To 50, 0, its first place that counts: 400 and 300 a second a second.
+    dot(R"(, "start": 0.5)", {10, 30, 0}, 0.1, {12.03, 28.52, 0}, 0.15, "only its shares count", corners({{0, 0, 0}, {100, 0, 0}}));
+    dot(R"(, "damping": 2)", {0, 0, 0}, 3, {0, driven(10, 2, 3), 0}, 0.1, "of a turned layer", endless, poseMatrix({.angles = {0, 0, std::numbers::pi / 2}, .scale = {3, 3, 1}}));
+    const std::string left = joined(read(byPath(kFirst, kMoves + R"(, {"name": "forcepath", "tangentstrength": 90})")).leftOut);
+    check(left == "forcepath's tangentstrength;", "tangentstrength is listed");
+    if (left != "forcepath's tangentstrength;") std::fprintf(stderr, "  %s\n", left.c_str());
+}
+
+// GOAL (P4.614): what starts on a path, goes along it or is driven by it is the same at 30 and at 144 frames a second, first seen late and after a gap, whatever its end.
+// WHY-THIS-SHAPE: compared particle by particle. They live 2 s, which are 120 steps: past 128 a system seen late takes longer ones, and is as its reports say only about the same. The path stands: between two frames its way is taken as straight.
+//       The force is round a square, outside whose corners two pieces of it are equally near.
+// CONTROL: particle_steps.cpp travel() going by the frame's clock (r_clock) -> "FAIL: along it, again: 30 and 144 ...", or not at all in steps half a second old (r_loose) -> "FAIL: along it, again: a late start ..."; the force left out of such steps (r_gap) -> "FAIL: driven by it: a gap ...";
+//       startOn() placing by the frame's clock (r_starts) -> "FAIL: started on it: 30 and 144 ...".
+// COVERAGE-ASSERT: at least 50 particles are compared each time, 20 where they are deleted on the way.
+void pathAnyRate()
+{
+    const std::string rate = R"("rate": 37.317)", around = R"("rate": 37.317, "distancemax": 150, "speedmin": 20, "speedmax": 60)";
+    const auto along = [](const std::string& rest) { return R"({"name": "movementpath", "speedmin": 80, "speedmax": 400)" + rest + "}"; };
+    const std::pair<const char*, std::string> kinds[] = {
+        {"started on it", byPath(rate + R"(, "speedmin": 10, "speedmax": 60, "side": 1)", kMoves, "", 2)},
+        {"started one after another", byPath(rate + R"(, "placement": "sequential", "sequencecount": 9, "sequenceend": "mirror")", kMoves, "", 2)},
+        {"along it, again", byPath(rate, along(R"(, "endbehavior": 2)"), "", 2)},
+        {"along it, to the end", byPath(rate, along(R"(, "endbehavior": 1)"), "", 2)},
+        {"along it, back", byPath(rate, along(R"(, "endbehavior": 3)"), "", 2)},
+        {"along it, deleted", byPath(rate, along(R"(, "endbehavior": 4)"), "", 2)},
+        {"along it, let go", byPath(rate, along(R"(, "endbehavior": 5, "gravity": "0 -100 0")"), "", 2)},
+        {"along it, loosely", byPath(rate, along(R"(, "mode": 1, "drag": 1)"), R"(, {"name": "velocityrandom"})", 2)},
+        {"driven by it", byPath(around, kMoves + R"(, {"name": "forcepath", "damping": 2})", "", 2, "sphererandom")}};
+    const double end = 9.0123;
+    for (const auto& [name, text] : kinds) {
+        for (const bool closed : {false, true}) {
+            Pathed slow(text, kSquare, closed), fast(text, kSquare, closed), late(text, kSquare, closed), gap(text, kSquare, closed);
+            slow.play(0, end, 30);
+            fast.play(0, end, 144);
+            late.to(end);
+            gap.play(0, 3, 30);
+            gap.to(end);
+            const auto all = slow.looks();
+            const bool dies = std::string_view(name).ends_with("deleted");
+            checkMany(all.size() >= (dies ? 20 : 50), std::string(name) + ": enough particles are compared", all.size());
+            checkSame(all, fast.looks(), std::string(name) + ": 30 and 144 frames a second show the same particles");
+            checkSame(all, late.looks(), std::string(name) + ": a late start shows the same particles");
+            checkSame(all, gap.looks(), std::string(name) + ": a gap leaves the same particles");
+        }
+    }
+}
+
+// GOAL (P4.615): of a size, opacity or colour that a child inherits, at birth or for as long as its parent's particle lives, the layer's own factor is in it exactly once where its system takes that, however often what it comes from had it: for set, add and
+//       multiply, a parent that takes or ignores it, and a child of the child. A system that ignores it has the other's as that is seen.
+// WHY-THIS-SHAPE: a table by hand. Each value is carried without the layer's factor from system to system by the file's operation, and has the factor put on at the end where the system takes it: added, (40 + 10) x 2, then (50 + 10) x 2. One that ignores it adds to
+//       what is seen: 40 x 2 + 10. The third system is there because only it shows whether the second told rightly what of the factor was in its own.
+// CONTROL: particle_motion.cpp inherit() not taking the parent's out (i_out) -> "FAIL: size, add, TTT, at birth"; one that ignores it as one that takes it (i_ignores) -> "FAIL: size, set, TIT, at birth"; multiplying by it besides (i_twice) -> "FAIL: size, multiply, TTT, at birth"; takeIn() not
+//       telling how much is in it (i_tells) -> "FAIL: size, add, TIT, at birth"; givenOf() telling none in the size (i_size), the opacity (i_opacity) or the colour (i_color) -> "FAIL: size, set, TTT, at birth" and the same of opacity and colour; dress() taking a system that ignores
+//       it for one that does not, live (i_live, i_live_color) -> "FAIL: size, set, TIT, live" and "FAIL: colour, set, TIT, live"; made() the same of a colour (i_born_color) -> "FAIL: colour, set, TIT, at birth".
+// COVERAGE-ASSERT: the rows are counted.
+void handedOn()
+{
+    struct Row {
+        const char* value;
+        const char* by;
+        // Of the three systems, T for one that takes the layer's factor and I for one that ignores it.
+        const char* takes;
+        // What each shows.
+        std::array<double, 3> want;
+    };
+    // A size of 40, 10 and 10, or 40, 3 and 2 where multiplied, by the layer's 2; an opacity of .8, .5 and .5 by its .5; a red of 1, 1 and 1 by its .5, where the first has a colour of its own: in its place the layer's .5, or its .8 where that is ignored.
+    const Row rows[] = {{"size", "set", "TTT", {80, 80, 80}},       {"size", "set", "ITT", {40, 80, 80}},       {"size", "set", "TIT", {80, 80, 80}},       {"size", "set", "IIT", {40, 40, 80}},
+                        {"size", "set", "ITI", {40, 80, 80}},       {"size", "set", "III", {40, 40, 40}},       {"size", "add", "TTT", {80, 100, 120}},     {"size", "add", "ITT", {40, 100, 120}},
+                        {"size", "add", "TIT", {80, 90, 120}},      {"size", "add", "TTI", {80, 100, 110}},     {"size", "add", "IIT", {40, 50, 120}},      {"size", "multiply", "TTT", {80, 240, 480}},
+                        {"size", "multiply", "ITT", {40, 240, 480}}, {"size", "multiply", "TIT", {80, 240, 480}}, {"size", "multiply", "IIT", {40, 120, 480}}, {"size", "multiply", "III", {40, 120, 240}},
+                        {"opacity", "set", "TTT", {0.4, 0.4, 0.4}}, {"opacity", "add", "TTT", {0.4, 0.65, 0.9}}, {"opacity", "multiply", "TTT", {0.4, 0.2, 0.1}},
+                        {"colour", "set", "TTT", {0.25, 0.25, 0.25}}, {"colour", "set", "ITT", {0.8, 0.4, 0.4}}, {"colour", "set", "TIT", {0.25, 0.25, 0.25}}, {"colour", "set", "IIT", {0.8, 0.8, 0.4}},
+                        {"colour", "add", "TTT", {0.25, 0.75, 1.25}}, {"colour", "add", "ITT", {0.8, 0.9, 1.4}}, {"colour", "add", "TIT", {0.25, 1.25, 1.25}}, {"colour", "add", "IIT", {0.8, 1.8, 1.4}},
+                        {"colour", "multiply", "TTT", {0.25, 0.25, 0.25}}, {"colour", "multiply", "ITT", {0.8, 0.4, 0.4}}, {"colour", "multiply", "IIT", {0.8, 0.8, 0.4}}};
+    ParticleFactors layer;
+    layer.size = 2;
+    layer.alpha = 0.5;
+    layer.color = ParticleVec{0.5, 1, 1};
+    std::size_t compared = 0;
+    for (const Row& row : rows) {
+        const std::string value = row.value, by = row.by;
+        for (const bool live : {false, true}) {
+            const auto system = [&](std::size_t which) {
+                const double size = which == 0 ? 40 : by != "multiply" ? 10 : which == 1 ? 3 : 2;
+                std::string given = std::format(R"(, {{"name": "sizerandom", "min": {0}, "max": {0}}}, {{"name": "alpharandom", "min": {1}, "max": {1}}})", size, which == 0 ? 0.8 : 0.5);
+                if (which == 0) given += R"(, {"name": "colorrandom", "min": "204 255 255", "max": "204 255 255"})";
+                const std::string input = by + (value == "colour" ? "color" : value);
+                if (which > 0 && !live) given += std::format(R"(, {{"name": "inheritinitialvaluefromevent", "input": "{}"}})", input);
+                const std::string on = which > 0 && live ? std::format(R"(, {{"name": "inheritvaluefromevent", "input": "{}"}})", input) : "";
+                const char* const next[] = {"a", "b"};
+                return std::string(Made{atOnceOnly(1), 5, given, kMoves + on, which < 2 ? childOf(next[which], live ? "eventfollow" : "eventspawn") : "", row.takes[which] == 'I' ? 8 + 64 : 0});
+            };
+            Family family({{"top", system(0)}, {"a", system(1)}, {"b", system(2)}});
+            family.play(0, 0.5, 30, layer);
+            std::array<double, 3> got{-1, -1, -1};
+            const char* const files[] = {"top", "a", "b"};
+            for (std::size_t i = 0; i < 3; ++i) {
+                const auto all = family.looks(files[i]);
+                if (all.size() == 1) got[i] = value == "size" ? 2 * all[0].width : value == "opacity" ? all[0].color[3] : all[0].color[0];
+            }
+            bool same = true;
+            for (std::size_t i = 0; i < 3; ++i) same = same && near(got[i], row.want[i], 1e-3 * row.want[i]);
+            check(same, std::format("{}, {}, {}, {}", value, by, row.takes, live ? "live" : "at birth").c_str());
+            if (!same) std::fprintf(stderr, "  %.4f %.4f %.4f, not %.4f %.4f %.4f\n", got[0], got[1], got[2], row.want[0], row.want[1], row.want[2]);
+            ++compared;
+        }
+    }
+    checkMany(compared == 60, "60 ways of handing a value on are compared", compared);
+}
+
+// GOAL (P4.616): the speed velocityrandom gives is turned with the path layer its particle starts on, as with a turned control point, and no faster where that is larger; a speed the layer's does not reach too; first seen late as well.
+// CONTROL: particle_motion.cpp made() not turning it (v_not) -> "FAIL: velocityrandom turns with the path layer: watched"; sizing it as well (v_sized) -> the same line.
+void velocityOnPath()
+{
+    for (const auto& [rest, late, name] : {std::tuple{"", false, "watched"}, {"", true, "seen late"}, {R"(, "disabledinstanceoverrides": true)", false, "of its own"}}) {
+        Pathed run(byPath(kFirst, kMoves, std::string(R"(, {"name": "velocityrandom", "min": "100 0 0", "max": "100 0 0")") + rest + "}"), corners({{0, 0, 0}, {50, 50, 0}}));
+        run.at = poseMatrix({.angles = {0, 0, 0.5235988}, .scale = {3, 3, 1}});
+        if (!late) run.play(0, 1, 30);
+        run.to(1);
+        const ParticleLook look = run.only();
+        told(near(look.position[0], 86.603, 0.01) && near(look.position[1], 50, 0.01), std::string("velocityrandom turns with the path layer: ") + name, look.position[0], look.position[1]);
+    }
+}
+
+// GOAL (P4.618): whatever points a path has, as far as the scene reader lets any through, what goes by it is drawn with finite numbers: 256 of them a million units apart with handles as long, all in one place, a single one, and by a layer sized to nothing or a million times.
+// CONTROL: particle_path.cpp wayOf() dividing by a piece of no length, at() stopping at one, and particle_math.h kept() letting through what comes of it (w_flat; it takes all three) -> "FAIL: every number drawn by a crafted path is finite".
+// COVERAGE-ASSERT: the particles looked at are counted.
+void pathHostile()
+{
+    std::vector<PathPoint> far, one(256), pairs;
+    for (int i = 0; i < 256; ++i) {
+        const double side = i % 2 == 0 ? 1e6 : -1e6;
+        far.push_back({{side, i % 3 == 0 ? side : -side, side}, {-side, side, 0}, {side, side, -side}});
+        // Every second piece of no length.
+        pairs.push_back({{double(i / 2), 0, 0}, {}, {}});
+    }
+    const std::string emitter = R"("rate": 20, "speedmin": -1e6, "speedmax": 1e6, "side": 1)";
+    const std::string kinds[] = {byPath(emitter, kMoves, "", 3), byPath(emitter, R"({"name": "movementpath", "speedmin": -1e6, "speedmax": 1e6, "drag": -1000, "endbehavior": 5})", "", 3),
+                                 byPath(emitter, R"({"name": "movementpath", "travelmode": 2, "laps": 1e6, "endbehavior": 2, "mode": 1})", "", 3),
+                                 byPath(emitter, kMoves + R"(, {"name": "forcepath", "attraction": 1e6, "damping": 1e6})", "", 3), byPath(emitter, kMoves + R"(, {"name": "forcepath", "attraction": -1e6, "radius": 1e-30, "start": 1, "end": 1})", "", 3)};
+    std::size_t looked = 0;
+    std::string bad;
+    for (const auto& [name, path] : {std::pair<const char*, std::vector<PathPoint>>{"far", far}, {"one place", one}, {"pairs", pairs}, {"a single one", {PathPoint{{5, 5, 0}, {1, 1, 0}, {9, 0, 0}}}}}) {
+        for (const std::string& kind : kinds) {
+            for (const bool closed : {false, true}) {
+                for (const double wide : {1.0, 0.0, 1e6}) {
+                    Pathed run(kind, path, closed);
+                    run.at = poseMatrix({.position = {1e6, 0, 0}, .angles = {0, 1, 2}, .scale = {wide, wide, wide}});
+                    for (const double seconds : {0.0, 0.5, 0.52, 2.0, 30.0}) {
+                        run.to(seconds);
+                        for (const ParticleLook& look : run.looks()) {
+                            ++looked;
+                            bool finite = true;
+                            for (const auto& three : {look.position, look.velocity, look.rotation}) finite = finite && std::ranges::all_of(three, [](float v) { return std::isfinite(v); });
+                            if (!finite && bad.empty()) bad = std::format("{}, {} wide, at {} s: {}", name, wide, seconds, kind);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    checkMany(looked >= 5000, "the particles of 120 crafted paths are looked at", looked);
+    check(bad.empty(), "every number drawn by a crafted path is finite");
+    if (!bad.empty()) std::fprintf(stderr, "  first %s\n", bad.c_str());
+}
+
+// ---- a puppet's bones, pictures and trails over a seam (T75b) --------------------------------------------
+// Controls named from here on: control_batch.sh 2026-12-24 (T75b), --phase the phase they stand over, each restored green. The file broken is
+// backend/daemon/we_compat/particle_steps.cpp unless said.
+
+// Limbs of one bone each, from their layer's middle 200 to the right as they rest and 10 to either side: by the rule of twice the mean distance the capsule round each is 20 to
+// a side, and its round end reaches 200. The picture lies along it, its left edge at the middle.
+Puppet limbs(std::size_t many = 1, float wide = 10)
+{
+    Puppet out;
+    const PuppetMatrix rest = translationMatrix(0, 0, 0);
+    for (std::size_t bone = 0; bone < many; ++bone) {
+        out.bones.push_back({std::nullopt, rest, rest, rest});
+        const auto first = std::uint16_t(out.vertices.size());
+        for (int i = 0; i <= 10; ++i) {
+            for (const float side : {1.f, -1.f}) {
+                out.vertices.push_back({{float(20 * i), side * wide, 0}, {float(i) / 10, side > 0 ? 0.f : 1.f}, {std::uint32_t(bone), 0, 0, 0}, {1, 0, 0, 0}});
+            }
+            if (i == 0) continue;
+            const auto a = std::uint16_t(first + 2 * i - 2);
+            for (const int corner : {0, 1, 2, 1, 2, 3}) out.indices.push_back(std::uint16_t(a + corner));
+        }
+    }
+    return out;
+}
+PuppetMatrix turnedBy(double angle) { return poseMatrix({.angles = {0, 0, angle}}); }
+
+// A system beside a layer it takes from: that one's bones as they stand at each time asked for, or its picture; `at` leads from it into the particles' own.
+struct Lending {
+    using Pose = std::function<std::vector<PuppetMatrix>(double)>;
+    ParticleSystem system;
+    ParticleMotion motion;
+    Pose pose;
+    PuppetPoses poses;
+    ParticlePicture picture;
+    ParticleVec tint{1, 1, 1};
+    PuppetMatrix at = translationMatrix(0, 0, 0);
+    ParticleSpace space;
+    ParticlePoints points{};
+
+    explicit Lending(const std::string& text) : system(read(text)), motion(running(text)) {}
+    Lending(const std::string& text, const Puppet& walls, Pose stands) : system(read(text)), motion(running(text)), pose(std::move(stands)) { poses.addCapsules(walls); }
+    Lending(const Lending&) = delete;
+
+    // How many looks it took.
+    std::size_t to(double seconds, const ParticleFactors& factors = {}, std::size_t looks = kMaxSceneLooks)
+    {
+        points = particlePoints(system, factors, space, std::nullopt, nullptr, {});
+        space.lent = {.tint = tint};
+        if (pose) {
+            poses.put(seconds, pose(seconds));
+            if (poses.capsules() > 0) {
+                points[pointOf(ParticleLoan::Bones)] = at;
+                space.lent.bones = &poses;
+            }
+        }
+        if (!picture.empty()) {
+            points[pointOf(ParticleLoan::Picture)] = at;
+            space.lent.picture = &picture;
+            if (pose) space.lent.bends = &poses;
+        }
+        space.points = &points;
+        space.scene = {{1920, 1080}, seconds, 0.25};
+        std::size_t left = looks;
+        motion.advance(seconds, factors, space, kAll, left);
+        return looks - left;
+    }
+    void play(double from, double until, double rate)
+    {
+        for (double frame = std::ceil(from * rate); frame / rate < until; ++frame) to(frame / rate);
+        to(until);
+    }
+    std::vector<ParticleLook> looks() const
+    {
+        std::vector<ParticleLook> out;
+        for (std::size_t i = 0; i < motion.alive(); ++i) out.push_back(motion.look(i, space));
+        return out;
+    }
+    ParticleLook only() const
+    {
+        ParticleLook none{};
+        none.position = none.velocity = {-1e9f, -1e9f, -1e9f};
+        return motion.alive() == 1 ? motion.look(0, space) : none;
+    }
+};
+Lending::Pose standing(const PuppetMatrix& pose, std::size_t many = 1)
+{
+    return [=](double) { return std::vector<PuppetMatrix>(many, pose); };
+}
+std::string boneWall(const std::string& then) { return wall("collisionmodel", then, R"("maxspeed": 0)"); }
+
+// GOAL (P4.619): particles do not get into a puppet's limb: with bounce they come back at the file's factor of their speed, with slide they go on along it, with stop they stay, with delete they end there; at its
+//       round end too, on a limb its bone has turned, and of a puppet's layer that is itself moved, turned and sized. Also where the walls are asked for only after the bones were placed (P4-46E's crash).
+// WHY-THIS-SHAPE: one limb whose edge is 20 to a side by hand, met at a known place and time, so each number is worked out; "not inside" alone would pass for particles thrown anywhere. The order that crashed runs in a
+//       child process, so that a crash is a failed line and not the end of the run.
+// CONTROL: particle_bones.cpp addCapsules() with a radius of half as much (b_radius) -> "FAIL: a limb, stop: ..."; its round end past what the mesh reaches (b_end) -> "FAIL: a limb's round end ..."; not laying the poses it holds already (b_held) ->
+//       "FAIL: walls asked for after the bones were placed hold"; lay() with the capsules at rest whatever the bones (b_rest) -> "FAIL: a limb its bone turned ..."; meet() bouncing in full (b_bounce) -> "FAIL: a limb, bounce: ...", stopping where it is to slide (b_slide) -> "FAIL: a limb, slide: ...", not deleting (b_delete) -> "FAIL: a limb, delete: ..."; whereIs() passing over the
+//       puppet layer's place (b_layer) -> "FAIL: a limb of a turned, sized layer, ...".
+void limbsStop()
+{
+    const Puppet one = limbs();
+    const PuppetMatrix placed = poseMatrix({.position = {10, 20, 0}, .angles = {0, 0, std::numbers::pi / 2}, .scale = {2, 2, 1}});
+    // From 100, 100 at 60 to the right and 300 down it is at the edge after .2667 s, at 116, 20.
+    struct Row {
+        const char* then;
+        ParticleVec place;
+        ParticleVec speed;
+    };
+    for (const auto& [at, name] : {std::pair{translationMatrix(0, 0, 0), "a limb"}, {placed, "a limb of a turned, sized layer"}}) {
+        for (const Row& row : {Row{"bounce", {160, 108, 0}, {60, 120, 0}}, Row{"slide", {160, 20, 0}, {60, 0, 0}}, Row{"stop", {116, 20, 0}, {0, 0, 0}}}) {
+            Lending run(Sent{.from = applied(at, {100, 100, 0}, 1), .speed = applied(at, {60, -300, 0}, 0), .operators = boneWall(row.then)}, one, standing(translationMatrix(0, 0, 0)));
+            run.at = at;
+            run.play(0, 1, 30);
+            const ParticleLook look = run.only();
+            told(length(exact(look.position) - applied(at, row.place, 1)) < 0.5 && length(exact(look.velocity) - applied(at, row.speed, 0)) < 0.5, std::format("{}, {}: it is where that leaves it", name, row.then), look.position[0], look.position[1]);
+        }
+        Lending gone(Sent{.from = applied(at, {100, 100, 0}, 1), .speed = applied(at, {60, -300, 0}, 0), .operators = boneWall("delete")}, one, standing(translationMatrix(0, 0, 0)));
+        gone.at = at;
+        gone.play(0, 0.2, 30);
+        const std::size_t before = gone.motion.alive();
+        gone.play(0.2, 0.4, 30);
+        checkMany(before == 1 && gone.motion.alive() == 0, std::format("{}, delete: it ends there", name), before, gone.motion.alive());
+    }
+    const auto falls = [&](double x, const PuppetMatrix& stands, const ParticleVec& from, const ParticleVec& speed) {
+        Lending run(Sent{.from = x == 0 ? from : ParticleVec{x, 100, 0}, .speed = speed, .operators = boneWall("stop")}, one, standing(stands));
+        run.play(0, 1, 30);
+        return exact(run.only().position);
+    };
+    const PuppetMatrix still = translationMatrix(0, 0, 0);
+    const ParticleVec end = falls(195, still, {}, {0, -300, 0}), past = falls(202, still, {}, {0, -300, 0});
+    told(near(end[1], std::sqrt(400 - 225.0), 0.5) && near(past[1], -200, 0.5), "a limb's round end stops what falls on it and nothing beside it", end[1], past[1]);
+    const ParticleVec beside = falls(0, turnedBy(std::numbers::pi / 2), {100, 100, 0}, {-300, 0, 0});
+    told(near(beside[0], 20, 0.5) && near(beside[1], 100, 0.5), "a limb its bone turned is a wall where it is then", beside[0], beside[1]);
+
+    const bool held = ends(20, [&] {
+        Lending late(Sent{.from = {100, 100, 0}, .speed = {0, -300, 0}, .operators = boneWall("stop")}, Puppet{}, standing(still));
+        for (int frame = 0; frame < 4; ++frame) late.to(frame / 30.0);
+        late.poses.addCapsules(one);
+        // No new pose: what is there is what was placed before.
+        late.pose = nullptr;
+        late.points[pointOf(ParticleLoan::Bones)] = late.at;
+        late.space.lent.bones = &late.poses;
+        std::size_t left = kMaxSceneLooks;
+        late.motion.advance(1, {}, late.space, kAll, left);
+        if (!near(late.only().position[1], 20, 0.5)) throw FixtureFault{};
+    });
+    check(held, "walls asked for after the bones were placed hold");
+}
+
+// GOAL (P4.620): a limb that swings through standing particles takes them along: at 30 and at 144 frames a second none is seen in it and none is left behind it; after a gap, and first seen late, none is in it. With a limb that stands, and at 30 and 144 with
+//       one that goes evenly, every particle is where it is at the other rate.
+// WHY-THIS-SHAPE: where the limb is comes from the angle here, not from production's capsules, a step before the clock as steps find it. Left behind is asked apart from inside: one the limb leapt over is outside it too.
+// CONTROL: meet() with a limb that stood where it is as the step ends (s_stood) -> "FAIL: a limb that swings fast ...: it leaps over none"; passing over bone walls (s_passed, s_gap) -> "FAIL: ... none is seen in it" and "... after a gap or a late start none is in it"; backend/daemon/we_compat/particle_motion.h
+//       sceneAt() telling the frame's time (s_clock) -> "FAIL: a limb that goes evenly, stop: 30 and 144 ..."; follow() ending a step with the frame (s_rate) -> "FAIL: a limb that stands, bounce: 30 and 144 ...", or taking eight steps as one past 40 due (s_late, s_after) -> "... a late start ..." and "... a gap ...".
+// COVERAGE-ASSERT: the frames each particle is looked at in are counted, and that the swinging limb met at least 80 of the 100.
+void limbsSweep()
+{
+    const Puppet one = limbs();
+    // It stands for half a second and then goes round by a third of a turn within two thirds of one.
+    const auto angle = [](double seconds) { return std::numbers::pi * std::clamp(seconds - 0.5, 0.0, 2.0 / 3); };
+    const Lending::Pose swings = [&](double seconds) { return std::vector{turnedBy(angle(seconds))}; };
+    const auto inside = [&](const ParticleLook& look, double seconds) {
+        const ParticleVec way{std::cos(angle(seconds)), std::sin(angle(seconds)), 0}, at = exact(look.position);
+        return 20 - length(at - way * std::clamp(dot(at, way), 0.0, 180.0));
+    };
+    const auto standingCrowd = [](const std::string& then) {
+        return std::format(R"({{"material": "m", "maxcount": 100, "emitter": [{{"name": "boxrandom", "rate": 0, "instantaneous": 100, "origin": "30 45 0", "distancemax": "15 10 0", "directions": "1 1 0"}}], "initializer": [
+            {{"name": "lifetimerandom", "min": 1000, "max": 1000}}], "operator": [{{"name": "movement"}}, {}], "renderer": [{{"name": "sprite"}}]}})", boneWall(then));
+    };
+    for (const char* then : {"bounce", "slide", "stop"}) {
+        const std::string text = standingCrowd(then);
+        for (const double rate : {30.0, 144.0}) {
+            const std::string name = std::format("a swinging limb, {}, {} frames a second: ", then, rate);
+            Lending run(text, one, swings);
+            run.to(0);
+            const auto first = run.looks();
+            double deepest = -1e9;
+            std::size_t seen = 0;
+            for (int frame = 1; frame / rate <= 1.25; ++frame) {
+                run.to(frame / rate);
+                for (const ParticleLook& look : run.looks()) {
+                    deepest = std::max(deepest, inside(look, frame / rate - 1 / 60.0));
+                    ++seen;
+                }
+            }
+            const auto last = run.looks();
+            std::size_t behind = 0, met = 0;
+            for (std::size_t i = 0; i < std::min(first.size(), last.size()); ++i) {
+                const ParticleVec at = exact(last[i].position);
+                behind += cross({std::cos(angle(1.25)), std::sin(angle(1.25)), 0}, at)[2] < 0;
+                met += length(at - exact(first[i].position)) > 1;
+            }
+            checkMany(seen == 100 * std::size_t(rate * 1.25) && met >= 80, name + "it meets the particles", seen, met);
+            told(deepest < 1.5, name + "none is seen in it", deepest);
+            checkMany(behind == 0, name + "none is left behind it", behind);
+        }
+        Lending gap(text, one, swings), late(text, one, swings);
+        gap.play(0, 0.4, 30);
+        double worst = -1e9;
+        for (Lending* run : {&gap, &late}) {
+            // The limb is over where they began, and goes on.
+            run->play(0.8, 0.85, 30);
+            for (const ParticleLook& look : run->looks()) worst = std::max(worst, inside(look, 0.85 - 1 / 60.0));
+        }
+        told(worst < 1.5, std::format("a swinging limb, {}: after a gap or a late start none is in it", then), worst);
+    }
+
+    // The same turn within a 15th of a second: near its middle it goes further in a step than the limb is wide to a side.
+    const auto quick = [](double seconds) { return std::numbers::pi * 2 / 3 * std::clamp((seconds - 0.5) * 15, 0.0, 1.0); };
+    for (const double rate : {30.0, 144.0}) {
+        Lending run(standingCrowd("stop"), one, [&](double seconds) { return std::vector{turnedBy(quick(seconds))}; });
+        run.play(0, 1, rate);
+        const ParticleVec way{std::cos(quick(1)), std::sin(quick(1)), 0};
+        const std::size_t behind = std::size_t(std::ranges::count_if(run.looks(), [&](const ParticleLook& look) { return cross(way, exact(look.position))[2] < 0; }));
+        checkMany(run.motion.alive() == 100 && behind == 0, std::format("a limb that swings fast, {} frames a second: it leaps over none", rate), behind, run.motion.alive());
+    }
+
+    const auto rain = [](const std::string& then, double rate) {
+        return std::format(R"({{"material": "m", "maxcount": 1000, "emitter": [{{"name": "sphererandom", "rate": {}, "distancemin": 0, "distancemax": 60, "origin": "100 110 0"}}], "initializer": [
+            {{"name": "lifetimerandom", "min": 1, "max": 2}}, {{"name": "velocityrandom", "min": "-60 -50 0", "max": "60 50 0"}}], "operator": [{{"name": "movement", "gravity": "0 -300 0"}}, {}], "renderer": [{{"name": "sprite"}}]}})", rate, boneWall(then));
+    };
+    const double until = 9.0123;
+    for (const char* then : {"bounce", "slide", "stop", "delete"}) {
+        const std::string text = rain(then, std::string(then) == "delete" ? 80 : 40), name = std::string("a limb that stands, ") + then;
+        const Lending::Pose stands = standing(turnedBy(0.2)), goes = [](double seconds) { return std::vector{translationMatrix(-90 + 20 * seconds, 5 * seconds - 45, 0)}; };
+        Lending slow(text, one, stands), fast(text, one, stands), late(text, one, stands), gap(text, one, stands);
+        slow.play(0, until, 30);
+        fast.play(0, until, 144);
+        late.to(until);
+        gap.play(0, until - 1.4, 30);
+        gap.to(until);
+        checkMany(slow.motion.alive() >= 30, name + ": at least 30 particles are compared", slow.motion.alive());
+        checkSame(slow.looks(), fast.looks(), name + ": 30 and 144 frames a second show the same particles");
+        checkSame(slow.looks(), late.looks(), name + ": a late start shows the same particles");
+        checkSame(slow.looks(), gap.looks(), name + ": a gap leaves the same particles");
+        Lending even(text, one, goes), often(text, one, goes);
+        even.play(0, until, 30);
+        often.play(0, until, 144);
+        checkSame(even.looks(), often.looks(), std::string("a limb that goes evenly, ") + then + ": 30 and 144 frames a second show the same particles");
+    }
+}
+
+// GOAL (P4.621): however many limbs and particles there are, and whatever a puppet's bones do, a frame ends, tells what its walls cost, and every particle is drawn at finite numbers.
+// WHY-THIS-SHAPE: what a frame took is counted in looks, by which the renderer shares a frame between systems, never timed: 2,000 particles against 100 limbs are charged for the limbs, a fifth of a force each, and after a gap of
+//       two seconds take few steps, not 120. The crafted bones run in a child process with an alarm, as a frame that never ends is one of the faults.
+// CONTROL: particle_motion.cpp advance() not counting the limbs (n_uncounted) -> "FAIL: a full system on 100 limbs is charged for them"; makeRoom() without its limit (n_all) -> "FAIL: ... leaves looks for others after a gap"; backend/daemon/we_compat/particle_math.h
+//       bounded() letting everything through (n_bounds) -> "FAIL: crafted bones ...". With the bounds of lay() and follow() alone taken away it stayed green: kept() still holds what is drawn.
+// COVERAGE-ASSERT: the particles looked at are counted.
+void limbsHostile()
+{
+    const Puppet hundred = limbs(100);
+    const Lending::Pose fan = [](double seconds) {
+        std::vector<PuppetMatrix> out;
+        for (int i = 0; i < 100; ++i) out.push_back(turnedBy(i * std::numbers::pi / 50 + seconds));
+        return out;
+    };
+    const std::string full = std::format(R"({{"material": "m", "maxcount": 2000, "emitter": [{{"name": "sphererandom", "rate": 20000, "distancemin": 300, "distancemax": 600}}], "initializer": [{{"name": "lifetimerandom", "min": 5, "max": 5}}],
+        "operator": [{{"name": "movement"}}, {}], "renderer": [{{"name": "sprite"}}]}})", boneWall("bounce"));
+    Lending crowd(full, hundred, fan);
+    crowd.play(0, 3, 30);
+    const std::size_t frame = crowd.to(3 + 1 / 30.0), gap = crowd.to(5);
+    checkMany(crowd.motion.alive() == 2000 && frame >= 2000 * 20 / kForcesALook, "a full system on 100 limbs is charged for them", frame, crowd.motion.alive());
+    checkMany(gap <= kMaxSceneLooks * 9 / 10, "a full system on 100 limbs leaves looks for others after a gap", gap, kMaxSceneLooks);
+
+    std::string walls;
+    for (int i = 0; i < 15; ++i) walls += (i ? ", " : "") + boneWall(i % 2 ? "bounce" : "slide");
+    const std::string many = std::format(R"({{"material": "m", "maxcount": 300, "emitter": [{{"name": "sphererandom", "rate": 300, "distancemin": 0, "distancemax": 200, "speedmin": 0, "speedmax": 100000}}], "initializer": [{{"name": "lifetimerandom", "min": 1, "max": 1}}],
+        "operator": [{{"name": "movement", "drag": -20}}, {}], "renderer": [{{"name": "sprite"}}]}})", walls);
+    const bool well = ends(60, [&] {
+        const auto wild = [](double size) {
+            return [=](double seconds) {
+                std::vector<PuppetMatrix> out;
+                for (int i = 0; i < 20; ++i) {
+                    const double wide = (int(seconds * 30) + i) % 3 == 0 ? 0 : (i % 2 ? -size : size);
+                    out.push_back(poseMatrix({.position = {wide, -wide, wide}, .angles = {seconds * i, 1, i * 77.0}, .scale = {wide, size, wide}}));
+                }
+                return out;
+            };
+        };
+        std::size_t looked = 0;
+        for (const float wide : {10.f, 0.f, 1e30f}) {
+            const Puppet figure = limbs(20, wide);
+            for (const double size : {1.0, 1e9, 1e300}) {
+                Lending run(many, figure, wild(size));
+                for (const double seconds : {0.0, 0.033, 0.066, 0.1, 0.5, 5.0, 5.01, 900.0}) {
+                    run.to(seconds);
+                    for (const ParticleLook& look : run.looks()) {
+                        ++looked;
+                        for (const auto& three : {look.position, look.velocity, look.rotation}) {
+                            if (!std::ranges::all_of(three, [](float v) { return std::isfinite(v); })) throw FixtureFault{};
+                        }
+                    }
+                }
+            }
+        }
+        if (looked < 5000) throw FixtureFault{};
+    });
+    check(well, "crafted bones end their frames and draw only finite numbers");
+}
+
+// GOAL (P4.622): in a layer of overlapping bone walls the steps a frame may take do not swing from one frame to the next, at 200 frames a second too, where most frames fall between two steps.
+// WHY-THIS-SHAPE: the steps allowed are not told, so from each of 12 frames 5 ms apart a copy of the system goes on over the same fifth of a second, and what that took is compared: it is as many steps as were allowed. The looks it is
+//       given are few, so that fewer than are due are allowed.
+// CONTROL: makeRoom() going by the last frame alone (y_last) -> "FAIL: overlapping limbs: the steps allowed are steady".
+// COVERAGE-ASSERT: a run given all the looks takes more than half as much again, so the limit is what is seen.
+void limbsSteady()
+{
+    const Puppet four = limbs(4);
+    const Lending::Pose heap = [](double seconds) {
+        std::vector<PuppetMatrix> out;
+        for (int i = 0; i < 4; ++i) out.push_back(turnedBy(0.1 * i + 0.5 * std::sin(3 * seconds)));
+        return out;
+    };
+    const std::string text = std::format(R"({{"material": "m", "maxcount": 2000, "emitter": [{{"name": "boxrandom", "rate": 2000, "origin": "90 15 0", "distancemax": "80 20 0", "speedmin": 100, "speedmax": 400}}], "initializer": [
+        {{"name": "lifetimerandom", "min": 1, "max": 1}}], "operator": [{{"name": "movement"}}, {}, {}, {}, {}], "renderer": [{{"name": "sprite"}}]}})", boneWall("bounce"), boneWall("stop"), boneWall("bounce"), boneWall("stop"));
+    Lending run(text, four, heap);
+    constexpr std::size_t kFew = 60000;
+    run.play(0, 2.5, 60);
+    std::vector<std::size_t> took;
+    std::size_t free = 0;
+    for (int frame = 1; frame <= 12; ++frame) {
+        run.to(2.5 + frame * 0.005, {}, kFew);
+        const ParticleMotion before = run.motion;
+        const PuppetPoses held = run.poses;
+        const auto on = [&](std::size_t looks) {
+            const std::size_t out = run.to(2.5 + frame * 0.005 + 0.2, {}, looks);
+            run.motion = before;
+            run.poses = held;
+            return out;
+        };
+        took.push_back(on(kFew));
+        if (frame == 1) free = on(100 * kFew);
+    }
+    const auto [least, most] = std::ranges::minmax(took);
+    checkMany(2 * free > 3 * most, "overlapping limbs: fewer steps than are due are allowed", free, most);
+    checkMany(double(most) < 1.6 * double(least), "overlapping limbs: the steps allowed are steady", least, most);
+    if (!(double(most) < 1.6 * double(least))) for (const std::size_t each : took) std::fprintf(stderr, "  %zu\n", each);
+}
+
+// A .tex of that format's number (0 plain, 4, 6 and 7 in blocks, 9 one byte a pixel), its images each of one level; `expanded` where they are stored in LZ4 as so many bytes. `frames`: image, seconds, corner and the two ways, for a sheet.
+std::string texFile(std::uint32_t format, std::uint32_t w, std::uint32_t h, const std::vector<std::string>& images, std::uint32_t expanded = 0, const std::vector<std::array<float, 8>>& frames = {}, std::int32_t embedded = -1)
+{
+    std::string out;
+    const auto word = [&](std::uint32_t v) { for (int i = 0; i < 4; ++i) out += char(v >> (8 * i)); };
+    const auto tagged = [&](const char* text) { out += text; out += '\0'; };
+    tagged("TEXV0005");
+    tagged("TEXI0001");
+    for (const std::uint32_t v : {format, frames.empty() ? 3u : 7u, w, h, w, h, 0xff000000u}) word(v);
+    tagged("TEXB0003");
+    word(std::uint32_t(images.size()));
+    word(std::uint32_t(embedded));
+    for (const std::string& data : images) {
+        for (const std::uint32_t v : {1u, w, h, expanded > 0 ? 1u : 0u, expanded > 0 ? expanded : std::uint32_t(data.size()), std::uint32_t(data.size())}) word(v);
+        out += data;
+    }
+    if (frames.empty()) return out;
+    tagged("TEXS0003");
+    word(std::uint32_t(frames.size()));
+    word(std::uint32_t(std::max(std::abs(frames[0][4]), std::abs(frames[0][6]))));
+    word(std::uint32_t(std::max(std::abs(frames[0][5]), std::abs(frames[0][7]))));
+    for (const auto& frame : frames) {
+        word(std::uint32_t(frame[0]));
+        for (std::size_t i = 1; i < 8; ++i) word(std::bit_cast<std::uint32_t>(frame[i]));
+    }
+    return out;
+}
+TextureFile parsed(std::string bytes)
+{
+    auto file = TextureFile::parse(std::move(bytes));
+    if (!file) {
+        harnessFailure("a made-up texture was refused: " + file.error());
+        throw FixtureFault{};
+    }
+    return std::move(*file);
+}
+// All of it, by the plan it gets alone.
+std::vector<CellColors> cellsIn(const TextureFile& file, const std::array<double, 2>& size, bool sheet = false, const Puppet* mesh = nullptr)
+{
+    const auto out = cellColors(file, planPicture(&file, size, sheet, mesh, kMostPictureWork));
+    if (!out) {
+        harnessFailure("a made-up picture's cells were refused: " + out.error());
+        throw FixtureFault{};
+    }
+    return *out;
+}
+std::string byPicture(int many, const std::string& rest = "", const std::string& initializers = "")
+{
+    return byPath(std::format(R"("rate": 0, "instantaneous": {}{})", many, rest), kMoves, initializers, 1000, "layerimage");
+}
+
+// GOAL (P4.623): layerimage starts particles only where the picture shows something and all over that, where the picture's layer is, as that is turned and sized; on a puppet's mesh, as its bones have it when each is born. Each has the picture's colour there times
+//       that layer's, unless its file says not to, times the system's own and the particle layer's as every particle has. A picture that shows nothing, or none, gives none off.
+// WHY-THIS-SHAPE: a picture of two quarters, one red and one green at half opacity, the rest clear: where each particle starts is taken back into the picture and must lie in the quarter of its colour, so a picture upside down, or drawn about its corner, fails; and both
+//       quarters' corners must be reached. The colours are of a picture that is not white nor a primary, by the measured rule.
+// CONTROL: backend/daemon/we_compat/particle_picture.cpp ParticlePicture() with clear places counted as seen ones (i_clear), or upside down (i_down) -> "FAIL: a picture: none starts where it is clear"; every seen place alike (i_half) -> "... half as many"; no floor of opacity (i_none) -> "FAIL: a clear picture, or
+//       none, ..."; its colours the other way round (i_wrong) -> "FAIL: a picture: each starts where the picture has its colour". backend/daemon/we_compat/particle_motion.cpp startOn() picking from the first half (i_all) -> "... all over ..."; passing over the layer (i_place) -> "FAIL: a turned, sized picture:
+//       ...", the bones (i_bones) -> "FAIL: a limb's picture ...", the picture layer's colour (i_tint) -> "FAIL: ... tinted by its layer"; always copying (i_copies) -> "FAIL: ... told not to copy it"; made() without the picture's (i_paint), the system's (i_system) or the layer's (i_layer) -> "FAIL: ... as it
+//       is", "... times the system's colour", "... times the particle layer's"; the layer's not in place of the system's (i_twice) -> "... twice where the system gives a colour".
+void pictureStarts()
+{
+    // 64 by 64: its top left quarter red, its bottom right one green, half of it seen.
+    std::string pixels;
+    for (int i = 0; i < 64 * 64; ++i) {
+        const bool right = i % 64 >= 32, low = i / 64 >= 32;
+        pixels += right == low ? (right ? std::string{0, char(255), 0, char(128)} : std::string{char(255), 0, 0, char(255)}) : std::string(4, '\0');
+    }
+    const TextureFile file = parsed(texFile(0, 64, 64, {pixels}));
+    const std::array rect{-128.0, 128.0, -64.0, 64.0};
+    const ParticlePicture picture(cellsIn(file, {256, 128}).at(0), rect, nullptr);
+    for (const auto& [at, name] : {std::pair{translationMatrix(0, 0, 0), std::string("a picture: ")}, {poseMatrix({.position = {500, 100, 0}, .angles = {0, 0, std::numbers::pi / 2}, .scale = {2, 2, 1}}), std::string("a turned, sized picture: ")}}) {
+        Lending run(byPicture(4000));
+        run.picture = picture;
+        run.at = at;
+        run.to(0);
+        const PuppetMatrix back = *affineInverse(at);
+        std::size_t clear = 0, wrong = 0, reds = 0, corners = 0;
+        for (const ParticleLook& look : run.looks()) {
+            const ParticleVec in = applied(back, exact(look.position), 1);
+            const bool red = look.color[0] > 0.5f, left = in[0] < 0, up = in[1] > 0;
+            clear += left != up || std::abs(in[0]) > 128 || std::abs(in[1]) > 64;
+            wrong += left == up && left != red;
+            reds += red;
+            corners |= (left && up && in[0] < -115 && in[1] > 55 ? 1u : 0u) | (left && up && in[0] > -13 && in[1] < 9 ? 2u : 0u) | (!left && !up && in[0] > 115 && in[1] < -55 ? 4u : 0u) | (!left && !up && in[0] < 13 && in[1] > -9 ? 8u : 0u);
+        }
+        checkMany(run.motion.alive() == 4000 && corners == 15, name + "they start all over what it shows", run.motion.alive(), corners);
+        checkMany(clear == 0, name + "none starts where it is clear", clear);
+        checkMany(wrong == 0, name + "each starts where the picture has its colour", wrong);
+        checkMany(reds > 2400 && reds < 2930, name + "what is half seen gives off half as many", reds);
+    }
+
+    const TextureFile orange = parsed(texFile(0, 1, 1, {{char(255), char(128), char(51), char(255)}}));
+    const ParticlePicture painted(cellsIn(orange, {40, 40}).at(0), {-20, 20, -20, 20}, nullptr);
+    const std::string white = R"(, {"name": "colorrandom", "min": "255 255 255", "max": "255 255 255"})", dim = R"(, {"name": "colorrandom", "min": "127.5 255 255", "max": "127.5 255 255"})";
+    ParticleFactors layer;
+    layer.color = ParticleVec{0.3, 0.6, 1};
+    const auto shows = [&](const std::string& rest, const std::string& initializers, const ParticleVec& tint, const ParticleFactors& factors, const ParticleVec& want, const char* name) {
+        Lending run(byPicture(1, rest, initializers));
+        run.picture = painted;
+        run.tint = tint;
+        run.to(0, factors);
+        const auto got = run.only().color;
+        told(near(got[0], want[0], 2e-3) && near(got[1], want[1], 2e-3) && near(got[2], want[2], 2e-3), std::string("an orange picture's particles, ") + name, got[0], got[1]);
+    };
+    shows("", "", {1, 1, 1}, {}, {1, 0.502, 0.2}, "as it is");
+    shows("", dim, {1, 1, 1}, {}, {0.5, 0.502, 0.2}, "times the system's colour");
+    shows("", "", {0.5, 1, 0.5}, {}, {0.5, 0.502, 0.1}, "tinted by its layer");
+    shows("", "", {1, 1, 1}, layer, {0.3, 0.301, 0.2}, "times the particle layer's");
+    shows("", white, {1, 1, 1}, layer, {0.09, 0.1807, 0.2}, "times the particle layer's twice where the system gives a colour");
+    shows(R"(, "copylayercolor": false)", "", {0.5, 1, 0.5}, {}, {1, 1, 1}, "told not to copy it");
+
+    // Its left half red, its right half green, on a limb turned up: red up to 100 high, green above.
+    std::string halves;
+    for (int i = 0; i < 64 * 8; ++i) halves += i % 64 < 32 ? std::string{char(255), 0, 0, char(255)} : std::string{0, char(255), 0, char(255)};
+    const Puppet one = limbs();
+    Lending posed(byPicture(2000));
+    posed.pose = standing(turnedBy(std::numbers::pi / 2));
+    posed.picture = ParticlePicture(cellsIn(parsed(texFile(0, 64, 8, {halves})), {200, 20}, false, &one).at(0), {-100, 100, -10, 10}, &one);
+    posed.to(0);
+    std::size_t off = 0;
+    double high = 0, low = 1e9;
+    for (const ParticleLook& look : posed.looks()) {
+        const auto [x, y, z] = look.position;
+        off += std::abs(x) > 10 || y < 0 || y > 200 || (look.color[0] > 0.5f) != (y < 100);
+        high = std::max<double>(high, y);
+        low = std::min<double>(low, y);
+    }
+    checkMany(posed.motion.alive() == 2000 && off == 0 && high > 190 && low < 10, "a limb's picture gives particles off where its bones have it", posed.motion.alive(), off);
+
+    const TextureFile nothing = parsed(texFile(0, 2, 2, {std::string(16, '\0')}));
+    const ParticlePicture empty(cellsIn(nothing, {40, 40}).at(0), {-20, 20, -20, 20}, nullptr);
+    Lending none(byPicture(10));
+    none.picture = empty;
+    none.play(0, 1, 30);
+    checkMany(empty.empty() && none.motion.alive() == 0, "a clear picture, or none, gives none off", none.motion.alive(), empty.cells());
+}
+
+// GOAL (P4.624): the cells of a picture stored in blocks are those of the same picture stored plain, for every block format that is read, for sides that are no multiple of 4, and for the frames of a sheet, a turned one among them.
+// WHY-THIS-SHAPE: the plain one is made by decodeBlocks(), which we_render_cpu blockDecode holds against a decoder of the test's own; so here only the taking apart block by block is asked, byte for byte, on random blocks.
+// CONTROL: backend/daemon/we_compat/particle_picture.cpp BlockPixels::at() going on with a block it holds for another (k_held) -> "FAIL: BC1, 61 by 53: ..."; rows for columns within one (k_row) -> "FAIL: BC3, 3 by 130: ..."; its width by 4 not rounded up (k_across) -> "FAIL: BC2, 61 by 53, a sheet: ...".
+void pictureBlocks()
+{
+    std::uint64_t seed = 1;
+    for (const auto& [format, number, name] : {std::tuple{TextureFormat::Bc1, 7u, "BC1"}, {TextureFormat::Bc2, 6u, "BC2"}, {TextureFormat::Bc3, 4u, "BC3"}}) {
+        for (const auto& [w, h] : {std::pair{64u, 64u}, {61u, 53u}, {3u, 130u}}) {
+            std::string blocks;
+            for (std::uint64_t i = 0; i < textureLevelBytes(format, w, h); ++i) blocks += char((seed = seed * 6364136223846793005u + 1442695040888963407u) >> 56);
+            const auto pixels = decodeBlocks(format, {reinterpret_cast<const std::uint8_t*>(blocks.data()), blocks.size()}, w, h);
+            const std::string plain(pixels.begin(), pixels.end());
+            const float wide = float(w) / 3, high = float(h) / 2;
+            const std::vector<std::array<float, 8>> table{{0, 1, 0, 0, wide, 0, 0, high}, {0, 1, wide, high, wide, 0, 0, high}, {0, 1, 0, high, 0, -high, wide, 0}};
+            for (const bool sheet : {false, true}) {
+                const auto frames = sheet ? table : std::vector<std::array<float, 8>>{};
+                const auto a = cellsIn(parsed(texFile(number, w, h, {blocks}, 0, frames)), {160, 96}, sheet), b = cellsIn(parsed(texFile(0, w, h, {plain}, 0, frames)), {160, 96}, sheet);
+                std::size_t unlike = a.size() == b.size() && a.size() == (sheet ? 3 : 1) ? 0 : 1;
+                for (std::size_t i = 0; unlike == 0 && i < a.size(); ++i) unlike += a[i].colors != b[i].colors || a[i].colors.size() != 40 * 24;
+                checkMany(unlike == 0, std::format("{}, {} by {}{}: its cells are the plain picture's", name, w, h, sheet ? ", a sheet" : ""), a.size(), b.size());
+            }
+        }
+    }
+}
+
+// GOAL (P4.625): every still picture and sprite sheet the texture reader takes is taken when it is a scene's only one; and of any number, however large, those taken hold no more than 2^21 cells and decode less than 4 GiB plain, or 1 GiB of PNG, all together, one at a time no more than 1 GiB.
+// WHY-THIS-SHAPE: what planPicture() has decoded and held is added up here from the plan itself, as the cost it tells is what is asked about. Large ones are stored in LZ4, which planning does not expand, so the test takes megabytes and not gigabytes.
+// CONTROL: backend/daemon/we_compat/particle_picture.cpp: a plain byte as costly as one of a PNG (g_dear) -> "FAIL: alone in its scene, 16384 by 16384, plain, is taken"; planPicture() leaving no frames out (g_frames) -> "FAIL: alone in its scene, a PNG sheet ... is taken"; not telling what it decodes (g_free) ->
+//       "FAIL: a thousand of 16384 by 16384, plain: they decode no more than their bound", or its cells (g_cells) -> "FAIL: a thousand of one pixel: they hold no more than their bound"; particle_picture.h kMostSheetCells a 32nd (g_fewest) -> "FAIL: ... a sheet of 64 images, is given enough places".
+// COVERAGE-ASSERT: of each thousand some are taken and some are not.
+void pictureBudget()
+{
+    const auto large = [](std::uint32_t format, TextureFormat as, std::uint32_t w, std::uint32_t h, std::size_t images, std::size_t frames = 0) {
+        const std::uint64_t bytes = textureLevelBytes(as, w, h);
+        std::vector<std::array<float, 8>> table;
+        for (std::size_t i = 0; i < frames; ++i) table.push_back({float(i % images), 1, 0, 0, float(w), 0, 0, float(h)});
+        return parsed(texFile(format, w, h, std::vector<std::string>(images, std::string(std::size_t(bytes / 250 + 16), '\0')), std::uint32_t(bytes), table));
+    };
+    const auto png = [](std::uint32_t side, std::size_t images) {
+        std::string data = "\x89PNG\r\n\x1a\n";
+        const auto word = [&](std::uint32_t v) { for (int i = 3; i >= 0; --i) data += char(v >> (8 * i)); };
+        word(13);
+        data += "IHDR";
+        word(side);
+        word(side);
+        data += {8, 6, 0, 0, 0, 0, 0, 0, 0};
+        std::vector<std::array<float, 8>> table;
+        for (std::size_t i = 0; i < images; ++i) table.push_back({float(i), 1, 0, 0, float(side), 0, 0, float(side)});
+        return parsed(texFile(0, side, side, std::vector<std::string>(images, data), 0, images > 1 ? table : std::vector<std::array<float, 8>>{}, 13));
+    };
+    const auto decodes = [](const TextureFile& file, const PicturePlan& plan) {
+        std::uint64_t out = 0;
+        for (const auto& [image, level] : plan.reads) out += file.texture().images[image].levels[level].decodedBytes;
+        return out;
+    };
+    struct Kind {
+        const char* name;
+        TextureFile file;
+        bool sheet;
+    };
+    std::vector<Kind> kinds;
+    kinds.push_back({"16384 by 16384, plain", large(0, TextureFormat::Rgba8, 16384, 16384, 1), false});
+    kinds.push_back({"16384 by 8192, plain", large(0, TextureFormat::Rgba8, 16384, 8192, 1), false});
+    kinds.push_back({"16384 by 16384, BC3", large(4, TextureFormat::Bc3, 16384, 16384, 1), false});
+    kinds.push_back({"a plain sheet of 2 GiB", large(0, TextureFormat::Rgba8, 16384, 16384, 2, 2), true});
+    kinds.push_back({"a sheet of 64 images", large(4, TextureFormat::Bc3, 4096, 4096, 64, 64), true});
+    kinds.push_back({"a PNG of 11000 by 11000", png(11000, 1), false});
+    kinds.push_back({"a PNG sheet of seven of 8192 by 8192", png(8192, 7), true});
+    kinds.push_back({"one pixel", parsed(texFile(0, 1, 1, {std::string(4, char(255))})), false});
+    for (const Kind& kind : kinds) {
+        bool taken = true, enough = true;
+        for (const std::array<double, 2> size : {std::array{40.0, 40.0}, {2048.0, 2048.0}, {20000.0, 9000.0}, {20000.0, 3.0}}) {
+            const PicturePlan plan = planPicture(&kind.file, size, kind.sheet, nullptr, kMostPictureWork);
+            const auto full = cellsOf(size, kMostCells);
+            taken = taken && plan.pictures > 0;
+            enough = enough && std::size_t(plan.cells[0]) * plan.cells[1] >= std::min(kFewestCells, std::size_t(full[0]) * full[1]);
+        }
+        check(taken, std::format("alone in its scene, {}, is taken", kind.name).c_str());
+        check(enough, std::format("alone in its scene, {}, is given enough places", kind.name).c_str());
+    }
+    for (const Kind& kind : kinds) {
+        std::size_t left = kMostPictureWork, cells = 0, taken = 0;
+        std::uint64_t bytes = 0, most = 0;
+        for (int i = 0; i < 1000; ++i) {
+            const PicturePlan plan = planPicture(&kind.file, {2048, 2048}, kind.sheet, nullptr, left);
+            if (plan.work > left) harnessFailure("a plan told more than was left"), throw FixtureFault{};
+            left -= plan.work;
+            taken += plan.pictures > 0;
+            cells += std::size_t(plan.cells[0]) * plan.cells[1] * plan.pictures;
+            bytes += decodes(kind.file, plan);
+            for (const auto& [image, level] : plan.reads) most = std::max(most, kind.file.texture().images[image].levels[level].decodedBytes);
+        }
+        const std::string name = std::format("a thousand of {}: ", kind.name);
+        checkMany(taken > 0 && taken < 1000, name + "some are taken and some are not", taken);
+        checkMany(cells <= std::size_t(1) << 21, name + "they hold no more than their bound", cells);
+        checkMany(bytes < (kind.file.embedded() ? 1ull << 30 : 4ull << 30) && most <= 1ull << 30, name + "they decode no more than their bound", bytes, most);
+    }
+}
+
+// GOAL (P4.626): the trail behind a particle that goes round a path again is whole over the seam of a closed path and of an open one whose ends meet; where the ends lie apart, or only a part of a closed one is gone, it is cut there and nowhere else, never drawn across.
+// WHY-THIS-SHAPE: over five seconds, at both rates: a whole trail is as long as the particle went in its time, and a cut one has no straight piece longer than two places apart, so a trail drawn across fails and one cut without need does too.
+// CONTROL: travel() taking every lap for a jump (m_every) -> "FAIL: a closed path at 30 ..."; none (m_none, m_across) -> "FAIL: an open path at 30 ...: its trail is cut at the jump" and "FAIL: half of a closed path ...: its trail is not drawn across".
+// COVERAGE-ASSERT: the frames with a cut are counted, and are more than 20 where there is to be one.
+void trailSeams()
+{
+    std::vector<PathPoint> meets = kSquare;
+    meets.push_back(kSquare.front());
+    struct Way {
+        const char* name;
+        std::vector<PathPoint> path;
+        bool closed;
+        const char* rest;
+        bool cut;
+    };
+    for (const Way& way : {Way{"a closed path", kSquare, true, "", false}, Way{"an open path whose ends meet", meets, false, "", false}, Way{"an open path", kSquare, false, "", true},
+                           Way{"half of a closed path", kSquare, true, R"(, "start": 0, "end": 0.5)", true}}) {
+        std::string text = byPath(kFirst, std::format(R"({{"name": "movementpath", "endbehavior": 2, "speedmin": 150, "speedmax": 150{}}})", way.rest));
+        const std::string sprite = R"({"name": "sprite"})";
+        text.replace(text.find(sprite), sprite.size(), R"({"name": "ropetrail", "length": 0.5, "segments": 16})");
+        const ParticleSystem system = read(text);
+        for (const double rate : {30.0, 144.0}) {
+            Pathed run(text, way.path, way.closed);
+            std::size_t cuts = 0, frames = 0;
+            double longest = 0, shortest = 1e9;
+            for (int frame = 0; frame / rate <= 6; ++frame) {
+                run.to(frame / rate);
+                if (frame / rate < 1 || run.motion.alive() != 1) continue;
+                ++frames;
+                const auto places = wayOf(run.motion, 0, system, 0, run.space);
+                bool cut = false;
+                double whole = 0;
+                for (std::size_t i = 1; i < places.size(); ++i) {
+                    cut = cut || places[i].apart;
+                    if (places[i].apart) continue;
+                    longest = std::max(longest, length(places[i].position - places[i - 1].position));
+                    whole += length(places[i].position - places[i - 1].position);
+                }
+                cuts += cut;
+                if (!cut) shortest = std::min(shortest, whole);
+            }
+            const std::string name = std::format("{} at {} frames a second: ", way.name, rate);
+            checkMany(frames > std::size_t(rate * 4) && (way.cut ? cuts > 20 : cuts == 0), name + (way.cut ? "its trail is cut at the jump" : "its trail is whole"), cuts, frames);
+            told(longest < 6, name + "its trail is not drawn across", longest);
+            // Of .46875 s, less what a corner cuts off.
+            if (!way.cut) told(shortest > 62, name + "its trail is as long as it went", shortest);
+        }
+    }
+}
+
 } // namespace
 
 int main()
@@ -3812,7 +4909,11 @@ int main()
                                     Phase{"wallsFollow", wallsFollow}, Phase{"wallsAnyRate", wallsAnyRate}, Phase{"flock", flock}, Phase{"flockAgain", flockAgain},
                                     Phase{"velocityTurns", velocityTurns}, Phase{"hostileWalls", hostileWalls}, Phase{"finiteWalls", finiteWalls},
                                     Phase{"colors", colors}, Phase{"linkedValues", linkedValues}, Phase{"linkedAnyRate", linkedAnyRate},
-                                    Phase{"linkedLives", linkedLives}, Phase{"linkedKeeps", linkedKeeps}, Phase{"linkedRefused", linkedRefused}}) {
+                                    Phase{"linkedLives", linkedLives}, Phase{"linkedKeeps", linkedKeeps}, Phase{"linkedRefused", linkedRefused},
+                                    Phase{"layersColor", layersColor}, Phase{"hueSteps", hueSteps}, Phase{"pathStarts", pathStarts}, Phase{"pathTravel", pathTravel},
+                                    Phase{"pathForces", pathForces}, Phase{"pathAnyRate", pathAnyRate}, Phase{"handedOn", handedOn},
+                                    Phase{"velocityOnPath", velocityOnPath}, Phase{"pathHostile", pathHostile},
+                                    Phase{"limbsStop", limbsStop}, Phase{"limbsSweep", limbsSweep}, Phase{"limbsHostile", limbsHostile}, Phase{"limbsSteady", limbsSteady}, Phase{"pictureStarts", pictureStarts}, Phase{"pictureBlocks", pictureBlocks}, Phase{"pictureBudget", pictureBudget}, Phase{"trailSeams", trailSeams}}) {
         if (!phaseSelected(name)) continue;
         try {
             guardedPhase(name, run);

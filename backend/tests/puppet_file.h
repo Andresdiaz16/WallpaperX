@@ -29,10 +29,11 @@ struct MdlBone {
     // The skeleton's second matrix set (the pose it starts in); when any bone has one, every bone is given one.
     std::optional<std::array<float, 2>> posed;
 };
-// A square of one colour: its whole area samples the picture at (u, v).
+// A square whose middle samples the picture at (u, v), and its edges that much to either side: of one colour where that is 0.
 struct MdlSquare {
     std::uint32_t bone = 0;
     float x0, y0, x1, y1, u, v;
+    float du = 0, dv = 0;
 };
 struct MdlKey {
     float x, y, angle;
@@ -78,7 +79,7 @@ inline std::string puppetFile(const std::vector<MdlBone>& bones, const std::vect
             for (const float n : {x, y, 0.f}) putFloat(vertices, n);
             for (const std::uint32_t b : {s.bone, 0u, 0u, 0u}) u32(vertices, b);
             for (const float w : {1.f, 0.f, 0.f, 0.f}) putFloat(vertices, w);
-            for (const float n : {s.u, s.v}) putFloat(vertices, n);
+            for (const float n : {x == s.x0 ? s.u - s.du : s.u + s.du, y == s.y0 ? s.v + s.dv : s.v - s.dv}) putFloat(vertices, n);
         }
         for (const int i : {0, 1, 2, 0, 2, 3}) u16(indices, std::uint16_t(base + i));
         base = std::uint16_t(base + 4);

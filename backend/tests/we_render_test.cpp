@@ -1811,7 +1811,7 @@ int blockMismatches(const std::vector<std::uint8_t>& got, const std::vector<doub
 //       exact-byte comparison would grade production's rounding against itself. Random blocks rather
 //       than a few hand-made ones, because both colour modes, the transparent entry and both alpha
 //       modes must all occur; that they did is counted.
-// CONTROL (control_batch.sh, we_render_cpu --phase blockDecode,
+// CONTROL (control_batch.sh, we_render_cpu --phase blockDecode; BC2, both BC3 and `across` again 2026-12-24, T75b,
 //       backend/daemon/we_compat/texture_plan.cpp): the transparent
 //       entry's alpha made 255 -> "FAIL: BC1 pictures of whole blocks decode as their layout says";
 //       BC2's nibble order swapped -> "FAIL: BC2 pictures of whole blocks ..."; BC3's 3-bit indices
@@ -4373,9 +4373,9 @@ void main() {
 //       where the timed one is on its first frame, it would pass while stepping in time with it.
 //       GOAL (P4.170): the same timed sheet on a program that cannot place a frame (no
 //       g_Texture0Rotation) is drawn as its whole first image, still, and is not counted as moving.
-// CONTROL (control_batch.sh, we_render --phase spriteFrames; backend/daemon/we_render/scene_renderer.cpp):
+// CONTROL (control_batch.sh, we_render --phase spriteFrames; backend/daemon/we_render/scene_renderer.cpp; the frame after and a second on again 2026-12-24, T75b):
 //       pose() leaving every sheet on frame 0 -> the "second", "quarter turn" and "inside its picture"
-//       lines; Uploaded::frameAt() answering the frame after -> "at the start the first frame is
+//       lines; sheetShowing() answering the frame after -> "at the start the first frame is
 //       shown" and "after the last frame..."; pose() giving every sheet the first sheet's frame ->
 //       the three "a sheet with no frame times is still on its first frame while..." lines;
 //       uploadTexture() timing an untimed table -> "only the timed sheet on a program that places a
@@ -8476,6 +8476,342 @@ void textFontFiles()
     }
 }
 
+// ---- particles off other layers: paths, pictures, texts and puppets (T75b) ---------------------------------
+// Controls named from here on: control_batch.sh 2026-12-24 (T75b), we_render_lavapipe, --phase the phase they stand over, each restored green. The file broken is
+// backend/daemon/we_render/scene_renderer.cpp unless said.
+
+// White, so that a picture's own colours are seen, and small.
+struct FromLayer {
+    std::string emitter;
+    std::string operators = "";
+    double life = 100;
+    int size = 4;
+    std::string renderer = R"({"name": "sprite"})";
+    std::string material = "oneside";
+    std::string more = "";
+
+    operator std::string() const
+    {
+        return std::format(R"({{"material": "materials/{}.json", "maxcount": 4000, "emitter": [{{{}}}], "initializer": [{{"name": "lifetimerandom", "min": {}, "max": {}}}, {{"name": "sizerandom", "min": {}, "max": {}}}{}],
+            "operator": [{}], "renderer": [{}]}})", material, emitter, life, life, size, size, more, operators, renderer);
+    }
+};
+std::string offPicture(const std::string& rest) { return R"("name": "layerimage", )" + rest; }
+std::string takes(const std::string& kind, int id) { return std::format(R"(, "dependencies": [{{"id": {}, "type": "{}"}}])", id, kind); }
+const std::string kAtOnce = R"("rate": 0, "instantaneous": 3000)", kGoingOn = R"("rate": 3000)";
+const FromLayer kFalls{.emitter = R"("name": "sphererandom", "rate": 0, "instantaneous": 1, "distancemin": 0, "distancemax": 0)", .operators = R"({"name": "movement"}, {"name": "collisionmodel", "collisionbehavior": "stop"})", .size = 12, .more = goes("0 -40 0")};
+// The figure with its picture over each part: A red, B green.
+std::string paintedFigure(const std::vector<MdlAnimation>& animations = {})
+{
+    std::vector<MdlSquare> squares = figureSquares();
+    for (MdlSquare& each : squares) each.du = each.dv = 0.2f;
+    return puppetFile(kFigureBones, squares, animations, {});
+}
+// One bone's limb of 40 by 10 across the middle, all of it red: a wall whose edge is 10 above that and whose round end is 20 to the right.
+std::string redLimb()
+{
+    MdlSquare all = figureSquares().at(0);
+    all.x0 = -20;
+    all.x1 = 20;
+    all.y0 = -5;
+    all.y1 = 5;
+    all.du = all.dv = 0.2f;
+    return puppetFile({{-1, {-20, 0}, {}}}, {all}, {}, {});
+}
+const std::string kUpward = R"(, "angles": "0 0 1.5707963267949")";
+Files fromLayers(const std::vector<std::pair<std::string, std::string>>& named, const std::string& mdl = paintedFigure(), Files more = {})
+{
+    Files out = systems(named);
+    for (Files& each : std::array{puppetFiles(mdl), std::move(more), Files{{"fonts/block.ttf", blockFont()}}}) out.insert(out.end(), each.begin(), each.end());
+    return out;
+}
+std::size_t aliveIn(const Live& drawn)
+{
+    std::size_t out = 0;
+    if (const auto shared = drawn.renderer->sharedParticles()) for (const auto& each : shared->systems) out += each->motion.alive();
+    return out;
+}
+
+// GOAL (P4.627): particles that start on a path, that go along it, that are given off by a picture, by a puppet's picture as posed, and that a puppet's limbs stop, are each drawn where that layer has it, plain and turned a quarter, though the layer itself is hidden and the particles'
+//       own is elsewhere; a scene whose only moving thing goes along a path is due its next frame at once; a clear picture gives none.
+// WHY-THIS-SHAPE: pixels at places by hand, the picture's four quarters each of its colour, so one taken upside down or not turned with its layer shows another; the puppet's part B is turned up by its bone, where only its pose has it. The particle layers
+//       stand elsewhere, so a place taken for their own misses.
+// CONTROL: lend() without the lending layer's place (l_place) -> "FAIL: ... plain layer: a picture's quarter ..."; lender() never giving capsules (l_walls) -> "FAIL: ... a dot stops on a puppet's edge"; lend() not giving a puppet's poses (l_bends) -> "FAIL: ... a puppet's part turned by its bone gives off where that is";
+//       lenderFrom() without the path (l_path) -> "FAIL: ... particles start on a path"; a picture's clear places counted (l_clear) -> "FAIL: a clear picture gives no particles off".
+void lentPlaces()
+{
+    const Files files = fromLayers({{"on", FromLayer{.emitter = R"("name": "layerpath", )" + kAtOnce}}, {"along", FromLayer{.emitter = R"("name": "layerpath", "rate": 0, "instantaneous": 1, "placement": "sequential")", .operators = R"({"name": "movementpath", "speedmin": 20, "speedmax": 20})", .size = 12}},
+                                    {"picture", FromLayer{.emitter = offPicture(kAtOnce)}}, {"posed", FromLayer{.emitter = offPicture(R"("rate": 8000)"), .life = 0.04}},
+                                    {"falls", kFalls}},
+                                   paintedFigure({turning(5, 2, 2, [](std::uint32_t f) { return f * float(std::numbers::pi / 2); })}), {{"materials/clear.tex", texture(1, 1, {{0, 0, 0, 0}})}, {"models/clear.json", model("clear")},
+                                    {"materials/clear.json", R"({"passes": [{"shader": "plain", "blending": "translucent", "textures": ["clear"]}]})"}});
+    const std::string line = R"({"id": 1, "origin": "50 25 0", "path": {"closed": false, "points": [{"mode": 0, "position": "-30 0 0"}, {"mode": 0, "position": "30 0 0"}]})";
+    const Files limb = fromLayers({{"falls", kFalls}}, redLimb());
+    const auto shown = [&](const std::string& lending, const std::string& file, const char* kind, double seconds, const std::string& origin = "10 40", const Files* others = nullptr) {
+        std::pair<std::unique_ptr<Live>, Frame> out;
+        out.first = live(sceneJson(lending + "}" + wayLayer(2, file, origin, takes(kind, 1))), others != nullptr ? *others : files);
+        if (out.first) out.second = framesTo(*out.first, 0, seconds);
+        return out;
+    };
+    for (const bool turned : {false, true}) {
+        const std::string name = turned ? "a turned layer: " : "a plain layer: ", more = turned ? kUpward : "";
+        if (auto [drawn, f] = shown(line + more, "on", "path", 0.1); drawn) {
+            const bool there = turned ? near(f.at(100, 8), kWhite) && near(f.at(100, 92), kWhite) && near(f.at(60, 50), kClear) : near(f.at(46, 50), kWhite) && near(f.at(154, 50), kWhite) && near(f.at(100, 10), kClear);
+            check(there && near(f.at(34, 50), kClear), (name + "particles start on a path").c_str());
+        }
+        if (auto [drawn, f] = shown(line + more, "along", "path", 1); drawn) {
+            checkPixel(f, turned ? 100 : 80, turned ? 70 : 50, kWhite, name + "a particle goes along a path");
+            checkPixel(f, 100, turned ? 50 : 70, kClear, name + "a particle that goes along a path is nowhere else");
+            check(drawn->renderer->nextChange() == std::optional(1.0), (name + "a scene in which only a particle goes along a path is due its next frame at once").c_str());
+        }
+        if (auto [drawn, f] = shown(R"({"id": 1, "image": "models/quadrants.json", "origin": "50 25 0", "size": "40 40", "visible": false)" + more, "picture", "emitterimage", 0.1); drawn) {
+            const std::array<Rgba, 4> want = turned ? std::array{kGreen, kWhite, kRed, kBlue} : std::array{kRed, kGreen, kBlue, kWhite};
+            const std::array<std::array<std::uint32_t, 2>, 4> places{{{75, 25}, {125, 25}, {75, 75}, {125, 75}}};
+            for (std::size_t i = 0; i < 4; ++i) checkPixel(f, places[i][0], places[i][1], want[i], name + std::format("a picture's quarter {} gives off its colour there", i));
+            check(near(f.at(50, 50), kClear) && near(f.at(150, 50), kClear) && near(f.at(20, 20), kClear), (name + "a picture gives none off beside it").c_str());
+        }
+        const std::string figure = R"({"id": 1, "image": "models/puppet.json", "origin": "50 25 0", "size": "40 40", "visible": false, "animationlayers": [{"animation": 5, "visible": true, "blend": 1, "rate": 1}])" + more;
+        if (auto [drawn, f] = shown(figure, "posed", "emitterimage", 0.5); drawn) {
+            const bool there = turned ? near(f.at(100, 80), kRed) && near(f.at(70, 50), kGreen) && near(f.at(100, 20), kClear) : near(f.at(kPartA[0], kPartA[1]), kRed) && near(f.at(kTurnedB[0], kTurnedB[1]), kGreen) && near(f.at(kPartB[0], kPartB[1]), kClear);
+            check(there, (name + "a puppet's part turned by its bone gives off where that is").c_str());
+        }
+        // The limb is 10 to a side and reaches 20 from the middle: the dot, from 60 high, comes to rest at 35, or turned on the round end at 45.
+        const std::string still = R"({"id": 1, "image": "models/puppet.json", "origin": "50 25 0", "size": "40 40", "visible": false)" + more;
+        if (auto [drawn, f] = shown(still, "falls", "collisionmodel", 1.2, "50 60", &limb); drawn) {
+            const std::uint32_t rests = turned ? 10 : 30;
+            check(near(f.at(100, rests), kWhite) && near(f.at(100, rests + 16), kClear), (name + "a dot stops on a puppet's edge").c_str());
+        }
+    }
+    if (auto [drawn, f] = shown(R"({"id": 1, "image": "models/clear.json", "origin": "50 25 0", "size": "40 40")", "picture", "emitterimage", 0.5); drawn) {
+        check(allClear(f) && aliveIn(*drawn) == 0, "a clear picture gives no particles off");
+    }
+}
+
+// GOAL (P4.628): a layer given off by a puppet's picture, one by a text, and one that the same puppet's limbs stop are drawn together whatever their order in the scene, first seen at 0 s or at 7 s, and by a renderer built again that goes on with their particles; the limbs hold each time.
+// WHY-THIS-SHAPE: P4-46E's crash came only with the walls asked for after the bones were placed, which a text that is itself shown does as it is read; so it stands after the first of the three layers, and all six orders are gone through. The break of that crash (o_crash) ends the program in this phase, without a line. The dot that comes to rest on the limb shows that the walls hold, not only that nothing fell over.
+// CONTROL: lender() giving capsules only to the first that asks (o_first) -> "FAIL: order 012 from 0 s: the puppet's limbs hold"; no capsules for each third renderer (o_built) -> "FAIL: order 012 from 0 s: built again: the puppet's limbs hold" (from 7 s the dot is at rest already, and only a crash would show); backend/daemon/we_compat/particle_bones.cpp
+//       addCapsules() not laying the poses it holds already (o_crash) -> the program dies in this phase; the same is a line in we_particles limbsStop (b_held).
+// COVERAGE-ASSERT: the 12 scenes drawn are counted.
+void lentOrders()
+{
+    const Files files = fromLayers({{"picture", FromLayer{.emitter = offPicture(kGoingOn), .life = 0.5}},
+                                    {"above", FromLayer{.emitter = offPicture(kGoingOn + R"(, "offsetmin": "0 15 0", "offsetmax": "0 15 0")"), .life = 0.5}}, {"falls", kFalls}}, redLimb());
+    const std::array<std::string, 3> layers{wayLayer(11, "picture", "10 40", takes("emitterimage", 1)), wayLayer(12, "above", "10 40", takes("emitterimage", 2)), wayLayer(13, "falls", "50 60", takes("collisionmodel", 1))};
+    std::array<int, 3> order{0, 1, 2};
+    int made = 0;
+    do {
+        const std::string scene = sceneJson(R"({"id": 1, "image": "models/puppet.json", "origin": "50 25 0", "size": "40 40", "visible": false})" + layers[std::size_t(order[0])] +
+                                            R"(, {"id": 2, "text": "A", "font": "fonts/block.ttf", "pointsize": 2.4, "origin": "80 25 0", "horizontalalign": "left", "verticalalign": "center"})" + layers[std::size_t(order[1])] + layers[std::size_t(order[2])]);
+        for (const double start : {0.0, 7.0}) {
+            auto drawn = live(scene, files);
+            if (!drawn) return;
+            std::optional<SceneFiles> held;
+            const auto again = fixtureScene(held, scene, files);
+            if (!again) return;
+            SceneScripting scripting;
+            const std::string name = std::format("order {}{}{} from {} s: ", order[0], order[1], order[2], start);
+            const auto grade = [&](const Frame& f, const std::string& when) {
+                // Above the text, which is white itself.
+                checkPixel(f, 170, 20, kWhite, when + "the text gives particles off");
+                // The nearest of its few cells to the left end.
+                checkPixel(f, 80, 50, kRed, when + "the puppet's picture gives particles off");
+                check(near(f.at(100, 30), kWhite) && near(f.at(100, 14), kClear) && near(f.at(100, 50), kRed), (when + "the puppet's limbs hold").c_str());
+            };
+            grade(framesTo(*drawn, start, start + 1.2), name);
+            for (const bool rebuilt : {false, true}) {
+                Gpu* g = gpu();
+                drawn->renderer.reset();
+                drawn->renderer.emplace(g->device, *again, *held, *g->compiler, std::span<const Setting>{}, std::nullopt, wallpaperx::GiveWay::inPlace(),
+                                        wallpaperx::we::SceneMemory{kLiveLimit, wallpaperx::TextureResolution::Automatic}, &scripting);
+                // Built again while the dot is still falling: one at rest would stay without a wall too.
+                if (rebuilt) grade(framesTo(*drawn, start + 0.31, start + 1.2), name + "built again: ");
+                else framesTo(*drawn, start, start + 0.3);
+            }
+            ++made;
+        }
+    } while (std::ranges::next_permutation(order).found);
+    checkCount(made, 12, "six orders are drawn from both times");
+}
+
+int g_textsRendered = 0;
+
+// GOAL (P4.629): particles given off by a text with updateemissionbitmap follow its new words within about a second, those a setting gives and those a script gives while the text is hidden, and from no words to some; without it they stay with the first. A sheet's frame is followed only with it too.
+//       While the words stay the same the text is not drawn again, and a scene whose particles are over is due nothing.
+// WHY-THIS-SHAPE: "A" is one full square of the test's font and "AA" two, so the second square is lit or not; the particles live a tenth of a second, so what is seen is where they start now. That it is not drawn again is counted where FreeType fills an outline, and that counter is seen to
+//       move as the words do. Nothing runs but the frames nextChange() asks for in the case with no words, as there nothing else would ask.
+// CONTROL: lookAtText() never finding other words (w_deaf) -> "FAIL: a setting's new words ..."; always finding them (w_again) -> "FAIL: a text that stays the same is drawn once"; lookDue() owing nothing for new words (w_due) -> "FAIL: words where there were none ask for a frame"; stands() never (w_stands) -> "FAIL: ... told to
+//       follow nothing"; look() showing a sheet's first frame alone (w_sheet) -> "FAIL: a sheet's frame ..."; lookDue() always owing one (w_rest) -> "FAIL: a scene at rest ..."; lender() following a sheet whatever its file says (w_always) -> "FAIL: a sheet's first frame stays ..."; words that a script changed passed over (w_script) -> "FAIL: the words a script gives ...".
+void lentWords()
+{
+    const auto words = [](const char* value) { return setting("words", Setting::Type::TextInput, std::string(value)); };
+    const auto scene = [](const std::string& text, bool follows) {
+        return sceneJson(R"({"id": 1, "text": )" + text + R"(, "font": "fonts/block.ttf", "pointsize": 2.4, "origin": "20 25 0", "horizontalalign": "left", "verticalalign": "center", "visible": false})" + wayLayer(2, follows ? "follows" : "stays", "90 40", takes("emitterimage", 1)));
+    };
+    const std::string follow = R"(, "updateemissionbitmap": true)", bound = R"({"user": "words", "value": "A"})";
+    const Files files = fromLayers({{"follows", FromLayer{.emitter = offPicture(kGoingOn + follow), .life = 0.1}}, {"stays", FromLayer{.emitter = offPicture(kGoingOn), .life = 0.1}}, {"over", FromLayer{.emitter = offPicture(kAtOnce + follow), .life = 0.2}}},
+                                   paintedFigure(), {{"shaders/sheet.vert", kSheetVertex}, {"shaders/sheet.frag", kPlain}, {"models/sheet.json", model("sheet")}, {"materials/sheet.json", R"({"passes": [{"shader": "sheet", "blending": "translucent", "textures": ["sheet"]}]})"},
+                                    {"materials/sheet.tex", sheetTexture(4, 2, {kRed, kRed, kGreen, kGreen, kRed, kRed, kGreen, kGreen}, 2, 2, {{0, 1.5f, 0, 0, 2, 0, 0, 2}, {0, 1.5f, 2, 0, 2, 0, 0, 2}})}});
+    const auto shows = [](const Frame& f, bool second) { return near(f.at(50, 50), kWhite) && near(f.at(70, 50), second ? kWhite : kClear); };
+    for (const bool follows : {true, false}) {
+        const std::array first{words("A")};
+        auto drawn = live(scene(bound, follows), files, first);
+        if (!drawn) return;
+        const std::string name = follows ? "a setting's new words, followed: " : "a setting's new words, told to follow nothing: ";
+        check(shows(framesTo(*drawn, 0, 1), false), (name + "the first are seen").c_str());
+        const int before = g_textsRendered;
+        framesTo(*drawn, 1.01, 5);
+        if (follows) checkCount(g_textsRendered - before, 0, "a text that stays the same is drawn once");
+        drawn->renderer->apply(std::array{words("AA")});
+        check(shows(framesTo(*drawn, 5.01, 6.2), follows), (name + "two after one").c_str());
+        if (follows && g_textsRendered == before) harnessFailure("no outline was counted as the words changed");
+        drawn->renderer->apply(std::array{words("A")});
+        check(shows(framesTo(*drawn, 6.21, 7.4), false), (name + "one after two").c_str());
+    }
+    {
+        const std::array none{words("")};
+        auto drawn = live(scene(bound, true), files, none);
+        if (!drawn) return;
+        check(allClear(framesTo(*drawn, 0, 1.5)), "no words give no particles off");
+        checkNotDue(drawn->renderer->nextChange(), "a text of no words that stays so asks for no frame");
+        drawn->renderer->apply(std::array{words("AA")});
+        double now = 1.5;
+        int frames = 0;
+        std::optional<double> due = drawn->renderer->nextChange();
+        check(due.has_value(), "words where there were none ask for a frame");
+        while (due && now < 3 && frames < 100) {
+            now = std::max(now + 1 / 60.0, *due);
+            drawn->at(now);
+            ++frames;
+            due = drawn->renderer->nextChange();
+        }
+        check(due && shows(drawn->again(), true), "words where there were none give particles off");
+    }
+    {
+        // Of a scene at rest: its burst is over, its text the same.
+        const std::array first{words("A")};
+        auto drawn = live(sceneJson(R"({"id": 1, "text": )" + bound + R"(, "font": "fonts/block.ttf", "pointsize": 2.4, "origin": "20 25 0", "visible": false})" + wayLayer(2, "over", "90 40", takes("emitterimage", 1))), files, first);
+        if (!drawn) return;
+        const std::size_t given = (framesTo(*drawn, 0, 0.1), aliveIn(*drawn));
+        framesTo(*drawn, 0.11, 2);
+        check(given > 0 && aliveIn(*drawn) == 0, "a burst off a text comes and is over");
+        checkNotDue(drawn->renderer->nextChange(), "a scene at rest whose particles a text gave off is due nothing");
+    }
+    {
+        const std::string script = scene(R"({"value": "A", "script": "export function update() { return engine.runtime < 1.5 ? 'A' : 'AA'; }"})", true);
+        auto drawn = live(script, files);
+        if (!drawn) return;
+        std::optional<SceneFiles> held;
+        const auto read = fixtureScene(held, script, files);
+        if (!read) return;
+        Gpu* g = gpu();
+        SceneScripting scripting;
+        scripting.program = WALLPAPERX_SCENE_SCRIPTS_PATH;
+        scripting.wait = std::chrono::seconds(10);
+        drawn->renderer.reset();
+        drawn->renderer.emplace(g->device, *read, *held, *g->compiler, std::span<const Setting>{}, std::nullopt, wallpaperx::GiveWay::inPlace(),
+                                wallpaperx::we::SceneMemory{kLiveLimit, wallpaperx::TextureResolution::Automatic}, &scripting);
+        if (!scripting.scripts) return harnessFailure("the text's script was not started");
+        const auto on = [&](double from, double until) {
+            for (double at = from; at < until; at += 0.1) {
+                scripting.scripts->update(at, std::chrono::seconds(10));
+                drawn->at(at);
+            }
+            return drawn->again();
+        };
+        const bool one = shows(on(0, 1.2), false), two = shows(on(1.6, 2.9), true);
+        if (scripting.scripts->ended() || scripting.scripts->pending()) return harnessFailure("the text's script did not answer");
+        check(one && two, "the words a script gives a hidden text are followed");
+    }
+    for (const bool follows : {true, false}) {
+        auto drawn = live(sceneJson(R"({"id": 1, "image": "models/sheet.json", "origin": "50 25 0", "size": "40 40", "visible": false})" + wayLayer(2, follows ? "follows" : "stays", "90 40", takes("emitterimage", 1))), files);
+        if (!drawn) return;
+        const Frame early = framesTo(*drawn, 0, 1), late = framesTo(*drawn, 1.01, 2.3);
+        check(near(early.at(100, 50), kRed) && near(late.at(100, 50), follows ? kGreen : kRed), follows ? "a sheet's frame is followed where the file asks for it" : "a sheet's first frame stays where the file does not ask");
+    }
+}
+
+// GOAL (P4.630): a picture on a dense mesh takes no place from six plain ones, before them in the scene or after them, and is listed as given fewer places, once a layer; of texts after pictures that take most of what there is, a long one is listed, a short one is not, and that is told anew as the words change.
+// WHY-THIS-SHAPE: every system gives off ten at once, so one whose picture was refused has none alive. 18 pictures of 2,048 by 2,048 come first, each given half of what is left at the most: what is left then holds the short text's few cells and not the long one's.
+// CONTROL: backend/daemon/we_compat/particle_picture.cpp planPicture() counting a mesh for all that is left (d_all) -> "FAIL: a dense mesh before six pictures: all seven give particles off"; not thinning one (d_refuse) -> the same; lenderFrom() not telling (d_untold) -> "FAIL: a dense mesh ... is listed once"; lookAtText()
+//       comparing with what the room is (d_room) -> "FAIL: a short text ... is not listed"; not telling anew (d_anew) -> "FAIL: a text that came to have fewer places is told once", or only as it gets fewer (d_back) -> "FAIL: a text that is short again ..."; never thinned (d_long) -> "FAIL: a long text ... is listed once".
+void lentBudget()
+{
+    std::vector<MdlSquare> heap;
+    for (int i = 0; i < 10000; ++i) heap.push_back({0, -20, -20, 20, 20, 0.5f, 0.5f, 0.5f, 0.5f});
+    const std::string big = R"("size": "2048 2048", "visible": false})";
+    const auto plain = [&](int id) { return std::format(R"({{"id": {}, "image": "models/white.json", "origin": "50 25 0", {})", id, big); };
+    const auto lists = [](const Live& drawn, int id) {
+        return std::ranges::count_if(drawn.renderer->notDrawn(), [&](const NotDrawn& each) { return each.object == id && each.what.contains("in fewer places than its size asks for"); });
+    };
+    const Files files = fromLayers({{"ten", FromLayer{.emitter = offPicture(R"("rate": 0, "instantaneous": 10)")}}, {"follows", FromLayer{.emitter = offPicture(kGoingOn + R"(, "updateemissionbitmap": true)"), .life = 0.1}}}, puppetFile(kFigureBones, heap, {}, {}));
+    for (const bool first : {true, false}) {
+        std::string objects, layers;
+        for (int i = 0; i < 7; ++i) {
+            objects += (i ? ", " : "") + (i == (first ? 0 : 6) ? std::format(R"({{"id": {}, "image": "models/puppet.json", "origin": "50 25 0", {})", 101 + i, big) : plain(101 + i));
+            layers += wayLayer(201 + i, "ten", "50 25", takes("emitterimage", 101 + i));
+        }
+        auto drawn = live(sceneJson(objects + layers), files, {}, {}, std::nullopt, 8, 8);
+        if (!drawn) return;
+        drawn->at(0.1);
+        const std::string name = first ? "a dense mesh before six pictures: " : "a dense mesh after six pictures: ";
+        checkCount(aliveIn(*drawn), 70, name + "all seven give particles off");
+        const int heavy = first ? 201 : 207;
+        checkCount(lists(*drawn, heavy), 1, name + "it is listed once as given fewer places");
+        checkCount(lists(*drawn, first ? 207 : 201), 0, name + "a plain one is not");
+    }
+
+    std::string objects;
+    for (int i = 0; i < 18; ++i) objects += (i ? ", " : "") + plain(101 + i) + wayLayer(201 + i, "ten", "50 25", takes("emitterimage", 101 + i));
+    std::string many;
+    for (int i = 0; i < 30; ++i) many += "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n";
+    const auto words = [](const std::string& value) { return setting("words", Setting::Type::TextInput, value); };
+    objects += R"(, {"id": 1, "text": {"user": "words", "value": "A"}, "font": "fonts/block.ttf", "pointsize": 12, "origin": "50 25 0", "visible": false})" + wayLayer(2, "follows", "50 25", takes("emitterimage", 1));
+    const std::array brief{words("AA")};
+    auto drawn = live(sceneJson(objects), files, brief, {}, std::nullopt, 8, 8);
+    if (!drawn) return;
+    framesTo(*drawn, 0, 0.5, 10);
+    check(aliveIn(*drawn) > 200, "a short text after many pictures gives particles off");
+    checkCount(lists(*drawn, 2), 0, "a short text after many pictures is not listed");
+    check(!drawn->renderer->thinnedAnew(), "a short text after many pictures is told of by nobody");
+    drawn->renderer->apply(std::array{words(many)});
+    framesTo(*drawn, 0.6, 2, 10);
+    checkCount(lists(*drawn, 2), 1, "a long text after many pictures is listed once");
+    const bool once = drawn->renderer->thinnedAnew(), twice = drawn->renderer->thinnedAnew();
+    check(once && !twice, "a text that came to have fewer places is told once");
+    drawn->renderer->apply(std::array{words("AA")});
+    framesTo(*drawn, 2.1, 3.5, 10);
+    check(lists(*drawn, 2) == 0 && drawn->renderer->thinnedAnew(), "a text that is short again is no longer listed, and that is told");
+}
+
+// GOAL (P4.631): the picture on a trail keeps its place behind the particle as a jump of its path cuts the trail shorter: it does not stretch for that.
+// WHY-THIS-SHAPE: the picture's first half is dark, so where it ends is seen: .2 s behind the particle for a trail of .4 s, whatever is cut off its end. Looked for on both sides at every frame of one lap; places are kept only every .1 s, so laid over what is left of the trail it would be off by up to 4 units, 8 pixels.
+// CONTROL: layRopes() laying it over its last place (t_last) -> "FAIL: the picture on a trail stays where it was as a jump cuts the trail".
+// COVERAGE-ASSERT: the frames looked at are counted.
+void trailSpan()
+{
+    const Files files = fromLayers({{"trail", FromLayer{.emitter = R"("name": "layerpath", "rate": 0, "instantaneous": 1, "placement": "sequential")", .operators = R"({"name": "movementpath", "endbehavior": 2, "speedmin": 80, "speedmax": 80})", .size = 8,
+                                                        .renderer = R"({"name": "ropetrail", "length": 0.5, "segments": 5, "subdivision": 0})", .material = "ropestripes"}}});
+    auto drawn = live(sceneJson(R"({"id": 1, "origin": "50 25 0", "path": {"closed": false, "points": [{"mode": 0, "position": "-40 0 0"}, {"mode": 0, "position": "40 0 0"}]}})" + wayLayer(2, "trail", "50 25", takes("path", 1))), files);
+    if (!drawn) return;
+    framesTo(*drawn, 0, 1.99);
+    int looked = 0, off = 0;
+    for (int frame = 0; frame < 50; ++frame) {
+        const double lap = frame / 50.0 + 0.005;
+        const Frame f = drawn->at(2 + lap);
+        // Where it was .2 s ago, on the lap before or this one.
+        const double ago = lap - 0.2 + (lap < 0.2 ? 1 : 0), x = 10 + 80 * ago;
+        // Within a tenth of a second of the jump no place was kept yet.
+        if (x < 19 || x > 86) continue;
+        ++looked;
+        const Rgba ahead = f.at(std::uint32_t(std::lround(2 * x)) + 3, 50), behind = f.at(std::uint32_t(std::lround(2 * x)) - 3, 50);
+        const bool there = near(ahead, kBlack) && near(behind, kWhite);
+        off += !there;
+        if (!there && off <= 4) std::fprintf(stderr, "  %.3f of a lap: %d %d %d ahead and %d %d %d behind\n", lap, ahead.r, ahead.g, ahead.b, behind.r, behind.g, behind.b);
+    }
+    check(looked >= 40, "the picture on a trail is looked for in at least 40 frames");
+    checkCount(off, 0, "the picture on a trail stays where it was as a jump cuts the trail");
+}
+
 // CONTROL (test side): set to 71 with 70 scenes present -> "FAIL: at least the 70 scenes this library
 //       held are found"; set back.
 constexpr int kRealSceneFloor = 70;
@@ -9720,6 +10056,15 @@ extern "C" void vkCmdCopyBufferToImage(VkCommandBuffer cmd, VkBuffer buffer, VkI
     if (real != nullptr) real(cmd, buffer, image, layout, count, regions);
 }
 
+// Where a text's picture is filled, by which lentWords() counts how often one is drawn.
+extern "C" int FT_Outline_Render(void* library, void* outline, void* params)
+{
+    using Fn = int (*)(void*, void*, void*);
+    static const Fn real = realSymbol<Fn>("FT_Outline_Render");
+    ++g_textsRendered;
+    return real != nullptr ? real(library, outline, params) : 1;
+}
+
 // No argument: the synthetic phases on the device. "cpu": the parts that need none. "real-items": the
 // user's items alone.
 int main(int argc, char** argv)
@@ -9737,6 +10082,7 @@ int main(int argc, char** argv)
         {"particleHidden", particleHidden}, {"particleFacing", particleFacing}, {"particleLinked", particleLinked},
         {"ropeDrawing", ropeDrawing}, {"ropeCurve", ropeCurve}, {"ropeRefract", ropeRefract}, {"ropeLimits", ropeLimits}, {"ropeFacing", ropeFacing},
         {"childDrawing", childDrawing}, {"childOneDraw", childOneDraw}, {"childSizes", childSizes}, {"childRest", childRest}, {"childFollows", childFollows},
+        {"lentPlaces", lentPlaces}, {"lentOrders", lentOrders}, {"lentWords", lentWords}, {"lentBudget", lentBudget}, {"trailSpan", trailSpan},
         {"childUnseen", childUnseen}, {"childScripts", childScripts}, {"childHidden", childHidden},
         {"puppetBending", puppetBending}, {"puppetPosed", puppetPosed}, {"puppetTiming", puppetTiming},
         {"spriteFrames", spriteFrames}, {"paddedPictures", paddedPictures}, {"shaderTime", shaderTime}, {"soundShader", soundShader},

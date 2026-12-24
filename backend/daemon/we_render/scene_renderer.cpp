@@ -5,7 +5,9 @@
 #include "text_picture.h"
 
 #include "daemon/log_escape.h"
+#include "daemon/we_compat/particle_bones.h"
 #include "daemon/we_compat/particle_math.h"
+#include "daemon/we_compat/particle_picture.h"
 #include "daemon/we_compat/scene_values.h"
 #include "daemon/we_compat/shader_settings.h"
 
@@ -880,6 +882,24 @@ std::vector<double> frameEndsOf(const we::Texture& texture)
 
 } // namespace
 
+// The frame of a timed table shown at a time, and how long it still is; nothing for one that stands. Empty ends are of what shows its first throughout.
+struct SheetShowing {
+    std::size_t frame = 0;
+    std::optional<double> left;
+};
+// `run`: a script's word on it, null for none. script_library.js's TextureAnimation finds the frame in the same way.
+static SheetShowing sheetShowing(const std::vector<double>& frameEnds, double seconds, const ScriptRun* run)
+{
+    if (frameEnds.empty()) return {};
+    const Playback playback = run != nullptr ? run->playback : Playback{};
+    const Playhead head = playhead(sheetTrack(frameEnds.back()), playback, seconds, kSheetTiming);
+    const auto next = std::ranges::upper_bound(frameEnds, head.place);
+    const std::size_t frame = std::min(std::size_t(next - frameEnds.begin()), frameEnds.size() - 1);
+    if (!head.moving) return {frame, std::nullopt};
+    const double left = playback.rate > 0 ? frameEnds[frame] - head.place : head.place - (frame > 0 ? frameEnds[frame - 1] : 0);
+    return {frame, left / std::abs(playback.rate)};
+}
+
 struct SceneRenderer::Uploaded {
     std::string name;
     TextureShape shape;
@@ -894,23 +914,7 @@ struct SceneRenderer::Uploaded {
     // frameEndsOf(): empty for what shows its first frame throughout.
     std::vector<double> frameEnds;
 
-    // The frame shown at a time, and how long it still is; nothing for one that stands.
-    struct Showing {
-        std::size_t frame = 0;
-        std::optional<double> left;
-    };
-    // `run`: a script's word on it, null for none. script_library.js's TextureAnimation finds the frame in the same way.
-    Showing showing(double seconds, const ScriptRun* run) const
-    {
-        if (frameEnds.empty()) return {};
-        const Playback playback = run != nullptr ? run->playback : Playback{};
-        const Playhead head = playhead(sheetTrack(frameEnds.back()), playback, seconds, kSheetTiming);
-        const auto next = std::ranges::upper_bound(frameEnds, head.place);
-        const std::size_t frame = std::min(std::size_t(next - frameEnds.begin()), frameEnds.size() - 1);
-        if (!head.moving) return {frame, std::nullopt};
-        const double left = playback.rate > 0 ? frameEnds[frame] - head.place : head.place - (frame > 0 ? frameEnds[frame - 1] : 0);
-        return {frame, left / std::abs(playback.rate)};
-    }
+    SheetShowing showing(double seconds, const ScriptRun* run) const { return sheetShowing(frameEnds, seconds, run); }
     // When the frame shown at `seconds` gives way to the next.
     std::optional<double> nextFrame(double seconds, const ScriptRun* run) const
     {
@@ -1128,6 +1132,8 @@ struct SceneRenderer::PuppetLayer {
     mutable bool seen = false;
     // Particles are pinned to it, or under a layer that is: they go on where its bones are, shown or not.
     bool carriesParticles = false;
+    // Where they take its picture or its bones themselves.
+    std::optional<PuppetPoses> poses;
 };
 
 // Those one draw takes of what is left to draw: which, as stepParticles() left them; then how many of them fillParticles() wrote for the
@@ -1253,6 +1259,8 @@ struct SceneRenderer::ParticleLayer {
     bool followsPointer = false;
     bool hears = false;
     ParticlePoints points;
+    // By ParticleLoan, what it and what it sets off take from other layers, in m_lenders.
+    std::array<std::optional<std::size_t>, kParticleLoans> lent{};
     // As stepParticles() left them: what it is given, its space against the scene's, that of the space its particles are drawn in as the
     // camera parallax has it, and what it draws.
     ParticleFactors factors;
@@ -1353,10 +1361,10 @@ struct SceneRenderer::TextLayer {
     TextImage picture;
 
     // Where a setting gives no usable name, or no edge, the one written stands.
-    std::string fontNameAt(const Moment& at) const
+    std::string_view fontNameAt(const Moment& at) const
     {
         const std::string_view given = valueAt(fontName, at);
-        return usableName(given) ? std::string(given) : fontName.field().value;
+        return usableName(given) ? given : std::string_view(fontName.field().value);
     }
     TextStyle styleAt(const Moment& at) const
     {
@@ -1379,6 +1387,55 @@ struct SceneRenderer::TextLayer {
     {
         return valueAt(filled, at) && layout.box.x1 > layout.box.x0 && layout.box.y1 > layout.box.y0;
     }
+};
+
+// What the picture of a text that particles are given off by is made from, as its values have it.
+struct SceneRenderer::LentText {
+    std::string_view fontName;
+    std::string_view words;
+    TextStyle style;
+    // The ink's and the box's, of words on a box: the picture has them already.
+    std::optional<std::array<ParticleVec, 2>> painted;
+
+    bool operator==(const LentText&) const = default;
+};
+
+struct SceneRenderer::Lender {
+    std::int64_t object = 0;
+    // Its picture is looked at again as it changes.
+    bool updates = false;
+    std::size_t node = 0;
+    std::optional<PathLine> path;
+    // Of a sprite sheet that is looked at again, those of its frames (cellsOfFrame()); the one taken now.
+    std::vector<ParticlePicture> pictures;
+    std::size_t shown = 0;
+    std::vector<double> frameEnds;
+    const ScriptRun* sheetRun = nullptr;
+    // The layer's own.
+    Resolved<Vec3> color;
+    Resolved<double> brightness;
+    // Of a text layer; how many cells its picture may have; what that is made from; and the second of the scene it was last looked at in, whether or not that
+    // made one.
+    std::optional<TextLayer> text;
+    std::size_t mostCells = kMostCells;
+    struct Made {
+        std::string fontName;
+        std::string words;
+        TextStyle style;
+        std::optional<std::array<ParticleVec, 2>> painted;
+
+        bool operator==(const LentText& other) const { return LentText{fontName, words, style, painted} == other; }
+    };
+    std::optional<Made> made;
+    std::optional<double> looked;
+    // As PicturePlan's; of a text as it was last made.
+    bool thinned = false;
+    bool skips = false;
+    // A layer shown gives off particles by its picture (showNodes()).
+    mutable bool seen = false;
+
+    // One that gives off particles and is not to change stays as it is.
+    bool stands() const { return !updates && !pictures.empty() && !pictures.front().empty(); }
 };
 
 // What refreshTexts() is to do with one text layer.
@@ -2039,7 +2096,7 @@ private:
             } else if (const auto* text = std::get_if<TextObject>(&object.content); text != nullptr && text->error.empty()) {
                 if (!r.m_fonts) r.m_fonts = std::make_unique<TextFonts>();
                 const TextLayer layer = fieldsOf(*text);
-                const auto font = r.m_fonts->font(m_files, layer.fontNameAt(start()));
+                const auto font = r.m_fonts->font(m_files, std::string(layer.fontNameAt(start())));
                 if (!font) continue;
                 const TextBox box = r.m_fonts->lay(*font, layer.styleAt(start()), valueAt(layer.words, start())).box;
                 size = Vec2{box.x1 - box.x0, box.y1 - box.y0};
@@ -2098,6 +2155,19 @@ private:
         out.scripted = text.writtenByScript();
         if (const auto place = m_places.find(&text.words); place != m_places.end()) out.writer = place->second;
         out.fromMedia = text.writtenFromMedia();
+        return out;
+    }
+
+    // Its fields and the font it starts with, or why there is none.
+    std::expected<TextLayer, std::string> textWithFont(const TextObject& text)
+    {
+        if (!r.m_fonts) r.m_fonts = std::make_unique<TextFonts>();
+        // A setting or a script may name another font while the scene runs.
+        if ((!fixed(text.font) || scriptsMention("font")) && !r.m_files) r.m_files = m_files.duplicate();
+        TextLayer out = fieldsOf(text);
+        const auto font = r.m_fonts->font(m_files, std::string(out.fontNameAt(start())));
+        if (!font) return std::unexpected(font.error());
+        out.font = *font;
         return out;
     }
 
@@ -2366,20 +2436,12 @@ private:
         if (r.m_device == nullptr) return;
         if (lookOf(object) == nullptr || !canShow(object)) return;
         const auto list = [&](NotDrawn::Kind kind, std::string what) { r.m_notDrawn.push_back({kind, object.id, std::move(what)}); };
-        if (!r.m_fonts) r.m_fonts = std::make_unique<TextFonts>();
-        // A setting or a script may name another font while the scene runs.
-        if ((!fixed(text.font) || scriptsMention("font")) && !r.m_files) r.m_files = m_files.duplicate();
-
+        auto read = textWithFont(text);
+        if (!read) return list(NotDrawn::Kind::Text, std::move(read.error()));
         const std::size_t index = r.m_texts.size();
-        TextLayer& made = r.m_texts.emplace_back(fieldsOf(text));
-        const auto font = r.m_fonts->font(m_files, made.fontNameAt(start()));
-        if (!font) {
-            r.m_texts.pop_back();
-            return list(NotDrawn::Kind::Text, font.error());
-        }
+        TextLayer& made = r.m_texts.emplace_back(std::move(*read));
         made.node = node(object);
         made.object = object.id;
-        made.font = *font;
         made.laidWords = r.wordsOf(made);
         made.laidStyle = made.styleAt(start());
         made.layout = r.m_fonts->lay(made.font, made.laidStyle, made.laidWords);
@@ -2500,7 +2562,7 @@ private:
     {
         if (!canShow(object)) return;
         LayerPlan plan{&object};
-        const std::vector<PlacedParticles> placed = placedParticles(m_scene.particles, layer.file);
+        const std::vector<PlacedParticles> placed = placedParticles(m_scene.particles, layer.file, lenderOf(m_scene, layer, ParticleLoan::Path, m_byId).has_value());
         std::vector<ParticleDraws> draws(placed.size());
         std::vector<bool> drawn(placed.size());
         std::set<std::string> refused;
@@ -2520,12 +2582,23 @@ private:
 
         // By place, in m_particleOwners; and in m_particleLayers.
         std::vector<std::optional<std::size_t>> owners(placed.size()), made(placed.size());
+        // What each takes from other layers, or what it sets off does.
+        std::vector<std::array<bool, kParticleLoans>> borrows(placed.size());
+        bool updates = false;
+        for (std::size_t place = 0; place < placed.size(); ++place) {
+            if (!need[place].runs) continue;
+            std::size_t from = place;
+            while (placed[from].copied) from = *placed[from].parent;
+            const auto own = placed[place].system->borrows();
+            for (std::size_t loan = 0; loan < kParticleLoans; ++loan) borrows[from][loan] = borrows[from][loan] || own[loan];
+            updates = updates || std::ranges::any_of(placed[place].system->emitters, [](const ParticleEmitter& each) { return each.borrows() == ParticleLoan::Picture && each.within.updates; });
+        }
         // The systems a system's control points go by, itself last: with its parents while each copies one of the next one's.
         const auto pointed = [&](std::size_t place) {
             std::vector<ParticleLayer::Pointed> out;
             const bool own = std::ranges::all_of(placed[place].system->pointRules, [](const ParticlePointRule& rule) { return rule.of == ParticlePointRule::Of::System; });
             // Those of a copy are its own affair (ParticleCopies).
-            if (placed[place].copied || (own && !placed[place].system->followsPointer())) return out;
+            if (placed[place].copied || (own && !placed[place].system->followsPointer() && !std::ranges::contains(borrows[place], true))) return out;
             const auto copies = [&](std::size_t at) { return std::ranges::any_of(placed[at].system->pointRules, &ParticlePointRule::ofParent); };
             for (std::optional<std::size_t> at = place; at; at = copies(*at) ? placed[*at].parent : std::nullopt) {
                 if (!owners[*at] && (*at == 0 || need[*at].led)) {
@@ -2591,9 +2664,16 @@ private:
             layered.hears = drawn[place] && need[place].sound;
             r.m_readsPointer = r.m_readsPointer || layered.followsPointer;
             r.m_readsSound = r.m_readsSound || layered.hears;
-            for (std::optional<std::size_t> at = layered.node; at; at = r.m_nodes[*at].parent) {
-                const Node& under = r.m_nodes[*at];
-                if (under.pin) r.m_puppets[*r.m_nodes[*under.parent].puppet].carriesParticles = true;
+            carriedByPuppets(layered.node);
+            for (std::size_t loan = 0; loan < kParticleLoans; ++loan) {
+                if (!borrows[place][loan]) continue;
+                auto from = lender(layer, ParticleLoan(loan), loan == std::size_t(ParticleLoan::Picture) && updates);
+                if (from) {
+                    layered.lent[loan] = *from;
+                    continue;
+                }
+                auto what = std::format("{}: {}", kLoanNames[loan], from.error());
+                if (refused.insert(what).second) r.m_notDrawn.push_back({NotDrawn::Kind::ParticleMotion, object.id, std::move(what)});
             }
             r.m_particleLayers.push_back(std::move(layered));
         }
@@ -2601,6 +2681,108 @@ private:
             if (made[place]) r.m_particleLayers[*made[place]].owner = owners[place];
         }
         if (!plan.plain.empty()) m_plans.push_back(std::move(plan));
+    }
+
+    // Particles are on that node, or go by it.
+    void carriedByPuppets(std::size_t on)
+    {
+        for (std::optional<std::size_t> at = on; at; at = r.m_nodes[*at].parent) {
+            const Node& under = r.m_nodes[*at];
+            if (under.pin) r.m_puppets[*r.m_nodes[*under.parent].puppet].carriesParticles = true;
+        }
+    }
+
+    // Into r.m_lenders, the layer that a layer is connected to for that; nothing where there is none or it cannot be taken from, which notDrawn(scene)
+    // lists; or why its picture cannot be taken, a phrase.
+    std::expected<std::optional<std::size_t>, std::string> lender(const ParticleObject& layer, ParticleLoan loan, bool updates)
+    {
+        const auto found = lenderOf(m_scene, layer, loan, m_byId);
+        if (!found || *found == nullptr) return std::nullopt;
+        const SceneObject& object = **found;
+        const bool picture = loan == ParticleLoan::Picture;
+        // One picture alone is never another.
+        if (const auto* image = std::get_if<ImageObject>(&object.content); updates && image != nullptr) {
+            const we::Texture* const read = parsedTexture(firstPicture(*image));
+            updates = read != nullptr && read->frames && read->frames->frames.size() > 1;
+        }
+        auto known = m_lenders.find({object.id, picture, updates});
+        if (known == m_lenders.end()) {
+            auto made = lenderFrom(object, picture, updates);
+            const std::size_t place = r.m_lenders.size();
+            if (made) r.m_lenders.push_back(std::move(*made));
+            known = m_lenders.emplace(std::tuple(object.id, picture, updates), std::move(made).transform([&](const Lender&) { return place; })).first;
+        }
+        if (!known->second) return std::unexpected(known->second.error());
+        const std::size_t on = r.m_lenders[*known->second].node;
+        carriedByPuppets(on);
+        if (const auto& puppet = r.m_nodes[on].puppet) {
+            PuppetLayer& bones = r.m_puppets[*puppet];
+            bones.carriesParticles = true;
+            if (!bones.poses) bones.poses.emplace();
+            if (loan == ParticleLoan::Bones) bones.poses->addCapsules(*bones.puppet);
+        }
+        return *known->second;
+    }
+    // Or why its picture cannot be taken, a phrase.
+    std::expected<Lender, std::string> lenderFrom(const SceneObject& object, bool picture, bool updates)
+    {
+        Lender out{.object = object.id, .updates = updates, .node = node(object)};
+        if (const auto* path = std::get_if<PathObject>(&object.content)) out.path.emplace(path->points, path->closed);
+        if (!picture) return out;
+        const std::unexpected tooMany(std::string("more pictures than a scene may give off"));
+        const std::size_t left = kMostPictureWork - m_pictureWork;
+        const ImageObject& look = *lookOf(object);
+        out.color = live(look.color);
+        out.brightness = live(look.brightness);
+        if (const auto* text = std::get_if<TextObject>(&object.content)) {
+            // Its words may become as large as any.
+            out.mostCells = std::min(kMostCells, left / 2 / kCellWork);
+            if (out.mostCells < 2 * kFewestCells) return tooMany;
+            auto made = textWithFont(*text);
+            if (!made) return std::unexpected(std::move(made.error()));
+            out.text = std::move(*made);
+            m_pictureWork += out.mostCells * kCellWork;
+            return out;
+        }
+        const auto& passes = m_scene.materials.find(modelOf(look)->material);
+        if (passes != m_scene.materials.end() && !passes->second.passes.empty()) {
+            const bool own = look.instance && albumAt(look.instance->userTextures, 0);
+            if (own || albumAt(passes->second.passes.front().userTextures, 0)) return std::unexpected("an album picture");
+        }
+        const auto parsed = firstPicture(look);
+        if (parsed && !m_parsed[*parsed].file) return std::unexpected(m_parsed[*parsed].error);
+        const Corners rect = rectOf(look, false);
+        const std::array size{std::abs(rect.x1 - rect.x0), std::abs(rect.y1 - rect.y0)};
+        const Puppet* const mesh = meshOf(look);
+        std::string why;
+        PicturePlan plan;
+        std::size_t empty = 0;
+        m_giveWay.await([&](std::stop_token) {
+            plan = planPicture(parsed ? &*m_parsed[*parsed].file : nullptr, size, updates, mesh, left);
+            if (plan.pictures == 0) return;
+            std::vector<CellColors> colors;
+            if (!parsed) {
+                colors.push_back(plainCells(plan.cells));
+            } else if (auto read = cellColors(*m_parsed[*parsed].file, plan); !read) {
+                why = std::move(read.error());
+            } else {
+                colors = std::move(*read);
+            }
+            for (const CellColors& each : colors) {
+                out.pictures.emplace_back(each, std::array{rect.x0, rect.x1, rect.y0, rect.y1}, mesh);
+                empty += each.colors.size() - out.pictures.back().cells();
+            }
+        });
+        m_pictureWork += plan.work - empty * (kCellWork - kEmptyCellWork);
+        if (plan.pictures == 0) return tooMany;
+        if (!why.empty()) return std::unexpected(std::move(why));
+        out.thinned = plan.thinned;
+        out.skips = plan.skips;
+        if (out.pictures.size() > 1) {
+            out.frameEnds = frameEndsOf(*parsedTexture(parsed));
+            if (r.m_scripts) out.sheetRun = r.m_scripts->sheetRun(placeOf(object));
+        }
+        return out;
     }
 
     // Of the system at that place of a layer, what all its particles follow from.
@@ -4027,6 +4209,10 @@ private:
     std::size_t m_movingSizes = 0;
     // How often a frame is copied for the particle systems taken in so far, at most: kMaxSceneFrameCopies.
     std::size_t m_particleCopies = 0;
+    // In r.m_lenders, by the layer, whether it is there for its picture, and whether that is looked at again, or why it cannot be taken; and how
+    // much of kMostPictureWork those pictures took.
+    std::map<std::tuple<std::int64_t, bool, bool>, std::expected<std::size_t, std::string>> m_lenders;
+    std::size_t m_pictureWork = 0;
     // The last Draw::sharedCopy given.
     std::uint32_t m_sharedCopies = 0;
     std::vector<Parsed> m_parsed;
@@ -4150,6 +4336,7 @@ void SceneRenderer::releaseObjects() noexcept
     m_device->memory().destroyBuffer(m_particleIndices);
     m_particleLayers.clear();
     m_particleOwners.clear();
+    m_lenders.clear();
     m_puppets.clear();
     for (VkRenderPass& pass : m_renderPasses) {
         if (pass) vkDestroyRenderPass(vk, pass, nullptr);
@@ -4483,6 +4670,16 @@ std::vector<NotDrawn> SceneRenderer::notDrawn() const
         for (const std::string& what : m_scripts->stopped()) out.push_back({NotDrawn::Kind::ScriptsStopped, std::nullopt, what});
         if (m_scripts->ended()) out.push_back({NotDrawn::Kind::ScriptsStopped, std::nullopt, {}});
     }
+    std::set<std::int64_t> looked;
+    for (const ParticleLayer& layer : m_particleLayers) {
+        const auto& lent = layer.lent[std::size_t(ParticleLoan::Picture)];
+        if (!lent || !looked.insert(layer.running->key.object).second) continue;
+        const auto list = [&](std::string_view what) {
+            out.push_back({NotDrawn::Kind::ParticleMotion, layer.running->key.object, std::format("{}: {}", kLoanNames[std::size_t(ParticleLoan::Picture)], what)});
+        };
+        if (m_lenders[*lent].thinned) list("its connected picture in fewer places than its size asks for");
+        if (m_lenders[*lent].skips) list("its connected picture with some of its frames left out");
+    }
     std::set<std::string> families;
     for (const TextLayer& text : m_texts) {
         if (const std::string& standIn = m_fonts->standIn(text.font); !standIn.empty()) {
@@ -4609,7 +4806,7 @@ std::string_view SceneRenderer::wordsOf(const TextLayer& text) const
 std::size_t SceneRenderer::fontOf(const TextLayer& text)
 {
     if (!m_files || (fixed(text.fontName.field()) && text.fontName.given() == nullptr)) return text.font;
-    return m_fonts->font(*m_files, text.fontNameAt(now())).value_or(text.font);
+    return m_fonts->font(*m_files, std::string(text.fontNameAt(now()))).value_or(text.font);
 }
 
 void SceneRenderer::fitTexts(std::vector<TextPlan>& plans, std::uint64_t share, bool reclaim) const
@@ -5845,6 +6042,10 @@ void SceneRenderer::showNodes() const
     for (const Node& node : m_nodes) {
         if (node.pin && node.carries) m_puppets[*m_nodes[*node.parent].puppet].seen = true;
     }
+    for (const Lender& lender : m_lenders) lender.seen = false;
+    for (const ParticleLayer& layer : m_particleLayers) {
+        if (const auto& lent = layer.lent[std::size_t(ParticleLoan::Picture)]; lent && m_nodes[layer.node].shown) m_lenders[*lent].seen = true;
+    }
     for (const EffectLayer& layer : m_effectLayers) {
         layer.active = false;
         for (const EffectLayer::Applied& effect : layer.effects) {
@@ -5898,6 +6099,35 @@ bool SceneRenderer::albumSeen() const
     return std::ranges::any_of(m_draws, [this](const Draw& draw) { return draw.ofAlbums != 0 && visible(draw); });
 }
 
+// Calls `field` for every value the text's own picture is made from now.
+template <class OnField> static void eachTextField(const auto& text, const Moment& at, OnField&& field)
+{
+    field(text.words);
+    field(text.fontName);
+    field(text.horizontal);
+    field(text.vertical);
+    field(text.pointSize);
+    field(text.padding);
+    field(text.limitWidth);
+    if (valueAt(text.limitWidth, at)) field(text.maxWidth);
+    field(text.limitRows);
+    if (valueAt(text.limitRows, at)) field(text.maxRows);
+    field(text.ellipsis);
+    field(text.filled);
+    if (!valueAt(text.filled, at)) return;
+    field(text.backgroundColor);
+    field(text.backgroundBrightness);
+}
+
+// The same of a text particles are given off by, whose picture may have its layer's colours in it.
+template <class OnField> static void eachLentField(const auto& lender, const Moment& at, OnField&& field)
+{
+    eachTextField(*lender.text, at, field);
+    if (!lender.made || !lender.made->painted) return;
+    field(lender.color);
+    field(lender.brightness);
+}
+
 // Calls `field` for every value the picture is made from as the scene stands, `sheet` for every
 // draw of a sprite sheet shown, `time` for every draw shown whose shader moves with g_Time and every layer
 // shown with an effect shown that carries its picture over, and `puppet` for every animation layer shown of a puppet
@@ -5918,22 +6148,7 @@ void SceneRenderer::eachSource(OnField&& field, OnSheet&& sheet, OnTime&& time, 
         }
     }
     for (const TextLayer& text : m_texts) {
-        if (!m_nodes[text.node].shown) continue;
-        field(text.words);
-        field(text.fontName);
-        field(text.horizontal);
-        field(text.vertical);
-        field(text.pointSize);
-        field(text.padding);
-        field(text.limitWidth);
-        if (valueAt(text.limitWidth, at)) field(text.maxWidth);
-        field(text.limitRows);
-        if (valueAt(text.limitRows, at)) field(text.maxRows);
-        field(text.ellipsis);
-        field(text.filled);
-        if (!valueAt(text.filled, at)) continue;
-        field(text.backgroundColor);
-        field(text.backgroundBrightness);
+        if (m_nodes[text.node].shown) eachTextField(text, at, field);
     }
     for (const Node& node : m_nodes) {
         if (node.parent && !m_nodes[*node.parent].visibleHere) continue;
@@ -6011,6 +6226,11 @@ std::optional<double> SceneRenderer::orSooner(std::optional<double> next) const
     for (const auto& framing : m_framings) {
         if (framing->particlesShortAt && m_particleQuads > framing->particleRoom) takeAgain(*framing->particlesShortAt);
     }
+    if (!m_lenders.empty()) {
+        eachPictureSeen([&, at = this->now()](const Lender& lender) {
+            if (const auto due = lookDue(lender, at)) take(*due);
+        });
+    }
     if (m_sound.moves() && soundSeen()) take(m_seconds);
     if (const auto catchUp = pointerCatchUp()) take(*catchUp);
     return next;
@@ -6053,6 +6273,11 @@ SceneRenderer::ScriptRevision SceneRenderer::scriptRevision() const
                    [&](const PuppetLayer::Played& layer) { moved = std::max(moved, layer.run != nullptr ? layer.run->moved : 0); });
         // Hidden ones too: what a script has them do begins as it says so, not as they are next seen.
         for (const ParticleLayer& layer : m_particleLayers) moved = std::max(moved, layer.values.run != nullptr ? layer.values.run->moved : 0);
+        // What particles are given off by is mostly hidden itself.
+        eachPictureSeen([&, at = this->now()](const Lender& lender) {
+            if (lender.sheetRun != nullptr) moved = std::max(moved, lender.sheetRun->moved);
+            if (lender.text && !lender.stands()) eachLentField(lender, at, [&](const auto& field) { moved = std::max(moved, field.moved()); });
+        });
         if (albumSeen()) m_shownRevision.album = now.album;
         if (soundSeen()) m_shownRevision.sound = now.sound;
     }
@@ -6089,6 +6314,7 @@ void SceneRenderer::pose()
         if (node.parent) node.world = m_nodes[*node.parent].world * node.world;
     }
     for (Draw& draw : m_draws) draw.frame = draw.sheet ? draw.sheet->showing(m_seconds, draw.sheetRun).frame : 0;
+    if (!m_lenders.empty()) look(at);
     stepParticles(at);
     m_posed = true;
     m_posedRevision = allScriptsRevision();
@@ -6146,6 +6372,131 @@ void SceneRenderer::posePuppet(PuppetLayer& puppet, const Moment& at)
         const Mat4 local = poseMatrix(puppet.pose[bone]);
         puppet.world[bone] = parent ? puppet.world[*parent] * local : local;
         puppet.skin[bone] = middle * puppet.world[bone] * mesh.bones[bone].unbound;
+    }
+    if (puppet.poses) puppet.poses->put(m_seconds, puppet.skin);
+}
+
+void SceneRenderer::look(const Moment& at)
+{
+    const double second = std::floor(m_seconds);
+    // One in a frame, or many would hold it up together: lookDue() has the others ask for the next.
+    bool drew = false;
+    for (Lender& lender : m_lenders) {
+        if (lender.text) {
+            if (lender.stands() || drew || lender.looked == second) continue;
+            lender.looked = second;
+            drew = lookAtText(lender, at);
+        } else if (!lender.frameEnds.empty()) {
+            const std::size_t frame = sheetShowing(lender.frameEnds, second, lender.sheetRun).frame;
+            lender.shown = cellsOfFrame(frame, lender.frameEnds.size(), lender.pictures.size());
+        }
+    }
+}
+
+SceneRenderer::LentText SceneRenderer::wantedOf(const Lender& lender, const Moment& at) const
+{
+    const TextLayer& text = *lender.text;
+    LentText out{text.fontNameAt(at), wordsOf(text), text.styleAt(at), std::nullopt};
+    if (text.boxShown(at)) {
+        out.painted = {valueAt(lender.color, at) * valueAt(lender.brightness, at), valueAt(text.backgroundColor, at) * valueAt(text.backgroundBrightness, at)};
+    }
+    return out;
+}
+
+bool SceneRenderer::lookAtText(Lender& lender, const Moment& at)
+{
+    // Finer than a cell of it needs to be, and still quickly drawn.
+    constexpr std::uint32_t kMostSide = 1024;
+    TextLayer& text = *lender.text;
+    try {
+        // Of a box as it is laid already, which is right where nothing else differs.
+        LentText wanted = wantedOf(lender, at);
+        if (lender.made && *lender.made == wanted) return false;
+        text.font = fontOf(text);
+        text.layout = m_fonts->lay(text.font, wanted.style, wanted.words);
+        wanted = wantedOf(lender, at);
+        const TextPicture drawn = m_fonts->draw(text.layout, 1, std::min(kMostSide, m_maxImageSide));
+        const TextBox &rect = drawn.rect, &box = text.layout.box;
+        const double wide = rect.x1 - rect.x0, high = rect.y1 - rect.y0;
+        std::optional<PaintedBox> behind;
+        if (wanted.painted && wide > 0 && high > 0) {
+            behind = {(*wanted.painted)[0], (*wanted.painted)[1], {(box.x0 - rect.x0) / wide, (box.x1 - rect.x0) / wide},
+                      {(rect.y1 - box.y1) / high, (rect.y1 - box.y0) / high}};
+        }
+        std::vector<ParticlePicture> pictures;
+        const auto cells = cellsOf({wide, high}, lender.mostCells);
+        const bool thinned = cells != cellsOf({wide, high}, kMostCells);
+        pictures.emplace_back(cellColors(drawn.width, drawn.height, drawn.coverage, cells, behind), std::array{rect.x0, rect.x1, rect.y0, rect.y1}, nullptr);
+        Lender::Made made{std::string(wanted.fontName), std::string(wanted.words), wanted.style, wanted.painted};
+        // Nothing below throws: until then the one before serves, and it is tried again.
+        lender.pictures = std::move(pictures);
+        lender.made = std::move(made);
+        m_thinnedAnew = m_thinnedAnew || thinned != lender.thinned;
+        lender.thinned = thinned;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "SceneRenderer: a text that particles are given off by is not drawn, tried again: %s\n", e.what());
+    }
+    return true;
+}
+
+std::optional<double> SceneRenderer::lookDue(const Lender& lender, const Moment& at) const
+{
+    const double second = std::floor(m_seconds);
+    if (!lender.text) {
+        // Particles given off have frames of their own; without any, the next frame may be the one that shows something.
+        const bool nothing = lender.shown < lender.pictures.size() && lender.pictures[lender.shown].empty();
+        const bool waits = nothing && std::ranges::any_of(lender.pictures, [](const ParticlePicture& each) { return !each.empty(); });
+        return waits && sheetShowing(lender.frameEnds, second, lender.sheetRun).left ? std::optional(second + 1) : std::nullopt;
+    }
+    if (lender.stands()) return std::nullopt;
+    std::optional<double> due;
+    if (!lender.made || !(*lender.made == wantedOf(lender, at))) {
+        due = m_seconds;
+    } else {
+        eachLentField(lender, at, [&](const auto& field) {
+            if (const auto change = we::nextChange(field, at); change && !(due && *due <= change->seconds)) due = change->seconds;
+        });
+    }
+    return due && lender.looked == second ? std::max(*due, second + 1) : due;
+}
+
+template <class OnLender> void SceneRenderer::eachPictureSeen(OnLender&& with) const
+{
+    for (const Lender& lender : m_lenders) {
+        if (lender.seen) with(lender);
+    }
+}
+
+void SceneRenderer::lend(ParticleLayer& layer, const PuppetMatrix& toLayer, const Moment& at)
+{
+    for (std::size_t loan = 0; loan < kParticleLoans; ++loan) {
+        if (!layer.lent[loan]) continue;
+        const Lender& lender = m_lenders[*layer.lent[loan]];
+        const Node& node = m_nodes[lender.node];
+        const PuppetPoses* const poses = node.puppet && m_puppets[*node.puppet].poses ? &*m_puppets[*node.puppet].poses : nullptr;
+        ParticleLent& lent = layer.space.lent;
+        bool there = false;
+        switch (ParticleLoan(loan)) {
+        case ParticleLoan::Path:
+            there = lender.path && !lender.path->empty();
+            if (there) lent.path = &*lender.path;
+            break;
+        case ParticleLoan::Picture:
+            there = lender.shown < lender.pictures.size() && !lender.pictures[lender.shown].empty();
+            if (!there) break;
+            lent.picture = &lender.pictures[lender.shown];
+            if (!lender.made || !lender.made->painted) lent.tint = valueAt(lender.color, at) * valueAt(lender.brightness, at);
+            if (poses != nullptr && !poses->empty()) lent.bends = poses;
+            break;
+        case ParticleLoan::Bones:
+            there = poses != nullptr && !poses->empty();
+            if (there) lent.bones = poses;
+            break;
+        }
+        const Mat4 toOwn = toLayer * node.world.matrix;
+        // Past this a place on it is nowhere.
+        const bool near = std::ranges::all_of(toOwn, [](double v) { return std::abs(v) < 1e12; });
+        if (there && near) layer.points[pointOf(ParticleLoan(loan))] = toOwn;
     }
 }
 
@@ -6226,6 +6577,7 @@ void SceneRenderer::stepParticles(const Moment& at)
         if (layer.owner && layer.pointsFrom) m_particleOwners[*layer.owner].now = layer.factors;
         if (!layer.pointed.empty()) {
             layer.points = pointsOf(layer);
+            if (own.inverse) lend(layer, *own.inverse, at);
             layer.space.points = &layer.points;
         }
         const double room = roomFor(layer);
@@ -6337,12 +6689,16 @@ double SceneRenderer::layRopes(ParticleLayer& layer, const Moment& at)
             }
             const ParticleSprite::Rope::Trail& trail = *how.trail;
             for (std::size_t i = 0; i < count; ++i) {
-                const std::size_t begin = rope.points.size();
+                std::size_t begin = rope.points.size();
                 const ParticleLook look = motion.look(i, space, brightness);
                 motion.way(i, look, trail, space, m_way);
-                const double span = std::max(m_way.back().ago, 1e-6), cover = std::max(trail.length * how.uvScale, 1e-6);
+                const double span = std::max(std::min(motion.age(i), trail.length), 1e-6), cover = std::max(trail.length * how.uvScale, 1e-6);
                 const double turns = std::fmod(motion.age(i) / cover, 1.0);
                 for (const ParticlePast& past : m_way) {
+                    if (past.apart) {
+                        end(begin);
+                        begin = rope.points.size();
+                    }
                     const float there = float(std::sin(std::clamp(past.ago / std::max(trail.length, 1e-6), 0.0, 1.0) * std::numbers::pi));
                     ParticleLook then = look;
                     if (trail.fadesAlpha) then.color[3] *= there;

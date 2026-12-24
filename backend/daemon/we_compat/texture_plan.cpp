@@ -171,6 +171,42 @@ BudgetPlan planBudget(std::span<const Texture* const> textures, bool blocksSampl
     return plan;
 }
 
+std::array<std::array<std::uint8_t, 4>, 16> decodeBlock(TextureFormat format, const std::uint8_t* block)
+{
+    const std::uint8_t* colour = format == TextureFormat::Bc1 ? block : block + 8;
+    const auto palette = colourPalette(colour, format == TextureFormat::Bc1);
+    std::array<std::uint8_t, 8> alphas{};
+    if (format == TextureFormat::Bc3) {
+        const unsigned a0 = block[0], a1 = block[1];
+        alphas[0] = std::uint8_t(a0);
+        alphas[1] = std::uint8_t(a1);
+        for (unsigned i = 1; i < 7; ++i) {
+            if (a0 > a1) {
+                alphas[i + 1] = std::uint8_t(((7 - i) * a0 + i * a1 + 3) / 7);
+            } else if (i < 5) {
+                alphas[i + 1] = std::uint8_t(((5 - i) * a0 + i * a1 + 2) / 5);
+            }
+        }
+        if (a0 <= a1) {
+            alphas[6] = 0;
+            alphas[7] = 255;
+        }
+    }
+    std::uint64_t alphaBits = 0;
+    for (int i = 0; i < 6; ++i) alphaBits |= std::uint64_t(block[2 + i]) << (8 * i);
+    std::array<std::array<std::uint8_t, 4>, 16> out;
+    for (unsigned index = 0; index < 16; ++index) {
+        out[index] = palette[(colour[4 + index / 4] >> (2 * (index % 4))) & 3];
+        if (format == TextureFormat::Bc2) {
+            const unsigned nibble = (block[index / 2] >> (4 * (index % 2))) & 15;
+            out[index][3] = std::uint8_t(nibble * 17);
+        } else if (format == TextureFormat::Bc3) {
+            out[index][3] = alphas[(alphaBits >> (3 * index)) & 7];
+        }
+    }
+    return out;
+}
+
 std::vector<std::uint8_t> decodeBlocks(TextureFormat format, std::span<const std::uint8_t> blocks, std::uint32_t width,
                                        std::uint32_t height)
 {
@@ -179,43 +215,10 @@ std::vector<std::uint8_t> decodeBlocks(TextureFormat format, std::span<const std
     const std::size_t blockBytes = textureLevelBytes(format, 4, 4);
     for (std::uint32_t by = 0; by < (height + 3) / 4; ++by) {
         for (std::uint32_t bx = 0; bx < across; ++bx) {
-            const std::uint8_t* block = blocks.data() + (std::size_t(by) * across + bx) * blockBytes;
-            const std::uint8_t* colour = format == TextureFormat::Bc1 ? block : block + 8;
-            const auto palette = colourPalette(colour, format == TextureFormat::Bc1);
-            std::array<std::uint8_t, 8> alphas{};
-            if (format == TextureFormat::Bc3) {
-                const unsigned a0 = block[0], a1 = block[1];
-                alphas[0] = std::uint8_t(a0);
-                alphas[1] = std::uint8_t(a1);
-                for (unsigned i = 1; i < 7; ++i) {
-                    if (a0 > a1) {
-                        alphas[i + 1] = std::uint8_t(((7 - i) * a0 + i * a1 + 3) / 7);
-                    } else if (i < 5) {
-                        alphas[i + 1] = std::uint8_t(((5 - i) * a0 + i * a1 + 2) / 5);
-                    }
-                }
-                if (a0 <= a1) {
-                    alphas[6] = 0;
-                    alphas[7] = 255;
-                }
-            }
-            std::uint64_t alphaBits = 0;
-            for (int i = 0; i < 6; ++i) alphaBits |= std::uint64_t(block[2 + i]) << (8 * i);
-            for (unsigned py = 0; py < 4; ++py) {
-                for (unsigned px = 0; px < 4; ++px) {
-                    const std::uint32_t x = bx * 4 + px;
-                    const std::uint32_t y = by * 4 + py;
-                    if (x >= width || y >= height) continue;
-                    const unsigned index = py * 4 + px;
-                    const unsigned pick = (colour[4 + py] >> (2 * px)) & 3;
-                    std::uint8_t* pixel = out.data() + (std::size_t(y) * width + x) * 4;
-                    for (int c = 0; c < 4; ++c) pixel[c] = palette[pick][c];
-                    if (format == TextureFormat::Bc2) {
-                        const unsigned nibble = (block[index / 2] >> (4 * (index % 2))) & 15;
-                        pixel[3] = std::uint8_t(nibble * 17);
-                    } else if (format == TextureFormat::Bc3) {
-                        pixel[3] = alphas[(alphaBits >> (3 * index)) & 7];
-                    }
+            const auto pixels = decodeBlock(format, blocks.data() + (std::size_t(by) * across + bx) * blockBytes);
+            for (std::uint32_t y = by * 4; y < std::min(by * 4 + 4, height); ++y) {
+                for (std::uint32_t x = bx * 4; x < std::min(bx * 4 + 4, width); ++x) {
+                    std::ranges::copy(pixels[y % 4 * 4 + x % 4], out.data() + (std::size_t(y) * width + x) * 4);
                 }
             }
         }

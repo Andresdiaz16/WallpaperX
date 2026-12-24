@@ -110,6 +110,8 @@ public:
     static std::expected<TextureFile, std::string> parse(std::string bytes);
 
     const Texture& texture() const { return m_texture; }
+    // Its levels are PNG or JPEG pictures, slow to decode.
+    bool embedded() const { return m_embedded >= 0; }
 
     // One level's pixels in texture().format, texture().images[image].levels[level].decodedBytes long.
     // Fails for data that does not decode: LZ4 that does not expand exactly, a picture that is not what

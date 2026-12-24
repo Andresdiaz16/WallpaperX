@@ -131,7 +131,7 @@ ParticleCopies::ParticleCopies(std::shared_ptr<const ParticleSystem> first, std:
     // From the last to the first, so that each has what those beneath it take before its parent has.
     for (State& state : m_children | std::views::reverse) {
         State* const parent = state.child.parent ? &m_children[*state.child.parent] : nullptr;
-        state.pointed = state.pointed || state.points[kControlPoints];
+        state.pointed = state.pointed || state.points[kControlPoints] || std::ranges::contains(state.child.system->borrows(), true);
         for (std::size_t i = 0; i < kControlPoints; ++i) {
             const ParticlePointRule& rule = state.child.system->pointRules[i];
             if (!state.points[i]) continue;
@@ -217,8 +217,7 @@ void ParticleCopies::advance(ParticleMotion& first, bool draws, double seconds, 
             const double clock = std::lerp(from, now, double(part) / parts);
             const double ago = (now - clock) / rate;
             ParticleSpace then = space;
-            then.scene.runtime -= ago;
-            then.scene.day -= ago / kDaySeconds;
+            then.scene = space.scene.earlier(ago);
             std::optional<ParticlePoints> points;
             if (!fresh) {
                 const double by = std::clamp((clock - before) / (now - before), 0.0, 1.0);
@@ -250,6 +249,7 @@ void ParticleCopies::stepTo(ParticleMotion& first, bool draws, double seconds, c
     first.advance(seconds, sized(m_twice, factors), space, share, frame.of(draws));
     m_clock = first.clock();
     m_space = space;
+    m_space.scene.rate = first.factors().rate;
     m_pointer = pointer;
     // What the layer's control points are is for its own system alone, and the rate is in the time the copies go by.
     m_factors = factors;
@@ -443,7 +443,9 @@ void ParticleCopies::go(State& state, Copy& copy, const std::optional<Parent>& p
     looks = less(looks, kLooksACopy);
     const ParticleSystem& system = *state.child.system;
     ParticleSpace space{.toScene = toSceneOf(state, copy), .toLayer = state.toOwn, .points = nullptr, .sound = m_space.sound,
-                        .heritage = copy.heritage ? &*copy.heritage : nullptr, .scene = m_space.scene};
+                        .heritage = copy.heritage ? &*copy.heritage : nullptr, .scene = m_space.scene, .lent = m_space.lent};
+    // One that stops before now is brought up to then.
+    if (const double rate = space.scene.rate; rate > 0 && clock < m_clock) space.scene = space.scene.earlier((m_clock - clock) / rate);
     if (space.toLayer) {
         const ParticleVec back = bounded(applied(*state.toOwn, placeOf(space.toScene), 0) * -1);
         std::ranges::copy(back, space.toLayer->begin() + 12);
@@ -465,6 +467,11 @@ void ParticleCopies::go(State& state, Copy& copy, const std::optional<Parent>& p
         // Those of a parent that is gone stay where they were.
         for (std::size_t i = 0; above == nullptr && !copy.points.empty() && i < kControlPoints; ++i) {
             if (system.pointRules[i].ofParent()) now[i] = copy.points.front()[i];
+        }
+        for (std::size_t loan = 0; loan < kParticleLoans; ++loan) {
+            const std::size_t i = pointOf(ParticleLoan(loan));
+            if (!state.points[i] || m_space.points == nullptr || !(*m_space.points)[i]) continue;
+            now[i] = product(*space.toLayer, product(m_space.toScene, *(*m_space.points)[i]));
         }
         copy.points.assign(1, now);
         space.points = &copy.points.front();

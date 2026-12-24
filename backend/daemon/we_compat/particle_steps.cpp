@@ -7,19 +7,22 @@
 #include "particle_motion.h"
 
 #include <cmath>
+#include <limits>
 #include <numbers>
+#include <span>
+#include <tuple>
 #include <utility>
 
 namespace wallpaperx::we {
 
 namespace {
 
-// Steps a second of the system's time. Each is of second order; at this many the stock systems' fastest swirls are within a pixel or
-// so of what far finer steps give.
-constexpr double kSteps = 60;
 // Those a particle takes to be brought up to date after a gap, or where it was born long before the system is first seen, are longer
 // where there would be more than this many: it is then as settled, and not to the pixel where it would have been.
 constexpr std::int64_t kMostSteps = 128;
+static_assert(PuppetPoses::kMoments > kMostSteps, "the steps one particle takes at a time share no place among a puppet's moments: a prime past them");
+// INFERRED: in the layer's units, how far apart the ends of a path may lie and still be one place to the eye.
+constexpr double kMeet = 1;
 // Slower than this, in units a second, a particle is at rest (INFERRED, as are the documentation's other "only while moving").
 constexpr double kAtRest = 0.01;
 // Of a gentle pull, how near the point it gives way, in units (INFERRED: "very close").
@@ -217,13 +220,13 @@ std::optional<ParticleVec> ParticleMotion::placeAt(std::size_t point, double tim
     return ParticleVec{std::lerp(a[12], b[12], by), std::lerp(a[13], b[13], by), std::lerp(a[14], b[14], by)};
 }
 
-ParticleVec ParticleMotion::speedAt(std::size_t point, double time) const
+ParticleVec ParticleMotion::speedAt(std::size_t point, double time, const ParticleVec& off) const
 {
     const Around& around = m_around.front();
     const std::size_t after = along(time).after;
     const double wide = around.times[after + 1] - around.times[after];
     if (!around.moves[point] || !(wide > 0)) return {};
-    return (placeOf(*around.way[after + 1][point]) - placeOf(*around.way[after][point])) * (1 / wide);
+    return (applied(*around.way[after + 1][point], off, 1) - applied(*around.way[after][point], off, 1)) * (1 / wide);
 }
 
 double ParticleMotion::loud(const ParticleHearing& hearing, ParticleSound Around::* which) const
@@ -245,9 +248,14 @@ double ParticleMotion::loud(const ParticleHearing& hearing, ParticleSound Around
 void ParticleMotion::makeRoom(double most, std::size_t looks)
 {
     m_unpaid = 0;
-    const double each = std::max(most, 1.0) * double(m_forces);
     // Half of what is left, so that what comes after still gives something off.
-    m_allowed = std::int64_t(double(looks / 2) * double(kForcesALook) / each);
+    const double each = double(looks / 2) * double(kForcesALook) / std::max(most, 1.0);
+    m_allowed = std::int64_t(each / double(m_forces));
+    // Going without is for what one pass comes to alone.
+    const double again = m_steps > 0 ? m_again / m_steps : 0;
+    if (m_allowed > 1 && again > 0) m_allowed = std::max<std::int64_t>(std::int64_t(each / (double(m_forces) + again)), 1);
+    m_steps /= 2;
+    m_again /= 2;
     if (!m_hears) return;
     m_loud.clear();
     const auto level = [this](const auto& part) {
@@ -259,7 +267,7 @@ void ParticleMotion::makeRoom(double most, std::size_t looks)
 
 ParticleMotion::Going ParticleMotion::goingOf(const Particle& particle, const ParticleSpace& space) const
 {
-    Going out{exact(particle.position), exact(particle.velocity), exact(particle.rotation), exact(particle.turning)};
+    Going out{exact(particle.position), exact(particle.velocity), exact(particle.rotation), exact(particle.turning), {}};
     if (m_system->worldSpace) {
         out.position = applied(*space.toLayer, out.position, 1);
         out.velocity = applied(*space.toLayer, out.velocity, 0);
@@ -338,15 +346,23 @@ void ParticleMotion::follow(Particle& particle, Stepping& stepping, Place* past,
             const bool put = stepping.to == particle.born && fasten(now, particle, speed, space);
             const auto keep = [&](std::int64_t time, double when, const ParticleVec& place, const ParticleVec& moving) {
                 const bool away = m_system->worldSpace;
-                remember(past, time, particle, away ? applied(space.toScene, place, 1) : place, away ? applied(space.toScene, moving, 0) : moving, when, space);
+                remember(past, time, particle, away ? applied(space.toScene, place, 1) : place, away ? applied(space.toScene, moving, 0) : moving, when, space, stepping.lap);
             };
             if (put && past != nullptr) keep(std::int64_t(std::floor(particle.born / m_every)), particle.born, now.position, now.velocity);
             before = now;
             stepping.from = stepping.to;
             stepping.to = step(now, particle, stepping.from, to, speed, space);
+            // Between its last place and where it is now it was nowhere.
+            if (now.jumped) {
+                before.position = *now.jumped;
+                ++stepping.lap;
+            }
             // Each step may multiply them, by a drag that drives on.
-            now = {bounded(now.position), bounded(now.velocity), bounded(now.rotation), bounded(now.turning)};
-            if (m_allowed > 0) m_unpaid += m_forces;
+            now = {bounded(now.position), bounded(now.velocity), bounded(now.rotation), bounded(now.turning), {}};
+            if (m_allowed > 0) {
+                m_unpaid += m_forces;
+                ++m_steps;
+            }
             if (past != nullptr) {
                 eachKept(stepping.from, stepping.to, [&](std::int64_t time, double when) {
                     const double along = (when - stepping.from) / (stepping.to - stepping.from);
@@ -383,6 +399,12 @@ bool ParticleMotion::fasten(Going& at, const Particle& particle, double speed, c
         if (const auto* remap = std::get_if<ParticleRemap>(&each); remap != nullptr && remap->by == ParticleRemap::By::Set) {
             carry(at, *remap, particle, particle.born, 1, speed, space, which);
             put = true;
+        }
+        if (const auto* along = std::get_if<ParticleTravel>(&each); along != nullptr && !along->loosely && m_lent.path != nullptr && along->own.term.at(0) >= 1) {
+            if (const auto there = pointAt(pointOf(ParticleLoan::Path), particle.born)) {
+                at.position = applied(*there, m_lent.path->at(std::lerp(along->start, along->end, double(particle.way))).place, 1);
+                put = true;
+            }
         }
         const auto* tether = std::get_if<ParticleTether>(&each);
         if (tether == nullptr || tether->strength > 0 || !(tether->term.at(0) >= 1)) continue;
@@ -432,8 +454,77 @@ void ParticleMotion::carry(Going& at, const ParticleRemap& remap, const Particle
     }
 }
 
+double ParticleMotion::travel(Going& at, Particle& particle, const ParticleTravel& travel, double from, double to, double speed, std::uint64_t which) const
+{
+    using enum ParticleTravel::End;
+    constexpr std::size_t kPath = pointOf(ParticleLoan::Path);
+    const double seconds = to - from, works = travel.own.term.at(particle.part((from + to) / 2 - particle.born));
+    if (m_lent.path == nullptr || !(works > 0) || !(seconds > 0)) return seconds;
+    const auto was = pointAt(kPath, from), now = pointAt(kPath, to);
+    if (!was || !now) return seconds;
+    const PathLine& path = *m_lent.path;
+    const ParticleTravel::End then = travel.endOn(path.closed());
+    const double length = path.length() * std::abs(travel.end - travel.start);
+    // Shares of the way a second.
+    double fast = 0;
+    if (travel.by == ParticleTravel::By::Life) {
+        if (particle.life > 0) fast = travel.laps / particle.life;
+    } else {
+        Dice dice(particle.seed ^ mixed(which));
+        fast = dice.between(travel.speedMin, travel.speedMax) * (travel.own.term.ownSpeed ? 1 : speed);
+        fast = travel.by == ParticleTravel::By::Progress ? fast / 100 : length > 0 ? fast / length : 0;
+    }
+    const bool ends = then == Delete || then == Release;
+    const double began = particle.way;
+    // Let go before.
+    if (ends && (began > 1 || began < 0)) return seconds;
+    double went = began + fast * works * seconds;
+    double let = 0;
+    if (ends && (went > 1 || went < 0)) {
+        let = seconds * std::clamp((went - (went > 1 ? 1 : 0)) / (went - began), 0.0, 1.0);
+        went = went > 1 ? 1 : 0;
+    }
+    if (then == Stop) went = std::clamp(went, 0.0, 1.0);
+    // Where on its way it is after so much of it, whole laps left out.
+    const auto on = [&](double way) {
+        if (then == Repeat) return way - std::floor(way);
+        if (then != Mirror) return std::clamp(way, 0.0, 1.0);
+        const double both = way - 2 * std::floor(way / 2);
+        return both <= 1 ? both : 2 - both;
+    };
+    const auto spot = [&](double share) { return path.at(std::lerp(travel.start, travel.end, share)); };
+    const bool laps = then == Repeat && std::floor(went) != std::floor(began);
+    const PathLine::Spot ended = spot(on(went));
+    if (travel.loosely) {
+        ParticleVec way = ended.place - spot(on(began)).place;
+        if (laps) way = way + (spot(fast > 0 ? 1 : 0).place - spot(fast > 0 ? 0 : 1).place);
+        at.position = at.position + applied(*now, way, 0) * works;
+    } else {
+        at.position = mix(at.position, applied(*now, ended.place, 1), works);
+        // Which way it goes there and how fast; one that is at rest at an end stays so.
+        const bool back = then == Mirror && went - 2 * std::floor(went / 2) > 1;
+        const bool stands = then == Stop && went == (fast > 0 ? 1 : 0);
+        const double units = stands ? 0 : fast * length * (travel.end < travel.start ? -1 : 1) * (back ? -1 : 1);
+        at.velocity = mix(at.velocity, applied(*now, ended.along, 0) * units, works);
+        if (laps && works >= 1) {
+            const ParticleVec entered = applied(*now, spot(fast > 0 ? 0 : 1).place, 1), left = applied(*now, spot(fast > 0 ? 1 : 0).place, 1);
+            if (we::length(entered - left) > kMeet) at.jumped = entered;
+        }
+    }
+    // Past its end by a little, by which it is known that it was let go. Of many laps only the last two tell anything.
+    if (let > 0) went += went > 0 ? 1 : -1;
+    else if (std::abs(went) >= 64) went -= 2 * std::floor(went / 2);
+    particle.way = kept(went);
+    if (let > 0 && then == Delete) {
+        particle.lasts = std::min(particle.lasts, kept(std::max(to - let - particle.born, 0.0)));
+        return 0;
+    }
+    return let;
+}
+
 std::optional<PuppetMatrix> ParticleMotion::whereIs(const ParticleWall& wall, double time) const
 {
+    if (wall.shape == ParticleWall::Shape::Bones) return pointAt(pointOf(ParticleLoan::Bones), time);
     const PuppetMatrix still = translationMatrix(0, 0, 0);
     // Where the layer was then, in the space it has now.
     const PuppetMatrix layer = m_points[kLayerItself] ? *pointAt(kLayerItself, time) : still;
@@ -469,35 +560,229 @@ double ParticleMotion::roundedBy(const ParticleVec& place, const ParticleVec& wa
 
 namespace {
 
-// A wall as one step finds it. `began` and `now` lead from where its file has it to where it is in the layer's space, as the step begins and ends.
-struct Faced {
-    const ParticleWall* wall;
-    // Else it is where its file has it, and none of the matrices is there.
-    bool placed;
-    bool moves;
-    PuppetMatrix began;
-    PuppetMatrix beganBack;
-    PuppetMatrix now;
-    PuppetMatrix back;
-    // Of the particle at the step's end; 0 for one that goes by its middle. And how much larger that is than at its beginning.
-    double edge;
-    double grew;
-};
-struct Hit {
-    double when;
-    Faced* on;
-    // Its edge was past it already.
-    bool within;
-    // Of the wall, as its file has it; of a sphere, from its middle.
-    ParticleVec spot;
-    // Where that is as the step ends, and which way it faces then.
-    ParticleVec place;
-    ParticleVec normal;
-    // Less than 0: how far past it the rest of the particle's way would lead.
-    double beyond;
-};
+
+// Of a flat wall, or each of the scene's edges: which way it faces and how far out it is, where its file has it.
+template <class Visit> void eachFlat(const ParticleWall& wall, const ParticleSpace& space, Visit&& visit)
+{
+    if (wall.shape != ParticleWall::Shape::Edges) return visit(wall.normal, wall.distance);
+    for (std::size_t axis = 0; axis < 2; ++axis) {
+        // What a way in the layer's space leads along that axis of the scene.
+        const PuppetMatrix& m = space.toScene;
+        const ParticleVec across{m[axis], m[4 + axis], m[8 + axis]};
+        const double wide = length(across), size = space.scene.size[axis];
+        if (!(wide > 0) || !(size > 0)) continue;
+        const ParticleVec way = across * (1 / wide);
+        visit(way, -m[12 + axis] / wide);
+        visit(way * -1, (m[12 + axis] - size) / wide);
+    }
+}
+
+// Where the middle line of a capsule comes nearest to a place.
+ParticleVec footOf(const BoneCapsule& on, const ParticleVec& place)
+{
+    const ParticleVec way = on.b - on.a;
+    const double wide = dot(way, way);
+    return on.a + way * (wide > 0 ? std::clamp(dot(place - on.a, way) / wide, 0.0, 1.0) : 0.0);
+}
+
+// Where a place that goes with a capsule is as that has gone from one place to another, turned the shortest way.
+ParticleVec carriedBy(const BoneCapsule& from, const BoneCapsule& to, const ParticleVec& place)
+{
+    const ParticleVec was = from.b - from.a, is = to.b - to.a, off = place - from.a;
+    const double wasLong = length(was), isLong = length(is);
+    if (!(wasLong > kMiddle) || !(isLong > kMiddle)) return to.a + off;
+    const ParticleVec before = was * (1 / wasLong), now = is * (1 / isLong);
+    const double along = dot(off, before);
+    ParticleVec aside = off - before * along;
+    const ParticleVec axis = cross(before, now);
+    if (const double sine = length(axis); sine > 1e-12) aside = turnedAbout(axis * (1 / sine), aside, std::atan2(sine, dot(before, now)));
+    return to.a + now * (along <= 0 ? along : along < wasLong ? along / wasLong * isLong : isLong + along - wasLong) + aside;
+}
+
+// How much of the way `going` it is to where one that is `off` a ball's middle, `far` from it and outside, comes into the ball; nothing where it does not by
+// more than `fine`.
+std::optional<double> entersBall(const ParticleVec& off, double far, const ParticleVec& going, double radius, double fine)
+{
+    const double nearer = dot(off, going), wide = dot(going, going);
+    if (!(nearer < 0) || !(length(off + going * std::min(-nearer / wide, 1.0)) < radius - fine)) return std::nullopt;
+    return std::max((-nearer - std::sqrt(std::max(nearer * nearer - wide * (far * far - radius * radius), 0.0))) / wide, 0.0);
+}
+
+// How much of the way from `place` it goes before it comes within `radius` of the capsule's middle line, from outside; nothing where it does not.
+std::optional<double> comesTo(const BoneCapsule& on, const ParticleVec& place, const ParticleVec& way, double radius, double fine)
+{
+    std::optional<double> out;
+    const ParticleVec line = on.b - on.a;
+    const double wide = length(line);
+    const ParticleVec axis = wide > kMiddle ? line * (1 / wide) : ParticleVec{};
+    // Of a ball, or with an axis a cylinder without ends.
+    const auto enters = [&](const ParticleVec& middle, bool round) {
+        const auto across = [&](const ParticleVec& v) { return round ? v : v - axis * dot(v, axis); };
+        const ParticleVec off = across(place - middle);
+        const std::optional<double> by = entersBall(off, length(off), across(way), radius, fine);
+        if (!by) return;
+        const double along = dot(place + way * *by - on.a, axis);
+        const bool there = !round ? along >= 0 && along <= wide : middle == on.a ? along <= 0 : along >= wide;
+        if (*by <= 1 && there && (!out || *by < *out)) out = by;
+    };
+    if (wide > kMiddle) enters(on.a, false);
+    enters(on.a, true);
+    if (wide > kMiddle) enters(on.b, true);
+    return out;
+}
+
+// Which way out of it is the shortest, from `off` its middle line.
+ParticleVec outOf(const BoneCapsule& on, const ParticleVec& off, std::uint64_t seed)
+{
+    if (const double far = length(off); far > kMiddle) return off * (1 / far);
+    const ParticleVec aside = cross(on.b - on.a, {0, 0, 1});
+    return length(aside) > kMiddle ? normalized(aside) : outward({}, seed);
+}
+
+// From how much of `way` to how much of it, back from `place` too, one is within `radius` of the capsule's middle line: that is one stretch.
+std::optional<std::array<double, 2>> stretchIn(const BoneCapsule& on, const ParticleVec& place, const ParticleVec& way, double radius)
+{
+    std::optional<std::array<double, 2>> out;
+    if (!(radius > 0)) return out;
+    const auto within = [&](const ParticleVec& off, const ParticleVec& going, double least, double most) {
+        const double far = dot(going, going), nearer = dot(off, going), root = nearer * nearer - far * (dot(off, off) - radius * radius);
+        if (far > 0 && root > 0) {
+            least = std::max(least, (-nearer - std::sqrt(root)) / far);
+            most = std::min(most, (-nearer + std::sqrt(root)) / far);
+        } else if (far > 0 || !(length(off) < radius)) {
+            return;
+        }
+        if (least < most) out = out ? std::array{std::min((*out)[0], least), std::max((*out)[1], most)} : std::array{least, most};
+    };
+    constexpr double kEver = std::numeric_limits<double>::infinity();
+    const ParticleVec line = on.b - on.a, off = place - on.a;
+    within(off, way, -kEver, kEver);
+    const double wide = length(line);
+    if (!(wide > kMiddle)) return out;
+    within(place - on.b, way, -kEver, kEver);
+    const ParticleVec axis = line * (1 / wide);
+    const double along = dot(off, axis), goes = dot(way, axis);
+    double least = -kEver, most = kEver;
+    if (goes != 0) {
+        std::tie(least, most) = std::minmax({-along / goes, (wide - along) / goes});
+    } else if (along < 0 || along > wide) {
+        return out;
+    }
+    within(off - axis * along, way - axis * goes, least, most);
+    return out;
+}
 
 } // namespace
+
+void ParticleMotion::clearOf(Going& at, std::span<const Faced> walls, const Particle& particle, double to, const ParticleSpace& space)
+{
+    using Shape = ParticleWall::Shape;
+    const double slack = 1e-6 * (1 + length(at.position));
+    const bool bones = std::ranges::any_of(walls, [](const Faced& faced) { return faced.wall->shape == Shape::Bones; });
+    const std::vector<PuppetPoses::Limb>* const limbs = bones ? &m_lent.bones->limbs(sceneAt(to), stepAt(to)) : nullptr;
+    const PuppetPoses::When posed = bones ? m_lent.bones->at(sceneAt(to)) : PuppetPoses::When{};
+    // How deep one at `place` is in the wall it is deepest in, and the shortest way out of that one.
+    const auto deepestAt = [&](const ParticleVec& place) {
+        passWalls();
+        double deepest = slack;
+        ParticleVec out{};
+        const auto in = [&](double deep, const ParticleVec& way) {
+            if (const double wide = length(way); wide > 0 && deep / wide > deepest) {
+                deepest = deep / wide;
+                out = way * (1 / wide);
+            }
+        };
+        for (const Faced& faced : walls) {
+            const ParticleWall& wall = *faced.wall;
+            const ParticleVec is = faced.placed ? applied(faced.back, place, 1) : place;
+            if (wall.shape == Shape::Bones) {
+                const double edge = faced.edgeAtBones();
+                if (!PuppetPoses::mayMeet(posed, posed, is, is, edge)) continue;
+                for (const PuppetPoses::Limb& each : *limbs) {
+                    const ParticleVec apart = is - each.middle;
+                    if (const double reach = each.reach + edge; dot(apart, apart) >= reach * reach) continue;
+                    const ParticleVec off = is - footOf(each.capsule, is);
+                    if (const double deep = each.capsule.radius + edge - length(off); deep > 0) in(deep, steepest(faced.back, outOf(each.capsule, off, particle.seed)));
+                }
+            } else if (wall.shape == Shape::Sphere) {
+                const ParticleVec middle = faced.placed ? applied(faced.now, wall.origin, 1) : wall.origin, off = place - middle;
+                in(wall.radius + faced.edge - length(off), outOf({middle, middle}, off, particle.seed));
+            } else if (wall.shape != Shape::Rectangle) {
+                eachFlat(wall, space, [&](const ParticleVec& way, double distance) { in(faced.edge + distance - dot(is - wall.origin, way), faced.placed ? steepest(faced.back, way) : way); });
+            }
+        }
+        return std::pair(deepest, out);
+    };
+    const auto [deepest, out] = deepestAt(at.position);
+    if (!(deepest > slack)) return;
+    // How far it is along `way` to where none has it, or some way past `most` where that is further. Each has it for one stretch of that; past a rectangle, or into a plane, there is no end to it.
+    const auto leaves = [&](const ParticleVec& way, double most) {
+        passWalls();
+        constexpr double kEver = std::numeric_limits<double>::infinity();
+        m_stretches.clear();
+        const auto add = [&](double into, double out) {
+            if (out > 0 && into < out && into <= most) m_stretches.push_back({into, out});
+        };
+        for (const Faced& faced : walls) {
+            const ParticleWall& wall = *faced.wall;
+            const ParticleVec is = faced.placed ? applied(faced.back, at.position, 1) : at.position, goes = faced.placed ? applied(faced.back, way, 0) : way;
+            if (wall.shape == Shape::Bones) {
+                const double edge = faced.edgeAtBones(), far = dot(goes, goes);
+                for (const PuppetPoses::Limb& each : *limbs) {
+                    // Past those that way leads by, or away from.
+                    const ParticleVec apart = is - each.middle;
+                    const double reach = each.reach + edge, beyond = dot(apart, apart) - reach * reach, nearer = dot(apart, goes);
+                    if (beyond > 0 && (nearer > 0 || nearer * nearer < far * beyond)) continue;
+                    if (const auto stretch = stretchIn(each.capsule, is, goes, each.capsule.radius + edge)) add((*stretch)[0], (*stretch)[1]);
+                }
+            } else if (wall.shape == Shape::Sphere) {
+                const ParticleVec middle = faced.placed ? applied(faced.now, wall.origin, 1) : wall.origin;
+                if (const auto stretch = stretchIn({middle, middle}, at.position, way, wall.radius + faced.edge)) add((*stretch)[0], (*stretch)[1]);
+            } else {
+                eachFlat(wall, space, [&](const ParticleVec& faces, double distance) {
+                    const double above = dot(is - wall.origin, faces) - distance, rises = dot(goes, faces);
+                    if (wall.shape != Shape::Rectangle) {
+                        const double beyond = above - faced.edge;
+                        if (rises > 0) add(-kEver, -beyond / rises);
+                        else if (rises < 0 || beyond < -slack) add(rises < 0 ? (beyond + slack) / -rises : -kEver, kEver);
+                    } else if (rises < 0 && above >= -slack) {
+                        const double by = std::max(above, 0.0) / -rises;
+                        const ParticleVec spot = is + goes * by - wall.origin;
+                        if (std::abs(dot(spot, cross(faces, wall.forward))) <= wall.size[0] / 2 && std::abs(dot(spot, wall.forward)) <= wall.size[1] / 2) add(by, kEver);
+                    }
+                });
+            }
+        }
+        std::ranges::sort(m_stretches);
+        double far = 0;
+        for (const auto& [into, out] : m_stretches) {
+            if (into > far) break;
+            far = std::max(far, out);
+        }
+        return far;
+    };
+    // Straight out of the one it is deepest in, where that is about as near as any way out can be; else the nearest of eight ways round, and of the one
+    // between that and out of the wall that leads into, as a narrow gap between two may lie between the eight.
+    double least = leaves(out, std::numeric_limits<double>::infinity());
+    ParticleVec nearest = out;
+    const double flat = std::hypot(out[0], out[1]);
+    const ParticleVec first = flat > kMiddle ? ParticleVec{out[0] / flat, out[1] / flat, 0} : ParticleVec{1, 0, 0};
+    if (!(least <= 2 * deepest)) {
+        const auto offer = [&](const ParticleVec& way) {
+            if (const double far = leaves(way, least); far < least) {
+                least = far;
+                nearest = way;
+            }
+        };
+        const ParticleVec between = out + deepestAt(at.position + out * deepest).second;
+        if (length(between) > kMiddle) offer(normalized(between));
+        for (int i = 0; i < 8 && !(least <= 2 * deepest); ++i) offer(turnedAbout({0, 0, 1}, first, i * std::numbers::pi / 4));
+    }
+    // Further than the scene is wide is no way out.
+    const ParticleVec moved = nearest * least;
+    const double wide = std::hypot(space.scene.size[0], space.scene.size[1]);
+    if (std::isfinite(least) && (!(wide > 0) || length(applied(space.toScene, moved, 0)) <= wide)) at.position = at.position + moved;
+}
 
 double ParticleMotion::meet(Going& at, const Going& began, Particle& particle, double from, double to, const ParticleSpace& space)
 {
@@ -516,11 +801,13 @@ double ParticleMotion::meet(Going& at, const Going& began, Particle& particle, d
         faced.wall = wall;
         faced.placed = faced.moves = false;
         faced.edge = faced.grew = 0;
-        if (wall->shape != Shape::Edges && (wall->point || m_points[kLayerItself])) {
+        const bool bones = wall->shape == Shape::Bones;
+        if (bones && (m_lent.bones == nullptr || m_lent.bones->capsules() == 0)) continue;
+        if (bones || (wall->shape != Shape::Edges && (wall->point || m_points[kLayerItself]))) {
             const std::optional<PuppetMatrix> was = whereIs(*wall, from), now = whereIs(*wall, to);
             const std::optional<PuppetMatrix> back = now ? affineInverse(*now) : now, wasBack = was && now && *was != *now ? affineInverse(*was) : back;
             if (!was || !back || !wasBack) continue;
-            faced.moves = *was != *now;
+            faced.moves = bones || *was != *now;
             faced.placed = faced.moves || *now != translationMatrix(0, 0, 0);
             faced.began = *was;
             faced.beganBack = *wasBack;
@@ -534,11 +821,32 @@ double ParticleMotion::meet(Going& at, const Going& began, Particle& particle, d
         ++count;
     }
 
+
+    struct Hit {
+        double when;
+        Faced* on;
+        // Its edge was past it already.
+        bool within;
+        // Of the wall, as its file has it; of a sphere, from its middle.
+        ParticleVec spot;
+        // Where that is as the step ends, and which way it faces then.
+        ParticleVec place;
+        ParticleVec normal;
+        // Less than 0: how far past it the rest of the particle's way would lead.
+        double beyond;
+        // Which of the capsules round a puppet's bones it is; its spot is that one's then, as the step ends, in their layer's space.
+        std::size_t capsule = 0;
+    };
+    const auto clear = [&] {
+        clearOf(at, std::span(walls).first(count), particle, to, space);
+        return to;
+    };
+
     // On from `place` at `since`, straight to where `at` is.
     ParticleVec place = began.position;
     double since = from;
     for (int hits = 0;; ++hits) {
-        if (hits > 0) m_unpaid += m_walls;
+        if (hits > 0) passWalls();
         std::optional<Hit> first;
         const auto flat = [&](Faced& faced, const ParticleVec& way, double distance) {
             const ParticleWall& wall = *faced.wall;
@@ -584,9 +892,9 @@ double ParticleMotion::meet(Going& at, const Going& began, Particle& particle, d
             double by = 0, reached = deep;
             ParticleVec normal = deep > kMiddle ? was * (1 / deep) : outward(at.velocity, particle.seed);
             if (deep > radius - 2 * fine - roundedBy(place, normal, space)) {
-                const double nearer = dot(was, way), far = dot(way, way);
-                if (!(nearer < 0) || !(length(was + way * std::min(-nearer / far, 1.0)) < radius - fine)) return;
-                by = std::max((-nearer - std::sqrt(std::max(nearer * nearer - far * (deep * deep - radius * radius), 0.0))) / far, 0.0);
+                const std::optional<double> comes = entersBall(was, deep, way, radius, fine);
+                if (!comes) return;
+                by = *comes;
                 normal = normalized(was + way * by);
                 reached = radius;
             } else if (!(length(is) < radius - fine)) {
@@ -596,26 +904,70 @@ double ParticleMotion::meet(Going& at, const Going& began, Particle& particle, d
             if (first && !(when < first->when)) return;
             first = Hit{when, &faced, !(deep > radius), normal * radius, middle + normal * radius, normal, dot(is, normal) - reached};
         };
+        const auto capsules = [&](Faced& faced) {
+            const std::optional<PuppetMatrix> back = since > from ? affineInverse(whereIs(*faced.wall, since).value_or(faced.now)) : std::optional(faced.beganBack);
+            if (!back) return;
+            const ParticleVec was = applied(*back, place, 1), is = applied(faced.back, at.position, 1);
+            const double edge = faced.edgeAtBones();
+            const PuppetPoses::When then = m_lent.bones->at(sceneAt(since)), last = m_lent.bones->at(sceneAt(to));
+            if (!PuppetPoses::mayMeet(then, last, was, is, edge)) return;
+            const double fine = 1e-12 * (1 + length(was) + length(is));
+            // How far out of place either end may be, whichever way.
+            double slack = 2 * fine;
+            for (std::size_t axis = 0; axis < 3; ++axis) slack += roundedBy(place, steepest(*back, {double(axis == 0), double(axis == 1), double(axis == 2)}), space);
+            const std::vector<PuppetPoses::Limb>& ends = m_lent.bones->limbs(sceneAt(to), stepAt(to));
+            // One that came to a wall, or was born, on the way has a moment of its own.
+            const bool shared = since == from && from > particle.born && (stepAt(to) - stepAt(from)) % PuppetPoses::kMoments != 0;
+            const std::vector<PuppetPoses::Limb>* const begins = shared ? &m_lent.bones->limbs(sceneAt(from), stepAt(from)) : nullptr;
+            for (std::size_t i = 0; i < ends.size(); ++i) {
+                const PuppetPoses::Limb& limb = ends[i];
+                std::optional<PuppetPoses::Limb> own;
+                const PuppetPoses::Limb& began = begins != nullptr ? (*begins)[i] : own.emplace(PuppetPoses::capsule(then, i));
+                // Past those whose balls, as they go, it stays out of.
+                const ParticleVec off = was - began.middle, goes = is - limb.middle - off;
+                const double reach = std::max(began.reach, limb.reach) + edge + slack, far = dot(goes, goes);
+                const ParticleVec closest = off + goes * (far > 0 ? std::clamp(-dot(off, goes) / far, 0.0, 1.0) : 0.0);
+                if (dot(closest, closest) > reach * reach) continue;
+                const BoneCapsule& now = limb.capsule;
+                const double radius = now.radius + edge;
+                // As if the capsule had stood: from where it was to it then.
+                const ParticleVec start = carriedBy(began.capsule, now, was), way = is - start, halfway = mix(start, is, 0.5);
+                if (!(radius > 0) || length(halfway - footOf(now, halfway)) > radius + length(way) / 2) continue;
+                const ParticleVec apart = start - footOf(now, start);
+                const double deep = length(apart);
+                ParticleVec normal = outOf(now, apart, particle.seed);
+                double by = 0, reached = deep;
+                const bool within = !(deep > radius - 2 * fine - roundedBy(place, steepest(*back, normal), space));
+                if (!within) {
+                    const std::optional<double> comes = comesTo(now, start, way, radius, fine);
+                    if (!comes) continue;
+                    by = *comes;
+                    const ParticleVec met = start + way * by;
+                    normal = normalized(met - footOf(now, met));
+                    reached = radius;
+                } else if (!(length(is - footOf(now, is)) < radius - fine)) {
+                    continue;
+                }
+                const double when = since + (to - since) * by;
+                if (first && !(when < first->when)) continue;
+                const ParticleVec foot = footOf(now, start + way * by), spot = foot + normal * radius, faces = steepest(faced.back, normal);
+                const double wide = length(faces);
+                first = Hit{when, &faced, within, spot, applied(faced.now, spot, 1), faces * (1 / wide), (dot(is - foot, normal) - reached) / wide, i};
+            }
+        };
         for (std::size_t i = 0; i < count; ++i) {
             const ParticleWall& wall = *walls[i].wall;
             if (hits >= kMostHits && wall.shape != Shape::Rectangle) continue;
             if (wall.shape == Shape::Sphere) round(walls[i]);
-            else if (wall.shape != Shape::Edges) flat(walls[i], wall.normal, wall.distance);
-            for (std::size_t axis = 0; wall.shape == Shape::Edges && axis < 2; ++axis) {
-                // What a way in the layer's space leads along that axis of the scene.
-                const PuppetMatrix& m = space.toScene;
-                const ParticleVec across{m[axis], m[4 + axis], m[8 + axis]};
-                const double wide = length(across), size = space.scene.size[axis];
-                if (!(wide > 0) || !(size > 0)) continue;
-                const ParticleVec way = across * (1 / wide);
-                flat(walls[i], way, -m[12 + axis] / wide);
-                flat(walls[i], way * -1, (m[12 + axis] - size) / wide);
-            }
+            else if (wall.shape == Shape::Bones) capsules(walls[i]);
+            else eachFlat(wall, space, [&](const ParticleVec& way, double distance) { flat(walls[i], way, distance); });
         }
-        if (!first || !(first->when < particle.end())) return to;
+        if (!first || !(first->when < particle.end())) {
+            return hits >= kMostHits ? clear() : to;
+        }
         if (hits == 2 * kMostHits) {
             at.position = first->place;
-            return to;
+            return clear();
         }
 
         Faced& faced = *first->on;
@@ -624,6 +976,11 @@ double ParticleMotion::meet(Going& at, const Going& began, Particle& particle, d
         const auto spotAt = [&](double time) {
             if (!faced.moves || !(time < to)) return first->place;
             if (wall.shape == Shape::Sphere) return middleOf(faced, time) + first->spot;
+            if (wall.shape == Shape::Bones) {
+                const PuppetPoses::When then = m_lent.bones->at(sceneAt(time)), last = m_lent.bones->at(sceneAt(to));
+                const ParticleVec spot = carriedBy(PuppetPoses::capsule(last, first->capsule), PuppetPoses::capsule(then, first->capsule), first->spot);
+                return applied(time > from ? whereIs(wall, time).value_or(faced.now) : faced.began, spot, 1);
+            }
             return applied(time > from ? whereIs(wall, time).value_or(faced.now) : faced.began, first->spot, 1);
         };
         const ParticleVec met = spotAt(first->when);
@@ -644,7 +1001,7 @@ double ParticleMotion::meet(Going& at, const Going& began, Particle& particle, d
         if (wall.then == Then::Stop) {
             at.position = first->place;
             at.velocity = {};
-            return to;
+            return clear();
         }
         const double bounce = wall.then == Then::Bounce ? wall.bounce : 0;
         const ParticleVec left = at.position - first->place, normal = first->normal;
@@ -652,7 +1009,7 @@ double ParticleMotion::meet(Going& at, const Going& began, Particle& particle, d
         const ParticleVec speed = faced.moves ? (first->place - spotAt(from)) * (1 / seconds) : ParticleVec{};
         const double into = dot(at.velocity - speed, normal);
         if (into < 0) at.velocity = at.velocity - normal * (into * (1 + bounce));
-        if (!(to > since)) return to;
+        if (!(to > since)) return clear();
     }
 }
 
@@ -660,7 +1017,8 @@ double ParticleMotion::meet(Going& at, const Going& began, Particle& particle, d
 // what holds it to a point: of second order, and exact where nothing but the movement acts.
 double ParticleMotion::step(Going& at, Particle& particle, double from, double to, double speed, const ParticleSpace& space)
 {
-    const Going began = at;
+    Going began = at;
+    const float lasts = particle.lasts;
     const double seconds = to - from;
     const double middle = (from + to) / 2;
     const double part = particle.part(middle - particle.born);
@@ -695,17 +1053,19 @@ double ParticleMotion::step(Going& at, Particle& particle, double from, double t
         carry(at, remap, particle, time, given ? 1 : seconds * kSteps, speed, space, which);
         given = given || (remap.by == ParticleRemap::By::Set && remap.term.at(part) >= 1);
     };
+    const auto pulled = [&](const ParticleMovement& movement, double lasts) {
+        if (plain) return;
+        const double was = length(at.velocity);
+        if (movement.onlyMoving && was < kAtRest) return;
+        at.velocity = at.velocity + gravity * lasts;
+        if (movement.gravityLimit <= 0) return;
+        // Faster than that by something else it may be; gravity does not add to it.
+        const double most = std::max(movement.gravityLimit, was);
+        if (const double now = length(at.velocity); now > most) at.velocity = at.velocity * (most / now);
+    };
     const Overloaded push{
-        [&](const ParticleMovement& movement) {
-            if (plain) return;
-            const double was = length(at.velocity);
-            if (movement.onlyMoving && was < kAtRest) return;
-            at.velocity = at.velocity + gravity * moves;
-            if (movement.gravityLimit <= 0) return;
-            // Faster than that by something else it may be; gravity does not add to it.
-            const double most = std::max(movement.gravityLimit, was);
-            if (const double now = length(at.velocity); now > most) at.velocity = at.velocity * (most / now);
-        },
+        [&](const ParticleMovement& movement) { pulled(movement, moves); },
+        [&](const ParticleTravel& along) { pulled(along.own, moves); },
         [&](const ParticleTurbulence& turbulence) {
             double strength = pushing(turbulence.term);
             if (turbulence.hears) strength *= m_loud[which - 1];
@@ -783,6 +1143,21 @@ double ParticleMotion::step(Going& at, Particle& particle, double from, double t
             if (works > 0 && now * works > cap.speed) at.velocity = at.velocity * (cap.speed / works / now);
         },
         [&](const ParticleRemap& each) { remap(each, middle, true); },
+        [&](const ParticleCurrent& current) {
+            const auto there = m_lent.path != nullptr ? pointAt(pointOf(ParticleLoan::Path), middle) : std::nullopt;
+            if (!there) return;
+            const PathLine::Spot spot = m_lent.path->nearest(*there, at.position, std::min(current.start, current.end), std::max(current.start, current.end));
+            const ParticleVec off = spot.place - at.position;
+            const double far = length(off), nearness = current.reach > 0 ? 1 - far / current.reach : 1;
+            if (!(nearness > 0)) return;
+            const double damped = current.damping * nearness * lasting(current.term);
+            at.velocity = at.velocity * std::exp(-damped);
+            // Damped as it is driven, so that the length of a step does not show in how fast it goes.
+            const double lasts = pushing(current.term) * nearness * (damped > 0 ? -std::expm1(-damped) / damped : 1);
+            // However strong, no further in one step than to the path.
+            const double drawn = current.draws * lasts / (1 + std::abs(current.draws * lasts) * seconds);
+            at.velocity = at.velocity + spot.along * ((current.end < current.start ? -current.along : current.along) * lasts) + off * drawn;
+        },
         [&](const ParticleFlocking& flocking) {
             const ParticleFlock::Near near = flock++->near(started, particle.seed, flocking.apart);
             if (near.count > 0) {
@@ -857,6 +1232,13 @@ double ParticleMotion::step(Going& at, Particle& particle, double from, double t
             }
             at.position = mix(at.position, placed, stretch.term.at(part));
         },
+        [&](const ParticleTravel& along) {
+            const double let = travel(at, particle, along, from, to, speed, which);
+            // On from the path's end as it went there.
+            if (!(let > 0) || !(let < seconds) || along.loosely) return;
+            pulled(along.own, let);
+            Glide(let, along.own.drag).apply(at.position, at.velocity, plain ? gravity : ParticleVec{});
+        },
         [&](const ParticleTurning& turning) { Glide(lasting(turning.term), turning.drag).apply(at.rotation, at.turning, turning.force); },
         [&](const ParticleInherit& taken) {
             if (space.heritage == nullptr || !space.heritage->lives) return;
@@ -869,8 +1251,12 @@ double ParticleMotion::step(Going& at, Particle& particle, double from, double t
     which = 0;
     for (const ParticleOperator& each : m_system->operators) {
         ++which;
-        if (forces || std::holds_alternative<ParticleTurning>(each) || std::holds_alternative<ParticleInherit>(each)) std::visit(settle, each);
+        const bool always = std::holds_alternative<ParticleTurning>(each) || std::holds_alternative<ParticleInherit>(each) || std::holds_alternative<ParticleTravel>(each);
+        if (forces || always) std::visit(settle, each);
     }
+    if (at.jumped) began.position = *at.jumped;
+    // Where its path ended it, it is as it was then.
+    if (m_travel != nullptr && particle.lasts != lasts) to = std::min(to, particle.end());
     return forces ? meet(at, began, particle, from, to, space) : to;
 }
 

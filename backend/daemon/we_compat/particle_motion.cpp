@@ -67,6 +67,13 @@ double roundOf(double turns, bool backAndForth)
     return both < 0.5 ? 2 * both : 2 - 2 * both;
 }
 
+// Of the way from first to last, what one's place among those put along it one after another comes to, `count` of them and `steps` to the last.
+double shareOf(std::uint64_t place, double count, double steps, bool backAndForth)
+{
+    if (!(steps > 0)) return 0;
+    return backAndForth ? roundOf(double(place) / steps, true) : std::min(std::fmod(double(place), count) / steps, 1.0);
+}
+
 // Hue, saturation and brightness of a colour, all from 0 to 1, and back.
 ParticleVec huesOf(const ParticleVec& color)
 {
@@ -92,8 +99,9 @@ ParticleVec coloredBy(const ParticleColoring& coloring, Dice& dice)
     if (const auto* hues = std::get_if<ParticleHues>(&coloring)) {
         ParticleVec out;
         for (std::size_t i = 0; i < 3; ++i) {
-            const double r = dice.even();
-            out[i] = std::lerp(hues->min[i], hues->max[i], i == 0 && hues->steps >= 1 ? std::floor(r * hues->steps) / hues->steps : r);
+            double share = dice.even();
+            if (i == 0 && hues->steps >= 1) share = std::floor(share * (hues->steps + 1)) / hues->steps;
+            out[i] = std::lerp(hues->min[i], hues->max[i], share);
         }
         return colorOf(out);
     }
@@ -131,11 +139,13 @@ std::size_t weightOf(const ParticleOperator& each, std::size_t before)
     if (!isForce(each)) return 0;
     if (std::holds_alternative<ParticleTurbulence>(each) || std::holds_alternative<ParticleVortex>(each)) return 3;
     if (std::holds_alternative<ParticleFlocking>(each)) return 12;
+    if (std::holds_alternative<ParticleTravel>(each)) return 3;
+    if (std::holds_alternative<ParticleCurrent>(each)) return 6;
     // One that goes by a particle's look has that worked out in each step.
     const auto* remap = std::get_if<ParticleRemap>(&each);
     const auto* wall = std::get_if<ParticleWall>(&each);
     const bool looks = (remap != nullptr && remap->readsLook()) || (wall != nullptr && wall->byEdge);
-    return (wall != nullptr && wall->point ? 3 : 1) + (remap != nullptr ? std::size_t(remap->noises()) : 0) + (looks ? before / 2 : 0);
+    return (wall != nullptr && (wall->point || wall->shape == ParticleWall::Shape::Bones) ? 3 : 1) + (remap != nullptr ? std::size_t(remap->noises()) : 0) + (looks ? before / 2 : 0);
 }
 
 } // namespace
@@ -159,13 +169,21 @@ ParticleMotion::ParticleMotion(std::shared_ptr<const ParticleSystem> system, std
       m_every(m_system->trailEvery), m_emissions(m_system->emitters.size())
 {
     std::ranges::copy(m_system->pointsUsed(), m_points.begin());
+    const std::array<bool, kParticleLoans> borrows = m_system->borrows();
+    std::ranges::copy(borrows, m_points.begin() + pointOf(ParticleLoan{}));
     for (const ParticleOperator& each : m_system->operators) {
         if (const auto* movement = std::get_if<ParticleMovement>(&each); movement != nullptr && m_movement == nullptr) m_movement = movement;
+        if (const auto* travel = std::get_if<ParticleTravel>(&each)) {
+            m_travel = travel;
+            m_movement = &travel->own;
+            m_flocksDie = m_flocksDie || travel->then == ParticleTravel::End::Delete;
+        }
         if (const auto* pull = std::get_if<ParticlePull>(&each)) m_points[kControlPoints] = m_points[kControlPoints] || pull->underPointer;
         const std::size_t weight = weightOf(each, std::size_t(&each - m_system->operators.data()));
         m_forces += weight;
         if (const auto* wall = std::get_if<ParticleWall>(&each)) {
             m_walls += weight;
+            m_boneWalls += wall->shape == ParticleWall::Shape::Bones;
             m_points[kLayerItself] = m_points[kLayerItself] || (m_system->worldSpace && wall->shape != ParticleWall::Shape::Edges);
             m_flocksDie = m_flocksDie || wall->then == ParticleWall::Then::Delete;
         }
@@ -185,12 +203,12 @@ ParticleMotion::ParticleMotion(std::shared_ptr<const ParticleSystem> system, std
     }
     m_each = 1 + octaves / 3;
     // In a system whose particles stay in the scene every point moves as the layer does.
-    m_byPoints = m_stepped || m_system->worldSpace || m_remaps;
+    m_byPoints = m_stepped || m_system->worldSpace || m_remaps || std::ranges::contains(borrows, true);
     for (const ParticleEmitter& emitter : m_system->emitters) {
         const ParticlePointRule rule = emitter.controlPoint ? m_system->pointRules[*emitter.controlPoint] : ParticlePointRule{};
         m_byPoints = m_byPoints || rule != ParticlePointRule{};
     }
-    m_ownPoints = !m_points[kControlPoints];
+    m_ownPoints = !m_points[kControlPoints] && !std::ranges::contains(borrows, true);
     for (std::size_t i = 0; i < kControlPoints; ++i) m_ownPoints = m_ownPoints && (!m_points[i] || m_system->pointRules[i].of == ParticlePointRule::Of::System);
     const auto placed = [](const ParticleInitializer& given) { return !std::holds_alternative<std::monostate>(given.placing); };
     m_byPoints = (m_byPoints || std::ranges::any_of(m_system->initializers, placed)) && std::ranges::contains(m_points, true);
@@ -229,15 +247,55 @@ ParticleFactors takenBy(const ParticleSystem& system, ParticleFactors factors)
     if (ignored.size) factors.size = 1;
     if (ignored.speed) factors.speed = 1;
     if (ignored.color) factors.color.reset();
+    if (factors.color) std::ranges::transform(*factors.color, factors.color->begin(), factor);
     return factors;
 }
+
+namespace {
+
+// A value with so much of the layer's factor in it, with that much in its place. One that nothing of is seen stays so.
+double as(double value, double in, double wanted) { return in > 0 && in != wanted ? value / in * wanted : value; }
+// How much of it is in a value that would be `plain` without. INFERRED: none, where that is no share, as with one that is only seen for the layer's factor.
+double factorIn(double value, double plain)
+{
+    const double share = value / plain;
+    return share > 0 && std::isfinite(share) ? share : 1;
+}
+
+// Has a value take in another, each with so much of the layer's factor in it, as an inheritance or a remap does, as far as that works.
+template <class How> void takeIn(double& value, double& in, double from, double its, const How& how, double works)
+{
+    const double was = value;
+    value = bounded(std::lerp(was, how.of(was, from), works));
+    // As much of it as before.
+    if (its == (how.by == How::By::Multiply ? 1 : in)) return;
+    const double plain = as(was, in, 1);
+    in = factorIn(value, std::lerp(plain, how.of(plain, as(from, its, 1)), works));
+}
+
+// The same of one inherited, which comes to have the layer's factor as `own` has it: that of its system, or in what is multiplied by that later 1. INFERRED:
+// nothing for a system that does not take it, which takes the other as it is seen. `times`: what a value of 1 is to it.
+void inherit(double& value, double& in, double from, double its, const ParticleInherit& taken, const std::optional<double>& own, double works = 1, double times = 1)
+{
+    const double wanted = !own ? its : taken.by == ParticleInherit::By::Multiply ? 1 : *own;
+    takeIn(value, in, as(from, its, wanted) * times, wanted, taken, works);
+}
+
+} // namespace
 
 ParticleGiven ParticleHeritage::at(double time) const
 {
     if (!(nowAt > wasAt)) return now;
     const double by = std::clamp((time - wasAt) / (nowAt - wasAt), 0.0, 1.0);
-    return {mix(was.position, now.position, by), mix(was.velocity, now.velocity, by), mix(was.rotation, now.rotation, by), mix(was.turning, now.turning, by),
-            mix(was.color, now.color, by), std::lerp(was.alpha, now.alpha, by), std::lerp(was.size, now.size, by)};
+    ParticleGiven out{mix(was.position, now.position, by), mix(was.velocity, now.velocity, by), mix(was.rotation, now.rotation, by), mix(was.turning, now.turning, by),
+                      mix(was.color, now.color, by), std::lerp(was.alpha, now.alpha, by), std::lerp(was.size, now.size, by)};
+    const auto in = [by](double value, double before, double beforeIn, double after, double afterIn) {
+        return beforeIn == afterIn ? afterIn : factorIn(value, std::lerp(as(before, beforeIn, 1), as(after, afterIn, 1), by));
+    };
+    for (std::size_t c = 0; c < 3; ++c) out.tintedBy[c] = in(out.color[c], was.color[c], was.tintedBy[c], now.color[c], now.tintedBy[c]);
+    out.fadedBy = in(out.alpha, was.alpha, was.fadedBy, now.alpha, now.fadedBy);
+    out.sizedBy = in(out.size, was.size, was.sizedBy, now.size, now.sizedBy);
+    return out;
 }
 
 double ParticleMotion::ownTime(double seconds, const ParticleFactors& held) const
@@ -322,6 +380,12 @@ void ParticleMotion::advance(double seconds, const ParticleFactors& factors, con
     m_clock = to;
     m_scene = space.scene;
     m_toLayer = space.toLayer;
+    m_lent = space.lent;
+    // Each passed over takes about a fifth of a force.
+    const std::size_t capsules = m_lent.bones != nullptr ? m_boneWalls * m_lent.bones->capsules() / 5 : 0;
+    const std::size_t more = capsules - std::exchange(m_capsules, capsules);
+    m_forces += more;
+    m_walls += more;
     if (fresh) {
         m_particles.clear();
         m_stepping.clear();
@@ -441,7 +505,7 @@ ParticleMotion::Place* ParticleMotion::pastOf(std::size_t i)
 }
 
 void ParticleMotion::remember(Place* past, std::int64_t time, const Particle& particle, const ParticleVec& position, const ParticleVec& velocity,
-                              double at, const ParticleSpace& space) const
+                              double at, const ParticleSpace& space, std::uint32_t lap) const
 {
     ParticleVec place = position;
     if (m_swings) {
@@ -449,7 +513,7 @@ void ParticleMotion::remember(Place* past, std::int64_t time, const Particle& pa
         const ParticleVec off = swung(particle, {}, speed, at - particle.born);
         place = place + (m_system->worldSpace ? applied(space.toScene, off, 0) : off);
     }
-    past[std::size_t(time % std::int64_t(m_kept))] = kept(place);
+    past[std::size_t(time % std::int64_t(m_kept))] = {kept(place), lap};
 }
 
 void ParticleMotion::rememberBirth(Place* past, const Particle& particle, const ParticleSpace& space) const
@@ -478,28 +542,41 @@ void ParticleMotion::way(std::size_t i, const ParticleLook& now, const ParticleS
     const Particle& particle = m_particles[i];
     const Place* const past = m_past.data() + i * m_kept;
     std::int64_t time = std::int64_t(std::floor(m_clock / m_every));
-    // Of one that fades, the place last read.
+    // The place last read; and whether the next point laid does not go on from the one before it.
     ParticlePast before = out.front();
+    std::uint32_t lap = m_stepped ? m_stepping[i].lap : 0;
+    bool apart = false;
     // One place more than reach along it, for a clock between two of their times: as many parts as ParticleSystem::quadsEach() counts.
     for (std::uint32_t n = 0; n <= places && out.back().ago < length; ++n, --time) {
         const double when = double(time) * m_every;
         const double ago = m_clock - std::max(when, particle.born);
-        ParticleVec place = exact(past[std::size_t(time % std::int64_t(m_kept))]);
+        const Place& held = past[std::size_t(time % std::int64_t(m_kept))];
+        ParticleVec place = exact(held.position);
         if (m_system->worldSpace && space.toLayer) place = applied(*space.toLayer, place, 1);
+        // Between these two it was put elsewhere.
+        const bool gap = held.lap != std::exchange(lap, held.lap), owed = std::exchange(apart, apart || gap);
         if (parts > 0) {
             // The last place may lie short of the length by a rounding.
             const double reached = ago + 1e-6 * m_every;
             for (double at = 0; out.size() <= parts && ago > before.ago && (at = length * double(out.size()) / parts) <= reached;) {
-                out.push_back({mix(before.position, place, (at - before.ago) / (ago - before.ago)), at});
+                const double along = (at - before.ago) / (ago - before.ago);
+                // At a gap, at the end of it that is nearer.
+                if (gap && along < 0.5) out.push_back({before.position, at, owed});
+                else out.push_back({gap ? place : mix(before.position, place, along), at, std::exchange(apart, false)});
             }
             before = {place, ago};
             if (when > particle.born) continue;
-            if (out.size() <= parts && ago > out.back().ago) out.push_back(before);
+            if (out.size() <= parts && ago > out.back().ago) out.push_back({place, ago, apart});
             break;
         }
-        const ParticlePast& after = out.back();
-        if (ago > length) out.push_back({mix(after.position, place, (length - after.ago) / (ago - after.ago)), length});
-        else if (ago > after.ago) out.push_back({place, ago});
+        if (ago > length) {
+            if (!apart) out.push_back({mix(before.position, place, (length - before.ago) / (ago - before.ago)), length});
+            break;
+        }
+        if (ago > before.ago) {
+            out.push_back({place, ago, std::exchange(apart, false)});
+            before = out.back();
+        }
         if (when <= particle.born) break;
     }
 }
@@ -690,9 +767,10 @@ ParticleGiven ParticleMotion::givenOf(const Particle& particle, const Stepping* 
     ParticleSpace space;
     if (!whole) return {.position = exact(kept(seenAt(particle, stepping, clock, space).position))};
     space.heritage = heritage;
-    const ParticleLook look = lookOf(particle, stepping, clock, space, 1);
+    ParticleGiven now;
+    const ParticleLook look = lookOf(particle, stepping, clock, space, 1, now);
     return {exact(look.position), exact(look.velocity), exact(look.rotation), exact(particle.turning),
-            {look.color[0], look.color[1], look.color[2]}, look.color[3], 2.0 * look.width};
+            {look.color[0], look.color[1], look.color[2]}, look.color[3], 2.0 * look.width, now.tintedBy, now.fadedBy, now.sizedBy};
 }
 
 ParticleGiven ParticleMotion::given(std::size_t i, const ParticleHeritage* heritage, bool whole) const
@@ -1022,14 +1100,12 @@ void ParticleMotion::put(const ParticleInitializer& given, std::size_t emitter, 
             const auto from = placeAt(line.from, at), to = placeAt(line.to, at);
             if (!from || !to) return;
             // Both ends are among them, so back and forth each is taken once.
-            const double steps = std::max(line.count - 1, 0.0);
-            double share = 0;
-            if (steps > 0) share = line.backAndForth ? roundOf(double(place) / steps, true) : std::min(std::fmod(double(place), line.count) / steps, 1.0);
-            share = std::lerp(line.bounds[0], line.bounds[1], share);
+            const double share = std::lerp(line.bounds[0], line.bounds[1], shareOf(place, line.count, line.count - 1, line.backAndForth));
             // 0 at either end and 1 in the middle.
             const double middle = std::clamp(4 * share * (1 - share), 0.0, 1.0);
             const ParticleEmitter& started = m_system->emitters[emitter];
-            const auto start = started.controlPoint ? placeAt(*started.controlPoint, at) : std::nullopt;
+            const auto begun = startOf(started);
+            const auto start = begun ? placeAt(*begun, at) : std::nullopt;
             const ParticleVec off = position - start.value_or(ParticleVec{});
             const ParticleVec way = *to - *from;
             position = *from + way * share + off * (line.narrows ? middle : 1) + line.bulge * (line.arc * length(way) * middle);
@@ -1048,6 +1124,67 @@ void ParticleMotion::put(const ParticleInitializer& given, std::size_t emitter, 
     std::visit(by, given.placing);
 }
 
+ParticleMotion::Start ParticleMotion::startOn(const ParticleEmitter& emitter, std::uint64_t place, double at, Dice& dice) const
+{
+    Start out;
+    const std::size_t point = *startOf(emitter);
+    if (!m_around.empty()) out.there = pointAt(point, at);
+    const std::optional<PuppetMatrix>& there = out.there;
+    if (!there) return out;
+    if (emitter.shape == ParticleEmitter::Shape::Path && m_lent.path != nullptr) {
+        const ParticleEmitter::Along& along = emitter.along;
+        const PathLine& path = *m_lent.path;
+        double share = 0;
+        if (along.sequential) {
+            // Of a whole closed path one end is the other, and is taken once.
+            const bool round = path.closed() && !along.backAndForth && std::abs(along.end - along.start) >= 1;
+            share = shareOf(place, along.count, round ? along.count : along.count - 1, along.backAndForth);
+        } else {
+            share = std::pow(dice.even(), along.exponent);
+        }
+        share = std::lerp(along.start, along.end, share);
+        const PathLine::Spot spot = path.at(share);
+        out.position = applied(*there, spot.place, 1);
+        const std::array<ParticleVec, 3> ways{spot.along, cross({0, 0, 1}, spot.along), {0, 0, 1}};
+        ParticleVec way{};
+        for (std::size_t i = 0; i < 3; ++i) {
+            const ParticleVec one = applied(*there, ways[i], 0);
+            if (const double wide = length(one); wide > 0) way = way + one * (along.directions[i] / wide);
+        }
+        const double speed = dice.between(emitter.speedMin, emitter.speedMax);
+        if (const double wide = length(way); wide > 0) out.velocity = way * (speed / wide);
+        if (m_travel != nullptr && m_travel->end != m_travel->start) {
+            out.way = std::clamp((share - m_travel->start) / (m_travel->end - m_travel->start), 0.0, 1.0);
+            // One that is to start again at the end does so at once.
+            if (out.way == 1 && m_travel->endOn(path.closed()) == ParticleTravel::End::Repeat) out.way = 0;
+        }
+    }
+    if (emitter.shape == ParticleEmitter::Shape::Picture && m_lent.picture != nullptr) {
+        const ParticleEmitter::Within& within = emitter.within;
+        const std::size_t picked = m_lent.picture->pick(dice.even());
+        const ParticlePicture::Cell& cell = m_lent.picture->cell(picked);
+        const ParticlePicture::Bent* const bent = m_lent.bends != nullptr ? m_lent.picture->bent(picked) : nullptr;
+        const auto standsAt = [&](double seconds) {
+            return bent != nullptr ? PuppetPoses::placed(m_lent.bends->at(seconds), cell.place, bent->bones, bent->weights) : exact(cell.place);
+        };
+        const double now = sceneAt(at);
+        const ParticleVec stands = standsAt(now);
+        out.position = applied(*there, stands, 1);
+        for (std::size_t axis = 0; axis < 3; ++axis) out.position[axis] += dice.between(within.offMin[axis], within.offMax[axis]);
+        if (within.carried) {
+            // As fast as its bones took it there within a 60th of a second of the scene's, by the system's own time as the points' speed is.
+            constexpr double kBefore = 1.0 / 60;
+            const bool goes = bent != nullptr && fast() > 0;
+            const ParticleVec bends = goes ? applied(*there, stands - standsAt(now - kBefore), 0) * (1 / (kBefore * fast())) : ParticleVec{};
+            out.velocity = (speedAt(point, at, stands) + bends) * dice.between((*within.carried)[0], (*within.carried)[1]);
+        }
+        if (within.takesColor) {
+            for (std::size_t c = 0; c < 4; ++c) out.color[c] = cell.color[c] / 255.0 * (c < 3 ? m_lent.tint[c] : 1);
+        }
+    }
+    return out;
+}
+
 ParticleMotion::Particle ParticleMotion::made(std::size_t emitter, std::uint64_t number, double at, const ParticleFactors& factors,
                                               const ParticleSpace& space, std::uint64_t place) const
 {
@@ -1057,67 +1194,78 @@ ParticleMotion::Particle ParticleMotion::made(std::size_t emitter, std::uint64_t
     out.seed = mixed(m_giving ^ mixed(number * kMaxParticleModules + emitter));
     Dice dice(out.seed);
 
-    ParticleVec origin = from.origin;
-    std::optional<PuppetMatrix> point;
-    if (from.controlPoint) {
-        ParticleVec start;
-        if (m_around.empty()) {
-            start = m_system->controlPoints[*from.controlPoint];
-        } else {
-            point = pointAt(*from.controlPoint, at);
-            if (point) start = placeOf(*point);
-        }
-        for (std::size_t axis = 0; axis < 3; ++axis) origin[axis] += start[axis];
-    }
-    // Which way from the origin, along the axes the emitter spreads along, each kept to its side.
-    ParticleVec way{};
     ParticleVec position{};
-    if (from.shape == ParticleEmitter::Shape::Sphere) {
-        double length = 0;
-        // A point in a ball, taken again until it is not outside one: no part of it is likelier than another.
-        for (int tries = 0; tries < 16 && !(length > 1e-3); ++tries) {
-            for (double& axis : way) axis = dice.between(-1, 1);
-            const bool inside = std::hypot(way[0], way[1], way[2]) <= 1;
-            for (std::size_t axis = 0; axis < 3; ++axis) way[axis] = from.directions[axis] != 0 ? way[axis] : 0;
-            length = inside ? std::hypot(way[0], way[1], way[2]) : 0;
-        }
-        // What is left of the way to its rim once pressed flat is the way between the two distances.
-        const double distance = std::lerp(from.distanceMin[0], from.distanceMax[0], length);
-        for (double& axis : way) axis = length > 0 ? axis / length : 0;
-        ParticleVec place = way;
-        for (double& axis : place) axis *= distance;
-        position = place;
-    } else {
-        ParticleVec place{};
-        for (std::size_t axis = 0; axis < 3; ++axis) {
-            place[axis] = dice.between(from.distanceMin[axis], from.distanceMax[axis]) * (dice.bits() & 1 ? 1 : -1);
-        }
-        const double length = std::hypot(place[0], place[1], place[2]);
-        for (std::size_t axis = 0; axis < 3; ++axis) way[axis] = length > 0 ? place[axis] / length : 0;
-        position = place;
-    }
     ParticleVec velocity{};
-    const double speed = dice.between(from.speedMin, from.speedMax);
-    for (std::size_t axis = 0; axis < 3; ++axis) {
-        if (from.sign[axis] != 0) {
-            position[axis] = std::abs(position[axis]) * from.sign[axis];
-            way[axis] = std::abs(way[axis]) * from.sign[axis];
+    std::optional<PuppetMatrix> point;
+    std::array<double, 4> painted{1, 1, 1, 1};
+    if (from.borrows()) {
+        const Start start = startOn(from, place, at, dice);
+        position = start.position;
+        velocity = start.velocity;
+        painted = start.color;
+        out.way = kept(start.way);
+        // It has turned those already; what else gives a speed is turned with the layer they start on, as with a point.
+        point = start.there;
+    } else {
+        ParticleVec origin = from.origin;
+        if (from.controlPoint) {
+            ParticleVec start;
+            if (m_around.empty()) {
+                start = m_system->controlPoints[*from.controlPoint];
+            } else {
+                point = pointAt(*from.controlPoint, at);
+                if (point) start = placeOf(*point);
+            }
+            for (std::size_t axis = 0; axis < 3; ++axis) origin[axis] += start[axis];
         }
-        position[axis] = origin[axis] + position[axis] * from.directions[axis];
-        velocity[axis] = way[axis] * from.directions[axis] * speed;
-    }
-    // Pressed unevenly it goes another way, but no slower than along the axis it spreads along the most.
-    const ParticleVec& spread = from.directions;
-    const double most = std::max({std::abs(spread[0]), std::abs(spread[1]), std::abs(spread[2])});
-    if (std::ranges::any_of(spread, [most](double axis) { return axis != 0 && std::abs(axis) != most; })) {
-        const double pressed = std::hypot(way[0] * spread[0], way[1] * spread[1], way[2] * spread[2]);
-        for (std::size_t axis = 0; axis < 3; ++axis) velocity[axis] = pressed > 0 ? way[axis] * spread[axis] / pressed * most * speed : 0;
-    }
-    // A point that is turned turns what starts from it, whatever gives it its speed.
-    if (point && *point == translationMatrix((*point)[12], (*point)[13], (*point)[14])) point.reset();
-    if (point) {
-        position = placeOf(*point) + turned(*point, position - placeOf(*point));
-        velocity = turned(*point, velocity);
+        // Which way from the origin, along the axes the emitter spreads along, each kept to its side.
+        ParticleVec way{};
+        if (from.shape == ParticleEmitter::Shape::Sphere) {
+            double length = 0;
+            // A point in a ball, taken again until it is not outside one: no part of it is likelier than another.
+            for (int tries = 0; tries < 16 && !(length > 1e-3); ++tries) {
+                for (double& axis : way) axis = dice.between(-1, 1);
+                const bool inside = std::hypot(way[0], way[1], way[2]) <= 1;
+                for (std::size_t axis = 0; axis < 3; ++axis) way[axis] = from.directions[axis] != 0 ? way[axis] : 0;
+                length = inside ? std::hypot(way[0], way[1], way[2]) : 0;
+            }
+            // What is left of the way to its rim once pressed flat is the way between the two distances.
+            const double distance = std::lerp(from.distanceMin[0], from.distanceMax[0], length);
+            for (double& axis : way) axis = length > 0 ? axis / length : 0;
+            ParticleVec place = way;
+            for (double& axis : place) axis *= distance;
+            position = place;
+        } else {
+            ParticleVec place{};
+            for (std::size_t axis = 0; axis < 3; ++axis) {
+                place[axis] = dice.between(from.distanceMin[axis], from.distanceMax[axis]) * (dice.bits() & 1 ? 1 : -1);
+            }
+            const double length = std::hypot(place[0], place[1], place[2]);
+            for (std::size_t axis = 0; axis < 3; ++axis) way[axis] = length > 0 ? place[axis] / length : 0;
+            position = place;
+        }
+        const double speed = dice.between(from.speedMin, from.speedMax);
+        for (std::size_t axis = 0; axis < 3; ++axis) {
+            if (from.sign[axis] != 0) {
+                position[axis] = std::abs(position[axis]) * from.sign[axis];
+                way[axis] = std::abs(way[axis]) * from.sign[axis];
+            }
+            position[axis] = origin[axis] + position[axis] * from.directions[axis];
+            velocity[axis] = way[axis] * from.directions[axis] * speed;
+        }
+        // Pressed unevenly it goes another way, but no slower than along the axis it spreads along the most.
+        const ParticleVec& spread = from.directions;
+        const double most = std::max({std::abs(spread[0]), std::abs(spread[1]), std::abs(spread[2])});
+        if (std::ranges::any_of(spread, [most](double axis) { return axis != 0 && std::abs(axis) != most; })) {
+            const double pressed = std::hypot(way[0] * spread[0], way[1] * spread[1], way[2] * spread[2]);
+            for (std::size_t axis = 0; axis < 3; ++axis) velocity[axis] = pressed > 0 ? way[axis] * spread[axis] / pressed * most * speed : 0;
+        }
+        // A point that is turned turns what starts from it, whatever gives it its speed.
+        if (point && *point == translationMatrix((*point)[12], (*point)[13], (*point)[14])) point.reset();
+        if (point) {
+            position = placeOf(*point) + turned(*point, position - placeOf(*point));
+            velocity = turned(*point, velocity);
+        }
     }
 
     double life = kDefaultParticleLife;
@@ -1129,6 +1277,10 @@ ParticleMotion::Particle ParticleMotion::made(std::size_t emitter, std::uint64_t
     // Of the speed, what the layer's does not reach.
     ParticleVec own{};
     double smaller = 1;
+    const ParticleVec tint = factors.color.value_or(ParticleVec{1, 1, 1});
+    // What of the layer's factors came into its colour and its size with what it inherits, besides its system's own, which they are multiplied by at the end.
+    ParticleVec tinted{1, 1, 1};
+    double sized = 1, faded = 1;
     for (const ParticleInitializer& given : m_system->initializers) {
         const auto one = [&](double min, double max) {
             const double r = dice.even();
@@ -1137,16 +1289,22 @@ ParticleMotion::Particle ParticleMotion::made(std::size_t emitter, std::uint64_t
         const auto each = [&] { return ParticleVec{one(given.min[0], given.max[0]), one(given.min[1], given.max[1]), one(given.min[2], given.max[2])}; };
         switch (given.kind) {
         case ParticleInitializer::Kind::Lifetime: life = one(given.min[0], given.max[0]); break;
-        case ParticleInitializer::Kind::Size: size = one(given.min[0], given.max[0]); break;
+        case ParticleInitializer::Kind::Size:
+            size = one(given.min[0], given.max[0]);
+            sized = 1;
+            break;
         case ParticleInitializer::Kind::Alpha: alpha = one(given.min[0], given.max[0]); break;
         case ParticleInitializer::Kind::Color: {
             if (!std::holds_alternative<std::monostate>(given.coloring)) {
                 color = coloredBy(given.coloring, dice) * 255;
-                break;
+            } else {
+                // INFERRED: a colour on the line between the two.
+                const double along = one(0, 1);
+                for (std::size_t c = 0; c < 3; ++c) color[c] = std::lerp(given.min[c], given.max[c], along);
             }
-            // INFERRED: a colour on the line between the two.
-            const double along = one(0, 1);
-            for (std::size_t c = 0; c < 3; ++c) color[c] = std::lerp(given.min[c], given.max[c], along);
+            // The layer's in its place, by which it is multiplied besides; INFERRED but for a colour between two.
+            if (factors.color) color = tint * 255;
+            tinted = {1, 1, 1};
             break;
         }
         case ParticleInitializer::Kind::Velocity: {
@@ -1165,12 +1323,15 @@ ParticleMotion::Particle ParticleMotion::made(std::size_t emitter, std::uint64_t
             const auto take = [&taken](ParticleVec& value, const ParticleVec& from) {
                 for (std::size_t axis = 0; axis < 3; ++axis) value[axis] = taken.of(value[axis], from[axis]);
             };
-            // The layer's factors are in what is seen of it already.
-            const auto before = [](double seen, double factor) { return factor > 0 ? seen / factor : seen; };
+            const auto layers = [](bool ignored) { return ignored ? std::nullopt : std::optional(1.0); };
             switch (taken.what) {
-            case ParticleInherit::What::Color: take(color, of.color * (taken.by == ParticleInherit::By::Multiply ? 1 : 255)); break;
-            case ParticleInherit::What::Opacity: alpha = taken.of(alpha, before(of.alpha, factors.alpha)); break;
-            case ParticleInherit::What::Size: size = taken.of(size, before(of.size, factors.size)); break;
+            case ParticleInherit::What::Color:
+                for (std::size_t c = 0; c < 3; ++c) {
+                    inherit(color[c], tinted[c], of.color[c], of.tintedBy[c], taken, layers(m_system->ignored.color), 1, taken.by == ParticleInherit::By::Multiply ? 1 : 255);
+                }
+                break;
+            case ParticleInherit::What::Opacity: inherit(alpha, faded, of.alpha, of.fadedBy, taken, layers(false)); break;
+            case ParticleInherit::What::Size: inherit(size, sized, of.size, of.sizedBy, taken, layers(m_system->ignored.size)); break;
             case ParticleInherit::What::Rotation: take(rotation, of.rotation); break;
             case ParticleInherit::What::AngularVelocity: take(turning, of.turning); break;
             case ParticleInherit::What::Velocity:
@@ -1182,7 +1343,7 @@ ParticleMotion::Particle ParticleMotion::made(std::size_t emitter, std::uint64_t
             break;
         }
         case ParticleInitializer::Kind::Remap: {
-            ParticleGiven now{position, velocity, rotation, turning, color * (1 / 255.0), alpha, size};
+            ParticleGiven now{position, velocity, rotation, turning, color * (1 / 255.0), alpha, size, tinted, faded, sized};
             remapFirst(given.remap, now, own, life, at, factors.speed, dice.bits());
             position = now.position;
             velocity = now.velocity;
@@ -1191,10 +1352,13 @@ ParticleMotion::Particle ParticleMotion::made(std::size_t emitter, std::uint64_t
             color = now.color * 255;
             alpha = now.alpha;
             size = now.size;
+            tinted = now.tintedBy;
+            sized = now.sizedBy;
             break;
         }
         }
     }
+    alpha *= painted[3];
     for (double& axis : velocity) axis *= factors.speed;
     if (own != ParticleVec{}) velocity = velocity + own;
     if (m_system->worldSpace) {
@@ -1206,13 +1370,16 @@ ParticleMotion::Particle ParticleMotion::made(std::size_t emitter, std::uint64_t
     out.life = out.lasts = kept(life * factors.lifetime);
     out.size = kept(size * factors.size * smaller);
     out.alpha = kept(alpha * factors.alpha);
-    out.sizedBy = kept(factors.size);
+    out.sizedBy = kept(sized * factors.size);
     out.fadedBy = kept(factors.alpha);
     out.position = kept(position);
     out.velocity = kept(velocity);
     out.rotation = kept(rotation);
     out.turning = kept(turning);
-    for (std::size_t c = 0; c < 3; ++c) out.color[c] = kept(factors.color ? (*factors.color)[c] : color[c] / 255);
+    for (std::size_t c = 0; c < 3; ++c) {
+        out.color[c] = kept(color[c] / 255 * tint[c] * painted[c]);
+        out.tintedBy[c] = kept(tinted[c] * tint[c]);
+    }
     return out;
 }
 
@@ -1230,11 +1397,11 @@ std::optional<ParticleVec> ParticleMotion::remapped(const ParticleRemap& remap, 
     switch (remap.input) {
     case Life: one = part; break;
     case Day:
-        one = m_scene.day - (m_clock - time) / kDaySeconds;
+        one = m_scene.earlier(inScene(m_clock - time)).day;
         one -= std::floor(one);
         break;
     // INFERRED: 0 for what is given off before the scene starts.
-    case Runtime: one = std::max(m_scene.runtime - (m_clock - time), 0.0); break;
+    case Runtime: one = std::max(m_scene.earlier(inScene(m_clock - time)).runtime, 0.0); break;
     case SystemTime: one = time - m_behind.value_or(0); break;
     case Speed: one = length(now.velocity); break;
     case Size: one = now.size; break;
@@ -1297,10 +1464,14 @@ void ParticleMotion::remapFirst(const ParticleRemap& remap, ParticleGiven& now, 
     };
     const double one = (*value)[0];
     switch (remap.output) {
-    case ParticleRemap::Output::Size: now.size = remap.of(now.size, one); break;
-    case ParticleRemap::Output::Opacity: now.alpha = remap.of(now.alpha, one); break;
+    case ParticleRemap::Output::Size: takeIn(now.size, now.sizedBy, one, 1, remap, 1); break;
+    case ParticleRemap::Output::Opacity: takeIn(now.alpha, now.fadedBy, one, 1, remap, 1); break;
     case ParticleRemap::Output::Lifetime: life = std::clamp(remap.of(life, one), 0.0, kLongestParticleLife); break;
-    case ParticleRemap::Output::Color: each(now.color); break;
+    case ParticleRemap::Output::Color:
+        for (std::size_t c = 0; c < 3; ++c) {
+            if (remap.gives(c)) takeIn(now.color[c], now.tintedBy[c], (*value)[c], 1, remap, 1);
+        }
+        break;
     case ParticleRemap::Output::Position: each(now.position); break;
     case ParticleRemap::Output::Rotation: each(now.rotation); break;
     case ParticleRemap::Output::AngularVelocity: each(now.turning); break;
@@ -1401,7 +1572,8 @@ ParticleVec ParticleMotion::swung(const Particle& particle, ParticleVec position
 
 ParticleLook ParticleMotion::look(std::size_t i, const ParticleSpace& space, double brightness) const
 {
-    return lookOf(m_particles[i], m_stepped ? &m_stepping[i] : nullptr, m_clock, space, brightness);
+    ParticleGiven now;
+    return lookOf(m_particles[i], m_stepped ? &m_stepping[i] : nullptr, m_clock, space, brightness, now);
 }
 
 ParticleMotion::Going ParticleMotion::seenAt(const Particle& particle, const Stepping* stepping, double clock, const ParticleSpace& space) const
@@ -1422,10 +1594,11 @@ ParticleMotion::Going ParticleMotion::seenAt(const Particle& particle, const Ste
     return out;
 }
 
-ParticleLook ParticleMotion::lookOf(const Particle& particle, const Stepping* stepping, double clock, const ParticleSpace& space, double brightness) const
+ParticleLook ParticleMotion::lookOf(const Particle& particle, const Stepping* stepping, double clock, const ParticleSpace& space, double brightness,
+                                    ParticleGiven& now) const
 {
-    const auto [position, velocity, rotation, turning] = seenAt(particle, stepping, clock, space);
-    ParticleGiven now{position, velocity, rotation, turning, exact(particle.color), particle.alpha, particle.size};
+    const auto [position, velocity, rotation, turning, jumped] = seenAt(particle, stepping, clock, space);
+    now = {position, velocity, rotation, turning, exact(particle.color), particle.alpha, particle.size};
     dress(now, particle, clock, space, m_system->operators.size());
 
     ParticleLook out;
@@ -1452,6 +1625,10 @@ void ParticleMotion::dress(ParticleGiven& now, const Particle& particle, double 
     const double part = particle.part(age);
     double &alpha = now.alpha, &size = now.size;
     ParticleVec &color = now.color, &rotation = now.rotation;
+    now.tintedBy = exact(particle.tintedBy);
+    now.fadedBy = particle.fadedBy;
+    now.sizedBy = particle.sizedBy;
+    const ParticleSystem::Ignored& ignored = m_system->ignored;
     std::uint64_t which = 0;
     // What a part of the look is multiplied by, as far as its operator works then.
     const auto reached = [part](const ParticleTerm& term, double by) { return term.always() ? by : std::lerp(1.0, by, term.at(part)); };
@@ -1481,15 +1658,15 @@ void ParticleMotion::dress(ParticleGiven& now, const Particle& particle, double 
             if (space.heritage == nullptr) return;
             const ParticleGiven& of = space.heritage->now;
             const double works = taken.term.at(part);
-            const auto take = [&](double& value, double from) { value = std::lerp(value, taken.of(value, from), works); };
+            const auto own = [](bool ignored, double factor) { return ignored ? std::nullopt : std::optional(factor); };
             switch (taken.what) {
-            case ParticleInherit::What::Opacity: take(alpha, of.alpha); break;
-            case ParticleInherit::What::Size: take(size, of.size); break;
+            case ParticleInherit::What::Opacity: inherit(alpha, now.fadedBy, of.alpha, of.fadedBy, taken, own(false, particle.fadedBy), works); break;
+            case ParticleInherit::What::Size: inherit(size, now.sizedBy, of.size, of.sizedBy, taken, own(ignored.size, particle.sizedBy), works); break;
             case ParticleInherit::What::Color:
-                for (std::size_t c = 0; c < 3; ++c) take(color[c], of.color[c]);
+                for (std::size_t c = 0; c < 3; ++c) inherit(color[c], now.tintedBy[c], of.color[c], of.tintedBy[c], taken, own(ignored.color, particle.tintedBy[c]), works);
                 break;
             case ParticleInherit::What::Rotation:
-                for (std::size_t axis = 0; axis < 3; ++axis) take(rotation[axis], of.rotation[axis]);
+                for (std::size_t axis = 0; axis < 3; ++axis) rotation[axis] = std::lerp(rotation[axis], taken.of(rotation[axis], of.rotation[axis]), works);
                 break;
             // Of its motion (step()).
             case ParticleInherit::What::Velocity:
@@ -1509,15 +1686,15 @@ void ParticleMotion::dress(ParticleGiven& now, const Particle& particle, double 
             if (!value) return;
             const double works = remap.term.at(part);
             // What it is given in place of its own is as the layer had it as it was emitted all the same.
-            const auto give = [&](double& own, double value, double factor) {
-                const bool layers = remap.by != ParticleRemap::By::Multiply && !remap.term.ownSpeed;
-                own = bounded(std::lerp(own, remap.of(own, layers ? value * factor : value), works));
+            const auto give = [&](double& own, double& in, double value, double factor) {
+                const double its = remap.by != ParticleRemap::By::Multiply && !remap.term.ownSpeed ? factor : 1;
+                takeIn(own, in, value * its, its, remap, works);
             };
-            if (remap.output == ParticleRemap::Output::Size) give(size, (*value)[0], particle.sizedBy);
-            if (remap.output == ParticleRemap::Output::Opacity) give(alpha, (*value)[0], particle.fadedBy);
+            if (remap.output == ParticleRemap::Output::Size) give(size, now.sizedBy, (*value)[0], ignored.size ? 1 : particle.sizedBy);
+            if (remap.output == ParticleRemap::Output::Opacity) give(alpha, now.fadedBy, (*value)[0], particle.fadedBy);
             if (remap.output == ParticleRemap::Output::Color) {
                 for (std::size_t c = 0; c < 3; ++c) {
-                    if (remap.gives(c)) give(color[c], (*value)[c], 1);
+                    if (remap.gives(c)) give(color[c], now.tintedBy[c], (*value)[c], ignored.color ? 1 : particle.tintedBy[c]);
                 }
             }
         },

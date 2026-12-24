@@ -13,6 +13,9 @@ namespace wallpaperx::we {
 // material, empty then.
 ParticleSystem readParticleSystem(const nlohmann::ordered_json& file);
 
+// Onto a list of what is not drawn, once each; past kMostLeftOut one "more" stands for the rest. Whether there is room for more.
+bool leaveOut(std::vector<std::string>& list, std::string part);
+
 // Of what a file writes for a key. What it stands at: itself, or what it is given beside a setting, an animation or a script; one
 // given nothing beside them stays as it is.
 const nlohmann::ordered_json& plainValue(const nlohmann::ordered_json& written);

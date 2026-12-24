@@ -736,12 +736,12 @@ Read<TextObject> textFields(const Json& object)
     return out;
 }
 
-// The keys that decide an object's kind: at most one is there and not null; with none it is a group,
-// unless it carries a member not in kGroupMembers.
+// The keys that decide an object's kind: at most one is there and not null. With none it is a path where it has an object under "path", else a
+// group, unless it carries a member not in kGroupMembers.
 constexpr const char* kContentKeys[] = {"image", "particle", "text", "sound", "model"};
 // What the user's real groups carry: the members objectFields() reads, and three it does not.
 constexpr std::string_view kGroupMembers[] = {
-    "id", "name", "parent", "origin", "scale", "angles", "visible", "parallaxDepth",
+    "id", "name", "parent", "origin", "scale", "angles", "visible", "parallaxDepth", "attachment",
     "disablepropagation", "locktransforms", "solid",
 };
 
@@ -784,6 +784,105 @@ template <class T> bool varies(const Field<T>& field)
 }
 
 bool plainlyOff(const Field<bool>& field) { return !field.value && !varies(field); }
+
+// Its number is there for the editor.
+constexpr std::string_view kPointMembers[] = {"id", "mode", "position", "incoming", "outgoing"};
+
+// Of the object that is one. A point of mode 0 is a corner, one of mode 1 has a handle either way, as the stock paths have them.
+PathObject pathFields(const Json& object)
+{
+    PathObject out;
+    const Json& path = member(object, "path");
+    const auto leaveOut = [&out](std::string part) { return we::leaveOut(out.leftOut, std::move(part)); };
+    // Lists what `of` says besides.
+    const auto unread = [&](const Json& of, std::string_view whose, const auto& known) {
+        for (const auto& [key, value] : of.items()) {
+            if (known(key) || !saysSomething(value)) continue;
+            if (!leaveOut(std::format("{} {}", whose, sanitizeForLog(key, 64, LogFraming::Bare)))) break;
+        }
+    };
+    const Json& points = member(path, "points");
+    if (!points.is_array()) leaveOut("a path's points");
+    for (std::size_t i = 0; points.is_array() && i < points.size(); ++i) {
+        if (out.points.size() == kMaxPathPoints) {
+            leaveOut(std::format("more than {} points of a path", kMaxPathPoints));
+            break;
+        }
+        PathPoint point;
+        bool read = points[i].is_object() && !member(points[i], "position").is_null();
+        for (const auto& [key, into] : {std::pair{"position", &point.position}, std::pair{"incoming", &point.incoming}, std::pair{"outgoing", &point.outgoing}}) {
+            Field<Vec3> field;
+            read = read && !readMember(points[i], key, field, vec3Field);
+            if (varies(field)) leaveOut(std::format("a path's changing {}", key));
+            for (std::size_t axis = 0; axis < 3; ++axis) (*into)[axis] = std::clamp(field.value[axis], -kMostPathReach, kMostPathReach);
+        }
+        if (!read) {
+            leaveOut("a path's points");
+            continue;
+        }
+        const Json& written = member(points[i], "mode");
+        const std::optional<std::int64_t> mode = written.is_null() ? 1 : whole(written);
+        if (mode == 0) point.incoming = point.outgoing = {};
+        else if (!mode) leaveOut("the mode of a path's points");
+        else if (mode != 1) leaveOut(std::format("a path's points of mode {}", *mode));
+        out.points.push_back(point);
+        unread(points[i], "a path's points'", [](const std::string& key) { return std::ranges::contains(kPointMembers, std::string_view(key)); });
+    }
+    Field<bool> closed;
+    if (readMember(path, "closed", closed, boolField)) leaveOut("a path's closed");
+    if (varies(closed)) leaveOut("a path's changing closed");
+    out.closed = closed.value;
+    unread(path, "a path's", [](const std::string& key) { return key == "points" || key == "closed"; });
+    // Its "pathquality" says how finely Wallpaper Engine divides it; PathLine always does so finely.
+    unread(object, "a path layer's", [](const std::string& key) {
+        return key == "path" || key == "pathquality" || std::ranges::contains(kGroupMembers, std::string_view(key));
+    });
+    return out;
+}
+
+// ParticleObject::connected and `connectedUnread`, by what the file calls each. Of several of one kind the lowest "index" counts. An id alone, as other
+// layers write them, connects nothing.
+void connect(ParticleObject& layer, const Json& dependencies)
+{
+    static constexpr std::string_view kNames[] = {"path", "emitterimage", "collisionmodel"};
+    static_assert(std::size(kNames) == kParticleLoans);
+    std::array<std::int64_t, kParticleLoans> first{};
+    // What may be of any kind.
+    std::vector<std::string> unread;
+    if (!dependencies.is_array() && !dependencies.is_null()) leaveOut(unread, "its dependencies are not a list");
+    for (std::size_t i = 0; dependencies.is_array() && i < dependencies.size(); ++i) {
+        const Json& each = dependencies[i];
+        if (whole(each)) continue;
+        const auto id = each.is_object() ? whole(member(each, "id")) : std::nullopt;
+        const Json& type = each.is_object() ? member(each, "type") : each;
+        constexpr const char* kLacking = "a dependency without a whole-number id and a type";
+        if (!type.is_string()) {
+            leaveOut(unread, kLacking);
+            continue;
+        }
+        const std::string& named = type.get_ref<const std::string&>();
+        const std::size_t loan = std::size_t(std::ranges::find(kNames, std::string_view(named)) - std::begin(kNames));
+        if (loan == kParticleLoans) {
+            leaveOut(unread, id ? "a dependency of type " + sanitizeForLog(named, 64, LogFraming::Bare) : kLacking);
+            continue;
+        }
+        if (!id) {
+            leaveOut(layer.connectedUnread[loan], kLacking);
+            continue;
+        }
+        const Json& written = member(each, "index");
+        if (!written.is_null() && !whole(written)) leaveOut(layer.connectedUnread[loan], "a dependency's index");
+        const std::int64_t index = whole(written).value_or(0);
+        if (layer.connected[loan] && index >= first[loan]) continue;
+        layer.connected[loan] = *id;
+        first[loan] = index;
+    }
+    for (std::size_t loan = 0; loan < kParticleLoans; ++loan) {
+        for (const std::string& each : unread) {
+            if (!layer.connected[loan]) leaveOut(layer.connectedUnread[loan], each);
+        }
+    }
+}
 
 // Whether a pass turns this compile switch on, as the renderer gives its shader them.
 bool comboOn(const std::map<std::string, std::int64_t>& written, std::string_view name)
@@ -965,8 +1064,12 @@ private:
             if (kind != nullptr) return refuse(std::format("it is both {} and {}", kind, key));
             kind = key;
         }
+        const bool path = member(object, "path").is_object();
+        out->pathLeftOut = path && kind != nullptr;
         const std::string_view key = kind != nullptr ? kind : "";
-        if (key.empty()) {
+        if (path && kind == nullptr) {
+            out->content = pathFields(object);
+        } else if (key.empty()) {
             out->content = GroupObject{};
             for (const auto& [written, value] : object.items()) {
                 if (!value.is_null() && !std::ranges::contains(kGroupMembers, std::string_view(written))) {
@@ -989,6 +1092,7 @@ private:
             if (key == "particle") {
                 ParticleObject layer{.file = std::move(file)};
                 layer.overrides = readableConstants(member(object, "instanceoverride"), layer.unread);
+                connect(layer, member(object, "dependencies"));
                 out->content = std::move(layer);
             } else if (key == "model") {
                 out->content = MeshObject{std::move(file)};
@@ -1186,7 +1290,7 @@ std::string_view alignmentName(Alignment alignment) { return kAlignmentNames[std
 
 std::string_view kindName(const SceneObject& object)
 {
-    static constexpr std::string_view kNames[] = {"image", "particle", "text", "sound", "model", "group", "unknown"};
+    static constexpr std::string_view kNames[] = {"image", "particle", "text", "sound", "model", "group", "unknown", "path"};
     static_assert(std::size(kNames) == std::variant_size_v<decltype(SceneObject::content)>);
     return kNames[object.content.index()];
 }
@@ -1265,6 +1369,45 @@ std::optional<std::string> hiddenByPuppet(const Scene& scene, const SceneObject&
         at = parent->second;
     }
     return std::nullopt;
+}
+
+std::expected<const SceneObject*, std::string> lenderOf(const Scene& scene, const ParticleObject& layer, ParticleLoan loan, const ObjectsById& byId)
+{
+    const std::optional<std::int64_t>& id = layer.connected[std::size_t(loan)];
+    if (!id) {
+        std::string unread;
+        for (const std::string& each : layer.connectedUnread[std::size_t(loan)]) unread += (unread.empty() ? "" : ", ") + each;
+        if (unread.empty()) return nullptr;
+        return std::unexpected(std::move(unread));
+    }
+    const auto found = byId.find(*id);
+    if (found == byId.end()) return std::unexpected("its connected layer is not in the scene");
+    const SceneObject& object = *found->second;
+    const std::unexpected other(std::format("its connected layer is of kind {}", kindName(object)));
+    const auto* image = std::get_if<ImageObject>(&object.content);
+    const auto model = image != nullptr ? scene.models.find(image->model) : scene.models.end();
+    switch (loan) {
+    case ParticleLoan::Path:
+        if (const auto* path = std::get_if<PathObject>(&object.content); path == nullptr) return other;
+        else if (path->points.empty()) return std::unexpected("its connected path has no points that are read");
+        return &object;
+    case ParticleLoan::Picture:
+        if (const auto* text = std::get_if<TextObject>(&object.content)) {
+            if (!text->error.empty()) return std::unexpected("its connected text is not read");
+            return &object;
+        }
+        if (model != scene.models.end() && !bendable(model->second)) {
+            return std::unexpected("its connected layer covers the whole scene or passes on what is behind it");
+        }
+        break;
+    case ParticleLoan::Bones: break;
+    }
+    if (model == scene.models.end()) return other;
+    const auto puppet = puppetOf(scene, model->second);
+    // Why, that layer's own entry says.
+    if (!puppet) return std::unexpected("its connected layer's puppet is not drawn");
+    if (loan == ParticleLoan::Bones && (*puppet == nullptr || (*puppet)->bones.empty())) return std::unexpected("its connected layer has no bones");
+    return &object;
 }
 
 double hdrGlowThreshold(double threshold, double feather)
@@ -1534,6 +1677,11 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
     unrun(scene.hdr, std::nullopt, "hdr");
     if (!plainlyOff(scene.hdr)) out.push_back({NotDrawn::Kind::Hdr, std::nullopt, "hdr"});
     bool depth = false;
+    const ObjectsById byId = objectsById(scene);
+    // Those whose path, picture or puppet particles go by.
+    std::set<std::int64_t> lenders;
+    // Those that cannot be gone by, which what is listed of the particles says already.
+    std::set<std::int64_t> refused;
     // What of a particle layer's systems is not drawn; whether any is.
     const auto systemsOf = [&](std::int64_t id, const ParticleObject& layer) {
         bool shows = false;
@@ -1546,7 +1694,8 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
             tell(NotDrawn::Kind::Particles, std::format("{}: {}", shown(file), why));
         };
         std::set<const Material*> looked;
-        const std::vector<PlacedParticles> all = placedParticles(scene.particles, layer.file);
+        const auto path = lenderOf(scene, layer, ParticleLoan::Path, byId);
+        const std::vector<PlacedParticles> all = placedParticles(scene.particles, layer.file, path.has_value());
         std::vector<bool> drawn;
         for (const PlacedParticles& each : all) drawn.push_back(each.reached && each.system != nullptr && each.system->shown());
         const std::vector<ParticleNeed> need = needOf(all, drawn);
@@ -1561,7 +1710,10 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
                 continue;
             }
             if (!placed.system->hidden.empty()) missing(placed.file, placed.system->hidden);
-            if (!placed.reached && placed.system->shown()) {
+            if (placed.strays && placed.system->shown()) {
+                missing(placed.file, "the path that spreads it: " + path.error());
+                if (const auto& id = layer.connected[std::size_t(ParticleLoan::Path)]) refused.insert(*id);
+            } else if (!placed.reached && placed.system->shown()) {
                 missing(placed.file, placed.copied ? "the particles that set it off are not run" : "the particles it goes by are not run");
             }
             std::string parts;
@@ -1572,6 +1724,23 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
             std::ranges::for_each(placed.system->childrenLeftOut, add);
             // As the reader lists a flag it does not know.
             if (restartsLeftOut[i]) add("a child's flags 2");
+            const std::array<bool, kParticleLoans> own = placed.system->borrows();
+            for (std::size_t loan = 0; need[i].runs && loan < kParticleLoans; ++loan) {
+                if (!own[loan]) continue;
+                for (const std::string& each : layer.connectedUnread[loan]) add(std::format("{}: {}", kLoanNames[loan], each));
+                if (!layer.connected[loan]) continue;
+                const auto lender = lenderOf(scene, layer, ParticleLoan(loan), byId);
+                if (!lender) {
+                    add(std::format("{}: {}", kLoanNames[loan], lender.error()));
+                    refused.insert(*layer.connected[loan]);
+                } else {
+                    lenders.insert((*lender)->id);
+                    const auto* line = std::get_if<PathObject>(&(*lender)->content);
+                    if (line != nullptr) std::ranges::for_each(line->leftOut, add);
+                    if (loan == std::size_t(ParticleLoan::Picture) &&
+                        std::ranges::any_of(lookOf(**lender)->effects, [](const EffectInstance& effect) { return !plainlyOff(effect.visible); })) add("the effects on its connected layer");
+                }
+            }
             if (const double most = copiesHeld(*placed.system, 1, 1); need[i].runs && placed.copies > most) {
                 add(std::format("more than {} copies of it at once", std::uint32_t(most)));
             }
@@ -1619,16 +1788,19 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
     std::set<std::int64_t> drawnLayers;
     // What a drawn layer hangs from, whose transform and visibility it is drawn with.
     std::set<std::int64_t> carried;
-    const ObjectsById byId = objectsById(scene);
+    const auto carry = [&](std::optional<std::int64_t> id) {
+        while (id && carried.insert(*id).second) {
+            const auto found = byId.find(*id);
+            id = found != byId.end() ? found->second->parent : std::nullopt;
+        }
+    };
     for (const SceneObject& object : scene.objects) {
         const auto* particles = std::get_if<ParticleObject>(&object.content);
         if (lookOf(object) == nullptr && (particles == nullptr || !systemsOf(object.id, *particles))) continue;
         drawnLayers.insert(object.id);
-        for (std::optional<std::int64_t> parent = object.parent; parent && carried.insert(*parent).second;) {
-            const auto found = byId.find(*parent);
-            parent = found != byId.end() ? found->second->parent : std::nullopt;
-        }
+        carry(object.parent);
     }
+    for (const std::int64_t lender : lenders) carry(lender);
     for (const SceneObject& object : scene.objects) {
         const std::int64_t id = object.id;
         const auto* text = std::get_if<TextObject>(&object.content);
@@ -1636,6 +1808,7 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
         const auto* particles = std::get_if<ParticleObject>(&object.content);
         const bool drawn = drawnLayers.contains(id);
         const bool unseen = !drawn && !carried.contains(id);
+        if (object.pathLeftOut) out.push_back({NotDrawn::Kind::Unknown, id, "path"});
         scripted(object.origin, id, "origin", unseen);
         scripted(object.scale, id, "scale", unseen);
         scripted(object.angles, id, "angles", unseen);
@@ -1749,6 +1922,9 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
             out.push_back({NotDrawn::Kind::Mesh, id, mesh->file});
         } else if (const auto* unknown = std::get_if<UnknownObject>(&object.content)) {
             out.push_back({NotDrawn::Kind::Unknown, id, unknown->member});
+        } else if (std::holds_alternative<PathObject>(object.content) && !lenders.contains(id) && !refused.contains(id)) {
+            // It is there for something that does not go by it: a script, or a system that is not drawn.
+            out.push_back({NotDrawn::Kind::Unknown, id, "path"});
         }
     }
     // Drawn as written.

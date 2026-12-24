@@ -1545,12 +1545,14 @@ void childLists()
 }
 
 // GOAL (P4.607): of colours, linked values, flocks and walls only what is not supported is listed for the user: every word of the documentation's that is supported lists nothing; an input, output, wave or operation that is not known, a sound
-//       key, a colour of a list that follows a setting, a lifetime without its clamp and noise past the limit are listed by name; what is not known of a control point only where the wall goes by it. The six modules left out are listed still.
+//       key, a colour of a list that follows a setting, a lifetime without its clamp and noise past the limit are listed by name; what is not known of a control point only where the wall goes by it. collisionmodelstatic is
+//       listed still, and the five modules that go by another layer are not.
 // WHY-THIS-SHAPE: the exact list of a whole scene for each case, so an entry too many fails as one missing does.
 // CONTROL: control_batch.sh 2026-12-23 (T74b), --phase linkedLists, each restored green, backend/daemon/we_compat/particle_reader.cpp: remapped() not knowing an input (i_input), an output (i_output) or a wave (i_wave) -> "FAIL: list: every
 //       input", "... every output, flock and wall" and "... every operation, wave and component"; passing over what it does not know (i_unknown; one word alone: i_unknown_output, _wave, _operation) -> "FAIL: list: an input not known" and the three after it; not telling of its unread keys (i_sound) -> "... a sound key", of the clamp
 //       (i_clamp) -> "... a lifetime whose clamp is off", of its noise (i_noise) -> "... noise past the limit"; palette() not telling of a setting (i_setting) -> "... a colour that follows a setting"; wall() asking for its point always (i_point) -> "... a wall's unused
-//       control point", points() never telling (i_point_used) -> "... a wall's control point"; passing over one module left out (i_ and its name, six of them) -> "FAIL: list: " and that name.
+//       control point", points() never telling (i_point_used) -> "... a wall's control point"; passing over collisionmodelstatic (i_collisionmodelstatic) -> "FAIL: list: collisionmodelstatic"; not knowing one of the five (i_path_ and its name,
+//       T75a) -> "FAIL: list: the modules that go by another layer".
 void linkedLists()
 {
     const auto file = [](const std::string& initializers, const std::string& operators, const std::string& rest = "", const std::string& emitter = "") {
@@ -1594,12 +1596,8 @@ void linkedLists()
         {"noise past the limit", file("", one(layered) + ", " + one(layered) + ", " + one(R"("output": "opacity")")), motion("the noise of another remapvalue")},
         {"a wall's unused control point", file("", R"({"name": "collisionplane", "controlpoint": 1})", shimmers), ""},
         {"a wall's control point", file("", R"({"name": "collisionplane", "controlpoint": 1, "flags": 1})", shimmers), motion("control point 1's shimmer")},
-        {"movementpath", file("", R"({"name": "movementpath"})"), motion("movementpath")},
-        {"forcepath", file("", R"({"name": "forcepath"})"), motion("forcepath")},
-        {"collisionmodel", file("", R"({"name": "collisionmodel"})"), motion("collisionmodel")},
         {"collisionmodelstatic", file("", R"({"name": "collisionmodelstatic"})"), motion("collisionmodelstatic")},
-        {"layerimage", file("", "", "", R"(, {"name": "layerimage"})"), motion("layerimage emitter")},
-        {"layerpath", file("", "", "", R"(, {"name": "layerpath"})"), motion("layerpath emitter")},
+        {"the modules that go by another layer", file("", R"({"name": "movementpath"}, {"name": "forcepath"}, {"name": "collisionmodel"})", "", R"(, {"name": "layerimage"}, {"name": "layerpath"})"), ""},
     };
     for (const Case& each : cases) {
         Json scene = baseScene();
@@ -1609,6 +1607,138 @@ void linkedLists()
         const std::string got = read ? listed(*read) : "refused: " + read.error();
         check(got == each.want, (std::string("list: ") + each.name).c_str());
         if (got != each.want) std::fprintf(stderr, "  got %s\n", got.c_str());
+    }
+}
+
+// What the user is told of a scene whose particle layer has `connects` as its connections and which has `others` besides.
+std::string listedOfPath(const std::string& particles, const std::string& connects, const std::vector<std::string>& others)
+{
+    Json scene = baseScene();
+    scene["objects"][0].erase("effects");
+    scene["objects"].push_back(fixture(R"({"id": 2, "particle": "particles/top.json")" + (connects.empty() ? "" : R"(, "dependencies": )" + connects) + "}"));
+    for (const std::string& other : others) scene["objects"].push_back(fixture(other));
+    const auto read = readFrom(scene, {{"materials/dot.json", R"({"passes": [{"shader": "genericparticle", "blending": "additive", "textures": ["dot"]}]})"}, {"particles/top.json", particles}});
+    return read ? listed(*read) : "refused: " + read.error();
+}
+std::string pathSystem(const std::string& emitter, const std::string& operators = R"({"name": "movement"})")
+{
+    return std::format(R"({{"maxcount": 10, "material": "materials/dot.json", "emitter": [{}], "operator": [{}], "renderer": [{{"name": "sprite"}}]}})", emitter, operators);
+}
+// Nothing but the path spreads the first; the second gives nothing off without it, and the third is spread besides.
+const std::string kOnPath = pathSystem(R"({"name": "sphererandom", "distancemax": 0})", R"({"name": "movementpath"})"), kStarts = pathSystem(R"({"name": "layerpath"})"), kByPath = pathSystem(R"({"name": "sphererandom", "distancemax": 300})", R"({"name": "movement"}, {"name": "forcepath"})");
+const std::string kPathLayer = R"({"id": 5, "origin": "10 20 0", "path": {"closed": true, "points": [{"id": 0, "mode": 1, "position": "1 2 3", "incoming": "-4 0 0", "outgoing": "4 5 0"}, {"id": 1, "mode": 0, "position": "100 0 0", "incoming": "9 9 9", "outgoing": "9 9 9"}, {"id": 2, "position": "0 50 0"}]}})";
+
+// GOAL (P4.617): a path layer is read as it is written: its points in order, the handles either side of each, none at a corner, and whether it closes; and a particle layer finds the path it goes by among what it is connected to,
+//       the one of the lowest index.
+// CONTROL: control_batch.sh 2026-12-24 (T75a), --phase pathLayers, each restored green. backend/daemon/we_compat/scene.cpp pathFields(): the handles changed about (s_handles), a corner's kept (s_corner) -> "FAIL: a path's points are read ..."; closed not read (s_closed) -> "FAIL: a path is closed where it says so";
+//       connect() taking the last of them (s_index) -> "FAIL: particles go by the connected path of the lowest index".
+void pathLayers()
+{
+    Json scene = baseScene();
+    scene["objects"].push_back(fixture(kPathLayer));
+    scene["objects"].push_back(fixture(R"({"id": 6, "path": {"points": [{"position": "0 0 0"}, {"position": "9 0 0"}]}})"));
+    scene["objects"].push_back(fixture(R"({"id": 2, "particle": "particles/top.json", "dependencies": [{"id": 6, "type": "path", "index": 3}, {"id": 5, "type": "path", "index": 1}, {"id": 6, "type": "path", "index": 2}]})"));
+    const auto read = readFrom(scene, {{"particles/top.json", kOnPath}});
+    check(read.has_value(), "a scene with path layers is read");
+    if (!read) return;
+    const auto object = [&](std::int64_t id) { return std::ranges::find(read->objects, id, &SceneObject::id); };
+    const auto* path = std::get_if<PathObject>(&object(5)->content);
+    const auto* open = std::get_if<PathObject>(&object(6)->content);
+    check(path && open, "an object with a path is a path layer");
+    if (!path || !open) return;
+    const auto is = [](const PathPoint& point, const ParticleVec& position, const ParticleVec& incoming, const ParticleVec& outgoing) {
+        return point.position == position && point.incoming == incoming && point.outgoing == outgoing;
+    };
+    check(path->points.size() == 3 && is(path->points[0], {1, 2, 3}, {-4, 0, 0}, {4, 5, 0}) && is(path->points[1], {100, 0, 0}, {0, 0, 0}, {0, 0, 0}) && is(path->points[2], {0, 50, 0}, {0, 0, 0}, {0, 0, 0}),
+          "a path's points are read with their handles, a corner without");
+    check(path->closed && !open->closed, "a path is closed where it says so");
+    const auto* layer = std::get_if<ParticleObject>(&object(2)->content);
+    const auto lent = layer ? lenderOf(*read, *layer, ParticleLoan::Path, objectsById(*read)) : std::unexpected("");
+    check(lent && *lent != nullptr && (*lent)->id == 5, "particles go by the connected path of the lowest index");
+}
+
+// GOAL (P4.617): of paths exactly what is not followed is listed, once: a system only a path spreads, whose path is missing, is not one, has no points or is connected in a way not understood, is not drawn and listed with why; one that is spread
+//       without it is drawn and the reason listed as a part of it; what a path has that is not followed; an unused path; the path of an object of another kind, which is drawn. A path that works lists nothing, nor do its attachment, its parent, its movement, its "pathquality" or its points' numbers.
+// WHY-THIS-SHAPE: the exact list of a whole scene for each case, so an entry too many fails as one missing does.
+// CONTROL: control_batch.sh 2026-12-24 (T75a), --phase pathLists, each restored green. backend/daemon/we_compat/scene.cpp notDrawn(): the path that failed listed besides (g_twice) -> "FAIL: list: its path has no points"; what spreads it not asked (g_strays) -> "FAIL: list: its path is missing"; connect() silent on what it does not know
+//       (g_type) -> "FAIL: list: a connection of a kind not known"; pathFields() silent on a mode (g_mode) or a key (g_key), or not knowing "pathquality" (g_quality) -> "FAIL: list: points of a mode not known", "... a key not known" and "... a path that works, with all it may have"; notDrawn() silent on an unused one (g_unused) and on a
+//       path of an image (g_besides) -> "FAIL: list: a path nothing goes by" and "FAIL: list: an image with a path".
+void pathLists()
+{
+    const std::string by = R"([{"id": 5, "type": "path", "index": 0}])", top = "particles/top.json", gone = "particles:\"" + top + "\": the path that spreads it: ", part = "particle-motion:\"" + top + "\" (";
+    const auto path = [](const std::string& points, const std::string& rest = "", const std::string& of = "") { return R"({"id": 5, "path": {"points": )" + points + of + "}" + rest + "}"; };
+    const std::string two = R"([{"position": "0 0 0"}, {"position": "9 0 0"}])";
+    struct Case {
+        const char* name;
+        std::string particles;
+        std::string connects;
+        std::vector<std::string> others;
+        std::string want;
+    };
+    const Case cases[] = {
+        {"a path that works", kOnPath, by, {kPathLayer}, ""},
+        {"a path that works, with all it may have", pathSystem(R"({"name": "layerpath", "placement": "sequential"})", R"({"name": "movementpath", "endbehavior": 3}, {"name": "forcepath"})"), by,
+         {path(two, R"(, "name": "way", "parent": 7, "attachment": "tip", "angles": "0 0 1", "scale": "2 2 1", "pathquality": 5, "origin": {"animation": {"c0": [{"frame": 0, "value": 0}, {"frame": 30, "value": 9}], "options": {"fps": 30, "length": 30, "mode": "loop"}}, "value": "0 0 0"})"), R"({"id": 7, "origin": "1 1 0"})"}, ""},
+        {"nothing connected", kOnPath, "", {}, ""},
+        {"other layers named by their ids alone", kOnPath, "[1]", {}, ""},
+        {"its path is missing", kOnPath, by, {}, gone + "its connected layer is not in the scene;"},
+        {"its path is an image", kOnPath, R"([{"id": 1, "type": "path"}])", {}, gone + "its connected layer is of kind image;"},
+        {"its path has no points", kOnPath, by, {path("[]")}, gone + "its connected path has no points that are read;"},
+        {"a connection of a kind not known", kOnPath, R"([{"id": 5, "type": "curve"}])", {}, gone + "a dependency of type curve;"},
+        {"a connection without an id", kOnPath, R"([{"type": "path"}])", {}, gone + "a dependency without a whole-number id and a type;"},
+        {"one that starts on a path that is missing", kStarts, by, {}, part + "its path: its connected layer is not in the scene);"},
+        {"one that starts on a path, nothing connected", kStarts, "", {}, ""},
+        {"one spread without its path", kByPath, by, {}, part + "its path: its connected layer is not in the scene);"},
+        {"points of a mode not known", kOnPath, by, {path(R"([{"position": "0 0 0", "mode": 4}, {"position": "9 0 0"}])")}, part + "a path's points of mode 4);"},
+        {"a key not known", kOnPath, by, {path(two, "", R"(, "wobble": 2)")}, part + "a path's wobble);"},
+        {"a changing point", kOnPath, by, {path(R"([{"position": {"script": "s", "value": "0 0 0"}}, {"position": "9 0 0"}])")}, part + "a path's changing position);"},
+        {"tangentstrength", pathSystem(R"({"name": "sphererandom", "distancemax": 300})", R"({"name": "movement"}, {"name": "forcepath", "tangentstrength": 10})"), by, {kPathLayer}, part + "forcepath's tangentstrength);"},
+        {"a path nothing goes by", pathSystem(R"({"name": "sphererandom", "distancemax": 300})"), "", {kPathLayer}, "unknown:path;"},
+        {"an image with a path", pathSystem(R"({"name": "sphererandom", "distancemax": 300})"), "", {R"({"id": 5, "image": "models/bg.json", "size": "9 9", "path": {"points": []}})"}, "unknown:path;"},
+    };
+    for (const Case& each : cases) {
+        const std::string got = listedOfPath(each.particles, each.connects, each.others);
+        check(got == each.want, (std::string("list: ") + each.name).c_str());
+        if (got != each.want) std::fprintf(stderr, "  got %s\n", got.c_str());
+    }
+}
+
+// GOAL (P4.618): a crafted path costs neither the scene nor more than its share: of 100,000 points 256 are kept, one a billion billion units off is brought within a million, wrong types and lists where a word should be are passed over, and each is listed.
+// CONTROL: control_batch.sh 2026-12-24 (T75a), --phase pathBounds, each restored green, backend/daemon/we_compat/scene.cpp pathFields(): no limit (b_many) -> "FAIL: a path of 100,000 points keeps 256"; no clamp (b_far) -> "FAIL: far points are brought near"; points not read put at the middle (b_wrong) ->
+//       "FAIL: points of wrong types are left out".
+void pathBounds()
+{
+    const auto pathOf = [](const Json& path) -> std::pair<PathObject, std::string> {
+        Json scene = baseScene();
+        scene["objects"][0].erase("effects");
+        scene["objects"].push_back(Json{{"id", 5}, {"path", path}});
+        scene["objects"].push_back(fixture(R"({"id": 2, "particle": "particles/top.json", "dependencies": [{"id": 5, "type": "path"}]})"));
+        const auto read = readFrom(scene, {{"materials/dot.json", R"({"passes": [{"shader": "genericparticle", "blending": "additive", "textures": ["dot"]}]})"}, {"particles/top.json", kOnPath}});
+        check(read.has_value(), "a crafted path does not cost the scene");
+        if (!read) return {};
+        const auto object = std::ranges::find(read->objects, std::int64_t(5), &SceneObject::id);
+        const auto* found = object != read->objects.end() ? std::get_if<PathObject>(&object->content) : nullptr;
+        check(found != nullptr, "a crafted path is a path layer");
+        return {found ? *found : PathObject{}, listed(*read)};
+    };
+    Json many = Json::array();
+    for (int i = 0; i < 100000; ++i) many.push_back(Json{{"position", "1 2 3"}});
+    const auto [full, told] = pathOf(Json{{"points", many}});
+    check(full.points.size() == 256, "a path of 100,000 points keeps 256");
+    check(contains(told, "more than 256 points of a path"), "a path of 100,000 points is listed");
+
+    const auto [far, listedFar] = pathOf(fixture(R"({"points": [{"position": "1e18 -1e300 0", "incoming": "1e30 0 0", "outgoing": "0 0 -1e30"}, {"position": "9 0 0"}]})"));
+    const bool near = far.points.size() == 2 && far.points[0].position == ParticleVec{1e6, -1e6, 0} && far.points[0].incoming == ParticleVec{1e6, 0, 0} && far.points[0].outgoing == ParticleVec{0, 0, -1e6};
+    check(near, "far points are brought near");
+
+    const auto [wrong, listedWrong] = pathOf(fixture(R"({"closed": [1], "points": [{"position": "nan inf 0"}, {"position": [1, 2]}, {"position": {}}, 7, null, [], {}, {"position": "3 4 0", "mode": "x"}, {"position": "9 0 0", "incoming": "1e999 0 0"}]})"));
+    check(wrong.points.size() == 1 && wrong.points[0].position == ParticleVec{3, 4, 0} && !wrong.closed, "points of wrong types are left out");
+    if (wrong.points.size() != 1) std::fprintf(stderr, "  %zu points\n", wrong.points.size());
+    check(contains(listedWrong, "a path's points") && contains(listedWrong, "the mode of a path's points") && contains(listedWrong, "a path's closed"), "wrong types in a path are listed");
+    if (!contains(listedWrong, "a path's closed")) std::fprintf(stderr, "  listed: %s\n", listedWrong.c_str());
+
+    for (const char* points : {R"("0 0 0")", "7", "{}", "null"}) {
+        check(contains(pathOf(fixture(std::string(R"({"points": )") + points + "}")).second, "its connected path has no points that are read"), "a path whose points are no list is listed");
     }
 }
 
@@ -1669,6 +1799,7 @@ int main(int argc, char** argv)
         {"bounds", bounds},         {"openers", openers},   {"textFields", textFields},
         {"puppets", puppets},       {"particles", particles}, {"particleBudget", particleBudget},
         {"childLists", childLists}, {"linkedLists", linkedLists}, {"listedNames", listedNames},
+        {"pathLayers", pathLayers}, {"pathLists", pathLists}, {"pathBounds", pathBounds},
     };
     const std::vector<Phase> real = {{"realItems", realItems}};
     const bool realOnly = argc > 1 && std::string_view(argv[1]) == "real-items";

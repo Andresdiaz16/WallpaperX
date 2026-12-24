@@ -1230,6 +1230,7 @@ void WallpaperManager::prepareSceneViewLocked(SceneSession& session, OutputSize 
     session.renderer->setTime(session.time(now));
     if (session.renderer->setPostProcessing(postProcessing)) session.statusOwed = true;
     session.renderer->prepare(size.width, size.height, shortfall);
+    if (session.renderer->thinnedAnew()) session.statusOwed = true;
 }
 
 void WallpaperManager::runSceneScriptsLocked(SceneSession& session, SteadyTime now) {

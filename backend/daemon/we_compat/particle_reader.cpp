@@ -229,14 +229,6 @@ private:
 // What carries a particle: its place set for it, or its speed, which takes it nowhere without a movement.
 enum class Carried { Place, Speed };
 
-// How an operator that is not run would carry particles away from where they start; nothing for any other, which only slows, holds or
-// changes them.
-std::optional<Carried> carries(const std::string& name)
-{
-    if (name == "movementpath") return Carried::Place;
-    return name == "forcepath" ? std::optional(Carried::Speed) : std::nullopt;
-}
-
 // The small letters of what a file writes: the spellings INFERRED here are the documentation's words run together.
 std::string wordOf(std::string_view written)
 {
@@ -314,10 +306,7 @@ private:
     // Whether there is room for more.
     bool leaveOut(std::string part)
     {
-        if (m_leaves->size() <= kMostLeftOut && !std::ranges::contains(*m_leaves, part)) {
-            m_leaves->push_back(m_leaves->size() < kMostLeftOut ? std::move(part) : "more");
-        }
-        return m_leaves->size() <= kMostLeftOut;
+        return we::leaveOut(*m_leaves, std::move(part));
     }
     // The same for what the file writes there.
     void leaveOut(const std::string& part, std::string_view written) { leaveOut(part + " " + sanitizeForLog(written, 64, LogFraming::Bare)); }
@@ -377,29 +366,41 @@ private:
     {
         ParticleEmitter out;
         const std::string name = module.name("unnamed");
+        using enum ParticleEmitter::Shape;
         if (name == "boxrandom") {
-            out.shape = ParticleEmitter::Shape::Box;
+            out.shape = Box;
+        } else if (name == "layerpath") {
+            out.shape = Path;
+        } else if (name == "layerimage") {
+            out.shape = Picture;
         } else if (name != "sphererandom") {
             leaveOut(name + " emitter");
             return;
         }
-        const bool box = out.shape == ParticleEmitter::Shape::Box;
         out.rate = module.number("rate", out.rate, 0, kMostRate);
         out.instantaneous = std::uint32_t(module.whole("instantaneous"));
-        out.origin = module.vec("origin", {});
-        out.controlPoint = usedPoint(module, "controlpoint");
-        out.directions = module.vec("directions", out.directions);
-        const auto distance = [&](const char* key, const ParticleVec& otherwise) {
-            if (box) return module.vec(key, otherwise);
-            const double one = module.number(key, otherwise[0]);
-            return ParticleVec{one, one, one};
-        };
-        out.distanceMin = distance("distancemin", out.distanceMin);
-        out.distanceMax = distance("distancemax", out.distanceMax);
-        const ParticleVec sign = module.vec("sign", {});
-        for (std::size_t axis = 0; axis < 3; ++axis) out.sign[axis] = signOf(sign[axis]);
-        out.speedMin = module.number("speedmin", 0);
-        out.speedMax = module.number("speedmax", 0);
+        if (out.shape == Path) {
+            out.along = alongPath(module);
+        } else if (out.shape == Picture) {
+            out.within = withinPicture(module);
+        } else {
+            out.origin = module.vec("origin", {});
+            out.controlPoint = usedPoint(module, "controlpoint");
+            out.directions = module.vec("directions", out.directions);
+            const auto distance = [&](const char* key, const ParticleVec& otherwise) {
+                if (out.shape == Box) return module.vec(key, otherwise);
+                const double one = module.number(key, otherwise[0]);
+                return ParticleVec{one, one, one};
+            };
+            out.distanceMin = distance("distancemin", out.distanceMin);
+            out.distanceMax = distance("distancemax", out.distanceMax);
+            const ParticleVec sign = module.vec("sign", {});
+            for (std::size_t axis = 0; axis < 3; ++axis) out.sign[axis] = signOf(sign[axis]);
+        }
+        if (out.shape != Picture) {
+            out.speedMin = module.number("speedmin", out.speedMin);
+            out.speedMax = module.number("speedmax", out.speedMax);
+        }
         out.duration = module.number("duration", 0, 0, kMostSeconds);
         const auto seconds = [&](const char* key) { return module.number(key, 0, 0, kMostSeconds); };
         // INFERRED: each is drawn from between its two, whichever of them is the longer.
@@ -411,11 +412,95 @@ private:
         out.singly = (flags & kSingly) != 0;
         out.hears = module.hearing();
         listUnread(module, "an emitter's");
-        for (std::size_t axis = 0; axis < 3; ++axis) {
+        if (out.borrows()) {
+            // How large what it starts from is only the scene says.
+            m_ownPlaces = m_ownPlaces || out.shape == Picture || out.along.start != out.along.end;
+            m_ownSpeed = std::max({m_ownSpeed, std::abs(out.speedMin), std::abs(out.speedMax)});
+        }
+        for (std::size_t axis = 0; !out.borrows() && axis < 3; ++axis) {
             m_spread = std::max(m_spread, std::abs(out.directions[axis] * out.distanceMax[axis]));
             m_ownSpeed = std::max(m_ownSpeed, std::abs(out.directions[axis]) * std::max(std::abs(out.speedMin), std::abs(out.speedMax)));
         }
         m_out.emitters.push_back(std::move(out));
+    }
+
+    // Whether what `name` counts places by turns back at the end, or starts again.
+    bool goesBack(Module& module, const std::string& name, const char* key)
+    {
+        const std::string end = module.text(key);
+        if (!end.empty() && end != "mirror" && end != "repeat") leaveOut(std::format("{}'s {}", name, key), end);
+        return end == "mirror";
+    }
+
+    // Of a path, `from` one share of its length `to` another.
+    static void between(Module& module, double& from, double& to)
+    {
+        from = module.number("start", from, 0, 1);
+        to = module.number("end", to, 0, 1);
+    }
+
+    ParticleEmitter::Along alongPath(Module& module)
+    {
+        ParticleEmitter::Along out;
+        const std::string placed = module.text("placement");
+        out.sequential = placed == "sequential";
+        if (!placed.empty() && placed != "sequential" && placed != "random") leaveOut("layerpath's placement", placed);
+        out.count = std::floor(module.number("sequencecount", out.count, 1));
+        out.backAndForth = goesBack(module, "layerpath", "sequenceend");
+        between(module, out.start, out.end);
+        out.exponent = module.number("exponent", out.exponent, 0.001, 1000);
+        out.directions = {module.number("along", out.directions[0]), module.number("side", out.directions[1]), module.number("depth", out.directions[2])};
+        return out;
+    }
+
+    static ParticleEmitter::Within withinPicture(Module& module)
+    {
+        ParticleEmitter::Within out;
+        const Json& color = module.member("copylayercolor");
+        out.takesColor = color.is_null() || !isOff(color);
+        out.updates = module.on("updateemissionbitmap");
+        const std::array shares{module.number("speedmin", 0.1), module.number("speedmax", 0.2)};
+        if (module.on("inheritlayermotion")) out.carried = shares;
+        out.offMin = module.vec("offsetmin", {});
+        out.offMax = module.vec("offsetmax", {});
+        return out;
+    }
+
+    ParticleMovement movement(Module& module)
+    {
+        ParticleMovement out{.gravity = module.vec("gravity", {}), .drag = module.number("drag", 0, -1000, 1000)};
+        const std::int64_t flags = module.flags(kWorldGravity | kGravityOnlyMoving);
+        out.worldGravity = (flags & kWorldGravity) != 0;
+        out.onlyMoving = (flags & kGravityOnlyMoving) != 0;
+        out.gravityLimit = module.number("gravityspeedlimit", 0, 0);
+        out.term = termOf(module);
+        m_ownSpeed = std::max(m_ownSpeed, length(out.gravity));
+        return out;
+    }
+
+    // Goes along the path in place of a movement.
+    ParticleTravel travel(Module& module)
+    {
+        ParticleTravel out;
+        // What a file writes as a number is one of these, counted in the documentation's order. INFERRED but for 2, to repeat.
+        const auto choose = [&](const char* key, std::size_t count) {
+            const double read = module.number(key, 0);
+            if (read >= 0 && read < double(count)) return std::size_t(read);
+            leaveOut(std::format("movementpath's {} {}", key, read));
+            return std::size_t(0);
+        };
+        using enum ParticleTravel::End;
+        static constexpr std::optional<ParticleTravel::End> kEnds[] = {std::nullopt, Stop, Repeat, Mirror, Delete, Release};
+        out.then = kEnds[choose("endbehavior", std::size(kEnds))];
+        out.by = ParticleTravel::By(choose("travelmode", 3));
+        out.loosely = choose("mode", 2) == 1;
+        out.speedMin = module.number("speedmin", out.speedMin);
+        out.speedMax = module.number("speedmax", out.speedMax);
+        out.laps = module.number("laps", out.laps);
+        between(module, out.start, out.end);
+        out.own = movement(module);
+        m_travels = true;
+        return out;
     }
 
     void initializer(Module& module)
@@ -511,14 +596,14 @@ private:
 
     static ParticleColoring hues(Module& module)
     {
-        // INFERRED: the clips of the two stock files that write next to nothing show any hue, none less than half as strong or bright as it can be.
+        // INFERRED: as strong and bright as half of what they can be at least.
         ParticleHues out;
         const std::array<const char*, 3> least{"huemin", "saturationmin", "valuemin"}, most{"huemax", "saturationmax", "valuemax"};
         for (std::size_t i = 0; i < 3; ++i) {
             out.min[i] = module.number(least[i], out.min[i], 0, 1);
             out.max[i] = module.number(most[i], out.max[i], 0, 1);
         }
-        out.steps = std::floor(module.number("huesteps", 0, 0));
+        out.steps = std::floor(module.number("huesteps", out.steps, 0));
         return out;
     }
 
@@ -631,13 +716,14 @@ private:
         const auto then = std::ranges::find(kThen, std::string_view(behavior), &std::pair<std::string_view, ParticleWall::Then>::first);
         if (then != std::end(kThen)) out.then = then->second;
         else if (!behavior.empty()) leaveOut(name + "'s collisionbehavior", behavior);
-        const std::int64_t flags = module.flags((shape == Edges ? 0 : kAtControlPoint) | kByEdge | kStopsTurning);
+        const bool placed = shape != Edges && shape != Bones;
+        const std::int64_t flags = module.flags((placed ? kAtControlPoint : 0) | kByEdge | kStopsTurning);
         out.byEdge = (flags & kByEdge) != 0;
         out.stopsTurning = (flags & kStopsTurning) != 0;
-        if ((flags & kAtControlPoint) != 0 && shape != Edges) {
+        if ((flags & kAtControlPoint) != 0 && placed) {
             out.point = usedPoint(module, "controlpoint");
             if (!out.point) return still(name + "'s control point", 0);
-        } else if (shape != Edges) {
+        } else if (placed) {
             // Without its flag it counts for nothing.
             (void)module.member("controlpoint");
         }
@@ -672,9 +758,7 @@ private:
             number("count", out.count, 1e-3);
             const ParticleVec bounds = module.vec("bounds", {out.bounds[0], out.bounds[1], 0});
             out.bounds = {bounds[0], bounds[1]};
-            const std::string end = module.text("limitbehavior");
-            out.backAndForth = end == "mirror";
-            if (!end.empty() && end != "mirror" && end != "repeat") leaveOut(name + "'s limitbehavior", end);
+            out.backAndForth = goesBack(module, name, "limitbehavior");
         };
         const auto missing = [&] {
             leaveOut(name + "'s control point");
@@ -791,15 +875,24 @@ private:
             m_out.operators.emplace_back(out);
         };
         if (name == "movement") {
-            // Wallpaper Engine takes the first alone.
-            if (std::exchange(m_moves, true)) return;
-            ParticleMovement out{.gravity = module.vec("gravity", {}), .drag = module.number("drag", 0, -1000, 1000)};
-            const std::int64_t flags = module.flags(kWorldGravity | kGravityOnlyMoving);
-            out.worldGravity = (flags & kWorldGravity) != 0;
-            out.onlyMoving = (flags & kGravityOnlyMoving) != 0;
-            out.gravityLimit = module.number("gravityspeedlimit", 0, 0);
+            // Wallpaper Engine takes the first of these two kinds alone.
+            if (std::exchange(m_moves, true)) {
+                if (m_travels) leaveOut("a movement after a movementpath");
+                return;
+            }
+            m_out.operators.emplace_back(movement(module));
+        } else if (name == "movementpath") {
+            if (std::exchange(m_moves, true)) return (void)leaveOut(m_travels ? "a second movementpath" : "a movementpath after a movement");
+            m_out.operators.emplace_back(travel(module));
+        } else if (name == "forcepath") {
+            ParticleCurrent out;
+            between(module, out.start, out.end);
+            // What Wallpaper Engine calls the strength along it is not known: written as "tangentstrength" it passes it over, so that is left unread.
+            out.draws = module.number("attraction", out.draws);
+            out.damping = module.number("damping", 0, 0);
+            out.reach = module.number("radius", 0, 0);
             out.term = termOf(module);
-            m_ownSpeed = std::max(m_ownSpeed, length(out.gravity));
+            m_pathPushes = std::max({m_pathPushes, std::abs(out.along), std::abs(out.draws)});
             m_out.operators.emplace_back(out);
         } else if (name == "angularmovement") {
             m_out.operators.emplace_back(ParticleTurning{module.vec("force", {}), module.number("drag", 0, -1000, 1000), termOf(module)});
@@ -944,11 +1037,12 @@ private:
             return wall(module, name, ParticleWall::Shape::Rectangle);
         } else if (name == "collisionsphere") {
             return wall(module, name, ParticleWall::Shape::Sphere);
+        } else if (name == "collisionmodel") {
+            return wall(module, name, ParticleWall::Shape::Bones);
         } else if (name == "collisionbounds") {
             return wall(module, name, ParticleWall::Shape::Edges);
         } else {
-            const std::optional<Carried> by = carries(name);
-            still(name, by ? module.number("speedmax", kMost) : 0, by.value_or(Carried::Speed));
+            still(name, 0);
             return;
         }
         listUnread(module, name + "'s");
@@ -1075,7 +1169,9 @@ private:
         const bool moves = m_ownPlaces || (m_moves && std::max(m_ownSpeed, m_pushes) > 0);
         const auto& [places, speeds] = m_missing;
         const Missing& missing = m_moves && speeds.reach > places.reach ? speeds : places;
-        if (!moves && m_spread < m_width && missing.reach * m_out.longestLife() > m_width) astray("the " + missing.part + " that spreads it");
+        if (moves || m_spread >= m_width) return;
+        m_out.needsPath = m_travels || (m_moves && m_pathPushes > 0);
+        if (!m_out.needsPath && missing.reach * m_out.longestLife() > m_width) astray("the " + missing.part + " that spreads it");
     }
 
     const Json& m_file;
@@ -1095,6 +1191,9 @@ private:
     // The strongest force on them, and whether something else puts them apart.
     double m_pushes = 0;
     bool m_ownPlaces = false;
+    // What a path of the scene's does to them, where there is one: takes them along, and the strongest force.
+    bool m_travels = false;
+    double m_pathPushes = 0;
     // Those its operators' remaps take so far.
     int m_noises = 0;
     // Of what is not run, the part that would have carried them furthest a second; one for each Carried.
@@ -1390,6 +1489,20 @@ std::array<bool, kControlPoints> ParticleSystem::pointsUsed() const
     return out;
 }
 
+std::array<bool, kParticleLoans> ParticleSystem::borrows() const
+{
+    std::array<bool, kParticleLoans> out{};
+    for (const ParticleEmitter& emitter : emitters) {
+        if (const auto loan = emitter.borrows()) out[std::size_t(*loan)] = true;
+    }
+    for (const ParticleOperator& each : operators) {
+        const auto* wall = std::get_if<ParticleWall>(&each);
+        if (std::holds_alternative<ParticleTravel>(each) || std::holds_alternative<ParticleCurrent>(each)) out[std::size_t(ParticleLoan::Path)] = true;
+        if (wall != nullptr && wall->shape == ParticleWall::Shape::Bones) out[std::size_t(ParticleLoan::Bones)] = true;
+    }
+    return out;
+}
+
 bool ParticleSystem::followsPointer() const
 {
     const auto under = [](const ParticleOperator& each) {
@@ -1417,9 +1530,15 @@ bool ParticleSystem::stepped() const
     });
 }
 
+bool leaveOut(std::vector<std::string>& list, std::string part)
+{
+    if (list.size() <= kMostLeftOut && !std::ranges::contains(list, part)) list.push_back(list.size() < kMostLeftOut ? std::move(part) : "more");
+    return list.size() <= kMostLeftOut;
+}
+
 ParticleSystem readParticleSystem(const Json& file) { return Reader(file).read(); }
 
-std::vector<PlacedParticles> placedParticles(const ParticleSystems& systems, const std::string& file)
+std::vector<PlacedParticles> placedParticles(const ParticleSystems& systems, const std::string& file, bool pathThere)
 {
     std::vector<PlacedParticles> out;
     std::vector<PlacedParticles> without;
@@ -1447,6 +1566,8 @@ std::vector<PlacedParticles> placedParticles(const ParticleSystems& systems, con
         }
         each.reached = there[i];
         eachSource(out, i, [&](const PointSource& source) { each.reached = each.reached && !(source.particles && wrong(*source.particles)); });
+        each.strays = !pathThere && each.system->needsPath && each.system->maxCount > 0;
+        each.reached = each.reached && !each.strays;
     }
     std::ranges::move(without, std::back_inserter(out));
     return out;

@@ -325,7 +325,8 @@ public:
     // kKeyframeTiming is Continuous and an animation plays), so every frame the caller's frame-rate cap allows
     // differs. A second on where the last prepare() had no memory for a text, an album picture or particles, which the next
     // one then tries again.
-    // time() also while the sound moves something seen (setSound()).
+    // time() also while the sound moves something seen (setSound()), and for a picture particles are given off by that is still to be
+    // looked at, a second after it last was.
     std::optional<double> nextChange() const { return orSooner(nextMove()); }
     // Its two parts: without those second tries, the sound and what follows the pointer, so nothing where motion() is still; and
     // that, or the next such try, or time() for the sound or while what follows the pointer has not caught up with it, if sooner.
@@ -438,6 +439,9 @@ public:
     // the system fonts taken for characters a font lacks, in the text as last laid out: ask after the
     // prepare() that follows a change. Reads no font.
     std::vector<NotDrawn> notDrawn() const;
+    // Whether a text that particles are given off by came to have, or no longer has, fewer places than its size asks for since this was last asked: notDrawn()
+    // lists that.
+    bool thinnedAnew() { return std::exchange(m_thinnedAnew, false); }
     const TextureMemory& textureMemory() const { return m_textureMemory; }
     // The effects it draws when shown, over every layer.
     std::size_t effectsDrawn() const;
@@ -483,6 +487,8 @@ private:
     struct ParticleRope;
     struct ParticleQuads;
     struct ParticleOwner;
+    struct Lender;
+    struct LentText;
     class Builder;
     // Width and height per entry of m_canvases.
     using CanvasSizes = std::vector<std::array<std::uint32_t, 2>>;
@@ -635,6 +641,18 @@ private:
     void posePuppet(PuppetLayer& puppet, const Moment& at);
     // Every particle system brought to time(), those of hidden layers too, so that they are found where they would be once shown.
     void stepParticles(const Moment& at);
+    // The pictures given off by particles as they are now, those that are to change looked at about once a second.
+    void look(const Moment& at);
+    // What a lent text's picture is to be made from now.
+    LentText wantedOf(const Lender& lender, const Moment& at) const;
+    // One text's picture; whether it had to be drawn for that.
+    bool lookAtText(Lender& lender, const Moment& at);
+    // When a frame is due for look() to do what it still owes there, or for what changes by itself; nothing where it owes nothing.
+    std::optional<double> lookDue(const Lender& lender, const Moment& at) const;
+    // Those whose picture a layer shown gives off particles by, as showNodes() left them.
+    template <class OnLender> void eachPictureSeen(OnLender&& with) const;
+    // What the layer's systems take from others, and where those are; `toLayer`: from the scene to the layer.
+    void lend(ParticleLayer& layer, const PuppetMatrix& toLayer, const Moment& at);
     // Where the control points of that system are now, whatever they go by.
     ParticlePoints pointsOf(const ParticleLayer& layer) const;
     // How much of it is over by the clock on the wall.
@@ -704,6 +722,9 @@ private:
     // The systems drawn, by Draw::particles, and where they stand, by ParticleLayer::running.
     std::vector<ParticleLayer> m_particleLayers;
     std::vector<ParticleOwner> m_particleOwners;
+    // The layers whose path, picture or bones particles go by, by ParticleLayer::lent.
+    std::vector<Lender> m_lenders;
+    bool m_thinnedAnew = false;
     std::shared_ptr<SceneParticles> m_particles;
     // What stepParticles() left to draw, over every system shown: one a sprite, and one a piece of a rope.
     std::uint32_t m_particleQuads = 0;

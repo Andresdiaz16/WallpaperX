@@ -8,6 +8,7 @@
 // kept as text, and textures and shaders as the names the files give. The files are untrusted:
 // every count and size is bounded, and a malformed file refuses the scene with a reason.
 
+#include "particle_path.h"
 #include "particles.h"
 #include "playback.h"
 #include "puppet.h"
@@ -316,6 +317,10 @@ struct ParticleObject {
     std::map<std::string, Field<Constant>> unset;
     // Members of its "instanceoverride" that hold something else, which are drawn as if they were not there.
     std::vector<std::string> unread;
+    // The layer it takes each kind of ParticleLoan from, by its id: of those its "dependencies" name, the one of lowest "index".
+    std::array<std::optional<std::int64_t>, kParticleLoans> connected{};
+    // What of its "dependencies" is not understood, a phrase each: of that kind, or where it is connected to none, what may be of any.
+    std::array<std::vector<std::string>, kParticleLoans> connectedUnread;
 };
 // A text layer. Its stored box (`size`) is the editor's own measure of the words, so it is not kept.
 struct TextObject {
@@ -360,6 +365,14 @@ struct TextObject {
     static std::optional<Edge> horizontalEdge(std::string_view word);
     static std::optional<Edge> verticalEdge(std::string_view word);
 };
+// A line that particles go along or start from (ParticleObject::connected); it draws nothing itself.
+struct PathObject {
+    // kMaxPathPoints at most.
+    std::vector<PathPoint> points;
+    bool closed = false;
+    // What of it is not followed, a phrase each: "a path's changing position".
+    std::vector<std::string> leftOut;
+};
 // The kinds below are recognised and kept, with the file each names, but not drawn.
 struct SoundObject {
     std::vector<std::string> files;
@@ -399,10 +412,12 @@ struct SceneObject {
     // The point of its parent's puppet it is pinned to (PuppetAttachment::name), which its transform then composes with
     // after the parent's; empty for none. One its parent's puppet does not have is as none, and notDrawn() lists it.
     std::string attachment;
-    std::variant<ImageObject, ParticleObject, TextObject, SoundObject, MeshObject, GroupObject, UnknownObject> content;
+    // It has a path too, which is not followed.
+    bool pathLeftOut = false;
+    std::variant<ImageObject, ParticleObject, TextObject, SoundObject, MeshObject, GroupObject, UnknownObject, PathObject> content;
 };
 
-// "image", "particle", "text", "sound", "model", "group" or "unknown".
+// "image", "particle", "text", "sound", "model", "group", "unknown" or "path".
 std::string_view kindName(const SceneObject& object);
 // What the object is drawn with as a layer: an image layer itself, or the look of a text layer that is
 // read; null for any other.
@@ -486,6 +501,11 @@ std::expected<std::shared_ptr<const Puppet>, std::string> puppetOf(const Scene& 
 using ObjectsById = std::unordered_map<std::int64_t, const SceneObject*>;
 ObjectsById objectsById(const Scene& scene);
 std::optional<std::string> hiddenByPuppet(const Scene& scene, const SceneObject& object, const ObjectsById& byId);
+// By ParticleLoan, what of a system goes by it.
+inline constexpr std::array<std::string_view, kParticleLoans> kLoanNames{"its path", "layerimage emitter", "collisionmodel"};
+// The layer whose path, picture or puppet the particles of `layer` go by; null where none is connected, and so nothing comes of what goes by it, as in
+// Wallpaper Engine; or why it lends none, a phrase: one connected cannot, or it is not understood whether one is.
+std::expected<const SceneObject*, std::string> lenderOf(const Scene& scene, const ParticleObject& layer, ParticleLoan loan, const ObjectsById& byId);
 // The same for one object alone, which builds the lookup.
 std::optional<std::string> hiddenByPuppet(const Scene& scene, const SceneObject& object);
 

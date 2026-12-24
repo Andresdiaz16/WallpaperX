@@ -68,6 +68,11 @@ inline constexpr double kMostSingly = 60;
 
 using ParticleVec = std::array<double, 3>;
 
+// What particles take from other layers of the scene that theirs is connected to: a path layer's line, the picture of an image or a text layer, the
+// bones of a puppet (ParticleObject::connected).
+enum class ParticleLoan { Path, Picture, Bones };
+inline constexpr std::size_t kParticleLoans = 3;
+
 // What a particle has where its system gives it none, in seconds and units (INFERRED).
 inline constexpr double kDefaultParticleLife = 1;
 inline constexpr double kDefaultParticleSize = 20;
@@ -111,12 +116,13 @@ struct ParticlePointRule {
 };
 
 struct ParticleEmitter {
-    enum class Shape { Sphere, Box };
+    enum class Shape { Sphere, Box, Path, Picture };
     // Its particles start somewhere between two distances from its origin: in a ball, evenly, pressed flat along the axes it does not
-    // spread along; or on each axis by itself.
+    // spread along; or on each axis by itself. Or on the connected path, or where there is something of the connected picture: `along` and `within` say
+    // how then, and of the others only what they give off, when and how fast counts.
     Shape shape = Shape::Sphere;
     // Particles a second.
-    double rate = 5;
+    double rate = 10;
     // Emitted at once as the system starts, and by a periodic one as each of its periods begins.
     std::uint32_t instantaneous = 0;
     // From the control point it starts from; one of a number there is not stands on the system's own place.
@@ -130,6 +136,31 @@ struct ParticleEmitter {
     ParticleVec distanceMax{256, 256, 256};
     // Per axis: only the positive side of it, only the negative, or 0 for both.
     std::array<int, 3> sign{};
+    // On a path from `start` to `end`, in shares of its length.
+    struct Along {
+        bool sequential = false;
+        // Particles till one is at the end, both ends among them; and whether they then go back the way they came.
+        double count = 32;
+        bool backAndForth = false;
+        double start = 0;
+        double end = 1;
+        // By chance: as ParticleInitializer's.
+        double exponent = 1;
+        // Which way they leave it: on, to the left of that, and out of its plane.
+        ParticleVec directions{1, 0, 0};
+    };
+    Along along;
+    struct Within {
+        // Its colours multiply what the system gives.
+        bool takesColor = true;
+        // It is looked at again as it changes, about once a second.
+        bool updates = false;
+        // Of the speed the place it starts at moves with, between two shares; nothing for none.
+        std::optional<std::array<double, 2>> carried;
+        ParticleVec offMin{};
+        ParticleVec offMax{};
+    };
+    Within within;
     // Units a second, away from the origin.
     double speedMin = 0;
     double speedMax = 0;
@@ -149,6 +180,12 @@ struct ParticleEmitter {
     // One a frame at most, for which a frame is a 60th of a second (INFERRED), so that the frame rate does not show.
     bool singly = false;
 
+    // What it takes from another layer.
+    std::optional<ParticleLoan> borrows() const
+    {
+        if (shape == Shape::Path) return ParticleLoan::Path;
+        return shape == Shape::Picture ? std::optional(ParticleLoan::Picture) : std::nullopt;
+    }
     // It gives something off at once again as each of its periods begins.
     bool burstsAgain() const { return periodic && instantaneous > 0; }
     // The most it can have alive of particles that live so long, its rate `count` times what the file says; without what it gives off
@@ -300,11 +337,12 @@ struct ParticleRemap {
     double of(double own, double value, double times = 1) const;
 };
 
-// By hue, saturation and brightness, each by itself from 0 to 1; `steps`: into how many even parts the hues fall, 0 for any hue.
+// By hue, saturation and brightness, each by itself from 0 to 1; `steps`: how many even steps the hues take from the first to the last, both among
+// them. 0 for any hue (INFERRED).
 struct ParticleHues {
     ParticleVec min{0, 0.5, 0.5};
     ParticleVec max{1, 1, 1};
-    double steps = 0;
+    double steps = 5;
 };
 // One of a few, each of its hue, saturation and brightness moved by up to so much either way.
 struct ParticlePalette {
@@ -347,6 +385,29 @@ struct ParticleMovement {
     // Gravity leaves alone what has come to rest.
     bool onlyMoving = false;
     ParticleTerm term;
+};
+// Goes along the connected path in place of a movement of its own.
+struct ParticleTravel {
+    static constexpr bool kForce = true;
+    // What drives it: units of the path a second; hundredths of the way a second; or so many times the way in its life.
+    enum class By { Distance, Progress, Life };
+    enum class End { Stop, Repeat, Mirror, Delete, Release };
+    By by = By::Distance;
+    // Each particle's own, between the two.
+    double speedMin = 100;
+    double speedMax = 100;
+    double laps = 1;
+    // Nothing: it stops at the end of an open path and starts again on a closed one.
+    std::optional<End> then;
+    // In shares of its length, the way going from the first to the second.
+    double start = 0;
+    double end = 1;
+    // It moves as it would without the path too, and is carried along by it.
+    bool loosely = false;
+    // What it moves by then, and once let go.
+    ParticleMovement own;
+
+    End endOn(bool closed) const { return then.value_or(closed ? End::Repeat : End::Stop); }
 };
 struct ParticleTurning {
     static constexpr bool kForce = false;
@@ -492,11 +553,26 @@ struct ParticleFlocking {
     double fastest = 0;
     ParticleTerm term;
 };
+// Driven along the connected path as by a current, and drawn to it.
+struct ParticleCurrent {
+    static constexpr bool kForce = true;
+    // Units a second a second along it; and toward it, for each unit away.
+    double along = 10;
+    double draws = 10;
+    // The share of its speed a particle loses a second.
+    double damping = 0;
+    // Less the further from the path up to this; 0 for as much everywhere.
+    double reach = 0;
+    // In shares of its length; it drives from the first to the second.
+    double start = 0;
+    double end = 1;
+    ParticleTerm term;
+};
 // Particles do not pass it.
 struct ParticleWall {
     static constexpr bool kForce = true;
-    // Plane: they stay on the side `normal` points to. Rectangle: from that side alone. Edges: the scene's.
-    enum class Shape { Plane, Rectangle, Sphere, Edges };
+    // Plane: they stay on the side `normal` points to. Rectangle: from that side alone. Edges: the scene's. Bones: capsules round those of the connected puppet.
+    enum class Shape { Plane, Rectangle, Sphere, Edges, Bones };
     enum class Then { Bounce, Slide, Stop, Delete };
     Shape shape = Shape::Plane;
     Then then = Then::Bounce;
@@ -519,7 +595,7 @@ struct ParticleWall {
 };
 using ParticleOperator = std::variant<ParticleMovement, ParticleTurning, ParticleFade, ParticleChange, ParticleSwing, ParticleTurbulence, ParticlePull,
                                       ParticleVortex, ParticleTether, ParticleStretch, ParticleBrake, ParticleCap, ParticleInherit, ParticleRemap,
-                                      ParticleFlocking, ParticleWall>;
+                                      ParticleFlocking, ParticleWall, ParticleTravel, ParticleCurrent>;
 inline bool isForce(const ParticleOperator& each)
 {
     const auto force = [](const auto& part) {
@@ -643,6 +719,8 @@ struct ParticleSystem {
     bool shown() const { return hidden.empty() && !unseen && maxCount > 0; }
     // Its particles would not be where its file has them, or none of its emitters is known, so what goes by them would not be either.
     bool astray = false;
+    // The path a layer connects it to is all that keeps its particles from lying on one another as a bright spot.
+    bool needsPath = false;
     // Whether it has particles, drawn or not, which may set off its children.
     bool runs() const { return maxCount > 0 && !emitters.empty() && !astray; }
     // Of those places, how many reach along that one of its trails.
@@ -671,6 +749,8 @@ struct ParticleSystem {
     // Something of it follows the sound.
     bool hears() const;
     std::array<bool, kControlPoints> pointsUsed() const;
+    // What it takes from other layers, by ParticleLoan.
+    std::array<bool, kParticleLoans> borrows() const;
     bool followsPointer() const;
     // An operator is a force (isForce()), or the movement or the turning does more than fall and slow: it is followed step by step.
     bool stepped() const;
@@ -696,6 +776,8 @@ struct PlacedParticles {
     double copies = 1;
     // Whatever sets it off and places it runs, and as its files have it.
     bool reached = true;
+    // Not `reached`, as it needs a path that cannot be followed.
+    bool strays = false;
     // Its parent's file has it begin again with periods where that is not supported.
     bool restartLeftOut = false;
 };
@@ -715,7 +797,8 @@ double copiesHeld(const ParticleSystem& system, double count, double lifetime);
 // The system of `file`, then each of its children with theirs, in drawing order (INFERRED: a child over its parent). A file among
 // its own children is taken once. Past the kMaxLayerSystems there is room for, one entry without a system stands for the rest;
 // after them all comes one for each file not read or nested too deep, which takes no system's place, as many at most.
-std::vector<PlacedParticles> placedParticles(const ParticleSystems& systems, const std::string& file);
+// `pathThere`: false where the layer is, or may be, connected to a path that cannot be followed (lenderOf()).
+std::vector<PlacedParticles> placedParticles(const ParticleSystems& systems, const std::string& file, bool pathThere = true);
 
 // What one system of a layer is to what is seen of all of them.
 struct ParticleNeed {

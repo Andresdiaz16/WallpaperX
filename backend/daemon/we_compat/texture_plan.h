@@ -9,6 +9,7 @@
 #include "texture.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -77,6 +78,8 @@ struct BudgetPlan {
 BudgetPlan planBudget(std::span<const Texture* const> textures, bool blocksSampled, std::uint64_t budget,
                       const std::vector<bool>& copied = {});
 
+// The 16 pixels of one 4x4 block, rows from the top, each R, G, B, A.
+std::array<std::array<std::uint8_t, 4>, 16> decodeBlock(TextureFormat format, const std::uint8_t* block);
 // 4x4-block pictures to R, G, B, A bytes, `width` x `height`. `blocks` must hold every block.
 std::vector<std::uint8_t> decodeBlocks(TextureFormat format, std::span<const std::uint8_t> blocks, std::uint32_t width,
                                        std::uint32_t height);
