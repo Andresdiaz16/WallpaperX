@@ -5139,6 +5139,8 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
     // SceneStatus::settingsNotApplied for this pass.
     std::string sceneNotApplied;
     MonitorState::SceneBuilt sceneBuilt;
+    // sceneBuilt has the screen's sentence and the note on its pictures; else, for want of memory, neither.
+    bool sceneSaid = false;
     // The layout this pass has built the scene's view of its target for.
     std::optional<Placement> sceneViewFor;
     // The moment of the scene this pass prepares and draws: one, as its text is laid out when prepared.
@@ -5316,7 +5318,15 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
                         sceneBuilt = MonitorState::SceneBuilt{wallpaperSeq, scene->status, scene->renderer->glowKind(),
                                                               scene->renderer->texturesUnder()};
                         sceneBuilt.status.settingsNotApplied = std::move(sceneNotApplied);
-                        sceneBuilt.status.picturesNotCompressed = scene->copiesNote();
+                        try {
+                            std::string partly = scene->partlySupportedOn(drawnAt);
+                            sceneBuilt.status.picturesNotCompressed = scene->copiesNote();
+                            sceneBuilt.status.partlySupported = std::move(partly);
+                            sceneSaid = true;
+                        } catch (const std::exception&) {
+                            // Said with a later frame, as settleSceneStatusLocked() does.
+                            scene->statusOwed = true;
+                        }
                     }
                 }
             }
@@ -5484,9 +5494,19 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
             if (*kind == Drawable::Clip) firstPicture = noteFirstPictureLocked(it->second, *clip->pipeline);
             if (*kind == Drawable::Scene) {
                 // What GetStatus reports as "scene": nothing until this wallpaper's first build.
-                const MonitorState::SceneBuilt& was = it->second.sceneBuilt;
+                MonitorState::SceneBuilt& was = it->second.sceneBuilt;
+                // Out of both while they are compared, as moving them takes no memory.
+                std::string partly, pictures;
+                if (!sceneSaid && was.forSeq == wallpaperSeq) {
+                    partly.swap(was.status.partlySupported);
+                    pictures.swap(was.status.picturesNotCompressed);
+                }
                 if (was.forSeq != wallpaperSeq || !was.status.saysAs(sceneBuilt.status)) m_pictureReportOwed = true;
-                it->second.sceneBuilt = std::move(sceneBuilt);
+                was = std::move(sceneBuilt);
+                if (!sceneSaid) {
+                    was.status.partlySupported.swap(partly);
+                    was.status.picturesNotCompressed.swap(pictures);
+                }
                 it->second.sceneLeftAt.reset();
             }
             // A render asked for and delivered is the GPU working, so it clears a failure an

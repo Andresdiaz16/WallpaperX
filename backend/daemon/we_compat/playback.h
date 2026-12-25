@@ -51,6 +51,12 @@ struct Playback {
 // Either way, so that every place worked out with it is finite. In script_library.js too.
 inline constexpr double kMaxPlaybackRate = 1000;
 
+// The moment one that plays once gets to its end, forwards or backwards.
+inline double endOf(const Track& track, const Playback& playback)
+{
+    return playback.at + ((playback.rate < 0 ? 0 : track.length) - playback.from) / playback.rate / track.fps;
+}
+
 struct Playhead {
     double frame = 0;
     // The same as Playback::from has it, which tells the way back of a mirrored one from the way there.
@@ -95,7 +101,7 @@ inline Playhead playhead(const Track& track, const Playback& playback, double se
     if (once) {
         if (rate == 0) return standing(playback.from, since);
         // It stops on the moment it gets there, between two steps or not.
-        const double last = playback.at + (end - playback.from) / rate / track.fps;
+        const double last = endOf(track, playback);
         if (seconds >= last) return standing(end, last);
         Playhead out = standing(std::clamp(gone, 0.0, track.length), since);
         out.ended = false;

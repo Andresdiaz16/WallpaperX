@@ -3,7 +3,9 @@
 #include "puppet.h"
 
 #include "byte_cursor.h"
+#include "json_document.h"
 #include "scene.h"
+#include "we_read_object.h"
 
 #include <algorithm>
 #include <cctype>
@@ -74,9 +76,27 @@ std::optional<PuppetMatrix> place(ByteCursor& read)
     return out;
 }
 
+// Whether a bone's settings, some twenty numbers, have it swing, held back and pulled, which no bone does here. Settings that
+// cannot be read, or are far longer than any, are taken to.
+bool swings(std::string_view settings)
+{
+    if (settings.empty()) return false;
+    if (settings.size() > kMaxScenePartBytes) return true;
+    // On every bone that has settings, those that do not swing among them. INFERRED: where it ends, and its mass.
+    static constexpr UnusedKey kKeys[] = {{"tp", std::nullopt, {}}, {"tm", std::nullopt, {}}};
+    const auto read = parseJsonDocument(settings, "a bone's settings");
+    if (!read) return true;
+    bool asks = false;
+    ReadObject(*read).eachMember([&](const std::string& key, const auto& written, bool) {
+        asks = asksForSomething(key, written, kKeys);
+        return !asks;
+    });
+    return asks;
+}
+
 // `version` is the section's: from 2 on, the bones may be followed by the pose they stand in (spec_models.md, "Skeleton
 // section").
-std::expected<std::vector<PuppetBone>, std::string> skeleton(std::string_view body, unsigned version)
+std::expected<std::vector<PuppetBone>, std::string> skeleton(std::string_view body, unsigned version, UnmetList& unmet)
 {
     ByteCursor read(body);
     const auto count = read.u32();
@@ -84,6 +104,7 @@ std::expected<std::vector<PuppetBone>, std::string> skeleton(std::string_view bo
     std::vector<PuppetBone> out;
     // Each bone's place at rest in the mesh's space.
     std::vector<PuppetMatrix> world;
+    bool swinging = false;
     for (std::uint32_t i = 0; i < *count; ++i) {
         if (!read.text()) return Fail(std::format("bone {} has no name", i));
         read.u32();
@@ -93,13 +114,16 @@ std::expected<std::vector<PuppetBone>, std::string> skeleton(std::string_view bo
         if (bytes != 64u) return Fail(std::format("bone {}'s matrix is not 64 bytes", i));
         const auto bind = place(read);
         if (!bind) return Fail(std::format("bone {}'s matrix is not a place: 16 numbers, the last row 0, 0, 0, 1", i));
-        if (!read.text()) return Fail(std::format("bone {}'s settings do not end", i));
+        const auto settings = read.text();
+        if (!settings) return Fail(std::format("bone {}'s settings do not end", i));
+        swinging = swinging || swings(*settings);
         const std::optional<std::size_t> above = *parent < 0 ? std::nullopt : std::optional(std::size_t(*parent));
         world.push_back(above ? product(world[*above], *bind) : *bind);
         const auto unbound = affineInverse(world.back());
         if (!unbound) return Fail(std::format("bone {}'s place at rest cannot be undone, which bending its mesh takes", i));
         out.push_back({above, *bind, *bind, *unbound});
     }
+    if (swinging) unmet.add(Unmet::Kind::Key, Unmet::Shows::Seen, "bone physics", {}, NotDrawnKind::Swinging);
     if (version >= 2 && read.take(2) && u8(read).value_or(0) != 0) {
         for (std::size_t i = 0; i < out.size(); ++i) {
             const auto posed = place(read);
@@ -135,7 +159,7 @@ bool editorPose(std::string_view body, std::size_t bones)
 }
 
 // `version` is the section's: each ends its animations with other bytes.
-std::expected<std::vector<PuppetAnimation>, std::string> animations(std::string_view body, unsigned version, std::size_t bones, bool& morphs)
+std::expected<std::vector<PuppetAnimation>, std::string> animations(std::string_view body, unsigned version, std::size_t bones, bool& morphs, UnmetList& unmet)
 {
     if (bones == 0) return Fail("it has animations but no skeleton");
     ByteCursor read(body);
@@ -158,6 +182,7 @@ std::expected<std::vector<PuppetAnimation>, std::string> animations(std::string_
         if (!(*fps >= kMinAnimationFps && *fps <= kMaxAnimationFps)) return refuse(std::format("plays outside {} to {} frames a second", kMinAnimationFps, kMaxAnimationFps));
         made.id = *id;
         made.name = std::string(*name);
+        if (*mode != "single" && *mode != "loop") unmet.add(Unmet::Kind::Word, Unmet::Shows::Seen, std::format("puppet animation mode {}", *mode), {}, NotDrawnKind::Puppet);
         made.mode = *mode == "single" ? PlayMode::Single : PlayMode::Loop;
         made.fps = *fps;
         made.frames = *frames;
@@ -334,7 +359,7 @@ std::expected<Puppet, std::string> readPuppet(std::string_view mdl)
         }
     }
     if (bonesSection) {
-        auto bones = skeleton(bonesSection->body, bonesSection->version);
+        auto bones = skeleton(bonesSection->body, bonesSection->version, out.unmet);
         if (!bones) return Fail(std::move(bones.error()));
         out.bones = std::move(*bones);
     }
@@ -344,7 +369,7 @@ std::expected<Puppet, std::string> readPuppet(std::string_view mdl)
         out.attachments = std::move(*places);
     }
     if (animationsSection) {
-        auto played = animations(animationsSection->body, animationsSection->version, out.bones.size(), morphs);
+        auto played = animations(animationsSection->body, animationsSection->version, out.bones.size(), morphs, out.unmet);
         if (!played) return Fail(std::move(played.error()));
         out.animations = std::move(*played);
     }

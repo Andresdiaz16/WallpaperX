@@ -218,6 +218,14 @@ template <class T> const Animation* animationOf(const Field<T>& field)
     return found;
 }
 
+// When the field changes for the last time, of one that goes on changing (nextChange()) by an animation that plays once.
+template <class T> std::optional<double> lastChange(const Resolved<T>& field, const Moment& at)
+{
+    const Animation* animation = animationOf(field.field());
+    if (animation == nullptr || animation->mode != PlayMode::Single || !nextChange(field, at)) return std::nullopt;
+    return endOf(trackOf(*animation), field.playback() != nullptr ? *field.playback() : playbackOf(*animation));
+}
+
 // Whether no setting and no passing of time changes the field: it is written plainly.
 template <class T> bool fixed(const Field<T>& field)
 {

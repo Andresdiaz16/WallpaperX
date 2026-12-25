@@ -813,7 +813,7 @@ void lists() {
 //       from the others.
 // CONTROL: control_batch.sh 2026-12-15 (T52c), NVIDIA, each alone, restored green, --phase noThread, in
 //       backend/daemon/wallpaper_manager.cpp: startPreparing() throwing it on (t_thrown) -> "FAIL: the daemon goes on where ...";
-//       renderPassLocked() noting every scene as short of copies (t_note) -> "FAIL: without the preparer's thread a scene is drawn ...".
+//       renderPassLocked() noting every scene as short of copies (t_note, again 2026-12-24, T76c) -> "FAIL: without the preparer's thread a scene is drawn ...".
 void noThread(const Scenes& w, const fs::path& dir) {
     const auto d = desk(dir);
     // That this machine draws scenes at all is no question here.

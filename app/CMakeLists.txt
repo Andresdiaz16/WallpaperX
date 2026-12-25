@@ -80,7 +80,9 @@ set(WALLPAPERX_APP_LIBRARY_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/../shared/steam_libraries.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../shared/we_note_addresses.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../shared/we_project.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../shared/we_read_object.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../shared/we_settings_page.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../shared/we_unmet.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/library/wallpaper_engine.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/library/folder_watcher.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/library/library_manager.cpp
@@ -98,7 +100,9 @@ set(WALLPAPERX_APP_LIBRARY_HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/../shared/steam_libraries.h
     ${CMAKE_CURRENT_SOURCE_DIR}/../shared/we_note_addresses.h
     ${CMAKE_CURRENT_SOURCE_DIR}/../shared/we_project.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../shared/we_read_object.h
     ${CMAKE_CURRENT_SOURCE_DIR}/../shared/we_settings_page.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../shared/we_unmet.h
     ${CMAKE_CURRENT_SOURCE_DIR}/library/wallpaper_engine.h
     ${CMAKE_CURRENT_SOURCE_DIR}/library/folder_watcher.h
     ${CMAKE_CURRENT_SOURCE_DIR}/library/library_manager.h

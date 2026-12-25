@@ -15,11 +15,13 @@ namespace wallpaperx {
 
 // A message from off-process lands in a label; this keeps one from filling the window.
 constexpr qsizetype kMaxMessageLength = 300;
+// More than every part of a scene's "partly supported" sentence at once, three fonts named.
+constexpr qsizetype kMaxSceneSentenceLength = 1200;
 
-inline QString clamped(QString message)
+inline QString clamped(QString message, qsizetype most = kMaxMessageLength)
 {
     message = message.trimmed();
-    return message.size() > kMaxMessageLength ? message.left(kMaxMessageLength) + QStringLiteral("…") : message;
+    return message.size() > most ? message.left(most) + QStringLiteral("…") : message;
 }
 
 // Nobody owns the service's name. NameHasNoOwner has no QDBusError enumerator.

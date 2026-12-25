@@ -8,6 +8,8 @@
 #include "../../../shared/we_numbers.h"
 #include "daemon/we_compat/confinement.h"
 #include "daemon/we_compat/playback.h"
+#include "asked_members.h"
+#include "script_members.h"
 #include "script_library.h"
 #include "script_protocol.h"
 
@@ -39,6 +41,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -175,6 +178,7 @@ public:
         JS_SetCanBlock(m_runtime, false);
         JS_SetInterruptHandler(m_runtime, [](JSContext*, void* self) { return int(static_cast<Engine*>(self)->pastLimit()); }, this);
         JS_SetModuleLoaderFunc(m_runtime, nullptr, importModule, this);
+        makeWatchedClasses();
 
         m_native = JS_NewObject(m_context);
         addFunction("load", load, 2);
@@ -184,12 +188,18 @@ public:
         addFunction("playhead", playheadAt, 9);
         addFunction("particles", particles, 4);
         addFunction("note", note, 3);
+        addFunction("watched", watched, 2);
+        addFunction("isA", isA, 2);
+        addFunction("lacks", lacks, 3);
         addFunction("zoneOffset", zoneOffset, 2);
         addFunction("numberOf", numberOf, 1);
         addFunction("levels", levels, 4);
         set("failed", JS_NULL);
         set("ranAway", JS_FALSE);
         set("locale", localeObject(dates));
+        set("objects", numbersObject(kObjectNames));
+        set("notes", numbersObject(kNoteNames));
+        set("consoleLines", JS_NewInt32(m_context, kMaxScriptConsoleLines));
 
         const JSValue library = JS_Eval(m_context, kScriptLibrary.data(), kScriptLibrary.size(), "library", JS_EVAL_TYPE_GLOBAL);
         m_library = JS_Call(m_context, library, JS_UNDEFINED, 1, &m_native);
@@ -210,7 +220,8 @@ public:
         m_runs.clear();
         m_systems.clear();
         m_notes.clear();
-        m_changeCount = m_runCount = m_systemCount = m_noteCount = 0;
+        m_members.clear();
+        m_changeCount = m_runCount = m_systemCount = m_noteCount = m_memberCount = 0;
         m_costs.clear();
         m_read.reset();
         const auto began = processorTime();
@@ -234,6 +245,9 @@ public:
             next = seconds;
         }
 
+        tellMembers();
+        // The rest of them are for the next answer.
+        if (!m_asked.empty()) next = seconds;
         const auto flag = [&](const char* name, std::uint8_t bit) {
             const JSValue value = JS_GetPropertyStr(m_context, m_library, name);
             // A getter of the library's, which reads what scripts exported.
@@ -255,6 +269,8 @@ public:
         m_answer.raw(m_systems.bytes());
         m_answer.number(m_noteCount);
         m_answer.raw(m_notes.bytes());
+        m_answer.number(m_memberCount);
+        m_answer.raw(m_members.bytes());
         m_answer.nameLength();
         return m_answer.bytes();
     }
@@ -266,6 +282,30 @@ private:
     void addFunction(const char* name, JSCFunction* function, int parameters)
     {
         set(name, JS_NewCFunction(m_context, function, name, parameters));
+    }
+
+    // script_library.js's names of those numbers.
+    template <class Number> using Names = std::pair<const char*, Number>;
+    static constexpr Names<ScriptObject> kObjectNames[] = {
+        {"scene", ScriptObject::Scene}, {"imageLayer", ScriptObject::ImageLayer}, {"textLayer", ScriptObject::TextLayer},
+        {"soundLayer", ScriptObject::SoundLayer}, {"particleLayer", ScriptObject::ParticleLayer}, {"layer", ScriptObject::Layer},
+        {"particleInstance", ScriptObject::ParticleInstance}, {"effect", ScriptObject::Effect}, {"material", ScriptObject::Material},
+        {"animation", ScriptObject::Animation}, {"pictureAnimation", ScriptObject::PictureAnimation},
+        {"animationLayer", ScriptObject::AnimationLayer}, {"video", ScriptObject::Video}, {"engine", ScriptObject::Engine},
+        {"input", ScriptObject::Input}, {"localStorage", ScriptObject::LocalStorage}, {"console", ScriptObject::Console},
+        {"scriptProperties", ScriptObject::ScriptProperties}, {"audioBuffers", ScriptObject::AudioBuffers},
+        {"constant", ScriptObject::Constant}, {"event", ScriptObject::Event}, {"handler", ScriptObject::Handler},
+        {"module", ScriptObject::Module}, {"date", ScriptObject::Date}, {"vec2", ScriptObject::Vec2}, {"vec3", ScriptObject::Vec3},
+        {"vec4", ScriptObject::Vec4}, {"mat3", ScriptObject::Mat3}, {"mat4", ScriptObject::Mat4},
+    };
+    static_assert(std::size(kObjectNames) == std::size_t(ScriptObject::Count));
+    static constexpr Names<ScriptNoteKind> kNoteNames[] = {{"stopped", ScriptNoteKind::Stopped}, {"failed", ScriptNoteKind::Failed},
+                                                           {"console", ScriptNoteKind::Console}, {"broken", ScriptNoteKind::Broken}};
+    template <class Number, std::size_t N> JSValue numbersObject(const Names<Number> (&names)[N])
+    {
+        const JSValue out = JS_NewObject(m_context);
+        for (const auto& [name, number] : names) JS_SetPropertyStr(m_context, out, name, JS_NewInt32(m_context, std::int32_t(number)));
+        return out;
     }
 
     JSValue localeObject(const DateWords& dates)
@@ -371,6 +411,9 @@ private:
             std::size_t length = 0;
             const char* source = JS_ToCStringLen(context, &length, arguments[1]);
             if (source == nullptr) return JS_EXCEPTION;
+            ScriptText text({source, length});
+            self.askModules(index, text);
+            self.m_texts.add(index, std::move(text));
             const JSValue compiled = JS_Eval(context, source, length, "script", JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
             JS_FreeCString(context, source);
             if (JS_IsException(compiled)) return compiled;
@@ -527,6 +570,301 @@ private:
         return JS_UNDEFINED;
     }
 
+    // ---- members asked for that are not there -----------------------------------------------------------
+
+    // The engine asks these of an object of either class once neither it nor what inherits from it has the member: one that is
+    // there costs nothing more. What they answer is what the engine would have without them.
+    void makeWatchedClasses()
+    {
+        static JSClassExoticMethods reads{};
+        reads.get_property = watchedGet;
+        static JSClassExoticMethods both = reads;
+        both.set_property = watchedSet;
+        for (auto& [id, methods] : {std::pair(&m_watchedReads, &reads), std::pair(&m_watched, &both)}) {
+            const JSClassDef definition{.class_name = "Object", .exotic = methods};
+            JS_NewClassID(m_runtime, id);
+            if (JS_NewClass(m_runtime, *id, &definition) != 0) leave(ScriptExit::NotPrepared);
+        }
+        const JSValue global = JS_GetGlobalObject(m_context);
+        const JSValue object = JS_GetPropertyStr(m_context, global, "Object");
+        const JSValue reflect = JS_GetPropertyStr(m_context, global, "Reflect");
+        m_objectPrototype = JS_GetPropertyStr(m_context, object, "prototype");
+        m_reflectGet = JS_GetPropertyStr(m_context, reflect, "get");
+        m_reflectSet = JS_GetPropertyStr(m_context, reflect, "set");
+        for (const JSValue value : {reflect, object, global}) JS_FreeValue(m_context, value);
+    }
+
+    // The nearest that `watched` inherits from and that has `member`, undefined for none, and what the member is there. Nothing
+    // for an object that answers as a whole, a proxy or a typed array, as only it knows.
+    struct Inherited {
+        JSValue from = JS_UNDEFINED;
+        std::optional<JSPropertyDescriptor> has;
+        bool failed = false;
+    };
+
+    static Inherited inherited(JSContext* context, JSValueConst watched, JSAtom member)
+    {
+        Inherited out;
+        JSValue at = JS_GetPrototype(context, watched);
+        while (JS_IsObject(at)) {
+            if (JS_IsProxy(at) || JS_GetTypedArrayType(at) >= 0) {
+                out.from = at;
+                return out;
+            }
+            JSPropertyDescriptor found;
+            const int has = JS_GetOwnProperty(context, &found, at, member);
+            out.failed = has < 0;
+            if (has > 0) {
+                out.from = at;
+                out.has = found;
+                return out;
+            }
+            const JSValue next = has == 0 ? JS_GetPrototype(context, at) : JS_UNDEFINED;
+            JS_FreeValue(context, at);
+            at = next;
+        }
+        JS_FreeValue(context, at);
+        return out;
+    }
+
+    static void release(JSContext* context, const JSPropertyDescriptor& descriptor)
+    {
+        for (const JSValue value : {descriptor.value, descriptor.getter, descriptor.setter}) JS_FreeValue(context, value);
+    }
+
+    static JSValue watchedGet(JSContext* context, JSValueConst object, JSAtom member, JSValueConst receiver)
+    {
+        Engine& self = of(context);
+        const Inherited from = inherited(context, object, member);
+        if (from.failed) return JS_EXCEPTION;
+        if (!JS_IsObject(from.from)) {
+            self.ask(object, member, receiver, AskedMember::Use::Read);
+            return JS_UNDEFINED;
+        }
+        if (from.has) release(context, *from.has);
+        const JSValue name = JS_AtomToValue(context, member);
+        JSValueConst arguments[] = {from.from, name, receiver};
+        const JSValue out = JS_Call(context, self.m_reflectGet, JS_UNDEFINED, 3, arguments);
+        JS_FreeValue(context, name);
+        JS_FreeValue(context, from.from);
+        return out;
+    }
+
+    // False, or thrown as `why` where the script is told: the engine's own words for each.
+    static int notSet(JSContext* context, int flags, JSAtom member, const char* why)
+    {
+        if ((flags & (JS_PROP_THROW | JS_PROP_THROW_STRICT)) == 0) return 0;
+        const char* name = JS_AtomToCString(context, member);
+        JS_ThrowTypeError(context, why, name ? name : "");
+        JS_FreeCString(context, name);
+        return -1;
+    }
+
+    static int watchedSet(JSContext* context, JSValueConst object, JSAtom member, JSValueConst value, JSValueConst receiver, int flags)
+    {
+        Engine& self = of(context);
+        const Inherited from = inherited(context, object, member);
+        if (from.failed) return -1;
+        if (JS_IsObject(from.from) && !from.has) {
+            const JSValue name = JS_AtomToValue(context, member);
+            JSValueConst arguments[] = {from.from, name, value, receiver};
+            const JSValue done = JS_Call(context, self.m_reflectSet, JS_UNDEFINED, 4, arguments);
+            JS_FreeValue(context, name);
+            JS_FreeValue(context, from.from);
+            if (JS_IsException(done)) return -1;
+            return JS_VALUE_GET_BOOL(done) ? 1 : notSet(context, flags, member, "proxy: cannot set property");
+        }
+        // Not by Reflect.set, which only says that it was refused: a script may read why.
+        if (from.has) {
+            JS_FreeValue(context, from.from);
+            const int its = from.has->flags;
+            JSValue done = JS_UNDEFINED;
+            const bool calls = (its & JS_PROP_GETSET) != 0 && !JS_IsUndefined(from.has->setter);
+            if (calls) done = JS_Call(context, from.has->setter, receiver, 1, &value);
+            release(context, *from.has);
+            if (calls) {
+                const bool threw = JS_IsException(done);
+                JS_FreeValue(context, done);
+                return threw ? -1 : 1;
+            }
+            if (its & JS_PROP_GETSET) return notSet(context, flags, member, "no setter for property");
+            if ((its & JS_PROP_WRITABLE) == 0) return notSet(context, flags, member, "'%s' is read-only");
+        } else {
+            self.ask(object, member, receiver, AskedMember::Use::Written);
+        }
+        // The engine's own store, on the receiver.
+        JSPropertyDescriptor own;
+        const int has = JS_GetOwnProperty(context, &own, receiver, member);
+        if (has < 0) return -1;
+        if (has > 0) {
+            release(context, own);
+            if (own.flags & JS_PROP_GETSET) return notSet(context, flags, member, "setter is forbidden");
+            if ((own.flags & JS_PROP_WRITABLE) == 0) return notSet(context, flags, member, "'%s' is read-only");
+            return JS_DefineProperty(context, receiver, member, value, JS_UNDEFINED, JS_UNDEFINED, JS_PROP_HAS_VALUE);
+        }
+        return JS_DefineProperty(context, receiver, member, value, JS_UNDEFINED, JS_UNDEFINED,
+                                 flags | JS_PROP_HAS_VALUE | JS_PROP_HAS_CONFIGURABLE | JS_PROP_HAS_WRITABLE | JS_PROP_HAS_ENUMERABLE | JS_PROP_C_W_E);
+    }
+
+    // What `object` is by the nearest it inherits from that has a name for it, itself first.
+    std::optional<ScriptObject> objectOf(JSValueConst object) const
+    {
+        std::optional<ScriptObject> out;
+        JSValue at = JS_DupValue(m_context, object);
+        // A proxy would run the script's own code to say what it inherits from.
+        while (!out && JS_IsObject(at) && !JS_IsProxy(at)) {
+            const JSClassID kind = JS_GetClassID(at);
+            if (kind == m_watched || kind == m_watchedReads) {
+                out = ScriptObject(reinterpret_cast<std::uintptr_t>(JS_GetOpaque(at, kind)) - 1);
+            } else if (const auto known = std::ranges::find(m_objects, static_cast<const void*>(JS_VALUE_GET_PTR(at)), &std::pair<const void*, ScriptObject>::first);
+                       known != m_objects.end()) {
+                out = known->second;
+            }
+            const JSValue next = JS_GetPrototype(m_context, at);
+            JS_FreeValue(m_context, at);
+            at = next;
+        }
+        JS_FreeValue(m_context, at);
+        return out;
+    }
+
+    void ask(JSValueConst watched, JSAtom member, JSValueConst receiver, AskedMember::Use use)
+    {
+        // What the library asks for itself is its own to know.
+        const std::uint32_t script = running->load(std::memory_order_relaxed);
+        if (script == 0) return;
+        std::optional<ScriptObject> object = objectOf(receiver);
+        if (!object) object = objectOf(watched);
+        if (object) ask(std::int32_t(script) - 1, *object, member, use, true);
+    }
+
+    // Whether a member that is known is a gap is said by its script alone, so it is told of at once, and nothing that is counted or
+    // waits can keep it out: the user is told of no other. Any other is for the log, and waits for tellMembers() unless its name was
+    // searched for already. `guessed`: scripts choose the name, and there is no end of those.
+    void ask(std::int32_t script, ScriptObject object, JSAtom member, AskedMember::Use use, bool guessed)
+    {
+        const std::uint64_t named = std::uint64_t(member) | std::uint64_t(object) << 32;
+        // Each script on its own, as what is a gap is told by its text.
+        const std::uint64_t key = named | std::uint64_t(use) << 40 | std::uint64_t(script) << 42;
+        if (m_lookedAt.contains(key)) return;
+        const JSValue name = JS_AtomToValue(m_context, member);
+        std::string asked;
+        if (!JS_IsSymbol(name)) {
+            std::size_t length = 0;
+            if (const char* text = JS_ToCStringLen(m_context, &length, name)) {
+                asked = utf8::cut({text, length}, 4 * kMaxScriptMemberBytes);
+                JS_FreeCString(m_context, text);
+            }
+        }
+        JS_FreeValue(m_context, name);
+        // The language asks every object for the two, to print it and to wait for it.
+        const bool wanted = !asked.empty() && asked != "toJSON" && asked != "then" && m_told.wants(object, asked);
+        const bool waits = wanted && knownMember(object, asked) == nullptr && !m_texts.searched(asked);
+        // Not remembered, so looked at again if it is asked for once there is room.
+        if (waits && m_asked.size() >= kMostAsked) return;
+        const bool remembers = m_lookedAt.size() < kMostLookedAt;
+        if (remembers) {
+            m_lookedAt.insert(key);
+            JS_DupAtom(m_context, member);
+        }
+        if (!wanted) return;
+        AskedMember made{script, object, use, std::move(asked)};
+        if (!waits) {
+            if (m_texts.isGap(made)) tell(made);
+            return;
+        }
+        if (!remembers) return;
+        // A name counts once, however many scripts ask for it.
+        if (!m_unknown.contains(named)) {
+            if (guessed && m_unknown.size() >= kMostUnknown) return;
+            m_unknown.insert(named);
+            JS_DupAtom(m_context, member);
+        }
+        m_asked.push_back(std::move(made));
+    }
+
+    // Into this answer.
+    void tell(const AskedMember& asked)
+    {
+        m_told.add(asked.object, asked.name);
+        ++m_memberCount;
+        m_members.number(asked.script);
+        m_members.number(asked.object);
+        m_members.text(utf8::cut(asked.name, kMaxScriptMemberBytes));
+    }
+
+    void askModules(std::int32_t script, const ScriptText& text)
+    {
+        for (const auto& [module, member] : moduleMembersCalled(text)) {
+            const JSValue members = moduleMembers(m_context, module.c_str());
+            if (JS_IsObject(members)) {
+                const JSAtom atom = JS_NewAtomLen(m_context, member.data(), member.size());
+                if (JS_GetOwnProperty(m_context, nullptr, members, atom) == 0) {
+                    const std::string whole = std::format("{}.{}", module, member);
+                    const JSAtom asked = JS_NewAtomLen(m_context, whole.data(), whole.size());
+                    ask(script, ScriptObject::Module, asked, AskedMember::Use::Called, true);
+                    JS_FreeAtom(m_context, asked);
+                }
+                JS_FreeAtom(m_context, atom);
+            }
+            JS_FreeValue(m_context, members);
+        }
+    }
+
+    // Of those in m_asked, the ones that are not the scripts' own, as far as kTellingTime goes, as each may take a search of every
+    // script's text. The rest stay there.
+    void tellMembers()
+    {
+        const auto began = processorTime();
+        std::size_t done = 0;
+        for (; done < m_asked.size() && (done == 0 || processorTime() - began < kTellingTime); ++done) {
+            const AskedMember& asked = m_asked[done];
+            if (m_told.wants(asked.object, asked.name) && m_texts.isGap(asked)) tell(asked);
+        }
+        m_asked.erase(m_asked.begin(), m_asked.begin() + std::ptrdiff_t(done));
+    }
+
+    static std::optional<ScriptObject> objectNumbered(JSContext* context, JSValueConst number)
+    {
+        std::int32_t object = -1;
+        if (!JS_IsNumber(number) || JS_ToInt32(context, &object, number) != 0 || object < 0 || object >= std::int32_t(ScriptObject::Count)) return std::nullopt;
+        return ScriptObject(object);
+    }
+
+    static JSValue watched(JSContext* context, JSValueConst, int, JSValueConst* arguments)
+    {
+        Engine& self = of(context);
+        const auto object = objectNumbered(context, arguments[0]);
+        if (!object) return JS_ThrowTypeError(context, "not a ScriptObject");
+        const JSValue out = JS_NewObjectProtoClass(context, self.m_objectPrototype, JS_ToBool(context, arguments[1]) == 1 ? self.m_watched : self.m_watchedReads);
+        if (JS_IsObject(out)) JS_SetOpaque(out, reinterpret_cast<void*>(std::uintptr_t(*object) + 1));
+        return out;
+    }
+
+    static JSValue isA(JSContext* context, JSValueConst, int, JSValueConst* arguments)
+    {
+        const auto object = objectNumbered(context, arguments[1]);
+        if (!object || !JS_IsObject(arguments[0])) return JS_ThrowTypeError(context, "not a ScriptObject");
+        of(context).m_objects.emplace_back(JS_VALUE_GET_PTR(arguments[0]), *object);
+        return JS_UNDEFINED;
+    }
+
+    static JSValue lacks(JSContext* context, JSValueConst, int, JSValueConst* arguments)
+    {
+        Engine& self = of(context);
+        std::int32_t script = std::int32_t(running->load(std::memory_order_relaxed)) - 1;
+        if (!JS_IsUndefined(arguments[2]) && JS_ToInt32(context, &script, arguments[2]) != 0) return JS_EXCEPTION;
+        std::optional<ScriptObject> object = objectNumbered(context, arguments[0]);
+        if (!object) object = self.objectOf(arguments[0]);
+        const JSAtom name = JS_ValueToAtom(context, arguments[1]);
+        if (name == JS_ATOM_NULL) return JS_EXCEPTION;
+        // A constant's name and an exported function's are the script's; any other is one of the library's own few.
+        const bool guessed = object == ScriptObject::Material || object == ScriptObject::Handler;
+        if (object && script >= 0) self.ask(script, *object, name, AskedMember::Use::Called, guessed);
+        JS_FreeAtom(context, name);
+        return JS_UNDEFINED;
+    }
+
     static JSValue zoneOffset(JSContext* context, JSValueConst, int, JSValueConst* arguments)
     {
         const std::chrono::tzdb* zones = of(context).m_zones;
@@ -645,7 +983,15 @@ private:
     // Of an answer: the most notes may hold, and what goes around them and the changes, with room for one note more.
     static constexpr std::size_t kMostNotes = 1u << 20;
     static constexpr std::size_t kMostLastNotes = 3u << 20;
-    static constexpr std::size_t kAnswerRest = 4096;
+    static constexpr std::size_t kAnswerRest = 4096 + MembersTold::kMost * (kMaxScriptMemberBytes + 16);
+    // Of names that are not known, for scripts that make up one after another.
+    static constexpr std::size_t kMostUnknown = 1024;
+    // Waiting for tellMembers() at once.
+    static constexpr std::size_t kMostAsked = 1024;
+    // More than the scripts of any scene ask for. Past it a known member is looked at again each time, which only takes time.
+    static constexpr std::size_t kMostLookedAt = 1u << 16;
+    // Of one answer: well below what a frame has.
+    static constexpr std::chrono::milliseconds kTellingTime{2};
 
     const std::chrono::tzdb* const m_zones;
     JSRuntime* m_runtime = nullptr;
@@ -672,6 +1018,23 @@ private:
     std::uint32_t m_runCount = 0;
     std::uint32_t m_systemCount = 0;
     std::uint32_t m_noteCount = 0;
+    // Where a member that is not there is looked for last: noting those read, or those written too.
+    JSClassID m_watchedReads = 0;
+    JSClassID m_watched = 0;
+    JSValue m_objectPrototype = JS_UNDEFINED;
+    JSValue m_reflectGet = JS_UNDEFINED;
+    JSValue m_reflectSet = JS_UNDEFINED;
+    // Prototypes and classes of the library's, never freed, and what is asked by them.
+    std::vector<std::pair<const void*, ScriptObject>> m_objects;
+    ScriptTexts m_texts;
+    // By name, object, use and script; and by the first two alone, those not known. The names' atoms are held for good, so that none
+    // is another's later.
+    std::unordered_set<std::uint64_t> m_lookedAt;
+    std::unordered_set<std::uint64_t> m_unknown;
+    std::vector<AskedMember> m_asked;
+    Writer m_members;
+    std::uint32_t m_memberCount = 0;
+    MembersTold m_told;
     // This request's: SoundLevels' left, then its right.
     std::array<float, kScriptSoundLevels> m_sound{};
 };

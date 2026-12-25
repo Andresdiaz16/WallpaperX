@@ -132,6 +132,8 @@ struct WallpaperManager::SceneSession {
     SceneStatus status;
     bool statusOwed = true;
 
+    std::string partlySupportedOn(OutputSize size) const { return we::partlySupported(renderer->toTell(size.width, size.height)); }
+
     // The scene's clock, the daemon's to run: `elapsed` seconds, and more since `runningSince`
     // while one of its screens moves.
     double elapsed = 0;

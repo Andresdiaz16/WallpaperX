@@ -39,10 +39,16 @@ constexpr std::chrono::seconds kScriptedFrameSoon{1};
 static_assert(WallpaperManager::kMaxMonitors <= static_cast<int>(we::SceneRenderer::kMaxViews),
               "the view of every screen sharing a scene can be kept at once");
 
-SceneStatus statusOf(const we::SceneRenderer& renderer) {
-    return SceneStatus{we::partlySupported(renderer.notDrawn()), !renderer.motion().still(),
-                       renderer.scripts() != nullptr && renderer.scripts()->goesOn(), renderer.followsMedia(), renderer.takesSound(),
-                       renderer.followsPointer(), {}, {}};
+// But for the sentence, which is a screen's own.
+SceneStatus statusOf(const we::SceneRenderer& renderer, bool settingsLeftOut) {
+    const we::SceneScripts* const scripts = renderer.scripts();
+    return SceneStatus{.animated = !renderer.motion().still(),
+                       .scripted = scripts != nullptr && scripts->goesOn(),
+                       .followsMedia = renderer.followsMedia(),
+                       .followsSound = renderer.takesSound(),
+                       .followsPointer = renderer.followsPointer(),
+                       .settingsLeftOut = settingsLeftOut,
+                       .choicesForgotten = scripts != nullptr && scripts->storageAsked()};
 }
 
 std::chrono::nanoseconds seconds(double span) {
@@ -73,6 +79,8 @@ nlohmann::json toJson(const SceneStatus& scene) {
     // Absent, not empty, when the screen is drawn as its own: a note, not a state.
     if (!scene.settingsNotApplied.empty()) out["settings_not_applied"] = scene.settingsNotApplied;
     if (!scene.picturesNotCompressed.empty()) out["pictures_not_compressed"] = scene.picturesNotCompressed;
+    if (scene.settingsLeftOut) out["settings_left_out"] = we::kSettingsLeftOut;
+    if (scene.choicesForgotten) out["choices_forgotten"] = we::kChoicesForgotten;
     return out;
 }
 
@@ -757,7 +765,7 @@ WallpaperManager::SceneSession WallpaperManager::buildSceneLocked(SceneBuild& bu
             built.renderer->setPostProcessing(postProcessing);
             if (ready) ready(built);
             // For the line below. The screens are told by the pass that first draws with it, if it is put to use.
-            built.status = statusOf(*built.renderer);
+            built.status = statusOf(*built.renderer, we::settingsLeftOut(build.item->unmet) || we::settingsLeftOut(built.renderer->unmet()));
         });
     };
     try {
@@ -785,6 +793,20 @@ WallpaperManager::SceneSession WallpaperManager::buildSceneLocked(SceneBuild& bu
     }
 
     const we::SceneRenderer::TextureMemory& textures = built.renderer->textureMemory();
+    // For the log alone, so a shortage costs the build no more than these words.
+    std::string partly;
+    std::vector<std::string> asks;
+    try {
+        partly = built.partlySupportedOn(drawnOn.size);
+        // The same scene built again for its compressed copies has nothing more to say.
+        if (!build.copies) {
+            we::UnmetList unmet = build.item->unmet;
+            unmet.add(built.renderer->unmet());
+            asks = we::unmetLines(unmet);
+        }
+    } catch (const std::exception&) {
+        std::fputs("wallpaperx-daemon: no memory to log what a scene does not draw\n", stderr);
+    }
     const double buildMs =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - build.started).count();
     std::printf("wallpaperx-daemon: monitor %d scene built in %.0f ms: canvas %ux%u, textures %.1f MiB (%zu at half "
@@ -792,9 +814,11 @@ WallpaperManager::SceneSession WallpaperManager::buildSceneLocked(SceneBuild& bu
                 build.monitorId, buildMs, built.renderer->canvasWidth(), built.renderer->canvasHeight(),
                 static_cast<double>(textures.held) / (1 << 20), textures.shrunk.size(),
                 built.copies.empty() ? "" : ", pictures compressed where there is a copy",
-                built.status.moving() ? "moving" : "still", built.status.partlySupported.empty() ? "" : "; ",
-                built.status.partlySupported.c_str(),
+                built.status.moving() ? "moving" : "still", partly.empty() ? "" : "; ", partly.c_str(),
                 build.ignored == 0 ? "" : "; some property values are not of their setting's kind and were left at the item's own");
+    for (const std::string& line : asks) {
+        std::printf("wallpaperx-daemon: monitor %d scene asks for what is not done, %s\n", build.monitorId, line.c_str());
+    }
     std::fflush(stdout);
     return built;
 }
@@ -1194,12 +1218,13 @@ bool WallpaperManager::releaseIdleSceneSessionLocked(SceneGivenBack why) {
 
 void WallpaperManager::settleSceneStatusLocked(SceneSession& session) noexcept {
     try {
-        session.status = statusOf(*session.renderer);
+        session.status = statusOf(*session.renderer, session.status.settingsLeftOut);
         for (const SceneSession::Member& member : session.members) {
             const auto it = m_monitors.find(member.monitorId);
             if (it == m_monitors.end() || it->second.sceneBuilt.forSeq != member.wallpaperSeq) continue;
             SceneStatus& told = it->second.sceneBuilt.status;
             SceneStatus now = session.status;
+            now.partlySupported = session.partlySupportedOn(targetSizeLocked(member.monitorId));
             now.settingsNotApplied = told.settingsNotApplied;
             now.picturesNotCompressed = session.copiesNote();
             if (!now.saysAs(told)) m_pictureReportOwed = true;
@@ -1230,7 +1255,7 @@ void WallpaperManager::prepareSceneViewLocked(SceneSession& session, OutputSize 
     session.renderer->setTime(session.time(now));
     if (session.renderer->setPostProcessing(postProcessing)) session.statusOwed = true;
     session.renderer->prepare(size.width, size.height, shortfall);
-    if (session.renderer->thinnedAnew()) session.statusOwed = true;
+    if (session.renderer->thinnedAnew() || session.renderer->tellsAnew()) session.statusOwed = true;
 }
 
 void WallpaperManager::runSceneScriptsLocked(SceneSession& session, SteadyTime now) {
@@ -1245,17 +1270,23 @@ void WallpaperManager::runSceneScriptsLocked(SceneSession& session, SteadyTime n
                          session.renderer->followsPointer() != session.status.followsPointer;
     for (const we::ScriptNote& note : scripts->takeNotes()) {
         using Kind = we::ScriptNote::Kind;
-        // What they ran into is told of the screens too.
+        // What they ran into, and asked for the first time, may be told of the screens too.
         session.statusOwed = session.statusOwed || note.kind != Kind::Console;
+        if (note.text.empty()) continue;
         const bool stopped = note.kind == Kind::Stopped || note.kind == Kind::Broken;
         const char* what = stopped                      ? " is stopped: "
                            : note.kind == Kind::Failed  ? " failed, and goes on: "
-                           : note.kind == Kind::Missing ? " asks for what is not there yet: "
+                           : note.kind == Kind::Asked   ? " asks for what is not there yet: "
                            : note.kind == Kind::Console ? " says: "
                                                         : "";
-        const std::string who = note.target ? "the script of " + scripts->nameOf(*note.target) : note.kind == Kind::Process ? "" : "a script";
-        std::fprintf(stderr, "wallpaperx-daemon: scene scripts: %s%s%s, item %s\n", sanitizeForLog(who, 256, LogFraming::Bare).c_str(),
-                     what, note.text.c_str(), sanitizeForLog(session.path).c_str());
+        try {
+            const std::string who = note.target ? "the script of " + scripts->nameOf(*note.target) : note.kind == Kind::Process ? "" : "a script";
+            std::fprintf(stderr, "wallpaperx-daemon: scene scripts: %s%s%s, item %s\n", sanitizeForLog(who, 256, LogFraming::Bare).c_str(),
+                         what, note.text.c_str(), sanitizeForLog(session.path).c_str());
+        } catch (const std::bad_alloc&) {
+            // Not worth the scene's picture; the words are there already.
+            std::fprintf(stderr, "wallpaperx-daemon: scene scripts: a script%s%s\n", what, note.text.c_str());
+        }
     }
 }
 

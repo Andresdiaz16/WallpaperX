@@ -63,8 +63,9 @@ struct DaemonStatus {
     // Ids holding a wallpaper, with what GetStatus says it is: its type, the file it opens (empty when
     // that is not valid UTF-8), and the properties it was last given. Why its last render failed. For a
     // scene the daemon has built: its sentence saying what of it is not drawn yet, why this screen's
-    // own settings are not the ones drawn, and why its pictures are not compressed. Each text in the
-    // daemon's words, as readableFromDaemon() gives them; empty when there is nothing to say.
+    // own settings are not the ones drawn, why its pictures are not compressed, and its notes that some of its settings
+    // cannot be changed and that it forgets what is chosen inside it. Each text in the daemon's words, as
+    // readableFromDaemon() gives them; empty when there is nothing to say.
     struct Shown {
         QString type;
         QString path;
@@ -73,6 +74,10 @@ struct DaemonStatus {
         QString partlySupported;
         QString settingsNotApplied;
         QString picturesNotCompressed;
+        QString settingsLeftOut;
+        QString choicesForgotten;
+        // It is a scene the daemon has built, so that an empty note says there is nothing to say.
+        bool sceneBuilt = false;
         bool operator==(const Shown&) const = default;
     };
     QHash<int, Shown> wallpapers;

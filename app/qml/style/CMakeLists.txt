@@ -5,7 +5,7 @@
 # screens. Next to the app's module in the build tree, where qmlcachegen looks for imports.
 
 set(style_files Theme.qml AccentMark.qml ApplicationWindow.qml BusyIndicator.qml Button.qml Caption.qml ColorPicker.qml ComboBox.qml
-                Dialog.qml DialogButtonBox.qml FocusRing.qml Glyph.qml IconButton.qml ItemDelegate.qml Label.qml Note.qml
+                Dialog.qml DialogButtonBox.qml FocusRing.qml Glyph.qml IconButton.qml InfoNote.qml ItemDelegate.qml Label.qml Note.qml
                 Popup.qml ScrollBar.qml ScrollView.qml SegmentedChoice.qml Slider.qml Switch.qml TextField.qml ToolTip.qml)
 set_source_files_properties(Theme.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
 # The logos Theme names, beside it in the module: white and grey for the app's window, in colour for the first run's.

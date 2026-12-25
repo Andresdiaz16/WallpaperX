@@ -7,6 +7,7 @@
 #include "kscreen_client.h"
 #include "library_manager.h"
 #include "plasma_controller.h"
+#include "we_unmet.h"
 
 #include <QLocale>
 #include <QScopeGuard>
@@ -84,17 +85,52 @@ QStringList settableOutputs(const KScreenClient& kscreen)
     return outputs;
 }
 
-// What the daemon says in `note` of the selected screen, while it shows the scene open in the library; else empty.
-QString selectedSceneNote(const LibraryManager& library, const DaemonClient& daemon, const KScreenClient& kscreen,
-                          QString DaemonStatus::Shown::* note)
+// The wallpaper open in the library, if it is a scene and the daemon can be asked of it.
+std::optional<Wallpaper> openScene(const LibraryManager& library, const DaemonClient& daemon)
 {
-    const Wallpaper open = library.selectedWallpaper();
-    const DaemonStatus& status = daemon.status();
+    Wallpaper open = library.selectedWallpaper();
     if (daemon.state() != DaemonClient::State::Ready || !open.usable() || open.type != u"scene") {
+        return std::nullopt;
+    }
+    return open;
+}
+
+using SceneNote = QString DaemonStatus::Shown::*;
+
+// What the daemon says in `note` of the selected screen, while it shows the scene open in the library; else empty.
+QString selectedSceneNote(const LibraryManager& library, const DaemonClient& daemon, const KScreenClient& kscreen, SceneNote note)
+{
+    const auto open = openScene(library, daemon);
+    if (!open) {
         return {};
     }
-    const auto id = showing(status, kscreen.selectedOutput(), open.type, open.assetPath);
+    const DaemonStatus& status = daemon.status();
+    const auto id = showing(status, kscreen.selectedOutput(), open->type, open->assetPath);
     return id ? clamped(status.wallpapers.value(*id).*note) : QString();
+}
+
+// What it says there of the scene open in the library: of the selected screen where it has built the scene for that, or else of
+// the first that has something to say. Each note on its own, as screens differ in each.
+QString openSceneNote(const LibraryManager& library, const DaemonClient& daemon, const KScreenClient& kscreen, SceneNote note)
+{
+    const auto open = openScene(library, daemon);
+    if (!open) {
+        return {};
+    }
+    const DaemonStatus& status = daemon.status();
+    if (const auto id = showing(status, kscreen.selectedOutput(), open->type, open->assetPath)) {
+        if (const DaemonStatus::Shown shown = status.wallpapers.value(*id); shown.sceneBuilt) {
+            return shown.*note;
+        }
+    }
+    std::optional<int> first;
+    for (auto it = status.wallpapers.cbegin(); it != status.wallpapers.cend(); ++it) {
+        const bool says = shows(*it, open->type, open->assetPath) && !((*it).*note).isEmpty();
+        if (says && (!first || it.key() < *first)) {
+            first = it.key();
+        }
+    }
+    return first ? status.wallpapers.value(*first).*note : QString();
 }
 
 } // namespace
@@ -524,30 +560,27 @@ QString ApplyController::processorNotice() const
 
 QString ApplyController::partlySupportedNotice() const
 {
-    const Wallpaper open = m_library.selectedWallpaper();
-    const DaemonStatus& status = m_daemon.status();
-    if (m_daemon.state() != DaemonClient::State::Ready || !open.usable() || open.type != u"scene") {
-        return {};
-    }
-    const auto said = [&](int id) {
-        const auto shown = status.wallpapers.constFind(id);
-        return shown != status.wallpapers.cend() && shows(*shown, open.type, open.assetPath) ? shown->partlySupported
-                                                                                              : QString();
-    };
-    QString sentence;
-    if (const auto id = showing(status, m_kscreen.selectedOutput(), open.type, open.assetPath)) {
-        sentence = status.wallpapers.value(*id).partlySupported;
-    }
-    for (auto it = status.wallpapers.cbegin(); sentence.isEmpty() && it != status.wallpapers.cend(); ++it) {
-        sentence = said(it.key());
-    }
-    sentence = clamped(sentence);
+    QString sentence = clamped(openSceneNote(m_library, m_daemon, m_kscreen, &DaemonStatus::Shown::partlySupported), kMaxSceneSentenceLength);
     if (sentence.isEmpty()) {
         return {};
     }
     // The daemon's sentence starts in lower case ("partly supported, not drawn yet: effects, particles").
     sentence[0] = sentence[0].toUpper();
     return sentence.endsWith(u'.') ? sentence : sentence + u'.';
+}
+
+QString ApplyController::choicesForgottenNotice() const
+{
+    return clamped(openSceneNote(m_library, m_daemon, m_kscreen, &DaemonStatus::Shown::choicesForgotten));
+}
+
+QString ApplyController::settingsLeftOutNotice() const
+{
+    const Wallpaper open = m_library.selectedWallpaper();
+    if (open.usable() && open.settingsLeftOut()) {
+        return QString::fromUtf8(we::kSettingsLeftOut);
+    }
+    return clamped(openSceneNote(m_library, m_daemon, m_kscreen, &DaemonStatus::Shown::settingsLeftOut));
 }
 
 QString ApplyController::settingsNotAppliedNotice() const

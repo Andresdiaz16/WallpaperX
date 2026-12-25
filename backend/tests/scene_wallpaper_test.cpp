@@ -11,6 +11,7 @@
 #include "daemon/dbus_service.h"
 #include "daemon/http_server.h"
 #include "daemon/ring_depth.h"
+#include "tests/block_font.h"
 #include "tests/client/daemon_client.h"
 #include "tests/client/http_probe.h"
 #include "tests/client/scratch_dir.h"
@@ -91,6 +92,7 @@ constexpr const char* kTrailItem = "1005";
 constexpr const char* kLargeItem = "1006";
 // As kKeptItem, with a picture a lower texture resolution makes smaller.
 constexpr const char* kPictureItem = "1007";
+constexpr const char* kNotesItem = "1008";
 constexpr int kMovingItems = 9;
 std::string movingItem(int i) { return std::to_string(2001 + i); }
 
@@ -1354,6 +1356,9 @@ void scenesInUse(NameWatcher& names, const we_item::Library& library) {
 //       eight scenes, one shared by two screens, are all being drawn ...", a scene built again for its copies.
 //       T68a, 2026-12-20, the counts of builds changed since an apply starts a scene over: findOrBuildSceneSessionLocked()'s
 //       `alone` made false -> "FAIL: a kept screen left alone in its scene has its values applied in place ...".
+//       T76c, 2026-12-24, renderPassLocked()'s commit of a scene in backend/daemon/wallpaper_manager.cpp being rewritten, again:
+//       a notice at every pass -> "FAIL: no ConfigChanged for passes that leave the note unchanged"; only a note that appears
+//       announced -> "FAIL: exactly one ConfigChanged for the note going".
 // COVERAGE-ASSERT: the hand-over count requires at least 50 frames drawn for the first screen.
 void keptScreen(NameWatcher& names, const we_item::Library& library) {
     Rig rig(names);
@@ -1662,6 +1667,8 @@ void keptScreen(NameWatcher& names, const we_item::Library& library) {
     //       screen in its old scene whenever the new wallpaper is a scene -> this line.
     //       T68a, 2026-12-20: NOT seen red since an apply starts a scene over: that break now fails earlier checks and the phase
     //       ends before this one; kept to a kept screen alone it leaves the phase green.
+    //       T76c, 2026-12-24, red: backend/daemon/wallpaper_manager.cpp renderPassLocked() committing a new scene without a
+    //       note with the note of the one before -> this line.
     const uint64_t beforeJoin = rig.generation(0);
     wallpaperx::testing::setWallpaperWithProperties(rig.proxy(), "scene", shared, 0, own);
     outcome = await(0, 9, [&](const nlohmann::json& entry) {
@@ -2369,6 +2376,86 @@ void realGlow(NameWatcher& names) {
     rig.stop();
 }
 
+// GOAL (P4.651, P4.652): the service says of a scene what a screen of that shape misses, that settings are left out and, once a script has asked to keep something, that it is forgotten, each in the app's words and only while it is so; each change off a request brings one ConfigChanged, and while nothing changes there is none; of a scene
+//       that is fully done there is no note.
+// WHY-THIS-SHAPE: the spawned daemon, listened to as the app does: each status is read after its notice, so one sent too early shows the old. The scene goes on moving through the quiet at the end, so a notice for each frame is seen. Two screens of one scene change at one moment, which is one notice, not two.
+// CONTROL: control_batch.sh 2026-12-24 (T76b), each restored green, --phase notesTold. backend/daemon/scene_sessions.h every screen told as one of 200x100 (n_shape) -> "FAIL: each screen is told what is missing there, and of the settings left out"; backend/daemon/wallpaper_manager_scenes.cpp: that note not sent (n_left) -> the same; the end of an animation not asked about (n_end) ->
+//       "FAIL: as an animation switches a layer off, one notice comes and the sentence is taken back"; every note owed at each frame (n_every) -> "FAIL: no notice while nothing changes"; the settings note always sent (n_empty) -> "FAIL: a scene that is fully done has an empty sentence and no note"; backend/daemon/wallpaper_manager.h saysAs() not comparing what is forgotten
+//       (n_forgotten) -> "FAIL: as a script asks to keep something, one notice comes and it is told".
+// COVERAGE-ASSERT: a run too slow to see the scene before its first change is the harness's failure.
+void notesTold(NameWatcher& names, const we_item::Library& library) {
+    we_item::Files files = {{"shaders/plain.vert", we_item::kVertex},
+                            {"shaders/plain.frag", we_item::kPlain},
+                            {"materials/white.tex", we_item::texture({255, 255, 255, 255})},
+                            {"fonts/block.ttf", wallpaperx::testing::blockFont()}};
+    we_item::addLayerKind(files, "white", R"("shader": "plain", "blending": "translucent", "textures": ["white"])");
+    const std::string item = library.item(kNotesItem).string();
+    // Off for good at 5 s; asked for at 7 s.
+    if (!library.addItem(kNotesItem, R"({"type": "scene", "file": "scene.json", "title": "Notes", "general": {"properties": {
+                             "extra": {"type": "bool", "text": "Extra", "value": false}, "dial": {"type": "dial", "text": "Dial", "value": 1}}}})", files,
+                         we_item::sceneJson(R"({"id": 1, "text": "A", "font": "fonts/block.ttf", "pointsize": 2.4, "origin": "50 25 0", "anchor": "topright"},
+                             {"id": 2, "image": "models/white.json", "origin": "20 25 0", "size": "10 10", "perspective": true, "angles": "0.5 0 0",
+                              "visible": {"animation": {"c0": [{"frame": 0, "value": 1}, {"frame": 50, "value": 0}], "options": {"fps": 10, "length": 50, "mode": "single"}}, "value": true}},
+                             {"id": 3, "image": "models/white.json", "origin": "80 25 0", "size": "10 10", "alpha": {"value": 1,
+                              "script": "let asked = false;\nexport function update(v) { if (engine.runtime >= 7 && !asked) { asked = true; localStorage.set('a', 1); } return 0.5 + 0.5 * (engine.runtime % 1); }"}})"))) {
+        return harnessFailure("the scene with notes could not be written");
+    }
+    Rig rig(names, {"WALLPAPERX_SCENE_SCRIPTS=" WALLPAPERX_SCENE_SCRIPTS_PATH});
+    if (!rig.up()) return;
+    setPictureCompression(rig, "off");
+    std::atomic<int> notices{0};
+    const std::unique_ptr<sdbus::IProxy> listener = sdbus::createProxy(sdbus::ServiceName{DbusService::kBusName}, sdbus::ObjectPath{DbusService::kObjectPath});
+    listener->uponSignal("ConfigChanged").onInterface(DbusService::kInterface).call([&notices] { ++notices; });
+    // Until so many were heard, collecting both screens; false where they were not in time.
+    const auto heard = [&](int wanted, std::chrono::milliseconds most) {
+        for (const auto until = Clock::now() + most; Clock::now() < until; std::this_thread::sleep_for(10ms)) {
+            rig.watch(2);
+            if (notices.load() >= wanted) return true;
+        }
+        return false;
+    };
+    const auto told = [&](int monitor) {
+        const nlohmann::json entry = rig.wallpaper(monitor);
+        if (!entry.contains("scene") || !entry["scene"].is_object()) return std::string("(no scene)");
+        const nlohmann::json& scene = entry["scene"];
+        return scene.value("partly_supported", std::string("(absent)")) + "|" + scene.value("settings_left_out", std::string("-")) + "|" + scene.value("choices_forgotten", std::string("-"));
+    };
+    const std::string corner = "partly supported, not drawn yet: text that keeps to a corner of the screen", tilted = "tilted layers", left = "|Some of its settings cannot be changed here.",
+                      forgotten = "|What you move or choose inside this wallpaper is forgotten when WallpaperX restarts.";
+    const auto both = [&](const std::string& own, const std::string& wide, const std::string& what, bool also = true) {
+        const std::string first = told(0), second = told(1);
+        const bool ok = also && first == own && second == wide;
+        check(ok, what.c_str());
+        if (!ok) std::fprintf(stderr, "  %d notices; the scene's shape: \"%s\"\n  wide: \"%s\"\n", notices.load(), first.c_str(), second.c_str());
+    };
+
+    screen(rig, 0, "SCN-N0", 200, 100);
+    screen(rig, 1, "SCN-N1", 400, 100);
+    if (!applyTogether(rig, item, {0, 1})) return;
+    for (const int monitor : {0, 1}) {
+        if (!rig.awaitFrame(monitor, 0)) return check(false, "both screens draw the scene with notes");
+    }
+    const auto drawn = Clock::now();
+    heard(1 << 20, 400ms);
+    const int before = notices.load();
+    both("partly supported, not drawn yet: " + tilted + left + "|-", corner + ", " + tilted + left + "|-", "each screen is told what is missing there, and of the settings left out");
+    if (Clock::now() - drawn > 3s) return harnessFailure("too slow a run to see the scene before its first change");
+
+    heard(before + 1, 15s);
+    both(left + "|-", corner + left + "|-", "as an animation switches a layer off, one notice comes and the sentence is taken back", notices.load() == before + 1);
+    heard(before + 2, 15s);
+    both(left + forgotten, corner + left + forgotten, "as a script asks to keep something, one notice comes and it is told", notices.load() == before + 2);
+    const uint64_t frames = rig.generation(0);
+    heard(1 << 20, 1500ms);
+    check(notices.load() == before + 2 && rig.generation(0) > frames, "no notice while nothing changes");
+
+    screen(rig, 2, "SCN-N2", 200, 100);
+    wallpaperx::testing::setWallpaperWithProperties(rig.proxy(), "scene", library.item(kTintItem).string(), 2, {});
+    if (!rig.awaitFrame(2, 0)) return check(false, "the scene that is fully done is drawn");
+    check(told(2) == "|-|-", "a scene that is fully done has an empty sentence and no note");
+    rig.stop();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2406,6 +2493,7 @@ int main(int argc, char** argv) {
                 if (phaseSelected("scenesInUse")) guardedPhase("scenesInUse", [&] { scenesInUse(names, *library); });
                 if (phaseSelected("keptScreen")) guardedPhase("keptScreen", [&] { keptScreen(names, *library); });
                 if (phaseSelected("keptCanvases")) guardedPhase("keptCanvases", [&] { keptCanvases(names, *library); });
+                if (phaseSelected("notesTold")) guardedPhase("notesTold", [&] { notesTold(names, *library); });
             }
         }
     }

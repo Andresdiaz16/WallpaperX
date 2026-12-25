@@ -13657,6 +13657,13 @@ struct SceneLibrary {
                                            {"id": 2, "text": {"user": "words", "value": "A"}, "font": "fonts/block.ttf", "origin": "50 25 0", "pointsize": 2.4})" +
                                                           more));
         }
+        // The caption's words through a script, which says each new one and at "C" asks for a member that is not there.
+        ok = ok && library.addItem("4905", R"({"type": "scene", "file": "scene.json", "title": "Says", "general": {"properties": {
+                                       "words": {"type": "textinput", "text": "Words", "value": "A", "order": 1}}}})",
+                                   captioned,
+                                   we_item::sceneJson(R"({"id": 1, "image": "models/clock.json", "origin": "50 25 0", "size": "100 50"},
+                                       {"id": 2, "text": {"user": "words", "value": "A", "script": "let was = ''; export function update(value) { if (value !== was) { was = value; console.log('heard ' + value); if (value === 'C') thisLayer.)" +
+                                                      kAbsent + R"(; } return value; }"}, "font": "fonts/block.ttf", "origin": "50 25 0", "pointsize": 2.4})"));
         std::error_code ec;
         std::filesystem::create_directories(scratch.path() / "shader-cache", ec);
         ok = ok && !ec;
@@ -13676,9 +13683,13 @@ struct SceneLibrary {
     // The same with kSounds sounds, none played.
     static constexpr int kSounds = 150;
     std::string soundedCaptionItem() const { return we_item::Library(scratch.path() / "library").item("4903").string(); }
+    // The moving scene whose script says the setting "words", and asks for kAbsent of its text layer when that is "C".
+    std::string sayingItem() const { return we_item::Library(scratch.path() / "library").item("4905").string(); }
+    inline static const std::string kAbsent = std::string(59, 'q');
     WallpaperManager::Config config(const WallpaperManager::Config& base) const {
         WallpaperManager::Config config = playsUnwatched(base);
         config.shaderCompiler = WALLPAPERX_SHADER_COMPILER_PATH;
+        config.sceneScripts = WALLPAPERX_SCENE_SCRIPTS_PATH;
         config.shaderCacheDir = scratch.path() / "shader-cache";
         config.idleSessionRelease = std::chrono::seconds(60);
         return config;
@@ -13754,7 +13765,7 @@ void runSceneDrawChecks(const WallpaperManager::Config& base) {
     //       scratch cache, is drawn by the pass and reported as a moving scene. False if this file's set-up
     //       (library, compiler path, cache) does not give the manager a scene it can build.
     // CONTROL: backend/daemon/wallpaper_manager_scenes.cpp, control_batch.sh, --phase '^sceneDraw$', 2026-12-08
-    //       (T32e, re-run T40b), NVIDIA, restored: statusOf() made to report no time shaders -> this line.
+    //       (T32e, re-run T40b and T76b), NVIDIA, restored: statusOf() made to report no time shaders -> this line.
     manager.requestWallpaper("scene", library.item(0), 0);
     const bool drawn = manager.renderPending(0).rendered;
     const std::optional<wallpaperx::MonitorStatus> status = monitorStatus(manager, 0);
@@ -14118,7 +14129,7 @@ void runSceneNoteChecks(const WallpaperManager::Config& base) {
     //       backend/daemon/we_render/scene_renderer.cpp prepare() given no DrawSmaller for its text -> "words whose
     //       font cannot be opened leave ..."; the same never trying again after a shortage -> "the note names the
     //       new words' font ..."; backend/daemon/wallpaper_manager_scenes.cpp settleSceneStatusLocked() not setting
-    //       m_pictureReportOwed -> "a note that changes off a request is announced" alone; advanceScenesLocked() not
+    //       m_pictureReportOwed (o_owed, again as T76c) -> "a note that changes off a request is announced" alone; advanceScenesLocked() not
     //       settling a note owed -> "the note names ..." and "a note there was no memory for ...".
     // COVERAGE-ASSERT: the pass and the clock must each have an open of the font fail (a changed word not laid
     //       out again -> "the pass and then the clock try to open ...").
@@ -14158,41 +14169,147 @@ void runSceneNoteChecks(const WallpaperManager::Config& base) {
           "the note names the new words' font once the clock has drawn them");
     check(notices > announced, "a note that changes off a request is announced");
 
-    // GOAL: P4.321 -- no memory to work out what a scene does not draw never costs the screen its picture: the pass shows
-    //       its new words with the note it had, and a later clock frame gives the note.
+    // GOAL: P4.321, P4.660 -- no memory to work out or write what a scene does not draw never costs the screen its picture, nor
+    //       brings an error, as the scene is built, in a pass and at a clock frame; the screen keeps the sentence it had of
+    //       that scene, never one of the scene before it, and a later clock frame gives the new one.
     // WHY-THIS-SHAPE: the note is worked out from a copy of the list of what is not drawn, an allocation of a size
     //       nothing else here asks for: 150 sounds make it so. Failing every allocation, or the nth, would
-    //       fail the layout or the drawing too, which have their own answer to a shortage.
-    // CONTROL: control_batch.sh, --phase '^sceneNote$', NVIDIA, T40b, each restored green:
-    //       backend/daemon/wallpaper_manager_scenes.cpp settleSceneStatusLocked() throwing the shortage on -> "a
-    //       note there is no memory for costs ..."; its catch leaving the note as settled -> "a note there was no
-    //       memory for is given ...".
-    // COVERAGE-ASSERT: a run in which no such allocation failed is a failure.
+    //       fail the layout or the drawing too, which have their own answer to a shortage. The shortage lasts until a clock
+    //       frame has met it too: the pass sees to it that the sentence is owed, so what the clock does with a shortage of its
+    //       own would not show if it never met one.
+    // CONTROL: control_batch.sh, --phase '^sceneNote$', NVIDIA, 2026-12-24 (T76c), each restored green:
+    //       backend/daemon/wallpaper_manager.cpp renderPassLocked() with its guard throwing the shortage on (o_guard) -> "a
+    //       note there is no memory for costs ..."; the sentence it had not put back (o_left) -> "the screen keeps the
+    //       sentence it had ..."; put back whichever scene it was of (o_other) -> "a new scene there is no memory to speak of
+    //       ..."; backend/daemon/wallpaper_manager_scenes.cpp settleSceneStatusLocked() leaving the note as settled in its
+    //       catch (o_settled) -> "a note there was no memory for is given ..."; buildSceneLocked() with its guard throwing on
+    //       (o_build) -> "a scene is built and drawn ...".
+    // COVERAGE-ASSERT: the build must have logged its shortage, and the pass and the clock each have had such an allocation fail.
     if (!kNewFails) {
         notVerified(kGoals, "no allocation can be made to fail under a sanitizer, so a note with no memory is not graded");
         return;
     }
-    manager.requestWallpaper("scene", library.soundedCaptionItem(), 0);
-    if (!manager.renderPending(0).rendered) {
-        check(false, ("the scene with sounds is drawn (the premise) -- " + describeScreen(monitorStatus(manager, 0))).c_str());
-        return;
+    constexpr std::size_t kList = SceneLibrary::kSounds * sizeof(wallpaperx::we::NotDrawn);
+    bool logged = false;
+    {
+        wallpaperx::testing::StreamCapture errors(STDERR_FILENO);
+        g_failNewOf.store(kList);
+        manager.requestWallpaper("scene", library.soundedCaptionItem(), 0);
+        const bool built = manager.renderPending(0).rendered;
+        g_failNewOf.store(0);
+        logged = errors.ok() && errors.count("no memory to log what a scene does not draw") == 1;
+        errors.restore();
+        const std::optional<wallpaperx::MonitorStatus> fresh = monitorStatus(manager, 0);
+        const bool drawnFresh = built && fresh && fresh->hasFrame && fresh->lastError.empty();
+        reportUnless(drawnFresh, "a scene is built and drawn with no memory for the words of what it does not draw", describeScreen(fresh));
+        if (drawnFresh) {
+            reportUnless(noteOf(fresh).empty(), "a new scene there is no memory to speak of is not given the sentence of the one before",
+                         "note: " + noteOf(fresh));
+        } else {
+            manager.requestWallpaper("scene", library.soundedCaptionItem(), 0);
+            if (!manager.renderPending(0).rendered) {
+                check(false, ("the scene with sounds is drawn (the premise) -- " + describeScreen(monitorStatus(manager, 0))).c_str());
+                return;
+            }
+        }
+        check(logged, "the build met the failed allocation, and says that it has no words for the log");
     }
-    const std::string sounded = noteOf(monitorStatus(manager, 0));
+    std::string sounded = noteOf(monitorStatus(manager, 0));
+    if (sounded.empty()) sounded = noteChanges(sounded);
+    check(!sounded.empty(), "a new scene's sentence there was no memory for is given with a later frame");
     g_failedNews.store(0);
-    g_failNewOf.store(SceneLibrary::kSounds * sizeof(wallpaperx::we::NotDrawn));
+    g_failNewOf.store(kList);
     manager.setWallpaperProperties(0, {{"scene.words", std::string("Z")}});
     const bool shown = manager.renderPending(0).rendered;
-    g_failNewOf.store(0);
     const int failedNotes = g_failedNews.load();
     const std::optional<wallpaperx::MonitorStatus> without = monitorStatus(manager, 0);
-    check(failedNotes >= 1, "working out the note met the failed allocation");
-    reportUnless(shown && without && without->hasFrame && without->lastError.empty() && noteOf(without) == sounded,
-                 "a note there is no memory for costs the screen nothing but the note",
-                 describeScreen(without) + "; note: " + noteOf(without));
+    for (const Clock::time_point until = Clock::now() + std::chrono::seconds(5); g_failedNews.load() == failedNotes && Clock::now() < until;) {
+        manager.advanceVideo(Clock::now());
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    g_failNewOf.store(0);
+    const int failedLater = g_failedNews.load() - failedNotes;
+    const std::optional<wallpaperx::MonitorStatus> later = monitorStatus(manager, 0);
+    check(failedNotes >= 1 && failedLater >= 1, "working out the note met the failed allocation, in the pass and in the clock's own try");
+    const auto unharmed = [](const std::optional<wallpaperx::MonitorStatus>& s) { return s && s->hasFrame && s->lastError.empty(); };
+    reportUnless(shown && unharmed(without) && unharmed(later), "a note there is no memory for costs the screen nothing but the note",
+                 describeScreen(without) + "; later " + describeScreen(later));
+    reportUnless(noteOf(without) == sounded && noteOf(later) == sounded, "the screen keeps the sentence it had while there is no memory for a new one",
+                 "note: " + noteOf(without) + "; later: " + noteOf(later));
     const std::string settled = noteChanges(sounded);
-    std::printf("video_wallpaper_test: sceneNote: %d allocation(s) of the note failed; note \"%s\", then \"%s\"\n", failedNotes, sounded.c_str(),
-                settled.c_str());
+    std::printf("video_wallpaper_test: sceneNote: %d and then %d allocation(s) of the note failed; note \"%s\", then \"%s\"\n", failedNotes,
+                failedLater, sounded.c_str(), settled.c_str());
     check(settled.find(kAnotherFont) != std::string::npos, "a note there was no memory for is given with a later frame");
+}
+
+// No memory for the names in the log's line of what a script says, nor to note what one asks for in vain.
+void runSceneScriptShortChecks(const WallpaperManager::Config& base) {
+    const char* kGoals = "P4.661 (a scene's picture where there is no memory for what its scripts say and ask for)";
+    if (!kNewFails) {
+        notVerified(kGoals, "no allocation can be made to fail under a sanitizer");
+        return;
+    }
+    const SceneLibrary library;
+    if (!library.ok) {
+        notVerified(kGoals, "the synthetic item library could not be written");
+        return;
+    }
+    PhaseGrade grade("the scene script shortage phase");
+    WallpaperManager manager(library.config(base));
+    CaptureGradeOnExit captureGrade{grade, manager};
+    struct Disarm {
+        ~Disarm() { g_failNewOf.store(0); }
+    } disarm;
+    const std::string item = library.sayingItem();
+    manager.requestWallpaper("scene", item, 0);
+    if (!manager.renderPending(0).rendered) {
+        grade.expectNoDevice();
+        notVerified(kGoals, "the scene with a script was not drawn at all: " + describeScreen(monitorStatus(manager, 0)));
+        return;
+    }
+
+    // GOAL: P4.661 -- a shortage as a script's words are written to the log, or as what it asks for is noted, costs the screen no
+    //       picture and brings no error; the script's words are logged without its name.
+    // WHY-THIS-SHAPE: by size, as in sceneNote: that of the item's path as it is made ready for a log line, and that of the
+    //       words "text layer" with the 59 letters of the member's name. Both are asked for only there once the scene stands.
+    // CONTROL: control_batch.sh, --phase '^sceneScriptShort$', NVIDIA, 2026-12-24 (T76c), each restored green:
+    //       backend/daemon/wallpaper_manager_scenes.cpp runSceneScriptsLocked() with its guard throwing the shortage on (s_log)
+    //       -> "no memory for a log line of a script costs ..."; its guard writing nothing (s_words) -> "what a script says is
+    //       logged ..."; backend/daemon/we_scripts/scene_scripts.cpp noteAsked() with its guard throwing on (s_asked) -> "no
+    //       memory to note what a script asks for costs ...".
+    // COVERAGE-ASSERT: a run in which no such allocation failed is a failure.
+    struct Short {
+        std::string words;
+        std::size_t bytes;
+        const char* met;
+        const char* unharmed;
+    };
+    const Short shorts[] = {
+        {"B", item.size() + 33, "the log line of what a script says met the failed allocation", "no memory for a log line of a script costs the screen nothing"},
+        {"C", std::string_view("text layer ").size() + SceneLibrary::kAbsent.size() + 1, "what a script asks for met the failed allocation as it was noted",
+         "no memory to note what a script asks for costs the screen nothing"},
+    };
+    for (const Short& one : shorts) {
+        wallpaperx::testing::StreamCapture errors(STDERR_FILENO);
+        g_failedNews.store(0);
+        g_failNewOf.store(one.bytes);
+        manager.setWallpaperProperties(0, {{"scene.words", one.words}});
+        const bool shown = manager.renderPending(0).rendered;
+        // The scripts' answer may come after the pass.
+        for (const Clock::time_point until = Clock::now() + std::chrono::seconds(10); g_failedNews.load() == 0 && Clock::now() < until;) {
+            manager.advanceVideo(Clock::now());
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        g_failNewOf.store(0);
+        const int failed = g_failedNews.load();
+        const std::optional<wallpaperx::MonitorStatus> now = monitorStatus(manager, 0);
+        const bool said = errors.linesWith({"scene scripts: a script says: heard " + one.words}) == 1;
+        errors.restore();
+        std::printf("video_wallpaper_test: sceneScriptShort: words %s: %d allocation(s) of %zu bytes failed\n", one.words.c_str(), failed, one.bytes);
+        check(failed >= 1, one.met);
+        reportUnless(shown && now && now->hasFrame && now->lastError.empty(), one.unharmed, describeScreen(now));
+        if (one.words == "B") check(said, "what a script says is logged though there is no memory for its name");
+    }
 }
 
 // A shortage on one screen while a moving scene on another still holds canvases it replaced.
@@ -15664,6 +15781,7 @@ int main(int argc, char** argv) {
         phase("sceneGrowthKeep", [&] { runSceneGrowthKeepChecks(config); });
         phase("sceneWordsClock", [&] { runSceneWordsClockChecks(config); });
         phase("sceneNote", [&] { runSceneNoteChecks(config); });
+        phase("sceneScriptShort", [&] { runSceneScriptShortChecks(config); });
         phase("sceneRetiredRelief", [&] { runSceneRetiredReliefChecks(config); });
     } catch (const std::exception& e) {
         // Without this an escaping sdbus::Error -- what a host with no session bus produces --

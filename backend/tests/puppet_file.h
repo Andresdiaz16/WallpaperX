@@ -28,6 +28,8 @@ struct MdlBone {
     std::array<float, 2> bind{};
     // The skeleton's second matrix set (the pose it starts in); when any bone has one, every bone is given one.
     std::optional<std::array<float, 2>> posed;
+    // JSON, how it swings.
+    std::string settings = "";
 };
 // A square whose middle samples the picture at (u, v), and its edges that much to either side: of one colour where that is 0.
 struct MdlSquare {
@@ -97,7 +99,7 @@ inline std::string puppetFile(const std::vector<MdlBone>& bones, const std::vect
         u32(skeleton, std::uint32_t(bone.parent));
         u32(skeleton, 64);
         putMove(skeleton, bone.bind);
-        skeleton += '\0';
+        skeleton += bone.settings + '\0';
     }
     const bool posed = std::ranges::any_of(bones, [](const MdlBone& b) { return b.posed.has_value(); });
     skeleton += {'\0', '\0', char(posed ? 1 : 0)};

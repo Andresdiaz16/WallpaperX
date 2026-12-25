@@ -17,7 +17,8 @@
 //                         a u32 length and its bytes, or nothing for None); u32 things that play otherwise than before, each a u32
 //                         place among them and its Playback (playback.h) as a u8 and three f64; u32 particle layers that run otherwise,
 //                         each a u32 place among them and its ParticleRun (particle_motion.h) as a u8 and two u64; u32 notes, each a u8
-//                         ScriptNoteKind, a i32 script or -1 and text
+//                         ScriptNoteKind, a i32 script or -1 and text; u32 members asked for that are not there or do nothing, each a
+//                         i32 script, a u8 ScriptObject and the member's name as text
 //   standard output   a memory file of one u32, shared with the daemon: 1 + the script running now, 0 for none.
 //                     What it says when the process is gone is which script to leave out of the next one.
 //   environment       the language and the time zone; kScriptZonesVariable, whatever its value, when a script may name
@@ -54,6 +55,10 @@ inline constexpr std::size_t kMaxScriptAnswerBytes = 4u << 20;
 inline constexpr std::size_t kMaxScriptTextBytes = 64u << 10;
 // One note's text.
 inline constexpr std::size_t kMaxScriptNoteBytes = 512;
+// The name of a member a process tells of; how many it tells of is MembersTold's (script_members.h).
+inline constexpr std::size_t kMaxScriptMemberBytes = 64;
+// What scripts may say to the console, of one process.
+inline constexpr int kMaxScriptConsoleLines = 20;
 
 // Asks the process to have the system's time zones ready. Only then, as they take a few milliseconds and some memory.
 inline constexpr const char* kScriptZonesVariable = "WALLPAPERX_SCRIPT_ZONES";
@@ -67,9 +72,18 @@ enum class ScriptType : std::uint8_t { Bool = 0, Number = 1, Two = 2, Three = 3,
 inline constexpr std::uint8_t kScriptReadScreen = 1;
 inline constexpr std::uint8_t kScriptReadPointer = 2;
 
-// What a note tells (ScriptNote, scene_scripts.h). All but the last, which is the daemon's own, as script_library.js's
-// NOTE numbers them.
-enum class ScriptNoteKind : std::uint8_t { Stopped, Failed, Missing, Console, Broken, Process };
+// What a note tells (ScriptNote, scene_scripts.h). The last two are the daemon's own.
+enum class ScriptNoteKind : std::uint8_t { Stopped, Failed, Console, Broken, Process, Asked };
+
+// What scripts are given, or give, that a member may be asked of. Layer: one of no kind with members of its own here, a group or a
+// 3D scene's. Event: what an event function is handed; Handler: such a function.
+enum class ScriptObject : std::uint8_t {
+    Scene, ImageLayer, TextLayer, SoundLayer, ParticleLayer, Layer, ParticleInstance, Effect, Material,
+    Animation, PictureAnimation, AnimationLayer, Video, Engine, Input, LocalStorage, Console,
+    ScriptProperties, AudioBuffers, Constant, Event, Handler, Module, Date,
+    Vec2, Vec3, Vec4, Mat3, Mat4,
+    Count
+};
 
 // The exit status of the process.
 enum class ScriptExit : int {

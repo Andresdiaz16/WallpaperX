@@ -7,6 +7,8 @@
 #include "wallpaper_manifest.h"
 #include "we_note_addresses.h"
 #include "we_numbers.h"
+#include "we_read_object.h"
+#include "we_settings_page.h"
 
 #include <algorithm>
 #include <charconv>
@@ -63,22 +65,50 @@ std::unexpected<std::string> refuse(std::string_view what) {
     return std::unexpected(std::format("project.json {}", what));
 }
 
+const UnmetPlace kProjectPlace{kProjectName, std::nullopt, {}};
+
+// What nothing goes by in project.json.
+constexpr UnusedKey kProjectKeys[] = {
+    // The Workshop's, about the item.
+    {"approved", std::nullopt, {}}, {"authorsteamid", std::nullopt, {}}, {"contentrating", std::nullopt, {}}, {"description", std::nullopt, {}},
+    {"monetization", std::nullopt, {}}, {"official", std::nullopt, {}}, {"ratingsex", std::nullopt, {}}, {"ratingviolence", std::nullopt, {}},
+    {"timestamp", std::nullopt, {}}, {"version", std::nullopt, {}}, {"visibility", std::nullopt, {}}, {"workshopid", std::nullopt, {}},
+    {"workshopurl", std::nullopt, {}},
+    // The editor's, about the template it was made from.
+    {"templateoptions", std::nullopt, {}}, {"templatewizardshownonce", std::nullopt, {}},
+};
+constexpr UnusedKey kGeneralKeys[] = {
+    // That the scene listens to the sound, which its scripts and shaders say themselves.
+    {"supportsaudioprocessing", std::nullopt, {}},
+    // That a texture of it is a video, which the texture says itself.
+    {"supportsvideo", std::nullopt, {}}, {"supportsvideoflags", std::nullopt, {}},
+};
+
+// Nothing for a type that is not text.
+std::optional<Setting::Type> typeIn(const Json& spec) {
+    const auto type = spec.find("type");
+    if (type == spec.end()) return Setting::Type::Label;
+    if (!type->is_string()) return std::nullopt;
+    return typeOf(type->get_ref<const std::string&>());
+}
+
 // Names are not quoted back: they can hold anything, a bidirectional override included.
-std::expected<Setting, std::string> parseSetting(const std::string& name, const Json& spec) {
+std::expected<Setting, std::string> parseSetting(const std::string& name, const Json& spec, UnmetList& unmet) {
     if (!spec.is_object()) return refuse("has a setting that is not an object.");
+    ReadObject read(spec);
+    const auto find = [&](const char* key) {
+        read.used(key);
+        return spec.find(key);
+    };
     Setting setting;
     setting.name = name;
 
-    if (const auto type = spec.find("type"); type == spec.end()) {
-        setting.type = Setting::Type::Label;
-    } else if (!type->is_string()) {
-        return refuse("has a setting whose type is not text.");
-    } else {
-        setting.typeName = type->get<std::string>();
-        setting.type = typeOf(setting.typeName);
-    }
-    const auto text = [&spec](const char* key, std::string& into) {
-        const auto it = spec.find(key);
+    const auto type = typeIn(spec);
+    if (!type) return refuse("has a setting whose type is not text.");
+    setting.type = *type;
+    if (const auto named = find("type"); named != spec.end()) setting.typeName = named->get<std::string>();
+    const auto text = [&](const char* key, std::string& into) {
+        const auto it = find(key);
         if (it == spec.end()) return true;
         if (!it->is_string()) return false;
         into = it->get<std::string>();
@@ -86,11 +116,12 @@ std::expected<Setting, std::string> parseSetting(const std::string& name, const 
     };
     if (!text("text", setting.text)) return refuse("has a setting whose label is not text.");
     if (!text("condition", setting.condition)) return refuse("has a setting whose condition is not text.");
-    if (const auto order = spec.find("order"); order != spec.end()) {
+    const auto index = find("index");
+    if (const auto order = find("order"); order != spec.end()) {
         const auto at = placeOf(*order);
         if (!at) return refuse("has a setting whose order is not a whole number.");
         setting.order = *at;
-    } else if (const auto index = spec.find("index"); index != spec.end()) {
+    } else if (index != spec.end()) {
         // Only a hint to place it by, so one that is not a whole number is read as none.
         if (const auto at = placeOf(*index)) {
             constexpr long long kIndexToOrder = 100;
@@ -99,7 +130,7 @@ std::expected<Setting, std::string> parseSetting(const std::string& name, const 
         }
     }
 
-    const auto value = spec.find("value");
+    const auto value = find("value");
     const bool hasValue = value != spec.end();
     using enum Setting::Type;
     switch (setting.type) {
@@ -114,8 +145,8 @@ std::expected<Setting, std::string> parseSetting(const std::string& name, const 
         setting.value = value->get<bool>();
         break;
     case Slider: {
-        const auto number = [&spec](const char* key) -> std::optional<double> {
-            const auto it = spec.find(key);
+        const auto number = [&](const char* key) -> std::optional<double> {
+            const auto it = find(key);
             if (it == spec.end() || !it->is_number() || !std::isfinite(it->get<double>())) return std::nullopt;
             return it->get<double>();
         };
@@ -131,14 +162,14 @@ std::expected<Setting, std::string> parseSetting(const std::string& name, const 
             setting.step = number("step");
             if (!setting.step) return refuse("has a slider setting whose step is not a number.");
         }
-        if (const auto precision = spec.find("precision"); precision != spec.end()) {
+        if (const auto precision = find("precision"); precision != spec.end()) {
             if (!precision->is_number_integer() || wholeNumber(*precision) < 0 ||
                 wholeNumber(*precision) > std::numeric_limits<int>::max()) {
                 return refuse("has a slider setting whose precision is not a whole number.");
             }
             setting.precision = int(wholeNumber(*precision));
         }
-        if (const auto fraction = spec.find("fraction"); fraction != spec.end()) {
+        if (const auto fraction = find("fraction"); fraction != spec.end()) {
             if (!fraction->is_boolean()) return refuse("has a slider setting whose fraction is not true or false.");
             setting.fraction = fraction->get<bool>();
         }
@@ -147,7 +178,7 @@ std::expected<Setting, std::string> parseSetting(const std::string& name, const 
     case Combo: {
         if (!hasValue || !value->is_string()) return refuse("has a choice setting whose value is not text.");
         setting.value = value->get<std::string>();
-        const auto options = spec.find("options");
+        const auto options = find("options");
         if (options == spec.end() || !options->is_array()) return refuse("has a choice setting with no options.");
         for (const Json& option : *options) {
             const auto label = option.is_object() ? option.find("label") : option.end();
@@ -171,31 +202,56 @@ std::expected<Setting, std::string> parseSetting(const std::string& name, const 
     case Unknown:
         break;
     }
+    noteUnused(read, "setting", {}, unmet, kProjectPlace, Unmet::Shows::Setting);
+    if (setting.type == Unknown || setting.type == SceneTexture) {
+        unmet.add(Unmet::Kind::Word, Unmet::Shows::SettingLost, "setting type " + setting.typeName, kProjectPlace);
+    }
     return setting;
+}
+
+// Whether the entry is there to be read, not set: a heading, a note or a group.
+bool isLabel(const Json& spec) {
+    using enum Setting::Type;
+    if (!spec.is_object()) return false;
+    const auto type = typeIn(spec);
+    return type == Label || type == Text || type == Group;
 }
 
 // general.properties into `project`, each malformed setting left out with its sentence.
 void readSettings(const Json& doc, Project& project) {
+    const auto lost = [&project](std::string_view what) { project.unmet.add(Unmet::Kind::Word, Unmet::Shows::SettingLost, what, kProjectPlace); };
     const auto general = doc.find("general");
     if (general == doc.end() || general->is_null()) return;
     if (!general->is_object()) {
         project.settingProblems.push_back("project.json has a \"general\" that is not an object.");
+        lost("settings that do not read");
         return;
     }
+    ReadObject read(*general);
+    read.used("properties");
+    noteUnused(read, "general", kGeneralKeys, project.unmet, kProjectPlace, Unmet::Shows::Setting);
     const auto properties = general->find("properties");
     if (properties == general->end() || properties->is_null()) return;
     if (!properties->is_object()) {
         project.settingProblems.push_back("project.json has settings that are not an object.");
+        lost("settings that do not read");
         return;
     }
     for (const auto& [name, spec] : properties->items()) {
-        if (auto setting = parseSetting(name, spec)) {
+        if (auto setting = parseSetting(name, spec, project.unmet)) {
             project.settings.push_back(std::move(*setting));
         } else {
+            // The accent colour is offered to nobody.
+            if (!isLabel(spec) && name != kAccentColour) lost("a setting that does not read");
             project.settingProblems.push_back(std::move(setting.error()));
         }
     }
     std::ranges::stable_sort(project.settings, {}, &Setting::order);
+    const ConditionJudge judge(project);
+    for (const Setting& setting : project.settings) {
+        // It is offered, at any time.
+        if (!judge.of(setting)) project.unmet.add(Unmet::Kind::Word, Unmet::Shows::Setting, std::format("setting condition {}", utf8::cut(setting.condition, 128)), kProjectPlace);
+    }
 }
 
 constexpr std::string_view kSceneFileSuffix = ".json";
@@ -711,6 +767,12 @@ std::expected<Project, std::string> parseProject(std::string_view json) {
         for (const Json& tag : *tags) project.tags.push_back(tag.get<std::string>());
     }
     readSettings(doc, project);
+    if (project.kind == Project::Kind::Scene && !sceneProperties(project).leftOut.empty()) project.unmet.add(Unmet::Kind::Word, Unmet::Shows::SettingLost, "a setting that is not offered", kProjectPlace);
+    ReadObject read(doc);
+    for (const char* key : {"type", "file", "preview", "title", "tags", "general"}) read.used(key);
+    noteUnused(read, "project", kProjectKeys, project.unmet, kProjectPlace, Unmet::Shows::Setting);
+    // Nothing else is drawn from its project.json.
+    if (project.kind != Project::Kind::Scene) project.unmet = {};
     return project;
 }
 

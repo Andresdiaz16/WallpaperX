@@ -152,7 +152,8 @@ struct DescriptorLimitReached : std::runtime_error {
 // What a built scene is, for a client to show: what of it this build does not draw yet, and what in
 // it moves as its settings stand.
 struct SceneStatus {
-    // we::partlySupported()'s sentence; empty when everything in the scene is drawn.
+    // we::partlySupported()'s sentence; empty when everything in the scene is drawn. A screen's
+    // own, as its shape has a part in it, and empty in a session's.
     std::string partlySupported;
     // Something moved by itself when last looked at: a keyframe animation, a timed sprite sheet or a shader that moves with
     // the time. Only moving() is kept up with.
@@ -174,13 +175,18 @@ struct SceneStatus {
     // wanted, escaped as lastError is; empty when it is not. Its session's (SceneSession::copiesFailed),
     // told to every screen in it. Not a failure either.
     std::string picturesNotCompressed;
+    // Some of the item's settings are not offered or change nothing, which is so from the start; and its scripts asked to keep
+    // something. A client is told we::kSettingsLeftOut and we::kChoicesForgotten.
+    bool settingsLeftOut = false;
+    bool choicesForgotten = false;
 
     bool moving() const { return animated || scripted; }
     // Whether a client has the same to show of both.
     bool saysAs(const SceneStatus& other) const {
         return partlySupported == other.partlySupported && moving() == other.moving() && followsMedia == other.followsMedia &&
                followsSound == other.followsSound && followsPointer == other.followsPointer &&
-               settingsNotApplied == other.settingsNotApplied && picturesNotCompressed == other.picturesNotCompressed;
+               settingsNotApplied == other.settingsNotApplied && picturesNotCompressed == other.picturesNotCompressed &&
+               settingsLeftOut == other.settingsLeftOut && choicesForgotten == other.choicesForgotten;
     }
 };
 
@@ -250,7 +256,8 @@ struct MonitorStatus {
 };
 
 // The object GetStatus and /config carry as a wallpaper's "scene": "partly_supported", "moving",
-// "scripted", "follows_media", "follows_sound", "follows_pointer", and "settings_not_applied" and "pictures_not_compressed" only while there is something to say.
+// "scripted", "follows_media", "follows_sound", "follows_pointer", and "settings_not_applied", "pictures_not_compressed", "settings_left_out" and
+// "choices_forgotten" only while there is something to say.
 nlohmann::json toJson(const SceneStatus& scene);
 
 // A monitor's pause setting and what it comes to now. Apart from MonitorStatus because a screen can

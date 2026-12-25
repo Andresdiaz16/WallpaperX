@@ -7,6 +7,7 @@
 // is bounded, and a file that does not read is refused with a reason.
 
 #include "playback.h"
+#include "we_unmet.h"
 
 #include <array>
 #include <cstddef>
@@ -89,6 +90,8 @@ struct Puppet {
     std::vector<PuppetAttachment> attachments;
     // What it holds that is not drawn, in a few words each: "morph shapes".
     std::vector<std::string> leftOut;
+    // The rest of what it asks for and is not done, without a place.
+    UnmetList unmet;
 
     const PuppetAnimation* animation(std::uint32_t id) const;
     const PuppetAttachment* attachment(std::string_view name) const;

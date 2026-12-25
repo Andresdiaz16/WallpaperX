@@ -257,7 +257,7 @@ SceneItem openSceneItem(const std::string& folder) {
     UniqueFd assets = openAssets(realPackage, folder);
 
     return SceneItem{{read.identity, packageIdentity}, holdingValues(std::move(read.project.settings)), sceneFile,
-                     we::SceneFiles(std::move(*package), std::move(assets))};
+                     we::SceneFiles(std::move(*package), std::move(assets)), std::move(read.project.unmet)};
 }
 
 we::Scene readSceneOf(const SceneItem& item, const std::string& folder) {

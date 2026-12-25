@@ -1745,7 +1745,7 @@ void sceneQualityWords(NameWatcher& names) {
 // WHY-THIS-SHAPE: a stand-in daemon with two screens on scenes, the first with the note: the line is looked for after its own
 //       screen's heading and counted over the whole output.
 // CONTROL: control_batch.sh 2026-12-15 (T52c), each alone, restored green, --phase compressionWords, backend/wpxctl/main.cpp runStatus():
-//       the note not printed (w_note), an unknown compression shown as on (w_unknown), the line printed whatever the daemon has
+//       the note not printed (w_note, again T76b with its row of kNotes renamed), an unknown compression shown as on (w_unknown), the line printed whatever the daemon has
 //       (w_older) -> each the FAIL line of its own row.
 void compressionWords(NameWatcher& names) {
     const std::string note = "its pictures are drawn as the item holds them: no memory";
@@ -1780,6 +1780,39 @@ void compressionWords(NameWatcher& names) {
         check(lines == row.notes && (row.notes == 0 || at < second),
               std::format("wpxctl status on pictures not compressed, {}: {} lines, in:\n{}", row.what, lines, run.out).c_str());
     }
+}
+
+// GOAL (P4.656): `status` gives the sentence and both notes of a scene, each on a line of its own under the screen that has them, and no such line for a screen without.
+// WHY-THIS-SHAPE: whole lines, and how many there are in all: the second screen, of an older daemon that has no such fields, would show an empty one or the first's.
+// CONTROL: control_batch.sh 2026-12-24 (T76b), each restored green, --phase gapWords, backend/wpxctl/main.cpp runStatus(): the sentence not printed (w_sentence), either note's row gone (w_storage, w_settings), a note printed though empty (w_empty) -> "FAIL: wpxctl status on what a scene misses: <the sentence, storage, settings, lines in all>".
+void gapWords(NameWatcher& names) {
+    const std::string sentence = "partly supported, not drawn yet: camera shake", storage = "What you move or choose is forgotten.", settings = "Some of its settings cannot be changed here.";
+    const std::string screens = R"(, "outputs": {"DP-3": 0, "DP-4": 1}, "outputs_literal": {"DP-3": 0, "DP-4": 1}, "wallpapers": {
+        "0": {"type": "scene", "path_literal": "/s", "has_frame": true, "scene": {"moving": true, "partly_supported": ")" + sentence + R"(", "choices_forgotten": ")" + storage + R"(", "settings_left_out": ")" + settings + R"("}},
+        "1": {"type": "scene", "path_literal": "/s", "has_frame": true, "scene": {"moving": true}}})";
+    std::unique_ptr<DaemonStandIn> standIn;
+    try {
+        standIn = std::make_unique<DaemonStandIn>(std::nullopt, std::vector<uint64_t>{}, screens);
+    } catch (const std::exception& e) {
+        return harnessFailure(std::string("the stand-in daemon could not take the daemon's name: ") + e.what());
+    }
+    const Run run = expectExit({"status"}, 0);
+    standIn.reset();
+    if (!names.waitFor(false)) return harnessFailure("the stand-in daemon's name is still owned after it was stopped");
+    const std::size_t second = run.out.find("DP-4");
+    bool ok = second != std::string::npos;
+    const auto line = [&](const char* what, const std::string& text) {
+        const bool there = run.out.find("  " + text + "\n") < second;
+        check(there, (std::string("wpxctl status on what a scene misses: ") + what).c_str());
+        ok = ok && there;
+    };
+    line("the sentence", "scene: moving, " + sentence);
+    line("storage", "scene storage: " + storage);
+    line("settings", "scene settings: " + settings);
+    std::size_t lines = 0;
+    for (std::size_t at = run.out.find("\n  scene "); at != std::string::npos; at = run.out.find("\n  scene ", at + 1)) ++lines;
+    check(lines == 2, "wpxctl status on what a scene misses: lines in all");
+    if (!ok || lines != 2) std::fprintf(stderr, "%s\n", run.out.c_str());
 }
 
 // GOAL: P4.434 -- a texture change the daemon has not answered within two minutes ends wpxctl with exit 3 and the sentence
@@ -1869,6 +1902,7 @@ int main() {
         if (phaseSelected("statusWords")) guardedPhase("statusWords", [&] { statusWords(names); });
         if (phaseSelected("sceneQualityWords")) guardedPhase("sceneQualityWords", [&] { sceneQualityWords(names); });
         if (phaseSelected("compressionWords")) guardedPhase("compressionWords", [&] { compressionWords(names); });
+        if (phaseSelected("gapWords")) guardedPhase("gapWords", [&] { gapWords(names); });
         if (phaseSelected("texturesLate")) guardedPhase("texturesLate", [&] { texturesLate(names); });
     } catch (const std::exception& e) {
         check(false, (std::string("unexpected exception: ") + e.what()).c_str());

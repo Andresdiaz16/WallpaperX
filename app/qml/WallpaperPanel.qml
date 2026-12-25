@@ -100,6 +100,7 @@ Rectangle {
     })
     // The settings page, built once per chosen wallpaper.
     readonly property var page: chosen.settingsPage
+    readonly property bool offersSettings: Array.prototype.some.call(root.page, entry => entry.kind === "setting")
     // Whether each entry of the settings page is shown, as the values being edited stand.
     readonly property var shownEntries: chosen.shownEntries(values)
     // The groups the user closed, by index into the page.
@@ -155,6 +156,24 @@ Rectangle {
         width: 1
         height: parent.height
         color: Theme.glassEdge
+    }
+
+    // Notes that may come and go by themselves: scrolled past, they do not move what is in view.
+    component PassingNotes: ColumnLayout {
+        id: notes
+
+        required property Flickable view
+        property real tall: 0
+
+        Layout.fillWidth: true
+        spacing: 0
+        onHeightChanged: {
+            const end = notes.mapToItem(notes.view.contentItem, 0, 0).y + notes.tall;
+            const by = notes.height - notes.tall;
+            notes.tall = notes.height;
+            if (end <= notes.view.contentY)
+                notes.view.contentY += by;
+        }
     }
 
     // A slider's value beside it, in the room for the widest the slider can bring it to, so dragging never moves the row.
@@ -432,26 +451,14 @@ Rectangle {
                     Note {
                         text: root.applier.processorNotice
                     }
-                    RowLayout {
-                        Layout.fillWidth: true
-                        Layout.topMargin: 10
-                        visible: root.applier.partlySupportedNotice !== ""
-                        spacing: 8
+                    PassingNotes {
+                        view: scroll.contentItem as Flickable
 
-                        Glyph {
-                            Layout.alignment: Qt.AlignTop
-                            Layout.topMargin: 1
-                            implicitWidth: 14
-                            implicitHeight: 14
-                            kind: "info"
-                            color: Theme.secondaryText
-                        }
-                        Label {
-                            Layout.fillWidth: true
-                            wrapMode: Text.Wrap
-                            font.pixelSize: Theme.noteSize
-                            color: Theme.secondaryText
+                        InfoNote {
                             text: root.applier.partlySupportedNotice
+                        }
+                        InfoNote {
+                            text: root.applier.choicesForgottenNotice
                         }
                     }
                     Note {
@@ -656,12 +663,22 @@ Rectangle {
                         Layout.topMargin: 4
                         Layout.bottomMargin: 8
                         // Beside an author's labels or headings too: they are not settings.
-                        visible: !Array.prototype.some.call(root.page, entry => entry.kind === "setting")
+                        visible: !root.offersSettings
                         wrapMode: Text.Wrap
                         font.pixelSize: Theme.smallSize
                         color: Theme.mutedText
-                        text: root.chosen.declaresSettings ? qsTr("WallpaperX cannot offer this wallpaper's settings.")
-                                                           : qsTr("This wallpaper has no settings of its own.")
+                        text: root.chosen.declaresSettings || root.applier.settingsLeftOutNotice !== ""
+                              ? qsTr("WallpaperX cannot offer this wallpaper's settings.")
+                              : qsTr("This wallpaper has no settings of its own.")
+                    }
+                    PassingNotes {
+                        view: scroll.contentItem as Flickable
+
+                        InfoNote {
+                            Layout.topMargin: 4
+                            Layout.bottomMargin: 8
+                            text: root.offersSettings ? root.applier.settingsLeftOutNotice : ""
+                        }
                     }
 
                     // The page as its author laid it out: each entry a group's heading, a label, or a

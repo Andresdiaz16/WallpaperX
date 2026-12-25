@@ -8,6 +8,7 @@
 
 #include "daemon/we_render/scene_renderer.h"
 #include "daemon/we_render/text_picture.h"
+#include "daemon/we_scripts/script_members.h"
 #include "daemon/we_compat/scene_values.h"
 #include "display_text.h"
 #include "resource_shortage.h"
@@ -19,6 +20,8 @@
 #include "tests/test_phase.h"
 #include "wallpaper_manifest.h"
 #include "we_project.h"
+#include "we_settings_page.h"
+#include "we_unmet.h"
 #include "tests/puppet_file.h"
 #include "tests/test_report.h"
 
@@ -78,6 +81,7 @@
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -2069,24 +2073,27 @@ void notDrawnText()
     sentence({Kind::Hdr}, "partly supported, not drawn yet: HDR lighting", "HDR alone with no glow is HDR lighting");
 
     // GOAL: media is "the music player", and "and other scripted parts" follows only for a script
-    //       that is not the media one (same object and field).
-    // WHY-THIS-SHAPE: one other script differs by object only, one by field only; checking only a
-    //       different object would let a rule that ignores the field pass.
-    // CONTROL: control_run.sh, we_render_cpu --phase notDrawnText, backend/daemon/we_compat/scene.cpp
-    //       partlySupported() (T34a, 2026-12-10): words(Scripts) always "scripted parts" -> "FAIL: a media
-    //       script alone is the music player"; `media.object == item.object` dropped -> "FAIL: another
-    //       script beside the media one is named as other scripted parts"; `media.what == item.what`
-    //       dropped -> "FAIL: another script on the same object, other field, is named as other scripted parts".
-    const NotDrawn mediaScript{Kind::Script, 4, "origin"};
+    //       that does not show the music (NotDrawn::music).
+    // WHY-THIS-SHAPE: the last two are the same field of the same object as the media entry, one with the flag and one
+    //       without, so a rule that went by object and field again would call both the music player's.
+    // CONTROL: control_batch.sh 2026-12-24 (T76a), --phase notDrawnText, backend/daemon/we_compat/scene.cpp
+    //       partlySupported(), each restored green: words(Scripts) always "scripted parts" (t_alone) -> "FAIL: a media
+    //       script alone is the music player"; no script another one (t_beside) -> "FAIL: another script beside the
+    //       media one ..."; the old rule, by object and field (t_field, t_flag) -> "FAIL: a script elsewhere that shows
+    //       the music ..." and "FAIL: a script that does not show the music is another one ...".
+    const NotDrawn mediaScript{.kind = Kind::Script, .object = 4, .what = "origin", .music = true};
     const NotDrawn media{Kind::Media, 4, "origin"};
     check(partlySupported({mediaScript, media}) == "partly supported, not drawn yet: the music player",
           "a media script alone is the music player");
     check(partlySupported({mediaScript, media, NotDrawn{Kind::Script, 5, "origin"}}) ==
               "partly supported, not drawn yet: the music player and other scripted parts",
           "another script beside the media one is named as other scripted parts");
-    check(partlySupported({mediaScript, media, NotDrawn{Kind::Script, 4, "alpha"}}) ==
+    check(partlySupported({mediaScript, media, NotDrawn{.kind = Kind::Script, .object = 9, .what = "alpha", .music = true}}) ==
+              "partly supported, not drawn yet: the music player",
+          "a script elsewhere that shows the music is the music player's too");
+    check(partlySupported({media, NotDrawn{Kind::Script, 4, "origin"}}) ==
               "partly supported, not drawn yet: the music player and other scripted parts",
-          "another script on the same object, other field, is named as other scripted parts");
+          "a script that does not show the music is another one, whatever its object and field");
 
     // GOAL (P4.149): ignored animations are a clause of their own, after "; " when anything else is
     //       listed, and never among what is "not drawn yet".
@@ -5358,6 +5365,12 @@ void musicAndSound()
     check(partlySupported(notDrawn(*scene)) == "partly supported, not drawn yet: scripted parts, sound-reactive parts",
           "the sentence names the sound-reactive parts");
 
+    // GOAL (P4.646): a music script on a field whose scripts are not run is the music player's, and no other scripted part beside it.
+    // CONTROL: control_batch.sh 2026-12-24 (T76a), we_render_cpu --phase musicAndSound, backend/daemon/we_compat/scene.cpp notDrawn(), each
+    //       restored green: the music not listed (o_media), the script not marked as its (o_mark) -> "FAIL: a music script that is not run is the music player".
+    const auto player = sceneOf(kPlainGeneral, R"({"id": 1, "image": "models/white.json", "size": {"script": "export function mediaPropertiesChanged(event) {}", "value": "20 20"}})");
+    check(player && partlySupported(notDrawn(*player)) == "partly supported, not drawn yet: the music player", "a music script that is not run is the music player");
+
     // GOAL: a layer's AUDIOPROCESSING switch, which is drawn, lists nothing, and a $media... system texture on its material
     //       that is no album picture lists it as media, and the album pictures list nothing.
     // WHY-THIS-SHAPE: the material is edited in memory after loading, since the reader keeps a switch's
@@ -5367,7 +5380,7 @@ void musicAndSound()
     //       notDrawn(): audioOf() also given the layer's own material's switches (T62a, held) -> "FAIL: a layer's sound
     //       switch, which is drawn, lists nothing"; kMediaTexturePrefix made "$music" -> "FAIL: a \$media system
     //       texture lists the layer as media" (the last re-run T36a, held);
-    //       mediaOf() not asking for albumPictureOf() (d_album, T60a, 2026-12-16) -> "FAIL: the album pictures, which are drawn,
+    //       musicTexture() not asking for albumPictureOf() (d_album, T60a, again T76a) -> "FAIL: the album pictures, which are drawn,
     //       list nothing".
     auto plain = sceneOf(kPlainGeneral, R"(
         {"id": 7, "image": "models/white.json", "origin": "50 25 0", "size": "20 20"})");
@@ -5436,7 +5449,7 @@ void musicAndSound()
 //       every time and setting, the binding written beside it and whatever is written inside it do
 //       not apply, a binding written outside it does; the limits themselves are kept; a malformed
 //       binding or animation still refuses; and notDrawn() lists each such field once, as "field:
-//       reason", a shared material's constant once.
+//       reason", a shared material's constant for each layer that uses it.
 // WHY-THIS-SHAPE: read through readScene() from scene.json text, since the rule is the reader's; the
 //       written value (0.5) differs from the animation's first keyframe (0.2) and from both setting
 //       values (0.1, 0.9), so each wrong source reads a different number. Lists are compared whole,
@@ -5556,9 +5569,9 @@ void ignoredAnimations()
 
     // CONTROL: notDrawn() putting an animation entry at the front of the list, and taking the
     //       innermost reason -> each "FAIL: notDrawn() lists one animation entry per field whose
-    //       animation is ignored, as field: reason"; unrun() not asking `listed`
-    //       (T55a, 2026-12-16) -> "FAIL: a material constant's ignored animation is listed once, under the first layer,
-    //       though three layers over two models share the material"; readLayer() keeping the binding
+    //       animation is ignored, as field: reason"; a shared
+    //       material's listed for its first layer alone (i_once), or for that one twice (i_twice) (T76a, 2026-12-24)
+    //       -> "FAIL: a material constant's ignored animation is listed once for each of three layers ..."; readLayer() keeping the binding
     //       beside an ignored animation -> "FAIL: bloom written off, bound, with an ignored animation
     //       is not listed as bloom".
     const auto animated = [](const std::string& animation, const char* value) {
@@ -5590,15 +5603,15 @@ void ignoredAnimations()
                                              "animation 7 origin: {0}\nanimation 7 scale: {0}\nanimation 7 angles: {0}\n"
                                              "animation 7 visible: {0}\nanimation 7 size: {0}\nanimation 7 alpha: {2}\n"
                                              "animation 7 color: {0}\nanimation 7 brightness: {0}\n"
-                                             "animation 7 constant speed: {0}\n",
+                                             "animation 7 constant speed: {0}\nanimation 8 constant speed: {0}\nanimation 9 constant speed: {0}\n",
                                              kFpsReason, kLengthReason, kFrameReason);
         check(listText(list) == want,
               "notDrawn() lists one animation entry per field whose animation is ignored, as field: reason");
         if (listText(list) != want) std::fprintf(stderr, "  got:\n%s", listText(list).c_str());
-        const auto constants = std::ranges::count_if(list, [](const NotDrawn& item) { return item.what.starts_with("constant "); });
-        const auto first = std::ranges::find_if(list, [](const NotDrawn& item) { return item.what.starts_with("constant "); });
-        check(scene->objects.size() == 3 && constants == 1 && first->object == std::optional<std::int64_t>(7),
-              "a material constant's ignored animation is listed once, under the first layer, though three layers over two models share the material");
+        std::vector<std::int64_t> constants;
+        for (const NotDrawn& item : list) if (item.what.starts_with("constant ")) constants.push_back(item.object.value_or(-1));
+        check(constants == std::vector<std::int64_t>{7, 8, 9},
+              "a material constant's ignored animation is listed once for each of three layers over two models that share the material");
         check(!lists(list, Kind::Bloom) && !lists(list, Kind::Hdr) && listText(list).find("animation - bloom: ") != std::string::npos,
               "bloom written off, bound, with an ignored animation is not listed as bloom");
         const std::string sentence = partlySupported(list);
@@ -8812,6 +8825,839 @@ void trailSpan()
     checkCount(off, 0, "the picture on a trail stays where it was as a jump cuts the trail");
 }
 
+// ---- what a scene asks for in vain, and what the user is told of it ---------------------------------------
+
+// `text` as JSON writes it.
+std::string jsonText(std::string_view text)
+{
+    std::string out = "\"";
+    for (const char c : text) {
+        if (c == '"' || c == '\\') out += '\\';
+        out += c == '\n' ? std::string("\\n") : std::string(1, c);
+    }
+    return out + '"';
+}
+std::string byScript(std::string_view script, const char* field = "alpha", const char* value = "1")
+{
+    return std::format(R"(, "{}": {{"value": {}, "script": {}}})", field, value, jsonText(script));
+}
+std::string listOf(std::initializer_list<std::string> objects)
+{
+    std::string out;
+    for (const std::string& each : objects) out += (out.empty() ? "" : ", ") + each;
+    return out;
+}
+// A white picture named "picture", and a text layer; `more` of their members, each with a comma before it.
+std::string pictured(int id, const std::string& more = "", const char* model = "white")
+{
+    return std::format(R"({{"id": {}, "name": "picture", "image": "models/{}.json", "origin": "50 25 0", "size": "20 20"{}}})", id, model, more);
+}
+std::string worded(int id, const std::string& more = "")
+{
+    return std::format(R"({{"id": {}, "name": "words", "text": "A", "font": "fonts/block.ttf", "pointsize": 2.4, "origin": "50 25 0"{}}})", id, more);
+}
+// One effect made of a pass that reads `g_Daytime`, which nothing fills, and one whose passes ask for nothing.
+constexpr const char* kDaytime = "uniform sampler2D g_Texture0;\nuniform float g_Daytime;\nvarying vec2 v_TexCoord;\nvoid main() { gl_FragColor = texSample2D(g_Texture0, v_TexCoord) * (1.0 + g_Daytime); }\n";
+Files askingEffects()
+{
+    return joined({effectFiles("daytime", R"({"material": "materials/effects/daytime.json"})", "", {{"daytime", kDaytime}}), effectFiles("invert", R"({"material": "materials/effects/invert.json"})", "", {{"invert", kInvert}}),
+                   effectFiles("fine", R"({"material": "materials/effects/invert.json", "target": "_rt_fine"}, {"material": "materials/effects/invert.json"})", R"({"name": "_rt_fine", "scale": 1, "format": "r16f"})")});
+}
+std::string effected(const char* name, const std::string& more = "") { return std::format(R"({{"file": "effects/{}/effect.json"{}}})", name, more); }
+std::string withEffects(const std::string& effects) { return std::format(R"(, "effects": [{}])", effects); }
+
+struct Asks {
+    std::string name;
+    std::string objects;
+    std::string general = "";
+    Files files = {};
+    std::vector<Setting> settings = {};
+};
+// What the user is told of the scene on a screen of that size, once its scripts ran a second; nothing where the test could not ask.
+std::optional<std::string> toldOf(const Asks& asks, std::uint32_t width = 400, std::uint32_t height = 100)
+{
+    Gpu* g = gpu();
+    if (g == nullptr) return std::nullopt;
+    std::optional<SceneFiles> files;
+    const std::string scene = R"({"camera": {"center": "0 0 -1", "eye": "0 0 0", "up": "0 1 0"}, "general": {"clearcolor": "0.1 0.2 0.3", "orthogonalprojection": {"width": 100, "height": 50})" + asks.general + R"(}, "objects": [)" + asks.objects + "]}";
+    const auto read = fixtureScene(files, scene, joined({Files{{"fonts/block.ttf", blockFont()}}, asks.files}), kComposeAssets);
+    if (!read) return std::nullopt;
+    SceneScripting scripting;
+    scripting.program = WALLPAPERX_SCENE_SCRIPTS_PATH;
+    scripting.wait = std::chrono::seconds(10);
+    SceneRenderer renderer(g->device, *read, *files, *g->compiler, asks.settings, std::nullopt, wallpaperx::GiveWay::inPlace(), wallpaperx::we::SceneMemory{kLiveLimit, wallpaperx::TextureResolution::Automatic}, &scripting);
+    renderer.place({});
+    for (int tenth = 1; scripting.scripts && tenth <= 10; ++tenth) {
+        renderer.setTime(tenth / 10.0);
+        scripting.scripts->update(tenth / 10.0, std::chrono::seconds(10));
+    }
+    if (scripting.scripts && (scripting.scripts->ended() || scripting.scripts->pending())) {
+        harnessFailure("the scripts did not answer: " + asks.name);
+        return std::nullopt;
+    }
+    renderer.prepare(width, height, wallpaperx::we::CanvasShortfall::DrawSmaller);
+    return partlySupported(renderer.toTell(width, height));
+}
+void checkTold(const Asks& asks, const std::string& want)
+{
+    const auto got = toldOf(asks);
+    if (!got) return;
+    check(*got == want, ("told: " + asks.name).c_str());
+    if (*got != want) std::fprintf(stderr, "  got \"%s\"\n", got->c_str());
+}
+
+const std::string kNotYet = "partly supported, not drawn yet: ", kTiltedPicture = R"(, "perspective": true, "angles": "0.5 0 0")", kAtCorner = R"(, "anchor": "topright")";
+const std::string kShakes = R"(, "camerashake": true)";
+Setting shown(bool on) { return setting("shown", Setting::Type::Bool, on); }
+// The figure, one bone of which has settings.
+std::string swinging(const std::string& settings)
+{
+    std::vector<MdlBone> bones = kFigureBones;
+    bones[1].settings = settings;
+    return puppetFile(bones, figureSquares(), {}, {});
+}
+std::string onInit(std::string_view body) { return std::format("export function init(value) {{ {} return value; }}", body); }
+
+// GOAL (P4.632, P4.633): each thing a scene asks for in vain is told in the words decided for it, end to end: from the file, the renderer and the scripts' own process to the sentence; a scene that asks for most of them, several twice, gives one
+//       sentence in its fixed order, each thing once.
+// WHY-THIS-SHAPE: whole sentences, each from a scene that asks for that thing alone: a list given to partlySupported() by hand would pass with nothing noticed in the file, and a word looked for in the sentence would pass with others beside it, a code name among them.
+// CONTROL: control_batch.sh 2026-12-24 (T76a), each restored green, Lavapipe, --phase gapsSaid: a row for each, "FAIL: told: <the row>". backend/daemon/we_compat/scene.cpp: the key taken from its table (a_corner, a_spacing, a_tilt, a_shake, a_zoom, a_clamp, a_clicks, a_reach), a target's format not looked at (a_fine), two kinds not made one phrase (a_both, a_looks), the
+//       last part joined by a comma (a_join); backend/daemon/we_scripts/script_members.h: the row's said taken away (a_video, a_create, a_align, a_dates, a_bones, a_burst, a_event); backend/daemon/we_render/scene_renderer.cpp: a shown layer taken for hidden (a_setting), a script not taken to change it (a_script), the parents not
+//       asked for their tilt (a_parent), a video not known by its box (a_film), a shader's input not said (a_input), what a setting switches on left out (a_shakeset); backend/daemon/we_compat/puppet.cpp: bones that swing not noted (a_swing).
+void gapsSaid()
+{
+    std::string film = texture(2, 2, {kRed, kRed, kRed, kRed}).substr(0, 60) + std::string("\0\0\0\x18" "ftypmp42", 12) + std::string(400, '\0');
+    Files filmed;
+    addLayerKind(filmed, "film", R"("shader": "plain", "blending": "translucent", "textures": ["film"])");
+    filmed.emplace_back("materials/film.tex", film);
+    const Files bones = puppetFiles(swinging(R"({"stiffness": 0.5})"));
+    const std::pair<Asks, std::string> rows[] = {
+        {{"text at a corner", worded(1, kAtCorner)}, "text that keeps to a corner of the screen"},
+        {{"text at a corner a setting shows", worded(1, kAtCorner + R"(, "visible": {"user": "shown", "value": false})"), "", {}, {shown(true)}}, "text that keeps to a corner of the screen"},
+        {{"text at a corner a script may show", listOf({worded(1, kAtCorner + R"(, "visible": false)"), pictured(2, byScript("export function update(v) { if (v > 5) thisScene.getLayer('words').visible = true; return v; }"))})}, "text that keeps to a corner of the screen"},
+        {{"text spacing", worded(1, R"(, "spacing": "10 0")")}, "text spacing"},
+        {{"a tilted layer", pictured(1, kTiltedPicture)}, "tilted layers"},
+        {{"a layer its parent tilts", listOf({R"({"id": 7, "angles": "0 0.5 0"})", pictured(1, R"(, "perspective": true, "parent": 7)")})}, "tilted layers"},
+        {{"bones that swing", pictured(1, "", "puppet"), "", bones}, "swinging hair and clothes"},
+        {{"a picture that is a video", pictured(1, "", "film"), "", filmed}, "videos inside the scene"},
+        {{"a video by a script", pictured(1, byScript(onInit("thisLayer.getVideoTexture();")))}, "videos inside the scene"},
+        {{"camera shake", pictured(1), kShakes}, "camera shake"},
+        {{"camera shake by a setting", pictured(1), R"(, "camerashake": {"user": "shown", "value": false})", {}, {shown(true)}}, "camera shake"},
+        {{"a script that adds a layer", pictured(1, byScript(onInit("thisScene.createLayer({ text: 'x' });")))}, "parts its scripts add, remove or reorder"},
+        {{"a script that moves a layer", pictured(1, byScript(onInit("thisLayer.alignment = 'left';")))}, "parts its scripts move"},
+        {{"a script that does both", pictured(1, byScript(onInit("thisScene.sortLayer(thisLayer, 0); thisLayer.alignment = 'left';")))}, "parts its scripts add, remove, reorder or move"},
+        {{"a shader input nothing fills", pictured(1, withEffects(effected("daytime"))), "", askingEffects()}, "some effects"},
+        {{"an effect's target of finer steps", pictured(1, withEffects(effected("fine"))), "", askingEffects()}, "some effects"},
+        {{"its own camera", pictured(1), R"(, "zoom": 1.5)"}, "its own camera view"},
+        {{"how a picture's edge looks", pictured(1, R"(, "clampuvs": false)")}, "how some pictures look"},
+        {{"pictures, and how others look", listOf({pictured(1, R"(, "clampuvs": false)"), pictured(7, "", "elsewhere")})}, "some pictures and how others look"},
+        {{"how a date is written", pictured(1, byScript(onInit("new Date().toLocaleDateString('en-US', { era: 'long' });")))}, "how some dates are written"},
+        {{"a layer that stops clicks", pictured(1, R"(, "disablepropagation": true)" + byScript("export function cursorClick(event) {}"))}, "how some parts take clicks"},
+        {{"a puppet's bones by a script", pictured(1, byScript(onInit("thisLayer.getBoneCount();")))}, "puppet animation"},
+        {{"particles by a script", wayLayer(1, "parent", "50 25", R"(, "name": "burst")") + ", " + pictured(2, byScript(onInit("thisScene.getLayer('burst').instance.wobble = 1;"))), "", systems({{"parent", Sys{}}})}, "how some particles move"},
+        {{"a function of an animation's events", pictured(1, byScript("export function animationEvent(event) {}"))}, "scripted parts"},
+    };
+    for (const auto& [asks, want] : rows) checkTold(asks, kNotYet + want);
+    checkTold({"an effect that is to stay in its layer", pictured(1, R"(, "copybackground": false)" + withEffects(effected("invert"))), "", askingEffects()}, "partly supported: some effects reach further than they should");
+
+    const std::string many = onInit("thisScene.createLayer({ text: 'x' }); thisScene.createLayer({}); thisLayer.alignment = 'left'; thisLayer.getVideoTexture(); thisLayer.getBoneCount(); thisLayer.getBoneIndex('x'); "
+                                    "new Date().toLocaleDateString('en-US', { era: 'long' }); thisScene.camerashake = true;") + "\nexport function cursorClick(event) {}";
+    const std::string looks = kTiltedPicture + R"(, "clampuvs": false, "copybackground": false, "disablepropagation": true)" + withEffects(listOf({effected("daytime"), effected("fine")}));
+    checkTold({"everything at once, much of it twice", listOf({pictured(1, looks + byScript(many)), pictured(4, looks), worded(2, kAtCorner + R"(, "spacing": "4 0")"), worded(5, R"(, "anchor": "bottom", "spacing": "4 0")"), pictured(3, "", "puppet")}), kShakes + R"(, "zoom": 2)", joined({askingEffects(), bones})},
+              kNotYet + "some effects, how some parts take clicks, text that keeps to a corner of the screen, text spacing, how some dates are written, tilted layers, puppet animation, swinging hair and clothes, how some pictures look, videos inside the scene, "
+                        "camera shake, its own camera view, parts its scripts add, remove, reorder or move; some effects reach further than they should");
+}
+
+// GOAL (P4.634, P4.635): nothing is said of a scene that is fully done, of what only something off for good asks for, or of a setting that means nothing where it stands.
+// WHY-THIS-SHAPE: each row is one that gapsSaid() has told of but for the one thing that makes it silent, on a screen of another shape than the scene, where a text at a corner is told of: an empty sentence alone would also come of a scene that was not looked at.
+// CONTROL: control_batch.sh 2026-12-24 (T76a), each restored green, Lavapipe, --phase gapsSilent: "FAIL: told: <the row>" for each. backend/daemon/we_render/scene_renderer.cpp: every input a shader reads taken for unfilled (s_done), nothing taken for hidden (s_hidden, s_all), its parents not asked (s_group), a setting not (s_setting), an effect's own switch not (s_effect,
+//       s_effectset, s_reachoff), any layer tilting (s_flat), what a setting switches off told all the same (s_shakeset), clicks without a script (s_clicks); backend/daemon/we_compat/scene.cpp: "center" and "none" taken for a corner (s_center, s_none), how it would shake for shaking, whether it does not asked (s_shake), the keys of a picture and of words
+//       asked of what has neither (s_words, s_path, s_dots); backend/daemon/we_compat/unmet_said.cpp: a layer without effects told of (s_noreach), a turn in its plane taken for a tilt (s_plane).
+void gapsSilent()
+{
+    const std::string off = R"(, "visible": false)", ofSetting = R"(, "visible": {"user": "shown", "value": true})";
+    const Asks rows[] = {
+        {"a scene that is fully done", listOf({pictured(1, withEffects(effected("invert")) + byScript("export function update(value) { return value; }")), worded(2)}), "", askingEffects()},
+        {"text anchored to the middle", worded(1, R"(, "anchor": "center")")},
+        {"text anchored to nothing", worded(1, R"(, "anchor": "none")")},
+        {"a picture with an anchor and a spacing", pictured(1, kAtCorner + R"(, "spacing": "3 0")")},
+        {"a hidden text", worded(1, kAtCorner + off)},
+        {"a text in a hidden group", listOf({R"({"id": 7, "visible": false})", worded(1, kAtCorner + R"(, "parent": 7)")})},
+        {"a text a setting hides", worded(1, kAtCorner + ofSetting), "", {}, {shown(false)}},
+        {"a hidden layer with everything", pictured(1, kTiltedPicture + R"(, "clampuvs": false, "copybackground": false)" + off + withEffects(effected("daytime"))), "", askingEffects()},
+        {"an effect that is off", pictured(1, withEffects(effected("daytime", off))), "", askingEffects()},
+        {"an effect a setting has off", pictured(1, withEffects(effected("daytime", ofSetting))), "", askingEffects(), {shown(false)}},
+        {"no effect that could reach further", pictured(1, R"(, "copybackground": false)")},
+        {"one that could, off", pictured(1, R"(, "copybackground": false)" + withEffects(effected("invert", off))), "", askingEffects()},
+        {"perspective of a flat layer", pictured(1, R"(, "perspective": true)")},
+        {"perspective of a layer turned in its plane", pictured(1, R"(, "perspective": true, "angles": "0 0 0.5")")},
+        {"camera shake written off, with how it would shake", pictured(1), R"(, "camerashake": false, "camerashakeamplitude": 3, "camerashakespeed": 2)"},
+        {"camera shake a setting has off", pictured(1), R"(, "camerashake": {"user": "shown", "value": true})", {}, {shown(false)}},
+        {"clicks where no script is told of them", pictured(1, R"(, "disablepropagation": true)")},
+        {"a path with a picture's and a text's settings", listOf({R"({"id": 5, "path": {"points": [{"position": "0 0 0"}, {"position": "9 0 0"}]}, "clampuvs": false, "copybackground": false, "anchor": "topright", "spacing": "3 0"})", wayLayer(1, "parent", "50 25", R"(, "dependencies": [{"id": 5, "type": "path"}])")}), "", systems({{"parent", Sys{.operators = R"({"name": "movementpath"})"}}})},
+        {"particles with a picture's", wayLayer(1, "parent", "50 25", R"(, "clampuvs": false, "copybackground": false)"), "", systems({{"parent", Sys{}}})},
+    };
+    for (const Asks& asks : rows) checkTold(asks, "");
+}
+
+// GOAL (P4.636): what a shared model, material or effect lacks is told if any layer that uses it is seen, whichever is first in the file, and not if none is.
+// WHY-THIS-SHAPE: the first layer that names a file is the only one its note names, so the row with the second seen is the one that can go wrong; the row with none seen keeps "always told" from passing.
+// CONTROL: control_batch.sh 2026-12-24 (T76a), each restored green, Lavapipe, --phase gapsShared: "FAIL: told: <a model, a material of two models, a material with an animation left out, an effect> shared, the second seen" for askersOf() in backend/daemon/we_compat/unmet_said.cpp not finding a layer by the model's file (h_model), by its material nor by its number (h_material, with UnmetList::add() of shared/we_unmet.cpp not counting layers), by its
+//       effects (h_effect), and for notDrawn() in backend/daemon/we_compat/scene.cpp listing a shared material's animation once (h_anim); "..., none seen" of each for nothing taken for hidden (h_none1 to h_none4, backend/daemon/we_render/scene_renderer.cpp toTell()); "a model shared, the first seen" for the material not noted (h_first).
+void gapsShared()
+{
+    const std::string stuck = R"({"animation": )" + animationJson(R"("fps": 99999, "length": 5, "mode": "loop")") + R"(, "value": 1})";
+    const std::string pass = R"("shader": "plain", "blending": "translucent", "textures": ["white"])";
+    Files files = askingEffects();
+    addLayerKind(files, "flat", pass + R"(, "colorwrite": "disabled")");
+    files.emplace_back("models/flat2.json", model("flat"));
+    addLayerKind(files, "stuck", pass + R"(, "constantshadervalues": {"Alpha": )" + stuck + "}");
+    struct Row {
+        const char* name;
+        const char* first;
+        const char* second;
+        std::string more;
+        std::string want;
+    };
+    const Row rows[] = {{"a model", "flat", "flat", "", kNotYet + "how some pictures look"},
+                        {"a material of two models", "flat", "flat2", "", kNotYet + "how some pictures look"},
+                        {"a material with an animation left out", "stuck", "stuck", "", "partly supported: some animations are left out"},
+                        {"an effect", "white", "white", withEffects(effected("fine")), kNotYet + "some effects"}};
+    for (const Row& row : rows) {
+        const auto of = [&](bool firstSeen, bool secondSeen) { return listOf({pictured(1, row.more + R"(, "visible": )" + (firstSeen ? "true" : "false"), row.first), pictured(2, row.more + R"(, "visible": )" + (secondSeen ? "true" : "false"), row.second)}); };
+        const std::string name = std::string(row.name) + " shared, ";
+        checkTold({name + "the first seen", of(true, false), "", files}, row.want);
+        checkTold({name + "the second seen", of(false, true), "", files}, row.want);
+        checkTold({name + "none seen", of(false, false), "", files}, "");
+    }
+}
+
+// GOAL (P4.639): what the user is told is not pushed out by 2,400 keys only the log uses, nor by 100 of another thing that is told; and of 71 that are told alike, one seen is told though 70 hidden come first.
+// CONTROL: control_batch.sh 2026-12-24 (T76a), each restored green, Lavapipe, --phase gapsCrowded; shared/we_unmet.cpp UnmetList::add(): one room for all (d_pool) -> "FAIL: told: a text at a corner after 2,400 unknown keys in 240 files"; one for all that is seen (d_said) -> "... after 100 pictures that look otherwise"; backend/daemon/we_compat/unmet_said.cpp askersOf()
+//       finding nobody who asks for those past the limit (d_more) -> "... after 70 hidden ones".
+void gapsCrowded()
+{
+    std::string objects;
+    Files files;
+    for (int i = 0; i < 120; ++i) {
+        const std::string name = std::format("crowd{}", i);
+        std::string keys;
+        for (int k = 0; k < 5; ++k) keys += std::format(R"(, "mystery{}": {})", k, k + 1);
+        files.emplace_back("models/" + name + ".json", R"({"material": "materials/)" + name + R"(.json")" + keys + "}");
+        files.emplace_back("materials/" + name + ".json", R"({"passes": [{"shader": "plain", "blending": "translucent", "textures": ["white"])" + keys + "}]" + keys + "}");
+        objects += pictured(100 + i, keys, name.c_str()) + ", ";
+    }
+    checkTold({"a text at a corner after 2,400 unknown keys in 240 files", objects + worded(1, kAtCorner), "", files}, kNotYet + "text that keeps to a corner of the screen");
+    // Blend modes nobody knows, each an entry that is told.
+    const auto blends = [](int from, int until, const std::string& more) {
+        std::string out;
+        for (int i = from; i < until; ++i) out += pictured(100 + i, std::format(R"(, "colorBlendMode": {})", 40 + i) + more) + ", ";
+        return out;
+    };
+    checkTold({"a text at a corner after 100 pictures that look otherwise", blends(0, 100, "") + worded(1, kAtCorner)}, kNotYet + "text that keeps to a corner of the screen, how some pictures look");
+    checkTold({"a picture that looks otherwise after 70 hidden ones", blends(0, 70, R"(, "visible": false)") + blends(70, 71, "") + worded(1)}, kNotYet + "how some pictures look");
+}
+
+// A scene of which the user is told as time goes on, on a screen of 400 by 100 unless said; nothing of it is drawn.
+struct Teller {
+    std::string name;
+    std::vector<Setting> settings;
+    std::optional<SceneFiles> files;
+    SceneScripting scripting;
+    std::optional<SceneRenderer> renderer;
+
+    // False, told as the harness's fault, where its scripts do not go on.
+    bool to(double seconds)
+    {
+        renderer->setTime(seconds);
+        if (scripting.scripts) {
+            scripting.scripts->update(seconds, std::chrono::seconds(10));
+            if (scripting.scripts->ended() || scripting.scripts->pending()) {
+                harnessFailure("the scripts did not answer: " + name);
+                return false;
+            }
+        }
+        renderer->prepare(400, 100, wallpaperx::we::CanvasShortfall::DrawSmaller);
+        return true;
+    }
+    std::string told(std::uint32_t width = 400, std::uint32_t height = 100)
+    {
+        renderer->prepare(width, height, wallpaperx::we::CanvasShortfall::DrawSmaller);
+        return partlySupported(renderer->toTell(width, height));
+    }
+    void check(const std::string& want, const std::string& when)
+    {
+        const std::string got = told();
+        wallpaperx::testing::check(got == want, (name + ": " + when).c_str());
+        if (got != want) std::fprintf(stderr, "  got \"%s\"\n", got.c_str());
+    }
+};
+std::unique_ptr<Teller> teller(const Asks& asks)
+{
+    Gpu* g = gpu();
+    if (g == nullptr) return nullptr;
+    auto made = std::make_unique<Teller>();
+    made->name = asks.name;
+    made->settings = asks.settings;
+    const std::string scene = R"({"camera": {"center": "0 0 -1", "eye": "0 0 0", "up": "0 1 0"}, "general": {"clearcolor": "0.1 0.2 0.3", "orthogonalprojection": {"width": 100, "height": 50})" + asks.general + R"(}, "objects": [)" + asks.objects + "]}";
+    const auto read = fixtureScene(made->files, scene, joined({Files{{"fonts/block.ttf", blockFont()}}, asks.files}), kComposeAssets);
+    if (!read) return nullptr;
+    made->scripting.program = WALLPAPERX_SCENE_SCRIPTS_PATH;
+    made->scripting.wait = std::chrono::seconds(10);
+    made->renderer.emplace(g->device, *read, *made->files, *g->compiler, made->settings, std::nullopt, wallpaperx::GiveWay::inPlace(), wallpaperx::we::SceneMemory{kLiveLimit, wallpaperx::TextureResolution::Automatic}, &made->scripting);
+    made->renderer->place({});
+    return made;
+}
+// `visible` as an animation that plays once, from one to the other, and is there after 2 s.
+std::string playsOnce(int first, int last, const std::string& more = "")
+{
+    return std::format(R"("visible": {{"animation": {}, "value": {}}})", animationJson(R"("fps": 10, "length": 20, "mode": "single")" + more, {{0, first}, {20, last}}), first ? "true" : "false");
+}
+const std::string kCorner = kNotYet + "text that keeps to a corner of the screen", kSomePictures = kNotYet + "some pictures";
+
+// GOAL (P4.647): of a text that keeps to a corner the user is told on a screen of another shape than the scene, and not on one of its own shape, to within a pixel; two screens of one scene each get their own answer, and in either order it is asked again when an animation switches the text off for good, and no longer told of.
+// WHY-THIS-SHAPE: one renderer asked for every size in turn, as the daemon asks one for all its screens, so an answer kept from the screen before shows. That it is asked again is graded in both orders: P4-47F's bug was there only with the scene's own shape asked last.
+// CONTROL: control_batch.sh 2026-12-24 (T76b), each restored green, Lavapipe, --phase gapsByScreen, backend/daemon/we_render/scene_renderer.cpp toTell(): the shape not looked at (b_always) -> "FAIL: a text at a corner: a screen of 200x100"; not to within a pixel (b_pixel) -> "... 101x50"; never told (b_never) -> "... 400x100"; when to ask again
+//       worked out after the shape (b_order) -> "FAIL: its own shape last: asked again as the text goes".
+void gapsByScreen()
+{
+    const auto still = teller({"a text at a corner", worded(1, kAtCorner)});
+    if (!still || !still->to(0.1)) return;
+    struct Row {
+        std::uint32_t width, height;
+        bool told;
+    };
+    for (const auto& [width, height, told] : {Row{200, 100, false}, {400, 100, true}, {100, 50, false}, {100, 100, true}, {101, 50, false}, {103, 50, true}, {1920, 960, false}, {100, 400, true}}) {
+        check(still->told(width, height) == (told ? kCorner : ""), std::format("a text at a corner: a screen of {}x{}", width, height).c_str());
+    }
+    for (const bool ownLast : {true, false}) {
+        const std::string name = ownLast ? "its own shape last" : "its own shape first";
+        const auto asked = teller({name, worded(1, kAtCorner + ", " + playsOnce(1, 0))});
+        if (!asked || !asked->to(0.1)) return;
+        const auto both = [&](const std::string& wide) {
+            const std::string first = ownLast ? asked->told(400, 100) : asked->told(200, 100), second = ownLast ? asked->told(200, 100) : asked->told(400, 100);
+            return (ownLast ? first : second) == wide && (ownLast ? second : first).empty();
+        };
+        check(both(kCorner), (name + ": each screen has its own answer").c_str());
+        if (!asked->to(1.9)) return;
+        const bool early = asked->renderer->tellsAnew();
+        if (!asked->to(2)) return;
+        check(!early && asked->renderer->tellsAnew(), (name + ": asked again as the text goes").c_str());
+        check(both(""), (name + ": the text gone, neither is told of it").c_str());
+    }
+}
+
+// GOAL (P4.648, P4.649): what a layer or an effect that an animation switches off for good lacks is told until then and taken back then, for which a scene that is otherwise still asks for one frame, at that moment; one that is on at the end, one already past and one with nothing to take back ask for none.
+//       A setting changed while the scene runs changes the answer; a layer or an effect that is off and that a script may switch, or whose animation a script may start, is told of.
+// WHY-THIS-SHAPE: the layer is of a model that is not drawn, so nothing but the answer itself asks for a frame when it goes; of a drawn one its own animation would. "Off for good" is not graded by an empty sentence alone: every row is told of first.
+// CONTROL: control_batch.sh 2026-12-24 (T76b), each restored green, Lavapipe, --phase gapsOverTime, backend/daemon/we_render/scene_renderer.cpp: orSooner() not asking for the frame (t_frame) -> "FAIL: a layer not drawn: a frame is asked for at its end"; nextHidden() not looking at layers (t_layer) -> "FAIL: a layer in a group: asked again at its end", nor at effects
+//       (t_effect) -> "FAIL: an effect: asked again at its end"; what an animation has switched off taken for on (t_taken) -> "FAIL: a layer not drawn: after its end"; a frame asked for though the moment is past (t_past) -> "FAIL: a moment already past asks for no more frames"; an end that leaves it on taken for one that leaves it off (t_on) -> "FAIL: an end that leaves a layer on
+//       asks for no frame"; asked for with nothing told (t_nothing) -> "FAIL: with nothing told no frame is asked for"; asked for in any scene (t_rest) -> "FAIL: a scene at rest stays at rest"; the first answer on what is hidden kept (t_setting) -> "FAIL: a layer a setting switches: off"; an effect's scripts not asked (t_script) -> "FAIL: an effect that is off
+//       and a script switches: told"; an animation's not (t_starts) -> "FAIL: a layer whose animation a script starts: told"; every animation that waits taken for one that will play (t_waits) -> "FAIL: a layer whose animation nothing starts: not told".
+void gapsOverTime()
+{
+    const std::string once = playsOnce(1, 0);
+    const std::pair<Asks, std::string> ends[] = {
+        {{"a layer not drawn", listOf({pictured(1, ", " + once, "elsewhere"), pictured(2)})}, kSomePictures},
+        {{"a layer in a group", listOf({R"({"id": 7, )" + once + "}", pictured(1, R"(, "parent": 7)", "elsewhere")})}, kSomePictures},
+        {{"an effect", pictured(1, withEffects(effected("daytime", ", " + once))), "", askingEffects()}, kNotYet + "some effects"},
+    };
+    for (const auto& [asks, want] : ends) {
+        const auto asked = teller(asks);
+        if (!asked || !asked->to(0.1)) return;
+        asked->check(want, "told before its end");
+        if (&asks == &ends[0].first) {
+            const auto next = asked->renderer->nextChange();
+            check(next && about(*next, 2), (asks.name + ": a frame is asked for at its end").c_str());
+        }
+        if (!asked->to(1.9)) return;
+        const bool early = asked->renderer->tellsAnew();
+        asked->check(want, "told to its end");
+        if (!asked->to(2)) return;
+        check(!early && asked->renderer->tellsAnew(), (asks.name + ": asked again at its end").c_str());
+        asked->check("", "after its end");
+        check(!asked->renderer->tellsAnew(), (asks.name + ": then not again").c_str());
+        checkNotDue(asked->renderer->nextChange(), asks.name + ": at rest after its end");
+    }
+
+    // The answer put off, as when there is no memory for it.
+    if (const auto late = teller(ends[0].first); late && late->to(0.1)) {
+        late->check(kSomePictures, "told, and not asked again in time");
+        if (!late->to(2.5)) return;
+        check(late->renderer->tellsAnew(), "a moment already past is still owed");
+        checkNotDue(late->renderer->nextChange(), "a moment already past asks for no more frames");
+    }
+    const std::tuple<Asks, std::string, const char*> rests[] = {
+        {{"on at the end", listOf({pictured(1, ", " + playsOnce(0, 1), "elsewhere"), pictured(2)})}, kSomePictures, "an end that leaves a layer on asks for no frame"},
+        {{"nothing to take back", listOf({R"({"id": 7, )" + once + "}", pictured(2)})}, "", "with nothing told no frame is asked for"},
+        {{"at rest", listOf({pictured(1, "", "elsewhere"), pictured(2)})}, kSomePictures, "a scene at rest stays at rest"},
+    };
+    for (const auto& [asks, want, what] : rests) {
+        const auto asked = teller(asks);
+        if (!asked || !asked->to(0.1)) return;
+        asked->check(want, "told");
+        checkNotDue(asked->renderer->nextChange(), what);
+    }
+
+    const std::string ofSetting = R"(, "visible": {"user": "shown", "value": true})";
+    const std::pair<Asks, std::string> switched[] = {{{"a layer a setting switches", worded(1, kAtCorner + ofSetting), "", {}, {shown(true)}}, kCorner},
+                                                     {{"an effect a setting switches", pictured(1, withEffects(effected("daytime", ofSetting))), "", askingEffects(), {shown(true)}}, kNotYet + "some effects"},
+                                                     {{"camera shake a setting switches", pictured(1), R"(, "camerashake": {"user": "shown", "value": true})", {}, {shown(true)}}, kNotYet + "camera shake"}};
+    for (const auto& [asks, want] : switched) {
+        const auto asked = teller(asks);
+        if (!asked || !asked->to(0.1)) return;
+        asked->check(want, "on");
+        asked->renderer->apply(std::array{shown(false)});
+        asked->check("", "off");
+        asked->renderer->apply(std::array{shown(true)});
+        asked->check(want, "on again");
+    }
+
+    const std::string off = R"(, "visible": false)", waits = worded(1, kAtCorner + ", " + playsOnce(0, 1, R"(, "startpaused": true, "name": "a")"));
+    const auto later = [](std::string_view body) { return byScript(std::format("let n = 0;\nexport function update(v) {{ if (n++ == 3) {{ {} }} return v; }}", body)); };
+    const std::pair<Asks, std::string> scripted[] = {
+        {{"an effect that is off and a script switches", pictured(1, withEffects(effected("daytime", R"(, "name": "light")" + off)) + later("thisLayer.getEffect('light').visible = true;")), "", askingEffects()}, kNotYet + "some effects"},
+        {{"a layer whose animation a script starts", listOf({waits, pictured(2, later("thisScene.getLayer('words').getAnimation('a').play();"))})}, kCorner},
+        {{"a layer whose animation nothing starts", listOf({waits, pictured(2, later("value = 1;"))})}, ""}};
+    for (const auto& [asks, want] : scripted) {
+        const auto asked = teller(asks);
+        if (!asked) return;
+        for (int tenth = 1; tenth <= 8; ++tenth) {
+            if (!asked->to(tenth / 10.0)) return;
+            if (tenth == 1 || tenth == 8) asked->check(want, want.empty() ? "not told" : "told");
+        }
+    }
+}
+
+// GOAL (P4.650): of a hidden layer that visible particles go by, the user is told what its parents miss of their place and, where the next is pinned to them, of their bones, a script that moves one among them; not what they miss of their own picture, nor of bones nothing is pinned to, nor of anything with the particles hidden too.
+//       With more particle systems than are listed whole, each layer is still told of, and one that is seen after a thousand hidden ones is said.
+// WHY-THIS-SHAPE: every hidden parent misses something of its picture besides, so the whole sentence shows what is left out as well as what is told. The script that moves the parent listens to the sound: it is run, so that is not told, but would be of a parent taken for one nothing goes by; it is a path that hangs from it, as the parent of a picture is known by the picture. The particles are hidden by a setting: those hidden in the file are never made.
+// CONTROL: control_batch.sh 2026-12-24 (T76b), each restored green, Lavapipe, --phase gapsLent; backend/daemon/we_render/scene_renderer.cpp toTell(): a parent's bones not looked at (l_pinned) -> "FAIL: told: particles off a picture pinned to a hidden figure", looked at whatever hangs from it (l_loose) -> "... hung from a hidden figure, not pinned", its place not (l_place) -> "... from a
+//       hidden parent whose turning is left out", its picture taken as told too (l_look) -> "... from a hidden parent with a picture of its own", hidden particles taken for seen (l_hidden) -> "... that are hidden too"; backend/daemon/we_compat/scene.cpp notDrawn(): a lender's parents not carried (l_carry) -> "... on a path of a hidden parent a script moves with the sound"; nothing listed past
+//       the thousand (l_most) -> "FAIL: each of 1,100 particle layers is told of" and "FAIL: told: particles after 1,099 hidden ones".
+// COVERAGE-ASSERT: the 1,100 layers are more than are listed whole, which is seen by the entries that were cut.
+void gapsLent()
+{
+    const std::string off = R"(, "visible": false)", look = R"(, "clampuvs": false)", lends = takes("emitterimage", 3), stuck = R"(, "angles": {"animation": )" + animationJson(R"("fps": 99999, "length": 5, "mode": "loop")") + R"(, "value": "0 0 0"})";
+    std::vector<MdlBone> bones = kFigureBones;
+    bones[1].settings = R"({"stiffness": 0.5})";
+    const Files files = joined({puppetFiles(puppetFile(bones, figureSquares(), {}, {{"A", 1, {0, 0}}})), systems({{"picture", FromLayer{.emitter = offPicture(kGoingOn), .life = 0.1}}, {"on", FromLayer{.emitter = R"("name": "layerpath", )" + kGoingOn, .life = 0.1}}})});
+    const auto of = [&](const std::string& parent, const std::string& child = "", const std::string& particles = "") { return listOf({parent, pictured(3, R"(, "parent": 1)" + off + child)}) + wayLayer(2, "picture", "50 25", lends + particles); };
+    const std::string figure = pictured(1, off + look, "puppet"), pinned = R"(, "attachment": "A")", animations = "partly supported: some animations are left out";
+    const std::pair<Asks, std::string> rows[] = {
+        {{"particles off a picture pinned to a hidden figure", of(figure, pinned), "", files}, kNotYet + "swinging hair and clothes"},
+        {{"particles off a picture hung from a hidden figure, not pinned", of(figure), "", files}, ""},
+        {{"particles off a picture pinned to a hidden figure, that are hidden too", of(figure, pinned, R"(, "visible": {"user": "shown", "value": true})"), "", files, {shown(false)}}, ""},
+        {{"particles off a picture from a hidden parent with a picture of its own", of(pictured(1, off + look)), "", files}, ""},
+        {{"particles off a picture from a hidden parent whose turning is left out", of(pictured(1, off + look + stuck)), "", files}, animations},
+        {{"particles on a path of a hidden parent a script moves with the sound", listOf({R"({"id": 1)" + off + byScript("const levels = engine.registerAudioBuffers(16);\nexport function update(v) { return new Vec3(50, 25 + levels.average[0], 0); }", "origin", R"("50 25 0")") + "}", R"({"id": 3, "parent": 1, "origin": "0 0 0", "path": {"closed": false, "points": [{"mode": 0, "position": "-30 0 0"}, {"mode": 0, "position": "30 0 0"}]}})"}) + wayLayer(2, "on", "50 25", takes("path", 3)), "", files}, ""},
+    };
+    for (const auto& [asks, want] : rows) checkTold(asks, want);
+
+    constexpr int kLayers = 1100;
+    std::vector<std::pair<std::string, std::string>> named;
+    std::string hidden;
+    for (int i = 0; i < kLayers; ++i) {
+        const std::string name = std::format("{}{:04}", std::string(120, 'p'), i);
+        named.emplace_back(name, Sys{.operators = std::format(R"({{"name": "movement"}}, {{"name": "madeup{}"}})", i), .most = 1});
+        hidden += wayLayer(10 + i, name, "50 25", i + 1 < kLayers ? off : "").substr(i == 0 ? 2 : 0);
+    }
+    const Files many = systems(named);
+    const auto scene = sceneOf(kPlainGeneral, hidden, nullptr, many);
+    check(scene.has_value(), "a scene of 1,100 particle layers is read");
+    if (scene) {
+        std::set<std::int64_t> told;
+        std::size_t cut = 0;
+        for (const NotDrawn& item : notDrawn(*scene)) {
+            if (item.kind != NotDrawn::Kind::ParticleMotion || !item.object) continue;
+            told.insert(*item.object);
+            cut += !item.what.contains("madeup");
+        }
+        checkCount(told.size(), kLayers, "each of 1,100 particle layers is told of");
+        check(cut >= 50 && cut <= 100, "those past the thousand are told of in short");
+    }
+    checkTold({"particles after 1,099 hidden ones", hidden, "", many}, kNotYet + "how some particles move");
+}
+
+// GOAL (P4.640): a list holds 64 of what is told alike and one that stands for the rest; full, it still counts the layers of an entry it holds, and what joins it from another group is one of the rest; the log says that there is more.
+// CONTROL: control_batch.sh 2026-12-24 (T76a), each restored green, we_render_cpu --phase gapsListed; shared/we_unmet.h kMost 63 (l_most) -> "FAIL: a full list holds its 64 ..."; shared/we_unmet.cpp: one room for all (l_room) -> "... has room of its own", one for all that is seen (l_other) -> "what is told otherwise is kept ...", layers counted only while there is room
+//       (l_layers) -> "a full list counts the layers ...", one that joins kept besides (l_joins) -> "one that joins ...", no line for the unknown (l_lines) -> "the log has a line ...", the rest not said (l_says) -> "... says that there is more", one layer too many (l_count) -> "the log counts the layers".
+void gapsListed()
+{
+    using enum Unmet::Kind;
+    using enum Unmet::Shows;
+    UnmetList list;
+    const auto at = [](std::int64_t layer) { return UnmetPlace{"scene.json", layer, std::format("layer {}", layer)}; };
+    // Of the log's until it is seen somewhere, by when its group there is full.
+    list.add(Word, Unknown, "layer blend mode 500", at(5));
+    for (int i = 0; i < 500; ++i) list.add(Key, Unknown, std::format("layer mystery{}", i), at(1));
+    for (int i = 0; i < 100; ++i) list.add(Word, Seen, std::format("layer blend mode {}", 40 + i), at(1), NotDrawnKind::PictureLook);
+    list.add(Key, Seen, "layer spacing", at(2), NotDrawnKind::Spacing);
+    const auto entry = [&](std::string_view what) {
+        const auto found = std::ranges::find(list.entries(), what, &Unmet::what);
+        return found == list.entries().end() ? nullptr : &*found;
+    };
+    const auto of = [&](Unmet::Shows shows) { return std::ranges::count(list.entries(), shows, &Unmet::shows); };
+    checkCount(of(Unknown), 65, "a full list holds its 64 and one that stands for the rest");
+    checkCount(of(Seen), 66, "what is told alike has room of its own");
+    check(entry("layer spacing") != nullptr, "what is told otherwise is kept after a full group");
+    // Two more layers ask for one it holds, one of them twice, and then the first again.
+    for (const std::int64_t layer : {3, 4, 3, 1}) list.add(Word, Seen, "layer blend mode 41", at(layer), NotDrawnKind::PictureLook);
+    const Unmet* held = entry("layer blend mode 41");
+    check(held != nullptr && held->others == std::vector<std::int64_t>{3, 4}, "a full list counts the layers of an entry it holds");
+    check(entry("layer blend mode 500") != nullptr, "one that is to join is held");
+    list.add(Word, Seen, "layer blend mode 500", at(5), NotDrawnKind::PictureLook);
+    check(of(Seen) == 66 && of(Unknown) == 64 && entry("layer blend mode 500") == nullptr, "one that joins a full group is one of the rest");
+    const std::vector<std::string> lines = unmetLines(list);
+    checkCount(lines.size(), 2, "the log has a line for what is seen and one for what is not known to be");
+    for (const std::string& line : lines) check(line.contains("; more than these"), "a line of a full list says that there is more");
+    check(lines.front().contains("layer blend mode 41 (scene.json, layer \"layer 1\" and 2 more)"), "the log counts the layers");
+}
+
+// GOAL (P4.637, P4.638): the settings note is there when a setting of a scene cannot be changed here, whatever the reason, and not there when all can, nor for what is no setting.
+// WHY-THIS-SHAPE: every row has a good setting beside the one it is about, so that a note given for having settings, or for having none, is seen.
+// CONTROL: control_batch.sh 2026-12-24 (T76a), each restored green, we_render_cpu --phase settingsNote: "FAIL: the note is there: <row>" or "FAIL: no note: <row>". shared/we_project.cpp: a refused one not noted (n_refused, n_null), the two types not (n_type, n_picture), those not sent not (n_long, n_many) or always (n_all, n_empty), headings and the accent colour taken for
+//       settings (n_heading, n_accent), a condition too (n_odd), other kinds of wallpaper (n_video); shared/we_settings_page.cpp not passing it on (n_page) -> "the page and the list agree on the note"; backend/daemon/we_compat/scene.cpp what only shaders are given taken for the log's (n_shader); shared/we_unmet.cpp settingsLeftOut()
+//       true of an empty list (n_plain).
+void settingsNote()
+{
+    const auto noted = [](const std::string& properties) -> std::optional<bool> {
+        const auto project = parseProject(R"({"type": "scene", "file": "scene.json", "title": "made up", "general": {"properties": )" + properties + "}}");
+        if (!project) {
+            check(false, ("a project is read: " + project.error()).c_str());
+            return std::nullopt;
+        }
+        const bool page = settingsPage(*project, sceneProperties(*project).properties).settingsLeftOut;
+        check(page == settingsLeftOut(project->unmet), "the page and the list agree on the note");
+        return page;
+    };
+    const std::string good = R"("fine": {"type": "bool", "text": "Fine", "value": true, "order": 1})";
+    const auto row = [&](const char* name, const std::string& more, bool want) {
+        const auto got = noted("{" + good + (more.empty() ? "" : ", " + more) + "}");
+        if (got) check(*got == want, (std::string(want ? "the note is there: " : "no note: ") + name).c_str());
+    };
+    row("a setting refused", R"("bad": {"type": "slider", "text": "Bad", "value": "much", "min": 0, "max": 1})", true);
+    row("a type nobody knows", R"("dial": {"type": "dial", "text": "Dial", "value": 1})", true);
+    row("a type that is no text", R"("none": {"type": null, "text": "None", "value": 1})", true);
+    row("a picture", R"("picture": {"type": "scenetexture", "text": "Picture", "value": ""})", true);
+    row("a text too long to send", R"("long": {"type": "textinput", "text": "Long", "value": ")" + std::string(65, 'x') + R"("})", true);
+    std::string many;
+    for (std::size_t i = 0; i < wallpaperx::manifest::kMaxWallpaperProperties; ++i) many += std::format(R"({}"s{}": {{"type": "bool", "text": "S", "value": true}})", i == 0 ? "" : ", ", i);
+    row("more settings than are sent", many, true);
+    row("all offered", R"("colour": {"type": "color", "text": "Colour", "value": "1 0 0"}, "much": {"type": "slider", "text": "Much", "value": 1, "min": 0, "max": 2})", false);
+    row("a heading that does not read", R"("heading": {"text": 5}, "label": {"type": "text", "text": ["x"]}, "group": {"type": "group", "text": 7})", false);
+    row("a condition that cannot be judged", R"js("odd": {"type": "bool", "text": "Odd", "value": true, "condition": "fine.value === (x => x)(1)"})js", false);
+    row("an accent colour that does not read", R"("schemecolor": {"type": "color", "text": "Accent", "value": 5})", false);
+    const auto none = noted("{}");
+    if (none) check(!*none, "no note: a wallpaper without settings");
+    const auto video = parseProject(R"({"type": "video", "file": "a.mp4", "title": "made up", "general": {"properties": {"dial": {"type": "dial", "text": "Dial", "value": 1}}}})");
+    check(video && !settingsLeftOut(video->unmet), "no note: a video");
+
+    // One only its shaders are given.
+    Files files;
+    addLayerKind(files, "given", R"("shader": "plain", "blending": "translucent", "textures": ["white"], "usershadervalues": {"g_UserAlpha": "fine"})");
+    const auto scene = sceneOf(kPlainGeneral, pictured(1, "", "given"), nullptr, files), plain = sceneOf(kPlainGeneral, pictured(1));
+    check(scene && settingsLeftOut(scene->unmet), "the note is there: a setting only a shader is given");
+    check(plain && !settingsLeftOut(plain->unmet), "no note: a scene whose shaders are given none");
+}
+
+// ---- what scripts ask for --------------------------------------------------------------------------------
+
+// A scene's scripts run by themselves, by the program at `path`; `files` holds what `scene` was read from.
+struct ScriptRig {
+    std::optional<SceneFiles> files;
+    std::optional<Scene> scene;
+    std::unique_ptr<SceneScripts> scripts;
+
+    // From one time to another, both among them; false, told as the harness's fault, where they do not go on.
+    bool run(double from, double until, double step = 1.0 / 30)
+    {
+        for (int i = 0; from + i * step <= until + 1e-9; ++i) scripts->update(from + i * step, std::chrono::seconds(20));
+        if (!scripts->ended() && !scripts->pending()) return true;
+        harnessFailure("the scripts did not go on");
+        for (const ScriptNote& note : scripts->takeNotes()) if (!note.text.empty()) std::fprintf(stderr, "  %s\n", note.text.c_str());
+        return false;
+    }
+    // "scene sortLayer(), layer x"; and what of them the user is told.
+    std::string asked() const
+    {
+        std::string out;
+        for (const Unmet& entry : scripts->unmet().entries()) out += (out.empty() ? "" : ", ") + entry.what;
+        return out;
+    }
+    std::string said() const
+    {
+        std::vector<NotDrawn> items;
+        for (const Unmet& entry : scripts->unmet().entries()) {
+            if (entry.said) items.push_back({*entry.said, std::nullopt, entry.what});
+        }
+        return partlySupported(items);
+    }
+    const std::string* text() const
+    {
+        for (std::size_t i = 0; i < scripts->targets().size(); ++i) {
+            if (scripts->targets()[i].name == "text" && scripts->given(i)->value) return std::get_if<std::string>(&*scripts->given(i)->value);
+        }
+        return nullptr;
+    }
+};
+std::optional<ScriptRig> scriptRig(const std::string& objects, const char* program = WALLPAPERX_SCENE_SCRIPTS_PATH)
+{
+    ScriptRig rig;
+    rig.scene = fixtureScene(rig.files, sceneJson(objects), {});
+    if (!rig.scene) return std::nullopt;
+    SceneScripts::Setup setup;
+    setup.program = program;
+    setup.screen = {200, 100};
+    setup.canvas = {100, 50};
+    rig.scripts = std::make_unique<SceneScripts>(*rig.scene, std::span<const Setting>{}, std::move(setup));
+    return rig;
+}
+
+// GOAL (P4.641, P4.642): what a script asks for in vain is noted and told, however much else is asked for before; what is there, its own, asked for only if it is there, or no code at all is not.
+// WHY-THIS-SHAPE: the scripts run in their own process, as they do in the daemon: which names are a gap is worked out there, from the script's text as well as from what it asks. The helpers after a quote, a comment's sign and a block are written so that a reader which takes a regular expression for a division reads the rest as
+//       a text and never finds the call.
+// CONTROL: control_batch.sh 2026-12-24 (T76a), each restored green, we_render_cpu --phase scriptGaps: "FAIL: scripts: <row>: noted", "... told" or "... what is kept". backend/daemon/we_scripts/script_members.h: a row's said gone (g_create, g_sort, g_function), its shows gone (g_keep), one room for all names (g_endings, g_endings2); backend/daemon/we_scripts/asked_members.cpp:
+//       isGap() dropping reads (g_absent), not asking for "?.(" (g_optional, g_optional2) or for one's own (g_own), counting a function's names wrongly (g_unused, g_helper) or in the text as written (g_again); codeOf() leaving in comments (g_comment, g_line), texts (g_quotes), templates (g_template) and expressions (g_expression),
+//       and reading as said above (g_quote, g_star, g_nested, g_block); backend/daemon/we_scripts/script_host.cpp: modules not asked (g_module), known names waiting with the rest (g_madeup, g_written, g_copies), a name counted for each script (g_later); backend/daemon/we_scripts/scene_scripts.cpp (g_kept) and scene_scripts.h
+//       (g_readback) for what is kept.
+void scriptGaps()
+{
+    const auto onUpdate = [](std::string_view body) { return std::format("export function update(value) {{ {} return value; }}", body); };
+    struct Row {
+        const char* name;
+        std::string script;
+        // What the log names, and what the user is told.
+        std::string asked;
+        std::string said;
+        bool storage = false;
+    };
+    const std::string rearranged = kNotYet + "parts its scripts add, remove or reorder", imports = "import * as WEMath from 'WEMath';\n", shakes = kNotYet + "camera shake";
+    std::string written;
+    for (int i = 0; i < 3000; ++i) written += std::format("thisScene.q{};", i);
+    const Row rows[] = {
+        {"a layer added", onInit("thisScene.createLayer({ text: 'x' });"), "scene createLayer()", rearranged},
+        {"layers sorted", onInit("thisScene.sortLayer(thisLayer, 0);"), "scene sortLayer()", rearranged},
+        {"something kept", onInit("localStorage.set('a', 1);"), "localStorage set()", "", true},
+        {"something only read back", onInit("localStorage.get('a');"), "", ""},
+        {"a member that is not there", onUpdate("if (thisLayer.absent) value = 0;"), "image layer absent", ""},
+        {"a function that is not there", onUpdate("try { thisScene.camerashakeNow(); } catch {}"), "scene camerashakeNow", shakes},
+        {"the same, called only if it is there", onUpdate("thisScene.camerashakeNow?.(); thisLayer.absent?.(); thisLayer.absent?.();"), "", ""},
+        {"a member of its own", "export function init(value) { thisLayer.mine = 3; return value; }\n" + onUpdate("return thisLayer.mine + (thisLayer.other ?? 0); thisLayer.other = 1;"), "", ""},
+        {"a function of a module that is not there", imports + onUpdate("if (value > 5) WEMath.gone(1);"), "module WEMath.gone", ""},
+        {"that one in a comment", imports + onUpdate("/* WEMath.gone(1) */ // WEMath.gone(2)\n"), "", ""},
+        {"that one in quotes and a template", imports + onUpdate("const a = 'WEMath.gone(1)' + \"WEMath.gone(2)\" + `WEMath.gone(3)`;"), "", ""},
+        {"that one in a regular expression", imports + onUpdate("/WEMath.gone(1)/.test('x');"), "", ""},
+        {"a function nothing calls", "export function pressed(s) { return /[/\"]/.test(s) ? 1 / 2 / 3 : 0; }\n" + onUpdate(""), "event function pressed()", ""},
+        {"a function only a comment names again", "export function pressed(s) { return s; }\n" + onUpdate("/* pressed() */ const a = 'pressed()';"), "event function pressed()", ""},
+        {"a helper of its own", "export function fmt(s) { return s; }\n" + onUpdate("fmt('x');"), "", ""},
+        {"a helper after a quote in an expression", "export function fmt(s){return s}" + onUpdate("const t='a\"b'.replace(/\"/g,'');fmt(t);"), "", ""},
+        {"a helper after a comment's sign in an expression", "export function fmt(s) { return s; }\n" + onUpdate("const t = 'a/'.replace(/\\/*$/, ''); fmt(t);"), "", ""},
+        {"a helper in a template in a template", "export function fmt(s) { return s; }\n" + onUpdate("const t = `a ${ `it's ${fmt('x')}` } /* b`;"), "", ""},
+        {"a helper after an expression after a block", "export function fmt(s) { return s; }\n" + onUpdate("if (value > 5) { value = 1; } /\"/.test('a'); fmt('x');"), "", ""},
+        {"camera shake after 4,000 made-up names", "let n = 0;\n" + onUpdate("for (let i = 0; i < 100 && n < 4000; i++) thisScene['pp' + n++]; if (n >= 4000) thisScene.camerashake = true;"), "*", shakes},
+        {"camera shake after 3,000 names written out", "let n = 0;\n" + onUpdate("if (n === 0) { " + written + " } if (n++ > 5) thisScene.camerashake = true;"), "*", shakes},
+        {"camera shake after 4,000 endings of one that is known", "let n = 0;\n" + onUpdate("for (let i = 0; i < 100 && n < 4000; i++) thisScene['fog' + n++]; if (n >= 4000) thisScene.camerashake = true;"), "*", shakes},
+        {"layers sorted after 4,000 endings of one that is told", "let n = 0;\n" + onUpdate("for (let i = 0; i < 100 && n < 4000; i++) thisScene['camerashake' + n++]; if (n >= 4000) thisScene.sortLayer(thisLayer, 0);"), "*", kNotYet + "camera shake, parts its scripts add, remove or reorder"},
+    };
+    for (const Row& row : rows) {
+        auto rig = scriptRig(pictured(1, byScript(row.script)));
+        if (!rig || !rig->run(0, 2)) return;
+        const std::string name = std::string("scripts: ") + row.name;
+        const std::string asked = rig->asked(), said = rig->said();
+        if (row.asked != "*") check(asked == row.asked, (name + ": noted").c_str());
+        check(said == row.said, (name + ": told").c_str());
+        check(rig->scripts->storageAsked() == row.storage, (name + ": what is kept").c_str());
+        if (asked != row.asked || said != row.said) std::fprintf(stderr, "  noted \"%s\"\n  told \"%s\"\n", asked.substr(0, 300).c_str(), said.c_str());
+    }
+
+    std::string copies, asks;
+    for (int i = 0; i < 20; ++i) asks += std::format("thisLayer.absent{}; ", i);
+    for (int i = 0; i < 200; ++i) copies += pictured(10 + i, byScript(onUpdate(asks))) + ", ";
+    auto rig = scriptRig(copies + pictured(1, byScript("let n = 0;\n" + onUpdate("if (n++ > 30) { thisLayer.lateone; thisScene.camerashake = true; }"))));
+    if (!rig || !rig->run(0, 3)) return;
+    check(rig->said() == shakes, "scripts: 200 copies of one: what another asks for later is told");
+    check(rig->asked().contains("image layer lateone") && rig->asked().contains("image layer absent19"), "scripts: 200 copies of one: a new name is noted later, and theirs are");
+}
+
+// What scripts see of members that are not there.
+constexpr const char* kSees = R"js(
+const thrown = (f) => { try { f(); return 'nothing'; } catch (e) { return `${e.name}: ${e.message}`; } };
+export function init() {
+    const wrong = [];
+    let asked = 0;
+    const is = (name, ok) => { ++asked; if (!ok) wrong.push(name); };
+    const objects = { layer: thisLayer, scene: thisScene, engine, input, storage: localStorage, vector: new Vec3(1, 2, 3), matrix: new Mat4() };
+    for (const [name, o] of Object.entries(objects)) {
+        const there = () => 'absent' in o || Object.keys(o).includes('absent') || Object.hasOwn(o, 'absent') || (() => { for (const k in o) if (k === 'absent') return true; return false; })();
+        const before = there();
+        is(name + ' undefined', o.absent === undefined);
+        is(name + ' there', !before && !there());
+        is(name + ' call', thrown(() => o.absent()) === thrown(() => ({}).absent()));
+        o.absent = 5;
+        is(name + ' back', o.absent === 5 && Object.hasOwn(o, 'absent') && Object.keys(o).includes('absent'));
+        o.absent = undefined;
+        is(name + ' again', o.absent === undefined && 'absent' in o);
+        delete o.absent;
+        is(name + ' gone', !there());
+    }
+    const plain = {};
+    const alike = (name, f) => { const own = thrown(() => f(plain)); is(name, own !== 'nothing' && thrown(() => f(thisLayer)) === own); };
+    Object.defineProperty(Object.prototype, 'fixed', { value: 1, configurable: true });
+    Object.defineProperty(Object.prototype, 'lone', { get() { return this === thisLayer; }, configurable: true });
+    alike('read-only', (o) => { o.fixed = 2; });
+    alike('no setter', (o) => { o.lone = 2; });
+    is('getter', thisLayer.lone === true && thisLayer.fixed === 1);
+    delete Object.prototype.fixed;
+    delete Object.prototype.lone;
+    return `${asked} asked; wrong: ${wrong.join(', ')}`;
+}
+)js";
+constexpr const char* kFreezes = R"js(
+for (let at = Vec3.prototype; at !== null; at = Object.getPrototypeOf(at)) if (at !== Object.prototype) Object.freeze(at);
+let turns = 0;
+export function update() {
+    const v = new Vec3(1, 2, 3).add(new Vec3(1, 1, 1)).multiply(2), w = v.copy();
+    w.x = 7;
+    return `${++turns > 1} ${v.x} ${v.y} ${v.z} ${w.x}`;
+}
+)js";
+// GOAL (P4.643): that a member is watched for shows in nothing a script can see; a frozen prototype does not stop a vector from being made and changed.
+// WHY-THIS-SHAPE: an error's text is held against that of the same line on a plain object in the same engine, not against words written here, which would be the engine's of one version.
+// CONTROL: control_batch.sh 2026-12-24 (T76a), each restored green, we_render_cpu --phase scriptsSame, backend/daemon/we_scripts/script_host.cpp: null for a member that is not there (m_null), other words for a read-only one (m_error), a member without a setter written in silence (m_silent) -> "FAIL: a member that is not there is to a script as it always was"; a vector
+//       watched for what is written too, and that refused once its prototype is frozen (m_frozen) -> "FAIL: a script that freezes a vector's prototype goes on working".
+// COVERAGE-ASSERT: the script counts what it asked, and the number is part of what is compared.
+void scriptsSame()
+{
+    const std::pair<const char*, const char*> rows[] = {{kSees, "45 asked; wrong: "}, {kFreezes, "true 4 6 8 7"}};
+    for (const auto& [script, want] : rows) {
+        auto rig = scriptRig(R"({"id": 1, "name": "words", "font": "systemfont_arial", "pointsize": 2, "origin": "0 0 0")" + byScript(script, "text", "\"written\"") + "}");
+        if (!rig || !rig->run(0, 0.2)) return;
+        const std::string got = rig->text() ? *rig->text() : "nothing";
+        check(got == want, script == kSees ? "a member that is not there is to a script as it always was" : "a script that freezes a vector's prototype goes on working");
+        if (got != want) std::fprintf(stderr, "  got \"%s\"\n", got.c_str());
+        for (const ScriptNote& note : rig->scripts->takeNotes()) if (got != want) std::fprintf(stderr, "  %s\n", note.text.c_str());
+    }
+}
+
+// The notes with a text, which are those that are logged.
+std::vector<std::string> logged(SceneScripts& scripts, std::size_t& taken)
+{
+    std::vector<std::string> out;
+    for (const ScriptNote& note : scripts.takeNotes()) {
+        ++taken;
+        if (!note.text.empty()) out.push_back(note.text);
+    }
+    return out;
+}
+// GOAL (P4.645): neither a script that throws something new without end nor a process that says something without end fills the log or the memory, and an error a minute after three others is still logged.
+// WHY-THIS-SHAPE: by the scene's clock, which the test moves, so nothing depends on how fast the machine is; the late error's own words are looked for, as a count alone would take any fourth line for it. The process is one of the test's own (script_notes_stand_in.cpp), since the real one bounds itself and would never show whether
+//       the daemon's side does.
+// CONTROL: control_batch.sh 2026-12-24 (T76a), each restored green, we_render_cpu --phase scriptFloods; backend/daemon/we_scripts/scene_scripts.cpp: a script's errors not counted (f_each) -> "FAIL: a script that throws something new ..."; no room given back with time (f_late, f_which) -> "FAIL: an error a minute after ..." and "FAIL: the late error ..."; a hundred times the notes
+//       held (f_pile) -> "FAIL: notes that nobody takes ..."; the log's room not asked (f_log) -> "FAIL: a process that says something without end fills no log"; as many names as come, in shared/we_unmet.h and backend/daemon/we_scripts/script_members.h (f_names) -> "FAIL: names without end ...".
+//       f_pile again 2026-12-24 (T76c), its line having changed.
+// COVERAGE-ASSERT: the stand-in's answers are counted, so one that is refused is not taken for a quiet one.
+void scriptFloods()
+{
+    std::size_t taken = 0;
+    {
+        // Errors of a scene in two halves: one that never ends, never ten in a row, and three at the start with one an hour later.
+        auto rig = scriptRig(listOf({pictured(1, byScript("let n = 0;\nexport function update(value) { if (n++ % 2) throw new Error(`flood ${n}`); return value; }")),
+                                     pictured(2, byScript("let n = 0;\nexport function update(value) { const t = engine.runtime; if (n < 3 || (n < 4 && t > 67)) throw new Error(`rare ${n++}`); return value; }"))}));
+        if (!rig || !rig->run(0, 130, 0.1)) return;
+        const std::vector<std::string> lines = logged(*rig->scripts, taken);
+        const auto of = [&](std::string_view word) { return std::ranges::count_if(lines, [&](const std::string& line) { return line.contains(word); }); };
+        checkCount(of("flood"), 5, "a script that throws something new without end is logged three times and once a minute");
+        checkCount(of("rare"), 4, "an error a minute after three others is logged");
+        check(of("rare 3") == 1, "the late error is the one logged");
+    }
+    // A process that says 2,000 things an answer, of no script in particular, and asks for as many names as it may.
+    // Its script is only how it is told which field it may speak of.
+    const auto speaksOf = [](std::size_t field) { return pictured(1, byScript(std::format("field={};", field))); };
+    const auto fields = scriptRig(speaksOf(0));
+    if (!fields) return;
+    const auto alpha = std::ranges::find(fields->scripts->targets(), "alpha", &ScriptTarget::name);
+    auto rig = scriptRig(speaksOf(std::size_t(alpha - fields->scripts->targets().begin())), WALLPAPERX_SCRIPT_NOTES_STAND_IN_PATH);
+    if (!rig || !rig->run(0, 1, 0.05)) return;
+    taken = 0;
+    std::size_t lines = logged(*rig->scripts, taken).size();
+    // As many as are held at once, the one that says the log is full, and one for each name that is listed.
+    constexpr std::size_t kHeld = 256 + 1 + wallpaperx::we::MembersTold::kMostUnknown;
+    check(taken >= 256 && taken <= kHeld, "notes that nobody takes do not pile up");
+    if (taken > kHeld) std::fprintf(stderr, "  %zu held\n", taken);
+    for (int i = 1; i <= 40; ++i) {
+        if (!rig->run(1 + i * 0.05, 1 + i * 0.05)) return;
+        lines += logged(*rig->scripts, taken).size();
+    }
+    check(rig->scripts->answers() >= 60, "the stand-in's answers were taken");
+    check(lines >= 200 && lines <= 257, "a process that says something without end fills no log");
+    if (lines < 200 || lines > 257) std::fprintf(stderr, "  %zu lines\n", lines);
+    const std::size_t entries = rig->scripts->unmet().entries().size();
+    check(entries >= 64 && entries <= 65, "names without end are listed as so many and more than these");
+    if (entries < 64 || entries > 65) std::fprintf(stderr, "  %zu entries\n", entries);
+
+    // GOAL (P4.659): where a process floods its notes and is then stopped, why is still noted, for each process and for the scripts' end, and what the processes sent stays bounded.
+    // WHY-THIS-SHAPE: nobody takes the notes until the end, and each process floods in a good answer before its wrong one, so that all there is room for is full of its notes by the time the daemon has something to say.
+    // CONTROL: control_batch.sh 2026-12-24 (T76c), each restored green, we_render_cpu --phase scriptFloods; backend/daemon/we_scripts/scene_scripts.cpp note(): the daemon's own refused while 256 wait, as any other (f_own) -> "FAIL: why the scripts were stopped is noted ..."; a hundred times the notes held (f_bound) -> "FAIL: what the processes sent before ...".
+    // COVERAGE-ASSERT: the processes' notes must have filled the room there is for them.
+    auto stopped = scriptRig(pictured(1, byScript(std::format("field={}; wrong=1;", alpha - fields->scripts->targets().begin()))), WALLPAPERX_SCRIPT_NOTES_STAND_IN_PATH);
+    if (!stopped) return;
+    for (int i = 0; i <= 20 && !stopped->scripts->ended(); ++i) stopped->scripts->update(i * 0.05, std::chrono::seconds(20));
+    check(stopped->scripts->ended(), "scripts whose process gives wrong answers are ended");
+    std::size_t sent = 0, wrong = 0, lost = 0, own = 0;
+    for (const ScriptNote& note : stopped->scripts->takeNotes()) {
+        if (note.kind != ScriptNote::Kind::Process) {
+            ++sent;
+            continue;
+        }
+        ++own;
+        wrong += note.text.contains("gave an answer of the wrong form");
+        lost += note.text.contains("was lost 3 times");
+    }
+    check(wrong == 3 && lost == 1, "why the scripts were stopped is noted, however much their process said before");
+    check(sent >= 256 && sent <= 256 + wallpaperx::we::MembersTold::kMostUnknown && own <= 5, "what the processes sent before they were stopped stays bounded");
+    std::fprintf(stderr, "  %zu of the processes' notes, %zu of the daemon's: %zu on a wrong answer, %zu on the end\n", sent, own, wrong, lost);
+}
+
+// GOAL (P4.644): a scene of 300 layers, 8 effects each, all of one material with 1,000 bad constants, is told of by a few entries a layer and effect, and every effect is; a bone's settings are read up to their limit and not past it.
+// WHY-THIS-SHAPE: entries are counted, not timed: 2,400,000 of them was the bug.
+// CONTROL: control_batch.sh 2026-12-24 (T76a), each restored green, we_render_cpu --phase gapsHostile; backend/daemon/we_compat/scene.cpp notDrawn(): all of a material's misses for each effect (v_each) -> "FAIL: a hostile scene is told of by few entries", an effect's place not given (v_effect) -> "FAIL: each effect of a hostile scene is told of"; backend/daemon/we_compat/puppet.cpp
+//       swings(): the limit itself refused (v_exact) -> "FAIL: a bone's settings up to the limit are read", twice the limit taken (v_past) -> "FAIL: a bone's settings past the limit are not read".
+void gapsHostile()
+{
+    const std::string stuck = R"({"animation": )" + animationJson(R"("fps": 99999, "length": 5, "mode": "loop")") + R"(, "value": 1})";
+    std::string passes, effects, objects;
+    for (int p = 0; p < 4; ++p) {
+        passes += std::format(R"({}{{"shader": "effects/invert", "blending": "normal", "constantshadervalues": {{)", p ? ", " : "");
+        for (int i = 0; i < 250; ++i) passes += std::format(R"({}"amount{}_{}": {})", i ? ", " : "", p, i, stuck);
+        passes += "}}";
+    }
+    for (int i = 0; i < 8; ++i) effects += (i ? ", " : "") + effected("bad");
+    for (int i = 0; i < 300; ++i) objects += (i ? ", " : "") + pictured(10 + i, withEffects(effects));
+    const Files files = joined({effectFiles("bad", R"({"material": "materials/effects/bad.json"})"), Files{{"materials/effects/bad.json", R"({"passes": [)" + passes + "]}"}}});
+    const auto scene = sceneOf(kPlainGeneral, objects, nullptr, files);
+    check(scene.has_value(), "a scene of 300 layers, 8 effects and 1,000 bad constants is read");
+    if (scene) {
+        const std::vector<NotDrawn> list = notDrawn(*scene);
+        std::set<std::pair<std::int64_t, std::size_t>> told;
+        for (const NotDrawn& item : list) if (item.kind == NotDrawn::Kind::Animation && item.object && item.effect) told.emplace(*item.object, *item.effect);
+        checkCount(told.size(), 2400, "each effect of a hostile scene is told of");
+        check(list.size() >= 3000 && list.size() <= 5 * 2400, "a hostile scene is told of by few entries");
+        std::fprintf(stderr, "  %zu entries\n", list.size());
+    }
+
+    // One bone's settings, none of which swing it: read up to the limit, and past it not at all, so taken to.
+    const auto swings = [](std::size_t bytes) {
+        std::string settings = R"({"tm": 1})";
+        settings.resize(std::max(bytes, settings.size()), ' ');
+        const auto puppet = readPuppet(swinging(settings));
+        check(puppet.has_value(), "a puppet with long settings is read");
+        return puppet && !puppet->unmet.entries().empty();
+    };
+    check(!swings(0) && !swings(kMaxScenePartBytes), "a bone's settings up to the limit are read");
+    check(swings(kMaxScenePartBytes + 1), "a bone's settings past the limit are not read");
+}
+
 // CONTROL (test side): set to 71 with 70 scenes present -> "FAIL: at least the 70 scenes this library
 //       held are found"; set back.
 constexpr int kRealSceneFloor = 70;
@@ -9032,7 +9878,9 @@ void realItems()
             }
             known.graded(Refused::Texture, id);
             for (const NotDrawn& item : renderer.notDrawn()) {
-                if (item.kind != NotDrawn::Kind::Layer) continue;
+                // A layer refused for a texture that is a video is listed as Video, and so is an effect, which names its place.
+                const bool layer = item.kind == NotDrawn::Kind::Layer || (item.kind == NotDrawn::Kind::Video && !item.effect);
+                if (!layer) continue;
                 // A refusal over a texture opens with the file's name in quotes; any other names none.
                 const std::size_t close = item.what.starts_with('"') ? item.what.find('"', 1) : std::string::npos;
                 const std::string texture = close == std::string::npos ? "" : item.what.substr(1, close - 1);
@@ -9063,7 +9911,10 @@ void realItems()
     //       backend/daemon/we_compat/scene.cpp, readScene refusing a scene with over 40 objects ->
     //       "every real scene draws" with "the scene is not read" lines, not a harness fault. For the list,
     //       see known_real_items.h: with one scene's, one texture's and the picture's row removed, each of
-    //       the three checks goes red.
+    //       the three checks goes red. 2026-12-25 (T76d), each restored green: one video's row out of
+    //       backend/tests/known_real_items.h (r_video) -> "no real scene's image layer is refused" alone, 1 layer; backend/daemon/
+    //       we_render/scene_renderer.cpp unsupported() refusing every shader that passes anything between its
+    //       stages (r_layer) -> the same line, 585 layers.
     known.checkAllStillFail();
     check(refused == 0, "every real scene draws");
     check(refusedLayers == 0, "no real scene's image layer is refused");
@@ -10083,6 +10934,8 @@ int main(int argc, char** argv)
         {"ropeDrawing", ropeDrawing}, {"ropeCurve", ropeCurve}, {"ropeRefract", ropeRefract}, {"ropeLimits", ropeLimits}, {"ropeFacing", ropeFacing},
         {"childDrawing", childDrawing}, {"childOneDraw", childOneDraw}, {"childSizes", childSizes}, {"childRest", childRest}, {"childFollows", childFollows},
         {"lentPlaces", lentPlaces}, {"lentOrders", lentOrders}, {"lentWords", lentWords}, {"lentBudget", lentBudget}, {"trailSpan", trailSpan},
+        {"gapsSaid", gapsSaid}, {"gapsSilent", gapsSilent}, {"gapsShared", gapsShared}, {"gapsCrowded", gapsCrowded},
+        {"gapsByScreen", gapsByScreen}, {"gapsOverTime", gapsOverTime}, {"gapsLent", gapsLent},
         {"childUnseen", childUnseen}, {"childScripts", childScripts}, {"childHidden", childHidden},
         {"puppetBending", puppetBending}, {"puppetPosed", puppetPosed}, {"puppetTiming", puppetTiming},
         {"spriteFrames", spriteFrames}, {"paddedPictures", paddedPictures}, {"shaderTime", shaderTime}, {"soundShader", soundShader},
@@ -10102,7 +10955,8 @@ int main(int argc, char** argv)
                                           {"textSharedCharacters", textSharedCharacters}, {"textFonts", textFonts},
                                           {"textFontNames", textFontNames}, {"textFontFiles", textFontFiles},
                                           {"musicAndSound", musicAndSound},
-                                          {"keyframeValues", keyframeValues}, {"ignoredAnimations", ignoredAnimations}};
+                                          {"keyframeValues", keyframeValues}, {"ignoredAnimations", ignoredAnimations}, {"gapsListed", gapsListed}, {"settingsNote", settingsNote},
+                                          {"scriptGaps", scriptGaps}, {"scriptsSame", scriptsSame}, {"scriptFloods", scriptFloods}, {"gapsHostile", gapsHostile}};
     const std::vector<Phase> real = {{"realItems", realItems}};
     const std::vector<Phase> previews = {{"previewComparison", previewComparison}};
     const std::vector<Phase> cost = {{"gpuCost", gpuCost}};

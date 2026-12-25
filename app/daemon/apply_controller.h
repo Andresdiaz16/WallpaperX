@@ -113,8 +113,12 @@ class ApplyController : public QObject {
     // the processor, a sentence saying so; else empty.
     Q_PROPERTY(QString processorNotice READ processorNotice NOTIFY processorNoticeChanged)
     // While the wallpaper open in the library is a scene the daemon has built on some screen and does not
-    // draw all of, a sentence saying what it leaves out; else empty. The selected screen's answer first.
+    // draw all of, a sentence saying what it leaves out; else empty. The selected screen's answer where that shows it.
     Q_PROPERTY(QString partlySupportedNotice READ partlySupportedNotice NOTIFY shownNoticeChanged)
+    // Found the same way: a sentence once the open scene has asked to keep what is chosen inside it, which nothing does.
+    Q_PROPERTY(QString choicesForgottenNotice READ choicesForgottenNotice NOTIFY shownNoticeChanged)
+    // And one while some settings of the open scene are not offered or change nothing, known of some before any screen shows it.
+    Q_PROPERTY(QString settingsLeftOutNotice READ settingsLeftOutNotice NOTIFY shownNoticeChanged)
     // While the selected screen shows the open scene drawn with other screens' settings than its own, a
     // sentence saying so and why; else empty.
     Q_PROPERTY(QString settingsNotAppliedNotice READ settingsNotAppliedNotice NOTIFY shownNoticeChanged)
@@ -184,6 +188,8 @@ public:
     QVariant pendingPreset() const { return pendingOf(m_preset); }
     QString processorNotice() const;
     QString partlySupportedNotice() const;
+    QString choicesForgottenNotice() const;
+    QString settingsLeftOutNotice() const;
     QString settingsNotAppliedNotice() const;
     QString picturesNotCompressedNotice() const;
     QString failedNotice() const;

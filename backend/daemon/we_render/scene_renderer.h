@@ -74,6 +74,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -223,6 +224,8 @@ public:
     struct CompiledAhead {
         std::size_t programs = 0;
         std::size_t compilerFailures = 0;
+        // As unmet().
+        UnmetList unmet;
     };
     // Compiles, into `compiler`'s cache, the programs a renderer built with `settings` would, but for those
     // of text layers, and builds nothing else: no device is needed, and any thread may call it. Takes every
@@ -326,10 +329,11 @@ public:
     // differs. A second on where the last prepare() had no memory for a text, an album picture or particles, which the next
     // one then tries again.
     // time() also while the sound moves something seen (setSound()), and for a picture particles are given off by that is still to be
-    // looked at, a second after it last was.
+    // looked at, a second after it last was. And the moment tellsAnew() waits for, until it is reached, though the picture may stay as it is.
     std::optional<double> nextChange() const { return orSooner(nextMove()); }
     // Its two parts: without those second tries, the sound and what follows the pointer, so nothing where motion() is still; and
-    // that, or the next such try, or time() for the sound or while what follows the pointer has not caught up with it, if sooner.
+    // that, or the next such try, tellsAnew()'s moment, or time() for the sound or while what follows the pointer has not caught up with
+    // it, if sooner.
     std::optional<double> nextMove() const;
     std::optional<double> orSooner(std::optional<double> nextMove) const;
     Motion motion() const;
@@ -434,14 +438,20 @@ public:
     // next of this many places in turn.
     static constexpr std::uint32_t kUniformSlots = 3;
 
-    // notDrawn(scene), then the layers and effects refused here, then what the scripts could not do and those that
-    // stopped, then the fonts standing in for others and
+    // notDrawn(scene), then the layers and effects refused here, then the scripts that stopped, then the fonts standing in for others and
     // the system fonts taken for characters a font lacks, in the text as last laid out: ask after the
     // prepare() that follows a change. Reads no font.
     std::vector<NotDrawn> notDrawn() const;
+    // What the scene and the programs drawing it ask for and is not done, besides what notDrawn() lists.
+    const UnmetList& unmet() const { return m_unmet; }
+    // For partlySupported() to say of the scene on a screen of this size: of notDrawn() and of what is seen of unmet() and the
+    // scripts' own, what the user can miss there. Nothing of a layer that is hidden as the settings stand and that nothing else shows.
+    std::vector<NotDrawn> toTell(std::uint32_t width, std::uint32_t height) const;
     // Whether a text that particles are given off by came to have, or no longer has, fewer places than its size asks for since this was last asked: notDrawn()
     // lists that.
     bool thinnedAnew() { return std::exchange(m_thinnedAnew, false); }
+    // Whether an animation that plays once has turned something off for good since toTell() was asked, which may then say less.
+    bool tellsAnew() const { return m_tellAgain && m_seconds >= *m_tellAgain; }
     const TextureMemory& textureMemory() const { return m_textureMemory; }
     // The effects it draws when shown, over every layer.
     std::size_t effectsDrawn() const;
@@ -685,9 +695,31 @@ private:
     void releaseCanvases(std::vector<Canvas>& canvases, AllocatedMemory& memory) noexcept;
     void releaseObjects() noexcept;
 
+    // What toTell() goes by, defined in the .cpp.
+    struct Switch;
+    struct Showing;
+    struct Gap;
+    // From then on only another setting could turn it on: the one rule for what is hidden.
+    bool offForGood(const Switch& what, const Moment& at) const;
+    // By their place in m_showing: the layer is so now, or one it is in.
+    std::vector<bool> hiddenForGood() const;
+    // When the next is so that plays once.
+    std::optional<double> nextHidden() const;
+    // Into m_unmet, those that m_notDrawn lists.
+    void noteScriptsNotRun(const Scene& scene);
+
     // Null only for compileAhead().
     Device* m_device;
     std::vector<NotDrawn> m_notDrawn;
+    UnmetList m_unmet;
+    // Every object of the scene, in its order; and where there, by its id.
+    std::vector<Showing> m_showing;
+    std::unordered_map<std::int64_t, std::size_t> m_showingOf;
+    std::vector<Gap> m_gaps;
+    // nextHidden(), as toTell() was last asked, of a screen of any shape; nothing where there was nothing to say of any.
+    mutable std::optional<double> m_tellAgain;
+    // Some layer is tilted, or may come to be.
+    bool m_tilts = false;
     TextureMemory m_textureMemory;
     TexturesUnder m_texturesUnder;
     std::uint32_t m_canvasWidth = 0;

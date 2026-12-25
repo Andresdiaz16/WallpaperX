@@ -33,6 +33,8 @@ struct SceneItem {
     // project.json's "file", inside the package.
     std::string sceneFile;
     we::SceneFiles files;
+    // What project.json asks for and is not done.
+    we::UnmetList unmet;
 };
 
 // `folder`/project.json, the file a scene wallpaper's request is checked against.

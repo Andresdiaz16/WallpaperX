@@ -14,6 +14,7 @@
 #include "puppet.h"
 #include "scene_files.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -440,6 +441,8 @@ struct Scene {
         Vec3 up{0.0, 1.0, 0.0};
     };
 
+    // general.camerashake, which nothing draws yet.
+    Field<bool> cameraShake = {false, {}};
     // general.cameraparallax and its amount, delay in seconds and mouse influence: layers shifted by their parallaxDepth as
     // the pointer moves. One unreadable keeps the value it has here.
     struct Parallax {
@@ -488,6 +491,8 @@ struct Scene {
     ParticleSystems particles;
     // Every puppet a model that draws its own picture names: read, or why not, a sentence. puppetOf() says what is drawn.
     std::map<std::string, std::expected<std::shared_ptr<const Puppet>, std::string>> puppets;
+    // What its files ask for and is not done, besides what notDrawn() lists.
+    UnmetList unmet;
 };
 
 // What a layer of `model` is drawn on: its rectangle (null), its puppet's mesh, or nothing at all, and why, a sentence naming
@@ -527,8 +532,9 @@ struct NotDrawn {
     // notDrawn() never lists; only a renderer does.
     // Bloom, Hdr: the scene's own, listed unless written plainly off, as a setting may turn them on; a
     // renderer that draws the glow takes Bloom out and makes Hdr HdrGlow, the glow drawn without HDR.
-    // Animation: one left out (ignoredAnimation), once a field. A material constant's is listed once,
-    // under the first layer using the material.
+    // Animation: one left out (ignoredAnimation), once a field.
+    // What a material's constants miss is listed whole for the first that draws with it; for every other layer, and each of its
+    // effects, by as few entries as partlySupported() says the same of. So are particle systems past many.
     // Script: a script that is not run, on a field scripts have no name for, or what one asked for that is not there
     // yet. ScriptsStopped: what was stopped, past a limit or with its process, or all of them (an empty
     // `what`); one its own errors end is not listed. Only a renderer lists either of the last two.
@@ -538,10 +544,10 @@ struct NotDrawn {
     // in another font than its own; only a renderer lists it.
     // Particles: a particle system not drawn, a layer's or a child of one. ParticleMotion: one drawn without some of what moves it,
     // or with something its file or its layer writes passed over.
-    enum class Kind {
-        Particles, ParticleMotion, Text, Sound, Mesh, Effect, Script, ScriptsStopped, Puppet, Unknown, Layer, Bloom, Hdr, HdrGlow, Animation,
-        Media, SoundReactive, Font
-    };
+    // Those after Font notDrawn() never lists: a renderer tells of them, from what its files, shaders and scripts ask for in
+    // vain (unmet_said.h), or Video for a picture that is one. Anchored: text set to keep to the screen's edge. Tilted: a layer to be seen with a depth.
+    // Rearranged, Moved: what scripts do to layers. EffectsReach: an effect that changes what lies behind its layer too.
+    using Kind = NotDrawnKind;
     Kind kind = Kind::Particles;
     // The object's id; nothing for the scene's own settings.
     std::optional<std::int64_t> object;
@@ -557,10 +563,30 @@ struct NotDrawn {
     // script's field, or "AUDIOPROCESSING" for the shader switch of an effect not read. For text not drawn
     // its font, or the reason; for a font "Cambria in Caladea", printable and short.
     std::string what;
+    // Of what only one of a layer's effects misses, which matters only while that is on: its place in ImageObject::effects.
+    std::optional<std::size_t> effect = std::nullopt;
+    // What of its layer it is about, as others may show that of a layer that is hidden itself. Own: how it is drawn, which only
+    // it shows. Look: the picture or the words, which particles take. Place: where it stands, as what hangs from it goes by.
+    // Bones: its puppet's, which what is pinned to them goes by too.
+    enum class About { Own, Look, Place, Bones };
+    About about = About::Own;
+    // Of a script: one that is told of the music playing, for which Media is listed too.
+    bool music = false;
+    // The file of the material, for what a constant written there misses, which is the same for every layer that draws with it.
+    std::string material = {};
 };
 std::vector<NotDrawn> notDrawn(const Scene& scene);
 // The last step of whoever makes such a list, as names of a file's are put into it raw: every `what` is one line of valid UTF-8 from then on.
 void makePrintable(std::vector<NotDrawn>& items);
+// Whether `test` holds for the script of the field, or of one written inside it.
+template <class T, class Test> bool anyScript(const Field<T>& field, const Test& test)
+{
+    return test(field.script) || std::ranges::any_of(field.within, [&](const FieldLayer& layer) { return test(layer.script); });
+}
+template <class T> bool hasScript(const Field<T>& field)
+{
+    return anyScript(field, [](std::string_view script) { return !script.empty(); });
+}
 // Whether a script has one of the functions that are told of the music playing.
 bool callsMedia(std::string_view script);
 // Whether a script asks for the sound's levels.
@@ -574,7 +600,7 @@ std::string_view kindName(NotDrawn::Kind kind);
 // another font (Cambria in Caladea)", in a fixed order, each part left out when it has nothing; empty
 // when the list is. Effects and particles are drawn, so those listed are only "some". Bloom, with HDR
 // or not, is "glow"; HdrGlow "HDR glow", the glow drawn but not as an HDR scene draws it; Hdr alone,
-// with no glow, "HDR lighting".
+// with no glow, "HDR lighting". No name a file or a script uses is among the words.
 std::string partlySupported(const std::vector<NotDrawn>& items);
 
 } // namespace wallpaperx::we

@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -70,6 +71,19 @@ private:
     std::vector<Node> m_nodes;
 };
 
+// Which conditions of a project can be judged. `project` outlives it.
+class ConditionJudge {
+public:
+    explicit ConditionJudge(const Project& project);
+    // The setting's; nothing for one outside the grammar, naming a setting that holds no value, or comparing a colour: it reaches a
+    // condition as "#rrggbb", but its author compares it with "r g b" text whose digits are not kept. Such a setting is always shown.
+    std::optional<Condition> of(const Setting& setting) const;
+
+private:
+    std::set<std::string_view> m_valued;
+    std::set<std::string_view> m_colours;
+};
+
 // The most decimals a slider's value is shown with, whatever its `precision`.
 inline constexpr int kMaxShownDecimals = 6;
 
@@ -99,6 +113,8 @@ struct SettingsPage {
     // The item declares a setting the scene is drawn with, offered or not: one holding a value other than
     // kAccentColour, or one refused when read (Project::settingProblems).
     bool declaresSettings = false;
+    // we::settingsLeftOut() of the project.
+    bool settingsLeftOut = false;
 
     friend bool operator==(const SettingsPage&, const SettingsPage&) = default;
 };

@@ -11,6 +11,7 @@
 
 #include "media_state.h"
 #include "pointer.h"
+#include "script_members.h"
 #include "script_protocol.h"
 #include "sound_levels.h"
 #include "daemon/we_compat/particle_copies.h"
@@ -18,6 +19,7 @@
 #include "daemon/we_compat/scene_values.h"
 #include "unique_fd.h"
 #include "we_project.h"
+#include "we_unmet.h"
 
 #include <array>
 #include <chrono>
@@ -47,6 +49,8 @@ inline constexpr std::chrono::seconds kScriptUnlooked{1};
 // Processes one scene may lose before its scripts are given up. Each after the first starts without the
 // scripts stopped so far, the one the last process died in among them.
 inline constexpr int kMaxScriptProcesses = 3;
+// Of one script: errors told of that it goes on after, before only one more a minute is.
+inline constexpr int kMaxScriptFailures = 3;
 
 // A field of the scene that a script is bound to, or can read and write.
 struct ScriptTarget {
@@ -82,12 +86,14 @@ using ScriptPointer = std::optional<ScriptPointerOver>;
 struct ScriptNote {
     // Stopped: past a limit, or the process died in it; the script runs no more. What it gave stands only where the scene
     // has nothing else: a field with a setting or an animation of its own follows that again, and an animation or particles it
-    // started or stopped play as the scene has them. Broken: the same, but by its own errors. Failed: it threw, and goes on. Missing: it used what is not there yet, told once a
-    // scene. Console: its own words. Process: the scripts' process.
+    // started or stopped play as the scene has them. Broken: the same, but by its own errors. Failed: it threw, and goes on; no more than
+    // kMaxScriptFailures say. Asked: for a member that is not there or does nothing (unmet()), told once a scene. Console: its own words.
+    // Process: the scripts' process.
     using Kind = ScriptNoteKind;
     Kind kind = Kind::Process;
     // The script's, by its place in targets().
     std::optional<std::size_t> target;
+    // Empty past what a scene may log.
     std::string text;
 };
 
@@ -232,11 +238,13 @@ public:
     // Whether the field bound to a script holds what that script makes of it: a value it gave, or the one written,
     // which it ran without changing. Until then, and for one that failed first, a text holds its placeholder.
     bool spoke(std::size_t target) const { return m_fields[target].given.value || (m_answers > 0 && !m_fields[target].failed); }
-    // For a person asking what is not right: the scripts Stopped, not those Broken, "layer 3's text"; what scripts asked for that
-    // is not there yet, each once; and whether none runs any more.
+    // For a person asking what is not right: the scripts Stopped, not those Broken, "layer 3's text"; and whether none runs any more.
     std::span<const std::string> stopped() const { return m_stopped; }
-    std::span<const std::string> missing() const { return m_missing; }
     bool ended() const { return m_ended; }
+    // Each member they asked for in vain, by the script of which layer and field.
+    const UnmetList& unmet() const { return m_members; }
+    // Some script asked to keep something for the next start, which nothing does.
+    bool storageAsked() const { return m_storageAsked; }
     // "layer 3's text", by the layer's place in the scene.
     std::string nameOf(std::size_t target) const;
 
@@ -261,6 +269,15 @@ private:
         UniqueFd socket;
         // script_protocol.h's, on its standard output.
         void* page = nullptr;
+    };
+    // For lines about one thing: so many at once, then one a minute of the scene's time, so that a flood says little and
+    // something new hours later is still said.
+    struct NoteRoom {
+        static constexpr double kMinute = 60;
+        int most = 0;
+        double left = most;
+        double at = 0;
+        bool take(double seconds);
     };
     struct Field {
         // One of the kinds scene_values.h reads, without its scripts.
@@ -288,6 +305,9 @@ private:
         std::string properties;
         // Its script threw, or ran no more, before it had spoken.
         bool failed = false;
+        // Of a field that has a script, or had one, as unmet() names it.
+        UnmetPlace place;
+        NoteRoom failures{.most = kMaxScriptFailures};
     };
     // What plays in the scene, and scripts may start and stop: a keyframe animation, which several fields of one object may
     // be parts of, or a layer's sprite sheet, its length in seconds.
@@ -360,6 +380,9 @@ private:
     // The process is gone, or is to go, for `why` unless its end says more. What plays does so as the scene has it again.
     void lose(std::string_view why);
     void note(ScriptNote::Kind kind, std::optional<std::size_t> target, std::string_view text);
+    void noteAsked(std::size_t target, ScriptObject object, std::string_view name);
+    // Onto m_notes, without its text once the scene has logged its share.
+    void log(ScriptNote note);
     // No process again: as if each script had been Stopped.
     void giveUp();
 
@@ -429,8 +452,16 @@ private:
     bool m_screenRead = false;
     std::uint64_t m_revision = 0;
     std::vector<std::string> m_stopped;
-    std::vector<std::string> m_missing;
     std::vector<ScriptNote> m_notes;
+    // The members asked for, by the processes so far.
+    UnmetList m_members;
+    MembersTold m_membersTold;
+    bool m_storageAsked = false;
+    // For the notes with text; and whether it was said that it ran out.
+    NoteRoom m_logRoom{.most = 256};
+    bool m_saidFull = false;
+    // The scripts' own words.
+    int m_said = 0;
 };
 
 // The language code Wallpaper Engine gives scripts ("de-de") for a locale's name ("de_AT.UTF-8"); "en-us" for one it

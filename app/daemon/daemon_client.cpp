@@ -200,7 +200,9 @@ std::expected<DaemonStatus, QString> parseDaemonStatus(const QByteArray& json)
                                                                   path.toString(), properties, text(wallpaper, "last_error"),
                                                                   text(scene, "partly_supported"),
                                                                   text(scene, "settings_not_applied"),
-                                                                  text(scene, "pictures_not_compressed")});
+                                                                  text(scene, "pictures_not_compressed"),
+                                                                  text(scene, "settings_left_out"),
+                                                                  text(scene, "choices_forgotten"), !scene.isEmpty()});
                 const QString decoding =
                     wallpaper.value(QStringLiteral("processor_decoding")).toObject().value(QStringLiteral("state")).toString();
                 // Any other state, a later daemon's included, shows nothing.

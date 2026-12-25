@@ -94,16 +94,16 @@ constexpr std::int64_t kStopsTurning = 8;
 constexpr std::int64_t kPointsAtParticles = 1;
 constexpr std::int64_t kRestartsWithPeriods = 2;
 
-// One object of the file. It remembers what of it was read, so what a file writes and nothing here uses can be listed.
-class Module {
+// One object of the file.
+class Module : public ReadObject {
 public:
-    explicit Module(const Json& json) : m_json(&json) {}
+    explicit Module(const Json& json) : ReadObject(json) {}
 
     // As written plainly, or what it is given beside a setting; null when there is none. For whoever makes something of every
     // form it may have: it counts as read.
     const Json& member(const char* key)
     {
-        m_read.push_back(key);
+        used(key);
         return find(key);
     }
 
@@ -114,7 +114,7 @@ public:
         if (value.is_number()) read[0] = value.get<double>();
         if (value.is_string()) read = numberArray<1>(value.get_ref<const std::string&>()).value_or(read);
         if (!std::isfinite(read[0])) return otherwise;
-        m_read.push_back(key);
+        used(key);
         return std::clamp(read[0], least, most);
     }
 
@@ -128,7 +128,7 @@ public:
         } else if (!value.is_string() || !readNumbers(value.get_ref<const std::string&>(), read)) {
             return otherwise;
         }
-        m_read.push_back(key);
+        used(key);
         for (double& axis : read) axis = std::isfinite(axis) ? std::clamp(axis, -kMost, kMost) : 0;
         return read;
     }
@@ -147,7 +147,7 @@ public:
     {
         const Json& value = find(key);
         if (!value.is_string() || value.get_ref<const std::string&>().size() > kMaxPackageNameBytes) return {};
-        m_read.push_back(key);
+        used(key);
         return value.get<std::string>();
     }
 
@@ -175,14 +175,14 @@ public:
     {
         if (m_unknownFlags != 0 && !each(std::format("{} flags {}", owner, m_unknownFlags))) return;
         const bool silent = isOff(find(kSoundMode));
-        for (const auto& [key, written] : m_json->items()) {
+        eachMember([&](const std::string& key, const Json& written, bool used) {
             // The editor's own.
-            if (key == "id" || key == "name") continue;
+            if (key == "id" || key == "name") return true;
             const bool changes = isDriven(written);
-            const bool read = std::ranges::contains(m_read, std::string_view(key)) || (silent && key.starts_with(kSoundKeys));
-            if (!changes && (read || isOff(plainValue(written)))) continue;
-            if (!each(std::format("{} {}{}", owner, changes ? "changing " : "", sanitizeForLog(key, 64, LogFraming::Bare)))) return;
-        }
+            const bool read = used || (silent && key.starts_with(kSoundKeys));
+            if (!changes && (read || isOff(plainValue(written)))) return true;
+            return bool(each(std::format("{} {}{}", owner, changes ? "changing " : "", sanitizeForLog(key, 64, LogFraming::Bare))));
+        });
     }
 
     // How it is set to follow the sound. INFERRED: the mode switches it on, as the install's shaders' does, and without it the
@@ -205,24 +205,16 @@ public:
     {
         const double id = number(key, isOff(find(key)) ? double(otherwise) : -1, -kMost, kMost);
         if (id >= 0 && id < double(kControlPoints)) return std::size_t(id);
-        if (!m_read.empty() && m_read.back() == key) m_read.pop_back();
+        notUsed(key);
         return std::nullopt;
     }
 
 private:
-    static inline const Json kNull;
     static constexpr const char* kSoundMode = "audioprocessingmode";
     static constexpr std::string_view kSoundKeys = "audioprocessing";
 
-    const Json& find(const char* key) const
-    {
-        const auto it = m_json->find(key);
-        return it != m_json->end() ? plainValue(*it) : kNull;
-    }
+    const Json& find(const char* key) const { return plainValue(written(key)); }
 
-    const Json* m_json;
-    // Of the literals the reader asks by, so short whatever the file holds.
-    std::vector<std::string_view> m_read;
     std::int64_t m_unknownFlags = 0;
 };
 
@@ -1284,41 +1276,6 @@ template <class Each> void eachSource(const std::vector<PlacedParticles>& placed
 }
 
 } // namespace
-
-const Json& plainValue(const Json& written)
-{
-    const Json* found = &written;
-    while (found->is_object()) {
-        const auto inside = found->find("value");
-        if (inside == found->end()) break;
-        found = &*inside;
-    }
-    return *found;
-}
-
-bool isOff(const Json& value)
-{
-    if (value.is_boolean()) return !value.get<bool>();
-    if (value.is_number()) return value.get<double>() == 0;
-    if (!value.is_string()) return value.empty();
-    const auto& written = value.get_ref<const std::string&>();
-    const auto numbers = numberList(written, 4);
-    return written.empty() || (numbers && std::ranges::all_of(*numbers, [](double n) { return n == 0; }));
-}
-
-bool isDriven(const Json& written)
-{
-    const auto within = [](const Json& object, const char* key) {
-        const auto it = object.find(key);
-        return it != object.end() ? &*it : nullptr;
-    };
-    for (const Json* at = &written; at != nullptr && at->is_object(); at = within(*at, "value")) {
-        for (const char* source : {"user", "animation", "script"}) {
-            if (const Json* by = within(*at, source); by != nullptr && !by->is_null()) return true;
-        }
-    }
-    return false;
-}
 
 double ParticleEmitter::mostAlive(double life, double count) const
 {

@@ -223,6 +223,8 @@ public:
     QList<SettingsEntry> settingsPage() const;
     // A scene's we::SettingsPage::declaresSettings; false for any other, whose page is all it declares.
     bool declaresSettings() const { return layout.page && layout.page->declaresSettings; }
+    // The same of we::SettingsPage::settingsLeftOut.
+    bool settingsLeftOut() const { return layout.page && layout.page->settingsLeftOut; }
     // Whether each of settingsPage()'s entries is shown while the values being edited are `values`
     // (we::shownEntries()), unapplied ones included.
     Q_INVOKABLE QList<bool> shownEntries(const QVariantMap& values) const;

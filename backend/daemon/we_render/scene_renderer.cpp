@@ -10,6 +10,7 @@
 #include "daemon/we_compat/particle_picture.h"
 #include "daemon/we_compat/scene_values.h"
 #include "daemon/we_compat/shader_settings.h"
+#include "daemon/we_compat/unmet_said.h"
 
 #include "renderers/cover_crop.h"
 #include "vulkan/gpu_fault.h"
@@ -350,56 +351,181 @@ enum class Role : std::uint8_t {
     ViewUp,
 };
 
-// Which of the program's parameters either stage reads, as its SPIR-V has it: one declared and read only where a switch is off,
-// as g_Time in the stock pulse and shake effects while they follow the sound, is not. Every one where the words are not as
-// expected.
-std::vector<bool> parametersRead(const we::Program& program)
+// Whether the player gives the role's parameters only to a pass over particles. No default: a new role fails -Werror=switch until
+// it is here.
+constexpr bool onlyForParticles(Role role)
 {
-    // The SPIR-V specification's numbers.
-    enum : std::uint32_t {
-        OpConstant = 43, OpTypePointer = 32, OpVariable = 59, OpLoad = 61, OpCopyMemory = 63, OpAccessChain = 65,
-        OpInBoundsAccessChain = 66, OpFunctionCall = 57, OpCopyObject = 83, OpDecorate = 71, OpMemberDecorate = 72,
-        Block = 2, Offset = 35, Uniform = 2,
-    };
-    std::vector<bool> read(program.parameters.size(), false);
+    switch (role) {
+    case Role::FacingRight:
+    case Role::FacingUp:
+    case Role::FacingForward:
+    case Role::SheetFrames:
+    case Role::TrailLengths:
+    case Role::Eye:
+    case Role::ViewRight:
+    case Role::ViewUp:
+        return true;
+    case Role::Material:
+    case Role::Mvp:
+    case Role::MvpInverse:
+    case Role::EffectMvp:
+    case Role::EffectMvpInverse:
+    case Role::Model:
+    case Role::ModelInverse:
+    case Role::ViewProjection:
+    case Role::ViewProjectionInverse:
+    case Role::Identity:
+    case Role::NormalModel:
+    case Role::FrameRotation:
+    case Role::FrameTranslation:
+    case Role::Resolution:
+    case Role::TexelSize:
+    case Role::ReductionScale:
+    case Role::Screen:
+    case Role::Pointer:
+    case Role::PointerLast:
+    case Role::Parallax:
+    case Role::Time:
+    case Role::Sound:
+    case Role::Color4:
+    case Role::Color:
+    case Role::Alpha:
+    case Role::Brightness:
+    case Role::Bones:
+        return false;
+    }
+    return false;
+}
+
+// Whether a pass without particles is given what is written for such a parameter; any other of them is left at nothing there.
+constexpr bool keepsWritten(Role role) { return role == Role::Eye || role == Role::ViewRight || role == Role::ViewUp; }
+
+// The SPIR-V specification's numbers.
+namespace spv {
+enum : std::uint32_t {
+    OpLine = 8, OpExtInst = 12, OpTypePointer = 32, OpConstant = 43, OpFunctionCall = 57, OpVariable = 59, OpLoad = 61, OpStore = 62,
+    OpCopyMemory = 63, OpAccessChain = 65, OpInBoundsAccessChain = 66, OpDecorate = 71, OpMemberDecorate = 72, OpVectorShuffle = 79,
+    OpCompositeExtract = 81, OpCompositeInsert = 82, OpCopyObject = 83, OpImageSampleImplicitLod = 87, OpImageSampleExplicitLod = 88,
+    OpImageSampleDrefImplicitLod = 89, OpImageSampleDrefExplicitLod = 90, OpImageFetch = 95, OpImageGather = 96, OpImageDrefGather = 97,
+    OpLoopMerge = 246, OpLabel = 248, OpBranchConditional = 250, OpSwitch = 251, OpReturnValue = 254,
+    Block = 2, Location = 30, Binding = 33, Offset = 35,
+    Input = 1, Uniform = 2, Output = 3,
+};
+} // namespace spv
+
+// Calls visit(operation, its words) for each instruction; false where the words are not as expected.
+template <class Visit> bool eachInstruction(const std::vector<std::uint32_t>& words, Visit&& visit)
+{
+    if (words.size() < 5) return false;
+    for (std::size_t at = 5; at < words.size();) {
+        const std::uint32_t count = words[at] >> 16;
+        if (count == 0 || at + count > words.size()) return false;
+        visit(words[at] & 0xffff, std::span(words.data() + at, count));
+        at += count;
+    }
+    return true;
+}
+
+// Whether the instruction's word there is a number, not an id, which it could be taken for.
+bool isLiteral(std::uint32_t op, std::size_t word)
+{
+    using namespace spv;
+    switch (op) {
+    case OpLine:
+    case OpLoopMerge:
+        return true;
+    case OpExtInst:
+        return word == 4;
+    case OpVariable:
+        return word == 3;
+    case OpLoad:
+    case OpCompositeExtract:
+    case OpBranchConditional:
+        return word > 3;
+    case OpVectorShuffle:
+    case OpCompositeInsert:
+        return word > 4;
+    case OpCopyMemory:
+        return word > 2;
+    case OpSwitch:
+        return word > 2 && word % 2 == 1;
+    case OpImageSampleImplicitLod:
+    case OpImageSampleExplicitLod:
+    case OpImageFetch:
+        return word == 5;
+    case OpImageSampleDrefImplicitLod:
+    case OpImageSampleDrefExplicitLod:
+    case OpImageGather:
+    case OpImageDrefGather:
+        return word == 6;
+    default:
+        return false;
+    }
+}
+
+struct ProgramReads {
+    std::vector<bool> parameters;
+    // By slot, the pictures it samples.
+    std::array<bool, kSlots> textures{};
+    // Of the parameters the vertex stage alone reads, each and the id it is reached by there.
+    std::vector<std::pair<std::size_t, std::uint32_t>> byVertexOnly;
+    // Those of them that show in nothing (reachesPicture()), once Builder::showsInNothing() was asked.
+    std::optional<std::set<std::size_t>> unseen;
+    // The words were as expected.
+    bool sure = true;
+};
+// Which of the program's parameters either stage reads, as its SPIR-V has it: one declared and read only where a switch is off,
+// as g_Time in the stock pulse and shake effects while they follow the sound, is not. Where the words are not as expected: every
+// parameter, no picture, and not `sure`.
+ProgramReads readsOf(const we::Program& program)
+{
+    using namespace spv;
+    ProgramReads out{std::vector<bool>(program.parameters.size(), false)};
+    std::vector<bool>& read = out.parameters;
     std::map<std::uint32_t, std::size_t> byOffset;
     for (std::size_t i = 0; i < program.parameters.size(); ++i) byOffset.emplace(program.parameters[i].offset, i);
-    const auto all = [&] { return std::vector<bool>(program.parameters.size(), true); };
+    const auto all = [&] { return ProgramReads{std::vector<bool>(program.parameters.size(), true), {}, {}, {}, false}; };
     for (const std::vector<std::uint32_t>* words : {&program.vertex, &program.fragment}) {
         std::set<std::uint32_t> blocks;
         std::map<std::uint32_t, std::map<std::uint32_t, std::uint32_t>> offsets;
         std::map<std::uint32_t, std::uint32_t> uniformPointers;
         std::map<std::uint32_t, std::uint32_t> variables;
         std::map<std::uint32_t, std::uint32_t> constants;
+        std::map<std::uint32_t, std::uint32_t> bindings;
         struct Use {
             std::uint32_t base;
             std::optional<std::uint32_t> member;
+            std::uint32_t result = 0;
         };
         std::vector<Use> uses;
-        if (words->size() < 5) return all();
-        for (std::size_t at = 5; at < words->size();) {
-            const std::uint32_t count = (*words)[at] >> 16;
-            const std::uint32_t op = (*words)[at] & 0xffff;
-            if (count == 0 || at + count > words->size()) return all();
-            const std::span<const std::uint32_t> w(words->data() + at, count);
+        const bool whole = eachInstruction(*words, [&](std::uint32_t op, std::span<const std::uint32_t> w) {
+            const std::size_t count = w.size();
             if (op == OpDecorate && count >= 3 && w[2] == Block) blocks.insert(w[1]);
+            if (op == OpDecorate && count >= 4 && w[2] == Binding) bindings[w[1]] = w[3];
             if (op == OpMemberDecorate && count >= 5 && w[3] == Offset) offsets[w[1]][w[2]] = w[4];
             if (op == OpTypePointer && count >= 4 && w[2] == Uniform) uniformPointers[w[1]] = w[3];
             if (op == OpVariable && count >= 4 && w[3] == Uniform) variables[w[2]] = w[1];
             if (op == OpConstant && count >= 4) constants[w[2]] = w[3];
             if ((op == OpAccessChain || op == OpInBoundsAccessChain) && count >= 4) {
-                uses.push_back({w[3], count >= 5 ? std::optional(w[4]) : std::nullopt});
+                uses.push_back({w[3], count >= 5 ? std::optional(w[4]) : std::nullopt, w[2]});
             }
             if ((op == OpLoad || op == OpCopyObject) && count >= 4) uses.push_back({w[3], std::nullopt});
             if (op == OpCopyMemory && count >= 3) uses.push_back({w[2], std::nullopt});
             if (op == OpFunctionCall) {
                 for (std::size_t i = 4; i < count; ++i) uses.push_back({w[i], std::nullopt});
             }
-            at += count;
-        }
+        });
+        if (!whole) return all();
         for (const Use& use : uses) {
             const auto variable = variables.find(use.base);
-            if (variable == variables.end()) continue;
+            if (variable == variables.end()) {
+                const auto bound = bindings.find(use.base);
+                if (bound == bindings.end()) continue;
+                for (std::uint32_t slot = 0; slot < kSlots; ++slot) {
+                    out.textures[slot] = out.textures[slot] || bound->second == shader_layout::textureBinding(slot);
+                }
+                continue;
+            }
             const auto pointee = uniformPointers.find(variable->second);
             if (pointee == uniformPointers.end() || !blocks.contains(pointee->second)) continue;
             const auto index = use.member ? constants.find(*use.member) : constants.end();
@@ -410,9 +536,70 @@ std::vector<bool> parametersRead(const we::Program& program)
             const auto parameter = byOffset.find(offset->second);
             if (parameter == byOffset.end()) return all();
             read[parameter->second] = true;
+            if (words == &program.vertex) out.byVertexOnly.emplace_back(parameter->second, use.result);
+            else std::erase_if(out.byVertexOnly, [&](const auto& each) { return each.first == parameter->second; });
         }
     }
-    return read;
+    return out;
+}
+
+// Whether what the vertex stage reads by the id `from` goes on to where its vertices lie or to anything the fragment stage reads:
+// the stock image shaders work out for every layer which way it is seen from, and only a lit one uses it. True where that is not
+// plain from the words.
+bool reachesPicture(const we::Program& program, std::uint32_t from)
+{
+    using namespace spv;
+    // Whether one of the ids from that word on is among `ids`.
+    const auto names = [](std::uint32_t op, std::span<const std::uint32_t> w, std::size_t first, const std::set<std::uint32_t>& ids) {
+        for (std::size_t i = first; i < w.size(); ++i) {
+            if (!isLiteral(op, i) && ids.contains(w[i])) return true;
+        }
+        return false;
+    };
+    std::map<std::uint32_t, std::uint32_t> locations, base;
+    std::set<std::uint32_t> outputs, carries{from};
+    const bool whole = eachInstruction(program.vertex, [&](std::uint32_t op, std::span<const std::uint32_t> w) {
+        if (op == OpDecorate && w.size() >= 4 && w[2] == Location) locations[w[1]] = w[3];
+        if (op == OpVariable && w.size() >= 4 && w[3] == Output) outputs.insert(w[2]);
+        if ((op == OpAccessChain || op == OpInBoundsAccessChain) && w.size() >= 4) base[w[2]] = base.contains(w[3]) ? base[w[3]] : w[3];
+    });
+    bool unclear = !whole;
+    // Again while it spreads, as a loop may carry it back.
+    for (std::size_t before = 0; before != carries.size() && !unclear;) {
+        before = carries.size();
+        bool body = false;
+        (void)eachInstruction(program.vertex, [&](std::uint32_t op, std::span<const std::uint32_t> w) {
+            body = body || op == OpLabel;
+            if (!body) return;
+            const auto carried = [&](std::size_t first) { return names(op, w, first, carries); };
+            if (op == OpStore && w.size() >= 3) {
+                if (carries.contains(w[2])) carries.insert(base.contains(w[1]) ? base[w[1]] : w[1]);
+            } else if (op == OpFunctionCall || op == OpCopyMemory || op == OpBranchConditional || op == OpSwitch || op == OpReturnValue) {
+                unclear = unclear || carried(1);
+            } else if (w.size() >= 4 && carried(3)) {
+                carries.insert(w[2]);
+            }
+        });
+    }
+    if (unclear) return true;
+    std::set<std::uint32_t> reached;
+    for (const std::uint32_t output : outputs) {
+        if (!carries.contains(output)) continue;
+        const auto location = locations.find(output);
+        if (location == locations.end()) return true;
+        reached.insert(location->second);
+    }
+    std::set<std::uint32_t> taken;
+    bool read = false;
+    const bool all = eachInstruction(program.fragment, [&](std::uint32_t op, std::span<const std::uint32_t> w) {
+        if (op == OpDecorate && w.size() >= 4 && w[2] == Location && reached.contains(w[3])) taken.insert(w[1]);
+        // Its own outputs are numbered from 0 as well.
+        if (op == OpVariable && w.size() >= 4 && w[3] != spv::Input) taken.erase(w[2]);
+        if (op == OpLoad || op == OpAccessChain || op == OpInBoundsAccessChain || op == OpFunctionCall || op == OpCopyMemory) {
+            read = read || names(op, w, 1, taken);
+        }
+    });
+    return read || !all;
 }
 
 // "g_AudioSpectrum32Right" is 32 bands of the right's; true for the right.
@@ -937,6 +1124,7 @@ struct SceneRenderer::Compiled {
     we::Program program;
     // Per parameter of the program.
     std::vector<Role> roles;
+    ProgramReads reads;
     bool readsTime = false;
     bool readsSound = false;
     bool readsPointer = false;
@@ -951,12 +1139,18 @@ struct SceneRenderer::Compiled {
     std::vector<Pipeline> pipelines;
 };
 
+// Whether something is on; and whether scripts may turn it on by themselves while they run.
+struct SceneRenderer::Switch {
+    Resolved<bool> on;
+    bool byScripts = false;
+};
+
 // A scene object a drawn layer is, or descends from.
 struct SceneRenderer::Node {
     Resolved<Vec3> origin;
     Resolved<Vec3> scale;
     Resolved<Vec3> angles;
-    Resolved<bool> visible;
+    Switch visible;
     // How far the camera parallax shifts it, one without a parent; one with moves with that.
     Resolved<Vec2> depth;
     // An earlier node.
@@ -1617,7 +1811,7 @@ struct SceneRenderer::EffectLayer {
         std::variant<std::size_t, Copy> what;
     };
     struct Applied {
-        Resolved<bool> visible;
+        Switch visible;
         std::vector<Step> steps;
         // An odd number of its passes draw the layer's next picture, so the one after it reads the
         // other of the layer's two.
@@ -1718,6 +1912,28 @@ struct SceneRenderer::Retired {
     std::vector<Device::SubmitTicket> readBy;
 };
 
+struct SceneRenderer::Showing {
+    Switch visible;
+    std::optional<std::int64_t> parent;
+    // To its parent's bones.
+    bool pinned = false;
+    // By their place in ImageObject::effects.
+    std::vector<Switch> effects;
+};
+// What some layers ask for in vain, said while one of them may be seen.
+struct SceneRenderer::Gap {
+    struct Of {
+        std::int64_t object = 0;
+        // Asker::effects, by their place in Showing::effects.
+        std::vector<std::size_t> effects;
+    };
+    NotDrawn::Kind kind = NotDrawn::Kind::Unknown;
+    // Said only while this is on too; nothing: always.
+    std::optional<Switch> on;
+    // Nothing: said whatever is seen.
+    std::optional<std::vector<Of>> of;
+};
+
 // The constructor's work: what to draw, read, compiled, budgeted and uploaded.
 class SceneRenderer::Builder {
 public:
@@ -1756,9 +1972,11 @@ public:
             m_giveWay.step();
         }
         glow();
+        noteUnfilled();
         if (r.m_scripts) r.m_scripts->watch(r.m_particles);
         m_giveWay.step();
         if (r.m_device == nullptr) return;
+        findGaps();
         const BudgetPlan plan = budget();
         flatten();
         upload(plan);
@@ -1779,6 +1997,8 @@ private:
         // Its compressed copy, where it is held as one.
         std::optional<PictureCopy> copy;
         std::string error;
+        // It is a video, which is why there is no `file`.
+        bool video = false;
     };
     // Where a pass's slot is filled from. Canvas: a layer plan's own canvas, by parity until flatten()
     // and then m_canvases'. Glow: the glow picture canvas[0]. Text: the picture of m_texts[canvas[0]]. Album: the album
@@ -1925,14 +2145,23 @@ private:
     static constexpr std::uint8_t kAlbumSets = 1 << 2;
     static Source albumSource(std::size_t which) { return {Source::Kind::Album, std::nullopt, {which, which}}; }
 
+    // Of something refused for `reason`.
+    NotDrawn::Kind kindFor(std::string_view reason, NotDrawn::Kind otherwise) const
+    {
+        const bool video = std::ranges::any_of(m_parsed, [&](const Parsed& parsed) { return parsed.video && reason.contains(parsed.error); });
+        return video ? NotDrawn::Kind::Video : otherwise;
+    }
+
     void refuse(const SceneObject& object, std::string reason)
     {
-        r.m_notDrawn.push_back({NotDrawn::Kind::Layer, object.id, std::move(reason)});
+        const NotDrawn::Kind kind = kindFor(reason, NotDrawn::Kind::Layer);
+        r.m_notDrawn.push_back({.kind = kind, .object = object.id, .what = std::move(reason), .about = aboutOf(kind)});
     }
 
     void dropEffect(const SceneObject& object, const EffectInstance& effect, std::string_view reason)
     {
-        r.m_notDrawn.push_back({NotDrawn::Kind::Effect, object.id, shown(effect.file) + ": " + std::string(reason)});
+        r.m_notDrawn.push_back({kindFor(reason, NotDrawn::Kind::Effect), object.id, shown(effect.file) + ": " + std::string(reason),
+                                std::size_t(&effect - lookOf(object)->effects.data())});
     }
 
     // Every effect of the layer, which then draws as it would without them.
@@ -1970,6 +2199,19 @@ private:
         const auto place = m_places.find(&field);
         if (place == m_places.end()) return {field, r.m_settings};
         return {field, r.m_settings, r.m_scripts->given(place->second), r.m_scripts->run(place->second)};
+    }
+
+    // `field` turns a layer or an effect on, which scripts may do besides by `reached`; or by starting its animation, which they
+    // find by a name anywhere in the scene.
+    Switch switchOf(const Field<bool>& field, bool reached) const
+    {
+        return {live(field), reached || hasScript(field) || (animationOf(field) != nullptr && scriptsMention("getAnimation"))};
+    }
+    Switch switchOf(const SceneObject& object) const { return switchOf(object.visible, scriptMayMove(object, "visible")); }
+    Switch switchOf(const SceneObject& object, const EffectInstance& effect) const
+    {
+        const bool held = scriptsMention("getEffect") || scriptsMention("effects") || scriptsMention("thisObject");
+        return switchOf(effect.visible, held && scriptsReach(object) && scriptsMention("visible"));
     }
 
     // Whether some script has `word` anywhere in its text or properties. Looked for once, as it is asked for every layer.
@@ -2177,7 +2419,7 @@ private:
         if (const auto known = m_node.find(object.id); known != m_node.end()) return known->second;
         std::optional<std::size_t> parent;
         if (object.parent) parent = node(*m_byId.at(*object.parent));
-        Node made{live(object.origin), live(object.scale), live(object.angles), live(object.visible), live(object.parallaxDepth), parent};
+        Node made{live(object.origin), live(object.scale), live(object.angles), switchOf(object), live(object.parallaxDepth), parent};
         if (const auto* image = std::get_if<ImageObject>(&object.content)) made.puppet = puppetLayer(object, *image);
         if (const std::optional<std::size_t> on = parent ? r.m_nodes[*parent].puppet : std::nullopt; on && !object.attachment.empty()) {
             const auto& attachments = r.m_puppets[*on].puppet->attachments;
@@ -2272,10 +2514,13 @@ private:
         Parsed parsed;
         m_giveWay.await([&](std::stop_token) {
             auto bytes = m_files.read(*file, kMaxTextureFileBytes);
+            // The box an MP4 file begins with, right after the texture's own headers.
+            const bool video = bytes && std::string_view(bytes->bytes).substr(0, 256).contains("ftyp");
             if (!bytes) {
                 parsed.error = bytes.error().reason;
             } else if (auto texture = TextureFile::parse(std::move(bytes->bytes)); !texture) {
                 parsed.error = std::format("{} is not a texture it can read: {}", shown(*file), texture.error());
+                parsed.video = video;
             } else {
                 parsed.file = std::move(*texture);
                 if (m_copies != nullptr && bytes->origin == SceneFiles::Origin::Package && r.m_device->textureCompressionBC()) {
@@ -2435,7 +2680,7 @@ private:
         // Its words are drawn on the device as they are planned.
         if (r.m_device == nullptr) return;
         if (lookOf(object) == nullptr || !canShow(object)) return;
-        const auto list = [&](NotDrawn::Kind kind, std::string what) { r.m_notDrawn.push_back({kind, object.id, std::move(what)}); };
+        const auto list = [&](NotDrawn::Kind kind, std::string what) { r.m_notDrawn.push_back({.kind = kind, .object = object.id, .what = std::move(what), .about = aboutOf(kind)}); };
         auto read = textWithFont(text);
         if (!read) return list(NotDrawn::Kind::Text, std::move(read.error()));
         const std::size_t index = r.m_texts.size();
@@ -3396,6 +3641,121 @@ private:
         return out;
     }
 
+    // Whether the player leaves it at nothing where the draw has no particles: neither the shader nor a scene has a value for it, or
+    // none that it is given.
+    static bool mayBeUnfilled(const Parameter& parameter, Role role)
+    {
+        if (role != Role::Material && !keepsWritten(role)) return onlyForParticles(role);
+        return parameter.material.empty() && parameter.defaultValue.empty();
+    }
+
+    // Whether the parameter, which may be unfilled, shows in nothing. Worked out for all such of the program at once, as most programs
+    // have none to ask for.
+    static bool showsInNothing(Compiled& compiled, std::size_t parameter)
+    {
+        ProgramReads& reads = compiled.reads;
+        if (!reads.unseen) {
+            // By every id one is reached by.
+            std::map<std::size_t, bool> shows;
+            for (const auto& [i, id] : reads.byVertexOnly) {
+                if (!mayBeUnfilled(compiled.program.parameters[i], compiled.roles[i])) continue;
+                bool& seen = shows[i];
+                seen = seen || reachesPicture(compiled.program, id);
+            }
+            reads.unseen.emplace();
+            for (const auto& [i, seen] : shows) {
+                if (!seen) reads.unseen->insert(i);
+            }
+        }
+        return reads.unseen->contains(parameter);
+    }
+
+    // What the programs of the planned passes read and nothing fills.
+    void noteUnfilled()
+    {
+        const auto fileOf = [&](const Pending& pending) -> std::string {
+            for (const auto& [file, material] : m_scene.materials) {
+                if (std::ranges::any_of(material.passes, [&](const MaterialPass& pass) { return &pass == pending.pass; })) return file;
+            }
+            return pending.pass->shader;
+        };
+        const auto note = [&](const Pending& pending, const std::string& effect) {
+            const we::Program& program = pending.compiled->program;
+            const ProgramReads& reads = pending.compiled->reads;
+            if (!reads.sure) return;
+            const auto add = [&](Unmet::Shows shows, std::string_view what, std::optional<NotDrawnKind> said = std::nullopt) {
+                UnmetPlace place{effect.empty() ? fileOf(pending) : effect, {}, {}};
+                if (pending.object != nullptr) {
+                    place.object = pending.object->id;
+                    place.layer = pending.object->name;
+                }
+                r.m_unmet.add(Unmet::Kind::ShaderInput, shows, what, place, said);
+            };
+            for (std::size_t i = 0; i < program.parameters.size(); ++i) {
+                const Parameter& parameter = program.parameters[i];
+                const Role role = pending.compiled->roles[i];
+                if (!reads.parameters[i] || !mayBeUnfilled(parameter, role)) continue;
+                if ((pending.particles && onlyForParticles(role)) || showsInNothing(*pending.compiled, i)) continue;
+                // Wallpaper Engine's own begin so; any other is the author's, who gave it no name to be set by.
+                if (parameter.name.starts_with("g_")) add(Unmet::Shows::Seen, parameter.name, NotDrawnKind::Effect);
+                else add(Unmet::Shows::Unknown, parameter.name);
+            }
+            for (const Sampler& sampler : program.samplers) {
+                if (!reads.textures[sampler.slot] || pending.slots[sampler.slot].kind != Source::Kind::Placeholder) continue;
+                add(Unmet::Shows::Unknown, std::format("g_Texture{}", sampler.slot));
+            }
+        };
+        for (const LayerPlan& plan : m_plans) {
+            for (const Pending& pending : plan.plain) note(pending, {});
+            for (const Pending& pending : plan.picture) note(pending, {});
+            if (plan.compose) note(*plan.compose, {});
+            for (const AppliedPlan& applied : plan.effects) {
+                for (const Pending& pending : applied.draws) note(pending, applied.instance->file);
+            }
+        }
+        for (const Pending& pending : m_glow) note(pending, "the scene's glow");
+    }
+
+    // What toTell() is to say, of what no list has said yet, and when each object may be seen.
+    void findGaps()
+    {
+        const auto tilts = [&](const SceneObject& object) {
+            for (const SceneObject* at = &object; at != nullptr; at = at->parent ? m_byId.at(*at->parent) : nullptr) {
+                if (mayTilt(*at) || scriptMayMove(*at, "angles")) return true;
+            }
+            return false;
+        };
+        for (const SceneObject& object : m_scene.objects) {
+            r.m_showingOf.emplace(object.id, r.m_showing.size());
+            Showing& showing = r.m_showing.emplace_back(switchOf(object), object.parent, !object.attachment.empty());
+            if (const ImageObject* look = lookOf(object)) {
+                for (const EffectInstance& effect : look->effects) showing.effects.push_back(switchOf(object, effect));
+            }
+        }
+        r.m_tilts = std::ranges::any_of(m_scene.objects, tilts);
+        for (const Unmet& entry : r.m_unmet.entries()) {
+            const auto& kind = entry.said;
+            // Without a script that is told of them, clicks do nothing.
+            if (!kind || (*kind == NotDrawn::Kind::Clicks && !scriptsMention("cursor"))) continue;
+            auto askers = askersOf(m_scene, entry);
+            Gap gap{*kind, std::nullopt, std::nullopt};
+            // Its script is not run.
+            if (*kind == NotDrawn::Kind::CameraShake && !hasScript(m_scene.cameraShake)) gap.on = switchOf(m_scene.cameraShake, false);
+            if (askers) {
+                std::erase_if(*askers, [&](const Asker& asker) {
+                    return (*kind == NotDrawn::Kind::Tilted && !tilts(*asker.object)) || we::hiddenByPuppet(m_scene, *asker.object, m_byId);
+                });
+                if (askers->empty()) continue;
+                for (const Asker& asker : *askers) {
+                    Gap::Of& of = gap.of ? gap.of->emplace_back() : gap.of.emplace().emplace_back();
+                    of.object = asker.object->id;
+                    for (const EffectInstance* effect : asker.effects) of.effects.push_back(std::size_t(effect - lookOf(*asker.object)->effects.data()));
+                }
+            }
+            r.m_gaps.push_back(std::move(gap));
+        }
+    }
+
     // Every switch the effect's targets, passes and binds test.
     static std::set<std::string> testedSwitches(const Effect& effect)
     {
@@ -3477,7 +3837,8 @@ private:
             compiled->program = std::move(*program);
             const auto& parameters = compiled->program.parameters;
             for (const Parameter& parameter : parameters) compiled->roles.push_back(roleOf(parameter.name));
-            const std::vector<bool> read = parametersRead(compiled->program);
+            compiled->reads = readsOf(compiled->program);
+            const std::vector<bool>& read = compiled->reads.parameters;
             const auto reads = [&](Role role) {
                 for (std::size_t i = 0; i < parameters.size(); ++i) {
                     if (compiled->roles[i] == role && read[i]) return true;
@@ -3641,7 +4002,7 @@ private:
             for (Pending& pending : plan.picture) tagged(std::move(pending));
             out.pictureEnd = m_flat.size();
             for (AppliedPlan& applied : plan.effects) {
-                EffectLayer::Applied run{live(applied.instance->visible), {}, applied.flips, applied.readsFrame, applied.feedback};
+                EffectLayer::Applied run{switchOf(*plan.object, *applied.instance), {}, applied.flips, applied.readsFrame, applied.feedback};
                 run.keeps = std::ranges::any_of(plan.canvases, [&](const CanvasPlan& c) { return c.kept && c.effect == out.effects.size(); });
                 std::vector<std::size_t> draws;
                 for (Pending& pending : applied.draws) {
@@ -4096,7 +4457,7 @@ private:
     {
         const auto both = [](const auto& resolved) -> std::size_t { return boundAndAnimated(resolved.field()); };
         std::size_t count = (r.m_clearColor ? both(*r.m_clearColor) : 0) + (r.m_glow ? both(r.m_glow->on) : 0);
-        for (const Node& node : r.m_nodes) count += both(node.origin) + both(node.scale) + both(node.angles) + both(node.visible);
+        for (const Node& node : r.m_nodes) count += both(node.origin) + both(node.scale) + both(node.angles) + both(node.visible.on);
         for (const Draw& draw : r.m_draws) {
             if (copiesPlain(draw)) continue;
             count += both(draw.alpha) + both(draw.brightness) + both(draw.color);
@@ -4262,9 +4623,10 @@ std::uint64_t sceneMemoryLimit(const Device& device)
 SceneRenderer::SceneRenderer(Device& device, const Scene& scene, const SceneFiles& files, const ShaderCompiler& compiler,
                              std::span<const Setting> settings, std::optional<FirstTarget> first, GiveWay& giveWay,
                              const SceneMemory& memory, SceneScripting* scripting)
-    : m_device(&device), m_notDrawn(we::notDrawn(scene)), m_settings(settings), m_albums(std::make_unique<std::array<AlbumImage, 2>>())
+    : m_device(&device), m_notDrawn(we::notDrawn(scene)), m_unmet(scene.unmet), m_settings(settings), m_albums(std::make_unique<std::array<AlbumImage, 2>>())
 {
     m_device->assertGpuThread("SceneRenderer::SceneRenderer");
+    noteScriptsNotRun(scene);
     VkPhysicalDeviceProperties properties{};
     vkGetPhysicalDeviceProperties(m_device->physicalDevice(), &properties);
     m_uniformAlignment = std::max<VkDeviceSize>(properties.limits.minUniformBufferOffsetAlignment, 16);
@@ -4282,18 +4644,35 @@ SceneRenderer::SceneRenderer(Device& device, const Scene& scene, const SceneFile
 }
 
 SceneRenderer::SceneRenderer(NoDevice, const Scene& scene, std::span<const Setting> settings)
-    : m_device(nullptr), m_notDrawn(we::notDrawn(scene)), m_settings(settings), m_albums(std::make_unique<std::array<AlbumImage, 2>>())
+    : m_device(nullptr), m_notDrawn(we::notDrawn(scene)), m_unmet(scene.unmet), m_settings(settings), m_albums(std::make_unique<std::array<AlbumImage, 2>>())
 {
     // Only what effects' canvases are planned at: none is made.
     m_maxImageSide = kMaxTextureDimension;
+}
+
+void SceneRenderer::noteScriptsNotRun(const Scene& scene)
+{
+    const ObjectsById byId = objectsById(scene);
+    for (const NotDrawn& item : m_notDrawn) {
+        if (item.kind != NotDrawn::Kind::Script) continue;
+        UnmetPlace place{item.material, {}, {}};
+        // Not of the layers a material's are listed for: past the first, not every one of its scripts is.
+        if (item.material.empty()) {
+            const auto on = item.object ? byId.find(*item.object) : byId.end();
+            place = {"scene.json", item.object, on != byId.end() ? on->second->name : std::string()};
+        }
+        m_unmet.add(Unmet::Kind::Key, Unmet::Shows::Seen, std::format("a script on {}, which is not run", item.what), place);
+    }
 }
 
 SceneRenderer::CompiledAhead SceneRenderer::compileAhead(const Scene& scene, const SceneFiles& files, const ShaderCompiler& compiler,
                                                          std::span<const Setting> settings, GiveWay& giveWay)
 {
     SceneRenderer r(NoDevice{}, scene, settings);
+    r.noteScriptsNotRun(scene);
     Builder builder(r, scene, files, compiler, std::nullopt, giveWay, 0, kDefaultTextureResolution);
     builder.build();
+    builder.m_compiledAhead.unmet = std::move(r.m_unmet);
     return builder.m_compiledAhead;
 }
 
@@ -4662,11 +5041,12 @@ SceneRenderer::TextImage SceneRenderer::makeText(const TextLayout& layout, std::
     return made;
 }
 
+static std::string someCharactersIn(const std::string& family) { return "some characters in " + family; }
+
 std::vector<NotDrawn> SceneRenderer::notDrawn() const
 {
     std::vector<NotDrawn> out = m_notDrawn;
     if (m_scripts) {
-        for (const std::string& what : m_scripts->missing()) out.push_back({NotDrawn::Kind::Script, std::nullopt, what});
         for (const std::string& what : m_scripts->stopped()) out.push_back({NotDrawn::Kind::ScriptsStopped, std::nullopt, what});
         if (m_scripts->ended()) out.push_back({NotDrawn::Kind::ScriptsStopped, std::nullopt, {}});
     }
@@ -4683,11 +5063,121 @@ std::vector<NotDrawn> SceneRenderer::notDrawn() const
     std::set<std::string> families;
     for (const TextLayer& text : m_texts) {
         if (const std::string& standIn = m_fonts->standIn(text.font); !standIn.empty()) {
-            out.push_back({NotDrawn::Kind::Font, text.object, standIn});
+            out.push_back({.kind = NotDrawn::Kind::Font, .object = text.object, .what = standIn, .about = aboutOf(NotDrawn::Kind::Font)});
         }
         for (std::string& family : m_fonts->substitutes(text.font, text.layout)) families.insert(std::move(family));
     }
-    for (const std::string& family : families) out.push_back({NotDrawn::Kind::Font, std::nullopt, "some characters in " + family});
+    for (const std::string& family : families) out.push_back({NotDrawn::Kind::Font, std::nullopt, someCharactersIn(family)});
+    makePrintable(out);
+    return out;
+}
+
+bool SceneRenderer::offForGood(const Switch& what, const Moment& at) const
+{
+    if (what.byScripts && m_scripts && !m_scripts->ended()) return false;
+    return !valueAt(what.on, at) && !we::nextChange(what.on, at);
+}
+
+std::vector<bool> SceneRenderer::hiddenForGood() const
+{
+    std::vector<bool> hidden(m_showing.size()), known(m_showing.size());
+    std::vector<std::size_t> below;
+    for (std::size_t each = 0; each < m_showing.size(); ++each) {
+        // Up to one that is known, and down again.
+        for (std::optional<std::size_t> at = each; at && !known[*at];) {
+            below.push_back(*at);
+            const auto& parent = m_showing[*at].parent;
+            at = parent ? std::optional(m_showingOf.at(*parent)) : std::nullopt;
+        }
+        for (; !below.empty(); below.pop_back()) {
+            const std::size_t at = below.back();
+            const Showing& showing = m_showing[at];
+            hidden[at] = (showing.parent && hidden[m_showingOf.at(*showing.parent)]) || offForGood(showing.visible, now());
+            known[at] = true;
+        }
+    }
+    return hidden;
+}
+
+std::optional<double> SceneRenderer::nextHidden() const
+{
+    std::optional<double> soonest;
+    const auto look = [&, at = now()](const Switch& what) {
+        const std::optional<double> ends = lastChange(what.on, at);
+        if (!ends || (soonest && *ends >= *soonest)) return;
+        if (Moment then = at; then.seconds = *ends, offForGood(what, then)) soonest = ends;
+    };
+    for (const Showing& showing : m_showing) {
+        look(showing.visible);
+        std::ranges::for_each(showing.effects, look);
+    }
+    for (const Gap& gap : m_gaps) {
+        if (gap.on) look(*gap.on);
+    }
+    return soonest;
+}
+
+std::vector<NotDrawn> SceneRenderer::toTell(std::uint32_t width, std::uint32_t height) const
+{
+    using About = NotDrawn::About;
+    std::vector<NotDrawn> out = notDrawn();
+    const std::vector<bool> hidden = hiddenForGood();
+    const auto isHidden = [&](std::int64_t object) { return hidden[m_showingOf.at(object)]; };
+    // By NotDrawn::About, the layers of which that shows by particles, hidden or not. A lender stands where its parents have it, and one
+    // that is pinned where its parent's bones do.
+    std::array<std::set<std::int64_t>, 4> lent;
+    const auto of = [&lent](About about) -> std::set<std::int64_t>& { return lent[std::size_t(about)]; };
+    for (const ParticleLayer& layer : m_particleLayers) {
+        if (isHidden(layer.running->key.object)) continue;
+        for (std::size_t loan = 0; loan < layer.lent.size(); ++loan) {
+            if (!layer.lent[loan]) continue;
+            const std::int64_t lender = m_lenders[*layer.lent[loan]].object;
+            if (loan == std::size_t(ParticleLoan::Picture)) of(About::Look).insert(lender);
+            if (loan != std::size_t(ParticleLoan::Path)) of(About::Bones).insert(lender);
+            for (std::optional<std::int64_t> at = lender; at && of(About::Place).insert(*at).second;) {
+                const Showing& showing = m_showing[m_showingOf.at(*at)];
+                if (showing.pinned && showing.parent) of(About::Bones).insert(*showing.parent);
+                at = showing.parent;
+            }
+        }
+    }
+    const auto unseen = [&](std::int64_t object, About about) { return isHidden(object) && !of(about).contains(object); };
+    // Particles take the layer's picture as it is without them.
+    const auto effectUnseen = [&](std::int64_t object, std::size_t effect) {
+        return isHidden(object) || offForGood(m_showing[m_showingOf.at(object)].effects[effect], now());
+    };
+    // A font only some characters are taken from is listed for no text in particular.
+    std::set<std::string> characters;
+    for (const TextLayer& text : m_texts) {
+        if (unseen(text.object, About::Look)) continue;
+        for (const std::string& family : m_fonts->substitutes(text.font, text.layout)) characters.insert(someCharactersIn(family));
+    }
+    std::erase_if(out, [&](const NotDrawn& item) {
+        if (item.object) return item.effect ? effectUnseen(*item.object, *item.effect) : unseen(*item.object, item.about);
+        return item.kind == NotDrawn::Kind::Font && !characters.contains(item.what);
+    });
+    const auto say = [&out](NotDrawn::Kind kind) {
+        if (!std::ranges::contains(out, kind, &NotDrawn::kind)) out.push_back({kind, std::nullopt, {}});
+    };
+    for (const Gap& gap : m_gaps) {
+        const auto seen = [&](const Gap::Of& asker) {
+            if (asker.effects.empty()) return !unseen(asker.object, aboutOf(gap.kind));
+            return std::ranges::any_of(asker.effects, [&](std::size_t effect) { return !effectUnseen(asker.object, effect); });
+        };
+        if ((!gap.on || !offForGood(*gap.on, now())) && (!gap.of || std::ranges::any_of(*gap.of, seen))) say(gap.kind);
+    }
+    if (m_scripts) {
+        for (const Unmet& entry : m_scripts->unmet().entries()) {
+            if (entry.said && (*entry.said != NotDrawn::Kind::Tilted || m_tilts)) say(*entry.said);
+        }
+    }
+    // Of nothing there is nothing to take back. Before the screen's shape counts, as it is one moment for every screen.
+    m_tellAgain = out.empty() ? std::nullopt : nextHidden();
+    // Of the scene's shape to within a pixel, its corners are the screen's.
+    const auto across = std::int64_t(width) * m_canvasHeight, along = std::int64_t(height) * m_canvasWidth;
+    if (std::abs(across - along) < std::max(m_canvasWidth, m_canvasHeight)) {
+        std::erase_if(out, [](const NotDrawn& item) { return item.kind == NotDrawn::Kind::Anchored; });
+    }
     makePrintable(out);
     return out;
 }
@@ -5893,14 +6383,10 @@ std::array<double, 2> SceneRenderer::parallaxShift(double seconds) const
 bool SceneRenderer::hiddenForGood(const Draw& draw) const
 {
     if (draw.part == Draw::Part::Glow) return false;
-    const Moment at = now();
-    const auto off = [&](const Resolved<bool>& visible) {
-        return !visible.scripted() && !we::nextChange(visible, at) && !valueAt(visible, at);
-    };
     for (std::optional<std::size_t> node = draw.node; node; node = m_nodes[*node].parent) {
-        if (off(m_nodes[*node].visible)) return true;
+        if (offForGood(m_nodes[*node].visible, now())) return true;
     }
-    return draw.part == Draw::Part::Effect && off(m_effectLayers[*draw.layer].effects[draw.effect].visible);
+    return draw.part == Draw::Part::Effect && offForGood(m_effectLayers[*draw.layer].effects[draw.effect].visible, now());
 }
 
 bool SceneRenderer::followsPointer() const
@@ -6027,7 +6513,7 @@ void SceneRenderer::showNodes() const
     const Moment at = now();
     for (const Node& node : m_nodes) {
         const Node* parent = node.parent ? &m_nodes[*node.parent] : nullptr;
-        node.visibleHere = valueAt(node.visible, at) && (parent == nullptr || parent->visibleHere);
+        node.visibleHere = valueAt(node.visible.on, at) && (parent == nullptr || parent->visibleHere);
         node.z = valueAt(node.origin, at)[2] + (parent != nullptr ? parent->z : 0);
         node.carries = node.shown = node.visibleHere && std::abs(node.z) <= kFarthest;
     }
@@ -6049,7 +6535,7 @@ void SceneRenderer::showNodes() const
     for (const EffectLayer& layer : m_effectLayers) {
         layer.active = false;
         for (const EffectLayer::Applied& effect : layer.effects) {
-            effect.shown = valueAt(effect.visible, at);
+            effect.shown = valueAt(effect.visible.on, at);
             layer.active = layer.active || effect.shown;
         }
         if (layer.text && m_texts[*layer.text].layout.empty() && !m_texts[*layer.text].boxShown(at)) layer.active = false;
@@ -6152,7 +6638,7 @@ void SceneRenderer::eachSource(OnField&& field, OnSheet&& sheet, OnTime&& time, 
     }
     for (const Node& node : m_nodes) {
         if (node.parent && !m_nodes[*node.parent].visibleHere) continue;
-        field(node.visible);
+        field(node.visible.on);
         // Which may bring it near enough.
         if (node.visibleHere) field(node.origin);
         if (!node.carries) continue;
@@ -6161,7 +6647,7 @@ void SceneRenderer::eachSource(OnField&& field, OnSheet&& sheet, OnTime&& time, 
     }
     for (const EffectLayer& layer : m_effectLayers) {
         if (!m_nodes[layer.node].shown) continue;
-        for (const EffectLayer::Applied& effect : layer.effects) field(effect.visible);
+        for (const EffectLayer::Applied& effect : layer.effects) field(effect.visible.on);
         if (std::ranges::any_of(layer.effects, [](const EffectLayer::Applied& e) { return e.shown && e.feedback; })) time();
     }
     for (const Draw& draw : m_draws) {
@@ -6233,6 +6719,8 @@ std::optional<double> SceneRenderer::orSooner(std::optional<double> next) const
     }
     if (m_sound.moves() && soundSeen()) take(m_seconds);
     if (const auto catchUp = pointerCatchUp()) take(*catchUp);
+    // Once past, the frame it was wanted for has come, however long toTell() is put off.
+    if (m_tellAgain && !tellsAnew()) take(*m_tellAgain);
     return next;
 }
 
@@ -7019,6 +7507,11 @@ void SceneRenderer::fillUniforms(const Region* region, const OffscreenTarget& ta
         for (std::size_t i = 0; i < parameters.size(); ++i) {
             const Parameter& parameter = parameters[i];
             Values values;
+            if (particles == nullptr && onlyForParticles(draw.compiled->roles[i])) {
+                if (keepsWritten(draw.compiled->roles[i])) values = draw.written(i, at);
+                writeParameter(block, parameter, values.span());
+                continue;
+            }
             switch (draw.compiled->roles[i]) {
             case Role::Material:
                 values = draw.written(i, at);
@@ -7103,7 +7596,6 @@ void SceneRenderer::fillUniforms(const Region* region, const OffscreenTarget& ta
             case Role::FacingRight:
             case Role::FacingUp:
             case Role::FacingForward: {
-                if (particles == nullptr) break;
                 if (draw.rope) {
                     values = Values(std::span<const double>(forwardOf(draw.facing, world)));
                     break;
@@ -7116,7 +7608,7 @@ void SceneRenderer::fillUniforms(const Region* region, const OffscreenTarget& ta
             }
             case Role::SheetFrames: {
                 const Uploaded& picture = *m_textures[draw.slots[0].kind == Draw::Slot::Kind::Texture ? draw.slots[0].index[0] : 0];
-                if (particles == nullptr || !picture.frames) break;
+                if (!picture.frames) break;
                 // A frame's width and height as shares of the picture's, how many there are, and a frame's height to its width.
                 const TextureFrame& frame = picture.frames->frames.front();
                 values = {frame.ux / picture.stored.front().width, frame.vy / picture.stored.front().height,
@@ -7131,21 +7623,13 @@ void SceneRenderer::fillUniforms(const Region* region, const OffscreenTarget& ta
             }
             case Role::Eye:
                 // Without a camera of its own a flat scene is seen from so far that every way there is the same.
-                if (particles == nullptr) {
-                    values = draw.written(i, at);
-                } else {
-                    values = {m_canvasWidth / 2.0, m_canvasHeight / 2.0, particles->system->perspective ? m_cameraDistance : 1e7};
-                }
+                values = {m_canvasWidth / 2.0, m_canvasHeight / 2.0, particles->system->perspective ? m_cameraDistance : 1e7};
                 break;
             case Role::ViewRight:
+                values = {1, 0, 0};
+                break;
             case Role::ViewUp:
-                if (particles == nullptr) {
-                    values = draw.written(i, at);
-                } else if (draw.compiled->roles[i] == Role::ViewRight) {
-                    values = {1, 0, 0};
-                } else {
-                    values = {0, 1, 0};
-                }
+                values = {0, 1, 0};
                 break;
             case Role::Color4:
                 values = {color[0] * brightness, color[1] * brightness, color[2] * brightness, alpha};

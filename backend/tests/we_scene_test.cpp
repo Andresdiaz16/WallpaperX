@@ -593,8 +593,8 @@ void fieldForms()
     //       shows, it is listed as sound-reactive; on a drawn layer, which hears it, it is not.
     // WHY-THIS-SHAPE: the drawn layer's line alone cannot fail through the inner script (a drawn field is never listed), so
     //       the group's line is what proves the inner script is read at all; the two together pin the drawn/undrawn rule.
-    // CONTROL (control_batch.sh, we_scene --phase fieldForms, backend/daemon/we_compat/scene.cpp, T62a, each held):
-    //       anyScript() not looking in field.within, and notDrawn()'s `unseen` made false -> "FAIL: a group's sound script
+    // CONTROL (control_batch.sh, we_scene --phase fieldForms, T62a, again T76a, each held): anyScript() in
+    //       backend/daemon/we_compat/scene.h not looking in field.within, and notDrawn()'s `unseen` in scene.cpp made false -> "FAIL: a group's sound script
     //       in an inner layer, with nothing drawn below, is listed"; scripted() listening whatever `unseen` -> "FAIL: a drawn
     //       layer's sound script in an inner layer is heard, not listed".
     const std::string what = listed(*read);

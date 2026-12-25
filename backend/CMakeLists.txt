@@ -174,7 +174,14 @@ target_include_directories(wallpaperx-we-program PUBLIC ${CMAKE_CURRENT_SOURCE_D
 target_link_libraries(wallpaperx-we-program PRIVATE nlohmann_json::nlohmann_json)
 
 # shared/'s wallpaper.json and project.json rules, for the daemon and wpxctl.
-add_library(wallpaperx-manifest STATIC ../shared/wallpaper_manifest.cpp ../shared/we_project.cpp ../shared/we_note_addresses.cpp)
+add_library(wallpaperx-manifest STATIC
+    ../shared/wallpaper_manifest.cpp
+    ../shared/we_note_addresses.cpp
+    ../shared/we_project.cpp
+    ../shared/we_read_object.cpp
+    ../shared/we_settings_page.cpp
+    ../shared/we_unmet.cpp
+)
 target_include_directories(wallpaperx-manifest PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../shared)
 target_link_libraries(wallpaperx-manifest PUBLIC wallpaperx-we-program PRIVATE nlohmann_json::nlohmann_json)
 set_target_properties(wallpaperx-manifest PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
@@ -198,6 +205,7 @@ add_library(wallpaperx-we-compat STATIC
     daemon/we_compat/particle_reader.cpp
     daemon/we_compat/particle_steps.cpp
     daemon/we_compat/puppet.cpp
+    daemon/we_compat/unmet_said.cpp
     daemon/we_compat/picture_copy.cpp
     daemon/we_compat/scene.cpp
     daemon/we_compat/scene_files.cpp
@@ -252,7 +260,8 @@ add_custom_command(OUTPUT "${_wx_script_library}"
             -DOUT=${_wx_script_library} -P ${CMAKE_CURRENT_SOURCE_DIR}/daemon/we_scripts/embed_library.cmake
     DEPENDS daemon/we_scripts/script_library.js daemon/we_scripts/embed_library.cmake
     VERBATIM)
-add_executable(wallpaperx-scene-scripts daemon/we_scripts/script_host.cpp daemon/we_compat/confinement.cpp "${_wx_script_library}")
+add_executable(wallpaperx-scene-scripts daemon/we_scripts/script_host.cpp daemon/we_scripts/asked_members.cpp daemon/we_compat/confinement.cpp
+               "${_wx_script_library}")
 target_include_directories(wallpaperx-scene-scripts PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} "${CMAKE_CURRENT_BINARY_DIR}/we_scripts")
 target_link_libraries(wallpaperx-scene-scripts PRIVATE wallpaperx-quickjs)
 set_target_properties(wallpaperx-we-scripts wallpaperx-scene-scripts PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
@@ -1673,8 +1682,9 @@ target_compile_definitions(wallpaperx-video-wallpaper-test PRIVATE
     WALLPAPERX_VIDEO_ASSET_DIR="${WALLPAPERX_BACKEND_VIDEO_ASSET_DIR}")
 # The scene phases build Wallpaper Engine scenes in this process, which runs the shader compiler.
 target_compile_definitions(wallpaperx-video-wallpaper-test PRIVATE
-    WALLPAPERX_SHADER_COMPILER_PATH="$<TARGET_FILE:wallpaperx-shader-compiler>")
-add_dependencies(wallpaperx-video-wallpaper-test wallpaperx-shader-compiler)
+    WALLPAPERX_SHADER_COMPILER_PATH="$<TARGET_FILE:wallpaperx-shader-compiler>"
+    WALLPAPERX_SCENE_SCRIPTS_PATH="$<TARGET_FILE:wallpaperx-scene-scripts>")
+add_dependencies(wallpaperx-video-wallpaper-test wallpaperx-shader-compiler wallpaperx-scene-scripts)
 if(WALLPAPERX_FFMPEG_EXECUTABLE)
     add_dependencies(wallpaperx-video-wallpaper-test wallpaperx-backend-video-fixtures)
 endif()
@@ -2049,6 +2059,11 @@ wallpaperx_add_test(NAME we_shader_real_items COMMAND $<TARGET_FILE:wallpaperx-w
 set_tests_properties(we_shader_real_items PROPERTIES LABELS "novulkan" SKIP_RETURN_CODE 77
                      ENVIRONMENT "WALLPAPERX_TEST_STEAMAPPS=${WALLPAPERX_TEST_STEAMAPPS}")
 
+# A scripts' process that says something new without end, for we_render_cpu.
+add_executable(wallpaperx-test-script-notes tests/script_notes_stand_in.cpp)
+target_include_directories(wallpaperx-test-script-notes PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+set_target_properties(wallpaperx-test-script-notes PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+
 # Scene drawing: synthetic scenes drawn on the device and read back, on the default device and on
 # lavapipe; the budget, block decoder and still values, which need no device; and every real scene,
 # in an entry that skips without the items.
@@ -2058,8 +2073,9 @@ target_include_directories(wallpaperx-we-render-test PRIVATE ${CMAKE_CURRENT_SOU
                            ${CMAKE_CURRENT_SOURCE_DIR}/../renderer/tests ${STB_INCLUDE_DIR})
 target_compile_definitions(wallpaperx-we-render-test PRIVATE
     WALLPAPERX_SHADER_COMPILER_PATH="$<TARGET_FILE:wallpaperx-shader-compiler>"
-    WALLPAPERX_SCENE_SCRIPTS_PATH="$<TARGET_FILE:wallpaperx-scene-scripts>")
-add_dependencies(wallpaperx-we-render-test wallpaperx-shader-compiler wallpaperx-scene-scripts)
+    WALLPAPERX_SCENE_SCRIPTS_PATH="$<TARGET_FILE:wallpaperx-scene-scripts>"
+    WALLPAPERX_SCRIPT_NOTES_STAND_IN_PATH="$<TARGET_FILE:wallpaperx-test-script-notes>")
+add_dependencies(wallpaperx-we-render-test wallpaperx-shader-compiler wallpaperx-scene-scripts wallpaperx-test-script-notes)
 set_target_properties(wallpaperx-we-render-test PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 wallpaperx_add_test(NAME we_render COMMAND $<TARGET_FILE:wallpaperx-we-render-test>)
 set_tests_properties(we_render PROPERTIES SKIP_RETURN_CODE 77)
@@ -2347,9 +2363,10 @@ if(WALLPAPERX_DBUS_RUN_SESSION)
     target_link_libraries(wallpaperx-test-card-memory-shim PRIVATE ${CMAKE_DL_LIBS} Vulkan::Headers)
     target_include_directories(wallpaperx-test-card-memory-shim PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../renderer/tests)
     target_compile_definitions(wallpaperx-scene-wallpaper-test PRIVATE
+        WALLPAPERX_SCENE_SCRIPTS_PATH="$<TARGET_FILE:wallpaperx-scene-scripts>"
         WALLPAPERX_DAEMON_BINARY="$<TARGET_FILE:wallpaperx-daemon>"
         WALLPAPERX_CARD_MEMORY_SHIM="$<TARGET_FILE:wallpaperx-test-card-memory-shim>")
-    add_dependencies(wallpaperx-scene-wallpaper-test wallpaperx-daemon wallpaperx-test-card-memory-shim)
+    add_dependencies(wallpaperx-scene-wallpaper-test wallpaperx-daemon wallpaperx-scene-scripts wallpaperx-test-card-memory-shim)
     set_target_properties(wallpaperx-scene-wallpaper-test wallpaperx-test-card-memory-shim PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
     if(WALLPAPERX_HAVE_FRAME_IMPORT)
         target_link_libraries(wallpaperx-scene-wallpaper-test PRIVATE wallpaperx-frame-import)

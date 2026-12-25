@@ -267,6 +267,22 @@ std::optional<bool> Condition::holds(const Lookup& valueOf) const {
     return value ? std::optional<bool>(truthy(*value)) : std::nullopt;
 }
 
+ConditionJudge::ConditionJudge(const Project& project) {
+    for (const Setting& setting : project.settings) {
+        if (!std::holds_alternative<std::monostate>(setting.value)) m_valued.insert(setting.name);
+        if (setting.type == Setting::Type::Color) m_colours.insert(setting.name);
+    }
+}
+
+std::optional<Condition> ConditionJudge::of(const Setting& setting) const {
+    auto condition = Condition::parse(setting.condition);
+    const auto in = [](const std::set<std::string_view>& names) { return [&names](const std::string& name) { return names.contains(name); }; };
+    if (!condition || !std::ranges::all_of(condition->names(), in(m_valued)) || std::ranges::any_of(condition->comparedNames(), in(m_colours))) {
+        return std::nullopt;
+    }
+    return condition;
+}
+
 SettingsPage settingsPage(const Project& project, const std::vector<manifest::Property>& offered) {
     SettingsPage page;
     for (const Setting& setting : project.settings) {
@@ -275,14 +291,8 @@ SettingsPage settingsPage(const Project& project, const std::vector<manifest::Pr
     page.declaresSettings = !project.settingProblems.empty() || std::ranges::any_of(project.settings, [](const Setting& s) {
         return we::holdsValue(s.type) && s.name != kAccentColour;
     });
-    const auto holdsValue = [&page](const std::string& name) {
-        return std::ranges::contains(page.ownValues, name, &std::pair<std::string, Value>::first);
-    };
-    // A colour reaches a condition as "#rrggbb", but its author compares it with "r g b" text whose
-    // digits are not kept, so no comparison with one can be judged.
-    const auto isColour = [&project](const std::string& name) {
-        return std::ranges::any_of(project.settings, [&name](const Setting& s) { return s.type == Setting::Type::Color && s.name == name; });
-    };
+    page.settingsLeftOut = settingsLeftOut(project.unmet);
+    const ConditionJudge judge(project);
     std::optional<std::size_t> group;
     for (const Setting& setting : project.settings) {
         PageEntry entry;
@@ -311,10 +321,7 @@ SettingsPage settingsPage(const Project& project, const std::vector<manifest::Pr
             break;
         }
         }
-        if (auto condition = Condition::parse(setting.condition);
-            condition && std::ranges::all_of(condition->names(), holdsValue) && std::ranges::none_of(condition->comparedNames(), isColour)) {
-            entry.condition = std::move(*condition);
-        }
+        if (auto condition = judge.of(setting)) entry.condition = std::move(*condition);
         if (entry.kind != PageEntry::Kind::Group) entry.group = group;
         page.entries.push_back(std::move(entry));
         if (page.entries.back().kind == PageEntry::Kind::Group) group = page.entries.size() - 1;

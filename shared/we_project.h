@@ -6,6 +6,7 @@
 // shared manifest reader's properties (wallpaper_manifest.h).
 
 #include "wallpaper_manifest.h"
+#include "we_unmet.h"
 
 #include <array>
 #include <cstddef>
@@ -83,6 +84,8 @@ struct Project {
     // A sentence for each setting left out, or for all of them when "general" or its "properties"
     // is malformed.
     std::vector<std::string> settingProblems;
+    // What of a scene's project.json is not done.
+    UnmetList unmet;
 };
 
 // The error is a sentence for the user. Setting types are matched without case. A malformed setting

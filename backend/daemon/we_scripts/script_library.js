@@ -13,11 +13,18 @@
 //   native.playhead(length, fps, mode, stepped, playing, from, at, rate, seconds)
 //                                    where that then is, as the drawing has it: [frame, place, since, ended] of a Playhead
 //   native.note(kind, script, text)  for the daemon's log: kind as ScriptNote::Kind, script -1 for none
+//   native.watched(object, writes)   an empty object that notes each member read, and with `writes` each one written, that neither
+//                                    it nor what inherits from it has, as asked for of a ScriptObject (script_protocol.h)
+//   native.isA(prototype, object)    what inherits from it is asked as that ScriptObject instead
+//   native.lacks(object, name, script)  notes such a member by hand, of an object watched or a ScriptObject; "()" ends one called.
+//                                    script: for one that is not running
 //   native.zoneOffset(zone, seconds) what the time zone of that name, in capitals or not, adds to UTC then, in seconds;
 //                                    undefined for no such zone, null when none were loaded
 //   native.numberOf(text)            the one finite number `text` is, as the daemon reads numbers, else undefined
 //   native.levels(count, left, right, average)
 //                                    this turn's sound in `count` bands, into the three Float32Arrays
+//   native.objects, native.notes     the numbers of ScriptObject and of ScriptNoteKind (script_protocol.h), by name
+//   native.consoleLines              how many lines scripts may say to the console
 //   native.locale                    how the user's language writes dates: `name` as "de_AT", its words, and its
 //                                    strftime formats of a date, a time and a 12-hour time
 //
@@ -34,10 +41,26 @@
     const Object = held(globalThis.Object), Array = held(globalThis.Array), Math = held(globalThis.Math), JSON = held(globalThis.JSON);
     const { Boolean, Date, Error, Float32Array, Map, Number, RangeError, Set, String, Symbol } = globalThis;
 
-    const NOTE = { stopped: 0, failed: 1, missing: 2, console: 3, broken: 4 };
+    const NOTE = native.notes;
+    const A = native.objects;
+    // `members` as one object that is watched, each as it is written.
+    const watched = (object, members) => Object.defineProperties(native.watched(object, true), Object.getOwnPropertyDescriptors(members));
+    // Everything of a class. Its members are found before this is asked, so only one that is not there costs anything.
+    const watchClass = (type, object, writes) => { Object.setPrototypeOf(type.prototype, native.watched(object, writes)); };
+    // The classes of values built on `type`, and what is asked of the classes themselves. Only what is read: each component is
+    // written when a value is made.
+    const watchValues = (type, classes) => {
+        const [[, object]] = classes;
+        watchClass(type, object, false);
+        Object.setPrototypeOf(type, Object.setPrototypeOf(native.watched(object, false), Object.getPrototypeOf(type)));
+        for (const [each, its] of classes) {
+            for (const one of [each, each.prototype]) native.isA(one, its);
+        }
+    };
+    // A plain member, not noted as one written.
+    const own = (object, name, value) => { Object.defineProperty(object, name, { configurable: true, enumerable: true, writable: true, value }); };
     // In a row, so that a script reading what another has not yet put into `shared` is not lost for it.
     const MAX_THROWS = 10;
-    const MAX_CONSOLE_LINES = 20;
     const RUNTIME_WRAP = 5 * 86400;
     // Of the values' JSON text, as the reference counts them.
     const STORAGE_BYTES = 100000;
@@ -55,10 +78,14 @@
     // On each vector class's prototype: its components' names.
     const AXES = Symbol('axes');
 
+    // Written out: a component stored into a new value would be looked for in all it inherits from first.
     const each = (v, f) => {
-        const out = Object.create(Object.getPrototypeOf(v));
-        for (const a of v[AXES]) out[a] = f(v[a], a);
-        return out;
+        const kind = Object.getPrototypeOf(v);
+        switch (v[AXES].length) {
+        case 2: return { __proto__: kind, x: f(v.x, 'x'), y: f(v.y, 'y') };
+        case 3: return { __proto__: kind, x: f(v.x, 'x'), y: f(v.y, 'y'), z: f(v.z, 'z') };
+        default: return { __proto__: kind, x: f(v.x, 'x'), y: f(v.y, 'y'), z: f(v.z, 'z'), w: f(v.w, 'w') };
+        }
     };
     // The component `a` of `other`, a number standing for every one; `missing` where it has none.
     const part = (other, a, missing) => (typeof other === 'number' ? other : other?.[a] ?? missing);
@@ -167,6 +194,7 @@
     Vec3.prototype[AXES] = ['x', 'y', 'z'];
     Vec4.prototype[AXES] = ['x', 'y', 'z', 'w'];
     const VECTORS = [null, null, Vec2, Vec3, Vec4];
+    watchValues(Vector, [Vec2, Vec3, Vec4].map((type, i) => [type, [A.vec2, A.vec3, A.vec4][i]]));
 
     // ---- matrices, column by column -----------------------------------------------------------------------
 
@@ -311,6 +339,7 @@
 
     Mat3.prototype[SIDE] = 3;
     Mat4.prototype[SIDE] = 4;
+    watchValues(Matrix, [[Mat3, A.mat3], [Mat4, A.mat4]]);
 
     // ---- the modules scripts import -----------------------------------------------------------------------
 
@@ -394,13 +423,11 @@
     const audio = [];
     const hear = ({ resolution, left, right, average }) => native.levels(resolution, left, right, average);
 
-    const told = new Set();
     let consoleLines = 0;
-    const missing = (what) => {
-        if (told.has(what)) return;
-        told.add(what);
-        native.note(NOTE.missing, current ? current.index : -1, what);
-    };
+    // The member `name` of `object` does nothing, or not all it should.
+    const lacks = (object, name) => native.lacks(object, name);
+    // Every answer of a function that stands in for what is not done.
+    const standIn = (object, name, answer) => { lacks(object, name); return answer; };
     const insideOnly = (what) => {
         if (loading) throw new Error(`${what} cannot be used at the top level of a script`);
     };
@@ -643,13 +670,16 @@
         join() { this.#run.set(true, 0, 0, 1); }
     }
 
+    watchClass(Playing, A.animation, true);
+    native.isA(TextureAnimation.prototype, A.pictureAnimation);
+
     const FIELDS = Symbol('fields');
     const HOLD = Symbol('hold');
     // Everything of the scene a script can hold: layers, effects, materials and the like.
     class SceneItem {
         constructor(name) {
             Object.defineProperty(this, FIELDS, { value: new Map() });
-            if (name !== undefined) this.name = name;
+            if (name !== undefined) own(this, 'name', name);
         }
         getAnimation(name) {
             if (name === undefined) return timelineOf(current && this[FIELDS].get(current.field.name) === current.field ? current.field : null);
@@ -664,6 +694,8 @@
         }
     }
 
+    watchClass(SceneItem, A.layer, true);
+
     const timelineOf = (field) => field?.run?.shown ?? null;
     // By a name of its own, else by the property it moves.
     const animationNamed = (list, name) => timelineOf(list.find((field) => field.run && field.animation === name)
@@ -675,8 +707,8 @@
         #playing = true;
         #frame = 0;
         constructor(name = '', fixed = { fps: 30, frameCount: 1, duration: 1 / 30 }) {
-            this.name = name;
-            this.rate = 1;
+            own(this, 'name', name);
+            own(this, 'rate', 1);
             for (const [key, value] of Object.entries(fixed)) {
                 Object.defineProperty(this, key, { value, enumerable: true });
             }
@@ -687,24 +719,26 @@
         isPlaying() { return this.#playing; }
         getFrame() { return this.#frame; }
         setFrame(frame) { this.#frame = Number(frame) || 0; }
-        addEndedCallback() {}
+        addEndedCallback() { lacks(this, 'addEndedCallback()'); }
         join() {}
         getCurrentTime() { return this.getFrame() / this.fps; }
         setCurrentTime(time) { this.setFrame((Number(time) || 0) * this.fps); }
         getAnimation() { return null; }
-        requestTarget() { return false; }
-        getTarget() { return ''; }
-        getState() { return ''; }
-        getAvailableTargetRequests() { return []; }
-        setBlendParameter() { return false; }
-        resetBlendParameter() { return false; }
-        resetBlendParameters() { return false; }
-        getBlendParameter(name) { throw new Error(`no blend parameter ${name}`); }
+        requestTarget() { return standIn(this, 'requestTarget()', false); }
+        getTarget() { return standIn(this, 'getTarget()', ''); }
+        getState() { return standIn(this, 'getState()', ''); }
+        getAvailableTargetRequests() { return standIn(this, 'getAvailableTargetRequests()', []); }
+        setBlendParameter() { return standIn(this, 'setBlendParameter()', false); }
+        resetBlendParameter() { return standIn(this, 'resetBlendParameter()', false); }
+        resetBlendParameters() { return standIn(this, 'resetBlendParameters()', false); }
+        getBlendParameter(name) { lacks(this, 'getBlendParameter()'); throw new Error(`no blend parameter ${name}`); }
     }
+    watchClass(StillPlayback, A.video, true);
 
     // ---- the scene's objects ------------------------------------------------------------------------------
 
     class Material extends SceneItem {}
+    native.isA(Material.prototype, A.material);
 
     class Effect extends SceneItem {
         constructor({ name, materials }) {
@@ -721,39 +755,41 @@
                 const field = material[FIELDS].get(name);
                 if (field?.type === type) field.write(value);
             }
+            if (!this.materials.some((material) => material[FIELDS].has(name))) native.lacks(A.material, name);
         }
-        executeMaterialFunction() { missing('effect functions'); }
+        executeMaterialFunction() { lacks(this, 'executeMaterialFunction()'); }
     }
+    native.isA(Effect.prototype, A.effect);
 
-    // The member `name` of `item`, which changes nothing yet, told as `what` when set to another value.
-    const whenChanged = (item, name, what) => {
+    // The member `name` of `item`, which changes nothing yet, told as lacks() does when set to another value.
+    const whenChanged = (item, name) => {
         const { get, set } = Object.getOwnPropertyDescriptor(item, name);
         const same = (was, next) => was === next || (typeof was?.equals === 'function' && was.equals(next));
-        Object.defineProperty(item, name, { configurable: true, enumerable: true, get, set: (next) => { if (!same(get(), next)) missing(what); set(next); } });
+        Object.defineProperty(item, name, { configurable: true, enumerable: true, get, set: (next) => { if (!same(get(), next)) lacks(item, name); set(next); } });
     };
     // One held here, `value` at first. A vector is handed out as a copy, as a field's is, so that one changed in place is a change.
-    const unheard = (item, name, value, what) => {
+    const unheard = (item, name, value) => {
         Object.defineProperty(item, name, {
             configurable: true, enumerable: true, get: () => (typeof value?.copy === 'function' ? value.copy() : value), set: (next) => { value = next; },
         });
-        whenChanged(item, name, what);
+        whenChanged(item, name);
     };
 
     const WORLD = Symbol('world');
     class Layer extends SceneItem {
         constructor(info) {
             super(info.name);
-            this.solid = info.solid !== false;
-            unheard(this, 'perspective', false, 'perspective set by a script');
-            unheard(this, 'copybackground', false, 'copybackground set by a script');
-            unheard(this, 'pathfollow', false, 'paths set by a script');
-            unheard(this, 'pathprogress', 0, 'paths set by a script');
-            unheard(this, 'pathalign', false, 'paths set by a script');
+            own(this, 'solid', info.solid !== false);
+            unheard(this, 'perspective', false);
+            unheard(this, 'copybackground', false);
+            unheard(this, 'pathfollow', false);
+            unheard(this, 'pathprogress', 0);
+            unheard(this, 'pathalign', false);
             Object.defineProperty(this, 'info', { value: info });
         }
         getParent() { return layers[this.info.parent] ?? null; }
         getChildren() { return layers.filter((layer) => layer.getParent() === this); }
-        setParent() { missing('setParent'); }
+        setParent() { lacks(this, 'setParent()'); }
         rotateObjectSpace(angles) {
             this.angles = Mat4.fromEuler(this.angles).multiply(Mat4.fromEuler(new Vec3(angles).divide(DEG))).extractEuler();
         }
@@ -762,10 +798,11 @@
             const parent = this.getParent();
             return parent ? parent[WORLD]().multiply(own) : own;
         }
-        getAttachmentIndex() { return -1; }
-        getAttachmentMatrix() { return this[WORLD](); }
-        getAttachmentOrigin() { return this[WORLD]().translation(); }
-        getAttachmentAngles() { return this[WORLD]().extractEuler(); }
+        // Its own place, not the attachment's.
+        getAttachmentIndex() { return standIn(this, 'getAttachmentIndex()', -1); }
+        getAttachmentMatrix() { return standIn(this, 'getAttachmentMatrix()', this[WORLD]()); }
+        getAttachmentOrigin() { return standIn(this, 'getAttachmentOrigin()', this[WORLD]().translation()); }
+        getAttachmentAngles() { return standIn(this, 'getAttachmentAngles()', this[WORLD]().extractEuler()); }
     }
 
     class EffectLayer extends Layer {
@@ -776,48 +813,50 @@
         get size() { return new Vec2(...(this.info.size ?? [0, 0])); }
         getEffect(name) { return (typeof name === 'number' ? this.effects[name] : this.effects.find((effect) => effect.name === name)) ?? null; }
         getEffectCount() { return this.effects.length; }
-        transformAttachmentToTexture() { missing('attachments'); return new Mat3(); }
+        transformAttachmentToTexture() { return standIn(this, 'transformAttachmentToTexture()', new Mat3()); }
     }
 
     class TextLayer extends EffectLayer {}
+    native.isA(TextLayer.prototype, A.textLayer);
 
     class ImageLayer extends EffectLayer {
         constructor(info) {
             super(info);
-            this.alignment = info.alignment;
+            unheard(this, 'alignment', info.alignment);
             Object.defineProperty(this, 'animationLayers', { value: info.animationLayers.map((layer) => new AnimationLayer(layer)) });
             Object.defineProperty(this, 'texture', { value: new StillPlayback() });
         }
         // A still picture's stands on its one frame; so does that of a sheet there was no room for, which is told.
         getTextureAnimation() {
-            if (this.info.sheetLeftOut) missing('picture animations');
+            if (this.info.sheetLeftOut) lacks(this, 'getTextureAnimation()');
             return runs[this.info.run]?.shown ?? this.texture;
         }
-        getVideoTexture() { missing('videos in scenes'); return this.texture; }
+        getVideoTexture() { return standIn(this, 'getVideoTexture()', this.texture); }
         getAnimationLayerCount() { return this.animationLayers.length; }
         getAnimationLayer(name) {
             return (typeof name === 'number' ? this.animationLayers[name] : this.animationLayers.find((layer) => layer.name === name)) ?? null;
         }
-        createAnimationLayer(animation) { missing('puppet animations made by scripts'); return new AnimationLayer({ name: String(animation?.name ?? animation) }); }
-        playSingleAnimation(animation) { return this.createAnimationLayer(animation); }
-        destroyAnimationLayer() { return false; }
-        getBoneCount() { return 0; }
-        getBoneIndex() { return -1; }
-        getBoneParentIndex() { return -1; }
-        getBoneTransform() { return new Mat4(); }
-        getLocalBoneTransform() { return new Mat4(); }
-        getLocalBoneAngles() { return new Vec3(); }
-        getLocalBoneOrigin() { return new Vec3(); }
-        setBoneTransform() { missing('puppet bones'); }
-        setLocalBoneTransform() { missing('puppet bones'); }
-        setLocalBoneAngles() { missing('puppet bones'); }
-        setLocalBoneOrigin() { missing('puppet bones'); }
-        applyBonePhysicsImpulse() { missing('puppet bones'); }
-        resetBonePhysicsSimulation() {}
-        getBlendShapeIndex() { return -1; }
-        getBlendShapeWeight() { return 0; }
-        setBlendShapeWeight() { missing('puppet bones'); }
+        createAnimationLayer(animation) { return standIn(this, 'createAnimationLayer()', animationLayerOf(animation)); }
+        playSingleAnimation(animation) { return standIn(this, 'playSingleAnimation()', animationLayerOf(animation)); }
+        destroyAnimationLayer() { return standIn(this, 'destroyAnimationLayer()', false); }
+        getBoneCount() { return standIn(this, 'getBoneCount()', 0); }
+        getBoneIndex() { return standIn(this, 'getBoneIndex()', -1); }
+        getBoneParentIndex() { return standIn(this, 'getBoneParentIndex()', -1); }
+        getBoneTransform() { return standIn(this, 'getBoneTransform()', new Mat4()); }
+        getLocalBoneTransform() { return standIn(this, 'getLocalBoneTransform()', new Mat4()); }
+        getLocalBoneAngles() { return standIn(this, 'getLocalBoneAngles()', new Vec3()); }
+        getLocalBoneOrigin() { return standIn(this, 'getLocalBoneOrigin()', new Vec3()); }
+        setBoneTransform() { lacks(this, 'setBoneTransform()'); }
+        setLocalBoneTransform() { lacks(this, 'setLocalBoneTransform()'); }
+        setLocalBoneAngles() { lacks(this, 'setLocalBoneAngles()'); }
+        setLocalBoneOrigin() { lacks(this, 'setLocalBoneOrigin()'); }
+        applyBonePhysicsImpulse() { lacks(this, 'applyBonePhysicsImpulse()'); }
+        resetBonePhysicsSimulation() { lacks(this, 'resetBonePhysicsSimulation()'); }
+        getBlendShapeIndex() { return standIn(this, 'getBlendShapeIndex()', -1); }
+        getBlendShapeWeight() { return standIn(this, 'getBlendShapeWeight()', 0); }
+        setBlendShapeWeight() { lacks(this, 'setBlendShapeWeight()'); }
     }
+    native.isA(ImageLayer.prototype, A.imageLayer);
 
     // A puppet's animation layer: one the daemon draws plays as its Run (`run`, a place in `runs`) says; any other stands.
     class AnimationLayer extends StillPlayback {
@@ -826,24 +865,34 @@
             const played = runs[run] ?? null;
             super(name, played ? { fps: played.fps, frameCount: played.length, duration: played.length / played.fps } : undefined);
             this.#timeline = played?.shown ?? null;
-            this.blend = 1;
+            unheard(this, 'blend', 1);
             Object.defineProperty(this, FIELDS, { value: new Map() });
             const timeline = this.#timeline;
             if (timeline) {
                 Object.defineProperty(this, 'rate', {
                     configurable: true, enumerable: true, get: () => timeline.rate, set: (value) => { timeline.rate = value; },
                 });
+            } else {
+                unheard(this, 'rate', 1);
             }
         }
-        play() { if (this.#timeline) this.#timeline.play(); else super.play(); }
-        pause() { if (this.#timeline) this.#timeline.pause(); else super.pause(); }
-        stop() { if (this.#timeline) this.#timeline.stop(); else super.stop(); }
-        isPlaying() { return this.#timeline ? this.#timeline.isPlaying() : super.isPlaying(); }
-        getFrame() { return this.#timeline ? this.#timeline.getFrame() : super.getFrame(); }
-        setFrame(frame) { if (this.#timeline) this.#timeline.setFrame(frame); else super.setFrame(frame); }
+        // What plays; without one, what only answers, `name` being asked of it.
+        #played(name) {
+            if (this.#timeline === null) lacks(this, name);
+            return this.#timeline;
+        }
+        play() { const played = this.#played('play()'); if (played) played.play(); else super.play(); }
+        pause() { const played = this.#played('pause()'); if (played) played.pause(); else super.pause(); }
+        stop() { const played = this.#played('stop()'); if (played) played.stop(); else super.stop(); }
+        isPlaying() { const played = this.#played('isPlaying()'); return played ? played.isPlaying() : super.isPlaying(); }
+        getFrame() { const played = this.#played('getFrame()'); return played ? played.getFrame() : super.getFrame(); }
+        setFrame(frame) { const played = this.#played('setFrame()'); if (played) played.setFrame(frame); else super.setFrame(frame); }
         getAnimation(name) { return SceneItem.prototype.getAnimation.call(this, name); }
         [HOLD](field) { SceneItem.prototype[HOLD].call(this, field); }
     }
+    // One of a name only, which plays nothing.
+    const animationLayerOf = (animation) => new AnimationLayer({ name: String(animation?.name ?? animation) });
+    native.isA(AnimationLayer.prototype, A.animationLayer);
 
     // Sounds are not played yet: it only remembers whether it was started.
     class SoundLayer extends Layer {
@@ -851,13 +900,14 @@
         constructor(info) {
             super(info);
             this.#playing = !info.silent;
-            unheard(this, 'volume', 1, 'sounds in scenes');
+            unheard(this, 'volume', 1);
         }
-        isPlaying() { return this.#playing; }
-        play() { missing('sounds in scenes'); this.#playing = true; }
-        pause() { this.#playing = false; }
-        stop() { this.#playing = false; }
+        isPlaying() { return standIn(this, 'isPlaying()', this.#playing); }
+        play() { lacks(this, 'play()'); this.#playing = true; }
+        pause() { lacks(this, 'pause()'); this.#playing = false; }
+        stop() { lacks(this, 'stop()'); this.#playing = false; }
     }
+    native.isA(SoundLayer.prototype, A.soundLayer);
 
     const CONTROL_POINTS = 8;
     // A particle layer's `instance`. The daemon has a field for each member it saw a script name, which takes the place of the
@@ -865,15 +915,15 @@
     class ParticleInstance extends SceneItem {
         constructor() {
             super();
-            const told = (name, value) => unheard(this, name, value, `particles' ${name} set by a script`);
-            for (const name of ['alpha', 'brightness', 'size', 'count', 'speed', 'lifetime', 'rate']) told(name, 1);
-            told('colorn', new Vec3(1));
+            for (const name of ['alpha', 'brightness', 'size', 'count', 'speed', 'lifetime', 'rate']) unheard(this, name, 1);
+            unheard(this, 'colorn', new Vec3(1));
             for (let point = 0; point < CONTROL_POINTS; ++point) {
-                told(`controlpoint${point}`, new Vec3());
-                told(`controlpointangle${point}`, new Vec3());
+                unheard(this, `controlpoint${point}`, new Vec3());
+                unheard(this, `controlpointangle${point}`, new Vec3());
             }
         }
     }
+    native.isA(ParticleInstance.prototype, A.particleInstance);
 
     class ParticleLayer extends Layer {
         #system;
@@ -888,13 +938,13 @@
         isPlaying() { return this.#system.isPlaying(); }
         emitParticles(count) { this.#system.emit(count); }
     }
+    native.isA(ParticleLayer.prototype, A.particleLayer);
 
     const KINDS = { image: ImageLayer, text: TextLayer, sound: SoundLayer, particle: ParticleLayer };
 
     // A layer a script makes: it answers as one, and is not drawn.
     const SOURCE = Symbol('source');
     const detached = (configuration) => {
-        missing('layers made by scripts');
         const given = configuration !== null && typeof configuration === 'object' ? configuration : {};
         const kind = Object.keys(KINDS).find((key) => given[key] !== undefined) ?? 'image';
         const info = given[SOURCE]?.info ?? { effects: [], animationLayers: [], kind };
@@ -933,8 +983,11 @@
             if (name === undefined) return super.getAnimation();
             return animationNamed(fields, name);
         },
-        createLayer: detached,
-        duplicateLayer: (which) => { const layer = find(which); return layer ? detached(thisScene.getInitialLayerConfig(layer)) : null; },
+        createLayer: (configuration) => standIn(A.scene, 'createLayer()', detached(configuration)),
+        duplicateLayer: (which) => {
+            const layer = find(which);
+            return layer ? standIn(A.scene, 'duplicateLayer()', detached(thisScene.getInitialLayerConfig(layer))) : null;
+        },
         getInitialLayerConfig: (which) => {
             const layer = find(which);
             if (!layer) return null;
@@ -942,15 +995,16 @@
             for (const [name, written] of layer.info.initial) out[name] = Array.isArray(written) ? written.join(' ') : written;
             return out;
         },
-        destroyLayer: () => { missing('destroyLayer'); return false; },
-        sortLayer: () => { missing('sortLayer'); return false; },
-        getActiveCamera: () => null,
-        setActiveCamera: () => false,
-        getCameraTransforms: () => ({ eye: new Vec3(0, 0, 1), center: new Vec3(), up: new Vec3(0, 1, 0), zoom: 1 }),
-        setCameraTransforms: () => { missing('setCameraTransforms'); return false; },
-        createModelData: () => { missing('createModelData'); return null; },
-        destroyModelData: () => {},
+        destroyLayer: () => standIn(A.scene, 'destroyLayer()', false),
+        sortLayer: () => standIn(A.scene, 'sortLayer()', false),
+        getActiveCamera: () => standIn(A.scene, 'getActiveCamera()', null),
+        setActiveCamera: () => standIn(A.scene, 'setActiveCamera()', false),
+        getCameraTransforms: () => standIn(A.scene, 'getCameraTransforms()', { eye: new Vec3(0, 0, 1), center: new Vec3(), up: new Vec3(0, 1, 0), zoom: 1 }),
+        setCameraTransforms: () => standIn(A.scene, 'setCameraTransforms()', false),
+        createModelData: () => standIn(A.scene, 'createModelData()', null),
+        destroyModelData: () => { lacks(A.scene, 'destroyModelData()'); },
     });
+    native.isA(Object.getPrototypeOf(thisScene), A.scene);
 
     // ---- engine -------------------------------------------------------------------------------------------
 
@@ -1010,7 +1064,7 @@
         return tween.cancel;
     };
 
-    const engine = {
+    const engine = watched(A.engine, {
         AUDIO_RESOLUTION_16: 16,
         AUDIO_RESOLUTION_32: 32,
         AUDIO_RESOLUTION_64: 64,
@@ -1031,13 +1085,13 @@
         isRunningInEditor: () => false,
         isPortrait: () => { const { x, y } = readScreen('engine.isPortrait'); return y > x; },
         isLandscape: () => { const { x, y } = readScreen('engine.isLandscape'); return x >= y; },
-        openUserShortcut: () => false,
+        openUserShortcut: () => standIn(A.engine, 'openUserShortcut()', false),
         registerAudioBuffers: (resolution) => {
             if (![16, 32, 64].includes(resolution)) throw new Error(`no audio buffers of ${resolution} bands`);
-            const buffers = { left: new Float32Array(resolution), right: new Float32Array(resolution), average: new Float32Array(resolution) };
+            const buffers = watched(A.audioBuffers, { left: new Float32Array(resolution), right: new Float32Array(resolution), average: new Float32Array(resolution) });
             // Only the top level's are filled: one asked for at each turn would be kept at each.
             if (!loading) {
-                missing('engine.registerAudioBuffers outside the top level of a script');
+                lacks(A.engine, 'registerAudioBuffers()');
                 return buffers;
             }
             audio.push({ resolution, ...buffers });
@@ -1052,7 +1106,7 @@
         },
         animate,
         isObjectValid: (object) => [SceneItem, StillPlayback, Playing].some((kind) => object instanceof kind),
-    };
+    });
 
     // Where the pointer was last, which it is taken to stay at while away: { screen, world, shift } as the daemon tells them
     // (aim()). Until it has been anywhere, the middle, where what follows it rests straight.
@@ -1063,7 +1117,7 @@
         insideOnly(what);
         if (current) current.readsPointer = true;
     };
-    const input = {
+    const input = watched(A.input, {
         get cursorWorldPosition() {
             readPointer('input.cursorWorldPosition');
             return cursor ? new Vec3(cursor.world.x, cursor.world.y, 0) : new Vec3(canvas.divide(2));
@@ -1075,7 +1129,7 @@
             return cursor ? cursor.screen.copy() : size.divide(2);
         },
         get cursorLeftDown() { readPointer('input.cursorLeftDown'); return cursorDown; },
-    };
+    });
 
     // `bytes`: of every text held.
     const stores = { global: { held: new Map(), bytes: 0 }, screen: { held: new Map(), bytes: 0 } };
@@ -1093,11 +1147,13 @@
         insideOnly('localStorage');
         return stores[location ?? 'screen'] ?? stores.screen;
     };
-    const localStorage = {
+    const localStorage = watched(A.localStorage, {
         LOCATION_GLOBAL: 'global',
         LOCATION_SCREEN: 'screen',
         get: (key, location) => { const one = store(location).held.get(String(key)); return one === undefined ? undefined : JSON.parse(one.text); },
         set: (key, value, location) => {
+            // Held until the scripts' process ends, and no longer.
+            lacks(A.localStorage, 'set()');
             const into = store(location), name = String(key), text = JSON.stringify(value) ?? 'null', bytes = utf8Bytes(text);
             if (into.bytes - (into.held.get(name)?.bytes ?? 0) + bytes > STORAGE_BYTES) throw new Error('localStorage is full');
             drop(into, name);
@@ -1106,10 +1162,10 @@
         },
         delete: (key, location) => drop(store(location), String(key)),
         clear: (location) => { const from = store(location); from.held.clear(); from.bytes = 0; return true; },
-    };
+    });
 
     const say = (...args) => {
-        if (consoleLines++ < MAX_CONSOLE_LINES) native.note(NOTE.console, current ? current.index : -1, args.map(String).join(' '));
+        if (consoleLines++ < native.consoleLines) native.note(NOTE.console, current ? current.index : -1, args.map(String).join(' '));
     };
 
     // ---- script properties --------------------------------------------------------------------------------
@@ -1143,14 +1199,14 @@
             });
             return builder;
         };
-        const builder = {
+        const builder = watched(A.scriptProperties, {
             addSlider: adder(Number, () => 0),
             addCheckbox: adder(Boolean, () => false),
             addText: adder(String, () => ''),
             addCombo: adder((value) => value, (option) => option.options?.[0]?.value),
             addColor: adder((value) => (Array.isArray(value) ? new Vec3(...value) : new Vec3(value)), () => new Vec3()),
             finish: () => values,
-        };
+        });
         return builder;
     };
 
@@ -1261,7 +1317,7 @@
             const offset = native.zoneOffset(String(zone), date.getTime() / 1000);
             if (offset === undefined) throw new RangeError(`there is no time zone ${zone}`);
             if (offset !== null) return offset;
-            missing('time zones in dates');
+            lacks(A.date, 'timeZone');
         }
         return -date.getTimezoneOffset() * 60;
     };
@@ -1348,7 +1404,7 @@
             value(asked, options) {
                 if (Number.isNaN(this.getTime())) return 'Invalid Date';
                 const given = options ?? {};
-                for (const key of ['era', 'dayPeriod', 'timeZoneName']) if (given[key]) missing(`${key} in dates`);
+                for (const key of ['era', 'dayPeriod', 'timeZoneName']) if (given[key]) lacks(A.date, key);
                 const names = languageFor(asked), want = partsShown(given, needed, defaults);
                 // Read as UTC from here on, whatever the zone.
                 const at = new Date(this.getTime() + offsetAt(given.timeZone, this) * 1000);
@@ -1363,7 +1419,9 @@
     const globals = {
         Vec2, Vec3, Vec4, Mat3, Mat4, engine, input, localStorage, createScriptProperties,
         shared: {},
-        console: { log: say, error: say, warn: say, info: say },
+        console: watched(A.console, { log: say, error: say, warn: say, info: say }),
+    };
+    const constants = {
         IScene: { BEFORE: 'before', AFTER: 'after' },
         IImageLayer: {
             ALIGN_CENTER: 'center', ALIGN_TOP: 'top', ALIGN_TOP_RIGHT: 'topright', ALIGN_RIGHT: 'right', ALIGN_BOTTOM_RIGHT: 'bottomright',
@@ -1377,6 +1435,7 @@
         MediaPlaybackEvent: { PLAYBACK_STOPPED: 0, PLAYBACK_PLAYING: 1, PLAYBACK_PAUSED: 2 },
         MediaPropertiesEvent: { CONTENT_TYPE_MUSIC: 'music', CONTENT_TYPE_VIDEO: 'video', CONTENT_TYPE_IMAGE: 'image', CONTENT_TYPE_UNKNOWN: '' },
     };
+    for (const [name, values] of Object.entries(constants)) globals[name] = watched(A.constant, values);
     // Its callbacks would run as whichever script is running when the engine collects.
     delete globalThis.FinalizationRegistry;
 
@@ -1417,26 +1476,39 @@
         native.failed = null;
         if (native.ranAway) {
             stop(script.index, why);
+        } else if (loading) {
+            // Nothing of it can run, whatever the count of throws.
+            stop(script.index, `it did not load: ${why}`, NOTE.broken);
         } else if (++script.throws >= MAX_THROWS) {
             stop(script.index, why, NOTE.broken);
         } else if (script.told !== why) {
+            // Of one that throws something new without end the daemon passes over most.
             script.told = why;
             native.note(NOTE.failed, script.index, why);
         }
         return undefined;
     };
     const call = (script, fn, value) => (typeof fn === 'function' ? guarded(script, () => native.call(script.index, fn, value)) : undefined);
+    const CURSOR_EVENTS = ['cursorEnter', 'cursorLeave', 'cursorMove', 'cursorDown', 'cursorUp', 'cursorClick'];
+    // Every function of a script's that is called: load() tells of any other.
+    const HANDLERS = ['init', 'update', 'applyUserProperties', 'applyGeneralSettings', 'resizeScreen', 'mediaStatusChanged', 'mediaPlaybackChanged',
+        'mediaPropertiesChanged', 'mediaThumbnailChanged', 'mediaTimelineChanged', ...CURSOR_EVENTS];
+    const handlerOf = (script, event) => {
+        const fn = HANDLERS.includes(event) ? script.exports[event] : undefined;
+        return typeof fn === 'function' ? fn : undefined;
+    };
     // Every script that has the event, in the scene's order, each given a value of its own.
     const tell = (event, value) => {
         for (const script of scripts) {
-            if (typeof script.exports[event] === 'function') call(script, script.exports[event], value());
+            const fn = handlerOf(script, event);
+            if (fn) call(script, fn, value());
         }
     };
     // A function whose parameter and result are the value the script is bound to. What it gives is taken within its call:
     // turning that into the field's kind may run the script's own code.
     const drive = (script, event) => {
-        const fn = script.exports[event];
-        if (typeof fn === 'function') call(script, (value) => script.field.write(fn(value), true), script.field.read());
+        const fn = handlerOf(script, event);
+        if (fn) call(script, (value) => script.field.write(fn(value), true), script.field.read());
     };
 
     const build = (scene) => {
@@ -1482,21 +1554,20 @@
     // What plays on the computer, as far as it changed; its state before the rest, as some scripts take the rest only while
     // it plays.
     const tellMedia = ({ state, properties, thumbnail, timeline }) => {
-        if (state !== undefined) tell('mediaPlaybackChanged', () => ({ state }));
-        if (properties) tell('mediaPropertiesChanged', () => ({ ...properties }));
+        if (state !== undefined) tell('mediaPlaybackChanged', () => watched(A.event, { state }));
+        if (properties) tell('mediaPropertiesChanged', () => watched(A.event, properties));
         if (thumbnail) {
             const { colors } = thumbnail;
-            tell('mediaThumbnailChanged', () => ({
+            tell('mediaThumbnailChanged', () => watched(A.event, {
                 hasThumbnail: thumbnail.hasThumbnail, primaryColor: new Vec3(...colors[0]), secondaryColor: new Vec3(...colors[1]),
                 tertiaryColor: new Vec3(...colors[2]), textColor: new Vec3(...colors[3]), highContrastColor: new Vec3(...colors[4]),
             }));
         }
-        if (timeline) tell('mediaTimelineChanged', () => ({ ...timeline }));
+        if (timeline) tell('mediaTimelineChanged', () => watched(A.event, timeline));
     };
 
     // ---- the pointer: the reference's cursor events ------------------------------------------------------
 
-    const CURSOR_EVENTS = ['cursorEnter', 'cursorLeave', 'cursorMove', 'cursorDown', 'cursorUp', 'cursorClick'];
     // The layers whose scripts have a cursor event, in the scene's order; those the pointer is over; and those the left
     // button went down on, which hear of it alone until it is released, null while it is not down.
     let cursorLayers = [];
@@ -1581,8 +1652,8 @@
         aim(state);
         for (const [layer, event, world, at] of heard) {
             for (const script of scripts) {
-                if (script.layer !== layer || typeof script.exports[event] !== 'function') continue;
-                call(script, script.exports[event], { worldPosition: new Vec3(world.x, world.y, 0), localPosition: at.copy() });
+                const fn = script.layer === layer ? handlerOf(script, event) : undefined;
+                if (fn) call(script, fn, watched(A.event, { worldPosition: new Vec3(world.x, world.y, 0), localPosition: at.copy() }));
             }
         }
     };
@@ -1593,11 +1664,12 @@
             const exports = guarded(script, () => native.load(script.index, script.source));
             loading = false;
             delete script.source;
-            // Nothing of it can run, whatever the count of throws.
-            if (exports === undefined) stop(script.index, 'it did not load', NOTE.broken);
-            else script.exports = exports;
-            // How scene.json has an animation's events is not known.
-            if (typeof script.exports.animationEvent === 'function') missing('animation events');
+            if (exports === undefined) continue;
+            script.exports = exports;
+            // Among them animationEvent: how scene.json has an animation's events is not known.
+            for (const name of Object.keys(exports)) {
+                if (typeof exports[name] === 'function' && !HANDLERS.includes(name)) native.lacks(A.handler, `${name}()`, script.index);
+            }
             // It would give other values on a screen of another size, though it only waits to be told of one.
             if (typeof script.exports.resizeScreen === 'function') answer.screenRead = true;
         }
@@ -1625,7 +1697,7 @@
             load();
             for (const script of scripts) drive(script, 'init');
             tell('applyUserProperties', userProperties);
-            tell('applyGeneralSettings', () => ({ language: message.language }));
+            tell('applyGeneralSettings', () => watched(A.event, { language: message.language }));
         } else {
             if (message?.screen) tell('resizeScreen', () => new Vec2(screen.x, screen.y));
             if (message?.settings) {
@@ -1635,7 +1707,7 @@
         }
         if (message?.media) {
             const { enabled } = message.media;
-            if (enabled !== undefined) tell('mediaStatusChanged', () => ({ enabled }));
+            if (enabled !== undefined) tell('mediaStatusChanged', () => watched(A.event, { enabled }));
             tellMedia(message.media);
         }
         if (heard) tellPointer(...heard);

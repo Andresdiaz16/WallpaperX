@@ -660,7 +660,7 @@ void sceneNotes() {
     // GOAL: P4.241 -- "Partly supported" names the selected screen's sentence first (HDMI-A-1's, though
     //       DP-1 holds one too); settings_not_applied is the selected screen's only (none on HDMI-A-1).
     // CONTROL: app/daemon/apply_controller.cpp, 2026-12-09, --phase '^sceneNotes$', each alone, reverted:
-    //       partlySupportedNotice()'s selected-screen lookup made `id && false` -> red, "P4.241: on HDMI-A-1 the
+    //       openSceneNote()'s selected-screen lookup made `shown.sceneBuilt && false` (again 2026-12-24, T76b) -> red, "P4.241: on HDMI-A-1 the
     //       notes read [Partly supported: 2 "glow" effects.] [] []"; settingsNotAppliedNotice() reading DP-1's
     //       entry instead of the selected screen's -> red, "... [Partly supported: 1 layer.] [This screen shows ...]".
     const QString hdmiPartly = rig.applier->partlySupportedNotice();
@@ -704,6 +704,82 @@ void sceneNotes() {
     expect(refusedDone && rig.applier->applyState() == Progress::Failed && rig.applier->applyMessage().contains(u"scene.\"x\" is bad") &&
                !rig.applier->applyMessage().contains(u'\\'),
            QStringLiteral("P4.241: a refusal with escapes reads [%1]").arg(rig.applier->applyMessage()));
+}
+
+// What the daemon says a scene misses, by which screen says it, as the page has it.
+void sceneGaps() {
+    Rig rig;
+    rig.workshop = true;
+    if (!build(rig, "scene gaps", QStringLiteral("gaps"))) {
+        return;
+    }
+    if (!rig.library->select(rig.workshopScene) || !rig.apply() || !rig.kscreen->select(QStringLiteral("HDMI-A-1")) || !rig.apply() ||
+        rig.applier->applyState() != Progress::Done || !rig.kscreen->select(QStringLiteral("DP-1"))) {
+        harnessFailure("sceneGaps: the scene could not be applied to both screens");
+        return;
+    }
+    const int dp1 = rig.daemonFake->outputs.value(QStringLiteral("DP-1"), -1), hdmi = rig.daemonFake->outputs.value(QStringLiteral("HDMI-A-1"), -1);
+    if (dp1 < 0 || hdmi < 0) {
+        harnessFailure("sceneGaps: a screen was not bound");
+        return;
+    }
+    // Two more that show it, no longer connected.
+    const int third = std::max(dp1, hdmi) + 1, fourth = third + 1;
+    for (const int id : {third, fourth}) {
+        rig.daemonFake->outputs.insert(QStringLiteral("DP-%1").arg(id + 10), id);
+        rig.daemonFake->wallpapers.insert(id);
+        rig.daemonFake->screens.insert(id, {QStringLiteral("scene"), rig.workshopScene, {}});
+    }
+    const auto scene = [](const char* partly, const char* storage = nullptr, const char* settings = nullptr) {
+        QJsonObject out{{QStringLiteral("partly_supported"), QString::fromLatin1(partly)}, {QStringLiteral("moving"), false}};
+        if (storage != nullptr) out.insert(QStringLiteral("choices_forgotten"), QString::fromLatin1(storage));
+        if (settings != nullptr) out.insert(QStringLiteral("settings_left_out"), QString::fromLatin1(settings));
+        return out;
+    };
+    // The sentence, the storage note and the settings note, with that said of the screens; "(not read)" where the app never read it.
+    const auto shows = [&](const QMap<int, QJsonObject>& said) {
+        rig.daemonFake->wallpaperExtras.clear();
+        for (auto it = said.cbegin(); it != said.cend(); ++it) rig.daemonFake->wallpaperExtras.insert(it.key(), QJsonObject{{QStringLiteral("scene"), it.value()}});
+        bool read = false;
+        const auto c = QObject::connect(rig.client.get(), &DaemonClient::statusRead, [&] { read = true; });
+        rig.client->refresh();
+        const bool done = waitUntil([&] { return read; }, kWaitMs) && rig.client->state() == DaemonClient::State::Ready;
+        QObject::disconnect(c);
+        return done ? rig.applier->partlySupportedNotice() + u'|' + rig.applier->choicesForgottenNotice() + u'|' + rig.applier->settingsLeftOutNotice() : QStringLiteral("(not read)");
+    };
+    const auto expectShown = [&](const char* what, const QMap<int, QJsonObject>& said, const QString& want) {
+        const QString got = shows(said);
+        expect(got == want, QStringLiteral("P4.653: %1: the page has [%2]").arg(QString::fromLatin1(what), got));
+    };
+    const QJsonObject full = scene("other", "stores", "keeps");
+
+    // GOAL (P4.653): the sentence and both notes are the selected screen's where the service has built the scene for it, empty ones too; where it has not, each is found by itself on another screen that shows the scene, the lowest numbered first.
+    // WHY-THIS-SHAPE: each of the other screens has one of the three, on three different ones, so one screen's answer taken for all leaves two out.
+    // CONTROL: control_batch.sh 2026-12-24 (T76b), each restored green, --phase sceneGaps, app/daemon/apply_controller.cpp openSceneNote(): the selected screen not looked at (e_selected) -> "FAIL: P4.653: the selected screen says its own"; passed over while it says nothing (e_quiet) -> "... says nothing"; the first other screen taken whatever it says (e_each) -> "... each on another screen";
+    //       the highest number first (e_lowest) -> "... several say it".
+    // Not the lowest numbered, whose answer it would get otherwise.
+    rig.kscreen->select(dp1 < hdmi ? QStringLiteral("HDMI-A-1") : QStringLiteral("DP-1"));
+    expectShown("the selected screen says its own", {{std::max(dp1, hdmi), scene("mine", "forgets", "leaves")}, {std::min(dp1, hdmi), full}}, QStringLiteral("Mine.|forgets|leaves"));
+    rig.kscreen->select(QStringLiteral("DP-1"));
+    expectShown("the selected screen says nothing", {{dp1, scene("")}, {hdmi, full}}, QStringLiteral("||"));
+    expectShown("each on another screen", {{hdmi, scene("other")}, {third, scene("", "stores")}, {fourth, scene("", nullptr, "keeps")}}, QStringLiteral("Other.|stores|keeps"));
+    expectShown("several say it", {{hdmi, scene("lowest", "stores", "keeps")}, {third, scene("middle", "b", "b")}, {fourth, scene("highest", "c", "c")}}, QStringLiteral("Lowest.|stores|keeps"));
+
+    // GOAL (P4.654): with a daemon that sends none of these fields there is no note and no error, and a field this app does not know, or one of another type, does no harm to the rest.
+    // CONTROL: control_batch.sh 2026-12-24 (T76b), each restored green, --phase sceneGaps, app/daemon/daemon_client.cpp parseDaemonStatus(): a missing note given words (v_older) -> "FAIL: P4.653: a daemon older than the notes"; a scene with a field that is not known passed over (v_newer) -> "... a newer daemon".
+    expectShown("a daemon older than the notes", {{dp1, QJsonObject{{QStringLiteral("moving"), true}}}}, QStringLiteral("||"));
+    QJsonObject newer = scene("mine", "forgets");
+    newer.insert(QStringLiteral("said_later"), QJsonObject{{QStringLiteral("a"), QJsonArray{1, QJsonValue::Null}}});
+    newer.insert(QStringLiteral("settings_left_out"), true);
+    expectShown("a newer daemon", {{dp1, newer}}, QStringLiteral("Mine.|forgets|"));
+
+    // GOAL (P4.655): the sentence of a scene that misses most things is shown whole.
+    // CONTROL: control_batch.sh 2026-12-24 (T76b), restored green, --phase sceneGaps, app/daemon/apply_controller.cpp partlySupportedNotice() cutting it as any other message (e_cut) -> "FAIL: P4.655: ...".
+    QString many = QStringLiteral("partly supported, not drawn yet: ");
+    for (int i = 0; i < 60; ++i) many += QStringLiteral("some thing %1, ").arg(i);
+    many += QStringLiteral("and the last");
+    const QString got = shows({{dp1, scene(many.toLatin1().constData())}});
+    expect(got == u'P' + many.mid(1) + u".||", QStringLiteral("P4.655: a sentence of %1 characters is shown as [%2]").arg(many.size()).arg(got));
 }
 
 void applyOrder() {
@@ -4927,6 +5003,7 @@ int main(int argc, char* argv[]) {
     runPhase("everyScreen", everyScreen);
     runPhase("wallpaperEngineVideo", wallpaperEngineVideo);
     runPhase("sceneNotes", sceneNotes);
+    runPhase("sceneGaps", sceneGaps);
     runPhase("freeIds", freeIds);
     runPhase("bindQueue", bindQueue);
     runPhase("liveEdits", liveEdits);

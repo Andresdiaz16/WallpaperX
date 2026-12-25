@@ -2,10 +2,12 @@
 
 #include "scene_scripts.h"
 
+#include "script_members.h"
 #include "script_protocol.h"
 #include "daemon/log_escape.h"
 #include "daemon/we_compat/byte_cursor.h"
 #include "daemon/we_compat/helper_process.h"
+#include "display_text.h"
 #include "json_document.h"
 #include "system_error.h"
 
@@ -141,6 +143,31 @@ std::size_t materialsOf(const Scene& scene, const EffectInstance& effect)
         drawn = std::max<std::size_t>(drawn, std::ranges::count(read->second->passes, EffectPass::Kind::Draw, &EffectPass::kind));
     }
     return std::max(drawn, effect.passes.size());
+}
+
+// The field within its layer, or the scene.
+std::string fieldOf(const ScriptTarget& target)
+{
+    switch (target.owner) {
+    case Owner::Scene:
+    case Owner::Layer: return target.name;
+    case Owner::Effect:
+    case Owner::Material: return std::format("effect {}'s {}", target.item, target.name);
+    case Owner::AnimationLayer: return std::format("animation {}'s {}", target.item, target.name);
+    case Owner::ParticleInstance: return "particles' " + target.name;
+    }
+    return target.name;
+}
+
+UnmetPlace placeOf(const Scene& scene, const ScriptTarget& target)
+{
+    UnmetPlace out{"script of " + fieldOf(target), {}, {}};
+    if (target.owner != Owner::Scene) {
+        const SceneObject& object = scene.objects[target.object];
+        out.object = object.id;
+        out.layer = object.name;
+    }
+    return out;
 }
 
 // How a process with this wait status ended, in words that follow "the scripts' process ".
@@ -291,16 +318,7 @@ std::optional<SceneScripts::Places> SceneScripts::places(const Scene& scene) con
 std::string SceneScripts::nameOf(std::size_t target) const
 {
     const ScriptTarget& field = m_targets[target];
-    const std::string layer = std::format("layer {}'s ", field.object);
-    switch (field.owner) {
-    case Owner::Scene: return "the scene's " + field.name;
-    case Owner::Layer: return layer + field.name;
-    case Owner::Effect:
-    case Owner::Material: return std::format("{}effect {}'s {}", layer, field.item, field.name);
-    case Owner::AnimationLayer: return std::format("{}animation {}'s {}", layer, field.item, field.name);
-    case Owner::ParticleInstance: return layer + "particles' " + field.name;
-    }
-    return layer + field.name;
+    return (field.owner == Owner::Scene ? "the scene's " : std::format("layer {}'s ", field.object)) + fieldOf(field);
 }
 
 std::string SceneScripts::layersJson(const Scene& scene) const
@@ -418,6 +436,7 @@ SceneScripts::SceneScripts(const Scene& scene, std::span<const Setting> settings
                         (target.owner == Owner::ParticleInstance && target.name.starts_with("controlpointangle"));
         field.constant = fixed(written);
         std::tie(field.script, field.properties) = scriptOf(written);
+        if (!field.script.empty()) field.place = placeOf(scene, target);
         field.base = baseOf(field, 0);
         field.type = typeOf(field.base);
         if constexpr (std::is_same_v<T, Constant>) {
@@ -542,25 +561,77 @@ void SceneScripts::resize(Vec2 screen)
 
 std::vector<ScriptNote> SceneScripts::takeNotes() { return std::exchange(m_notes, {}); }
 
+// That a script runs no more, which is said once of each. Of none in particular the process may say it without end.
+static bool isEnd(ScriptNote::Kind kind, std::optional<std::size_t> target)
+{
+    return target && (kind == ScriptNote::Kind::Stopped || kind == ScriptNote::Kind::Broken);
+}
+
 void SceneScripts::note(ScriptNote::Kind kind, std::optional<std::size_t> target, std::string_view text)
 {
     // A caller that never takes them, or a process that floods them, holds no more than this.
     constexpr std::size_t kMost = 256;
     std::string clean = sanitizeForLog(text, kMaxScriptNoteBytes, LogFraming::Bare);
-    const auto once = [](std::vector<std::string>& list, const std::string& what) {
-        if (list.size() < kMost && !std::ranges::contains(list, what)) list.push_back(what);
-    };
-    if (kind == ScriptNote::Kind::Missing) once(m_missing, clean);
-    if (target && (kind == ScriptNote::Kind::Failed || kind == ScriptNote::Kind::Broken || kind == ScriptNote::Kind::Stopped)) {
+    if (target && (kind == ScriptNote::Kind::Failed || isEnd(kind, target))) {
         Field& field = m_fields[*target];
-        if (kind == ScriptNote::Kind::Stopped) once(m_stopped, nameOf(*target));
+        // One that runs no more has nothing left to fail with.
+        if (field.script.empty()) return;
+        if (kind == ScriptNote::Kind::Failed && !field.failures.take(m_time)) return;
+        if (const std::string who = nameOf(*target); kind == ScriptNote::Kind::Stopped && m_stopped.size() < kMost && !std::ranges::contains(m_stopped, who)) {
+            m_stopped.push_back(who);
+        }
         if (!spoke(*target) && !std::exchange(field.failed, true)) field.given.moved = ++m_revision;
         if (kind != ScriptNote::Kind::Failed) {
             field.script.clear();
             findListeners();
         }
     }
-    if (m_notes.size() < kMost) m_notes.push_back({kind, target, std::move(clean)});
+    if (kind == ScriptNote::Kind::Console) {
+        // Those let through are counted, as a process may send any number.
+        if (m_said >= kMaxScriptProcesses * kMaxScriptConsoleLines) return;
+        ++m_said;
+    }
+    // Kind::Process is the daemon's own: take() refuses it from the process.
+    if (m_notes.size() < kMost || kind == ScriptNote::Kind::Process || isEnd(kind, target)) log({kind, target, std::move(clean)});
+}
+
+bool SceneScripts::NoteRoom::take(double seconds)
+{
+    // A clock that was set back has gone on by an unknown time.
+    const double passed = seconds < at ? kMinute : seconds - at;
+    at = seconds;
+    left = std::min(left + passed / kMinute, double(most));
+    if (left < 1) return false;
+    left -= 1;
+    return true;
+}
+
+void SceneScripts::log(ScriptNote note)
+{
+    // The daemon's own are few.
+    const bool room = note.kind == ScriptNote::Kind::Process || isEnd(note.kind, note.target) || m_logRoom.take(m_time);
+    if (!room) note.text.clear();
+    m_notes.push_back(std::move(note));
+    if (!room && !std::exchange(m_saidFull, true)) {
+        m_notes.push_back({ScriptNote::Kind::Process, std::nullopt, "of what this scene's scripts run into, only one line a minute more is logged"});
+    }
+}
+
+void SceneScripts::noteAsked(std::size_t target, ScriptObject object, std::string_view name)
+{
+    const KnownMember* known = knownMember(object, name);
+    if (known != nullptr && !known->shows) return;
+    // Asked again by the scripts' next process, maybe through another script first.
+    if (!m_membersTold.wants(object, name)) return;
+    m_storageAsked = m_storageAsked || (object == ScriptObject::LocalStorage && name == "set()");
+    try {
+        const std::string what = std::format("{} {}", wallpaperx::we::nameOf(object), oneLine(name, kMaxScriptMemberBytes));
+        m_members.add(Unmet::Kind::ScriptMember, known != nullptr ? *known->shows : Unmet::Shows::Unknown, what, m_fields[target].place, known != nullptr ? known->said : std::nullopt);
+        m_membersTold.add(object, name);
+        log({ScriptNote::Kind::Asked, target, what});
+    } catch (const std::bad_alloc&) {
+        // Not worth the scene's picture. The scripts' next process asks again.
+    }
 }
 
 void SceneScripts::giveUp()
@@ -973,6 +1044,17 @@ bool SceneScripts::take(std::string_view answer)
         if (!read.number(kind) || !read.number(script) || !read.text(text, kMaxScriptNoteBytes)) return false;
         if (kind >= std::uint8_t(ScriptNote::Kind::Process) || script < -1 || script >= std::int64_t(m_fields.size())) return false;
         note(ScriptNote::Kind(kind), script < 0 ? std::nullopt : std::optional(std::size_t(script)), text);
+    }
+    std::uint32_t members = 0;
+    if (!read.number(members) || members > MembersTold::kMost) return false;
+    for (; members > 0; --members) {
+        std::int32_t script = 0;
+        std::uint8_t object = 0;
+        std::string_view name;
+        if (!read.number(script) || !read.number(object) || !read.text(name, kMaxScriptMemberBytes)) return false;
+        // Only of a field that has a script, or had one.
+        if (script < 0 || script >= std::int64_t(m_fields.size()) || m_fields[std::size_t(script)].place.file.empty() || object >= std::uint8_t(ScriptObject::Count)) return false;
+        noteAsked(std::size_t(script), ScriptObject(object), name);
     }
     if (!read.atEnd()) return false;
     double soonest = next >= 0 ? next : kSceneEnd;

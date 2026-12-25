@@ -135,8 +135,9 @@ const std::map<std::string_view, std::string> kCommandHelp = {
 Prints, for every screen the daemon knows: its connector, the wallpaper and its properties, whether
 the screen is shown, its pause mode, sound and frame-rate settings, whether an application is
 fullscreen there, and the last error. For a Wallpaper Engine scene, whether it moves, what of it is
-not drawn yet, and why the screen's own settings are not the ones drawn when they are not. --json
-prints the daemon's own status document instead, for scripts.
+not drawn yet, why the screen's own settings are not the ones drawn when they are not, whether some
+of its settings cannot be changed here, and whether it forgets what is moved or chosen inside it.
+--json prints the daemon's own status document instead, for scripts.
 )"},
     {"monitors", R"(Usage: wpxctl monitors
 
@@ -538,11 +539,14 @@ int runStatus(std::span<char*> args) {
                 const std::string partly = scene.value("partly_supported", std::string());
                 std::printf("  scene: %s, %s\n", scene.value("moving", false) ? "moving" : "still",
                             partly.empty() ? "everything in it drawn" : partly.c_str());
-                if (const std::string note = scene.value("settings_not_applied", std::string()); !note.empty()) {
-                    std::printf("  scene shared: %s\n", note.c_str());
-                }
-                if (const std::string note = scene.value("pictures_not_compressed", std::string()); !note.empty()) {
-                    std::printf("  scene pictures: %s\n", note.c_str());
+                constexpr std::pair<const char*, const char*> kNotes[] = {{"settings_not_applied", "shared"},
+                                                                          {"pictures_not_compressed", "pictures"},
+                                                                          {"choices_forgotten", "storage"},
+                                                                          {"settings_left_out", "settings"}};
+                for (const auto& [field, label] : kNotes) {
+                    if (const std::string note = scene.value(field, std::string()); !note.empty()) {
+                        std::printf("  scene %s: %s\n", label, note.c_str());
+                    }
                 }
             }
             std::printf("  screen shown: %s\n", entry.value("screen_visible", true) ? "yes" : "no, hidden");

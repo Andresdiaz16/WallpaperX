@@ -4284,8 +4284,56 @@ void picturesNote(App& app) {
         return label != nullptr ? label->property("text").toString() : QString();
     };
     const QString given = noted({{QStringLiteral("pictures_not_compressed"), QStringLiteral("no memory")}});
-    const QString gone = noted({});
+    // As of a scene the daemon has built; without any field it would be one it has not.
+    const QString gone = noted({{QStringLiteral("moving"), true}});
     expect(given.endsWith(u"no memory") && gone.isEmpty(), QStringLiteral("P4.451: at the scene the note reads [%1], and after [%2]").arg(given, gone));
+}
+
+void gapNotes(App& app) {
+    // GOAL (P4.657): the panel says what a scene misses: the sentence and the storage note one under the other, above "This wallpaper", and the settings note under that and above the first setting; a long sentence whole, over several lines; none of them once there is nothing to say.
+    // WHY-THIS-SHAPE: read from the window, by where each text stands in it: the applier's words alone would pass with none of them shown.
+    // CONTROL: control_batch.sh 2026-12-24 (T76b), each restored green, --phase gapNotes, app/qml/WallpaperPanel.qml: any of the three given no text (p_sentence, p_storage, p_settings) -> "FAIL: P4.657: the notes stand at ..."; the storage note put with the settings' (p_place) -> the same; app/qml/style/InfoNote.qml of one line (p_line) -> "FAIL: P4.657: a long sentence
+    //       ..."; app/daemon/daemon_client.cpp the notes' fields not read (p_read) -> the first.
+    FakeDaemon& fake = *app.daemonFake;
+    const int dp1 = fake.outputs.value(QStringLiteral("DP-1"), -1);
+    if (dp1 < 0 || !app.library->select(steamItemFolder(app.steam) + QStringLiteral("/3002"))) {
+        testing::harnessFailure("P4.657: the scene could not be opened with DP-1 chosen");
+        return;
+    }
+    fake.screens.insert(dp1, FakeDaemon::Shown{QStringLiteral("scene"), app.library->selectedWallpaper().assetPath, {}});
+    QString sentence = QStringLiteral("partly supported, not drawn yet: ");
+    for (int i = 0; i < 40; ++i) sentence += QStringLiteral("some thing %1, ").arg(i);
+    sentence += QStringLiteral("and the last");
+    const QString storage = QStringLiteral("What you move is forgotten"), settings = QStringLiteral("Some of its settings");
+    // The texts looked for, from the top down, those shown; and the sentence's.
+    const QQuickItem* long_ = nullptr;
+    const auto standing = [&](const QJsonObject& says) {
+        fake.wallpaperExtras.insert(dp1, QJsonObject{{QStringLiteral("scene"), says}});
+        if (!readAnew(app)) return QStringLiteral("(not read)");
+        QQuickItem* const panel = viewIn(app.root(), "WallpaperPanel");
+        // The words themselves, not the note around them, which has the same text.
+        const auto words = allInheriting(panel, "QQuickText");
+        const auto found = std::ranges::find_if(words, [](const QQuickItem* item) { return item->isVisible() && item->property("text").toString().startsWith(u"Partly supported"); });
+        long_ = found != words.end() ? *found : nullptr;
+        QMap<double, QString> at;
+        for (const auto& [starts, name] : {std::pair{QStringLiteral("Partly supported"), "sentence"}, {storage, "storage"}, {QStringLiteral("This wallpaper"), "heading"}, {settings, "settings"}, {QStringLiteral("Glow"), "first"}}) {
+            if (const QQuickItem* const label = labelStarting(panel, starts)) at.insert(sceneRect(label).top(), QString::fromLatin1(name));
+        }
+        return QStringList(at.values()).join(u',');
+    };
+    const QString given = standing({{QStringLiteral("partly_supported"), sentence}, {QStringLiteral("choices_forgotten"), storage}, {QStringLiteral("settings_left_out"), settings}});
+    const QString shown = long_ != nullptr ? long_->property("text").toString() : QString();
+    const bool whole = long_ != nullptr && !long_->property("truncated").toBool() && long_->property("lineCount").toInt() > 3 && long_->height() + 1 >= long_->property("contentHeight").toDouble();
+    const QString gone = standing({{QStringLiteral("partly_supported"), QString()}});
+    expect(given == u"sentence,storage,heading,settings,first" && gone == u"heading,first", QStringLiteral("P4.657: the notes stand at [%1], and with nothing to say [%2]").arg(given, gone));
+    expect(whole && shown == u'P' + sentence.mid(1) + u'.', QStringLiteral("P4.657: a long sentence is shown whole %1: %2").arg(whole).arg(shown));
+
+    // GOAL (P4.658): the settings note of an item whose project.json has a setting of a kind the app does not know is there before any screen shows it.
+    // CONTROL: control_batch.sh 2026-12-24 (T76b), restored green, --phase gapNotes, app/daemon/apply_controller.cpp settingsLeftOutNotice() not asking the item (p_item) -> "FAIL: P4.658: ...".
+    fake.wallpaperExtras.clear();
+    const bool other = app.library->select(steamItemFolder(app.steam) + QStringLiteral("/3003"));
+    const QString before = standing({});
+    expect(other && before == u"heading,settings,first", QStringLiteral("P4.658: before a screen shows the item its page has [%1]").arg(before));
 }
 
 void presets(App& app) {
@@ -4732,6 +4780,10 @@ int main(int argc, char* argv[]) {
     settingsPhase("sceneSettings", sceneSettings, withScene);
     settingsPhase("sceneSwitches", sceneSwitches, withScene);
     settingsPhase("picturesNote", picturesNote, withScene);
+    settingsPhase("gapNotes", gapNotes, [](Given& given) {
+        given.items = {{QStringLiteral("3002"), sceneItemWith(QStringLiteral("Dusk"), R"({"glow":{"order":1,"text":"Glow","type":"slider","value":0.5,"min":0,"max":1}})")},
+                       {QStringLiteral("3003"), sceneItemWith(QStringLiteral("Dawn"), R"({"glow":{"order":1,"text":"Glow","type":"slider","value":0.5,"min":0,"max":1},"dial":{"order":2,"text":"Dial","type":"dial","value":1}})")}};
+    });
     settingsPhase("settingsWheel", settingsWheel, withScene);
 
     const bool failed = wallpaperx::testing::reportCheckFailures();
