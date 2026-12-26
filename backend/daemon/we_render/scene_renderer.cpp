@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <bit>
 #include <bitset>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -896,32 +897,6 @@ std::uint32_t scaledSide(std::uint32_t side, double scale)
     return std::uint32_t(std::clamp(std::lround(side * scale), 1l, long(side)));
 }
 
-// A layer's canvases' memory as the budget counts it, at four bytes a pixel. `each(add)` calls
-// add(width, height, kept, effect) for each. Shared: the two pictures and the most any one effect's
-// own take besides, which every layer's take in turn; kept: two pictures for each kept one.
-struct CanvasBytes {
-    std::uint64_t shared = 0;
-    std::uint64_t kept = 0;
-};
-template <class Each> CanvasBytes canvasBytesOf(Each&& each)
-{
-    CanvasBytes out;
-    std::uint64_t pictures = 0;
-    std::map<std::size_t, std::uint64_t> byEffect;
-    each([&](std::uint32_t width, std::uint32_t height, bool kept, std::optional<std::size_t> effect) {
-        const std::uint64_t bytes = std::uint64_t(width) * height * 4;
-        if (kept) {
-            out.kept += 2 * bytes;
-        } else {
-            (effect ? byEffect[*effect] : pictures) += bytes;
-        }
-    });
-    std::uint64_t most = 0;
-    for (const auto& [effect, bytes] : byEffect) most = std::max(most, bytes);
-    out.shared = pictures + most;
-    return out;
-}
-
 // What the user's setting or the system is to fill `slot` with, null for neither.
 template <class Kind> const Kind* userTextureAt(const std::vector<UserTexture>& textures, std::uint32_t slot)
 {
@@ -1088,6 +1063,26 @@ constexpr std::string_view kPrevious = "previous";
 constexpr std::string_view kTargetPrefix = "_rt_";
 // Followed by a layer's id, an underscore and "a" or "b": that layer's two pictures.
 constexpr std::string_view kLayerPicturePrefix = "_rt_imageLayerComposite_";
+// How many layers may read one another's picture in a row where each stands before the one it reads, which are planned one inside the other.
+constexpr std::size_t kMostPictureDepth = 32;
+// How many times a scene's passes may read another layer's, as budget() may try each of them alone.
+constexpr std::size_t kMostPictureReads = 256;
+// Why an effect that reads another layer's picture is left out of a scene that builds.
+constexpr std::string_view kNoMemoryForPicture = "it reads the picture of another layer, which there is no graphics memory for";
+constexpr std::string_view kMadeTooOften = "it reads the picture of another layer, which would have to be made again too many times for one frame";
+constexpr std::string_view kKeepsTooMuch = "it reads the picture of another layer, which would have to be kept from one frame to the next too many times";
+constexpr std::string_view kSourceLeftOut = "it reads the picture of another layer, which is left out itself";
+
+// The layer whose picture `name` is; nothing for any other name. INFERRED: seen from another layer both are its finished picture.
+std::optional<std::int64_t> layerNamed(std::string_view name)
+{
+    if (!name.starts_with(kLayerPicturePrefix) || !(name.ends_with("_a") || name.ends_with("_b"))) return std::nullopt;
+    name.remove_prefix(kLayerPicturePrefix.size());
+    name.remove_suffix(std::min<std::size_t>(name.size(), 2));
+    std::int64_t id = 0;
+    const auto [end, error] = std::from_chars(name.data(), name.data() + name.size(), id);
+    return error == std::errc() && end == name.data() + name.size() ? std::optional(id) : std::nullopt;
+}
 
 // The glow's own pictures, by the names its built-in materials read them by, each the frame copy's
 // size divided by `divisor`. INFERRED (spec_assets.md 4.5, from the names each material reads): the
@@ -1622,6 +1617,8 @@ struct SceneRenderer::TextLayer {
     TextLayout layout;
     // Of `layout`; no image while that is empty.
     TextImage picture;
+    // As showNodes() left it: its picture is drawn, on the layer itself or into what another reads.
+    mutable bool seen = false;
 
     // Where a setting gives no usable name, or no edge, the one written stands.
     std::string_view fontNameAt(const Moment& at) const
@@ -1824,6 +1821,59 @@ struct SceneRenderer::Draw {
         }
         return std::span<const double>(compiled->program.parameters[parameter].defaultValue);
     }
+    // Its shader is told where its node stands, as fillUniforms() has it.
+    bool usesPlace() const
+    {
+        return std::ranges::any_of(compiled->roles, [this](Role role) {
+            switch (role) {
+            case Role::Model:
+            case Role::ModelInverse:
+            case Role::NormalModel:
+                return true;
+            case Role::Mvp:
+            case Role::MvpInverse:
+                return space == Space::Scene && !fullScreen;
+            case Role::EffectMvp:
+            case Role::EffectMvpInverse:
+                return space != Space::Layer && !fullScreen;
+            case Role::TextureProjection:
+            case Role::TextureProjectionInverse:
+                return !fullScreen;
+            // Of a particle system's own place, which is always shown with it.
+            case Role::FacingRight:
+            case Role::FacingUp:
+            case Role::FacingForward:
+            case Role::SheetFrames:
+            case Role::TrailLengths:
+            case Role::Eye:
+            case Role::ViewRight:
+            case Role::ViewUp:
+            case Role::Material:
+            case Role::ViewProjection:
+            case Role::ViewProjectionInverse:
+            case Role::FrameRotation:
+            case Role::FrameTranslation:
+            case Role::Resolution:
+            case Role::TexelSize:
+            case Role::ReductionScale:
+            case Role::Screen:
+            case Role::Pointer:
+            case Role::PointerLast:
+            case Role::PointerState:
+            case Role::Parallax:
+            case Role::Time:
+            case Role::FrameTime:
+            case Role::Sound:
+            case Role::Color4:
+            case Role::Color:
+            case Role::Alpha:
+            case Role::Brightness:
+            case Role::Bones:
+                return false;
+            }
+            return false;
+        });
+    }
     bool movesWithTime(const Moment& at) const
     {
         if (!compiled->readsTime) return false;
@@ -1884,6 +1934,8 @@ struct SceneRenderer::Canvas {
     std::array<CanvasImage, 2> pictures;
 };
 
+// A layer with effects, or whose picture another's draws read, or both. One that takes in what is behind it is there again for each
+// earlier layer that reads it, as that is another picture.
 struct SceneRenderer::EffectLayer {
     // Between two passes of an effect, besides its draws.
     struct Copy {
@@ -1926,21 +1978,51 @@ struct SceneRenderer::EffectLayer {
             return (timed ? steppedTo && *steppedTo > step.from : steppedTo == seconds) ? newest : 1 - newest;
         }
     };
+    // A draw that samples this layer's finished picture, and the layer into whose canvases it draws; nothing: onto the target.
+    struct Reader {
+        std::size_t draw = 0;
+        std::optional<std::size_t> into;
+    };
     std::size_t node = 0;
+    std::int64_t object = 0;
     // Of a text layer: m_texts' entry.
     std::optional<std::size_t> text;
     // Where its units land on the scene canvas; nothing when a scale may change that.
     std::optional<Axes> axes;
-    // Ranges of m_draws: its draws without effects, its picture's, and the one laying the result in.
-    std::size_t plainBegin = 0, plainEnd = 0, pictureBegin = 0, pictureEnd = 0, compose = 0;
+    // Ranges of m_draws: its draws without effects, its picture's, its effects', and the one laying the result in, which one without
+    // effects has none of. One that is there for its readers alone has neither the first nor the last.
+    std::size_t plainBegin = 0, plainEnd = 0, pictureBegin = 0, pictureEnd = 0, effectsEnd = 0;
+    std::optional<std::size_t> compose;
+    // The same layer is there before it.
+    bool again = false;
     // The two canvases its picture moves between, and the range of m_canvases that is its own.
     std::array<std::size_t, 2> pictures{};
     std::size_t canvasBegin = 0, canvasEnd = 0;
     std::vector<Applied> effects;
-    // Its picture or the laying-in read the frame drawn behind it, whichever effects are shown.
+    // Its picture reads the frame drawn behind it, whichever effects are shown.
     bool readsFrame = false;
-    // As showNodes() left it: some effect is shown.
+    // Its picture is wanted besides where the layer is laid in: by `readers`.
+    bool read = false;
+    std::vector<Reader> readers;
+    // The last of m_effectLayers to be run while its finished picture is still to be sampled or laid in.
+    std::size_t until = 0;
+    // As showNodes() left it: some effect is shown; and its picture is drawn, for itself or for a reader that is.
     mutable bool active = false;
+    mutable bool made = false;
+
+    // Which of `pictures` it begins on. One that is read ends on the first whichever effects are shown, as that is the one it holds for its readers.
+    std::uint32_t beginsOn() const
+    {
+        std::uint32_t parity = 0;
+        for (const Applied& effect : effects) parity ^= std::uint32_t(read && effect.shown && effect.flips);
+        return parity;
+    }
+    std::uint32_t endsOn() const
+    {
+        std::uint32_t parity = beginsOn();
+        for (const Applied& effect : effects) parity ^= std::uint32_t(effect.shown && effect.flips);
+        return parity;
+    }
 };
 
 struct SceneRenderer::Framing {
@@ -2055,16 +2137,15 @@ public:
         canvas();
         firstScale();
         startScripts();
+        m_read = layersNamed();
         for (const SceneObject& object : m_scene.objects) {
-            if (const auto* text = std::get_if<TextObject>(&object.content)) {
-                textLayer(object, *text);
-            } else if (const auto* particles = std::get_if<ParticleObject>(&object.content)) {
-                particleLayer(object, *particles);
-            } else {
-                layer(object);
-            }
+            planLayer(object, false);
             m_giveWay.step();
         }
+        // One read by a layer before it was planned with that one.
+        std::ranges::sort(m_plans, {}, [this](const LayerPlan& plan) { return placeOf(*plan.object); });
+        // compileAhead() plans no texts, though layers may read them.
+        if (r.m_device != nullptr) dropUnread();
         glow();
         noteUnfilled();
         if (r.m_scripts) r.m_scripts->watch(r.m_particles);
@@ -2072,7 +2153,7 @@ public:
         if (r.m_device == nullptr) return;
         findGaps();
         const BudgetPlan plan = budget();
-        flatten();
+        settle();
         upload(plan);
         r.m_canvasRoom = m_memoryLimit - m_decoderBytes - std::min(r.m_textureMemory.held, m_textureRoom);
         r.m_countedRoom = m_budgetedCanvases + r.m_textReserve;
@@ -2099,9 +2180,9 @@ private:
     };
     // Where a pass's slot is filled from. Canvas: a layer plan's own canvas, by parity until flatten()
     // and then m_canvases'. Glow: the glow picture canvas[0]. Text: the picture of m_texts[canvas[0]]. Album: the album
-    // picture canvas[0]. Clear: nothing, which is seen as that.
+    // picture canvas[0]. Clear: nothing, which is seen as that. Layer: the finished picture of the scene's object canvas[0], until flatten().
     struct Source {
-        enum class Kind { Placeholder, Texture, Frame, Canvas, Glow, Text, Album, Clear };
+        enum class Kind { Placeholder, Texture, Frame, Canvas, Glow, Text, Album, Clear, Layer };
         Kind kind = Kind::Placeholder;
         // Texture: into m_parsed.
         std::optional<std::size_t> parsed;
@@ -2195,32 +2276,29 @@ private:
     // An image layer as it will be drawn.
     struct LayerPlan {
         const SceneObject* object = nullptr;
+        // Nothing shows it: it is there for those that read its picture alone.
+        bool forOthers = false;
         std::vector<Pending> plain;
-        // With effects only, which are those that build.
+        // With effects, which are those that build, or for another layer to read.
         std::vector<Pending> picture;
+        // With effects only.
         std::optional<Pending> compose;
         std::vector<AppliedPlan> effects;
         // The layer's two pictures first.
         std::vector<CanvasPlan> canvases;
         std::optional<Axes> axes;
-        // Canvas pixels per layer unit on the screens the budget plans for.
-        double scale = 1;
+        std::optional<std::size_t> text;
+        // Of a text layer: what the budget counts its words' picture at.
+        std::uint64_t textReserve = 0;
 
-        // Whether what draws whenever an effect is shown reads the frame: its picture or the laying-in.
-        bool ownReadsFrame() const
+        // Whether its own picture, before any effect, reads the frame.
+        bool pictureReadsFrame() const { return std::ranges::any_of(picture, &Pending::readsFrame); }
+        // What its canvases kept from frame to frame take.
+        std::uint64_t keptBytes() const
         {
-            if (compose && compose->readsFrame()) return true;
-            return std::ranges::any_of(picture, [](const Pending& p) { return p.readsFrame(); });
-        }
-        // Its canvases' memory, as made for the screens the budget plans for.
-        CanvasBytes bytes() const
-        {
-            return canvasBytesOf([&](const auto& add) {
-                for (const CanvasPlan& c : canvases) {
-                    const auto [width, height] = canvasExtent({canvases.front().width, canvases.front().height}, c.sizing, c.kept, scale);
-                    add(width, height, c.kept, c.effect);
-                }
-            });
+            std::uint64_t bytes = 0;
+            for (const CanvasPlan& c : canvases) bytes += c.kept ? 2 * std::uint64_t(c.width) * c.height * 4 : 0;
+            return bytes;
         }
         template <class Fn> void eachPending(Fn&& fn) const
         {
@@ -2232,6 +2310,17 @@ private:
             if (compose) fn(*compose);
         }
     };
+    // `fn(place)` for each layer whose picture the pass reads, by that layer's place in the scene's objects.
+    template <class Fn> static void eachRead(const Pending& pending, Fn&& fn)
+    {
+        for (const Source& source : pending.slots) {
+            if (source.kind == Source::Kind::Layer) fn(source.canvas[0]);
+        }
+    }
+    static bool readsLayer(const Pending& pending)
+    {
+        return std::ranges::contains(pending.slots, Source::Kind::Layer, &Source::kind);
+    }
     // What fills a pass's slots: a texture by name (parse()), a source already decided, or one of the system's that is not shown.
     struct SlotNames {
         std::array<std::optional<std::string>, kSlots> names{};
@@ -2261,13 +2350,19 @@ private:
                                 std::size_t(&effect - lookOf(object)->effects.data())});
     }
 
-    // Every effect of the layer, which then draws as it would without them.
+    // Every effect of the layer, which then draws as it would without them; its picture stays for those that read it.
     void dropEffects(LayerPlan& plan, std::string_view reason)
     {
         for (const AppliedPlan& applied : plan.effects) dropEffect(*plan.object, *applied.instance, reason);
         plan.effects.clear();
+        std::erase_if(plan.canvases, [](const CanvasPlan& canvas) { return canvas.effect.has_value(); });
+    }
+    // The same of one that has no picture.
+    void dropPicture(LayerPlan& plan, std::string_view reason)
+    {
+        dropEffects(plan, reason);
+        m_pictures.at(plan.object->id).why = std::format("whose own picture cannot be made: {}", reason);
         plan.picture.clear();
-        plan.compose.reset();
         plan.canvases.clear();
     }
 
@@ -2962,15 +3057,104 @@ private:
         return firstPicture(image);
     }
 
-    void layer(const SceneObject& object)
+    // The layers whose picture anything in the scene names, but for a layer that names its own.
+    std::set<std::int64_t> layersNamed() const
+    {
+        std::set<std::int64_t> out;
+        const auto take = [&](const std::string& name, std::optional<std::int64_t> by) {
+            if (const auto id = layerNamed(name); id && id != by) out.insert(*id);
+        };
+        const auto takeAll = [&](const TextureSlots& textures, std::optional<std::int64_t> by) {
+            for (const auto& name : textures) {
+                if (name) take(*name, by);
+            }
+        };
+        for (const auto& [file, material] : m_scene.materials) {
+            for (const MaterialPass& pass : material.passes) takeAll(pass.textures, std::nullopt);
+        }
+        for (const auto& [file, effect] : m_scene.effects) {
+            if (!effect) continue;
+            for (const EffectPass& pass : effect->passes) {
+                for (const EffectBind& bind : pass.binds) take(bind.name, std::nullopt);
+            }
+        }
+        for (const SceneObject& object : m_scene.objects) {
+            const ImageObject* const look = lookOf(object);
+            if (look == nullptr) continue;
+            if (look->instance) takeAll(look->instance->textures, object.id);
+            for (const EffectInstance& effect : look->effects) {
+                for (const EffectPassValues& pass : effect.passes) takeAll(pass.textures, object.id);
+            }
+        }
+        return out;
+    }
+
+    // Plans the layer, unless it is; `asked`: for another that reads its picture, so though nothing shows it itself.
+    void planLayer(const SceneObject& object, bool asked)
+    {
+        if (!m_pictures.try_emplace(object.id).second) return;
+        if (const auto* text = std::get_if<TextObject>(&object.content)) {
+            textLayer(object, *text, asked);
+        } else if (const auto* particles = std::get_if<ParticleObject>(&object.content)) {
+            particleLayer(object, *particles);
+        } else {
+            layer(object, asked);
+        }
+        const bool planned = !m_plans.empty() && m_plans.back().object == &object;
+        if (planned && !m_plans.back().canvases.empty()) m_pictures[object.id].state = Pictured::State::Made;
+        else if (planned || asked || reachable(object)) m_pictures[object.id].state = Pictured::State::None;
+        // It may yet be asked for.
+        else m_pictures.erase(object.id);
+    }
+
+    // Whether to plan the layer: it can be shown, or it is `asked` for and could be drawn.
+    bool wanted(const SceneObject& object, bool asked)
+    {
+        return canShow(object) || (asked && !we::hiddenByPuppet(m_scene, object, m_byId));
+    }
+
+    // The finished picture of the layer with that id, planned now if it is not yet, for a pass that samples it; or why there is none.
+    std::expected<Source, std::string> layerPicture(std::int64_t id)
+    {
+        const auto refused = [&](std::string_view why) { return std::unexpected(std::format("it reads the picture of the layer {}, {}", id, why)); };
+        const auto found = m_byId.find(id);
+        if (found == m_byId.end()) return refused("which the scene does not have");
+        const SceneObject& object = *found->second;
+        if (lookOf(object) == nullptr) return refused("which is of a kind whose picture cannot be read yet");
+        const Source source{Source::Kind::Layer, std::nullopt, {placeOf(object), placeOf(object)}};
+        // compileAhead() plans no texts.
+        if (r.m_device == nullptr && std::holds_alternative<TextObject>(object.content)) return source;
+        if (!m_pictures.contains(id)) {
+            if (m_pictureDepth == kMostPictureDepth) return refused("which reads another's in turn, and so on too many times");
+            ++m_pictureDepth;
+            planLayer(object, true);
+            --m_pictureDepth;
+        }
+        const Pictured& picture = m_pictures.at(id);
+        switch (picture.state) {
+        case Pictured::State::Planning:
+            return refused("which itself is made from this one's");
+        case Pictured::State::Made:
+            if (m_pictureReads == kMostPictureReads) return refused(std::format("past the {} times a scene's layers may read another's", kMostPictureReads));
+            ++m_pictureReads;
+            return source;
+        case Pictured::State::None:
+            break;
+        }
+        if (!picture.why.empty()) return refused(picture.why);
+        const auto why = std::ranges::find_if(r.m_notDrawn, [&](const NotDrawn& item) { return item.object == id && !item.effect && !item.what.empty(); });
+        return refused(why == r.m_notDrawn.end() ? std::string("which is not drawn") : "which is not drawn: " + why->what);
+    }
+
+    void layer(const SceneObject& object, bool asked)
     {
         const auto* image = std::get_if<ImageObject>(&object.content);
-        if (image == nullptr || !canShow(object)) return;
+        if (image == nullptr || !wanted(object, asked)) return;
         const Model* model = modelOf(*image);
         if (model == nullptr) return;
         const auto material = m_scene.materials.find(model->material);
         if (material == m_scene.materials.end()) return;
-        LayerPlan plan{&object};
+        LayerPlan plan{&object, !reachable(object)};
         // A helper layer passes on what is behind it, which only its effects change.
         if (!model->passthrough && !model->fullscreen) {
             for (const MaterialPass& pass : material->second.passes) {
@@ -2985,7 +3169,7 @@ private:
                 }
             }
         }
-        if (!image->effects.empty()) {
+        if (!image->effects.empty() || m_read.contains(object.id)) {
             Subject subject{.image = *image, .fullScreen = model->fullscreen, .passthrough = model->passthrough,
                             .rect = rectOf(*image, model->fullscreen), .mesh = meshOf(*image)};
             for (const MaterialPass& pass : material->second.passes) subject.passes.push_back(&pass);
@@ -2994,17 +3178,17 @@ private:
             };
             effects(plan, subject);
         }
-        if (!plan.plain.empty() || !plan.effects.empty()) m_plans.push_back(std::move(plan));
+        if (!plan.plain.empty() || !plan.canvases.empty()) m_plans.push_back(std::move(plan));
     }
 
     // Its words drawn at once, at what the first target needs but no larger than the budget counts them, the
     // size covering the largest screen needs: a closer zoom is prepare()'s to draw, in the room left. Then
     // planned as an image layer whose picture they are.
-    void textLayer(const SceneObject& object, const TextObject& text)
+    void textLayer(const SceneObject& object, const TextObject& text, bool asked)
     {
         // Its words are drawn on the device as they are planned.
         if (r.m_device == nullptr) return;
-        if (lookOf(object) == nullptr || !canShow(object)) return;
+        if (lookOf(object) == nullptr || !wanted(object, asked)) return;
         const auto list = [&](NotDrawn::Kind kind, std::string what) { r.m_notDrawn.push_back({.kind = kind, .object = object.id, .what = std::move(what), .about = aboutOf(kind)}); };
         auto read = textWithFont(text);
         if (!read) return list(NotDrawn::Kind::Text, std::move(read.error()));
@@ -3050,7 +3234,9 @@ private:
             one.push_back(std::move(*out));
             return one;
         };
-        LayerPlan plan{&object};
+        LayerPlan plan{&object, !reachable(object)};
+        plan.text = index;
+        plan.textReserve = reserve;
         for (std::size_t i = 0; i < subject.passes.size(); ++i) {
             auto pending = subject.pass(i, text.look.blendMode);
             if (!pending) {
@@ -3063,8 +3249,7 @@ private:
             pending->front().blend = blendFor(pending->front(), kTextPass.blending);
             plan.plain.push_back(std::move(pending->front()));
         }
-        if (!text.look.effects.empty()) effects(plan, subject);
-        r.m_textReserve = std::min(r.m_textReserve + reserve, kSceneTextBudgetBytes);
+        if (!text.look.effects.empty() || m_read.contains(object.id)) effects(plan, subject);
         m_plans.push_back(std::move(plan));
     }
 
@@ -3514,10 +3699,17 @@ private:
     }
 
     // Compiles the request with what fills its slots, and decides where each slot it samples is filled
-    // from: a source given, a texture named, or the sampler's own default.
-    std::expected<Pending, std::string> preparePass(ProgramRequest request, const SlotNames& slots, Vertices vertices = Vertices::Quads)
+    // from: a source given, a texture named, another layer's picture named so, or the sampler's own default.
+    std::expected<Pending, std::string> preparePass(ProgramRequest request, SlotNames slots, Vertices vertices = Vertices::Quads)
     {
         Pending out;
+        for (std::uint32_t slot = 0; slot < kSlots; ++slot) {
+            const auto layer = slots.names[slot] && !slots.given[slot] ? layerNamed(*slots.names[slot]) : std::nullopt;
+            if (!layer) continue;
+            auto picture = layerPicture(*layer);
+            if (!picture) return std::unexpected(std::move(picture.error()));
+            slots.given[slot] = std::move(*picture);
+        }
         for (std::uint32_t slot = 0; slot < kSlots; ++slot) {
             const auto& given = slots.given[slot];
             request.boundTextures[slot] = slots.names[slot].has_value() || given.has_value() || slots.systemTexture[slot];
@@ -3600,7 +3792,8 @@ private:
     // The layer drawn into a canvas, each effect run over it, and the result laid into the scene: as
     // much of that as builds. An effect that does not is listed and left out alone; when the picture or
     // the laying-in does not, every effect is, and the layer is drawn as it would be without them.
-    // The effects are planned first, so a layer none of whose effects builds compiles nothing more.
+    // The effects are planned first, so a layer none of whose effects builds compiles nothing more, but for the picture
+    // of one that others read.
     void effects(LayerPlan& plan, const Subject& subject)
     {
         const SceneObject& object = *plan.object;
@@ -3610,7 +3803,6 @@ private:
         plan.canvases = {{width, height, false, std::nullopt}, {width, height, false, std::nullopt}};
         // A full-screen layer's rectangle is the scene canvas, placed as it is.
         plan.axes = fullScreen ? std::optional(Axes{1, 0, 0, 1}) : axesOf(object);
-        plan.scale = layerScale(plan.axes, r.m_budgetScale[0], r.m_budgetScale[1], width, height);
         for (const EffectInstance& instance : image.effects) {
             auto applied = effect(plan, image, instance, {width, height}, fullScreen);
             if (!applied) {
@@ -3620,7 +3812,7 @@ private:
             for (Pending& pending : applied->draws) pending.text = subject.text;
             plan.effects.push_back(std::move(*applied));
         }
-        if (plan.effects.empty()) {
+        if (plan.effects.empty() && !m_read.contains(object.id)) {
             plan.canvases.clear();
             return;
         }
@@ -3629,12 +3821,12 @@ private:
         // blend mode, which the laying-in applies.
         for (std::size_t i = 0; i < subject.passes.size(); ++i) {
             auto versions = subject.pass(i, 0);
-            if (!versions) return dropEffects(plan, "the layer's own picture cannot be drawn for its effects: " + versions.error());
+            if (!versions) return dropPicture(plan, "the layer's own picture cannot be drawn apart from the scene: " + versions.error());
             for (Pending& pending : *versions) {
                 // The frame is copied once, before the layer, so it never holds the picture's earlier passes.
                 if (i > 0 && pending.readsFrame()) {
-                    return dropEffects(plan, "a later pass of the layer's own picture reads the frame drawn so far, which its effects' "
-                                             "canvas does not hold");
+                    return dropPicture(plan, "a later pass of the layer's own picture reads the frame drawn so far, which its canvas "
+                                             "does not hold");
                 }
                 pending.part = Draw::Part::Picture;
                 pending.attachment = Attachment::Canvas;
@@ -3646,6 +3838,8 @@ private:
                 plan.picture.push_back(std::move(pending));
             }
         }
+        // A hidden one is never laid in.
+        if (plan.effects.empty() || plan.forOthers) return;
 
         static const MaterialPass kCompose{.shader = std::string(kComposeShader)};
         SlotNames composeSlots;
@@ -3719,12 +3913,12 @@ private:
         std::array<std::size_t, 2> current = previous;
         // INFERRED: the layer's own two pictures by name are what the effect found, "previous"; real
         // scenes write them in the slots the stock effects bind "previous" to.
-        const std::string ownPicture = std::format("{}{}_", kLayerPicturePrefix, plan.object->id);
         const auto source = [&](const std::string& name) -> std::expected<std::optional<Source>, std::string> {
-            const bool own = name == ownPicture + "a" || name == ownPicture + "b";
-            if (name == kPrevious || own) return Source{Source::Kind::Canvas, std::nullopt, previous};
+            if (name == kPrevious || layerNamed(name) == plan.object->id) return Source{Source::Kind::Canvas, std::nullopt, previous};
             if (const auto at = named.find(name); at != named.end()) return Source{Source::Kind::Canvas, std::nullopt, {at->second, at->second}};
             if (name == kFrameTarget) return Source{Source::Kind::Frame, std::nullopt, {}};
+            // Another layer's is preparePass()'s to find.
+            if (layerNamed(name)) return std::nullopt;
             if (name.starts_with(kTargetPrefix) || name.starts_with("_alias_")) {
                 return std::unexpected(std::format("it reads {}, which WallpaperX does not draw yet", shown(name)));
             }
@@ -3940,8 +4134,8 @@ private:
         }
         if (carries.size() > carried.size()) {
             // Two pictures each, of the layer's size whatever the screen's. The scene is not refused for what only this keeps.
-            std::uint64_t kept = plan.bytes().kept;
-            for (const LayerPlan& other : m_plans) kept += other.bytes().kept;
+            std::uint64_t kept = plan.keptBytes();
+            for (const LayerPlan& other : m_plans) kept += other.keptBytes();
             for (const std::string& name : carries) kept += 2 * std::uint64_t(canvasAt(declared.at(name)).width) * canvasAt(declared.at(name)).height * 4;
             if (kept > m_memoryLimit / 2) {
                 return std::unexpected(std::format("with it the scene would keep {} of pictures from one frame to the next, which is more than half of "
@@ -4290,30 +4484,96 @@ private:
 
     // Fits the textures, the canvases, the text pictures and the videos' decoders into m_memoryLimit together. The canvases, at
     // four bytes a pixel each, the text and the decoders are counted first; the textures take what is left, halved as
-    // m_resolution says. Refuses the scene where they cannot, but for textures HighQuality lets past it, and never for the
-    // decoders: it has fewer, or none, where that is what makes it fit.
+    // m_resolution says. Where they cannot, but for textures HighQuality lets past it, or where pictures would be made again more than
+    // kMaxSceneFrameCopies times a frame, each of what reads another layer's picture is left out that does not fit beside the rest,
+    // those earlier in the scene staying rather; and where that is not enough the scene is refused; never for the
+    // decoders: it has fewer, or none, where that is what makes it fit. Leaves the plans laid out (flatten()).
     BudgetPlan budget()
     {
+        BudgetPlan plan;
+        // Why the plans cannot stay as they are; nothing where they can.
+        const auto amiss = [&]() -> std::string_view {
+            if (!flatten()) return kMadeTooOften;
+            // Only what making them again adds: fitted() counts all that is kept.
+            std::uint64_t keptAgain = 0;
+            for (const EffectLayer& layer : r.m_effectLayers) {
+                for (std::size_t c = layer.canvasBegin; layer.again && c < layer.canvasEnd; ++c) {
+                    if (const Canvas& canvas = r.m_canvases[c]; canvas.kept) keptAgain += 2 * std::uint64_t(canvas.width) * canvas.height * 4;
+                }
+            }
+            if (keptAgain > m_memoryLimit / 2) return kKeepsTooMuch;
+            plan = fitted();
+            return r.m_texturesUnder[std::size_t(m_resolution)] ? std::string_view() : kNoMemoryForPicture;
+        };
+        std::string_view why = amiss();
+        if (why.empty()) return plan;
+        if (const std::vector<Reader> readers = this->readers(); !readers.empty()) {
+            const std::vector<LayerPlan> all = m_plans;
+            const std::string_view together = why;
+            // Why each is left out; nothing for one that stays.
+            std::vector<std::string_view> out(readers.size(), together);
+            const auto fitsSo = [&] {
+                m_giveWay.step();
+                why = leave(all, readers, out) ? amiss() : kSourceLeftOut;
+                return why.empty();
+            };
+            // Out one by one they may free nothing, as one picture may have many readers. So all are, and are put back as far as they fit, by halves.
+            if (fitsSo()) {
+                // Of [begin, end), which is out and does not fit whole, for `reason`.
+                const auto putBack = [&](this const auto& self, std::size_t begin, std::size_t end, std::string_view reason) -> void {
+                    if (end - begin == 1) {
+                        out[begin] = reason;
+                        return;
+                    }
+                    const auto whole = [&](std::size_t from, std::size_t to) {
+                        const std::span<std::string_view> half = std::span(out).subspan(from, to - from);
+                        std::ranges::fill(half, std::string_view());
+                        if (fitsSo()) return true;
+                        const std::string_view found = why;
+                        std::ranges::fill(half, found);
+                        self(from, to, found);
+                        return false;
+                    };
+                    const std::size_t middle = begin + (end - begin) / 2;
+                    // Beside one half whole, the other is known not to fit whole.
+                    if (whole(middle, end)) self(begin, middle, reason);
+                    else whole(begin, middle);
+                };
+                putBack(0, readers.size(), together);
+                if (!why.empty()) fitsSo();
+                tellLeftOut(readers, out);
+                return plan;
+            }
+        }
+        const std::uint64_t taken = m_budgetedCanvases + r.m_textReserve;
+        if (m_resolution == TextureResolution::HighQuality) {
+            throw SceneTooLarge(std::format("this scene's effects and text need {} of graphics memory without its pictures, "
+                                                    "and the limit for one scene on this graphics card is {}",
+                                                    mebibytes(taken), mebibytes(m_memoryLimit)));
+        }
+        throw SceneTooLarge(std::format("this scene needs {} of graphics memory even with every picture that can be at half size, "
+                                        "and the limit for one scene on this graphics card is {}",
+                                        mebibytes(taken + plan.bytes), mebibytes(m_memoryLimit)));
+    }
+
+    // The same as flatten() left the plans: nothing in m_texturesUnder for a resolution they do not fit with.
+    BudgetPlan fitted()
+    {
+        r.m_texturesUnder = {};
         // Every texture sampled, once each, in the order first sampled.
+        m_used.clear();
         std::vector<const we::Texture*> textures;
         std::vector<bool> copied;
-        // The most any layer's shared canvases take, and every kept one's two pictures.
-        std::uint64_t shared = 0;
-        std::uint64_t kept = 0;
-        for (const LayerPlan& plan : m_plans) {
-            plan.eachPending([&](const Pending& pending) {
-                for (const Source& source : pending.slots) {
-                    if (!source.parsed || std::ranges::contains(m_used, *source.parsed)) continue;
-                    m_used.push_back(*source.parsed);
-                    textures.push_back(&m_parsed[*source.parsed].file->texture());
-                    copied.push_back(m_parsed[*source.parsed].copy.has_value());
-                }
-            });
-            const CanvasBytes canvases = plan.bytes();
-            shared = std::max(shared, canvases.shared);
-            kept += canvases.kept;
+        for (const Pending& pending : m_flat) {
+            for (const Source& source : pending.slots) {
+                if (!source.parsed || std::ranges::contains(m_used, *source.parsed)) continue;
+                m_used.push_back(*source.parsed);
+                textures.push_back(&m_parsed[*source.parsed].file->texture());
+                copied.push_back(m_parsed[*source.parsed].copy.has_value());
+            }
         }
-        m_budgetedCanvases = shared + kept;
+        Scale scale = r.m_budgetScale;
+        m_budgetedCanvases = r.countedBytes(r.canvasSizes(scale, std::numeric_limits<std::uint64_t>::max()));
         const std::uint64_t taken = m_budgetedCanvases + r.m_textReserve;
         const std::vector<std::uint64_t> decoders = decoderSums();
         BudgetPlan plan;
@@ -4338,17 +4598,147 @@ private:
                 break;
             }
         }
-        if (!r.m_texturesUnder[std::size_t(m_resolution)]) {
-            if (m_resolution == TextureResolution::HighQuality) {
-                throw SceneTooLarge(std::format("this scene's effects and text need {} of graphics memory without its pictures, "
-                                                        "and the limit for one scene on this graphics card is {}",
-                                                        mebibytes(taken), mebibytes(m_memoryLimit)));
-            }
-            throw SceneTooLarge(std::format("this scene needs {} of graphics memory even with every picture that can be at half size, "
-                                            "and the limit for one scene on this graphics card is {}",
-                                            mebibytes(taken + plan.bytes), mebibytes(m_memoryLimit)));
-        }
         return plan;
+    }
+
+    // An effect that reads another layer's picture; or, without one, a layer whose own draws do.
+    struct Reader {
+        const SceneObject* object = nullptr;
+        const EffectInstance* effect = nullptr;
+    };
+    // By a layer's place in the scene's objects, its place in m_plans.
+    std::unordered_map<std::size_t, std::size_t> plansByPlace() const
+    {
+        std::unordered_map<std::size_t, std::size_t> out;
+        for (std::size_t p = 0; p < m_plans.size(); ++p) out.emplace(placeOf(*m_plans[p].object), p);
+        return out;
+    }
+    // Every one of them there is, those to be put back first last: the layers, each after those that read it; the effects of shown layers,
+    // the first in the scene last; and those of hidden ones, each before those of a layer that reads it, as without that no one sees it.
+    std::vector<Reader> readers() const
+    {
+        std::vector<Reader> out;
+        const auto effectsOf = [&](std::size_t p) {
+            for (const AppliedPlan& applied : m_plans[p].effects | std::views::reverse) {
+                if (std::ranges::any_of(applied.draws, readsLayer)) out.push_back({m_plans[p].object, applied.instance});
+            }
+        };
+        const Seen seen = this->seen();
+        std::vector<bool> looked(m_plans.size());
+        // Each after all it reads, so that it is put back before them. As deep as layers read one another, which kMostPictureReads bounds.
+        const auto look = [&](this const auto& self, std::size_t p) -> void {
+            if (looked[p]) return;
+            looked[p] = true;
+            std::ranges::for_each(seen.sources[p] | std::views::reverse, self);
+            if (m_plans[p].forOthers) effectsOf(p);
+        };
+        for (std::size_t p = m_plans.size(); p-- > 0;) {
+            if (!m_plans[p].forOthers) look(p);
+        }
+        for (std::size_t p = m_plans.size(); p-- > 0;) {
+            if (!m_plans[p].forOthers) effectsOf(p);
+        }
+        const auto planOf = plansByPlace();
+        const auto eachOwnRead = [&](const LayerPlan& plan, const auto& fn) {
+            for (const auto* own : {&plan.plain, &plan.picture}) {
+                for (const Pending& pending : *own) eachRead(pending, [&](std::size_t place) { fn(planOf.at(place)); });
+            }
+        };
+        std::vector<std::size_t> readBy(m_plans.size());
+        for (const LayerPlan& plan : m_plans) eachOwnRead(plan, [&](std::size_t source) { ++readBy[source]; });
+        std::set<std::size_t> unread;
+        const auto offer = [&](std::size_t p) {
+            if (readBy[p] == 0 && (std::ranges::any_of(m_plans[p].plain, readsLayer) || std::ranges::any_of(m_plans[p].picture, readsLayer))) unread.insert(p);
+        };
+        for (std::size_t p = 0; p < m_plans.size(); ++p) offer(p);
+        while (!unread.empty()) {
+            const std::size_t last = *unread.rbegin();
+            unread.erase(last);
+            out.push_back({m_plans[last].object, nullptr});
+            eachOwnRead(m_plans[last], [&](std::size_t source) {
+                --readBy[source];
+                offer(source);
+            });
+        }
+        return out;
+    }
+
+    // The hidden layers planned for an effect that was left out after all.
+    void dropUnread()
+    {
+        std::vector<bool> unread(m_plans.size());
+        for (std::size_t p = 0; p < m_plans.size(); ++p) unread[p] = m_plans[p].forOthers;
+        for (const std::size_t p : seen().hidden) unread[p] = false;
+        std::erase_if(m_plans, [&](const LayerPlan& plan) { return unread[std::size_t(&plan - m_plans.data())]; });
+    }
+
+    // Leaves in m_plans `all` but for those of `readers` that are `out`. False where one that stays reads a layer that does not.
+    bool leave(const std::vector<LayerPlan>& all, const std::vector<Reader>& readers, const std::vector<std::string_view>& out)
+    {
+        m_plans = all;
+        const auto planOf = plansByPlace();
+        std::vector<bool> gone(m_plans.size());
+        for (std::size_t i = 0; i < readers.size(); ++i) {
+            if (out[i].empty()) continue;
+            const std::size_t p = planOf.at(placeOf(*readers[i].object));
+            if (readers[i].effect == nullptr) gone[p] = true;
+            else takeOut(m_plans[p], std::size_t(std::ranges::find(m_plans[p].effects, readers[i].effect, &AppliedPlan::instance) - m_plans[p].effects.begin()));
+        }
+        bool whole = true;
+        for (std::size_t p = 0; p < m_plans.size(); ++p) {
+            if (gone[p]) continue;
+            m_plans[p].eachPending([&](const Pending& pending) { eachRead(pending, [&](std::size_t place) { whole = whole && !gone[planOf.at(place)]; }); });
+        }
+        std::erase_if(m_plans, [&](const LayerPlan& plan) { return gone[std::size_t(&plan - m_plans.data())]; });
+        return whole;
+    }
+    // Of `readers` those left out, for what `out` says; but nothing of a hidden layer that no one sees as the plans are now.
+    void tellLeftOut(const std::vector<Reader>& readers, const std::vector<std::string_view>& out)
+    {
+        std::set<const SceneObject*> unseen, layers;
+        for (const Reader& reader : readers) {
+            if (!reachable(*reader.object)) unseen.insert(reader.object);
+        }
+        for (const std::size_t p : seen().hidden) unseen.erase(m_plans[p].object);
+        for (std::size_t i = 0; i < readers.size(); ++i) {
+            if (!out[i].empty() && readers[i].effect == nullptr) layers.insert(readers[i].object);
+        }
+        for (std::size_t i = 0; i < readers.size(); ++i) {
+            if (out[i].empty() || unseen.contains(readers[i].object)) continue;
+            if (readers[i].effect == nullptr) refuse(*readers[i].object, std::string(out[i]));
+            else if (!layers.contains(readers[i].object)) dropEffect(*readers[i].object, *readers[i].effect, out[i]);
+        }
+    }
+
+    // The plan without that effect, whose canvases and number the later ones move up to.
+    static void takeOut(LayerPlan& plan, std::size_t effect)
+    {
+        const auto own = [&](const CanvasPlan& canvas) { return canvas.effect == effect; };
+        const auto first = std::size_t(std::ranges::find_if(plan.canvases, own) - plan.canvases.begin());
+        const std::size_t gone = std::erase_if(plan.canvases, own);
+        for (CanvasPlan& canvas : plan.canvases) {
+            if (canvas.effect && *canvas.effect > effect) --*canvas.effect;
+        }
+        const auto move = [&](std::array<std::size_t, 2>& canvas) {
+            for (std::size_t& at : canvas) at -= at >= first ? gone : 0;
+        };
+        plan.effects.erase(plan.effects.begin() + std::ptrdiff_t(effect));
+        for (AppliedPlan& applied : plan.effects | std::views::drop(effect)) {
+            for (Pending& pending : applied.draws) {
+                --pending.effect;
+                move(pending.target);
+                for (Source& source : pending.slots) {
+                    if (source.kind == Source::Kind::Canvas) move(source.canvas);
+                }
+            }
+            for (auto& step : applied.steps) {
+                if (auto* const copy = std::get_if<EffectLayer::Copy>(&step)) {
+                    move(copy->source);
+                    move(copy->target);
+                }
+            }
+        }
+        if (plan.effects.empty()) plan.compose.reset();
     }
 
     // What the decoders of so many of the scene's videos take at most, from none to as many as may be kept at a time.
@@ -4367,34 +4757,154 @@ private:
         return sums;
     }
 
-    // The plans in drawing order: the passes in m_flat, the records record() walks, and each layer's
-    // canvases, from here on indexed in m_canvases.
-    void flatten()
+    // What is shown, and what that reads, directly or through others. All else decides nothing.
+    struct Seen {
+        // By plan, those whose pictures it reads.
+        std::vector<std::vector<std::size_t>> sources;
+        // By plan: it is wanted at its own place, being shown there or read by one that comes after it. One read only sooner is not.
+        std::vector<bool> atOwnPlace;
+        // The plans that are there for others alone, each after one that reads it.
+        std::vector<std::size_t> hidden;
+    };
+    Seen seen() const
     {
-        const auto add = [&](Pending pending, std::size_t canvasBase, std::optional<std::size_t> layer) {
+        Seen out{std::vector<std::vector<std::size_t>>(m_plans.size()), std::vector<bool>(m_plans.size()), {}};
+        const auto planOf = plansByPlace();
+        for (std::size_t p = 0; p < m_plans.size(); ++p) {
+            m_plans[p].eachPending([&](const Pending& pending) {
+                eachRead(pending, [&, &sources = out.sources[p]](std::size_t place) {
+                    if (!std::ranges::contains(sources, planOf.at(place))) sources.push_back(planOf.at(place));
+                });
+            });
+        }
+        // From the last place down, so that whatever comes after the one looked at is settled. One looked into needs no second look: what it
+        // leads to between the two places has had its own turn since.
+        std::vector<bool> looked(m_plans.size());
+        for (std::size_t p = m_plans.size(); p-- > 0;) {
+            if (m_plans[p].forOthers && !out.atOwnPlace[p]) continue;
+            out.atOwnPlace[p] = true;
+            const auto look = [&](this const auto& self, std::size_t at) -> void {
+                if (looked[at]) return;
+                looked[at] = true;
+                if (m_plans[at].forOthers) out.hidden.push_back(at);
+                for (const std::size_t source : out.sources[at]) {
+                    if (source < p) out.atOwnPlace[source] = true;
+                    else self(source);
+                }
+            };
+            look(p);
+        }
+        return out;
+    }
+
+    // A layer drawn, or its picture made, at one moment of the frame. Each is laid in or read, and one made before its layer's place is read.
+    struct Making {
+        std::size_t plan = 0;
+        // Whose turn it is then, by place in m_plans: its own, or an earlier layer's that reads it.
+        std::size_t turn = 0;
+        // The makings whose pictures it reads, all before it.
+        std::vector<std::size_t> sources;
+        // The layer is shown with it at its own place.
+        bool laidIn = false;
+        bool read = false;
+        // Its m_effectLayers' entry, where it has one.
+        std::optional<std::size_t> layer;
+    };
+    struct Schedule {
+        std::vector<Making> makings;
+        // By plan that is shown, the one that stands at its own place.
+        std::vector<std::size_t> own;
+    };
+    // When each layer's picture is made, how often, and which of them each reader reads. One is enough for all, made at the layer's place or
+    // before its first reader if that comes sooner; but where it takes in the frame behind it, itself or by what it reads, a reader
+    // before its place needs one of what is behind that reader, and its own place another. Nothing where that is too often.
+    std::optional<Schedule> schedule() const
+    {
+        const Seen seen = this->seen();
+        Schedule out;
+        out.own.resize(m_plans.size());
+        std::vector<std::optional<std::size_t>> last(m_plans.size());
+        // The turn from which on its picture is no longer another one: its own place where it reads the frame, or as soon as all it reads is.
+        std::vector<std::size_t> settled(m_plans.size());
+        std::size_t again = 0;
+        const auto make = [&](this const auto& self, std::size_t p, std::size_t turn) -> std::size_t {
+            if (last[p] && out.makings[*last[p]].turn >= std::min(settled[p], turn)) return *last[p];
+            Making making{.plan = p, .turn = turn};
+            const bool readsFrame = m_plans[p].pictureReadsFrame() || std::ranges::any_of(m_plans[p].effects, &AppliedPlan::readsFrame);
+            settled[p] = readsFrame ? p : 0;
+            for (const std::size_t source : seen.sources[p]) {
+                making.sources.push_back(self(source, turn));
+                out.makings[making.sources.back()].read = true;
+                settled[p] = std::max(settled[p], std::min(settled[source], p));
+            }
+            again += last[p].has_value();
+            last[p] = out.makings.size();
+            out.makings.push_back(std::move(making));
+            return *last[p];
+        };
+        for (std::size_t p = 0; p < m_plans.size(); ++p) {
+            if (!seen.atOwnPlace[p]) continue;
+            out.own[p] = make(p, p);
+            if (!m_plans[p].forOthers) out.makings[out.own[p]].laidIn = true;
+            if (again > kMaxSceneFrameCopies) return std::nullopt;
+        }
+        return out;
+    }
+
+    // The plans in drawing order, as they are now: the passes in m_flat, the records record() walks, and each layer's
+    // canvases, from here on indexed in m_canvases. With schedule() the one place that says who reads whose picture: when each is made, how
+    // long it is held and what its size goes by all follow from here (EffectLayer::readers, `until`). False, with nothing laid out, where
+    // schedule() has nothing.
+    bool flatten()
+    {
+        r.m_items.clear();
+        r.m_effectLayers.clear();
+        r.m_canvases.clear();
+        m_flat.clear();
+        std::optional<Schedule> scheduled = schedule();
+        if (!scheduled) return false;
+        Schedule& order = *scheduled;
+        const auto planOf = plansByPlace();
+        const auto layerRead = [&](const Making& by, std::size_t place) -> EffectLayer& {
+            const auto source = std::ranges::find_if(by.sources, [&, from = planOf.at(place)](std::size_t at) { return order.makings[at].plan == from; });
+            return r.m_effectLayers[order.makings[*source].layer.value()];
+        };
+        const auto add = [&](Pending pending, const Making& by, std::size_t canvasBase) {
+            const bool onCanvas = pending.part == Draw::Part::Picture || pending.part == Draw::Part::Effect;
             for (Source& source : pending.slots) {
                 if (source.kind == Source::Kind::Canvas) source.canvas = {source.canvas[0] + canvasBase, source.canvas[1] + canvasBase};
+                if (source.kind != Source::Kind::Layer) continue;
+                EffectLayer& of = layerRead(by, source.canvas[0]);
+                of.readers.push_back({m_flat.size(), onCanvas ? by.layer : std::nullopt});
+                source = {Source::Kind::Canvas, std::nullopt, {of.pictures[0], of.pictures[0]}};
             }
             pending.target = {pending.target[0] + canvasBase, pending.target[1] + canvasBase};
-            pending.layer = layer;
+            pending.layer = by.layer;
             m_flat.push_back(std::move(pending));
             return m_flat.size() - 1;
         };
-        for (LayerPlan& plan : m_plans) {
-            if (plan.effects.empty()) {
-                for (Pending& pending : plan.plain) r.m_items.push_back({Item::Kind::Draw, add(std::move(pending), 0, std::nullopt)});
-                continue;
-            }
+        // Whatever the pass reads is held until the last layer run so far.
+        const auto held = [&](const Pending& pending, const Making& by) {
+            eachRead(pending, [&](std::size_t place) { layerRead(by, place).until = r.m_effectLayers.size() - 1; });
+        };
+        std::vector<bool> entered(m_plans.size());
+        const auto enter = [&](Making& making) {
+            const LayerPlan& plan = m_plans[making.plan];
             const std::size_t layer = r.m_effectLayers.size();
             const std::size_t base = r.m_canvases.size();
-            r.m_items.push_back({Item::Kind::EffectLayer, layer});
+            making.layer = layer;
             EffectLayer out;
             out.node = node(*plan.object);
+            out.object = plan.object->id;
             out.axes = plan.axes;
-            out.readsFrame = plan.ownReadsFrame();
+            out.again = entered[making.plan];
+            out.read = making.read;
+            entered[making.plan] = true;
+            out.readsFrame = plan.pictureReadsFrame();
             out.pictures = {base, base + 1};
             out.canvasBegin = base;
             out.canvasEnd = base + plan.canvases.size();
+            out.until = layer;
             for (const CanvasPlan& canvas : plan.canvases) {
                 Canvas& made = r.m_canvases.emplace_back();
                 made.nominalWidth = canvas.width;
@@ -4402,22 +4912,24 @@ private:
                 made.kept = canvas.kept;
                 made.effect = canvas.effect;
                 made.sizing = canvas.sizing;
+                if (!canvas.kept) continue;
+                made.width = canvas.width;
+                made.height = canvas.height;
             }
-            out.text = plan.compose->text;
-            const auto tagged = [&](Pending pending) { return add(std::move(pending), base, layer); };
+            out.text = plan.text;
+            const auto tagged = [&](const Pending& pending) { return add(pending, making, base); };
             out.plainBegin = m_flat.size();
-            for (Pending& pending : plan.plain) tagged(std::move(pending));
+            if (making.laidIn) std::ranges::for_each(plan.plain, tagged);
             out.plainEnd = out.pictureBegin = m_flat.size();
-            for (Pending& pending : plan.picture) tagged(std::move(pending));
+            for (const Pending& pending : plan.picture) tagged(pending);
             out.pictureEnd = m_flat.size();
-            for (AppliedPlan& applied : plan.effects) {
+            for (const AppliedPlan& applied : plan.effects) {
                 EffectLayer::Applied run{switchOf(*plan.object, *applied.instance), {}, applied.flips, applied.readsFrame, applied.feedback};
                 run.keeps = std::ranges::any_of(plan.canvases, [&](const CanvasPlan& c) { return c.kept && c.effect == out.effects.size(); });
                 std::vector<std::size_t> draws;
-                for (Pending& pending : applied.draws) {
-                    pending.effect = out.effects.size();
+                for (const Pending& pending : applied.draws) {
                     run.timed = run.timed || (run.feedback && pending.compiled->readsFrameTime);
-                    draws.push_back(tagged(std::move(pending)));
+                    draws.push_back(tagged(pending));
                 }
                 for (const auto& step : applied.steps) {
                     if (const auto* draw = std::get_if<std::size_t>(&step)) {
@@ -4431,8 +4943,49 @@ private:
                 }
                 out.effects.push_back(std::move(run));
             }
-            out.compose = tagged(std::move(*plan.compose));
+            out.effectsEnd = m_flat.size();
+            if (plan.compose && making.laidIn) out.compose = tagged(*plan.compose);
             r.m_effectLayers.push_back(std::move(out));
+            plan.eachPending([&](const Pending& pending) { held(pending, making); });
+            r.m_items.push_back({Item::Kind::Picture, layer});
+        };
+        std::vector<bool> counted(m_plans.size());
+        std::uint64_t text = 0;
+        auto next = order.makings.begin();
+        for (std::size_t p = 0; p < m_plans.size(); ++p) {
+            for (; next != order.makings.end() && next->turn == p; ++next) {
+                const LayerPlan& plan = m_plans[next->plan];
+                if (!counted[next->plan]) text += plan.textReserve;
+                counted[next->plan] = true;
+                if (next->read || !plan.effects.empty()) enter(*next);
+            }
+            const LayerPlan& plan = m_plans[p];
+            if (plan.forOthers) continue;
+            const Making& own = order.makings[order.own[p]];
+            if (own.layer) {
+                // Laid in, or drawn without its effects, only here.
+                r.m_items.push_back({Item::Kind::EffectLayer, *own.layer});
+                r.m_effectLayers[*own.layer].until = r.m_effectLayers.size() - 1;
+            }
+            for (const Pending& pending : plan.plain) {
+                held(pending, own);
+                if (!own.layer) r.m_items.push_back({Item::Kind::Draw, add(pending, own, 0)});
+            }
+        }
+        r.m_textReserve = std::min(text, kSceneTextBudgetBytes);
+        return true;
+    }
+
+    // What the plans hold besides, once budget() has settled which they are; none is needed after it.
+    void settle()
+    {
+        // The words' pictures of hidden texts that nothing reads after all.
+        for (std::size_t i = 0; i < r.m_texts.size(); ++i) {
+            if (std::ranges::contains(m_flat, std::optional(i), &Pending::text)) continue;
+            TextLayer& text = r.m_texts[i];
+            r.m_textBytes -= text.picture.bytes();
+            r.releaseText(text.picture);
+            text.layout = {};
         }
         m_plans.clear();
         if (m_scene.clearEnabled) r.m_clearColor = live(m_scene.clearColor);
@@ -4450,7 +5003,7 @@ private:
                                                .hdrFeather = {m_scene.bloomHdrFeather.value_or(Field<double>{}), r.m_settings},
                                                .firstDraw = m_flat.size()});
         if (m_scene.bloomHdrThreshold) r.m_glow->hdrThreshold.emplace(*m_scene.bloomHdrThreshold, r.m_settings);
-        for (Pending& pending : m_glow) add(std::move(pending), 0, std::nullopt);
+        std::ranges::move(m_glow, std::back_inserter(m_flat));
         m_glow.clear();
     }
 
@@ -4567,6 +5120,9 @@ private:
                 case Source::Kind::Text:
                     draw.slots[slot] = {Draw::Slot::Kind::Text, source.canvas, false};
                     break;
+                case Source::Kind::Layer:
+                    // flatten() has made it a Canvas.
+                    break;
                 }
             }
             draw.sharedCopy = pending.sharedCopy;
@@ -4618,11 +5174,6 @@ private:
     {
         r.m_canvasWritten.assign(r.m_canvases.size(), 0);
         if (r.m_canvases.empty()) return;
-        for (Canvas& canvas : r.m_canvases) {
-            if (!canvas.kept) continue;
-            canvas.width = canvas.nominalWidth;
-            canvas.height = canvas.nominalHeight;
-        }
         const CanvasSizes sizes = r.canvasSizes(r.m_canvasScale, r.canvasRoomLeft());
         for (std::size_t i = 0; i < sizes.size(); ++i) {
             r.m_canvases[i].width = sizes[i][0];
@@ -4745,7 +5296,7 @@ private:
             const bool ownValues = pending.part == Draw::Part::Plain || pending.part == Draw::Part::Picture;
             const bool hasPicture = draw.slots[0].kind == Draw::Slot::Kind::Texture && draw.slots[0].index[0] != 0;
             const Uploaded* picture = hasPicture ? r.m_textures[draw.slots[0].index[0]].get() : nullptr;
-            if (ownValues && !copiesPlain(draw) && pending.image->size && !fixed(*pending.image->size)) ++m_movingSizes;
+            if (ownValues && !repeats(draw) && pending.image->size && !fixed(*pending.image->size)) ++m_movingSizes;
             // A glow pass is of no layer: it covers what it draws into, through no node.
             const bool ofLayer = pending.part != Draw::Part::Glow;
             if (ofLayer && !pending.text) draw.rect = rectOf(*pending.image, pending.fullScreen);
@@ -4890,12 +5441,12 @@ private:
         r.m_particleIndexQuads = quads;
     }
 
-    // A picture draw of a layer that has plain ones, whose values are theirs again.
-    bool copiesPlain(const Draw& draw) const
+    // Its values are another draw's again: a picture draw's of a layer that has plain ones, and all of a layer that is there again.
+    bool repeats(const Draw& draw) const
     {
-        if (draw.part != Draw::Part::Picture) return false;
+        if (!draw.layer) return false;
         const EffectLayer& layer = r.m_effectLayers[*draw.layer];
-        return layer.plainBegin != layer.plainEnd;
+        return layer.again || (draw.part == Draw::Part::Picture && layer.plainBegin != layer.plainEnd);
     }
 
     // What a reader of the log would otherwise take for a fault in the drawing.
@@ -4905,7 +5456,7 @@ private:
         std::size_t count = (r.m_clearColor ? both(*r.m_clearColor) : 0) + (r.m_glow ? both(r.m_glow->on) : 0);
         for (const Node& node : r.m_nodes) count += both(node.origin) + both(node.scale) + both(node.angles) + both(node.visible.on);
         for (const Draw& draw : r.m_draws) {
-            if (copiesPlain(draw)) continue;
+            if (repeats(draw)) continue;
             count += both(draw.alpha) + both(draw.brightness) + both(draw.color);
             for (const Resolved<Constant>& constant : draw.constants) count += both(constant);
         }
@@ -5027,7 +5578,20 @@ private:
     std::vector<std::string> m_parsedName;
     std::unordered_map<std::string, std::size_t> m_parsedByName;
     std::unordered_map<std::string, std::expected<Compiled*, std::string>> m_compiled;
+    // In the order the layers were planned, and then the scene's.
     std::vector<LayerPlan> m_plans;
+    // layersNamed(); what became of each layer planned so far, by id; how many layerPicture() is planning one inside the other; and how
+    // often it gave one.
+    std::set<std::int64_t> m_read;
+    struct Pictured {
+        enum class State { Planning, Made, None };
+        State state = State::Planning;
+        // Of None: why one that may be drawn all the same has no picture of its own.
+        std::string why;
+    };
+    std::unordered_map<std::int64_t, Pictured> m_pictures;
+    std::size_t m_pictureDepth = 0;
+    std::size_t m_pictureReads = 0;
     // The glow's passes, in order; none without one.
     std::vector<Pending> m_glow;
     // What budget() settled: the textures to upload, in BudgetPlan's order, and the canvases' share.
@@ -5328,29 +5892,100 @@ SceneRenderer::CanvasSizes SceneRenderer::madeSizes() const
     return sizes;
 }
 
-void SceneRenderer::sizeShared(const EffectLayer& layer, Scale scale, CanvasSizes& sizes) const
+std::vector<double> SceneRenderer::layerScales(Scale scale) const
+{
+    std::vector<double> out(m_effectLayers.size());
+    // Its readers come after it.
+    for (std::size_t l = m_effectLayers.size(); l-- > 0;) {
+        const EffectLayer& layer = m_effectLayers[l];
+        const Canvas& own = m_canvases[layer.pictures[0]];
+        double most = layerScale(layer.axes, scale[0], scale[1], own.nominalWidth, own.nominalHeight);
+        for (const EffectLayer::Reader& reader : layer.readers) {
+            // Taken to show all of it once over, at whatever size it is shown on the target itself.
+            if (!reader.into) {
+                most = 1;
+                break;
+            }
+            const Canvas& on = m_canvases[m_effectLayers[*reader.into].pictures[0]];
+            const double across = double(on.nominalWidth) / own.nominalWidth, along = double(on.nominalHeight) / own.nominalHeight;
+            most = std::max(most, out[*reader.into] * std::max(across, along));
+        }
+        out[l] = std::min(most, 1.0);
+    }
+    return out;
+}
+
+void SceneRenderer::sizeShared(const EffectLayer& layer, double perUnit, CanvasSizes& sizes) const
 {
     const Canvas& picture = m_canvases[layer.pictures[0]];
-    const double s = layerScale(layer.axes, scale[0], scale[1], picture.nominalWidth, picture.nominalHeight);
     for (std::size_t i = layer.canvasBegin; i < layer.canvasEnd; ++i) {
         const Canvas& canvas = m_canvases[i];
-        if (!canvas.kept) sizes[i] = canvasExtent({picture.nominalWidth, picture.nominalHeight}, canvas.sizing, false, s);
+        if (!canvas.kept) sizes[i] = canvasExtent({picture.nominalWidth, picture.nominalHeight}, canvas.sizing, false, perUnit);
     }
 }
 
 std::uint64_t SceneRenderer::countedBytes(const CanvasSizes& sizes) const
 {
-    CanvasBytes bytes;
-    for (const EffectLayer& layer : m_effectLayers) {
-        const CanvasBytes own = canvasBytesOf([&](const auto& add) {
-            for (std::size_t i = layer.canvasBegin; i < layer.canvasEnd; ++i) {
-                add(sizes[i][0], sizes[i][1], m_canvases[i].kept, m_canvases[i].effect);
-            }
-        });
-        bytes.shared = std::max(bytes.shared, own.shared);
-        bytes.kept += own.kept;
+    // At four bytes a pixel.
+    std::uint64_t kept = 0;
+    std::vector<Lying> shared(sizes.size());
+    for (std::size_t i = 0; i < sizes.size(); ++i) {
+        const std::uint64_t bytes = std::uint64_t(sizes[i][0]) * sizes[i][1] * 4;
+        if (m_canvases[i].kept) kept += 2 * bytes;
+        else shared[i].size = bytes;
     }
-    return bytes.shared + bytes.kept;
+    return layOut(shared) + kept;
+}
+
+// Every layer's lie where the one's before it did, so that the block is as large as the layer that needs most: its two pictures,
+// and beside them each of its effects' own canvases, at the same place as its other effects', which have run by then. Only a finished picture
+// others are still to read lies clear of whatever is drawn until the last of them, which goes into the gaps around it.
+VkDeviceSize SceneRenderer::layOut(std::vector<Lying>& canvases) const
+{
+    const auto align = [](VkDeviceSize at, VkDeviceSize alignment) { return (at + alignment - 1) / alignment * alignment; };
+    const auto end = [](const Lying& canvas) { return canvas.offset + canvas.size; };
+    VkDeviceSize block = 0;
+    struct Held {
+        std::size_t canvas = 0;
+        std::size_t until = 0;
+    };
+    std::vector<Held> held;
+    // By where they lie: what the layer's canvases must not cover, and an effect's.
+    std::vector<std::size_t> taken, beside;
+    // In the first gap that takes it; after all of them where nothing is held.
+    const auto place = [&](std::size_t index, std::vector<std::size_t>& among) {
+        Lying& canvas = canvases[index];
+        const bool after = held.empty() && !among.empty();
+        canvas.offset = after ? align(end(canvases[among.back()]), canvas.alignment) : 0;
+        auto before = after ? among.end() : among.begin();
+        for (; before != among.end() && end(canvas) > canvases[*before].offset; ++before) {
+            canvas.offset = align(std::max(canvas.offset, end(canvases[*before])), canvas.alignment);
+        }
+        among.insert(before, index);
+        block = std::max(block, end(canvas));
+    };
+    for (std::size_t l = 0; l < m_effectLayers.size(); ++l) {
+        const EffectLayer& layer = m_effectLayers[l];
+        std::erase_if(held, [&](const Held& other) { return other.until < l; });
+        taken.clear();
+        for (const Held& other : held) taken.push_back(other.canvas);
+        std::ranges::sort(taken, {}, [&](std::size_t i) { return canvases[i].offset; });
+        // The layer's two pictures come before its effects' canvases, and those one effect after another.
+        std::optional<std::size_t> effect;
+        for (std::size_t i = layer.canvasBegin; i < layer.canvasEnd; ++i) {
+            const Canvas& canvas = m_canvases[i];
+            if (canvas.kept) continue;
+            if (!canvas.effect) {
+                place(i, taken);
+                continue;
+            }
+            if (effect != canvas.effect) beside = taken;
+            effect = canvas.effect;
+            place(i, beside);
+        }
+        if (layer.read) held.push_back({layer.pictures[0], layer.until});
+    }
+    return block;
 }
 
 namespace {
@@ -5395,8 +6030,9 @@ SceneRenderer::CanvasSizes SceneRenderer::canvasSizes(Scale& scale, std::uint64_
 {
     CanvasSizes sizes = madeSizes();
     for (;; scale = stepDown(scale)) {
-        for (const EffectLayer& layer : m_effectLayers) sizeShared(layer, scale, sizes);
-        // Smaller steps never take more. The budget's scale, which stepDown() stops on, fits at construction; later,
+        const std::vector<double> perUnit = layerScales(scale);
+        for (std::size_t l = 0; l < m_effectLayers.size(); ++l) sizeShared(m_effectLayers[l], perUnit[l], sizes);
+        // Smaller steps seldom take more, by how they fall into the gaps (layOut()). The budget's scale, which stepDown() stops on, fits at construction; later,
         // words grown since and what m_retired holds may leave too little even for the least.
         if (countedBytes(sizes) <= room || isLeast(scale)) return sizes;
     }
@@ -5406,28 +6042,43 @@ SceneRenderer::CanvasSizes SceneRenderer::textCanvasSizes(std::uint64_t room, bo
 {
     CanvasSizes sizes = madeSizes();
     const std::uint64_t most = std::max(room, countedBytes(sizes));
-    for (const EffectLayer& layer : m_effectLayers) {
-        if (!layer.text) continue;
-        // Sizes the layer's canvases, its kept ones as its words ask or as they are; how many steps below
-        // m_canvasScale the others had to go, or nothing when even the least does not fit.
-        const auto fitted = [&](bool nominal) -> std::optional<int> {
-            for (std::size_t i = layer.canvasBegin; i < layer.canvasEnd; ++i) {
-                const Canvas& canvas = m_canvases[i];
-                if (canvas.kept) sizes[i] = nominal ? std::array{canvas.nominalWidth, canvas.nominalHeight} : std::array{canvas.width, canvas.height};
-            }
-            int down = 0;
-            for (Scale scale = m_canvasScale;; scale = stepDown(scale), ++down) {
-                sizeShared(layer, scale, sizes);
-                if (countedBytes(sizes) <= most) return down;
-                if (isLeast(scale)) return std::nullopt;
-            }
-        };
-        const std::optional<int> asked = fitted(true);
+    // layerScales() at m_canvasScale and each step below it.
+    std::vector<std::vector<double>> perUnit;
+    // Sizes the layer's canvases, its kept ones as its words ask or as they are; how many steps below
+    // m_canvasScale the others had to go, or nothing when even the least does not fit.
+    const auto fitted = [&](std::size_t l, bool nominal) -> std::optional<std::size_t> {
+        const EffectLayer& layer = m_effectLayers[l];
+        for (std::size_t i = layer.canvasBegin; i < layer.canvasEnd; ++i) {
+            const Canvas& canvas = m_canvases[i];
+            if (canvas.kept) sizes[i] = nominal ? std::array{canvas.nominalWidth, canvas.nominalHeight} : std::array{canvas.width, canvas.height};
+        }
+        std::size_t down = 0;
+        for (Scale scale = m_canvasScale;; scale = stepDown(scale), ++down) {
+            if (down == perUnit.size()) perUnit.push_back(layerScales(scale));
+            sizeShared(layer, perUnit[down][l], sizes);
+            if (countedBytes(sizes) <= most) return down;
+            if (isLeast(scale)) return std::nullopt;
+        }
+    };
+    for (std::size_t l = 0; l < m_effectLayers.size(); ++l) {
+        if (!m_effectLayers[l].text) continue;
+        const std::optional<std::size_t> asked = fitted(l, true);
         if (asked == 0) continue;
         fellShort = true;
         // The kept ones take their new size only where that costs the words no sharpness.
-        const std::optional<int> asTheyAre = fitted(false);
-        if (asked && (!asTheyAre || *asked <= *asTheyAre)) fitted(true);
+        const std::optional<std::size_t> asTheyAre = fitted(l, false);
+        if (asked && (!asTheyAre || *asked <= *asTheyAre)) fitted(l, true);
+    }
+    // What a text reads is sized by what it shows of it. After the texts, in what they leave, and never made smaller for want of it.
+    for (std::size_t l = 0; l < m_effectLayers.size(); ++l) {
+        const EffectLayer& layer = m_effectLayers[l];
+        if (layer.text || !layer.read) continue;
+        const CanvasSizes before = sizes;
+        const std::optional<std::size_t> asked = fitted(l, true);
+        if (asked == 0) continue;
+        fellShort = true;
+        const std::size_t own = layer.pictures[0];
+        if (!asked || sizes[own][0] < before[own][0] || sizes[own][1] < before[own][1]) sizes = before;
     }
     return sizes;
 }
@@ -5450,12 +6101,14 @@ bool SceneRenderer::fitCanvases(Scale wanted, Scale least, std::uint64_t room, c
 
 std::size_t SceneRenderer::textsDrawn() const { return m_texts.size(); }
 
-std::int16_t SceneRenderer::textStep(const TextLayer& text, Scale scale) const
+std::int16_t SceneRenderer::textStep(const TextLayer& text, Scale scale, double read) const
 {
+    if (read > 0 && !m_nodes[text.node].shown) return scaleStep(read);
     const Mat4& w = m_nodes[text.node].world.matrix;
     const double x = scale[0];
     const double y = scale[1];
-    return scaleStep(std::max(std::hypot(x * w[0], y * w[1]), std::hypot(x * w[4], y * w[5])));
+    const double own = std::max(std::hypot(x * w[0], y * w[1]), std::hypot(x * w[4], y * w[5]));
+    return scaleStep(std::max(own, read));
 }
 
 void SceneRenderer::releaseText(TextImage& image) noexcept
@@ -5616,9 +6269,20 @@ std::vector<NotDrawn> SceneRenderer::toTell(std::uint32_t width, std::uint32_t h
         }
     }
     const auto unseen = [&](std::int64_t object, About about) { return isHidden(object) && !of(about).contains(object); };
+    // Of a layer whose picture another one's effect reads, the picture with its effects; and where it stands, if that is told of it.
+    const std::vector<bool> readStill = this->readStill();
+    std::set<std::int64_t> read;
+    for (std::size_t l = 0; l < m_effectLayers.size(); ++l) {
+        const EffectLayer& layer = m_effectLayers[l];
+        if (!readStill[l]) continue;
+        read.insert(layer.object);
+        of(About::Look).insert(layer.object);
+        const auto draws = std::span(m_draws).subspan(layer.pictureBegin, layer.effectsEnd - layer.pictureBegin);
+        if (std::ranges::any_of(draws, [&](const Draw& draw) { return draw.usesPlace() && !hiddenForGood(draw, readStill); })) of(About::Place).insert(layer.object);
+    }
     // Particles take the layer's picture as it is without them.
     const auto effectUnseen = [&](std::int64_t object, std::size_t effect) {
-        return isHidden(object) || offForGood(m_showing[m_showingOf.at(object)].effects[effect], now());
+        return (isHidden(object) && !read.contains(object)) || offForGood(m_showing[m_showingOf.at(object)].effects[effect], now());
     };
     // A font only some characters are taken from is listed for no text in particular.
     std::set<std::string> characters;
@@ -5664,6 +6328,7 @@ void SceneRenderer::resizeFor(const EffectLayer& layer, const TextLayout& layout
         m_canvases[i].nominalWidth = width;
         m_canvases[i].nominalHeight = height;
     }
+    m_textsRead.reset();
 }
 
 void SceneRenderer::refreshTexts(std::optional<Scale> scale, bool shrink)
@@ -5678,8 +6343,7 @@ void SceneRenderer::refreshTexts(std::optional<Scale> scale, bool shrink)
         plan.layout = &text.layout;
         plan.held = text.picture.bytes();
         plan.had = plan.step = text.picture.step;
-        plan.need = scale ? textStep(text, *scale) : plan.had;
-        plan.shown = m_nodes[text.node].shown;
+        plan.shown = text.seen;
         // One hidden keeps its old words until it shows, which a prepare() comes before.
         if (!plan.shown) continue;
         const std::size_t font = fontOf(text);
@@ -5696,12 +6360,43 @@ void SceneRenderer::refreshTexts(std::optional<Scale> scale, bool shrink)
         text.laidStyle = style;
         text.font = font;
     }
+    // An effect layer's canvases follow its words; back as they were if the making throws.
+    struct Resized {
+        SceneRenderer& r;
+        std::vector<const EffectLayer*> layers;
+        ~Resized()
+        {
+            for (const EffectLayer* layer : layers) r.resizeFor(*layer, r.m_texts[*layer->text].layout);
+        }
+    } resized{*this, {}};
+    for (const EffectLayer& layer : m_effectLayers) {
+        if (!layer.text || !plans[*layer.text].anew) continue;
+        resized.layers.push_back(&layer);
+        resizeFor(layer, *plans[*layer.text].layout);
+    }
+    // By the new sizes, as what reads a text may be one that changed.
+    if (scale && (!m_textsRead || m_textsRead->scale != *scale)) {
+        TextsRead read{*scale, std::vector<double>(m_texts.size())};
+        if (std::ranges::any_of(m_effectLayers, [](const EffectLayer& layer) { return layer.text && layer.read; })) {
+            const std::vector<double> perUnit = layerScales(*scale);
+            for (std::size_t l = 0; l < m_effectLayers.size(); ++l) {
+                const EffectLayer& layer = m_effectLayers[l];
+                if (layer.text && layer.read) read.perUnit[*layer.text] = std::max(read.perUnit[*layer.text], perUnit[l]);
+            }
+        }
+        m_textsRead = std::move(read);
+    }
+    for (std::size_t i = 0; i < plans.size(); ++i) plans[i].need = scale ? textStep(m_texts[i], *scale, m_textsRead->perUnit[i]) : plans[i].had;
     // Pictures far larger than any view needs go only when their room is wanted: one that pulses would
     // else be drawn again each time round.
     const bool canvasesShort = (m_shortfall || m_fitShortfall || m_textCanvasShort) && m_textBytes > m_textReserve;
     const std::uint64_t canvases = countedBytes(madeSizes());
     const std::uint64_t most = roomBesideParticles();
-    fitTexts(plans, std::min(most - std::min(canvases, most), kSceneTextBudgetBytes), shrink || canvasesShort);
+    const std::uint64_t share = std::min(most - std::min(canvases, most), kSceneTextBudgetBytes);
+    const std::uint64_t left = fitTexts(plans, share, shrink || canvasesShort);
+    // Nor for canvases that were too short in as much room already.
+    const bool onlyTheirs = !shrink && !m_shortfall && !m_fitShortfall;
+    if (canvasesShort && onlyTheirs && canvasRoomBeside(left) <= *m_textCanvasShort) fitTexts(plans, share, false);
 
     std::uint64_t held = m_textBytes;
     struct Fresh {
@@ -5720,20 +6415,6 @@ void SceneRenderer::refreshTexts(std::optional<Scale> scale, bool shrink)
         held += fresh.images.emplace_back(i, makeText(*plan.layout, plan.step)).second.bytes() - plan.held;
     }
 
-    // An effect layer's canvases follow its words; back as they were if the making throws.
-    struct Resized {
-        SceneRenderer& r;
-        std::vector<const EffectLayer*> layers;
-        ~Resized()
-        {
-            for (const EffectLayer* layer : layers) r.resizeFor(*layer, r.m_texts[*layer->text].layout);
-        }
-    } resized{*this, {}};
-    for (const EffectLayer& layer : m_effectLayers) {
-        if (!layer.text || !plans[*layer.text].anew) continue;
-        resized.layers.push_back(&layer);
-        resizeFor(layer, *plans[*layer.text].layout);
-    }
     // Not less what m_retired holds, which is gone in a few frames.
     const std::uint64_t room = canvasRoomBeside(held);
     const bool refit = shrink || !resized.layers.empty() || (m_textCanvasShort && room > *m_textCanvasShort);
@@ -5773,11 +6454,12 @@ std::size_t SceneRenderer::fontOf(const TextLayer& text)
     return m_fonts->font(*m_files, std::string(text.fontNameAt(now()))).value_or(text.font);
 }
 
-void SceneRenderer::fitTexts(std::vector<TextPlan>& plans, std::uint64_t share, bool reclaim) const
+std::uint64_t SceneRenderer::fitTexts(std::vector<TextPlan>& plans, std::uint64_t share, bool reclaim) const
 {
     // Gives each picture the step `stepOf` says; what they all take then.
+    std::uint64_t bytes = 0;
     const auto total = [&](const auto& stepOf) {
-        std::uint64_t bytes = 0;
+        bytes = 0;
         for (TextPlan& plan : plans) {
             if (plan.layout->empty()) continue;
             plan.step = std::int16_t(std::clamp<int>(stepOf(plan), kLeastScale, kMostScale));
@@ -5798,10 +6480,10 @@ void SceneRenderer::fitTexts(std::vector<TextPlan>& plans, std::uint64_t share, 
             return larger(plan) ? plan.need + kGrowHeadroom : reclaim && spare(plan) ? plan.need : plan.had;
         }) <= share ||
         std::ranges::none_of(plans, &TextPlan::redrawn)) {
-        return;
+        return bytes;
     }
     // With what the far too large ones hold.
-    if (total([&](const TextPlan& plan) { return larger(plan) || spare(plan) ? plan.need : plan.had; }) <= share) return;
+    if (total([&](const TextPlan& plan) { return larger(plan) || spare(plan) ? plan.need : plan.had; }) <= share) return bytes;
 
     // Each then goes as many steps below its need as every other; a hidden one as if it showed, so that its
     // showing costs no other picture.
@@ -5819,7 +6501,7 @@ void SceneRenderer::fitTexts(std::vector<TextPlan>& plans, std::uint64_t share, 
         }
         if (most < 0 || lowered(most) > share) {
             total([&](const TextPlan& plan) { return reclaim && spare(plan) ? plan.need : plan.had; });
-            return;
+            return bytes;
         }
     }
     int down = 0;
@@ -5836,6 +6518,7 @@ void SceneRenderer::fitTexts(std::vector<TextPlan>& plans, std::uint64_t share, 
         const bool gains = larger(plan) && step - plan.had >= worth(plan);
         return plan.anew || plan.had > step || gains ? step : plan.had;
     });
+    return bytes;
 }
 
 // Each picture not yet on the GPU copied there, before anything of the frame samples it.
@@ -6072,40 +6755,29 @@ void SceneRenderer::logCanvasesShort(const char* why)
     m_shortfallLogged = true;
 }
 
-// Every canvas not kept lies in one block: a layer's two pictures at its start, and each of its
-// effects' own canvases after them, at the same offsets as its other effects', which have run by then;
-// every layer starting at the block's start again. So the block is as large as the layer that needs
-// most, and every layer draws over what the one before left (from VK_IMAGE_LAYOUT_UNDEFINED, which
+// Every canvas not kept lies in one block, as layOut() says, and is drawn over what another left there (from VK_IMAGE_LAYOUT_UNDEFINED, which
 // record() keeps to).
 VkDeviceSize SceneRenderer::makeSharedCanvases(std::vector<Canvas>& canvases, AllocatedMemory& memory)
 {
     const VkDevice vk = m_device->device();
     VkImageCreateInfo info = canvasImageInfo();
     VkMemoryRequirements block{0, 1, ~0u};
-    const auto align = [](VkDeviceSize at, VkDeviceSize alignment) { return (at + alignment - 1) / alignment * alignment; };
-    for (const EffectLayer& layer : m_effectLayers) {
-        VkDeviceSize pictures = 0;
-        std::map<std::size_t, VkDeviceSize> effectEnds;
-        // The layer's pictures before its effects' own, which start where the pictures end.
-        for (const bool ofEffect : {false, true}) {
-            for (std::size_t i = layer.canvasBegin; i < layer.canvasEnd; ++i) {
-                Canvas& canvas = canvases[i];
-                if (canvas.effect.has_value() != ofEffect || canvas.kept) continue;
-                info.extent = {canvas.width, canvas.height, 1};
-                if (const VkResult result = vkCreateImage(vk, &info, nullptr, &canvas.shared.image); result != VK_SUCCESS) {
-                    throwVkFailure("SceneRenderer: vkCreateImage (effect canvas)", result);
-                }
-                VkMemoryRequirements need{};
-                vkGetImageMemoryRequirements(vk, canvas.shared.image, &need);
-                block.alignment = std::max(block.alignment, need.alignment);
-                block.memoryTypeBits &= need.memoryTypeBits;
-                VkDeviceSize& end = ofEffect ? effectEnds.try_emplace(*canvas.effect, pictures).first->second : pictures;
-                canvas.offset = align(end, need.alignment);
-                end = canvas.offset + need.size;
-                block.size = std::max(block.size, end);
-            }
+    std::vector<Lying> lying(canvases.size());
+    for (std::size_t i = 0; i < canvases.size(); ++i) {
+        Canvas& canvas = canvases[i];
+        if (canvas.kept) continue;
+        info.extent = {canvas.width, canvas.height, 1};
+        if (const VkResult result = vkCreateImage(vk, &info, nullptr, &canvas.shared.image); result != VK_SUCCESS) {
+            throwVkFailure("SceneRenderer: vkCreateImage (effect canvas)", result);
         }
+        VkMemoryRequirements need{};
+        vkGetImageMemoryRequirements(vk, canvas.shared.image, &need);
+        block.alignment = std::max(block.alignment, need.alignment);
+        block.memoryTypeBits &= need.memoryTypeBits;
+        lying[i] = {need.size, need.alignment};
     }
+    block.size = layOut(lying);
+    for (std::size_t i = 0; i < canvases.size(); ++i) canvases[i].offset = lying[i].offset;
     if (block.size > 0) {
         if (block.memoryTypeBits == 0) throw std::runtime_error("SceneRenderer: no memory type holds every effect canvas");
         memory = m_device->memory().allocateMemory(block, "scene-effect-canvases");
@@ -6263,7 +6935,7 @@ const SceneRenderer::CanvasImage& SceneRenderer::canvasImage(std::size_t index, 
 std::size_t SceneRenderer::effectsDrawn() const
 {
     std::size_t out = 0;
-    for (const EffectLayer& layer : m_effectLayers) out += layer.effects.size();
+    for (const EffectLayer& layer : m_effectLayers) out += layer.again ? 0 : layer.effects.size();
     return out;
 }
 
@@ -6683,7 +7355,8 @@ bool SceneRenderer::fitExactly()
     const CanvasSizes madeNow = madeSizes();
     // Per canvas, not per axis: a layer's size follows both axes, and canvasSizes() steps both down together.
     CanvasSizes floor = madeNow;
-    for (const EffectLayer& layer : m_effectLayers) sizeShared(layer, *need, floor);
+    const std::vector<double> perUnit = layerScales(*need);
+    for (std::size_t l = 0; l < m_effectLayers.size(); ++l) sizeShared(m_effectLayers[l], perUnit[l], floor);
     for (std::size_t i = 0; i < floor.size(); ++i) floor[i] = {std::min(floor[i][0], madeNow[i][0]), std::min(floor[i][1], madeNow[i][1])};
     const Scale smaller{std::min(made[0], (*need)[0]), std::min(made[1], (*need)[1])};
     const Scale anyScale{kLeastPerUnit, kLeastPerUnit};
@@ -6953,13 +7626,25 @@ std::array<double, 2> SceneRenderer::parallaxShift(double seconds) const
     return {-camera[0] * amount * m_canvasWidth / 2, -camera[1] * amount * m_canvasHeight / 2};
 }
 
-bool SceneRenderer::hiddenForGood(const Draw& draw) const
+bool SceneRenderer::hiddenForGood(const Draw& draw, const std::vector<bool>& read) const
 {
     if (draw.part == Draw::Part::Glow) return false;
+    if (draw.part == Draw::Part::Effect && offForGood(m_effectLayers[*draw.layer].effects[draw.effect].visible, now())) return true;
+    if ((draw.part == Draw::Part::Effect || draw.part == Draw::Part::Picture) && read[*draw.layer]) return false;
     for (std::optional<std::size_t> node = draw.node; node; node = m_nodes[*node].parent) {
         if (offForGood(m_nodes[*node].visible, now())) return true;
     }
-    return draw.part == Draw::Part::Effect && offForGood(m_effectLayers[*draw.layer].effects[draw.effect].visible, now());
+    return false;
+}
+
+std::vector<bool> SceneRenderer::readStill() const
+{
+    std::vector<bool> read(m_effectLayers.size());
+    // Its readers come after it, and are known first.
+    for (std::size_t l = m_effectLayers.size(); l-- > 0;) {
+        read[l] = std::ranges::any_of(m_effectLayers[l].readers, [&](const EffectLayer::Reader& reader) { return !hiddenForGood(m_draws[reader.draw], read); });
+    }
+    return read;
 }
 
 bool SceneRenderer::followsPointer() const
@@ -6969,10 +7654,11 @@ bool SceneRenderer::followsPointer() const
     const bool parallax = m_parallax && valueAt(m_parallax->on, at);
     if (parallax && valueAt(m_parallax->amount, at) != 0) return true;
     if (!m_readsPointer && !parallax) return false;
+    const std::vector<bool> read = readStill();
     return std::ranges::any_of(m_draws, [&](const Draw& draw) {
         const Compiled& compiled = *draw.compiled;
         const bool reads = compiled.followsPointer() || (draw.particles && m_particleLayers[*draw.particles].followsPointer);
-        return (reads || (parallax && compiled.readsParallax)) && !hiddenForGood(draw);
+        return (reads || (parallax && compiled.readsParallax)) && !hiddenForGood(draw, read);
     });
 }
 
@@ -7169,6 +7855,24 @@ void SceneRenderer::showNodes() const
         node.z = valueAt(node.origin, at)[2] + (parent != nullptr ? parent->z : 0);
         node.carries = node.shown = node.visibleHere && std::abs(node.z) <= kFarthest;
     }
+    for (const TextLayer& text : m_texts) text.seen = m_nodes[text.node].shown;
+    // Each after those that read it.
+    for (const EffectLayer& layer : m_effectLayers | std::views::reverse) {
+        layer.active = false;
+        for (const EffectLayer::Applied& effect : layer.effects) {
+            effect.shown = valueAt(effect.visible.on, at);
+            layer.active = layer.active || effect.shown;
+        }
+        if (layer.text && m_texts[*layer.text].layout.empty() && !m_texts[*layer.text].boxShown(at)) layer.active = false;
+        layer.made = (layer.compose && m_nodes[layer.node].shown && layer.active) ||
+                     std::ranges::any_of(layer.readers, [this](const EffectLayer::Reader& reader) { return visible(m_draws[reader.draw]); });
+        if (!layer.made) continue;
+        // A hidden one's place counts where its shaders are told of it.
+        const auto draws = std::span(m_draws).subspan(layer.pictureBegin, layer.effectsEnd - layer.pictureBegin);
+        const Node& node = m_nodes[layer.node];
+        node.carries = node.carries || std::ranges::any_of(draws, [this](const Draw& draw) { return draw.usesPlace() && visible(draw); });
+        if (layer.text) m_texts[*layer.text].seen = true;
+    }
     for (std::size_t i = m_nodes.size(); i-- > 0;) {
         if (m_nodes[i].carries && m_nodes[i].parent) m_nodes[*m_nodes[i].parent].carries = true;
     }
@@ -7184,14 +7888,6 @@ void SceneRenderer::showNodes() const
     for (const ParticleLayer& layer : m_particleLayers) {
         if (const auto& lent = layer.lent[std::size_t(ParticleLoan::Picture)]; lent && m_nodes[layer.node].shown) m_lenders[*lent].seen = true;
     }
-    for (const EffectLayer& layer : m_effectLayers) {
-        layer.active = false;
-        for (const EffectLayer::Applied& effect : layer.effects) {
-            effect.shown = valueAt(effect.visible.on, at);
-            layer.active = layer.active || effect.shown;
-        }
-        if (layer.text && m_texts[*layer.text].layout.empty() && !m_texts[*layer.text].boxShown(at)) layer.active = false;
-    }
     if (m_glow) m_glow->shown = glowDrawn() && valueAt(m_glow->on, at);
 }
 
@@ -7199,7 +7895,8 @@ void SceneRenderer::showNodes() const
 bool SceneRenderer::visible(const Draw& draw) const
 {
     if (draw.part == Draw::Part::Glow) return m_glow->shown;
-    if (!m_nodes[draw.node].shown) return false;
+    const bool picture = draw.part == Draw::Part::Picture || draw.part == Draw::Part::Effect;
+    if (picture ? !m_effectLayers[*draw.layer].made : !m_nodes[draw.node].shown) return false;
     if (draw.text && (draw.part == Draw::Part::Plain || draw.part == Draw::Part::Picture)) {
         const TextLayer& text = m_texts[*draw.text];
         const bool box = text.boxShown(now());
@@ -7212,10 +7909,11 @@ bool SceneRenderer::visible(const Draw& draw) const
     case Draw::Part::Plain:
         return !layer.active;
     case Draw::Part::Picture:
+        return true;
     case Draw::Part::Compose:
         return layer.active;
     case Draw::Part::Effect:
-        return layer.active && layer.effects[draw.effect].shown;
+        return layer.effects[draw.effect].shown;
     case Draw::Part::Glow:
         break;
     }
@@ -7286,19 +7984,19 @@ void SceneRenderer::eachSource(OnField&& field, OnSheet&& sheet, OnTime&& time, 
         }
     }
     for (const TextLayer& text : m_texts) {
-        if (m_nodes[text.node].shown) eachTextField(text, at, field);
+        if (text.seen) eachTextField(text, at, field);
     }
     for (const Node& node : m_nodes) {
-        if (node.parent && !m_nodes[*node.parent].visibleHere) continue;
+        if (node.parent && !m_nodes[*node.parent].visibleHere && !node.carries) continue;
         field(node.visible.on);
         // Which may bring it near enough.
-        if (node.visibleHere) field(node.origin);
+        if (node.visibleHere || node.carries) field(node.origin);
         if (!node.carries) continue;
         field(node.scale);
         field(node.angles);
     }
     for (const EffectLayer& layer : m_effectLayers) {
-        if (!m_nodes[layer.node].shown) continue;
+        if (!m_nodes[layer.node].shown && !layer.made) continue;
         for (const EffectLayer::Applied& effect : layer.effects) field(effect.visible.on);
         if (std::ranges::any_of(layer.effects, [](const EffectLayer::Applied& e) { return e.shown && e.feedback; })) carried();
     }
@@ -8574,27 +9272,67 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
     sendAlbums(cmd);
     clearKept(cmd);
 
-    // Each pass but the last ends where a layer that is shown reads the frame drawn so far, or runs its
-    // effects.
-    std::size_t splitsLeft = 0;
+    std::ranges::fill(m_canvasWritten, 0);
+
+    // What the frame is made of, in order. The first pass on the target clears it; it ends for whatever is done aside, and the next begins
+    // only once there is something to draw on it, or as the last, which leaves the target as it is handed on.
+    struct Step {
+        // Copy: the frame drawn so far, for what reads it. Picture: of m_effectLayers[index]. Draw: m_draws[index], with its set.
+        enum class Kind { Begin, Copy, Picture, Glow, Draw };
+        Kind kind = Kind::Begin;
+        std::size_t index = 0;
+        std::uint32_t set = 0;
+    };
+    std::vector<Step> steps;
     if (region) {
+        bool begun = true;
+        // Nothing was drawn since the last copy.
+        bool copied = false;
         FrameCopies copies;
+        const auto aside = [&](Step step) {
+            begun = false;
+            steps.push_back(step);
+        };
+        const auto copy = [&] {
+            if (!std::exchange(copied, true)) aside({Step::Kind::Copy});
+        };
+        const auto onTarget = [&](std::size_t index, std::uint32_t set) {
+            const Draw& draw = m_draws[index];
+            if (!recorded(draw)) return;
+            if (copies.before(draw.readsFrame, draw.sharedCopy)) copy();
+            if (!std::exchange(begun, true)) steps.push_back({Step::Kind::Begin});
+            steps.push_back({Step::Kind::Draw, index, set});
+            copied = false;
+        };
         for (const Item& item : m_items) {
             if (item.kind == Item::Kind::Draw) {
-                const Draw& draw = m_draws[item.index];
-                splitsLeft += recorded(draw) && copies.before(draw.readsFrame, draw.sharedCopy);
+                onTarget(item.index, m_draws[item.index].image());
                 continue;
             }
             const EffectLayer& layer = m_effectLayers[item.index];
-            if (!m_nodes[layer.node].shown) continue;
-            if (layer.active) {
-                ++splitsLeft;
+            if (item.kind == Item::Kind::Picture) {
+                if (!layer.made) continue;
+                if (layer.readsFrame || std::ranges::any_of(layer.effects, [](const EffectLayer::Applied& e) { return e.shown && e.readsFrame; })) copy();
+                aside({Step::Kind::Picture, item.index});
                 continue;
             }
-            for (std::size_t d = layer.plainBegin; d < layer.plainEnd; ++d) splitsLeft += recorded(m_draws[d]) && copies.before(m_draws[d].readsFrame, m_draws[d].sharedCopy);
+            if (!m_nodes[layer.node].shown) continue;
+            if (layer.active) {
+                onTarget(layer.compose.value(), layer.endsOn());
+            } else {
+                for (std::size_t d = layer.plainBegin; d < layer.plainEnd; ++d) onTarget(d, m_draws[d].image());
+            }
         }
-        if (m_glow && m_glow->shown) ++splitsLeft;
+        // Over the finished frame: its copy brought down through the glow's pictures, then laid back
+        // with the glow added.
+        if (m_glow && m_glow->shown) {
+            copy();
+            aside({Step::Kind::Glow});
+            onTarget(m_glow->firstDraw + kGlowPictures, 0);
+        }
+        if (!begun) steps.push_back({Step::Kind::Begin});
     }
+    std::size_t passesLeft = std::size_t(std::ranges::count(steps, Step::Kind::Begin, &Step::kind));
     const VkClearValue black{{{0.0f, 0.0f, 0.0f, 1.0f}}};
     const auto begin = [&](bool first, bool last) {
         VkRenderPassBeginInfo info{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
@@ -8612,7 +9350,7 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
         vkCmdSetScissor(cmd, 0, 1, &scissor);
     };
 
-    begin(true, splitsLeft == 0);
+    begin(true, passesLeft == 0);
     if (region) {
         // The canvas in its clear colour; outside it, black, as every position mode leaves it.
         const Crop& to = region->target;
@@ -8677,17 +9415,6 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
             vkCmdBindIndexBuffer(cmd, m_indices.buffer, 0, VK_INDEX_TYPE_UINT16);
             const std::uint32_t first = draw.firstVertex + (draw.quadPerFrame ? std::uint32_t(draw.frame) * kQuadVertices : 0);
             vkCmdDrawIndexed(cmd, draw.indexCount, 1, draw.firstIndex, std::int32_t(first), 0);
-        };
-        FrameCopies copies;
-        const auto onTarget = [&](const Draw& draw) {
-            if (!recorded(draw)) return;
-            if (copies.before(draw.readsFrame, draw.sharedCopy)) {
-                --splitsLeft;
-                vkCmdEndRenderPass(cmd);
-                copyFrame();
-                begin(false, splitsLeft == 0);
-            }
-            issue(draw, draw.image());
         };
         const auto ownPass = [&](VkFramebuffer framebuffer, std::uint32_t width, std::uint32_t height, bool clear, const auto& drawOn) {
             const VkClearValue transparent{};
@@ -8758,22 +9485,17 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
                                  std::uint32_t(after.size()), after.data());
             m_canvasWritten[to] = 1;
         };
-        // The layer into its first picture, each effect shown over it in turn, and the result laid in.
+        // The layer into the picture it begins on, and each effect shown over it in turn.
         // An effect's steps run whole on every frame, so a kept canvas a setting changes shows the
         // change at once; one that reads its own picture reads it as it was before this time's step.
-        const auto runEffects = [&](std::size_t index) {
+        const auto makePicture = [&](std::size_t index) {
             const EffectLayer& layer = m_effectLayers[index];
-            --splitsLeft;
-            vkCmdEndRenderPass(cmd);
-            const auto readsFrame = [](const EffectLayer::Applied& e) { return e.shown && e.readsFrame; };
-            if (layer.readsFrame || std::ranges::any_of(layer.effects, readsFrame)) copyFrame();
-            std::fill(m_canvasWritten.begin() + std::ptrdiff_t(layer.canvasBegin), m_canvasWritten.begin() + std::ptrdiff_t(layer.canvasEnd), 0);
-            onCanvas(layer.pictures[0], 0, [&] {
+            std::uint32_t parity = layer.beginsOn();
+            onCanvas(layer.pictures[parity], 0, [&] {
                 for (std::size_t d = layer.pictureBegin; d < layer.pictureEnd; ++d) {
                     if (drawn(m_draws[d])) issue(m_draws[d], m_draws[d].image());
                 }
             });
-            std::uint32_t parity = 0;
             for (std::size_t e = 0; e < layer.effects.size(); ++e) {
                 const EffectLayer::Applied& effect = layer.effects[e];
                 if (!effect.shown) continue;
@@ -8793,36 +9515,34 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
                 }
                 if (effect.flips) parity ^= 1;
             }
-            begin(false, splitsLeft == 0);
-            issue(m_draws[layer.compose], parity);
         };
 
-        for (const Item& item : m_items) {
-            if (item.kind == Item::Kind::Draw) {
-                onTarget(m_draws[item.index]);
-                continue;
+        bool begun = true;
+        for (const Step& step : steps) {
+            const bool onTarget = step.kind == Step::Kind::Begin || step.kind == Step::Kind::Draw;
+            if (!onTarget && std::exchange(begun, false)) vkCmdEndRenderPass(cmd);
+            switch (step.kind) {
+            case Step::Kind::Begin:
+                begin(false, --passesLeft == 0);
+                begun = true;
+                break;
+            case Step::Kind::Copy:
+                copyFrame();
+                break;
+            case Step::Kind::Picture:
+                makePicture(step.index);
+                break;
+            case Step::Kind::Glow:
+                for (std::size_t p = 0; p < kGlowPictures; ++p) {
+                    const Framing::GlowPicture& picture = framing.glow[p];
+                    const Draw& draw = m_draws[m_glow->firstDraw + p];
+                    ownPass(picture.image.framebuffer, picture.width, picture.height, true, [&] { issue(draw, 0); });
+                }
+                break;
+            case Step::Kind::Draw:
+                issue(m_draws[step.index], step.set);
+                break;
             }
-            const EffectLayer& layer = m_effectLayers[item.index];
-            if (!m_nodes[layer.node].shown) continue;
-            if (layer.active) {
-                runEffects(item.index);
-            } else {
-                for (std::size_t d = layer.plainBegin; d < layer.plainEnd; ++d) onTarget(m_draws[d]);
-            }
-        }
-        // Over the finished frame: its copy brought down through the glow's pictures, then laid back
-        // with the glow added.
-        if (m_glow && m_glow->shown) {
-            --splitsLeft;
-            vkCmdEndRenderPass(cmd);
-            copyFrame();
-            for (std::size_t p = 0; p < kGlowPictures; ++p) {
-                const Framing::GlowPicture& picture = framing.glow[p];
-                const Draw& draw = m_draws[m_glow->firstDraw + p];
-                ownPass(picture.image.framebuffer, picture.width, picture.height, true, [&] { issue(draw, 0); });
-            }
-            begin(false, splitsLeft == 0);
-            issue(m_draws[m_glow->firstDraw + kGlowPictures], 0);
         }
     }
     vkCmdEndRenderPass(cmd);

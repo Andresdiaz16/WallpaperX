@@ -583,19 +583,22 @@ void blendMode()
     checkPixel(*frame, 150, 75, {128, 128, 128, 255}, "the frame's bottom-right quarter is read under the bottom right");
 }
 
-// GOAL: a slot the program samples but nothing names is filled with white, and a layer reading what
-//       effects draw is refused, listed, and leaves the rest of the scene drawn.
+// GOAL: a slot the program samples but nothing names is filled with white, and a layer whose own material
+//       reads that layer's own finished picture is refused, listed, and leaves the rest of the scene drawn.
+// CONTROL: control_batch.sh 2026-12-26 (T81a), restored green, Lavapipe, --phase slots: backend/daemon/we_render/scene_renderer.cpp
+//       refuse() listing nothing for such a layer (t_slots) -> "FAIL: the refused layer is listed by its id"; --phase gapsSaid
+//       (t_said) -> "FAIL: told: pictures, and how others look".
 void slots()
 {
     const auto frame = draw(sceneJson(R"(
-        {"id": 1, "image": "models/placeholder.json", "origin": "25 25 0", "size": "40 40"},
-        {"id": 7, "image": "models/elsewhere.json", "origin": "75 25 0", "size": "40 40"})"),
+        {"id": 7, "image": "models/placeholder.json", "origin": "25 25 0", "size": "40 40"},
+        {"id": 1, "image": "models/elsewhere.json", "origin": "75 25 0", "size": "40 40"})"),
                             200, 100);
     if (!frame) return;
     const std::vector<NotDrawn>& notDrawn = frame->notDrawn;
     checkPixel(*frame, 30, 30, kRed, "an unnamed slot multiplies by white");
     checkPixel(*frame, 150, 50, kClear, "a refused layer draws nothing");
-    const bool listed = notDrawn.size() == 1 && notDrawn[0].kind == NotDrawn::Kind::Layer && notDrawn[0].object == 7;
+    const bool listed = notDrawn.size() == 1 && notDrawn[0].kind == NotDrawn::Kind::Layer && notDrawn[0].object == 1;
     check(listed, "the refused layer is listed by its id");
     check(partlySupported(notDrawn) == "partly supported, not drawn yet: some pictures", "the refusal is named for a person");
 }
@@ -710,9 +713,9 @@ void checkQuarters(const Drawn& drawn, int x0, int y0, int x1, int y1, const std
 //       blendMode has) passes with the copy read a few pixels off, which is what a copy taken from the
 //       target's corner instead of the canvas's band gives under Fit. Two multiplies by half give a
 //       quarter, so a second layer reading a stale copy (a half) shows.
-// CONTROL: backend/daemon/we_render/scene_renderer.cpp, record(): copy.srcOffset = {0, 0, 0} -> the
-//       "fit 100x100" lines red; the frame copied for the first reading layer only -> all three
-//       "two readers in a row" groups red.
+// CONTROL: control_batch.sh (T81b, 2026-12-26, Lavapipe, each restored green), --phase frameReads, backend/daemon/we_render/scene_renderer.cpp, record():
+//       copyFrame() with copy.srcOffset = {0, 0, 0} -> "FAIL: two readers in a row, fit 100x100: ..."; onTarget() not taking the copy for out of date
+//       once something is drawn, so that only the first reading layer has one -> "FAIL: two readers in a row, cover 200x100: ...".
 void frameReads()
 {
     const std::string scene = sceneJson(R"(
@@ -5813,7 +5816,7 @@ void effectPasses()
 //       an effect whose visibility a setting turns off leaves the layer drawn as it is; an effect that
 //       uses the clock makes the scene move.
 // CONTROL (control_batch.sh, we_render --phase effectSettings, T36a; each restored green), in
-//       backend/daemon/we_render/scene_renderer.cpp: showNodes() taking every effect as shown ->
+//       backend/daemon/we_render/scene_renderer.cpp: showNodes() taking every effect as shown (again T81b) ->
 //       "FAIL: an effect turned off by its setting leaves the layer as it is"; compile() setting
 //       readsTime false -> "FAIL: an effect that uses the clock is due a frame at every moment".
 //       apply() returning false -> "FAIL: apply() reports the effect's setting changed" and "... the
@@ -5882,10 +5885,10 @@ void effectFailure()
 
 // GOAL: the canvases are one block every layer's take in turn, so a second, smaller layer with effects
 //       adds nothing to it; a scene whose canvases are past the limit on their own is refused.
-// CONTROL (control_batch.sh, we_render --phase effectCanvases, T40b; each restored green), in
-//       backend/daemon/we_render/scene_renderer.cpp: makeSharedCanvases()'s block summing each
-//       canvas instead of taking the furthest end -> "FAIL: a second, smaller layer with effects
-//       takes no canvas memory of its own"; budget() refusing nothing (T46a) -> "FAIL: a scene whose
+// CONTROL (control_batch.sh, we_render --phase effectCanvases, T81b; each restored green), in
+//       backend/daemon/we_render/scene_renderer.cpp: layOut() placing each layer's canvases after those of
+//       the layers before it -> "FAIL: a second, smaller layer with effects
+//       takes no canvas memory of its own"; budget() refusing nothing -> "FAIL: a scene whose
 //       canvases are past the limit is refused with both figures".
 void effectCanvases()
 {
@@ -6884,13 +6887,13 @@ bool listsKind(const std::vector<NotDrawn>& items, NotDrawn::Kind kind)
 //       as render passes begun (the glow adds exactly four: three pictures and the reopened target),
 //       measured on the steady glow-on frame, not the first, which may set things up.
 // CONTROL: control_batch.sh, we_render --phase sceneGlow, backend/daemon/we_render/scene_renderer.cpp
-//       (T39a, NVIDIA with validation, each restored green): record()'s glow block (and its split count)
-//       made `false && ...` -> "FAIL: the glow brightens what is over the threshold by the strength";
+//       (T39a, NVIDIA with validation, each restored green; the two of record() T81b, Lavapipe): record() listing no Glow step
+//       and no draw after it -> "FAIL: the glow brightens what is over the threshold by the strength";
 //       glowDraws() giving the last pass Blend::Add -> "FAIL: the glow leaves what is under the threshold
 //       as it is"; eachSource() taking a glow draw as moving with time -> "FAIL: a glow leaves a still
 //       scene still"; apply() not storing Slider settings (still answering true) -> "FAIL: a glow strength
-//       bound to a setting follows it in the next frame"; record() running the glow's three picture
-//       passes whatever `shown`, only the combine kept to it -> "FAIL: a glow a setting turns off runs
+//       bound to a setting follows it in the next frame"; record() listing the Glow step, which makes its three
+//       pictures, whatever `shown`, only the draw after it kept to that -> "FAIL: a glow a setting turns off runs
 //       none of its four passes" alone (the pixel stayed grey); apply() calling vkCreateShaderModule ->
 //       "FAIL: changing the glow's settings makes no shader module" alone (re-run T40c); apply() calling
 //       vkCreateGraphicsPipelines, for none -> "FAIL: changing the glow's settings makes no pipeline" (T40c;
@@ -7306,13 +7309,13 @@ void textSubstitutes()
 // CONTROL: control_batch.sh, we_render --phase textBackground, backend/daemon/we_render/scene_renderer.cpp (T40a,
 //       each restored green), the FAIL line its check's own text: drawn() drawing no layer without words ->
 //       "blank words leave the background ...", "words a setting empties ..."; the box drawn second -> "words
-//       are drawn over their background"; showNodes() turning effects off without words -> "a background with
+//       are drawn over their background"; showNodes() turning effects off without words (again T81b) -> "a background with
 //       no words keeps its effects"; boxShown() not reading the setting -> "a background turned off is gone",
 //       "blank words with their background turned off ..."; boxShown() false -> "a background turned on again
 //       shows"; drawn() wanting the box for the words too -> "words without their background ..."; the box's
-//       alpha not 0 when off -> "an effect's canvas is clear ..."; refreshTexts() drawing every time ->
+//       alpha not 0 when off -> "an effect's canvas is clear ..."; refreshTexts() drawing every time (again T81b) ->
 //       "turning a background on draws no words again"; makeText() drawing an empty layout -> "backgrounds
-//       with no words take no picture"; the effect's draw left out -> its three lines on words and background.
+//       with no words take no picture"; the effect's draw left out of record()'s makePicture() (again T81b) -> its three lines on words and background.
 void textBackground()
 {
     const Files effect = effectFiles("invert", R"({"material": "materials/effects/invert.json"})", "", {{"invert", kInvert}});
@@ -7363,7 +7366,7 @@ void textBackground()
 //       eighth: small enough on this target that its other canvases are made smaller than that and grow with
 //       the zoom, as a kept one must not. Smaller words would meet the least canvas side at every zoom.
 // CONTROL: control_batch.sh, we_render --phase textKeptCanvas, backend/daemon/we_render/scene_renderer.cpp (T40b,
-//       each restored green): kept canvases sized as the others are -> "FAIL: a text's kept canvas is its words'
+//       each restored green; sizeShared() and textCanvasSizes() T81b): sizeShared() sizing kept canvases as the others -> "FAIL: a text's kept canvas is its words'
 //       size ..."; remake() making every kept canvas again -> "FAIL: a text's kept canvas carries on ...";
 //       textCanvasSizes() leaving kept canvases as they are -> "FAIL: a text's kept canvas follows ..." and "...
 //       starts again ..."; the draws given the rectangle "A" had -> "FAIL: a text's kept canvas covers ...".
@@ -7422,10 +7425,10 @@ void drawUnwaited(Live& scene)
 // WHY-THIS-SHAPE: without a first target the canvases are made at 372 MiB, leaving 12 for three texts that
 //       ask 8 each at a zoom of 4; keep() then makes the canvases small. Images created tell a redraw.
 // CONTROL: control_batch.sh, we_render --phase textRoom, backend/daemon/we_render/scene_renderer.cpp (T40b, each
-//       restored green), the FAIL line its check's own text: refreshTexts() drawing a text that fell short again
+//       restored green; those of refreshTexts() and the effect's draw T81b), the FAIL line its check's own text: refreshTexts() drawing a text that fell short again
 //       each time -> "a text short of room is not drawn again ..."; keep() not refreshing the texts -> "... is
 //       drawn larger once there is room"; textLayer() setting aside the size the words are
-//       drawn at, not planned for (T46a) -> "text is budgeted at the size the largest screen asks"; refreshTexts() sizing every layer's canvases for the room
+//       drawn at, not planned for (T46a) -> "text is budgeted at the size the largest screen asks"; refreshTexts() sizing every layer's canvases for the room, by canvasSizes() in place of textCanvasSizes()
 //       -> "words that outgrow the room leave other layers' ..."; the effect's draw left out -> "words on
 //       canvases made small ...".
 void textRoom()
@@ -7558,11 +7561,11 @@ std::string halvedIn(const SceneRenderer& renderer)
 // WHY-THIS-SHAPE: without a first target the canvases are of the layer's own 40 x 20, twice, so what the scene
 //       takes is known to the byte and each limit is at an edge: a limit between two would let an off-by-one
 //       or a thing left uncounted pass.
-// CONTROL: (control_batch.sh, T46a, each restored green, we_render --phase fitted) in backend/daemon/we_render/scene_renderer.cpp
+// CONTROL: (control_batch.sh, T81b, each restored green, we_render --phase fitted) in backend/daemon/we_render/scene_renderer.cpp
 //       budget(): refusing nothing -> "FAIL: a scene one byte over ..."; dropping the effects of a scene with
-//       pictures halved -> "FAIL: no effect is left out ..."; the canvases not counted -> "FAIL: at a limit of ...";
-//       the need given unhalved -> "FAIL: the refusal gives what the scene needs ..."; build() uploading its
-//       placeholder before budget() -> "FAIL: a scene refused sends no picture ...".
+//       pictures halved -> "FAIL: no effect is left out ..."; fitted() not counting the canvases -> "FAIL: at a limit of ...";
+//       the need given unhalved in budget()'s refusal -> "FAIL: the refusal gives what the scene needs ..."; build() uploading its
+//       placeholder before budget() (T46a) -> "FAIL: a scene refused sends no picture ...".
 void fitted()
 {
     if (gpu() == nullptr) return;
@@ -7719,7 +7722,7 @@ void sameVerdict()
 // WHY-THIS-SHAPE: the same words and limit twice, once reached while running and once built with, so the running
 //       half cannot pass for a scene that fitted all along. CanvasShortfall::Throw is the pass's own, which may
 //       refuse for memory.
-// CONTROL: (control_batch.sh, T46a, each restored green, we_render --phase runningPastLimit) in backend/daemon/we_render/scene_renderer.cpp:
+// CONTROL: (control_batch.sh, T81b, each restored green, we_render --phase runningPastLimit) in backend/daemon/we_render/scene_renderer.cpp:
 //       textCanvasSizes() refusing a scene where it falls short -> "FAIL: a running scene is not refused ...";
 //       budget() refusing nothing -> "FAIL: the same scene built with those words is refused".
 void runningPastLimit()
@@ -7775,14 +7778,14 @@ void runningPastLimit()
 //       changes what each needs and not its words. The effect layer's canvases take 365 MiB, which fit the
 //       384 beside its own picture and not beside three more at 8 MiB. Waits are counted with frames just
 //       submitted and not waited for, as a wait for one already done is no wait.
-// CONTROL: control_batch.sh, we_render --phase textGivesBack, backend/daemon/we_render/scene_renderer.cpp (T40b,
+// CONTROL: control_batch.sh, we_render --phase textGivesBack, backend/daemon/we_render/scene_renderer.cpp (prepare() waiting T40b, all others T81b,
 //       each restored green), the FAIL line its check's own text. prepare() waiting for every frame -> "room is
 //       given back with no wait ..." and "a text layer's canvases grow with no wait ..."; the texts' bound not
 //       taken -> "texts past their room ...", "texts that all need more ..."; refreshTexts() always asking for
 //       room back -> "pictures larger than they need stay ..."; fitTexts() leaving pictures as they are where
 //       room is short -> "... give their room ..."; no text redrawn for a gain -> "the text that grew last ...";
 //       refreshTexts() drawing one that fell short again each time -> "texts short of room are not ...";
-//       remake() run while canvases are short -> "canvases short of room ..."; `refit` without m_textCanvasShort,
+//       refreshTexts() calling remake() while canvases are short, and that making them though their sizes stand (either alone changes nothing) -> "canvases short of room ..."; `refit` without m_textCanvasShort,
 //       then room not asked back for canvases -> "... canvases grow to their size ..."; the effect's draw left
 //       out -> "the words are drawn on their canvases grown"; a kept canvas always given its new size -> "a kept
 //       canvas stays ...".
@@ -8947,7 +8950,7 @@ void gapsSaid()
         {{"an effect's target of finer steps", pictured(1, withEffects(effected("fine"))), "", askingEffects()}, "some effects"},
         {{"its own camera", pictured(1), R"(, "zoom": 1.5)"}, "its own camera view"},
         {{"how a picture's edge looks", pictured(1, R"(, "clampuvs": false)")}, "how some pictures look"},
-        {{"pictures, and how others look", listOf({pictured(1, R"(, "clampuvs": false)"), pictured(7, "", "elsewhere")})}, "some pictures and how others look"},
+        {{"pictures, and how others look", listOf({pictured(7, R"(, "clampuvs": false)"), pictured(1, "", "elsewhere")})}, "some pictures and how others look"},
         {{"how a date is written", pictured(1, byScript(onInit("new Date().toLocaleDateString('en-US', { era: 'long' });")))}, "how some dates are written"},
         {{"a layer that stops clicks", pictured(1, R"(, "disablepropagation": true)" + byScript("export function cursorClick(event) {}"))}, "how some parts take clicks"},
         {{"a puppet's bones by a script", pictured(1, byScript(onInit("thisLayer.getBoneCount();")))}, "puppet animation"},
@@ -10417,6 +10420,383 @@ void videoShared()
     }
 }
 
+// ---- effects that show another layer's picture ---------------------------------------------------
+
+// Its slot 1 alone, and that where slot 2 has something too.
+constexpr const char* kShowOther = R"(
+uniform sampler2D g_Texture0;
+uniform sampler2D g_Texture1;
+varying vec2 v_TexCoord;
+void main() { gl_FragColor = texSample2D(g_Texture1, v_TexCoord); }
+)";
+constexpr const char* kShowTwo = R"(
+uniform sampler2D g_Texture1;
+uniform sampler2D g_Texture2;
+varying vec2 v_TexCoord;
+void main() { gl_FragColor = texSample2D(g_Texture1, v_TexCoord) * texSample2D(g_Texture2, v_TexCoord).a; }
+)";
+// In the layer's colour and opacity.
+constexpr const char* kPainted = R"(
+uniform sampler2D g_Texture0;
+uniform vec4 g_Color4;
+varying vec2 v_TexCoord;
+void main() { gl_FragColor = texSample2D(g_Texture0, v_TexCoord) * g_Color4; }
+)";
+// The frame behind the layer, over the whole of its canvas.
+constexpr const char* kBehindVertex = R"(
+uniform mat4 g_ModelViewProjectionMatrix;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec3 v_ScreenCoord;
+void main() {
+    gl_Position = vec4(a_TexCoord * 2.0 - 1.0, 0.0, 1.0);
+    v_ScreenCoord = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix).xyw;
+}
+)";
+constexpr const char* kBehind = R"(
+uniform sampler2D g_Texture0; // {"hidden":true,"default":"_rt_FullFrameBuffer"}
+varying vec3 v_ScreenCoord;
+void main() { gl_FragColor = vec4(texSample2D(g_Texture0, v_ScreenCoord.xy / v_ScreenCoord.z * 0.5 + 0.5).rgb, 1.0); }
+)";
+// Lays a layer with a blend mode in multiplied by the frame, any other as it is.
+constexpr const char* kLayIn = R"(
+uniform sampler2D g_Texture0;
+#if BLENDMODE
+uniform sampler2D g_Texture4; // {"hidden":true,"default":"_rt_FullFrameBuffer"}
+#endif
+varying vec2 v_TexCoord;
+varying vec3 v_ScreenCoord;
+void main() {
+    vec4 color = texSample2D(g_Texture0, v_TexCoord);
+#if BLENDMODE
+    color.rgb *= texSample2D(g_Texture4, v_ScreenCoord.xy / v_ScreenCoord.z * 0.5 + 0.5).rgb;
+#endif
+    gl_FragColor = color;
+}
+)";
+const Files kLayInAssets = {{"shaders/genericimage2.vert", kVertex}, {"shaders/genericimage2.frag", kLayIn}};
+
+Files otherFiles()
+{
+    Files files = joined({effectFiles("show", R"({"material": "materials/effects/show.json"})", "", {{"show", kShowOther}}),
+                          effectFiles("showtwo", R"({"material": "materials/effects/showtwo.json"})", "", {{"showtwo", kShowTwo}}),
+                          effectFiles("invert", R"({"material": "materials/effects/invert.json"})", "", {{"invert", kInvert}}),
+                          effectFiles("tint", R"({"material": "materials/effects/tint.json"})", "", {{"tint", kTintEffect}}),
+                          Files{{"shaders/painted.vert", kVertex}, {"shaders/painted.frag", kPainted}, {"shaders/behind.vert", kBehindVertex}, {"shaders/behind.frag", kBehind},
+                                {"shaders/broken.vert", kVertex}, {"shaders/broken.frag", kBroken}}});
+    addLayerKind(files, "painted", R"("shader": "painted", "blending": "translucent", "textures": ["white"])");
+    addLayerKind(files, "paintedquadrants", R"("shader": "painted", "blending": "translucent", "textures": ["quadrants"])");
+    addLayerKind(files, "broken", R"("shader": "broken", "textures": ["white"])");
+    files.emplace_back("models/behind.json", R"({"material": "materials/behind.json", "passthrough": true})");
+    files.emplace_back("materials/behind.json", R"({"passes": [{"shader": "behind", "blending": "translucent"}]})");
+    return files;
+}
+// The effect that shows layer `id`'s picture; and one that reads a second layer's too.
+std::string showing(int id) { return effected("show", std::format(R"(, "passes": [{{"textures": [null, "_rt_imageLayerComposite_{}_a"]}}])", id)); }
+std::string showingBoth(int id, int other) { return effected("showtwo", std::format(R"(, "passes": [{{"textures": [null, "_rt_imageLayerComposite_{}_a", "_rt_imageLayerComposite_{}_a"]}}])", id, other)); }
+std::string tinting(const char* tint) { return effected("tint", std::format(R"(, "passes": [{{"constantshadervalues": {{"tint": "{}"}}}}])", tint)); }
+std::string placed(int id, const char* model, const std::string& at, const std::string& size, const std::string& effects = "", const std::string& more = "")
+{
+    return std::format(R"({{"id": {}, "image": "models/{}.json", "origin": "{} 0", "size": "{}"{}{}}})", id, model, at, size, effects.empty() ? "" : withEffects(effects), more);
+}
+const std::string kHidden = R"(, "visible": false)";
+// The effects left out, by layer, with why.
+std::map<std::int64_t, std::string> effectsLeftOut(const SceneRenderer& renderer)
+{
+    std::map<std::int64_t, std::string> out;
+    for (const NotDrawn& item : renderer.notDrawn()) {
+        if (item.kind == NotDrawn::Kind::Effect && item.object) out.emplace(*item.object, item.what);
+    }
+    return out;
+}
+void checkLeftOut(const SceneRenderer& renderer, const std::set<std::int64_t>& want, const std::string& what)
+{
+    std::set<std::int64_t> got;
+    for (const auto& [id, why] : effectsLeftOut(renderer)) got.insert(id);
+    check(got == want, what.c_str());
+    if (got != want) {
+        for (const auto& [id, why] : effectsLeftOut(renderer)) std::fprintf(stderr, "  layer %lld: %s\n", (long long)id, why.c_str());
+    }
+}
+// The middles of the four quarters of a layer 20 by 20 units whose top left corner lies at (x, y) of a target of `scale` pixels a unit.
+void checkMiddles(const Frame& frame, int x, int y, int scale, const std::array<Rgba, 4>& want, const std::string& what)
+{
+    for (int q = 0; q < 4; ++q) checkPixel(frame, std::uint32_t((x + 5 + 10 * (q % 2)) * scale), std::uint32_t((y + 5 + 10 * (q / 2)) * scale), want[std::size_t(q)], what + std::format(", quarter {}", q + 1));
+}
+
+// GOAL (P4.687): an effect that names another layer's picture shows it finished, with its effect, colour and opacity, wherever that layer stands, hidden or shown, and through a third layer's effect; at two screen sizes in turn.
+// WHY-THIS-SHAPE: four colours, each other than what the picture is without its effect, its colour or its opacity, so one kept or lost shows. A layer with an effect of its own stands between in each row: canvases share memory, and without one a picture that is not kept until it is read would still be there by luck.
+// COVERAGE-ASSERT: the layers are of 200 units at a tenth, so that the larger screen has their canvases made anew between two turns, which is checked.
+// CONTROL: control_batch.sh 2026-12-26 (T81a), each restored green, Lavapipe, --phase otherPicture; all in backend/daemon/we_render/scene_renderer.cpp:
+//       flatten() not holding a picture until its last reader (p_held) -> "FAIL: a source before, 200 wide, turn 1: ..."; showNodes() making one only where its layer is shown (p_hidden) -> "a hidden source after ...", or going through the layers from the first (p_chain) -> "a chain of hidden ones after ...";
+//       the picture as it was before its effect read (p_finished), or its opacity taken twice (p_opacity) -> "a source after ..."; record() making it for the first screen only (p_second) -> "a source after, 400 wide, turn 1: ...".
+void otherPicture()
+{
+    Gpu* g = gpu();
+    if (g == nullptr) return;
+    // Red, green, blue and white, their red halved, inverted, half laid over the clear colour; and the same without blue.
+    const std::array<Rgba, 4> finished{Rgba{77, 153, 166, 255}, Rgba{140, 26, 166, 255}, Rgba{140, 153, 38, 255}, Rgba{77, 26, 38, 255}};
+    const std::array<Rgba, 4> tinted{Rgba{77, 153, 38, 255}, Rgba{140, 26, 38, 255}, Rgba{140, 153, 38, 255}, Rgba{77, 26, 38, 255}};
+    const std::string tenth = R"(, "scale": "0.1 0.1 1")", looks = tenth + R"(, "color": "0.5 1 1", "alpha": 0.5)";
+    const std::string source = placed(2, "paintedquadrants", "70 25", "200 200", effected("invert"), looks), hiddenSource = placed(2, "paintedquadrants", "70 25", "200 200", effected("invert"), looks + kHidden);
+    const std::string between = placed(3, "quadrants", "45 10", "200 200", tinting("0 1 0"), tenth);
+    const std::string reader = placed(1, "white", "20 25", "200 200", showing(2), tenth), last = placed(1, "white", "20 25", "200 200", showing(4), tenth), middle = placed(4, "white", "45 40", "200 200", listOf({showing(2), tinting("1 1 0")}), tenth + kHidden);
+    const struct {
+        const char* name;
+        std::string objects;
+        const std::array<Rgba, 4>& shown;
+        bool sourceShown;
+    } rows[] = {{"a source before", listOf({source, between, reader}), finished, true},
+                {"a source after", listOf({reader, between, source}), finished, true},
+                {"a hidden source before", listOf({hiddenSource, between, reader}), finished, false},
+                {"a hidden source after", listOf({reader, between, hiddenSource}), finished, false},
+                {"a chain of hidden ones after", listOf({last, between, middle, hiddenSource}), tinted, false},
+                {"a chain before", listOf({source, middle, between, last}), tinted, true}};
+    for (const auto& row : rows) {
+        std::optional<SceneFiles> files;
+        const auto read = fixtureScene(files, sceneJson(row.objects), otherFiles(), kComposeAssets);
+        if (!read) return;
+        SceneRenderer renderer(g->device, *read, *files, *g->compiler, {}, SceneRenderer::FirstTarget{200, 100, {}, {{200, 100}}});
+        const std::uint64_t small = renderer.canvasBytes();
+        check(renderer.notDrawn().empty(), (std::string(row.name) + ": all of it is drawn").c_str());
+        const std::array<const OffscreenTarget*, 2> targets{&g->targets.create(0, 200, 100), &g->targets.create(1, 400, 200)};
+        for (int turn = 0; turn < 4; ++turn) {
+            const OffscreenTarget& target = *targets[std::size_t(turn % 2)];
+            const int scale = turn % 2 == 0 ? 2 : 4;
+            // The second screen joins once the first was drawn; from then on each keeps what was made for it.
+            if (turn < 2) {
+                const std::array views{renderer.viewFor(200, 100, {}), renderer.viewFor(400, 200, {})};
+                renderer.keep(std::span(views).first(std::size_t(turn) + 1));
+            }
+            renderer.prepare(target.width, target.height, CanvasShortfall::Throw);
+            g->targets.render(renderer, target);
+            const Frame frame{target.width, target.height, wallpaperx::testing::reclaimAndReadback(g->device, g->targets, target)};
+            const std::string when = std::format("{}, {} wide, turn {}", row.name, target.width, turn / 2 + 1);
+            checkMiddles(frame, 10, 15, scale, row.shown, when + ": its picture where the effect shows it");
+            if (row.sourceShown) checkMiddles(frame, 60, 15, scale, finished, when + ": at its own place");
+        }
+        check(renderer.canvasBytes() > small, (std::string(row.name) + ": the larger screen made the canvases anew").c_str());
+        g->device.waitForSubmissions();
+        g->targets.destroy(0);
+        g->targets.destroy(1);
+    }
+}
+
+// GOAL (P4.688): a layer that multiplies what is behind it, or passes that on through its effect, hides nothing drawn after an earlier layer that shows its picture; with that one shown, switched off and shown again. That one shows what was there when it was drawn.
+// WHY-THIS-SHAPE: the white layer is listed between the two and lies under half of the later one: a picture or a copy of the frame made for the earlier layer and used again has no white in it. Switched in one renderer, as a scene built with it hidden never plans the picture for it.
+// CONTROL: control_batch.sh 2026-12-26 (T81a), each restored green, Lavapipe, --phase otherOverFrame; all in backend/daemon/we_render/scene_renderer.cpp:
+//       record() copying the frame when the picture is made and not again where it is laid in (o_copy) -> "FAIL: a layer that multiplies, the earlier one shown: over the layer between"; schedule() making every picture once (o_once) -> "a layer that passes on what is behind, the earlier one shown: over the layer between";
+//       showNodes() not making the one for its own place where the earlier reader is hidden (o_switched) -> "... the earlier one hidden: over the layer between".
+void otherOverFrame()
+{
+    const std::string reader = placed(1, "white", "15 25", "20 20", showing(3), R"(, "visible": {"user": "shown", "value": true})");
+    const std::string between = placed(2, "white", "50 25", "20 20");
+    const struct {
+        const char* name;
+        std::string layer;
+        Rgba overWhite, overClear, read;
+    } rows[] = {{"a layer that multiplies", placed(3, "painted", "65 25", "60 40", tinting("1 1 0"), R"(, "color": "0.5 0.5 0.5", "colorBlendMode": 2)"), {128, 128, 0, 255}, {13, 26, 0, 255}, {128, 128, 0, 255}},
+                {"a layer that passes on what is behind", placed(3, "behind", "65 25", "60 40", tinting("1 1 0")), {255, 255, 0, 255}, {26, 51, 0, 255}, {26, 51, 0, 255}}};
+    for (const auto& row : rows) {
+        auto scene = live(sceneJson(listOf({reader, between, row.layer})), otherFiles(), std::array{shown(true)}, kLayInAssets);
+        if (!scene) return;
+        const std::string name = row.name;
+        check(scene->renderer->notDrawn().empty(), (name + ": all of it is drawn").c_str());
+        for (const bool on : {true, false, true}) {
+            scene->renderer->apply(std::array{shown(on)});
+            const Frame frame = scene->at(0);
+            const std::string when = name + (on ? ", the earlier one shown" : ", the earlier one hidden");
+            checkPixel(frame, 100, 50, row.overWhite, when + ": over the layer between");
+            checkPixel(frame, 160, 50, row.overClear, when + ": beside it");
+            // Where the white one lies in the later layer's picture, and where it does not.
+            checkPixel(frame, 20, 50, on ? row.read : kClear, when + ": the earlier one's place, left");
+            checkPixel(frame, 40, 50, on ? row.read : kClear, when + ": the earlier one's place, right");
+        }
+    }
+}
+
+// GOAL (P4.689): a shown layer keeps its own picture though a hidden one that nothing shows any more names it: the effect that showed the hidden one failed, or was left out for want of memory.
+// WHY-THIS-SHAPE: the hidden layer stands first, so a picture made for it is made before the layer between, whose own takes the same memory; the two that are seen have different colours in every quarter looked at.
+// CONTROL: control_batch.sh 2026-12-26 (T81a), each restored green, Lavapipe, --phase otherUnread; all in backend/daemon/we_render/scene_renderer.cpp:
+//       seen() counting the hidden layer nothing reads, which flatten() then leaves out after all (u_failed2, u_memory2) -> "FAIL: its reader failed: the layer the hidden one names has its own picture", and "no memory for its reader: ...".
+void otherUnread()
+{
+    const std::array<Rgba, 4> inverted{Rgba{0, 255, 255, 255}, Rgba{255, 0, 255, 255}, Rgba{255, 255, 0, 255}, kBlack}, noBlue{kRed, kGreen, kBlack, kYellow};
+    const std::string between = placed(3, "quadrants", "45 25", "20 20", tinting("1 1 0")), last = placed(4, "quadrants", "80 25", "20 20", effected("invert"));
+    const struct {
+        const char* name;
+        std::string effect, size;
+        std::uint64_t limit;
+    } rows[] = {{"its reader failed", showingBoth(2, 99), "20 20", kLiveLimit}, {"no memory for its reader", showing(2), "2000 2000", 20ull << 20}};
+    for (const auto& row : rows) {
+        auto scene = live(sceneJson(listOf({placed(1, "white", "15 25", "20 20", row.effect), placed(2, "white", "0 0", row.size, showing(4), kHidden), between, last})), otherFiles(), {}, kComposeAssets, std::nullopt, 200, 100,
+                          {row.limit, wallpaperx::TextureResolution::Automatic});
+        if (!scene) return;
+        const std::string name = row.name;
+        checkLeftOut(*scene->renderer, {1}, name + ": only that effect is left out");
+        const Frame frame = scene->at(0);
+        checkMiddles(frame, 70, 15, 2, inverted, name + ": the layer the hidden one names has its own picture");
+        checkMiddles(frame, 35, 15, 2, noBlue, name + ": so has the layer between");
+        checkPixel(frame, 30, 50, kWhite, name + ": the first is drawn without its effect");
+    }
+}
+
+// GOAL (P4.690): a scene asks for no frame where only the place of a hidden layer it shows the picture of changes, by an animation or a script; it asks for one, and shows another picture, where the layer's opacity does.
+// WHY-THIS-SHAPE: the same scene with the one or the other changed the same way, so "at rest" is not that of a scene that never asks. Of a script nextChange() says nothing: a frame is due when scriptRevision() moves. Drawn at each step all the same: a picture that changed with no frame asked for would show too.
+// CONTROL: control_batch.sh 2026-12-26 (T81a), each restored green, Lavapipe, --phase otherAtRest; all in backend/daemon/we_render/scene_renderer.cpp:
+//       showNodes() having a hidden layer's place count whatever its shaders are told (r_place, r_script) -> "FAIL: its place animated: no frame is asked for" and "its place set by a script: ..."; eachSource() leaving out what a hidden layer is drawn with (r_look, r_lookscript) -> "its opacity animated: a frame is asked for" and "its opacity set by a script: ...";
+//       fillUniforms() giving a hidden layer the opacity it had at the start (r_frozen) -> "its opacity animated: another picture".
+void otherAtRest()
+{
+    const std::string loop = R"("fps": 10, "length": 10, "mode": "loop")";
+    const std::string place = R"(, "origin": {"animation": )" + animationJson(loop, {{0, 10}, {10, 90}}) + R"(, "value": "70 25 0"})", look = R"(, "alpha": {"animation": )" + animationJson(loop, {{0, 0}, {10, 1}}) + R"(, "value": 1})";
+    const std::string scriptPlace = byScript("export function update(value) { value.x = engine.runtime > 0.5 ? 20 : 80; return value; }", "origin", R"("70 25 0")"), scriptLook = byScript("export function update(value) { return engine.runtime > 0.5 ? 1 : 0; }");
+    for (const auto& [name, more, scripted, moves] : {std::tuple{"its place animated", place, false, false}, {"its opacity animated", look, false, true}, {"its place set by a script", scriptPlace, true, false}, {"its opacity set by a script", scriptLook, true, true}}) {
+        const bool placeOnly = !moves;
+        // Its place is written once, by `more` where that changes it.
+        const std::string source = std::format(R"({{"id": 2, "image": "models/painted.json", "size": "20 20", "visible": false{}{}}})", placeOnly ? "" : R"(, "origin": "70 25 0")", more);
+        const auto scene = film(listOf({placed(1, "white", "20 25", "20 20", showing(2)), source}), otherFiles());
+        if (!scene) return;
+        check(scene->renderer->notDrawn().empty(), std::format("{}: all of it is drawn", name).c_str());
+        scene->step(0.1);
+        const Rgba before = scene->step(0.2).at(40, 50);
+        const auto due = scene->renderer->nextChange();
+        const auto revision = scene->renderer->scriptRevision();
+        if (!scripted) check(due.has_value() == moves, std::format("{}: {}", name, moves ? "a frame is asked for" : "no frame is asked for").c_str());
+        const Rgba after = scene->step(0.8).at(40, 50);
+        if (scripted) check((scene->renderer->scriptRevision() == revision) != moves, std::format("{}: {}", name, moves ? "a frame is asked for" : "no frame is asked for").c_str());
+        check(near(before, after) != moves, std::format("{}: {}", name, moves ? "another picture" : "the same picture").c_str());
+        if (placeOnly) check(near(before, kWhite), std::format("{}: the picture is there", name).c_str());
+    }
+}
+
+// GOAL (P4.691): with too little graphics memory only the effect that shows the large picture is left out and told, whichever stands first; with 40 pictures of what is behind to be made again for one frame the first 32 effects are drawn and the last 8 told with that reason, not memory.
+// WHY-THIS-SHAPE: both orders of the large and the tiny one, as leaving out by place would be right in one of them. Each effect left out is known by its number and by its layer's own white.
+// CONTROL: control_batch.sh 2026-12-26 (T81a), each restored green, Lavapipe, --phase otherShort; all in backend/daemon/we_render/scene_renderer.cpp:
+//       budget() putting none of the effects back (s_all) -> "FAIL: the large picture's effect first: only the large one's is left out and told", or only the first of the scene's (s_place) -> "...: the tiny one's effect is drawn"; amiss() giving the one reason for the other -> "...: told that memory is short" (s_tell) and "40 pictures to make again: told that they are too many ..." (s_why);
+//       schedule() not counting (s_limit) -> "...: the last 8 are left out and told"; readers() giving the last of the scene first (s_first) -> "...: the first 32 effects are drawn".
+void otherShort()
+{
+    const std::string large = placed(1, "white", "15 25", "20 20", showing(3)), tiny = placed(2, "white", "45 25", "20 20", showing(4));
+    const std::string sources = listOf({placed(3, "yellow", "0 0", "2000 2000", "", kHidden), placed(4, "yellow", "80 25", "20 20")});
+    for (const bool largeFirst : {true, false}) {
+        auto scene = live(sceneJson(listOf({largeFirst ? large : tiny, largeFirst ? tiny : large, sources})), otherFiles(), {}, kComposeAssets, std::nullopt, 200, 100, {20ull << 20, wallpaperx::TextureResolution::Automatic});
+        if (!scene) return;
+        const std::string name = largeFirst ? "the large picture's effect first" : "the tiny picture's effect first";
+        checkLeftOut(*scene->renderer, {1}, name + ": only the large one's is left out and told");
+        const auto told = effectsLeftOut(*scene->renderer);
+        check(told.contains(1) && told.at(1).contains("memory"), (name + ": told that memory is short").c_str());
+        const Frame frame = scene->at(0);
+        checkPixel(frame, 30, 50, kWhite, name + ": its layer is drawn without it");
+        checkPixel(frame, 90, 50, kYellow, name + ": the tiny one's effect is drawn");
+        checkPixel(frame, 160, 50, kYellow, name + ": the rest is drawn");
+    }
+
+    constexpr int kReaders = 40, kFit = 32;
+    std::string objects;
+    const auto x = [](int i) { return 5 * (i % 20) + 2; };
+    const auto y = [](int i) { return 45 - 10 * (i / 20); };
+    for (int i = 0; i < kReaders; ++i) objects += placed(100 + i, "white", std::format("{} {}", x(i), y(i)), "4 4", showing(1)) + ", ";
+    auto scene = live(sceneJson(objects + placed(1, "behind", "50 10", "60 10", tinting("1 1 0"))), otherFiles(), {}, kLayInAssets);
+    if (!scene) return;
+    std::set<std::int64_t> last;
+    for (int i = kFit; i < kReaders; ++i) last.insert(100 + i);
+    checkLeftOut(*scene->renderer, last, "40 pictures to make again: the last 8 are left out and told");
+    const auto told = effectsLeftOut(*scene->renderer);
+    check(!told.empty() && std::ranges::all_of(told, [](const auto& each) { return each.second.contains("made again") && !each.second.contains("memory"); }), "40 pictures to make again: told that they are too many, not that memory is short");
+    const Frame frame = scene->at(0);
+    int drawn = 0, without = 0;
+    for (int i = 0; i < kReaders; ++i) {
+        const Rgba got = frame.at(std::uint32_t(2 * x(i)), std::uint32_t(2 * (50 - y(i))));
+        drawn += i < kFit && near(got, {26, 51, 0, 255});
+        without += i >= kFit && near(got, kWhite);
+    }
+    checkCount(drawn, kFit, "40 pictures to make again: the first 32 effects are drawn");
+    checkCount(without, kReaders - kFit, "40 pictures to make again: the last 8 layers are drawn without theirs");
+    checkPixel(frame, 100, 80, {26, 51, 0, 255}, "40 pictures to make again: the layer they show is drawn");
+}
+
+// GOAL (P4.692): an effect whose other layer is missing, shows its own layer in the end, or is not drawn is left out and told, its layer drawn without it; an effect beside them that can be drawn is.
+// WHY-THIS-SHAPE: of two layers that show each other either may be the one left without its effect; what holds for both is that one is told, and that both then show that one's own colour.
+// CONTROL: control_batch.sh 2026-12-26 (T81a), each restored green, Lavapipe, --phase otherMissing; all in backend/daemon/we_render/scene_renderer.cpp:
+//       effects() not telling of one that fails (m_missing, m_circle, m_undrawn) -> "FAIL: a missing layer: the effect is told ...", "a circle of two: one effect is told", "a layer that is not drawn: the effect is told ..."; dropping the layer with it (m_layer) -> "a missing layer: its reader is drawn without the effect".
+void otherMissing()
+{
+    const std::string red = R"(, "color": "1 0 0")", green = R"(, "color": "0 1 0")";
+    auto scene = live(sceneJson(listOf({placed(1, "white", "10 40", "10 10", showing(99)), placed(2, "painted", "30 40", "10 10", showing(3), red), placed(3, "painted", "50 40", "10 10", showing(2), green),
+                                        placed(4, "white", "70 40", "10 10", showing(5)), placed(5, "broken", "90 40", "10 10"), placed(6, "white", "30 10", "10 10", showing(7)), placed(7, "yellow", "70 10", "10 10")})),
+                      otherFiles(), {}, kComposeAssets);
+    if (!scene) return;
+    const auto told = effectsLeftOut(*scene->renderer);
+    check(told.contains(1) && !told.at(1).empty(), "a missing layer: the effect is told, with a reason");
+    check(told.contains(2) != told.contains(3), "a circle of two: one effect is told");
+    check(told.contains(4) && !told.at(4).empty(), "a layer that is not drawn: the effect is told, with a reason");
+    check(!told.contains(6), "the effect that can be drawn is not told");
+    const Frame frame = scene->at(0);
+    checkPixel(frame, 20, 20, kWhite, "a missing layer: its reader is drawn without the effect");
+    const Rgba own = told.contains(2) ? kRed : kGreen;
+    checkPixel(frame, 60, 20, own, "a circle of two: the first is drawn");
+    checkPixel(frame, 100, 20, own, "a circle of two: the second is drawn");
+    checkPixel(frame, 140, 20, kWhite, "a layer that is not drawn: its reader is drawn without the effect");
+    checkPixel(frame, 180, 20, kClear, "the layer that cannot be drawn is not");
+    checkPixel(frame, 60, 80, kYellow, "beside them an effect shows the layer it names");
+    checkPixel(frame, 140, 80, kYellow, "beside them that layer is drawn");
+}
+
+// GOAL (P4.693): a text whose effect shows another layer's picture is, once its words grew, the very picture a scene built with the long words gives.
+// WHY-THIS-SHAPE: every byte of the two frames, as a picture left at the size the short words asked is only softer where its colours meet; the four colours are looked at too, or two scenes without the effect would pass. The layer shown is hidden, so nothing but the text decides how large its picture is.
+// CONTROL: control_batch.sh 2026-12-26 (T81b), restored green, Lavapipe, --phase otherText, backend/daemon/we_render/scene_renderer.cpp: textCanvasSizes() not sizing again what a text reads (x_text) -> "FAIL: words that grow: the picture shown is as sharp as in a scene built with them".
+void otherText()
+{
+    const auto scene = [](const char* start) -> std::unique_ptr<Live> {
+        const std::string text = std::format(R"({{"id": 1, "text": {{"user": "words", "value": ""}}, "font": "fonts/block.ttf", "pointsize": 19.2, "origin": "50 25 0", "scale": "0.125 0.125 1"{}}})", withEffects(showing(2)));
+        return live(sceneJson(listOf({text, placed(2, "quadrants", "50 25", "200 200", "", R"(, "scale": "0.1 0.1 1")" + kHidden)})), joined({otherFiles(), {{"fonts/block.ttf", blockFont()}}}),
+                    std::array{setting("words", Setting::Type::TextInput, std::string(start))}, kTextAssets, SceneRenderer::FirstTarget{200, 100, {}, {{200, 100}}});
+    };
+    const auto drawnAt = [](Live& made) {
+        made.renderer->prepare(200, 100, CanvasShortfall::Throw);
+        return made.at(0);
+    };
+    std::optional<Frame> built;
+    {
+        const auto whole = scene("AAA");
+        if (!whole) return;
+        check(whole->renderer->notDrawn().empty(), "words that grow: all of the scene is drawn");
+        built = drawnAt(*whole);
+    }
+    const auto growing = scene("A");
+    if (!growing) return;
+    const Frame before = drawnAt(*growing);
+    checkPixel(before, 80, 45, kClear, "words that grow: the short ones do not reach as far");
+    growing->renderer->apply(std::array{setting("words", Setting::Type::TextInput, std::string("AAA"))});
+    const Frame grown = drawnAt(*growing);
+    checkPixel(grown, 80, 45, kRed, "words that grow: the picture shown, top left");
+    checkPixel(grown, 120, 45, kGreen, "words that grow: the picture shown, top right");
+    checkPixel(grown, 80, 55, kBlue, "words that grow: the picture shown, bottom left");
+    checkPixel(grown, 120, 55, kWhite, "words that grow: the picture shown, bottom right");
+    check(grown.bgra == built->bgra, "words that grow: the picture shown is as sharp as in a scene built with them");
+}
+
+// GOAL (P4.694): a layer whose effects' result cannot be laid into the scene is drawn without them and told with that reason; effects of other layers, before and after it, that show its picture still do, and are not told.
+// WHY-THIS-SHAPE: no scene of the user's makes that step fail, as the shader for it is Wallpaper Engine's own; here the test's stand-in for that shader does not compile with a blend mode, which only this layer has. The layer's effect would leave it black, so its picture with the effect, without it and the readers' own white all differ.
+// CONTROL: control_batch.sh 2026-12-26 (T81b), restored green, Lavapipe, --phase otherUnlaid, backend/daemon/we_render/scene_renderer.cpp: effects() taking the layer's picture away with its effects where the laying-in fails (x_unlaid) -> "FAIL: a layer that cannot be laid in: its own effect alone is told", and the readers' lines.
+void otherUnlaid()
+{
+    const Files assets = {{"shaders/genericimage2.vert", kVertex}, {"shaders/genericimage2.frag", "#if BLENDMODE\nnot a shader\n#endif\n" + std::string(kPlain)}};
+    auto scene = live(sceneJson(listOf({placed(1, "white", "15 25", "20 20", showing(2)), placed(2, "painted", "50 25", "20 20", tinting("0 1 1"), R"(, "color": "1 0 0", "colorBlendMode": 2)"),
+                                        placed(3, "white", "85 25", "20 20", showing(2))})),
+                      otherFiles(), {}, assets);
+    if (!scene) return;
+    checkLeftOut(*scene->renderer, {2}, "a layer that cannot be laid in: its own effect alone is told");
+    const auto told = effectsLeftOut(*scene->renderer);
+    check(told.contains(2) && told.at(2).contains("laid into the scene"), "a layer that cannot be laid in: told for that reason");
+    const Frame frame = scene->at(0);
+    checkPixel(frame, 100, 50, kRed, "a layer that cannot be laid in: it is drawn without its effect");
+    checkPixel(frame, 30, 50, kRed, "a layer that cannot be laid in: an effect before it shows its picture");
+    checkPixel(frame, 170, 50, kRed, "a layer that cannot be laid in: an effect after it shows its picture");
+}
+
+
 // The film saying of itself that it is `times` as long.
 std::string filmSaying(double times)
 {
@@ -11725,6 +12105,7 @@ int main(int argc, char** argv)
         {"fitOutOfMemory", fitOutOfMemory}, {"sceneGlow", sceneGlow},
         {"textLayer", textLayer}, {"textEffects", textEffects}, {"textSubstitutes", textSubstitutes}, {"textBackground", textBackground},
         {"textKeptCanvas", textKeptCanvas}, {"textRoom", textRoom}, {"textGivesBack", textGivesBack}, {"textFollowsSettings", textFollowsSettings}, {"textOffScreen", textOffScreen}, {"hdrGlow", hdrGlow},
+        {"otherPicture", otherPicture}, {"otherOverFrame", otherOverFrame}, {"otherUnread", otherUnread}, {"otherAtRest", otherAtRest}, {"otherShort", otherShort}, {"otherMissing", otherMissing}, {"otherText", otherText}, {"otherUnlaid", otherUnlaid},
         {"cardLimit", cardLimit}, {"fitted", fitted}, {"sameVerdict", sameVerdict}, {"runningPastLimit", runningPastLimit}};
     const std::vector<Phase> cpuPhases = {{"memoryLimit", memoryLimit}, {"budget", budget},           {"blocks", blocks},           {"values", values},
                                           {"planner", planner},         {"halving", halving},         {"blockDecode", blockDecode},

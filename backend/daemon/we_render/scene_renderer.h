@@ -36,6 +36,10 @@
 // keepsCanvases() is drawn for one screen: screens drawn at their own moments would step it at their
 // combined rate, and one reading the frame behind it would carry its picture into another's.
 //
+// An effect may read the finished picture of another layer. That layer is then drawn into its canvas while someone who is drawn reads it,
+// hidden or not, at its own place in the order, or before the first reader if that comes sooner; its picture keeps its memory to itself until
+// the last reader is drawn (layOut()), and has at least the pixels its readers show of it (layerScales()).
+//
 // A texture that is a video plays (scene_video.h): it stands where the scene's clock has it, or a script put it. Only those a draw
 // shown now samples are decoded, each once however many draws do, by the prepare() of a frame; and at most kMostSceneVideos at a time,
 // or as many as half the limit holds the decoders of, one at least where the rest of the scene leaves room for it: any more stand
@@ -564,9 +568,10 @@ private:
     enum class Attachment { Target, Canvas };
     // What a program's vertex inputs are read from: m_vertices, or a framing's particles.
     enum class Vertices { Quads, Particles, Ropes };
-    // In record()'s order: one draw, or a layer with effects, which draws its own when none is shown.
+    // In record()'s order: one draw; the picture of a layer with effects, or that others read; or that layer at its own place, which lays the
+    // picture in, or draws its own when no effect is shown.
     struct Item {
-        enum class Kind { Draw, EffectLayer };
+        enum class Kind { Draw, EffectLayer, Picture };
         Kind kind = Kind::Draw;
         std::size_t index = 0;
     };
@@ -607,8 +612,17 @@ private:
     std::optional<Scale> unfittedNeed() const;
     // Logs a DrawSmaller growth or fit that ran out of memory, the first since the canvases were made.
     void logCanvasesShort(const char* why);
-    // The layer's canvases not kept, as large as views needing `scale` ask, into `sizes`.
-    void sizeShared(const EffectLayer& layer, Scale scale, CanvasSizes& sizes) const;
+    // By layer of m_effectLayers, canvas pixels per unit of its own for views needing `scale`: what it covers there, or what its readers show of it.
+    std::vector<double> layerScales(Scale scale) const;
+    // The layer's canvases not kept, as large as that asks, into `sizes`.
+    void sizeShared(const EffectLayer& layer, double perUnit, CanvasSizes& sizes) const;
+    // Where the canvases not kept lie in the block they share, by their place in m_canvases, `offset` set from the other two; how large it is.
+    struct Lying {
+        VkDeviceSize size = 0;
+        VkDeviceSize alignment = 1;
+        VkDeviceSize offset = 0;
+    };
+    VkDeviceSize layOut(std::vector<Lying>& canvases) const;
     // The canvases' memory at these sizes, as the budget counts it.
     std::uint64_t countedBytes(const CanvasSizes& sizes) const;
     // The canvases at the size for views needing `scale`, as far as `room` allows, `scale` stepped down
@@ -619,7 +633,8 @@ private:
     Scale stepDown(Scale scale) const;
     // The canvases as they are, but each text layer's at the size its nominal one asks at m_canvasScale:
     // stepped down, that layer's alone, until they all fit `room`, or what they all take now; its kept ones
-    // only where that costs its others no pixels. `fellShort` is set when some layer got less than it asks.
+    // only where that costs its others no pixels. Then the same of the other layers whose picture is read, by a text or not, but none smaller
+    // than it is for want of room. `fellShort` is set when some layer got less than it asks.
     CanvasSizes textCanvasSizes(std::uint64_t room, bool& fellShort) const;
     // The canvases made again for views needing `wanted`, unless they are that size already or `room`
     // allows less than `least` on either axis, or than `floor` for any canvas where one is given;
@@ -634,8 +649,8 @@ private:
     // `albums`, null for leaving them, become m_albums; those of the old ones not among them are retired.
     void remake(const CanvasSizes& sizes, std::vector<std::pair<std::size_t, TextImage>>& texts, std::array<AlbumImage, 2>* albums = nullptr);
     // The text layer's picture step (sixteenths of a doubling, rounded up) for views needing `scale`, where
-    // pose() left it.
-    std::int16_t textStep(const TextLayer& text, Scale scale) const;
+    // pose() left it, and for those that read it needing `read` pixels a unit of its own.
+    std::int16_t textStep(const TextLayer& text, Scale scale, double read = 0) const;
     // `step`, or the nearest below it, but not below `least`, whose picture of `layout` takes no more than
     // `room` bytes.
     std::int16_t fittingStep(const TextLayout& layout, std::int16_t step, std::uint64_t room, std::int16_t least) const;
@@ -648,8 +663,8 @@ private:
     // which otherwise go only where their room is wanted.
     void refreshTexts(std::optional<Scale> scale, bool shrink);
     // Sets each plan's step, so that the pictures take no more than `share` bytes together: what each
-    // needs where there is room, whatever the others took before.
-    void fitTexts(std::vector<TextPlan>& plans, std::uint64_t share, bool reclaim) const;
+    // needs where there is room, whatever the others took before. What they all take then.
+    std::uint64_t fitTexts(std::vector<TextPlan>& plans, std::uint64_t share, bool reclaim) const;
     // The layer's words as they stand; none while they are a script's placeholder.
     std::string_view wordsOf(const TextLayer& text) const;
     // TextFonts' number of the font the layer's values ask for.
@@ -699,8 +714,11 @@ private:
     std::array<double, 2> parallaxAt(double seconds) const;
     // How far it then moves a layer without a parent of depth 1, in the scene's units; nothing while it is off.
     std::array<double, 2> parallaxShift(double seconds) const;
-    // The draw is hidden by its layer, a layer it is in, or its effect, and only another setting could show it.
-    bool hiddenForGood(const Draw& draw) const;
+    // The draw is hidden by its layer, a layer it is in, or its effect, and only another setting could show it, nor does its layer's picture show
+    // in another's (`read`, as readStill() gives it).
+    bool hiddenForGood(const Draw& draw, const std::vector<bool>& read) const;
+    // By layer of m_effectLayers, whether a draw that is not hidden for good reads its picture.
+    std::vector<bool> readStill() const;
     // It is on, and moves a layer shown or a draw shown reads it.
     bool parallaxShown() const;
     // Some draw shown reads where the pointer is or was in the frame before, that alone, or its button.
@@ -886,6 +904,7 @@ private:
     double m_cameraDistance = 1;
     std::vector<Draw> m_draws;
     std::vector<Item> m_items;
+    // In the order they are run: each before those that read it.
     std::vector<EffectLayer> m_effectLayers;
     // The scene-wide glow, drawn over the finished frame; nothing without one.
     std::unique_ptr<Glow> m_glow;
@@ -894,6 +913,12 @@ private:
     // Where a font a setting names is found; nothing when no text layer's font follows one.
     std::optional<SceneFiles> m_files;
     std::vector<TextLayer> m_texts;
+    // By text, layerScales() at `scale` for those that read it, 0 without any; until a layer's nominal size changes (resizeFor()).
+    struct TextsRead {
+        Scale scale{};
+        std::vector<double> perUnit;
+    };
+    std::optional<TextsRead> m_textsRead;
     std::uint64_t m_textBytes = 0;
     // What the budget counted for them: on the largest screen, with the words as constructed.
     std::uint64_t m_textReserve = 0;
@@ -920,11 +945,11 @@ private:
     static constexpr double kUntried = -std::numeric_limits<double>::infinity();
     std::optional<double> m_textShortAt;
     std::vector<Canvas> m_canvases;
-    // The block the canvases not kept are bound into, overlapping from layer to layer.
+    // The block the canvases not kept are bound into, overlapping from layer to layer (layOut()).
     AllocatedMemory m_canvasMemory;
     std::uint64_t m_canvasBytes = 0;
     // What the canvases not kept were last made for, as View::canvasScale, as far as the room
-    // left allowed; a text layer's may be smaller (textCanvasSizes()).
+    // left allowed; a text layer's, or one's that is read, may be smaller (textCanvasSizes()).
     Scale m_canvasScale{};
     // As View::canvasScale: what the budget counted the canvases at, covering the largest screen rounded up to a step.
     Scale m_budgetScale{};
@@ -951,7 +976,7 @@ private:
     std::optional<Shortfall> m_fitShortfall;
     // unfittedSince()'s: when m_canvasScale or keptNeed() last changed.
     std::chrono::steady_clock::time_point m_resizedAt{};
-    // The room (canvasRoomBeside()) in which some text layer's canvases last got less than they ask; nothing
+    // The room (canvasRoomBeside()) in which the canvases of some text layer, or of one that is read, last got less than they ask; nothing
     // when none did. They are tried again only once there is more.
     std::optional<std::uint64_t> m_textCanvasShort;
     // A CanvasShortfall::DrawSmaller growth failed and was logged since the canvases were last made.
