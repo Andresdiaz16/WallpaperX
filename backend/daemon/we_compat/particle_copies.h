@@ -53,6 +53,8 @@ public:
         ParticleChild how;
         // Among these; nothing for a child of the system they all come of.
         std::optional<std::size_t> parent;
+        // Of the sprite sheet it is drawn with, until setSheetFrames().
+        std::uint32_t frames = 1;
     };
     struct Copy {
         ParticleMotion motion;
@@ -91,8 +93,8 @@ public:
     ParticleCopies(std::shared_ptr<const ParticleSystem> first, std::vector<Child> children, std::uint64_t seed, const ParticleFactors& written);
 
     bool empty() const { return m_children.empty(); }
-    // Of the sprite sheet that child is drawn with, for the copies set off from now on.
-    void setSheetFrames(std::size_t child, std::uint32_t frames) { m_children[child].frames = frames; }
+    // Of the sprite sheet that child is drawn with, for the copies there are too.
+    void setSheetFrames(std::size_t child, std::uint32_t frames);
     // The most each child's copies can come to with these, before what bounds the scene. Asked before each advance(), which goes by what is found out here.
     std::vector<Room> wanted(const ParticleFactors& factors);
     // `first` as ParticleMotion::advance() with the first of these, and what it sets off with it; `rooms` as wanted() gave them for the same factors, cut to
@@ -120,7 +122,6 @@ private:
     struct State {
         Child child;
         std::uint64_t seed = 0;
-        std::uint32_t frames = 1;
         // What each copy begins as.
         std::optional<ParticleMotion> model;
         // Turned and scaled as all of its parents and itself are, without a place: into the first system's space. And its parent's, and back from there.

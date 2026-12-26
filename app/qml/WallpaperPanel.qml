@@ -4,6 +4,7 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Dialogs
 import QtQuick.Layouts
 import QtQuick.Templates as T
 import WallpaperX
@@ -46,6 +47,9 @@ Rectangle {
     property real windowEdgeRight: 0
     // As WindowHandle takes it.
     property bool edgeHeld: false
+
+    // A window for choosing a picture or video is open.
+    readonly property bool choosing: picturePicker.isOpen || pictureDialog.visible
 
     // The chosen screen's own failures, for the window to show while this is hidden.
     readonly property alias screenFailures: screenSettings.failures
@@ -146,6 +150,52 @@ Rectangle {
                 values[key] = Math.sign(offset) * reach;
         }
         root.library.setPropertyValues(values);
+    }
+
+    // The picture setting a window for choosing a file is open for, of the wallpaper at `path` on the screen `output`; and the last file
+    // that could not be used, by its setting's key, and why.
+    property var pictureFor: ({ path: "", output: "", setting: null })
+    property var refusedPicture: ({ key: "", why: "" })
+    // The running service is older than the app, and takes none.
+    readonly property bool picturesUnknown: root.daemon.state === DaemonClient.Ready && !root.daemon.knowsPictureSettings
+
+    function choosePicture(setting: wallpaperProperty) {
+        if (pictureDialog.visible)
+            return;
+        // Asked again while open, the desktop's window stays what it was opened for, unless it never came: then it is given up here, and
+        // the app's own opens for this setting.
+        const wasOpen = picturePicker.isOpen;
+        picturePicker.open(root.Window.window, pictureDialog.title, pictureDialog.nameFilters);
+        if (wasOpen && picturePicker.isOpen)
+            return;
+        root.pictureFor = { path: root.library.selectedPath, output: root.output, setting: setting };
+        root.forgetRefusal();
+    }
+    // Another wallpaper or screen may have been chosen meanwhile: the picture was not chosen for that.
+    function takePicture(file: url) {
+        const setting = root.pictureFor.setting;
+        if (setting === null || String(file) === "" || root.pictureFor.path !== root.library.selectedPath)
+            return;
+        const elsewhere = root.pictureFor.output !== root.output;
+        const why = elsewhere ? qsTr("The file was not used, as another screen was chosen meanwhile. Choose it again for the screen it is for.")
+                              : setting.pictureRefusal(file);
+        root.refusedPicture = { key: setting.key, why: why };
+        if (why !== "")
+            return;
+        const value = setting.pictureValue(file);
+        if (root.values[setting.key] === value)
+            root.applier.sendAgain();
+        else
+            root.library.setPropertyValue(setting.key, value);
+    }
+    function forgetRefusal() {
+        root.refusedPicture = { key: "", why: "" };
+    }
+
+    // Both are about the screen they were opened or said for.
+    onOutputChanged: {
+        colorPicker.close();
+        root.forgetRefusal();
     }
 
     color: Theme.panel
@@ -463,6 +513,11 @@ Rectangle {
                     }
                     Note {
                         text: root.applier.settingsNotAppliedNotice
+                    }
+                    Note {
+                        // A path has nowhere else to be broken.
+                        wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+                        text: root.applier.picturesNotShownNotice
                     }
                     Note {
                         text: root.applier.picturesNotCompressedNotice
@@ -796,6 +851,9 @@ Rectangle {
                                     readonly property bool isSlider: row.modelData.type === "float" && !row.isChoice
                                     // As many as the author asks for, trailing zeros kept.
                                     readonly property bool authorDecimals: entry.modelData.decimals >= 0
+                                    readonly property bool isPicture: row.modelData.type === "picture"
+                                    // The path of the user's own; empty for the wallpaper's.
+                                    readonly property string picture: row.isPicture ? row.current ?? "" : ""
 
                                     // Up to six; a binary rounding error such as 0.30000000000000004's is not a decimal.
                                     function decimalsOf(x) {
@@ -823,8 +881,10 @@ Rectangle {
                                     }
 
                                     label: row.isMute ? qsTr("Sound") : row.isVolume ? qsTr("Volume") : row.modelData.label
-                                    wide: row.isChoice && row.modelData.choices.length > 4
-                                    note: textValue.refusal
+                                    wide: row.isPicture || (row.isChoice && row.modelData.choices.length > 4)
+                                    note: !row.isPicture ? textValue.refusal
+                                        : root.picturesUnknown ? qsTr("The WallpaperX service that is running is older than the app, and cannot show a picture or video of yours yet.")
+                                        : root.refusedPicture.key === row.modelData.key ? root.refusedPicture.why : ""
 
                                     Slider {
                                         Layout.fillWidth: true
@@ -895,6 +955,50 @@ Rectangle {
                                         Connections {
                                             target: root.library
                                             function onPropertyValuesReset() { textValue.text = textValue.held; }
+                                        }
+                                    }
+                                    // A scene's picture or video: the name of the one chosen, a button to choose one, and one back to the
+                                    // wallpaper's own.
+                                    Label {
+                                        id: pictureName
+
+                                        Layout.fillWidth: true
+                                        Layout.preferredWidth: 100
+                                        visible: row.isPicture
+                                        elide: Text.ElideMiddle
+                                        font.pixelSize: Theme.smallSize
+                                        color: row.picture === "" ? Theme.mutedText : Theme.text
+                                        text: row.picture === "" ? qsTr("The wallpaper's own") : row.picture.slice(row.picture.lastIndexOf("/") + 1)
+                                        ToolTip.visible: pathHover.hovered && row.picture !== ""
+                                        ToolTip.text: row.picture
+
+                                        HoverHandler {
+                                            id: pathHover
+                                        }
+                                    }
+                                    Button {
+                                        id: chooseButton
+
+                                        visible: row.isPicture
+                                        enabled: !root.picturesUnknown
+                                        text: qsTr("Choose…")
+                                        Accessible.name: qsTr("Choose a picture or video for %1").arg(row.label)
+                                        onClicked: root.choosePicture(row.modelData)
+                                    }
+                                    IconButton {
+                                        id: ownPicture
+
+                                        Layout.preferredWidth: 26
+                                        Layout.preferredHeight: 30
+                                        visible: row.picture !== ""
+                                        glyph: "close"
+                                        text: qsTr("Back to the wallpaper's own")
+                                        Accessible.name: qsTr("Back to the wallpaper's own for %1").arg(row.label)
+                                        onClicked: {
+                                            // It goes with the picture, and would take the focus with it.
+                                            chooseButton.forceActiveFocus(ownPicture.focusReason);
+                                            root.forgetRefusal();
+                                            root.library.setPropertyValue(row.modelData.key, "");
                                         }
                                     }
                                     SegmentedChoice {
@@ -977,6 +1081,26 @@ Rectangle {
     // Its key would name a setting of the wallpaper chosen before.
     Connections {
         target: root.library
-        function onSelectionChanged() { colorPicker.close(); }
+        function onSelectionChanged() {
+            colorPicker.close();
+            root.forgetRefusal();
+        }
+        function onPropertyValuesReset() { root.forgetRefusal(); }
+    }
+
+    // The desktop's own window for choosing a picture or video; where that fails, Qt's.
+    FilePicker {
+        id: picturePicker
+
+        multiple: false
+        onChosen: files => root.takePicture(files[0])
+        onUnavailable: pictureDialog.open()
+    }
+    FileDialog {
+        id: pictureDialog
+
+        title: qsTr("Choose a picture or video")
+        nameFilters: [qsTr("Pictures and videos (*.png *.jpg *.jpeg *.gif *.mp4 *.m4v *.webm)")]
+        onAccepted: root.takePicture(pictureDialog.selectedFile)
     }
 }

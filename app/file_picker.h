@@ -24,6 +24,8 @@ class FilePicker : public QObject {
     QML_ELEMENT
     // From open() until the user chose, closed it, or unavailable().
     Q_PROPERTY(bool isOpen READ isOpen NOTIFY isOpenChanged)
+    // Whether several files may be chosen at once, from the next open() on.
+    Q_PROPERTY(bool multiple MEMBER m_multiple)
 
 public:
     explicit FilePicker(QObject* parent = nullptr) : FilePicker(QDBusConnection::sessionBus(), parent) {}
@@ -32,7 +34,7 @@ public:
 
     bool isOpen() const { return m_step != Step::Closed; }
 
-    // Opens it over `over`, for one or more files. `nameFilters` as QML's FileDialog takes them, "Videos (*.mp4 *.webm)",
+    // Opens it over `over`, for one or, if `multiple`, more files. `nameFilters` as QML's FileDialog takes them, "Videos (*.mp4 *.webm)",
     // the first one chosen. While one is open does nothing, but for one asked for 30 s ago or more that has never had the
     // focus: that is closed, seen or not, as nothing tells the two apart, and unavailable() said.
     Q_INVOKABLE void open(QWindow* over, const QString& title, const QStringList& nameFilters);
@@ -71,6 +73,7 @@ private slots:
 
 private:
     QDBusConnection m_bus;
+    bool m_multiple = true;
     Step m_step = Step::Closed;
     // The request under way: its number, so an answer to one given up is known, and its object on the bus.
     int m_turn = 0;

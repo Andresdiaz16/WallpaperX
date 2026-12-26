@@ -6,10 +6,14 @@
 // FFmpeg and say why one failed, so the two refuse the same files in the same words. Renderer only:
 // it throws the renderer's error types. The app's audio probe shares ffmpeg_fd_io.h instead.
 
+#include "ffmpeg_fd_io.h"
+#include "video_file.h"
+
 #include <chrono>
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <variant>
 
 struct AVFormatContext;
 struct AVRational;
@@ -30,8 +34,8 @@ std::optional<std::chrono::nanoseconds> inNanoseconds(int64_t value, AVRational 
 [[noreturn]] void throwFileFailure(const char* component, const std::string& reason, int err,
                                    const std::string& file);
 
-// A wallpaper file opened through openWallpaperFile() and the I/O context FFmpeg reads it through.
-// Not movable: the context holds the descriptor's address.
+// A wallpaper file opened through openWallpaperFile(), or part of one opened already, and the I/O context FFmpeg reads
+// it through. Not movable: the context holds the address of what it reads.
 class Reader {
 public:
     Reader() = default;
@@ -40,14 +44,19 @@ public:
     Reader& operator=(const Reader&) = delete;
 
     // Throws as throwFileFailure() does, and WallpaperContentError for a file openWallpaperFile() refuses.
-    void open(const std::string& file, const char* component);
+    void open(const VideoFile& file, const char* component);
     // The I/O context before the file it reads.
     void close() noexcept;
     // Null until open() succeeds.
     AVIOContext* io() const { return m_io; }
 
 private:
-    int m_fd = -1;
+    struct Shared {
+        std::shared_ptr<const int> descriptor;
+        ffmpeg_fd::Part part;
+    };
+    // A descriptor of its own, which it closes, or a part of a shared one.
+    std::variant<std::monostate, int, Shared> m_source;
     AVIOContext* m_io = nullptr;
 };
 

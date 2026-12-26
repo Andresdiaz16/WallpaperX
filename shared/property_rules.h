@@ -27,6 +27,10 @@ inline constexpr std::size_t kMaxPropertyKeyBytes = 64;
 // wallpaper's together.
 inline constexpr std::size_t kMaxPropertyTextBytes = 64;
 inline constexpr std::size_t kMaxPropertyTextTotalBytes = 2048;
+// The path of a picture the user chose for a scene, an absolute one, which is text of its own bounds: as the kernel's, less its
+// end, and all of one wallpaper's together.
+inline constexpr std::size_t kMaxPicturePathBytes = 4095;
+inline constexpr std::size_t kMaxPicturePathTotalBytes = 16384;
 
 // What a scene's own setting is keyed by: this, then its name in project.json. Apart from the keys
 // the daemon gives a meaning, since an item may name a setting "speed" or "volume".
@@ -35,6 +39,10 @@ inline constexpr std::string_view kSceneSettingPrefix = "scene.";
 // A text value the daemon stores under a scene's key: at most kMaxPropertyTextBytes, shown as written.
 inline bool isPropertyText(std::string_view text) {
     return text.size() <= kMaxPropertyTextBytes && showsAsWritten(text);
+}
+// The same of a picture's path.
+inline bool isPicturePath(std::string_view text) {
+    return text.starts_with('/') && text.size() <= kMaxPicturePathBytes && showsAsWritten(text);
 }
 
 // 1 to kMaxPropertyKeyBytes of ASCII letters, digits, '_', '-' and '.': safe to log and publish

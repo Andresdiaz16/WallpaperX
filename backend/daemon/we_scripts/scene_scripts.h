@@ -21,6 +21,8 @@
 #include "we_project.h"
 #include "we_unmet.h"
 
+#include <nlohmann/json_fwd.hpp>
+
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -110,15 +112,33 @@ public:
         // By place in Scene::objects, a layer's size where only its picture or its laid-out text tells it. May be
         // shorter than the scene; what it leaves out is the size the scene gives, or nothing.
         std::vector<std::optional<Vec2>> sizes;
-        // The sprite sheets scripts may take hold of: the layers showing one, by place in Scene::objects, and when each of its
-        // frames ends, from the first one's start.
-        struct Sheet {
-            std::vector<std::size_t> layers;
-            std::vector<double> ends;
+        // What the layers show that scripts may take hold of, each by its place in Scene::objects, which another file chosen by the
+        // user changes (show()). Empty where no script asks for either kind.
+        struct Pictures {
+            // The sprite sheets: the layers showing one, and when each of its frames ends, from the first one's start; those of a still
+            // picture without.
+            struct Sheet {
+                std::vector<std::size_t> layers;
+                std::vector<double> ends;
+                bool operator==(const Sheet&) const = default;
+            };
+            std::vector<Sheet> sheets;
+            // Among those without, the layers showing one there was no room for, which the scripts are told cannot be had.
+            std::vector<std::size_t> sheetsLeftOut;
+            // The videos: the layers showing one, which so share how it plays, and its length in seconds; 0 where none is shown. `same`: a
+            // number of the video's. Those of one, which other settings may part, play alike while they show it.
+            struct Video {
+                std::vector<std::size_t> layers;
+                double seconds = 0;
+                std::optional<std::size_t> same;
+                bool operator==(const Video&) const = default;
+            };
+            std::vector<Video> videos;
+            // Among those of length 0, the layers whose video cannot be played.
+            std::vector<std::size_t> videosLeftOut;
+            bool operator==(const Pictures&) const = default;
         };
-        std::vector<Sheet> sheets;
-        // The layers showing one there was no room for among those, which the scripts are told cannot be had.
-        std::vector<std::size_t> sheetsLeftOut;
+        Pictures pictures;
         // The animations of puppets with a skeleton, whether or not their layer turns out to be drawn, which scripts may take
         // hold of: the layer's place in Scene::objects, the animation layer's among its own (ImageObject::animationLayers),
         // and what plays there and how, as the scene has it.
@@ -150,6 +170,8 @@ public:
     // What changed since, told to the scripts at the next update(). Settings as SceneRenderer::apply() takes them.
     void apply(std::span<const Setting> settings);
     void resize(Vec2 screen);
+    // Of the layers this was made with. Which share how a video plays stays as it was then.
+    void show(Setup::Pictures pictures);
     // What plays on the computer; null for not known yet, which is as nothing playing. Told of when the scripts next run, and
     // where the song stands again at each whole second of it: what is worked out from what the player last said. Scripts
     // that started, or start again, are told what plays then, and nothing where nothing does.
@@ -168,6 +190,8 @@ public:
         m_pointerNow = next;
         if (followsPointer()) m_pointer.add(next);
     }
+    // What point() was given last; nothing before the first.
+    const ScriptPointer& pointed() const { return m_pointerNow; }
     // As the last answer said: some script that still runs has a cursor event, or has read input's pointer. Before the first,
     // taken to, as what they do is not known yet; never again once they are given up.
     bool followsPointer() const { return !ready() || m_followsPointer; }
@@ -214,6 +238,12 @@ public:
     {
         const auto found = m_sheetRuns.find(object);
         return found == m_sheetRuns.end() ? nullptr : &m_runs[found->second].said;
+    }
+    // The same of the video the layer at `object` shows.
+    const ScriptRun* videoRun(std::size_t object) const
+    {
+        const auto found = m_videoRuns.find(object);
+        return found == m_videoRuns.end() ? nullptr : &m_runs[found->second].said;
     }
     // The same of a puppet's animation layer given in Setup::puppets, by the layer's place and its own.
     const ScriptRun* puppetRun(std::size_t object, std::size_t item) const
@@ -310,13 +340,13 @@ private:
         NoteRoom failures{.most = kMaxScriptFailures};
     };
     // What plays in the scene, and scripts may start and stop: a keyframe animation, which several fields of one object may
-    // be parts of, or a layer's sprite sheet, its length in seconds.
+    // be parts of, a layer's sprite sheet or a video, their length in seconds.
     struct Run {
         Track track;
         KeyframeTiming timing = kKeyframeTiming;
         std::string name;
-        // A sheet's place in Setup::sheets.
-        std::optional<std::size_t> sheet;
+        bool sheet = false;
+        bool video = false;
         // As the scene has it play; and as it does.
         Playback made;
         ScriptRun said;
@@ -347,7 +377,7 @@ private:
     // Nothing for `value`: the field is the scene's again.
     void give(Field& field, std::optional<ScriptValue> value);
     // There is something to tell the scripts: whatever the time, or a pointer state (pointerDue()).
-    bool mustTell() const { return !m_started || m_resized || !m_changedSettings.empty() || (m_listens && m_media != m_askedMedia); }
+    bool mustTell() const { return !m_started || m_resized || m_shownAnew || !m_changedSettings.empty() || (m_listens && m_media != m_askedMedia); }
     // The same, or the layers are still to hear of the state last shown: at the next frame, or where the scene has stopped,
     // once more at the time it stands at (due()), so that they do not wait for it to go on.
     bool owes() const { return mustTell() || m_toHear || (!m_pointer.empty() && m_clock != SceneClock::Still); }
@@ -362,6 +392,8 @@ private:
     bool due(double seconds) const;
     bool launch();
     void ask(double seconds);
+    // Setup::pictures, as script_library.js's showPictures() takes them. From here on the runs are those lengths.
+    nlohmann::ordered_json picturesTold();
     std::string startMessage(double seconds);
     std::string changeMessage(double seconds);
     // `message`, JSON or empty for nothing to tell, with what of m_media differs from m_askedMedia, as script_library.js's
@@ -396,6 +428,7 @@ private:
     // As many from construction on, as their places are pointed to; and those of sheets, by the layer's place.
     std::vector<Run> m_runs;
     std::unordered_map<std::size_t, std::size_t> m_sheetRuns;
+    std::unordered_map<std::size_t, std::size_t> m_videoRuns;
     std::map<std::pair<std::size_t, std::size_t>, std::size_t> m_puppetRuns;
     // As m_runs; and each layer's place there, by its id.
     std::vector<System> m_systems;
@@ -406,6 +439,7 @@ private:
     // What the next request tells, besides the values; the settings by their index.
     std::vector<std::size_t> m_changedSettings;
     bool m_resized = false;
+    bool m_shownAnew = false;
 
     // Some script that still runs has a function for it, and one for where the song stands.
     bool m_listens = false;

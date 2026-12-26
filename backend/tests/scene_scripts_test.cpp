@@ -169,7 +169,9 @@ void main() {
     }
     // Writes the item and gives its folder; empty when it could not.
     // `general`: members put first in scene.json's "general", each with a comma after it. `more`: files besides those.
-    std::string write(const std::string& id, const std::string& objects, const std::string& general = "", const we_item::Files& more = {}) const {
+    // `settings`: its settings besides `extra`, each with a comma before it.
+    std::string write(const std::string& id, const std::string& objects, const std::string& general = "", const we_item::Files& more = {},
+                      const std::string& settings = "") const {
         we_item::Files files = {{"shaders/coloured.vert", we_item::kVertex},
                                 {"shaders/coloured.frag", kColoured},
                                 {"shaders/effects/tint.vert", we_item::kVertex},
@@ -190,11 +192,11 @@ void main() {
             we_item::addLayerKind(files, kind, std::format(R"("shader": "coloured", "blending": "translucent", "textures": ["{}"], "usertextures": [{{"name": "$mediaThumbnail"}}])", standIn));
         }
         files.insert(files.end(), more.begin(), more.end());
-        constexpr const char* kProject = R"({"type": "scene", "file": "scene.json", "title": "Scripts", "general": {"properties": {
-            "extra": {"type": "bool", "text": "Extra", "value": false, "order": 1}}}})";
+        const std::string project = R"({"type": "scene", "file": "scene.json", "title": "Scripts", "general": {"properties": {
+            "extra": {"type": "bool", "text": "Extra", "value": false, "order": 1})" + settings + "}}}";
         std::string json = we_item::sceneJson(objects);
         if (const std::size_t at = json.find(R"("general": {)"); !general.empty() && at != std::string::npos) json.insert(at + 12, general);
-        if (library.addItem(id, kProject, files, json)) return library.item(id).string();
+        if (library.addItem(id, project, files, json)) return library.item(id).string();
         harnessFailure("the scene " + id + " could not be written");
         return {};
     }
@@ -1579,7 +1581,7 @@ void pointerMoves(const Scenes& w) {
 //       the same scene in the middle, so a band that is simply drawn there would read as not followed.
 // CONTROL: control_batch.sh 2026-12-19 (T63a), NVIDIA, restored green, --phase pointerRests: backend/daemon/wallpaper_manager_scenes.cpp
 //       advanceScenesLocked() not adding where the pointer rests to an empty trail (c2_rests) -> "FAIL: a parallax scene set while
-//       the pointer rests over its screen starts where the pointer is".
+//       the pointer rests over its screen starts where the pointer is". Again 2026-12-26 (T78a), Lavapipe.
 void pointerRests(const Scenes& w) {
     const auto d = desk();
     if (!begins(*d, 0, w.write("601", band(1)), "P4.493")) return;
@@ -1630,7 +1632,7 @@ export function update() { return new Vec3(down, up, click); }
 //       advanceScenesLocked() taking a paused screen's pointer without reading where it is (c4_paused) -> "FAIL: a scene paused
 //       while the pointer rests over it is told of no departure (127 255 255)"; a scene that plays again not told where the pointer
 //       is now (g_nottold) -> "FAIL: where the pointer went in a pause ...". backend/daemon/we_render/scene_renderer.cpp point() passing
-//       no departure on (g_noleave) -> "FAIL: a departure reported after a pause ...".
+//       no departure on (g_noleave) -> "FAIL: a departure reported after a pause ...". All again 2026-12-26 (T78a), Lavapipe.
 void pointerPaused(const Scenes& w) {
     const std::string scene = w.write("604", layer(1, R"("50 25 0")", "100 50", R"(, "color": )" + scripted(R"(
 let entered = 0, left = 0, there = 0;
@@ -2134,6 +2136,178 @@ void pointerTrail(const Scenes&) {
     }
 }
 
+// ---- the pointer while a scene is built again (P4.675 to P4.677) -----------------------------------------------------
+
+// A picture setting, which only a scene built again shows; the layer it stands on is white until one is chosen.
+constexpr const char* kCardSetting = R"(, "card": {"type": "scenetexture", "text": "Card", "value": "", "order": 2})";
+we_item::Files cardFiles() {
+    we_item::Files files;
+    we_item::addLayerKind(files, "card", R"("shader": "coloured", "blending": "translucent", "textures": ["white"], "usertextures": ["card"])");
+    return files;
+}
+std::string card(int id, const std::string& origin) {
+    return std::format(R"({{"id": {}, "image": "models/card.json", "origin": "{}", "size": "10 10"}})", id, origin);
+}
+
+// The render thread's work done by hand, so what comes between a setting and the picture for it is the test's to say. Used inside
+// Desk::onWorker() alone: the thread itself does nothing meanwhile.
+struct ByHand {
+    Desk& d;
+    std::vector<Picture> seen;
+    std::string unread;
+    int number = 0;
+
+    explicit ByHand(Desk& on) : d(on) {}
+    void look() {
+        const std::string client = ":1." + std::to_string(4000 + ++number);
+        const wallpaperx::FrameExport exported = exportDelivered(d.manager, 0, client);
+        if (!exported.handle) return void(unread = "no picture to hand over");
+        const wallpaperx::ExportedFrame& frame = exported.handle->frame;
+        Desk::Handed handed;
+        Desk::read(*exported.handle, handed);
+        if (frame.fd >= 0) ::close(frame.fd);
+        if (exported.handle->acquireFd >= 0) ::close(exported.handle->acquireFd);
+        d.manager.forgetHeldBuffers(client);
+        if (handed.bgra.empty()) return void(unread = handed.unread);
+        seen.push_back({{frame.width, frame.height}, std::move(handed.bgra)});
+    }
+    // The clock's round after a job; whether it drew.
+    bool round() {
+        const wallpaperx::ClockRound done = d.manager.advanceVideo(std::chrono::steady_clock::now());
+        const bool drew = std::ranges::any_of(done.shown, [](const auto& shown) { return shown.monitorId == 0; });
+        if (drew) look();
+        return drew;
+    }
+    // The pass the screen is owed, and every picture of the next `span`.
+    void build(Millis span) {
+        if (!d.manager.renderPending(0).rendered) unread = "the pass owed drew nothing";
+        else look();
+        for (const auto until = std::chrono::steady_clock::now() + span; std::chrono::steady_clock::now() < until;) {
+            if (!round()) std::this_thread::sleep_for(3ms);
+        }
+    }
+    void point(double x, double y, bool down) {
+        d.manager.setOutputPointer(kScreens[0], wallpaperx::we::Pointer(wallpaperx::we::PointerOver{x, y, down}));
+    }
+};
+
+// GOAL (P4.675): a click made while a scene waits to be built again for a picture just chosen is shown as one push, in one picture, and
+//       its script hears one press, one release and one click.
+// GOAL (P4.676): one made on a wallpaper just before another is applied is not heard by the other.
+// WHY-THIS-SHAPE: the wait is a few milliseconds and a click seldom falls into it, so the render thread's steps are made by hand: the
+//       setting, a round, the click, a round, and only then the pass. A round in the wait is what used to throw the click away. The
+//       push is what shaders are told in g_PointerState's third number, drawn as red, and every picture drawn is read, so one push
+//       too many counts as well as one too few. The click has no move before it: a renderer that has not taken over what the last one
+//       knew then cannot tell it from a button found held. Whether the other wallpaper shows a push is only printed: none could be made to come there.
+// CONTROL: control_batch.sh 2026-12-26 (T78a), each red on its own line and restored green, Lavapipe, --phase clickWaits:
+//       backend/daemon/wallpaper_manager_scenes.cpp, advanceScenesLocked() dropping the trail while a pass is owed (click_past) ->
+//       "FAIL: a click while a scene waits to be built again is shown once" and "... is heard once"; the trail told and not taken
+//       away (click_again) -> the same two; putToUseLocked() handing nothing over (handover) -> "... is shown once";
+//       backend/daemon/wallpaper_manager.cpp, dropPointerTrail() dropping nothing (click_next) -> "FAIL: a click on one wallpaper is
+//       not heard by the next".
+void clickWaits(const Scenes& w) {
+    we_item::Files files = cardFiles();
+    files.emplace_back("shaders/effects/press.vert", we_item::kVertex);
+    files.emplace_back("shaders/effects/press.frag", "uniform vec4 g_PointerState;\nvoid main() { gl_FragColor = vec4(g_PointerState.z, 0.0, 1.0, 1.0); }\n");
+    files.emplace_back("materials/effects/press.json", R"({"passes": [{"shader": "effects/press", "blending": "normal"}]})");
+    files.emplace_back("effects/press/effect.json", R"({"passes": [{"material": "materials/effects/press.json"}]})");
+    const std::string objects = layer(1, R"("80 40 0")", "20 10", R"(, "effects": [{"file": "effects/press/effect.json"}])") + "," +
+                                layer(2, R"("50 30 0")", "20 10", R"(, "color": )" + scripted(R"(
+const n = shared.n = { down: 0, up: 0, click: 0 };
+export function cursorDown() { ++n.down; }
+export function cursorUp() { ++n.up; }
+export function cursorClick() { ++n.click; }
+)", R"("0 0 1")")) + "," + card(3, "10 40 0") + "," +
+                                number(4, "export function update() { const n = shared.n; return bits(n.down * 100 + n.up * 10 + n.click); }", 10);
+    const std::string first = w.write("640", objects, "", files, kCardSetting), second = w.write("641", objects, "", files, kCardSetting);
+    const fs::path green = w.library.item("640").parent_path() / "green.png";
+    writeSolidPng(green, 16, 16, {0, 255, 0, 255});
+    const auto d = desk();
+    if (second.empty() || !begins(*d, 0, first, "P4.675")) return;
+    pointAt(*d, 0, 0.5, 0.4);
+    if (!d->still(0)) return harnessFailure("the scene went on being drawn with the pointer at rest");
+    struct Told {
+        int pushes = 0;
+        std::optional<long> heard;
+        std::optional<Pixel> card;
+    };
+    const auto toldOf = [](const std::vector<Picture>& seen) {
+        Told out;
+        for (const Picture& picture : seen) out.pushes += picture.at(80, 40).r > 200 ? 1 : 0;
+        if (!seen.empty()) {
+            out.heard = read(seen.back(), 10);
+            out.card = seen.back().at(10, 40);
+        }
+        return out;
+    };
+    const auto said = [](const Told& told, std::size_t pictures) {
+        return std::format(" ({} pushes in {} pictures; down, up, click: {})", told.pushes, pictures, told.heard ? std::to_string(*told.heard) : "no number");
+    };
+    ByHand waited(*d);
+    if (!d->onWorker([&] {
+            d->manager.setWallpaperProperties(0, {{"scene.card", green.string()}});
+            waited.round();
+            waited.point(0.5, 0.4, true);
+            waited.point(0.5, 0.4, false);
+            waited.round();
+            waited.build(1s);
+        })) return;
+    Told told = toldOf(waited.seen);
+    if (!told.card) return harnessFailure("no picture of the scene built again could be read: " + waited.unread);
+    if (!scene_rig::near(told.card, kGreen, 8)) return harnessFailure("the scene was not built again for the picture chosen: " + colourOf(told.card));
+    check(told.pushes == 1, "a click while a scene waits to be built again is shown once" + said(told, waited.seen.size()));
+    check(told.heard == 111, "a click while a scene waits to be built again is heard once" + said(told, waited.seen.size()));
+
+    ByHand applied(*d);
+    if (!d->onWorker([&] {
+            applied.point(0.51, 0.4, false);
+            applied.point(0.51, 0.4, true);
+            applied.point(0.51, 0.4, false);
+            d->manager.requestWallpaper("scene", second, 0);
+            // No round before the pass: that one would find the wallpaper gone and drop the click itself.
+            applied.build(1s);
+        })) return;
+    told = toldOf(applied.seen);
+    if (!told.card || !told.heard) return harnessFailure("no picture of the wallpaper applied next could be read: " + applied.unread);
+    check(told.heard == 0, "a click on one wallpaper is not heard by the next" + said(told, applied.seen.size()));
+}
+
+// GOAL (P4.677): with camera parallax and the pointer resting at the edge, choosing another picture leaves everything where it was.
+// WHY-THIS-SHAPE: a camera that began in the middle again would ease back within a second, so the last picture is right either way:
+//       every picture from the first of the scene built again on is read, and none may have the band elsewhere. The card's own colour
+//       tells that it was built again.
+// CONTROL: control_batch.sh 2026-12-26 (T78a), each red on its own line and restored green, Lavapipe, --phase restsAtRebuild: backend/daemon/wallpaper_manager_scenes.cpp,
+//       putToUseLocked() handing nothing over (handover), and backend/daemon/we_render/scene_renderer.cpp, goOnFrom() leaving the camera
+//       out (camera) -> "FAIL: choosing a picture moves nothing while the pointer rests at the edge".
+void restsAtRebuild(const Scenes& w) {
+    constexpr const char* kSlow =
+        R"("cameraparallax": true, "cameraparallaxamount": 0.5, "cameraparallaxdelay": 0.5, "cameraparallaxmouseinfluence": 1, )";
+    const std::string scene = w.write("642", band(1) + "," + card(2, "75 25 0"), kSlow, cardFiles(), kCardSetting);
+    const fs::path green = w.library.item("642").parent_path() / "green.png";
+    writeSolidPng(green, 16, 16, {0, 255, 0, 255});
+    const auto d = desk();
+    if (!begins(*d, 0, scene, "P4.677")) return;
+    pointAt(*d, 0, 1.0);
+    if (!bandAt(*d, 0, 17, 38) || !waitFor(10s, [&] { return d->still(0, 300ms); })) {
+        return harnessFailure("the parallax scene did not come to rest at the pointer");
+    }
+    ByHand hand(*d);
+    if (!d->onWorker([&] {
+            d->manager.setWallpaperProperties(0, {{"scene.card", green.string()}});
+            hand.round();
+            hand.build(1s);
+        })) return;
+    if (hand.seen.empty()) return harnessFailure("no picture of the scene built again could be read: " + hand.unread);
+    int elsewhere = 0;
+    for (const Picture& picture : hand.seen) {
+        const bool there = white(picture.at(17, 25)) && white(picture.at(33, 25)) && !white(picture.at(38, 25)) && scene_rig::near(picture.at(50, 25), kGreen, 8);
+        if (!there) ++elsewhere;
+    }
+    const Picture& begun = hand.seen.front();
+    check(elsewhere == 0, std::format("choosing a picture moves nothing while the pointer rests at the edge ({} of {} pictures; the first has {} at 17, {} at 38, {} at 50)", elsewhere,
+                                      hand.seen.size(), colourOf(begun.at(17, 25)), colourOf(begun.at(38, 25)), colourOf(begun.at(50, 25))));
+}
+
 }  // namespace
 
 int main() {
@@ -2180,6 +2354,8 @@ int main() {
         if (phaseSelected("particleMembers")) guardedPhase("particleMembers", [&] { particleMembers(w); });
         if (phaseSelected("particleLimit")) guardedPhase("particleLimit", [&] { particleLimit(w); });
         if (phaseSelected("pointerShares")) guardedPhase("pointerShares", [&] { pointerShares(w); });
+        if (phaseSelected("clickWaits")) guardedPhase("clickWaits", [&] { clickWaits(w); });
+        if (phaseSelected("restsAtRebuild")) guardedPhase("restsAtRebuild", [&] { restsAtRebuild(w); });
         if (phaseSelected("pointerTrail")) guardedPhase("pointerTrail", [&] { pointerTrail(w); });
         // Last, as it changes the language of this process.
         if (phaseSelected("language")) guardedPhase("language", [&] { language(w, scratch.path() / "locale"); });

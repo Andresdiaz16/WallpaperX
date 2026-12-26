@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace wallpaperx::we {
 
@@ -35,6 +36,8 @@ struct Track {
 // A sprite sheet's, whose frames may each have a length of their own: in seconds.
 inline Track sheetTrack(double seconds) { return {seconds, 1, PlayMode::Loop}; }
 inline constexpr KeyframeTiming kSheetTiming = KeyframeTiming::Continuous;
+// A video's, by its length; which of its pictures that is, its file says.
+inline constexpr KeyframeTiming kVideoTiming = KeyframeTiming::Continuous;
 // A puppet's animation layers: its pose lies between two keys, so a step would hold a figure still at its animation's fps.
 inline constexpr KeyframeTiming kPuppetTiming = KeyframeTiming::Continuous;
 
@@ -46,10 +49,14 @@ struct Playback {
     double at = 0;
     // Below 0 it plays backwards.
     double rate = 1;
+    // It ends where its track does, though that goes round: a video whose loop is off.
+    bool once = false;
     bool operator==(const Playback&) const = default;
 };
 // Either way, so that every place worked out with it is finite. In script_library.js too.
 inline constexpr double kMaxPlaybackRate = 1000;
+// A video's, whose every picture has to be decoded; it does not play backwards. In script_library.js too.
+inline constexpr double kMaxVideoRate = 16;
 
 // The moment one that plays once gets to its end, forwards or backwards.
 inline double endOf(const Track& track, const Playback& playback)
@@ -68,6 +75,9 @@ struct Playhead {
     bool moving = false;
     // It plays once, and has no further to go, playing or not.
     bool ended = false;
+    // Playing forwards: how often it came to its end since Playback::at, and when it next does, infinite for never.
+    double ends = 0;
+    double nextEnd = std::numeric_limits<double>::infinity();
 };
 
 // The whole frames passed from `at` to `seconds`: the last n with at + n / fps <= seconds, by that very sum, so that the
@@ -82,7 +92,7 @@ inline double framesPassed(double fps, double at, double seconds)
 // Stepped, a playhead moves at its track's fps whatever its rate, by as many frames as that is.
 inline Playhead playhead(const Track& track, const Playback& playback, double seconds, KeyframeTiming timing)
 {
-    const bool once = track.mode == PlayMode::Single;
+    const bool once = track.mode == PlayMode::Single || playback.once;
     if (!(track.fps > 0) || !(track.length > 0)) return {.ended = once};
     const double period = track.period();
     const double rate = playback.rate;
@@ -92,6 +102,14 @@ inline Playhead playhead(const Track& track, const Playback& playback, double se
                         .ended = once && (rate < 0 ? place <= 0 : place >= track.length)};
     };
     if (!playback.playing) return standing(playback.from, playback.at);
+    const auto withEnds = [&](Playhead head) {
+        if (!(rate > 0)) return head;
+        // Two times worked out in two ways may differ by a hair.
+        const double ends = std::floor((playback.from + std::max(seconds - playback.at, 0.0) * track.fps * rate) / track.length + 1e-9);
+        head.ends = once ? std::min(ends, 1.0) : ends;
+        if (!once || ends < 1) head.nextEnd = playback.at + ((ends + 1) * track.length - playback.from) / rate / track.fps;
+        return head;
+    };
 
     const bool stepped = timing == KeyframeTiming::Stepped;
     const double passed = stepped ? framesPassed(track.fps, playback.at, seconds) : std::max((seconds - playback.at) * track.fps, 0.0);
@@ -102,12 +120,12 @@ inline Playhead playhead(const Track& track, const Playback& playback, double se
         if (rate == 0) return standing(playback.from, since);
         // It stops on the moment it gets there, between two steps or not.
         const double last = endOf(track, playback);
-        if (seconds >= last) return standing(end, last);
+        if (seconds >= last) return withEnds(standing(end, last));
         Playhead out = standing(std::clamp(gone, 0.0, track.length), since);
         out.ended = false;
         out.moving = true;
         out.next = stepped ? std::min(next, last) : seconds;
-        return out;
+        return withEnds(out);
     }
     double place = std::fmod(gone, period);
     if (place < 0) place += period;
@@ -115,7 +133,7 @@ inline Playhead playhead(const Track& track, const Playback& playback, double se
     // A step of whole periods, fmod being exact, leaves it where it is.
     out.moving = stepped ? std::fmod(rate, period) != 0 : rate != 0;
     out.next = next;
-    return out;
+    return withEnds(out);
 }
 
 } // namespace wallpaperx::we

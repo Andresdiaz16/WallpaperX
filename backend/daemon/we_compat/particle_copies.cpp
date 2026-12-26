@@ -91,6 +91,13 @@ private:
     std::vector<One> m_all;
 };
 
+void ParticleCopies::setSheetFrames(std::size_t child, std::uint32_t frames)
+{
+    State& state = m_children[child];
+    state.child.frames = frames;
+    for (Copy& copy : state.copies) copy.motion.setSheetFrames(frames);
+}
+
 ParticleCopies::ParticleCopies(std::shared_ptr<const ParticleSystem> first, std::vector<Child> children, std::uint64_t seed, const ParticleFactors& written)
     : m_first(std::move(first)), m_written(written)
 {
@@ -392,7 +399,7 @@ void ParticleCopies::begin(State& state, const Parent& parent, std::uint64_t by,
     if (state.copies.size() >= 2 * kMaxCopies) return;
     looks = less(looks, kLooksACopy);
 
-    Copy copy{.motion = state.model->another(mixed(state.seed ^ by), state.frames), .number = ++m_numbers, .of = parent.number(), .by = by,
+    Copy copy{.motion = state.model->another(mixed(state.seed ^ by), state.child.frames), .number = ++m_numbers, .of = parent.number(), .by = by,
               .began = at, .stops = stops, .ends = ends, .wasAt = at, .at = at, .follows = parent.motion.alive(), .heritage = {}, .points = {}};
     copy.was = copy.origin = originFrom(state, parent, given != nullptr ? &given->position : nullptr, at);
     if (state.inherits && given != nullptr) inherit(state, copy, parent, *given, at);

@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 
 namespace wallpaperx {
@@ -25,6 +26,19 @@ private:
     explicit StreamPosition(int64_t timestamp) : m_timestamp(timestamp) {}
     // The picture's timestamp, in its stream's time base.
     int64_t m_timestamp;
+};
+
+// One stream's time base, in which its positions count: `num` / `den` seconds.
+struct StreamClock {
+    int num = 0;
+    int den = 1;
+    // Of the first picture at or after `time` on the stream's own timeline. As a decoder opened there goes: past the
+    // stream's end it is the first picture.
+    StreamPosition at(std::chrono::nanoseconds time) const {
+        if (num <= 0 || den <= 0) return StreamPosition::fromStored(0);
+        const __int128 unit = static_cast<__int128>(num) * 1'000'000'000;
+        return StreamPosition::fromStored(static_cast<int64_t>(static_cast<__int128>(time.count()) * den / unit));
+    }
 };
 
 }

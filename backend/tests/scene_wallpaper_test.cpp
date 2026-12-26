@@ -11,10 +11,13 @@
 #include "daemon/dbus_service.h"
 #include "daemon/http_server.h"
 #include "daemon/ring_depth.h"
+#include "support/decoder_message_id.h"
+#include "support/test_image.h"
 #include "tests/block_font.h"
 #include "tests/client/daemon_client.h"
 #include "tests/client/http_probe.h"
 #include "tests/client/scratch_dir.h"
+#include "tests/gif_file.h"
 #include "tests/name_watcher.h"
 #include "tests/scene_rig.h"
 #include "tests/served_pixels.h"
@@ -29,12 +32,14 @@
 #include <sdbus-c++/sdbus-c++.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <functional>
 #include <memory>
@@ -93,6 +98,7 @@ constexpr const char* kLargeItem = "1006";
 // As kKeptItem, with a picture a lower texture resolution makes smaller.
 constexpr const char* kPictureItem = "1007";
 constexpr const char* kNotesItem = "1008";
+constexpr const char* kFrameItem = "1009";
 constexpr int kMovingItems = 9;
 std::string movingItem(int i) { return std::to_string(2001 + i); }
 
@@ -2456,6 +2462,199 @@ void notesTold(NameWatcher& names, const we_item::Library& library) {
     rig.stop();
 }
 
+// ---- a picture, GIF or video of the user's own ------------------------------------------------------------------
+
+// A picture setting whose layer is a square of 40 units in the middle, yellow while none is chosen; `extra` shows a white square at the left.
+constexpr const char* kFrameProject = R"({"type": "scene", "file": "scene.json", "title": "Frame", "general": {"properties": {
+    "card": {"type": "scenetexture", "text": "Card", "value": "", "order": 1},
+    "extra": {"type": "bool", "text": "Extra", "value": false, "order": 2}}}})";
+// Of a picture that moves the one frame, as the stock image shaders have it.
+constexpr const char* kFrameVertex = R"(
+uniform mat4 g_ModelViewProjectionMatrix;
+uniform vec4 g_Texture0Rotation;
+uniform vec2 g_Texture0Translation;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec2 v_TexCoord;
+void main() {
+    gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+    v_TexCoord = g_Texture0Translation + a_TexCoord.x * g_Texture0Rotation.xy + a_TexCoord.y * g_Texture0Rotation.zw;
+}
+)";
+bool writeFrameItem(const we_item::Library& library) {
+    we_item::Files files = {{"shaders/plain.vert", we_item::kVertex},
+                            {"shaders/plain.frag", we_item::kPlain},
+                            {"shaders/card.vert", kFrameVertex},
+                            {"shaders/card.frag", we_item::kPlain},
+                            {"materials/yellow.tex", we_item::texture({255, 255, 0, 255})},
+                            {"materials/white.tex", we_item::texture({255, 255, 255, 255})}};
+    we_item::addLayerKind(files, "card", R"("shader": "card", "blending": "translucent", "textures": ["yellow"], "usertextures": ["card"])");
+    we_item::addLayerKind(files, "white", R"("shader": "plain", "blending": "translucent", "textures": ["white"])");
+    return library.addItem(kFrameItem, kFrameProject, files,
+                           we_item::sceneJson(R"({"id": 1, "image": "models/card.json", "origin": "50 25 0", "size": "40 40"},
+                                                 {"id": 2, "image": "models/white.json", "origin": "10 25 0", "size": "10 10",
+                                                  "visible": {"user": "extra", "value": false}})"));
+}
+const Pixel kBlue{0, 0, 255}, kWhite{255, 255, 255}, kBehind{26, 51, 77};
+
+// The newest picture of monitor 0, of 200 by 100, by its pixels; nothing where it cannot be read.
+struct Drawn {
+    std::optional<Rig::Served> frame;
+    explicit Drawn(Rig& rig) : frame(rig.served(0, "a picture of the user's own")) {}
+    bool read() const { return frame && !frame->bgra.empty(); }
+    std::optional<Pixel> at(uint32_t x, uint32_t y) const {
+        if (!read() || x >= frame->width || y >= frame->height) return std::nullopt;
+        const unsigned char* p = frame->bgra.data() + (std::size_t(y) * frame->width + x) * 4;
+        return Pixel{p[2], p[1], p[0]};
+    }
+};
+std::string colourText(const std::optional<Pixel>& p) { return p ? std::format("{},{},{}", p->r, p->g, p->b) : "unread"; }
+// Until the pixel is one of those colours, a decoder's rounding allowed.
+bool comesTo(Rig& rig, uint32_t x, uint32_t y, const std::vector<Pixel>& wanted) {
+    std::optional<Pixel> last;
+    for (const auto until = Clock::now() + 20s; Clock::now() < until; std::this_thread::sleep_for(10ms)) {
+        last = Drawn(rig).at(x, y);
+        if (std::ranges::any_of(wanted, [&](Pixel one) { return near(last, one, 24); })) return true;
+    }
+    std::fprintf(stderr, "  %u,%u stayed %s\n", x, y, colourText(last).c_str());
+    return false;
+}
+void chooseCard(Rig& rig, const std::string& file, bool extra = false) {
+    WireProperties values;
+    if (!file.empty()) values["scene.card"] = sdbus::Variant(file);
+    if (extra) values["scene.extra"] = sdbus::Variant(true);
+    wallpaperx::testing::setWallpaperProperties(rig.proxy(), 0, values);
+}
+// How often the pixel went from one of the colours to another within `span`.
+int changesAt(Rig& rig, uint32_t x, uint32_t y, const std::vector<Pixel>& colours, std::chrono::milliseconds span) {
+    int changes = 0;
+    std::optional<std::size_t> last;
+    for (const auto until = Clock::now() + span; Clock::now() < until; std::this_thread::sleep_for(10ms)) {
+        const auto pixel = Drawn(rig).at(x, y);
+        const auto found = std::ranges::find_if(colours, [&](Pixel one) { return near(pixel, one, 24); });
+        if (found == colours.end()) continue;
+        const auto now = std::size_t(found - colours.begin());
+        if (last && *last != now) ++changes;
+        last = now;
+    }
+    return changes;
+}
+
+// GOAL (P4.679): a picture chosen for a scene's picture setting fills the layer's shape with its middle, and taken back leaves the wallpaper's own.
+// GOAL (P4.680): a chosen GIF moves and a chosen video plays there.
+// GOAL (P4.681): the choice is drawn again after the service starts again.
+// GOAL (P4.682): with a chosen file that is missing, broken or neither a picture nor a video, the scene goes on being drawn, and what the service says
+//       names the file and gives a reason.
+// WHY-THIS-SHAPE: the real service and the pictures it hands out. The picture is twice as wide as the square and has four bands: stretched, or cut at either
+//       end, puts another band somewhere in the square than the two middle ones, which a picture of one colour would not show. The scene moves by nothing
+//       else, so every change of colour is the GIF's or the video's. "Goes on" is another setting drawn while the bad file is chosen. The reason
+//       is what is left of the words without the file; what it says is not compared, but that a missing and a broken file do not get the same.
+// CONTROL: control_batch.sh 2026-12-26 (T78b), each red on its own line and restored green, Lavapipe, --phase ownPicture: backend/daemon/album_picture_main.cpp, croppedTo() keeping the
+//       left end (crop_left) or cutting nothing (crop_none) -> "FAIL: a chosen picture fills the layer's shape, its middle kept"; every GIF taken for
+//       a still (gif_still) -> "... a chosen GIF moves (0 changes ..."; backend/daemon/we_render/scene_video.cpp, nextIn() asking for no more pictures (film_still) ->
+//       "... a chosen video plays (0 changes ..."; backend/daemon/we_render/scene_renderer.cpp, the last path kept on once none is chosen (kept_on) -> "... taken back, the wallpaper's own ...",
+//       the reason left out (no_reason) -> "... the reason given for a missing file ...", a black picture put where the file cannot be read (bad_blank) -> "... with gone.png
+//       chosen the wallpaper goes on being drawn"; backend/daemon/wallpaper_manager_scenes.cpp, picturesNotShown() saying nothing (untold) -> "... the user is told that words.png ...";
+//       backend/daemon/wallpaper_properties.cpp, usableProperties() dropping paths as the saved settings are read (path_lost) -> "... shown again after a restart".
+// COVERAGE-ASSERT: all three bad files are graded.
+void ownPicture(NameWatcher& names, const we_item::Library& library, const fs::path& scratch) {
+    wallpaperx::testing::ScratchDir home("scene-own-picture");
+    const fs::path video = fs::path(WALLPAPERX_VIDEO_ASSET_DIR) / "scene_count.mp4", files = scratch / "own pictures";
+    std::error_code ec;
+    if (!home.ok() || !writeFrameItem(library)) return harnessFailure("the scene with a picture setting could not be written");
+    if (!fs::exists(video, ec)) return wallpaperx::testing::notVerified("P4.679 to P4.682", "no ffmpeg made the video at build time");
+    const std::string bands = (files / "bands.png").string(), gif = (files / "moving.gif").string();
+    std::vector<unsigned char> rgba;
+    for (int i = 0; i < 64 * 32; ++i) {
+        const Pixel band = std::array{kRed, kGreen, kBlue, kWhite}[std::size_t(i % 64 / 16)];
+        for (const int v : {band.r, band.g, band.b, 255}) rgba.push_back(static_cast<unsigned char>(v));
+    }
+    wallpaperx::testing::writeRgbaPng(bands, 64, 32, rgba);
+    std::ifstream in(bands, std::ios::binary);
+    const std::string whole((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const std::string gone = (files / "gone.png").string(), broken = (files / "broken.png").string(), words = (files / "words.png").string();
+    if (whole.empty() || !we_item::writeFile(gif, wallpaperx::testing::gif(32, 32, {{{255, 0, 0}, {0, 0, 255}, {0, 0, 0}, {0, 0, 0}}}, 0, {{32, 0}, {32, 1}})) ||
+        !we_item::writeFile(broken, whole.substr(0, whole.size() / 2)) || !we_item::writeFile(words, "Neither a picture nor a video.")) {
+        return harnessFailure("the files to choose could not be written");
+    }
+
+    const std::vector<std::string> env = {home.env(), home.stateEnv()};
+    // The two middle bands and nothing else in the square, from 60,10 to 140,90.
+    const auto middleKept = [](Rig& rig) {
+        const Drawn drawn(rig);
+        bool ok = drawn.read();
+        for (const uint32_t y : {14u, 50u, 86u}) {
+            for (const uint32_t x : {64u, 80u, 96u}) ok = ok && near(drawn.at(x, y), kGreen, 24);
+            for (const uint32_t x : {104u, 120u, 136u}) ok = ok && near(drawn.at(x, y), kBlue, 24);
+        }
+        ok = ok && near(drawn.at(50, 50), kBehind) && near(drawn.at(150, 50), kBehind);
+        if (!ok) std::fprintf(stderr, "  across the middle: %s | %s %s | %s %s | %s\n", colourText(drawn.at(50, 50)).c_str(), colourText(drawn.at(64, 50)).c_str(), colourText(drawn.at(96, 50)).c_str(),
+                              colourText(drawn.at(104, 50)).c_str(), colourText(drawn.at(136, 50)).c_str(), colourText(drawn.at(150, 50)).c_str());
+        return ok;
+    };
+    {
+        // On a card ffmpeg's decoder raises its one known message; excused by id, for this one service alone. Any other still fails Rig's check.
+        // CONTROL: 2026-12-26, backend/daemon/we_render/scene_renderer.cpp, a vkCmdSetLineWidth(cmd, 5) before each draw -> red on the card,
+        //       "drawing scenes raised no Vulkan validation message"; green restored.
+        const fs::path excused = home.path() / "vk_layer_settings.txt";
+        if (!we_item::writeFile(excused, std::string("khronos_validation.message_id_filter = ") + wallpaperx::testing::kExcusedDecoderMessageId + "\n")) {
+            return harnessFailure("could not write " + excused.string());
+        }
+        std::printf("scene_wallpaper_test: ownPicture: %s is excused, being ffmpeg's own\n", wallpaperx::testing::kExcusedDecoderMessageId);
+        std::vector<std::string> playing = env;
+        playing.push_back("VK_LAYER_SETTINGS_PATH=" + excused.string());
+        Rig rig(names, playing);
+        if (!rig.up()) return;
+        screen(rig, 0, "SCN-O", 200, 100);
+        wallpaperx::testing::setWallpaperWithProperties(rig.proxy(), "scene", library.item(kFrameItem).string(), 0, {});
+        if (!rig.awaitFrame(0, 0) || !comesTo(rig, 80, 50, {kYellow})) return check(false, "the scene is drawn with its own picture");
+
+        chooseCard(rig, bands);
+        check(comesTo(rig, 80, 50, {kGreen, kRed, kBlue, kWhite}) && middleKept(rig), "a chosen picture fills the layer's shape, its middle kept");
+        chooseCard(rig, "");
+        check(comesTo(rig, 80, 50, {kYellow}), "taken back, the wallpaper's own picture is shown again");
+
+        chooseCard(rig, gif);
+        const int moved = comesTo(rig, 80, 50, {kRed, kBlue}) ? changesAt(rig, 80, 50, {kRed, kBlue}, 2s) : 0;
+        check(moved >= 3, std::format("a chosen GIF moves ({} changes in 2 s)", moved).c_str());
+        chooseCard(rig, video.string());
+        // Its top left quarter: red, green, blue and yellow, a second each.
+        const int played = comesTo(rig, 80, 30, {kGreen}) ? changesAt(rig, 80, 30, {kRed, kGreen, kBlue, kYellow}, 5s) : 0;
+        check(played >= 3, std::format("a chosen video plays ({} changes in 5 s)", played).c_str());
+
+        const auto note = [&] {
+            const nlohmann::json entry = rig.wallpaper(0);
+            return entry.contains("scene") && entry["scene"].is_object() ? entry["scene"].value("pictures_not_shown", std::string()) : std::string();
+        };
+        std::vector<std::string> reasons;
+        for (const std::string& file : {gone, broken, words}) {
+            const std::string name = fs::path(file).filename().string();
+            chooseCard(rig, "");
+            if (!comesTo(rig, 80, 50, {kYellow})) return check(false, ("the wallpaper's own is shown before " + name).c_str());
+            chooseCard(rig, file);
+            std::string said;
+            for (const auto until = Clock::now() + 20s; Clock::now() < until && said.find(file) == std::string::npos; std::this_thread::sleep_for(20ms)) said = note();
+            const bool told = said.find(file) != std::string::npos;
+            if (told) said.erase(said.find(file), file.size());
+            check(told, ("the user is told that " + name + " is not shown").c_str());
+            if (!told) std::fprintf(stderr, "  said: \"%s\"\n", said.c_str());
+            reasons.push_back(said);
+            chooseCard(rig, file, true);
+            const bool goesOn = comesTo(rig, 20, 50, {kWhite});
+            check(goesOn && near(Drawn(rig).at(80, 50), kYellow) && !rig.wallpaper(0).contains("last_error"), ("with " + name + " chosen the wallpaper goes on being drawn").c_str());
+        }
+        check(reasons.size() == 3 && reasons[0] != reasons[1], "the reason given for a missing file is not the one for a broken one");
+
+        chooseCard(rig, bands);
+        check(comesTo(rig, 80, 50, {kGreen}), "a picture is chosen before the restart");
+        rig.stop();
+    }
+    Rig rig(names, env);
+    if (!rig.up()) return;
+    check(rig.awaitFrame(0, 0) && comesTo(rig, 80, 50, {kGreen, kRed, kBlue, kWhite}) && middleKept(rig), "the chosen picture is shown again after a restart");
+    rig.stop();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2493,6 +2692,7 @@ int main(int argc, char** argv) {
                 if (phaseSelected("scenesInUse")) guardedPhase("scenesInUse", [&] { scenesInUse(names, *library); });
                 if (phaseSelected("keptScreen")) guardedPhase("keptScreen", [&] { keptScreen(names, *library); });
                 if (phaseSelected("keptCanvases")) guardedPhase("keptCanvases", [&] { keptCanvases(names, *library); });
+                if (phaseSelected("ownPicture")) guardedPhase("ownPicture", [&] { ownPicture(names, *library, scratch.path()); });
                 if (phaseSelected("notesTold")) guardedPhase("notesTold", [&] { notesTold(names, *library); });
             }
         }

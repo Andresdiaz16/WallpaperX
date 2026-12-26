@@ -175,7 +175,7 @@ void FilePicker::ask(const QString& parentWindow, const QString& title, const QS
         filters.append(filterOf(nameFilter));
     }
     QVariantMap options{{QStringLiteral("handle_token"), token},
-                        {QStringLiteral("multiple"), true},
+                        {QStringLiteral("multiple"), m_multiple},
                         {QStringLiteral("modal"), true}};
     if (!filters.isEmpty()) {
         options.insert(QStringLiteral("filters"), QVariant::fromValue(filters));

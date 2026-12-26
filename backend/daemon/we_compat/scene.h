@@ -241,6 +241,8 @@ struct EffectTarget {
     std::string name;
     // Its width and height are the layer's divided by this, 1 to kMaxTargetScale.
     std::int64_t scale = 1;
+    // INFERRED (fbos[].fit): then made smaller, its shape kept, until neither side is longer than this. 0: not.
+    std::int64_t fit = 0;
     // Its picture is kept from one frame to the next (fbos[].unique).
     bool kept = false;
     Conditions conditions;
@@ -545,7 +547,7 @@ struct NotDrawn {
     // Particles: a particle system not drawn, a layer's or a child of one. ParticleMotion: one drawn without some of what moves it,
     // or with something its file or its layer writes passed over.
     // Those after Font notDrawn() never lists: a renderer tells of them, from what its files, shaders and scripts ask for in
-    // vain (unmet_said.h), or Video for a picture that is one. Anchored: text set to keep to the screen's edge. Tilted: a layer to be seen with a depth.
+    // vain (unmet_said.h), or Video for a video that cannot be played, or no further, and VideoStill for one too many to play, VideoMemory for one there is no graphics memory to play beside the others. Anchored: text set to keep to the screen's edge. Tilted: a layer to be seen with a depth.
     // Rearranged, Moved: what scripts do to layers. EffectsReach: an effect that changes what lies behind its layer too.
     using Kind = NotDrawnKind;
     Kind kind = Kind::Particles;

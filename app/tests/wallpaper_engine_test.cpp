@@ -1923,7 +1923,8 @@ void conditionGrammar() {
 // CONTROL: T35a 2026-12-10, control_batch --phase '^settingsPageLayout$', each alone, restored:
 //       shared/we_project.cpp `kIndexToOrder` 0 -> red, "the page reads [byindex, group:Main, ...]";
 //       shared/we_settings_page.cpp settingsPage(): the empty-label `continue` deleted -> red, "the page reads
-//       [..., label:Title, label:, ...]"; the precision cap deleted -> red, "the sliders show 2 and 9 decimals".
+//       [..., label:Title, label:, ...]"; shared/we_project.cpp holdsValue() leaving out picture settings (2026-12-26, T78b) ->
+//       red, the page without "tex"; the precision cap deleted -> red, "the sliders show 2 and 9 decimals".
 //       The shown/hidden rules: see the CONTROL above the last check.
 void settingsPageLayout(const QString& base) {
     const QString root = base + QStringLiteral("/page/steam");
@@ -1963,9 +1964,10 @@ void settingsPageLayout(const QString& base) {
     }
     const QStringList expectedShape{QStringLiteral("group:Main"), QStringLiteral("sw"),     QStringLiteral("dep"),
                                     QStringLiteral("label:Title"), QStringLiteral("label:Bare"), QStringLiteral("bad"),
-                                    QStringLiteral("ghost"),       QStringLiteral("onlabel"),    QStringLiteral("texd"),
-                                    QStringLiteral("col"),         QStringLiteral("colq"),       QStringLiteral("late"),
-                                    QStringLiteral("group:Tail"),  QStringLiteral("intail"),     QStringLiteral("byindex")};
+                                    QStringLiteral("ghost"),       QStringLiteral("onlabel"),    QStringLiteral("tex"),
+                                    QStringLiteral("texd"),        QStringLiteral("col"),        QStringLiteral("colq"),
+                                    QStringLiteral("late"),        QStringLiteral("group:Tail"), QStringLiteral("intail"),
+                                    QStringLiteral("byindex")};
     expect(shape == expectedShape, QStringLiteral("P4-10A: the page reads [%1], not [%2]").arg(shape.join(u", "), expectedShape.join(u", ")));
     if (shape != expectedShape) {
         return;
@@ -1973,8 +1975,8 @@ void settingsPageLayout(const QString& base) {
     QStringList keys;
     for (const WallpaperProperty& p : w->properties) keys.append(p.key.mid(6));
     expect(keys == QStringList{QStringLiteral("sw"), QStringLiteral("dep"), QStringLiteral("bad"), QStringLiteral("ghost"),
-                               QStringLiteral("onlabel"), QStringLiteral("texd"), QStringLiteral("col"), QStringLiteral("colq"),
-                               QStringLiteral("late"), QStringLiteral("intail"), QStringLiteral("byindex")},
+                               QStringLiteral("onlabel"), QStringLiteral("tex"), QStringLiteral("texd"), QStringLiteral("col"),
+                               QStringLiteral("colq"), QStringLiteral("late"), QStringLiteral("intail"), QStringLiteral("byindex")},
            QStringLiteral("P4-10A: the scene sends [%1]").arg(keys.join(u", ")));
 
     QStringList note;
@@ -1988,10 +1990,10 @@ void settingsPageLayout(const QString& base) {
            QStringLiteral("P4-10A: the label reads [%1]").arg(note.join(u" | ")));
     QList<int> groups;
     for (const SettingsEntry& entry : page) groups.append(entry.group);
-    expect(groups == QList<int>{-1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, 12, 12},
+    expect(groups == QList<int>{-1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, 13, 13},
            QStringLiteral("P4-10A: the entries' groups are %1").arg(QString::fromStdString(std::format("{}", std::vector<int>(groups.begin(), groups.end())))));
-    expect(page[2].decimals == 2 && page[11].decimals == we::kMaxShownDecimals && page[1].decimals == -1,
-           QStringLiteral("P4-10A: the sliders show %1 and %2 decimals, the switch %3").arg(page[2].decimals).arg(page[11].decimals).arg(page[1].decimals));
+    expect(page[2].decimals == 2 && page[12].decimals == we::kMaxShownDecimals && page[1].decimals == -1,
+           QStringLiteral("P4-10A: the sliders show %1 and %2 decimals, the switch %3").arg(page[2].decimals).arg(page[12].decimals).arg(page[1].decimals));
 
     // GOAL: P4.262 -- copying a scene's Wallpaper (done on every read of the values being edited) shares
     //       its settings page rather than copying it.
@@ -2009,9 +2011,9 @@ void settingsPageLayout(const QString& base) {
     // GOAL: P4.256 -- shownEntries() answers exactly one flag per page entry.
     // WHY-THIS-SHAPE: the length is its own failure; a loop bounded by the shorter list reads a short
     //       answer as hidden tail entries and drops a long one's extra flags unseen.
-    // CONTROL: app/library/wpx_package.cpp, T35a 2026-12-10, control_batch, restored: Wallpaper::shownEntries()
-    //       appending one extra `true` -> red, "P4.256: shownEntries gives a flag count other than the page's 15
-    //       entries: off [(16 flags for 15 entries)] ...".
+    // CONTROL: app/library/wpx_package.cpp, control_batch 2026-12-26 (T78b), restored: Wallpaper::shownEntries()
+    //       appending one extra `true` -> red, "P4.256: shownEntries gives a flag count other than the page's 16
+    //       entries: off [(17 flags for 16 entries)] ...".
     int lengthMismatches = 0;
     const auto shown = [&](const QVariantMap& values) {
         QStringList out;
@@ -2038,8 +2040,8 @@ void settingsPageLayout(const QString& base) {
     //       "[..., onlabel, texd, ...]"; current values not read -> on "[group:Main, sw, label:Title, ...]" (no
     //       dep); the names filter deleted and value_or(false) -> off "[..., bad, col, colq, late]" (ghost and
     //       onlabel hidden); a refused condition made "false" -> off "[..., label:Title, ghost, ...]" (bad hidden).
-    expect(off == u"group:Main, sw, label:Title, bad, ghost, onlabel, col, colq, late" &&
-               on == u"group:Main, sw, dep, label:Title, label:Bare, bad, ghost, onlabel, col, colq, late, group:Tail, intail, byindex",
+    expect(off == u"group:Main, sw, label:Title, bad, ghost, onlabel, tex, col, colq, late" &&
+               on == u"group:Main, sw, dep, label:Title, label:Bare, bad, ghost, onlabel, tex, col, colq, late, group:Tail, intail, byindex",
            QStringLiteral("P4-10A: with the switch off the page shows [%1]; on, [%2]").arg(off, on));
 }
 

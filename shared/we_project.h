@@ -38,7 +38,8 @@ struct Setting {
     };
     using Rgb = std::array<double, 3>;
     // By type: Rgb for Color, bool for Bool, double for Slider (held within min..max unless that is
-    // empty), text for Combo (the chosen option's value), TextInput and SceneTexture; nothing for the rest.
+    // empty), text for Combo (the chosen option's value), TextInput and SceneTexture (the path of the picture or video the user chose, empty
+    // for the scene's own, which it always is as read from project.json); nothing for the rest.
     using Value = std::variant<std::monostate, bool, double, std::string, Rgb>;
 
     // What scenes bind to it by.
@@ -141,7 +142,7 @@ std::expected<std::string, std::string> scenePackage(const Project& project);
 // A scene's settings as the properties a client offers and sends: each keyed kSceneSettingPrefix +
 // its name, a slider as a float, a switch as a bool, a colour as "#rrggbb", a choice and a text input
 // as text. Every value any of them accepts is one the daemon stores, within its count and text
-// bounds taken together; a setting that cannot be offered so is left out, and the daemon draws it
+// bounds taken together, a picture as its path or empty; a setting that cannot be offered so is left out, and the daemon draws it
 // with the item's own value. The accent colour ("schemecolor") is the surrounding interface's, not
 // the scene's, and settings with no value are headings: both are left out silently.
 struct SceneProperties {

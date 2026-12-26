@@ -27,21 +27,9 @@ struct KnownRealItem {
     std::string_view reason; // part of the program's own words, without sizes or counts
 };
 
-constexpr std::string_view kVideoTexture = "bytes, where its format needs"; // an MP4 in a .tex
-
 constexpr auto kKnownRealItems = std::to_array<KnownRealItem>({
     // 实时太阳系 Live Solar System - SYKM
     {"3662790108", Refused::Scene, "", "it has no orthographic canvas, and perspective scenes are not read"},
-    // 塔露拉——雪地
-    {"3833368980", Refused::Texture, "materials/塔露拉-明日方舟.tex", kVideoTexture},
-    // 明日方舟国度ep 多场景切换 （b站 隔壁老天呀）: every visible layer is a video, so nothing is drawn
-    {"3842760548", Refused::Texture, "materials/国度_出场.tex", kVideoTexture},
-    {"3842760548", Refused::Texture, "materials/国度_坍缩.tex", kVideoTexture},
-    {"3842760548", Refused::Texture, "materials/国度_坍缩出场.tex", kVideoTexture},
-    {"3842760548", Refused::Texture, "materials/国度_正常.tex", kVideoTexture},
-    {"3842760548", Refused::Texture, "materials/国度_燃烧.tex", kVideoTexture},
-    {"3842760548", Refused::Texture, "materials/国度_燃烧入场.tex", kVideoTexture},
-    {"3842760548", Refused::Picture, "", "one flat colour"},
 });
 
 // Holds one run's failures against the list. The test says what it graded of each item it found, so
@@ -49,13 +37,15 @@ constexpr auto kKnownRealItems = std::to_array<KnownRealItem>({
 // GOAL: a failure passes only while the list has that very thing refused for that reason; and a row
 //       whose item is here and no longer fails turns the run red, so the list can only shrink.
 // WHY-THIS-SHAPE: rows name the thing refused, not the item alone: one row per item would let a new
-//       fault in a listed item pass, and one of its six videos start to work unseen.
+//       fault in a listed item pass, and one of its layers start to work unseen.
 // CONTROL: on this list, 2026-12-16 (T58a), all four real-items entries run on each, then restored
 //       green: the first Scene, Texture, Shader and Picture rows removed -> all four red, each on its
 //       own check, "... is not in known_real_items.h"; the same rows' reasons changed -> all four red,
 //       "... is in known_real_items.h for another reason"; a row of each kind added for an item that
 //       works -> all four red, "FAIL: every real item known to fail still fails", while the row added
-//       with them for an item that is not in the library was not named.
+//       with them for an item that is not in the library was not named. The list has a Scene row alone since
+//       2026-12-26 (T80), when the videos' rows went; with a Texture and a Picture row put back for them (l_rows),
+//       "FAIL: every real item known to fail still fails" in we_render_real_items, naming both, and in we_compat_real_items, naming the texture.
 class KnownFailures {
 public:
     // That `item` was found and whatever of it is of `kind` was graded to the end.

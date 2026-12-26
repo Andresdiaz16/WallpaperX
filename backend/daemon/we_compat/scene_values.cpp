@@ -239,6 +239,7 @@ SettingValues::SettingValues(std::span<const Setting> settings)
 
 bool SettingValues::set(const Setting& setting)
 {
+    if (setting.type == Setting::Type::SceneTexture) return false;
     Held& held = m_held[index(setting.name)];
     if (held.value == setting.value) return false;
     held.value = setting.value;

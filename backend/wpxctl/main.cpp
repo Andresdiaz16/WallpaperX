@@ -135,8 +135,9 @@ const std::map<std::string_view, std::string> kCommandHelp = {
 Prints, for every screen the daemon knows: its connector, the wallpaper and its properties, whether
 the screen is shown, its pause mode, sound and frame-rate settings, whether an application is
 fullscreen there, and the last error. For a Wallpaper Engine scene, whether it moves, what of it is
-not drawn yet, why the screen's own settings are not the ones drawn when they are not, whether some
-of its settings cannot be changed here, and whether it forgets what is moved or chosen inside it.
+not drawn yet, why the screen's own settings are not the ones drawn when they are not, which picture or video
+chosen for it is not shown and why, whether some of its settings cannot be changed here, and whether
+it forgets what is moved or chosen inside it.
 --json prints the daemon's own status document instead, for scripts.
 )"},
     {"monitors", R"(Usage: wpxctl monitors
@@ -166,8 +167,10 @@ Changes properties of the wallpaper a screen shows; a playing video carries on. 
 keeps its value, and "key=" with nothing after it removes one. A value is a number, true or false, a
 #rrggbb colour, or a position mode. volume is in percent, as on set. A library wallpaper's values are
 held to what its wallpaper.json declares, a scene's to what its project.json does; a scene's choice or
-text setting takes the text as written. A scene setting the app does not offer, but whose value the
-scene is drawn with, is sent for the daemon to judge.
+text setting takes the text as written. A scene's picture setting takes the file of a PNG, JPEG or GIF
+picture, or of an MP4 or WebM video, which plays there without sound, shown in place of the scene's own,
+which "key=" brings back. A scene
+setting the app does not offer, but whose value the scene is drawn with, is sent for the daemon to judge.
 )"},
     {"pause", pauseHelp()},
     {"sound", R"(Usage: wpxctl sound on|off [<screen>]
@@ -541,6 +544,7 @@ int runStatus(std::span<char*> args) {
                             partly.empty() ? "everything in it drawn" : partly.c_str());
                 constexpr std::pair<const char*, const char*> kNotes[] = {{"settings_not_applied", "shared"},
                                                                           {"pictures_not_compressed", "pictures"},
+                                                                          {"pictures_not_shown", "chosen files"},
                                                                           {"choices_forgotten", "storage"},
                                                                           {"settings_left_out", "settings"}};
                 for (const auto& [field, label] : kNotes) {
@@ -851,6 +855,9 @@ std::string refusal(std::string_view type, const manifest::Manifest* library, co
             case manifest::Property::Type::Text:
                 return std::format("{} must be text of at most {} bytes with no control characters.", key,
                                    declared->maxBytes);
+            case manifest::Property::Type::Picture:
+                return std::format("{} must be the path of a picture or video, at most {} bytes with no control characters.", key,
+                                   declared->maxBytes);
         }
     }
     if (library) {
@@ -892,9 +899,9 @@ std::string sceneRefusal(const we::Setting& setting, const std::string& key) {
         return key + " must be one of " + values + ".";
     }
     case TextInput: return key + " must be text.";
+    case SceneTexture: return key + " must be the path of a picture or video.";
     case Text:
     case Group:
-    case SceneTexture:
     case Label:
     case Unknown: break;
     }
@@ -1018,7 +1025,9 @@ int runSet(std::span<char*> args) {
     std::string type;
     std::string asset;
     std::map<std::string, Value> values;
-    if (fs::is_directory(where, error)) {
+    const fs::file_status found = fs::status(where, error);
+    if (found.type() == fs::file_type::none) fail(kUsage, given.string() + " cannot be looked at: " + error.message() + ".");
+    if (fs::is_directory(found)) {
         // A folder with a project.json and certainly no wallpaper.json is a Wallpaper Engine item; one whose
         // wallpaper.json cannot be looked at is read as a library wallpaper, which says why.
         const auto present = [&where](const char* name) {
@@ -1034,7 +1043,7 @@ int runSet(std::span<char*> args) {
         if (manifest::sendsFallbacks(type)) {
             for (const manifest::Property& property : library->wallpaper.properties) values[property.key] = property.fallback;
         }
-    } else if (fs::is_regular_file(where, error)) {
+    } else if (fs::is_regular_file(found)) {
         type = fileType(where);
         asset = where.string();
         // The daemon takes the path as a D-Bus string.
@@ -1108,6 +1117,21 @@ std::optional<Value> parseValue(const std::string& text) {
     return std::nullopt;
 }
 
+// The path to send for the picture or video `text` names, or why it cannot be chosen. The service reads it itself, whenever it draws the scene.
+// As written, but for the current folder before it: "link/.." is what the kernel has it be.
+std::expected<std::string, std::string> pictureChosen(const std::string& key, const std::string& text) {
+    std::error_code error;
+    const fs::path file = fs::absolute(text, error);
+    const fs::file_status found = error ? fs::file_status() : fs::status(file, error);
+    if (found.type() == fs::file_type::none) return std::unexpected(text + " cannot be looked at for " + key + ": " + error.message() + ".");
+    if (found.type() == fs::file_type::not_found) return std::unexpected("There is no file " + text + " to show for " + key + ".");
+    if (!fs::is_regular_file(found)) return std::unexpected(key + " takes a picture or video, and " + text + " is not a file.");
+    const QString kind = QMimeDatabase().mimeTypeForFile(QString::fromStdString(file.string())).name();
+    constexpr std::u16string_view kTaken[] = {u"image/png", u"image/jpeg", u"image/gif", u"video/mp4", u"video/x-m4v", u"video/webm"};
+    if (std::ranges::any_of(kTaken, [&](std::u16string_view taken) { return kind == QStringView(taken); })) return file.string();
+    return std::unexpected(key + " takes a PNG, JPEG or GIF picture or an MP4 or WebM video, and " + text + " is none of them.");
+}
+
 std::optional<Value> fromJson(const json& value) {
     if (value.is_boolean()) return Value(value.get<bool>());
     if (value.is_number()) return Value(value.get<double>());
@@ -1168,7 +1192,18 @@ int runProps(std::span<char*> args) {
                                            declared->type == manifest::Property::Type::Text
                                      : setting && (setting->type == we::Setting::Type::Combo ||
                                                    setting->type == we::Setting::Type::TextInput);
-        std::optional<Value> value = asText ? std::optional<Value>(Value(text)) : parseValue(text);
+        const bool asPicture = declared ? declared->type == manifest::Property::Type::Picture
+                                        : setting && setting->type == we::Setting::Type::SceneTexture;
+        std::optional<Value> value = asText ? std::optional<Value>(Value(text)) : asPicture ? std::nullopt : parseValue(text);
+        if (asPicture) {
+            if (!status.contains("picture_settings")) {
+                refuse("The WallpaperX service that is running is older than this wpxctl and cannot show a picture or video of yours for " + key +
+                       ". Nothing was sent.");
+            }
+            auto picture = pictureChosen(key, text);
+            if (!picture) refuse(picture.error() + " Nothing was sent.");
+            value = std::move(*picture);
+        }
         if (!value) {
             refuse("The value of " + key + ", \"" + text +
                    "\", is not a number, true or false, a #rrggbb colour or a position mode.");

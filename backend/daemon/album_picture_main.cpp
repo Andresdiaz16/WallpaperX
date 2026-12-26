@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// wallpaperx-album-picture: reads one album picture for the daemon (album_picture.h). Started by it, never by hand.
+// wallpaperx-album-picture: reads one album picture, or one the user chose for a scene, for the daemon (album_picture.h). Started by
+// it, never by hand.
 
 #include "album_picture.h"
+#include "chosen_picture.h"
 
 #include "preview_start.h"
 #include "wallpaper_file.h"
@@ -16,6 +18,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
@@ -51,9 +54,13 @@ using we::Color;
 
 // The decoder's worst for a picture of the largest side and file accepted, 28 bytes a pixel (we_compat/texture.cpp), with the
 // file twice, and the memory file: a limit for what means harm, and no picture accepted runs into it.
-constexpr std::uint64_t kMemoryBytes = 2ull << 30;
-static_assert(kMemoryBytes > 28ull * STBI_MAX_DIMENSIONS * STBI_MAX_DIMENSIONS + 3 * kMaxAlbumFileBytes + std::max(kAlbumFileBytes, kMaxAlbumBase64Bytes));
+constexpr std::uint64_t kMemoryBytes = 9ull << 28;
+static_assert(kMemoryBytes > 28ull * STBI_MAX_DIMENSIONS * STBI_MAX_DIMENSIONS + 3 * kMaxAlbumFileBytes +
+                                 std::max({kAlbumFileBytes, kMaxAlbumBase64Bytes, kChosenFileBytes}));
 constexpr rlim_t kProcessorSeconds = 4;
+// A chosen GIF is read to its end, twice, but for one of more than kMostGifPixels over its frames, which stands still.
+constexpr rlim_t kChosenProcessorSeconds = 20;
+constexpr std::uint64_t kMostGifPixels = 640ull << 20;
 
 struct Pixels {
     std::uint32_t width = 0;
@@ -63,9 +70,10 @@ struct Pixels {
 };
 
 // Each pixel the mean of those it stands for, their colour by how much of it is seen: what hides under a clear one would
-// darken the edge of what does not.
-Pixels shrunk(const std::uint8_t* from, std::uint32_t width, std::uint32_t height, std::uint32_t toWidth, std::uint32_t toHeight)
+// darken the edge of what does not. `row`: how many pixels one row is from the next, where that is not `width`.
+Pixels shrunk(const std::uint8_t* from, std::uint32_t width, std::uint32_t height, std::uint32_t toWidth, std::uint32_t toHeight, std::uint32_t row = 0)
 {
+    if (row == 0) row = width;
     Pixels out{toWidth, toHeight, std::vector<std::uint8_t>(std::size_t(toWidth) * toHeight * 4)};
     const auto edge = [](std::uint32_t i, std::uint32_t from, std::uint32_t to) { return std::uint32_t(std::uint64_t(i) * from / to); };
     for (std::uint32_t y = 0; y < toHeight; ++y) {
@@ -77,7 +85,7 @@ Pixels shrunk(const std::uint8_t* from, std::uint32_t width, std::uint32_t heigh
             std::array<std::uint64_t, 4> sum{};
             for (std::uint32_t v = y0; v < y1; ++v) {
                 for (std::uint32_t u = x0; u < x1; ++u) {
-                    const std::uint8_t* pixel = from + (std::size_t(v) * width + u) * 4;
+                    const std::uint8_t* pixel = from + (std::size_t(v) * row + u) * 4;
                     for (std::size_t c = 0; c < 3; ++c) sum[c] += std::uint64_t(pixel[c]) * pixel[3];
                     sum[3] += pixel[3];
                 }
@@ -91,12 +99,21 @@ Pixels shrunk(const std::uint8_t* from, std::uint32_t width, std::uint32_t heigh
     return out;
 }
 
+struct Side {
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+};
 // No side longer than `most`, its shape kept.
+Side fittedTo(Side side, std::uint32_t most)
+{
+    const double scale = std::min(1.0, double(most) / std::max(side.width, side.height));
+    const auto length = [scale](std::uint32_t of) { return std::uint32_t(std::max(1L, std::lround(of * scale))); };
+    return {length(side.width), length(side.height)};
+}
 Pixels fitted(const std::uint8_t* from, std::uint32_t width, std::uint32_t height, std::uint32_t most)
 {
-    const double scale = std::min(1.0, double(most) / std::max(width, height));
-    const auto side = [scale](std::uint32_t length) { return std::uint32_t(std::max(1L, std::lround(length * scale))); };
-    return shrunk(from, width, height, side(width), side(height));
+    const Side to = fittedTo({width, height}, most);
+    return shrunk(from, width, height, to.width, to.height);
 }
 
 // ---- a GIF -----------------------------------------------------------------------------------------
@@ -226,9 +243,9 @@ Pixels upright(Pixels picture, int orientation)
     return out;
 }
 
-// The picture `bytes` hold, no side longer than kAlbumSide; empty when they hold none, and stbi_failure_reason() then says
+// The picture `bytes` hold, no side longer than `most`; empty when they hold none, and stbi_failure_reason() then says
 // why.
-Pixels decoded(std::span<const std::uint8_t> bytes)
+Pixels decoded(std::span<const std::uint8_t> bytes, std::uint32_t most = kAlbumSide)
 {
     if (isGif(bytes)) {
         GifFrames frames(bytes);
@@ -242,7 +259,7 @@ Pixels decoded(std::span<const std::uint8_t> bytes)
             });
         };
         const Pixels start = startOfAnimation(std::move(*first), size, [&frames] { return frames.next(); }, look).second;
-        return fitted(start.rgba.data(), start.width, start.height, kAlbumSide);
+        return fitted(start.rgba.data(), start.width, start.height, most);
     }
     int width = 0;
     int height = 0;
@@ -250,7 +267,148 @@ Pixels decoded(std::span<const std::uint8_t> bytes)
     const std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> pixels(
         stbi_load_from_memory(bytes.data(), int(bytes.size()), &width, &height, &channels, STBI_rgb_alpha), &stbi_image_free);
     if (!pixels) return {};
-    return upright(fitted(pixels.get(), std::uint32_t(width), std::uint32_t(height), kAlbumSide), orientationOf(bytes));
+    return upright(fitted(pixels.get(), std::uint32_t(width), std::uint32_t(height), most), orientationOf(bytes));
+}
+
+// ---- a chosen picture ------------------------------------------------------------------------------
+
+// The middle of a picture that has the asked shape: INFERRED, as Wallpaper Engine's documentation says that what users pick is cropped
+// to the shape of the wallpaper's own, not which part is kept.
+struct Cropped {
+    std::uint32_t x = 0;
+    std::uint32_t y = 0;
+    Side side;
+};
+Cropped croppedTo(Side shape, Side whole)
+{
+    if (shape.width == 0 || shape.height == 0) return {0, 0, whole};
+    const double wanted = double(shape.width) / shape.height;
+    Side side = whole;
+    if (double(whole.width) / whole.height > wanted) {
+        side.width = std::clamp(std::uint32_t(std::lround(whole.height * wanted)), 1u, whole.width);
+    } else {
+        side.height = std::clamp(std::uint32_t(std::lround(whole.width / wanted)), 1u, whole.height);
+    }
+    return {(whole.width - side.width) / 2, (whole.height - side.height) / 2, side};
+}
+
+Pixels shrunkPart(const std::uint8_t* from, std::uint32_t row, const Cropped& part, Side to)
+{
+    return shrunk(from + (std::size_t(part.y) * row + part.x) * 4, part.side.width, part.side.height, to.width, to.height, row);
+}
+
+// Where a chosen picture goes in the memory file.
+class ChosenOut {
+public:
+    explicit ChosenOut(void* page) : m_page(static_cast<std::uint8_t*>(page)) {}
+
+    void put(const ChosenPictureHeader& header, std::span<const float> seconds, Pixels level)
+    {
+        std::memcpy(m_page, &header, sizeof header);
+        std::uint8_t* at = m_page + sizeof header;
+        std::ranges::copy(std::as_bytes(seconds), reinterpret_cast<std::byte*>(at));
+        at += seconds.size_bytes();
+        for (std::uint32_t i = 0; i < header.levels; ++i) {
+            if (i > 0) level = shrunk(level.rgba.data(), level.width, level.height, std::max(level.width / 2, 1u), std::max(level.height / 2, 1u));
+            std::memcpy(at, level.rgba.data(), level.rgba.size());
+            at += level.rgba.size();
+        }
+    }
+    void still(Pixels picture, bool stopped)
+    {
+        const std::uint32_t levels = std::uint32_t(std::bit_width(std::max(picture.width, picture.height)));
+        put({.width = picture.width, .height = picture.height, .levels = levels, .frameWidth = 0, .frameHeight = 0, .columns = 0, .frames = 0, .stopped = stopped}, {},
+            std::move(picture));
+    }
+
+private:
+    std::uint8_t* m_page;
+};
+
+// How the frames of a moving picture are laid out in one, row by row; nothing where they would be too small to look at.
+struct Sheet {
+    Side frame;
+    std::uint32_t columns = 0;
+    std::uint32_t rows = 0;
+};
+std::optional<Sheet> sheetOf(Side part, std::size_t frames)
+{
+    // No smaller than half its size unless as large as this, on its longest side.
+    constexpr std::uint32_t kLargeEnough = 480;
+    if (frames > kMaxChosenFrames) return std::nullopt;
+    const std::uint32_t longest = std::max(part.width, part.height);
+    double scale = std::min({1.0, double(kChosenSide) / longest, std::sqrt(double(kMaxSheetPixels) / (double(frames) * part.width * part.height))});
+    // What the last row leaves empty may still be too much, or a side too long.
+    for (; scale * longest >= std::min(kLargeEnough, (longest + 1) / 2); scale *= 0.95) {
+        // Even, so that the level below holds whole ones too.
+        const auto even = [scale](std::uint32_t length) { return std::max(std::uint32_t(length * scale) / 2 * 2, 2u); };
+        const Side frame{even(part.width), even(part.height)};
+        const std::uint32_t most = kMaxSheetSide / frame.width;
+        const auto columns = std::clamp(std::uint32_t(std::ceil(std::sqrt(double(frames) * frame.height / frame.width))), 1u, std::max(most, 1u));
+        const auto rows = std::uint32_t((frames + columns - 1) / columns);
+        if (std::uint64_t(rows) * frame.height <= kMaxSheetSide && std::uint64_t(rows) * columns * frame.width * frame.height <= kMaxSheetPixels) {
+            return Sheet{frame, columns, rows};
+        }
+    }
+    return std::nullopt;
+}
+
+// False when `bytes` hold no picture, and stbi_failure_reason() then says why.
+bool putChosen(std::span<const std::uint8_t> bytes, const ChosenRequest& request, ChosenOut out)
+{
+    if (isGif(bytes)) {
+        std::vector<float> seconds;
+        Side whole;
+        // Read only as far as shows whether it can move.
+        bool moves = request.moves;
+        {
+            GifFrames frames(bytes);
+            while (const auto frame = frames.next()) {
+                whole = {frame->image.width, frame->image.height};
+                seconds.push_back(float(frame->lengthMs) / 1000);
+                moves = moves && seconds.size() <= kMaxChosenFrames && seconds.size() * whole.width * whole.height <= kMostGifPixels;
+                if (!moves && seconds.size() > 1) break;
+            }
+        }
+        if (seconds.empty()) return false;
+        const Cropped part = croppedTo({request.width, request.height}, whole);
+        const std::optional<Sheet> sheet = moves && seconds.size() > 1 ? sheetOf(part.side, seconds.size()) : std::nullopt;
+        if (!sheet) {
+            const Pixels start = decoded(bytes, std::max(whole.width, whole.height));
+            out.still(shrunkPart(start.rgba.data(), start.width, part, fittedTo(part.side, kChosenSide)), seconds.size() > 1);
+            return true;
+        }
+        Pixels all{sheet->columns * sheet->frame.width, sheet->rows * sheet->frame.height, {}};
+        all.rgba.resize(std::size_t(all.width) * all.height * 4);
+        GifFrames frames(bytes);
+        for (std::size_t i = 0; i < seconds.size(); ++i) {
+            const auto frame = frames.next();
+            if (!frame) return false;
+            const Pixels made = shrunkPart(frame->image.rgba.data(), whole.width, part, sheet->frame);
+            const std::size_t x = i % sheet->columns * sheet->frame.width, y = i / sheet->columns * sheet->frame.height;
+            for (std::uint32_t row = 0; row < made.height; ++row) {
+                std::memcpy(all.rgba.data() + ((y + row) * all.width + x) * 4, made.at(0, row), std::size_t(made.width) * 4);
+            }
+        }
+        out.put({.width = all.width, .height = all.height, .levels = 2, .frameWidth = sheet->frame.width, .frameHeight = sheet->frame.height,
+                 .columns = sheet->columns, .frames = std::uint32_t(seconds.size()), .stopped = 0},
+                seconds, std::move(all));
+        return true;
+    }
+    int width = 0;
+    int height = 0;
+    int channels = 0;
+    std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> pixels(
+        stbi_load_from_memory(bytes.data(), int(bytes.size()), &width, &height, &channels, STBI_rgb_alpha), &stbi_image_free);
+    if (!pixels) return false;
+    const int orientation = orientationOf(bytes);
+    // The middle is the same whichever way up it is stored, but for a side lying down.
+    const Side shape = orientation >= 5 ? Side{request.height, request.width} : Side{request.width, request.height};
+    const Cropped part = croppedTo(shape, {std::uint32_t(width), std::uint32_t(height)});
+    Pixels picture = shrunkPart(pixels.get(), std::uint32_t(width), part, fittedTo(part.side, kChosenSide));
+    pixels.reset();
+    out.still(upright(std::move(picture), orientation), false);
+    return true;
 }
 
 // ---- its colours -----------------------------------------------------------------------------------
@@ -363,9 +521,9 @@ std::array<Color, 5> colorsOf(const Pixels& picture)
 
 // ---- the process -----------------------------------------------------------------------------------
 
-std::optional<std::string> readPath()
+std::optional<std::string> readRequest()
 {
-    std::string path(PATH_MAX, '\0');
+    std::string path(PATH_MAX + kMostChosenRequest, '\0');
     std::size_t size = 0;
     for (;;) {
         const ssize_t n = ::read(STDIN_FILENO, path.data() + size, path.size() - size);
@@ -405,14 +563,31 @@ std::optional<std::vector<std::uint8_t>> fromBase64(std::string_view text)
     return out;
 }
 
+// By how an MP4 file begins, its first box named so, and a WebM or Matroska one.
+bool isVideo(int file)
+{
+    std::array<char, 12> head{};
+    const ssize_t n = ::pread(file, head.data(), head.size(), 0);
+    const std::string_view begins(head.data(), std::size_t(std::max<ssize_t>(n, 0)));
+    if (begins.starts_with("\x1A\x45\xDF\xA3")) return true;
+    // Pictures in the same container name one of these.
+    constexpr std::string_view kPictures[] = {"avif", "avis", "heic", "heix", "mif1", "msf1"};
+    return begins.size() == head.size() && begins.substr(4, 4) == "ftyp" && !std::ranges::contains(kPictures, begins.substr(8));
+}
+
 AlbumPictureExit serve()
 {
     using Exit = AlbumPictureExit;
     struct stat memory {};
     if (::fstat(STDOUT_FILENO, &memory) != 0 || std::uint64_t(memory.st_size) < kAlbumFileBytes) return Exit::Failed;
     void* page = ::mmap(nullptr, std::size_t(memory.st_size), PROT_READ | PROT_WRITE, MAP_SHARED, STDOUT_FILENO, 0);
-    const std::optional<std::string> path = readPath();
+    std::optional<std::string> path = readRequest();
     if (page == MAP_FAILED || !path) return Exit::Failed;
+    const std::optional<ChosenRequest> chosen = chosenRequestOf(*path);
+    if (chosen) {
+        if (std::uint64_t(memory.st_size) < kChosenFileBytes) return Exit::Failed;
+        path->erase(0, path->find('/'));
+    }
     int file = -1;
     struct stat is {};
     if (!path->empty()) {
@@ -424,9 +599,10 @@ AlbumPictureExit serve()
         if (held == nullptr) return Exit::NotAFile;
         file = held->fd;
         if (::fstat(file, &is) != 0) return Exit::Failed;
+        if (chosen && isVideo(file)) return Exit::Video;
         if (std::uint64_t(is.st_size) > kMaxAlbumFileBytes) return Exit::TooLarge;
     }
-    if (!we::limitResource(RLIMIT_CPU, kProcessorSeconds) || !we::limitProcess(kMemoryBytes) || !we::allowOnlyComputing()) return Exit::Failed;
+    if (!we::limitResource(RLIMIT_CPU, chosen ? kChosenProcessorSeconds : kProcessorSeconds) || !we::limitProcess(kMemoryBytes) || !we::allowOnlyComputing()) return Exit::Failed;
 
     std::vector<std::uint8_t> bytes(std::size_t(is.st_size));
     for (std::size_t held = 0; held < bytes.size();) {
@@ -442,11 +618,13 @@ AlbumPictureExit serve()
         bytes = std::move(*given);
     }
     if (bytes.empty()) return Exit::NotAPicture;
-    Pixels level = decoded(bytes);
-    if (level.rgba.empty()) {
+    const auto refused = [&] {
         const char* why = stbi_failure_reason();
         return why != nullptr && std::string_view(why) == "too large" ? Exit::TooLarge : Exit::NotAPicture;
-    }
+    };
+    if (chosen) return putChosen(bytes, *chosen, ChosenOut(page)) ? Exit::Read : refused();
+    Pixels level = decoded(bytes);
+    if (level.rgba.empty()) return refused();
 
     AlbumPictureHeader header{level.width, level.height, {}};
     const std::array<Color, 5> colors = colorsOf(fitted(level.rgba.data(), level.width, level.height, 128));

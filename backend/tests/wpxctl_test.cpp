@@ -39,6 +39,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <utility>
@@ -913,6 +914,62 @@ void scenes(Session& session, const fs::path& root) {
     const json realWant{{"scene.bocchi", false}, {"scene.barstyle", "1"}, {"scene.bloomcolor", "#102030"}};
     check(real == realWant, "wpxctl props sends a switch, a choice and a colour of a real item's shape");
     if (real != realWant) std::fprintf(stderr, "  sent: %s\n", real.dump().c_str());
+}
+
+// GOAL (P4.685): `props` sets a PNG picture, a GIF and an MP4 video for a scene's picture setting by its path, "key=" takes it back, and `status` names the
+//       file that is not shown, and only while there is one.
+// WHY-THIS-SHAPE: the GIF and the video are files that only look like one, which wpxctl cannot know and the service cannot show, so `status` has
+//       one to name. A line that has the path and not the setting's key is looked for, as the settings held are listed too, shown or not.
+// CONTROL: control_batch.sh 2026-12-26 (T78b), each red on its own line and restored green, Lavapipe: backend/wpxctl/main.cpp, pictureChosen() without the PNG, the GIF or the MP4 kind (ctl_png, ctl_gif,
+//       ctl_mp4) -> "FAIL: wpxctl props sets a .png file ...", and so for each; "key=" removing nothing (ctl_keeps) -> "... key= takes a chosen picture back"; the note
+//       not printed (ctl_note) -> "... status names the .mp4 file ..."; backend/daemon/we_render/scene_renderer.cpp, the last path kept on once none is chosen (ctl_stale) ->
+//       "... status names no file once it is taken back".
+// COVERAGE-ASSERT: all three files are graded.
+void ownPicture(Session& session, const fs::path& root) {
+    if (session.client() == nullptr) return notVerified("wpxctl with a picture setting", "the daemon did not start");
+    namespace we_item = wallpaperx::testing::we_item;
+    const std::string png = wallpaperx::testing::writeSolidPng((root / "own" / "a picture.png").string(), 16, 16, {0, 255, 0, 255});
+    const fs::path gif = root / "own" / "moving.gif", video = root / "own" / "film.mp4";
+    writeFile(gif, "GIF89a and nothing more");
+    writeFile(video, "not a video");
+    we_item::Files files = {{"shaders/plain.vert", we_item::kVertex}, {"shaders/plain.frag", we_item::kPlain}, {"materials/white.tex", we_item::texture({255, 255, 255, 255})}};
+    we_item::addLayerKind(files, "card", R"("shader": "plain", "blending": "translucent", "textures": ["white"], "usertextures": ["card"])");
+    const we_item::Library library(root / "ownlib");
+    if (!library.addAsset("shaders/unused.vert", we_item::kVertex) ||
+        !library.addItem("5003", R"({"type": "scene", "file": "scene.json", "title": "Frame", "general": {"properties": {
+            "card": {"order": 1, "text": "Card", "type": "scenetexture", "value": ""}}}})", files,
+                         we_item::sceneJson(R"({"id": 1, "image": "models/card.json", "origin": "50 25 0", "size": "40 40"})"))) {
+        return harnessFailure("the scene with a picture setting could not be written");
+    }
+    const bool draws = session.draws(png);
+    expectExit({"set", "DP-3", library.item("5003").string()}, 0);
+    // Whether `status` has, or comes to have, a line naming the file as one not shown.
+    const auto named = [&](const std::string& file, bool wanted) {
+        std::string text;
+        for (const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(20); std::chrono::steady_clock::now() < until;
+             std::this_thread::sleep_for(std::chrono::milliseconds(50))) {
+            text = wpxctl({"status"}).out;
+            bool found = false;
+            std::istringstream lines(text);
+            for (std::string line; std::getline(lines, line);) found = found || (line.find(file) != std::string::npos && line.find("scene.card") == std::string::npos);
+            // Drawn anew for the last change by then, so that a note late to come is not taken for none.
+            if (found == wanted && wallpaperOf(session.status(), "0").value("has_frame", false)) return true;
+        }
+        std::fprintf(stderr, "  status said: %s\n", text.c_str());
+        return false;
+    };
+    int graded = 0;
+    for (const auto& [file, shown] : {std::pair{png, true}, {gif.string(), false}, {video.string(), false}}) {
+        const std::string kind = fs::path(file).extension().string();
+        expectExit({"props", "DP-3", "scene.card=" + file}, 0);
+        check(sceneKeysOf(propertiesOf(session.status(), "0")) == json{{"scene.card", file}}, ("wpxctl props sets a " + kind + " file for a picture setting").c_str());
+        if (draws && !shown) check(named(file, true), ("wpxctl status names the " + kind + " file that is not shown").c_str());
+        ++graded;
+    }
+    check(graded == 3, "three kinds of file were set for the picture setting");
+    expectExit({"props", "DP-3", "scene.card="}, 0);
+    check(sceneKeysOf(propertiesOf(session.status(), "0")).empty(), "wpxctl props key= takes a chosen picture back");
+    if (draws) check(named(video.string(), false), "wpxctl status names no file once it is taken back");
 }
 
 void settings(Session& session) {
@@ -1886,6 +1943,7 @@ int main() {
         if (phaseSelected("setLibrary")) guardedPhase("setLibrary", [&] { setLibrary(session, root.path()); });
         if (phaseSelected("props")) guardedPhase("props", [&] { props(session, root.path()); });
         if (phaseSelected("scenes")) guardedPhase("scenes", [&] { scenes(session, root.path()); });
+        if (phaseSelected("ownPicture")) guardedPhase("ownPicture", [&] { ownPicture(session, root.path()); });
         if (phaseSelected("settings")) guardedPhase("settings", [&] { settings(session); });
         if (phaseSelected("fullscreen")) guardedPhase("fullscreen", [&] { fullscreen(session); });
         if (phaseSelected("otherAudio")) guardedPhase("otherAudio", [&] { otherAudio(session); });

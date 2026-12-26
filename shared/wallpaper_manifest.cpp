@@ -183,6 +183,8 @@ std::string_view Property::typeName() const {
         return "choice";
     case Type::Text:
         return "text";
+    case Type::Picture:
+        return "picture";
     }
     return {};
 }
@@ -223,6 +225,10 @@ std::optional<Value> Property::accept(const Value& value) const {
     case Type::Text: {
         const std::string* text = std::get_if<std::string>(&value);
         return text && text->size() <= maxBytes && isPropertyText(*text) ? std::optional(value) : std::nullopt;
+    }
+    case Type::Picture: {
+        const std::string* text = std::get_if<std::string>(&value);
+        return text && text->size() <= maxBytes && (text->empty() || isPicturePath(*text)) ? std::optional(value) : std::nullopt;
     }
     }
     return std::nullopt;

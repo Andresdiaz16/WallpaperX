@@ -5,6 +5,7 @@
 #include "picture_skip.h"
 #include "picture_source.h"
 
+#include <chrono>
 #include <condition_variable>
 #include <exception>
 #include <functional>
@@ -30,8 +31,8 @@ class Device;
 // the same question unwaited, is submitted there too and wakes the GPU thread the same way, though
 // no decode waits for its answer.
 //
-// Destruction stops the thread once the decode call it is in returns, and gives up a start's read of the
-// file (VideoDecoder::startPending()) at its next packet, leaving the start unmade. It answers the
+// Destruction stops the thread once the decode call it is in returns, which gives up at its next packet
+// (VideoDecoder::stopStartOn()), a start's read of the file included. It answers the
 // questions that call asks meanwhile, so a stop is never read as a device that no longer answers. One
 // still inside after kStopBound -- ffmpeg's own waits on the GPU are unbounded -- is left running, rather
 // than the GPU thread held behind it: the source, the pictures queued and this object's state are leaked,
@@ -62,9 +63,12 @@ public:
     // is called once there is. `skip` is what the thread's next decodes leave out. Throws what
     // the device's answer to a pending question throws.
     std::optional<Item> take(PictureSkip skip);
-    // The next item, waiting for it. `skip`, when given, is as take()'s; without one the thread's
-    // next decodes leave out what they did. Throws as take() does.
-    Item wait(std::optional<PictureSkip> skip);
+    using Until = std::chrono::steady_clock::time_point;
+    // The next item, waiting for it until then; nothing, as from take(), once that is over. `skip`, when
+    // given, is as take()'s; without one the thread's next decodes leave out what they did. Throws as take() does.
+    std::optional<Item> wait(std::optional<PictureSkip> skip, Until until = Until::max());
+    // The timing of the item wait() would return, which stays; empty when that is no picture.
+    std::optional<std::optional<PictureTiming>> look(PictureSkip skip, Until until);
 
     // What the thread's next decodes leave out beside `skip`, as VideoDecoder::leaveUnshown(). Starts as
     // the source's own.
@@ -82,6 +86,8 @@ private:
     void sendProbe(std::unique_lock<std::mutex>& lock);
     static void notifyReady(Shared& shared) noexcept;
     void answer(std::unique_lock<std::mutex>& lock);
+    // Whether there is an item before `until`.
+    bool await(std::unique_lock<std::mutex>& lock, Until until);
     Item pop();
 
     Device& m_device;

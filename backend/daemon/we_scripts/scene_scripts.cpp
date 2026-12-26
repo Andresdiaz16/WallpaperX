@@ -361,7 +361,7 @@ std::string SceneScripts::layersJson(const Scene& scene) const
         }
         if (size) layer["size"] = *size;
         if (const auto sheet = m_sheetRuns.find(i); sheet != m_sheetRuns.end()) layer["run"] = sheet->second;
-        if (std::ranges::contains(m_setup.sheetsLeftOut, i)) layer["sheetLeftOut"] = true;
+        if (const auto video = m_videoRuns.find(i); video != m_videoRuns.end()) layer["video"] = video->second;
     }
     return dumped(layers);
 }
@@ -401,12 +401,16 @@ std::vector<std::optional<std::size_t>> SceneScripts::findRuns(const Scene& scen
             add(i);
         }
     }
-    for (std::size_t s = 0; s < m_setup.sheets.size(); ++s) {
-        const Setup::Sheet& sheet = m_setup.sheets[s];
+    // Their lengths follow in picturesTold().
+    for (const auto& sheet : m_setup.pictures.sheets) {
         for (const std::size_t layer : sheet.layers) {
             m_sheetRuns.emplace(layer, m_runs.size());
-            m_runs.push_back({.track = sheetTrack(sheet.ends.back()), .timing = kSheetTiming, .sheet = s});
+            m_runs.push_back({.track = sheetTrack(0), .timing = kSheetTiming, .sheet = true});
         }
+    }
+    for (const auto& video : m_setup.pictures.videos) {
+        for (const std::size_t layer : video.layers) m_videoRuns.emplace(layer, m_runs.size());
+        m_runs.push_back({.track = sheetTrack(0), .timing = kVideoTiming, .video = true});
     }
     for (const Setup::Puppet& puppet : m_setup.puppets) {
         m_puppetRuns.emplace(std::pair{puppet.layer, puppet.item}, m_runs.size());
@@ -550,6 +554,13 @@ void SceneScripts::apply(std::span<const Setting> settings)
         const std::size_t index = m_settings.index(setting.name);
         if (!std::ranges::contains(m_changedSettings, index)) m_changedSettings.push_back(index);
     }
+}
+
+void SceneScripts::show(Setup::Pictures pictures)
+{
+    if (m_setup.pictures == pictures) return;
+    m_setup.pictures = std::move(pictures);
+    m_shownAnew = true;
 }
 
 void SceneScripts::resize(Vec2 screen)
@@ -807,6 +818,29 @@ std::string SceneScripts::withFinished(std::string message, double seconds)
     return withMember("finished", finished, message);
 }
 
+Json SceneScripts::picturesTold()
+{
+    const auto& [sheets, sheetsLeftOut, videos, videosLeftOut] = m_setup.pictures;
+    Json ends = Json::array();
+    Json runs = Json::array();
+    std::set<std::size_t> told;
+    const auto tell = [&](const std::unordered_map<std::size_t, std::size_t>& of, std::size_t layer, double length, Json sheet, Json same) {
+        const auto run = of.find(layer);
+        // Of layers that shared one and no more do, the first has it.
+        if (run == of.end() || !told.insert(run->second).second) return;
+        m_runs[run->second].track = sheetTrack(length);
+        runs.push_back(Json::array({run->second, length, std::move(sheet), std::move(same)}));
+    };
+    for (std::size_t s = 0; s < sheets.size(); ++s) {
+        ends.push_back(sheets[s].ends);
+        for (const std::size_t layer : sheets[s].layers) tell(m_sheetRuns, layer, sheets[s].ends.empty() ? 0 : sheets[s].ends.back(), s, nullptr);
+    }
+    for (const auto& video : videos) {
+        for (const std::size_t layer : video.layers) tell(m_videoRuns, layer, video.seconds, nullptr, video.same ? Json(*video.same) : Json());
+    }
+    return {{"sheets", std::move(ends)}, {"runs", std::move(runs)}, {"sheetsLeftOut", sheetsLeftOut}, {"videosLeftOut", videosLeftOut}};
+}
+
 std::string SceneScripts::startMessage(double seconds)
 {
     Json fields = Json::array();
@@ -840,30 +874,30 @@ std::string SceneScripts::startMessage(double seconds)
         fields.push_back(std::move(written));
         if (field.given.value) given.push_back(i);
     }
+    Json pictures = picturesTold();
     Json runs = Json::array();
     for (const Run& run : m_runs) {
         const Playback& said = run.said.playback;
         Json& written = runs.emplace_back(Json{{"length", run.track.length}, {"fps", run.track.fps}, {"mode", int(run.track.mode)},
                                                {"stepped", run.timing == KeyframeTiming::Stepped}, {"name", run.name},
                                                {"made", Json::array({run.made.playing, run.made.from, run.made.at, run.made.rate})},
-                                               {"playing", said.playing}, {"from", said.from}, {"at", said.at}, {"rate", said.rate}});
-        if (run.sheet) written["sheet"] = *run.sheet;
+                                               {"playing", said.playing}, {"from", said.from}, {"at", said.at}, {"rate", said.rate},
+                                               {"once", said.once}});
+        if (run.sheet) written["sheet"] = true;
+        if (run.video) written["video"] = true;
     }
     Json systems = Json::array();
     for (const System& system : m_systems) {
         const ParticleRun& run = system.said.run;
         systems.push_back({{"playing", run.playing}, {"clears", run.clears}, {"asked", run.asked}});
     }
-    Json sheets = Json::array();
-    for (const Setup::Sheet& sheet : m_setup.sheets) sheets.push_back(sheet.ends);
     Json settings = Json::object();
     for (const SettingValues::Held& setting : m_settings.all()) {
         // One only bound to is held without a value.
         if (!std::holds_alternative<std::monostate>(setting.value)) settings[setting.name] = jsonOf(setting.value);
     }
-    const Json rest{{"canvas", m_setup.canvas}, {"fields", std::move(fields)}, {"given", std::move(given)}, {"runs", std::move(runs)}, {"sheets", std::move(sheets)},
-                    {"systems", std::move(systems)}};
-    const Json message{{"screen", m_setup.screen}, {"settings", std::move(settings)}, {"language", m_setup.language}, {"scene", rest}};
+    const Json rest{{"canvas", m_setup.canvas}, {"fields", std::move(fields)}, {"given", std::move(given)}, {"runs", std::move(runs)}, {"systems", std::move(systems)}};
+    const Json message{{"pictures", std::move(pictures)}, {"screen", m_setup.screen}, {"settings", std::move(settings)}, {"language", m_setup.language}, {"scene", rest}};
     // The layers are JSON already.
     std::string out = dumped(message);
     out.resize(out.size() - 2);
@@ -876,6 +910,7 @@ std::string SceneScripts::changeMessage(double seconds)
     for (std::size_t i = 0; i < m_fields.size(); ++i) {
         if (follow(m_fields[i], seconds)) message["values"].push_back(Json::array({i, jsonOf(asTold(i))}));
     }
+    if (m_shownAnew) message["pictures"] = picturesTold();
     if (m_resized) message["screen"] = m_setup.screen;
     for (const std::size_t index : m_changedSettings) message["settings"][m_settings.at(index).name] = jsonOf(m_settings.at(index).value);
     return withFinished(withPointer(withMedia(message.is_null() ? std::string() : dumped(message), seconds), seconds), seconds);
@@ -903,6 +938,7 @@ void SceneScripts::ask(double seconds)
     m_started = true;
     m_changedSettings.clear();
     m_resized = false;
+    m_shownAnew = false;
     m_askedMedia = m_media;
     m_asked = Asked{Clock::now()};
     m_time = seconds;
@@ -1017,9 +1053,11 @@ bool SceneScripts::take(std::string_view answer)
         if (!read.number(index) || !read.number(playing) || !read.number(said.from) || !read.number(said.at) || !read.number(said.rate)) return false;
         if (index >= m_runs.size()) return false;
         Run& run = m_runs[index];
-        said.playing = playing != 0;
+        said.playing = (playing & kScriptRunPlays) != 0;
+        said.once = (playing & kScriptRunOnce) != 0;
         // Written so that what is no number is refused too.
-        const bool possible = said.from >= 0 && said.from <= run.track.period() && said.at >= 0 && said.at <= m_time && std::abs(said.rate) <= kMaxPlaybackRate;
+        const bool speed = run.video ? said.rate >= 0 && said.rate <= kMaxVideoRate : std::abs(said.rate) <= kMaxPlaybackRate;
+        const bool possible = said.from >= 0 && said.from <= run.track.period() && said.at >= 0 && said.at <= m_time && speed;
         if (!possible) return false;
         if (said != run.said.playback) run.said = {said, ++m_revision};
     }

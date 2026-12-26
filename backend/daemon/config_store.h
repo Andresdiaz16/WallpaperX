@@ -181,8 +181,9 @@ public:
 
     // The largest config this daemon will read. Public so anything reasoning about a config
     // file's bytes shares the bound rather than keeping a second copy that can drift. Above what
-    // 32 monitors save with every row at its limits (PLAN.md, Stage 2b bounds).
-    static constexpr std::uintmax_t kMaxBytes = 2u << 20;
+    // 32 monitors save with every row at its limits (PLAN.md, Stage 2b bounds), the paths of chosen pictures, twice as long
+    // written with every character escaped, included.
+    static constexpr std::uintmax_t kMaxBytes = 3u << 20;
 
     // An empty path disables persistence, silently. Callers opt in explicitly so a test
     // that says nothing about config cannot touch the developer's own.

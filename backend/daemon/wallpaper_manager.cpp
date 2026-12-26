@@ -1481,6 +1481,7 @@ uint64_t WallpaperManager::requestWallpaper(const std::string& type, const std::
         // Bumped even when type and path are what this monitor already held: the same path can
         // name different bytes, and a decode session opened on the old ones must not be reused.
         ++state.wallpaperSeq;
+        if (const std::string* output = outputNameLocked(monitorId)) dropPointerTrail(*output);
         state.restartOwed = MonitorState::RestartOwed{state.wallpaperSeq, std::chrono::steady_clock::now()};
         state.lastError.clear();
         state.quarantined = false;
@@ -1548,18 +1549,22 @@ bool WallpaperManager::setWallpaperProperties(int monitorId, const WallpaperProp
     // The rule re-asserting a screen's size follows: unchanged writes only while the file is not
     // known to hold it. Which is why a save that cannot be queued undoes the change: kept, it
     // would make the retry look unchanged and on disk.
-    if (state.properties == properties && m_writer.outcome().onDisk()) {
+    // The same file chosen again may be another one by now. The pass looks, not this thread, which every client waits for.
+    const bool chosenAgain = drawableType(state.type) == Drawable::Scene && state.sceneBuilt.forSeq == state.wallpaperSeq &&
+                             !state.sceneBuilt.chosen.empty() && state.properties == properties;
+    const bool saved = state.properties == properties && m_writer.outcome().onDisk();
+    if (saved && !chosenAgain) {
         if (replaced != nullptr) *replaced = properties;
         return false;
     }
     const bool relaid = placement(state.properties) != placement(properties);
     // A scene's own settings: its renderer is given the new values by a pass, which draws them.
     const bool resettled =
-        drawableType(state.type) == Drawable::Scene && sceneSettingsDiffer(state.properties, properties);
+        drawableType(state.type) == Drawable::Scene && (chosenAgain || sceneSettingsDiffer(state.properties, properties));
     WallpaperProperties next = properties;
     state.properties.swap(next);
     try {
-        queuePersist(configToWriteLocked());
+        if (!saved) queuePersist(configToWriteLocked());
     } catch (...) {
         state.properties.swap(next);
         throw;
@@ -1588,6 +1593,7 @@ bool WallpaperManager::setWallpaperProperties(int monitorId, const WallpaperProp
     // taken as having drawn these.
     if (resettled) {
         ++state.requestSeq;
+        if (chosenAgain) state.filesAgainSeq = state.requestSeq;
         return true;
     }
     if (state.relaid.to != state.requestSeq) state.relaid.from = state.requestSeq;
@@ -1736,6 +1742,11 @@ bool WallpaperManager::setOutputPointer(const std::string& outputName, const we:
     held->second.trail.add(pointer);
     held->second.last = pointer;
     return held->second.wanted;
+}
+
+void WallpaperManager::dropPointerTrail(const std::string& outputName) {
+    std::lock_guard<std::mutex> pointerLock(m_pointerMutex);
+    if (const auto held = m_pointers.find(outputName); held != m_pointers.end()) held->second.trail.clear();
 }
 
 WallpaperManager::ScreenAnswer WallpaperManager::screenAnswerLocked(const std::string& outputName) const {
@@ -2308,6 +2319,7 @@ WallpaperManager::BindResult WallpaperManager::bindOutputLocked(int monitorId,
         m_outputsFullscreen.erase(binding->first);
         m_stop.unanswered.erase(binding->first);
         m_outputFocus.erase(binding->first);
+        dropPointerTrail(binding->first);
         return m_outputs.erase(binding);
     };
     bool displaced = false;
@@ -4054,7 +4066,7 @@ void WallpaperManager::recordFailureLocked(MonitorState& state, const std::strin
     // The note is reported only for the wallpaper it was built for.
     SceneStatus& scene = state.sceneBuilt.status;
     if (why != state.lastError || (state.sceneBuilt.forSeq == state.wallpaperSeq &&
-                                   (!scene.settingsNotApplied.empty() || !scene.picturesNotCompressed.empty()))) {
+                                   (!scene.settingsNotApplied.empty() || !scene.picturesNotCompressed.empty() || !scene.picturesNotShown.empty()))) {
         m_pictureReportOwed = true;
     }
     state.lastError = std::move(why);
@@ -4064,6 +4076,7 @@ void WallpaperManager::recordFailureLocked(MonitorState& state, const std::strin
     // They spoke of the picture this takes.
     scene.settingsNotApplied.clear();
     scene.picturesNotCompressed.clear();
+    scene.picturesNotShown.clear();
     // Before the target is freed, which happens after this lock is dropped: a reader in between
     // would otherwise see a frame beside the error that says there is none.
     state.hasFrame = false;
@@ -5321,6 +5334,9 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
                         try {
                             std::string partly = scene->partlySupportedOn(drawnAt);
                             sceneBuilt.status.picturesNotCompressed = scene->copiesNote();
+                            const SceneSession::Member& self = *scene->member(monitorId);
+                            if (const std::string_view note = self.keptPicturesNote(); !note.empty()) sceneBuilt.status.picturesNotShown = note;
+                            sceneBuilt.chosen = scene->chosenOn(self);
                             sceneBuilt.status.partlySupported = std::move(partly);
                             sceneSaid = true;
                         } catch (const std::exception&) {
@@ -5342,6 +5358,20 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
                     why, sanitizeForLog(path).c_str());
         std::fflush(stdout);
         return RenderPass{{}, replaced};
+    } catch (const SceneStands& stands) {
+        // The frame stays, and the request owed: whatever next has this screen drawn builds the scene.
+        const std::string why = sanitizeForLog(std::string("This screen's picture stands still for now, because its scene could not be built again: ") + stands.what(),
+                                               1024, LogFraming::Bare);
+        std::lock_guard<std::mutex> stateLock(m_stateMutex);
+        const auto it = m_monitors.find(monitorId);
+        if (it == m_monitors.end() || it->second.wallpaperSeq != wallpaperSeq) return RenderPass{{}, true};
+        std::string& told = it->second.sceneBuilt.status.picturesNotShown;
+        if (told != why) {
+            std::fprintf(stderr, "wallpaperx-daemon: monitor %d: %s\n", monitorId, why.c_str());
+            m_pictureReportOwed = true;
+            told = why;
+        }
+        return RenderPass{{}, it->second.requestSeq != seq};
     } catch (const std::exception&) {
         failure = classifyFailure();
         clipBroken = clipBroken || failure->gpuFault;

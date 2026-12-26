@@ -199,9 +199,9 @@ ApplicationWindow {
     readonly property real stageHeight: Math.max(Theme.leastStageHeight,
                                                  Theme.logoRowHeight + Math.round(window.height * Theme.stageShare))
     readonly property bool windowed: window.visibility === Window.Windowed
-    // Whether WallpaperX is the program in use, any window of it. The import's file window counts as its own, though
+    // Whether WallpaperX is the program in use, any window of it. A window for choosing files counts as its own, though
     // another program draws it.
-    readonly property bool inUse: Application.state === Qt.ApplicationActive || filePicker.isOpen || importDialog.visible
+    readonly property bool inUse: Application.state === Qt.ApplicationActive || filePicker.isOpen || importDialog.visible || panel.choosing
 
     // Asks for files to import in the desktop's own window; where that fails, in Qt's.
     function chooseImports() {

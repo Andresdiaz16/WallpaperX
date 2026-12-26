@@ -17,6 +17,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -31,6 +32,11 @@ inline constexpr std::chrono::milliseconds kScriptsWait{4};
 // The longest a screen that could share a scene waits for its scripts' first answer, which says whether it can, while the
 // other screens draw. Past it the screen is given a scene of its own.
 inline constexpr std::chrono::seconds kShareScriptsWait{2};
+
+// A scene could not be built again without taking from a screen what it shows: that stays, and says why.
+struct SceneStands : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 
 // How long the size a scene's effects' canvases are asked for stands still before they are made exactly that size
 // (SceneRenderer::unfittedSince(), fitExactly()): a zoom being dragged changes it with every move.
@@ -81,8 +87,15 @@ struct WallpaperManager::SceneSession {
             std::optional<std::vector<we::Setting>> wanted;
             std::string note;
             uint64_t givenBack = 0;
+            // SceneOwnBuild::pictures, and what those files were then.
+            bool pictures = false;
+            ChosenFiles files;
         };
         std::optional<Kept> kept;
+        // Why it is drawn without a picture chosen for it, where that is all it lacks; else empty.
+        std::string_view keptPicturesNote() const { return kept && kept->pictures ? std::string_view(kept->note) : std::string_view(); }
+        // What SceneStatus::settingsNotApplied says of it; else empty.
+        std::string_view keptSettingsNote() const { return kept && !kept->pictures ? std::string_view(kept->note) : std::string_view(); }
 
         // What the renderer keeps built for it: the view it was last drawn at, or the one made ready for its
         // first frame here.
@@ -91,25 +104,40 @@ struct WallpaperManager::SceneSession {
         // Records `at`, the scene's time as a session stops drawing this screen, as `state`'s
         // sceneLeftAt, while it still holds the wallpaper. `moves` is the session's moves() of it; where this session
         // never drew it, also whether something moved by itself in the build that did, which the session cannot answer
-        // for a screen it has no frame of. Caller must hold m_stateMutex.
-        void rememberTimeLocked(MonitorState& state, double at, bool moves) const {
+        // for a screen it has no frame of. `pointer`: its pointerKept(). Caller must hold m_stateMutex.
+        void rememberTimeLocked(MonitorState& state, double at, bool moves, const std::optional<we::PointerKept>& pointer) const {
             if (state.wallpaperSeq != wallpaperSeq || state.sceneBuilt.forSeq != wallpaperSeq) return;
-            state.sceneLeftAt = MonitorState::SceneLeftAt{wallpaperSeq, at, moves || (!drawn && state.sceneBuilt.status.animated)};
+            state.sceneLeftAt = MonitorState::SceneLeftAt{wallpaperSeq, at, moves || (!drawn && state.sceneBuilt.status.animated), pointer};
         }
     };
     // Never empty while the session is held.
     std::vector<Member> members;
 
     std::string path;
-    // What names the scene to the fatal-signal handler while the clock works on it, a
-    // playingBlameLine() for the member `blamed`: the screen a death there is counted against.
-    std::string blame;
+    // What names the scene to the fatal-signal handler while the clock works on it, or a thread decoding one of its videos: a
+    // playingBlameLine() for the member `blamed`, the screen a death there is counted against. As VideoSession::blame, but that
+    // those threads share it.
+    std::shared_ptr<VideoSession::BlameLine> blame;
     int blamed = 0;
+    // Names it as long as it is there.
+    class Working {
+    public:
+        explicit Working(const SceneSession& session) : m_line(session.blame->line.load()), m_playing(*m_line) {}
+
+    private:
+        std::shared_ptr<const std::string> m_line;
+        PlayingBlame m_playing;
+    };
     SceneItemFiles opened;
     std::vector<we::Setting> declared;
     // What the renderer was last given: with `path` and `opened`, what another screen must ask for
-    // to share this session. Its textures are always those of the texture resolution in force.
+    // to share this session.
     std::vector<we::Setting> settings;
+    // The texture resolution it was built at: the one in force, but where that could not be had without losing a picture
+    // the user chose.
+    TextureResolution textures = kDefaultTextureResolution;
+    // What the files chosen in those were as it was built.
+    ChosenFiles chosenFiles;
     std::unique_ptr<we::SceneRenderer> renderer;
     // The compressed copies its renderer was built with; empty: every picture as the item holds it.
     std::filesystem::path copies;
@@ -131,6 +159,27 @@ struct WallpaperManager::SceneSession {
     // something to say, or began or ceased to go on by themselves; or something in the scene began or ceased to move.
     SceneStatus status;
     bool statusOwed = true;
+
+    // Whether its textures are as that resolution holds them.
+    bool texturesAs(TextureResolution resolution) const {
+        const we::TexturesUnder& under = renderer->texturesUnder();
+        return under[static_cast<std::size_t>(textures)] == under[static_cast<std::size_t>(resolution)];
+    }
+    // MonitorState::SceneBuilt::chosen of that screen.
+    std::map<std::string, std::string> chosenOn(const Member& m) const {
+        std::map<std::string, std::string> chosen;
+        const auto add = [&](const std::vector<we::Setting>& values, bool drawn) {
+            for (const we::Setting& setting : values) {
+                const auto* path = std::get_if<std::string>(&setting.value);
+                if (setting.type != we::Setting::Type::SceneTexture || path == nullptr || path->empty()) continue;
+                const bool shown = drawn && std::ranges::none_of(renderer->chosenAmiss(), [&](const auto& amiss) { return amiss.path == *path && !amiss.shown; });
+                chosen.emplace(setting.name, shown ? *path : std::string());
+            }
+        };
+        add(settings, true);
+        if (m.kept && m.kept->wanted) add(*m.kept->wanted, false);
+        return chosen;
+    }
 
     std::string partlySupportedOn(OutputSize size) const { return we::partlySupported(renderer->toTell(size.width, size.height)); }
 
@@ -159,6 +208,10 @@ struct WallpaperManager::SceneSession {
     double time(Clock::time_point now) const {
         return elapsed + (runningSince ? std::chrono::duration<double>(now - *runningSince).count() : 0.0);
     }
+    // What its renderer knows of the pointer at the scene's time `at`; nothing while screens share it, as it then follows none's.
+    std::optional<we::PointerKept> pointerKept(double at) const {
+        return members.size() == 1 ? std::optional(renderer->pointerKept(at)) : std::nullopt;
+    }
     // Whether its clock has stood at 0 at `since` or later: it has not left 0, or left it then or after.
     bool atStartSince(Clock::time_point since) const { return leftZero ? *leftZero >= since : elapsed == 0; }
     void run(Clock::time_point now) {
@@ -177,7 +230,7 @@ struct WallpaperManager::SceneSession {
         const we::SceneScripts* scripts = renderer->scripts();
         return scripts != nullptr ? scripts->nextChange() : std::nullopt;
     }
-    // The scripts, or the pointer, changed something since the frame on that screen was drawn.
+    // The scripts, a video or the pointer changed something since the frame on that screen was drawn.
     bool outdated(const Member& m) const {
         return m.drawn && (m.drawn->scripts != renderer->scriptRevision() || m.drawn->pointer != renderer->pointerRevision());
     }
@@ -196,6 +249,7 @@ struct WallpaperManager::SceneSession {
         const we::SceneScripts* scripts = renderer->scripts();
         return scripts == nullptr || !scripts->screenRead() || scripts->screen() == pixels(size);
     }
+
     // Tells the scripts the size of the only screen here. They may have been started for another's, gone since.
     void fit(OutputSize size) {
         if (we::SceneScripts* scripts = renderer->scripts()) scripts->resize(pixels(size));
@@ -221,6 +275,11 @@ struct WallpaperManager::SceneOwnBuild {
     std::optional<std::vector<we::Setting>> wanted;
     // The answer is the session it is in with nothing attempted: its Member::kept stands.
     bool notTried = false;
+    // Only the pictures the user chose differ, or what is in their files, all else of the values being applied: they are part of
+    // what is built.
+    bool pictures = false;
+    // Of `wanted`.
+    ChosenFiles files;
 };
 
 // One scene to build: what buildSceneLocked() is given, and what it has read of it.
@@ -235,6 +294,8 @@ struct WallpaperManager::SceneBuild {
     std::optional<SceneItem> item;
     std::vector<we::Setting> settings;
     int ignored = 0;
+    // The files chosen in those, each looked at once for the whole build. buildSceneLocked() adds what is not there yet.
+    ChosenFiles files;
     // Set by readSceneLocked().
     std::optional<we::Scene> scene;
     // The copies to build with, as the caller found them; nothing: wantedCopiesLocked() at the build.
@@ -242,6 +303,10 @@ struct WallpaperManager::SceneBuild {
     // How its scripts are run: the time they start at, or those of the session this one takes the place of, which
     // then go on as if nothing had happened. buildSceneLocked() fills in the rest.
     we::SceneScripting scripting;
+    // The session of the same scene it takes the place of on every screen, 0 for none: given back to make room where the
+    // scene's videos run short, as `gaveBack` then says. Its screens keep their picture.
+    uint64_t replaces = 0;
+    bool gaveBack = false;
     std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
 
     // Names the item across the spans in which its content is what runs -- reading it, then compiling
@@ -282,10 +347,12 @@ struct WallpaperManager::SceneOnScreen {
     // That session's, which the build carries on.
     std::optional<SceneSession::Clock::time_point> leftZero;
     WallpaperProperties properties;
+    // What that session, or the picture, was built at.
+    TextureResolution from = kDefaultTextureResolution;
     // It takes less memory than that session.
     bool smaller = false;
-    // That session was given back by the change, to make room.
-    bool gaveBack = false;
+    // It stays as it is, as it would lose a picture the user chose.
+    bool stays = false;
 };
 
 struct WallpaperManager::SceneState {

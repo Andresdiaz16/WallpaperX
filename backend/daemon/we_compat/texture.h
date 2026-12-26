@@ -13,6 +13,7 @@
 #include <expected>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace wallpaperx::we {
@@ -103,11 +104,26 @@ struct Texture {
     bool volume() const { return flags & 0x40; }
 };
 
+// A texture whose one picture is a whole video, where it lies in the texture's file. `texture` is what stands in for
+// its pictures: Rgba8, one level of the texture's size, which each picture covers.
+struct TextureVideo {
+    Texture texture;
+    std::uint64_t offset = 0;
+    std::uint64_t size = 0;
+};
+// Of a file that is one, which is never read whole: as long as its own u32 can say.
+inline constexpr std::size_t kMaxVideoTextureBytes = 0xffffffffu;
+// What the .tex file of `size` bytes at `offset` in `fd` holds if that is a video, by its beginning; nothing for every other
+// texture, and for one whose video does not fit in it, which TextureFile::parse() then refuses.
+std::optional<TextureVideo> textureVideo(int fd, std::uint64_t offset, std::uint64_t size);
+
 // A parsed .tex file: its description, and its levels to decode on demand. Errors are sentences that
 // do not name the file; the caller adds it.
 class TextureFile {
 public:
     static std::expected<TextureFile, std::string> parse(std::string bytes);
+    // One made here, not read from a file: `bytes` are the levels of its images one after the other, each as long as its decodedBytes.
+    static TextureFile of(Texture texture, std::string bytes);
 
     const Texture& texture() const { return m_texture; }
     // Its levels are PNG or JPEG pictures, slow to decode.

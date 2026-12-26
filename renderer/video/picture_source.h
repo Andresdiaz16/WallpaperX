@@ -49,7 +49,7 @@ public:
     enum class Playback { Once, Loop };
 
     // Throws what VideoDecoder's constructor throws.
-    PictureSource(Device& device, const std::string& file, Playback playback, std::optional<StreamPosition> startAt);
+    PictureSource(Device& device, const VideoFile& file, Playback playback, std::optional<StreamPosition> startAt);
 
     struct Picture {
         DecodedFrame frame;
@@ -65,8 +65,8 @@ public:
     struct Dropping {};
     using Step = std::variant<Picture, End, Dropping>;
 
-    // The next picture, as VideoDecoder::next() returns it with `dropLimit` or without one. Throws
-    // what that throws; the source is not usable after a throw.
+    // The next picture, as VideoDecoder::next() returns it with `dropLimit` or without one, a pass started
+    // again included. Throws what that throws; the source is not usable after a throw.
     Step next(std::optional<uint32_t> dropLimit, PictureSkip skip);
 
     // As VideoDecoder::askDeviceThrough(). Time spent in `ask` is waiting on another thread, so it
@@ -83,6 +83,11 @@ private:
     VideoDecoder m_decoder;
     Playback m_playback;
     bool m_returnedAny = false;
+    // Set from a loop's restart until the pass it began returns a picture.
+    struct Restarted {
+        std::optional<std::chrono::nanoseconds> passEnded;
+    };
+    std::optional<Restarted> m_restarted;
     // Decoder time spent since the last picture was returned.
     std::chrono::nanoseconds m_spent{};
     // Time spent in the ask hook during the current next().

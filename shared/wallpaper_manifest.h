@@ -57,8 +57,9 @@ using Value = std::variant<double, bool, std::string>;
 
 // One editable property a wallpaper declares.
 struct Property {
-    // Choice and Text are a Wallpaper Engine scene's (we::sceneProperties); wallpaper.json has neither.
-    enum class Type { Float, Bool, Color, Choice, Text };
+    // Choice, Text and Picture are a Wallpaper Engine scene's (we::sceneProperties); wallpaper.json has none of them. A Picture is
+    // the absolute path of a picture or video of the user's, or empty for the wallpaper's own.
+    enum class Type { Float, Bool, Color, Choice, Text, Picture };
     struct Option {
         std::string label;
         std::string value;
@@ -77,10 +78,10 @@ struct Property {
     double step = 0.0;
     // Choice only: the values it takes, each distinct, and what each is shown as.
     std::vector<Option> options;
-    // Text only: the most bytes it takes, at most kMaxPropertyTextBytes.
+    // Text and Picture only: the most bytes it takes, at most kMaxPropertyTextBytes or kMaxPicturePathBytes.
     std::size_t maxBytes = kMaxPropertyTextBytes;
 
-    // "float", "bool", "color", "choice" or "text".
+    // "float", "bool", "color", "choice", "text" or "picture".
     std::string_view typeName() const;
     // The only values a float may take, when it has a fixed few: for "speed", the playback speeds
     // inside its declared range. Empty for any other property.
@@ -88,7 +89,7 @@ struct Property {
     // `value` as this property stores it, or nothing when it cannot hold it: one of choices() for a
     // float that has them, else a finite number in range for a float, a bool for a bool, "#rrggbb"
     // (kept lower-case) for a colour, one of `options`' values for a choice, and isPropertyText()
-    // text of at most `maxBytes` for a text.
+    // text of at most `maxBytes` for a text, or an isPicturePath() or empty one for a picture.
     std::optional<Value> accept(const Value& value) const;
 
     friend bool operator==(const Property&, const Property&) = default;

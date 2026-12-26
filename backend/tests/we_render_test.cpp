@@ -25,6 +25,7 @@
 #include "tests/puppet_file.h"
 #include "tests/test_report.h"
 
+#include "support/decoder_message_id.h"
 #include "support/gpu_readback.h"
 #include "support/test_image.h"
 #include "support/validation_grade.h"
@@ -60,6 +61,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -6039,7 +6041,8 @@ std::string bigLayer(const std::string& effects)
                        effects);
 }
 
-// GOAL: a layer's effect canvases are made at the size it covers on the target, not its own: a 640 x
+// GOAL (P4.277, but for an effect's canvas of a third of the layer or less, which blurredLine holds by what it draws):
+//       a layer's effect canvases are made at the size it covers on the target, not its own: a 640 x
 // 320 layer covering 160 x 80 pixels gets canvases a sixteenth of its own area once that view is kept,
 // prepare() alone never shrinking them; prepare() for a Free-mode zoom that makes it cover more grows
 // them before any keep(), four steps (a quarter of a doubling) past it, and keep() alone never grows
@@ -8922,14 +8925,10 @@ std::string onInit(std::string_view body) { return std::format("export function 
 //       sentence in its fixed order, each thing once.
 // WHY-THIS-SHAPE: whole sentences, each from a scene that asks for that thing alone: a list given to partlySupported() by hand would pass with nothing noticed in the file, and a word looked for in the sentence would pass with others beside it, a code name among them.
 // CONTROL: control_batch.sh 2026-12-24 (T76a), each restored green, Lavapipe, --phase gapsSaid: a row for each, "FAIL: told: <the row>". backend/daemon/we_compat/scene.cpp: the key taken from its table (a_corner, a_spacing, a_tilt, a_shake, a_zoom, a_clamp, a_clicks, a_reach), a target's format not looked at (a_fine), two kinds not made one phrase (a_both, a_looks), the
-//       last part joined by a comma (a_join); backend/daemon/we_scripts/script_members.h: the row's said taken away (a_video, a_create, a_align, a_dates, a_bones, a_burst, a_event); backend/daemon/we_render/scene_renderer.cpp: a shown layer taken for hidden (a_setting), a script not taken to change it (a_script), the parents not
-//       asked for their tilt (a_parent), a video not known by its box (a_film), a shader's input not said (a_input), what a setting switches on left out (a_shakeset); backend/daemon/we_compat/puppet.cpp: bones that swing not noted (a_swing).
+//       last part joined by a comma (a_join); backend/daemon/we_scripts/script_members.h: the row's said taken away (a_create, a_align, a_dates, a_bones, a_burst, a_event); backend/daemon/we_render/scene_renderer.cpp: a shown layer taken for hidden (a_setting), a script not taken to change it (a_script), the parents not
+//       asked for their tilt (a_parent), a shader's input not said (a_input), what a setting switches on left out (a_shakeset); backend/daemon/we_compat/puppet.cpp: bones that swing not noted (a_swing).
 void gapsSaid()
 {
-    std::string film = texture(2, 2, {kRed, kRed, kRed, kRed}).substr(0, 60) + std::string("\0\0\0\x18" "ftypmp42", 12) + std::string(400, '\0');
-    Files filmed;
-    addLayerKind(filmed, "film", R"("shader": "plain", "blending": "translucent", "textures": ["film"])");
-    filmed.emplace_back("materials/film.tex", film);
     const Files bones = puppetFiles(swinging(R"({"stiffness": 0.5})"));
     const std::pair<Asks, std::string> rows[] = {
         {{"text at a corner", worded(1, kAtCorner)}, "text that keeps to a corner of the screen"},
@@ -8939,8 +8938,6 @@ void gapsSaid()
         {{"a tilted layer", pictured(1, kTiltedPicture)}, "tilted layers"},
         {{"a layer its parent tilts", listOf({R"({"id": 7, "angles": "0 0.5 0"})", pictured(1, R"(, "perspective": true, "parent": 7)")})}, "tilted layers"},
         {{"bones that swing", pictured(1, "", "puppet"), "", bones}, "swinging hair and clothes"},
-        {{"a picture that is a video", pictured(1, "", "film"), "", filmed}, "videos inside the scene"},
-        {{"a video by a script", pictured(1, byScript(onInit("thisLayer.getVideoTexture();")))}, "videos inside the scene"},
         {{"camera shake", pictured(1), kShakes}, "camera shake"},
         {{"camera shake by a setting", pictured(1), R"(, "camerashake": {"user": "shown", "value": false})", {}, {shown(true)}}, "camera shake"},
         {{"a script that adds a layer", pictured(1, byScript(onInit("thisScene.createLayer({ text: 'x' });")))}, "parts its scripts add, remove or reorder"},
@@ -8960,11 +8957,11 @@ void gapsSaid()
     for (const auto& [asks, want] : rows) checkTold(asks, kNotYet + want);
     checkTold({"an effect that is to stay in its layer", pictured(1, R"(, "copybackground": false)" + withEffects(effected("invert"))), "", askingEffects()}, "partly supported: some effects reach further than they should");
 
-    const std::string many = onInit("thisScene.createLayer({ text: 'x' }); thisScene.createLayer({}); thisLayer.alignment = 'left'; thisLayer.getVideoTexture(); thisLayer.getBoneCount(); thisLayer.getBoneIndex('x'); "
+    const std::string many = onInit("thisScene.createLayer({ text: 'x' }); thisScene.createLayer({}); thisLayer.alignment = 'left'; thisLayer.getBoneCount(); thisLayer.getBoneIndex('x'); "
                                     "new Date().toLocaleDateString('en-US', { era: 'long' }); thisScene.camerashake = true;") + "\nexport function cursorClick(event) {}";
     const std::string looks = kTiltedPicture + R"(, "clampuvs": false, "copybackground": false, "disablepropagation": true)" + withEffects(listOf({effected("daytime"), effected("fine")}));
     checkTold({"everything at once, much of it twice", listOf({pictured(1, looks + byScript(many)), pictured(4, looks), worded(2, kAtCorner + R"(, "spacing": "4 0")"), worded(5, R"(, "anchor": "bottom", "spacing": "4 0")"), pictured(3, "", "puppet")}), kShakes + R"(, "zoom": 2)", joined({askingEffects(), bones})},
-              kNotYet + "some effects, how some parts take clicks, text that keeps to a corner of the screen, text spacing, how some dates are written, tilted layers, puppet animation, swinging hair and clothes, how some pictures look, videos inside the scene, "
+              kNotYet + "some effects, how some parts take clicks, text that keeps to a corner of the screen, text spacing, how some dates are written, tilted layers, puppet animation, swinging hair and clothes, how some pictures look, "
                         "camera shake, its own camera view, parts its scripts add, remove, reorder or move; some effects reach further than they should");
 }
 
@@ -8973,6 +8970,7 @@ void gapsSaid()
 // CONTROL: control_batch.sh 2026-12-24 (T76a), each restored green, Lavapipe, --phase gapsSilent: "FAIL: told: <the row>" for each. backend/daemon/we_render/scene_renderer.cpp: every input a shader reads taken for unfilled (s_done), nothing taken for hidden (s_hidden, s_all), its parents not asked (s_group), a setting not (s_setting), an effect's own switch not (s_effect,
 //       s_effectset, s_reachoff), any layer tilting (s_flat), what a setting switches off told all the same (s_shakeset), clicks without a script (s_clicks); backend/daemon/we_compat/scene.cpp: "center" and "none" taken for a corner (s_center, s_none), how it would shake for shaking, whether it does not asked (s_shake), the keys of a picture and of words
 //       asked of what has neither (s_words, s_path, s_dots); backend/daemon/we_compat/unmet_said.cpp: a layer without effects told of (s_noreach), a turn in its plane taken for a tilt (s_plane).
+//       2026-12-26 (T78a): backend/daemon/we_scripts/script_library.js, getVideoTexture() always told as missing -> "told: a picture whose script asks for its video".
 void gapsSilent()
 {
     const std::string off = R"(, "visible": false)", ofSetting = R"(, "visible": {"user": "shown", "value": true})";
@@ -8993,6 +8991,7 @@ void gapsSilent()
         {"perspective of a layer turned in its plane", pictured(1, R"(, "perspective": true, "angles": "0 0 0.5")")},
         {"camera shake written off, with how it would shake", pictured(1), R"(, "camerashake": false, "camerashakeamplitude": 3, "camerashakespeed": 2)"},
         {"camera shake a setting has off", pictured(1), R"(, "camerashake": {"user": "shown", "value": true})", {}, {shown(false)}},
+        {"a picture whose script asks for its video", pictured(1, byScript(onInit("thisLayer.getVideoTexture();")))},
         {"clicks where no script is told of them", pictured(1, R"(, "disablepropagation": true)")},
         {"a path with a picture's and a text's settings", listOf({R"({"id": 5, "path": {"points": [{"position": "0 0 0"}, {"position": "9 0 0"}]}, "clampuvs": false, "copybackground": false, "anchor": "topright", "spacing": "3 0"})", wayLayer(1, "parent", "50 25", R"(, "dependencies": [{"id": 5, "type": "path"}])")}), "", systems({{"parent", Sys{.operators = R"({"name": "movementpath"})"}}})},
         {"particles with a picture's", wayLayer(1, "parent", "50 25", R"(, "clampuvs": false, "copybackground": false)"), "", systems({{"parent", Sys{}}})},
@@ -9319,6 +9318,7 @@ void gapsListed()
 // CONTROL: control_batch.sh 2026-12-24 (T76a), each restored green, we_render_cpu --phase settingsNote: "FAIL: the note is there: <row>" or "FAIL: no note: <row>". shared/we_project.cpp: a refused one not noted (n_refused, n_null), the two types not (n_type, n_picture), those not sent not (n_long, n_many) or always (n_all, n_empty), headings and the accent colour taken for
 //       settings (n_heading, n_accent), a condition too (n_odd), other kinds of wallpaper (n_video); shared/we_settings_page.cpp not passing it on (n_page) -> "the page and the list agree on the note"; backend/daemon/we_compat/scene.cpp what only shaders are given taken for the log's (n_shader); shared/we_unmet.cpp settingsLeftOut()
 //       true of an empty list (n_plain).
+//       2026-12-26 (T78a): shared/we_project.cpp, a picture setting taken for a type nobody knows -> "no note: a picture the user may choose".
 void settingsNote()
 {
     const auto noted = [](const std::string& properties) -> std::optional<bool> {
@@ -9339,7 +9339,7 @@ void settingsNote()
     row("a setting refused", R"("bad": {"type": "slider", "text": "Bad", "value": "much", "min": 0, "max": 1})", true);
     row("a type nobody knows", R"("dial": {"type": "dial", "text": "Dial", "value": 1})", true);
     row("a type that is no text", R"("none": {"type": null, "text": "None", "value": 1})", true);
-    row("a picture", R"("picture": {"type": "scenetexture", "text": "Picture", "value": ""})", true);
+    row("a picture the user may choose", R"("picture": {"type": "scenetexture", "text": "Picture", "value": ""})", false);
     row("a text too long to send", R"("long": {"type": "textinput", "text": "Long", "value": ")" + std::string(65, 'x') + R"("})", true);
     std::string many;
     for (std::size_t i = 0; i < wallpaperx::manifest::kMaxWallpaperProperties; ++i) many += std::format(R"({}"s{}": {{"type": "bool", "text": "S", "value": true}})", i == 0 ? "" : ", ", i);
@@ -9540,6 +9540,26 @@ void scriptsSame()
     }
 }
 
+// GOAL (P4.668): on a layer without a video or a sprite sheet getVideoTexture() and getTextureAnimation() give an object all of whose members can be used, and the script goes on.
+// CONTROL: control_batch.sh 2026-12-26 (T78a), each red on its own line and restored green, Lavapipe, we_render_cpu --phase scriptNoVideo: backend/daemon/we_scripts/script_library.js, no object for a layer without a video -> "FAIL: ... a script that asks a plain picture".
+void scriptNoVideo()
+{
+    const char* const script = R"js(let turns = 0;
+export function update() {
+    const layer = thisScene.getLayer('picture'), video = layer.getVideoTexture(), sheet = layer.getTextureAnimation();
+    video.play(); video.setCurrentTime(1); video.rate = 2; video.loop = false; video.addEndedCallback(() => {}); video.pause(); video.stop();
+    sheet.play(); sheet.setFrame(3); sheet.rate = 2; sheet.pause(); sheet.stop();
+    return `${++turns > 3} ${video.isPlaying()} ${video.getCurrentTime()} ${video.duration > 0} ${sheet.isPlaying()} ${sheet.getFrame()} ${sheet.frameCount}`;
+})js";
+    auto rig = scriptRig(pictured(1) + R"(, {"id": 2, "name": "words", "font": "systemfont_arial", "pointsize": 2, "origin": "0 0 0")" + byScript(script, "text", "\"written\"") + "}");
+    if (!rig || !rig->run(0, 0.5)) return;
+    const std::string got = rig->text() ? *rig->text() : "nothing", want = "true false 0 true false 0 1";
+    check(got == want, "a script that asks a plain picture for its video and its sheet goes on");
+    if (got == want) return;
+    std::fprintf(stderr, "  got \"%s\"\n", got.c_str());
+    for (const ScriptNote& note : rig->scripts->takeNotes()) std::fprintf(stderr, "  %s\n", note.text.c_str());
+}
+
 // The notes with a text, which are those that are logged.
 std::vector<std::string> logged(SceneScripts& scripts, std::size_t& taken)
 {
@@ -9663,6 +9683,8 @@ void gapsHostile()
 constexpr int kRealSceneFloor = 70;
 // Not a whole number of any likely frame or loop time.
 constexpr double kRealLaterSeconds = 2.37;
+// For the pictures of a real scene's videos, which another thread decodes: long past any that comes.
+constexpr std::chrono::seconds kRealVideoPatience{20};
 
 // `item`'s project.json read as the daemon reads it, or nothing when it has none; one that does not open
 // for another reason is a harness fault.
@@ -9798,7 +9820,7 @@ RealOpen openRealScene(const fs::path& item, const RealLibrary& library, RealSce
 
 // GOAL: every one of the user's scenes (at least the 70 the library held) is read, built with its
 //       project.json settings and drawn to a picture, with no scene and no image layer refused, but
-//       what known_real_items.h lists, refused for the reason given there.
+//       what known_real_items.h lists, refused for the reason given there. Their videos play.
 void realItems()
 {
     const auto library = realLibrary("the real-item phase");
@@ -9813,7 +9835,19 @@ void realItems()
     // Scenes due another frame at their start, and those of them whose later picture differs.
     int moving = 0;
     int movedOn = 0;
+    // Scenes that hold videos, those one plays in at the later time, and those that still showed the first picture when the patience ended
+    // or whose scripts stopped.
+    int withVideos = 0;
+    int filmed = 0;
+    int stood = 0;
     KnownFailures known;
+    // True too for a frame with no pixels, which shows no picture either.
+    const auto oneColour = [](const std::vector<unsigned char>& frame) {
+        for (std::size_t at = 4; at + 4 <= frame.size(); at += 4) {
+            if (!std::equal(frame.begin(), frame.begin() + 4, frame.begin() + std::ptrdiff_t(at))) return false;
+        }
+        return true;
+    };
     // Its own error code: a walk that ends early must not look like a walk that finished.
     std::error_code walkEc;
     for (fs::directory_iterator it(library->workshop, walkEc), end; !walkEc && it != end; it.increment(walkEc)) {
@@ -9833,7 +9867,31 @@ void realItems()
         const std::vector<Setting>& settings = real.settings;
         try {
             const auto started = std::chrono::steady_clock::now();
-            SceneRenderer renderer(g->device, *scene, files, *g->compiler, settings);
+            std::optional<SceneRenderer> built;
+            bool hasVideos = false;
+            const auto build = [&](SceneScripting* with) {
+                built.reset();
+                built.emplace(g->device, *scene, files, *g->compiler, settings, std::nullopt, wallpaperx::GiveWay::inPlace(), wallpaperx::we::SceneMemory{},
+                              with, wallpaperx::we::ChosenTextureReader{},
+                              wallpaperx::we::SceneVideoMeans{.shaderDir = WALLPAPERX_TEST_SHADER_DIR, .met = &hasVideos});
+            };
+            build(nullptr);
+            // Again with its scripts, as which of its videos is seen may be theirs to say.
+            SceneScripting scripting;
+            scripting.program = WALLPAPERX_SCENE_SCRIPTS_PATH;
+            scripting.wait = std::chrono::seconds(10);
+            if (hasVideos) build(&scripting);
+            SceneRenderer& renderer = *built;
+            bool scriptsStopped = false;
+            const auto runScripts = [&](double seconds) {
+                if (!scripting.scripts) return;
+                scripting.scripts->update(seconds, std::chrono::seconds(10));
+                if (scripting.scripts->ended() || scripting.scripts->pending()) {
+                    std::fprintf(stderr, "  %s: its scripts do not go on at %.2f s\n", id.c_str(), seconds);
+                    scriptsStopped = true;
+                }
+            };
+            runScripts(0);
             const auto pixels = wallpaperx::testing::renderReference(g->device, g->targets, renderer, 0, 640, 360);
             const double firstFrame = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
             g->targets.destroy(0);
@@ -9852,17 +9910,33 @@ void realItems()
             // Drawn again later in its own time; a throw there counts the scene as refused.
             const bool due = renderer.nextChange().has_value();
             renderer.setTime(kRealLaterSeconds);
-            const auto later = wallpaperx::testing::renderReference(g->device, g->targets, renderer, 0, 640, 360);
-            g->targets.destroy(0);
+            runScripts(kRealLaterSeconds);
+            const auto drawLater = [&] {
+                renderer.advanceVideos();
+                auto frame = wallpaperx::testing::renderReference(g->device, g->targets, renderer, 0, 640, 360);
+                g->targets.destroy(0);
+                return frame;
+            };
+            auto later = drawLater();
+            // A video's picture for then comes when it is decoded: drawn again until it is there, or none plays any more.
+            const bool films = renderer.motion().videos > 0;
+            const auto waiting = [&] { return renderer.motion().videos > 0 && (later == pixels || oneColour(later)); };
+            const auto asked = std::chrono::steady_clock::now();
+            while (waiting() && std::chrono::steady_clock::now() - asked < kRealVideoPatience) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                later = drawLater();
+            }
+            withVideos += hasVideos;
+            filmed += films;
+            const bool stands = films && later == pixels;
+            stood += stands || scriptsStopped;
+            if (films) {
+                std::printf("we_render_test: %s: %zu videos play; %s after %.2f s\n", id.c_str(), renderer.motion().videos,
+                            stands ? "still the first picture" : "the later picture",
+                            std::chrono::duration<double>(std::chrono::steady_clock::now() - asked).count());
+            }
             moving += due;
             movedOn += due && later != pixels;
-            // True too for a frame with no pixels, which shows no picture either.
-            const auto oneColour = [](const auto& frame) {
-                for (std::size_t at = 4; at + 4 <= frame.size(); at += 4) {
-                    if (!std::equal(frame.begin(), frame.begin() + 4, frame.begin() + std::ptrdiff_t(at))) return false;
-                }
-                return true;
-            };
             known.graded(Refused::Picture, id);
             if (pixels.size() != 640u * 360u * 4u) {
                 flat += !known.holds(Refused::Picture, id, "", std::format("the frame is the wrong size ({} bytes)", pixels.size()));
@@ -9910,24 +9984,34 @@ void realItems()
     //       draws"; unsupported() refusing every program -> "no real scene's image layer is refused"; and
     //       backend/daemon/we_compat/scene.cpp, readScene refusing a scene with over 40 objects ->
     //       "every real scene draws" with "the scene is not read" lines, not a harness fault. For the list,
-    //       see known_real_items.h: with one scene's, one texture's and the picture's row removed, each of
-    //       the three checks goes red. 2026-12-25 (T76d), each restored green: one video's row out of
-    //       backend/tests/known_real_items.h (r_video) -> "no real scene's image layer is refused" alone, 1 layer; backend/daemon/
-    //       we_render/scene_renderer.cpp unsupported() refusing every shader that passes anything between its
-    //       stages (r_layer) -> the same line, 585 layers.
+    //       see known_real_items.h. 2026-12-26 (T80), each restored green, "no real scene's image layer is refused": backend/
+    //       daemon/we_render/scene_video.cpp, every video refused as it is opened (v_refuses) -> 7 layers, of the two scenes that hold
+    //       videos; backend/daemon/we_render/scene_renderer.cpp, unsupported() refusing every shader that passes anything between its
+    //       stages (r_layer) -> 586 layers.
     known.checkAllStillFail();
     check(refused == 0, "every real scene draws");
     check(refusedLayers == 0, "no real scene's image layer is refused");
+    // GOAL: in every real scene that shows a video it plays: kRealLaterSeconds on, the scene shows another picture.
+    // WHY-THIS-SHAPE: drawn again until it does, for kRealVideoPatience at most, as the picture comes when another thread has decoded it: one
+    //       frame there passes or fails by how fast that is. Patience at its end leaves the first picture, which fails. Such a scene is built
+    //       with its scripts: without them the videos of one lie on each other, and the one on top stands. What else moves in a scene may
+    //       hide a video that stands; that each shows the right picture is we_render_videos' to say.
+    // CONTROL: control_batch.sh 2026-12-26 (T80), restored green: backend/daemon/we_render/scene_renderer.cpp, advanceVideos() bringing no
+    //       video on (v_stands) -> this line, for the scene that is all videos; the other moves otherwise.
+    // COVERAGE-ASSERT: where scenes hold videos, one at least plays in one.
+    std::printf("we_render_test: real items: videos play in %d of the %d scenes that hold some\n", filmed, withVideos);
+    check(stood == 0 && (filmed > 0 || withVideos == 0), "every real scene a video plays in shows another picture later");
     // GOAL (P4.127): every real scene shows a picture at its start or kRealLaterSeconds on: one flat colour
     //       at both times fails it.
     // WHY-THIS-SHAPE: read back, since "did not throw" is all a submitted frame says otherwise. The first
     //       frame alone fails a scene whose author opens it on black and fades the picture in; the later
     //       frame alone fails one that has faded out by then. So a fault blanking only a first frame is
     //       printed above ("so at their start only"), not failed: it looks the same as such an opening.
-    // CONTROL (control_batch.sh, we_render_real_items, T69a; backend/daemon/we_render/scene_renderer.cpp, each
-    //       restored green): record()'s vkCmdDrawIndexed removed -> this line, naming 77 of the 79 scenes
-    //       (one more is the known picture, one is refused before it is drawn); setTime() keeping second 0,
-    //       so the later frame is the first again -> this line, naming the one scene that opens on black.
+    // CONTROL (control_batch.sh, we_render_real_items, 2026-12-26, T80, each restored green): backend/daemon/we_render/
+    //       scene_renderer.cpp, record()'s vkCmdDrawIndexed removed -> this line, naming 27 of the 78 drawn;
+    //       setTime() keeping second 0, so the later frame is the first again -> this line, naming the one scene that opens on
+    //       black; backend/daemon/we_render/scene_video.cpp, videos left clear and refused by nothing (v_undrawn) -> this line,
+    //       naming the scene that is all videos.
     check(flat == 0, "every real scene draws a picture, not one flat colour");
     // The floor: this library held 70 scenes when the drawing was accepted, all drawn. Fewer found
     // means the walk or the readers lost some, which the counts above cannot show.
@@ -9950,6 +10034,691 @@ void realItems()
 
 // Luminance on a small grid, each cell the mean of the pixels under it: previews are small, resampled
 // and colour-reduced (a GIF has 256 colours), so only coarse structure and brightness compare fairly.
+// ---- videos inside scenes, and Cursor Ripple ---------------------------------------------------------------
+
+// Pictures given to a video decoder, on any thread; counted by the avcodec_send_packet() below.
+std::atomic<int> g_packets{0};
+
+std::string wholeFile(const fs::path& path)
+{
+    std::ifstream in(path, std::ios::binary);
+    std::stringstream out;
+    out << in.rdbuf();
+    if (!in || out.str().empty()) harnessFailure("could not read " + path.string());
+    return out.str();
+}
+
+// scene_count.mp4 (backend/CMakeLists.txt): 40 pictures, ten a second, only the first a key picture. Number n has the colour of its second at the top
+// left, white below that and the grey 6 n on its right half.
+constexpr int kFilmPictures = 40;
+constexpr double kFilmSeconds = 4;
+constexpr std::array<Rgba, 4> kFilmColours{kRed, kGreen, kBlue, kYellow};
+const std::string& filmFile()
+{
+    static const std::string bytes = wholeFile(fs::path(WALLPAPERX_VIDEO_ASSET_DIR) / "scene_count.mp4");
+    return bytes;
+}
+// The .tex file of 64 by 64 that is the video `mp4`.
+std::string filmTexture(const std::string& mp4)
+{
+    std::string out;
+    tag(out, "TEXV0005");
+    tag(out, "TEXI0001");
+    for (const std::uint32_t v : {0u, 0x22u, 64u, 64u, 64u, 64u, 0xff000000u}) u32(out, v);
+    tag(out, "TEXB0003");
+    for (const std::uint32_t v : {1u, std::uint32_t(-1), 1u, 64u, 64u, 0u, std::uint32_t(mp4.size()), std::uint32_t(mp4.size())}) u32(out, v);
+    return out + mp4;
+}
+// A model, material and texture `name` for each, all of the same video.
+Files filmFiles(std::initializer_list<const char*> names, const std::string& mp4 = filmFile())
+{
+    Files files{{"fonts/block.ttf", blockFont()}};
+    for (const std::string name : names) {
+        addLayerKind(files, name, R"("shader": "plain", "blending": "translucent", "textures": [")" + name + "\"]");
+        files.emplace_back("materials/" + name + ".tex", filmTexture(mp4));
+    }
+    return files;
+}
+std::string filmLayer(int id, const std::string& name, const char* origin, const char* size, const std::string& more = "", const std::string& kind = "film")
+{
+    return std::format(R"({{"id": {}, "name": "{}", "image": "models/{}.json", "origin": "{} 0", "size": "{}"{}}})", id, name, kind, origin, size, more);
+}
+// Out of sight; its text is what `script` returns, which has `at`, what is to be done from which second on.
+std::string filmScript(const std::string& at, const std::string& answer, const std::string& more = "")
+{
+    const std::string script = "let n = 0, film; " + more + "\nconst at = [" + at + "];\nexport function init(v) { film = thisScene.getLayer('film').getVideoTexture(); return v; }\n"
+                               "export function update(v) { while (n < at.length && engine.runtime >= at[n][0] - 1e-6) at[n++][1](); return `" + answer + "`; }";
+    return R"(, {"id": 90, "name": "words", "font": "fonts/block.ttf", "pointsize": 2.4, "origin": "400 400 0", "text": {"value": "none", "script": )" + jsonText(script) + "}}";
+}
+
+using Place = std::array<std::uint32_t, 2>;
+// The number of the picture a film shows, by its grey there.
+int numberOf(const Frame& frame, Place at) { return int(std::lround(frame.at(at[0], at[1]).b / 6.0)); }
+
+// A scene whose videos play and whose scripts run, on 200 by 100 pixels.
+struct Film {
+    // For pictures that another thread decodes: long past any that comes.
+    static constexpr std::chrono::seconds kPatience{20};
+    std::optional<SceneFiles> files;
+    SceneScripting scripting;
+    std::optional<SceneRenderer> renderer;
+    const OffscreenTarget* target = nullptr;
+    Frame last;
+    bool broken = false;
+
+    ~Film()
+    {
+        renderer.reset();
+        if (target != nullptr) gpu()->targets.destroy(Live::kSlot);
+    }
+    const Frame& step(double seconds)
+    {
+        renderer->setTime(seconds);
+        if (scripting.scripts) {
+            scripting.scripts->update(seconds, std::chrono::seconds(10));
+            if ((scripting.scripts->ended() || scripting.scripts->pending()) && !std::exchange(broken, true)) check(false, "a film's scripts go on");
+        }
+        renderer->prepare(200, 100, wallpaperx::we::CanvasShortfall::DrawSmaller);
+        gpu()->targets.render(*renderer, *target);
+        last = {target->width, target->height, wallpaperx::testing::reclaimAndReadback(gpu()->device, gpu()->targets, *target)};
+        return last;
+    }
+    // Every twentieth of a second after `from`, up to `to`.
+    void walk(double from, double to)
+    {
+        for (int i = 1; from + i * 0.05 < to + 1e-6; ++i) step(from + i * 0.05);
+    }
+    // Drawn again at that time until `right`; false once that took too long.
+    bool until(double seconds, const std::function<bool(const Frame&)>& right)
+    {
+        for (const auto end = std::chrono::steady_clock::now() + kPatience; std::chrono::steady_clock::now() < end;) {
+            if (right(step(seconds))) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return false;
+    }
+    void checkShows(double seconds, Place at, int number, const std::string& what)
+    {
+        const bool ok = until(seconds, [&](const Frame& f) { return numberOf(f, at) == number; });
+        check(ok, what.c_str());
+        if (!ok) std::fprintf(stderr, "  at %.3f s: picture %d, wanted %d\n", seconds, numberOf(last, at), number);
+    }
+    std::string words() const
+    {
+        const SceneScripts& scripts = *scripting.scripts;
+        for (std::size_t i = 0; i < scripts.targets().size(); ++i) {
+            if (scripts.targets()[i].name != "text" || !scripts.given(i)->value) continue;
+            if (const auto* const text = std::get_if<std::string>(&*scripts.given(i)->value)) return *text;
+        }
+        return "nothing";
+    }
+    void checkWords(const std::string& want, const std::string& what)
+    {
+        const std::string got = words();
+        check(got == want, what.c_str());
+        if (got != want) std::fprintf(stderr, "  got \"%s\", wanted \"%s\"\n", got.c_str(), want.c_str());
+    }
+    std::string told() { return partlySupported(renderer->toTell(200, 100)); }
+};
+std::unique_ptr<Film> film(const std::string& objects, const Files& files, std::span<const Setting> settings = {}, std::uint64_t limit = 4096ull << 20)
+{
+    Gpu* g = gpu();
+    if (g == nullptr) return nullptr;
+    auto made = std::make_unique<Film>();
+    const auto read = fixtureScene(made->files, sceneJson(objects), files, kComposeAssets);
+    if (!read) return nullptr;
+    made->scripting.program = WALLPAPERX_SCENE_SCRIPTS_PATH;
+    made->scripting.wait = std::chrono::seconds(10);
+    made->renderer.emplace(g->device, *read, *made->files, *g->compiler, settings, std::nullopt, wallpaperx::GiveWay::inPlace(),
+                           wallpaperx::we::SceneMemory{limit, wallpaperx::TextureResolution::HighQuality}, &made->scripting, wallpaperx::we::ChosenTextureReader{},
+                           wallpaperx::we::SceneVideoMeans{.shaderDir = WALLPAPERX_TEST_SHADER_DIR});
+    made->target = &g->targets.create(Live::kSlot, 200, 100);
+    return made;
+}
+
+constexpr const char* kMasked = R"(
+uniform sampler2D g_Texture0;
+uniform sampler2D g_Texture1;
+varying vec2 v_TexCoord;
+void main() { gl_FragColor = vec4(texSample2D(g_Texture0, v_TexCoord).rgb * texSample2D(g_Texture1, v_TexCoord).rgb, 1.0); }
+)";
+constexpr Place kFilmGrey{70, 50};
+
+// GOAL (P4.662, P4.663): a layer whose texture is a video, an effect's mask and a particle that take the same one each show the picture that stands at the scene's time, the layer upright and in its colours, in every second of it and in the passes after the first; nothing is told
+//       of it. Of a video that gives off particles by its shape the user is still told.
+// WHY-THIS-SHAPE: each picture has its number in its grey, so one early or late shows, where a film of a few colours would pass at a tenth of the right pace. The three are read at the same time: one of them on a copy that stands still fails its own line.
+// CONTROL: each FAIL: in backend/daemon/we_render/scene_renderer.cpp, videoHead() 0.3 s ahead (the layer, the mask and the particle), and the refusal of a video that gives off particles taken away (that it is told); in backend/daemon/we_render/scene_video.cpp, show() drawing the first picture alone
+//          (the colours). 2026-12-26 (T78a): every video refused -> "nothing is told of a layer, an effect and a particle that show a video", among others.
+void videoPlays()
+{
+    Files files = joined({particleFiles(), filmFiles({"film"}), effectFiles("masked", R"({"material": "materials/effects/masked.json"})", "", {{"masked", kMasked}})});
+    for (auto& [name, bytes] : files) {
+        if (name == "materials/effects/masked.json") bytes = R"({"passes": [{"shader": "effects/masked", "blending": "normal", "textures": [null, "film"]}]})";
+    }
+    files.emplace_back("materials/filmdot.json", R"({"passes": [{"shader": "dot", "blending": "translucent", "textures": ["film"]}]})");
+    files.emplace_back("particles/filmed.json", dotFile("0 0 0", "", "", "materials/filmdot.json"));
+    const auto scene = film(listOf({filmLayer(1, "film", "25 25", "40 40"), filmLayer(2, "masked", "75 36", "20 20", withEffects(effected("masked")), "white")}) + wayLayer(3, "filmed", "75 12"), files);
+    if (!scene) return;
+    check(scene->told().empty(), "nothing is told of a layer, an effect and a particle that show a video");
+    if (const std::string told = scene->told(); !told.empty()) std::fprintf(stderr, "  told \"%s\"\n", told.c_str());
+    for (const double seconds : {0.05, 0.75, 1.25, 2.55, 3.95, 4.15, 7.35, 9.05}) {
+        const int number = int(seconds * 10) % kFilmPictures;
+        const std::string at = std::format("at {} s ", seconds);
+        scene->checkShows(seconds, kFilmGrey, number, at + "a layer shows the picture of a video that stands there");
+        const Frame& f = scene->last;
+        check(near(f.at(30, 30), kFilmColours[std::size_t(number / 10)], 12) && near(f.at(30, 70), kWhite, 12), (at + "a video is upright and in its colours").c_str());
+        check(numberOf(f, {160, 28}) == number, (at + "an effect's mask shows the video's picture").c_str());
+        // Its shader changes red and blue about.
+        check(numberOf(f, {160, 76}) == number, (at + "a particle shows the video's picture").c_str());
+    }
+
+    files.emplace_back("particles/shaped.json", FromLayer{.emitter = offPicture(kAtOnce), .material = "dot"});
+    if (const auto shaped = film(filmLayer(1, "film", "25 25", "40 40") + wayLayer(3, "shaped", "75 12", takes("emitterimage", 1)), files)) {
+        shaped->walk(0, 0.2);
+        check(!shaped->told().empty(), "that a video gives off no particles by its shape is told");
+    }
+}
+
+// GOAL (P4.664): a scene in which only a video moves is due its next frame at the video's next picture, across its end too, and a frame drawn before then shows the same; hidden it asks for none, and neither then nor with its time standing is anything decoded.
+// WHY-THIS-SHAPE: the frame is drawn at the very time the scene asked for, as the daemon does, so one asked for too early shows the picture before. Decoding ahead may finish as the video is hidden, so what is counted is held against a few pictures where playing on takes 600.
+// CONTROL: each FAIL: in backend/daemon/we_render/scene_video.cpp, nextIn() always 0 (when it is due); in backend/daemon/we_render/scene_renderer.cpp, videoHead() 0.03 s ahead (before that), 0.03 s behind (at that time) or on by itself at every frame (standing), videoSeen() always true (a hidden one decodes,
+//          and asks for frames). 2026-12-26 (T78a): one that was hidden never seen again -> "a video shown again is where the scene's time has it".
+// COVERAGE-ASSERT: that the pictures decoded while it plays are counted at all.
+void videoDue()
+{
+    const Setting on[] = {shown(true)};
+    const auto scene = film(filmLayer(1, "film", "25 25", "40 40", R"(, "visible": {"user": "shown", "value": true})"), filmFiles({"film"}), on);
+    if (!scene) return;
+    g_packets = 0;
+    scene->checkShows(0.05, kFilmGrey, 0, "a video begins with its first picture");
+    int wrongDue = 0, wrongEarly = 0, wrongThen = 0;
+    double due = 0.05;
+    for (int k = 1; k <= 45; ++k) {
+        const auto next = scene->renderer->nextChange();
+        const bool right = next && std::abs(*next - k * 0.1) < 0.002;
+        if (!right && ++wrongDue == 1) std::fprintf(stderr, "  picture %d is due at %s\n", k, next ? std::format("{:.4f}", *next).c_str() : "no time");
+        due = right ? *next : k * 0.1;
+        wrongEarly += numberOf(scene->step(due - 0.01), kFilmGrey) != (k - 1) % kFilmPictures;
+        wrongThen += !scene->until(due, [&](const Frame& f) { return numberOf(f, kFilmGrey) == k % kFilmPictures; });
+        if (wrongThen > 1) break;
+    }
+    checkCount(wrongDue, 0, "a scene with a video is due its next frame at the video's next picture");
+    checkCount(wrongEarly, 0, "before that a video's picture stays");
+    checkCount(wrongThen, 0, "at the time it asked for, the next picture of a video is there");
+    check(g_packets >= 40, "what is decoded is counted");
+
+    const auto few = [&](const char* what, const std::function<void(int)>& frame) {
+        g_packets = 0;
+        for (int i = 1; i <= 600; ++i) frame(i);
+        check(g_packets <= 24, what);
+        if (g_packets > 24) std::fprintf(stderr, "  %d pictures decoded\n", g_packets.load());
+    };
+    few("a scene that stands decodes nothing", [&](int) { scene->step(due); });
+    scene->renderer->apply(std::array{shown(false)});
+    int asked = 0;
+    few("a hidden video decodes nothing", [&](int i) {
+        scene->step(due + i * 0.1);
+        asked += scene->renderer->nextChange().has_value();
+    });
+    checkCount(asked, 0, "a scene whose video is hidden asks for no frame");
+    scene->renderer->apply(std::array{shown(true)});
+    scene->checkShows(100.25, kFilmGrey, 2, "a video shown again is where the scene's time has it");
+}
+
+// GOAL (P4.665): of three videos with room to decode three, two, one or none, as many play and the others stand on their first picture; with none the rest of the scene is still drawn; the user is told that some stand still and that memory is why. Of nine with memory enough, eight play, and he is told that
+//       too many would play.
+// WHY-THIS-SHAPE: which of them plays is the renderer's own choice, so they are counted, at two times: one that stands on a picture played before, or begins late, fails the second.
+// CONTROL: control_batch.sh 2026-12-26 (T78a), each red on its own line and restored green, Lavapipe, --phase videosShort, backend/daemon/we_render/scene_renderer.cpp: no room for the first video either -> "3 videos and 100 MiB: 1 play ..."; no video looked at where none has room -> "3 videos and 40 MiB: what is told"; room for nine -> "9 videos and 4096 MiB: 8 play ..."; none without room noted -> "3 videos and 260 MiB: what is told";
+//       nothing drawn where no video has room -> "3 videos and 40 MiB: the rest of the scene is drawn".
+void videosShort()
+{
+    struct Row {
+        std::uint64_t mebibytes;
+        int films, play;
+        const char* told;
+    };
+    const char* const memory = "partly supported: some of its videos stand still, as there is too little graphics memory to play them all";
+    const char* const many = "partly supported: some of its videos stand still, as too many would play at once";
+    for (const Row& row : {Row{1024, 3, 3, ""}, {260, 3, 2, memory}, {100, 3, 1, memory}, {40, 3, 0, memory}, {4096, 9, 8, many}}) {
+        Files files = filmFiles({"f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9"});
+        std::string objects = R"({"id": 80, "image": "models/yellow.json", "origin": "50 5 0", "size": "100 10"})";
+        for (int i = 0; i < row.films; ++i) objects += ", " + filmLayer(i + 1, "film", std::format("{} 30", 5 + 10 * i).c_str(), "10 10", "", std::format("f{}", i + 1));
+        const std::string name = std::format("{} videos and {} MiB: ", row.films, row.mebibytes);
+        const auto scene = film(objects, files, {}, row.mebibytes << 20);
+        if (!scene) return;
+        const auto split = [&](const Frame& f, int number) {
+            int playing = 0, first = 0;
+            for (int i = 0; i < row.films; ++i) {
+                const int shows = numberOf(f, {std::uint32_t(15 + 20 * i), 40});
+                playing += shows == number;
+                first += shows == 0;
+            }
+            return playing == row.play && first == row.films - row.play;
+        };
+        const bool ok = scene->until(1.25, [&](const Frame& f) { return split(f, 12); }) && scene->until(2.25, [&](const Frame& f) { return split(f, 22); });
+        check(ok, (name + std::format("{} play and the rest stand on their first picture", row.play)).c_str());
+        if (!ok) {
+            for (int i = 0; i < row.films; ++i) std::fprintf(stderr, "  video %d shows %d\n", i + 1, numberOf(scene->last, {std::uint32_t(15 + 20 * i), 40}));
+        }
+        checkPixel(scene->last, 100, 90, kYellow, name + "the rest of the scene is drawn");
+        const std::string told = scene->told();
+        check(told == row.told, (name + "what is told").c_str());
+        if (told != row.told) std::fprintf(stderr, "  told \"%s\"\n", told.c_str());
+    }
+}
+
+// GOAL (P4.666): a script's pause(), play(), rate, setCurrentTime(), stop() and loop each change which picture is drawn from then on, and isPlaying(), getCurrentTime() and duration say so.
+// WHY-THIS-SHAPE: the number drawn and the script's own answer are both held against the place worked out by hand; either alone would pass where the two part.
+// CONTROL: control_batch.sh 2026-12-26 (T78a), each red on its own line and restored green, Lavapipe, --phase videoScripts, backend/daemon/we_scripts/script_library.js: for a video pause(), play(), rate, setCurrentTime(), stop() or loop doing nothing -> its row's "its picture"; duration always that of a layer without a video -> "playing: what it is told".
+void videoScripts()
+{
+    const auto scene = film(filmLayer(1, "film", "25 25", "40 40") + filmScript(R"([0.55, () => film.pause()], [1, () => film.play()], [1.5, () => { film.rate = 2; }], [2, () => { film.rate = 1; film.setCurrentTime(3.05); }],
+        [2.2, () => film.stop()], [2.5, () => { film.loop = false; film.play(); film.setCurrentTime(3.05); }], [4, () => { film.loop = true; film.play(); }])",
+                                                                                   "${film.isPlaying()} ${film.getCurrentTime().toFixed(2)} of ${film.duration.toFixed(2)}"),
+                            filmFiles({"film"}));
+    if (!scene) return;
+    scene->step(0);
+    struct Row {
+        double seconds;
+        int number;
+        const char* words;
+        const char* what;
+    };
+    double from = 0;
+    for (const Row& row : {Row{0.45, 4, "true 0.45 of 4.00", "playing"}, {0.95, 5, "false 0.55 of 4.00", "after pause()"}, {1.45, 10, "true 1.00 of 4.00", "after play()"}, {1.95, 19, "true 1.95 of 4.00", "at rate 2"},
+                           {2.15, 32, "true 3.20 of 4.00", "after setCurrentTime()"}, {2.45, 0, "false 0.00 of 4.00", "after stop()"}, {2.95, 35, "true 3.50 of 4.00", "played again"}, {3.95, 39, "false 4.00 of 4.00", "at its end with loop off"},
+                           {4.55, 5, "true 0.55 of 4.00", "with loop on again"}}) {
+        scene->walk(from, row.seconds);
+        scene->checkShows(from = row.seconds, kFilmGrey, row.number, std::string("a script's video ") + row.what + ": its picture");
+        scene->checkWords(row.words, std::string("a script's video ") + row.what + ": what it is told");
+    }
+}
+
+// GOAL (P4.667): an ended callback is called once for each end, one reached by playing on as one a script jumps to, and one that is added after an end is not called for that one.
+// WHY-THIS-SHAPE: three added at three times, each counting for itself, read before and well after each end, so one called at every frame past an end shows as well as one never called.
+// CONTROL: control_batch.sh 2026-12-26 (T78a), each red on its own line and restored green, Lavapipe, --phase videoEnds, backend/daemon/we_scripts/script_library.js: no end ever told -> "one is called at the end"; an end told at every step after it -> "it is called once"; what passed before a callback was added not kept from it -> "it is called once, and one added later ..."; an end jumped to not counted -> "both are called at an end jumped to".
+void videoEnds()
+{
+    const auto scene = film(filmLayer(1, "film", "25 25", "40 40") + filmScript(R"([0, () => hear(0)], [5.05, () => hear(1)], [9.05, () => { film.loop = false; film.setCurrentTime(4); }], [10, () => hear(2)])", "${heard.join(' ')}",
+                                                                                   "const heard = [0, 0, 0], hear = (i) => film.addEndedCallback(() => { heard[i]++; });"),
+                            filmFiles({"film"}));
+    if (!scene) return;
+    scene->step(0);
+    double from = 0;
+    for (const auto& [seconds, words, what] : {std::tuple{3.9, "0 0 0", "none is called before the end"}, {4.2, "1 0 0", "one is called at the end"}, {7.9, "1 0 0", "it is called once, and one added later not for that end"},
+                                              {8.2, "2 1 0", "both are called at the next end"}, {9.3, "3 2 0", "both are called at an end jumped to"}, {12.0, "3 2 0", "none is called again while it stands there"}}) {
+        scene->walk(from, seconds);
+        from = seconds;
+        scene->checkWords(words, std::string("ended callbacks: ") + what);
+    }
+}
+
+// GOAL (P4.669): a paused video that a script sends to one place and at once to another, in one turn or in two, comes to show the last, in frames drawn only where the scene asks for one; nothing is shown but the picture it had, the places it was sent to and none on the way.
+// WHY-THIS-SHAPE: every frame is looked at, not only the last; and nothing else moves in the scene, so where it asks for no frame the picture never comes, which the wait ends as a failure. With only the first of its pictures a key picture, the way to any place leads through all before it.
+// CONTROL: control_batch.sh 2026-12-26 (T78a), each red on its own line and restored green, Lavapipe, --phase videoSent, backend/daemon/we_render/scene_video.cpp: no frame asked for on the way -> "sent to another place on its way: it shows the last ..."; each picture on the way shown -> "no picture on the way is shown".
+void videoSent()
+{
+    for (const bool together : {true, false}) {
+        const std::string name = together ? "sent to two places in one turn: " : "sent to another place on its way: ";
+        const auto scene = film(filmLayer(1, "film", "25 25", "40 40") + filmScript(std::string("[0.55, () => film.pause()], [1, () => { film.setCurrentTime(3.05); ") + (together ? "film.setCurrentTime(2.05); }]" : "}], [1.05, () => film.setCurrentTime(2.05)]"), "${n}"),
+                                filmFiles({"film"}));
+        if (!scene) return;
+        scene->step(0);
+        scene->walk(0, 0.95);
+        scene->checkShows(0.95, kFilmGrey, 5, name + "it stands where it was paused");
+        std::set<int> seen;
+        double now = 1;
+        int shows = -1, frames = 0;
+        const auto look = [&] {
+            seen.insert(shows = numberOf(scene->step(now), kFilmGrey));
+            ++frames;
+            return scene->renderer->scriptRevision();
+        };
+        auto drawn = look();
+        if (!together) {
+            now = 1.05;
+            drawn = look();
+        }
+        for (const auto end = std::chrono::steady_clock::now() + Film::kPatience; shows != 20 && std::chrono::steady_clock::now() < end;) {
+            const auto revision = scene->renderer->scriptRevision();
+            const auto next = scene->renderer->nextChange();
+            if (revision != drawn || (next && *next <= now)) drawn = look();
+            else if (next) now = *next;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        check(shows == 20, (name + "it shows the last of them, in frames it asks for").c_str());
+        const bool none = std::ranges::all_of(seen, [&](int number) { return number == 5 || number == 20 || (!together && number == 30); });
+        check(none, (name + "no picture on the way is shown").c_str());
+        if (shows != 20 || !none) {
+            for (const int number : seen) std::fprintf(stderr, "  picture %d was shown\n", number);
+            std::fprintf(stderr, "  %d frames, the last at %.3f s\n", frames, now);
+        }
+    }
+}
+
+// GOAL (P4.671): two layers that show one video show the same picture all along, and what a script does to it by either layer moves both.
+// CONTROL: control_batch.sh 2026-12-26 (T78a), each red on its own line and restored green, Lavapipe, --phase videoShared, backend/daemon/we_scripts/script_library.js: the second layer to ask given an object that reaches no video -> "two layers of one video: paused by the second, both stand".
+void videoShared()
+{
+    Files files = filmFiles({"film"});
+    files.emplace_back("models/again.json", model("again"));
+    files.emplace_back("materials/again.json", R"({"passes": [{"shader": "plain", "blending": "normal", "textures": ["film"]}]})");
+    const auto scene = film(listOf({filmLayer(1, "film", "25 25", "40 40"), filmLayer(2, "other", "75 25", "40 40", "", "again")}) +
+                                filmScript("[0.55, () => { other = thisScene.getLayer('other').getVideoTexture(); other.pause(); }], [1, () => film.setCurrentTime(3.05)], [1.5, () => other.play()]", "${film.isPlaying()}", "let other;"),
+                            files);
+    if (!scene) return;
+    scene->step(0);
+    double from = 0;
+    for (const auto& [seconds, number, what] : {std::tuple{0.45, 4, "both play alike"}, {0.95, 5, "paused by the second, both stand"}, {1.45, 30, "sent on by the first, both go there"}, {1.95, 35, "played by the second, both play"}}) {
+        scene->walk(from, seconds);
+        from = seconds;
+        scene->checkShows(seconds, kFilmGrey, number, std::string("two layers of one video: ") + what);
+        check(numberOf(scene->last, {170, 50}) == number, (std::string("two layers of one video: ") + what + ": the second").c_str());
+    }
+}
+
+// The film saying of itself that it is `times` as long.
+std::string filmSaying(double times)
+{
+    std::string bytes = filmFile();
+    int written = 0;
+    for (const auto& [box, before] : {std::pair{"mvhd", 16}, {"tkhd", 20}, {"mdhd", 16}}) {
+        const std::size_t at = bytes.find(box);
+        if (at == std::string::npos || bytes[at + 4] != 0) continue;
+        unsigned char* const length = reinterpret_cast<unsigned char*>(bytes.data()) + at + 4 + before;
+        const std::uint32_t was = std::uint32_t(length[0]) << 24 | std::uint32_t(length[1]) << 16 | std::uint32_t(length[2]) << 8 | length[3];
+        const std::uint32_t now = std::uint32_t(was * times);
+        for (int i = 0; i < 4; ++i) length[i] = static_cast<unsigned char>(now >> (24 - 8 * i));
+        ++written;
+    }
+    if (written != 3) harnessFailure("the film's lengths are not where they were looked for");
+    return bytes;
+}
+
+// GOAL (P4.670): a video whose file says it is forty times as long as it is, or less than a third, still moves twelve seconds on, and no frame takes long.
+// WHY-THIS-SHAPE: how it moves on is not stated here, only that new pictures go on coming: the frames come about ten times as fast as they would, so a file opened again stands for some of them. Five seconds for one frame is no measure of speed but of a wait that does not end.
+// CONTROL: control_batch.sh 2026-12-26 (T78a), each red on its own line and restored green, Lavapipe, --phase videoLengths, backend/daemon/we_render/scene_video.cpp: an end before the one the file states taken for a failure -> "40 times as long: it goes on playing"; a picture after it likewise -> "0.3 times as long: it goes on playing"; one wait of six seconds -> "0.3 times as long: no frame waits ...".
+void videoLengths()
+{
+    for (const double times : {40.0, 0.3}) {
+        const std::string name = std::format("a video that says it is {} times as long: ", times);
+        const auto scene = film(filmLayer(1, "film", "25 25", "40 40"), filmFiles({"film"}, filmSaying(times)));
+        if (!scene) return;
+        double longest = 0;
+        std::set<int> late;
+        std::string shown;
+        for (int i = 0; i < 120; ++i) {
+            const auto begun = std::chrono::steady_clock::now();
+            const int number = numberOf(scene->step(0.05 + i * 0.1), kFilmGrey);
+            longest = std::max(longest, std::chrono::duration<double>(std::chrono::steady_clock::now() - begun).count());
+            if (i >= 80) late.insert(number);
+            shown += std::format(" {}", number);
+            // A tenth of what there is between two, for the thread that decodes.
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        std::printf("we_render_test: videoLengths: %slongest frame %.3f s; pictures%s\n", name.c_str(), longest, shown.c_str());
+        check(late.size() >= 5, (name + "it goes on playing").c_str());
+        check(longest < 5, (name + "no frame waits for it without a bound").c_str());
+    }
+}
+
+// A stock effect, the folder `name`, with what it is made of, from the install, for the phase `phase`.
+std::optional<Files> stockEffect(const char* name, const char* phase)
+{
+    const auto library = realLibrary(phase);
+    if (!library) return std::nullopt;
+    Files out;
+    // Each from the folder it is named from: a scene's package has an effect's materials and shaders beside its own.
+    const auto take = [&](const fs::path& path, const fs::path& from) { out.emplace_back(fs::relative(path, from).string(), wholeFile(path)); };
+    const fs::path effect = library->assets / "effects" / name;
+    std::error_code ec;
+    if (!fs::exists(effect / "effect.json", ec)) {
+        wallpaperx::testing::notVerified(phase, std::string("the installed Wallpaper Engine has no effect ") + name);
+        return std::nullopt;
+    }
+    for (const auto& entry : fs::recursive_directory_iterator(effect, ec)) {
+        if (!entry.is_regular_file() || entry.path().string().contains("/preview/")) continue;
+        take(entry.path(), entry.path().filename() == "effect.json" ? library->assets : effect);
+    }
+    for (const auto& entry : fs::directory_iterator(library->assets / "shaders", ec)) {
+        if (entry.path().extension() == ".h" || entry.path().stem() == "genericimage2") take(entry.path(), library->assets);
+    }
+    return out;
+}
+
+// A layer with the stock Cursor Ripple and a picture that shades from left to right and from top to bottom, so that wherever it is pushed about shows; from 20 to 140 across and 20 to 80 down; frames 60 a second and only where the scene asks, as the daemon draws them.
+struct Rippling {
+    std::unique_ptr<Live> scene;
+    double seconds = 0;
+    std::uint64_t drawn = 0;
+    Frame last;
+
+    void draw(double at)
+    {
+        last = scene->at(seconds = at);
+        drawn = scene->renderer->pointerRevision();
+    }
+    bool due() const
+    {
+        const auto next = scene->renderer->nextChange();
+        return drawn != scene->renderer->pointerRevision() || (next && *next <= seconds);
+    }
+    // The next of 60 a second.
+    void frame()
+    {
+        seconds += 1.0 / 60;
+        scene->renderer->setTime(seconds);
+        if (due()) draw(seconds);
+    }
+    void point(const Pointer& to)
+    {
+        const Pointer trail[]{to};
+        scene->renderer->point(trail, 200, 100, seconds);
+    }
+    // From 40 to 90 across, in six frames.
+    void stroke()
+    {
+        for (int i = 0; i <= 6; ++i) {
+            point(PointerOver{0.2 + i * 0.25 / 6, 0.5, false});
+            frame();
+        }
+    }
+    // Until it asks for no more; false after a minute of its time.
+    bool rests()
+    {
+        for (int i = 0, quiet = 0; i < 3600; ++i) {
+            frame();
+            quiet = due() ? 0 : quiet + 1;
+            if (quiet > 30) return true;
+        }
+        return false;
+    }
+};
+std::optional<Rippling> rippling(const Files& assets)
+{
+    Files files;
+    std::vector<Rgba> shades;
+    for (int y = 0; y < 128; ++y) for (int x = 0; x < 256; ++x) shades.push_back({std::uint8_t(x), std::uint8_t(2 * y), 0, 255});
+    addLayerKind(files, "shades", R"("shader": "plain", "blending": "translucent", "textures": ["shades"])");
+    files.emplace_back("materials/shades.tex", pictureIn(2, 256, 128, 256, 128, shades));
+    Rippling out;
+    out.scene = live(sceneJson(R"({"id": 1, "image": "models/shades.json", "origin": "40 25 0", "size": "60 30")" + withEffects(effected("cursorripple")) + "}"), files, {}, assets);
+    if (!out.scene) return std::nullopt;
+    const bool there = out.scene->renderer->effectsDrawn() == 1 && effectsNotDrawn(*out.scene->renderer) == 0;
+    check(there, "the stock Cursor Ripple is drawn");
+    if (!there) {
+        std::fprintf(stderr, "  %s", listText(out.scene->renderer->notDrawn()).c_str());
+        return std::nullopt;
+    }
+    out.draw(0);
+    return out;
+}
+// How much two frames differ from `left` to `right` across.
+long apart(const Frame& a, const Frame& b, std::uint32_t left, std::uint32_t right)
+{
+    long out = 0;
+    for (std::size_t i = 0; i < a.bgra.size(); ++i) {
+        const std::size_t x = i / 4 % a.width;
+        if (x >= left && x < right) out += std::abs(int(a.bgra[i]) - int(b.bgra[i]));
+    }
+    return out;
+}
+
+// GOAL (P4.672): with the stock Cursor Ripple, the pointer drawn across a layer changes its picture there, and nothing 35 pixels from it that soon. With the pointer still, a press changes it as a click does, once: holding the button adds nothing, and the scene comes to rest while it is held.
+// GOAL (P4.673): once the pointer stops, the picture comes back to the very one before and then no more frames are asked for; a new move wakes it, and so does another placement.
+// GOAL (P4.674): a scene that stood for five minutes in the middle of a ripple goes on as after a tenth of a second, and a pointer that comes back elsewhere after such a time leaves no ripple on its way.
+// WHY-THIS-SHAPE: the effect is the installed one, as only that tells whether what it reads is given as it expects. "Does not jump" is held against a twin of the same strokes: against the frame before, a ripple cut dead by a long step passes as a small change. So is "adds nothing": a press held is drawn beside one let go in the next frame, and every frame of the two is to be the same; that the held one is still there after some frames is no answer, as the push of the press itself is.
+// CONTROL: control_batch.sh 2026-12-26 (T78a), each red on its own line and restored green, Lavapipe, --phase cursorRipple, backend/daemon/we_render/scene_renderer.cpp: the pointer never moving -> "the pointer drawn across a layer changes ..."; its last place always another -> "the pointer changes nothing far from it"; g_PointerState's third number always 0 -> "a press of a still pointer changes the picture", or 1 while held ->
+//       "holding the button adds nothing to a press"; a held button owing a frame -> "with the button held, no more frames ..."; resting() never -> "after the pointer stops, no more frames ...", or always -> "... the picture is the very one before"; no report after the first seven -> "a new move wakes ..."; place()
+//       counting no change -> "another placement wakes ..."; a pointer that comes in taken to have crossed the screen -> "a pointer back elsewhere after minutes ..."; a step as long as the pause -> "after minutes of standing ...".
+void cursorRipple()
+{
+    const auto assets = stockEffect("cursorripple", "cursorRipple");
+    if (!assets) return;
+    long moved = 0;
+    {
+        auto plain = rippling(*assets);
+        if (!plain) return;
+        check(plain->rests(), "a layer no pointer came to asks for no more frames");
+        const Frame before = plain->last;
+        plain->stroke();
+        const Frame rippled = plain->last;
+        moved = apart(before, rippled, 20, 110);
+        const long far = apart(before, rippled, 125, 200) + apart(before, rippled, 0, 20);
+        std::printf("we_render_test: cursorRipple: a stroke changes %ld near it and %ld far from it\n", moved, far);
+        check(moved > 200, "the pointer drawn across a layer changes its picture there");
+        checkCount(far, 0, "the pointer changes nothing far from it");
+        const double stopped = plain->seconds;
+        const bool rests = plain->rests();
+        check(rests, "after the pointer stops, no more frames are asked for");
+        std::printf("we_render_test: cursorRipple: at rest within %.2f s\n", plain->seconds - stopped);
+        check(rests && plain->last.bgra == before.bgra, "after the pointer stops, the picture is the very one before");
+        if (!rests) return;
+
+        plain->stroke();
+        check(apart(before, plain->last, 20, 110) > 200, "a new move wakes a layer at rest");
+        check(plain->rests() && plain->last.bgra == before.bgra, "it comes to rest again");
+
+        plain->point(std::nullopt);
+        plain->scene->renderer->pointerStood();
+        plain->seconds += 300;
+        plain->point(PointerOver{0.6, 0.5, false});
+        plain->draw(plain->seconds);
+        check(plain->last.bgra == before.bgra, "a pointer back elsewhere after minutes leaves no ripple on its way");
+        check(plain->rests(), "it asks for no more frames after that");
+
+        plain->scene->renderer->place(Placement{.mode = PositionMode::Centre});
+        check(plain->due(), "another placement wakes a layer at rest");
+        plain->draw(plain->seconds);
+        check(plain->rests(), "after another placement it comes to rest again");
+    }
+    {
+        // The frames after the press, 60 a second, let go in the next one or held.
+        std::array<std::vector<Frame>, 2> pressed;
+        for (const bool held : {false, true}) {
+            auto one = rippling(*assets);
+            if (!one) return;
+            one->point(PointerOver{0.4, 0.5, false});
+            if (!one->rests()) return check(false, "a pointer that only came leaves the layer at rest");
+            const Frame before = one->last;
+            for (int i = 0; i < 20; ++i) {
+                if (i < 2) one->point(PointerOver{0.4, 0.5, held || i == 0});
+                one->frame();
+                pressed[held].push_back(one->last);
+            }
+            if (!held) {
+                long pushed = 0;
+                std::string each;
+                for (const Frame& frame : pressed[held]) {
+                    const long changed = apart(before, frame, 20, 140);
+                    pushed = std::max(pushed, changed);
+                    each += std::format(" {}", changed);
+                }
+                std::printf("we_render_test: cursorRipple: frame by frame a click changes%s\n", each.c_str());
+                check(pushed > 100, "a press of a still pointer changes the picture");
+                continue;
+            }
+            const double since = one->seconds;
+            const bool rests = one->rests();
+            check(rests, "with the button held, no more frames are asked for in the end");
+            std::printf("we_render_test: cursorRipple: at rest %.2f s into the hold\n", one->seconds - since);
+            check(rests && one->last.bgra == before.bgra, "at rest with the button held, the picture is the very one before");
+        }
+        std::size_t differ = 0;
+        for (std::size_t i = 0; i < pressed[0].size(); ++i) differ += pressed[0][i].bgra != pressed[1][i].bgra ? 1 : 0;
+        check(differ == 0, "holding the button adds nothing to a press");
+        if (differ != 0) std::fprintf(stderr, "  %zu of %zu frames differ from a click's\n", differ, pressed[0].size());
+    }
+    std::array<Frame, 2> after;
+    for (const bool paused : {false, true}) {
+        auto twin = rippling(*assets);
+        if (!twin) return;
+        const Frame before = twin->last;
+        twin->stroke();
+        for (int i = 0; i < 6; ++i) twin->frame();
+        twin->draw(twin->seconds + (paused ? 300 : 0.1));
+        after[paused] = twin->last;
+        if (!paused) check(apart(before, twin->last, 20, 140) > 200, "a ripple is still under way when the scene stands");
+    }
+    check(after[0].bgra == after[1].bgra, "after minutes of standing a ripple goes on as after a tenth of a second");
+    if (after[0].bgra != after[1].bgra) std::fprintf(stderr, "  %ld apart\n", apart(after[0], after[1], 0, 200));
+}
+
+// GOAL (P4.678): on a screen half the scene's size, the stock blur at its least strength draws a thin slanted line whole: its light does not come and go along it.
+// WHY-THIS-SHAPE: read off the picture and not off the canvases' sizes, as it is dots that were seen. In each row what is lighter than the ground is added up across the line, which a blur of any width leaves the same, so only a line that is missing in places comes and goes. The same line at the scene's own size is held to the same bound, which says that the bound is one Wallpaper Engine's blur keeps.
+// CONTROL: control_batch.sh 2026-12-26 (T78a), each red on its own line and restored green, Lavapipe, we_render_cursor_ripple --phase blurredLine, backend/daemon/we_render/scene_renderer.cpp canvasExtent(): the quarter canvases made smaller with the screen as the larger ones are -> "at half the scene's size: it is whole and not dotted".
+void blurredLine()
+{
+    const auto assets = stockEffect("blur", "blurredLine");
+    if (!assets) return;
+    constexpr int kWidth = 800, kHeight = 400;
+    // Down the picture, 0.31 across for each row, three pixels wide.
+    const auto lineAt = [](double y) { return 330 + 0.31 * y; };
+    std::vector<Rgba> pixels;
+    for (int y = 0; y < kHeight; ++y) {
+        for (int x = 0; x < kWidth; ++x) {
+            const bool on = x >= int(lineAt(y)) && x < int(lineAt(y)) + 3;
+            const std::uint8_t v = on ? 255 : 20;
+            pixels.push_back({v, v, v, 255});
+        }
+    }
+    Files files;
+    addLayerKind(files, "line", R"("shader": "plain", "blending": "translucent", "textures": ["line"])");
+    files.emplace_back("materials/line.tex", pictureIn(2, kWidth, kHeight, kWidth, kHeight, pixels));
+    const std::string weakest = R"({"constantshadervalues": {"scale": "0.01 0.01"})";
+    const std::string passes = R"(, "passes": [{}, )" + weakest + "}, " + weakest + R"(, "combos": {"VERTICAL": 1}}, {}])";
+    const std::string scene = sceneJson(R"({"id": 1, "image": "models/line.json", "origin": "50 25 0", "size": "800 400", "scale": "0.125 0.125 1")" + withEffects(effected("blur", passes)) + "}");
+    for (const std::uint32_t part : {1u, 2u}) {
+        const std::uint32_t width = kWidth / part, height = kHeight / part;
+        const auto on = live(scene, files, {}, *assets, std::nullopt, width, height);
+        if (!on) return;
+        if (on->renderer->effectsDrawn() != 1 || effectsNotDrawn(*on->renderer) != 0) {
+            check(false, "the stock blur is drawn");
+            std::fprintf(stderr, "  %s", listText(on->renderer->notDrawn()).c_str());
+            return;
+        }
+        // As the daemon draws a screen, its canvases made for it.
+        on->renderer->place(Placement{});
+        on->renderer->prepare(width, height, CanvasShortfall::Throw);
+        const SceneRenderer::View view = on->renderer->viewFor(width, height, Placement{});
+        on->renderer->keep(std::span(&view, 1));
+        const Frame frame = on->at(0);
+        double least = 1e9, most = 0, sum = 0;
+        int rows = 0;
+        for (std::uint32_t y = height / 10; y < height * 9 / 10; ++y, ++rows) {
+            const int middle = int(lineAt(y * part) / part);
+            double light = 0;
+            for (int x = middle - 30; x < middle + 30; ++x) light += std::max(0, int(frame.bgra[(std::size_t(y) * width + x) * 4 + 1]) - 20);
+            least = std::min(least, light), most = std::max(most, light), sum += light;
+        }
+        const double mean = sum / rows;
+        std::printf("we_render_test: blurredLine: at %ux%u the light along the line is %.0f to %.0f, %.0f on average, in %d rows\n", width, height, least, most, mean, rows);
+        const std::string name = part == 1 ? "a thin line under the stock blur, at the scene's own size: " : "a thin line under the stock blur, at half the scene's size: ";
+        check(mean > 100, (name + "it is drawn").c_str());
+        check(least > 0.6 * mean && most < 1.4 * mean, (name + "it is whole and not dotted").c_str());
+    }
+}
+
 struct Grid {
     int width = 0;
     int height = 0;
@@ -10916,8 +11685,17 @@ extern "C" int FT_Outline_Render(void* library, void* outline, void* params)
     return real != nullptr ? real(library, outline, params) : 1;
 }
 
-// No argument: the synthetic phases on the device. "cpu": the parts that need none. "real-items": the
-// user's items alone.
+// Each picture handed to a decoder, which videoDue() counts.
+extern "C" int avcodec_send_packet(AVCodecContext* context, const AVPacket* packet)
+{
+    using Fn = int (*)(AVCodecContext*, const AVPacket*);
+    static const Fn real = reinterpret_cast<Fn>(dlsym(RTLD_NEXT, "avcodec_send_packet"));
+    ++g_packets;
+    return real != nullptr ? real(context, packet) : -1;
+}
+
+// No argument: the synthetic phases on the device. "cpu": the parts that need none. "videos": those whose scenes
+// have videos. "cursor-ripple": the installed effect. "real-items": the user's items alone, some of which have videos.
 int main(int argc, char** argv)
 {
     wallpaperx::testing::g_testName = "we_render_test";
@@ -10956,7 +11734,10 @@ int main(int argc, char** argv)
                                           {"textFontNames", textFontNames}, {"textFontFiles", textFontFiles},
                                           {"musicAndSound", musicAndSound},
                                           {"keyframeValues", keyframeValues}, {"ignoredAnimations", ignoredAnimations}, {"gapsListed", gapsListed}, {"settingsNote", settingsNote},
-                                          {"scriptGaps", scriptGaps}, {"scriptsSame", scriptsSame}, {"scriptFloods", scriptFloods}, {"gapsHostile", gapsHostile}};
+                                          {"scriptGaps", scriptGaps}, {"scriptsSame", scriptsSame}, {"scriptNoVideo", scriptNoVideo}, {"scriptFloods", scriptFloods}, {"gapsHostile", gapsHostile}};
+    const std::vector<Phase> videoPhases = {{"videoPlays", videoPlays}, {"videoDue", videoDue}, {"videosShort", videosShort}, {"videoScripts", videoScripts},
+                                            {"videoEnds", videoEnds}, {"videoSent", videoSent}, {"videoShared", videoShared}, {"videoLengths", videoLengths}};
+    const std::vector<Phase> ripple = {{"cursorRipple", cursorRipple}, {"blurredLine", blurredLine}};
     const std::vector<Phase> real = {{"realItems", realItems}};
     const std::vector<Phase> previews = {{"previewComparison", previewComparison}};
     const std::vector<Phase> cost = {{"gpuCost", gpuCost}};
@@ -10965,16 +11746,26 @@ int main(int argc, char** argv)
     //       and no phase run; before, the synthetic phases ran and the run passed.
     const std::vector<Phase>* phases = argc <= 1                          ? &gpuPhases
                                        : argc == 2 && mode == "cpu"        ? &cpuPhases
+                                       : argc == 2 && mode == "videos"     ? &videoPhases
+                                       : argc == 2 && mode == "cursor-ripple" ? &ripple
                                        : argc == 2 && mode == "real-items" ? &real
                                        : argc == 2 && mode == "previews"   ? &previews
                                        : argc == 2 && mode == "gpu-cost"   ? &cost
                                                                            : nullptr;
     if (phases == nullptr) {
         harnessFailure("unknown mode '" + std::string(mode) +
-                       "'; expected no argument, 'cpu', 'real-items', 'previews' or 'gpu-cost'; no phase was run");
+                       "'; expected no argument, 'cpu', 'videos', 'cursor-ripple', 'real-items', 'previews' or 'gpu-cost'; no phase was run");
     } else if (scratchDir().empty()) {
         harnessFailure("could not make a scratch folder under the temporary directory; no phase was run");
     } else {
+        // The validation layer reads this as the first device is made. The message is ffmpeg's own decoder's; every other counts.
+        if (const fs::path excused = scratchDir() / "vk_layer_settings.txt"; phases == &videoPhases || phases == &real) {
+            std::ofstream out(excused);
+            out << "khronos_validation.message_id_filter = " << wallpaperx::testing::kExcusedDecoderMessageId << "\n";
+            out.close();
+            if (!out || ::setenv("VK_LAYER_SETTINGS_PATH", excused.c_str(), 1) != 0) harnessFailure("could not write " + excused.string());
+            std::printf("we_render_test: %s is excused, being ffmpeg's own\n", wallpaperx::testing::kExcusedDecoderMessageId);
+        }
         for (const auto& [name, run] : *phases) {
             if (phaseSelected(name)) guardedPhase(name, run);
         }

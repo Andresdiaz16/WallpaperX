@@ -411,7 +411,10 @@ std::size_t ScenePreparer::compressPictures(const SceneItem& item, const std::st
             ++count;
             continue;
         }
-        auto bytes = item.files.package().read(entry.name, we::kMaxTextureFileBytes);
+        const we::Package& package = item.files.package();
+        // Nothing to compress, and it may be large.
+        if (we::textureVideo(package.descriptor(), entry.offset, entry.size)) continue;
+        auto bytes = package.read(entry.name, we::kMaxTextureFileBytes);
         if (!bytes) continue;
         auto texture = we::TextureFile::parse(std::move(*bytes));
         if (!texture || !we::compressible(texture->texture())) continue;

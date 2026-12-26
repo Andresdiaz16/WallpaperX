@@ -26,7 +26,7 @@ constexpr std::chrono::seconds kStopBound{10};
 }  // namespace
 
 struct DecodeAhead::Shared {
-    // Set as the stop begins, for the source's start to read once a packet without the lock; before the
+    // Set as the stop begins, for the source's decoder to read once a packet without the lock; before the
     // source, which holds its address.
     std::atomic<bool> stopStart{false};
     // Destroyed after everything but the flag, so after the pictures it decoded.
@@ -301,16 +301,35 @@ void DecodeAhead::leaveUnshown(std::optional<NumberedGrids> grids) {
     m_shared->unshown = grids;
 }
 
-DecodeAhead::Item DecodeAhead::wait(std::optional<PictureSkip> skip) {
-    std::unique_lock<std::mutex> lock(m_shared->mutex);
-    if (skip) m_shared->skip = *skip;
+bool DecodeAhead::await(std::unique_lock<std::mutex>& lock, Until until) {
+    const auto news = [this] {
+        return !m_shared->items.empty() || m_shared->question == Shared::Question::Asked || m_shared->probeUnsent();
+    };
     for (;;) {
         answer(lock);
-        if (!m_shared->items.empty()) return pop();
-        m_shared->changed.wait(lock, [this] {
-            return !m_shared->items.empty() || m_shared->question == Shared::Question::Asked || m_shared->probeUnsent();
-        });
+        if (!m_shared->items.empty()) return true;
+        if (until == Until::max()) {
+            m_shared->changed.wait(lock, news);
+        } else if (!m_shared->changed.wait_until(lock, until, news)) {
+            m_shared->awaited = true;
+            return false;
+        }
     }
+}
+
+std::optional<DecodeAhead::Item> DecodeAhead::wait(std::optional<PictureSkip> skip, Until until) {
+    std::unique_lock<std::mutex> lock(m_shared->mutex);
+    if (skip) m_shared->skip = *skip;
+    if (!await(lock, until)) return std::nullopt;
+    return pop();
+}
+
+std::optional<std::optional<PictureTiming>> DecodeAhead::look(PictureSkip skip, Until until) {
+    std::unique_lock<std::mutex> lock(m_shared->mutex);
+    m_shared->skip = skip;
+    if (!await(lock, until)) return std::nullopt;
+    const auto* const picture = std::get_if<PictureSource::Picture>(&m_shared->items.front());
+    return picture != nullptr ? std::optional(picture->timing) : std::optional<PictureTiming>();
 }
 
 }

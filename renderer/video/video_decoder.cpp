@@ -493,12 +493,13 @@ DecodedFrame::HostPlanes DecodedFrame::hostPlanes() const {
 
 // --------------------------------------------------------------------------- VideoDecoder
 
-VideoDecoder::VideoDecoder(Device& device, const std::string& file, std::optional<StreamPosition> position)
-    : m_device(device), m_file(file) {
+VideoDecoder::VideoDecoder(Device& device, const VideoFile& file, std::optional<StreamPosition> position)
+    : m_device(device), m_file(file.path) {
     m_device.assertGpuThread("VideoDecoder::VideoDecoder");
     try {
         m_packet = av_packet_alloc();
         if (m_packet == nullptr) throwOutOfMemory("VideoDecoder");
+        m_reader.open(file, kComponent);
         openContainer();
         // The decoder first: whether it is the device's decides how the start seeks.
         openDecoder();
@@ -632,11 +633,9 @@ void VideoDecoder::releaseIdleFramesContexts() noexcept {
     });
 }
 
-// The first call opens the file; a later one reads it again from its start.
+// Reads the file from its start, however often.
 void VideoDecoder::openContainer() {
-    if (m_reader.io() == nullptr) {
-        m_reader.open(m_file, kComponent);
-    } else if (const int64_t err = avio_seek(m_reader.io(), 0, SEEK_SET); err < 0) {
+    if (const int64_t err = avio_seek(m_reader.io(), 0, SEEK_SET); err < 0) {
         throwFileFailure("cannot return to the start of the wallpaper", static_cast<int>(err), m_file);
     }
     ffmpeg_file::openContainer(m_format, m_reader.io(), m_file, kComponent);
@@ -1029,6 +1028,11 @@ int64_t VideoDecoder::streamStart() const {
 
 std::chrono::nanoseconds VideoDecoder::timelineStart() const {
     return inNanoseconds(streamStart(), m_format->streams[m_stream]->time_base).value_or(std::chrono::nanoseconds{});
+}
+
+StreamClock VideoDecoder::clock() const {
+    const AVRational base = m_format->streams[m_stream]->time_base;
+    return {base.num, base.den};
 }
 
 std::optional<std::chrono::nanoseconds> VideoDecoder::declaredEnd() const {
@@ -1627,11 +1631,13 @@ bool VideoDecoder::mapExtradataUpTo(int64_t resume, bool stoppable) {
     const uint64_t limit = static_cast<uint64_t>(av_sat_add64(expected, kCatchUpPictures));
     const std::atomic<bool>* stop = stoppable ? m_stopStart : nullptr;
     bool complete = true;
+    bool further = false;
     while (m_packetsRead && *m_packetsRead < limit) {
-        if (stop != nullptr && stop->load(std::memory_order_relaxed)) {
+        if ((stop != nullptr && stop->load(std::memory_order_relaxed)) || (stoppable && further && givingUp())) {
             complete = false;
             break;
         }
+        further = true;
         const int err = readVideoPacket();
         if (err == AVERROR(ENOMEM)) throwOutOfMemory("VideoDecoder");
         // Anything else ends the map here; playback reports damage it reads itself.
@@ -1735,7 +1741,8 @@ std::variant<std::optional<DecodedFrame>, VideoDecoder::Dropping> VideoDecoder::
         startAt(*std::exchange(m_deferredStart, std::nullopt));
     }
     uint32_t dropped = 0;
-    for (;;) {
+    for (bool further = false;; further = true) {
+        if (further && dropLimit && givingUp()) return Dropping{};
         // What the format callback decided during the last ffmpeg call comes before what that
         // call returned: a refusal of every format reads as bad input or as the end otherwise.
         if (m_pending == Pending::ReopenInSoftware) reopenInSoftware();
@@ -1829,6 +1836,7 @@ std::variant<std::optional<DecodedFrame>, VideoDecoder::Dropping> VideoDecoder::
             err = readVideoPacket();
             while (err >= 0 && beforeLandingKeyframe()) {
                 av_packet_unref(m_packet);
+                if (dropLimit && givingUp()) return Dropping{};
                 err = readVideoPacket();
             }
             if (err == AVERROR_EOF) {

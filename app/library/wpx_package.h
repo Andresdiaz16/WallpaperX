@@ -54,7 +54,7 @@ public:
     QString key;
     QString label;
     Type type = Type::Float;
-    // A double, a bool, a lower-case "#rrggbb" string or text, by `type`.
+    // A double, a bool, a lower-case "#rrggbb" string or text, by `type`; a picture's is empty, for the wallpaper's own.
     QVariant defaultValue;
     // Float only; minimum < maximum.
     double minimum = 0.0;
@@ -63,10 +63,10 @@ public:
     double step = 0.0;
     // Choice only.
     std::vector<Option> options;
-    // Text only.
+    // Text and picture only.
     std::size_t maxBytes = kMaxPropertyTextBytes;
 
-    // The format's own name for `type`: "float", "bool", "color", "choice" or "text".
+    // The format's own name for `type`: "float", "bool", "color", "choice", "text" or "picture".
     QString typeName() const;
     QVariantList optionList() const;
     // The only values a float may take, when it has a fixed few: for "speed", the playback speeds
@@ -77,6 +77,9 @@ public:
     std::optional<QVariant> accept(const QVariant& value) const;
     // For a text: why accept() refuses `text`, in plain words for the user; empty when it takes it.
     Q_INVOKABLE QString textRefusal(const QString& text) const;
+    // For a picture, which may be a video too: the value `file` is as one, and why it cannot be, in plain words for the user; one of them is empty.
+    Q_INVOKABLE QString pictureValue(const QUrl& file) const;
+    Q_INVOKABLE QString pictureRefusal(const QUrl& file) const;
 
     friend bool operator==(const WallpaperProperty&, const WallpaperProperty&) = default;
 };

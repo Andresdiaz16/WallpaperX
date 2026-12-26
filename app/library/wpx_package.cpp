@@ -394,6 +394,26 @@ QString WallpaperProperty::textRefusal(const QString& text) const
                           "changes the writing direction.");
 }
 
+QString WallpaperProperty::pictureValue(const QUrl& file) const
+{
+    const QString path = file.isLocalFile() ? file.toLocalFile() : QString();
+    return type == Type::Picture && !path.isEmpty() && accept(path) ? path : QString();
+}
+
+QString WallpaperProperty::pictureRefusal(const QUrl& file) const
+{
+    if (!pictureValue(file).isEmpty()) {
+        return {};
+    }
+    if (!file.isLocalFile()) {
+        return QStringLiteral("Not used: only a picture or video on this computer can be chosen.");
+    }
+    if (std::size_t(file.toLocalFile().toUtf8().size()) > maxBytes) {
+        return QStringLiteral("Not used: the file's folder and name are too long together. Move it to a folder nearer the top.");
+    }
+    return QStringLiteral("Not used: the file's name, or a folder's, holds a character WallpaperX cannot send. Rename it.");
+}
+
 QUrl Wallpaper::previewSource() const
 {
     if (filePath.isEmpty() || previewName.isEmpty()) {

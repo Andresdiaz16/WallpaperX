@@ -192,9 +192,14 @@ std::expected<Setting, std::string> parseSetting(const std::string& name, const 
         break;
     }
     case TextInput:
-    case SceneTexture:
         if (!hasValue || !value->is_string()) return refuse("has a text setting whose value is not text.");
         setting.value = value->get<std::string>();
+        break;
+    case SceneTexture:
+        // The scene's own texture stands in its slots until the user chooses another. A path written here would be a stranger's word
+        // on which of the user's files to read.
+        if (hasValue && *value != "") unmet.add(Unmet::Kind::Word, Unmet::Shows::Setting, "a picture setting with a value", kProjectPlace);
+        setting.value = std::string();
         break;
     case Text:
     case Group:
@@ -203,7 +208,7 @@ std::expected<Setting, std::string> parseSetting(const std::string& name, const 
         break;
     }
     noteUnused(read, "setting", {}, unmet, kProjectPlace, Unmet::Shows::Setting);
-    if (setting.type == Unknown || setting.type == SceneTexture) {
+    if (setting.type == Unknown) {
         unmet.add(Unmet::Kind::Word, Unmet::Shows::SettingLost, "setting type " + setting.typeName, kProjectPlace);
     }
     return setting;
@@ -458,9 +463,12 @@ std::expected<std::pair<manifest::Property, std::size_t>, std::string> asPropert
         textBytes = value->size();
         break;
     }
+    case Setting::Type::SceneTexture:
+        property.type = Type::Picture;
+        property.fallback = std::string();
+        break;
     case Setting::Type::Text:
     case Setting::Type::Group:
-    case Setting::Type::SceneTexture:
     case Setting::Type::Label:
     case Setting::Type::Unknown:
         return std::unexpected("it has no value");
@@ -486,10 +494,10 @@ bool holdsValue(Setting::Type type) {
     case Slider:
     case Combo:
     case TextInput:
+    case SceneTexture:
         return true;
     case Text:
     case Group:
-    case SceneTexture:
     case Label:
     case Unknown:
         return false;
@@ -639,11 +647,13 @@ std::optional<Setting::Value> settingValue(const Setting& setting, const manifes
         if (text != nullptr && std::ranges::contains(setting.options, *text, &Setting::Option::value)) return *text;
         return std::nullopt;
     case TextInput:
-        if (text != nullptr) return *text;
+        if (text != nullptr && isPropertyText(*text)) return *text;
+        return std::nullopt;
+    case SceneTexture:
+        if (text != nullptr && (text->empty() || isPicturePath(*text))) return *text;
         return std::nullopt;
     case Text:
     case Group:
-    case SceneTexture:
     case Label:
     case Unknown:
         return std::nullopt;
@@ -699,13 +709,14 @@ SceneProperties sceneProperties(const Project& project) {
     }
     // The text bound left over is shared out among the text settings, each up to the daemon's own
     // bound, so that every value the properties accept together stays within it.
-    auto texts = out.properties | std::views::filter([](const manifest::Property& p) { return p.type == manifest::Property::Type::Text; });
-    if (const auto count = static_cast<std::size_t>(std::ranges::distance(texts)); count > 0) {
-        const std::size_t share = (kMaxPropertyTextTotalBytes - textReserved) / count;
-        for (manifest::Property& text : texts) {
-            text.maxBytes = std::min(kMaxPropertyTextBytes, std::get<std::string>(text.fallback).size() + share);
-        }
-    }
+    // So is that of paths, among the picture settings.
+    const auto shareOut = [&out](manifest::Property::Type type, std::size_t left, std::size_t most) {
+        auto texts = out.properties | std::views::filter([type](const manifest::Property& p) { return p.type == type; });
+        const auto count = static_cast<std::size_t>(std::ranges::distance(texts));
+        for (manifest::Property& text : texts) text.maxBytes = std::min(most, std::get<std::string>(text.fallback).size() + left / count);
+    };
+    shareOut(manifest::Property::Type::Text, kMaxPropertyTextTotalBytes - textReserved, kMaxPropertyTextBytes);
+    shareOut(manifest::Property::Type::Picture, kMaxPicturePathTotalBytes, kMaxPicturePathBytes);
     return out;
 }
 

@@ -77,7 +77,8 @@ public:
     SettingValues() = default;
     explicit SettingValues(std::span<const Setting> settings);
 
-    // Gives the setting of this name the value, adding it if there is none. Whether its value changed.
+    // Gives the setting of this name the value, adding it if there is none. Whether its value changed. Not a picture's: no field can
+    // be bound to one, and the scripts are not told where the user's files are.
     bool set(const Setting& setting);
     // How many set() calls changed a value: what was worked out from the values is current while this is.
     std::uint64_t changes() const { return m_changes; }

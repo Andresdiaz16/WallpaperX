@@ -61,26 +61,32 @@ void throwFileFailure(const char* component, const std::string& reason, int err,
     throw WallpaperContentError(describeRejection(component, reason + " (" + avErrorString(err) + ")", file));
 }
 
-void Reader::open(const std::string& file, const char* component) {
+void Reader::open(const VideoFile& video, const char* component) {
     close();
-    m_fd = openWallpaperFile(file, component);
-    if (m_fd < 0) {
+    if (video.part) {
+        Shared& shared = m_source.emplace<Shared>(video.part->descriptor);
+        shared.part = {*shared.descriptor, static_cast<int64_t>(video.part->offset), static_cast<int64_t>(video.part->size)};
+        m_io = ffmpeg_fd::openReader(&shared.part, kIoBufferSize, &ffmpeg_fd::readPart, &ffmpeg_fd::seekPart);
+        if (m_io == nullptr) throwOutOfMemory(component);
+        return;
+    }
+    const std::string& file = video.path;
+    const int fd = openWallpaperFile(file, component);
+    if (fd < 0) {
         // Taken before the message is built: building one allocates, an allocator may leave errno
         // changed behind it, and a reason that reads as out of memory would send the daemon off
         // freeing another monitor's decoder to retry this open.
         const int why = errno;
         throwFileFailure(component, "cannot open the wallpaper", AVERROR(why), file);
     }
-    m_io = ffmpeg_fd::openReader(&m_fd, kIoBufferSize);
+    m_io = ffmpeg_fd::openReader(&m_source.emplace<int>(fd), kIoBufferSize);
     if (m_io == nullptr) throwOutOfMemory(component);
 }
 
 void Reader::close() noexcept {
     ffmpeg_fd::closeReader(m_io);
-    if (m_fd >= 0) {
-        ::close(m_fd);
-        m_fd = -1;
-    }
+    if (const int* own = std::get_if<int>(&m_source)) ::close(*own);
+    m_source = std::monostate{};
 }
 
 void openContainer(AVFormatContext*& format, AVIOContext* io, const std::string& file, const char* component) {

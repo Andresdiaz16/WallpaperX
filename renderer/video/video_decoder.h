@@ -279,7 +279,7 @@ public:
     // In an FLV or NUT file the start is made by the first next(), which first reads the packets before the
     // position, without decoding them, to learn which extradata applies there; startPending() says so. That
     // read grows with the position, holds whichever thread calls next(), and counts against no drop limit.
-    VideoDecoder(Device& device, const std::string& file, std::optional<StreamPosition> startAt = std::nullopt);
+    VideoDecoder(Device& device, const VideoFile& file, std::optional<StreamPosition> startAt = std::nullopt);
     ~VideoDecoder();
 
     VideoDecoder(const VideoDecoder&) = delete;
@@ -322,7 +322,7 @@ public:
 
     // next() that gives up for now once it has decoded and dropped `dropLimit` pictures on the way to
     // the one it returns -- what a start part way in and a software resume both decode through. It
-    // drops at least one before giving up, unless stopStartOn() gives up the start's read. Dropping then:
+    // drops at least one before giving up, unless stopStartOn() or giveUpAt() has it do so sooner. Dropping then:
     // nothing is lost, and the next call of either form carries on from there.
     struct Dropping {};
     std::variant<std::optional<DecodedFrame>, Dropping> next(uint32_t dropLimit, PictureSkip skip = PictureSkip::Nothing);
@@ -349,11 +349,14 @@ public:
     // Whatever the path: a stream opened in software reads it too.
     bool startPending() const { return m_deferredStart.has_value(); }
 
-    // While `*stop` is true, next(dropLimit) gives that read up at the packet it reaches and returns Dropping
-    // with the start still pending; nothing is sought from a read cut short, and a later call carries the read
+    // While `*stop` is true, next(dropLimit) gives up at the packet it reaches and returns Dropping: in that read with
+    // the start still pending; nothing is sought from a read cut short, and a later call carries the read
     // on. next() without a limit ignores it. Read once a packet on the thread calling next(), so it must stay
-    // valid while next() can be called; null, the default, never stops the read.
+    // valid while next() can be called; null, the default, never stops it.
     void stopStartOn(const std::atomic<bool>* stop) { m_stopStart = stop; }
+    // The same from a moment on, for whoever calls next(dropLimit) on a thread that has other work; each such call still gets
+    // a packet further.
+    void giveUpAt(std::chrono::steady_clock::time_point when) { m_giveUpAt = when; }
 
     // Where, on the timeline presentationTime() uses, the latest-ending video packet read so far that is
     // meant to be shown ends: once next() has run out, the stream's end, which a skipped last picture
@@ -421,6 +424,8 @@ public:
     // can put past the last picture. Empty where neither is declared, or FFmpeg estimated it from the
     // bitrate. A claim, not a measurement.
     std::optional<std::chrono::nanoseconds> declaredEnd() const;
+    // For a position made from a time on that timeline.
+    StreamClock clock() const;
 
 private:
     std::variant<std::optional<DecodedFrame>, Dropping> decode(std::optional<uint32_t> dropLimit, PictureSkip skip);
@@ -552,6 +557,7 @@ private:
     void failDecode(const char* what, int err);
 
     Device& m_device;
+    // As messages name it.
     std::string m_file;
     // The file, opened once, and the I/O context that reads it. Every container reads through them
     // and closing one leaves them open, so a reopened container reads the same file after its path
@@ -758,6 +764,11 @@ private:
     // The constructor's start, while the first next() has yet to make it.
     std::optional<StreamPosition> m_deferredStart;
     const std::atomic<bool>* m_stopStart = nullptr;
+    std::chrono::steady_clock::time_point m_giveUpAt = std::chrono::steady_clock::time_point::max();
+    bool givingUp() const {
+        return (m_stopStart != nullptr && m_stopStart->load(std::memory_order_relaxed)) ||
+               (m_giveUpAt != std::chrono::steady_clock::time_point::max() && std::chrono::steady_clock::now() >= m_giveUpAt);
+    }
     // The packets before the file's first IDR include one ffmpeg could output a picture from, so every pass sends
     // them all. Learnt once: the file does not change while this decoder holds it.
     bool m_leadMayShow = false;

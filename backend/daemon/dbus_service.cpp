@@ -1415,6 +1415,8 @@ std::string DbusService::getStatus() {
     status["texture_resolution"] = action(quality.textureResolution);
     status["picture_compression"] = action(quality.pictureCompression);
     status["media_integration"] = action(quality.mediaIntegration);
+    // A scene's settings that take a picture or video of the user's own are given to it. A daemon without this refuses or ignores them.
+    status["picture_settings"] = true;
 
     // `enabled` is null for a setting a newer build wrote, which this one keeps and treats as on.
     // `heard` is what the three levels and the screen's focus report come to now; it does not say

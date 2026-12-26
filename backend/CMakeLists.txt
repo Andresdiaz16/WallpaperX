@@ -125,6 +125,7 @@ target_include_directories(wallpaperx-log-escape INTERFACE ${CMAKE_CURRENT_SOURC
 # (mirrors the renderer lib + probes layout).
 add_library(wallpaperx-daemon-lib STATIC
     daemon/album_picture.cpp
+    daemon/chosen_picture.cpp
     daemon/battery_watch.cpp
     daemon/config_preserve.cpp
     daemon/config_store.cpp
@@ -404,8 +405,19 @@ target_link_libraries(wallpaperx-we-text
     PUBLIC wallpaperx-we-compat
     PRIVATE PkgConfig::FREETYPE PkgConfig::HARFBUZZ PkgConfig::FONTCONFIG PkgConfig::FRIBIDI)
 # Drawing a scene: the one part of the Wallpaper Engine support that needs a device.
-add_library(wallpaperx-we-render STATIC daemon/we_render/scene_renderer.cpp)
+add_library(wallpaperx-we-render STATIC daemon/we_render/scene_renderer.cpp daemon/we_render/scene_video.cpp)
 target_link_libraries(wallpaperx-we-render PUBLIC wallpaperx-we-compat wallpaperx-we-scripts wallpaperx-we-text wallpaperx-renderer)
+# Its two own shaders, held in the program: GLSLC_EXECUTABLE is renderer/CMakeLists.txt's.
+foreach(_wx_shader still.vert still.frag)
+    add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/we_render/${_wx_shader}.inc"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/we_render"
+        COMMAND ${GLSLC_EXECUTABLE} --target-env=vulkan1.3 -mfmt=num -o "${CMAKE_CURRENT_BINARY_DIR}/we_render/${_wx_shader}.inc"
+                "${CMAKE_CURRENT_SOURCE_DIR}/daemon/we_render/shaders/${_wx_shader}"
+        DEPENDS "daemon/we_render/shaders/${_wx_shader}"
+        VERBATIM)
+    target_sources(wallpaperx-we-render PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/we_render/${_wx_shader}.inc")
+endforeach()
+target_include_directories(wallpaperx-we-render PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/we_render")
 set_target_properties(wallpaperx-we-text wallpaperx-we-render PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 # The Wallpaper Engine targets check their enums by exhaustive switches; this makes a missed enumerator a build error.
 target_compile_options(wallpaperx-we-program PRIVATE -Werror=switch)
@@ -1391,6 +1403,19 @@ if(WALLPAPERX_FFMPEG_EXECUTABLE)
         COMMENT "Generating video wallpaper fixture wallpaper_fast.mp4"
         VERBATIM
     )
+    # The film we_render_test plays inside scenes: 40 pictures at ten a second, the first alone a key picture, so the way to
+    # any of them leads through all before it. Top left red, green, blue or yellow by its second; below that white; the
+    # right half the grey 6 n, n being the picture's number. No edit list, so that the lengths it states are its only ones.
+    add_custom_command(
+        OUTPUT ${WALLPAPERX_BACKEND_VIDEO_ASSET_DIR}/scene_count.mp4
+        COMMAND ${WALLPAPERX_FFMPEG_EXECUTABLE} -y -v error
+                -f lavfi -i color=c=black:size=64x64:rate=10:duration=4
+                -vf "format=gbrp,geq=r='if(gte(X,32),6*N,if(gte(Y,32),255,255*(lt(N,10)+gte(N,30))))':g='if(gte(X,32),6*N,if(gte(Y,32),255,255*(between(N,10,19)+gte(N,30))))':b='if(gte(X,32),6*N,if(gte(Y,32),255,255*between(N,20,29)))',scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"
+                -c:v libx264 -profile:v main -bf 0 -crf 6 -g 1000 -keyint_min 1000 -sc_threshold 0 -pix_fmt yuv420p -use_editlist 0
+                ${WALLPAPERX_BACKEND_VIDEO_ASSET_DIR}/scene_count.mp4
+        COMMENT "Generating video wallpaper fixture scene_count.mp4"
+        VERBATIM
+    )
     # The other end of the same clamp: three pictures eight seconds apart, which is past the
     # five-second ceiling on one picture's interval. A gap that long is read as a discontinuity
     # rather than a pause, so the wallpaper advances after five seconds instead of eight -- which is
@@ -1656,6 +1681,7 @@ if(WALLPAPERX_FFMPEG_EXECUTABLE)
     list(APPEND WALLPAPERX_BACKEND_SOUND_ASSETS ${WALLPAPERX_BACKEND_VIDEO_ASSET_DIR}/sound_16384_frames.wav)
     add_custom_target(wallpaperx-backend-video-fixtures
                       DEPENDS ${WALLPAPERX_BACKEND_SOUND_ASSETS}
+                              ${WALLPAPERX_BACKEND_VIDEO_ASSET_DIR}/scene_count.mp4
                               ${WALLPAPERX_BACKEND_VIDEO_ASSET_DIR}/wallpaper_4k_long_gop.mp4
                               ${WALLPAPERX_BACKEND_VIDEO_ASSET_DIR}/wallpaper_rate240.mp4
                               ${WALLPAPERX_BACKEND_VIDEO_ASSET_DIR}/wallpaper_bands.mp4
@@ -2074,8 +2100,13 @@ target_include_directories(wallpaperx-we-render-test PRIVATE ${CMAKE_CURRENT_SOU
 target_compile_definitions(wallpaperx-we-render-test PRIVATE
     WALLPAPERX_SHADER_COMPILER_PATH="$<TARGET_FILE:wallpaperx-shader-compiler>"
     WALLPAPERX_SCENE_SCRIPTS_PATH="$<TARGET_FILE:wallpaperx-scene-scripts>"
-    WALLPAPERX_SCRIPT_NOTES_STAND_IN_PATH="$<TARGET_FILE:wallpaperx-test-script-notes>")
+    WALLPAPERX_SCRIPT_NOTES_STAND_IN_PATH="$<TARGET_FILE:wallpaperx-test-script-notes>"
+    WALLPAPERX_VIDEO_ASSET_DIR="${WALLPAPERX_BACKEND_VIDEO_ASSET_DIR}"
+    WALLPAPERX_TEST_SHADER_DIR="${WALLPAPERX_SHADER_OUTPUT_DIR}")
 add_dependencies(wallpaperx-we-render-test wallpaperx-shader-compiler wallpaperx-scene-scripts wallpaperx-test-script-notes)
+if(WALLPAPERX_FFMPEG_EXECUTABLE)
+    add_dependencies(wallpaperx-we-render-test wallpaperx-backend-video-fixtures)
+endif()
 set_target_properties(wallpaperx-we-render-test PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 wallpaperx_add_test(NAME we_render COMMAND $<TARGET_FILE:wallpaperx-we-render-test>)
 set_tests_properties(we_render PROPERTIES SKIP_RETURN_CODE 77)
@@ -2086,6 +2117,22 @@ if(WALLPAPERX_LAVAPIPE_ICD)
         LABELS "lavapipe"
         SKIP_RETURN_CODE 77)
 endif()
+# Scenes with videos, apart from the rest as ffmpeg's decoder raises a validation message of its own on NVIDIA; and the
+# installed Cursor Ripple, which skips without Wallpaper Engine.
+foreach(_wx_mode videos cursor-ripple)
+    if(_wx_mode STREQUAL "videos" AND NOT WALLPAPERX_FFMPEG_EXECUTABLE)
+        continue()
+    endif()
+    string(REPLACE "-" "_" _wx_entry "we_render_${_wx_mode}")
+    wallpaperx_add_test(NAME ${_wx_entry} COMMAND $<TARGET_FILE:wallpaperx-we-render-test> ${_wx_mode})
+    set_tests_properties(${_wx_entry} PROPERTIES SKIP_RETURN_CODE 77
+                         ENVIRONMENT "WALLPAPERX_TEST_STEAMAPPS=${WALLPAPERX_TEST_STEAMAPPS}")
+    if(WALLPAPERX_LAVAPIPE_ICD)
+        wallpaperx_add_test(NAME ${_wx_entry}_lavapipe COMMAND $<TARGET_FILE:wallpaperx-we-render-test> ${_wx_mode})
+        set_tests_properties(${_wx_entry}_lavapipe PROPERTIES LABELS "lavapipe" SKIP_RETURN_CODE 77
+                             ENVIRONMENT "WALLPAPERX_TEST_STEAMAPPS=${WALLPAPERX_TEST_STEAMAPPS};VK_ICD_FILENAMES=${WALLPAPERX_LAVAPIPE_ICD}")
+    endif()
+endforeach()
 wallpaperx_add_test(NAME we_render_cpu COMMAND $<TARGET_FILE:wallpaperx-we-render-test> cpu)
 set_tests_properties(we_render_cpu PROPERTIES LABELS "novulkan")
 wallpaperx_add_test(NAME we_render_real_items COMMAND $<TARGET_FILE:wallpaperx-we-render-test> real-items)
@@ -2365,8 +2412,12 @@ if(WALLPAPERX_DBUS_RUN_SESSION)
     target_compile_definitions(wallpaperx-scene-wallpaper-test PRIVATE
         WALLPAPERX_SCENE_SCRIPTS_PATH="$<TARGET_FILE:wallpaperx-scene-scripts>"
         WALLPAPERX_DAEMON_BINARY="$<TARGET_FILE:wallpaperx-daemon>"
-        WALLPAPERX_CARD_MEMORY_SHIM="$<TARGET_FILE:wallpaperx-test-card-memory-shim>")
+        WALLPAPERX_CARD_MEMORY_SHIM="$<TARGET_FILE:wallpaperx-test-card-memory-shim>"
+        WALLPAPERX_VIDEO_ASSET_DIR="${WALLPAPERX_BACKEND_VIDEO_ASSET_DIR}")
     add_dependencies(wallpaperx-scene-wallpaper-test wallpaperx-daemon wallpaperx-scene-scripts wallpaperx-test-card-memory-shim)
+    if(WALLPAPERX_FFMPEG_EXECUTABLE)
+        add_dependencies(wallpaperx-scene-wallpaper-test wallpaperx-backend-video-fixtures)
+    endif()
     set_target_properties(wallpaperx-scene-wallpaper-test wallpaperx-test-card-memory-shim PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
     if(WALLPAPERX_HAVE_FRAME_IMPORT)
         target_link_libraries(wallpaperx-scene-wallpaper-test PRIVATE wallpaperx-frame-import)

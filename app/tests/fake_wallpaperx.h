@@ -246,6 +246,8 @@ public:
     // The same of `media_integration`.
     bool reportsMediaIntegration = true;
     QJsonValue mediaIntegration = QStringLiteral("on");
+    // GetStatus's `picture_settings`: it takes the user's own pictures for a scene. False as a daemon older than them.
+    bool takesPictures = true;
     // What GetPlasmaPlugin answers.
     QString plasmaPlugin = QStringLiteral("none");
     // Monitor id -> the processor_decoding state GetStatus reports for its video ("parts" with a reason, any
@@ -377,6 +379,9 @@ public:
         }
         if (reportsMediaIntegration) {
             root.insert(QStringLiteral("media_integration"), QJsonObject{{QStringLiteral("action"), mediaIntegration}});
+        }
+        if (takesPictures) {
+            root.insert(QStringLiteral("picture_settings"), true);
         }
         return QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact));
     }

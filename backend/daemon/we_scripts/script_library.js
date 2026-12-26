@@ -8,10 +8,10 @@
 //                                    reason, and native.ranAway whether it was the time limit
 //   native.change(field, ...value)   a field's value, into this turn's answer, or none for one that is the scene's again;
 //                                    false when the answer holds no more
-//   native.run(id, playing, from, at, rate)  how something plays (Playback, we_compat/playback.h), into the answer as change() does
+//   native.run(id, playing, from, at, rate, once)  how something plays (Playback, we_compat/playback.h), into the answer as change() does
 //   native.particles(id, playing, clears, asked)  whether a particle layer runs (ParticleRun, we_compat/particle_motion.h), as run() does
-//   native.playhead(length, fps, mode, stepped, playing, from, at, rate, seconds)
-//                                    where that then is, as the drawing has it: [frame, place, since, ended] of a Playhead
+//   native.playhead(length, fps, mode, stepped, playing, from, at, rate, seconds, once)
+//                                    where that then is, as the drawing has it: [frame, place, since, ended, ends, nextEnd] of a Playhead
 //   native.note(kind, script, text)  for the daemon's log: kind as ScriptNote::Kind, script -1 for none
 //   native.watched(object, writes)   an empty object that notes each member read, and with `writes` each one written, that neither
 //                                    it nor what inherits from it has, as asked for of a ScriptObject (script_protocol.h)
@@ -69,6 +69,10 @@
     // PlayMode and kMaxPlaybackRate (we_compat/playback.h).
     const PLAYS_ONCE = 1, MIRRORS = 2;
     const MAX_RATE = 1000;
+    // Of a video, whose every picture has to be decoded.
+    const MAX_VIDEO_RATE = 16;
+    // Of one video.
+    const MAX_ENDED_CALLBACKS = 256;
 
     const DEG = Math.PI / 180;
     const EPSILON = 0.00001;
@@ -395,11 +399,10 @@
     // In the order of the scene, and what each stands for.
     const layers = [];
     const fields = [];
-    // What plays, by the daemon's numbers; and the sprite sheets' frames, as the times they end.
+    // What plays, by the daemon's numbers.
     const runs = [];
     // The particle layers, by the daemon's numbers.
     const systems = [];
-    let sheets = [];
     // Written since the last answer.
     let dirty = [];
     // Into the next answer. Before what it changes is changed: a script stopped between the two must not leave a change unlisted.
@@ -511,39 +514,84 @@
         }
     }
 
-    // ---- what plays: the scene's keyframe animations and sprite sheets -------------------------------------
+    // ---- what plays: the scene's keyframe animations, sprite sheets and videos -------------------------------
 
     const between = (number, least, most) => Math.min(Math.max(number, least), most);
 
-    // `playing`, `from`, `at` and `rate` are Playback's (we_compat/playback.h): where it is at any time follows from them, here
-    // and in the drawing alike. That it has come to its end is nowhere recorded. `made`: those four as the scene itself has
-    // them. `writer`: the script whose word on it stands; null while it is as the scene has it.
+    // `playing`, `from`, `at`, `rate` and `once` are Playback's (we_compat/playback.h): where it is at any time follows from them,
+    // here and in the drawing alike. That it has come to its end is nowhere recorded. `made`: those five as the scene itself has
+    // them. `writer`: the script whose word on it stands; null while it is as the scene has it. A layer's picture has one for its
+    // sprite sheet and one for its video whatever it shows (refit()), of length 0 while it shows none, so that what scripts took
+    // hold of stays that layer's. `ends`: of a sheet, when each of its frames ends. `heard`: of a video, what is to
+    // be called at its end, { script, callback } each, and `passed` how often it had come there since `at` when that was last looked at.
+    // `alike`: the others that show the same video, which is played once for them all: what is said of one is said of each. `word`: when
+    // that was said, among all that was; 0 for what no script has touched.
+    let words = 0;
     class Run {
-        constructor(id, { length, fps, mode, stepped, name, made, playing, from, at, rate, sheet }) {
-            Object.assign(this, { id, length, fps, mode, stepped, name, made, playing, from, at, rate });
-            this.ends = sheets[sheet] ?? null;
+        constructor(id, { length, fps, mode, stepped, name, made, playing, from, at, rate, once, sheet, video }) {
+            Object.assign(this, { id, length, fps, mode, stepped, name, made: [...made, false], playing, from, at, rate, once, video: video === true });
+            this.ends = null;
             this.dirty = false;
             this.writer = null;
-            this.shown = this.ends ? new TextureAnimation(this) : new Timeline(this);
+            this.heard = [];
+            this.alike = [];
+            this.word = 0;
+            this.passed = this.video ? this.head().ends : 0;
+            this.shown = video ? new VideoTexture(this) : sheet ? new TextureAnimation(this) : new Timeline(this);
         }
         head() {
-            const [frame, place, since, ended] = native.playhead(
-                this.length, this.fps, this.mode, this.stepped, this.playing, this.from, this.at, this.rate, seconds);
-            return { frame, place, since, going: this.playing && !ended, ended };
+            const [frame, place, since, ended, ends, nextEnd] = native.playhead(
+                this.length, this.fps, this.mode, this.stepped, this.playing, this.from, this.at, this.rate, seconds, this.once);
+            return { frame, place, since, going: this.playing && !ended, ended, ends, nextEnd };
         }
-        set(playing, from, at, rate = this.rate) {
+        // Another picture is shown there. INFERRED: it goes on from where it is, or begins where that is past its end or it had come to its
+        // own; what no script has touched goes by the scene's time.
+        refit(length, ends) {
+            this.ends = ends;
+            if (length === this.length) return;
+            const { place, ended } = this.head(), { writer, word, made } = this;
+            const touched = [this.playing, this.from, this.at, this.rate, this.once].some((value, i) => value !== made[i]);
+            this.length = length;
+            if (touched) this.set(this.playing, ended || place >= length ? 0 : place, seconds);
+            this.writer = writer;
+            this.word = word;
+            if (this.video) this.passed = this.head().ends;
+        }
+        // As `one` is, from here on.
+        like(one) {
+            const { playing, from, at, rate, once, writer, word, passed } = one;
+            if (playing !== this.playing || from !== this.from || at !== this.at || rate !== this.rate || once !== this.once) list(this);
+            Object.assign(this, { playing, from, at, rate, once, writer, word, passed });
+        }
+        tellAlike() { for (const other of this.alike) other.like(this); }
+        set(playing, from, at, rate = this.rate, once = this.once) {
             const when = playing ? at : 0;
             if (this.writer !== null) this.writer = current;
-            if (playing === this.playing && from === this.from && when === this.at && rate === this.rate) return;
-            list(this);
-            this.writer = current;
-            this.playing = playing;
-            this.from = from;
-            this.at = when;
-            this.rate = rate;
+            if (playing !== this.playing || from !== this.from || when !== this.at || rate !== this.rate || once !== this.once) {
+                list(this);
+                this.writer = current;
+                this.word = ++words;
+                this.playing = playing;
+                this.from = from;
+                this.at = when;
+                this.rate = rate;
+                this.once = once;
+                if (this.video) this.passed = this.head().ends;
+            }
+            this.tellAlike();
+        }
+        // Whether it came to its end since this was last asked, or was made to; and when it next does, Infinity for never.
+        came() {
+            const { ends } = this.head(), before = this.passed;
+            this.passed = ends;
+            return ends > before;
+        }
+        nextEnd() {
+            const { ends, nextEnd } = this.head();
+            return ends > this.passed ? seconds : nextEnd;
         }
         answer() {
-            if (!native.run(this.id, this.playing, this.from, this.at, this.rate)) return false;
+            if (!native.run(this.id, this.playing, this.from, this.at, this.rate, this.once)) return false;
             this.dirty = false;
             return true;
         }
@@ -557,24 +605,37 @@
         }
         stop() { this.set(false, 0, 0); }
         // As the scene has it, none of its scripts having touched it.
-        restore() { this.set(...this.made); this.writer = null; }
+        restore() {
+            this.set(...this.made);
+            this.writer = null;
+            this.word = 0;
+            this.tellAlike();
+        }
         // One played to its end stays there, for play() to start again; a mirrored one on its way back, where each frame comes a
         // second time, goes on back.
         seek(to) {
             const { place: was, going } = this.head();
             const most = this.length, period = this.mode === MIRRORS ? 2 * most : most;
             const aim = was > most ? period - to : to;
-            const place = this.mode === PLAYS_ONCE || !(most > 0) ? between(to, 0, most) : aim - period * Math.floor(aim / period);
+            const place = this.mode === PLAYS_ONCE || this.once || !(most > 0) ? between(to, 0, most) : aim - period * Math.floor(aim / period);
             this.set(going, between(place, 0, period), seconds);
+            // INFERRED: one that plays once and is sent to its end has come to it.
+            if (going && this.once && place >= most) {
+                this.passed = 0;
+                this.tellAlike();
+            }
         }
         // From its last step on, so that one whose rate is set at every frame still gets on.
         hurry(value) {
-            const rate = between(Number(value), -MAX_RATE, MAX_RATE);
+            const rate = this.video ? between(Number(value), 0, MAX_VIDEO_RATE) : between(Number(value), -MAX_RATE, MAX_RATE);
             if (Number.isNaN(rate) || rate === this.rate) return;
             const { place, since, going } = this.head();
             this.set(going, place, since, rate);
         }
     }
+
+    // As the daemon has one of a picture that shows none; of its own number for a layer the daemon found no script to ask about.
+    const STILL = { length: 0, fps: 1, mode: 0, stepped: false, name: '', made: [true, 0, 0, 1], playing: true, from: 0, at: 0, rate: 1, once: false };
 
     const PLAYS = 0, PAUSED = 1, STOPPED = 2;
     // From each emitter in one call: no more ever live in one system (kMaxLiveParticles, we_compat/particles.h).
@@ -649,29 +710,62 @@
         setFrame(frame) { if (Number.isFinite(Number(frame))) this.#run.seek(Number(frame)); }
     }
 
+    // One frame of a picture that is no sprite sheet or video, so that nothing scripts make of it is out of bounds.
+    const STILL_LENGTH = 1 / 30, STILL_ENDS = [STILL_LENGTH];
+
     // The reference's ITextureAnimation. A sheet no script has touched goes by the scene's time alone, which is the state all
-    // layers showing it share.
+    // layers showing it share. A still picture stands on its one frame.
     class TextureAnimation extends Playing {
         #run;
         constructor(run) {
-            super(run, { frameCount: run.ends.length, duration: run.length });
+            super(run, {});
             this.#run = run;
         }
+        get frameCount() { return (this.#run.ends ?? STILL_ENDS).length; }
+        get duration() { return this.#run.length || STILL_LENGTH; }
         // As the drawing finds it (SceneRenderer::Uploaded::showing()).
         getFrame() {
-            const { ends } = this.#run, { place } = this.#run.head();
+            const ends = this.#run.ends ?? STILL_ENDS, { place } = this.#run.head();
             const at = ends.findIndex((end) => place < end);
             return at < 0 ? ends.length - 1 : at;
         }
         setFrame(frame) {
-            const { ends } = this.#run, at = between(Math.floor(Number(frame)), 0, ends.length - 1);
+            const ends = this.#run.ends ?? STILL_ENDS, at = between(Math.floor(Number(frame)), 0, ends.length - 1);
             if (!Number.isNaN(at)) this.#run.seek(at === 0 ? 0 : ends[at - 1]);
         }
         join() { this.#run.set(true, 0, 0, 1); }
     }
 
+    // The reference's IVideoTexture. INFERRED: the reference tells of no sharing, and layers that show one video share how it plays, the last
+    // word of any of their scripts standing; that of a layer without one stands at its beginning, and never ends.
+    class VideoTexture extends Playing {
+        #run;
+        constructor(run) {
+            super(run, {});
+            this.#run = run;
+        }
+        get duration() { return this.#run.length || STILL_LENGTH; }
+        get loop() { return !this.#run.once; }
+        set loop(value) {
+            if (Boolean(value) === !this.#run.once) return;
+            const { place, going } = this.#run.head();
+            this.#run.set(going, place, seconds, this.#run.rate, !value);
+        }
+        getCurrentTime() { return this.#run.head().place; }
+        setCurrentTime(time) { if (Number.isFinite(Number(time))) this.#run.seek(Number(time)); }
+        addEndedCallback(callback) {
+            const { heard } = this.#run;
+            if (typeof callback !== 'function') return;
+            if (heard.length >= MAX_ENDED_CALLBACKS) throw new Error(`more than ${MAX_ENDED_CALLBACKS} ended callbacks on one video`);
+            // One that has come to its end unheard is not to tell of it now.
+            if (heard.length === 0) this.#run.came();
+            heard.push({ script: current, callback });
+        }
+    }
+
     watchClass(Playing, A.animation, true);
     native.isA(TextureAnimation.prototype, A.pictureAnimation);
+    native.isA(VideoTexture.prototype, A.video);
 
     const FIELDS = Symbol('fields');
     const HOLD = Symbol('hold');
@@ -701,7 +795,7 @@
     const animationNamed = (list, name) => timelineOf(list.find((field) => field.run && field.animation === name)
         ?? list.find((field) => field.run && field.name === name));
 
-    // ---- what answers as playing and does not move: videos, and puppets' animations no run plays ---------
+    // ---- what answers as playing and does not move: puppets' animations no run plays ----------------------
 
     class StillPlayback {
         #playing = true;
@@ -824,14 +918,17 @@
             super(info);
             unheard(this, 'alignment', info.alignment);
             Object.defineProperty(this, 'animationLayers', { value: info.animationLayers.map((layer) => new AnimationLayer(layer)) });
-            Object.defineProperty(this, 'texture', { value: new StillPlayback() });
         }
-        // A still picture's stands on its one frame; so does that of a sheet there was no room for, which is told.
+        // That of a sheet there was no room for is a still picture's, which is told.
         getTextureAnimation() {
             if (this.info.sheetLeftOut) lacks(this, 'getTextureAnimation()');
-            return runs[this.info.run]?.shown ?? this.texture;
+            return (runs[this.info.run] ?? (this.info.still ??= new Run(-1, { ...STILL, sheet: true }))).shown;
         }
-        getVideoTexture() { return standIn(this, 'getVideoTexture()', this.texture); }
+        // One that cannot be played is not drawn either, which is told.
+        getVideoTexture() {
+            if (this.info.videoLeftOut) lacks(this, 'getVideoTexture()');
+            return (runs[this.info.video] ?? (this.info.stillVideo ??= new Run(-1, { ...STILL, video: true }))).shown;
+        }
         getAnimationLayerCount() { return this.animationLayers.length; }
         getAnimationLayer(name) {
             return (typeof name === 'number' ? this.animationLayers[name] : this.animationLayers.find((layer) => layer.name === name)) ?? null;
@@ -1457,6 +1554,7 @@
         for (const running of [timers, tweens]) {
             for (const one of running) if (one.script === script) running.delete(one);
         }
+        for (const run of runs) run.heard = run.heard.filter((one) => one.script !== script);
         // Where the scene has nothing to say, what it gave stands.
         for (const field of fields) if (field.follows && field.writer === script) field.follow(field.base);
         for (const one of [...runs, ...systems]) if (one.writer === script) one.restore();
@@ -1514,7 +1612,6 @@
     const build = (scene) => {
         started = seconds;
         canvas = new Vec2(...scene.canvas);
-        sheets = scene.sheets;
         scene.runs.forEach((run, id) => { runs.push(new Run(id, run)); });
         scene.systems.forEach((system, id) => { systems.push(new ParticleSystem(id, system)); });
         for (const info of scene.layers) {
@@ -1549,6 +1646,27 @@
             fields[id].given = true;
             list(fields[id]);
         }
+    };
+
+    // What the layers show now: the length of each sheet's or video's run, the sheet by its place in `sheets`.
+    const showPictures = ({ sheets, runs: told, sheetsLeftOut, videosLeftOut }) => {
+        const alike = new Map();
+        for (const run of runs) run.alike = [];
+        for (const [id, length, sheet, same] of told) {
+            runs[id].refit(length, sheet === null || length === 0 ? null : sheets[sheet]);
+            if (same !== null && same !== undefined) alike.set(same, [...(alike.get(same) ?? []), runs[id]]);
+        }
+        for (const all of alike.values()) {
+            const last = all.reduce((one, other) => (other.word > one.word ? other : one));
+            for (const run of all) {
+                run.alike = all.filter((other) => other !== run);
+                if (run !== last) run.like(last);
+            }
+        }
+        layers.forEach(({ info }, place) => {
+            info.sheetLeftOut = sheetsLeftOut.includes(place);
+            info.videoLeftOut = videosLeftOut.includes(place);
+        });
     };
 
     // What plays on the computer, as far as it changed; its state before the rest, as some scripts take the rest only while
@@ -1690,6 +1808,9 @@
         if (message?.settings) Object.assign(settings, message.settings);
         for (const buffers of audio) hear(buffers);
         if (first) build(message.scene);
+        // Before anything a script does moves it or adds to those who hear of it.
+        const ended = runs.filter((run) => run.video && run.came()).flatMap(({ heard }) => [...heard]);
+        if (message?.pictures) showPictures(message.pictures);
         for (const [id, value] of message?.values ?? []) fields[id].follow(value);
         // Of what was last answered, so not of one that has more to say.
         for (const id of message?.finished ?? []) if (!systems[id].dirty) systems[id].finished = true;
@@ -1710,6 +1831,8 @@
             if (enabled !== undefined) tell('mediaStatusChanged', () => watched(A.event, { enabled }));
             tellMedia(message.media);
         }
+        // Once a frame, however short it is.
+        for (const { script, callback } of ended) if (!script.stopped) call(script, callback);
         if (heard) tellPointer(...heard);
         if (message?.pointer !== undefined) aim(toHear = message.pointer);
         // Either may end another of its kind, which then runs no more.
@@ -1731,6 +1854,7 @@
         let next = Infinity;
         for (const timer of timers) next = Math.min(next, timer.due);
         for (const tween of tweens) next = Math.min(next, Math.max(tween.begin, seconds));
+        for (const run of runs) if (run.heard.length > 0) next = Math.min(next, Math.max(run.nextEnd(), seconds));
         return next === Infinity ? -1 : next;
     }
 

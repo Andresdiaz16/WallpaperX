@@ -270,6 +270,8 @@ public:
                    const ParticleBeginning& beginning = {});
     // Another of the same system, from its beginning; of one not advanced yet.
     ParticleMotion another(std::uint64_t seed, std::uint32_t sheetFrames) const;
+    // It is drawn with another sprite sheet from now on.
+    void setSheetFrames(std::uint32_t frames) { m_sheetFrames = std::max(frames, 1u); }
 
     // How many it can have alive then: what its emitters give off in the longest life, with what they give off at once, or what
     // lives if that is more; no more than maxcount and kMaxLiveParticles. Emitters that give off nothing more, or are paused, count

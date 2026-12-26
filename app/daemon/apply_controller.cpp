@@ -9,6 +9,7 @@
 #include "plasma_controller.h"
 #include "we_unmet.h"
 
+#include <QFileInfo>
 #include <QLocale>
 #include <QScopeGuard>
 
@@ -71,6 +72,35 @@ QVariantMap wholeValues(const Wallpaper& wallpaper, const QVariantMap& values)
         }
     }
     return whole;
+}
+
+// Of its settings that take a picture or video of the user's own.
+QStringList pictureKeysOf(const Wallpaper& wallpaper)
+{
+    QStringList keys;
+    for (const WallpaperProperty& property : wallpaper.properties) {
+        if (property.type == WallpaperProperty::Type::Picture) {
+            keys.append(property.key);
+        }
+    }
+    return keys;
+}
+
+// `values` as a daemon can be sent them: one that takes no pictures, without those.
+QVariantMap sendable(bool takesPictures, const QStringList& pictureKeys, QVariantMap values)
+{
+    if (!takesPictures) {
+        for (const QString& key : pictureKeys) {
+            values.remove(key);
+        }
+    }
+    return values;
+}
+
+// Empty for none, given or not.
+QString pictureIn(const QVariantMap& values, const QString& key)
+{
+    return values.value(key).toString();
 }
 
 // The monitors a wallpaper can be set on, by connector.
@@ -142,7 +172,8 @@ ApplyController::ApplyController(KScreenClient& kscreen, LibraryManager& library
     , m_library(library)
     , m_daemon(daemon)
     , m_plasma(plasma)
-    , m_remembered(std::move(rememberedFile))
+    , m_remembered(rememberedFile)
+    , m_heldBack(QFileInfo(rememberedFile).path() + QStringLiteral("/held-back-pictures.json"))
 {
     connect(&m_library, &LibraryManager::selectionChanged, this, [this] {
         linkSelected();
@@ -152,7 +183,20 @@ ApplyController::ApplyController(KScreenClient& kscreen, LibraryManager& library
         emit shownNoticeChanged();
     });
     connect(&m_library, &LibraryManager::propertyValuesChanged, this, [this] {
-        remember();
+        // Before it is sent, which may not come to pass. A draft for a screen the service shows something else on is owed to nobody.
+        std::optional<Pair> pair = m_live ? m_live->pair() : selectedPair();
+        if (!m_live && pair && m_daemon.state() == DaemonClient::State::Ready && !applying(pair->connector, pair->wallpaperPath)) {
+            pair.reset();
+        }
+        if (pair) {
+            const QVariantMap before = m_remembered.values(pair->connector, pair->wallpaperPath);
+            const QVariantMap may = mayHold(*pair);
+            remember();
+            m_choseUnread = !m_live && (m_choseUnread || before != m_remembered.values(pair->connector, pair->wallpaperPath));
+            noteMayHold(*pair, may);
+        } else {
+            remember();
+        }
         sendLive();
     });
     // Whatever canApplyToEveryScreen() is read from. A new selection in the library comes through applyChanged.
@@ -246,7 +290,8 @@ bool ApplyController::holdsOpen(const QString& connector, const Wallpaper& open,
         return false;
     }
     const DaemonStatus::Shown shown = status.wallpapers.value(*id);
-    return shown.lastError.isEmpty() && wholeValues(open, shown.properties) == values;
+    return shown.lastError.isEmpty()
+           && sendable(m_daemon.takesPictures().value_or(true), pictureKeysOf(open), wholeValues(open, shown.properties)) == values;
 }
 
 bool ApplyController::canApplyToEveryScreen() const
@@ -255,7 +300,8 @@ bool ApplyController::canApplyToEveryScreen() const
         return false;
     }
     const Wallpaper open = m_library.selectedWallpaper();
-    const QVariantMap values = wholeValues(open, m_library.propertyValues());
+    const QVariantMap values = sendable(m_daemon.takesPictures().value_or(true), pictureKeysOf(open),
+                                        wholeValues(open, m_library.propertyValues()));
     return std::ranges::any_of(settableOutputs(m_kscreen), [&](const QString& connector) {
         return outputRefusal(connector).isEmpty()
                && (m_notSwitched.contains(connector) || !holdsOpen(connector, open, values));
@@ -279,7 +325,7 @@ void ApplyController::applyToEveryScreen()
 void ApplyController::applyTo(const QStringList& connectors)
 {
     const Wallpaper wallpaper = m_library.selectedWallpaper();
-    const QVariantMap values = m_library.sentValues();
+    const QVariantMap whole = m_library.sentValues();
     const QString title = wallpaper.displayTitle();
 
     // Values queued on a link that has ended there would land after this Apply, on what it puts there.
@@ -327,9 +373,21 @@ void ApplyController::applyTo(const QStringList& connectors)
                 refusedByDaemon(monitorId.error());
                 return;
             }
+            // Known by now, from the read bindMonitor() makes, unless the daemon was started again since: then its wallpaper
+            // is sent whole, as this app was made for, and refused in words by an older one.
+            const Live there{0, wallpaper.filePath, wallpaper.type, wallpaper.assetPath, connector, *monitorId, pictureKeysOf(wallpaper), {}};
+            const QVariantMap values = sendable(m_daemon.takesPictures().value_or(true), there.pictureKeys, whole);
+            // What it shows there until it takes these, as far as is known.
+            const auto shows = showing(m_daemon.status(), connector, wallpaper.type, wallpaper.assetPath);
+            const QVariantMap heldBack = m_heldBack.values(connector, wallpaper.filePath);
+            noteSending(there.pair(), shows ? std::optional(m_daemon.status().wallpapers.value(*shows).properties) : std::nullopt, values);
             m_daemon.setWallpaper(this, wallpaper.type, wallpaper.assetPath, *monitorId, values,
                                   [=, this, id = *monitorId](std::expected<void, QString> set) {
                 if (!set) {
+                    // Older than the choice this Apply gave, so back with it, or neither where it was edited meanwhile.
+                    if (m_remembered.values(connector, wallpaper.filePath) == given) {
+                        m_heldBack.remember(connector, wallpaper.filePath, heldBack);
+                    }
                     refusedByDaemon(set.error());
                     return;
                 }
@@ -341,7 +399,10 @@ void ApplyController::applyTo(const QStringList& connectors)
                     }
                 }
                 // Live from here: the daemon holds the wallpaper whatever Plasma answers.
-                startLive(Live{0, wallpaper.filePath, wallpaper.type, wallpaper.assetPath, connector, id, values});
+                noteHolds(there.pair(), values);
+                Live live = there;
+                live.sent = values;
+                startLive(std::move(live));
                 emit wallpaperSet(wallpaper.filePath, connector);
                 m_plasma.activate(this, connector, [=, this](std::expected<int, QString> switched) {
                     if (!switched) {
@@ -593,6 +654,11 @@ QString ApplyController::settingsNotAppliedNotice() const
         .arg(note);
 }
 
+QString ApplyController::picturesNotShownNotice() const
+{
+    return selectedSceneNote(m_library, m_daemon, m_kscreen, &DaemonStatus::Shown::picturesNotShown);
+}
+
 QString ApplyController::picturesNotCompressedNotice() const
 {
     const QString note = selectedSceneNote(m_library, m_daemon, m_kscreen, &DaemonStatus::Shown::picturesNotCompressed);
@@ -731,6 +797,7 @@ void ApplyController::followStatus()
 {
     // Values queued on a link would land on whatever its screen shows now, the link ended or not.
     const bool linkEnds = m_live && contradicted(*m_live);
+
     for (InFlight& inFlight : m_sending) {
         if (inFlight.next && (m_live && inFlight.next->live.id == m_live->id ? linkEnds
                                                                               : contradicted(inFlight.next->live))) {
@@ -770,6 +837,7 @@ void ApplyController::linkSelected()
     if (m_live && open.usable() && m_live->wallpaperPath == open.filePath && m_live->connector == connector) {
         return;
     }
+
     unlink();
     // Whatever the controls end up holding is the pair's from here.
     const auto recorded = qScopeGuard([this] { remember(); });
@@ -777,6 +845,7 @@ void ApplyController::linkSelected()
     // selected, else started from what the pair last had. Nothing set on another screen carries over.
     const DraftFor selected{connector, open.filePath};
     const bool fresh = std::exchange(m_draftFor, selected) != selected;
+    m_choseUnread = m_choseUnread && !fresh;
     const auto draft = [this, fresh, &selected] {
         if (fresh) {
             m_library.adoptPropertyValues(m_remembered.values(selected.connector, selected.wallpaperPath));
@@ -787,9 +856,7 @@ void ApplyController::linkSelected()
         return;
     }
     // An Apply there links as it lands; the pair's values are what it sent and any edit made since.
-    const bool applying =
-        m_apply == Progress::Working && m_applying.contains(connector) && m_applyWallpaper == open.filePath;
-    if (applying) {
+    if (applying(connector, open.filePath)) {
         draft();
         return;
     }
@@ -813,23 +880,107 @@ void ApplyController::linkSelected()
     }
     const auto id = showing(status, connector, open.type, open.assetPath);
     if (!id) {
+        m_heldBack.remember(connector, open.filePath, {});
         draft();
         return;
     }
     // Adopted while nothing is live, so the change sends nothing back.
-    m_library.adoptPropertyValues(status.wallpapers.value(*id).properties);
-    m_live = Live{++m_lastLiveId, open.filePath, open.type, open.assetPath, connector, *id, m_library.sentValues()};
+    const QVariantMap owed = adopt(connector, open, status.wallpapers.value(*id).properties);
+    const QStringList keys = pictureKeysOf(open);
+    QVariantMap holds = sendable(m_daemon.takesPictures().value_or(true), keys, m_library.sentValues());
+    holds.insert(owed);
+    m_live = Live{++m_lastLiveId, open.filePath, open.type, open.assetPath, connector, *id, keys, std::move(holds)};
     emit liveChanged();
+    // sendLive() goes by it.
+    remember();
+    sendLive();
 }
 
-void ApplyController::remember(Refused refused)
+QVariantMap ApplyController::adopt(const QString& connector, const Wallpaper& open, QVariantMap values)
+{
+    const bool takes = m_daemon.takesPictures().value_or(true);
+    const QVariantMap heldBack = m_heldBack.values(connector, open.filePath);
+    const QVariantMap remembered = m_remembered.values(connector, open.filePath);
+    QVariantMap owed;
+    for (const QString& key : pictureKeysOf(open)) {
+        const QString holds = pictureIn(values, key);
+        const QString chosen = pictureIn(remembered, key);
+        const bool stands = !takes || (heldBack.contains(key) && (m_choseUnread || heldBack.value(key).toStringList().contains(holds)));
+        if (!stands || chosen == holds) {
+            continue;
+        }
+        values.insert(key, chosen);
+        if (takes) {
+            owed.insert(key, holds);
+        }
+    }
+    m_choseUnread = false;
+    m_library.adoptPropertyValues(values);
+    return owed;
+}
+
+bool ApplyController::applying(const QString& connector, const QString& wallpaperPath) const
+{
+    return m_apply == Progress::Working && m_applying.contains(connector) && m_applyWallpaper == wallpaperPath;
+}
+
+std::optional<ApplyController::Pair> ApplyController::selectedPair() const
 {
     const Wallpaper open = m_library.selectedWallpaper();
     const DraftFor selected{m_kscreen.selectedOutput(), open.filePath};
     if (m_draftFor != selected || selected.connector.isEmpty() || !open.usable()) {
-        return;
+        return std::nullopt;
     }
-    rememberOn(selected.connector, open, refused);
+    return Pair{selected.connector, selected.wallpaperPath, pictureKeysOf(open)};
+}
+
+QVariantMap ApplyController::mayHold(const Pair& of) const
+{
+    const QVariantMap known = m_heldBack.values(of.connector, of.wallpaperPath);
+    const QVariantMap remembered = m_remembered.values(of.connector, of.wallpaperPath);
+    QVariantMap may;
+    for (const QString& key : of.pictureKeys) {
+        may.insert(key, known.contains(key) ? known.value(key).toStringList() : QStringList(pictureIn(remembered, key)));
+    }
+    return may;
+}
+
+void ApplyController::noteMayHold(const Pair& of, QVariantMap may)
+{
+    const QVariantMap remembered = m_remembered.values(of.connector, of.wallpaperPath);
+    may.removeIf([&](const QVariantMap::iterator& it) { return it.value().toStringList() == QStringList(pictureIn(remembered, it.key())); });
+    m_heldBack.remember(of.connector, of.wallpaperPath, may);
+}
+
+void ApplyController::noteSending(const Pair& to, const std::optional<QVariantMap>& holds, const QVariantMap& values)
+{
+    QVariantMap may = mayHold(to);
+    for (auto it = may.begin(); it != may.end(); ++it) {
+        QStringList list = it.value().toStringList();
+        if (holds) {
+            list.append(pictureIn(*holds, it.key()));
+        }
+        list.append(pictureIn(values, it.key()));
+        list.removeDuplicates();
+        it.value() = list;
+    }
+    noteMayHold(to, std::move(may));
+}
+
+void ApplyController::noteHolds(const Pair& on, const QVariantMap& holds)
+{
+    QVariantMap may;
+    for (const QString& key : on.pictureKeys) {
+        may.insert(key, QStringList(pictureIn(holds, key)));
+    }
+    noteMayHold(on, std::move(may));
+}
+
+void ApplyController::remember(Refused refused)
+{
+    if (const std::optional<Pair> pair = selectedPair()) {
+        rememberOn(pair->connector, m_library.selectedWallpaper(), refused);
+    }
 }
 
 void ApplyController::rememberOn(const QString& connector, const Wallpaper& open, Refused refused)
@@ -856,29 +1007,54 @@ void ApplyController::sendLive()
     }
     // One at a time to a screen, the latest values next: a slider moves faster than the daemon answers.
     if (const auto inFlight = m_sending.find(m_live->monitorId); inFlight != m_sending.end()) {
-        inFlight->next = Queued{*m_live, m_library.sentValues()};
+        inFlight->next = Queued{*m_live, m_library.sentValues(), inFlight->next && inFlight->next->again};
         return;
     }
     // Whether a daemon not read yet holds the wallpaper is for followStatus() to find, once it is.
     if (!m_live->sent && m_daemon.state() != DaemonClient::State::Ready) {
         return;
     }
-    const QVariantMap values = m_library.sentValues();
-    if (values == m_live->sent) {
+    const QVariantMap whole = m_library.sentValues();
+    if (const auto takes = m_daemon.takesPictures(); takes && sendable(*takes, m_live->pictureKeys, whole) == m_live->sent) {
+        noteHolds(m_live->pair(), *m_live->sent);
         return;
     }
-    sendTo(*m_live, values);
+    sendTo(*m_live, whole);
 }
 
-void ApplyController::sendTo(const Live& to, const QVariantMap& values)
+void ApplyController::sendAgain()
 {
-    m_sending.insert(to.monitorId, InFlight{Queued{to, values}, std::nullopt});
+    if (!m_live) {
+        return;
+    }
+    if (const auto inFlight = m_sending.find(m_live->monitorId); inFlight != m_sending.end()) {
+        inFlight->next = Queued{*m_live, m_library.sentValues(), true};
+    } else if (m_live->sent) {
+        const Live to = *m_live;
+        const QVariantMap whole = m_library.sentValues();
+        const bool differs = sendable(m_daemon.takesPictures().value_or(true), to.pictureKeys, whole) != to.sent;
+        sendTo(to, whole);
+        // The daemon takes only what it holds already for the same file chosen again.
+        if (const auto sending = m_sending.find(to.monitorId); differs && sending != m_sending.end()) {
+            sending->next = Queued{to, whole, true};
+        }
+    } else {
+        sendLive();
+    }
+}
+
+void ApplyController::sendTo(const Live& to, const QVariantMap& whole)
+{
+    m_sending.insert(to.monitorId, InFlight{Queued{to, whole}, std::nullopt});
     const quint64 id = to.id;
     const int monitorId = to.monitorId;
     // An accepted SetWallpaperWithProperties is read back on the daemon's ConfigChanged; SetWallpaperProperties
     // and a refused call are not.
     const bool announced = !to.sent;
-    auto done = [this, id, monitorId, values, announced](std::expected<void, QString> set) {
+    const auto done = [this, to, id, monitorId, announced](const QVariantMap& values, std::expected<void, QString> set) {
+        if (set) {
+            noteHolds(to.pair(), values);
+        }
         if (m_live && m_live->id == id) {
             const QString error =
                 set ? QString() : withReason(tr("A change was not applied to %1.").arg(m_live->connector), set.error());
@@ -893,10 +1069,13 @@ void ApplyController::sendTo(const Live& to, const QVariantMap& values)
         std::optional<Queued> next = m_sending.take(monitorId).next;
         if (next && set && next->live.id == id) {
             next->live.sent = values;
+        } else if (next && !set) {
+            next->again = false;
         }
         if (next && m_live && next->live.id == m_live->id) {
-            sendLive();
-        } else if (next && next->values != next->live.sent) {
+            next->again ? sendAgain() : sendLive();
+        } else if (next && (next->again || sendable(m_daemon.takesPictures().value_or(true), next->live.pictureKeys, next->values) !=
+                                               next->live.sent)) {
             // The link it was asked on has ended: its screen still gets the last values the user set there.
             sendTo(next->live, next->values);
         } else if (!announced || !set) {
@@ -905,12 +1084,21 @@ void ApplyController::sendTo(const Live& to, const QVariantMap& values)
             m_daemon.refresh();
         }
     };
-    if (to.sent) {
-        m_daemon.setProperties(this, to.monitorId, values, std::move(done));
-    } else {
-        // Addressed by wallpaper: a monitor addressed alone may hold another one now.
-        m_daemon.setWallpaper(this, to.type, to.assetPath, to.monitorId, values, std::move(done));
-    }
+    m_daemon.withTakesPictures(this, [this, to, whole, done](std::expected<bool, QString> takes) {
+        if (!takes) {
+            done({}, std::unexpected(takes.error()));
+            return;
+        }
+        const QVariantMap values = sendable(*takes, to.pictureKeys, whole);
+        noteSending(to.pair(), to.sent, values);
+        const auto answered = [done, values](std::expected<void, QString> set) { done(values, std::move(set)); };
+        if (to.sent) {
+            m_daemon.setProperties(this, to.monitorId, values, answered);
+        } else {
+            // Addressed by wallpaper: a monitor addressed alone may hold another one now.
+            m_daemon.setWallpaper(this, to.type, to.assetPath, to.monitorId, values, answered);
+        }
+    });
 }
 
 } // namespace wallpaperx

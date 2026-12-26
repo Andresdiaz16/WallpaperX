@@ -24,6 +24,18 @@ class Device;
 class OffscreenTargetManager;
 struct OffscreenTarget;
 
+// What a pipeline's caller lends its decode thread, and asks of it. What the functions, either of which may be empty, refer to must
+// outlive the pipeline.
+struct VideoDecodeHooks {
+    // Wraps each decode the thread makes, as DecodeAhead::Around: whatever names the work for
+    // whoever has to know which file the thread is decoding.
+    DecodeAhead::Around around;
+    // As DecodeAhead::Ready: a takeReady() that answered Pending is worth calling again.
+    DecodeAhead::Ready ready;
+    // The thread, where it can be had, decodes from the first picture on, whatever the path.
+    bool fromStart = false;
+};
+
 // Takes one video file onto offscreen targets a picture per call: decode, then one draw per target. Paces
 // nothing -- each call shows the next picture whenever it is made. A looping pipeline shows the
 // first picture in the call after the last, on the same renderer when their shape matches.
@@ -49,13 +61,16 @@ struct OffscreenTarget;
 // Pictures are decoded on a thread of its own, a few ahead (DecodeAhead), when the device's queues are
 // internally synchronised and the thread can be had: from the second picture on for a stream the device
 // decodes, and from the first, whatever the path, for a decoder whose start reads the file up to its
-// position first (VideoDecoder::startPending()). Such a stream stays on that thread if it then settles in
+// position first (VideoDecoder::startPending()) or a caller that asks for it (DecodeHooks::fromStart). Such a
+// stream stays on that thread if it then settles in
 // software. Every other picture is decoded on the calling thread. A start's read is unbounded by any drop
-// limit, and a call that waits for a picture -- renderNext(), decodeNext(), decodeWithin() -- holds the
+// limit, and a call that waits for a picture -- renderNext(), decodeNext(), and decodeWithin() given no
+// `until` -- holds the
 // calling thread, and every screen it draws, for the whole read, with or without the thread: a late start
-// in a large FLV or NUT file is a long hold. Only takeReady() leaves the calling thread free during it, and
-// only where the thread runs. Only takeReady(), decodeWithin() and leaveUnshown() set what that thread's
-// decodes skip.
+// in a large FLV or NUT file is a long hold. Only takeReady(), look(), decodeWithin() and leaveUnshown() set
+// what that thread's decodes skip.
+//
+// A pipeline shows its pictures either on a manager's targets, by draw(), or into images of the caller's, by drawInto().
 //
 // GPU thread only, destruction included. Must be destroyed before the Device. Destruction waits
 // for the decode thread to leave the decode call it is in; a start's read is given up at its next packet.
@@ -64,20 +79,13 @@ public:
     using Playback = PictureSource::Playback;
     using PictureTiming = wallpaperx::PictureTiming;
 
-    // What the caller lends the decode thread. Both are optional; what they refer to must outlive
-    // this pipeline.
-    struct DecodeHooks {
-        // Wraps each decode the thread makes, as DecodeAhead::Around: whatever names the work for
-        // whoever has to know which file the thread is decoding.
-        DecodeAhead::Around around;
-        // As DecodeAhead::Ready: a takeReady() that answered Pending is worth calling again.
-        DecodeAhead::Ready ready;
-    };
+    using DecodeHooks = VideoDecodeHooks;
+    using Until = DecodeAhead::Until;
 
     // Opens `file`; nothing is decoded before the first call, but by a decode thread started here for a start
     // that reads the file first, as above. That call shows the picture at `startAt` when one is given, as
     // VideoDecoder's constructor describes. Throws what that constructor throws.
-    VideoPipeline(Device& device, const std::string& file, const std::string& shaderDir,
+    VideoPipeline(Device& device, const VideoFile& file, const std::string& shaderDir,
                   Playback playback = Playback::Once, std::optional<StreamPosition> startAt = std::nullopt,
                   DecodeHooks hooks = {});
 
@@ -102,6 +110,10 @@ public:
     // YcbcrRenderer::place() refuses, and otherwise throws as renderNext() does.
     bool decodeNext();
     void draw(OffscreenTargetManager& targets, const OffscreenTarget& target, const Placement& placement);
+    // draw() onto a picture the caller keeps and samples itself, on the same queue: OffscreenTargetManager::kFormat, its
+    // framebuffer made for createOffscreenRenderPass()'s pass. Its own batch, not waited for:
+    // it leaves the picture in kRenderedLayout, and every batch submitted later reads what it drew.
+    void drawInto(const OffscreenTarget& picture, const Placement& placement);
 
     // decodeNext() without the conversion, that gives up for now once the decoder has dropped
     // `dropLimit` pictures on its way to the next one it returns, as VideoDecoder::next(dropLimit)
@@ -110,13 +122,18 @@ public:
     // PictureSkip: a skipped picture is never returned, so the next one's timing spans it. Once a
     // decode thread runs, the dropping is the thread's, and this waits for the next picture.
     //
-    // Pending is takeReady()'s alone.
+    // From `until` on it waits for no decode thread, Pending, and decodes no further here, Dropping.
+    //
+    // Pending: a decode thread has no picture ready, and the ready hook is called once it has one.
     enum class Decode { Decoded, Exhausted, Dropping, Pending };
-    Decode decodeWithin(uint32_t dropLimit, PictureSkip skip = PictureSkip::Nothing);
+    Decode decodeWithin(uint32_t dropLimit, PictureSkip skip = PictureSkip::Nothing, Until until = Until::max());
 
-    // decodeWithin(1, skip) that never waits for a decode thread: Pending when it has no picture
-    // ready, and the ready hook is called once it has one.
-    Decode takeReady(PictureSkip skip);
+    // decodeWithin(1, skip, until) that never waits for a decode thread.
+    Decode takeReady(PictureSkip skip, Until until = Until::max());
+
+    // decodeWithin(1, skip, until) of the picture after the one decoded last, which it leaves as it is: `next` is given that
+    // one's timing, and the next call of those above takes it.
+    Decode look(std::optional<PictureTiming>& next, PictureSkip skip, Until until);
 
     // Converts the picture decoded last unless it already is. A caller that draws under a lock calls
     // it first, so the lock waits on the draws alone. Throws as decodeNext() does, leaving the
@@ -126,6 +143,10 @@ public:
     // When the picture draw() shows belongs on screen, as the decoder reported it. Throws
     // std::logic_error before the first picture.
     PictureTiming timing() const;
+
+    // The size of the picture decoded last as it is shown: what can be seen of it, turned as it says. Throws std::logic_error before
+    // the first picture.
+    VkExtent2D pictureExtent() const;
 
     // As VideoDecoder::deepestSkip(), as of the picture decoded last.
     PictureSkip deepestSkip() const { return m_deepest; }
@@ -157,11 +178,13 @@ public:
     // As VideoDecoder's, read when the pipeline is opened.
     std::chrono::nanoseconds timelineStart() const { return m_origin; }
     std::optional<std::chrono::nanoseconds> declaredEnd() const { return m_declaredEnd; }
+    StreamClock clock() const { return m_clock; }
 
 private:
     enum class Waiting { ForPicture, Never };
     // No `skip` decodes the whole stream on this thread and leaves a decode thread's level as it is.
-    Decode decode(std::optional<uint32_t> dropLimit, std::optional<PictureSkip> skip, Waiting waiting);
+    Decode decode(std::optional<uint32_t> dropLimit, std::optional<PictureSkip> skip, Waiting waiting, Until until = Until::max());
+    PictureSource::Step decodeHere(std::optional<uint32_t> dropLimit, std::optional<PictureSkip> skip, Until until);
     Decode accept(DecodeAhead::Item item);
     void hold(PictureSource::Picture picture);
     void decodeAheadIfSafe();
@@ -171,6 +194,8 @@ private:
     DecodeHooks m_hooks;
     // Who decodes: this thread, until a decode thread takes the source over.
     std::variant<std::unique_ptr<PictureSource>, std::unique_ptr<DecodeAhead>> m_decoding;
+    // Decoded by this thread for look(), and not taken yet.
+    std::optional<PictureSource::Picture> m_looked;
     // The system had no thread to give, so this thread decodes for good.
     bool m_noDecodeThread = false;
     PictureSkip m_deepest;
@@ -178,6 +203,7 @@ private:
     // Where every ShowGrid for this file is laid from, read before a decode thread owns the decoder.
     std::chrono::nanoseconds m_origin;
     std::optional<std::chrono::nanoseconds> m_declaredEnd;
+    StreamClock m_clock;
     // Null until the first picture is converted.
     std::unique_ptr<YcbcrRenderer> m_renderer;
     // The picture decoded last, while it is not converted yet.

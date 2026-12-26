@@ -10176,7 +10176,7 @@ void runCompactSaveChecks() {
     //       whole, though indented it would be over the limit a start refuses.
     // WHY-THIS-SHAPE: the indented size is asserted over the limit, so this cannot pass on a config
     //       small enough that the writer's layout never mattered.
-    // CONTROL: backend/daemon/config_store.cpp, control_batch, re-run 2026-11-12 (T28b) at the 2 MiB cap: serialise()'s
+    // CONTROL: backend/daemon/config_store.cpp, control_batch, re-run 2026-12-26 (T78b) at the 3 MiB cap: serialise()'s
     //       `root.dump()` made `root.dump(2)` -> red, "FAIL: a config of 3600 rows is saved and read back whole".
     const PersistedConfig fits = propertyRows(3600);
     const SaveResult saved = store.save(fits);
@@ -10192,9 +10192,9 @@ void runCompactSaveChecks() {
 
     // GOAL: S15.650 -- a save whose compact text is still over the limit is refused with a reason,
     //       and the file on disk is left as it was.
-    // CONTROL: backend/daemon/config_store.cpp, control_batch, re-run 2026-11-12 (T28b) at the 2 MiB cap: save()'s
+    // CONTROL: backend/daemon/config_store.cpp, control_batch, re-run 2026-12-26 (T78b) at the 3 MiB cap: save()'s
     //       `if (text.size() > kMaxBytes)` made `if (false)` -> red, "FAIL: a save over the limit is refused and the file kept".
-    const SaveResult over = store.save(propertyRows(4800));
+    const SaveResult over = store.save(propertyRows(7200));
     const bool refused = !over.error.empty() && readFile(file) == text;
     check(refused, "a save over the limit is refused and the file kept");
     if (!refused) std::fprintf(stderr, "  save error '%s', file now %zu bytes\n", over.error.c_str(), readFile(file).size());
@@ -10204,9 +10204,9 @@ void runCompactSaveChecks() {
     //       numbers) save and load whole under the config cap.
     // WHY-THIS-SHAPE: the file is asserted over 1 MiB, so this is graded against the raised cap and cannot
     //       pass on rows too small to need it; control bytes are the longest a path or name can be written.
-    // CONTROL: backend/daemon/config_store.h kMaxBytes `2u << 20` made `1u << 20`, control_batch 2026-11-12
-    //       (T28b), reverted -> red, "FAIL: 32 monitors at every limit save and load whole under the cap" (beside
-    //       the two 3600-row lines, which are sized for 2 MiB too).
+    // CONTROL: backend/daemon/config_store.h kMaxBytes `3u << 20` made `1u << 20`, control_batch 2026-12-26
+    //       (T78b), reverted -> red, "FAIL: 32 monitors at every limit save and load whole under the cap" (beside
+    //       the two 3600-row lines, which are sized for 3 MiB).
     {
         std::string properties = "{";
         for (std::size_t k = 0; k < wallpaperx::kMaxProperties; ++k) {
@@ -10255,11 +10255,11 @@ void runCompactSaveChecks() {
     // WHY-THIS-SHAPE: both sizes are asserted first -- on disk under, saved over -- so the refusal cannot
     //       be the on-disk gate's; a file that grows but stays under is then loaded and saved, so the
     //       refusal is about growth past the limit and not about short number forms.
-    // CONTROL: backend/daemon/config_store.cpp, control_batch, re-run 2026-11-12 (T28b) at the 2 MiB cap: load()'s
+    // CONTROL: backend/daemon/config_store.cpp, control_batch, re-run 2026-12-26 (T78b) at the 3 MiB cap: load()'s
     //       `if (saved > kMaxBytes)` made `if (false)` -> red, "FAIL: a file whose saved form is over the limit is
     //       refused at load and marked safe to copy aside". Reverted.
     {
-        const std::string grows = shortNumbers(5200);
+        const std::string grows = shortNumbers(7800);
         const nlohmann::json parsed = nlohmann::json::parse(grows, nullptr, false);
         const bool staged = !parsed.is_discarded() && grows.size() <= ConfigStore::kMaxBytes &&
                             parsed.dump().size() > ConfigStore::kMaxBytes && writeFile(file, grows);

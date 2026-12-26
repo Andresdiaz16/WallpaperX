@@ -7,6 +7,7 @@
 #include "particle_reader.h"
 #include "we_read_object.h"
 #include "shader_program.h"
+#include "texture.h"
 #include "we_numbers.h"
 #include "daemon/log_escape.h"
 
@@ -772,6 +773,12 @@ Read<EffectTarget> effectTarget(const Json& written, Notes& notes)
         return *read;
     };
     if (auto why = readMember(fbo, "scale", out.scale, scale)) return fail(std::move(*why));
+    const auto fit = [](const Json& value) -> Read<std::int64_t> {
+        const auto read = whole(value);
+        if (!read || *read < 1 || *read > kMaxTextureDimension) return fail(std::format("is not a whole number from 1 to {}", kMaxTextureDimension));
+        return *read;
+    };
+    (void)keepMember(fbo, "fit", out.fit, fit);
     // Every target is held as four 8-bit channels, whatever it asks for.
     if (const Json& format = member(fbo, "format"); !format.is_null()) {
         if (!format.is_string()) return fail("format is not text");
@@ -1727,6 +1734,10 @@ std::string_view kindName(NotDrawn::Kind kind)
         return "effects-reach";
     case NotDrawn::Kind::Video:
         return "video";
+    case NotDrawn::Kind::VideoStill:
+        return "video-still";
+    case NotDrawn::Kind::VideoMemory:
+        return "video-memory";
     case NotDrawn::Kind::CameraShake:
         return "camera-shake";
     case NotDrawn::Kind::CameraView:
@@ -1775,7 +1786,7 @@ namespace {
 enum class Part {
     Effects, Scripts, SoundReactive, Clicks, Text, Anchored, Spacing, Dates, Tilted, Particles, Sound, Puppet, Swinging, Mesh, Layer, Video,
     CameraShake, CameraView, Unknown, Rearranged,
-    Reach, LeftOut, Stopped, Fonts
+    Reach, VideoStill, LeftOut, Stopped, Fonts
 };
 constexpr std::size_t kParts = std::size_t(Part::Fonts) + 1;
 // Fonts the sentence names at most.
@@ -1835,6 +1846,9 @@ Part partOf(NotDrawn::Kind kind)
         return Part::Reach;
     case Video:
         return Part::Video;
+    case VideoStill:
+    case VideoMemory:
+        return Part::VideoStill;
     case CameraShake:
         return Part::CameraShake;
     case CameraView:
@@ -1902,6 +1916,9 @@ std::string partlySupported(const std::vector<NotDrawn>& items)
             if (!has(Kind::Moved)) return "parts its scripts add, remove or reorder";
             return has(Kind::Rearranged) ? "parts its scripts add, remove, reorder or move" : "parts its scripts move";
         case Part::Reach: return "some effects reach further than they should";
+        case Part::VideoStill:
+            return has(Kind::VideoStill) ? "some of its videos stand still, as too many would play at once"
+                                         : "some of its videos stand still, as there is too little graphics memory to play them all";
         case Part::LeftOut: return "some animations are left out";
         case Part::Stopped: {
             const bool all = std::ranges::any_of(items, [](const NotDrawn& i) { return i.kind == Kind::ScriptsStopped && i.what.empty(); });
@@ -1922,7 +1939,7 @@ std::string partlySupported(const std::vector<NotDrawn>& items)
         text += words(Part(part));
     }
     // These stay this way for good, so they are not among what is "not drawn yet".
-    for (const Part part : {Part::Reach, Part::LeftOut, Part::Stopped, Part::Fonts}) {
+    for (const Part part : {Part::Reach, Part::VideoStill, Part::LeftOut, Part::Stopped, Part::Fonts}) {
         if (!present[std::size_t(part)]) continue;
         text += text.empty() ? "partly supported: " : "; ";
         text += words(part);
@@ -2147,13 +2164,13 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
             const Material& material = scene.materials.at(placed.system->material);
             if (looked.insert(&material).second) listOnce(missesOf(placed.system->material), id, "particles' constant ", constants);
             for (const MaterialPass& pass : material.passes) {
-                // Particles show none of these, album pictures neither; a slot that names no other the renderer refuses.
+                // Particles show none of the system's, album pictures neither; a slot that names no other the renderer refuses.
                 for (std::size_t slot = 0; slot < pass.userTextures.size(); ++slot) {
                     const auto* system = std::get_if<SystemTexture>(&pass.userTextures[slot]);
                     if (system != nullptr && system->name.starts_with(kMediaTexturePrefix)) {
                         tell(NotDrawn::Kind::Media, sanitizeForLog(system->name, 256, LogFraming::Bare));
-                    } else if (!std::holds_alternative<std::monostate>(pass.userTextures[slot]) && slot < pass.textures.size() && pass.textures[slot]) {
-                        add(std::format("the user's own texture {}", slot));
+                    } else if (system != nullptr && slot < pass.textures.size() && pass.textures[slot]) {
+                        add(std::format("the system's own texture {}", slot));
                     }
                 }
             }

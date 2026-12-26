@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <span>
 
@@ -22,6 +23,29 @@ struct PointerOver {
 };
 // Nothing: away from the desktop -- over a window, on another screen, or gone -- which leaves no button down.
 using Pointer = std::optional<PointerOver>;
+
+// What a renderer knows of the pointer, for the one that goes on in its place (SceneRenderer::goOnFrom()).
+struct PointerKept {
+    // Where it last was over the screen, as fractions of it; and what the renderer was last told.
+    std::array<double, 2> at{0.5, 0.5};
+    Pointer told;
+    // A press no frame has shown.
+    bool pressDue = false;
+    // Not told of it since: SceneRenderer::pointerStood().
+    bool stood = true;
+    void stand()
+    {
+        stood = true;
+        pressDue = false;
+    }
+    std::uint64_t revision = 0;
+    // Where the camera parallax is and where it eases to, each way -1 to 1 from the middle, y up; nothing where the scene has none.
+    struct Camera {
+        std::array<double, 2> at{};
+        std::array<double, 2> aim{};
+    };
+    std::optional<Camera> camera;
+};
 
 // The states a pointer went through since they were last taken, in order: every arrival, departure, press and release where
 // it happened, and after each the last of the moves that followed it. `Over` has a `leftDown`. At kMost, room is made by

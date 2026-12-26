@@ -36,12 +36,19 @@
 // keepsCanvases() is drawn for one screen: screens drawn at their own moments would step it at their
 // combined rate, and one reading the frame behind it would carry its picture into another's.
 //
+// A texture that is a video plays (scene_video.h): it stands where the scene's clock has it, or a script put it. Only those a draw
+// shown now samples are decoded, each once however many draws do, by the prepare() of a frame; and at most kMostSceneVideos at a time,
+// or as many as half the limit holds the decoders of, one at least where the rest of the scene leaves room for it: any more stand
+// still, which notDrawn() says, until one of those is hidden. Decoders are counted in the limit, and no scene is refused for want of
+// room for them; of the videos hidden, only the two seen last keep theirs, to go on at once.
+//
 // It draws only when asked: nextChange() says when the picture next differs, so a scene with
 // nothing moving is drawn once.
 //
 // Descriptor sets of its own on every descriptor tier, with the binding layout shader_layout.h gives.
 // GPU thread only, destruction included; must be destroyed before the Device.
 
+#include "daemon/we_compat/chosen_texture.h"
 #include "daemon/we_compat/particle_copies.h"
 #include "daemon/we_compat/scene.h"
 #include "daemon/we_compat/scene_files.h"
@@ -51,6 +58,7 @@
 #include "daemon/we_compat/picture_copy.h"
 #include "daemon/we_compat/texture_plan.h"
 #include "daemon/we_scripts/scene_scripts.h"
+#include "scene_video.h"
 #include "we_project.h"
 
 #include "renderers/renderer_base.h"
@@ -116,6 +124,11 @@ struct SceneMemory {
     const PictureCopies* copies = nullptr;
 };
 
+// The scene does not fit its SceneMemory, whatever is made smaller.
+struct SceneTooLarge : WallpaperContentError {
+    using WallpaperContentError::WallpaperContentError;
+};
+
 // The longest a scene being built waits for its scripts' first answer, which takes a few milliseconds. Past it the
 // scene is drawn without, and what they give is taken once it comes.
 inline constexpr std::chrono::milliseconds kFirstScriptsWait{500};
@@ -143,6 +156,9 @@ struct SceneScripting {
 struct PictureCopyUnreadable : WallpaperContentError {
     using WallpaperContentError::WallpaperContentError;
 };
+
+// The most videos of one scene decoded at a time.
+inline constexpr std::size_t kMostSceneVideos = 8;
 
 // The most a scene's text pictures take together, out of SceneMemory::limit: past it they are
 // drawn smaller. The basis is in PLAN.md, "Stage 3c-1 bounds".
@@ -182,8 +198,10 @@ public:
         // Draws whose shader moves with g_Time, particle systems running, and layers whose effects carry their picture over
         // from frame to frame: continuously, so at whatever rate frames are drawn.
         std::size_t timeShaders = 0;
+        // Videos playing, each at its own pace.
+        std::size_t videos = 0;
 
-        bool still() const { return keyframed == 0 && puppetLayers == 0 && spriteSheets == 0 && timeShaders == 0; }
+        bool still() const { return keyframed == 0 && puppetLayers == 0 && spriteSheets == 0 && timeShaders == 0 && videos == 0; }
     };
 
     // The target the renderer will be drawn on first, laid out as it will be, which the effects'
@@ -213,10 +231,14 @@ public:
     // are the item's settings at their current values, which bound values take; the scene starts at time 0.
     // `scene` is not kept. Null `scripting`: its scripts are not run, which notDrawn() says. Their screen is
     // `first`'s target. Reading and unpacking a texture and compiling a program run under `giveWay`'s await(),
-    // with a step() between any two pieces of the rest; what those throw passes through.
+    // with a step() between any two pieces of the rest; what those throw passes through. `chosen` reads the pictures the user chose for the
+    // scene's own textures (Setting::Type::SceneTexture), under await() too; without it, and for one it cannot read, the scene's own
+    // stands there. `videos`: what the scene's videos are played with; without it a layer showing one is refused. Throws where there is
+    // no memory for one of them, unless SceneVideoMeans::withoutRoom.
     SceneRenderer(Device& device, const Scene& scene, const SceneFiles& files, const ShaderCompiler& compiler,
                   std::span<const Setting> settings, std::optional<FirstTarget> first = std::nullopt, GiveWay& giveWay = GiveWay::inPlace(),
-                  const SceneMemory& memory = {}, SceneScripting* scripting = nullptr);
+                  const SceneMemory& memory = {}, SceneScripting* scripting = nullptr, const ChosenTextureReader& chosen = {},
+                  const SceneVideoMeans& videos = {});
     ~SceneRenderer() override;
 
     // What compileAhead() did: the programs it asked for, and those the compiler process failed at -- crashed,
@@ -239,8 +261,8 @@ public:
 
     // Gives each setting named the value given (adding one the renderer was not told of), for every
     // later record(). True when a value changed, so the picture may have and a frame is due now.
-    // Nothing is rebuilt: no setting changes a compiled program or a texture, the scene reader
-    // refusing a scene whose compile switch is bound to one. A layer's size is the exception to
+    // Nothing is rebuilt: no setting changes a compiled program, the scene reader
+    // refusing a scene whose compile switch is bound to one, and a picture's changes nothing here. A layer's size is the exception to
     // "live": one bound to a setting stays as constructed (logged then). A text layer's new words, font,
     // font size, alignment and limits are shown from the next prepare() on; a font the system has nothing
     // for either leaves the one it has.
@@ -252,19 +274,26 @@ public:
     SceneScripts* scripts() const { return m_scripts.get(); }
     // To hand on to another renderer of the scene (SceneScripting::scripts).
     const std::shared_ptr<SceneScripts>& sharedScripts() const { return m_scripts; }
+    // One built with another's scripts and particles takes that one's place from here on: they go by the pictures this one shows, where
+    // the user chose others.
+    void putToUse();
     // The same of its particles (SceneScripting::particles); null for a scene that draws none.
     const std::shared_ptr<SceneParticles>& sharedParticles() const { return m_particles; }
-    // Another one after what the scripts change of the picture, after another album picture where one is shown, and after other
-    // levels of the sound where something seen moves with it: not after what nobody sees, a hidden layer's place or a field not
-    // drawn.
+    // Another one after what the scripts change of the picture, after another album picture where one is shown, after a video's next
+    // picture, there or decoded at last, and after other levels of the sound where something seen moves with it: not after what
+    // nobody sees, a hidden layer's place or a field not drawn.
     struct ScriptRevision {
         std::uint64_t fields = 0;
         // MediaState::pictureSerial.
         std::uint64_t album = 0;
         std::uint64_t sound = 0;
+        std::uint64_t video = 0;
         bool operator==(const ScriptRevision&) const = default;
     };
     ScriptRevision scriptRevision() const;
+    // Brings every video shown now to where it stands at time(). The next prepare() for the same time then does not, and so waits for
+    // no decoder.
+    void advanceVideos();
 
     // What plays on the computer, for the scripts (SceneScripts::setMedia()) and for the layers that show the song's album
     // picture or the one before it. Where there is none a layer shows its own picture, or nothing without one. The pictures
@@ -291,10 +320,21 @@ public:
     bool followsPointer() const;
     // Where the pointer went over that screen, `width` by `height` pixels with the canvas laid on it as place() left it, at the
     // scene's time `seconds`, each state in turn: its scripts are told of them all, and the next frame shows the last.
-    // pointerRevision() moves where that changes what a frame shows; and where the camera parallax eases after it,
-    // nextChange() wants a frame at every time until it is still.
+    // An empty trail says that it is as it was told last. One that comes back from away, or in the first trail since
+    // pointerStood(), begins where it comes in. A press is its button going down while it is over the screen: one that comes in
+    // with the button down is held, not pressed. It is shown by one step however short or long it was, and by none if that first
+    // trail holds it or nothing shown reads the button.
+    // pointerRevision() moves where that changes what a frame shows; and where the camera parallax eases after it, nextChange()
+    // wants a frame at every time until it is still.
     void point(std::span<const Pointer> trail, std::uint32_t width, std::uint32_t height, double seconds);
     std::uint64_t pointerRevision() const { return m_pointerRevision; }
+    // It was not told of the pointer for a while, standing still or not following it.
+    void pointerStood();
+    // What it knows of the pointer at the scene's time `seconds`, and taking that over from the renderer whose place this one takes,
+    // before its first frame: it shows the pointer and the camera where they were, and point() goes on from there. Scripts it
+    // shares with that one are told nothing by it.
+    PointerKept pointerKept(double seconds) const;
+    void goOnFrom(const PointerKept& before, double seconds);
     // The last state point() was given; away before the first.
     const Pointer& pointerTold() const { return m_pointerTold; }
 
@@ -324,17 +364,22 @@ public:
     // stand; ask again after apply(). Nothing: never, so no frame is due until a setting, the placement or the
     // target changes. A time after time(): a keyframe animation's next whole frame on its own fps,
     // until which its values hold, or a sprite sheet's next frame. time() itself: a shader moves with
-    // g_Time, an effect shown carries its picture over from frame to frame, particles live, a puppet's animation plays (or
+    // g_Time, an effect shown carries its picture over from frame to frame and is not resting(), particles live, a puppet's animation plays (or
     // kKeyframeTiming is Continuous and an animation plays), so every frame the caller's frame-rate cap allows
     // differs. A second on where the last prepare() had no memory for a text, an album picture or particles, which the next
     // one then tries again.
     // time() also while the sound moves something seen (setSound()), and for a picture particles are given off by that is still to be
     // looked at, a second after it last was. And the moment tellsAnew() waits for, until it is reached, though the picture may stay as it is.
     std::optional<double> nextChange() const { return orSooner(nextMove()); }
-    // Its two parts: without those second tries, the sound and what follows the pointer, so nothing where motion() is still; and
+    // Its two parts: without those second tries, the sound and what follows the pointer, so nothing where motion() is still, though a video
+    // that stands may owe the picture of the place it was sent to; and
     // that, or the next such try, tellsAnew()'s moment, or time() for the sound or while what follows the pointer has not caught up with
     // it, if sooner.
     std::optional<double> nextMove() const;
+    // The effects shown that carry their picture over from frame to frame have come to rest: a frame at any later time is this
+    // one, until something else changes. So nextMove() asks for none for them, while motion() still counts them. Known from the
+    // GPU a frame or two after they came to it, without waiting or reading a picture back.
+    bool resting() const;
     std::optional<double> orSooner(std::optional<double> nextMove) const;
     Motion motion() const;
 
@@ -444,11 +489,20 @@ public:
     std::vector<NotDrawn> notDrawn() const;
     // What the scene and the programs drawing it ask for and is not done, besides what notDrawn() lists.
     const UnmetList& unmet() const { return m_unmet; }
+    // A picture the user chose that does not show as it is, why, and how that goes on: "is not shown, its file is not found".
+    struct ChosenAmiss {
+        std::string path;
+        std::string what;
+        // Though not as chosen.
+        bool shown = false;
+        bool operator==(const ChosenAmiss&) const = default;
+    };
+    const std::vector<ChosenAmiss>& chosenAmiss() const { return m_chosenAmiss; }
     // For partlySupported() to say of the scene on a screen of this size: of notDrawn() and of what is seen of unmet() and the
     // scripts' own, what the user can miss there. Nothing of a layer that is hidden as the settings stand and that nothing else shows.
     std::vector<NotDrawn> toTell(std::uint32_t width, std::uint32_t height) const;
-    // Whether a text that particles are given off by came to have, or no longer has, fewer places than its size asks for since this was last asked: notDrawn()
-    // lists that.
+    // Whether a text that particles are given off by came to have, or no longer has, fewer places than its size asks for, or other
+    // videos stand still, since this was last asked: notDrawn() lists that.
     bool thinnedAnew() { return std::exchange(m_thinnedAnew, false); }
     // Whether an animation that plays once has turned something off for good since toTell() was asked, which may then say less.
     bool tellsAnew() const { return m_tellAgain && m_seconds >= *m_tellAgain; }
@@ -614,6 +668,14 @@ private:
     void resizeFor(const EffectLayer& layer, const TextLayout& layout);
     // A pool and m_descriptorSets sets from it, not written.
     void allocateSets(VkDescriptorPool& pool, std::vector<VkDescriptorSet>& sets);
+    struct VideoLayer;
+    bool videoSeen(const VideoLayer& video) const;
+    Playhead videoHead(const VideoLayer& video) const;
+    // At that place, 0 where it stands.
+    static double videoRate(const VideoLayer& video, const Playhead& head);
+    // Has hidden videos give up their decoders, the longest hidden first, until no more than `most` of them hold one, and `mostOfAll` of
+    // all, or none is left to; how many still do.
+    std::size_t restHidden(std::size_t most, std::size_t mostOfAll);
     // What m_retired holds that the GPU has finished with.
     void freeRetired() noexcept;
     void releaseRetired(Retired& retired) noexcept;
@@ -641,10 +703,11 @@ private:
     bool hiddenForGood(const Draw& draw) const;
     // It is on, and moves a layer shown or a draw shown reads it.
     bool parallaxShown() const;
-    // Some draw shown reads the pointer, or where it was in the frame before.
-    bool pointerShown(bool last) const;
+    // Some draw shown reads where the pointer is or was in the frame before, that alone, or its button.
+    enum class PointerUse { Place, Last, Button };
+    bool pointerShown(PointerUse use) const;
     // time() where what follows the pointer has not caught up with it: the camera parallax easing, or a draw reading where it
-    // was in the frame before that was not where it is.
+    // was in the frame before that was not where it is, or its button where that is no longer as in the last frame.
     std::optional<double> pointerCatchUp() const;
     // Every node's transform and visibility, every sprite sheet's frame and every puppet's bones, unless m_posed.
     void pose();
@@ -680,6 +743,9 @@ private:
     // And in its pixels.
     Vec2 pointerOnScreen(const PointerOver& state) const;
     void tellScripts(const Pointer& state, double seconds);
+    // Tells them where it is once more if they heard of another place, the screen or the canvas on it having changed; or if they
+    // never heard, unless it stood, when that is not known.
+    void tellScriptsAnew(double seconds);
     // Room for that many particles, or none, in place of what the framing has, which goes to m_retired. A throw changes nothing.
     void makeParticles(Framing& framing, std::uint32_t room);
     // Room for the particles pose() left; where memory is short of it for DrawSmaller, as it was, and the rest are not drawn.
@@ -688,8 +754,45 @@ private:
     void retryShort() noexcept;
     // Those there is room for, into the framing's present place.
     void fillParticles(const Framing& framing);
-    template <class OnField, class OnSheet, class OnTime, class OnPuppet>
-    void eachSource(OnField&& field, OnSheet&& sheet, OnTime&& time, OnPuppet&& puppet) const;
+    template <class OnField, class OnSheet, class OnTime, class OnCarried, class OnPuppet>
+    void eachSource(OnField&& field, OnSheet&& sheet, OnTime&& time, OnCarried&& carried, OnPuppet&& puppet) const;
+    // nextMove() but for the effects that carry their picture over, which `carries` becomes true for.
+    std::optional<double> nextMove(bool& carries) const;
+    // What askStill() needs, where some effect carries its picture over.
+    void makeStill();
+    // Has the GPU count the pixels this frame's step changed in what such effects carry over, unless something else moves too.
+    void askStill(VkCommandBuffer cmd, const Framing& framing);
+    // Seconds since the frame before, as shaders are told: the same again for a frame drawn once more at its time.
+    double frameTime() const;
+    // What shaders are told of the left button.
+    struct Button {
+        // As the step ends, or a press falls in it.
+        bool held = false;
+        // A press falls in it.
+        bool pressed = false;
+        bool operator==(const Button&) const = default;
+    };
+    // A step of the effects that carry their picture over and go on by g_Frametime. They are steps of a simulation whose looks hang
+    // on their length, so a frame sooner than kShortestStep after a step's beginning draws that step again, longer, from the
+    // same picture, and every frame rate above it looks as it does. Stock effects are made for 60 frames a second or fewer.
+    struct TimedStep {
+        double from = 0;
+        double length = 0;
+        // Where the pointer was as it began.
+        Vec2 pointer{0.5, 0.5};
+        Button button;
+    };
+    // A hair under a 60th of a second, so that rounding does not make one frame in some two at 60.
+    static constexpr double kShortestStep = 0.016;
+    // That of the frame now recorded, and which it is to be.
+    TimedStep m_timedStep;
+    // The same for every other draw, whose steps are its frames.
+    Button m_button;
+    TimedStep timedStep() const;
+    // Its effect is stepped so.
+    bool isTimed(const Draw& draw) const;
+    // The pointer did not cross the screen to here.
+    void enterAt(const Vec2& at);
     void fillUniforms(const Region* region, const OffscreenTarget& target, std::uint8_t* blocks) const;
     void releaseFraming(Framing& framing) noexcept;
     void releaseCanvases(std::vector<Canvas>& canvases, AllocatedMemory& memory) noexcept;
@@ -712,6 +815,7 @@ private:
     Device* m_device;
     std::vector<NotDrawn> m_notDrawn;
     UnmetList m_unmet;
+    std::vector<ChosenAmiss> m_chosenAmiss;
     // Every object of the scene, in its order; and where there, by its id.
     std::vector<Showing> m_showing;
     std::unordered_map<std::int64_t, std::size_t> m_showingOf;
@@ -746,6 +850,17 @@ private:
     // The first is a 1x1 white placeholder, for a slot nothing else fills; the second a clear one, for the slot of a picture
     // there is none of.
     std::vector<std::unique_ptr<Uploaded>> m_textures;
+    std::vector<VideoLayer> m_videos;
+    // How many of them may be decoded at a time.
+    std::size_t m_mostDecoding = 0;
+    // advanceVideos()'s: how often it ran, how often a picture changed by it, and how many are failed and how many find no room.
+    std::uint64_t m_videoTurn = 0;
+    std::uint64_t m_videoSerial = 0;
+    // The time it ran for, until a prepare() has made use of that.
+    std::optional<double> m_videosAt;
+    std::array<std::size_t, 2> m_videosAmiss{};
+    // For putToUse().
+    SceneScripts::Setup::Pictures m_scriptPictures;
     std::vector<std::unique_ptr<Compiled>> m_programs;
     // The objects the draws hang from, each after its parent.
     std::vector<Node> m_nodes;
@@ -867,16 +982,68 @@ private:
     };
     std::optional<Parallax> m_parallax;
     // Where the pointer last was over the screen, which it is taken to stay at while away, the middle until then; and where
-    // it was in the last frame and in the one before it, which g_PointerPositionLast reads.
-    PointerOver m_pointer;
+    // it was in the last frame and in the one before it, which g_PointerPositionLast reads. In fractions of the screen, y down.
+    Vec2 m_pointer{0.5, 0.5};
+    Vec2 m_pointerDrawn{0.5, 0.5};
+    Vec2 m_pointerBefore{0.5, 0.5};
+    // Its button was pressed since the last frame.
+    bool m_pressDue = false;
+    // pointerStood(), or never told; until told again.
+    bool m_pointerStood = true;
     Pointer m_pointerTold;
-    // The screen it is over, as last told or prepared for; and where in the scene's units its scripts last heard it was, which moves
-    // with the canvas on the screen too.
+    // The screen it is over, as last told or prepared for.
     std::array<std::uint32_t, 2> m_pointerScreen{};
-    Vec2 m_pointerHeard{};
-    std::array<double, 2> m_pointerDrawn{0.5, 0.5};
-    std::array<double, 2> m_pointerBefore{0.5, 0.5};
     std::uint64_t m_pointerRevision = 0;
+    // The last frame submitted: its time, and frameTime() in it. A scene that rested or stood goes on as after one long frame,
+    // not as after all of that time.
+    static constexpr double kLongestFrame = 0.1;
+    struct LastFrame {
+        double at = 0;
+        double length = 0;
+        Button button;
+        TimedStep step;
+    };
+    std::optional<LastFrame> m_lastFrame;
+    // A frame now is that one once more, and is told the same.
+    bool drawnAgain() const { return m_lastFrame && m_lastFrame->at == m_seconds; }
+    // As a frame at another time is told it.
+    Button buttonNow() const;
+    // That is not what the last frame was told, or was not all.
+    bool buttonOwed() const;
+
+    // The canvases of effects that carry their picture over, each with a descriptor set of its own from m_carriedSets on.
+    struct Carried {
+        std::size_t layer = 0;
+        std::size_t effect = 0;
+        std::size_t canvas = 0;
+    };
+    std::vector<Carried> m_carried;
+    std::uint32_t m_carriedSets = 0;
+    // All a frame depends on besides the time: another when something changes that is not of itself, the last counting apply(), the
+    // canvases, the screen and post-processing.
+    struct StillFor {
+        ScriptRevision scripts;
+        std::uint64_t pointer = 0;
+        std::uint64_t given = 0;
+        bool operator==(const StillFor&) const = default;
+    };
+    std::uint64_t m_given = 0;
+    StillFor stillFor() const;
+    // By the query of the same place, what a frame asked: answered once `frame` is done, and good until something else moves.
+    struct StillQuestion {
+        StillFor of;
+        std::optional<double> until;
+        std::optional<Device::SubmitTicket> frame;
+    };
+    std::array<std::optional<StillQuestion>, 4> m_stillQuestions;
+    std::uint32_t m_stillNext = 0;
+    // The one the frame being recorded asks.
+    std::optional<std::uint32_t> m_stillAsked;
+    VkQueryPool m_stillQueries = VK_NULL_HANDLE;
+    VkRenderPass m_stillPass = VK_NULL_HANDLE;
+
+    VkFramebuffer m_stillTarget = VK_NULL_HANDLE;
+    VkPipeline m_stillPipeline = VK_NULL_HANDLE;
     // Post-processing lets the glow be drawn; its own settings may still have it off.
     bool glowDrawn() const { return m_glow && m_postProcessing != PostProcessing::Disabled; }
     bool readsFrame() const { return m_layersReadFrame || glowDrawn(); }

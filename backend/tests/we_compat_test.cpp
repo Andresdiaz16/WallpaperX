@@ -1421,13 +1421,14 @@ void listFolder(const fs::path& folder, bool recursive, const std::function<void
 
 // The user's own items, read in place: every scene package opens, and every texture in it and in the
 // install's assets folder decodes.
-// GOAL: every real package opens and every real texture decodes, but those known_real_items.h lists,
-//       which fail for the reason given there; a folder or file the run could not read is a harness
+// GOAL: every real package opens and every real texture decodes or is found to be a video, which the renderer
+//       plays, but those known_real_items.h lists, which fail for the reason given there; a folder or file the run could not read is a harness
 //       fault, never a pass and never blamed on the decoder.
 // CONTROL: test side, on a synthetic steamapps folder holding an unlistable item folder and an unreadable
 //       assets texture: "FAIL (harness): could not list ..." and "FAIL (harness): could not read ..." and
-//       no "a built-in texture decodes" line. Removed after. For the list, see known_real_items.h: with
-//       one texture's row removed, "FAIL: a packaged texture decodes" once.
+//       no "a built-in texture decodes" line. Removed after. control_batch.sh 2026-12-26 (T80), restored green:
+//       backend/daemon/we_compat/texture.cpp, textureVideo() taking no MP4 for a video (c_film) -> "FAIL: a packaged
+//       texture decodes, or is a video", 7 times. For the list, see known_real_items.h.
 void realItems()
 {
     const char* root = std::getenv("WALLPAPERX_TEST_STEAMAPPS");
@@ -1442,6 +1443,7 @@ void realItems()
     }
     int packages = 0;
     int textures = 0;
+    int videos = 0;
     KnownFailures known;
     listFolder(workshop, false, [&](const fs::directory_entry& item) {
         std::error_code isDir;
@@ -1458,8 +1460,14 @@ void realItems()
                 if (!entry.name.ends_with(".tex")) continue;
                 ++textures;
                 const auto bytes = pkg->read(entry.name, kMaxTextureFileBytes);
+                // Where an MP4 file says that it is one, 4 bytes into it.
+                const auto film = textureVideo(pkg->descriptor(), entry.offset, entry.size);
+                if (film && bytes && std::string_view(*bytes).substr(std::size_t(film->offset)).substr(4, 4) == "ftyp") {
+                    ++videos;
+                    continue;
+                }
                 const auto tex = bytes ? decodeAll(std::move(*bytes)) : std::unexpected(bytes.error());
-                check(tex || known.holds(Refused::Texture, id, entry.name, tex.error()), "a packaged texture decodes");
+                check(tex || known.holds(Refused::Texture, id, entry.name, tex.error()), "a packaged texture decodes, or is a video");
             }
         });
     });
@@ -1478,7 +1486,7 @@ void realItems()
         if (!tex) std::fprintf(stderr, "  %s: %s\n", file.path().c_str(), tex.error().c_str());
         check(tex.has_value(), "a built-in texture decodes");
     });
-    std::printf("we_compat_test: real items: %d packages, %d textures\n", packages, textures);
+    std::printf("we_compat_test: real items: %d packages, %d textures, %d of them videos\n", packages, textures, videos);
     known.checkAllStillFail();
     check(packages > 0 && textures > 0, "the real-item folders held packages and textures");
 }

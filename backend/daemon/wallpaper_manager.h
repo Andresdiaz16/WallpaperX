@@ -175,6 +175,9 @@ struct SceneStatus {
     // wanted, escaped as lastError is; empty when it is not. Its session's (SceneSession::copiesFailed),
     // told to every screen in it. Not a failure either.
     std::string picturesNotCompressed;
+    // Which picture the user chose for the scene does not show as it is, and why, escaped as lastError is; empty when all do. A
+    // session's, but for a screen kept in one without the pictures chosen for that screen, which has its own. Not a failure either.
+    std::string picturesNotShown;
     // Some of the item's settings are not offered or change nothing, which is so from the start; and its scripts asked to keep
     // something. A client is told we::kSettingsLeftOut and we::kChoicesForgotten.
     bool settingsLeftOut = false;
@@ -186,9 +189,27 @@ struct SceneStatus {
         return partlySupported == other.partlySupported && moving() == other.moving() && followsMedia == other.followsMedia &&
                followsSound == other.followsSound && followsPointer == other.followsPointer &&
                settingsNotApplied == other.settingsNotApplied && picturesNotCompressed == other.picturesNotCompressed &&
+               picturesNotShown == other.picturesNotShown &&
                settingsLeftOut == other.settingsLeftOut && choicesForgotten == other.choicesForgotten;
     }
 };
+
+// The files the user chose for a scene's pictures, as they were when looked at; nothing for one that was not there.
+struct ChosenFile {
+    std::optional<FileIdentity> file;
+    // Not so of one on a share that said nothing for long.
+    bool answers = true;
+    bool operator==(const ChosenFile&) const = default;
+};
+using ChosenFiles = std::map<std::string, ChosenFile>;
+// Whether one of them is another file by now. One gone since, or that does not answer, is not: what was read of it stays shown.
+inline bool anotherNow(const ChosenFiles& was, const ChosenFiles& now) {
+    for (const auto& [path, file] : now) {
+        const auto before = was.find(path);
+        if (before != was.end() && file.file && before->second != file) return true;
+    }
+    return false;
+}
 
 // What a monitor was last asked to display, and what came of it. `generation` is monotonic
 // per monitor and never resets, so a consumer can tell a fresh frame from a repeat; `hasFrame`
@@ -256,7 +277,7 @@ struct MonitorStatus {
 };
 
 // The object GetStatus and /config carry as a wallpaper's "scene": "partly_supported", "moving",
-// "scripted", "follows_media", "follows_sound", "follows_pointer", and "settings_not_applied", "pictures_not_compressed", "settings_left_out" and
+// "scripted", "follows_media", "follows_sound", "follows_pointer", and "settings_not_applied", "pictures_not_compressed", "pictures_not_shown", "settings_left_out" and
 // "choices_forgotten" only while there is something to say.
 nlohmann::json toJson(const SceneStatus& scene);
 
@@ -1404,6 +1425,9 @@ private:
         // a second pass would burn a generation and re-announce a frame already imported.
         uint64_t servicedSeq = 0;
 
+        // The requestSeq by which a file chosen for a scene was chosen again: one not serviced yet looks at them afresh.
+        uint64_t filesAgainSeq = 0;
+
         // Counts the times this monitor was given a wallpaper, where requestSeq counts renders
         // owed: a resize or an import-modifier report bumps that one and leaves this alone. What
         // a retained decode session belongs to, since it may survive a re-post but never a new
@@ -1590,6 +1614,8 @@ private:
             // Its renderer's glowKind() and texturesUnder(), known also once that is given back.
             we::GlowKind glow{};
             std::array<std::optional<uint64_t>, std::size(kTextureResolutions)> texturesUnder;
+            // Every setting the user chose a file for, and that file; empty where it is not shown.
+            std::map<std::string, std::string> chosen;
         };
         SceneBuilt sceneBuilt;
 
@@ -1598,11 +1624,13 @@ private:
         // for a monitor a pass has shown that scene on (sceneBuilt). `moves`: the picture was due to
         // change, so a session is built again as soon as this monitor plays, as one is for a scene that follows the
         // music while it is told of it; a scene with nothing due keeps its picture with none. `seconds` is nothing where an apply
-        // started the scene over: the screen takes the time of a session showing it then, or 0.
+        // started the scene over: the screen takes the time of a session showing it then, or 0. `pointer`: what that session's
+        // renderer knew of the pointer over this monitor, for the next one's; nothing where the scene starts over, or was shared.
         struct SceneLeftAt {
             uint64_t forSeq = 0;
             std::optional<double> seconds;
             bool moves = false;
+            std::optional<we::PointerKept> pointer;
         };
         std::optional<SceneLeftAt> sceneLeftAt;
     };
@@ -2275,6 +2303,8 @@ private:
         bool wanted = true;
     };
     std::map<std::string, PointerReports> m_pointers;
+    // Another wallpaper is shown on that output from now on: where the pointer went before is not told to it, only where it is.
+    void dropPointerTrail(const std::string& outputName);
     std::mutex m_pointerMutex;
 
     // Guarded by m_gpuMutex. Declaration order is destruction order reversed: targets
@@ -2613,8 +2643,13 @@ private:
     SceneSession buildSceneLocked(SceneBuild& build, const SceneTarget& drawnOn, PassBreaks& breaks,
                                   const std::function<void(SceneSession&)>& ready = {});
 
+    // Throws SceneStands where the screen `build` is for shows a file the user chose, and would show none for that setting
+    // with it, the one chosen now being in `notShown`: files, each with why. Takes m_stateMutex.
+    void keepShownLocked(const SceneBuild& build, const std::map<std::string, std::string>& notShown);
+
     // setTextureResolution() with m_gpuMutex held. Every session held has the textures of the resolution in
-    // force before and after it; those it makes meanwhile are held apart, and not counted against kMaxSceneSessions, which those taking the place of given-back ones can pass until
+    // force before and after it, but one that would lose a picture the user chose (SceneSession::textures), whose screens
+    // are owed a pass that tells them; those it makes meanwhile are held apart, and not counted against kMaxSceneSessions, which those taking the place of given-back ones can pass until
     // they are idle again.
     SettingCommit changeTexturesLocked(TextureResolution to, OtherWork* other, std::vector<int>& redraw);
     // The scenes on screen whose textures the two hold differently. Throws WallpaperContentError where one would
@@ -2654,6 +2689,7 @@ private:
         Failed,          // "failed": its draw, its device, or the last screen in it failing
         Textures,        // "texture resolution": for one with the textures of another
         Copies,          // "compressed pictures": for one with its pictures compressed, or no longer
+        Chosen,          // "another picture chosen for it": for one with that
         Restarted,       // "restarted": by an apply of its scene (restartAppliedSceneLocked)
     };
     // The one line saying a session's renderer is given back: the screens whose scene it was, why,
@@ -2670,6 +2706,9 @@ private:
     // What a screen new to a session starts afresh: who has been served its pictures, and its clean
     // play. Takes m_stateMutex.
     void joinedSceneSessionLocked(int monitorId);
+    // Before a session just built is first drawn with or its clock looked at: its renderer goes on with what the last one of its only
+    // screen knew of the pointer (MonitorState::sceneLeftAt), if that showed the same wallpaper there. Takes m_stateMutex.
+    void putToUseLocked(SceneSession& made);
     // Keeps this monitor in its session only if a pass for this wallpaper would draw with it.
     void dropStaleSceneSessionLocked(int monitorId, std::optional<Drawable> kind, uint64_t wallpaperSeq);
     // Frees a session only to have its memory back: each screen keeps its picture, and the scene's

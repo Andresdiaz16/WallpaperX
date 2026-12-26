@@ -3065,7 +3065,14 @@ bool WallpaperXItem::eventFilter(QObject* watched, QEvent* event) {
             if (x < 0 || x > 1 || y < 0 || y > 1) {
                 pointerSeen(std::nullopt);
             } else {
-                pointerSeen(PointerOver{x, y, point->buttons().testFlag(Qt::LeftButton)});
+                // An Enter event always says that no button is down.
+                const Qt::MouseButtons buttons = event->type() == QEvent::Enter ? QGuiApplication::mouseButtons() : point->buttons();
+                // A press that is the first seen of the pointer here, or whose last release was not seen: the daemon knows one
+                // only by the button having been up.
+                if (event->type() == QEvent::MouseButtonPress && point->button() == Qt::LeftButton && (!m_pointer || m_pointer->leftDown)) {
+                    pointerSeen(PointerOver{x, y, false});
+                }
+                pointerSeen(PointerOver{x, y, buttons.testFlag(Qt::LeftButton)});
             }
             break;
         }

@@ -142,6 +142,8 @@ struct Rig {
     // a scene item with one slider setting.
     bool workshop = false;
     QString workshopItem, workshopScene;
+    // Set before build(), with workshop: the scene has a setting for a picture of the user's own too.
+    bool pictured = false;
 
     ~Rig() {
         applier.reset();
@@ -191,7 +193,8 @@ struct Rig {
             const QString steam = scratch->path() + QStringLiteral("/steam");
             workshopItem = steamItemFolder(steam) + QStringLiteral("/1001");
             workshopScene = steamItemFolder(steam) + QStringLiteral("/1002");
-            const Entries scene = sceneItemWith(QStringLiteral("Dusk"), R"({"glow":{"order":1,"text":"Glow","type":"slider","value":0.5,"min":0,"max":1}})");
+            const Entries scene = sceneItemWith(QStringLiteral("Dusk"), QByteArray(R"({"glow":{"order":1,"text":"Glow","type":"slider","value":0.5,"min":0,"max":1})") +
+                                                                                       (pictured ? R"(,"card":{"order":2,"text":"Card","type":"scenetexture","value":""}})" : "}"));
             for (const QString& why : {writeSteamRoot(steam, {steam}), writeItem(steam, QStringLiteral("1001"), videoItem(QStringLiteral("Rain"))),
                                        writeItem(steam, QStringLiteral("1002"), scene)}) {
                 if (!why.isEmpty()) {
@@ -1177,8 +1180,8 @@ void liveEdits() {
     //       the same connection and is at the stand-in by then.
     // CONTROL: app/daemon/apply_controller.cpp, control_batch, re-run 2026-12-22: `startLive(...)`, with nothing
     //       sent, added right after applyTo()'s Working state (live before the daemon accepted) -> red, "S15.237:
-    //       after a refused Apply an edit sent 1 call(s), live on "DP-1""; sendLive()'s setProperties
-    //       given only `speed` (re-run 2026-10-18 and 2026-10-28) -> red, "S15.237: with Plasma refusing (live on "DP-1"),
+    //       after a refused Apply an edit sent 1 call(s), live on "DP-1""; sendTo()'s setProperties
+    //       given only `speed` (re-run 2026-12-26, T78b) -> red, "S15.237: with Plasma refusing (live on "DP-1"),
     //       the edit after Apply sent [ia{sv} 0 {speed=0.5(double)}] (1 call(s))".
     rig.library->setPropertyValue(QStringLiteral("speed"), 0.5);
     const bool beforeDrained = rig.daemonDrained();
@@ -1691,7 +1694,7 @@ void daemonReturn() {
                           "SetWallpaperProperties with speed 2 and no sentence").arg(joined(sent()), rig.applier->liveError()));
 
     // GOAL: S15.688 -- after that, the next edit is again one SetWallpaperProperties, the wallpaper not sent.
-    // CONTROL: control_batch 2026-12-20 (T68a), reverted, app/daemon/apply_controller.cpp sendTo()'s `if (to.sent)` made `if (false)` -> red, "S15.688: an edit
+    // CONTROL: control_batch 2026-12-20 (T68a), reverted, re-run 2026-12-26 (T78b), app/daemon/apply_controller.cpp sendTo()'s `if (to.sent)` made `if (false)` -> red, "S15.688: an edit
     //       after the daemon returned sent [apply video .../video.mp4 0 speed=0.5]; ...", beside the other phases' live edits.
     d.calls.clear();
     rig.library->setPropertyValue(speedKey, 0.5);
@@ -2363,7 +2366,7 @@ void liveAcrossApplies() {
     //       Apply's SetWallpaperWithProperties, carrying the snapshot from before the edit, lands
     //       after it. Only a resend after the Apply lands puts the edit back on top.
     // CONTROL: app/daemon/apply_controller.cpp, startLive() recording m_library.propertyValues() as
-    //       sent instead of the Apply's snapshot (control_batch, re-run 2026-10-15) -> red, "S15.258: the
+    //       sent instead of the Apply's snapshot (control_batch, re-run 2026-12-26, in applyTo()) -> red, "S15.258: the
     //       daemon received [SetWallpaperProperties 1 2, SetWallpaperWithProperties 1 0.5]; the last should
     //       carry speed 2 (bind held 1, edit first 1, landed 1)".
     d.calls.clear();
@@ -2465,8 +2468,8 @@ void selectedScreenEdits() {
     //       SetWallpaperProperties to DP-1's id only, carrying DP-1's values; HDMI-A-1 is sent nothing and stays playing.
     // WHY-THIS-SHAPE: the screens hold different speeds, so a send built from the other screen's values is red;
     //       HDMI-A-1's paused is read from the stand-in, where a send to it would have landed.
-    // CONTROL: app/daemon/apply_controller.cpp sendLive()'s `if (values == m_live->sent)` made `if (true)` (control_batch
-    //       T6a, reverted) -> red, "D12-a: Paused on with DP-1 selected sent [] ...".
+    // CONTROL: app/daemon/apply_controller.cpp sendLive()'s test that the values are those sent made always true (control_batch,
+    //       re-run 2026-12-26, T78b) -> red, "D12-a: Paused on with DP-1 selected sent [] ...".
     const QString other = QStringLiteral("/elsewhere/other.mp4");
     d.calls.clear();
     rig.library->setPropertyValue(pausedKey, true);
@@ -2480,8 +2483,8 @@ void selectedScreenEdits() {
 
     // GOAL: S15.1073 (D12-b) -- with DP-1 paused and HDMI-A-1 playing, selecting each shows that screen's own Paused and speed,
     //       and sends nothing.
-    // CONTROL: app/daemon/apply_controller.cpp linkSelected()'s `m_library.adoptPropertyValues(status.wallpapers.value(*id).properties);`
-    //       deleted (control_batch T6a, reverted) -> red, "D12-b: selecting HDMI-A-1 showed paused 1, speed 1 ..."
+    // CONTROL: app/daemon/apply_controller.cpp adopt()'s `m_library.adoptPropertyValues(values);`
+    //       deleted (control_batch, re-run 2026-12-26, T78b) -> red, "D12-b: selecting HDMI-A-1 showed paused 1, speed 1 ..."
     //       (S15.994 goes red under the same break).
     d.calls.clear();
     rig.kscreen->select(hdmiName);
@@ -2547,8 +2550,8 @@ void selectedScreenEdits() {
 
     // GOAL: S15.995 -- with no screen showing the open video, Paused is a draft: nothing is sent, and the next
     //       Apply carries it.
-    // CONTROL: app/daemon/apply_controller.cpp applyTo()'s `const QVariantMap values = m_library.sentValues();` made
-    //       an empty map (control_batch, re-run 2026-12-22, reverted) -> red, "S15.995: Paused on River, shown nowhere, sent [] and the Apply sent
+    // CONTROL: app/daemon/apply_controller.cpp applyTo()'s `const QVariantMap whole = m_library.sentValues();` made
+    //       an empty map (control_batch, re-run 2026-12-26, T78b) -> red, "S15.995: Paused on River, shown nowhere, sent [] and the Apply sent
     //       [SetWallpaperProperties 0 paused=true speed=1,SetWallpaperWithProperties 0 paused=unset speed=]".
     if (!rig.library->select(rig.river)) {
         harnessFailure(std::string(goals) + ": River could not be opened");
@@ -2690,7 +2693,7 @@ void linkHandOver() {
     // WHY-THIS-SHAPE: SetWallpaperProperties is held, so the second DP-1 edit provably queues, and the selection and
     //       the HDMI-A-1 edit provably happen while DP-1's send is in flight; the screen left is graded on the wire.
     // CONTROL: app/daemon/apply_controller.cpp, control_batch T6a, each reverted: sendTo()'s reply
-    //       `else if (next && next->values != next->live.sent)` made `else if (false)` -> red, "S15.1015: edits on DP-1 then
+    //       branch for a link that has ended made `else if (false && ...)` (re-run 2026-12-26, T78b) -> red, "S15.1015: edits on DP-1 then
     //       HDMI-A-1 ... sent [...]"; linkSelected()'s `m_sending.constFind(*monitor)` made to find any screen's send
     //       -> red, "c1-3: with a send to DP-1 in flight, selecting HDMI-A-1 linked \"\" ...".
     d.calls.clear();
@@ -3165,13 +3168,13 @@ void liveFollowsStatus() {
 
     // GOAL: S15.1010 -- a later read showing the open wallpaper on DP-1 again relinks it, shows DP-1's own values
     //       and sends nothing; the next edit goes to DP-1's id only.
-    //       S15.1017 -- a draft made while unlinked and never sent is dropped for the screen's values.
+    //       S15.1017 -- a draft made while unlinked and never sent is dropped for the screen's values, but for a chosen picture (P4.684, heldBackPicture()).
     // WHY-THIS-SHAPE: DP-1 comes back at values the controls do not show (speed 2, volume 0.75), so showing the
     //       draft instead of the screen's values is red.
     // CONTROL: control_batch 2026-10-28, reverted, app/daemon/apply_controller.cpp: followStatus()'s
     //       `linkSelected();` deleted (re-run T6a) -> red, "S15.1010: with Ocean back on DP-1 ..., the read linked """;
-    //       linkSelected()'s adoptPropertyValues(...) deleted (re-run 2026-10-28 with an unsent draft of speed 1 standing in the controls) -> red, "S15.1010: with Ocean back on DP-1 at speed 2 (unlinked first 1), the read linked \"DP-1\", showed speed 1, volume 0.25 ...";
-    //       sendLive()'s setProperties given `m_live->monitorId + 1` -> red, "S15.1010: the next edit sent [SetWallpaperProperties 1]".
+    //       adopt()'s adoptPropertyValues(...) deleted (re-run 2026-12-26, T78b, with an unsent draft of speed 1 standing in the controls) -> red, "S15.1010: with Ocean back on DP-1 at speed 2 (unlinked first 1), the read linked \"DP-1\", showed speed 1, volume 0.25 ...";
+    //       sendTo()'s setProperties given `to.monitorId + 1` (re-run 2026-12-26, T78b) -> red, "S15.1010: the next edit sent [SetWallpaperProperties 1]".
     d.screens[dp1].path = other;
     const bool unlinkedRead = rig.reread() && live().isEmpty();
     // An unsent draft made while unlinked; the screen's values must replace it.
@@ -3250,8 +3253,8 @@ void liveFollowsStatus() {
     //       app/daemon/apply_controller.cpp, control_batch 2026-10-28, each reverted: followStatus()'s
     //       `if (m_live->sent || replaced)` made `if (true)` -> red, "S15.1014: after the re-send was refused, the read showing DP-1 empty (2 read(s)) left live on \"\"; ..."; sendTo()'s `if (to.sent)` made
     //       `if (true)` -> red, "S15.1014: an edit on DP-1 left empty by a refused re-send sent [SetWallpaperProperties 0] ..." (`if (true)` alone
-    //       stopped the restart's own re-send, a harness fault, so the break sends by monitor only once the read shows the
-    //       monitor empty: `if (to.sent || (m_daemon.state() == Ready && !status.wallpapers.contains(to.monitorId)))`); followStatus()'s `m_live->sent = status.wallpapers...` deleted -> red,
+    //       stopped the restart's own re-send, a harness fault, so the break, re-run 2026-12-26 (T78b), sends by monitor only once that one
+    //       was refused: `if (to.sent || !m_liveError.isEmpty())`); followStatus()'s `m_live->sent = status.wallpapers...` deleted -> red,
     //       "S15.1014: with Ocean found on DP-1 after a refused re-send, the read sent [SetWallpaperWithProperties 0] ..."; `replaced`'s `|| status.wallpapers.contains(*id)` dropped -> red, "S15.1014: with another file found on DP-1 after a refused re-send (still linked first 1), the read left live
     //       on \"DP-1\"; expected \"\"".
     const QString refused = QStringLiteral("org.freedesktop.DBus.Error.InvalidArgs");
@@ -3539,7 +3542,7 @@ void oneCallUnanswered() {
     //       app shows of it stays, the other screens take what they were given, and the next change works.
     // WHY-THIS-SHAPE: the app's state is watched all through, not read at the end, when a later read would have put it right.
     //       NoReply is what QtDBus itself gives a call that ran out of time.
-    // CONTROL: control_batch.sh 2026-12-22 (test8b), app/daemon/daemon_client.cpp, each alone, reverted, `settle(State::Unavailable, reply.error(), {});`
+    // CONTROL: control_batch.sh, re-run 2026-12-26 (T78b), app/daemon/daemon_client.cpp, each alone, reverted, `settle(State::Unavailable, reply.error(), {});`
     //       added to a failed call: in sendCall() -> red, "S15.1401: with HDMI-A-1's Set unanswered ... lost the service 1 times"; in
     //       sendSetting() -> red, "S15.1401: with DP-1's pause ... kept 0, the service lost 1 times".
     d.refusing = {d.outputs.value(hdmiName)};
@@ -3578,6 +3581,161 @@ void oneCallUnanswered() {
            QStringLiteral("S15.1401: with DP-1's pause and every screen's sound unanswered (both failed %1) what the app shows was kept %2, the service "
                           "lost %3 times; HDMI-A-1 says \"%4\" and takes its own pause %5")
                .arg(bothFailed).arg(kept).arg(lost).arg(onHdmi).arg(other));
+}
+
+// The pictures the app sent for `key`, to every monitor or to `only`, one entry per call.
+QStringList picturesSent(const Rig& rig, const QString& key, std::optional<int> only = {}) {
+    QStringList sent;
+    for (const char* member : {"SetWallpaperProperties", "SetWallpaperWithProperties"}) {
+        const int first = member == std::string_view("SetWallpaperProperties") ? 0 : 2;  // the monitor's place; the values follow it
+        for (const FakeCall& c : rig.sent(member)) {
+            if (!only || c.args.value(first).toInt() == *only) {
+                sent.append(c.args.value(first + 1).toMap().value(key).toString());
+            }
+        }
+    }
+    return sent;
+}
+
+// GOAL (P4.684): a picture chosen while the service is away is sent once it is back. With the app left open it wins over whatever the service comes back
+//       with; with the app closed in between, a picture another program chose since stands and is shown, and nothing is sent.
+// WHY-THIS-SHAPE: what the service holds in the end is compared, and what the app shows and sent, with three names of which only one is right in each
+//       case: the service's own answer alone would not show an app that shows another. Closed is a controller built again on the same files, the panel's
+//       values given up before it, so the choice can only come from the files.
+// CONTROL: control_batch.sh 2026-12-26 (T78b), each red on its own line and restored green, --phase heldBackPicture, app/daemon/apply_controller.cpp: adopt() not asking what was held back
+//       (held_drop) -> "P4.684: the app closed, the service back with the old one: it holds \"/pictures/first.png\""; the choice held back always winning (held_wins) -> "... the app closed,
+//       the service back with another program's choice: ..."; followStatus() not sending what differs once the service is read again (held_open) -> "... the app left open, the service back with the old one".
+//       control_batch.sh 2026-12-26 (T79), red and restored green, app/daemon/apply_controller.cpp: followStatus() unlinking where it sends what differs from what a returned
+//       service holds, so its picture is judged as with the app closed (open_yields) -> the fourth case alone, "... holds \"/pictures/of another program.mp4\" ... and sent []".
+// COVERAGE-ASSERT: all four cases are graded.
+void heldBackPicture() {
+    const QString key = QStringLiteral("scene.card"), held = QStringLiteral("/pictures/first.png"), chosen = QStringLiteral("/pictures/chosen.gif"),
+                  others = QStringLiteral("/pictures/of another program.mp4");
+    int graded = 0;
+    for (const bool closed : {false, true}) {
+        for (const bool other : {false, true}) {
+            const QString what = QStringLiteral("P4.684: the app %1, the service back with %2").arg(closed ? u"closed" : u"left open", other ? u"another program's choice" : u"the old one");
+            Rig rig;
+            rig.workshop = rig.pictured = true;
+            if (!build(rig, "P4.684", QStringLiteral("heldback%1%2").arg(int(closed)).arg(int(other)))) {
+                return;
+            }
+            FakeDaemon& d = *rig.daemonFake;
+            const bool applied = rig.library->select(rig.workshopScene) && rig.library->setPropertyValue(key, held) && rig.apply() && rig.settled();
+            const int dp1 = d.outputs.value(QStringLiteral("DP-1"), -1);
+            const auto holds = [&] { return d.screens.value(dp1).properties.value(key).toString(); };
+            const auto shown = [&] { return rig.library->propertyValues().value(key).toString(); };
+            if (!applied || holds() != held) {
+                harnessFailure((what + QStringLiteral(": the first picture could not be set, the service holds \"%1\"").arg(holds())).toStdString());
+                continue;
+            }
+            d.stop();
+            const bool away = waitUntil([&] { return rig.client->state() == DaemonClient::State::Unavailable; }, kWaitMs);
+            const bool chose = rig.library->setPropertyValue(key, chosen);
+            pump(50);
+            if (closed) {
+                rig.applier.reset();
+                const bool left = rig.library->select(rig.ocean);
+                rig.startApplier();
+                if (!left || !rig.library->select(rig.workshopScene)) {
+                    harnessFailure((what + QStringLiteral(": the scene could not be opened again")).toStdString());
+                    continue;
+                }
+            }
+            if (other) {
+                d.screens[dp1].properties.insert(key, others);
+            }
+            d.calls.clear();
+            const QString why = d.start();
+            if (!away || !chose || holds() == chosen || !why.isEmpty() || !waitUntil([&] { return rig.client->state() == DaemonClient::State::Ready; }, kWaitMs)) {
+                harnessFailure((what + QStringLiteral(": the service could not be taken away and brought back: ") + why).toStdString());
+                continue;
+            }
+            const bool read = rig.settled() && rig.reread();
+            const QStringList sent = picturesSent(rig, key);
+            const bool stands = closed && other;
+            const QString want = stands ? others : chosen;
+            expect(read && holds() == want && shown() == want && sent == (stands ? QStringList{} : QStringList{chosen}),
+                   what + QStringLiteral(": it holds \"%1\", the app shows \"%2\" and sent [%3]; expected \"%4\"").arg(holds(), shown(), sent.join(u", "), want));
+            ++graded;
+        }
+    }
+    expect(graded == 4, QStringLiteral("P4.684: %1 of 4 cases were graded").arg(graded));
+}
+
+// GOAL (P4.686): a screen that shows the scene with another program's picture and refuses "Apply to every screen" still has that picture, held and
+//       shown, when the scene is opened there later, and nothing is sent over it. A picture the service was owed there before the Apply is still sent.
+// WHY-THIS-SHAPE: the scene is opened there after the Apply, as that is when a picture held back is sent; the refusal alone sends nothing. Only what
+//       reaches that screen after the refusal is counted, the refused call being one itself. The remembered picture both differing from the one applied
+//       and equal to it, as the app gives the remembered choice back only where it differs.
+// CONTROL: control_batch.sh 2026-12-26 (T79), each red and restored green, --phase refusedPicture, app/daemon/apply_controller.cpp applyTo(): the note of held back pictures not
+//       put back as the service refuses (note_lost) -> both cases of another program's picture, "it holds \"/pictures/first.png\"" and "... \"/pictures/applied.gif\""; put back only
+//       where `before != given` too, as refusedByDaemon() asks (note_differs) -> the second alone; put back empty (owed_lost) -> the third alone, "it holds \"/pictures/first.png\" ... and sent []".
+// COVERAGE-ASSERT: all three cases are graded, each only once the screen was seen to refuse the Apply and to hold what it held before it.
+void refusedPicture() {
+    const QString key = QStringLiteral("scene.card"), dpName = QStringLiteral("DP-1"), hdmiName = QStringLiteral("HDMI-A-1");
+    const QString first = QStringLiteral("/pictures/first.png"), applied = QStringLiteral("/pictures/applied.gif"),
+                  others = QStringLiteral("/pictures/of another program.mp4"), owed = QStringLiteral("/pictures/owed.png");
+    int graded = 0;
+    // What the refusing screen had set from the app, what it holds as the Apply comes, and what is right in the end.
+    struct Case {
+        const char* what;
+        QString set, holds, want;
+    };
+    for (const Case& c : {Case{"another program's picture, the app's own there another than the one applied", first, others, others},
+                          Case{"another program's picture, the app's own there the one applied", applied, others, others},
+                          Case{"the old picture, one chosen while it was away still owed", first, first, owed}}) {
+        const QString what = QStringLiteral("P4.686: the screen that refused holding ") + QString::fromLatin1(c.what);
+        const bool owes = c.want == owed;
+        Rig rig;
+        rig.workshop = rig.pictured = true;
+        if (!build(rig, "P4.686", QStringLiteral("refusedpicture%1").arg(graded))) {
+            return;
+        }
+        ChoosyDaemon& d = *rig.daemonFake;
+        const auto shown = [&] { return rig.library->propertyValues().value(key).toString(); };
+        bool staged = rig.kscreen->select(hdmiName) && rig.library->select(rig.workshopScene) && rig.library->setPropertyValue(key, c.set) && rig.apply() &&
+                      rig.settled();
+        const int hdmi = d.outputs.value(hdmiName, -1);
+        const auto holds = [&](int id) { return d.screens.value(id).properties.value(key).toString(); };
+        if (owes) {
+            d.stop();
+            staged = waitUntil([&] { return rig.client->state() == DaemonClient::State::Unavailable; }, kWaitMs) && rig.library->setPropertyValue(key, owed) &&
+                     staged;
+            pump(50);
+        }
+        // Left before the service has another picture there, so the app has not followed it when the Apply comes.
+        staged = rig.kscreen->select(dpName) && staged;
+        if (owes) {
+            staged = d.start().isEmpty() && waitUntil([&] { return rig.client->state() == DaemonClient::State::Ready; }, kWaitMs) && staged;
+        } else {
+            d.screens[hdmi].properties.insert(key, others);
+        }
+        staged = rig.settled() && rig.reread() && rig.library->setPropertyValue(key, applied) && rig.settled() && staged;
+        const QString before = holds(hdmi);
+        d.calls.clear();
+        d.refusing = {hdmi};
+        rig.applier->applyToEveryScreen();
+        const bool ended = waitUntil([&] { return rig.applier->applyState() != Progress::Working; }, kWaitMs) && rig.settled();
+        d.refusing.clear();
+        const QStringList tried = picturesSent(rig, key, hdmi);
+        const QString said = rig.applier->applyMessage(), elsewhere = holds(d.outputs.value(dpName, -1));
+        if (!staged || !ended || before != c.holds || tried != QStringList{applied} || elsewhere != applied || holds(hdmi) != c.holds ||
+            rig.applier->applyState() != Progress::Failed) {
+            harnessFailure((what + QStringLiteral(": an Apply refused there alone could not be staged (%1, ended %2): it held \"%3\", was sent [%4] and holds \"%5\", "
+                                                  "DP-1 \"%6\"; the app says \"%7\"")
+                                       .arg(staged).arg(ended).arg(before, tried.join(u", "), holds(hdmi), elsewhere, said)).toStdString());
+            continue;
+        }
+        d.calls.clear();
+        const bool opened = rig.kscreen->select(hdmiName) && rig.settled() && rig.reread();
+        const QStringList sent = picturesSent(rig, key, hdmi);
+        expect(opened && holds(hdmi) == c.want && shown() == c.want && sent == (owes ? QStringList{owed} : QStringList{}),
+               what + QStringLiteral(": opened there later it holds \"%1\", the app shows \"%2\" and sent [%3]; expected \"%4\"")
+                          .arg(holds(hdmi), shown(), sent.join(u", "), c.want));
+        ++graded;
+    }
+    expect(graded == 3, QStringLiteral("P4.686: %1 of 3 cases were graded").arg(graded));
 }
 
 // ---- how long a status read may take ----------------------------------------------------------
@@ -3813,9 +3971,9 @@ void everyScreen() {
     //       app's own sentence would not show.
     // CONTROL: test7b-kit, control_batch.sh 2026-12-22, app/daemon/apply_controller.cpp, each reverted: settableOutputs()'s
     //       `monitor.selectable()` made true -> red, "sent the wallpaper to [DP-1,DP-3,HDMI-A-1]"; applyToEveryScreen() giving the
-    //       selected screen alone -> red, "to [DP-1]"; applyTo()'s values made the defaults -> red, "[DP-1 {... speed=1(double)
+    //       selected screen alone -> red, "to [DP-1]"; applyTo()'s values made the defaults (re-run 2026-12-26, T78b) -> red, "[DP-1 {... speed=1(double)
     //       ..."; canApplyToEveryScreen() true whatever the screens hold -> red, "the button is off 0"; holdsOpen() not comparing
-    //       the values -> red, "with its speed changed the button is on 0".
+    //       the values (re-run 2026-12-26, T78b) -> red, "with its speed changed the button is on 0".
     rig.library->setPropertyValue(speedKey, 2.0);
     rig.library->setPropertyValue(QStringLiteral("tint"), QStringLiteral("#102030"));
     const QString want = describeMap(rig.library->sentValues());
@@ -5030,6 +5188,8 @@ int main(int argc, char* argv[]) {
     runPhase("errorText", errorText);
     runPhase("failedChanges", failedChanges);
     runPhase("oneCallUnanswered", oneCallUnanswered);
+    runPhase("heldBackPicture", heldBackPicture);
+    runPhase("refusedPicture", refusedPicture);
     runPhase("slowStatusRefresh", slowStatusRefresh);
     runPhase("slowStatusBind", slowStatusBind);
     runPhase("statusNoAnswer", statusNoAnswer);

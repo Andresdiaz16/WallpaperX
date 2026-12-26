@@ -330,7 +330,7 @@ public:
         return out;
     }
 
-private:
+    // On the render thread alone.
     static void read(const wallpaperx::FrameHandle& handle, Handed& out) {
         const wallpaperx::ExportedFrame& frame = handle.frame;
         FrameLayout layout{frame.fd, frame.width, frame.height, frame.memorySize,
@@ -349,6 +349,7 @@ private:
         out.bgra = bgra;
     }
 
+private:
     mutable std::mutex m_mutex;
     std::map<int, std::vector<Clock::time_point>> m_pictures;
 

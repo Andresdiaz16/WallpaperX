@@ -44,6 +44,40 @@ inline int64_t seekFd(void* opaque, int64_t offset, int whence) {
     return at == static_cast<off_t>(-1) ? AVERROR(errno) : at;
 }
 
+// A stretch of a descriptor read as if it were a file of its own, by its own place in it: others may read the same
+// descriptor meanwhile. The callbacks' `opaque` is a Part*.
+struct Part {
+    int fd = -1;
+    int64_t offset = 0;
+    int64_t size = 0;
+    int64_t at = 0;
+};
+
+inline int readPart(void* opaque, uint8_t* buffer, int size) {
+    Part& part = *static_cast<Part*>(opaque);
+    if (part.at >= part.size) return AVERROR_EOF;
+    const auto want = static_cast<size_t>(FFMIN(static_cast<int64_t>(size), part.size - part.at));
+    ssize_t got = 0;
+    do {
+        got = ::pread(part.fd, buffer, want, static_cast<off_t>(part.offset + part.at));
+    } while (got < 0 && errno == EINTR);
+    if (got < 0) return AVERROR(errno);
+    part.at += got;
+    return got == 0 ? AVERROR_EOF : static_cast<int>(got);
+}
+
+inline int64_t seekPart(void* opaque, int64_t offset, int whence) {
+    Part& part = *static_cast<Part*>(opaque);
+    const int from = whence & ~AVSEEK_FORCE;
+    if (from == AVSEEK_SIZE) return part.size;
+    const int64_t base = from == SEEK_CUR ? part.at : from == SEEK_END ? part.size : 0;
+    int64_t to = 0;
+    if ((from != SEEK_SET && from != SEEK_CUR && from != SEEK_END) || __builtin_add_overflow(base, offset, &to) || to < 0) {
+        return AVERROR(EINVAL);
+    }
+    return part.at = to;
+}
+
 // The io_open hook: refuses every open FFmpeg would make of its own accord.
 inline int refuseOpen(AVFormatContext*, AVIOContext**, const char*, int, AVDictionary**) {
     return AVERROR(EACCES);

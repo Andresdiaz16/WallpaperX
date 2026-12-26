@@ -568,6 +568,8 @@ void Device::createLogicalDevice() {
     // Wallpaper Engine shaders may read fewer components of a value than the stage before wrote,
     // which the scene renderer's programs keep (shader_translate.cpp) and only this allows.
     m_features.vulkan13.maintenance4 = supported13.maintenance4;
+    // What `discard` compiles to for Vulkan 1.3, which every 1.3 driver supports.
+    m_features.vulkan13.shaderDemoteToHelperInvocation = supported13.shaderDemoteToHelperInvocation;
 
     const bool decoderPrerequisites = m_features.vulkan12.timelineSemaphore == VK_TRUE &&
                                       m_features.vulkan12.hostQueryReset == VK_TRUE &&

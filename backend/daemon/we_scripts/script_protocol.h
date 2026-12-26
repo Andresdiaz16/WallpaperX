@@ -15,7 +15,7 @@
 //                         happens; u8 what the scripts read, kScriptRead*; u32 changes, each
 //                         a u32 field, a u8 ScriptType and its value (a bool as a f64 0 or 1, 1 to 4 f64, text as
 //                         a u32 length and its bytes, or nothing for None); u32 things that play otherwise than before, each a u32
-//                         place among them and its Playback (playback.h) as a u8 and three f64; u32 particle layers that run otherwise,
+//                         place among them and its Playback (playback.h) as a u8, kScriptRun*, and three f64; u32 particle layers that run otherwise,
 //                         each a u32 place among them and its ParticleRun (particle_motion.h) as a u8 and two u64; u32 notes, each a u8
 //                         ScriptNoteKind, a i32 script or -1 and text; u32 members asked for that are not there or do nothing, each a
 //                         i32 script, a u8 ScriptObject and the member's name as text
@@ -71,6 +71,9 @@ enum class ScriptType : std::uint8_t { Bool = 0, Number = 1, Two = 2, Three = 3,
 // it has, or input's pointer read), as of this answer.
 inline constexpr std::uint8_t kScriptReadScreen = 1;
 inline constexpr std::uint8_t kScriptReadPointer = 2;
+// And what one says of something that plays: Playback::playing and Playback::once.
+inline constexpr std::uint8_t kScriptRunPlays = 1;
+inline constexpr std::uint8_t kScriptRunOnce = 2;
 
 // What a note tells (ScriptNote, scene_scripts.h). The last two are the daemon's own.
 enum class ScriptNoteKind : std::uint8_t { Stopped, Failed, Console, Broken, Process, Asked };

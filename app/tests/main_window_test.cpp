@@ -2817,14 +2817,14 @@ void everyScreen(const QString& scratch) {
     //       counts is what the daemon holds afterwards, not the panel's sentence.
     // CONTROL: control_batch.sh 2026-12-22, each alone, reverted: app/qml/WallpaperPanel.qml, its onClicked calling apply() -> red,
     //       "S15.1351: ... the daemon was sent [river on 0] and holds [river stretch, night ]"; app/daemon/apply_controller.cpp, applyTo()
-    //       sending the wallpaper's defaults -> red, "and holds [river stretch, river cover]".
+    //       sending the wallpaper's defaults (re-run 2026-12-26, T78b) -> red, "and holds [river stretch, river cover]".
     // GOAL: S15.1352 -- it cannot be pressed while a Set runs, nor once every screen shows the wallpaper with these settings; one screen's
     //       settings changed, it can be again.
     // WHY-THIS-SHAPE: the daemon's answers are held, so "while a Set runs" is a state and not a moment. Off is read with the other button
     //       on, and on again after it, so a button that is always off, or a panel with both off, does not pass.
     // CONTROL: app/daemon/apply_controller.cpp, control_batch.sh 2026-12-22, each alone, reverted: canApplyToEveryScreen() without its Working
     //       test -> red, "while it runs (held 1): chosen off, every on"; without holdsOpen() -> red, "after it: chosen on, every on"; holdsOpen()
-    //       not comparing the settings -> red, "S15.1352: Position changed on Dell alone ... the buttons are: chosen on, every off".
+    //       not comparing the settings (re-run 2026-12-26, T78b) -> red, "S15.1352: Position changed on Dell alone ... the buttons are: chosen on, every off".
     app.click(app.tile("river"), "River");
     app.click(buttonNamed(app.root(), QStringLiteral("Stretch")), "Stretch");
     const QString before = setButtons(app);
@@ -4336,6 +4336,62 @@ void gapNotes(App& app) {
     expect(other && before == u"heading,settings,first", QStringLiteral("P4.658: before a screen shows the item its page has [%1]").arg(before));
 }
 
+void ownPicture(App& app) {
+    // GOAL (P4.683): a scene's picture setting in the panel shows the name of the file chosen for it, sends its path to the service, and has a button back to
+    //       the wallpaper's own, which is sent too and leaves no name there.
+    // WHY-THIS-SHAPE: chosen as the user does, by "Choose…" and the Open of the window that lists the files, and read from the row. Going back is seen in what the
+    //       service holds afterwards, whichever way "none" is written.
+    // CONTROL: control_batch.sh 2026-12-26 (T78b), each red on its own line and restored green, --phase ownPicture, app/qml/WallpaperPanel.qml: the row's name left empty (win_name) -> "P4.683: the file chosen
+    //       was sent 1 ..., its name shown before 0, after 0"; takePicture() keeping the file to itself (win_send) -> "... was sent 0"; the button back doing nothing (win_back) -> "...
+    //       going back was sent 0".
+    FakeDaemon& fake = *app.daemonFake;
+    const QString key = QStringLiteral("scene.card"), name = QStringLiteral("my holiday.gif"), file = app.steam + u'/' + name;
+    const int dp1 = fake.outputs.value(QStringLiteral("DP-1"), -1);
+    if (!writeBytes(file, "a picture") || dp1 < 0 || !app.library->select(steamItemFolder(app.steam) + QStringLiteral("/3004"))) {
+        testing::harnessFailure("P4.683: the scene could not be opened with DP-1 chosen, or the file not written");
+        return;
+    }
+    fake.wallpapers.insert(dp1);
+    fake.screens.insert(dp1, FakeDaemon::Shown{QStringLiteral("scene"), app.library->selectedWallpaper().assetPath, {}});
+    if (!readAnew(app)) return testing::harnessFailure("P4.683: the service was not read again");
+    const auto row = [&] { return rowNamed(viewIn(app.root(), "WallpaperPanel"), QStringLiteral("Card")); };
+    const auto named = [&] { return settle(*app.window) && row() != nullptr && textsUnder(row()).contains(name); };
+    const auto holds = [&] { return fake.screens.value(dp1).properties.value(key).toString(); };
+    if (row() == nullptr) return expect(false, QStringLiteral("P4.683: the panel has no row for the picture setting"));
+    const bool before = named();
+    QObject* dialog = nullptr;
+    for (QObject* child : app.window->findChildren<QObject*>()) {
+        if (child->inherits("QQuickFileDialog") && child->property("title").toString().contains(u"picture or video")) dialog = child;
+    }
+    if (dialog != nullptr) dialog->setProperty("selectedFile", QUrl::fromLocalFile(file));
+    app.click(buttonNamed(row(), QStringLiteral("Choose…")), "Choose…");
+    const auto openButton = [&]() -> QQuickItem* {
+        for (QWindow* one : QGuiApplication::allWindows()) {
+            auto* const window = qobject_cast<QQuickWindow*>(one);
+            if (window == nullptr || !window->isVisible()) continue;
+            QQuickItem* const button = buttonNamed(window->contentItem(), QStringLiteral("Open"));
+            if (button != nullptr && button->isEnabled()) return button;
+        }
+        return nullptr;
+    };
+    // No desktop portal is on this bus, so the window is Qt's.
+    if (dialog == nullptr || !waitFor([&] { return dialog->property("visible").toBool() && openButton() != nullptr; }, kWaitMs)) {
+        expect(false, QStringLiteral("P4.683: \"Choose…\" opened no window with the file to pick (there is one %1)").arg(dialog != nullptr));
+        return;
+    }
+    settle(*openButton()->window());
+    clickOn(*openButton()->window(), openButton());
+    const bool sent = waitFor([&] { return holds() == file; }, kWaitMs);
+    const bool chosen = named();
+    expect(!before && sent && chosen, QStringLiteral("P4.683: the file chosen was sent %1 (the service holds \"%2\"), its name shown before %3, after %4: [%5]")
+                                          .arg(sent).arg(holds()).arg(before).arg(chosen).arg(textsUnder(row()).join(u'|')));
+    QQuickItem* const back = buttonNamed(row(), QStringLiteral("Back to the wallpaper's own"));
+    if (back == nullptr) return expect(false, QStringLiteral("P4.683: the row has no button back to the wallpaper's own"));
+    app.click(back, "the button back");
+    const bool taken = waitFor([&] { return holds().isEmpty(); }, kWaitMs);
+    expect(taken && !named(), QStringLiteral("P4.683: going back was sent %1 (the service holds \"%2\"), the row then reads [%3]").arg(taken).arg(holds(), textsUnder(row()).join(u'|')));
+}
+
 void presets(App& app) {
     using Progress = ApplyController::Progress;
     FakeDaemon& fake = *app.daemonFake;
@@ -4783,6 +4839,9 @@ int main(int argc, char* argv[]) {
     settingsPhase("gapNotes", gapNotes, [](Given& given) {
         given.items = {{QStringLiteral("3002"), sceneItemWith(QStringLiteral("Dusk"), R"({"glow":{"order":1,"text":"Glow","type":"slider","value":0.5,"min":0,"max":1}})")},
                        {QStringLiteral("3003"), sceneItemWith(QStringLiteral("Dawn"), R"({"glow":{"order":1,"text":"Glow","type":"slider","value":0.5,"min":0,"max":1},"dial":{"order":2,"text":"Dial","type":"dial","value":1}})")}};
+    });
+    settingsPhase("ownPicture", ownPicture, [](Given& given) {
+        given.items = {{QStringLiteral("3004"), sceneItemWith(QStringLiteral("Frame"), R"({"card":{"order":1,"text":"Card","type":"scenetexture","value":""}})")}};
     });
     settingsPhase("settingsWheel", settingsWheel, withScene);
 

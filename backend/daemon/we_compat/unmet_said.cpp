@@ -62,6 +62,8 @@ NotDrawn::About aboutOf(NotDrawnKind kind)
     case Font:
     case Text:
     case Video:
+    case VideoStill:
+    case VideoMemory:
         return Look;
     case Bloom:
     case Hdr:

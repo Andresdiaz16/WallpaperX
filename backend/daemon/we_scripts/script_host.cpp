@@ -184,8 +184,8 @@ public:
         addFunction("load", load, 2);
         addFunction("call", call, 3);
         addFunction("change", change, 2);
-        addFunction("run", run, 5);
-        addFunction("playhead", playheadAt, 9);
+        addFunction("run", run, 6);
+        addFunction("playhead", playheadAt, 10);
         addFunction("particles", particles, 4);
         addFunction("note", note, 3);
         addFunction("watched", watched, 2);
@@ -492,7 +492,7 @@ private:
         }
         const std::size_t before = runs.size();
         runs.number(std::uint32_t(index));
-        runs.number(std::uint8_t(JS_ToBool(context, arguments[1]) == 1));
+        runs.number(std::uint8_t((JS_ToBool(context, arguments[1]) == 1 ? kScriptRunPlays : 0) | (JS_ToBool(context, arguments[5]) == 1 ? kScriptRunOnce : 0)));
         for (const double number : numbers) runs.number(number);
         if (self.overfull()) {
             runs.shrink(before);
@@ -526,22 +526,24 @@ private:
         return JS_TRUE;
     }
 
-    // playhead() (playback.h), by the one sum the drawing has too: [frame, place, since, ended].
+    // playhead() (playback.h), by the one sum the drawing has too: [frame, place, since, ended, ends, nextEnd].
     static JSValue playheadAt(JSContext* context, JSValueConst, int, JSValueConst* arguments)
     {
-        // length, fps, mode, stepped, playing, from, at, rate, seconds
-        std::array<double, 9> given{};
+        // length, fps, mode, stepped, playing, from, at, rate, seconds, once
+        std::array<double, 10> given{};
         for (std::size_t i = 0; i < given.size(); ++i) {
             if (JS_ToFloat64(context, &given[i], arguments[i]) != 0) return JS_EXCEPTION;
         }
         const Track track{given[0], given[1], PlayMode(int(given[2]))};
-        const Playhead head = playhead(track, {given[4] != 0, given[5], given[6], given[7]}, given[8],
+        const Playhead head = playhead(track, {given[4] != 0, given[5], given[6], given[7], given[9] != 0}, given[8],
                                        given[3] != 0 ? KeyframeTiming::Stepped : KeyframeTiming::Continuous);
         const JSValue out = JS_NewArray(context);
         JS_SetPropertyUint32(context, out, 0, JS_NewFloat64(context, head.frame));
         JS_SetPropertyUint32(context, out, 1, JS_NewFloat64(context, head.place));
         JS_SetPropertyUint32(context, out, 2, JS_NewFloat64(context, head.since));
         JS_SetPropertyUint32(context, out, 3, JS_NewBool(context, head.ended));
+        JS_SetPropertyUint32(context, out, 4, JS_NewFloat64(context, head.ends));
+        JS_SetPropertyUint32(context, out, 5, JS_NewFloat64(context, head.nextEnd));
         return out;
     }
 

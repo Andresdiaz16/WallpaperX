@@ -21,13 +21,19 @@ constexpr const char* kPaused = "paused";
 constexpr std::string_view kAppliedKeys[] = {kSpeed, kMute, kVolume, kPaused, kPositionKey, kPositionZoomKey,
                                              kPositionXKey, kPositionYKey};
 
-std::size_t textBytes(const WallpaperProperties& properties) {
-    std::size_t bytes = 0;
-    for (const auto& [key, value] : properties) {
-        if (const auto* text = std::get_if<std::string>(&value)) bytes += text->size();
+// What a wallpaper's texts take of their bounds. A text setting's may look like a path, so those count in both together.
+struct TextBytes {
+    std::size_t plain = 0;
+    std::size_t paths = 0;
+
+    void add(const PropertyValue& value) {
+        const auto* text = std::get_if<std::string>(&value);
+        if (text != nullptr) (isPicturePath(*text) ? paths : plain) += text->size();
     }
-    return bytes;
-}
+    bool within() const {
+        return plain <= kMaxPropertyTextTotalBytes && plain + paths <= kMaxPropertyTextTotalBytes + kMaxPicturePathTotalBytes;
+    }
+};
 
 std::string propertyError(const std::string& key, const PropertyValue& value) {
     if (!isPropertyKey(key)) {
@@ -45,8 +51,11 @@ std::string propertyError(const std::string& key, const PropertyValue& value) {
         return "property " + key + " is a string but not a colour \"#rrggbb\"";
     }
     if (text != nullptr) {
-        if (isPropertyText(*text)) return {};
-        return text->size() > kMaxPropertyTextBytes
+        if (isPropertyText(*text) || isPicturePath(*text)) return {};
+        if (text->starts_with('/') && text->size() > kMaxPicturePathBytes) {
+            return "property " + key + " is a path longer than " + std::to_string(kMaxPicturePathBytes) + " bytes";
+        }
+        return text->size() > kMaxPropertyTextBytes && !text->starts_with('/')
                    ? "property " + key + " is text longer than " + std::to_string(kMaxPropertyTextBytes) + " bytes"
                    : "property " + key + " is text that is not valid UTF-8 or holds a control character";
     }
@@ -100,8 +109,11 @@ std::string propertiesError(const WallpaperProperties& properties) {
     for (const auto& [key, value] : properties) {
         if (std::string why = propertyError(key, value); !why.empty()) return why;
     }
-    if (textBytes(properties) > kMaxPropertyTextTotalBytes) {
-        return "at most " + std::to_string(kMaxPropertyTextTotalBytes) + " bytes of text across a wallpaper's properties";
+    TextBytes texts;
+    for (const auto& [key, value] : properties) texts.add(value);
+    if (!texts.within()) {
+        return "at most " + std::to_string(kMaxPropertyTextTotalBytes) + " bytes of text and " +
+               std::to_string(kMaxPicturePathTotalBytes) + " bytes of picture paths across a wallpaper's properties";
     }
     return {};
 }
@@ -109,7 +121,7 @@ std::string propertiesError(const WallpaperProperties& properties) {
 WallpaperProperties usableProperties(const WallpaperProperties& properties, int& dropped, int& clampedVolumes,
                                      int& snappedSpeeds) {
     WallpaperProperties usable;
-    std::size_t textKept = 0;
+    TextBytes kept;
     const auto consider = [&](const std::string& key, const PropertyValue& read) {
         PropertyValue value = read;
         double* volume = key == kVolume ? std::get_if<double>(&value) : nullptr;
@@ -119,10 +131,10 @@ WallpaperProperties usableProperties(const WallpaperProperties& properties, int&
         const bool snapped = speed != nullptr && std::isfinite(*speed) && *speed > 0 &&
                              !std::ranges::contains(kPlaybackSpeeds, *speed);
         if (snapped) *speed = nearestPlaybackSpeed(*speed);
-        const std::string* text = std::get_if<std::string>(&value);
-        const bool textFits = text == nullptr || textKept + text->size() <= kMaxPropertyTextTotalBytes;
-        if (usable.size() < kMaxProperties && textFits && propertyError(key, value).empty()) {
-            if (text != nullptr) textKept += text->size();
+        TextBytes with = kept;
+        with.add(value);
+        if (usable.size() < kMaxProperties && with.within() && propertyError(key, value).empty()) {
+            kept = with;
             usable.emplace(key, std::move(value));
             if (clamped) ++clampedVolumes;
             if (snapped) ++snappedSpeeds;

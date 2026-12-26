@@ -63,9 +63,10 @@ struct DaemonStatus {
     // Ids holding a wallpaper, with what GetStatus says it is: its type, the file it opens (empty when
     // that is not valid UTF-8), and the properties it was last given. Why its last render failed. For a
     // scene the daemon has built: its sentence saying what of it is not drawn yet, why this screen's
-    // own settings are not the ones drawn, why its pictures are not compressed, and its notes that some of its settings
-    // cannot be changed and that it forgets what is chosen inside it. Each text in the daemon's words, as
-    // readableFromDaemon() gives them; empty when there is nothing to say.
+    // own settings are not the ones drawn, why its pictures are not compressed, which picture or video chosen
+    // for it is not shown, and its notes that some of its settings cannot be changed and that it forgets what
+    // is chosen inside it. Each text in the daemon's words, as readableFromDaemon() gives them; empty when
+    // there is nothing to say.
     struct Shown {
         QString type;
         QString path;
@@ -74,6 +75,7 @@ struct DaemonStatus {
         QString partlySupported;
         QString settingsNotApplied;
         QString picturesNotCompressed;
+        QString picturesNotShown;
         QString settingsLeftOut;
         QString choicesForgotten;
         // It is a scene the daemon has built, so that an empty note says there is nothing to say.
@@ -114,6 +116,8 @@ struct DaemonStatus {
     std::optional<QString> pictureCompression;
     // Whether scenes show the music playing, by MediaIntegration name.
     std::optional<QString> mediaIntegration;
+    // A scene's settings that take a picture or video of the user's own can be sent; an older daemon refuses every value sent with one.
+    bool pictureSettings = false;
     QString persistenceStatus;
     // readableFromDaemon().
     QString persistenceDetail;
@@ -206,6 +210,8 @@ class DaemonClient : public QObject {
     // Whether they show the music playing, likewise.
     Q_PROPERTY(QString mediaIntegration READ mediaIntegration NOTIFY statusChanged)
     Q_PROPERTY(bool knowsMediaIntegration READ knowsMediaIntegration NOTIFY statusChanged)
+    // False once it is known that it cannot be sent pictures and videos of the user's own for a scene's settings: it is older than the app.
+    Q_PROPERTY(bool knowsPictureSettings READ knowsPictureSettings NOTIFY statusChanged)
     // The name of the Preset that frameRate and postProcessing amount to, or "" for none; and every name,
     // lightest first. A daemon that knows post-processing knows presets.
     Q_PROPERTY(QString preset READ preset NOTIFY statusChanged)
@@ -264,6 +270,9 @@ public:
     bool knowsPictureCompression() const { return m_status.pictureCompression.has_value(); }
     QString mediaIntegration() const { return m_status.mediaIntegration.value_or(QString()); }
     bool knowsMediaIntegration() const { return m_status.mediaIntegration.has_value(); }
+    bool knowsPictureSettings() const { return m_takesPictures.value_or(true); }
+    // The same, whatever became of the last status read; nothing until an answer of the daemon now running has been read.
+    std::optional<bool> takesPictures() const { return m_takesPictures; }
     QString preset() const;
     QStringList presets() const;
     QString persistenceProblem() const;
@@ -281,6 +290,8 @@ public:
     // none. One at a time across every caller: two screens bound at once would both be given the
     // same free id, and the second would take it from the first.
     void bindMonitor(QObject* context, const QString& connector, std::function<void(std::expected<int, QString>)> done);
+    // takesPictures(), asked of the daemon where it is not known: at once where it is.
+    void withTakesPictures(QObject* context, std::function<void(std::expected<bool, QString>)> done);
     // `properties` is the wallpaper's values by key: double, bool, or "#rrggbb" string.
     void setWallpaper(QObject* context, const QString& type, const QString& path, int monitorId,
                       const QVariantMap& properties, Done done);
@@ -348,6 +359,8 @@ private:
     // A setting that is one action, by its setter's name on the bus and where the status holds it.
     void setChoice(QObject* context, const char* setter, std::optional<QString> DaemonStatus::*setting, const QString& action,
                    Done done, std::optional<int> timeoutMs = {});
+    // Of any GetStatus answer, shown or not.
+    void learn(const DaemonStatus& status);
     void bindNext();
     void finishBind(std::expected<int, QString> result);
     void settle(State state, QString reason, DaemonStatus status);
@@ -360,6 +373,7 @@ private:
     State m_state = State::Loading;
     QString m_unavailableReason;
     DaemonStatus m_status;
+    std::optional<bool> m_takesPictures;
     quint64 m_generation = 0;
     // The bind running is the front; the rest wait their turn.
     std::deque<Bind> m_binds;

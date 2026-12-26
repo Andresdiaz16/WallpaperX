@@ -7,6 +7,7 @@
 #include <lz4.h>
 
 #include <algorithm>
+#include <array>
 #include <climits>
 #include <cmath>
 #include <cstdlib>
@@ -14,6 +15,8 @@
 #include <format>
 #include <memory>
 #include <string_view>
+
+#include <unistd.h>
 
 namespace wallpaperx::we {
 namespace {
@@ -138,6 +141,7 @@ private:
 // No LZ4 block byte yields more output than a match-length extension byte's 255.
 constexpr std::uint64_t kLz4MaxExpansion = 255;
 constexpr std::uint32_t kFlagAnimated = 0x4;
+constexpr std::uint32_t kFlagVideo = 0x20;
 constexpr std::int32_t kEmbeddedNone = -1;
 constexpr std::int32_t kEmbeddedJpeg = 2;
 constexpr std::int32_t kEmbeddedPng = 13;
@@ -225,6 +229,75 @@ bool frameNear(const TextureFrame& frame, const TextureLevel& base)
            std::ranges::all_of(ys, [h](double y) { return y >= -h && y <= 2 * h; });
 }
 
+// What stands before a texture's images, besides what `texture` keeps of it.
+struct Header {
+    std::uint32_t format = 0;
+    std::uint32_t container = 0;
+    std::uint32_t images = 0;
+    std::int32_t embedded = kEmbeddedNone;
+};
+
+// Gives `texture` its flags and sizes.
+std::expected<Header, std::string> readHeader(ByteCursor& in, Texture& texture)
+{
+    if (versionTag(in, "TEXV") != 5u) return refuse("does not start with texture version TEXV0005.");
+    if (versionTag(in, "TEXI") != 1u) return refuse("has a header other than TEXI0001.");
+
+    // A run of reads is checked by its last (ByteCursor).
+    const auto format = in.u32();
+    const auto flags = in.u32();
+    if (!flags) return refuse("ends inside its header.");
+    texture.flags = *flags;
+    const auto width = in.u32();
+    const auto height = in.u32();
+    // A volume has one more header word here, whose meaning is unknown.
+    if (texture.volume() && !in.u32()) return refuse("ends inside its header.");
+    const auto pictureWidth = in.u32();
+    const auto pictureHeight = in.u32();
+    const auto colour = in.u32();
+    if (!colour) return refuse("ends inside its header.");
+    texture.width = *width;
+    texture.height = *height;
+    texture.pictureWidth = *pictureWidth;
+    texture.pictureHeight = *pictureHeight;
+
+    const auto container = versionTag(in, "TEXB");
+    if (!container || *container < 1 || *container > 4) return refuse("has no image block it can read.");
+    const auto images = in.u32();
+    if (!images) return refuse("ends inside its image block.");
+    if (*images == 0 || *images > kMaxTextureImages) return refuse(std::format("claims {} images.", *images));
+    Header out{.format = *format, .container = *container, .images = *images};
+    if (*container >= 3) {
+        const auto embedded = in.i32();
+        if (!embedded) return refuse("ends inside its image block.");
+        out.embedded = *embedded;
+        if (*container == 4 && !in.u32()) return refuse("ends inside its image block.");
+    }
+    return out;
+}
+
+// What stands before a level's data; nothing when the file ends in it.
+struct LevelHeader {
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::uint32_t depth = 1;
+    std::uint32_t lz4 = 0;
+    std::uint32_t expanded = 0;
+    std::uint32_t stored = 0;
+};
+
+std::optional<LevelHeader> readLevelHeader(ByteCursor& in, std::uint32_t container, bool volume)
+{
+    const auto w = in.u32();
+    const auto h = in.u32();
+    const auto d = volume ? in.u32() : std::optional<std::uint32_t>(1);
+    const auto lz4 = container >= 2 ? in.u32() : std::optional<std::uint32_t>(0);
+    const auto expanded = container >= 2 ? in.u32() : std::optional<std::uint32_t>(0);
+    const auto stored = in.u32();
+    if (!stored) return std::nullopt;
+    return LevelHeader{*w, *h, *d, *lz4, *expanded, *stored};
+}
+
 std::expected<TextureFrames, std::string> readFrames(ByteCursor& in, const Texture& texture)
 {
     const auto version = versionTag(in, "TEXS");
@@ -283,6 +356,37 @@ std::uint64_t textureLevelBytes(TextureFormat format, std::uint32_t width, std::
     return rawBytes(rowOf(format), width, height, depth);
 }
 
+std::optional<TextureVideo> textureVideo(int fd, std::uint64_t offset, std::uint64_t size)
+{
+    std::array<char, 256> beginning;
+    const ssize_t got = ::pread(fd, beginning.data(), std::min<std::uint64_t>(beginning.size(), size), off_t(offset));
+    const std::string_view head(beginning.data(), std::size_t(std::max<ssize_t>(got, 0)));
+    ByteCursor in(head);
+    TextureVideo out;
+    Texture& texture = out.texture;
+    const auto header = readHeader(in, texture);
+    if (!header || header->container < 2 || texture.volume() || header->images != 1 || in.u32() != 1u) return std::nullopt;
+    const auto level = readLevelHeader(in, header->container, false);
+    if (!level || level->lz4 != 0) return std::nullopt;
+    const std::uint32_t width = level->width;
+    const std::uint32_t height = level->height;
+    out.offset = in.position();
+    out.size = level->stored;
+    // The box an MP4 file begins with, whatever the texture says of itself.
+    const bool mp4 = head.substr(out.offset).substr(0, 8).ends_with("ftyp");
+    if (!(texture.flags & kFlagVideo) && !mp4) return std::nullopt;
+    if (out.offset > size || out.size == 0 || out.size > size - out.offset) return std::nullopt;
+    if (!inRange(width) || !inRange(height) || !inRange(texture.width) || !inRange(texture.height) ||
+        !inRange(texture.pictureWidth) || !inRange(texture.pictureHeight) || texture.pictureWidth > width ||
+        texture.pictureHeight > height || texture.pictureWidth > texture.width || texture.pictureHeight > texture.height) {
+        return std::nullopt;
+    }
+    const std::uint64_t bytes = std::uint64_t(width) * height * 4;
+    if (bytes > kMaxTextureLevelBytes) return std::nullopt;
+    texture.images.push_back({{{width, height, 1, bytes}}});
+    return out;
+}
+
 std::expected<TextureFile, std::string> TextureFile::parse(std::string bytes)
 {
     if (bytes.size() > kMaxTextureFileBytes) {
@@ -291,43 +395,12 @@ std::expected<TextureFile, std::string> TextureFile::parse(std::string bytes)
     TextureFile file;
     Texture& texture = file.m_texture;
     ByteCursor in(bytes);
-    if (versionTag(in, "TEXV") != 5u) return refuse("does not start with texture version TEXV0005.");
-    if (versionTag(in, "TEXI") != 1u) return refuse("has a header other than TEXI0001.");
-
-    // A run of reads is checked by its last (ByteCursor).
-    const auto format = in.u32();
-    const auto flags = in.u32();
-    if (!flags) return refuse("ends inside its header.");
-    texture.flags = *flags;
-    const auto width = in.u32();
-    const auto height = in.u32();
-    // A volume has one more header word here, whose meaning is unknown.
-    if (texture.volume() && !in.u32()) return refuse("ends inside its header.");
-    const auto pictureWidth = in.u32();
-    const auto pictureHeight = in.u32();
-    const auto colour = in.u32();
-    if (!colour) return refuse("ends inside its header.");
-    texture.width = *width;
-    texture.height = *height;
-    texture.pictureWidth = *pictureWidth;
-    texture.pictureHeight = *pictureHeight;
-
-    const auto container = versionTag(in, "TEXB");
-    if (!container || *container < 1 || *container > 4) return refuse("has no image block it can read.");
-    const auto imageCount = in.u32();
-    if (!imageCount) return refuse("ends inside its image block.");
-    if (*imageCount == 0 || *imageCount > kMaxTextureImages) {
-        return refuse(std::format("claims {} images.", *imageCount));
-    }
-    if (*container >= 3) {
-        const auto embedded = in.i32();
-        if (!embedded) return refuse("ends inside its image block.");
-        file.m_embedded = *embedded;
-        if (*container == 4 && !in.u32()) return refuse("ends inside its image block.");
-    }
-    const auto raw = rawFormat(*format);
+    const auto header = readHeader(in, texture);
+    if (!header) return std::unexpected(header.error());
+    file.m_embedded = header->embedded;
+    const auto raw = rawFormat(header->format);
     if (file.m_embedded == kEmbeddedNone) {
-        if (!raw) return refuse(std::format("is in pixel format {}, which is not supported.", *format));
+        if (!raw) return refuse(std::format("is in pixel format {}, which is not supported.", header->format));
         texture.format = raw->format;
     } else if (file.m_embedded == kEmbeddedPng || file.m_embedded == kEmbeddedJpeg) {
         texture.format = TextureFormat::Rgba8;
@@ -336,9 +409,9 @@ std::expected<TextureFile, std::string> TextureFile::parse(std::string bytes)
     }
 
     std::uint64_t decodedBytes = 0;
-    texture.images.reserve(*imageCount);
-    file.m_stored.reserve(*imageCount);
-    for (std::uint32_t image = 0; image < *imageCount; ++image) {
+    texture.images.reserve(header->images);
+    file.m_stored.reserve(header->images);
+    for (std::uint32_t image = 0; image < header->images; ++image) {
         const auto levelCount = in.u32();
         if (!levelCount) return refuse("ends inside its image block.");
         if (*levelCount == 0 || *levelCount > kMaxTextureLevels) {
@@ -349,51 +422,47 @@ std::expected<TextureFile, std::string> TextureFile::parse(std::string bytes)
         levels.reserve(*levelCount);
         stored.reserve(*levelCount);
         for (std::uint32_t i = 0; i < *levelCount; ++i) {
-            const auto w = in.u32();
-            const auto h = in.u32();
-            const auto d = texture.volume() ? in.u32() : std::optional<std::uint32_t>(1);
-            const auto lz4 = *container >= 2 ? in.u32() : std::optional<std::uint32_t>(0);
-            const auto expandedSize = *container >= 2 ? in.u32() : std::optional<std::uint32_t>(0);
-            const auto storedSize = in.u32();
-            if (!storedSize) return refuse("ends inside its image block.");
-            if (!inRange(*w) || !inRange(*h) || !inRange(*d)) {
-                return refuse(texture.volume() ? std::format("has a level of {}x{}x{} pixels.", *w, *h, *d)
-                                               : std::format("has a level of {}x{} pixels.", *w, *h));
+            const auto next = readLevelHeader(in, header->container, texture.volume());
+            if (!next) return refuse("ends inside its image block.");
+            const auto [w, h, d, lz4, expandedSize, storedSize] = *next;
+            if (!inRange(w) || !inRange(h) || !inRange(d)) {
+                return refuse(texture.volume() ? std::format("has a level of {}x{}x{} pixels.", w, h, d)
+                                               : std::format("has a level of {}x{} pixels.", w, h));
             }
             if (i > 0) {
                 const TextureLevel& above = levels.back();
                 const auto half = [](std::uint32_t v) { return std::max<std::uint32_t>(v / 2, 1); };
-                if (*w != half(above.width) || *h != half(above.height) || *d != half(above.depth)) {
+                if (w != half(above.width) || h != half(above.height) || d != half(above.depth)) {
                     return refuse("has a level that is not half the size of the one before.");
                 }
             }
-            if (*lz4 > 1) return refuse("has a level whose compression is neither none nor LZ4.");
+            if (lz4 > 1) return refuse("has a level whose compression is neither none nor LZ4.");
             // decode() allocates the claimed size before LZ4 can say it is false.
-            if (*lz4 && std::uint64_t(*expandedSize) > kLz4MaxExpansion * *storedSize) {
+            if (lz4 && std::uint64_t(expandedSize) > kLz4MaxExpansion * storedSize) {
                 return refuse("has a compressed level that claims more than its data could expand to.");
             }
             const std::size_t offset = in.position();
-            const auto data = in.take(*storedSize);
+            const auto data = in.take(storedSize);
             if (!data) return refuse("ends inside the data of a level.");
 
-            TextureLevel level{*w, *h, *d, 0};
+            TextureLevel level{w, h, d, 0};
             if (file.m_embedded == kEmbeddedNone) {
-                level.decodedBytes = rawBytes(*raw, *w, *h, *d);
-                const std::uint64_t holds = *lz4 ? *expandedSize : *storedSize;
+                level.decodedBytes = rawBytes(*raw, w, h, d);
+                const std::uint64_t holds = lz4 ? expandedSize : storedSize;
                 if (holds != level.decodedBytes) {
-                    return refuse(std::format("has a {}x{} level of {} bytes, where its format needs {}.", *w, *h,
+                    return refuse(std::format("has a {}x{} level of {} bytes, where its format needs {}.", w, h,
                                               holds, level.decodedBytes));
                 }
             } else {
-                level.decodedBytes = std::uint64_t(*w) * *h * *d * 4;
-                if (*lz4 && (*expandedSize == 0 || *expandedSize > kMaxTextureFileBytes)) {
+                level.decodedBytes = std::uint64_t(w) * h * d * 4;
+                if (lz4 && (expandedSize == 0 || expandedSize > kMaxTextureFileBytes)) {
                     return refuse("has a compressed picture of an impossible size.");
                 }
                 // An LZ4 picture's header is not read until decode(), which checks again with its own figure.
                 const bool png = file.m_embedded == kEmbeddedPng;
-                const auto budget = stbBudget(*lz4 ? *expandedSize : *storedSize,
-                                              *lz4 ? kStbPixelBytes : stbPixelBytes(*data, png), *w,
-                                              std::uint64_t(*h) * *d, png);
+                const auto budget = stbBudget(lz4 ? expandedSize : storedSize,
+                                              lz4 ? kStbPixelBytes : stbPixelBytes(*data, png), w,
+                                              std::uint64_t(h) * d, png);
                 if (!budget) return std::unexpected(budget.error());
             }
             if (level.decodedBytes > kMaxTextureLevelBytes) {
@@ -404,7 +473,7 @@ std::expected<TextureFile, std::string> TextureFile::parse(std::string bytes)
                 return refuse(std::format("would take more than {} MiB once decoded.", kMaxTextureDecodedBytes >> 20));
             }
             levels.push_back(level);
-            stored.push_back({offset, *storedSize, *lz4 == 1, *expandedSize});
+            stored.push_back({offset, storedSize, lz4 == 1, expandedSize});
         }
     }
 
@@ -431,6 +500,22 @@ std::expected<TextureFile, std::string> TextureFile::parse(std::string bytes)
     }
     file.m_bytes = std::move(bytes);
     return file;
+}
+
+TextureFile TextureFile::of(Texture texture, std::string bytes)
+{
+    TextureFile out;
+    std::size_t at = 0;
+    for (const TextureImage& image : texture.images) {
+        std::vector<Stored>& stored = out.m_stored.emplace_back();
+        for (const TextureLevel& level : image.levels) {
+            stored.push_back({.offset = at, .size = std::uint32_t(level.decodedBytes)});
+            at += level.decodedBytes;
+        }
+    }
+    out.m_texture = std::move(texture);
+    out.m_bytes = std::move(bytes);
+    return out;
 }
 
 std::expected<std::vector<std::uint8_t>, std::string> TextureFile::decode(std::size_t image, std::size_t level) const

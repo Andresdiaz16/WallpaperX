@@ -201,6 +201,7 @@ std::expected<DaemonStatus, QString> parseDaemonStatus(const QByteArray& json)
                                                                   text(scene, "partly_supported"),
                                                                   text(scene, "settings_not_applied"),
                                                                   text(scene, "pictures_not_compressed"),
+                                                                  text(scene, "pictures_not_shown"),
                                                                   text(scene, "settings_left_out"),
                                                                   text(scene, "choices_forgotten"), !scene.isEmpty()});
                 const QString decoding =
@@ -298,6 +299,7 @@ std::expected<DaemonStatus, QString> parseDaemonStatus(const QByteArray& json)
     if (!readAction<MediaIntegration>(root.value(QStringLiteral("media_integration")), status.mediaIntegration)) {
         return refuse("has a media-integration setting that is not an object");
     }
+    status.pictureSettings = root.value(QStringLiteral("picture_settings")).toBool();
 
     const QJsonObject persistence = root.value(QStringLiteral("persistence")).toObject();
     status.persistenceStatus = persistence.value(QStringLiteral("status")).toString();
@@ -328,6 +330,8 @@ DaemonClient::DaemonClient(QDBusConnection bus, QString service, DaemonTimeouts 
     auto* watcher = new QDBusServiceWatcher(m_service, m_bus, QDBusServiceWatcher::WatchForOwnerChange, this);
     connect(watcher, &QDBusServiceWatcher::serviceOwnerChanged, this,
             [this](const QString&, const QString&, const QString& newOwner) {
+                // The next may be of another version.
+                m_takesPictures.reset();
                 if (newOwner.isEmpty()) {
                     ++m_generation;
                     settle(State::Unavailable, notRunning(), {});
@@ -525,6 +529,31 @@ void DaemonClient::bindMonitor(QObject* context, const QString& connector,
     }
 }
 
+void DaemonClient::withTakesPictures(QObject* context, std::function<void(std::expected<bool, QString>)> done)
+{
+    if (m_takesPictures) {
+        done(*m_takesPictures);
+        return;
+    }
+    send(context, method("GetStatus"), m_timeouts.callMs, [this, done = std::move(done)](std::expected<QDBusMessage, QString> reply) {
+        const auto status = reply ? statusOf(*reply) : std::unexpected(std::move(reply.error()));
+        if (!status) {
+            done(std::unexpected(status.error()));
+            return;
+        }
+        learn(*status);
+        done(status->pictureSettings);
+    });
+}
+
+void DaemonClient::learn(const DaemonStatus& status)
+{
+    if (m_takesPictures != status.pictureSettings) {
+        m_takesPictures = status.pictureSettings;
+        emit statusChanged();
+    }
+}
+
 void DaemonClient::bindNext()
 {
     while (!m_binds.empty() && m_binds.front().context.isNull()) {
@@ -543,6 +572,8 @@ void DaemonClient::bindNext()
         if (generation == m_generation) {
             ++m_generation;
             settleRead(status);
+        } else if (status) {
+            learn(*status);
         }
         if (!status) {
             finishBind(std::unexpected(std::move(status.error())));
@@ -778,7 +809,12 @@ void DaemonClient::sendSetting(QObject* context, const QDBusMessage& message, st
 
 void DaemonClient::settle(State state, QString reason, DaemonStatus status)
 {
-    const bool changes = m_state != state || m_unavailableReason != reason || m_status != status;
+    // Only one read says what the service takes.
+    const bool learns = state == State::Ready && m_takesPictures != status.pictureSettings;
+    const bool changes = learns || m_state != state || m_unavailableReason != reason || m_status != status;
+    if (learns) {
+        m_takesPictures = status.pictureSettings;
+    }
     m_state = state;
     m_unavailableReason = std::move(reason);
     m_status = std::move(status);

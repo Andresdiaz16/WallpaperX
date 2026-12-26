@@ -125,6 +125,9 @@ class ApplyController : public QObject {
     // While the selected screen shows the open scene from its own pictures though compressed copies are wanted, a
     // sentence saying so and why; else empty.
     Q_PROPERTY(QString picturesNotCompressedNotice READ picturesNotCompressedNotice NOTIFY shownNoticeChanged)
+    // While the selected screen shows the open scene without a picture or video chosen for it, or with one that stands still though it
+    // would move, a sentence saying so and why; else empty.
+    Q_PROPERTY(QString picturesNotShownNotice READ picturesNotShownNotice NOTIFY shownNoticeChanged)
     // While the selected screen holds the open wallpaper and the daemon could not draw it there, a sentence
     // saying so with the daemon's reason; else empty.
     Q_PROPERTY(QString failedNotice READ failedNotice NOTIFY shownNoticeChanged)
@@ -192,6 +195,7 @@ public:
     QString settingsLeftOutNotice() const;
     QString settingsNotAppliedNotice() const;
     QString picturesNotCompressedNotice() const;
+    QString picturesNotShownNotice() const;
     QString failedNotice() const;
 
     // Does nothing while blockedReason() is not empty or an Apply is running.
@@ -231,6 +235,9 @@ public:
     Q_INVOKABLE void setMediaIntegration(const QString& action);
     // Sets the frame rate on every screen and the post-processing, as the Preset of this name has them.
     Q_INVOKABLE void setPreset(const QString& name);
+    // Has the daemon look again at the files chosen for the open wallpaper on the selected screen, though no value differs: one chosen
+    // again may be another by now, or there again.
+    Q_INVOKABLE void sendAgain();
     // Forgets why the last change of each setting for every screen failed, as read. One still running keeps its own.
     Q_INVOKABLE void forgetEveryScreenFailures();
 
@@ -299,6 +306,12 @@ private:
     void changeScreenSetting(Change& change, ChangeSignal changed, const QVariant& value, const QString& what,
                              std::function<void(int monitorId, std::function<void(std::expected<void, QString>)>)> send);
 
+    // A wallpaper on a screen, and the keys of its settings that take a picture or video of the user's own (sendable()).
+    struct Pair {
+        QString connector;
+        QString wallpaperPath;
+        QStringList pictureKeys;
+    };
     // The selected screen showing the open wallpaper, as an Apply put it there or GetStatus says it is:
     // the wallpaper's values follow there while both stay selected and each status read still shows it there.
     struct Live {
@@ -309,15 +322,21 @@ private:
         QString assetPath;
         QString connector;
         int monitorId = -1;
+        // As Pair's.
+        QStringList pictureKeys;
         // What the daemon last accepted for it, as the controls hold it. Nothing once a restarted daemon
         // may hold another wallpaper there, and the next send then sets the wallpaper itself with the values;
         // until a status read shows it there again, which then stands for it.
         std::optional<QVariantMap> sent;
+
+        Pair pair() const { return {connector, wallpaperPath, pictureKeys}; }
     };
-    // Values for a screen with the link they were asked on.
+    // Values for a screen, every one the controls held, with the link they were asked on.
     struct Queued {
         Live live;
         QVariantMap values;
+        // Though the daemon has them (sendAgain()).
+        bool again = false;
     };
     // A property send in flight to one screen, and the latest values asked for there meanwhile, which a
     // link ended since does not lose unless its screen is shown to hold something else, or an Apply there
@@ -363,9 +382,25 @@ private:
     void remember(Refused refused = Refused::Keep);
     // Records them as `connector`'s for `open`, the open wallpaper.
     void rememberOn(const QString& connector, const Wallpaper& open, Refused refused);
+    // Shows what the daemon holds for the open wallpaper on `connector`, `values`, in the controls, but the remembered pictures where it
+    // was not given them. Returns those it can be given now, by key, as it holds them.
+    QVariantMap adopt(const QString& connector, const Wallpaper& open, QVariantMap values);
+    // An Apply of that wallpaper there is running.
+    bool applying(const QString& connector, const QString& wallpaperPath) const;
+    // The selected screen and the open wallpaper, once the controls hold their values.
+    std::optional<Pair> selectedPair() const;
+    // By key, every picture the daemon may hold there: m_heldBack's, else the one remembered.
+    QVariantMap mayHold(const Pair& of) const;
+    // Has m_heldBack hold those, but where the only one is the user's choice.
+    void noteMayHold(const Pair& of, QVariantMap may);
+    // Before `values` are sent, which the daemon may take without this app hearing of it; `holds`: what it is known to hold now.
+    void noteSending(const Pair& to, const std::optional<QVariantMap>& holds, const QVariantMap& values);
+    // The daemon has said that it holds these.
+    void noteHolds(const Pair& on, const QVariantMap& holds);
     void sendLive();
-    // Sends `values` to `to`'s screen, by monitor once it is known to hold the wallpaper, else by wallpaper.
-    void sendTo(const Live& to, const QVariantMap& values);
+    // Sends `whole`, as far as the daemon can be sent it, to `to`'s screen: by monitor once that is known to hold the wallpaper, else by
+    // wallpaper.
+    void sendTo(const Live& to, const QVariantMap& whole);
 
     KScreenClient& m_kscreen;
     LibraryManager& m_library;
@@ -391,6 +426,13 @@ private:
     };
     std::optional<DraftFor> m_draftFor;
     RememberedSettings m_remembered;
+    // By key, for each picture of a wallpaper on a screen that the daemon is not known to have as the user chose it (m_remembered has
+    // that), every one it may hold by this app's doing: the one it held as the user chose, and those sent to it since without an
+    // answer. On disk, as either program may be stopped meanwhile. One of them held when next seen, the choice goes to it; any other
+    // was chosen elsewhere since, and stands.
+    RememberedSettings m_heldBack;
+    // The user chose for the selected pair before the daemon was read, or while an Apply there ran: whatever it is found to hold is older.
+    bool m_choseUnread = false;
     quint64 m_lastLiveId = 0;
     // By monitor id: one send at a time to each screen.
     QHash<int, InFlight> m_sending;
