@@ -474,7 +474,12 @@ bool WallpaperManager::restartNoticedLocked() const {
                (track->content() == AudioTrack::Content::Unknown ||
                 (track->content() == AudioTrack::Content::Sound && track->served()));
     };
-    return anyScreenSeenLocked() || std::any_of(m_videoSessions.begin(), m_videoSessions.end(), sounds);
+    const auto sceneSounds = [](const auto& entry) {
+        const we::SceneSounds* scene = entry.second.renderer->sounds();
+        return scene != nullptr && scene->served();
+    };
+    return anyScreenSeenLocked() || std::any_of(m_videoSessions.begin(), m_videoSessions.end(), sounds) ||
+           std::ranges::any_of(m_scenes->sessions, sceneSounds);
 }
 
 std::optional<SteadyTime> WallpaperManager::planRestart(SteadyTime now) noexcept {
@@ -3342,14 +3347,19 @@ std::optional<uint64_t> WallpaperManager::playingSeqLocked(int monitorId, uint64
     return m_monitors.at(monitorId).requestSeq;
 }
 
-bool WallpaperManager::recordDeliveredLocked(int monitorId, const std::string& client) noexcept {
+bool WallpaperManager::collectedLocked(MonitorState& state) const {
+    const std::optional<SteadyTime> since = std::exchange(state.uncollectedSince, std::nullopt);
+    return since && std::chrono::steady_clock::now() - *since >= m_config.unwatchedAfter;
+}
+
+bool WallpaperManager::recordDeliveredLocked(int monitorId, const std::string& client, bool& seenAgain) noexcept {
     if (client.empty()) return false;
     try {
         std::lock_guard<std::mutex> stateLock(m_stateMutex);
         const auto it = m_monitors.find(monitorId);
         if (it == m_monitors.end()) return false;
         // The newest picture is what a hand-over carries, so there is nothing outstanding after one.
-        it->second.uncollectedSince.reset();
+        seenAgain = collectedLocked(it->second);
         // Recorded per consumer rather than derived from the holds: a consumer that gives its image
         // back before asking for the next one holds none at this moment and is reading all the same.
         // Only where pictures follow one another, many a second: any other hand-over is one worth a line.
@@ -3365,9 +3375,10 @@ bool WallpaperManager::recordDeliveredLocked(int monitorId, const std::string& c
 }
 
 bool WallpaperManager::handoverDelivered(int monitorId, const std::string& client) noexcept {
+    ClockWakeAtExit wake{*this};
     try {
         std::lock_guard<std::mutex> gpuLock(m_gpuMutex);
-        return recordDeliveredLocked(monitorId, client);
+        return recordDeliveredLocked(monitorId, client, wake.owed);
     } catch (...) {
         return false;
     }
@@ -3680,28 +3691,27 @@ void WallpaperManager::markShown(VideoSession& session, SteadyTime now, double s
     session.clock = shown;
 }
 
+std::string WallpaperManager::soundName(int monitorId) const {
+    std::lock_guard<std::mutex> stateLock(m_stateMutex);
+    const std::string* name = outputNameLocked(monitorId);
+    return "Wallpaper on " + (name != nullptr ? *name : "monitor " + std::to_string(monitorId));
+}
+
 AudioTrack* WallpaperManager::heardTrackLocked(int monitorId, VideoSession& session, const SoundWanted& wanted) {
     if (!wanted.audible()) {
         if (session.audio) session.audio->stop();
         return nullptr;
     }
-    // What the sound server lists the stream as: the screen, which outlasts any one file.
-    const auto streamName = [&] {
-        std::lock_guard<std::mutex> stateLock(m_stateMutex);
-        const std::string* name = outputNameLocked(monitorId);
-        return "Wallpaper on " + (name != nullptr ? *name : "monitor " + std::to_string(monitorId));
-    };
     if (!session.audio) {
-        session.audio = m_audio->track(session.path, playingBlameLine(monitorId, session.path), streamName());
+        session.audio = m_audio->track(session.path, playingBlameLine(monitorId, session.path), soundName(monitorId));
         session.audioScreen = monitorId;
     } else if (session.audioScreen != monitorId) {
         // Another screen of the session is heard: it shows the same picture, so the same sound goes
         // on without a break, under that screen's name and blame.
-        session.audio->rename(streamName(), playingBlameLine(monitorId, session.path));
+        session.audio->rename(soundName(monitorId), playingBlameLine(monitorId, session.path));
         session.audioScreen = monitorId;
     }
-    // Cubed, as desktop mixers do, so the slider's middle sounds like the middle.
-    session.audio->setVolume(wanted.volume * wanted.volume * wanted.volume);
+    session.audio->setVolume(wanted.volume);
     session.audio->setRate(wanted.speed);
     return session.audio.get();
 }
@@ -4100,6 +4110,15 @@ void WallpaperManager::setClockWake(std::function<void()> wake) {
 void WallpaperManager::wakeClock() {
     std::lock_guard<std::mutex> lock(m_clockWakeMutex);
     if (m_clockWake) m_clockWake();
+}
+
+WallpaperManager::ClockWakeAtExit::~ClockWakeAtExit() {
+    if (!owed) return;
+    try {
+        manager.wakeClock();
+    } catch (...) {
+        // The next round, whatever brings it, finds it.
+    }
 }
 
 ClockRound WallpaperManager::advanceVideo(SteadyTime now) {
@@ -5329,7 +5348,7 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
                         }
                         // Copied here, so recording it at the commit cannot throw.
                         sceneBuilt = MonitorState::SceneBuilt{wallpaperSeq, scene->status, scene->renderer->glowKind(),
-                                                              scene->renderer->texturesUnder()};
+                                                              scene->renderer->texturesUnder(), scene->opened};
                         sceneBuilt.status.settingsNotApplied = std::move(sceneNotApplied);
                         try {
                             std::string partly = scene->partlySupportedOn(drawnAt);
@@ -5633,6 +5652,7 @@ FrameExport WallpaperManager::exportCurrentFrame(int monitorId, const std::strin
     requireValidMonitorId(monitorId);
     requireKnownBuffers(knownBuffers);
 
+    ClockWakeAtExit wake{*this};
     std::lock_guard<std::mutex> gpuLock(m_gpuMutex);
     // Here as well as at registration, so a consumer that left is freed by the next picture anyone
     // asks for rather than only by the next consumer to register.
@@ -5747,7 +5767,7 @@ FrameExport WallpaperManager::exportCurrentFrame(int monitorId, const std::strin
                 const std::vector<BufferHold>& holders = it->second.holds;
                 if (std::none_of(holders.begin(), holders.end(),
                                  [&client](const BufferHold& hold) { return hold.client == client; })) {
-                    it->second.uncollectedSince.reset();
+                    wake.owed = collectedLocked(it->second);
                 }
                 return out;
             }
@@ -5901,7 +5921,9 @@ WallpaperManager::Snapshot WallpaperManager::snapshot() const {
         if (const auto setting = m_soundSettings.find(monitorId); setting != m_soundSettings.end()) {
             status.enabled = soundFromJson(setting->second);
         }
-        status.heard = soundHeardLocked(monitorId);
+        const auto monitor = m_monitors.find(monitorId);
+        status.heard = soundHeardLocked(monitorId) && monitor != m_monitors.end() &&
+                       motionLocked(monitorId, monitor->second.wallpaperSeq) != Motion::Stopped;
         return status;
     };
     for (const auto& [monitorId, state] : m_monitors) out.monitorSound.emplace(monitorId, soundStatus(monitorId));

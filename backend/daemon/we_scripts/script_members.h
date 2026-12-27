@@ -106,12 +106,9 @@ inline constexpr KnownMember kAll[] = {
     {of(ImageLayer), "getBlendShape*", Seen, Said::Puppet},
     {of(ImageLayer), "setBlendShapeWeight()", Seen, Said::Puppet},
     {of(TextLayer), "anchor", Seen, Said::Anchored},
-    // Heard, not seen; as sound layers are not played at all, the layer itself is told of.
-    {of(SoundLayer), "playbackmode", Unknown},
-    {of(SoundLayer), "mintime", Unknown},
-    {of(SoundLayer), "maxtime", Unknown},
-    {of(SoundLayer), "attenuation", Unknown},
-    {of(SoundLayer), "mindistance", Unknown},
+    // Heard, not seen.
+    {of(SoundLayer), "attenuation", Seen, Said::SoundPlace},
+    {of(SoundLayer), "mindistance", Seen, Said::SoundPlace},
     // Of the models, lights, cameras and sprites of 3D scenes.
     {of(Layer), "rootmotion", Unknown},
     {of(Layer), "rootMotionDelta*", Unknown},

@@ -58,7 +58,7 @@ int main()
         std::string answer;
         put(answer, 0.0);
         put(answer, std::uint8_t(0));
-        for (int none = 0; none < 3; ++none) put(answer, std::uint32_t(0));
+        for (int none = 0; none < 4; ++none) put(answer, std::uint32_t(0));
         put(answer, kNotes);
         for (std::uint32_t i = 0; i < kNotes; ++i) {
             put(answer, std::uint8_t(kKinds[i % std::size(kKinds)]));

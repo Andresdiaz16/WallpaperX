@@ -175,8 +175,9 @@ inline WallpaperManager::Config config() {
 // A manager and its worker, told things the way DbusService tells it, and woken only where it wakes.
 class Desk {
 public:
+    // Of what other applications play it takes no notice until told to; one with a settings file does as that says.
     explicit Desk(WallpaperManager::Config c)
-        : manager(std::move(c)), worker(manager, [this](int monitor, uint64_t) {
+        : fromFile(!c.configFile.empty()), manager(std::move(c)), worker(fromFile ? manager : soundGoesOn(manager), [this](int monitor, uint64_t) {
               std::lock_guard<std::mutex> lock(m_mutex);
               m_pictures[monitor].push_back(Clock::now());
           }) {}
@@ -354,6 +355,7 @@ private:
     std::map<int, std::vector<Clock::time_point>> m_pictures;
 
 public:
+    const bool fromFile;
     WallpaperManager manager;
     RenderWorker worker;
 };

@@ -325,7 +325,7 @@ bool begins(Desk& d, int monitor, const std::string& scene, const char* goal) {
 // CONTROL: control_batch.sh 2026-12-16 (T55a), NVIDIA, each alone, restored green, --phase clock:
 //       backend/daemon/we_scripts/scene_scripts.cpp launch() not passing TZ on (c_zone) -> "FAIL: a clock's first picture
 //       tells the system's time"; backend/daemon/wallpaper_manager_scenes.cpp advanceScenesLocked() not running the scripts
-//       of a screen that plays (c_stand) -> "FAIL: a clock tells the right time at once after its screen was hidden", and
+//       of a screen that plays (c_stand, again 2026-12-26, T82c, Lavapipe) -> "FAIL: a clock tells the right time at once after its screen was hidden", and
 //       "... paused"; backend/daemon/we_render/scene_renderer.cpp wordsOf() not asking spoke() (c_words) -> "FAIL: the
 //       author's words are never shown for a script that is late", and "... failing".
 void clock(const Scenes& w) {
@@ -469,7 +469,7 @@ export function init() {
 // CONTROL: control_batch.sh 2026-12-16 (T55a), NVIDIA, each alone, restored green, --phase settings:
 //       backend/daemon/we_render/scene_renderer.cpp apply() not telling the scripts (s_told) -> "FAIL: a changed setting
 //       shows in a scripted part"; backend/daemon/wallpaper_manager_scenes.cpp advanceScenesLocked() never taking a screen
-//       for late (s_late) -> "FAIL: ... in a scripted part of a paused screen" alone.
+//       for late (s_late, again 2026-12-26, T82c, Lavapipe) -> "FAIL: ... in a scripted part of a paused screen" alone.
 void settings(const Scenes& w) {
     const std::string script = R"(
 export function applyUserProperties(changed) {
@@ -638,7 +638,7 @@ export function update() { return bits(refused + found < modules.length ? 1000 :
 //       backend/daemon/we_scripts/scene_scripts.cpp give() comparing to the last digit (q_exact) -> "FAIL: a scene whose
 //       scripts change nothing to be seen is not drawn again"; backend/daemon/scene_sessions.h outdated() for any scene with
 //       scripts (q_every) -> "FAIL: a clock that changes every two seconds ..."; backend/daemon/wallpaper_manager_scenes.cpp
-//       advanceScenesLocked() taking a hidden screen for one that plays (q_shown) -> "FAIL: a hidden scene runs no scripts".
+//       advanceScenesLocked() taking a hidden screen for one that plays (q_hidden, 2026-12-26, T82c, Lavapipe) -> "FAIL: a hidden scene runs no scripts".
 void rest(const Scenes& w) {
     const auto d = desk();
     const std::string eases = "let n = 0; export function update(v) { v.x = 50 + 1e-9 * (++n % 2); return v; }";
@@ -684,7 +684,7 @@ void rest(const Scenes& w) {
 //       texture resolution.
 // WHY-THIS-SHAPE: the count is over 100 before, which a script begun again needs seconds for, and is read as soon as the new
 //       pictures are in. That the scene was built again is seen from its one picture: its format, then its size.
-// CONTROL: control_batch.sh 2026-12-16 (T55a), NVIDIA, each alone, restored green, --phase kept,
+// CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, each alone, restored green, --phase kept,
 //       backend/daemon/wallpaper_manager_scenes.cpp: retakeCopiesLocked() (k_copies) and changeTexturesLocked() (k_size) not
 //       handing the scripts on -> "FAIL: a script goes on with its count when compressed pictures come in", "... when the
 //       texture resolution changes".
@@ -954,7 +954,7 @@ Told toldOn(Desk& d, int monitor) {
 // WHY-THIS-SHAPE: the script writes all it was told, not the last of it, so a word too many, taken back soon after, is seen. The
 //       second scene starts with the song already known, which the first one shows; else it might hear of it as a change.
 // CONTROL: control_batch.sh 2026-12-16 (T60d), each alone, restored green, NVIDIA, --phase songs:
-//       backend/daemon/we_scripts/scene_scripts.cpp withMedia() telling of a picture that changed alone (w_tell) -> "FAIL: a script
+//       backend/daemon/we_scripts/scene_scripts.cpp withMedia() telling of a picture that changed alone (w_tell, again 2026-12-26, T82c, Lavapipe) -> "FAIL: a script
 //       hears that the song that begins has no picture"; the same for a scene's start alone (w_start) -> "FAIL: a script hears at
 //       its start ..."; backend/daemon/we_render/scene_renderer.cpp layerPass() keeping util/white (w_box) -> "FAIL: a white
 //       stand-in is not drawn ..."; dropping any stand-in (w_own) -> "FAIL: a stand-in of the author's is drawn ...";
@@ -1479,9 +1479,10 @@ export function applyUserProperties() {
 // GOAL (P4.476): an animation that a script stopped goes on once that script has failed.
 // WHY-THIS-SHAPE: it is first seen to stand, so that the script did stop it; the script runs away some seconds later. The note
 //       says that it was stopped, so it is not the script that lets the animation go on.
-// CONTROL: control_batch.sh 2026-12-16 (T60a), each alone, restored green, NVIDIA, --phase failedStop,
-//       backend/daemon/we_scripts/script_library.js: a stopped script's animations not restored (f_restore) -> "FAIL: the
-//       animation goes on once the script that stopped it has failed"; pause() doing nothing (f_pause) -> "FAIL: a script stops
+// CONTROL: control_batch.sh, each alone, restored green, --phase failedStop,
+//       backend/daemon/we_scripts/script_library.js: 2026-12-26 (T82c), Lavapipe, a stopped script's animations not
+//       restored with what else it was the last to write (f_restore) -> "FAIL: the animation goes on once the script
+//       that stopped it has failed"; 2026-12-16 (T60a), NVIDIA, pause() doing nothing (f_pause) -> "FAIL: a script stops
 //       an animation".
 void failedStop(const Scenes& w) {
     const auto d = desk();
@@ -1581,7 +1582,7 @@ void pointerMoves(const Scenes& w) {
 //       the same scene in the middle, so a band that is simply drawn there would read as not followed.
 // CONTROL: control_batch.sh 2026-12-19 (T63a), NVIDIA, restored green, --phase pointerRests: backend/daemon/wallpaper_manager_scenes.cpp
 //       advanceScenesLocked() not adding where the pointer rests to an empty trail (c2_rests) -> "FAIL: a parallax scene set while
-//       the pointer rests over its screen starts where the pointer is". Again 2026-12-26 (T78a), Lavapipe.
+//       the pointer rests over its screen starts where the pointer is". Again 2026-12-26 (T82c), Lavapipe.
 void pointerRests(const Scenes& w) {
     const auto d = desk();
     if (!begins(*d, 0, w.write("601", band(1)), "P4.493")) return;
@@ -1632,7 +1633,7 @@ export function update() { return new Vec3(down, up, click); }
 //       advanceScenesLocked() taking a paused screen's pointer without reading where it is (c4_paused) -> "FAIL: a scene paused
 //       while the pointer rests over it is told of no departure (127 255 255)"; a scene that plays again not told where the pointer
 //       is now (g_nottold) -> "FAIL: where the pointer went in a pause ...". backend/daemon/we_render/scene_renderer.cpp point() passing
-//       no departure on (g_noleave) -> "FAIL: a departure reported after a pause ...". All again 2026-12-26 (T78a), Lavapipe.
+//       no departure on (g_noleave) -> "FAIL: a departure reported after a pause ...". All again 2026-12-26 (T78a), c4_paused also (T82c), Lavapipe.
 void pointerPaused(const Scenes& w) {
     const std::string scene = w.write("604", layer(1, R"("50 25 0")", "100 50", R"(, "color": )" + scripted(R"(
 let entered = 0, left = 0, there = 0;
@@ -1724,7 +1725,7 @@ export function cursorUp() { thisScene.getLayer("layer2").visible = false; }
 //       quick clicks ..."; the handlers run after update() (r_lastword) -> "FAIL: of a colour ... (255 0 0)"; the layers matched
 //       before they give way to an animation (r_beforegive) -> "FAIL: a layer a playing animation holds is hit where it is drawn (100)"
 //       and "... is not hit where its script put it (100)". backend/daemon/we_scripts/scene_scripts.cpp withPointer() telling the first
-//       state waiting and dropping the rest (r_onlyfirst) -> "FAIL: three quick clicks ... (11000)". script_library.js eventsOf()
+//       state waiting and dropping the rest (r_onlyfirst, again 2026-12-26, T82c, Lavapipe) -> "FAIL: three quick clicks ... (11000)". script_library.js eventsOf()
 //       giving no cursorEnter (g_noarrive) -> "FAIL: a small layer that follows the pointer hears it arrive".
 void pointerRule(const Scenes& w) {
     const auto d = desk();
@@ -1807,7 +1808,7 @@ export function update() { thisLayer.origin = new Vec3(25, 25, 0); }
 // CONTROL: control_batch.sh 2026-12-22 (T70d), NVIDIA, each alone, restored green, --phase pausedWaiting, all in
 //       backend/daemon/we_scripts/scene_scripts.cpp: due() running nothing for the last state while still (w_unheard) -> "FAIL: the last
 //       state shown before a pause is heard at the pause (2 shown, 1 heard ...)"; due() and withPointer() telling waiting states while
-//       still (w_drains) -> "FAIL: a paused scene is told of no state still waiting" and "FAIL: a paused scene with states waiting is
+//       still (w_drains, again 2026-12-26, T82c, Lavapipe) -> "FAIL: a paused scene is told of no state still waiting" and "FAIL: a paused scene with states waiting is
 //       not run again"; ask() dropping several states waiting as the scene goes on (w_lost) -> "FAIL: the states waiting at a pause
 //       are told once the scene plays again". backend/daemon/we_render/scene_renderer.cpp point() passing no button on (g_nopress) ->
 //       "FAIL: a playing scene is told of presses". 2026-12-22 (T70e): backend/daemon/we_scripts/scene_scripts.cpp due() running nothing for
@@ -2199,7 +2200,7 @@ struct ByHand {
 //       push is what shaders are told in g_PointerState's third number, drawn as red, and every picture drawn is read, so one push
 //       too many counts as well as one too few. The click has no move before it: a renderer that has not taken over what the last one
 //       knew then cannot tell it from a button found held. Whether the other wallpaper shows a push is only printed: none could be made to come there.
-// CONTROL: control_batch.sh 2026-12-26 (T78a), each red on its own line and restored green, Lavapipe, --phase clickWaits:
+// CONTROL: control_batch.sh 2026-12-26 (T78a; click_past, click_again and handover again T82c), each red on its own line and restored green, Lavapipe, --phase clickWaits:
 //       backend/daemon/wallpaper_manager_scenes.cpp, advanceScenesLocked() dropping the trail while a pass is owed (click_past) ->
 //       "FAIL: a click while a scene waits to be built again is shown once" and "... is heard once"; the trail told and not taken
 //       away (click_again) -> the same two; putToUseLocked() handing nothing over (handover) -> "... is shown once";
@@ -2276,7 +2277,7 @@ export function cursorClick() { ++n.click; }
 // WHY-THIS-SHAPE: a camera that began in the middle again would ease back within a second, so the last picture is right either way:
 //       every picture from the first of the scene built again on is read, and none may have the band elsewhere. The card's own colour
 //       tells that it was built again.
-// CONTROL: control_batch.sh 2026-12-26 (T78a), each red on its own line and restored green, Lavapipe, --phase restsAtRebuild: backend/daemon/wallpaper_manager_scenes.cpp,
+// CONTROL: control_batch.sh 2026-12-26 (T78a; handover again T82c), each red on its own line and restored green, Lavapipe, --phase restsAtRebuild: backend/daemon/wallpaper_manager_scenes.cpp,
 //       putToUseLocked() handing nothing over (handover), and backend/daemon/we_render/scene_renderer.cpp, goOnFrom() leaving the camera
 //       out (camera) -> "FAIL: choosing a picture moves nothing while the pointer rests at the edge".
 void restsAtRebuild(const Scenes& w) {

@@ -2018,8 +2018,9 @@ bool lists(const std::optional<std::vector<NotDrawn>>& items, NotDrawn::Kind kin
 //       always false -> "FAIL: bloom and HDR written plainly off are not listed"; plainlyOff()'s Fixed
 //       test removed -> "FAIL: bloom bound to a setting is listed though written off"; an unreadable
 //       bloom made a refusal -> "FAIL: a scene whose bloom is written as 3 still loads"; clearenabled's
-//       refusal dropped -> "FAIL: a malformed clearenabled still refuses the scene". Not re-run, code
-//       untouched (T34a): Particles moved before Text in `enum class Part` -> the fixed-order FAIL. T70b: backend/daemon/we_compat/scene.cpp
+//       refusal dropped -> "FAIL: a malformed clearenabled still refuses the scene". control_batch.sh 2026-12-26 (T82c):
+//       Particles moved before Text in `enum class Part` (n_order) -> the fixed-order FAIL. T70b:
+//       backend/daemon/we_compat/scene.cpp
 //       partlySupported() writing "particles" where some are drawn (nd_some) -> the fixed-order FAIL.
 void notDrawnText()
 {
@@ -2036,10 +2037,10 @@ void notDrawnText()
     //       then "and others", in a clause after the animations'.
     // WHY-THIS-SHAPE: three fonts and four, as either alone lets the limit be off by one.
     // CONTROL: control_batch.sh, we_render_cpu --phase notDrawnText, backend/daemon/we_compat/scene.cpp
-    //       partlySupported() (T40a, each restored green): a font repeated -> "FAIL: a font stood in for is
-    //       named once"; "and others" from
-    //       three on -> "FAIL: up to three fonts are all named"; never given, and (apart) the fonts' clause
-    //       put before the animations' -> "FAIL: past three fonts the rest are others ...".
+    //       partlySupported(), each restored green. T40a: a font repeated -> "FAIL: a font stood in for is named once";
+    //       "and others" from three on -> "FAIL: up to three fonts are all named"; never given -> "FAIL: past three
+    //       fonts the rest are others ...". 2026-12-26 (T82c): Fonts before LeftOut in the list of the clauses after ";
+    //       " -> the same FAIL.
     check(partlySupported({}).empty(), "nothing left out gives no sentence");
     sentence({Kind::Particles, Kind::Text, Kind::SoundReactive, Kind::Script, Kind::Effect, Kind::Bloom, Kind::Particles},
              "partly supported, not drawn yet: glow and some effects, scripted parts, sound-reactive parts, text, some particles",
@@ -2050,11 +2051,16 @@ void notDrawnText()
     const auto font = [](const char* name) { return NotDrawn{Kind::Font, std::nullopt, name}; };
     check(partlySupported({font("a"), font("b"), font("c")}) == "partly supported: some text is shown in another font (a, b, c)",
           "up to three fonts are all named");
-    const std::string full = partlySupported({font("a"), font("b"), item(Kind::Animation), font("c"), font("d"), item(Kind::Sound)});
-    check(full == "partly supported, not drawn yet: its own sound; some animations are left out; some text is shown in another font (a, b, c and others)",
+    // GOAL: a sound that cannot be played is told as that and as nothing left to draw, and one with a place of its own as "where its
+    //       sounds come from", among what is not drawn yet: that a scene has sound at all is no longer told.
+    // CONTROL: control_batch.sh 2026-12-26 (T82a), we_render_cpu --phase notDrawnText, each restored green, backend/daemon/we_compat/scene.cpp
+    //       partOf(): Sound among what is not drawn yet, in SoundPlace's place -> "FAIL: past three fonts ..."; SoundPlace in Sound's -> that
+    //       and "FAIL: the rarer kinds are named in their fixed order".
+    const std::string full = partlySupported({font("a"), font("b"), item(Kind::Animation), font("c"), font("d"), item(Kind::Sound), item(Kind::SoundPlace)});
+    check(full == "partly supported, not drawn yet: where its sounds come from; some of its sounds cannot be played; some animations are left out; some text is shown in another font (a, b, c and others)",
           ("past three fonts the rest are others, in a clause after the animations': " + full).c_str());
-    sentence({Kind::Sound, Kind::Puppet, Kind::Mesh, Kind::Layer, Kind::Unknown},
-             "partly supported, not drawn yet: its own sound, puppet animation, 3D models, some pictures, parts of a kind "
+    sentence({Kind::SoundPlace, Kind::Puppet, Kind::Mesh, Kind::Layer, Kind::Unknown},
+             "partly supported, not drawn yet: where its sounds come from, puppet animation, 3D models, some pictures, parts of a kind "
              "WallpaperX does not know",
              "the rarer kinds are named in their fixed order");
     sentence({Kind::Effect}, "partly supported, not drawn yet: some effects", "effects alone are some effects");
@@ -2102,10 +2108,9 @@ void notDrawnText()
 
     // GOAL (P4.149): ignored animations are a clause of their own, after "; " when anything else is
     //       listed, and never among what is "not drawn yet".
-    // CONTROL: control_run.sh, we_render_cpu --phase notDrawnText, backend/daemon/we_compat/scene.cpp
-    //       partlySupported() (T34a, re-run T40a as the fonts' clause joined it, held): the join "; " made
-    //       ", " -> "FAIL: ignored animations follow the rest as their own clause"; the loop bound
-    //       `< Part::LeftOut` made `<= Part::LeftOut` -> the same FAIL.
+    // CONTROL: control_batch.sh 2026-12-26 (T82c), we_render_cpu --phase notDrawnText, each restored green,
+    //       backend/daemon/we_compat/scene.cpp partlySupported(): the join "; " made ", ", and the first loop's bound `<
+    //       Part::Reach` made `<= Part::LeftOut` -> "FAIL: ignored animations follow the rest as their own clause".
     sentence({Kind::Animation}, "partly supported: some animations are left out",
              "an ignored animation alone makes the sentence");
     sentence({Kind::Animation, Kind::Script, Kind::Animation, Kind::Effect},
@@ -11107,28 +11112,47 @@ struct Grid {
 
 constexpr int kGridWidth = 64;
 
-// `pixels` RGBA (alpha laid over black) or, with `bgra`, the renderer's opaque BGRA; rows top first.
-Grid gridOf(const unsigned char* pixels, int w, int h, bool bgra, int gridHeight)
-{
-    Grid grid{kGridWidth, gridHeight, std::vector<float>(std::size_t(kGridWidth) * gridHeight, 0.0f)};
-    for (int gy = 0; gy < gridHeight; ++gy) {
-        const int y0 = gy * h / gridHeight, y1 = std::max(y0 + 1, (gy + 1) * h / gridHeight);
-        for (int gx = 0; gx < kGridWidth; ++gx) {
-            const int x0 = gx * w / kGridWidth, x1 = std::max(x0 + 1, (gx + 1) * w / kGridWidth);
-            double sum = 0;
-            for (int y = y0; y < y1; ++y) {
-                const unsigned char* p = pixels + (std::size_t(y) * w + x0) * 4;
-                for (int x = x0; x < x1; ++x, p += 4) {
-                    const int r = bgra ? p[2] : p[0], b = bgra ? p[0] : p[2];
-                    const double a = bgra ? 1.0 : p[3] / 255.0;
-                    sum += a * (0.299 * r + 0.587 * p[1] + 0.114 * b);
-                }
+// The light of a picture summed from its top left corner, so that any part of it gives its grid at once.
+class LightSums {
+public:
+    // `pixels` RGBA (alpha laid over black) or, with `bgra`, the renderer's opaque BGRA; rows top first.
+    LightSums(const unsigned char* pixels, int width, int height, bool bgra)
+        : m_stride(std::size_t(width) + 1), m_sums(m_stride * (std::size_t(height) + 1), 0.0)
+    {
+        const unsigned char* p = pixels;
+        for (int y = 1; y <= height; ++y) {
+            const double* above = m_sums.data() + std::size_t(y - 1) * m_stride;
+            double* here = m_sums.data() + std::size_t(y) * m_stride;
+            double row = 0;
+            for (int x = 1; x <= width; ++x, p += 4) {
+                const int r = bgra ? p[2] : p[0], b = bgra ? p[0] : p[2];
+                const double a = bgra ? 1.0 : p[3] / 255.0;
+                row += a * (0.299 * r + 0.587 * p[1] + 0.114 * b);
+                here[x] = above[x] + row;
             }
-            grid.lum[std::size_t(gy) * kGridWidth + gx] = float(sum / double((y1 - y0) * (x1 - x0)));
         }
     }
-    return grid;
-}
+    // Of the part of `w` by `h` pixels whose top left corner is at `left`, `top`.
+    Grid grid(int left, int top, int w, int h, int gridHeight) const
+    {
+        Grid grid{kGridWidth, gridHeight, {}};
+        grid.lum.reserve(std::size_t(kGridWidth) * gridHeight);
+        for (int gy = 0; gy < gridHeight; ++gy) {
+            const int y0 = gy * h / gridHeight, y1 = std::max(y0 + 1, (gy + 1) * h / gridHeight);
+            const double* above = m_sums.data() + std::size_t(top + y0) * m_stride + left;
+            const double* below = m_sums.data() + std::size_t(top + y1) * m_stride + left;
+            for (int gx = 0; gx < kGridWidth; ++gx) {
+                const int x0 = gx * w / kGridWidth, x1 = std::max(x0 + 1, (gx + 1) * w / kGridWidth);
+                grid.lum.push_back(float((below[x1] - below[x0] - above[x1] + above[x0]) / double((y1 - y0) * (x1 - x0))));
+            }
+        }
+        return grid;
+    }
+
+private:
+    std::size_t m_stride;
+    std::vector<double> m_sums;
+};
 
 double meanAbsDiff(const Grid& a, const Grid& b)
 {
@@ -11204,7 +11228,7 @@ std::optional<std::expected<Preview, std::string>> previewOf(const fs::path& ite
         const int take = std::min(frames, kMaxPreviewFrames);
         for (int i = 0; i < take; ++i) {
             const std::size_t frame = std::size_t(std::int64_t(i) * frames / take);
-            preview.frames.push_back(gridOf(pixels.get() + frame * std::size_t(w) * h * 4, w, h, false, gridHeight));
+            preview.frames.push_back(LightSums(pixels.get() + frame * std::size_t(w) * h * 4, w, h, false).grid(0, 0, w, h, gridHeight));
         }
         return preview;
     }
@@ -11214,24 +11238,54 @@ std::optional<std::expected<Preview, std::string>> previewOf(const fs::path& ite
 // The scene times drawn: a GIF's start is unknown, so every one is tried against every frame.
 constexpr std::array kPreviewTimes{0.0, 1.0, 2.37, 4.0, 6.5};
 constexpr int kMaxRenderSide = 1024;
-// The asserted bound, on mean absolute luminance difference (0..255) over the grid. The thirteen graded
-// scenes of this library measure 0.8 to 51.8 (2026-12-22), so the bound is the worst plus a margin:
-// it catches a picture grossly wrong (upside down, layers missing), not a subtly wrong effect.
+// The asserted bound, on mean absolute luminance difference (0..255) over the grid. It catches a picture
+// grossly wrong (upside down, layers missing), not a subtly wrong effect: the 35 graded scenes of this
+// library measure 0.8 to 23.0 (2026-12-26).
 constexpr double kStillThreshold = 60.0;
 // The fully supported scenes with a still preview this library held on 2026-12-22, three of them for their particles being drawn.
 constexpr int kStillFloor = 13;
+
+// The part of a drawing a preview is compared with, in its pixels.
+struct Part {
+    int left = 0, top = 0, width = 0, height = 0;
+};
+
+// The closest pair of a drawn part and a preview frame found so far.
+struct Match {
+    double mad = 1e9;
+    int frame = 0;
+    double seconds = 0;
+    Part part;
+    Grid ours;
+    Grid theirs;
+
+    void compare(const LightSums& light, const Part& at, const Preview& preview, double when)
+    {
+        const Grid grid = light.grid(at.left, at.top, at.width, at.height, preview.frames[0].height);
+        for (std::size_t f = 0; f < preview.frames.size(); ++f) {
+            const double diff = meanAbsDiff(grid, preview.frames[f]);
+            if (diff < mad) mad = diff, frame = int(f), seconds = when, part = at, ours = grid, theirs = preview.frames[f];
+        }
+    }
+};
+
+// A part other than the middle counts only where it is plainly the preview's picture: the least
+// correlation, and about the smallest part looked for, of the largest of the preview's shape.
+constexpr double kSamePicture = 0.8;
+constexpr double kSmallestPart = 0.6;
 
 struct PreviewRow {
     std::string id;
     bool animated = false;
     std::string partly;
-    double mad = 1e9;
-    double ncc = 0;
+    std::uint32_t width = 0, height = 0; // of the drawing, the scene whole
+    double largest = 0;                  // the width of the largest part of the preview's shape
+    Match middle;
+    Match elsewhere;
     double flippedMad = 0;
-    int frame = 0;
-    double seconds = 0;
-    Grid ours;
-    Grid theirs;
+
+    bool moved() const { return elsewhere.mad < middle.mad && correlation(elsewhere.ours, elsewhere.theirs) >= kSamePicture; }
+    const Match& match() const { return moved() ? elsewhere : middle; }
 };
 
 // The frame closest to the preview as it was drawn, a PPM, to look at beside the preview.
@@ -11248,21 +11302,22 @@ void writeOurs(const fs::path& dir, const std::string& id, const std::vector<uns
 // Writes |ours - theirs| x2, four times the grid's size, as a PGM: a derived picture, not the preview.
 void writeDiff(const fs::path& dir, const PreviewRow& row)
 {
-    const int scale = 4, w = row.ours.width * scale, h = row.ours.height * scale;
+    const Grid &ours = row.match().ours, &theirs = row.match().theirs;
+    const int scale = 4, w = ours.width * scale, h = ours.height * scale;
     std::ofstream out(dir / (row.id + "_diff.pgm"), std::ios::binary);
     out << "P5\n" << w << ' ' << h << "\n255\n";
     for (int y = 0; y < h; ++y) {
         for (int x = 0; x < w; ++x) {
-            const std::size_t i = std::size_t(y / scale) * row.ours.width + std::size_t(x / scale);
-            out.put(char(std::min(255.0, 2.0 * std::abs(double(row.ours.lum[i]) - row.theirs.lum[i]))));
+            const std::size_t i = std::size_t(y / scale) * ours.width + std::size_t(x / scale);
+            out.put(char(std::min(255.0, 2.0 * std::abs(double(ours.lum[i]) - theirs.lum[i]))));
         }
     }
     if (!out) std::fprintf(stderr, "  the diff picture for %s could not be written to %s\n", row.id.c_str(), dir.c_str());
 }
 
-// GOAL: P4.273-P4.276 -- each of the user's scenes with a Wallpaper Engine preview is drawn at the
-//       preview's shape and scored against it; a fully supported scene with a still preview comes
-//       within the bound of Wallpaper Engine's own picture of it.
+// GOAL: P4.273-P4.276 -- each of the user's scenes with a Wallpaper Engine preview is drawn whole and the
+//       part of it the preview shows is scored against it; a fully supported scene with a still preview
+//       comes within the bound of Wallpaper Engine's own picture of it.
 void previewComparison()
 {
     const auto library = realLibrary("the preview comparison");
@@ -11307,19 +11362,49 @@ void previewComparison()
                                    SceneRenderer::FirstTarget{rw, rh, Placement{}});
             row.partly = partlySupported(renderer.notDrawn());
             const bool moves = renderer.nextChange().has_value();
+            // The scene whole, as large as covers the preview's shape: one side of it may be longer.
+            const double wide = double(renderer.canvasWidth()) / renderer.canvasHeight();
+            row.width = std::max(rw, std::uint32_t(std::lround(rh * wide)));
+            row.height = std::max(rh, std::uint32_t(std::lround(rw / wide)));
+            row.largest = rw;
+            const int playX = int(row.width - rw), playY = int(row.height - rh);
+            const int cell = std::max(2, int(rw) / kGridWidth);
+            std::optional<LightSums> closest;
             for (const double seconds : kPreviewTimes) {
                 if (seconds > 0 && !moves) break;
                 renderer.setTime(seconds);
-                const auto pixels = wallpaperx::testing::renderReference(g->device, g->targets, renderer, 0, rw, rh);
+                const auto pixels = wallpaperx::testing::renderReference(g->device, g->targets, renderer, 0, row.width, row.height);
                 g->targets.destroy(0);
-                if (pixels.size() != std::size_t(rw) * rh * 4) throw std::runtime_error("the read-back frame is the wrong size");
-                const Grid ours = gridOf(pixels.data(), int(rw), int(rh), true, seen.frames[0].height);
-                const double best = row.mad;
-                for (std::size_t f = 0; f < seen.frames.size(); ++f) {
-                    const double mad = meanAbsDiff(ours, seen.frames[f]);
-                    if (mad < row.mad) row.mad = mad, row.frame = int(f), row.seconds = seconds, row.ours = ours, row.theirs = seen.frames[f];
+                if (pixels.size() != std::size_t(row.width) * row.height * 4) throw std::runtime_error("the read-back frame is the wrong size");
+                LightSums light(pixels.data(), int(row.width), int(row.height), true);
+                const double best = std::min(row.middle.mad, row.elsewhere.mad);
+                row.middle.compare(light, {playX / 2, playY / 2, int(rw), int(rh)}, seen, seconds);
+                for (int at = 0; at <= playX + playY; at += cell / 2) {
+                    row.elsewhere.compare(light, {std::min(at, playX), std::min(at, playY), int(rw), int(rh)}, seen, seconds);
                 }
-                if (diffs != nullptr && *diffs != '\0' && row.mad < best) writeOurs(diffs, row.id, pixels, rw, rh);
+                if (std::min(row.middle.mad, row.elsewhere.mad) >= best) continue;
+                if (diffs != nullptr && *diffs != '\0') writeOurs(diffs, row.id, pixels, row.width, row.height);
+                closest = std::move(light);
+            }
+            // Smaller parts at the closest time, for a still preview the largest do not match: first two cells
+            // and a twentieth of the size apart, then finer around the closest.
+            const bool plain = row.animated || row.moved() || correlation(row.middle.ours, row.middle.theirs) >= kSamePicture;
+            const double when = (row.elsewhere.mad < row.middle.mad ? row.elsewhere : row.middle).seconds;
+            const auto tryPart = [&](int x, int y, double size) {
+                const int w = int(std::lround(rw * size)), h = int(std::lround(rh * size));
+                if (size > 1 || x < 0 || y < 0 || x + w > int(row.width) || y + h > int(row.height)) return;
+                row.elsewhere.compare(*closest, {x, y, w, h}, seen, when);
+            };
+            for (int twentieths = 19; closest && !plain && twentieths >= kSmallestPart * 20; --twentieths) {
+                for (int y = 0; y < int(row.height); y += 2 * cell) {
+                    for (int x = 0; x < int(row.width); x += 2 * cell) tryPart(x, y, twentieths / 20.0);
+                }
+            }
+            const Part around = row.elsewhere.part;
+            for (int by = -2; closest && !plain && by <= 2; ++by) {
+                for (int y = -4; y <= 4; ++y) {
+                    for (int x = -4; x <= 4; ++x) tryPart(around.left + x * cell / 2, around.top + y * cell / 2, double(around.width) / rw + by / 80.0);
+                }
             }
         } catch (const std::exception& e) {
             ++notDrawn;
@@ -11327,27 +11412,30 @@ void previewComparison()
             if (g->targets.has(0)) g->targets.destroy(0);
             continue;
         }
-        row.ncc = correlation(row.ours, row.theirs);
-        row.flippedMad = meanAbsDiff(upsideDown(row.ours), row.theirs);
+        row.flippedMad = meanAbsDiff(upsideDown(row.match().ours), row.match().theirs);
         rows.push_back(std::move(row));
     }
     if (walkEc) {
         harnessFailure("could not list " + library->workshop.string() + " to its end: " + walkEc.message());
         return;
     }
-    std::ranges::sort(rows, {}, &PreviewRow::mad);
-    std::printf("we_render_test: previews: rank, item, preview, difference (0-255, lower is closer), correlation, "
+    std::ranges::sort(rows, {}, [](const PreviewRow& r) { return r.match().mad; });
+    std::printf("we_render_test: previews: rank, item, preview, difference (0-255, lower is closer), correlation, those of the middle "
+                "and of the closest part, that part's size and corner, "
                 "upside-down difference, best GIF frame / scene second, support\n");
     int stillAsserted = 0, stillOver = 0;
     for (std::size_t i = 0; i < rows.size(); ++i) {
         const PreviewRow& r = rows[i];
+        const Match &m = r.match(), &e = r.elsewhere;
         const bool asserted = !r.animated && r.partly.empty();
         stillAsserted += asserted;
-        stillOver += asserted && r.mad > kStillThreshold;
-        std::printf("we_render_test: previews: %2zu %-11s %-5s %6.1f %5.2f %6.1f %3d/%4.2f s %s%s\n", i + 1, r.id.c_str(),
-                    r.animated ? "gif" : "still", r.mad, r.ncc, r.flippedMad, r.frame, r.seconds,
+        stillOver += asserted && m.mad > kStillThreshold;
+        std::printf("we_render_test: previews: %2zu %-11s %-5s %6.1f %5.2f | middle %5.1f %5.2f | part %5.1f %5.2f %3.0f%% %+5d%+5d of %4ux%-4u%s | %6.1f %3d/%4.2f s %s%s\n",
+                    i + 1, r.id.c_str(), r.animated ? "gif" : "still", m.mad, correlation(m.ours, m.theirs), r.middle.mad,
+                    correlation(r.middle.ours, r.middle.theirs), e.mad, correlation(e.ours, e.theirs), 100 * e.part.width / r.largest,
+                    e.part.left, e.part.top, r.width, r.height, r.moved() ? " taken" : "", r.flippedMad, m.frame, m.seconds,
                     asserted ? "fully supported, graded" : r.partly.empty() ? "fully supported" : "partly supported",
-                    asserted && r.mad > kStillThreshold ? "  <-- over the bound" : "");
+                    asserted && m.mad > kStillThreshold ? "  <-- over the bound" : "");
         if (i + 10 >= rows.size() && !r.partly.empty()) std::printf("we_render_test: previews:      %s\n", r.partly.c_str());
     }
     std::printf("we_render_test: previews: %d scenes with a preview, %zu compared, %d previews not decoded, %d scenes not "
@@ -11376,6 +11464,18 @@ void previewComparison()
     //       times drawn here miss, and a partly supported scene lacks parts by design, so both are printed
     //       and not asserted. Mean absolute luminance difference on a 64-cell-wide grid, not per-pixel or
     //       colour equality: previews are resampled, compressed or palette-reduced.
+    //       The part compared: authors cut their previews where they like, so the middle alone puts a
+    //       scene drawn right over the bound (Workshop 1705988015: 93.5, and 5.4 for the part 82% as large
+    //       at its right end). A part elsewhere, or for a still preview a smaller one, counts only where its
+    //       correlation with the preview is kSamePicture: the closest of thousands of parts would otherwise
+    //       bring a wrong picture under the bound. A scene without such a part is graded by its middle.
+    //       Not caught: a scene drawn moved, or too small down to kSmallestPart, with what the preview
+    //       shows still in the picture; placement() and alignments() check pixels at known places.
+    // CONTROL (control_batch.sh, --phase previewComparison, T82e, each restored green): the first two breaks
+    //       below in backend/daemon/we_render/scene_renderer.cpp again -> 12 of 35 over the bound upside
+    //       down (61.2 to 115.6), 29 of 35 additive (83.9 to 223.8); test side, each scene compared with the
+    //       preview of the one before it -> 21 of 28 over it (62.7 to 163.1), 15 of which had a part under
+    //       it that kSamePicture refused.
     // CONTROL (control_batch.sh, --phase previewComparison, T36b, each restored green):
     //       backend/daemon/we_render/scene_renderer.cpp, the final viewport made negative-height (the
     //       picture upside down) -> 2 of 8 over the bound (64.3, 79.6); the colour attachment's dstColorBlendFactor ONE

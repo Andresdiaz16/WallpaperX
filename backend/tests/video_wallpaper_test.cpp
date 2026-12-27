@@ -3832,10 +3832,10 @@ void runOffSwitchChecks(const WallpaperManager::Config& config, const std::strin
     //       so the pictures that follow can only have come from the daemon deciding for itself that
     //       the monitor is watched again. The reopen is counted from a reset taken before the
     //       hand-over, so a file opened during the release above is not credited to it.
-    // CONTROL: in backend/daemon/wallpaper_manager.cpp, the `it->second.uncollectedSince.reset();` line
-    //       deleted from recordDeliveredLocked() -> "FAIL: a hand-over to a named consumer starts a
-    //       stopped video again", after the 30-second signal limit; re-run via control_batch.sh,
-    //       --phase '^offSwitch$', 2026-10-05. Deleting the reopen
+    // CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted, --phase '^offSwitch$': collectedLocked()
+    //       (backend/daemon/wallpaper_manager.cpp) leaving `uncollectedSince` as it is, instead of taking it away ->
+    //       "FAIL: a hand-over to a named consumer starts a stopped video again", after the 30-second signal limit.
+    //       Deleting the reopen
     //       loop body in reopenVideosLocked() -- `if (!owed) continue;` changed to `continue;` -- reddens
     //       the same line for the other half, since the monitor becomes watched with no session to play
     //       from; observed 2026-09-20. The reopen count's own control is the never-release break above,
@@ -4059,13 +4059,11 @@ void runVisibilityChecks(sdbus::IProxy& proxy, const PictureLog& pictures, const
     // GOAL: S13.154 -- a consumer that keeps collecting keeps the video playing. This is the
     //       starting state everything below is measured against, and it is a claim in its own
     //       right: the off switch must not stop a wallpaper somebody is watching.
-    // CONTROL: in backend/daemon/wallpaper_manager.cpp, recordDeliveredLocked() made to set
-    //       `uncollectedSince = now` instead of resetting it -- the obvious wrong rule, "how long
-    //       since the last hand-over" -> the video still plays here, because this file's pictures
-    //       are a tenth of a second apart; it is runSlowPictureChecks that reddens on that
-    //       mutation (observed 2026-09-20). Deleting its `it->second.uncollectedSince.reset();`
-    //       instead -> "FAIL: a video whose pictures are being collected keeps playing", via
-    //       control_batch.sh, --phase '^visibility$', 2026-10-05. Reverted.
+    // CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted, --phase '^visibility$': collectedLocked()
+    //       (backend/daemon/wallpaper_manager.cpp) leaving `uncollectedSince` as it is -> "FAIL: a video whose pictures
+    //       are being collected keeps playing". Setting it to now instead -- the obvious wrong rule, "how long since the
+    //       last hand-over" -- keeps the video playing here, because this file's pictures are a tenth of a second apart;
+    //       it is runSlowPictureChecks that reddens on that.
     // Three seconds: four of the phase's unwatched intervals, which is what a daemon applying the
     // wrong rule would need to stop a video its consumer is collecting from.
     const Watched whilePlaying = collectUntilQuiet(kQuietWindow, std::chrono::seconds(3));
@@ -4127,7 +4125,7 @@ void runVisibilityChecks(sdbus::IProxy& proxy, const PictureLog& pictures, const
     //       also erases this monitor's screen's reports from m_outputsDrawn -- "the hand-over is evidence
     //       the screen is being drawn", which is the shape this check exists to forbid -> "FAIL: a
     //       covered screen's video is not restarted by a consumer that keeps fetching". Observed via
-    //       control_batch.sh, --phase '^visibility$', 2026-10-29. Reverted.
+    //       control_batch.sh, --phase '^visibility$', 2026-12-26 (T82c), Lavapipe. Reverted.
     //       Deleting watchedLocked()'s `if (!screenDrawnLocked(monitorId)) return false;` is NOT a
     //       usable control here: the video then never stops, so the phase abandons at the check
     //       above and this line is never reached.
@@ -4680,7 +4678,7 @@ void runWatchEvidenceChecks(const WallpaperManager::Config& config, const std::s
     // CONTROL: in backend/daemon/wallpaper_manager.cpp, recordDeliveredLocked()'s
     //       `if (client.empty()) return false;` deleted -> "FAIL: a hand-over with no bus name behind
     //       it does not count as collection", via control_batch.sh, --phase '^watchEvidence$', re-run
-    //       2026-10-06. Reverted.
+    //       2026-12-26 (T82c), Lavapipe. Reverted.
     {
         wallpaperx::FrameExport anonymous = exportDelivered(manager, kMonitorEvidence);
         check(anonymous.handle.has_value(), "an unnamed poll is served the monitor's picture");
@@ -4708,12 +4706,12 @@ void runWatchEvidenceChecks(const WallpaperManager::Config& config, const std::s
     // WHY-THIS-SHAPE: asked of a monitor proven stale first, so either half would flip at once if the
     //       evidence were recorded at the wrong moment; the hand-over itself is asserted served, so the
     //       first half cannot pass on an export that failed.
-    // CONTROL: (a) `(void)recordDeliveredLocked(monitorId, client);` added before the final `return out;`
-    //       of WallpaperManager::exportCurrentFrame (backend/daemon/wallpaper_manager.cpp), recording the
-    //       delivery inside the export -> "FAIL: an export the caller has not yet reported delivered is not
-    //       collection"; (b) WallpaperManager::handoverDelivered made to return false without recording ->
-    //       "FAIL: and reporting it delivered makes the monitor watched", the S13.150 named line beside it.
-    //       Via control_batch.sh, --phase '^watchEvidence$', 2026-10-06. Reverted.
+    // CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted, --phase '^watchEvidence$', each alone, in
+    //       backend/daemon/wallpaper_manager.cpp: (a) `(void)recordDeliveredLocked(monitorId, client, wake.owed);` added
+    //       before the final `return out;` of WallpaperManager::exportCurrentFrame, recording the delivery inside the
+    //       export -> "FAIL: an export the caller has not yet reported delivered is not collection"; (b)
+    //       WallpaperManager::handoverDelivered made to return false without recording -> "FAIL: and reporting it
+    //       delivered makes the monitor watched".
     {
         const bool stale = rearmStale();
         if (!stale) {
@@ -4781,13 +4779,12 @@ void runWatchEvidenceChecks(const WallpaperManager::Config& config, const std::s
         notVerified("S13.151", "no consumer could be refused an image on this host while another held one, so the "
                                "two kinds of refusal could not be told apart");
     } else {
-        // CONTROL: in backend/daemon/wallpaper_manager.cpp, the `std::none_of(...)` guard in
-        //       exportCurrentFrame()'s refusal block dropped, so every refusal resets
-        //       uncollectedSince -> "FAIL: and a consumer refused while holding this monitor's
-        //       images does not count as collecting". Replacing the whole block with nothing --
-        //       no refusal ever counts -> "FAIL: a consumer refused while holding none of this
-        //       monitor's images counts as collecting". Both re-run 2026-10-06 on the NVIDIA entry via
-        //       control_batch.sh, --phase '^watchEvidence$'. Reverted.
+        // CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted, --phase '^watchEvidence$', each alone,
+        //       in backend/daemon/wallpaper_manager.cpp exportCurrentFrame()'s refusal: the `std::none_of(...)` guard of
+        //       `wake.owed = collectedLocked(...)` dropped, so every refusal counts as collecting -> "FAIL: and a
+        //       consumer refused while holding this monitor's images does not count as collecting"; that call dropped,
+        //       so none does -> "FAIL: a consumer refused while holding none of this monitor's images counts as
+        //       collecting".
         const bool unwatchedAgain = rearmStale();
         check(unwatchedAgain, "the monitor goes unwatched again with its images out and nothing collecting");
         if (unwatchedAgain) {
@@ -4907,11 +4904,11 @@ void runWatchEvidenceChecks(const WallpaperManager::Config& config, const std::s
     // WHY-THIS-SHAPE: the consumer reaches the cap on the still monitor, holding nothing on the video
     //       one -- the case the NoFreeImage branch would count as collecting -- and asks the video
     //       monitor only once it is proven stale, so a recorded collection would flip `watched` at once.
-    // CONTROL: in the `if (!admission.admitted)` branch of WallpaperManager::exportCurrentFrame
-    //       (backend/daemon/wallpaper_manager.cpp), (a) `it->second.uncollectedSince.reset();` added ->
-    //       "FAIL: a refusal for descriptors is not collection: the stale video stays unwatched"; (b)
-    //       `++it->second.refusedHandovers;` added -> "FAIL: and it is not a refused hand-over on that
-    //       monitor (3 then 4)". Via control_batch.sh, --phase '^watchEvidence$', 2026-10-06. Reverted.
+    // CONTROL: --phase '^watchEvidence$', in the `if (!admission.admitted)` branch of
+    //       WallpaperManager::exportCurrentFrame (backend/daemon/wallpaper_manager.cpp), restored green: (a)
+    //       `(void)collectedLocked(it->second);` added, 2026-12-26 (T82c), Lavapipe -> "FAIL: a refusal for descriptors
+    //       is not collection: the stale video stays unwatched"; (b) `++it->second.refusedHandovers;` added, 2026-10-06,
+    //       NVIDIA -> "FAIL: and it is not a refused hand-over on that monitor (3 then 4)".
     // COVERAGE-ASSERT: the consumer must be refused for descriptors on the still monitor before it asks
     //       the video one, or the goal is reported not verified.
     {
@@ -4988,11 +4985,10 @@ void runSlowPictureChecks(const WallpaperManager::Config& config, const std::str
     //       arrangement of consumers can tell them apart. The consumer fetches only on an
     //       announcement, which is what the plugin does -- a consumer polling faster than the
     //       interval would keep the wrong rule satisfied too.
-    // CONTROL: in backend/daemon/wallpaper_manager.cpp, recordDeliveredLocked() made to set
-    //       `it->second.uncollectedSince = std::chrono::steady_clock::now();` instead of resetting
-    //       it -- which is the rule measured from the last hand-over -> "FAIL: a video whose pictures
-    //       are farther apart than the unwatched interval keeps playing for a consumer that collects
-    //       them", via control_batch.sh, --phase '^slowPicture$', 2026-10-05. Reverted.
+    // CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted, --phase '^slowPicture$': collectedLocked()
+    //       (backend/daemon/wallpaper_manager.cpp) setting `uncollectedSince` to now instead of taking it away -- which
+    //       is the rule measured from the last hand-over -> "FAIL: a video whose pictures are farther apart than the
+    //       unwatched interval keeps playing for a consumer that collects them".
     // COVERAGE-ASSERT: the span the graded pictures took is asserted to be at least twice the
     //       phase's own unwatchedAfter, so a fixture regenerated at a fast rate -- which would make
     //       this check agree with the wrong rule and stop being able to fail -- fails here instead.
@@ -7148,7 +7144,7 @@ void runHandoverLogChecks(const WallpaperManager::Config& config, const std::str
     //       `return !reportConsumer(...)` made `return true || !reportConsumer(...)`, so every
     //       hand-over is routine and nobody is recorded -> "FAIL: the first hand-over to a consumer is
     //       not routine, so it is logged", via control_batch.sh, --phase '^handoverLog$', re-run
-    //       2026-10-06. Reverted.
+    //       2026-12-26 (T82c), Lavapipe. Reverted.
     bool firstARoutine = false;
     bool againARoutine = false;
     bool firstBRoutine = false;
@@ -8602,8 +8598,8 @@ void writeConfig(const std::filesystem::path& file, const std::vector<std::tuple
 }
 
 // A child of this binary that starts as the daemon does -- restoreSaved(), recordStartingVideos(),
-// then every restored monitor posted to a render worker -- and dies of a real memory fault on the
-// render thread at the point `scenario` stages. The parent reads what the death left.
+// then every restored monitor posted to a render worker, but for shared-catch-up, which has none -- and dies of a real memory
+// fault on the render thread at the point `scenario` stages. The parent reads what the death left.
 //
 //   decode        in the clock's decode of <path>'s next picture (its first was delivered)
 //   replace       in freeing <path>'s decoder after its monitor was given the video <extra>
@@ -8683,21 +8679,9 @@ bool coreLimitIsOneByte(const std::filesystem::path& note) {
         WallpaperManager manager(config);
         const std::vector<int> restored = manager.restoreSaved();
         manager.recordStartingVideos();
-        FrameReadyLog signals;
-        RenderWorker worker(manager, [&signals](int id, uint64_t generation) { signals.record(id, generation); });
-        {
-            std::promise<void> known;
-            std::future<void> recorded = known.get_future();
-            worker.postTask([&known](RenderWorker::TaskState) {
-                g_crashThread.store(::gettid());
-                known.set_value();
-            }, RenderWorker::kNoScreen);
-            if (recorded.wait_for(std::chrono::seconds(30)) != std::future_status::ready) {
-                std::_Exit(kBlameChildSetupFailed);
-            }
-        }
         if (scenario == "shared-catch-up") {
-            // Driven on this thread with the worker idle, so no clock round runs between the two passes.
+            // Driven on this thread, and before there is a render worker: one with no work still runs clock rounds of its
+            // own, at the times its last round named.
             g_crashThread.store(::gettid());
             std::vector<int> owed;
             wallpaperx::testing::nameScreen(manager, monitorId, "DP-BLAME");
@@ -8730,6 +8714,19 @@ bool coreLimitIsOneByte(const std::filesystem::path& note) {
             armCrash(CrashOn::CatchUp, path);
             manager.renderPending(extraMonitor);
             std::_Exit(kBlameChildNeverDied);
+        }
+        FrameReadyLog signals;
+        RenderWorker worker(manager, [&signals](int id, uint64_t generation) { signals.record(id, generation); });
+        {
+            std::promise<void> known;
+            std::future<void> recorded = known.get_future();
+            worker.postTask([&known](RenderWorker::TaskState) {
+                g_crashThread.store(::gettid());
+                known.set_value();
+            }, RenderWorker::kNoScreen);
+            if (recorded.wait_for(std::chrono::seconds(30)) != std::future_status::ready) {
+                std::_Exit(kBlameChildSetupFailed);
+            }
         }
         if (scene) {
             // scene-build   in the build's open of <path>'s package: the scene's first build
@@ -10879,7 +10876,7 @@ void runResumeChecks(const WallpaperManager::Config& base, const std::string& co
     //       The wait is for two generations newer than the stopped one, not two readings: the stopped
     //       generation, announced while nobody collected, is read again by the taker, and counting it left
     //       one new picture to grade whenever the catch-up's rounds gave that second reading room.
-    // CONTROL: via control_batch.sh, --phase '^resume$', re-run 2026-10-16, NVIDIA at half speed,
+    // CONTROL: via control_batch.sh, --phase '^resume$', re-run 2026-12-26 (T82c), Lavapipe,
     //       WallpaperManager::recordDeliveredLocked (backend/daemon/wallpaper_manager.cpp) also resetting
     //       `releasedAt` -> this line red, printing "stopped on 27 (generation 30), then showed 0 and 1". Reverted.
     //       Unbroken it reads "27 (generation 30), 27 (generation 31), 28 (generation 32)": the first is the
@@ -12012,10 +12009,12 @@ void runResumeBlameChecks(const std::string& counterClip) {
     //       pass's monitor, not on the session's first screen.
     // WHY-THIS-SHAPE: the child drives every pass and round on one thread, so the second screen's pass is
     //       the first thing to decode the session's catch-up: the first screen reopened keeping its frame and
-    //       no round ran between. The first screen opened the session, so a guard on the session's line names it.
-    // CONTROL: control_batch.sh 2026-10-18, phase resumeBlame, reverted: caughtUpSessionLocked()'s
+    //       no round ran between. It has no render worker: an idle one still runs the round its last one asked for, as
+    //       the one two seconds after the first that settles whether another application plays sound. The first screen
+    //       opened the session, so a guard on the session's line names it.
+    // CONTROL: control_batch.sh 2026-12-26 (T82d), phase resumeBlame, reverted: caughtUpSessionLocked()'s
     //       `const PlayingBlame working(blame);` (backend/daemon/wallpaper_manager.cpp) made
-    //       `working(*session.blame)` -> this line on both entries, "the record names monitor 0".
+    //       `working(*session.blame->line.load())` -> this line alone, on both entries.
     const std::filesystem::path dir = scratch.path() / "shared-catch-up";
     writeConfig(dir / "config.json", {{kMonitorBlamed, "video", counterClip}, {kMonitorBystander, "video", counterClip}});
     const StagedDeath shared = stageDeath("S15.874", dir / "config.json", dir / "state",
@@ -13646,10 +13645,10 @@ struct SceneLibrary {
                                     {"shaders/clock.frag", we_item::kClock},
                                     {"fonts/block.ttf", wallpaperx::testing::blockFont()}};
         we_item::addLayerKind(captioned, "clock", R"("shader": "clock", "blending": "normal")");
-        // Again with sounds, each of which its note's list holds an entry for.
-        std::string sounds;
-        for (int i = 0; i < kSounds; ++i) sounds += ", {\"id\": " + std::to_string(10 + i) + R"(, "sound": ["sounds/a.mp3"]})";
-        for (const auto& [name, more] : {std::pair<const char*, std::string>{"4902", ""}, {"4903", sounds}}) {
+        // Again with 3D models, each of which its note's list holds an entry for.
+        std::string models;
+        for (int i = 0; i < kModels; ++i) models += ", {\"id\": " + std::to_string(10 + i) + R"(, "model": "models/a.mdl"})";
+        for (const auto& [name, more] : {std::pair<const char*, std::string>{"4902", ""}, {"4903", models}}) {
             ok = ok && library.addItem(name, R"({"type": "scene", "file": "scene.json", "title": "Caption", "general": {"properties": {
                                            "words": {"type": "textinput", "text": "Words", "value": "A", "order": 1}}}})",
                                        captioned,
@@ -13680,9 +13679,9 @@ struct SceneLibrary {
     std::string slowItem() const { return we_item::Library(scratch.path() / "library").item("4904").string(); }
     // The moving scene whose words are the setting "words".
     std::string captionItem() const { return we_item::Library(scratch.path() / "library").item("4902").string(); }
-    // The same with kSounds sounds, none played.
-    static constexpr int kSounds = 150;
-    std::string soundedCaptionItem() const { return we_item::Library(scratch.path() / "library").item("4903").string(); }
+    // The same with kModels 3D models, none drawn.
+    static constexpr int kModels = 150;
+    std::string modelledCaptionItem() const { return we_item::Library(scratch.path() / "library").item("4903").string(); }
     // The moving scene whose script says the setting "words", and asks for kAbsent of its text layer when that is "C".
     std::string sayingItem() const { return we_item::Library(scratch.path() / "library").item("4905").string(); }
     inline static const std::string kAbsent = std::string(59, 'q');
@@ -13782,7 +13781,7 @@ void runSceneDrawChecks(const WallpaperManager::Config& base) {
     // WHY-THIS-SHAPE: counting frames alone passes with a stopped clock, since a scene with a time shader
     //       is redrawn whatever its time; the pixel is what the time reaches.
     // CONTROL: backend/daemon/wallpaper_manager_scenes.cpp, control_batch.sh, --phase '^sceneDraw$', 2026-12-08
-    //       (T32e), NVIDIA, restored: advanceScenesLocked()'s `session.run(now)` made `session.stop(now)` -> this line.
+    //       (T32e), NVIDIA, and 2026-12-26 (T82c), Lavapipe, restored: advanceScenesLocked()'s `session.run(now)` made `session.stop(now)` -> this line.
     std::string reason;
     const std::optional<int> first = servedRed(manager, 0, reason);
     int shown = 0;
@@ -13878,7 +13877,7 @@ void runSceneGrowthShortfallChecks(const WallpaperManager::Config& base) {
                 when.c_str());
     // GOAL: P4.285 -- the clock round's growth (DrawSmaller) that fails keeps the screen drawn: frames shown, no
     //       last_error. False if the clock round's prepare() throws the shortage.
-    // CONTROL: control_batch.sh, --phase '^sceneGrowthShortfall$', NVIDIA, T37b, re-run T40b and T50a, restored green:
+    // CONTROL: control_batch.sh, --phase '^sceneGrowthShortfall$', NVIDIA, T37b, and 2026-12-26 (T82c), Lavapipe, restored green:
     //       backend/daemon/wallpaper_manager_scenes.cpp advanceScenesLocked(), its prepareSceneViewLocked() given
     //       CanvasShortfall::Throw -> this line (and the two below it, the failed screen being rebuilt).
     const std::optional<wallpaperx::MonitorStatus> clocked = monitorStatus(manager, 0);
@@ -13945,7 +13944,7 @@ void runSceneWordsClockChecks(const WallpaperManager::Config& base) {
     // CONTROL: control_batch.sh, --phase '^sceneWordsClock$', NVIDIA, T40b, each restored green:
     //       backend/daemon/wallpaper_manager_scenes.cpp prepareSceneViewLocked() setting the time after prepare()
     //       (again T50a) -> "words that change at the last frame ..."; advanceScenesLocked()'s `session.run(now)` made
-    //       `session.stop(now)` -> "the words start clear of the middle and the clock draws ...".
+    //       `session.stop(now)` (again 2026-12-26, T82c, Lavapipe) -> "the words start clear of the middle and the clock draws ...".
     // COVERAGE-ASSERT: the animation seen to end, not a stretch of time passed.
     {
         std::lock_guard<std::mutex> lock(g_waitedMutex);
@@ -13983,7 +13982,7 @@ void runSceneWordsClockChecks(const WallpaperManager::Config& base) {
 
     // GOAL: P4.319 -- what the last frame of a scene that stops replaced is freed before the round returns,
     //       though that frame still reads as running: no later frame comes to free it.
-    // CONTROL: control_batch.sh, --phase '^sceneWordsClock$', NVIDIA, T40b, restored green:
+    // CONTROL: control_batch.sh, --phase '^sceneWordsClock$', NVIDIA, T40b, and 2026-12-26 (T82c), Lavapipe, restored green:
     //       backend/daemon/wallpaper_manager_scenes.cpp advanceScenesLocked() not calling keepSceneViewsLocked()
     //       after its frames -> this line.
     check(lastDestroyed >= 1, "the round that stops a scene frees the picture its last frame replaced");
@@ -14046,7 +14045,7 @@ void runSceneGrowthKeepChecks(const WallpaperManager::Config& base) {
     //       once its uniforms' place comes round again, three frames on; ten are allowed.
     // CONTROL: control_batch.sh, --phase '^sceneGrowthKeep$', NVIDIA, T40b, each restored green:
     //       backend/daemon/wallpaper_manager_scenes.cpp advanceScenesLocked(), keepSceneViewsLocked() run whatever
-    //       `frameSoon` -> "...does not wait for a running frame" ("made 2 image(s) and destroyed 2");
+    //       `frameSoon` (again 2026-12-26, T82c, Lavapipe) -> "...does not wait for a running frame" ("made 2 image(s) and destroyed 2");
     //       backend/daemon/we_render/scene_renderer.cpp growCanvases() skipping the clock's first try -> the same
     //       line ("made 0 ..."), so a late growth is not taken for a quiet one; prepare() without its
     //       freeRetired() -> "...next frames free the canvas block...".
@@ -14173,11 +14172,11 @@ void runSceneNoteChecks(const WallpaperManager::Config& base) {
     //       brings an error, as the scene is built, in a pass and at a clock frame; the screen keeps the sentence it had of
     //       that scene, never one of the scene before it, and a later clock frame gives the new one.
     // WHY-THIS-SHAPE: the note is worked out from a copy of the list of what is not drawn, an allocation of a size
-    //       nothing else here asks for: 150 sounds make it so. Failing every allocation, or the nth, would
+    //       nothing else here asks for: 150 3D models make it so. Failing every allocation, or the nth, would
     //       fail the layout or the drawing too, which have their own answer to a shortage. The shortage lasts until a clock
     //       frame has met it too: the pass sees to it that the sentence is owed, so what the clock does with a shortage of its
     //       own would not show if it never met one.
-    // CONTROL: control_batch.sh, --phase '^sceneNote$', NVIDIA, 2026-12-24 (T76c), each restored green:
+    // CONTROL: control_batch.sh, --phase '^sceneNote$', both entries, 2026-12-26 (T82d), each restored green:
     //       backend/daemon/wallpaper_manager.cpp renderPassLocked() with its guard throwing the shortage on (o_guard) -> "a
     //       note there is no memory for costs ..."; the sentence it had not put back (o_left) -> "the screen keeps the
     //       sentence it had ..."; put back whichever scene it was of (o_other) -> "a new scene there is no memory to speak of
@@ -14189,12 +14188,12 @@ void runSceneNoteChecks(const WallpaperManager::Config& base) {
         notVerified(kGoals, "no allocation can be made to fail under a sanitizer, so a note with no memory is not graded");
         return;
     }
-    constexpr std::size_t kList = SceneLibrary::kSounds * sizeof(wallpaperx::we::NotDrawn);
+    constexpr std::size_t kList = SceneLibrary::kModels * sizeof(wallpaperx::we::NotDrawn);
     bool logged = false;
     {
         wallpaperx::testing::StreamCapture errors(STDERR_FILENO);
         g_failNewOf.store(kList);
-        manager.requestWallpaper("scene", library.soundedCaptionItem(), 0);
+        manager.requestWallpaper("scene", library.modelledCaptionItem(), 0);
         const bool built = manager.renderPending(0).rendered;
         g_failNewOf.store(0);
         logged = errors.ok() && errors.count("no memory to log what a scene does not draw") == 1;
@@ -14206,17 +14205,17 @@ void runSceneNoteChecks(const WallpaperManager::Config& base) {
             reportUnless(noteOf(fresh).empty(), "a new scene there is no memory to speak of is not given the sentence of the one before",
                          "note: " + noteOf(fresh));
         } else {
-            manager.requestWallpaper("scene", library.soundedCaptionItem(), 0);
+            manager.requestWallpaper("scene", library.modelledCaptionItem(), 0);
             if (!manager.renderPending(0).rendered) {
-                check(false, ("the scene with sounds is drawn (the premise) -- " + describeScreen(monitorStatus(manager, 0))).c_str());
+                check(false, ("the scene with 3D models is drawn (the premise) -- " + describeScreen(monitorStatus(manager, 0))).c_str());
                 return;
             }
         }
         check(logged, "the build met the failed allocation, and says that it has no words for the log");
     }
-    std::string sounded = noteOf(monitorStatus(manager, 0));
-    if (sounded.empty()) sounded = noteChanges(sounded);
-    check(!sounded.empty(), "a new scene's sentence there was no memory for is given with a later frame");
+    std::string told = noteOf(monitorStatus(manager, 0));
+    if (told.empty()) told = noteChanges(told);
+    check(told.find("3D models") != std::string::npos, "a new scene's sentence there was no memory for is given with a later frame");
     g_failedNews.store(0);
     g_failNewOf.store(kList);
     manager.setWallpaperProperties(0, {{"scene.words", std::string("Z")}});
@@ -14234,11 +14233,11 @@ void runSceneNoteChecks(const WallpaperManager::Config& base) {
     const auto unharmed = [](const std::optional<wallpaperx::MonitorStatus>& s) { return s && s->hasFrame && s->lastError.empty(); };
     reportUnless(shown && unharmed(without) && unharmed(later), "a note there is no memory for costs the screen nothing but the note",
                  describeScreen(without) + "; later " + describeScreen(later));
-    reportUnless(noteOf(without) == sounded && noteOf(later) == sounded, "the screen keeps the sentence it had while there is no memory for a new one",
+    reportUnless(noteOf(without) == told && noteOf(later) == told, "the screen keeps the sentence it had while there is no memory for a new one",
                  "note: " + noteOf(without) + "; later: " + noteOf(later));
-    const std::string settled = noteChanges(sounded);
+    const std::string settled = noteChanges(told);
     std::printf("video_wallpaper_test: sceneNote: %d and then %d allocation(s) of the note failed; note \"%s\", then \"%s\"\n", failedNotes,
-                failedLater, sounded.c_str(), settled.c_str());
+                failedLater, told.c_str(), settled.c_str());
     check(settled.find(kAnotherFont) != std::string::npos, "a note there was no memory for is given with a later frame");
 }
 
@@ -14451,7 +14450,7 @@ void runScenePacingChecks(const WallpaperManager::Config& base) {
     // WHY-THIS-SHAPE: every round is run 0.6 of an interval after the time the round before named. Drawing at
     //       the named time grades nothing (either rule keeps its rate), and lateness from load is neither steady
     //       nor known. A rate over 2 s, not single gaps; 0.6 leaves the machine 0.4 of an interval to be late in.
-    // CONTROL: control_batch.sh 2026-12-13 (T44b), NVIDIA, --phase '^scenePacing$', restored: backend/daemon/wallpaper_manager_scenes.cpp
+    // CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, --phase '^scenePacing$', restored: backend/daemon/wallpaper_manager_scenes.cpp
     //       advanceScenesLocked() giving every late picture the nearest place, not only one past an interval -> both
     //       "... keeps its rate" lines, 30.0 and 60.0 a second.
     // COVERAGE-ASSERT: a second's worth of pictures at least is measured, or the rate line is red.
@@ -14485,7 +14484,7 @@ void runScenePacingChecks(const WallpaperManager::Config& base) {
     //       before the late round, so the bound holds exactly. Each later picture can only be late, so the least
     //       of four is what the schedule says whatever the machine did to the others.
     // CONTROL: control_batch.sh 2026-12-13 (T44b), NVIDIA, --phase '^scenePacing$', restored, each in backend/daemon/wallpaper_manager_scenes.cpp
-    //       advanceScenesLocked()'s `slot`: `now` for a picture past an interval -> "... the schedule from before it is
+    //       advanceScenesLocked()'s `slot`: `now` for a picture past an interval (again 2026-12-26, T82c, Lavapipe) -> "... the schedule from before it is
     //       kept"; `due` always -> "... comes at least half an interval on" (0.00); the place missed last instead of the
     //       nearest -> the same line (0.30 after 1.7).
     // COVERAGE-ASSERT: every hold-up's picture is required to have been drawn that late; all six are compared.
@@ -14627,7 +14626,7 @@ void runSceneCleanPlayChecks(const WallpaperManager::Config& base) {
     //       because the frame rate would have allowed them sooner.
     // WHY-THIS-SHAPE: sceneBlame's clean-play scene changes at every frame, so it is due as often as it may be
     //       drawn and never shows the difference. The playing record on disk is read, which is what a start reads.
-    // CONTROL: control_batch.sh 2026-12-13 (T44b), NVIDIA, --phase '^sceneCleanPlay$', restored: backend/daemon/wallpaper_manager_scenes.cpp
+    // CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, --phase '^sceneCleanPlay$', restored: backend/daemon/wallpaper_manager_scenes.cpp
     //       advanceScenesLocked()'s dueOf() counting from the last picture's place once the scene has changed -> this line.
     // COVERAGE-ASSERT: the pictures are required to come slower than the frame rate allows.
     started("slow", [&](WallpaperManager& manager, Clock::time_point due, const auto& deaths) {
@@ -14667,7 +14666,7 @@ void runSceneCleanPlayChecks(const WallpaperManager::Config& base) {
     // WHY-THIS-SHAPE: the pause is longer than the setting and follows half of it played, so one counted as play
     //       forgives at the first picture after it. The time before counts from the scene's first draw, the time
     //       after ends as the last round returns: neither can come out less than what was earned.
-    // CONTROL: control_batch.sh 2026-12-13 (T44b), NVIDIA, --phase '^sceneCleanPlay$', restored: the two places that end
+    // CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, --phase '^sceneCleanPlay$', restored: the two places that end
     //       the stretch at a pause removed, advanceScenesLocked()'s reset (backend/daemon/wallpaper_manager_scenes.cpp) and
     //       endPlayIfPausedLocked() (backend/daemon/wallpaper_manager.cpp) -> this line.
     started("paused", [&](WallpaperManager& manager, Clock::time_point due, const auto& deaths) {
@@ -14723,8 +14722,8 @@ void runSceneBlameChecks(const WallpaperManager::Config& base, const std::string
     //       in the render thread's queue submission, armed only after three frames were shown: the first is
     //       the pass's, so by then the only thing submitting is the clock's draw. Killing a daemon from
     //       outside runs no handler and names nothing.
-    // CONTROL: backend/daemon/wallpaper_manager_scenes.cpp, control_batch.sh, --phase '^sceneBlame$', 2026-12-08
-    //       (T32e), NVIDIA, restored: advanceScenesLocked()'s `const PlayingBlame working(session.blame);`
+    // CONTROL: backend/daemon/wallpaper_manager_scenes.cpp, control_batch.sh 2026-12-26 (T82c), Lavapipe,
+    //       reverted, --phase '^sceneBlame$': advanceScenesLocked()'s `const SceneSession::Working working(session);`
     //       deleted -> "a death while the clock draws a scene names that scene".
     {
         const std::filesystem::path dir = library.scratch.path() / "draw";
@@ -14766,7 +14765,7 @@ void runSceneBlameChecks(const WallpaperManager::Config& base, const std::string
     //       refusal seen above is what this one's absence is read against; where that refusal was not seen
     //       this is reported not verified rather than passed.
     // CONTROL: backend/daemon/wallpaper_manager_scenes.cpp, control_batch.sh, --phase '^sceneBlame$', 2026-12-08
-    //       (T32e), NVIDIA, restored: advanceScenesLocked()'s `playedClean.add(member.monitorId)` deleted -> this line.
+    //       (T32e), NVIDIA, and 2026-12-26 (T82c), Lavapipe, restored: advanceScenesLocked()'s `playedClean.add(member.monitorId)` deleted -> this line.
     {
         const std::filesystem::path dir = library.scratch.path() / "clean";
         writeConfig(dir / "config.json", {{kMonitorBlamed, "scene", blamed}});
@@ -14840,7 +14839,7 @@ void runSceneBlameChecks(const WallpaperManager::Config& base, const std::string
     //       ran late, or a count already gone, is reported not verified: the credit depends on the frame
     //       being on time, which is the machine's to decide.
     // CONTROL: backend/daemon/wallpaper_manager_scenes.cpp, control_batch.sh, --phase '^sceneBlame$', 2026-12-08
-    //       (T32e), NVIDIA, and 2026-12-22 (T72a, b_credit), Lavapipe, restored: advanceScenesLocked() made to hand its credits to
+    //       (T32e), NVIDIA, and 2026-12-26 (T82c, b_credit), Lavapipe, restored: advanceScenesLocked() made to hand its credits to
     //       `playedClean` only after the try block, so a throw drops them -> this line.
     {
         const std::filesystem::path dir = library.scratch.path() / "throw";

@@ -32,6 +32,8 @@ constexpr const char* kComponent = "AudioDecoder";
 // Silence put before a stream that starts after the time asked for. Past this the timestamps are
 // not believed: a gap that long is a broken file, not an intro.
 constexpr uint64_t kMaxLeadingSilence = 60 * AudioDecoder::kRate;
+// The least a loop's pass takes: setLoop().
+constexpr uint64_t kShortestPass = AudioDecoder::kRate / 100;
 constexpr std::chrono::nanoseconds kSeekPreroll = std::chrono::milliseconds(100);
 
 [[noreturn]] void throwFailure(const std::string& reason, int err, const std::string& file) {
@@ -134,9 +136,9 @@ std::string tempoArgument(double tempo) { return std::to_string(std::llround(tem
 
 }  // namespace
 
-AudioDecoder::AudioDecoder(std::string file) : m_file(std::move(file)) {}
+AudioDecoder::AudioDecoder(VideoFile file) : m_file(std::move(file)) {}
 
-std::unique_ptr<AudioDecoder> AudioDecoder::open(const std::string& file) {
+std::unique_ptr<AudioDecoder> AudioDecoder::open(const VideoFile& file) {
     std::unique_ptr<AudioDecoder> decoder(new AudioDecoder(file));
     decoder->openContainer();
     if (!decoder->openCodec()) return nullptr;
@@ -158,14 +160,14 @@ void AudioDecoder::closeAll() noexcept {
 
 void AudioDecoder::openContainer() {
     m_reader.open(m_file, kComponent);
-    ffmpeg_file::openContainer(m_format, m_reader.io(), m_file, kComponent);
+    ffmpeg_file::openContainer(m_format, m_reader.io(), m_file.path, kComponent);
 }
 
 bool AudioDecoder::openCodec() {
     const AVCodec* codec = nullptr;
     const int stream = av_find_best_stream(m_format, AVMEDIA_TYPE_AUDIO, -1, -1, &codec, 0);
     if (stream == AVERROR_STREAM_NOT_FOUND || stream == AVERROR_DECODER_NOT_FOUND) return false;
-    if (stream < 0) throwFailure("cannot pick an audio stream", stream, m_file);
+    if (stream < 0) throwFailure("cannot pick an audio stream", stream, m_file.path);
     m_stream = stream;
     // The rest are still read off the disk but dropped before any parsing.
     for (unsigned i = 0; i < m_format->nb_streams; ++i) {
@@ -176,17 +178,57 @@ bool AudioDecoder::openCodec() {
     if (m_codec == nullptr) throwOutOfMemory();
     const AVStream& audio = *m_format->streams[m_stream];
     if (const int err = avcodec_parameters_to_context(m_codec, audio.codecpar); err < 0) {
-        throwFailure("cannot read the audio stream's parameters", err, m_file);
+        throwFailure("cannot read the audio stream's parameters", err, m_file.path);
     }
     m_codec->pkt_timebase = audio.time_base;
     m_codec->thread_count = 1;
     if (const int err = avcodec_open2(m_codec, codec, nullptr); err < 0) {
-        throwFailure("cannot open the audio decoder", err, m_file);
+        throwFailure("cannot open the audio decoder", err, m_file.path);
     }
     m_packet = av_packet_alloc();
     m_frame = av_frame_alloc();
     if (m_packet == nullptr || m_frame == nullptr) throwOutOfMemory();
     return true;
+}
+
+std::chrono::nanoseconds AudioDecoder::start() const {
+    const AVStream& audio = *m_format->streams[m_stream];
+    return ffmpeg_file::inNanoseconds(audio.start_time, audio.time_base).value_or(std::chrono::nanoseconds(0));
+}
+
+std::optional<std::chrono::nanoseconds> AudioDecoder::length(const std::stop_token& stop) {
+    const AVStream& audio = *m_format->streams[m_stream];
+    std::optional<std::chrono::nanoseconds> length = ffmpeg_file::inNanoseconds(audio.duration, audio.time_base);
+    if (!length) length = ffmpeg_file::inNanoseconds(m_format->duration, AV_TIME_BASE_Q);
+    // FFmpeg's guess from the first packets' bitrate, which is far off where that varies.
+    if (m_format->duration_estimation_method == AVFMT_DURATION_FROM_BITRATE || !length || length->count() <= 0) {
+        length.reset();
+        try {
+            while (!stop.stop_requested() && readPacket()) {
+                if (m_packet->stream_index == m_stream && m_packet->pts != AV_NOPTS_VALUE) {
+                    const auto end = ffmpeg_file::inNanoseconds(m_packet->pts + m_packet->duration, audio.time_base);
+                    if (end) length = std::max(length.value_or(*end), *end);
+                }
+                av_packet_unref(m_packet);
+            }
+        } catch (const WallpaperContentError&) {
+            // It still plays up to there, and read() says so then.
+            length.reset();
+        }
+        if (length) *length -= start();
+        seek(start());
+    }
+    return length && length->count() > 0 ? length : std::nullopt;
+}
+
+bool AudioDecoder::readPacket() {
+    const int err = ffmpeg_file::readPacket(*m_format, m_packet);
+    if (err >= 0) return true;
+    // A demuxer's own error at the end of the file is taken as the end, a failed read never.
+    if (m_format->pb->error < 0 || (err != AVERROR_EOF && !avio_feof(m_format->pb))) {
+        throwFailure("cannot read the wallpaper's audio", err, m_file.path);
+    }
+    return false;
 }
 
 void AudioDecoder::matchResampler(const AVFrame& frame) {
@@ -199,13 +241,13 @@ void AudioDecoder::matchResampler(const AVFrame& frame) {
     m_resamplerRate = 0;
     if (frame.sample_rate <= 0 || channels <= 0) {
         throw WallpaperContentError(
-            describeRejection(kComponent, "the audio has no sample rate or no channels", m_file));
+            describeRejection(kComponent, "the audio has no sample rate or no channels", m_file.path));
     }
     AVChannelLayout in{};
     const int copied = frame.ch_layout.order == AV_CHANNEL_ORDER_UNSPEC
                            ? (av_channel_layout_default(&in, channels), 0)
                            : av_channel_layout_copy(&in, &frame.ch_layout);
-    if (copied < 0) throwFailure("cannot read the audio's channel layout", copied, m_file);
+    if (copied < 0) throwFailure("cannot read the audio's channel layout", copied, m_file.path);
     const AVChannelLayout out = AV_CHANNEL_LAYOUT_STEREO;
     int err = swr_alloc_set_opts2(&m_resampler, &out, AV_SAMPLE_FMT_FLT, kRate, &in,
                                   static_cast<AVSampleFormat>(frame.format), frame.sample_rate, 0, nullptr);
@@ -213,7 +255,7 @@ void AudioDecoder::matchResampler(const AVFrame& frame) {
     if (err >= 0) err = swr_init(m_resampler);
     if (err < 0) {
         swr_free(&m_resampler);
-        throwFailure("cannot convert the audio to 48 kHz stereo", err, m_file);
+        throwFailure("cannot convert the audio to 48 kHz stereo", err, m_file.path);
     }
     m_resamplerRate = frame.sample_rate;
     m_resamplerFormat = frame.format;
@@ -247,16 +289,12 @@ void AudioDecoder::decodeMore() {
                 m_drained = true;
                 break;
             }
-            err = ffmpeg_file::readPacket(*m_format, m_packet);
-            if (err < 0) {
-                // A demuxer's own error at the end of the file is taken as the end, a failed read never.
-                if (m_format->pb->error < 0 || (err != AVERROR_EOF && !avio_feof(m_format->pb))) {
-                    throwFailure("cannot read the wallpaper's audio", err, m_file);
-                }
+            if (!readPacket()) {
                 avcodec_send_packet(m_codec, nullptr);
                 m_sentEnd = true;
                 continue;
             }
+            err = 0;
             if (m_packet->stream_index == m_stream) err = avcodec_send_packet(m_codec, m_packet);
             av_packet_unref(m_packet);
             if (err == AVERROR(ENOMEM)) throwOutOfMemory();
@@ -267,7 +305,7 @@ void AudioDecoder::decodeMore() {
         // A packet that does not decode is skipped, as the video skips one. Errors with no packet
         // read between them are the decoder failing, not the file's packets.
         if (err < 0) {
-            if (++failedInARow > kMaxFailuresInARow) throwFailure("cannot decode the wallpaper's audio", err, m_file);
+            if (++failedInARow > kMaxFailuresInARow) throwFailure("cannot decode the wallpaper's audio", err, m_file.path);
             continue;
         }
         failedInARow = 0;
@@ -283,13 +321,13 @@ void AudioDecoder::decodeMore() {
             m_alignTo.reset();
         }
         const int room = swr_get_out_samples(m_resampler, m_frame->nb_samples);
-        if (room < 0) throwFailure("cannot convert the audio", room, m_file);
+        if (room < 0) throwFailure("cannot convert the audio", room, m_file.path);
         m_pending.resize(static_cast<size_t>(room) * kChannels);
         auto* out = reinterpret_cast<uint8_t*>(m_pending.data());
         const int got = swr_convert(m_resampler, &out, room, const_cast<const uint8_t**>(m_frame->extended_data),
                                     m_frame->nb_samples);
         av_frame_unref(m_frame);
-        if (got < 0) throwFailure("cannot convert the audio", got, m_file);
+        if (got < 0) throwFailure("cannot convert the audio", got, m_file.path);
         m_pending.resize(static_cast<size_t>(got) * kChannels);
         const uint64_t dropped = std::min<uint64_t>(m_dropFrames, pendingFrames());
         const auto from = m_pending.begin() + static_cast<ptrdiff_t>(m_pendingAt * kChannels);
@@ -324,6 +362,11 @@ size_t AudioDecoder::fetch(size_t frames) {
         }
         if (!wrapsAtEnd()) return 0;
         const uint64_t at = heldEnd();
+        // Not the first pass, which may begin close to the stream's end.
+        if (const Pass& last = m_passes.back(); m_loop && last.begun == Begun::Wrap && at - last.from < kShortestPass) {
+            m_silence = kShortestPass - (at - last.from);
+            continue;
+        }
         const std::chrono::nanoseconds from = m_loop ? *m_loop : *m_next;
         seekStream(from);
         m_passes.push_back(Pass{at, from, m_loop ? Begun::Wrap : Begun::Waits});
@@ -412,7 +455,7 @@ void AudioDecoder::seekStream(std::chrono::nanoseconds at) {
     const int64_t start = audio.start_time != AV_NOPTS_VALUE ? audio.start_time : 0;
     const int64_t latest = std::max({target, start, av_rescale_q(at.count(), nanoseconds, audio.time_base)});
     if (const int err = ffmpeg_file::seekFile(*m_format, m_stream, INT64_MIN, target, latest, 0); err < 0) {
-        throwFailure("cannot seek in the wallpaper's audio", err, m_file);
+        throwFailure("cannot seek in the wallpaper's audio", err, m_file.path);
     }
     avcodec_flush_buffers(m_codec);
     m_before.clear();
@@ -681,7 +724,7 @@ void AudioDecoder::glideToRunEnd(uint64_t firstRead, size_t written, double drif
 void AudioDecoder::buildStretcher(bool leadIn) {
     const auto fail = [this](int err) {
         freeStretcher();
-        checkStretch(err, m_file);
+        checkStretch(err, m_file.path);
     };
     m_graph = avfilter_graph_alloc();
     if (m_stretchFrame == nullptr) m_stretchFrame = av_frame_alloc();
@@ -758,7 +801,7 @@ void AudioDecoder::feedStretcher(const float* in, size_t frames, uint64_t first)
     const AVChannelLayout fed = AV_CHANNEL_LAYOUT_4POINT0;
     int err = av_channel_layout_copy(&m_stretchFrame->ch_layout, &fed);
     if (err >= 0) err = av_frame_get_buffer(m_stretchFrame, 0);
-    checkStretch(err, m_file);
+    checkStretch(err, m_file.path);
     m_stretchFrame->pts = static_cast<int64_t>(first);
     auto* to = reinterpret_cast<float*>(m_stretchFrame->data[0]);
     for (size_t i = 0; i < frames; ++i) {
@@ -770,7 +813,7 @@ void AudioDecoder::feedStretcher(const float* in, size_t frames, uint64_t first)
     }
     err = av_buffersrc_add_frame(m_graphIn, m_stretchFrame);
     av_frame_unref(m_stretchFrame);
-    checkStretch(err, m_file);
+    checkStretch(err, m_file.path);
 }
 
 void AudioDecoder::endStretcher() {
@@ -779,7 +822,7 @@ void AudioDecoder::endStretcher() {
     const std::vector<float> padding(kStretchWindow * kChannels, 0.0f);
     feedStretcher(padding.data(), kStretchWindow, m_pulled);
     const int err = av_buffersrc_add_frame(m_graphIn, nullptr);
-    checkStretch(err, m_file);
+    checkStretch(err, m_file.path);
     m_stretchEnd = m_pulled;
 }
 
@@ -787,7 +830,7 @@ void AudioDecoder::takeStretched() {
     for (;;) {
         const int err = av_buffersink_get_frame(m_graphOut, m_stretchFrame);
         if (err == AVERROR(EAGAIN) || err == AVERROR_EOF) break;
-        checkStretch(err, m_file);
+        checkStretch(err, m_file.path);
         const bool asFed =
             m_stretchFrame->format == AV_SAMPLE_FMT_FLT && m_stretchFrame->ch_layout.nb_channels == kStretchChannels;
         if (asFed) {
@@ -838,7 +881,7 @@ void AudioDecoder::takeStretched() {
             }
         }
         av_frame_unref(m_stretchFrame);
-        if (!asFed) throwFailure("the sound's stretch changed its format", AVERROR_BUG, m_file);
+        if (!asFed) throwFailure("the sound's stretch changed its format", AVERROR_BUG, m_file.path);
     }
 }
 

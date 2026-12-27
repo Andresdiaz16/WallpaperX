@@ -2054,7 +2054,7 @@ int runExportSweepChild() {
 //       fail those first and never reach the one after. Run in a child of its own (self_exec.h),
 //       because the defect ends in std::terminate. Driver allocations are not failed (see
 //       allocatedByUs()).
-// CONTROL: in WallpaperManager::recordDeliveredLocked (backend/daemon/wallpaper_manager.cpp) the
+// CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted: in WallpaperManager::recordDeliveredLocked (backend/daemon/wallpaper_manager.cpp) the
 //       try/catch removed, which the function's noexcept turns into std::terminate even under
 //       handoverDelivered's own catch -> "FAIL: an allocation failing inside an export to a named
 //       consumer never escapes the call (the sweep child died of signal 6)".

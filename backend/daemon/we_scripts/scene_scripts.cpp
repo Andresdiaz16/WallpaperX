@@ -231,6 +231,7 @@ template <class Visit> void SceneScripts::eachField(const Scene& scene, Visit&& 
         const SceneObject& object = scene.objects[i];
         const ImageObject* look = lookOf(object);
         const TextObject* text = textOf(object);
+        const auto* sound = std::get_if<SoundObject>(&object.content);
         const auto layer = [&](const char* name, const auto& field) { visit(ScriptTarget{.owner = Owner::Layer, .object = i, .name = name}, field); };
         if (look != nullptr) layer("alpha", look->alpha);
         layer("angles", object.angles);
@@ -279,9 +280,14 @@ template <class Visit> void SceneScripts::eachField(const Scene& scene, Visit&& 
             layer("maxwidth", text->maxWidth);
             layer("opaquebackground", text->opaqueBackground);
         }
+        if (sound != nullptr) {
+            layer("maxtime", sound->maxTime);
+            layer("mintime", sound->minTime);
+        }
         layer("origin", object.origin);
         if (text != nullptr) layer("padding", text->padding);
         layer("parallaxDepth", object.parallaxDepth);
+        if (sound != nullptr) layer("playbackmode", sound->mode);
         if (text != nullptr) layer("pointsize", text->pointSize);
         layer("scale", object.scale);
         if (text != nullptr) {
@@ -289,6 +295,7 @@ template <class Visit> void SceneScripts::eachField(const Scene& scene, Visit&& 
             layer("verticalalign", text->vertical);
         }
         layer("visible", object.visible);
+        if (sound != nullptr) layer("volume", sound->volume);
     }
 }
 
@@ -335,7 +342,7 @@ std::string SceneScripts::layersJson(const Scene& scene) const
         layer["parent"] = object.parent ? placeOf.at(*object.parent) : -1;
         layer["kind"] = kindName(object);
         if (!object.solid) layer["solid"] = false;
-        if (const auto* sound = std::get_if<SoundObject>(&object.content)) layer["silent"] = sound->startSilent;
+        if (const auto sound = m_soundOf.find(object.id); sound != m_soundOf.end()) layer["sound"] = sound->second;
 
         if (const auto system = m_systemOf.find(object.id); system != m_systemOf.end()) layer["system"] = system->second;
 
@@ -424,6 +431,11 @@ SceneScripts::SceneScripts(const Scene& scene, std::span<const Setting> settings
 {
     const std::vector<std::optional<std::size_t>> runs = findRuns(scene);
     for (const SceneObject& object : scene.objects) {
+        if (const auto* sound = std::get_if<SoundObject>(&object.content)) {
+            const auto phase = sound->startSilent ? SoundRun::Phase::Stopped : SoundRun::Phase::Plays;
+            m_soundOf.emplace(object.id, m_sounds.size());
+            m_sounds.push_back({.made = phase, .said = {.phase = phase}});
+        }
         if (!std::holds_alternative<ParticleObject>(object.content)) continue;
         m_systemOf.emplace(object.id, m_systems.size());
         m_systems.push_back({.object = object.id});
@@ -725,6 +737,12 @@ void SceneScripts::lose(std::string_view why)
         if (!std::exchange(system.said.run.playing, true)) system.said.moved = ++m_revision;
     }
 
+    for (Sound& sound : m_sounds) {
+        if (sound.said.phase == sound.made) continue;
+        sound.said = {sound.made, sound.said.starts + 1};
+        sound.stands = SoundStands::Sounds;
+    }
+
     const bool known = running > 0 && running <= m_fields.size() && !m_fields[running - 1].script.empty();
     const std::string how = why.empty() ? endedHow(status) : std::string(why);
     if (known) {
@@ -792,6 +810,27 @@ std::string SceneScripts::withPointer(std::string message, double seconds)
     m_pointer.dropFirst();
     m_toHear = true;
     return withMember("pointer", told, message);
+}
+
+void SceneScripts::stands(std::int64_t object, std::uint64_t starts, SoundStands how)
+{
+    const auto found = m_soundOf.find(object);
+    if (found == m_soundOf.end()) return;
+    Sound& sound = m_sounds[found->second];
+    if (sound.said.starts != starts || sound.stands == how) return;
+    sound.stands = how;
+    sound.told = false;
+}
+
+std::string SceneScripts::withSounds(std::string message)
+{
+    Json standing = Json::array();
+    for (std::size_t i = 0; i < m_sounds.size(); ++i) {
+        Sound& sound = m_sounds[i];
+        if (!std::exchange(sound.told, true)) standing.push_back(Json::array({i, sound.said.starts, int(sound.stands)}));
+    }
+    if (standing.empty()) return message;
+    return withMember("sounding", standing, message);
 }
 
 std::string SceneScripts::withFinished(std::string message, double seconds)
@@ -891,17 +930,20 @@ std::string SceneScripts::startMessage(double seconds)
         const ParticleRun& run = system.said.run;
         systems.push_back({{"playing", run.playing}, {"clears", run.clears}, {"asked", run.asked}});
     }
+    Json sounds = Json::array();
+    for (const Sound& sound : m_sounds) sounds.push_back({{"phase", int(sound.said.phase)}, {"made", int(sound.made)}, {"starts", sound.said.starts}});
     Json settings = Json::object();
     for (const SettingValues::Held& setting : m_settings.all()) {
         // One only bound to is held without a value.
         if (!std::holds_alternative<std::monostate>(setting.value)) settings[setting.name] = jsonOf(setting.value);
     }
-    const Json rest{{"canvas", m_setup.canvas}, {"fields", std::move(fields)}, {"given", std::move(given)}, {"runs", std::move(runs)}, {"systems", std::move(systems)}};
+    const Json rest{{"canvas", m_setup.canvas}, {"fields", std::move(fields)}, {"given", std::move(given)}, {"runs", std::move(runs)}, {"systems", std::move(systems)}, {"sounds", std::move(sounds)}};
     const Json message{{"pictures", std::move(pictures)}, {"screen", m_setup.screen}, {"settings", std::move(settings)}, {"language", m_setup.language}, {"scene", rest}};
+    for (Sound& sound : m_sounds) sound.told = sound.stands == SoundStands::Sounds;
     // The layers are JSON already.
     std::string out = dumped(message);
     out.resize(out.size() - 2);
-    return withFinished(withPointer(withMedia(out + ",\"layers\":" + m_layers + "}}", seconds), seconds), seconds);
+    return withSounds(withFinished(withPointer(withMedia(out + ",\"layers\":" + m_layers + "}}", seconds), seconds), seconds));
 }
 
 std::string SceneScripts::changeMessage(double seconds)
@@ -913,7 +955,7 @@ std::string SceneScripts::changeMessage(double seconds)
     if (m_shownAnew) message["pictures"] = picturesTold();
     if (m_resized) message["screen"] = m_setup.screen;
     for (const std::size_t index : m_changedSettings) message["settings"][m_settings.at(index).name] = jsonOf(m_settings.at(index).value);
-    return withFinished(withPointer(withMedia(message.is_null() ? std::string() : dumped(message), seconds), seconds), seconds);
+    return withSounds(withFinished(withPointer(withMedia(message.is_null() ? std::string() : dumped(message), seconds), seconds), seconds));
 }
 
 void SceneScripts::ask(double seconds)
@@ -1072,6 +1114,22 @@ bool SceneScripts::take(std::string_view answer)
         System& system = m_systems[index];
         system.toldFinished = false;
         if (said != system.said.run) system.said = {said, ++m_revision};
+    }
+    if (!read.number(count)) return false;
+    for (; count > 0; --count) {
+        std::uint32_t index = 0;
+        std::uint8_t phase = 0;
+        SoundRun said;
+        if (!read.number(index) || !read.number(phase) || !read.number(said.starts)) return false;
+        if (index >= m_sounds.size() || phase > std::uint8_t(SoundRun::Phase::Stopped)) return false;
+        said.phase = SoundRun::Phase(phase);
+        Sound& sound = m_sounds[index];
+        // What begins anew sounds until said otherwise, as the scripts take it too.
+        if (said.starts != sound.said.starts) {
+            sound.stands = SoundStands::Sounds;
+            sound.told = true;
+        }
+        sound.said = said;
     }
     std::uint32_t notes = 0;
     if (!read.number(notes)) return false;

@@ -34,7 +34,7 @@ inline constexpr OtherAudioActionNames kOtherAudioActions[] = {
     {OtherAudioAction::Pause, "pause", "pause", "every screen pauses until the other sound ends"},
 };
 
-inline constexpr OtherAudioAction kDefaultOtherAudio = OtherAudioAction::KeepRunning;
+inline constexpr OtherAudioAction kDefaultOtherAudio = OtherAudioAction::Mute;
 
 // While a display is asleep: switched off by the power settings, not merely locked or covered.
 enum class DisplayAsleepAction { Pause, Stop };

@@ -79,7 +79,7 @@ bool wallpaperMuted(const WallpaperProperties& properties);
 // Whether "paused" holds the wallpaper on its picture, whatever its screen's pause mode; unset plays.
 bool wallpaperPaused(const WallpaperProperties& properties);
 
-// What "volume" says the sound plays at, 0 to 1: 1 without one.
+// The gain that "volume", a slider's position from 0 to 1, has the sound play at: 0 to 1, and 1 without one.
 float wallpaperVolume(const WallpaperProperties& properties);
 
 // An object of numbers, booleans, "#rrggbb" strings, mode names and a scene setting's text: the form

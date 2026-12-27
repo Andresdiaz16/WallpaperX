@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <vector>
 
@@ -46,11 +47,18 @@ public:
     // Nothing when the file holds no audio stream this FFmpeg can decode. Throws
     // WallpaperContentError for a file that cannot be opened or read, and ResourceExhausted when
     // out of memory or descriptors.
-    static std::unique_ptr<AudioDecoder> open(const std::string& file);
+    static std::unique_ptr<AudioDecoder> open(const VideoFile& file);
     ~AudioDecoder();
 
     AudioDecoder(const AudioDecoder&) = delete;
     AudioDecoder& operator=(const AudioDecoder&) = delete;
+
+    // Where the stream's first sample lies on the file's timeline.
+    std::chrono::nanoseconds start() const;
+    // How long the stream is: as the file says, or, where it does not, by reading it through, undecoded, until `stop` asks it to
+    // end. The next read() is then from the first sample. Nothing where that does not tell either, as where the file cannot be read to
+    // its end. Throws as seek() does.
+    std::optional<std::chrono::nanoseconds> length(const std::stop_token& stop);
 
     // The next frame read() returns is the one at `at`, on the timeline DecodedFrame::presentationTime()
     // uses, so audio and pictures of one file line up. Silence stands in for any time before the stream's
@@ -78,7 +86,9 @@ public:
     // the same stretch, so a looping stretched sound keeps its rate across the wrap. Nothing: the stream ends.
     // Holds across seeks; taken up the next time the end is reached. A wrap that finds nothing to play before
     // the end again ends the stream.
+    // A pass of less than 10 ms is followed by silence up to that, as each wrap is a seek, whatever the file says of its length.
     void setLoop(std::optional<std::chrono::nanoseconds> from) { m_loop = from; }
+    bool loops() const { return m_loop.has_value(); }
     // Without a loop, the stream's end is decoded on into the file from `from`, through the same stretch, but
     // read() stops there as at the end until a seek to `from` lets it go on. Holds across seeks.
     void setNext(std::optional<std::chrono::nanoseconds> from) { m_next = from; }
@@ -99,13 +109,15 @@ public:
     bool ended() const;
 
 private:
-    explicit AudioDecoder(std::string file);
+    explicit AudioDecoder(VideoFile file);
     void openContainer();
     // False when the file has no decodable audio stream.
     bool openCodec();
     void closeAll() noexcept;
     // Configures the resampler for `frame`'s format when it differs from the one in use.
     void matchResampler(const AVFrame& frame);
+    // The file's next packet into m_packet; false at its end.
+    bool readPacket();
     // Decodes until m_pending or m_silence holds a frame to read, or the stream is exhausted.
     void decodeMore();
     // seek(at), always from a new stretch.
@@ -170,7 +182,7 @@ private:
     void fadeIn(float* out, size_t frames) const;
     size_t stretchedFrames() const { return m_stretched.size() / kChannels - m_stretchedAt; }
 
-    std::string m_file;
+    VideoFile m_file;
     ffmpeg_file::Reader m_reader;
     AVFormatContext* m_format = nullptr;
     AVCodecContext* m_codec = nullptr;

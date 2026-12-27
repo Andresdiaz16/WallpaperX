@@ -3,6 +3,7 @@
 #pragma once
 
 #include "sound_server.h"
+#include "../video/video_file.h"
 
 #include <atomic>
 #include <chrono>
@@ -38,7 +39,11 @@ public:
 
     // The file's time `from` is heard at `at`, and the rest follows on from it at the track's rate. With
     // `loop`, the sound from `from` to its end then plays again and again, with nothing more asked of
-    // the owner. With `joins`, `from` starts the file's next pass: should the sound before it run to the
+    // the owner. `alone`: nothing keeps time with it, as a sound beside a picture that is not its own. Its times count from its
+    // own first sample; it is heard from `from` on once the server asks for it, passing over nothing for having come late or
+    // been held up, and goes on from its place() where its stream was lost and made again. Past its last frame setLoop() has it
+    // go on with its first, `loop` being nothing to it; else its stream stops and it is finished().
+    // With `joins`, `from` starts the file's next pass: should the sound before it run to the
     // file's last frame within a few tens of milliseconds of `at`, this one follows straight on from that
     // frame instead, with no fade on either side, and its clock says where that put it. `next` is where
     // the file's next pass starts, if known: the sound's end is decoded on into it, so a joining play
@@ -49,6 +54,7 @@ public:
         bool loop = false;
         bool joins = false;
         std::optional<std::chrono::nanoseconds> next;
+        bool alone = false;
         bool operator==(const Anchor&) const = default;
     };
 
@@ -72,6 +78,10 @@ public:
     void setRate(double rate) noexcept;
     double rate() const noexcept;
 
+    // Whether a sound that is `alone` plays again from its first sample past its last frame; not at first. Taken up as it plays,
+    // without a break. Told not to, it ends with the pass it is in, or with the one that begins within the stream's next two cycles.
+    void setLoop(bool loop) noexcept;
+
     // Replaces what AudioOutput::track() was given as `name` and `tag`, for the stream playing now and the
     // file's work from here on; the sound plays on untouched. Throws std::bad_alloc.
     void rename(std::string name, std::string tag);
@@ -91,9 +101,15 @@ public:
         }
     };
     // Nothing unless that sound is being played out as of `now`: not before it starts or after its
-    // last frame, not after stop(), not for a looping anchor, and not once the server has stopped
+    // last frame, not after stop(), not for an anchor with `loop`, and not once the server has stopped
     // asking for it for a few cycles -- a stall, a loss, a failed track. Reads a few atomics.
     std::optional<Clock> clock(std::chrono::steady_clock::time_point now) const noexcept;
+
+    // The last play()'s sound was `alone` and has been played to its last frame, which is told to the output's `changed`.
+    bool finished() const noexcept;
+    // Where the last play()'s sound is if it is `alone`, by its own times: at the next frame the server gets of it. Stands still while
+    // the server asks for none. Nothing before it has got one, and after stop().
+    std::optional<std::chrono::nanoseconds> place() const noexcept;
 
     // Names the latest play() or stop() that changed anything; each such call gives a new value.
     uint64_t request() const noexcept;
@@ -143,7 +159,7 @@ public:
 
     // `log` receives one line per event worth a line, on this output's thread. Its text can carry
     // a file path as given. `changed` is called on this output's thread, never the stream's realtime
-    // one, after a track's content() changes or its served() ends; it must only signal its owner and throw
+    // one, after a track's content() changes, its served() ends or it is finished(); it must only signal its owner and throw
     // nothing, as the owner may be calling into a track meanwhile under its own locks.
     AudioOutput(std::function<void(const std::string&)> log, ContentScope scope, std::function<void()> changed = {});
     ~AudioOutput();
@@ -154,7 +170,7 @@ public:
     // A silent track for `file`, opened on this output's thread at its first play(). `tag` is what
     // the content scope is given for it; `name` is what the sound server shows its stream as. Any
     // thread.
-    std::unique_ptr<AudioTrack> track(const std::string& file, std::string tag, std::string name = "WallpaperX");
+    std::unique_ptr<AudioTrack> track(VideoFile file, std::string tag, std::string name = "WallpaperX");
 
 private:
     using TimePoint = std::chrono::steady_clock::time_point;
@@ -168,10 +184,15 @@ private:
     // Hands the decoder the rate the owner asks for, once the segment has room to record it. True when what was
     // queued was cut and the decoder sought back to the cut, so the segment must be filled again from there.
     bool followRate(AudioTrackState& track);
+    // Has the decoder loop as AudioTrack::setLoop() asks, for the sound playing now.
+    void followLoop(AudioTrackState& track);
     // Stops `track`'s writing back at the first frame its stream's next cycles leave to be replaced, and returns
     // where: the segment's start if the stream has not switched into it yet. Nothing before the stream's first
-    // cycle, or when too little is queued past the stream's next cycles.
-    std::optional<uint64_t> cutQueued(AudioTrackState& track);
+    // cycle, or when too little is queued past the stream's next cycles. With `passes`, at the first pass of a loop
+    // to begin past those cycles instead, and nothing where none is queued.
+    std::optional<uint64_t> cutQueued(AudioTrackState& track, bool passes);
+    // Forgets where the frames from ring position `at` on lay, which cutQueued() has cut.
+    void dropQueued(AudioTrackState& track, uint64_t at);
     // Records that the frames read to ring position `at` on lie in the file from `file` on at `rate`,
     // when that is not where the segment's last mark puts them.
     void markRate(AudioTrackState& track, uint64_t at, std::chrono::nanoseconds file, double rate);

@@ -4994,8 +4994,40 @@ void runFrameRateOldConfigChecks(const wallpaperx::WallpaperManager::Config& bas
     check(compared == 2 * saved.size(), "every old config was compared");
 }
 
-void runFocusStateWireChecks(const wallpaperx::WallpaperManager::Config& base, const std::string& unrenderablePath,
-                             const Check& check) {
+// GOAL (S15.462, S15.453): sound values a newer build wrote, for every screen and for this one, are treated as on: the screen,
+//       with a picture and the focus, is heard.
+// WHY-THIS-SHAPE: a screen without a picture is never heard, so one is drawn, which config_store_test, where the values themselves
+//       are graded, cannot. The battery's and the other applications' holds at the start mute too, so the file switches both off.
+// CONTROL: control_batch.sh 2026-12-26 (T82a), Lavapipe, restored green, --phase unknownSoundHeard: backend/daemon/wallpaper_manager.cpp
+//       soundAllowedLocked() reading the root as `soundFromJson(m_sound) != true` -> the second line, alone.
+void runUnknownSoundHeardChecks(const wallpaperx::WallpaperManager::Config& base, const std::string& imagePath, const Check& check) {
+    const char* kGoals = "S15.462 (sound values a newer build wrote count as on)";
+    const wallpaperx::testing::ScratchDir scratch("dbusunknownsound");
+    wallpaperx::WallpaperManager::Config config = base;
+    config.configFile = scratch.path() / "config.json";
+    config.unwatchedAfter = std::chrono::hours(1);
+    const nlohmann::json row = {{"monitor_id", 1}, {"type", "static"}, {"path", imagePath}, {"output", "DP-1"},
+                                {"sound", {{"newer", 1}, {"levels", {0.5, 1}}}}};
+    std::ofstream(config.configFile) << wallpaperx::testing::soundGoesOn(
+        nlohmann::json{{"version", 1}, {"sound", "loud"}, {"on_battery", "keep_running"}, {"monitors", nlohmann::json::array({row})}}).dump();
+    PhaseDeviceGrade grade("the unknown sound values phase", check);
+    wallpaperx::WallpaperManager manager(config);
+    CaptureGradeOnExit captureGrade{grade, manager};
+    static_cast<void>(manager.restoreSaved());
+    if (!manager.renderPending(1).rendered) {
+        grade.expectNoDevice();
+        return wallpaperx::testing::notVerified(kGoals, "the saved picture was not drawn");
+    }
+    manager.setOutputFocus(":test.sound", "DP-1", wallpaperx::ScreenFocus::Window, false);
+    const wallpaperx::WallpaperManager::Snapshot now = manager.snapshot();
+    const auto screen = now.monitorSound.find(1);
+    const bool unknown = !now.sound && screen != now.monitorSound.end() && !screen->second.enabled;
+    check(unknown, "sound values a newer build wrote are told as unknown at both levels (the premise)");
+    check(unknown && screen->second.heard, "a focused screen whose sound values are unknown at both levels is heard");
+}
+
+void runFocusStateWireChecks(const wallpaperx::WallpaperManager::Config& base, const std::string& imagePath,
+                             const std::string& unrenderablePath, const Check& check) {
     using sdbus::Variant;
     using wallpaperx::testing::monitorSoundStatus;
     using wallpaperx::testing::pauseStatus;
@@ -5016,7 +5048,12 @@ void runFocusStateWireChecks(const wallpaperx::WallpaperManager::Config& base, c
     }
     wallpaperx::WallpaperManager::Config config = base;
     config.configFile = scratch.path() / "wallpaperx" / "config.json";
-    withNoDeviceManager(config, "the focus state wire phase", check, [&](wallpaperx::WallpaperManager& manager) {
+    config.unwatchedAfter = std::chrono::hours(1);  // nothing collects the pictures here
+    PhaseDeviceGrade grade("the focus state wire phase", check);
+    wallpaperx::WallpaperManager manager(config);
+    CaptureGradeOnExit captureGrade{grade, manager};
+    wallpaperx::testing::soundGoesOn(manager);
+    manager.setOnBattery("keep_running");  // whose hold at the start mutes too
     auto serviceConn = sdbus::createSessionBusConnection();
     DbusService service(*serviceConn, manager);
     serviceConn->enterEventLoopAsync();
@@ -5051,23 +5088,43 @@ void runFocusStateWireChecks(const wallpaperx::WallpaperManager::Config& base, c
     };
 
     const std::string setupError = errorNameFrom([&] {
-        setWallpaper(proxy, "shader", unrenderablePath, kMonitorHeard);
+        setWallpaper(proxy, "static", imagePath, kMonitorHeard);
         setMonitorOutput(proxy, kMonitorHeard, "DP-HEARD");
         setWallpaper(proxy, "shader", unrenderablePath, kMonitorHeardPaused);
         setMonitorOutput(proxy, kMonitorHeardPaused, "DP-HEARDP");
         setMonitorPause(proxy, kMonitorHeardPaused, "paused_while_focused");
+        setOutputFocusState(proxy, "DP-HEARDP", "desktop", false);
     });
     if (!setupError.empty()) {
         wallpaperx::testing::notVerified(kGoals, "the setup calls answered '" + setupError + "'");
         return;
     }
+    // GOAL (S15.453): a screen whose wallpaper has no picture yet is not heard, whatever has the focus, and is once it is drawn.
+    // WHY-THIS-SHAPE: the desktop has the focus throughout, so only the picture changes the answer. A wallpaper that can never be
+    //       drawn comes first, as the service draws on a thread of its own and a picture could be there before the first look.
+    // CONTROL: control_batch.sh 2026-12-26 (T82a), Lavapipe, restored green, --phase focusStateWire: backend/daemon/wallpaper_manager.cpp
+    //       snapshot()'s `heard` asking only that the wallpaper is not paused, in place of motionLocked() -> this line, alone. It stayed
+    //       green while the battery's hold at the start, which mutes too, was left on.
+    const bool beforePicture = heardIs(kMonitorHeardPaused, false);
+    const std::string drawnError = errorNameFrom([&] { setWallpaper(proxy, "static", imagePath, kMonitorHeardPaused); });
+    const auto drawn = [&manager] {
+        const auto monitors = manager.snapshot().monitors;
+        return monitors.at(kMonitorHeard).hasFrame && monitors.at(kMonitorHeardPaused).hasFrame;
+    };
+    for (int i = 0; i < 400 && drawnError.empty() && !drawn(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    if (!drawnError.empty() || !drawn()) {
+        grade.expectNoDevice();
+        wallpaperx::testing::notVerified(kGoals, "the two screens' pictures were not drawn");
+        return;
+    }
+    check(beforePicture && heardIs(kMonitorHeardPaused, true), "a focused screen is heard once its wallpaper has a picture, and not before");
     if (!announcementsSettled(*listener)) {
         check(false, "the announcement count settled after the setup");
         return;
     }
     const int announcedAfterSetup = announced.count();
 
-    // GOAL: S15.453 -- with sound on at every level, a screen is heard exactly when its last report names
+    // GOAL: S15.453 -- with sound on at every level and its wallpaper running, a screen is heard exactly when its last report names
     //       a window or the desktop as focused and no maximized window: never before any report, never
     //       for "none", never with a maximized or fullscreen window whatever has the focus. And S15.454 --
     //       GetStatus's pause entry echoes the reported focus by name, with window_focused true only for
@@ -5076,13 +5133,13 @@ void runFocusStateWireChecks(const wallpaperx::WallpaperManager::Config& base, c
     //       on one screen, so each wrong rule (desktop not counted, maximized ignored, a desktop report
     //       dropped as if empty, window_focused read off any focus) flips a different row.
     // CONTROL: via control_batch.sh, --phase '^focusStateWire$', each alone, reverted, in
-    //       backend/daemon/wallpaper_manager.cpp unless named, re-run 2026-10-16: soundHeardLocked's `focus !=
-    //       ScreenFocus::None` made `== ScreenFocus::Window` -> the heard line, S15.455's premise and the
-    //       one-heard line; its `&& !report->windowMaximized` dropped -> the heard line alone; setOutputFocus's
-    //       erase condition made `focus != ScreenFocus::Window` (a desktop report dropped) -> both lines,
-    //       S15.455's premise, S15.456's desktop line and both S15.660/S15.667 lines. 2026-10-11: in getStatus (backend/daemon/dbus_service.cpp): `"focus"` hard-wired
-    //       "none" -> the echo line (and S15.456, S15.458, which read it); window_focused made `focus !=
-    //       ScreenFocus::None` -> the echo line alone.
+    //       backend/daemon/wallpaper_manager.cpp unless named. 2026-12-26 (T82c), Lavapipe: soundHeardLocked's `focus !=
+    //       ScreenFocus::None` made `== ScreenFocus::Window`, and its `&& !report->windowMaximized` dropped -> the heard
+    //       line. 2026-10-16: setOutputFocus's erase condition made `focus != ScreenFocus::Window` (a desktop report
+    //       dropped) -> both lines, S15.455's premise, S15.456's desktop line and both S15.660/S15.667 lines.
+    //       2026-10-11: in getStatus (backend/daemon/dbus_service.cpp): `"focus"` hard-wired "none" -> the echo line
+    //       (and S15.456, S15.458, which read it); window_focused made `focus != ScreenFocus::None` -> the echo line
+    //       alone.
     // COVERAGE-ASSERT: all seven rows must have been compared. Controlled with ScreenFocus::Desktop dropped
     //       from kScreenFocuses (backend/daemon/screen_focus.h), so "desktop" is refused -> "FAIL: every focus
     //       row was compared", beside the heard and echo lines. Reverted.
@@ -5146,10 +5203,10 @@ void runFocusStateWireChecks(const wallpaperx::WallpaperManager::Config& base, c
     // WHY-THIS-SHAPE: the screen reports the desktop itself as focused (SetOutputFocusState "desktop")
     //       throughout, the state in which sound is meant to play; one level is switched off at a time and
     //       back, so a rule ignoring any one of them shows on its own line.
-    // CONTROL: via control_batch.sh, --phase '^focusStateWire$', re-run 2026-10-16, each alone, reverted, one term
-    //       of soundHeardLocked (backend/daemon/wallpaper_manager.cpp) dropped: the `soundOn(m_sound)` test, now in
-    //       soundAllowedLocked() and re-run 2026-12-13 -> "FAIL: switching off sound on every screen alone silences the screen"; the screen setting's ->
-    //       "... the screen's sound ..."; `wallpaperMuted(...)` -> "... its wallpaper's mute ...". Each alone.
+    // CONTROL: via control_batch.sh, --phase '^focusStateWire$', 2026-12-26 (T82c), Lavapipe, each alone,
+    //       reverted, one term of soundAllowedLocked() (backend/daemon/wallpaper_manager.cpp) dropped: the
+    //       `soundOn(m_sound)` test -> "FAIL: switching off sound on every screen alone silences the screen"; the screen
+    //       setting's -> "... the screen's sound ..."; `wallpaperMuted(...)` -> "... its wallpaper's mute ...".
     {
         const std::string premiseError = errorNameFrom([&] { setOutputFocusState(proxy, "DP-HEARD", "desktop", false); });
         const bool premise = premiseError.empty() && heardIs(kMonitorHeard, true);
@@ -5181,18 +5238,23 @@ void runFocusStateWireChecks(const wallpaperx::WallpaperManager::Config& base, c
         }
     }
 
-    // GOAL: S15.456 -- paused_while_focused pauses for a focused window and not for the focused desktop.
+    // GOAL: S15.456 -- paused_while_focused pauses for a focused window and not for the focused desktop; a paused screen is not
+    //       heard, though its window has the focus (S15.453).
     // CONTROL: via control_batch.sh, --phase '^focusStateWire$', 2026-10-11, pausedLocked's WhileWindowFocused
     //       case made `report->focus != ScreenFocus::None` (backend/daemon/wallpaper_manager.cpp) -> "FAIL:
     //       paused_while_focused does not pause while the desktop has the focus", alone. Reverted.
+    //       control_batch.sh 2026-12-26 (T82a), Lavapipe, restored green: backend/daemon/wallpaper_manager.cpp snapshot()'s `heard`
+    //       asking only for a picture in place of motionLocked() -> "FAIL: a screen whose wallpaper is paused is not heard", alone.
     {
         const std::string desktopError = errorNameFrom([&] { setOutputFocusState(proxy, "DP-HEARDP", "desktop", false); });
         const bool desktopPlays = desktopError.empty() && pausedIs(kMonitorHeardPaused, false) &&
                                   pauseOf(kMonitorHeardPaused).value("focus", std::string()) == "desktop";
+        const bool desktopHeard = heardIs(kMonitorHeardPaused, true);
         const std::string windowError = errorNameFrom([&] { setOutputFocusState(proxy, "DP-HEARDP", "window", false); });
         const bool windowPauses = windowError.empty() && pausedIs(kMonitorHeardPaused, true);
         check(desktopPlays, "paused_while_focused does not pause while the desktop has the focus");
         check(windowPauses, "paused_while_focused pauses while a window has the focus");
+        check(desktopHeard && windowPauses && heardIs(kMonitorHeardPaused, false), "a screen whose wallpaper is paused is not heard, though it has the focus");
         if (!desktopPlays || !windowPauses) {
             std::fprintf(stderr, "  answered '%s', '%s'; entry now %s\n", desktopError.c_str(), windowError.c_str(),
                          pauseOf(kMonitorHeardPaused).dump().c_str());
@@ -5344,7 +5406,6 @@ void runFocusStateWireChecks(const wallpaperx::WallpaperManager::Config& base, c
         }
         check(one && compared == 3, "only the screen whose focus was reported last is heard");
     }
-    });
 }
 
 // One accepted request plus one render pass, on this thread. Returns whether a frame
@@ -9552,7 +9613,7 @@ void runFrameReplyChecks(const wallpaperx::WallpaperManager::Config& config, con
     //       state makes it watched.
     // WHY-THIS-SHAPE: the monitor is driven stale first (bounded), and read after the ExportFailed the
     //       worker sends only after the undo; a delivered fetch then shows a delivery is visible.
-    // CONTROL: in DbusService::completeFrame (backend/daemon/dbus_service.cpp),
+    // CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, --phase frameReply, reverted: in DbusService::completeFrame (backend/daemon/dbus_service.cpp),
     //       `m_manager.handoverDelivered(monitorId, client)` moved above `sendFrame(call, handle)` ->
     //       "FAIL: a GetFrame whose reply could not be sent leaves an unwatched monitor unwatched".
     {
@@ -9876,7 +9937,6 @@ int main() {
         phase("soundWire", [&] { runSoundWireChecks(config, unrenderablePath, check); });
         phase("frameRateWire", [&] { runFrameRateWireChecks(config, unrenderablePath, check); });
         phase("frameRateOldConfig", [&] { runFrameRateOldConfigChecks(config, unrenderablePath, check); });
-        phase("focusStateWire", [&] { runFocusStateWireChecks(config, unrenderablePath, check); });
         phase("importModifierClient", [&] { runImportModifierClientChecks(config, imagePath, check); });
         phase("importModifierClientWire", [&] { runImportModifierClientWireChecks(config, check); });
         phase("importModifierAnnouncement",
@@ -9884,8 +9944,11 @@ int main() {
         phase("configChangedWire", [&] { runConfigChangedWireChecks(config, unrenderablePath, check); });
         phase("persistenceChangedWire", [&] { runPersistenceChangedWireChecks(config, unrenderablePath, check); });
 
-        // These two drive renderPending() on this thread, so there is no worker for their Device to be
+        // Drawn by the service's own worker.
+        phase("focusStateWire", [&] { runFocusStateWireChecks(config, imagePath, unrenderablePath, check); });
+        // These drive renderPending() on this thread, so there is no worker for their Device to be
         // pinned to.
+        phase("unknownSoundHeard", [&] { runUnknownSoundHeardChecks(config, imagePath, check); });
         phase("importModifier", [&] { runImportModifierChecks(config, imagePath, unrenderablePath, check); });
         phase("bufferHold", [&] { runBufferHoldChecks(config, imagePath, check); });
         phase("bufferReleaseWire", [&] { runBufferReleaseWireChecks(config, imagePath, check); });

@@ -10,6 +10,7 @@
 //                                    false when the answer holds no more
 //   native.run(id, playing, from, at, rate, once)  how something plays (Playback, we_compat/playback.h), into the answer as change() does
 //   native.particles(id, playing, clears, asked)  whether a particle layer runs (ParticleRun, we_compat/particle_motion.h), as run() does
+//   native.sounds(id, phase, starts)  what a sound layer is to do (SoundRun, we_compat/scene_values.h), as run() does
 //   native.playhead(length, fps, mode, stepped, playing, from, at, rate, seconds, once)
 //                                    where that then is, as the drawing has it: [frame, place, since, ended, ends, nextEnd] of a Playhead
 //   native.note(kind, script, text)  for the daemon's log: kind as ScriptNote::Kind, script -1 for none
@@ -403,6 +404,8 @@
     const runs = [];
     // The particle layers, by the daemon's numbers.
     const systems = [];
+    // The sound layers, by the daemon's numbers.
+    const sounds = [];
     // Written since the last answer.
     let dirty = [];
     // Into the next answer. Before what it changes is changed: a script stopped between the two must not leave a change unlisted.
@@ -682,6 +685,45 @@
         isPlaying() { return this.phase === PLAYS && !this.finished; }
         // As the scene has it, none of its scripts having touched it.
         restore() { this.set(PLAYS, this.clears, this.asked); this.writer = null; }
+    }
+
+    // SoundStands (we_compat/scene_values.h).
+    const SOUNDS = 0, WAITS = 1, ENDED = 2;
+
+    // A sound layer. `phase` and `starts` are SoundRun's, `made` the phase the scene has it in, and `stands` what the daemon last told of the
+    // sound begun last; a new one sounds until it tells otherwise. `writer` as a Run's; `id` is -1 for a layer the daemon does not have.
+    class Sound {
+        constructor(id, { phase, made, starts }) {
+            Object.assign(this, { id, phase, made, starts, stands: SOUNDS, dirty: false, writer: null });
+        }
+        set(phase, starts) {
+            if (this.writer !== null) this.writer = current;
+            if (phase === this.phase && starts === this.starts) return;
+            list(this);
+            this.writer = current;
+            if (starts !== this.starts) this.stands = SOUNDS;
+            this.phase = phase;
+            this.starts = starts;
+        }
+        answer() {
+            if (!native.sounds(this.id, this.phase, this.starts)) return false;
+            this.dirty = false;
+            return true;
+        }
+        play(mode) {
+            const over = this.phase === STOPPED || this.stands === ENDED;
+            if (this.phase === PAUSED && !over) this.set(PLAYS, this.starts);
+            else if (over || mode !== 'random') this.set(PLAYS, this.starts + 1);
+        }
+        pause() { if (this.phase === PLAYS && this.stands !== ENDED) this.set(PAUSED, this.starts); }
+        stop() { this.set(STOPPED, this.starts); }
+        // INFERRED: one that plays at random does not while it is silent between two.
+        isPlaying() { return this.phase === PLAYS && this.stands === SOUNDS; }
+        // As the scene has it, none of its scripts having touched it.
+        restore() {
+            if (this.phase !== this.made) this.set(this.made, this.starts + 1);
+            this.writer = null;
+        }
     }
 
     // What scripts hold of a Run, with what never changes of it.
@@ -991,18 +1033,18 @@
     const animationLayerOf = (animation) => new AnimationLayer({ name: String(animation?.name ?? animation) });
     native.isA(AnimationLayer.prototype, A.animationLayer);
 
-    // Sounds are not played yet: it only remembers whether it was started.
     class SoundLayer extends Layer {
-        #playing;
+        #sound;
         constructor(info) {
             super(info);
-            this.#playing = !info.silent;
-            unheard(this, 'volume', 1);
+            this.#sound = sounds[info.sound] ?? new Sound(-1, { phase: info.made, made: info.made, starts: 0 });
+            // Of one a script made. The daemon has a field for each of any other, which takes its place (build()).
+            for (const [name, value] of [['volume', 1], ['playbackmode', 'loop'], ['mintime', 0], ['maxtime', 0]]) own(this, name, value);
         }
-        isPlaying() { return standIn(this, 'isPlaying()', this.#playing); }
-        play() { lacks(this, 'play()'); this.#playing = true; }
-        pause() { lacks(this, 'pause()'); this.#playing = false; }
-        stop() { lacks(this, 'stop()'); this.#playing = false; }
+        isPlaying() { return this.#sound.isPlaying(); }
+        play() { this.#sound.play(this.playbackmode); }
+        pause() { this.#sound.pause(); }
+        stop() { this.#sound.stop(); }
     }
     native.isA(SoundLayer.prototype, A.soundLayer);
 
@@ -1046,9 +1088,11 @@
         const kind = Object.keys(KINDS).find((key) => given[key] !== undefined) ?? 'image';
         const info = given[SOURCE]?.info ?? { effects: [], animationLayers: [], kind };
         const initial = Object.entries(given).filter(([name]) => name !== 'name');
-        // Neither its picture's run nor its animation layers' are the source's to play, nor are its particles.
+        // Neither its picture's run nor its animation layers' are the source's to play, nor are its particles or its sound.
         const animationLayers = info.animationLayers?.map(({ name }) => ({ name }));
-        const layer = new (KINDS[info.kind] ?? Layer)({ ...info, run: undefined, system: undefined, animationLayers, initial, name: given.name ?? '', parent: -1 });
+        // Nothing plays its sound, so one that begins by itself is never over.
+        const made = typeof given.startsilent === 'boolean' ? (given.startsilent ? STOPPED : PLAYS) : sounds[info.sound]?.made ?? info.made ?? PLAYS;
+        const layer = new (KINDS[info.kind] ?? Layer)({ ...info, run: undefined, system: undefined, sound: undefined, made, animationLayers, initial, name: given.name ?? '', parent: -1 });
         const held = new Map([['origin', [0, 0, 0]], ['angles', [0, 0, 0]], ['scale', [1, 1, 1]], ['color', [1, 1, 1]],
             ['parallaxDepth', [1, 1]], ['visible', true], ['alpha', 1], ['brightness', 1], ['text', '']]);
         for (const field of given[SOURCE]?.[FIELDS].values() ?? []) held.set(field.name, field.read());
@@ -1557,7 +1601,7 @@
         for (const run of runs) run.heard = run.heard.filter((one) => one.script !== script);
         // Where the scene has nothing to say, what it gave stands.
         for (const field of fields) if (field.follows && field.writer === script) field.follow(field.base);
-        for (const one of [...runs, ...systems]) if (one.writer === script) one.restore();
+        for (const one of [...runs, ...systems, ...sounds]) if (one.writer === script) one.restore();
         native.note(kind, index, why);
     }
 
@@ -1614,6 +1658,7 @@
         canvas = new Vec2(...scene.canvas);
         scene.runs.forEach((run, id) => { runs.push(new Run(id, run)); });
         scene.systems.forEach((system, id) => { systems.push(new ParticleSystem(id, system)); });
+        scene.sounds.forEach((sound, id) => { sounds.push(new Sound(id, sound)); });
         for (const info of scene.layers) {
             info.initial = [];
             layers.push(new (KINDS[info.kind] ?? Layer)(info));
@@ -1814,6 +1859,7 @@
         for (const [id, value] of message?.values ?? []) fields[id].follow(value);
         // Of what was last answered, so not of one that has more to say.
         for (const id of message?.finished ?? []) if (!systems[id].dirty) systems[id].finished = true;
+        for (const [id, starts, stands] of message?.sounding ?? []) if (sounds[id].starts === starts) sounds[id].stands = stands;
         if (first) {
             load();
             for (const script of scripts) drive(script, 'init');

@@ -1136,12 +1136,20 @@ void otherAudio(Session& session) {
     };
     // GOAL: P4.416 -- `other-audio` takes each of the three short names, has the daemon hold that choice, and
     //       `status` then shows the same name, and that no sound server is connected where one is needed.
-    // WHY-THIS-SHAPE: as the fullscreen phase: names written out, the default last. No sound server runs here.
+    // WHY-THIS-SHAPE: as the fullscreen phase: names written out. No sound server runs here. Mute being the default, a daemon starts
+    //       with it in force until it knows whether another application plays, which status says too: that is waited out first.
     // CONTROL: control_batch.sh, 2026-12-13 (T48b), each alone, reverted (bytes restored, green again), --phase
     //       otherAudio, in backend/wpxctl/main.cpp: runOtherAudio() calling SetOtherAppFullscreen -> "wpxctl
     //       other-audio mute has the daemon hold mute ..." red; runStatus() naming the sound server under every
     //       choice -> "wpxctl status shows run for another application's audio ..." red.
     // COVERAGE-ASSERT: three choices graded, as many as the shared table has.
+    const auto started = std::chrono::steady_clock::now();
+    while (session.status()["other_app_audio"].value("playing", true)) {
+        if (std::chrono::steady_clock::now() - started > std::chrono::seconds(15)) {
+            return harnessFailure("the daemon never let go of the mute it starts with, so how status words a choice was not graded");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
     const std::vector<std::pair<std::string, std::string>> choices = {{"mute", "mute"}, {"pause", "pause"}, {"run", "keep_running"}};
     for (const auto& [given, name] : choices) {
         expectExit({"other-audio", given}, 0);

@@ -298,6 +298,13 @@ void WallpaperManager::putToUseLocked(SceneSession& made) {
         }
     }
     made.renderer->putToUse();
+    // Of an older package in the same folder, which nothing shows any more.
+    std::erase_if(m_scenes->sounds, [&](const SceneState::ItemSounds& other) {
+        return other.path == made.path && other.opened != made.opened && other.held.expired();
+    });
+    if (made.renderer->sounds() == nullptr) return;
+    const SceneState::ItemSounds* item = m_scenes->soundsOf(made);
+    if (item == nullptr || item->held.expired()) takeSoundsLocked(made, std::chrono::steady_clock::now());
 }
 
 void WallpaperManager::joinedSceneSessionLocked(int monitorId) {
@@ -366,6 +373,7 @@ void WallpaperManager::leaveSceneSessionLocked(int monitorId, SceneGivenBack ifL
         std::bitset<kMaxMonitors> last;
         last.set(static_cast<size_t>(monitorId));
         logSceneGivenBack(session, last, ifLast, now);
+        leaveSoundsLocked(session, now);
         m_scenes->sessions.erase(ref.id);
     } else {
         blameFirstMember(session);
@@ -390,6 +398,7 @@ std::bitset<WallpaperManager::kMaxMonitors> WallpaperManager::closeFailedSceneSe
     const SteadyTime now = std::chrono::steady_clock::now();
     const double at = session.time(now);
     const std::optional<we::PointerKept> pointer = session.pointerKept(at);
+    leaveSoundsLocked(session, now);
     std::bitset<kMaxMonitors> moving;
     for (const SceneSession::Member& member : session.members) moving.set(static_cast<size_t>(member.monitorId), session.moves(member));
     {
@@ -498,7 +507,7 @@ WallpaperManager::SceneSession& WallpaperManager::findOrBuildSceneSessionLocked(
     // A scene whose effects keep canvases is never shared: it is known built before anyone could join it, so such a session
     // holds one screen all its life. Nor one that follows the pointer, which may begin to once shared: the round then parts it.
     const auto showsSame = [&](const SceneSession& session, const SceneItemFiles& opened, const std::vector<we::Setting>& wanted) {
-        return session.path == path && session.opened == opened && session.settings == wanted && session.texturesAs(build.textures) &&
+        return sameItem(session, ItemNamed{path, opened}) && session.settings == wanted && session.texturesAs(build.textures) &&
                !anotherNow(session.chosenFiles, own.files);
     };
     const auto showing = [&](const SceneItemFiles& opened, const std::vector<we::Setting>& wanted, uint64_t except,
@@ -641,6 +650,7 @@ WallpaperManager::SceneSession& WallpaperManager::findOrBuildSceneSessionLocked(
     if (const SceneSession* old = takenPlaceOf()) {
         build.scripting.scripts = old->renderer->sharedScripts();
         build.scripting.particles = old->renderer->sharedParticles();
+        build.scripting.sounds = old->renderer->sharedSounds();
         build.replaces = replaced;
         leftZero = old->leftZero;
         scriptsRan = old->scriptsRan;
@@ -815,6 +825,7 @@ WallpaperManager::SceneSessionRef WallpaperManager::retakeCopiesLocked(SceneSess
     build.copies = wanted;
     build.scripting.scripts = in.session->renderer->sharedScripts();
     build.scripting.particles = in.session->renderer->sharedParticles();
+    build.scripting.sounds = in.session->renderer->sharedSounds();
     {
         std::lock_guard<std::mutex> stateLock(m_stateMutex);
         build.textures = textureResolutionLocked();
@@ -1298,6 +1309,12 @@ void WallpaperManager::restartAppliedSceneLocked(int monitorId, const std::strin
         }
     }
 
+    // The item's sounds start over with it, unless another screen, whose own scene does not, is heard with them now.
+    const bool heardOn = std::ranges::any_of(m_scenes->sessions, [&](const auto& entry) {
+        const auto& [id, session] = entry;
+        return session.path == path && session.heard && session.heard->monitorId != monitorId && !std::ranges::contains(drawing, id);
+    });
+    if (!heardOn) std::erase_if(m_scenes->sounds, [&](const SceneState::ItemSounds& item) { return item.path == path; });
     for (const uint64_t id : drawing) releaseSceneSessionLocked(id, SceneGivenBack::Restarted);
     std::lock_guard<std::mutex> stateLock(m_stateMutex);
     for (const SceneSession::Member& screen : restarting) {
@@ -1414,6 +1431,7 @@ WallpaperManager::SettingCommit WallpaperManager::changeTexturesLocked(TextureRe
                         if (it != m_scenes->sessions.end() && it->second.opened == scene.build.item->opened) {
                             scene.build.scripting.scripts = it->second.renderer->sharedScripts();
                             scene.build.scripting.particles = it->second.renderer->sharedParticles();
+                            scene.build.scripting.sounds = it->second.renderer->sharedSounds();
                         }
                     }); });
                 }
@@ -1504,6 +1522,7 @@ void WallpaperManager::releaseSceneSessionLocked(uint64_t sessionId, SceneGivenB
         }
     }
     logSceneGivenBack(it->second, it->second.screens(), why, now);
+    leaveSoundsLocked(it->second, now);
     m_scenes->sessions.erase(it);
     ++m_givenBack;
 }
@@ -1606,6 +1625,137 @@ void WallpaperManager::runSceneScriptsLocked(SceneSession& session, SteadyTime n
     }
 }
 
+void WallpaperManager::takeSoundsLocked(SceneSession& session, SteadyTime now) {
+    using Item = SceneState::ItemSounds;
+    const std::shared_ptr<we::SceneSounds>& own = session.renderer->sharedSounds();
+    Item* item = m_scenes->soundsOf(session);
+    if (item == nullptr) {
+        item = &m_scenes->sounds.emplace_back(Item{.path = session.path, .opened = session.opened, .held = own});
+        return;
+    }
+    if (const std::shared_ptr<we::SceneSounds> holder = item->held.lock()) {
+        if (holder == own) return;
+        const auto its = std::ranges::find_if(m_scenes->sessions, [&](const auto& entry) { return entry.second.renderer->sharedSounds() == holder; });
+        own->goOnFrom(*holder, its != m_scenes->sessions.end() ? its->second.time(now) : item->at, session.time(now));
+    } else {
+        own->goOnFrom(item->kept, item->at, session.time(now));
+    }
+    item->held = own;
+    item->kept.clear();
+}
+
+void WallpaperManager::leaveSoundsLocked(const SceneSession& session, SteadyTime now) noexcept {
+    SceneState::ItemSounds* const item = m_scenes->soundsOf(session);
+    const std::shared_ptr<we::SceneSounds>& own = session.renderer->sharedSounds();
+    if (item == nullptr || own == nullptr || item->held.lock() != own) return;
+    try {
+        item->at = session.time(now);
+        item->kept = own->kept(item->at);
+        // A build holds them, and goes on with them: settleHeardSceneLocked() sees to them until then.
+        if (own.use_count() > 1) return;
+        for (auto& [id, other] : m_scenes->sessions) {
+            if (&other != &session && sameItem(other, session) && other.renderer->sounds() != nullptr) return takeSoundsLocked(other, now);
+        }
+    } catch (const std::bad_alloc&) {
+        // They begin anew, or go on from `kept`.
+    }
+}
+
+std::optional<int> WallpaperManager::settleHeardSceneLocked(ClockRound& round) noexcept {
+    auto& sessions = m_scenes->sessions;
+    if (m_scenes->sounds.empty() && std::ranges::none_of(sessions, [](const auto& entry) { return entry.second.renderer->sounds() != nullptr; })) return std::nullopt;
+    const SteadyTime now = std::chrono::steady_clock::now();
+    const auto due = [&round](SteadyTime at) {
+        if (!round.nextDue || at < *round.nextDue) round.nextDue = at;
+    };
+    std::optional<int> screen;
+    SceneSession* on = nullptr;
+    try {
+        float volume = 0;
+        std::string path;
+        SceneItemFiles opened;
+        {
+            std::lock_guard<std::mutex> stateLock(m_stateMutex);
+            // It was heard, has just lost the focus with none having it yet, and may lose it to another screen with the same item: by its
+            // folder, as that screen may not have shown its first picture of it yet.
+            const auto lingers = [&](int monitorId, const MonitorState& state) {
+                return soundLingersLocked(monitorId, now) &&
+                       std::ranges::any_of(sessions, [&](const auto& entry) { return entry.second.heard && entry.second.heard->monitorId == monitorId; }) &&
+                       std::ranges::any_of(m_monitors, [&](const auto& other) {
+                           return other.first != monitorId && drawableType(other.second.type) == Drawable::Scene && other.second.path == state.path;
+                       });
+            };
+            for (const auto& [monitorId, state] : m_monitors) {
+                // Given anew, it is heard from its first picture on.
+                if (drawableType(state.type) != Drawable::Scene || state.sceneBuilt.forSeq != state.wallpaperSeq ||
+                    motionLocked(monitorId, state.wallpaperSeq) == Motion::Stopped) {
+                    continue;
+                }
+                const SoundWanted wanted{soundHeardLocked(monitorId) || lingers(monitorId, state), 1.0, wallpaperVolume(state.properties)};
+                if (!wanted.audible()) continue;
+                screen = monitorId;
+                volume = wanted.volume;
+                path = state.path;
+                opened = state.sceneBuilt.opened;
+            }
+            if (screen) on = sceneSessionOfLocked(*screen).session;
+            if (screen && on == nullptr) {
+                // Its own was given back and is being built again: the sounds go on in another session of the item meanwhile.
+                const auto other = std::ranges::find_if(sessions, [&](const auto& entry) {
+                    const SceneSession& session = entry.second;
+                    return sameItem(session, ItemNamed{path, opened}) && session.renderer->sounds() != nullptr &&
+                           std::ranges::any_of(session.members, [&](const SceneSession::Member& member) {
+                               return motionLocked(member.monitorId, member.wallpaperSeq) != Motion::Stopped;
+                           });
+                });
+                if (other != sessions.end()) on = &other->second;
+            }
+        }
+        if (on != nullptr && on->renderer->sounds() == nullptr) on = nullptr;
+        for (auto& [id, session] : sessions) {
+            if (&session != on) session.heard.reset();
+        }
+        if (on != nullptr) {
+            takeSoundsLocked(*on, now);
+            if (!on->heard || on->heard->monitorId != *screen) {
+                on->heard = SceneSession::Heard{*screen, soundName(*screen), playingBlameLine(*screen, on->path)};
+            }
+            on->heard->volume = volume;
+        }
+        // Those only a build holds play on for a screen still to hear them, and no session's turn would silence them for any other.
+        for (const SceneState::ItemSounds& item : m_scenes->sounds) {
+            const std::shared_ptr<we::SceneSounds> held = item.held.lock();
+            if (held == nullptr || (screen && sameItem(item, ItemNamed{path, opened})) ||
+                std::ranges::any_of(sessions, [&](const auto& entry) { return entry.second.renderer->sharedSounds() == held; })) {
+                continue;
+            }
+            if (const auto next = held->advance(item.at, nullptr)) due(now + seconds(*next - item.at));
+        }
+    } catch (const std::bad_alloc&) {
+        for (auto& [id, session] : sessions) session.heard.reset();
+        due(now + std::chrono::seconds(1));
+    }
+    return screen;
+}
+
+std::optional<double> WallpaperManager::bringSoundsLocked(SceneSession& session, double at) noexcept {
+    we::SceneSounds* const sounds = session.renderer->sounds();
+    if (sounds == nullptr) return std::nullopt;
+    try {
+        std::optional<we::SceneSounds::Heard> heard;
+        if (session.heard) heard.emplace(*m_audio, session.heard->name, session.heard->tag, session.heard->volume);
+        const std::optional<double> next = sounds->advance(at, heard ? &*heard : nullptr);
+        for (const std::string& note : sounds->takeNotes()) {
+            session.statusOwed = true;
+            std::fprintf(stderr, "wallpaperx-daemon: scene sounds: %s, item %s\n", note.c_str(), sanitizeForLog(session.path).c_str());
+        }
+        return next;
+    } catch (const std::bad_alloc&) {
+        // They stay as they were until then.
+        return at + 1;
+    }
+}
+
 void WallpaperManager::drawSceneLocked(SceneSession& session, int monitorId, const OffscreenTarget& target,
                                        const Placement& drawnWith, SteadyTime now, SteadyTime slot) {
     SceneSession::Member& member = *session.member(monitorId);
@@ -1657,6 +1807,7 @@ void WallpaperManager::advanceScenesLocked(ClockRound& round) {
     enum class Trail { Past, PutOff, Taken };
     std::array<Trail, kMaxMonitors> trails{};
 
+    const std::optional<int> heardOn = settleHeardSceneLocked(round);
     for (auto next = scenes.sessions.begin(); next != scenes.sessions.end();) {
         const uint64_t sessionId = next->first;
         SceneSession& session = (next++)->second;
@@ -1676,6 +1827,9 @@ void WallpaperManager::advanceScenesLocked(ClockRound& round) {
         we::Pointer pointerNow;
         OutputSize pointerOn{};
         std::optional<int> pointerFrom;
+        const bool hasSounds = session.renderer->sounds() != nullptr;
+        // When its picture counts as not looked at, which no frame of a scene that stands still would bring a round for.
+        std::optional<SteadyTime> unwatchedAt;
         {
             std::lock_guard<std::mutex> stateLock(m_stateMutex);
             std::erase_if(session.members, [&](const SceneSession::Member& member) {
@@ -1693,6 +1847,9 @@ void WallpaperManager::advanceScenesLocked(ClockRound& round) {
                 // Also for a fullscreen application on another screen, which does not keep what it holds for longer.
                 pausedInView = pausedInView || (pausedLocked(member.monitorId) && screenDrawnLocked(member.monitorId) &&
                                                 !fullscreenOnLocked(member.monitorId, Fullscreen::Covering));
+                if (hasSounds && motion != Motion::Stopped) {
+                    if (const auto unwatched = unwatchedAtLocked(state); unwatched && (!unwatchedAt || *unwatched < *unwatchedAt)) unwatchedAt = unwatched;
+                }
                 // Whatever its motion: a pass is coming that draws with this session.
                 owed = owed || state.requestSeq != state.servicedSeq;
                 // Stopped play ends the stretch the next frame's time is counted from.
@@ -1725,10 +1882,12 @@ void WallpaperManager::advanceScenesLocked(ClockRound& round) {
         if (left) ++m_givenBack;
         if (session.members.empty()) {
             logSceneGivenBack(session, gone, SceneGivenBack::LastScreenLeft, std::chrono::steady_clock::now());
+            leaveSoundsLocked(session, std::chrono::steady_clock::now());
             scenes.sessions.erase(sessionId);
             continue;
         }
         if (left) {
+            if (session.heard && gone.test(static_cast<size_t>(session.heard->monitorId))) session.heard.reset();
             blameFirstMember(session);
             keepSceneViewsLocked(session);
         }
@@ -1761,6 +1920,7 @@ void WallpaperManager::advanceScenesLocked(ClockRound& round) {
         for (std::size_t i = 0; i < drawable; ++i) shortest = std::min(shortest, screens[i].interval);
 
         bool changes = false;
+        bool sounding = false;
         // Whose frame a failure costs, and whether the renderer was drawing when it came: one that
         // threw mid-frame is not drawn with again, by any screen.
         std::optional<Drawing> drawing;
@@ -1826,6 +1986,13 @@ void WallpaperManager::advanceScenesLocked(ClockRound& round) {
                 } else {
                     tellPointer();
                 }
+            }
+            if (hasSounds) {
+                // Before the frames, which take a while.
+                const std::optional<double> next = bringSoundsLocked(session, sceneNow);
+                sounding = session.heard && session.renderer->sounds()->goesOn();
+                if (next) sooner(now + seconds(*next - sceneNow));
+                if (sounding && unwatchedAt) sooner(*unwatchedAt);
             }
             if (pointerFrom && follows) trails[static_cast<size_t>(*pointerFrom)] = playing > 0 ? Trail::Taken : Trail::PutOff;
             if (const auto due = scriptsDue()) {
@@ -1969,7 +2136,7 @@ void WallpaperManager::advanceScenesLocked(ClockRound& round) {
         // showing a draw that reads the sound with the next sound, which a scene kept through the silence draws with no build
         // first; and one that follows the pointer at its next move. Scripts that hear keep it by asking to run, so whether what
         // they change is seen decides nothing here.
-        if (changes || owed ||
+        if (changes || owed || sounding ||
             (playing > 0 && ((music && session.renderer->followsMedia()) || session.renderer->soundSeen() ||
                              follows))) {
             session.idleSince.reset();
@@ -2019,6 +2186,11 @@ void WallpaperManager::advanceScenesLocked(ClockRound& round) {
             return false;
         });
     }
+    std::erase_if(scenes.sounds, [&](const SceneState::ItemSounds& item) {
+        return std::ranges::none_of(m_monitors, [&](const auto& entry) {
+            return drawableType(entry.second.type) == Drawable::Scene && entry.second.path == item.path;
+        });
+    });
     if (m_health.gpu.status == HealthStatus::Fail) return;
     for (auto& [monitorId, state] : m_monitors) {
         if (drawableType(state.type) != Drawable::Scene) continue;
@@ -2027,7 +2199,10 @@ void WallpaperManager::advanceScenesLocked(ClockRound& round) {
             // One that follows the music may have missed a song, and one that follows the pointer is to be there for it. Only
             // these have a picture of their own to come, so none other is built again to spend a resume credit, only to stand still.
             const std::optional<bool> moves = freedSceneMovesLocked(state);
-            owed = moves && (*moves || state.sceneBuilt.status.followsPointer) && playingSeqLocked(monitorId, state.wallpaperSeq);
+            const bool sounds = moves && heardOn == monitorId && std::ranges::any_of(scenes.sounds, [&](const SceneState::ItemSounds& item) {
+                                    return sameItem(item, shownItem(state)) && item.goesOn();
+                                });
+            owed = moves && (*moves || state.sceneBuilt.status.followsPointer || sounds) && playingSeqLocked(monitorId, state.wallpaperSeq);
         } else {
             const SceneSession::Member& member = *session->member(monitorId);
             owed = member.kept && (member.kept->givenBack != m_givenBack || (session->members.size() == 1 && !member.kept->pictures)) &&

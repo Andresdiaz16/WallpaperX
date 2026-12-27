@@ -405,7 +405,7 @@ target_link_libraries(wallpaperx-we-text
     PUBLIC wallpaperx-we-compat
     PRIVATE PkgConfig::FREETYPE PkgConfig::HARFBUZZ PkgConfig::FONTCONFIG PkgConfig::FRIBIDI)
 # Drawing a scene: the one part of the Wallpaper Engine support that needs a device.
-add_library(wallpaperx-we-render STATIC daemon/we_render/scene_renderer.cpp daemon/we_render/scene_video.cpp)
+add_library(wallpaperx-we-render STATIC daemon/we_render/scene_renderer.cpp daemon/we_render/scene_sounds.cpp daemon/we_render/scene_video.cpp)
 target_link_libraries(wallpaperx-we-render PUBLIC wallpaperx-we-compat wallpaperx-we-scripts wallpaperx-we-text wallpaperx-renderer)
 # Its two own shaders, held in the program: GLSLC_EXECUTABLE is renderer/CMakeLists.txt's.
 foreach(_wx_shader still.vert still.frag)
@@ -2718,6 +2718,32 @@ if(WALLPAPERX_DBUS_RUN_SESSION)
     endif()
     wallpaperx_add_phase_tests(BASE scene_scripts TARGET wallpaperx-scene-scripts-test
         SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/tests/scene_scripts_test.cpp TIMEOUT 240)
+
+    # What scenes sound like, in process, judged by what reaches a private PipeWire of each phase's own.
+    add_executable(wallpaperx-scene-sound-test tests/scene_sound_test.cpp)
+    target_link_libraries(wallpaperx-scene-sound-test PRIVATE wallpaperx-daemon-lib
+        PkgConfig::WALLPAPERX_TEST_PIPEWIRE ${CMAKE_DL_LIBS})
+    target_include_directories(wallpaperx-scene-sound-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../renderer/tests)
+    target_compile_definitions(wallpaperx-scene-sound-test PRIVATE
+        WALLPAPERX_DAEMON_BINARY="$<TARGET_FILE:wallpaperx-daemon>"
+        WALLPAPERX_SHADER_COMPILER_PATH="$<TARGET_FILE:wallpaperx-shader-compiler>"
+        WALLPAPERX_SCENE_SCRIPTS_PATH="$<TARGET_FILE:wallpaperx-scene-scripts>"
+        WALLPAPERX_VIDEO_ASSET_DIR="${WALLPAPERX_BACKEND_VIDEO_ASSET_DIR}"
+        WALLPAPERX_PIPEWIRE_BINARY="${_wx_pipewire}"
+        WALLPAPERX_PRIVATE_PIPEWIRE_CONF="${CMAKE_CURRENT_SOURCE_DIR}/tests/private_pipewire.conf")
+    add_dependencies(wallpaperx-scene-sound-test wallpaperx-daemon wallpaperx-shader-compiler wallpaperx-scene-scripts)
+    set_target_properties(wallpaperx-scene-sound-test PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+    if(WALLPAPERX_HAVE_FRAME_IMPORT)
+        target_link_libraries(wallpaperx-scene-sound-test PRIVATE wallpaperx-frame-import)
+        target_compile_definitions(wallpaperx-scene-sound-test PRIVATE WALLPAPERX_HAVE_FRAME_IMPORT=1)
+    endif()
+    wallpaperx_add_phase_tests(BASE scene_sound TARGET wallpaperx-scene-sound-test
+        SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/tests/scene_sound_test.cpp TIMEOUT 240)
+    if(WALLPAPERX_LAVAPIPE_ICD)
+        wallpaperx_add_phase_tests(BASE scene_sound_lavapipe TARGET wallpaperx-scene-sound-test
+            SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/tests/scene_sound_test.cpp TIMEOUT 240
+            ENVIRONMENT "VK_ICD_FILENAMES=${WALLPAPERX_LAVAPIPE_ICD}" LABELS lavapipe)
+    endif()
 
     # What Plasma's settings page is told of a screen's wallpaper, in process over HTTP with the real picture helper, and
     # what songs share with it; stopDuringPreview runs a copy of the daemon. The little that is drawn is drawn by Lavapipe.

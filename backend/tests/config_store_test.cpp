@@ -11961,8 +11961,9 @@ void runSoundStoreChecks() {
     }
 }
 
-// GOAL: S15.462 -- sound values this build does not know are kept exactly as read and treated as on: an
-//       unknown root value reports null and leaves a focused screen heard; an object on a monitor's row
+// GOAL: S15.462 -- sound values this build does not know are kept exactly as read (that they are treated as on needs a picture and
+//       is dbus_service_test unknownSoundHeard's): an
+//       unknown root value reports null; an object on a monitor's row
 //       reports null; a sound-only row for id 40, which this build cannot bind, is carried. A save made
 //       for another reason writes all three back as read. An explicit `true` loads as on and is not
 //       written again.
@@ -11973,16 +11974,12 @@ void runSoundStoreChecks() {
 //       that reads false -> "FAIL: unknown sound values report null, ..." and the written-back line;
 //       restoreSaved's `if (!soundTravels) keep.soundJson.clear();` made unconditional -> the written-back
 //       line alone; restoreSaved storing a row's value only when soundFromJson() knows it -> the null line
-//       and the written-back line; soundHeardLocked reading the root as `soundFromJson(m_sound) != true` ->
-//       "FAIL: a focused screen whose sound values are unknown at both levels is heard", alone; restoreSaved's
+//       and the written-back line; restoreSaved's
 //       erase of an explicit true never taken -> "FAIL: an explicit sound true is not written again", alone.
 //       Re-run 2026-10-20 (T9b), control_batch.sh, after the constructor and ConfigStore::load
 //       (backend/daemon/config_store.cpp) gained the frame-rate root fields: the constructor break -> the null line
 //       and the written-back line; `if (!soundTravels)` made unconditional -> the written-back line alone. The other
-//       three not re-run (their lines untouched).
-//       Re-run 2026-12-14 (T51d), control_batch.sh, after the config gained on_battery: soundAllowedLocked()
-//       reading the root as `soundFromJson(m_sound) != true` -> the heard line, alone. Reverted. The constructor break
-//       run again 2026-12-16 (T56a): the null line.
+//       two not re-run (their lines untouched). The constructor break run again 2026-12-16 (T56a): the null line.
 void runSoundUnknownValueChecks() {
     constexpr const char* kGoals = "S15.462 (sound values a newer build wrote are kept, and treated as on)";
     const ScratchDir scratch("soundunknown");
@@ -11998,12 +11995,7 @@ void runSoundUnknownValueChecks() {
     nlohmann::json six = configRow(6, "static", wp, "");
     six["sound"] = true;
     const nlohmann::json monitors = nlohmann::json::array({one, soundRow(40, false), six});
-    // Keep running on battery, for the reason runPauseUnknownValueChecks() gives: the start-up hold mutes too.
-    // CONTROL: control_batch.sh 2026-12-14, NVIDIA, --phase '^sound values this build does not know$', red and
-    //       restored green; backend/daemon/wallpaper_manager.cpp holding at start and pausing under keep_running too
-    //       -> "FAIL: a focused screen whose sound values are unknown at both levels is heard".
-    if (!writeFile(file, nlohmann::json({{"version", 1}, {"sound", unknownRoot}, {"on_battery", "keep_running"},
-                                         {"monitors", monitors}}).dump())) {
+    if (!writeFile(file, nlohmann::json({{"version", 1}, {"sound", unknownRoot}, {"monitors", monitors}}).dump())) {
         notVerified(kGoals, "the config file this phase reads could not be written");
         return;
     }
@@ -12021,17 +12013,6 @@ void runSoundUnknownValueChecks() {
         std::fprintf(stderr, "  every screen %s, monitor 1 %s, monitor 6 %s\n", globalSoundOf(manager).c_str(),
                      monitorSoundOf(manager, 1).c_str(), monitorSoundOf(manager, 6).c_str());
     }
-    bool heard = false;
-    try {
-        manager.setOutputFocus(":test.sound", "DP-1", wallpaperx::ScreenFocus::Window, false);
-        const WallpaperManager::Snapshot snap = manager.snapshot();
-        const auto it = snap.monitorSound.find(1);
-        heard = it != snap.monitorSound.end() && it->second.heard;
-    } catch (const std::exception& e) {
-        std::fprintf(stderr, "  the focus report was refused: %s\n", e.what());
-    }
-    check(heard, "a focused screen whose sound values are unknown at both levels is heard");
-
     const bool saved = saveForAnotherReason(manager, paths->wallpapers[1].string(), 8);
     check(saved, "the save this phase forces lands");
     const bool asRead = saved && rootFieldIn(file, "sound") == unknownRoot.dump() &&

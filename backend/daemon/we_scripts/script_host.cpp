@@ -187,6 +187,7 @@ public:
         addFunction("run", run, 6);
         addFunction("playhead", playheadAt, 10);
         addFunction("particles", particles, 4);
+        addFunction("sounds", sounds, 3);
         addFunction("note", note, 3);
         addFunction("watched", watched, 2);
         addFunction("isA", isA, 2);
@@ -219,9 +220,10 @@ public:
         m_changes.clear();
         m_runs.clear();
         m_systems.clear();
+        m_sounds.clear();
         m_notes.clear();
         m_members.clear();
-        m_changeCount = m_runCount = m_systemCount = m_noteCount = m_memberCount = 0;
+        m_changeCount = m_runCount = m_systemCount = m_soundCount = m_noteCount = m_memberCount = 0;
         m_costs.clear();
         m_read.reset();
         const auto began = processorTime();
@@ -267,6 +269,8 @@ public:
         m_answer.raw(m_runs.bytes());
         m_answer.number(m_systemCount);
         m_answer.raw(m_systems.bytes());
+        m_answer.number(m_soundCount);
+        m_answer.raw(m_sounds.bytes());
         m_answer.number(m_noteCount);
         m_answer.raw(m_notes.bytes());
         m_answer.number(m_memberCount);
@@ -477,7 +481,7 @@ private:
         return JS_TRUE;
     }
 
-    bool overfull() const { return m_changes.size() + m_runs.size() + m_systems.size() + m_notes.size() + kAnswerRest > kMaxScriptAnswerBytes; }
+    bool overfull() const { return m_changes.size() + m_runs.size() + m_systems.size() + m_sounds.size() + m_notes.size() + kAnswerRest > kMaxScriptAnswerBytes; }
 
     // As change(), of what plays: its place, and its Playback.
     static JSValue run(JSContext* context, JSValueConst, int, JSValueConst* arguments)
@@ -523,6 +527,30 @@ private:
             return JS_FALSE;
         }
         ++self.m_systemCount;
+        return JS_TRUE;
+    }
+
+    // As run(), of a sound layer: its place, and its SoundRun.
+    static JSValue sounds(JSContext* context, JSValueConst, int, JSValueConst* arguments)
+    {
+        Engine& self = of(context);
+        Writer& sounds = self.m_sounds;
+        std::int32_t index = 0;
+        std::int32_t phase = 0;
+        double starts = 0;
+        if (JS_ToInt32(context, &index, arguments[0]) != 0 || JS_ToInt32(context, &phase, arguments[1]) != 0 ||
+            JS_ToFloat64(context, &starts, arguments[2]) != 0) {
+            return JS_EXCEPTION;
+        }
+        const std::size_t before = sounds.size();
+        sounds.number(std::uint32_t(index));
+        sounds.number(std::uint8_t(phase));
+        sounds.number(std::uint64_t(starts > 0 ? std::min(starts, 0x1p53) : 0.0));
+        if (self.overfull()) {
+            sounds.shrink(before);
+            return JS_FALSE;
+        }
+        ++self.m_soundCount;
         return JS_TRUE;
     }
 
@@ -1014,11 +1042,13 @@ private:
     Writer m_changes;
     Writer m_runs;
     Writer m_systems;
+    Writer m_sounds;
     Writer m_notes;
     Writer m_answer;
     std::uint32_t m_changeCount = 0;
     std::uint32_t m_runCount = 0;
     std::uint32_t m_systemCount = 0;
+    std::uint32_t m_soundCount = 0;
     std::uint32_t m_noteCount = 0;
     // Where a member that is not there is looked for last: noting those read, or those written too.
     JSClassID m_watchedReads = 0;

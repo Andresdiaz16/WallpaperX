@@ -376,12 +376,24 @@ struct PathObject {
     // What of it is not followed, a phrase each: "a path's changing position".
     std::vector<std::string> leftOut;
 };
-// The kinds below are recognised and kept, with the file each names, but not drawn.
+// A layer that is heard, not seen (we_render/scene_sounds.h).
 struct SoundObject {
+    // Each time it plays, one of them at random.
     std::vector<std::string> files;
+    // "loop", "random" or "single", as soundMode() reads it.
+    Field<std::string> mode{"loop"};
+    // 0 to 1. INFERRED: the samples are multiplied by it, and more is 1, though one item writes 2.
+    Field<double> volume{1.0};
+    // Of "random": how long it is silent after each time, in seconds.
+    Field<double> minTime;
+    Field<double> maxTime;
     // Waits for a script to start it.
     bool startSilent = false;
 };
+enum class SoundMode { Loop, Random, Single };
+// Loop for any other word.
+SoundMode soundMode(std::string_view word);
+// The kinds below are recognised and kept, with the file each names, but not drawn.
 // A 3D model object; none of the user's scenes has one.
 struct MeshObject {
     std::string file;
@@ -547,7 +559,8 @@ struct NotDrawn {
     // Particles: a particle system not drawn, a layer's or a child of one. ParticleMotion: one drawn without some of what moves it,
     // or with something its file or its layer writes passed over.
     // Those after Font notDrawn() never lists: a renderer tells of them, from what its files, shaders and scripts ask for in
-    // vain (unmet_said.h), or Video for a video that cannot be played, or no further, and VideoStill for one too many to play, VideoMemory for one there is no graphics memory to play beside the others. Anchored: text set to keep to the screen's edge. Tilted: a layer to be seen with a depth.
+    // vain (unmet_said.h), of its sounds (scene_sounds.h) Sound for a file that cannot be played and SoundsMany for those past what
+    // plays at once, or Video for a video that cannot be played, or no further, and VideoStill for one too many to play, VideoMemory for one there is no graphics memory to play beside the others. Anchored: text set to keep to the screen's edge. Tilted: a layer to be seen with a depth.
     // Rearranged, Moved: what scripts do to layers. EffectsReach: an effect that changes what lies behind its layer too.
     using Kind = NotDrawnKind;
     Kind kind = Kind::Particles;

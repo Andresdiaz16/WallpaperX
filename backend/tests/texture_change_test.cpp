@@ -439,11 +439,13 @@ void leaving(const Scenes& w) {
 //       is built again and before either takes over: the one moment at which the screen left in it is told by
 //       nobody but the change itself. Both screens are hidden then: one that plays is asked for again by any round
 //       of the clock in the middle of the change, which hides a change that forgets it.
-// CONTROL: control_batch.sh, T50a, NVIDIA, each restored green, --phase smaller, all in
+// CONTROL: control_batch.sh, T50a, NVIDIA, the first and third again 2026-12-26 (T82c), Lavapipe, each restored green, --phase smaller, all in
 //       backend/daemon/wallpaper_manager_scenes.cpp changeTexturesLocked(): the old scenes kept while the new are built
 //       (not-given-back) -> "FAIL: smaller pictures are had on a card with no room for them beside the old ones"; a
-//       redraw owed only where the scene's first screen is still in it (front-only) -> "FAIL: the screen left in a
-//       scene whose first screen has another wallpaper by now goes on once shown"; nothing built again after the
+//       redraw owed only where the scene's first screen is still in it, and none for a picture shown again that nobody
+//       took, advanceScenesLocked()'s `uncollectedSince` (t_front2, 2026-12-26, T82c, Lavapipe; the first alone is NOT
+//       red, as the second brings the redraw) -> "FAIL: the screen left in a scene whose first screen has another
+//       wallpaper by now goes on once shown"; nothing built again after the
 //       failure (not-built-again) -> "FAIL: the scenes given back are built again"; the setting committed though
 //       refused (setting-kept-smaller) -> "FAIL: a change that fails late leaves the setting and names the screen".
 void smaller(const Scenes& w) {
@@ -682,7 +684,7 @@ void misfit(const Scenes& w) {
 // CONTROL: control_batch.sh, T50a, NVIDIA, each restored green, --phase unchanged, all in
 //       backend/daemon/wallpaper_manager_scenes.cpp: scenesToChangeLocked() listing every scene (all-rebuilt) -> "FAIL: the scene
 //       whose picture stays the same is not built again"; changeTexturesLocked() refusing while stopped
-//       (stopped-refused) -> "FAIL: a change while the wallpapers are stopped is taken"; building then, with the
+//       (stopped-refused, again 2026-12-26, T82c, Lavapipe) -> "FAIL: a change while the wallpapers are stopped is taken"; building then, with the
 //       item opened in place (stopped-reads) -> "FAIL: a change while the wallpapers are stopped reads and builds
 //       nothing". Building then alone is not red: the first break gives the build up before it reads.
 void unchanged(const Scenes& w) {
@@ -778,7 +780,7 @@ void meanwhile(const Scenes& w, const fs::path& scratch) {
 // CONTROL: control_batch.sh, T50a, NVIDIA, each restored green, --phase hidden, all in
 //       backend/daemon/wallpaper_manager_scenes.cpp: scenesToChangeLocked() passing over pictures whose scene was given back
 //       (hidden-left) -> "FAIL: a change is refused where a hidden screen's picture cannot be had with it";
-//       changeTexturesLocked() owing those no redraw (hidden-not-drawn) -> "FAIL: the hidden screen gets a picture of
+//       changeTexturesLocked() owing those no redraw (hidden-not-drawn, again 2026-12-26, T82c, Lavapipe) -> "FAIL: the hidden screen gets a picture of
 //       the resolution chosen". T50c: the setting committed before any scene is looked at (setting-first) -> "FAIL: a change is
 //       refused where a hidden screen's picture cannot be had with it".
 void hidden(const Scenes& w) {

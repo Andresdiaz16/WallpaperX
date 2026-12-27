@@ -126,24 +126,29 @@ struct Segment {
     // When the frame at ringStart is heard. Audible segments only.
     int64_t startsAt = 0;
     bool audible = false;
-    // Audible segments that do not loop, which are the ones with a clock, and where their frames lie
-    // in the file.
+    // Audible segments but for a loop that is not alone, which are the ones with a clock, and where their
+    // frames lie in the file.
     bool timed = false;
     RateMarks marks;
     // How far from startsAt the segment before it may run out and be followed on from its last frame;
     // 0 for a segment that never joins. Set only where that segment was decoded to the file's end.
     int64_t joinWithin = 0;
+    // AudioTrack::Anchor::alone; and that from its first sample on, which needs no ramp. `first`: where in the
+    // file that sample lies.
+    bool alone = false;
+    bool whole = false;
+    int64_t first = 0;
 };
 
 // Everything one track shares between its owner, the output's thread and its stream's realtime
 // callback. Each group below is written by one of them.
 struct AudioTrackState {
-    AudioTrackState(std::string path, std::string owner, std::string shownAs, int wake)
+    AudioTrackState(VideoFile path, std::string owner, std::string shownAs, int wake)
         : file(std::move(path)), tag(std::make_shared<const std::string>(std::move(owner))),
           name(std::make_shared<const std::string>(std::move(shownAs))), wakeFd(wake),
           ring(new float[kRingFrames * kChannels]) {}
 
-    const std::string file;
+    const VideoFile file;
     // Owner -> output thread, each replaced whole by AudioTrack::rename().
     std::atomic<std::shared_ptr<const std::string>> tag;
     std::atomic<std::shared_ptr<const std::string>> name;
@@ -155,13 +160,21 @@ struct AudioTrackState {
     std::optional<AudioTrack::Anchor> requestPlay;
     std::atomic<float> volume{1.0f};
     std::atomic<double> rate{1.0};
+    std::atomic<bool> loops{false};
     std::atomic<bool> closed{false};
 
     // Output thread -> owner: whether the file has sound to play, known once it has been opened.
     std::atomic<AudioTrack::Content> content{AudioTrack::Content::Unknown};
 
+    // Output thread -> owner: the serial of the play() finished.
+    std::atomic<uint64_t> finishedSerial{0};
+    // Callback -> owner, and the output thread once no callback runs: the play of a sound alone, and its place(). The
+    // place first: whoever finds the play's serial finds a place of it, as no later one is there yet to be asked for.
+    std::atomic<uint64_t> placeSerial{0};
+    std::atomic<int64_t> placeAt{0};
+
     // Output thread -> callback. Frames are written at writePos and read at readPos; writePos only grows
-    // but where a change of rate cuts it back, on the stream's thread between two cycles. A segment
+    // but where cutQueued() cuts it back, on the stream's thread between two cycles. A segment
     // starts one position past the last one written before it. playingEnd is the first start
     // published after the segment the callback last said it plays, and newestStart the newest, so
     // the callback never reads a later segment's frames as the one it plays, however many were
@@ -172,6 +185,8 @@ struct AudioTrackState {
     std::atomic<uint64_t> readPos{0};
     std::atomic<uint64_t> newestStart{0};
     std::atomic<uint64_t> playingEnd{0};
+    // The play whose last frame is written, and so all that writePos then says there is of it.
+    std::atomic<uint64_t> endedSerial{0};
     std::mutex segmentMutex;
     Segment newest;
     // The segment the callback plays once a later one is published, with its final marks.
@@ -183,6 +198,8 @@ struct AudioTrackState {
     // which the owner reads too.
     std::atomic<uint64_t> playingStart{0};
     std::atomic<uint64_t> quietSerial{0};
+    // The play, of a sound alone, whose last frame the server has taken.
+    std::atomic<uint64_t> drySerial{0};
     std::atomic<bool> streamFailed{false};
     std::atomic<bool> cycled{false};
 
@@ -245,8 +262,8 @@ struct AudioTrackState {
     // again from then on, once the server may be asked.
     std::optional<TimePoint> retryAt;
     bool streamFailureLogged = false;
-    // The segment being filled loops, in the decoder, so it has no marks.
-    bool looping = false;
+    // The segment being filled has marks: any but a loop that is not alone.
+    bool marked = false;
 };
 
 using Feed = AudioTrackState::Feed;
@@ -308,6 +325,10 @@ void render(AudioTrackState& t, float* out, uint32_t frames, const BufferTiming&
     std::optional<Sample> sample;
     AudioTrackState::Playhead& p = t.playhead;
     Segment candidate = p.current;
+    // The segment that had run dry before this cycle, so whose last frames have been taken from the stream.
+    const uint64_t dryBefore = p.dryAt ? p.current.serial : 0;
+    // Before writePos, which is final once this says so.
+    const uint64_t endedSerial = t.endedSerial.load(std::memory_order_acquire);
     // Before the lock: a mark is published before any frame after it is written.
     const uint64_t marked = t.writePos.load(std::memory_order_acquire);
     if (t.segmentMutex.try_lock()) {
@@ -355,11 +376,14 @@ void render(AudioTrackState& t, float* out, uint32_t frames, const BufferTiming&
 
     // The server went on without asking -- stopped, or skipped this stream's cycles: the sound owed for that
     // time is passed over, as a late start's is, so it keeps to its own time and the pictures that follow it
-    // do not wait out the gap. It comes back in over the ramp. Told by when the cycles start, not by when
-    // they are heard: a rise in the stream's delay moves the latter with no time missed.
+    // do not wait out the gap; one that is alone goes on from where it was. Either comes back in over the ramp.
+    // Told by when the cycles start, not by when they are heard: a rise in the stream's delay moves the latter
+    // with no time missed.
     if (timing.cycleAt && p.nextCycleAt && p.current.audible && p.holdFrames == 0 &&
         *timing.cycleAt - *p.nextCycleAt > kClockSlackNs) {
-        p.skipTo = std::max(p.skipTo, position) + static_cast<uint64_t>(framesIn(*timing.cycleAt - *p.nextCycleAt));
+        if (!p.current.alone) {
+            p.skipTo = std::max(p.skipTo, position) + static_cast<uint64_t>(framesIn(*timing.cycleAt - *p.nextCycleAt));
+        }
         p.gain = 0.0f;
     }
     p.nextCycleAt.reset();
@@ -381,8 +405,8 @@ void render(AudioTrackState& t, float* out, uint32_t frames, const BufferTiming&
         const bool switchDue = candidate.serial != p.current.serial && frameAt + kRampNs >= switchAtOf(candidate);
         if (switchDue && (p.gain <= 0.0f || !p.current.audible)) {
             enter(candidate.ringStart);
-            p.gain = 0.0f;
-            if (candidate.audible) {
+            p.gain = candidate.whole ? volume : 0.0f;
+            if (candidate.audible && !candidate.alone) {
                 const int64_t late = framesIn(frameAt - candidate.startsAt);
                 if (late > 0) p.skipTo += static_cast<uint64_t>(late);
                 if (late < 0) p.holdFrames = static_cast<uint64_t>(-late);
@@ -409,7 +433,7 @@ void render(AudioTrackState& t, float* out, uint32_t frames, const BufferTiming&
                     p.dryAt.reset();
                 } else {
                     // Late or ended: the frame this one stood for is owed, so the sound keeps to its time.
-                    p.skipTo = std::max(p.skipTo, position) + 1;
+                    if (!p.current.alone) p.skipTo = std::max(p.skipTo, position) + 1;
                     if (!p.dryAt) p.dryAt = frameAt;
                 }
             }
@@ -432,6 +456,11 @@ void render(AudioTrackState& t, float* out, uint32_t frames, const BufferTiming&
         const auto played = static_cast<double>(sample->position - mark->ringPos);
         const auto file = mark->fileAt + AudioDecoder::spanOf(played * mark->rate).count();
         publishClock(t, sample->serial, file, sample->at, *timing.cycleAt + 2 * cycleNs + kClockSlackNs, mark->rate);
+        if (p.current.alone) {
+            const auto since = static_cast<double>(position - sample->position);
+            t.placeAt.store(file + AudioDecoder::spanOf(since * mark->rate).count() - p.current.first, std::memory_order_relaxed);
+            t.placeSerial.store(sample->serial, std::memory_order_release);
+        }
     } else if (!timed && t.clockSerial.load(std::memory_order_relaxed) != 0) {
         publishClock(t, 0, 0, 0, 0, 1.0);
     }
@@ -449,15 +478,22 @@ void render(AudioTrackState& t, float* out, uint32_t frames, const BufferTiming&
         t.quietSerial.store(p.current.serial, std::memory_order_release);
         wake = true;
     }
+    if (p.current.alone && p.dryAt && dryBefore == p.current.serial && endedSerial == p.current.serial &&
+        t.drySerial.load(std::memory_order_relaxed) != p.current.serial) {
+        t.drySerial.store(p.current.serial, std::memory_order_release);
+        wake = true;
+    }
     if (wake) signalWake(t.wakeFd);
 }
 
-// A change of rate's cut of what a track has queued, made on its stream's thread between two cycles. In: the
-// segment being filled and how far it is written. Out: where writing starts again, 0 for no cut.
+// A cut of what a track has queued, made on its stream's thread between two cycles, while the output's waits. In: the
+// segment being filled, how far it is written, and whether only whole passes of a loop go. Out: where writing starts
+// again, 0 for no cut.
 struct QueuedCut {
     AudioTrackState* track = nullptr;
     uint64_t segmentStart = 0;
     uint64_t written = 0;
+    bool passes = false;
     uint64_t at = 0;
 };
 
@@ -467,21 +503,28 @@ int cutOnStreamThread(spa_loop*, bool, uint32_t, const void*, size_t, void* data
     AudioTrackState::Playhead& p = t.playhead;
     // A later segment has ended this one.
     if (t.newestStart.load(std::memory_order_acquire) != cut.segmentStart) return 0;
-    if (p.current.ringStart != cut.segmentStart) {
-        // Not switched into yet, so none of it has been read: all of it is decoded again.
-        t.writePos.store(cut.segmentStart, std::memory_order_release);
-        cut.at = cut.segmentStart;
+    const bool entered = p.current.ringStart == cut.segmentStart;
+    if (entered && !p.current.audible) return 0;
+    // Not switched into yet, so none of it has been read: all of it may go.
+    uint64_t at = cut.segmentStart;
+    if (entered) {
+        // The first frame not yet handed to the server, then what the next two cycles take, so the output thread
+        // has a whole cycle to write the frames from the cut before they are asked for.
+        at = t.readPos.load(std::memory_order_relaxed) + std::max<uint64_t>(2 * uint64_t{p.cycleFrames}, kCutLeadFrames);
+    }
+    if (cut.passes) {
+        // A read that lies no further into the file than the one before it begins a pass.
+        const auto last = std::ranges::adjacent_find(t.placed, [at](const auto& before, const auto& next) {
+            return next.ringPos >= at && next.first.file <= before.first.file;
+        });
+        if (last == t.placed.end()) return 0;
+        at = std::next(last)->ringPos;
+    } else if (entered && at + AudioDecoder::kJoinFrames > cut.written) {
         return 0;
     }
-    if (!p.current.audible) return 0;
-    // The first frame not yet handed to the server, then what the next two cycles take, so the output thread
-    // has a whole cycle to write the frames from the cut before they are asked for.
-    const uint64_t at =
-        t.readPos.load(std::memory_order_relaxed) + std::max<uint64_t>(2 * uint64_t{p.cycleFrames}, kCutLeadFrames);
-    if (at + AudioDecoder::kJoinFrames > cut.written) return 0;
     t.writePos.store(at, std::memory_order_release);
     // A copy of the marks taken before may hold the dropped frames'.
-    p.marksValidTo = std::min(p.marksValidTo, at);
+    if (entered) p.marksValidTo = std::min(p.marksValidTo, at);
     cut.at = at;
     return 0;
 }
@@ -572,6 +615,10 @@ void AudioTrack::setRate(double rate) noexcept {
     if (m_state->rate.exchange(rate, std::memory_order_relaxed) != rate) m_output.wake();
 }
 
+void AudioTrack::setLoop(bool loop) noexcept {
+    if (m_state->loops.exchange(loop, std::memory_order_relaxed) != loop) m_output.wake();
+}
+
 double AudioTrack::rate() const noexcept { return m_state->rate.load(std::memory_order_relaxed); }
 
 void AudioTrack::rename(std::string name, std::string tag) {
@@ -605,6 +652,15 @@ std::optional<AudioTrack::Clock> AudioTrack::clock(std::chrono::steady_clock::ti
         return Clock{std::chrono::nanoseconds(file), TimePoint(std::chrono::nanoseconds(at)), rate};
     }
     return std::nullopt;
+}
+
+bool AudioTrack::finished() const noexcept {
+    return m_anchor && m_state->finishedSerial.load(std::memory_order_acquire) == request();
+}
+
+std::optional<std::chrono::nanoseconds> AudioTrack::place() const noexcept {
+    if (!m_anchor || m_state->placeSerial.load(std::memory_order_acquire) != request()) return std::nullopt;
+    return std::chrono::nanoseconds(m_state->placeAt.load(std::memory_order_relaxed));
 }
 
 // requestSerial is written only on this thread, so it is read here without its lock.
@@ -684,8 +740,8 @@ void AudioOutput::tellChanged() noexcept {
     }
 }
 
-std::unique_ptr<AudioTrack> AudioOutput::track(const std::string& file, std::string tag, std::string name) {
-    auto state = std::make_shared<AudioTrackState>(file, std::move(tag), std::move(name), m_wakeFd);
+std::unique_ptr<AudioTrack> AudioOutput::track(VideoFile file, std::string tag, std::string name) {
+    auto state = std::make_shared<AudioTrackState>(std::move(file), std::move(tag), std::move(name), m_wakeFd);
     {
         std::lock_guard<std::mutex> lock(m_tracksMutex);
         // With nothing to serve it, it stays silent.
@@ -820,6 +876,7 @@ void AudioOutput::service(AudioTrackState& t, TimePoint now) {
     }
     // Also once a file's sound has ended: what it still has queued is decoded again from the cut.
     if (followRate(t)) t.feed = Feed::Running;
+    followLoop(t);
     // A play far off waits while the sound before it is fed, so that sound lasts until it; one that may
     // join that sound waits until it is fed to the file's end or past where the join could land.
     const auto fedUntil = [&] {
@@ -840,6 +897,11 @@ void AudioOutput::service(AudioTrackState& t, TimePoint now) {
         }
     }
     if (t.feed == Feed::Running) fill(t);
+    if (t.serviced != 0 && t.drySerial.load(std::memory_order_acquire) == t.serviced &&
+        t.finishedSerial.exchange(t.serviced, std::memory_order_acq_rel) != t.serviced) {
+        setActive(t, false);
+        tellChanged();
+    }
     if (t.stopping && t.quietSerial.load(std::memory_order_acquire) == t.serviced) {
         t.stopping = false;
         setActive(t, false);
@@ -871,6 +933,8 @@ void AudioOutput::begin(AudioTrackState& t, uint64_t serial, const AudioTrack::A
     t.feed = Feed::Stopped;
     const AudioTrack::Content content = t.content.load(std::memory_order_relaxed);
     if (content == AudioTrack::Content::None || content == AudioTrack::Content::Failed) return;
+    // Taken up again for a server that came back.
+    if (anchor.alone && t.finishedSerial.load(std::memory_order_relaxed) == serial) return;
     try {
         if (!t.decoder) {
             onContent(t, [&t] { t.decoder = AudioDecoder::open(t.file); });
@@ -885,20 +949,27 @@ void AudioOutput::begin(AudioTrackState& t, uint64_t serial, const AudioTrack::A
     if (!ensureStream(t)) return;
 
     // A loop's anchor is never moved while it wraps round, so begun again later -- after its stream
-    // or the server failed -- it starts over at `from` rather than seeking past the file's end.
-    if (anchor.loop) at = std::max(at, steadyNs(SteadyClock::now()));
+    // or the server failed -- it starts over at `from` rather than seeking past the file's end. One alone goes on
+    // from its place() then.
+    const int64_t now = steadyNs(SteadyClock::now());
+    if (anchor.loop || anchor.alone) at = std::max(at, now);
+    const bool goesOn = anchor.alone && t.placeSerial.load(std::memory_order_acquire) == serial;
+    const std::chrono::nanoseconds from =
+        goesOn ? std::chrono::nanoseconds(t.placeAt.load(std::memory_order_relaxed)) : anchor.from;
     // Decoding starts where the sound will be by now, not at `from`, which may be well past.
-    const int64_t startsAt = std::max(at, steadyNs(SteadyClock::now()));
+    const int64_t startsAt = std::max(at, now);
     const double rate = t.rate.load(std::memory_order_relaxed);
     const std::chrono::nanoseconds fileAt =
-        anchor.from + std::chrono::nanoseconds(std::llround(static_cast<double>(startsAt - at) * rate));
+        from + std::chrono::nanoseconds(std::llround(static_cast<double>(startsAt - at) * rate));
+    const std::chrono::nanoseconds first = anchor.alone ? t.decoder->start() : std::chrono::nanoseconds(0);
+    const bool loops = anchor.alone ? t.loops.load(std::memory_order_relaxed) : anchor.loop;
     try {
         // The rate first: the seek takes it up, with nothing stretched at the old one.
         onContent(t, [&] {
             t.decoder->setRate(rate);
-            t.decoder->setLoop(anchor.loop ? std::optional(anchor.from) : std::nullopt);
-            t.decoder->setNext(anchor.loop ? std::nullopt : anchor.next);
-            t.decoder->seek(fileAt);
+            t.decoder->setLoop(loops ? std::optional(anchor.alone ? first : anchor.from) : std::nullopt);
+            t.decoder->setNext(loops ? std::nullopt : anchor.next);
+            t.decoder->seek(first + fileAt);
         });
     } catch (const std::exception& e) {
         closeAfterFailure(t);
@@ -913,12 +984,13 @@ void AudioOutput::begin(AudioTrackState& t, uint64_t serial, const AudioTrack::A
     t.segmentStart = ringStart;
     t.marks = {};
     t.placed.clear();
-    t.looping = anchor.loop;
+    t.marked = anchor.alone || !anchor.loop;
     t.feed = Feed::Running;
     fill(t);
     {
         std::lock_guard<std::mutex> lock(t.segmentMutex);
-        t.newest = Segment{serial, ringStart, at, startsAt, true, !anchor.loop, t.marks, joins ? kJoinWithinNs : 0};
+        t.newest = Segment{serial, ringStart, at, startsAt, true, t.marked, t.marks,
+                           joins ? kJoinWithinNs : 0, anchor.alone, anchor.alone && fileAt.count() == 0, first.count()};
     }
     if (!t.active) setActive(t, true);
 }
@@ -980,10 +1052,13 @@ void AudioOutput::fill(AudioTrackState& t) {
             return;
         }
         if (got > 0) t.placed.push_back({written, first});
-        if (got > 0 && !t.looping) markRate(t, written, first.file, first.rate);
+        if (got > 0 && t.marked) markRate(t, written, first.file, first.rate);
         t.writePos.store(written + got, std::memory_order_release);
         // The end of the stream: the callback plays silence after it until the next anchor.
-        if (ended) t.feed = Feed::Ended;
+        if (ended) {
+            t.feed = Feed::Ended;
+            t.endedSerial.store(t.serviced, std::memory_order_release);
+        }
     }
 }
 
@@ -993,14 +1068,14 @@ bool AudioOutput::followRate(AudioTrackState& t) {
     if (!t.decoder || t.decoder->rate() == wanted || t.newestStart.load(std::memory_order_relaxed) != t.segmentStart) {
         return false;
     }
-    if (!t.looping) {
+    if (t.marked) {
         // One change may still wait in the decoder and this one adds another: both need a mark.
         t.marks.dropBefore(t.readPos.load(std::memory_order_acquire));
         if (t.marks.count + 2 > RateMarks::kCapacity) return false;
     }
     // What is queued past the stream's next cycles is decoded again at the new rate, so the change is heard at
     // once and a rate replaced before it was heard never is.
-    const std::optional<uint64_t> cut = cutQueued(t);
+    const std::optional<uint64_t> cut = cutQueued(t, false);
     std::vector<float> onward;
     AudioDecoder::Position from;
     // A segment cut at its start has had nothing heard to join onto.
@@ -1017,12 +1092,7 @@ bool AudioOutput::followRate(AudioTrackState& t) {
         if (in != t.placed.begin()) --in;
         const auto frames = static_cast<double>(*cut - in->ringPos) * in->first.rate;
         from = {in->first.file + AudioDecoder::spanOf(frames), in->first.rate};
-        t.placed.erase(in->ringPos < *cut ? in + 1 : in, t.placed.end());
-        t.marks.dropFrom(*cut);
-        if (t.newest.ringStart == t.segmentStart) {
-            std::lock_guard<std::mutex> lock(t.segmentMutex);
-            t.newest.marks = t.marks;
-        }
+        dropQueued(t, *cut);
     }
     try {
         onContent(t, [&] {
@@ -1038,7 +1108,44 @@ bool AudioOutput::followRate(AudioTrackState& t) {
     return cut.has_value();
 }
 
-std::optional<uint64_t> AudioOutput::cutQueued(AudioTrackState& t) {
+void AudioOutput::followLoop(AudioTrackState& t) {
+    if (!t.decoder || !t.newest.alone) return;
+    const bool loops = t.loops.load(std::memory_order_relaxed);
+    if (t.decoder->loops() == loops) return;
+    t.decoder->setLoop(loops ? std::optional(t.decoder->start()) : std::nullopt);
+    if (loops) {
+        // One decoded to its end is decoded on from there. Should the callback have played it out by now, it is finished all the same.
+        if (t.feed == Feed::Ended) {
+            t.endedSerial.store(0, std::memory_order_release);
+            t.feed = Feed::Running;
+        }
+        return;
+    }
+    // With no later pass queued, the decoder ends with the one it is in.
+    const std::optional<uint64_t> cut = cutQueued(t, true);
+    if (!cut) return;
+    dropQueued(t, *cut);
+    try {
+        // What follows the end now, should it loop again.
+        onContent(t, [&t] { t.decoder->seek(t.decoder->start()); });
+    } catch (const std::exception& e) {
+        closeAfterFailure(t);
+        m_log(std::string("AudioOutput: a wallpaper's sound stopped: ") + e.what());
+    }
+    t.feed = Feed::Ended;
+    t.endedSerial.store(t.serviced, std::memory_order_release);
+}
+
+void AudioOutput::dropQueued(AudioTrackState& t, uint64_t at) {
+    std::erase_if(t.placed, [at](const AudioTrackState::Placed& p) { return p.ringPos >= at; });
+    t.marks.dropFrom(at);
+    if (t.newest.ringStart == t.segmentStart) {
+        std::lock_guard<std::mutex> lock(t.segmentMutex);
+        t.newest.marks = t.marks;
+    }
+}
+
+std::optional<uint64_t> AudioOutput::cutQueued(AudioTrackState& t, bool passes) {
     // Only once the callback has run on this stream: that shows the stream's thread runs, which a blocking
     // invoke waits on.
     if (t.stream == nullptr || !t.active || t.placed.empty() || !t.cycled.load(std::memory_order_acquire)) {
@@ -1048,7 +1155,7 @@ std::optional<uint64_t> AudioOutput::cutQueued(AudioTrackState& t) {
     pw_loop* loop = streamLoop(t.stream, m_context);
     pw_thread_loop_unlock(m_loop);
     if (loop == nullptr) return std::nullopt;
-    QueuedCut cut{&t, t.segmentStart, t.writePos.load(std::memory_order_relaxed)};
+    QueuedCut cut{&t, t.segmentStart, t.writePos.load(std::memory_order_relaxed), passes};
     // Blocking cannot deadlock: the stream's thread never waits on this one.
     if (pw_loop_invoke(loop, &cutOnStreamThread, 0, nullptr, 0, true, &cut) < 0 || cut.at == 0) return std::nullopt;
     return cut.at;
@@ -1233,6 +1340,8 @@ void AudioOutput::destroyStream(AudioTrackState& t) noexcept {
     t.playhead = {};
     t.playingStart.store(0, std::memory_order_release);
     t.playingEnd.store(0, std::memory_order_release);
+    // What it had left to play is decoded again. Not drySerial: a sound played out stays so.
+    t.endedSerial.store(0, std::memory_order_release);
     t.cycled.store(false, std::memory_order_release);
     publishClock(t, 0, 0, 0, 0, 1.0);
     t.active = false;

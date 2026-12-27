@@ -22,7 +22,7 @@ enum class NotDrawnKind : std::uint8_t {
     Particles, ParticleMotion, Text, Sound, Mesh, Effect, Script, ScriptsStopped, Puppet, Unknown, Layer, Bloom, Hdr, HdrGlow, Animation,
     Media, SoundReactive, Font,
     Anchored, Spacing, Dates, Clicks, Tilted, Rearranged, Moved, Swinging, EffectsReach, Video, VideoStill, VideoMemory, CameraShake, CameraView,
-    PictureLook
+    PictureLook, SoundsMany, SoundPlace
 };
 
 struct UnmetPlace {

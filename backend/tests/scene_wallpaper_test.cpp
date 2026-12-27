@@ -490,16 +490,13 @@ void settings(NameWatcher& names, const we_item::Library& library) {
 //       of its own and one count at the end cannot tell "never joined again" from "joined": a screen
 //       alone in its session has new values applied in place, so only giving it other values a
 //       second time (one more build if it had joined, none if not) shows the join.
-// CONTROL: each seen red through control_batch.sh, phase sharing, and green restored, all in
-//       backend/daemon/wallpaper_manager_scenes.cpp findOrBuildSceneSessionLocked(): without the
-//       `sharing(build.item->opened, build.settings, 0)` join -> "two screens with the same item and values share
-//       one build"; `alone` made `members.size() >= 1` -> "other values cost the screen given them
-//       exactly one more build"; without the `sharing(session.opened, wanted, in.id)` join -> "a
-//       screen given the shared values again joined ...". backend/daemon/wallpaper_manager.cpp
-//       targetSizeLocked() ignoring the reported size -> "each screen is drawn at its own size".
-//       Not controlled: the placement rounds. The three findOrBuildSceneSessionLocked() breaks re-run
-//       T36a (the joins now go through `showing`) and T50a (NVIDIA): each held. T68a, 2026-12-20: `sharing` finding
-//       nothing -> the first line again.
+// CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted, each alone, phase sharing, all in
+//       backend/daemon/wallpaper_manager_scenes.cpp findOrBuildSceneSessionLocked(): showsSame() never finding the item
+//       the same (its sameItem()) -> "two screens with the same item and values share one build"; `alone` made
+//       `members.size() >= 1` -> "other values cost the screen given them exactly one more build"; without the
+//       `sharing(session.opened, wanted, in.id)` join -> "a screen given the shared values again joined ...". Earlier:
+//       backend/daemon/wallpaper_manager.cpp targetSizeLocked() ignoring the reported size -> "each screen is drawn at
+//       its own size". Not controlled: the placement rounds.
 void sharing(NameWatcher& names, const we_item::Library& library) {
     Rig rig(names);
     if (!rig.up()) return;
@@ -559,9 +556,9 @@ void sharing(NameWatcher& names, const we_item::Library& library) {
     //       (P4.194).
     // WHY-THIS-SHAPE: counted against the two returns this phase makes, not "at least one": the
     //       other screen's session is never left, so a line for monitor 0 or a third line is a fault.
-    // CONTROL: seen red through control_batch.sh, phase sharing, and green restored:
-    //       backend/daemon/wallpaper_manager_scenes.cpp leaveSceneSessionLocked() not calling
-    //       logSceneGivenBack() -> this line.
+    // CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted, phase sharing:
+    //       backend/daemon/wallpaper_manager_scenes.cpp leaveSceneSessionLocked() not calling logSceneGivenBack() ->
+    //       this line.
     const std::vector<GivenBack> left = givenBack(output, "last screen left");
     const bool leftOk = left.size() == 2 && givenBack(output).size() == 2 && left[0].monitors == "1" && left[1].monitors == "1" &&
                         left[0].after && left[1].after;
@@ -578,8 +575,9 @@ void sharing(NameWatcher& names, const we_item::Library& library) {
 //       time, the applied scene plays 6.5 s meanwhile, so the hidden screen's own old time, the start and the other's
 //       time are each at least 50 apart.
 // CONTROL: control_batch.sh 2026-12-20 (T68a), NVIDIA, --phase keptCanvases, each held and restored green, all in
-//       backend/daemon/wallpaper_manager_scenes.cpp: restartAppliedSceneLocked() not forgetting the screens' places (k_forget)
-//       -> "FAIL: a kept-canvas scene applied to a second screen starts over on the first"; findOrBuildSceneSessionLocked()'s
+//       backend/daemon/wallpaper_manager_scenes.cpp: restartAppliedSceneLocked() not forgetting the screens' places
+//       (k_forget, again 2026-12-26 (T82c), Lavapipe) -> "FAIL: a kept-canvas scene applied to a second screen starts
+//       over on the first"; findOrBuildSceneSessionLocked()'s
 //       placeInScene taking 0 for a peer's time (k_peer: 39 hidden, 0 shown, the other 166) -> "FAIL: a screen hidden while its
 //       kept-canvas scene was applied elsewhere is shown in step ..."; not asking for the screen's own place (k_own: 39, then
 //       210) -> "FAIL: a screen built again ... carries on from its own time ..."; joining kept-canvas sessions too (k_shared)
@@ -641,14 +639,14 @@ void keptCanvases(NameWatcher& names, const we_item::Library& library) {
 // WHY-THIS-SHAPE: the scene paints its clock, so a frame says what it read. A clock that plays on never falls, so waiting for
 //       one under half of what it was cannot be ended by a slow host, and the wait running out fails. Builds and what was
 //       given back are counted from the daemon's log: a second build in step with the first looks the same.
-// CONTROL: control_batch.sh 2026-12-20 (T68a), NVIDIA, --phase startsOver, each held and restored green:
-//       backend/daemon/wallpaper_manager.cpp requestWallpaper() owing no restart (s_never) -> "FAIL: a scene applied to the screen
-//       already showing it starts over", with the other screen's and "... in one session, built once";
-//       backend/daemon/wallpaper_manager_scenes.cpp giving no session back and the applied screen building its own at 0 (s_other)
-//       -> "FAIL: the other screen showing it with the same values starts over with it"; restartAppliedSceneLocked() taking every
-//       session and screen of the item, whatever the values (s_values) -> "FAIL: a screen showing it with other values plays on"
-//       and "FAIL: the screens showing it with other values than that one's play on"; backend/daemon/scene_sessions.h
-//       atStartSince() never true (s_twice) -> "FAIL: a scene applied to two screens one right after the other is built once".
+// CONTROL: control_batch.sh, --phase startsOver, each held and restored green. 2026-12-20 (T68a), NVIDIA:
+//       backend/daemon/wallpaper_manager.cpp requestWallpaper() owing no restart (s_never) -> "FAIL: a scene applied to
+//       the screen already showing it starts over", with the other screen's and "... in one session, built once";
+//       backend/daemon/scene_sessions.h atStartSince() never true (s_twice) -> "FAIL: a scene applied to two screens one
+//       right after the other is built once". 2026-12-26 (T82c), Lavapipe, backend/daemon/wallpaper_manager_scenes.cpp:
+//       no session given back and the applied screen building its own at 0 (s_other) -> "FAIL: the other screen showing
+//       it with the same values starts over with it"; restartAppliedSceneLocked() taking every session and screen of the
+//       item, whatever the values (s_values) -> "FAIL: a screen showing it with other values plays on".
 //       Not controlled by a break of its own: the two screens being in step
 // COVERAGE-ASSERT: every clock is required to be past 60 before an apply.
 void startsOver(NameWatcher& names, const we_item::Library& library) {
@@ -713,7 +711,8 @@ void startsOver(NameWatcher& names, const we_item::Library& library) {
 // WHY-THIS-SHAPE: a clock is read again after each and must not have fallen; the texture change and the setting each build
 //       the scene again, counted, since one that built nothing has nothing to carry on.
 // CONTROL: control_batch.sh 2026-12-20 (T68a), NVIDIA, --phase carriesOn, each held and restored green:
-//       backend/daemon/wallpaper_manager_scenes.cpp building for a texture change at 0 (c_texture: 51, then 5) -> "FAIL: the scene
+//       backend/daemon/wallpaper_manager_scenes.cpp building for a texture change at 0 (c_texture, again 2026-12-26
+//       (T82c), Lavapipe) -> "FAIL: the scene
 //       goes on after a change of the texture resolution"; findOrBuildSceneSessionLocked() not asking for the screen's own place
 //       (c_setting: 64, then 6) -> "FAIL: ... after a change of a setting"; backend/daemon/scene_sessions.h stop() putting the
 //       clock at 0 with a frame due there (c_pause: 59, then 5) -> "FAIL: ... after a pause". stop() putting the clock alone at 0
@@ -822,15 +821,14 @@ void failedApply(NameWatcher& names, const we_item::Library& library) {
 //       patience and no fixed window, which a slow first frame would fail; "none while stopped" has
 //       to be a window, after 200 ms for a frame in flight at the call.
 // CONTROL: each seen red through control_batch.sh, phase pausing, and green restored:
-//       backend/daemon/scene_sessions.h SceneSession::stop() keeping runningSince -> "the scene's
-//       clock stood still while the wallpaper is paused"; backend/daemon/wallpaper_manager_scenes.cpp
-//       advanceScenesLocked() with a quarter of the interval (re-run 2026-12-13, T44b, 101 frames) -> "... drawn
-//       at the frame-rate cap, not faster"; backend/daemon/wallpaper_manager.cpp motionLocked() without pausedLocked() ->
-//       "no frame is drawn while the wallpaper is paused" (dropping only the clock round's own
-//       `motion != Motion::Playing` test was not red: playingSeqLocked() stops the draw as well);
-//       backend/daemon/wallpaper_manager.cpp setOutputVisible() recording every report as shown ->
-//       "no frame is drawn while the screen is hidden" (the pause break never reaches that path; re-run 2026-12-13).
-//       Not controlled: the lower bound of 15 frames, the unwatched stop.
+//       backend/daemon/scene_sessions.h SceneSession::stop() keeping runningSince -> "the scene's clock stood still
+//       while the wallpaper is paused"; backend/daemon/wallpaper_manager_scenes.cpp advanceScenesLocked() with a quarter
+//       of the interval (2026-12-26 (T82c), Lavapipe) -> "... drawn at the frame-rate cap, not faster";
+//       backend/daemon/wallpaper_manager.cpp motionLocked() without pausedLocked() -> "no frame is drawn while the
+//       wallpaper is paused" (dropping only the clock round's own `motion != Motion::Playing` test was not red:
+//       playingSeqLocked() stops the draw as well); backend/daemon/wallpaper_manager.cpp setOutputVisible() recording
+//       every report as shown -> "no frame is drawn while the screen is hidden" (the pause break never reaches that
+//       path; re-run 2026-12-13). Not controlled: the lower bound of 15 frames, the unwatched stop.
 // COVERAGE-ASSERT: each clock comparison requires a reading of at least 20 before the stop, so a
 //       clock set back to nothing cannot pass as one that stood.
 void pausing(NameWatcher& names, const we_item::Library& library) {
@@ -1048,13 +1046,12 @@ void frameRates(NameWatcher& names, const we_item::Library& library) {
 //       nothing, a few of 255 at the first frame, reads below it; with the 0.5 s of play this had,
 //       it read above. The still scene is changed once about 11 s in, past the 5 s an unwatched or
 //       hidden scene is kept and short of its own 30 s: no build then, one after 32 s more.
-// CONTROL: each seen red through control_batch.sh, phase release, and green restored, all in
-//       backend/daemon/wallpaper_manager_scenes.cpp: `built.elapsed = *resumeAt` made `= 0` (re-run
-//       T36a: red 84 when hidden, 0 after) -> "a scene built again carries on from the time it stopped at";
-//       advanceScenesLocked() using idleReleaseAt() for a watched still scene too -> "a still scene
-//       on a watched screen is kept past the five seconds ..."; its releaseSceneSessionLocked() call
-//       replaced by a later wake -> "a still scene is built again by the first change after its
-//       thirty seconds".
+// CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted, each alone, phase release, all in
+//       backend/daemon/wallpaper_manager_scenes.cpp: the scene built again started at 0, not at placeInScene() -> "a
+//       scene built again carries on from the time it stopped at"; advanceScenesLocked()'s releaseSceneSessionLocked()
+//       call for a watched still scene replaced by a later wake -> "a still scene is built again by the first change
+//       after its thirty seconds"; T82d, the same day: advanceScenesLocked() giving a watched still scene back at
+//       idleReleaseAt() too -> "a still scene on a watched screen is kept past the five seconds ...".
 // COVERAGE-ASSERT: the carried-clock check requires a reading of at least 60 before the hide and a
 //       second build for that screen, so it cannot pass with nothing rebuilt or nothing to compare.
 void release(NameWatcher& names, const we_item::Library& library) {
@@ -1111,12 +1108,11 @@ void release(NameWatcher& names, const we_item::Library& library) {
     //       "idle" line may follow, for the moving scene once nothing collects it; only its lower
     //       bound is graded.
     // CONTROL: each seen red through control_batch.sh, phase release, and green restored, all in
-    //       backend/daemon/wallpaper_manager_scenes.cpp advanceScenesLocked(): a watched still scene
-    //       kept `std::chrono::seconds(20)` in place of `m_config.stillKeptFor` -> "... thirty
-    //       seconds after its last draw, not sooner"; idleReleaseAt()'s answer less 3 s -> "... five
-    //       seconds after its last draw, not sooner"; SceneGivenBack::Idle passed for both -> both
-    //       lines; releaseSceneSessionLocked() logging a second, "failed", line after its own ->
-    //       "nothing else is given back in this phase".
+    //       backend/daemon/wallpaper_manager_scenes.cpp advanceScenesLocked(): 2026-12-26 (T82c), Lavapipe, a watched
+    //       still scene kept `std::chrono::seconds(20)` in place of `m_config.stillKeptFor` -> "... thirty seconds after
+    //       its last draw, not sooner"; idleReleaseAt()'s answer less 3 s -> "... five seconds after its last draw, not
+    //       sooner". Earlier: SceneGivenBack::Idle passed for both -> both lines; releaseSceneSessionLocked() logging a
+    //       second, "failed", line after its own -> "nothing else is given back in this phase".
     // COVERAGE-ASSERT: exactly one "still kept" line and at least one "idle" line are required, so
     //       neither bound passes over an empty list.
     const std::vector<GivenBack> kept = givenBack(output, "still kept");
@@ -1337,7 +1333,7 @@ void scenesInUse(NameWatcher& names, const we_item::Library& library) {
 //       attempts the build again"; the "keeps its scene" line written at every failure -> "failing
 //       attempts in one stay log one line ..."; `kept.reset()` removed -> "the shared values given
 //       back remove the note ..."; advanceScenesLocked()'s closing loop never owing a kept screen
-//       a pass -> "a slot freed by another screen builds the kept screen's scene ...";
+//       a pass (re-run 2026-12-26, T82c, Lavapipe) -> "a slot freed by another screen builds the kept screen's scene ...";
 //       joinedSceneSessionLocked() not clearing `served` -> "one hand-over line per consumer ..."
 //       (1 line for each screen); findOrBuildSceneSessionLocked()'s `alone` made
 //       false (re-run T50a) -> "a kept screen left alone in its scene has its values applied in place ...";

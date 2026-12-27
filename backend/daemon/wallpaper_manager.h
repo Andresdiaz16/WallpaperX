@@ -14,6 +14,7 @@
 #include "pause_mode.h"
 #include "processor_check.h"
 #include "scene_quality_setting.h"
+#include "scene_wallpaper.h"
 #include "screen_focus.h"
 #include "sound_setting.h"
 // kTargetDepth and the two numbers behind it: separate because the KDE plugin sizes its import
@@ -49,7 +50,6 @@
 namespace wallpaperx {
 
 class ScenePreparer;
-struct SceneItemFiles;
 
 class AudioOutput;
 class BatteryWatch;
@@ -356,8 +356,9 @@ struct MonitorSoundStatus {
     // Nothing for a setting a newer build wrote, which this one keeps and treats as on.
     std::optional<bool> enabled = true;
     // Sound is on globally, on this screen and for its wallpaper, a window or the desktop on this
-    // screen has the focus, no window on it is maximized, and no other application has it muted, paused or
-    // stopped. Says nothing about whether the wallpaper has sound to play.
+    // screen has the focus, no window on it is maximized, no other application has it muted, and its wallpaper
+    // runs: it has a picture, is not paused or stopped, and its screen is looked at. Says nothing about whether
+    // the wallpaper has sound to play.
     bool heard = false;
 };
 
@@ -1614,6 +1615,8 @@ private:
             // Its renderer's glowKind() and texturesUnder(), known also once that is given back.
             we::GlowKind glow{};
             std::array<std::optional<uint64_t>, std::size(kTextureResolutions)> texturesUnder;
+            // Its files, as its session had opened them.
+            SceneItemFiles opened;
             // Every setting the user chose a file for, and that file; empty where it is not shown.
             std::map<std::string, std::string> chosen;
         };
@@ -1941,7 +1944,7 @@ private:
     enum class Condition : unsigned char { Absent, Present, Held };
 
     // Another application playing audio, settled; the rest as in Stop. A daemon starting with Mute or Pause
-    // chosen starts with it Held, or a wallpaper's sound would be heard over the other's meanwhile.
+    // in force starts with it Held, or a wallpaper's sound would be heard over the other's meanwhile.
     struct OtherAudio {
         Condition heard = Condition::Absent;
         std::optional<std::chrono::steady_clock::time_point> differsSince;
@@ -1991,7 +1994,7 @@ private:
                         std::chrono::steady_clock::time_point now, std::chrono::steady_clock::duration settle,
                         ClockRound& round);
 
-    // MonitorSoundStatus::heard for this monitor. Caller must hold m_stateMutex.
+    // Whether this monitor would be heard as long as its wallpaper runs (motionLocked()). Caller must hold m_stateMutex.
     bool soundHeardLocked(int monitorId) const;
     // Whether this monitor would be heard but for its focus, which it lost less than kFocusHandOver
     // before `now` with no screen taking it since. Caller must hold m_stateMutex.
@@ -2038,9 +2041,18 @@ private:
 
     // Records that a hand-over delivered to `client` collected this monitor's newest picture, which
     // is what makes it watched, and returns handoverDelivered()'s answer. Nothing for an unnamed
-    // caller: a diagnostic poll no claim can be charged to must not keep a video decoding. Caller
-    // must hold m_gpuMutex and not m_stateMutex.
-    bool recordDeliveredLocked(int monitorId, const std::string& client) noexcept;
+    // caller: a diagnostic poll no claim can be charged to must not keep a video decoding. `seenAgain`: set
+    // to collectedLocked()'s answer. Caller must hold m_gpuMutex and not m_stateMutex.
+    bool recordDeliveredLocked(int monitorId, const std::string& client, bool& seenAgain) noexcept;
+    // The newest picture was collected. True where the screen had counted as unwatched, which the clock is to
+    // hear of: nothing else may bring a round for a scene that only sounds. Caller must hold m_stateMutex.
+    bool collectedLocked(MonitorState& state) const;
+    // wakeClock() at scope exit if `owed`: declared before the locks it must not be called under.
+    struct ClockWakeAtExit {
+        WallpaperManager& manager;
+        bool owed = false;
+        ~ClockWakeAtExit();
+    };
 
     // Posts the videos that would be playing if they had a decode session: one whose session was
     // freed while nobody was looking, and -- only when this round freed one, so a failure cannot
@@ -2756,6 +2768,19 @@ private:
     // at most, and not at all for an answer already late: what comes later is taken by the next call. Logs what they have
     // to say. Not under m_stateMutex, which the wait would hold up. Caller must hold m_gpuMutex.
     void runSceneScriptsLocked(SceneSession& session, std::chrono::steady_clock::time_point now);
+    // Finds the one screen a scene is heard on, for the whole round, by the rule a video's is, and returns it: SceneSession::heard of its
+    // session, or of another of the item where it has none now, and nothing in any other. The item's sounds go on there from wherever they
+    // are (takeSoundsLocked()), so before any session's sounds are brought on. Caller must hold m_gpuMutex and not m_stateMutex.
+    std::optional<int> settleHeardSceneLocked(ClockRound& round) noexcept;
+    // Brings the scene's sounds to its time `at`, with what its scripts said last, heard as SceneSession::heard says. Waits for nothing.
+    // When they next want a round of their own, in the scene's time. Caller must hold m_gpuMutex and not m_stateMutex.
+    std::optional<double> bringSoundsLocked(SceneSession& session, double at) noexcept;
+    // Has the session hold its item's place in its sounds (SceneState::ItemSounds), going on from where that is. Throws std::bad_alloc,
+    // with nothing changed. Caller must hold m_gpuMutex.
+    void takeSoundsLocked(SceneSession& session, std::chrono::steady_clock::time_point now);
+    // The session is about to be freed: the place it holds goes to another session of the item, or is kept until there is one. Not while
+    // a build goes on with its sounds. Caller must hold m_gpuMutex.
+    void leaveSoundsLocked(const SceneSession& session, std::chrono::steady_clock::time_point now) noexcept;
     // Draws the scene into `target`, for the screen `monitorId`, which must be in `session`, as the last
     // prepareSceneViewLocked() left it: that must have been for this target, `drawnWith` and `now`. Does
     // not wait for the GPU. `slot` is what the screen's
@@ -2808,6 +2833,8 @@ private:
     // -- when its sound is not to be heard. Throws only on making or renaming a track. Caller holds
     // m_gpuMutex and not m_stateMutex.
     AudioTrack* heardTrackLocked(int monitorId, VideoSession& session, const SoundWanted& wanted);
+    // What the sound server lists the sound heard on that screen as: the screen, which outlasts any one file. Caller must not hold m_stateMutex.
+    std::string soundName(int monitorId) const;
     // What steering the sound made of the waiting picture.
     struct SoundPace {
         // The sound's clock timed it this round, so once the sound has played past it, it is dropped.

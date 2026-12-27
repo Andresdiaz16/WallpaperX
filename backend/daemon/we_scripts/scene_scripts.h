@@ -257,6 +257,13 @@ public:
         const auto found = m_systemOf.find(object);
         return found == m_systemOf.end() ? nullptr : &m_systems[found->second].said;
     }
+    // The same of the sound layer whose id that is; and what has become of it since that `starts`, which they are told as they next run.
+    const SoundRun* sound(std::int64_t object) const
+    {
+        const auto found = m_soundOf.find(object);
+        return found == m_soundOf.end() ? nullptr : &m_sounds[found->second].said;
+    }
+    void stands(std::int64_t object, std::uint64_t starts, SoundStands how);
     // The scene's particles as they run, so that scripts are told of those that come to their end by themselves.
     void watch(std::shared_ptr<const SceneParticles> particles) { m_particles = std::move(particles); }
     // The highest ScriptGiven::moved, ScriptRun::moved and ScriptParticles::moved there is: moves whenever one of those, or what spoke() says of a text, does.
@@ -358,6 +365,14 @@ private:
         // The scripts know that it came to its end, `said` being what they last said.
         bool toldFinished = false;
     };
+    // A sound layer, which scripts may start and stop.
+    struct Sound {
+        SoundRun::Phase made = SoundRun::Phase::Plays;
+        SoundRun said;
+        SoundStands stands = SoundStands::Sounds;
+        // The scripts know that.
+        bool told = true;
+    };
     enum class Reply { Here, Late, Lost };
 
     template <class Visit> static void eachField(const Scene& scene, Visit&& visit);
@@ -401,6 +416,8 @@ private:
     std::string withMedia(std::string message, double seconds);
     // The same with the first of m_pointer, which it takes, while pointerDue(seconds).
     std::string withPointer(std::string message, double seconds);
+    // The same with the sound layers that stand otherwise than the scripts know, by their place in m_sounds.
+    std::string withSounds(std::string message);
     // The same with the particle layers that have come to their end by the scene's time `seconds`, by their place in m_systems.
     std::string withFinished(std::string message, double seconds);
     Reply receive(std::chrono::steady_clock::time_point deadline);
@@ -433,6 +450,9 @@ private:
     // As m_runs; and each layer's place there, by its id.
     std::vector<System> m_systems;
     std::unordered_map<std::int64_t, std::size_t> m_systemOf;
+    // The same of the sound layers.
+    std::vector<Sound> m_sounds;
+    std::unordered_map<std::int64_t, std::size_t> m_soundOf;
     // Null until watch().
     std::shared_ptr<const SceneParticles> m_particles;
 

@@ -4,6 +4,8 @@
 
 #include "daemon/wallpaper_manager.h"
 
+#include <nlohmann/json.hpp>
+
 #include <string>
 #include <vector>
 
@@ -15,6 +17,18 @@ inline std::vector<int> nameScreen(WallpaperManager& manager, int monitorId, con
     std::vector<int> redraw;
     manager.setMonitorOutput(monitorId, name, redraw);
     return redraw;
+}
+
+// For a test that is not about other applications' audio: the default mutes while another one plays, and a manager is silent for its
+// first two seconds, until it knows. Told before the render worker starts, there is no listener for it either.
+inline WallpaperManager& soundGoesOn(WallpaperManager& manager) {
+    manager.setOtherAppAudio("keep_running");
+    return manager;
+}
+// The same in the settings of a manager that reads them from a file, which telling it would write.
+inline nlohmann::json soundGoesOn(nlohmann::json settings) {
+    settings["other_app_audio"] = "keep_running";
+    return settings;
 }
 
 // The hand-over number an export recorded, which a release of its image names; 0 when it recorded

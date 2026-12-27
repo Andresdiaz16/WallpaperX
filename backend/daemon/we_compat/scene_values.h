@@ -61,6 +61,17 @@ struct ScriptParticles {
     std::uint64_t moved = 0;
 };
 
+// What scripts have a sound layer do. `starts`: how often they had it begin anew, from its beginning.
+struct SoundRun {
+    enum class Phase : std::uint8_t { Plays, Paused, Stopped };
+    Phase phase = Phase::Plays;
+    std::uint64_t starts = 0;
+    bool operator==(const SoundRun&) const = default;
+};
+// And what has become of that, which only the player knows: Waits between two sounds of one that plays at random, Ended for one that
+// has come to its end or has nothing to play. Not of one paused or stopped.
+enum class SoundStands : std::uint8_t { Sounds, Waits, Ended };
+
 // Some 30 years. An author may write any number, and the clocks count in nanoseconds: what is not due by then never is.
 inline constexpr double kSceneEnd = 1e9;
 // When something of a scene is due, in its seconds; nothing for never.

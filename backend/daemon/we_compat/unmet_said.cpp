@@ -77,6 +77,8 @@ NotDrawn::About aboutOf(NotDrawnKind kind)
     case Particles:
     case ParticleMotion:
     case Sound:
+    case SoundsMany:
+    case SoundPlace:
     case Mesh:
     case Layer:
     case PictureLook:

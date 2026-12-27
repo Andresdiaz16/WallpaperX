@@ -394,7 +394,7 @@ void textFields()
 // GOAL: a scene reads into its canvas, camera, clear colour and objects in order, an image layer with
 //       its geometry, appearance, blend mode, model and material (shader, blending, slots with their
 //       nulls, user textures, combos, constants); every kind is recognised; and a particle
-//       layer whose file is not there, with why, and every sound, 3D model and puppet are listed by notDrawn(), not dropped (effects are
+//       layer whose file is not there, with why, and every 3D model and puppet are listed by notDrawn(), not dropped (sounds are played, effects are
 //       listed by the renderer that does not draw them, text that reads is drawn, and scripts are run).
 // WHY-THIS-SHAPE: "read once" is not graded: Scene::models is a map, so its size is 1 however often
 //       the file was parsed, and nothing outside SceneFiles can count reads.
@@ -481,9 +481,9 @@ void describes()
     const std::string what = listed(*read);
     // GOAL: what is not drawn is listed, and the album picture in the material's $mediaThumbnail slot, which is, is not.
     // CONTROL: control_batch.sh 2026-12-16 (T60a), restored green, --phase describes, backend/daemon/we_compat/scene.cpp
-    //       notDrawn() not asking for albumPictureOf() (d_album) -> "FAIL: what is not drawn is listed".
+    //       notDrawn() not asking for albumPictureOf() (d_album) -> "FAIL: what is not drawn is listed"; listing every sound, which
+    //       is played (2026-12-26, T82a) -> the same.
     check(what == "particles:\"particles/fog.json\": \"particles/fog.json\" is in neither the package nor the built-in assets.;"
-                  "sound:sounds/a.mp3, sounds/b.ogg;"
                   "3D model:models/robot.mdl;puppet:\"models/p.mdl\" is in neither the package nor the built-in assets.;",
           ("what is not drawn is listed: " + what).c_str());
 }
@@ -810,14 +810,14 @@ void numberLists()
 //       "FAIL: one more keyframe is refused"; effects (effects) -> "FAIL: one more effect is refused";
 //       passes (passes) -> "FAIL: one pass more is refused"; readTextures (slots) -> "FAIL: one texture
 //       slot more is refused"; readCombos (combos) -> "FAIL: one combo more is refused"; readConstants
-//       (constants) -> "FAIL: one constant more is refused"; soundFiles (sounds) -> "FAIL: one sound
+//       (constants) -> "FAIL: one constant more is refused"; soundFiles (sounds, again 2026-12-26, T82c) -> "FAIL: one sound
 //       file more is refused"; objects (objects) -> "FAIL: one more object is refused"; kMaxSide
 //       (canvas) -> "FAIL: a canvas side past 1048576 is refused"; name() (name_length) -> "FAIL: a name
 //       past 4096 bytes is refused"; the scene's parse limit (scene_size) -> "FAIL: a scene file one byte
 //       over 8 MiB is refused"; the model's (part_size) -> "FAIL: a model file one byte over 1 MiB is
 //       refused"; `size > kMaxSceneReadBytes - m_read` made `>=` (total_at, re-run T36a) -> "FAIL:
 //       exactly 32 MiB read is described"; soundFiles
-//       `>` made `>=` (sounds_at) -> "FAIL: 256 sound files are read". Each restored.
+//       `>` made `>=` (sounds_at, again 2026-12-26, T82c) -> "FAIL: 256 sound files are read". Each restored.
 void bounds()
 {
     const auto withObjects = [](std::size_t count) {

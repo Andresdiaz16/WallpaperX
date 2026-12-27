@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <memory>
 #include <utility>
 
 #include <unistd.h>
@@ -37,7 +38,15 @@ public:
     }
 
 private:
+    friend std::shared_ptr<const int> sharedFd(UniqueFd fd);
     int m_fd = -1;
 };
+
+// The same one for several holders, closed after the last.
+inline std::shared_ptr<const int> sharedFd(UniqueFd fd)
+{
+    const auto held = std::make_shared<const UniqueFd>(std::move(fd));
+    return {held, &held->m_fd};
+}
 
 } // namespace wallpaperx

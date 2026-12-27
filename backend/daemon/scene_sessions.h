@@ -42,6 +42,15 @@ struct SceneStands : std::runtime_error {
 // (SceneRenderer::unfittedSince(), fitExactly()): a zoom being dragged changes it with every move.
 inline constexpr std::chrono::milliseconds kCanvasSettle{300};
 
+// Of one item: its folder, and its files as they were when opened, which an update of it changes.
+inline bool sameItem(const auto& a, const auto& b) { return a.path == b.path && a.opened == b.opened; }
+struct ItemNamed {
+    const std::string& path;
+    const SceneItemFiles& opened;
+};
+// What a screen last showed of its scene, by its MonitorState.
+inline ItemNamed shownItem(const auto& state) { return {state.path, state.sceneBuilt.opened}; }
+
 // One scene built, and the screens showing it with one set of setting values: its textures, its
 // programs, its scripts' process and its clock. Only one screen when its renderer is forOneScreen(), and only screens of
 // one size once a script has read the size (suits()): where either comes to be so while it has more, the scene round parts
@@ -197,6 +206,16 @@ struct WallpaperManager::SceneSession {
     std::optional<Clock::time_point> idleSince;
     // When it last drew a frame, for any screen, those that have left it included.
     std::optional<Clock::time_point> lastDrawn;
+
+    // The screen its sounds are heard on, one of its own but while that has no session, and what they are given to the output with; nothing
+    // while they are not heard. settleHeardSceneLocked()'s.
+    struct Heard {
+        int monitorId = 0;
+        std::string name;
+        std::string tag;
+        float volume = 1;
+    };
+    std::optional<Heard> heard;
 
     // Puts the clock of a session not running yet at `seconds`, but never before what its scripts and its particles were run
     // for, which would stand still until it got there: the session that time was taken from may be gone.
@@ -361,6 +380,29 @@ struct WallpaperManager::SceneState {
     // By a number of their own, as video sessions are.
     std::map<uint64_t, SceneSession> sessions;
     uint64_t lastSessionId = 0;
+    // Where an item is in its sounds, one place for every screen showing it, however many sessions they have: the last to be heard holds
+    // it, or the first built, and any other's sounds are only what its own scripts are told, until it is heard. An apply of the item
+    // starts it over.
+    struct ItemSounds {
+        std::string path;
+        SceneItemFiles opened;
+        // Of the session that holds it; gone, or in no session as a build goes on with them: `kept` is how they stood as that
+        // session went, its clock at `at`.
+        std::weak_ptr<we::SceneSounds> held;
+        we::SoundsKept kept;
+        double at = 0;
+
+        bool goesOn() const {
+            const auto by = held.lock();
+            return by ? by->goesOn() : we::goesOn(kept);
+        }
+    };
+    // Only of items some monitor holds.
+    std::vector<ItemSounds> sounds;
+    ItemSounds* soundsOf(const SceneSession& session) {
+        const auto it = std::ranges::find_if(sounds, [&](const ItemSounds& item) { return sameItem(item, session); });
+        return it != sounds.end() ? &*it : nullptr;
+    }
     // The images a screen's consumers hold, listed afresh for each frame the clock draws: kept so
     // that listing them allocates nothing.
     std::vector<uint64_t> held;

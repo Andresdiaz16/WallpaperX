@@ -144,6 +144,13 @@ constexpr UnusedKey kLayerKeys[] = {
     {"perspective", Seen, {}, Said::Tilted},
     {"spacing", Seen, {}, Said::Spacing},
 };
+// Of a sound's. The last two are how loud one with a place of its own is from afar, by the names scripts know them by: no item seen writes them.
+// The key of the switch for it, the editor's Spatialization, is not known.
+constexpr UnusedKey kSoundKeys[] = {
+    {"locktransforms", std::nullopt, {}}, {"muteineditor", std::nullopt, {}}, {"dependencies", std::nullopt, {}}, {"disablepropagation", std::nullopt, {}},
+    {"attenuation", Seen, {}, Said::SoundPlace}, {"mindistance", Seen, {}, Said::SoundPlace},
+};
+constexpr std::array<std::string_view, 3> kSoundModes{"loop", "random", "single"}; // SoundMode's
 constexpr UnusedKey kModelKeys[] = {
     // Where in the picture it was cut from the editor found it: the layer's origin already counts it.
     {"cropoffset", std::nullopt, {}},
@@ -810,6 +817,27 @@ Read<std::vector<std::string>> soundFiles(const Json& sounds)
     return out;
 }
 
+SoundObject soundFields(Object& object)
+{
+    SoundObject out;
+    const auto mode = [](const Json& value, Notes& notes) {
+        return readField<std::string>(
+            value, notes,
+            [](const Json& plain) {
+                const bool good = plain.is_string() && std::ranges::contains(kSoundModes, std::string_view(plain.get_ref<const std::string&>()));
+                return good ? std::optional(plain.get<std::string>()) : std::nullopt;
+            },
+            "one of loop, random or single", false);
+    };
+    (void)readMember(object, "playbackmode", out.mode, mode);
+    for (const auto& [key, into] : {std::pair{"volume", &out.volume}, std::pair{"mintime", &out.minTime}, std::pair{"maxtime", &out.maxTime}}) {
+        (void)readMember(object, key, *into, numberField);
+    }
+    (void)readMember(object, "startsilent", out.startSilent, flag);
+    object.noteRest("sound", kSoundKeys);
+    return out;
+}
+
 // The fields an image layer and a text layer share.
 std::optional<std::string> readLook(Object& object, ImageObject& into)
 {
@@ -1289,9 +1317,10 @@ private:
                 }
             }
         } else if (key == "sound") {
-            SoundObject sound;
-            if (auto why = readMember(object, "sound", sound.files, soundFiles)) return refuse(*why);
-            (void)readMember(object, "startsilent", sound.startSilent, flag);
+            std::vector<std::string> files;
+            if (auto why = readMember(object, "sound", files, soundFiles)) return refuse(*why);
+            SoundObject sound = soundFields(object);
+            sound.files = std::move(files);
             out->content = std::move(sound);
         } else if (key == "text") {
             auto text = textFields(object);
@@ -1551,6 +1580,12 @@ bool TextObject::writtenByScript() const
     return hasScript(words);
 }
 
+SoundMode soundMode(std::string_view word)
+{
+    const auto found = std::ranges::find(kSoundModes, word);
+    return found == kSoundModes.end() ? SoundMode::Loop : SoundMode(found - kSoundModes.begin());
+}
+
 std::optional<TextObject::Edge> TextObject::horizontalEdge(std::string_view word)
 {
     if (word == "left") return Edge::Start;
@@ -1688,6 +1723,10 @@ std::string_view kindName(NotDrawn::Kind kind)
         return "font";
     case NotDrawn::Kind::Sound:
         return "sound";
+    case NotDrawn::Kind::SoundsMany:
+        return "sounds-many";
+    case NotDrawn::Kind::SoundPlace:
+        return "sound-place";
     case NotDrawn::Kind::Mesh:
         return "3D model";
     case NotDrawn::Kind::Effect:
@@ -1784,9 +1823,9 @@ namespace {
 // The places of partlySupported()'s sentence, in its order: what is not drawn yet, then from Reach on
 // what stays otherwise than its author made it, each a clause of its own. Rearranged ends the first, as its words have a comma.
 enum class Part {
-    Effects, Scripts, SoundReactive, Clicks, Text, Anchored, Spacing, Dates, Tilted, Particles, Sound, Puppet, Swinging, Mesh, Layer, Video,
+    Effects, Scripts, SoundReactive, Clicks, Text, Anchored, Spacing, Dates, Tilted, Particles, SoundPlace, Puppet, Swinging, Mesh, Layer, Video,
     CameraShake, CameraView, Unknown, Rearranged,
-    Reach, VideoStill, LeftOut, Stopped, Fonts
+    Reach, Sound, SoundsMany, VideoStill, LeftOut, Stopped, Fonts
 };
 constexpr std::size_t kParts = std::size_t(Part::Fonts) + 1;
 // Fonts the sentence names at most.
@@ -1818,6 +1857,10 @@ Part partOf(NotDrawn::Kind kind)
         return Part::Particles;
     case Sound:
         return Part::Sound;
+    case SoundsMany:
+        return Part::SoundsMany;
+    case SoundPlace:
+        return Part::SoundPlace;
     case Puppet:
         return Part::Puppet;
     case Mesh:
@@ -1896,7 +1939,7 @@ std::string partlySupported(const std::vector<NotDrawn>& items)
         case Part::Particles:
             if (!has(Kind::ParticleMotion)) return "some particles";
             return has(Kind::Particles) ? "some particles and how others move" : "how some particles move";
-        case Part::Sound: return "its own sound";
+        case Part::SoundPlace: return "where its sounds come from";
         case Part::Puppet: return "puppet animation";
         case Part::Mesh: return "3D models";
         case Part::Layer:
@@ -1916,6 +1959,8 @@ std::string partlySupported(const std::vector<NotDrawn>& items)
             if (!has(Kind::Moved)) return "parts its scripts add, remove or reorder";
             return has(Kind::Rearranged) ? "parts its scripts add, remove, reorder or move" : "parts its scripts move";
         case Part::Reach: return "some effects reach further than they should";
+        case Part::Sound: return "some of its sounds cannot be played";
+        case Part::SoundsMany: return "some of its sounds are left out, as too many would play at once";
         case Part::VideoStill:
             return has(Kind::VideoStill) ? "some of its videos stand still, as too many would play at once"
                                          : "some of its videos stand still, as there is too little graphics memory to play them all";
@@ -1939,7 +1984,7 @@ std::string partlySupported(const std::vector<NotDrawn>& items)
         text += words(Part(part));
     }
     // These stay this way for good, so they are not among what is "not drawn yet".
-    for (const Part part : {Part::Reach, Part::VideoStill, Part::LeftOut, Part::Stopped, Part::Fonts}) {
+    for (const Part part : {Part::Reach, Part::Sound, Part::SoundsMany, Part::VideoStill, Part::LeftOut, Part::Stopped, Part::Fonts}) {
         if (!present[std::size_t(part)]) continue;
         text += text.empty() ? "partly supported: " : "; ";
         text += words(part);
@@ -2337,9 +2382,10 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
         } else if (text != nullptr) {
             out.push_back({NotDrawn::Kind::Text, id, text->error});
         } else if (const auto* sound = std::get_if<SoundObject>(&object.content)) {
-            std::string files;
-            for (const std::string& file : sound->files) files += (files.empty() ? "" : ", ") + file;
-            out.push_back({NotDrawn::Kind::Sound, id, std::move(files)});
+            scripted(sound->volume, id, "volume", false);
+            scripted(sound->mode, id, "playbackmode", false);
+            scripted(sound->minTime, id, "mintime", false);
+            scripted(sound->maxTime, id, "maxtime", false);
         } else if (const auto* mesh = std::get_if<MeshObject>(&object.content)) {
             out.push_back({NotDrawn::Kind::Mesh, id, mesh->file});
         } else if (const auto* unknown = std::get_if<UnknownObject>(&object.content)) {

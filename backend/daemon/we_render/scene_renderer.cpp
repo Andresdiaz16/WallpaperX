@@ -40,7 +40,6 @@
 #include <utility>
 #include <variant>
 
-#include <unistd.h>
 
 namespace wallpaperx::we {
 
@@ -2137,6 +2136,7 @@ public:
         canvas();
         firstScale();
         startScripts();
+        openSounds();
         m_read = layersNamed();
         for (const SceneObject& object : m_scene.objects) {
             planLayer(object, false);
@@ -2514,6 +2514,17 @@ private:
         if (places) m_places = std::move(*places);
     }
 
+    // Once the scripts have said what is to begin with them.
+    void openSounds()
+    {
+        if (m_scripting == nullptr || !SceneSounds::any(m_scene)) return;
+        std::shared_ptr<SceneSounds>& sounds = m_scripting->sounds;
+        if (!sounds || !sounds->goesWith(r.m_scripts)) {
+            sounds = std::make_shared<SceneSounds>(m_scene, m_files, m_givenSettings, r.m_scripts, m_places, m_scripting->seconds, m_giveWay);
+        }
+        r.m_sounds = sounds;
+    }
+
     // SceneScripts::Setup::sizes: of the layers only their picture or their words give a size, if a script reads one; and
     // of a layer with a script of its own, which a cursor event may be, as the pointer is found over a layer by its size.
     std::vector<std::optional<Vec2>> scriptSizes()
@@ -2764,11 +2775,7 @@ private:
             }
         });
         if (video) {
-            VideoFile::Part part{std::shared_ptr<const int>(new int(held->fd.release()), [](const int* fd) {
-                                     ::close(*fd);
-                                     delete fd;
-                                 }),
-                                 held->offset + video->offset, video->size};
+            VideoFile::Part part{sharedFd(std::move(held->fd)), held->offset + video->offset, video->size};
             parsed.video = true;
             parsed.unopened = VideoFile{*file, std::move(part)};
             parsed.file = TextureFile::of(std::move(video->texture), {});
@@ -6168,6 +6175,7 @@ std::vector<NotDrawn> SceneRenderer::notDrawn() const
         for (const std::string& what : m_scripts->stopped()) out.push_back({NotDrawn::Kind::ScriptsStopped, std::nullopt, what});
         if (m_scripts->ended()) out.push_back({NotDrawn::Kind::ScriptsStopped, std::nullopt, {}});
     }
+    if (m_sounds) std::ranges::move(m_sounds->amiss(), std::back_inserter(out));
     if (const std::size_t failed = m_videosAmiss[0]; failed > 0) {
         out.push_back({NotDrawn::Kind::Video, std::nullopt, std::format("{} of the scene's videos stand still: they cannot be played on", failed)});
     }
@@ -7578,6 +7586,7 @@ bool SceneRenderer::apply(std::span<const Setting> settings)
     bool changed = false;
     for (const Setting& setting : settings) changed = m_settings.set(setting) || changed;
     if (m_scripts) m_scripts->apply(settings);
+    if (m_sounds) m_sounds->apply(settings);
     if (changed) {
         m_textShortAt = kUntried;
         retryShort();

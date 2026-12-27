@@ -1717,9 +1717,9 @@ void checkHandoverRelease(sdbus::IProxy& proxy, FrameReadyLog& signals, const st
 //       show at every N. GetStatus is answered on the bus thread.
 // CONTROL: in DbusService::completeFrame (backend/daemon/dbus_service.cpp): (a) the withdrawHandover()
 //       block in the catch around sendFrame() deleted -> "FAIL: ...: no claim and no descriptor stand for the caller
-//       after an error (stranded at 8, 9, 10, 11, 12)"; (b) `m_manager.handoverDelivered(monitorId,
+//       after an error (stranded at 8, 9, 10, 11, 12)"; (b), again 2026-12-26 (T82c), Lavapipe, `m_manager.handoverDelivered(monitorId,
 //       client)` called before `sendFrame(call, handle);` -> "FAIL: ...: the monitor stays unwatched after
-//       an error (watched at 8, 9, 10)"; (c) the returnError() in that catch deleted -> "FAIL: ...: every
+//       an error (watched at 7, 8, 9)"; (c) the returnError() in that catch deleted -> "FAIL: ...: every
 //       GetFrame is answered (unanswered at 8, 9, 10)" and "FAIL: at least one of the failures landed
 //       after the export (0 answered "could not be sent")". Test-side: the shim's waitedByTheDaemon()
 //       made `return false` -> "NOT VERIFIED -- ... never went back to waiting after call 1", so the

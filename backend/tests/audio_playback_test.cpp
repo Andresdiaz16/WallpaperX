@@ -25,6 +25,7 @@
 #include "support/forked_child.h"
 #include "tests/client/daemon_client.h"
 #include "tests/client/scratch_dir.h"
+#include "tests/manager_output.h"
 #include "tests/private_sound_server.h"
 #include "tests/self_exec.h"
 #include "tests/stream_capture.h"
@@ -1070,6 +1071,7 @@ using wallpaperx::testing::runtimeSocket;
 using wallpaperx::testing::soundClientAllowed;
 using wallpaperx::testing::soundIsolationFault;
 using wallpaperx::testing::SoundServer;
+using wallpaperx::testing::soundGoesOn;
 using Clock = std::chrono::steady_clock;
 
 constexpr int kRate = 48000;
@@ -1432,7 +1434,7 @@ WallpaperManager::Config smallConfig() {
 
 struct Daemon {
     explicit Daemon(WallpaperManager::Config config)
-        : manager(std::move(config)), worker(manager, [this](int monitor, uint64_t generation) {
+        : manager(std::move(config)), worker(soundGoesOn(manager), [this](int monitor, uint64_t generation) {
               const Commit c{generation, probe::nowNs(), monitor};
               {
                   std::lock_guard<std::mutex> lock(commitMutex);
@@ -1639,13 +1641,12 @@ bool startHeard(Daemon& d, const std::string& file, const char* goals) {
 //       the sound decoder calls -- an audio descriptor's offset would not move for a file this small,
 //       which FFmpeg reads whole. Each heard step follows a silent one, so a sound that never stops
 //       cannot pass the silent steps, and one that never starts cannot pass the heard ones.
-// CONTROL: control_batch.sh 2026-10-14, reverted, phase heard:
-//       `heard &&` deleted from SoundWanted::audible(), backend/daemon/wallpaper_manager.h -> "FAIL: heard rule,
-//       before any focus report: the screen is silent" and the same for the other not-heard states; `heard` made
-//       `!heard` -> also "FAIL: heard rule, desktop focused: the screen is heard". The decode line, in
-//       heardTrackLocked (wallpaper_manager.cpp): the not-wanted branch keeping its track at volume 0 instead of
-//       stopping it -> "FAIL: heard rule, focus none: nothing of its sound is decoded" (peak 0.0000, 27
-//       swr_convert calls) and the same for the other not-heard states after a heard one.
+// CONTROL: control_batch.sh 2026-10-14, reverted, phase heard: `heard &&` deleted from SoundWanted::audible(),
+//       backend/daemon/wallpaper_manager.h -> "FAIL: heard rule, before any focus report: the screen is silent" and the
+//       same for the other not-heard states; `heard` made `!heard` -> also "FAIL: heard rule, desktop focused: the
+//       screen is heard". control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted: heardTrackLocked()
+//       (backend/daemon/wallpaper_manager.cpp) keeping a track nobody hears at volume 0 instead of stopping it -> "FAIL:
+//       heard rule, focus none: nothing of its sound is decoded".
 void runHeardChecks() {
     const char* kGoals = "S15.493 (sound only while heard)";
     SoundServer sound(kGoals);
@@ -1705,12 +1706,11 @@ size_t commitsOn(Daemon& d, int monitor) {
 //       is read at pw_stream_update_properties, so "one stream" and "renamed" are not inferred from a level
 //       that two streams of the same tone would share. The level is graded on 1 ms windows from 200 ms before
 //       the report to 1 s after, which a fade out and in (5 ms each) cannot pass.
-// CONTROL: control_batch.sh 2026-10-27, phase oneHeard, reverted: heardTrackLocked's rename call
-//       (backend/daemon/wallpaper_manager.cpp) replaced by opening a fresh stream for DP-2 -> "FAIL: one-heard rule:
-//       the focus move makes no new stream", "... no 1 ms window under 90 % ..." (lowest 0.060 of 0.353),
-//       "... renamed for DP-2" and "... the one stream scheduled after the move is the session's own";
-//       pw_stream_update_properties dropped from the output thread (renderer/audio/audio_output.cpp) ->
-//       "FAIL: one-heard rule: the session's stream is renamed for DP-2".
+// CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted, phase oneHeard: heardTrackLocked()'s rename
+//       call (backend/daemon/wallpaper_manager.cpp) replaced by opening a fresh stream for DP-2 -> "FAIL: one-heard
+//       rule: the focus move makes no new stream". control_batch.sh 2026-10-27, reverted: pw_stream_update_properties
+//       dropped from the output thread (renderer/audio/audio_output.cpp) -> "FAIL: one-heard rule: the session's stream
+//       is renamed for DP-2".
 // COVERAGE-ASSERT: the window holds at least 30 buffers and 1000 level windows; DP-2 is graded only once
 //       its pictures come from DP-1's decoder (one live decoder on the file).
 void runOneHeardChecks() {
@@ -1754,9 +1754,9 @@ void runOneHeardChecks() {
     // GOAL: S15.983 -- the move holds: from the first "Wallpaper on DP-2" to the end of the window, the stream
     //       is renamed to nothing else. False for a move renamed straight back to DP-1.
     // WHY-THIS-SHAPE: read again at the window's end; the wait above only shows the rename happened once.
-    // CONTROL: control_batch.sh 2026-10-28, phase oneHeard, reverted: heardTrackLocked
-    //       (backend/daemon/wallpaper_manager.cpp) renaming the stream back to "Wallpaper on DP-1" ten rounds
-    //       after the move -> "FAIL: one-heard rule: the session's stream stays named for DP-2 ..."; green.
+    // CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted, phase oneHeard: heardTrackLocked()
+    //       (backend/daemon/wallpaper_manager.cpp) renaming the stream back to "Wallpaper on DP-1" ten rounds after the
+    //       move -> "FAIL: one-heard rule: the session's stream stays named for DP-2 ...".
     const std::vector<std::string> after = renamesSince(renamed);
     const auto moved = std::find(after.begin(), after.end(), "Wallpaper on DP-2");
     std::string afterList;
@@ -1798,9 +1798,9 @@ void runOneHeardChecks() {
     // WHY-THIS-SHAPE: every scheduled stream counts, with no loudness floor: loudness is graded above, and a
     //       floor would hide a silent second stream. The premise `first` keeps its floor, since it asks which
     //       stream is heard.
-    // CONTROL: control_batch.sh 2026-10-29, phase oneHeard, reverted: heardTrackLocked's rename branch
-    //       (backend/daemon/wallpaper_manager.cpp) also opening a second track at volume 0 and playing it -> "FAIL:
-    //       one-heard rule: the one stream scheduled after the move is the session's own"; green.
+    // CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted, phase oneHeard: heardTrackLocked()'s rename
+    //       branch (backend/daemon/wallpaper_manager.cpp) also opening a second track at volume 0 and playing it ->
+    //       "FAIL: one-heard rule: the one stream scheduled after the move is the session's own".
     const int64_t from = reported + 600 * kMs;
     const std::set<int> heard = streamsIn(cap, from, to);
     const Window w = windowOf(cap, from, to);
@@ -2412,8 +2412,8 @@ void runPausedSoundChecks() {
 // CONTROL: control_run.sh 2026-10-11, reverted: in backend/daemon/wallpaper_manager.cpp
 //       advanceSessionLocked, the stopped round's `session.audio->stop()` (the RenderOwed-aware line) deleted
 //       -> "FAIL: stop rule, always_paused: the sound goes silent within a round" (peak 0.3539) and the same
-//       for the hidden screen; in renderer/audio/audio_output.cpp service(), control_run.sh
-//       2026-10-11, `setActive(t, false);` deleted -> "FAIL: stop rule,
+//       for the hidden screen; in renderer/audio/audio_output.cpp service(), control_batch.sh
+//       2026-12-26 (T82c), Lavapipe, `setActive(t, false);` deleted -> "FAIL: stop rule,
 //       always_paused: its stream stops being scheduled" (47 buffers) and the same for the hidden screen.
 void runStopChecks() {
     const char* kGoals = "S15.494 (stopped pictures stop the sound)";
@@ -2445,10 +2445,12 @@ void runStopChecks() {
 // WHY-THIS-SHAPE: a ratio of two settled peaks of the same tone, so the fixture's own level cancels. The
 //       volume 0 step is graded as a stop (no buffer queued), since a silent peak alone passes a stream
 //       still fed at zero gain.
-// CONTROL: control_run.sh 2026-10-12, reverted, backend/daemon/wallpaper_manager.cpp: heardTrackLocked's
-//       volume made `setVolume(1.0f)` -> "FAIL: volume rule: volume 0.5 plays at 0.5 cubed of full level"
-//       (ratio 1.0212) alone; `&& volume > 0.0f` taken out of SoundWanted::audible() (wallpaper_manager.h) ->
-//       "FAIL: volume rule, volume 0: its stream stops being scheduled" (47 buffers).
+// CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted, each alone: wallpaperVolume()
+//       (backend/daemon/wallpaper_properties.cpp) not cubing (ratio 0.5430), and heardTrackLocked()'s volume
+//       (backend/daemon/wallpaper_manager.cpp) made `setVolume(1.0f)` (1.0860) -> "FAIL: volume rule: volume 0.5 plays
+//       at 0.5 cubed of full level". control_run.sh 2026-10-12, reverted: `&& volume > 0.0f` taken out of
+//       SoundWanted::audible() (wallpaper_manager.h) -> "FAIL: volume rule, volume 0: its stream stops being scheduled"
+//       (47 buffers).
 void runVolumeChecks() {
     const char* kGoals = "S15.496 (volume, cubed)";
     SoundServer sound(kGoals);
@@ -3052,7 +3054,7 @@ void runSyncChecks() {
 //       screen's schedule rather than the pictures both screens show.
 // WHY-THIS-SHAPE: graded as runSyncChecks grades one screen, against DP-2's own commits, from 600 ms after
 //       the session's stream is renamed for DP-2, so DP-1's last beeps before the move are not graded.
-// CONTROL: control_batch.sh 2026-10-27, reverted: heardTrackLocked opening a fresh stream for DP-2 on the
+// CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted: heardTrackLocked opening a fresh stream for DP-2 on the
 //       move -> "FAIL: shared sync rule: the session's one stream moves to DP-2 once it reports its desktop
 //       focused". control_batch.sh 2026-10-28, phase sharedSync, reverted: heardTrackLocked renaming the stream
 //       back to "Wallpaper on DP-1" ten rounds after the move -> "FAIL: shared sync rule: the session's stream
@@ -3125,10 +3127,10 @@ void runSharedSyncChecks() {
 //       zero. Graded from 50 ms after the first loud sample, so the first loop is inside the window and the
 //       start's own fade-in is not. Loops are counted from the pictures the commits showed (a pass starts
 //       where the presentation time goes back), not from time, which dropped pictures would throw off.
-// CONTROL: control_batch.sh 2026-12-13 (T44b), NVIDIA, reverted: joins never taken in AudioOutput
-//       (renderer/audio/audio_output.cpp, `anchor.joins &&` made `false &&`) -> "FAIL: loop rule: no 1 ms window
-//       under 90 % of the tone, at any loop" (27 low windows; lowest 0.043), and the
-//       same line on loop120 and loopShared. S15.1005, re-run with it: the
+// CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted: joins never taken in AudioOutput::begin()
+//       (renderer/audio/audio_output.cpp, `anchor.joins &&` made `false && anchor.joins &&`) -> "FAIL: loop rule: no 1
+//       ms window under 90 % of the tone, at any loop"; on NVIDIA, 2026-12-13 (T44b), also on loop120 and loopShared.
+//       S15.1005, NVIDIA, 2026-12-13: the
 //       declared pass never set at session open (backend/daemon/wallpaper_manager.cpp) -> "FAIL: double-speed loop
 //       rule: no silence inside the tone ..." and "... no 1 ms window under 80 % ..." (2 silent windows, lowest
 //       0.000; green 0.332). At 1x that break stays green, so only loopDouble grades the declared end.
@@ -3381,9 +3383,9 @@ void runReleaseChecks() {
 
 // GOAL: S15.500 -- a video with no sound makes no PipeWire stream at all. False if a stream is made
 //       before the file is known to have sound.
-// CONTROL: control_run.sh 2026-10-11, reverted: `ensureStream(t);` put first in AudioOutput::begin,
-//       renderer/audio/audio_output.cpp -> "FAIL: no-sound rule: a video with no sound makes no PipeWire
-//       stream" (1 stream made).
+// CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted: `ensureStream(t)` put first in
+//       AudioOutput::begin(), renderer/audio/audio_output.cpp -> "FAIL: no-sound rule: a video with no sound makes no
+//       PipeWire stream".
 void runNoSoundChecks() {
     const char* kGoals = "S15.500 (a silent file makes no stream)";
     SoundServer sound(kGoals);
@@ -3408,11 +3410,10 @@ void runNoSoundChecks() {
 //       asks; a real file whose audio fails to open is not something ffmpeg will write. Four and a half
 //       seconds of a two-second file, so two loops each send the track a new anchor to act on.
 // COVERAGE-ASSERT: the refusal was reached at least once, so "no line, no stream" cannot pass unreached.
-// CONTROL: control_run.sh 2026-10-11, reverted, in renderer/audio/audio_output.cpp AudioOutput::begin:
-//       `ensureStream(t);` put first -> "FAIL: unreadable sound rule: no PipeWire stream is made" (1);
-//       control_run.sh 2026-10-12, reverted: the open failure's `setContent(t, AudioTrack::Content::Failed);`
-//       deleted -> "FAIL: unreadable sound rule: the failure is said once for the session, not at every loop"
-//       (3 lines).
+// CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted, each alone, in renderer/audio/audio_output.cpp
+//       AudioOutput::begin(): `ensureStream(t)` put first -> "FAIL: unreadable sound rule: no PipeWire stream is made";
+//       the open failure's `setContent(t, AudioTrack::Content::Failed);` deleted -> "FAIL: unreadable sound rule: the
+//       failure is said once for the session, not at every loop".
 void runBadSoundChecks() {
     const char* kGoals = "S15.517 (unreadable sound)";
     SoundServer sound(kGoals);
@@ -3524,6 +3525,7 @@ void runBusWakeChecks() {
     SoundServer sound(kGoals);
     if (!sound.ready) return;
     WallpaperManager manager(smallConfig());
+    soundGoesOn(manager);
     std::unique_ptr<sdbus::IConnection> connection;
     try {
         connection = sdbus::createSessionBusConnection();
@@ -3814,10 +3816,9 @@ void runEngineLoop(const std::string& rule, const char* goals, const std::string
 // WHY-THIS-SHAPE: driven without the daemon so the anchors are exact; the upper bound is +3 ms because a
 //       beep at a segment's start is ramped in over 5 ms and crosses the onset level about a
 //       millisecond in.
-// CONTROL: control_run.sh 2026-10-11, reverted: render() in renderer/audio/audio_output.cpp starting the
-//       switch and its fade at switchAt instead of kRampNs before (`frameAt + kRampNs >=` made `frameAt >=`
-//       in switchDue and fadingToSwitch) -> "FAIL: engine loop rule: each beep is heard on time" (pass 1 beep
-//       0: +6.68 ms).
+// CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted: render() in renderer/audio/audio_output.cpp
+//       starting the switch and its fade at switchAt instead of kRampNs before (`frameAt + kRampNs >=` made `frameAt >=`
+//       in switchDue and fadingToSwitch) -> "FAIL: engine loop rule: each beep is heard on time".
 void runEngineLoopChecks() {
     runEngineLoop("engine loop rule", "S15.502 (a switch between anchors)", asset("wallpaper_beeps.mp4"), 2.0);
 }
@@ -3825,9 +3826,9 @@ void runEngineLoopChecks() {
 // GOAL: S15.503 -- sound 50 ms shorter than its pictures stays aligned on the next pass: after the first
 //       pass's sound runs out, the frames already decoded for the next pass are not played before it
 //       starts. False when a segment's end is taken as everything written, so the next pass leaks in early.
-// CONTROL: control_run.sh 2026-10-11, reverted: render()'s segment `end` made `written`, ignoring `next`
-//       (playingEnd or newestStart), in renderer/audio/audio_output.cpp -> "FAIL: short sound rule: each beep is
-//       heard on time" (pass 1 beeps 0-3: -49.92 ms).
+// CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted: render()'s segment `end` made `written`,
+//       ignoring where a later segment begins (writtenEnd()), in renderer/audio/audio_output.cpp -> "FAIL: short sound
+//       rule: each beep is heard on time".
 void runEngineShortAudioChecks() {
     runEngineLoop("short sound rule", "S15.503 (sound shorter than its pictures)",
                   asset("wallpaper_beeps_short_audio.mp4"), 1.95);
@@ -3881,9 +3882,10 @@ void runEngineJoinWindowChecks() {
 //       daemon's request timing plays no part. The first play sets `next` as the daemon's plays do: without it the
 //       decoder has no next pass to go on into. No 2x entry and no waveform-step line: under the flush below both
 //       stayed green (2x lowest 0.345 either way), so neither could fail.
-// CONTROL: control_batch.sh 2026-10-28, reverted: AudioOutput::begin() calling setNext(std::nullopt)
-//       (renderer/audio/audio_output.cpp), so the stretch is flushed at every pass end -> "FAIL: join at 0.5x rule:
-//       no 1 ms window under 90 % of the tone, the join included" (lowest 0.311 of 0.353, 1 window under 90 %); green restored.
+// CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted: AudioOutput::begin()
+//       (renderer/audio/audio_output.cpp) giving the decoder no next pass, `setNext(std::nullopt)`, so the stretch is
+//       flushed at every pass end -> "FAIL: join at 0.5x rule: no 1 ms window under 90 % of the tone, the join included"
+//       (1 window, 0.311 of 0.353).
 // COVERAGE-ASSERT: the whole graded span analysed in 1 ms windows (20 short at most), the join inside it.
 void runEngineJoinHalfChecks() {
     const char* kGoals = "S15.1001 (a stretched sound runs on through a join)";
@@ -4050,9 +4052,10 @@ void runEngineJoinNewRateFromDoubleChecks() {
 //       late start plays from `from`, putting every beep 250 ms late.
 // WHY-THIS-SHAPE: the stand-in delays linking, as a busy session manager would, so the lateness is set
 //       by the test and not by the host's speed.
-// CONTROL: control_run.sh 2026-10-11, reverted: `if (late > 0) p.skipTo += ...` deleted from render() in
-//       renderer/audio/audio_output.cpp -> "FAIL: late start rule: every expected beep is heard within 100 ms
-//       of its time" (four beeps, the nearest sound -246.0 to -248.6 ms away).
+// CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted: a video's late start not skipping what was
+//       missed (`if (late > 0) p.skipTo += ...` deleted from render(), renderer/audio/audio_output.cpp) -> "FAIL: late
+//       start rule: every expected beep is heard within 100 ms of its time" (four beeps, the nearest sound -245.3 to
+//       -248.4 ms away). A scene's sound (`alone`) goes on where it was instead: scene_sound_test.cpp.
 void runEngineLateStartChecks() {
     const char* kGoals = "S15.504 (a late start skips ahead)";
     SoundServer sound(kGoals, true, 250ms);
@@ -4079,9 +4082,8 @@ void runEngineLateStartChecks() {
 // WHY-THIS-SHAPE: the envelope is the largest sample over the 110 frames before each one -- one period
 //       of the 440 Hz tone -- so a step drops it within a frame or two and a 240-frame ramp takes about
 //       190 frames to fall from 90 % to 10 %.
-// CONTROL: control_run.sh 2026-10-11, reverted: render()'s gain set straight to its target, in
-//       renderer/audio/audio_output.cpp -> "FAIL: ramp rule: a volume change takes 2 to 10 ms, not a step" (18
-//       frames).
+// CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted: render()'s gain set straight to its target, in
+//       renderer/audio/audio_output.cpp -> "FAIL: ramp rule: a volume change takes 2 to 10 ms, not a step".
 void runEngineRampChecks() {
     const char* kGoals = "S15.505 (volume ramps)";
     SoundServer sound(kGoals);
@@ -4205,14 +4207,14 @@ ClickAndDip clickAndDip(const std::vector<float>& right, size_t from) {
 //       looked for within 60 ms of the time the first new-rate reading speaks for, so one is tied to a change.
 // COVERAGE-ASSERT: at least 200 clock readings, at least 20 after each change, every change found in the
 //       readings and heard near, and at least ten beeps graded.
-// CONTROL: control_batch.sh 2026-10-14, reverted, phase engineRate, renderer/audio/audio_output.cpp markRate()
-//       adding 11 ms to the file time of a mark after one at 0.5 -> "FAIL: engine rate rule: a change leaving 0.5
-//       steps the clock 10 ms at most" (13.03 and 11.12 ms) and "... a change steps the clock 8 ms at most" (13.91 ms,
-//       a mark inside the 0.5 run). Adding 9 ms to every mark after the first did NOT go red (steps under 3.2 ms):
-//       a step inside the run-on span is not visible. 9 ms added to a mark at the same rate as the one before
-//       (control_batch.sh 2026-10-15) -> "... a change steps the clock 8 ms at most" and the 10 ms line.
+// CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted, phase engineRate,
+//       renderer/audio/audio_output.cpp: markRate() adding 11 ms to the file time of each mark after one at 0.5 ->
+//       "FAIL: engine rate rule: a change leaving 0.5 steps the clock 10 ms at most". control_batch.sh 2026-10-14 and
+//       2026-10-15, reverted: 9 ms added to every mark after the first did NOT go red (steps under 3.2 ms), as a step
+//       inside the run-on span is not visible; added to a mark at the same rate as the one before -> "... a change steps
+//       the clock 8 ms at most" and the 10 ms line.
 //       fadeIn() crossfading from the old run negated (audio_decoder.cpp) -> "... a change of rate does not click".
-//       control_run.sh 2026-10-15: render()'s publishClock giving `file` + 50 ms (audio_output.cpp) -> "... every beep is
+//       2026-12-26 (T82c), Lavapipe: render()'s publishClock giving `file` + 50 ms (audio_output.cpp) -> "... every beep is
 //       heard where the clock puts it" (93.24 ms); test-side, 1500 frames of the captured tone zeroed -> "... a
 //       change of rate leaves no gap and no dip in the tone" (1 gap, 1 dip).
 void runEngineRateChecks() {
@@ -4425,10 +4427,11 @@ void runEngineRateChecks() {
 //       to back, not a few ms apart: a server cycle may fall between those, and then one cycle of 2 is heard by
 //       design, which would grade the scheduler. (c) alone cannot tell an engine that never cuts (both ends are
 //       late alike, 149 ms seen); (b) is what does.
-// CONTROL: control_batch.sh 2026-10-15, reverted, renderer/audio/audio_output.cpp: cutQueued() never cutting ->
-//       "FAIL: rate cut rule: a change is on the clock within 150 ms of the ask" x5 (223-467 ms), (c) green; cut
-//       only for changes to 2 (followRate) -> "... a speed held 150 ms is on the clock for as long, within 40 ms"
-//       (298.7 ms); AudioTrack::setRate() sleeping 40 ms after waking for 2 -> "... a speed replaced at once never
+// CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted, each alone, phase engineRateCut,
+//       renderer/audio/audio_output.cpp: followRate() never cutting (no cutQueued()) -> "FAIL: rate cut rule: a change
+//       is on the clock within 150 ms of the ask"; cutting only for changes to 2 -> "... a speed held 150 ms is on the
+//       clock for as long, within 40 ms". control_batch.sh 2026-10-15, reverted: AudioTrack::setRate() sleeping 40 ms
+//       after waking for 2 -> "... a speed replaced at once never
 //       reaches the clock"; that plus no cut, with the first ask at +1750 ms (control_run.sh 2026-10-15) -> also
 //       "... the beeps after the replaced speed come at 0.5's spacing" (740.9 ms apart; green 1002.2). Test-side,
 //       2026-10-15: 1500 frames of the captured tone zeroed -> "... the cuts leave no gap and no dip in the tone"
@@ -4568,10 +4571,9 @@ std::pair<double, double> lineThrough(const std::vector<std::pair<double, double
 //       found to the frame. Bound 120 frames (2.5 ms): correct joins read -12..+16 unloaded, +-107 at worst loaded.
 //       A join whose crossfade unmixes to no straight line is not graded at all: taking it as a join at 0 would
 //       pass the 2.5 ms line for a join that was never measured.
-// CONTROL: control_batch.sh 2026-10-15, reverted, phase engineRateJoin, renderer/audio/audio_output.cpp: followRate()'s `from` - 4 ms ->
-//       "FAIL: rate join rule: the new run starts where the old one ends, within 2.5 ms" at all 7 joins read
-//       (-217.0..-248.4 frames; re-run on peekJoin(), held); `from` + 4 ms -> the same line at 5 of 8 (+192.8..+219.0;
-//       three pulled to +106..+119).
+// CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted, phase engineRateJoin,
+//       renderer/audio/audio_output.cpp: followRate()'s `from` 4 ms early -> "FAIL: rate join rule: the new run starts
+//       where the old one ends, within 2.5 ms"; 4 ms late, 2026-10-15 -> the same line.
 // COVERAGE-ASSERT: a crossfade read at two joins leaving 1 and three back to it; the rate-1 ramp is checked
 //       unchanged first. control_batch.sh 2026-10-15: fadeWeight() a hard switch at mid-crossfade
 //       (renderer/audio/audio_decoder.cpp) -> "... a crossfade was read at two joins leaving 1 and three coming back
@@ -4723,10 +4725,11 @@ void runEngineRateJoinChecks() {
 //       ring refills and the cut is taken while frames are still owed; asked after the return, whether the
 //       callback had already skipped ahead would be a race. The return itself (silence to the tone) is a step
 //       by design, so the grading starts 110 frames after it.
-// CONTROL: control_batch.sh 2026-10-15, reverted, phase engineRateUnderrunCut, renderer/audio/audio_output.cpp:
-//       AudioTrack::setRate() sleeping 200 ms after waking for 2 -> "FAIL: underrun cut rule: a speed replaced during
-//       the underrun never reaches the clock"; kCutLeadFrames 40000 (no cut fits) -> "... the change is on the clock
-//       within 150 ms of the sound's return" (256.0 ms).
+// CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted, phase engineRateUnderrunCut,
+//       renderer/audio/audio_output.cpp: cutOnStreamThread() leaving 40000 frames instead of kCutLeadFrames, so that no
+//       cut fits -> "FAIL: underrun cut rule: the change is on the clock within 150 ms of the sound's return".
+//       control_batch.sh 2026-10-15, reverted: AudioTrack::setRate() sleeping 200 ms after waking for 2 -> "... a speed
+//       replaced during the underrun never reaches the clock".
 void runEngineRateUnderrunCutChecks() {
     const char* kGoals = "S15.613 (a cut after an underrun)";
     const std::string rule = "underrun cut rule";
@@ -4894,28 +4897,29 @@ void runWaiting(const char* kGoals, const std::string& rule, const std::vector<W
           fmt("%.0f of %.0f", graded, static_cast<double>(expected.size())));
 }
 
-// CONTROL: control_batch.sh 2026-10-15, reverted, renderer/audio/audio_output.cpp: cutOnStreamThread() not cutting a
-//       segment not yet switched into -> "FAIL: waiting change rule: the asked speed is on the clock within 60 ms of
-//       the start" (360.5 ms), "... no other speed is published once the play starts" (67 readings), "... each beep
-//       is heard on time" and "... every expected beep is heard within 100 ms of its time".
+// CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted: cutOnStreamThread()
+//       (renderer/audio/audio_output.cpp) not cutting a segment not yet switched into (`!entered` answered with no cut)
+//       -> "FAIL: waiting change rule: the asked speed is on the clock within 60 ms of the start" (360.3 ms), "... no
+//       other speed is published once the play starts" (68 readings), "... each beep is heard on time" and "... every
+//       expected beep is heard within 100 ms of its time".
 void runEngineRateWaitingChecks() {
     runWaiting("S15.614 (a change while a play waits)", "waiting change rule", {{2.0, 600}}, false);
 }
 
 // GOAL: S15.614 -- two speeds asked while a play waits (2, then 0.5): neither 1 nor 2 is ever heard.
-// CONTROL: control_batch.sh 2026-10-15, reverted, renderer/audio/audio_output.cpp: cutOnStreamThread() cutting a
-//       not-yet-switched segment only once per process (the second change lost) -> "FAIL: waiting twice rule: each
-//       beep is heard on time", "... every expected beep is heard within 100 ms of its time", and the clock lines
-//       (0.5 on the clock 381.7 ms after the start, 72 readings at another speed).
+// CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted: cutOnStreamThread()
+//       (renderer/audio/audio_output.cpp) cutting a segment not yet switched into only once per process (the second
+//       change lost) -> "FAIL: waiting twice rule: each beep is heard on time", "... every expected beep is heard within
+//       100 ms of its time", and the clock lines (0.5 on the clock 382.1 ms after the start, 72 readings at another
+//       speed).
 void runEngineRateWaitingTwiceChecks() {
     runWaiting("S15.614 (two changes while a play waits)", "waiting twice rule", {{2.0, 700}, {0.5, 400}}, false);
 }
 
 // GOAL: S15.614 -- a looping play waiting to start takes a speed asked meanwhile from its start, as above.
-// CONTROL: control_batch.sh 2026-10-15, reverted, renderer/audio/audio_output.cpp: followRate() never cutting for a
-//       looping anchor (cutQueued() skipped when loopFrom is set) -> "FAIL: waiting loop rule: each beep is heard on
-//       time" and "... every expected beep is heard within 100 ms of its time". On the
-//       `looping` flag (cut skipped when `t.looping`), control_run.sh 2026-10-15: held, beeps -77 to -85 ms.
+// CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted: followRate() (renderer/audio/audio_output.cpp)
+//       never cutting for a looping video's play, which has no marks (cutQueued() only where `t.marked`) -> "FAIL:
+//       waiting loop rule: each beep is heard on time" and "... every expected beep is heard within 100 ms of its time".
 void runEngineRateWaitingLoopChecks() {
     runWaiting("S15.614 (a change while a looping play waits)", "waiting loop rule", {{2.0, 600}}, true);
 }
@@ -4981,11 +4985,10 @@ std::optional<AtEnd> playToEnd(const char* kGoals, int64_t askMs, bool stop) {
 //       the change is trusted for place, since a cut started at the wrong file time puts marks on the clock
 //       that agree with it. Exact placement at the join is S15.615's (the ramp); this grades gross loss or
 //       repeat only. Latency is graded at 150 ms (S15.611's bound for a cut): 61-85 ms measured here.
-// CONTROL: control_batch.sh 2026-10-15, reverted, renderer/audio/audio_output.cpp: service() calling followRate() only
-//       while filling (no cut once the sound has ended) -> "FAIL: rate at end rule: the new speed is on the clock
-//       within 150 ms" (never), "... the remainder is heard once, stretched, ..." (heard at 1 for 207.0 ms) and "...
-//       what was queued is decoded again once" (0 seeks); followRate()'s `from` 60 ms back (heard twice) -> "... the
-//       remainder is heard once, stretched, ..." alone (-32.8 ms). Green: 90.9 ms at 1.
+// CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted, each alone, renderer/audio/audio_output.cpp:
+//       service() calling followRate() only until the feed has Ended (no cut once the sound has ended) -> "FAIL: rate at
+//       end rule: the new speed is on the clock within 150 ms"; followRate()'s `from` 60 ms back (heard twice) -> "...
+//       the remainder is heard once, stretched, ...".
 void runEngineRateAtEndChecks() {
     const char* kGoals = "S15.623 (a speed change after a file's sound ended)";
     const std::string rule = "rate at end rule";
@@ -5039,11 +5042,10 @@ void runEngineRateAtEndChecks() {
     //       end (S15.1004, S15.623). False for no re-decode, two, or a seek anywhere else in the file.
     // WHY-THIS-SHAPE: counting every seek counts the wrap and reads 2 on a correct tree; so the wrap alone
     //       (isPassStartSeek) is set aside, and every other seek is either the re-decode or a failure.
-    // CONTROL: control_batch.sh 2026-10-28, reverted: followRate() skipped once the feed has Ended
-    //       (renderer/audio/audio_output.cpp) -> "FAIL: rate at end rule: what was queued is decoded again once" (0
-    //       re-decodes, 0 seeks), beside the clock and remainder lines; green: 2 seeks, one of them the re-decode.
-    //       The second line, control_batch.sh 2026-10-28, reverted: followRate() seeking to 6 s before its re-decode
-    //       -> "FAIL: rate at end rule: no other sound seek after the late change" (a seek to 5900 ms); green.
+    // CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted, each alone: followRate() skipped once the
+    //       feed has Ended (renderer/audio/audio_output.cpp) -> "FAIL: rate at end rule: what was queued is decoded
+    //       again once", beside the clock line; followRate() seeking to 6 s before its re-decode -> "FAIL: rate at end
+    //       rule: no other sound seek after the late change".
     const auto redecodes = std::count_if(r->seeks.begin(), r->seeks.end(),
                                          [](const probe::SoundSeek& s) { return s.targetNs >= 11'500 * kMs; });
     const auto other = std::count_if(r->seeks.begin(), r->seeks.end(), [](const probe::SoundSeek& s) {
@@ -5059,9 +5061,9 @@ void runEngineRateAtEndChecks() {
 
 // GOAL: S15.623 -- a speed change asked after a non-looping file's sound has fully played out decodes
 //       nothing again: no sound seek and no tone after the file's end. False if the change restarts decoding.
-// CONTROL: control_batch.sh 2026-10-15, reverted, renderer/audio/audio_output.cpp: cutOnStreamThread() cutting
-//       whatever is queued (its `audible` and room tests deleted) -> "FAIL: rate after end rule: a speed change
-//       after the sound played out decodes nothing again" (1 sound seek).
+// CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted: cutOnStreamThread()
+//       (renderer/audio/audio_output.cpp) cutting whatever is queued (its test for a stop and its room test deleted) ->
+//       "FAIL: rate after end rule: a speed change after the sound played out decodes nothing again" (1 sound seek).
 void runEngineRateAfterEndChecks() {
     const char* kGoals = "S15.623 (a speed change after the sound played out)";
     const std::string rule = "rate after end rule";
@@ -5079,8 +5081,8 @@ void runEngineRateAfterEndChecks() {
 // GOAL: S15.623 -- a speed change and stop() asked together while a non-looping file's last 0.2 s is queued:
 //       the stop still fades the sound out (no tone from 100 ms after it) and the stream stops being scheduled
 //       (no buffer queued from 300 ms after it). False if the change's re-decode refills the stopped track.
-// CONTROL: control_batch.sh 2026-10-15, reverted, renderer/audio/audio_output.cpp: end() never setting `stopping` ->
-//       "FAIL: rate at end stop rule: the stream stops being scheduled" (75 buffers). control_batch.sh 2026-10-15:
+// CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted, renderer/audio/audio_output.cpp: end() never setting `stopping` ->
+//       "FAIL: rate at end stop rule: the stream stops being scheduled". control_batch.sh 2026-10-15:
 //       AudioTrack::stop() not sending its request -> "... the stop fades the sound out" (tone ends +321.2 ms after
 //       the stop); a stop segment never switched to or faded for in the callback stayed green (+59.8 ms).
 //       A cut taken after end() (followRate() moved after the request, its newest-segment tests deleted in it and
@@ -5105,9 +5107,10 @@ void runEngineRateAtEndStopChecks() {
 //       as the sound would have played by then at that rate: rate 0.5, anchored at the file's start 1.2 s ago,
 //       starts 0.6 s in, so each beep from 1 s of the file on is heard within 30 ms of the anchor plus twice its
 //       file time. False if the late start skips ahead at 1 (1.2 s in, every beep about 1.2 s early).
-// CONTROL: control_batch.sh 2026-10-14, reverted, phase engineRateLateStart: begin()'s late start skipping
-//       ahead at rate 1 (renderer/audio/audio_output.cpp) -> "FAIL: rate late start rule: every expected beep is
-//       heard within 100 ms of its time" (four beeps) and "... every beep after the late start was graded".
+// CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted, phase engineRateLateStart: begin()'s late start
+//       skipping ahead at rate 1, `startsAt - at` taken without the rate (renderer/audio/audio_output.cpp) -> "FAIL:
+//       rate late start rule: every expected beep is heard within 100 ms of its time" (four beeps) and "... every beep
+//       after the late start was graded".
 void runEngineRateLateStartChecks() {
     const char* kGoals = "S15.594 (a late start at a rate)";
     SoundServer sound(kGoals);
@@ -5162,8 +5165,8 @@ void runUnderrun(const std::string& rule, const char* goals, int stallMs) {
     // COVERAGE-ASSERT: the stall is armed for the decoder's next conversion, so it starts only if the
     //       engine asks for more sound after 600 ms of play -- which one playing 3.8 s of a file must. Without
     //       this an engine that never refills runs dry, never meets the stall, and reaches the skip below.
-    // CONTROL: control_run.sh 2026-10-11, reverted, phase engineLongUnderrun: render()'s `written !=
-    //       p.askedAt` made `p.askedAt == 0` (ask once ever), renderer/audio/audio_output.cpp -> "FAIL: long
+    // CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted, phase engineLongUnderrun: render()'s
+    //       `written != p.askedAt` made `p.askedAt == 0` (ask once ever), renderer/audio/audio_output.cpp -> "FAIL: long
     //       underrun rule: the engine asked the decoder for more sound after 600 ms of play".
     if (stallStarted == 0) {
         check(false, rule + ": the engine asked the decoder for more sound after 600 ms of play",
@@ -5188,9 +5191,10 @@ void runUnderrun(const std::string& rule, const char* goals, int stallMs) {
 // WHY-THIS-SHAPE: the stall is staged in swr_convert, which only the sound decoder calls; 250 ms, so
 //       the stretch without sound stays inside one fill (see S15.512 for a longer one). The dry stretch
 //       is read from the right channel's tone, so a stall that starved nothing is a skip, not a pass.
-// CONTROL: control_run.sh 2026-10-11, reverted: render()'s `p.skipTo = std::max(p.skipTo, position) + 1;`
-//       made a no-op in renderer/audio/audio_output.cpp -> "FAIL: underrun rule: each beep is heard on time"
-//       (five beeps, each +85.36 ms).
+// CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted: a video's frames owed after an underrun not
+//       skipped (`p.skipTo = std::max(p.skipTo, position) + 1;` deleted from render(), renderer/audio/audio_output.cpp)
+//       -> "FAIL: underrun rule: each beep is heard on time" (five beeps, each +85.36 ms). A scene's sound (`alone`)
+//       owes none.
 void runEngineUnderrunChecks() {
     runUnderrun("underrun rule", "S15.506 (frames owed after an underrun)", 250);
 }
@@ -5198,10 +5202,9 @@ void runEngineUnderrunChecks() {
 // GOAL: S15.512 -- after a stall longer than the sound decoded ahead (a second), the sound comes back on
 //       time rather than staying silent. False for a callback that asks for more only on its way below
 //       the low-water mark: owed frames larger than one fill keep it below that mark, so nothing asks again.
-// CONTROL: control_run.sh 2026-10-11, reverted: render() in renderer/audio/audio_output.cpp asking only on
-//       the way below the mark (askedAt used as a flag, cleared when not low) -> "FAIL: long underrun rule:
-//       every expected beep is heard within 100 ms of its time" (four beeps, the nearest sound 1500 to 3000 ms
-//       before; 2922.7 ms without sound).
+// CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted: render() in renderer/audio/audio_output.cpp
+//       asking only on the way below the mark (askedAt used as a flag, cleared when not low) -> "FAIL: long underrun
+//       rule: every expected beep is heard within 100 ms of its time".
 void runEngineLongUnderrunChecks() {
     runUnderrun("long underrun rule", "S15.512 (sound back after a long underrun)", 1000);
 }
@@ -5213,8 +5216,10 @@ void runEngineLongUnderrunChecks() {
 // WHY-THIS-SHAPE: AudioOutput alone. Phase reconnectPlaysOn drives the same loss through the daemon, which
 //       moves a sound that fell behind its pictures with a new play() -- a new serial -- and so covers for
 //       this defect: that phase stays green with the playhead kept.
-// CONTROL: control_run.sh 2026-10-12, reverted: destroyStream's `t.playhead = {};` deleted,
-//       renderer/audio/audio_output.cpp -> "FAIL: engine reconnect rule: once back, the track plays on".
+// CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted, each alone, renderer/audio/audio_output.cpp:
+//       destroyStream()'s `t.playhead = {};` deleted -> "FAIL: engine reconnect rule: the track's sound comes back
+//       within 8 s of its server"; that line forgetting only when the server's next cycle was due and when the sound ran
+//       dry -> "FAIL: engine reconnect rule: once back, the track plays on".
 void runEngineReconnectChecks() {
     const char* kGoals = "S15.513 (a track plays on after its server returns)";
     auto sound = std::make_unique<SoundServer>(kGoals);
@@ -5683,9 +5688,9 @@ bool runSoundIsolationChecks(const std::string& decoy) {
 //       graded. A, the file's last 200 ms, ends its own filling at once, so B is begun at once. The gap is
 //       read by heard time, from 15 ms after A's end to 15 ms before C's switch fade.
 // COVERAGE-ASSERT: A and C are both heard, so a silent track cannot pass the gap.
-// CONTROL: control_run.sh 2026-10-11, reverted: render()'s `next` made `newestStart` alone, in
-//       renderer/audio/audio_output.cpp -> "FAIL: segment rule: nothing is heard between a segment's end and
-//       the next switch" (peak 0.3582, at these offsets). Test-side, control_run.sh, reverted: a 600 ms sleep
+// CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted: `next` in render()'s writtenEnd() made
+//       `newestStart` alone, in renderer/audio/audio_output.cpp -> "FAIL: segment rule: nothing is heard between a
+//       segment's end and the next switch". Test-side, control_run.sh 2026-10-11, reverted: a 600 ms sleep
 //       before publishing C -> "NOT VERIFIED -- S15.520 ...: the test thread published C -50 ms before B's
 //       switch" (a skip, as meant). By hand, earlier: the track made on the soundless bands fixture -> "FAIL:
 //       segment rule: the first segment and the last are heard".
@@ -5732,9 +5737,9 @@ void runQueuedSegmentChecks() {
 // WHY-THIS-SHAPE: the right channel of the long fixture is a steady tone, so any stretch without sound
 //       is a run of zeros; 48 frames (1 ms) is allowed, a fade is not silence.
 // COVERAGE-ASSERT: the window was heard nearly whole (heard frames counted), and the far play is heard.
-// CONTROL: control_run.sh 2026-10-11, reverted, in renderer/audio/audio_output.cpp: service()'s `later`
-//       made `false` -> "FAIL: far play rule: the sound before a far play keeps playing until it" (38805
-//       frames silent); begin()'s top-up `fill(t)` deleted -> the same line (926 frames). Test-side: the
+// CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted, each alone, in renderer/audio/audio_output.cpp:
+//       service()'s `later` made `false`, and begin()'s top-up `fill(t)` deleted -> "FAIL: far play rule: the sound
+//       before a far play keeps playing until it". Test-side: the
 //       window moved before the play -> "FAIL: far play rule: the window before the far play was heard".
 void runFuturePlayChecks() {
     const char* kGoals = "S15.521 (a far play keeps the sound before it)";
@@ -5770,9 +5775,10 @@ void runFuturePlayChecks() {
 //       at full level, a click.
 // WHY-THIS-SHAPE: the 240-frame ramp puts the first 24 frames under a tenth of the level; a ramp spent
 //       in the hold puts them at the tone's 0.35.
-// CONTROL: control_run.sh 2026-10-11, reverted: render()'s `&& p.holdFrames == 0` deleted from the gain
-//       target, renderer/audio/audio_output.cpp -> "FAIL: fade-in rule: a start from silence ramps in from its
-//       first frame" (0.3448). Test-side: the bands fixture -> "FAIL: fade-in rule: the tone was heard".
+// CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted: render()'s `&& p.holdFrames == 0` deleted from
+//       the gain target, renderer/audio/audio_output.cpp -> "FAIL: fade-in rule: a start from silence ramps in from its
+//       first frame" (0.3189). A scene's sound from its beginning (`whole`) starts at full strength instead:
+//       scene_sound_test.cpp. Test-side: the bands fixture -> "FAIL: fade-in rule: the tone was heard".
 void runFadeInChecks() {
     const char* kGoals = "S15.522 (a start from silence ramps in)";
     SoundServer sound(kGoals);
@@ -6146,9 +6152,9 @@ void runOutputsConnectTogetherChecks() {
 //       screen's stream after its connector ("Wallpaper on DP-1"). False if every stream shows the same
 //       name, or the daemon names the monitor's number where it has a connector.
 // CONTROL: control_run.sh 2026-10-11, reverted: ensureStream's media.name made "Wallpaper",
-//       renderer/audio/audio_output.cpp -> both lines red ('Wallpaper' three times); heardTrackLocked's
-//       connector lookup made `if (false && ...)`, backend/daemon/wallpaper_manager.cpp -> "FAIL: stream name
-//       rule: the daemon names a stream after its screen" ('Wallpaper on monitor 0').
+//       renderer/audio/audio_output.cpp -> both lines red ("Wallpaper" three times). control_batch.sh 2026-12-26 (T82c),
+//       Lavapipe, reverted: soundName() (backend/daemon/wallpaper_manager.cpp) not looking the screen's name up ->
+//       "FAIL: stream name rule: the daemon names a stream after its screen" ("Wallpaper on monitor 0").
 void runStreamNameChecks() {
     const char* kGoals = "S15.532 (stream names)";
     SoundServer sound(kGoals);
@@ -6352,13 +6358,12 @@ void runResumeChecks() {
 //       the first pass was heard.
 // COVERAGE-ASSERT: the soundless session held its file before the release.
 // CONTROL: control_run.sh 2026-10-11, reverted: advanceSessionLocked's Parked branch disabled,
-//       backend/daemon/wallpaper_manager.cpp -> "FAIL: parked rule: a heard file with one picture plays its
-//       sound" (nothing heard within 5 s), and the soundless release line (1 descriptor); fill()'s loop
-//       return disabled, renderer/audio/audio_output.cpp -> "FAIL: parked rule: and loops it past the
-//       sound's end" alone (peak 0.0000); begin()'s notice of the
-//       open made a bare `t.content.store(...)`, renderer/audio/audio_output.cpp -- no round then reads the
-//       track's None -> "FAIL: parked rule: a heard one-picture file with no sound is still released"
-//       (1 descriptor); this one re-run via control_batch.sh, --phase '^parked$', 2026-10-18, NVIDIA.
+//       backend/daemon/wallpaper_manager.cpp -> "FAIL: parked rule: a heard file with one picture plays its sound"
+//       (nothing heard within 5 s), and the soundless release line (1 descriptor). control_batch.sh 2026-12-26 (T82c),
+//       Lavapipe, reverted, phase parked, each alone, renderer/audio/audio_output.cpp: fill() taking the short read at a
+//       loop's wrap for the sound's end -> "FAIL: parked rule: and loops it past the sound's end"; begin()'s notice of
+//       the open made a bare `t.content.store(...)`, so that no round reads the track's None -> "FAIL: parked rule: a
+//       heard one-picture file with no sound is still released".
 //       Test-side, by hand, earlier: counting held at 3 s -> the "held" line.
 void runParkedChecks() {
     const char* kGoals = "S15.537 (a one-picture file's sound)";
@@ -7633,7 +7638,7 @@ void runPendingStopChecks() {
     // WHY-THIS-SHAPE: stage() proves no picture was drawn in the second after the change, so whatever reached the
     //       stream in that second came through the still-decoding path. The rename is read at
     //       pw_stream_update_properties, not inferred from a level two screens would share.
-    // CONTROL: control_batch.sh 2026-10-29, phase pendingStop, reverted: the Pending path's
+    // CONTROL: control_batch.sh 2026-12-26 (T82d), NVIDIA, phase pendingStop, reverted: the Pending path's
     //       `track = heardTrackLocked(heardOn, session, sound);` made `track = session.audio.get();`
     //       (backend/daemon/wallpaper_manager.cpp) -> "FAIL: pending stop rule: half volume is heard quieter while
     //       a picture decodes" and "... DP-2's focus renames the stream while a picture decodes"; green.
@@ -8118,8 +8123,8 @@ CleanRun runRestoredWithDeath(const std::string& heard, bool slow, std::chrono::
         }
     } remove{dir};
     std::ofstream(dir / "config.json")
-        << nlohmann::json{{"version", 1},
-                          {"monitors", nlohmann::json::array({{{"monitor_id", 0}, {"type", "video"}, {"path", heard}}})}}
+        << soundGoesOn(nlohmann::json{{"version", 1},
+                                      {"monitors", nlohmann::json::array({{{"monitor_id", 0}, {"type", "video"}, {"path", heard}}})}})
                .dump();
     std::ofstream(dir / "state" / "playing.json")
         << nlohmann::json{{"run", "earlier"},
@@ -8756,8 +8761,8 @@ void runLateTimedChecks() {
         }
     } remove{dir};
     std::ofstream(dir / "config.json")
-        << nlohmann::json{{"version", 1},
-                          {"monitors", nlohmann::json::array({{{"monitor_id", 0}, {"type", "video"}, {"path", heard}}})}}
+        << soundGoesOn(nlohmann::json{{"version", 1},
+                                      {"monitors", nlohmann::json::array({{{"monitor_id", 0}, {"type", "video"}, {"path", heard}}})}})
                .dump();
     std::ofstream(dir / "state" / "playing.json")
         << nlohmann::json{{"run", "earlier"},
@@ -9985,9 +9990,10 @@ void runParkedSoundFailsChecks() {
 // WHY-THIS-SHAPE: a one-picture file, whose screen asks for no round after its picture: only the lost stream
 //       itself can bring the one that plans the restart. No consumer holds the picture, so no screen is seen
 //       and the sound alone can put the restart off; it is watched for three quiet times past its moment.
-// CONTROL: control_batch.sh 2026-12-13, NVIDIA, --phase coveredSound, each alone, restored green:
-//       backend/daemon/wallpaper_manager.cpp restartNoticedLocked() not counting a sound alone -> "FAIL: covered
-//       sound rule: no restart while the sound server fetches a wallpaper's sound"; renderer/audio/audio_output.cpp
+// CONTROL: each alone, restored green, phase coveredSound: control_batch.sh 2026-12-26 (T82c), Lavapipe:
+//       backend/daemon/wallpaper_manager.cpp restartNoticedLocked() not counting a video's sound (`sounds`; a scene's,
+//       `sceneSounds`, is not graded here) -> "FAIL: covered
+//       sound rule: no restart while the sound server fetches a wallpaper's sound"; 2026-12-13, NVIDIA: renderer/audio/audio_output.cpp
 //       dropStream() not telling of a stream that was served -> "FAIL: covered sound rule: the restart happens once
 //       the sound server is lost".
 void runCoveredSoundChecks() {
@@ -10326,9 +10332,9 @@ void runParkedFailedReopenChecks() {
 // COVERAGE-ASSERT: the file was heard at volume 1 before the change.
 // CONTROL: control_run.sh 2026-10-12, reverted, backend/daemon/wallpaper_manager.cpp: `&& volume > 0.0f`
 //       taken out of SoundWanted::audible() (wallpaper_manager.h) -> "FAIL: volume zero rule: a parked file
-//       at volume 0 is released" (2 descriptors) and "... decodes nothing" (117 conversions); reopenVideosLocked's
-//       SoundWanted built without its `wallpaperVolume(...)` argument -> "FAIL: volume zero rule: and is not
-//       opened again at volume 0" (2 opens) alone.
+//       at volume 0 is released" (2 descriptors) and "... decodes nothing" (117 conversions). control_batch.sh
+//       2026-12-26 (T82c), Lavapipe, reverted: reopenVideosLocked's SoundWanted built without its `wallpaperVolume(...)`
+//       argument -> "FAIL: volume zero rule: and is not opened again at volume 0".
 void runParkedVolumeZeroChecks() {
     const char* kGoals = "S15.554 (volume 0 releases a one-picture file)";
     SoundServer sound(kGoals);
@@ -10483,10 +10489,9 @@ void runDeferredPlayChecks() {
 //       the seek graded is the first after the new stream is made, which begin() does just before its
 //       seek, so a loop's own wrap-round seek before the error cannot be the one graded.
 // COVERAGE-ASSERT: a new stream was made after the error, and a seek followed it.
-// CONTROL: control_run.sh 2026-10-11, reverted: begin()'s `if (anchor.loop) at = std::max(...)` deleted,
-//       renderer/audio/audio_output.cpp -> "FAIL: loop re-begin rule: a loop begun again starts at its from"
-//       (the first seek targets 7926.2 ms into a 2 s file). Re-run with begin() handing the loop
-//       to the decoder (control_run.sh 2026-10-15): held, 7925.6 ms.
+// CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted: begin()'s `at = std::max(at, now)` not done for
+//       a loop (`anchor.loop ||` deleted), renderer/audio/audio_output.cpp -> "FAIL: loop re-begin rule: a loop begun
+//       again starts at its from" (the first seek targets 7905.0 ms into a 2 s file).
 void runLoopRebeginChecks() {
     const char* kGoals = "S15.548 (a re-begun loop starts at its from)";
     SoundServer sound(kGoals);
@@ -10543,7 +10548,7 @@ void runLoopRebeginChecks() {
 // CONTROL: control_run.sh 2026-10-12, reverted, renderer/audio/audio_output.cpp: run()'s exit loop without
 //       its setContent -> "FAIL: stopped output rule: a track playing when the output stopped reads Failed",
 //       "... a track made as it stopped ..." and "... the stop was noticed" (1 notice before, 1 after); that
-//       setContent's `Failed` made `None` -> the first two lines (both read None); track()'s refusal storing
+//       setContent's `Failed` made `None` -> the first two lines (both read None); track()'s refusal, again 2026-12-26 (T82c), storing
 //       `None` -> "... a track made after it stopped reads Failed" alone; run()'s exit without
 //       `m_stopping.store(true...)` -> the same line alone (it stayed Unknown).
 void runStoppedOutputChecks() {
@@ -10596,7 +10601,7 @@ void runStoppedOutputChecks() {
 // CONTROL: control_run.sh 2026-10-11, reverted, in renderer/audio/audio_decoder.cpp: kSeekPreroll 0 ->
 //       "FAIL: decoder rule: a seek to the start puts the beep where it lies" (frame 1024); the
 //       `if (gap < 0) m_dropFrames = ...` deleted -> "a seek to a beep mid-file" (4994) and "a seek between
-//       beeps" (17730, wanted 12000); openCodec's no-stream `return false` deleted -> "a file with no sound threw".
+//       beeps" (17730, wanted 12000); 2026-12-26 (T82c), openCodec's no-stream `return false` deleted -> "a file with no sound threw".
 //       The `first >= 0` requirement: control_run.sh 2026-10-11, reverted, read() made to return silence of the
 //       same length -> "FAIL: decoder rule: a seek to the start puts the beep where it lies" (frame -1, wanted
 //       0), and the mid-file and between-beeps lines.
@@ -11450,9 +11455,10 @@ void runDecoderRateChecks() {
 //       interposed. Twenty seconds asked of a twelve-second file, so a decoder that took the failure for
 //       the end returns short and silent rather than throwing.
 // COVERAGE-ASSERT: exactly one descriptor on the file (the decoder's) before it is replaced.
-// CONTROL: control_run.sh 2026-10-11, reverted: decodeMore's test made `err != AVERROR_EOF &&
-//       !avio_feof(...)` alone, renderer/audio/audio_decoder.cpp -> "FAIL: read error rule: a failed read
-//       throws a content error naming the read" (1.86 s read, then no throw). The one-descriptor guard has no
+// CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted: readPacket()'s test
+//       (renderer/audio/audio_decoder.cpp) made `err != AVERROR_EOF && !avio_feof(...)` alone -> "FAIL: read error rule:
+//       a failed read
+//       throws a content error naming the read" (2.18 s read, then no throw). The one-descriptor guard has no
 //       control: it reports not verified, and no harness input this file holds opens a second descriptor.
 void runDecoderReadErrorChecks() {
     const char* kGoals = "S15.525 (a failed read is not the end)";
@@ -11535,9 +11541,9 @@ void runDecoderSeekStartChecks() {
 // GOAL: S15.534 -- the sound decoder refuses a playlist (an ffconcat script) in the picture decoder's
 //       words, "a list of other files". False if the two decoders' refusals differ, so one file is
 //       reported two ways.
-// CONTROL: control_run.sh 2026-10-11, reverted: AudioDecoder::openContainer given its own open sequence
-//       back, renderer/audio/audio_decoder.cpp -> "FAIL: playlist rule: the sound decoder refuses a playlist as
-//       the picture decoder does" ("cannot open the wallpaper (Operation not permitted)").
+// CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted: AudioDecoder::openContainer() given its own
+//       open sequence, renderer/audio/audio_decoder.cpp -> "FAIL: playlist rule: the sound decoder refuses a playlist as
+//       the picture decoder does".
 void runDecoderPlaylistChecks() {
     const char* tmp = std::getenv("TMPDIR");
     const std::string list = std::string(tmp != nullptr && *tmp != '\0' ? tmp : "/tmp") + "/audio-playlist-" +
@@ -11629,7 +11635,7 @@ struct CrashScene {
         path = video;
         nlohmann::json monitors = nlohmann::json::array();
         monitors.push_back({{"monitor_id", 0}, {"type", "video"}, {"path", video}});
-        std::ofstream(configFile) << nlohmann::json{{"version", 1}, {"monitors", monitors}}.dump();
+        std::ofstream(configFile) << soundGoesOn(nlohmann::json{{"version", 1}, {"monitors", monitors}}).dump();
         return std::filesystem::exists(configFile);
     }
     // Runs one child; false, with a harness fault said, unless it died of SIGSEGV as staged.
@@ -11747,9 +11753,9 @@ void runSoundFaultOutsideChecks() {
 //       guard, so a file whose teardown crashes kills the daemon at every release and is never refused.
 // WHY-THIS-SHAPE: the fault is staged in swr_free, the decoder's first teardown call, armed after the
 //       screen is hidden and before the one-second release closes the track.
-// CONTROL: control_run.sh 2026-10-11, reverted: destroyStream's closeDecoder(t) made a bare
-//       `t.decoder.reset()`, renderer/audio/audio_output.cpp -> "FAIL: sound fault rule: a fault closing a
-//       released track's decoder names the video" (names no video).
+// CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted: destroyStream's closeDecoder(t) made a bare
+//       `t.decoder.reset()`, renderer/audio/audio_output.cpp -> "FAIL: sound fault rule: a fault closing a released
+//       track's decoder names the video" (names no video).
 void runSoundFaultRoutineCloseChecks() {
     const char* kGoals = "S15.510 (a death closing a released track's decoder is blamed)";
     SoundServer sound(kGoals, false);
@@ -12748,10 +12754,10 @@ void runEngineRateToEndChecks() {
 //       brings each later pass ~6 ms earlier than the one before.
 // WHY-THIS-SHAPE: graded against the anchor, so loss accumulates over passes instead of hiding in a re-anchor;
 //       three passes put a per-loop loss of 6 ms past the bound.
-// CONTROL: control_run.sh 2026-10-15, reverted, phase engineRateLoopEnd, renderer/audio/audio_output.cpp:
-//       begin() not handing the loop to the decoder (setLoop(nullopt)) and fill() seeking back at the stream's end,
-//       which rebuilds the stretcher at each wrap -> "FAIL: rate loop end rule: each beep is heard on
-//       time" (passes 1-3 start -6.21, -12.46, -18.71 ms; -30.25 at worst). Green: -6.68 / -10.93 / -6.68, worst -15.64.
+// CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted, phase engineRateLoopEnd,
+//       renderer/audio/audio_output.cpp: begin() not handing the loop to the decoder (setLoop(nullopt)) and fill()
+//       seeking back at the stream's end, which rebuilds the stretcher at each wrap -> "FAIL: rate loop end rule: each
+//       beep is heard on time" (up to -37.82 ms). Unbroken, -15.64 ms at worst.
 // COVERAGE-ASSERT: twelve beeps graded.
 void runEngineRateLoopEndChecks() {
     const char* kGoals = "S15.627 (a looping play at 0.5 loses nothing at each loop)";
@@ -12788,12 +12794,12 @@ void runEngineRateLoopEndChecks() {
 // WHY-THIS-SHAPE: the decoder alone, so the sound server's timing is not in the number. The length is graded as
 //       where each wrap falls against k whole passes, not each pass on its own: atempo's own ~5 ms swing per pass
 //       does not add up, a loss at the wrap does. A wrap is a read placed more than 1 s before the one before.
-// CONTROL: control_run.sh 2026-10-15, reverted, phase decoderLoopWrap, renderer/audio/audio_decoder.cpp:
-//       read() not stopping at a pass's end (`&& from[take] < end` deleted) -> "FAIL: decoder loop wrap rule, rate
-//       0.5: no read runs past the end of its pass" (11.3 ms; 16.8 at 2); fetch()'s wrap seeking 20 ms past the
-//       loop's start -> "... each wrap falls on the line of whole passes" (-71.2 ms at 0.5, -21.5 at 2); a wrap's
-//       pass counted 2400 frames late -> "... no read runs past the end of its pass" (49.9 ms). Green: past 10 s
-//       0.76 / 0.00 ms, wraps -4.1 / -1.5 ms at worst.
+// CONTROL: phase decoderLoopWrap, renderer/audio/audio_decoder.cpp. control_run.sh 2026-10-15, reverted: read()
+//       not stopping at a pass's end (`&& from[take] < end` deleted) -> "FAIL: decoder loop wrap rule, rate 0.5: no read
+//       runs past the end of its pass" (11.3 ms; 16.8 at 2). control_batch.sh 2026-12-26 (T82c), Lavapipe, reverted:
+//       fetch()'s wrap seeking 20 ms past the loop's start -> "... each wrap falls on the line of whole passes"; a
+//       wrap's pass counted 2400 frames late -> "... no read runs past the end of its pass". Unbroken: past 10 s 0.76 /
+//       0.00 ms, wraps -4.1 / -1.5 ms at worst.
 // COVERAGE-ASSERT: exactly three wraps seen per rate, over a hundred reads.
 void runDecoderLoopWrapChecks() {
     try {

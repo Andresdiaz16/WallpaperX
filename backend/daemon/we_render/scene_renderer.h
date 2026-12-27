@@ -9,7 +9,7 @@
 // apply() gave: keyframe animations, sprite sheets and the shaders' g_Time move with the time, bound
 // values with the settings, and what the scene's scripts gave a value stands before either. A puppet's layer is drawn on
 // its mesh, bent on the GPU by its skeleton as its animation layers pose it. A particle layer's systems run on the processor
-// (particle_motion.h) and are each drawn at once, a quad a particle. What it does not draw yet -- some particle systems, sound, puppets' morph shapes, a layer on a puppet that cannot be drawn -- is skipped and listed by notDrawn(), and so
+// (particle_motion.h) and are each drawn at once, a quad a particle. What it does not draw yet -- some particle systems, puppets' morph shapes, a layer on a puppet that cannot be drawn -- is skipped and listed by notDrawn(), and so
 // is a layer or an effect this renderer refuses; neither fails the scene.
 //
 // It starts the scripts (SceneScripting) and draws what they gave; scripts() is for the scene's clock to run
@@ -62,6 +62,7 @@
 #include "daemon/we_compat/picture_copy.h"
 #include "daemon/we_compat/texture_plan.h"
 #include "daemon/we_scripts/scene_scripts.h"
+#include "scene_sounds.h"
 #include "scene_video.h"
 #include "we_project.h"
 
@@ -153,6 +154,8 @@ struct SceneScripting {
     std::shared_ptr<SceneScripts> scripts;
     // Its particles to go on with, in the same way: a renderer built again as the scene plays draws every particle where it was.
     std::shared_ptr<SceneParticles> particles;
+    // Its sounds, in the same way, as long as they are those of `scripts`.
+    std::shared_ptr<SceneSounds> sounds;
 };
 
 // Thrown by the constructor when a copy SceneMemory::copies gave could not be read after all: the scene
@@ -283,6 +286,10 @@ public:
     void putToUse();
     // The same of its particles (SceneScripting::particles); null for a scene that draws none.
     const std::shared_ptr<SceneParticles>& sharedParticles() const { return m_particles; }
+    // The same of its sounds (SceneScripting::sounds), which whoever keeps the scene's clock brings on; null for a scene without any, or
+    // not given the means to run it.
+    const std::shared_ptr<SceneSounds>& sharedSounds() const { return m_sounds; }
+    SceneSounds* sounds() const { return m_sounds.get(); }
     // Another one after what the scripts change of the picture, after another album picture where one is shown, after a video's next
     // picture, there or decoded at last, and after other levels of the sound where something seen moves with it: not after what
     // nobody sees, a hidden layer's place or a field not drawn.
@@ -891,6 +898,7 @@ private:
     std::vector<Lender> m_lenders;
     bool m_thinnedAnew = false;
     std::shared_ptr<SceneParticles> m_particles;
+    std::shared_ptr<SceneSounds> m_sounds;
     // What stepParticles() left to draw, over every system shown: one a sprite, and one a piece of a rope.
     std::uint32_t m_particleQuads = 0;
     // stepParticles()'s, by system: of those drawn, and of those that are only run.

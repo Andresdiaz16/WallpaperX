@@ -1419,8 +1419,8 @@ std::string DbusService::getStatus() {
     status["picture_settings"] = true;
 
     // `enabled` is null for a setting a newer build wrote, which this one keeps and treats as on.
-    // `heard` is what the three levels and the screen's focus report come to now; it does not say
-    // whether the wallpaper has sound to play.
+    // `heard` is what the three levels, the screen's focus report and whether its wallpaper runs come to now; it
+    // does not say whether the wallpaper has sound to play.
     nlohmann::json monitorSound = nlohmann::json::object();
     for (const auto& [monitorId, monitor] : snap.monitorSound) {
         monitorSound[std::to_string(monitorId)] = {
