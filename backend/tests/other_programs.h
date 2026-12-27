@@ -11,6 +11,9 @@
 
 #include <pipewire/pipewire.h>
 #include <spa/param/audio/format-utils.h>
+#include <spa/param/props.h>
+#include <spa/pod/builder.h>
+#include <spa/pod/iter.h>
 
 #include <algorithm>
 #include <chrono>
@@ -32,6 +35,12 @@ namespace wallpaperx::testing::other_app {
 class OtherPrograms {
 public:
     enum class Kind { Plays, Records, PassesOn, Noise };
+    // Of a stream, as the server keeps it for the desktop's volume list; what is left out is left as it is.
+    struct Volume {
+        std::optional<bool> mute = std::nullopt;
+        std::optional<float> whole = std::nullopt;
+        std::vector<float> channels = {};
+    };
 
     OtherPrograms() {
         pw_init(nullptr, nullptr);
@@ -85,10 +94,12 @@ public:
             pw_proxy_destroy(reinterpret_cast<pw_proxy*>(std::exchange(m_registry, nullptr)));
         }
         if (m_core != nullptr) pw_core_disconnect(std::exchange(m_core, nullptr));
+        if (m_volumeList != nullptr) pw_core_disconnect(std::exchange(m_volumeList, nullptr));
     }
 
-    // A program's stream, once the server runs it; false, as a harness fault, when it does not.
-    bool start(const std::string& name, Kind kind = Kind::Plays) {
+    // A program's stream, once the server runs it; false, as a harness fault, when it does not. With `already`, its
+    // volume is that before it begins to play.
+    bool start(const std::string& name, Kind kind = Kind::Plays, const std::optional<Volume>& already = std::nullopt) {
         const int before = running(name);
         bool made = false;
         {
@@ -121,9 +132,19 @@ public:
                 info.position[1] = SPA_AUDIO_CHANNEL_FR;
                 const spa_pod* params[1] = {spa_format_audio_raw_build(&builder, SPA_PARAM_EnumFormat, &info)};
                 made = pw_stream_connect(stream->stream, kind == Kind::Records ? PW_DIRECTION_INPUT : PW_DIRECTION_OUTPUT,
-                                         PW_ID_ANY, PW_STREAM_FLAG_MAP_BUFFERS, params, 1) == 0;
+                                         PW_ID_ANY,
+                                         static_cast<pw_stream_flags>(PW_STREAM_FLAG_MAP_BUFFERS | (already ? PW_STREAM_FLAG_INACTIVE : 0)),
+                                         params, 1) == 0;
                 m_streams.push_back(std::move(stream));
             }
+        }
+        if (made && already) {
+            if (!volume(name, *already)) return false;
+            if (running(name) != before) {
+                harnessFailure("the stream named " + name + " played before its volume was set");
+                return false;
+            }
+            activate(name, true);
         }
         if (made && waitFor(5s, [&] { return running(name) > before; })) return true;
         harnessFailure("the server did not run the stream named " + name);
@@ -138,11 +159,53 @@ public:
         std::lock_guard<std::mutex> lock(m_recordedMutex);
         return m_recorded.size() / 2;
     }
-    void pause(const std::string& name) {
-        const Locked locked(m_loop);
-        for (auto& stream : m_streams) {
-            if (stream->name == name) pw_stream_set_active(stream->stream, false);
-        }
+    void pause(const std::string& name) { activate(name, false); }
+    // Sets it at the server from outside the program, as a volume list does, and waits until the server says so;
+    // false, as a harness fault, when it does not.
+    bool volume(const std::string& name, const Volume& to) {
+        const auto node = [&]() -> Node* {
+            for (auto& [id, one] : m_nodes) {
+                if (one.name == name) return &one;
+            }
+            return nullptr;
+        };
+        const auto set = [&] {
+            const Locked locked(m_loop);
+            Node* const at = node();
+            if (at == nullptr) return false;
+            uint32_t wanted[] = {SPA_PARAM_Props};
+            pw_node_subscribe_params(reinterpret_cast<pw_node*>(at->proxy), wanted, 1);
+            // Over a connection of its own: set over the stream's, the server tells nobody. Made only here, since the
+            // phase connection counts the server's clients.
+            if (m_volumeList == nullptr) m_volumeList = pw_context_connect(m_context, nullptr, 0);
+            pw_registry* const registry = m_volumeList != nullptr ? pw_core_get_registry(m_volumeList, PW_VERSION_REGISTRY, 0) : nullptr;
+            if (registry == nullptr) return false;
+            auto* const proxy = static_cast<pw_node*>(pw_registry_bind(registry, pw_proxy_get_bound_id(at->proxy), PW_TYPE_INTERFACE_Node, PW_VERSION_NODE, 0));
+            pw_proxy_destroy(reinterpret_cast<pw_proxy*>(registry));
+            if (proxy == nullptr) return false;
+            uint8_t buffer[1024];
+            spa_pod_builder b = SPA_POD_BUILDER_INIT(buffer, sizeof buffer);
+            spa_pod_frame frame{};
+            spa_pod_builder_push_object(&b, &frame, SPA_TYPE_OBJECT_Props, SPA_PARAM_Props);
+            if (to.mute) spa_pod_builder_add(&b, SPA_PROP_mute, SPA_POD_Bool(*to.mute), 0);
+            if (to.whole) spa_pod_builder_add(&b, SPA_PROP_volume, SPA_POD_Float(*to.whole), 0);
+            if (!to.channels.empty()) {
+                spa_pod_builder_prop(&b, SPA_PROP_channelVolumes, 0);
+                spa_pod_builder_array(&b, sizeof(float), SPA_TYPE_Float, static_cast<uint32_t>(to.channels.size()), to.channels.data());
+            }
+            const bool sent = pw_node_set_param(proxy, SPA_PARAM_Props, 0, static_cast<const spa_pod*>(spa_pod_builder_pop(&b, &frame))) >= 0;
+            pw_proxy_destroy(reinterpret_cast<pw_proxy*>(proxy));
+            return sent;
+        };
+        const auto told = [&] {
+            const Locked locked(m_loop);
+            const Node* const at = node();
+            return at != nullptr && (!to.mute || at->volume.mute == to.mute) && (!to.whole || at->volume.whole == to.whole) &&
+                   (to.channels.empty() || at->volume.channels == to.channels);
+        };
+        if (waitFor(5s, [&] { return present(name) == 1; }) && set() && waitFor(5s, told)) return true;
+        harnessFailure("the server did not take the volume set for the stream named " + name);
+        return false;
     }
     void end(const std::string& name) {
         const Locked locked(m_loop);
@@ -194,7 +257,15 @@ private:
         pw_proxy* proxy = nullptr;
         spa_hook listener{};
         std::optional<pw_node_state> state;
+        Volume volume;  // told once volume() has asked for it
     };
+
+    void activate(const std::string& name, bool yes) {
+        const Locked locked(m_loop);
+        for (auto& stream : m_streams) {
+            if (stream->name == name) pw_stream_set_active(stream->stream, yes);
+        }
+    }
 
     int count(const std::string& name, bool running) const {
         const Locked locked(m_loop);
@@ -240,9 +311,26 @@ private:
             pw_node_events e{};
             e.version = PW_VERSION_NODE_EVENTS;
             e.info = [](void* at, const pw_node_info* info) { static_cast<Node*>(at)->state = info->state; };
+            e.param = &OtherPrograms::onNodeParam;
             return e;
         }();
         pw_node_add_listener(reinterpret_cast<pw_node*>(node.proxy), &node.listener, &events, &node);
+    }
+    static void onNodeParam(void* data, int, uint32_t id, uint32_t, uint32_t, const spa_pod* param) {
+        if (id != SPA_PARAM_Props || param == nullptr) return;
+        Volume& volume = static_cast<Node*>(data)->volume;
+        bool mute = false;
+        float whole = 0;
+        const spa_pod_prop* prop = spa_pod_find_prop(param, nullptr, SPA_PROP_mute);
+        if (prop != nullptr && spa_pod_get_bool(&prop->value, &mute) == 0) volume.mute = mute;
+        prop = spa_pod_find_prop(param, nullptr, SPA_PROP_volume);
+        if (prop != nullptr && spa_pod_get_float(&prop->value, &whole) == 0) volume.whole = whole;
+        prop = spa_pod_find_prop(param, nullptr, SPA_PROP_channelVolumes);
+        if (prop != nullptr) {
+            float each[SPA_AUDIO_MAX_CHANNELS];
+            const uint32_t count = spa_pod_copy_array(&prop->value, SPA_TYPE_Float, each, SPA_AUDIO_MAX_CHANNELS);
+            volume.channels.assign(each, each + count);
+        }
     }
     static void onGlobalRemove(void* data, uint32_t id) {
         auto& self = *static_cast<OtherPrograms*>(data);
@@ -257,6 +345,7 @@ private:
     pw_thread_loop* m_loop = nullptr;
     pw_context* m_context = nullptr;
     pw_core* m_core = nullptr;
+    pw_core* m_volumeList = nullptr;
     pw_registry* m_registry = nullptr;
     spa_hook m_registryListener{};
     // A map: a listener points into its entry.

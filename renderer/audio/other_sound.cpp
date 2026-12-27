@@ -5,11 +5,15 @@
 #include "sound_connection.h"
 
 #include <pipewire/pipewire.h>
+#include <spa/param/audio/raw.h>
+#include <spa/param/props.h>
+#include <spa/pod/iter.h>
 #include <spa/utils/hook.h>
 
 #include <algorithm>
 #include <atomic>
 #include <map>
+#include <optional>
 #include <string_view>
 #include <utility>
 
@@ -22,7 +26,11 @@ struct OtherSound::State final : SoundServerConnection::User {
         pw_proxy* proxy = nullptr;
         spa_hook listener{};
         bool running = false;
-        bool passesOn = false;
+        std::optional<bool> passesOn;
+        // Until its volume is told, right after the rest, it is taken to be heard.
+        bool silenced = false;
+
+        bool counts() const { return running && !passesOn.value_or(false) && !silenced; }
     };
 
     std::function<void()> changed;
@@ -48,6 +56,7 @@ struct OtherSound::State final : SoundServerConnection::User {
     static void onGlobal(void* data, uint32_t id, uint32_t, const char* type, uint32_t, const spa_dict* props);
     static void onGlobalRemove(void* data, uint32_t id);
     static void onNodeInfo(void* data, const pw_node_info* info);
+    static void onNodeParam(void* data, int, uint32_t id, uint32_t, uint32_t, const spa_pod* param);
 };
 
 OtherSound::State::State(std::function<void(const std::string&)> log, std::function<void()> changed)
@@ -96,6 +105,7 @@ void OtherSound::State::add(uint32_t id) {
         pw_node_events e{};
         e.version = PW_VERSION_NODE_EVENTS;
         e.info = &onNodeInfo;
+        e.param = &onNodeParam;
         return e;
     }();
     pw_node_add_listener(reinterpret_cast<pw_node*>(stream.proxy), &stream.listener, &events, &stream);
@@ -110,8 +120,7 @@ void OtherSound::State::remove(uint32_t id) noexcept {
 }
 
 void OtherSound::State::settle() noexcept {
-    const bool now = std::any_of(streams.begin(), streams.end(),
-                                 [](const auto& entry) { return entry.second.running && !entry.second.passesOn; });
+    const bool now = std::any_of(streams.begin(), streams.end(), [](const auto& entry) { return entry.second.counts(); });
     if (playing.exchange(now, std::memory_order_acq_rel) == now) return;
     try {
         changed();
@@ -139,9 +148,34 @@ void OtherSound::State::onNodeInfo(void* data, const pw_node_info* info) {
     auto& stream = *static_cast<Stream*>(data);
     if ((info->change_mask & PW_NODE_CHANGE_MASK_PROPS) != 0) {
         // Shared with the stream that takes in what this one passes on. A stream of an application's own has none.
-        stream.passesOn = !soundProperty(info->props, PW_KEY_NODE_LINK_GROUP).empty();
+        const bool passesOn = !soundProperty(info->props, PW_KEY_NODE_LINK_GROUP).empty();
+        if (std::exchange(stream.passesOn, passesOn) != passesOn && !passesOn) {
+            uint32_t wanted[] = {SPA_PARAM_Props};
+            pw_node_subscribe_params(reinterpret_cast<pw_node*>(stream.proxy), wanted, 1);
+        }
     }
     if ((info->change_mask & PW_NODE_CHANGE_MASK_STATE) != 0) stream.running = info->state == PW_NODE_STATE_RUNNING;
+    stream.owner->settle();
+}
+
+void OtherSound::State::onNodeParam(void* data, int, uint32_t id, uint32_t, uint32_t, const spa_pod* param) {
+    if (id != SPA_PARAM_Props || param == nullptr) return;
+    // softMute and softVolumes are left out: what they say can be out of date, zero while the stream is heard.
+    const spa_pod_prop* const mute = spa_pod_find_prop(param, nullptr, SPA_PROP_mute);
+    const spa_pod_prop* const volume = spa_pod_find_prop(param, nullptr, SPA_PROP_volume);
+    const spa_pod_prop* const channels = spa_pod_find_prop(param, nullptr, SPA_PROP_channelVolumes);
+    if (mute == nullptr && volume == nullptr && channels == nullptr) return;
+    bool muted = false;
+    float whole = 1;
+    float each[SPA_AUDIO_MAX_CHANNELS];
+    uint32_t count = 0;
+    if (mute != nullptr) spa_pod_get_bool(&mute->value, &muted);
+    if (volume != nullptr) spa_pod_get_float(&volume->value, &whole);
+    if (channels != nullptr) count = spa_pod_copy_array(&channels->value, SPA_TYPE_Float, each, SPA_AUDIO_MAX_CHANNELS);
+    // Without any channel's volume, as before one is first set, all are full.
+    const bool allOff = count != 0 && std::all_of(each, each + count, [](float one) { return one <= 0; });
+    auto& stream = *static_cast<Stream*>(data);
+    stream.silenced = muted || whole <= 0 || allOff;
     stream.owner->settle();
 }
 

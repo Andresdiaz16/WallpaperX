@@ -9,9 +9,11 @@
 namespace wallpaperx {
 
 // Whether another application plays sound, as the PipeWire server tells it: a playback stream of its own is
-// running there. A stream WallpaperX plays, from any process, is not counted, nor one that only passes on
-// what others play, such as an equalizer's, which would carry our own sound back as another's. What the
-// streams hold is not read, so one kept running with silence in it counts.
+// running there, neither muted nor turned down to nothing, as the desktop's volume list does it. A stream
+// WallpaperX plays, from any process, is not counted, nor one that only passes on what others play, such as an
+// equalizer's, which would carry our own sound back as another's. What the streams hold is not read, so one
+// kept running with silence in it counts, as that of an application muted by its own button may be. Nor is the
+// output device's own volume: while that is off nothing is heard, the wallpaper no more than the others.
 //
 // It lists the server's streams and is told of each change: nothing is recorded, no stream is made, and
 // nothing is asked again and again but a server that refuses, every few seconds. The connection lives as long

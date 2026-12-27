@@ -193,8 +193,9 @@ setting so it follows the one for every screen.
     {"other-audio", choiceHelp("other-audio", "What every screen does while another application plays audio",
                                wallpaperx::kDefaultOtherAudio,
                                "It begins and ends once the other sound has played, or been silent, for two\n"
-                               "seconds, so a notification changes nothing. An application that keeps its sound open "
-                               "counts as\nplaying even while it is quiet, as a call does.")},
+                               "seconds, so a notification changes nothing. An application muted, or turned down to "
+                               "zero, in the\ndesktop's volume list does not count. One that keeps its sound open counts "
+                               "as playing even\nwhile it is quiet, as a call does, or a game muted in its own settings.")},
     {"display-asleep", choiceHelp("display-asleep", "What a screen does while its display is asleep, switched off by the power settings",
                                   wallpaperx::kDefaultDisplayAsleep,
                                   "It carries on by itself once the\n"

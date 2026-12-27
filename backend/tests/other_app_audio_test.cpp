@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// What the wallpapers do while another application plays audio (goals P4.408 to P4.413): the three choices,
+// What the wallpapers do while another application plays audio (goals P4.408 to P4.413, P4.703): the three choices,
 // what counts as playing and for how long, the connection that tells it, both settings about other
 // applications at once, what a paused screen keeps, a listener that cannot be made or hangs, and the saved
 // choice.
@@ -300,7 +300,8 @@ void settling() {
 //       test of the node's name -> "FAIL: a wallpaper's sound, from this process or another"; other_sound.cpp
 //       onGlobal() taking every Stream/ class -> "FAIL: a program that records does not count"; other_sound.cpp
 //       onNodeInfo() not looking for a link group -> "FAIL: a stream that only passes sound on"; other_sound.cpp
-//       onNodeInfo() taking an idle stream for a running one -> "FAIL: a paused stream does not count".
+//       onNodeInfo() taking an idle stream for a running one -> "FAIL: a paused stream does not count". Both of
+//       renderer/audio/other_sound.cpp onNodeInfo() again 2026-12-26 (T83), with the volume asked for there: the same lines.
 void counts() {
     const char* kGoals = "P4.408 (what does not count)";
     constexpr Millis kSettle = 300ms;
@@ -332,6 +333,75 @@ void counts() {
     if (!awaitActing(d, true)) return check(false, "another program's stream puts the setting in force");
     programs.pause("player");
     check(awaitActing(d, false) && programs.present("player") == 1, "a paused stream does not count");
+}
+
+// GOAL (P4.703): an application muted, or turned down to zero as a whole or on every channel, on the sound server does
+//       not silence the wallpaper, also when it was so before it began to play or before the daemon started; heard
+//       again, with one channel up, or beside others that are silenced, it does.
+// WHY-THIS-SHAPE: each step turns the answer over, so none waits a fixed time for nothing to happen. That those begun
+//       silenced do not count is seen when the one that is heard goes: counted, they would keep the wallpaper silent.
+//       The volumes are set by another client of the server, as pactl does, and the server confirms each: set over the
+//       connection the stream is on, the server tells nobody of them. That the
+//       desktop's volume list sets the same, the stream's mute and channelVolumes, is INFERRED from the library it
+//       shares with pactl, not seen. How long the settling takes is the phase settling's.
+// CONTROL: control_batch.sh 2026-12-26 (T83), NVIDIA, --phase turnedDown, each alone, each restored green; all in
+//       renderer/audio/other_sound.cpp. onNodeParam(): the mute not looked at -> "FAIL: one that is muted does not"; the whole
+//       volume -> "FAIL: one whose whole volume is zero does not"; the channels -> "FAIL: one with every channel at
+//       zero does not"; any channel at zero taken for all -> "FAIL: one with one channel of two at zero does"; a silenced
+//       stream never counted again -> "FAIL: one that is unmuted does again". onNodeInfo(): the volume never asked for ->
+//       "FAIL: one that is muted does not"; a stream that begins to run taken to be heard -> "FAIL: neither do three
+//       that play"; the volume not asked of a stream found running -> "FAIL: a daemon started beside silenced
+//       applications lets go". settle() counting none beside a silenced one -> "FAIL: one that is heard beside two
+//       silenced ones does".
+void turnedDown() {
+    const char* kGoals = "P4.703";
+    using Volume = OtherPrograms::Volume;
+    const ScratchDir scratch("audio_turned_down");
+    SoundServer server(kGoals);
+    OtherPrograms programs;
+    if (!server.ready || !programs.connect()) return;
+    WallpaperManager::Config c = config();
+    c.otherAudioSettle = 300ms;
+    {
+        Desk d(c);
+        d.screen(0, "DP-1", kSizes[0]);
+        d.wallpaper(0, "video", asset("wallpaper_tone.mp4"));
+        if (!drawn(d, {0}, kGoals)) return;
+        d.focus("DP-1", ScreenFocus::Desktop);
+        choose(d, "mute");
+        if (!waitFor(10s, [&] { return programs.running(kOurs) == 1; }) || !d.heard(0)) {
+            return notVerified(kGoals, "the wallpaper's sound did not reach the private server, so its silence would show nothing");
+        }
+        // By what the daemon says and by its stream at the server. The first that fails ends the phase.
+        const auto wallpaper = [&](bool heard, const std::string& what) {
+            const bool so = awaitActing(d, !heard) && d.heard(0) == heard &&
+                            waitFor(5s, [&] { return programs.running(kOurs) == (heard ? 1 : 0); });
+            check(so, what);
+            return so;
+        };
+        if (!programs.start("game") || !wallpaper(false, "an application that plays silences the wallpaper")) return;
+        if (!programs.volume("game", {.mute = true}) || !wallpaper(true, "one that is muted does not")) return;
+        if (!programs.volume("game", {.mute = false}) || !wallpaper(false, "one that is unmuted does again")) return;
+        if (!programs.volume("game", {.whole = 0.0f}) || !wallpaper(true, "one whose whole volume is zero does not")) return;
+        if (!programs.volume("game", {.whole = 1.0f}) || !wallpaper(false, "one whose whole volume is up again does")) return;
+        if (!programs.volume("game", {.channels = {0, 0}}) || !wallpaper(true, "one with every channel at zero does not")) return;
+        if (!programs.volume("game", {.channels = {0, 1}}) || !wallpaper(false, "one with one channel of two at zero does")) return;
+
+        if (!programs.start("chat", OtherPrograms::Kind::Plays, Volume{.mute = true}) ||
+            !programs.start("browser", OtherPrograms::Kind::Plays, Volume{.channels = {0, 0}}) || !programs.volume("game", {.mute = true}) ||
+            !wallpaper(true, "neither do three that play, one muted since and two silenced before they began")) {
+            return;
+        }
+        if (!programs.volume("chat", {.mute = false}) || !wallpaper(false, "one that is heard beside two silenced ones does")) return;
+        programs.end("chat");
+        if (!waitFor(5s, [&] { return programs.present("chat") == 0; })) return harnessFailure("a stream ended stayed on the server");
+    }
+    if (programs.running("game") != 1 || programs.running("browser") != 1) return harnessFailure("the silenced streams no longer run");
+    // With a settings file, and so with the default in force from the start, as the daemon.
+    c.configFile = scratch.path() / "config.json";
+    Desk d(c);
+    d.worker.wake();  // as the daemon's start does
+    check(awaitConnected(d, true) && awaitActing(d, false), "a daemon started beside silenced applications lets go");
 }
 
 // GOAL (P4.409): without a sound server nobody plays; with keep running there is no connection for this, otherwise
@@ -721,12 +791,13 @@ int main() {
     if (!scratch.ok() || !stateHome.ok() || !w.ok) {
         harnessFailure("the wallpapers could not be written; no phase was run");
     } else if (!fs::exists(asset("wallpaper_tone.mp4"))) {
-        notVerified("P4.408 to P4.413", "the video fixtures were not generated");
+        notVerified("P4.408 to P4.413, P4.703", "the video fixtures were not generated");
     } else {
         if (phaseSelected("choices")) guardedPhase("choices", [&] { choices(w); });
         if (phaseSelected("particlesHear")) guardedPhase("particlesHear", [&] { particlesHear(w); });
         if (phaseSelected("settling")) guardedPhase("settling", [&] { settling(); });
         if (phaseSelected("counts")) guardedPhase("counts", [&] { counts(); });
+        if (phaseSelected("turnedDown")) guardedPhase("turnedDown", [&] { turnedDown(); });
         if (phaseSelected("connection")) guardedPhase("connection", [&] { connection(); });
         if (phaseSelected("both")) guardedPhase("both", [&] { both(); });
         if (phaseSelected("release")) guardedPhase("release", [&] { release(w); });
