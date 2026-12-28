@@ -597,7 +597,7 @@ int runStatus(std::span<char*> args) {
         std::printf("While another application plays audio: %s%s\n",
                     known ? wallpaperx::namesOf(*known).shortName : kNotKnown,
                     audio.value("playing", false)              ? ", in force now"
-                    : asked && !audio.value("reported", false) ? ", but the daemon is not connected to the sound server"
+                    : asked && !audio.value("reported", false) ? ", but the sound server does not tell the daemon whether one does"
                                                                : "");
     }
     if (const json& sleep = objectAt(status, "display_asleep"); !sleep.empty()) {

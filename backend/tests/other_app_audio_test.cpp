@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// What the wallpapers do while another application plays audio (goals P4.408 to P4.413, P4.703): the three choices,
-// what counts as playing and for how long, the connection that tells it, both settings about other
+// What the wallpapers do while another application plays audio (goals P4.408 to P4.413, P4.703, P4.717, P4.718): the three choices,
+// what counts as playing and for how long, what plays before the daemon listens, the connection that tells it, both settings about other
 // applications at once, what a paused screen keeps, a listener that cannot be made or hangs, and the saved
 // choice.
 //
@@ -213,7 +213,7 @@ void main() {
 //       pause -> "FAIL: keep running: both screens move"; mute yielding nothing -> "FAIL: mute: no screen is
 //       heard"; mute yielding a pause -> "FAIL: mute: both screens go on moving"; pause yielding a mute -> "FAIL:
 //       pause: every screen stands still"; settleOtherAudioLocked() never ending it -> "FAIL: once the other sound
-//       has ended".
+//       has ended"; the last again 2026-12-27 (T86), software driver, the same.
 void choices(const Wallpapers& w) {
     const char* kGoals = "P4.408 (the three choices)";
     constexpr Millis kSettle = 300ms;
@@ -252,8 +252,8 @@ void choices(const Wallpapers& w) {
           "once the other sound has ended every screen moves and sounds again");
 }
 
-// GOAL (P4.408): the setting acts, and ends, 2 s after the sound did, so sounds of less, though several follow one
-//       another, change nothing.
+// GOAL (P4.408, P4.717): a sound that begins while the setting is on puts it in force 2 s later, and it ends 2 s after
+//       the sound did, so sounds of less, though several follow one another, change nothing.
 // WHY-THIS-SHAPE: the daemon's own waits, timed from before the stream is asked for or ended: lower bounds, which
 //       no slow host can break. The short sounds together last longer than 2 s, so a wait that adds them up acts
 //       on them; one the host stretched to 2 s proves nothing and is reported so. No wallpaper: the status says
@@ -262,6 +262,8 @@ void choices(const Wallpapers& w) {
 //       backend/daemon/wallpaper_manager.cpp unless named: settled() never resetting differsSince -> "FAIL: sounds
 //       of under two seconds one after another"; three quarters of the wait at the begin -> "FAIL: the setting acts
 //       once another program has played"; half of it at the end -> "FAIL: the setting ends once no other program".
+//       2026-12-27 (T86), software driver: the last two again, the same; and settleOtherAudioLocked() following a sound that
+//       begins at once, as one that plays already -> "FAIL: sounds of under two seconds one after another".
 void settling() {
     const char* kGoals = "P4.408 (two seconds)";
     SoundServer server(kGoals);
@@ -290,6 +292,102 @@ void settling() {
     check(awaitActing(d, false) && Clock::now() - ended >= 2s, "the setting ends once no other program has played for two seconds");
 }
 
+// GOAL (P4.717): what a program already plays when the setting is turned from keep running to mute or pause is followed
+//       at once; a program muted then changes nothing.
+// WHY-THIS-SHAPE: sounds are given an hour to settle, so that the setting is in force at all shows it did not wait, with no
+//       tight time. A muted program taken for a heard one, if only for a moment, would stay followed for that hour, so a
+//       short look finds it. By the status and by the wallpaper's own stream or pictures. One daemon throughout, so each
+//       turn follows one in which the setting was in force. A sound that begins later is the phase settling's.
+// CONTROL: control_batch.sh 2026-12-27 (T86), software driver, --phase turnedOn, each alone, each restored green; in
+//       backend/daemon/wallpaper_manager.cpp unless named: settleOtherAudioLocked() having what is first read settle ->
+//       "FAIL: a program that already plays is followed at once when mute is chosen"; for pause alone -> "... when pause is
+//       chosen"; renderer/audio/other_sound.cpp onNodeInfo() not waiting for the volume asked for -> "FAIL: a program that
+//       plays muted changes nothing when mute is chosen"; what was in force kept through keep running -> "... when pause is
+//       chosen" (and mute's).
+void turnedOn() {
+    const char* kGoals = "P4.717";
+    SoundServer server(kGoals);
+    OtherPrograms programs;
+    if (!server.ready || !programs.connect()) return;
+    WallpaperManager::Config c = config();
+    c.otherAudioSettle = 1h;
+    Desk d(c);
+    d.screen(0, "DP-1", kSizes[0]);
+    d.wallpaper(0, "video", asset("wallpaper_tone.mp4"));
+    if (!drawn(d, {0}, kGoals)) return;
+    d.focus("DP-1", ScreenFocus::Desktop);
+    const auto goesOn = [&] { return waitFor(10s, [&] { return programs.running(kOurs) == 1; }) && d.heard(0) && d.moves(0); };
+    if (!goesOn()) return notVerified(kGoals, "the wallpaper's sound did not reach the private server, so its silence would show nothing");
+    if (!programs.start("player")) return;
+    for (const std::string action : {"mute", "pause"}) {
+        choose(d, action.c_str());
+        const bool inForce = awaitActing(d, true);
+        const bool follows = action == "pause" ? d.still(0) : !d.heard(0) && waitFor(5s, [&] { return programs.running(kOurs) == 0; });
+        check(inForce && follows, "a program that already plays is followed at once when " + action + " is chosen");
+        choose(d, "keep_running");
+        if (!d.settle() || !goesOn()) return check(false, "with keep running chosen again the wallpaper goes on");
+    }
+    if (!programs.volume("player", {.mute = true})) return;
+    for (const std::string action : {"mute", "pause"}) {
+        choose(d, action.c_str());
+        if (!awaitConnected(d, true)) return check(false, "with " + action + " chosen the daemon connects to the sound server");
+        check(staysAway(d, 1s) && goesOn(), "a program that plays muted changes nothing when " + action + " is chosen");
+        choose(d, "keep_running");
+        if (!d.settle()) return;
+    }
+    if (programs.running("player") != 1) harnessFailure("the muted program no longer plays");
+}
+
+// GOAL (P4.718): a daemon started on mute or pause without an answer from the sound server lets the wallpaper go on, and
+//       follows at once what plays when the server first answers.
+// WHY-THIS-SHAPE: no server runs at the start; once let go, one is started, and the daemon is held in its connecting until
+//       the program plays, or that would be a sound that begins. Sounds are given 4 s to settle, and the answer is
+//       followed in less: a daemon that waits cannot be so quick, and one that does not needs milliseconds.
+// CONTROL: control_batch.sh 2026-12-27 (T86), software driver, --phase lateServer, each alone, each restored green; all in
+//       backend/daemon/wallpaper_manager.cpp settleOtherAudioLocked(): a hold that ends unanswered taken for nobody playing ->
+//       "FAIL: a daemon started on mute follows at once"; for pause alone -> "FAIL: a daemon started on pause follows at once";
+//       a hold never ending without an answer -> "FAIL: a daemon started on mute lets the wallpaper go on".
+void lateServer() {
+    const char* kGoals = "P4.718";
+    constexpr Millis kSettle = 4s;
+    if (!soundClientAllowed(kGoals)) return;
+    OtherPrograms programs;
+    for (const std::string action : {"mute", "pause"}) {
+        const ScratchDir scratch("audio_late_server");
+        WallpaperManager::Config c = config();
+        c.otherAudioSettle = kSettle;
+        c.configFile = scratch.path() / "config.json";
+        // The battery's own hold at the start would pause the wallpaper too.
+        std::ofstream(c.configFile) << nlohmann::json{
+            {"version", 1}, {"monitors", nlohmann::json::array()}, {"other_app_audio", action}, {"on_battery", "keep_running"}}.dump();
+        Desk d(c);
+        // After the desk, so a phase left early lets the listener go before the desk waits for it.
+        struct LetGo {
+            ~LetGo() { listener::hold(false); }
+        } letGo;
+        d.screen(0, "DP-1", kSizes[0]);
+        d.wallpaper(0, "video", asset("wallpaper_tone.mp4"));
+        d.focus("DP-1", ScreenFocus::Desktop);
+        if (!awaitActing(d, false, 20s) || connected(d) || !d.moves(0)) {
+            return check(false, "a daemon started on " + action + " lets the wallpaper go on when no sound server answers");
+        }
+        const int before = listener::held();
+        listener::hold(true);
+        SoundServer server(kGoals);
+        if (!server.ready || !programs.connect() || !programs.start("player")) return;
+        if (!waitFor(10s, [&] { return listener::held() > before; })) return check(false, "a sound server that appears is connected to");
+        if (!waitFor(10s, [&] { return programs.running(kOurs) == 1; }) || !d.heard(0) || acting(d)) {
+            return notVerified(kGoals, "the wallpaper's sound did not reach the private server, so its silence would show nothing");
+        }
+        const auto answers = Clock::now();
+        listener::hold(false);
+        const bool atOnce = awaitActing(d, true) && Clock::now() - answers < kSettle;
+        const bool follows = action == "pause" ? d.still(0) : !d.heard(0) && waitFor(5s, [&] { return programs.running(kOurs) == 0; });
+        check(atOnce && follows, "a daemon started on " + action + " follows at once what plays when a late sound server first answers");
+        programs.disconnect();
+    }
+}
+
 // GOAL (P4.408): a stream of WallpaperX's, this process's or another's, one that records, one that only passes sound
 //       on and one that is paused do not count.
 // WHY-THIS-SHAPE: each is seen running at the server before it is seen not to act, since a stream the server never ran
@@ -301,7 +399,8 @@ void settling() {
 //       onGlobal() taking every Stream/ class -> "FAIL: a program that records does not count"; other_sound.cpp
 //       onNodeInfo() not looking for a link group -> "FAIL: a stream that only passes sound on"; other_sound.cpp
 //       onNodeInfo() taking an idle stream for a running one -> "FAIL: a paused stream does not count". Both of
-//       renderer/audio/other_sound.cpp onNodeInfo() again 2026-12-26 (T83), with the volume asked for there: the same lines.
+//       renderer/audio/other_sound.cpp onNodeInfo() again 2026-12-26 (T83), with the volume asked for there: the same lines; and
+//       2026-12-27 (T86), software driver: the same.
 void counts() {
     const char* kGoals = "P4.408 (what does not count)";
     constexpr Millis kSettle = 300ms;
@@ -352,7 +451,7 @@ void counts() {
 //       "FAIL: one that is muted does not"; a stream that begins to run taken to be heard -> "FAIL: neither do three
 //       that play"; the volume not asked of a stream found running -> "FAIL: a daemon started beside silenced
 //       applications lets go". settle() counting none beside a silenced one -> "FAIL: one that is heard beside two
-//       silenced ones does".
+//       silenced ones does". 2026-12-27 (T86), software driver: the three of onNodeInfo() and the last, now in sounds(), again: the same.
 void turnedDown() {
     const char* kGoals = "P4.703";
     using Volume = OtherPrograms::Volume;
@@ -410,15 +509,15 @@ void turnedDown() {
 // WHY-THIS-SHAPE: the connections are the server's own clients beyond this test's two (the streams' and the linker's),
 //       with no wallpaper, so none is there for sound. The stand-in links any stream made, so one that only
 //       listened to the output would wake it here as it would on a desktop.
-// CONTROL: control_batch.sh 2026-12-13, NVIDIA, --phase connection, each alone, each restored green; in
-//       backend/daemon/wallpaper_manager.cpp unless named: renderer/audio/other_sound.cpp State::playing starting
-//       true -> "FAIL: without a sound server nobody plays"; settleOtherAudioLocked() not ending the listener with
-//       keep running -> "FAIL: with keep running there is no connection"; other_sound.cpp connect() connecting
-//       twice -> "FAIL: with another choice there is one connection"; other_sound.cpp connect() making a stream
-//       that records -> "FAIL: the connection makes no stream"; the same -> "FAIL: the connection leaves an idle
-//       output suspended"; other_sound.cpp onLost() not settling -> "FAIL: when the sound server goes nobody
-//       plays"; other_sound.cpp onLost() giving up the socket's watch -> "FAIL: a sound server that is back is
-//       connected to again".
+// CONTROL: control_batch.sh 2026-12-27 (T86), software driver, --phase connection, each alone, each restored green; in
+//       renderer/audio/other_sound.cpp unless named: State::playing and State::connectedNow both starting true -> "FAIL: without
+//       a sound server nobody plays" (playing alone no longer does: a server not connected is not believed);
+//       backend/daemon/wallpaper_manager.cpp settleOtherAudioLocked() not ending the listener with keep running -> "FAIL: with
+//       keep running there is no connection"; State::connected() connecting a second time -> "FAIL: with another choice there is
+//       one connection"; it making a stream that records -> "FAIL: the connection makes no stream" and "FAIL: the connection
+//       leaves an idle output suspended"; State::wentAway() not settling -> "FAIL: when the sound server goes nobody plays".
+//       Not run since 2026-12-13, NVIDIA: the socket's watch given up, now renderer/audio/sound_connection.cpp askAgainLater() ->
+//       "FAIL: a sound server that is back is connected to again".
 void connection() {
     const char* kGoals = "P4.409";
     constexpr Millis kSettle = 300ms;
@@ -752,6 +851,7 @@ void saved() {
 //       backend/daemon/wallpaper_manager.cpp unless named: the constructor not starting in force -> "FAIL: a daemon
 //       started with pause saved begins with it"; backend/daemon/dbus_service.cpp renderRestored() not waking the
 //       worker -> "FAIL: a daemon started with pause saved and nothing to restore".
+//       The first again 2026-12-27 (T86), software driver: the same.
 void startOverBus(NameWatcher& names) {
     for (const char* action : {"mute", "pause"}) {
         const std::string with = std::string(" with ") + action + " saved";
@@ -791,11 +891,13 @@ int main() {
     if (!scratch.ok() || !stateHome.ok() || !w.ok) {
         harnessFailure("the wallpapers could not be written; no phase was run");
     } else if (!fs::exists(asset("wallpaper_tone.mp4"))) {
-        notVerified("P4.408 to P4.413, P4.703", "the video fixtures were not generated");
+        notVerified("P4.408 to P4.413, P4.703, P4.717, P4.718", "the video fixtures were not generated");
     } else {
         if (phaseSelected("choices")) guardedPhase("choices", [&] { choices(w); });
         if (phaseSelected("particlesHear")) guardedPhase("particlesHear", [&] { particlesHear(w); });
         if (phaseSelected("settling")) guardedPhase("settling", [&] { settling(); });
+        if (phaseSelected("turnedOn")) guardedPhase("turnedOn", [&] { turnedOn(); });
+        if (phaseSelected("lateServer")) guardedPhase("lateServer", [&] { lateServer(); });
         if (phaseSelected("counts")) guardedPhase("counts", [&] { counts(); });
         if (phaseSelected("turnedDown")) guardedPhase("turnedDown", [&] { turnedDown(); });
         if (phaseSelected("connection")) guardedPhase("connection", [&] { connection(); });

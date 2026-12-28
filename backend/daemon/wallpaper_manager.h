@@ -321,8 +321,8 @@ struct OtherAppFullscreenStatus {
 struct OtherAppAudioStatus {
     // Nothing for a setting a newer build wrote, which this one keeps and applies as the default.
     std::optional<OtherAudioAction> action = kDefaultOtherAudio;
-    // Whether the sound server is connected to say so. Never while the action is KeepRunning, when it is not
-    // asked.
+    // Whether the sound server is connected and has told what plays. Never while the action is KeepRunning,
+    // when it is not asked.
     bool reported = false;
     // The action is being carried out. False for KeepRunning.
     bool playing = false;
@@ -689,7 +689,8 @@ public:
     // a second or so, and every change acted on costs a scene's whole load.
     static constexpr std::chrono::seconds kStopSettle{2};
     // How long another application must have played audio, or have been silent, before the wallpapers follow:
-    // longer than a notification's sound, or the gap between two songs.
+    // longer than a notification's sound, or the gap between two songs. What plays already when the setting is
+    // turned on, or when a server late at the daemon's start first tells, is followed at once.
     static constexpr std::chrono::seconds kOtherAudioSettle{2};
     // How long the sound is still heard once no scene seen and playing takes notice of it: a layer that reads it may be
     // hidden only for a moment, and hearing again begins with nothing heard and the loudness unknown.
@@ -1958,18 +1959,24 @@ private:
     void giveBackEverythingLocked();
 
     // A condition the wallpapers give way to, as last followed. Held: in force from the start, before anything
-    // was read, so that it being found true is no change and its end is not told as the condition ending. In
-    // force unless Absent.
-    enum class Condition : unsigned char { Absent, Present, Held };
+    // was read, so that it being found true is no change and its end is not told as the condition ending. Unread:
+    // not in force, before anything was read, where the first reading is followed at once.
+    enum class Condition : unsigned char { Absent, Present, Held, Unread };
+    static constexpr bool inForce(Condition condition) {
+        return condition == Condition::Present || condition == Condition::Held;
+    }
 
     // Another application playing audio, settled; the rest as in Stop. A daemon starting with Mute or Pause
-    // in force starts with it Held, or a wallpaper's sound would be heard over the other's meanwhile.
+    // in force starts with it Held, or a wallpaper's sound would be heard over the other's meanwhile. Unread while
+    // the setting is off, and until the sound server has told what plays once it is turned on or a hold has run
+    // out unanswered.
     struct OtherAudio {
-        Condition heard = Condition::Absent;
+        Condition heard = Condition::Unread;
         std::optional<std::chrono::steady_clock::time_point> differsSince;
     };
     // Listens to the sound server while the setting asks for it and only then, and follows what it says once
-    // that has stood long enough. Caller must hold m_gpuMutex and not m_stateMutex.
+    // that has stood long enough, or at once where nothing was read before. Caller must hold m_gpuMutex and not
+    // m_stateMutex.
     void settleOtherAudioLocked(ClockRound& round);
     // Watches for the battery while the setting asks for it and only then, and follows what UPower says at
     // once: unlike sound, a change of power source does not come and go within seconds. A daemon starting with

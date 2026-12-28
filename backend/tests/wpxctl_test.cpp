@@ -1135,13 +1135,14 @@ void otherAudio(Session& session) {
         return found != status.end() && found->is_object() ? found->value("action", "") : std::string("(none)");
     };
     // GOAL: P4.416 -- `other-audio` takes each of the three short names, has the daemon hold that choice, and
-    //       `status` then shows the same name, and that no sound server is connected where one is needed.
+    //       `status` then shows the same name, and that no sound server tells the daemon who plays where one is needed.
     // WHY-THIS-SHAPE: as the fullscreen phase: names written out. No sound server runs here. Mute being the default, a daemon starts
     //       with it in force until it knows whether another application plays, which status says too: that is waited out first.
     // CONTROL: control_batch.sh, 2026-12-13 (T48b), each alone, reverted (bytes restored, green again), --phase
     //       otherAudio, in backend/wpxctl/main.cpp: runOtherAudio() calling SetOtherAppFullscreen -> "wpxctl
     //       other-audio mute has the daemon hold mute ..." red; runStatus() naming the sound server under every
-    //       choice -> "wpxctl status shows run for another application's audio ..." red.
+    //       choice -> "wpxctl status shows run for another application's audio ..." red. 2026-12-27 (T86): the second
+    //       again, the same; and the sentence of before, that the daemon is not connected -> "... shows mute ..." red.
     // COVERAGE-ASSERT: three choices graded, as many as the shared table has.
     const auto started = std::chrono::steady_clock::now();
     while (session.status()["other_app_audio"].value("playing", true)) {
@@ -1156,7 +1157,7 @@ void otherAudio(Session& session) {
         const std::string held = action();
         check(held == name, std::format("wpxctl other-audio {} has the daemon hold {} (it holds {})", given, name, held).c_str());
         const std::string line = otherAudioLine(expectExit({"status"}, 0));
-        check(line == given + (given == "run" ? "" : ", but the daemon is not connected to the sound server"),
+        check(line == given + (given == "run" ? "" : ", but the sound server does not tell the daemon whether one does"),
               std::format("wpxctl status shows {} for another application's audio (\"{}\")", given, line).c_str());
     }
     check(choices.size() == std::size(wallpaperx::kOtherAudioActions), "every other-audio choice of the shared table is graded");
@@ -1727,7 +1728,8 @@ void statusWords(NameWatcher& names) {
     //       daemon printed whatever `reported` says, for each setting -> the "not in force" lines red; actionIn()
     //       taking an unknown action for the first one -> "..., a new action" red, and a missing one or one that is
     //       no text -> "..., no action" red; the audio line printed for a daemon without the setting -> "..., a
-    //       daemon older than both settings" red.
+    //       daemon older than both settings" red. 2026-12-27 (T86): the audio's of whatever `reported` says again, the same; and
+    //       the sentence of before, that the daemon is not connected -> "... on other audio, nobody to tell the daemon" red.
     struct Row {
         const char* what;
         const char* fullscreen;  // the setting's object; null for a daemon without it
@@ -1743,7 +1745,7 @@ void statusWords(NameWatcher& names) {
          R"({"action": "mute", "reported": true, "playing": false})", "mute"},
         {"nobody to tell the daemon", R"({"action": "mute", "reported": false, "stopped": false})",
          "mute, but nothing tells the daemon when one is", R"({"action": "pause", "reported": false, "playing": false})",
-         "pause, but the daemon is not connected to the sound server"},
+         "pause, but the sound server does not tell the daemon whether one does"},
         {"a new action", R"({"action": "dim", "reported": true, "stopped": false})", kUnknown,
          R"({"action": "dim", "reported": true, "playing": false})", kUnknown},
         {"no action", R"({"reported": true, "stopped": false})", kUnknown, R"({"reported": true, "playing": false})", kUnknown},

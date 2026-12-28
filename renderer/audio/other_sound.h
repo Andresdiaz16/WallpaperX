@@ -21,16 +21,17 @@ namespace wallpaperx {
 class OtherSound {
 public:
     // `log` receives a line when the server cannot be reached, and when it can be again. `changed` follows
-    // every change of playing(). Both are called on this object's thread until it is destroyed; `changed`
-    // must only signal its owner. Throws when its thread cannot be started.
+    // every change of playing(), and connected() becoming true. Both are called on this object's thread
+    // until it is destroyed; `changed` must only signal its owner. Throws when its thread cannot be started.
     OtherSound(std::function<void(const std::string&)> log, std::function<void()> changed);
     ~OtherSound();
     OtherSound(const OtherSound&) = delete;
     OtherSound& operator=(const OtherSound&) = delete;
 
-    // False without a server. Any thread.
+    // False unless connected(). Any thread.
     bool playing() const noexcept;
-    // Whether the server is connected, and so tells. Any thread.
+    // Whether the server is connected and has told of every stream there was, so that playing() is its word. Read
+    // before playing() where both are. Any thread.
     bool connected() const noexcept;
 
 private:

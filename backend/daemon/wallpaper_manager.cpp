@@ -3252,7 +3252,7 @@ WallpaperManager::Yield WallpaperManager::yieldEverywhereLocked() const {
 }
 
 WallpaperManager::Yield WallpaperManager::yieldToBatteryLocked() const {
-    if (m_onBattery == Condition::Absent) return Yield::Nothing;
+    if (!inForce(m_onBattery)) return Yield::Nothing;
     switch (onBatteryLocked()) {
         case BatteryAction::KeepRunning: return Yield::Nothing;
         case BatteryAction::Pause: return Yield::Pause;
@@ -3261,7 +3261,7 @@ WallpaperManager::Yield WallpaperManager::yieldToBatteryLocked() const {
 }
 
 WallpaperManager::Yield WallpaperManager::yieldToAudioLocked() const {
-    if (m_otherAudio.heard == Condition::Absent) return Yield::Nothing;
+    if (!inForce(m_otherAudio.heard)) return Yield::Nothing;
     switch (otherAppAudioLocked()) {
         case OtherAudioAction::KeepRunning: return Yield::Nothing;
         case OtherAudioAction::Mute: return Yield::Mute;
@@ -4292,20 +4292,25 @@ void WallpaperManager::settleOtherAudioLocked(ClockRound& round) {
             return false;
         },
         [this, &round](const OtherSound* sound, SteadyTime now) -> const char* {
-            const bool playing = sound != nullptr && sound->playing();
-            const Condition heard = playing ? Condition::Present : Condition::Absent;
-            // A hold found true is no change: Held yields as Present does.
-            if (m_otherAudio.heard == Condition::Held && heard == Condition::Present) {
-                m_otherAudio = OtherAudio{Condition::Present, std::nullopt};
-                return nullptr;
-            }
-            if (!settled(m_otherAudio.differsSince, heard != m_otherAudio.heard, now, m_config.otherAudioSettle,
-                         round)) {
-                return nullptr;
-            }
             const Condition before = m_otherAudio.heard;
+            const bool told = sound != nullptr && sound->connected();
+            if (before == Condition::Unread && !told) return nullptr;
+            const bool playing = told && sound->playing();
+            // A hold ends without the server's word too: there may be no server.
+            const bool unanswered = before == Condition::Held && !told;
+            const Condition heard = playing ? Condition::Present : unanswered ? Condition::Unread : Condition::Absent;
+            // Neither changes what is in force: a hold found true, and a first word that nobody plays.
+            if (before == (playing ? Condition::Held : Condition::Unread)) {
+                m_otherAudio = OtherAudio{heard, std::nullopt};
+                return nullptr;
+            }
+            if (before != Condition::Unread &&
+                !settled(m_otherAudio.differsSince, heard != before, now, m_config.otherAudioSettle, round)) {
+                return nullptr;
+            }
             changeStandstillLocked([&]() noexcept { m_otherAudio = OtherAudio{heard, std::nullopt}; });
             if (playing) return "another application plays audio";
+            if (unanswered) return "the sound server does not tell whether another application plays audio";
             return before == Condition::Held ? "no other application plays audio"
                                              : "no other application plays audio any more";
         },
@@ -5946,7 +5951,7 @@ WallpaperManager::Snapshot WallpaperManager::snapshot() const {
     if (!m_otherAppAudio.empty()) out.otherAppAudio.action = actionFromJson<OtherAudioAction>(m_otherAppAudio);
     if (otherAppAudioLocked() != OtherAudioAction::KeepRunning) {
         out.otherAppAudio.reported = m_otherSound.watcher != nullptr && m_otherSound.watcher->connected();
-        out.otherAppAudio.playing = m_otherAudio.heard != Condition::Absent;
+        out.otherAppAudio.playing = inForce(m_otherAudio.heard);
     }
     if (!m_displayAsleep.empty()) out.displayAsleep.action = actionFromJson<DisplayAsleepAction>(m_displayAsleep);
     const std::map<std::string, bool> displays = displaysLocked();
@@ -5958,7 +5963,7 @@ WallpaperManager::Snapshot WallpaperManager::snapshot() const {
     if (!m_onBatterySetting.empty()) out.onBattery.action = actionFromJson<BatteryAction>(m_onBatterySetting);
     if (onBatteryLocked() != BatteryAction::KeepRunning) {
         out.onBattery.reported = m_batteryWatch.watcher != nullptr && m_batteryWatch.watcher->answered();
-        out.onBattery.onBattery = m_onBattery != Condition::Absent;
+        out.onBattery.onBattery = inForce(m_onBattery);
     }
 
     if (!m_postProcessing.empty()) out.sceneQuality.postProcessing = actionFromJson<PostProcessing>(m_postProcessing);

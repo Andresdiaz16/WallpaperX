@@ -1392,8 +1392,8 @@ std::string DbusService::getStatus() {
         {"reported", fullscreen.reported},
         {"stopped", fullscreen.stopped}};
 
-    // `action` as above. `reported` false: the sound server is not connected to say who plays, or is not
-    // asked, `action` being keep_running. `playing`: `action` is in force now.
+    // `action` as above. `reported` false: the sound server is not connected or has not yet told what
+    // plays, or is not asked, `action` being keep_running. `playing`: `action` is in force now.
     const OtherAppAudioStatus& audio = snap.otherAppAudio;
     status["other_app_audio"] = {
         {"action", audio.action ? nlohmann::json(namesOf(*audio.action).name) : nlohmann::json(nullptr)},
