@@ -2468,7 +2468,7 @@ private:
         if (scripts) places = scripts->places(m_scene);
         const bool fresh = !places;
         if (fresh) {
-            SceneScripts::Setup setup{.program = m_scripting->program, .language = m_scripting->language, .sizes = scriptSizes(), .pictures = r.m_scriptPictures};
+            SceneScripts::Setup setup{.program = m_scripting->program, .language = m_scripting->language, .sizes = scriptSizes(), .pictures = r.m_scriptPictures, .puppets = {}, .storage = m_scripting->storage};
             for (std::size_t place = 0; place < m_scene.objects.size(); ++place) {
                 const auto* image = std::get_if<ImageObject>(&m_scene.objects[place].content);
                 const Puppet* mesh = image != nullptr ? meshOf(*image) : nullptr;

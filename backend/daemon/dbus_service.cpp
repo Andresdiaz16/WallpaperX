@@ -371,6 +371,9 @@ void DbusService::registerVTable() {
             sdbus::registerMethod("PrepareScenes")
                 .implementedAs([this](const std::vector<std::string>& folders, bool whole) { prepareScenes(folders, whole); })
                 .withInputParamNames("folders", "whole"),
+            sdbus::registerMethod("ForgetSceneData")
+                .implementedAs([this](const std::string& folder, const std::string& outputName) { forgetSceneData(folder, outputName); })
+                .withInputParamNames("folder", "output_name"),
             sdbus::registerMethod("SetPreset")
                 .implementedAs([this](const std::string& preset) { setPreset(preset); })
                 .withInputParamNames("preset"),
@@ -849,23 +852,39 @@ void DbusService::setMediaIntegration(const std::string& action) {
                    [&](std::vector<int>& redraw) { return m_manager.setMediaIntegration(action, redraw); });
 }
 
+// Of its form only: whether an item is there is not asked.
+void DbusService::requireSceneFolder(const char* method, const std::string& folder) {
+    if (!folder.empty() && folder.front() == '/' && folder.size() <= kMaxSceneFolderBytes && folder.find('\0') == std::string::npos) return;
+    const std::string why = "a scene folder must be an absolute path of at most " + std::to_string(kMaxSceneFolderBytes) +
+                            " bytes: " + sanitizeForLog(folder);
+    std::fprintf(stderr, "wallpaperx-daemon: %s rejected: %s\n", method, why.c_str());
+    throw sdbus::Error(sdbus::Error::Name{kErrorInvalidArgs}, why);
+}
+
 void DbusService::prepareScenes(const std::vector<std::string>& folders, bool whole) {
     if (folders.size() > kMaxPreparedScenes) {
         const std::string why = std::format("at most {} scene folders are taken, not {}", kMaxPreparedScenes, folders.size());
         std::fprintf(stderr, "wallpaperx-daemon: PrepareScenes rejected: %s\n", why.c_str());
         throw sdbus::Error(sdbus::Error::Name{kErrorInvalidArgs}, why);
     }
-    for (const std::string& folder : folders) {
-        if (folder.empty() || folder.front() != '/' || folder.size() > kMaxPreparedFolderBytes || folder.find('\0') != std::string::npos) {
-            const std::string why = "a scene folder must be an absolute path of at most " +
-                                    std::to_string(kMaxPreparedFolderBytes) + " bytes: " + sanitizeForLog(folder);
-            std::fprintf(stderr, "wallpaperx-daemon: PrepareScenes rejected: %s\n", why.c_str());
-            throw sdbus::Error(sdbus::Error::Name{kErrorInvalidArgs}, why);
-        }
-    }
+    for (const std::string& folder : folders) requireSceneFolder("PrepareScenes", folder);
     std::printf("wallpaperx-daemon: PrepareScenes(%zu folders%s)\n", folders.size(), whole ? ", the whole library" : "");
     std::fflush(stdout);
     m_manager.prepareScenes(folders, whole);
+}
+
+void DbusService::forgetSceneData(const std::string& folder, const std::string& outputName) {
+    requireSceneFolder("ForgetSceneData", folder);
+    std::printf("wallpaperx-daemon: ForgetSceneData(folder=%s, output=%s)\n", sanitizeForLog(folder).c_str(), sanitizeForLog(outputName).c_str());
+    std::fflush(stdout);
+    std::vector<int> redraw;
+    try {
+        m_manager.forgetSceneData(folder, outputName, redraw);
+    } catch (const InvalidRequest& e) {
+        std::fprintf(stderr, "wallpaperx-daemon: ForgetSceneData rejected: %s\n", e.what());
+        throw sdbus::Error(sdbus::Error::Name{kErrorInvalidArgs}, e.what());
+    }
+    for (const int id : redraw) m_worker.post(id);
 }
 
 void DbusService::setPreset(const std::string& preset) {

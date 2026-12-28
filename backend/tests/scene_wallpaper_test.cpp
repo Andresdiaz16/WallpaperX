@@ -99,6 +99,7 @@ constexpr const char* kLargeItem = "1006";
 constexpr const char* kPictureItem = "1007";
 constexpr const char* kNotesItem = "1008";
 constexpr const char* kFrameItem = "1009";
+constexpr const char* kSavesItem = "1010";
 constexpr int kMovingItems = 9;
 std::string movingItem(int i) { return std::to_string(2001 + i); }
 
@@ -2378,13 +2379,15 @@ void realGlow(NameWatcher& names) {
     rig.stop();
 }
 
-// GOAL (P4.651, P4.652): the service says of a scene what the user misses of it, on each screen that shows it, that settings are left out and, once a script has asked to keep something, that it is forgotten, each in the app's words and only while it is so; each change off a request brings one ConfigChanged, and while nothing changes there is none; of a scene
+// GOAL (P4.651, P4.652, P4.713): the service says of a scene what the user misses of it, on each screen that shows it, that settings are left out, and while what a scene saves cannot be written that it is forgotten, each in the app's words and only while it is so; each change off a request brings one ConfigChanged, and while nothing changes there is none; of a scene
 //       that is fully done there is no note.
-// WHY-THIS-SHAPE: the spawned daemon, listened to as the app does: each status is read after its notice, so one sent too early shows the old. The scene goes on moving through the quiet at the end, so a notice for each frame is seen. Two screens of one scene change at one moment, which is one notice, not two.
+// WHY-THIS-SHAPE: the spawned daemon, listened to as the app does: each status is read after its notice, so one sent too early shows the old. The scene goes on moving through the quiet at the end, so a notice for each frame is seen. Two screens of one scene change at one moment, which is one notice, not two; one that saves something is each screen's own, so it is looked at on one screen. A file stands where the folder of what
+//       is saved would be, taken away while the script waits with its second value.
 // CONTROL: control_batch.sh 2026-12-24 (T76b), each restored green, --phase notesTold. backend/daemon/wallpaper_manager_scenes.cpp: that settings are left out not sent (n_left) -> "FAIL: each screen is told what is missing there, and of the settings left out"; the end of an animation not asked about (n_end) ->
-//       "FAIL: as an animation switches a layer off, one notice comes and the sentence is taken back"; every note owed at each frame (n_every) -> "FAIL: no notice while nothing changes"; the settings note always sent (n_empty) -> "FAIL: a scene that is fully done has an empty sentence and no note"; backend/daemon/wallpaper_manager.h saysAs() not comparing what is forgotten
-//       (n_forgotten) -> "FAIL: as a script asks to keep something, one notice comes and it is told".
-//       2026-12-27 (T84), Lavapipe: n_left, n_end and n_forgotten again; backend/daemon/we_render/scene_renderer.cpp toTell() answering the first time alone (n_one) -> "FAIL: each screen is told what is missing there, ...".
+//       "FAIL: as an animation switches a layer off, one notice comes and the sentence is taken back"; every note owed at each frame (n_every) -> "FAIL: no notice while nothing changes"; the settings note always sent (n_empty) -> "FAIL: a scene that is fully done has an empty sentence and no note".
+//       2026-12-27 (T84), Lavapipe: n_left and n_end again; backend/daemon/we_render/scene_renderer.cpp toTell() answering the first time alone (n_one) -> "FAIL: each screen is told what is missing there, ...".
+//       2026-12-27 (T85a), Lavapipe: n_left again. That what is saved cannot be written: snapshot() in backend/daemon/wallpaper_manager.cpp not asking the stores (n_unsaid), and backend/daemon/scene_storage.cpp telling nobody (n_silent) -> "FAIL: while what a script saves cannot be written, one notice comes and it is told"; a store never found written again there (n_stays) -> "FAIL: once it is written, one
+//       notice comes ..."; the note for every scene that may save (n_always, backend/daemon/wallpaper_manager_scenes.cpp) -> "FAIL: a scene that saved nothing yet has no note of it".
 // COVERAGE-ASSERT: a run too slow to see the scene before its first change is the harness's failure.
 void notesTold(NameWatcher& names, const we_item::Library& library) {
     we_item::Files files = {{"shaders/plain.vert", we_item::kVertex},
@@ -2393,17 +2396,27 @@ void notesTold(NameWatcher& names, const we_item::Library& library) {
                             {"fonts/block.ttf", wallpaperx::testing::blockFont()}};
     we_item::addLayerKind(files, "white", R"("shader": "plain", "blending": "translucent", "textures": ["white"])");
     const std::string item = library.item(kNotesItem).string();
-    // Off for good at 5 s; asked for at 7 s.
+    // Off for good at 5 s.
     if (!library.addItem(kNotesItem, R"({"type": "scene", "file": "scene.json", "title": "Notes", "general": {"properties": {
                              "extra": {"type": "bool", "text": "Extra", "value": false}, "dial": {"type": "dial", "text": "Dial", "value": 1}}}})", files,
                          we_item::sceneJson(R"({"id": 1, "text": "A", "font": "fonts/block.ttf", "pointsize": 2.4, "origin": "50 25 0", "spacing": "4 0"},
                              {"id": 2, "image": "models/white.json", "origin": "20 25 0", "size": "10 10", "perspective": true, "angles": "0.5 0 0",
                               "visible": {"animation": {"c0": [{"frame": 0, "value": 1}, {"frame": 50, "value": 0}], "options": {"fps": 10, "length": 50, "mode": "single"}}, "value": true}},
                              {"id": 3, "image": "models/white.json", "origin": "80 25 0", "size": "10 10", "alpha": {"value": 1,
-                              "script": "let asked = false;\nexport function update(v) { if (engine.runtime >= 7 && !asked) { asked = true; localStorage.set('a', 1); } return 0.5 + 0.5 * (engine.runtime % 1); }"}})"))) {
-        return harnessFailure("the scene with notes could not be written");
+                              "script": "export function update(v) { return 0.5 + 0.5 * (engine.runtime % 1); }"}})")) ||
+        // The first value saved at 2 s, the second at 8 s and elsewhere: a file is not written again at once.
+        !library.addItem(kSavesItem, R"({"type": "scene", "file": "scene.json", "title": "Saves"})", files,
+                         we_item::sceneJson(R"({"id": 1, "image": "models/white.json", "origin": "80 25 0", "size": "10 10", "alpha": {"value": 1,
+                              "script": "export function update(v) { if (engine.runtime >= 2) localStorage.set('a', 1, localStorage.LOCATION_GLOBAL); if (engine.runtime >= 8) localStorage.set('b', 1); return 0.5 + 0.5 * (engine.runtime % 1); }"}})"))) {
+        return harnessFailure("the scenes with notes could not be written");
     }
-    Rig rig(names, {"WALLPAPERX_SCENE_SCRIPTS=" WALLPAPERX_SCENE_SCRIPTS_PATH});
+    // A file where the folder of what scripts save would be: nothing can be written there, by root either.
+    const wallpaperx::testing::ScratchDir home("notes");
+    const fs::path inTheWay = home.preservedDir() / "scene-storage";
+    std::error_code ec;
+    fs::create_directories(inTheWay.parent_path(), ec);
+    if (ec || !we_item::writeFile(inTheWay, "in the way")) return harnessFailure("the folder of what scripts save could not be blocked");
+    Rig rig(names, {"WALLPAPERX_SCENE_SCRIPTS=" WALLPAPERX_SCENE_SCRIPTS_PATH, home.stateEnv()});
     if (!rig.up()) return;
     setPictureCompression(rig, "off");
     std::atomic<int> notices{0};
@@ -2446,11 +2459,28 @@ void notesTold(NameWatcher& names, const we_item::Library& library) {
 
     heard(before + 1, 15s);
     both(apart + left + "|-", "as an animation switches a layer off, one notice comes and the sentence is taken back", notices.load() == before + 1);
-    heard(before + 2, 15s);
-    both(apart + left + forgotten, "as a script asks to keep something, one notice comes and it is told", notices.load() == before + 2);
-    const uint64_t frames = rig.generation(0);
+    uint64_t frames = rig.generation(0);
     heard(1 << 20, 1500ms);
-    check(notices.load() == before + 2 && rig.generation(0) > frames, "no notice while nothing changes");
+    check(notices.load() == before + 1 && rig.generation(0) > frames, "no notice while nothing changes");
+
+    frames = rig.generation(1);
+    wallpaperx::testing::setWallpaperWithProperties(rig.proxy(), "scene", library.item(kSavesItem).string(), 1, {});
+    if (!rig.awaitFrame(1, frames)) return check(false, "the scene that saves something is drawn");
+    const auto saves = Clock::now();
+    heard(1 << 20, 500ms);
+    const int asked = notices.load();
+    const auto kept = [&](const std::string& want, const char* what, int more) {
+        const std::string seen = told(1);
+        const bool ok = seen == want && notices.load() == asked + more;
+        check(ok, what);
+        if (!ok) std::fprintf(stderr, "  %d notices, %d before; the screen: \"%s\"\n", notices.load(), asked, seen.c_str());
+    };
+    kept("|-|-", "a scene that saved nothing yet has no note of it", 0);
+    heard(asked + 1, 15s);
+    kept("|-" + forgotten, "while what a script saves cannot be written, one notice comes and it is told", 1);
+    if (!fs::remove(inTheWay, ec) || Clock::now() - saves > 7s) return harnessFailure("too slow a run, or no way, to let the second value be written");
+    heard(asked + 2, 15s);
+    kept("|-|-", "once it is written, one notice comes and it is told no more", 2);
 
     screen(rig, 2, "SCN-N2", 200, 100);
     wallpaperx::testing::setWallpaperWithProperties(rig.proxy(), "scene", library.item(kTintItem).string(), 2, {});

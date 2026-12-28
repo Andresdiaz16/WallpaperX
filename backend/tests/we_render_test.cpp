@@ -9730,7 +9730,7 @@ std::vector<std::string> logged(SceneScripts& scripts, std::size_t& taken)
 //       the daemon's side does.
 // CONTROL: control_batch.sh 2026-12-24 (T76a), each restored green, we_render_cpu --phase scriptFloods; backend/daemon/we_scripts/scene_scripts.cpp: a script's errors not counted (f_each) -> "FAIL: a script that throws something new ..."; no room given back with time (f_late, f_which) -> "FAIL: an error a minute after ..." and "FAIL: the late error ..."; a hundred times the notes
 //       held (f_pile) -> "FAIL: notes that nobody takes ..."; the log's room not asked (f_log) -> "FAIL: a process that says something without end fills no log"; as many names as come, in shared/we_unmet.h and backend/daemon/we_scripts/script_members.h (f_names) -> "FAIL: names without end ...".
-//       f_pile again 2026-12-24 (T76c), its line having changed.
+//       f_pile again 2026-12-24 (T76c), its line having changed. 2026-12-27 (T85a): the stand-in's answers without their last count (q_count) -> "FAIL (harness): the scripts did not go on".
 // COVERAGE-ASSERT: the stand-in's answers are counted, so one that is refused is not taken for a quiet one.
 void scriptFloods()
 {

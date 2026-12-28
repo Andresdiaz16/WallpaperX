@@ -776,8 +776,9 @@ void saved(const Scenes& w, const fs::path& dir) {
 //       many; it takes the longest path and the longest list there may be.
 // WHY-THIS-SHAPE: each bound from both sides, written out here. A bad path stands last, so a check of the first alone shows.
 // CONTROL: control_batch.sh 2026-12-15 (T52c), each alone, restored green, --phase lists, backend/daemon/dbus_service.cpp
-//       prepareScenes(), each the FAIL line of its own row: the look at the first byte and for an empty path dropped (l_relative),
+//       requireSceneFolder() and prepareScenes(), each the FAIL line of its own row: the look at the first byte and for an empty path dropped (l_relative),
 //       the length not looked at (l_long) or its bound itself refused (l_longest), and the same of the count (l_many, l_most).
+//       The first three again 2026-12-27 (T85a), Lavapipe, in the function they moved to.
 //       LIMIT: the empty path has no break of its own: the look at the first byte refuses it too.
 void lists() {
     NameWatcher names;

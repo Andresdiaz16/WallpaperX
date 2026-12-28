@@ -708,7 +708,9 @@ Rectangle {
                             text: qsTr("Reset to defaults")
                             onClicked: root.library.resetPropertyValues()
                             ToolTip.visible: resetButton.hovered
-                            ToolTip.text: root.pausable
+                            ToolTip.text: root.chosen.type === "scene"
+                                ? qsTr("Puts every setting of this wallpaper back to its default, Position and Paused included, and forgets what you moved or chose inside it.")
+                                : root.pausable
                                 ? qsTr("Puts every setting of this wallpaper back to its default, Position and Paused included.")
                                 : qsTr("Puts every setting of this wallpaper back to its default, Position included.")
                         }

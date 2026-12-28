@@ -686,6 +686,11 @@ void runHostChecks(sdbus::IProxy& proxy, const std::string& imagePath, const Che
         //       "FAIL: wire signature of method <it> is unchanged".
         {"method", "SetPictureCompression", ArgList{{"in", "s:action"}}},
         {"method", "PrepareScenes", ArgList{{"in", "as:folders"}, {"in", "b:whole"}}},
+        // GOAL: ForgetSceneData is exported taking the scene's folder and the screen's name, as the app calls it.
+        // CONTROL: control_batch.sh 2026-12-27 (T85a), each restored green, --phase '^host$', backend/daemon/dbus_service.cpp registerVTable(): "folder"
+        //       renamed "item" (r_forget) -> "FAIL: wire signature of method ForgetSceneData is unchanged"; exported as "ForgetScene"
+        //       (r_gone) -> that and "FAIL: io.wallpaperx.Daemon exports exactly the methods this table names".
+        {"method", "ForgetSceneData", ArgList{{"in", "s:folder"}, {"in", "s:output_name"}}},
         {"method", "SetPreset", ArgList{{"in", "s:preset"}}},
         {"method", "GetPlasmaPlugin", ArgList{{"out", "s:loaded"}}},
         {"method", "SetMonitorPause", ArgList{{"in", "i:monitor_id"}, {"in", "s:mode"}}},

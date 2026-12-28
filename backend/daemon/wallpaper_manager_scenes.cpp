@@ -572,6 +572,11 @@ WallpaperManager::SceneSession& WallpaperManager::findOrBuildSceneSessionLocked(
     // The session of this screen alone that the one built takes the place of, scripts, particles and clock carried on; 0 for none.
     uint64_t replaced = 0;
     SceneSessionRef in = sceneSessionOfLocked(monitorId);
+    if (in.session != nullptr && !in.session->storesFor(drawnOn.output)) {
+        // Its scripts began with what another screen keeps.
+        leaveSceneSessionLocked(monitorId, SceneGivenBack::LastScreenLeft);
+        in = {};
+    }
     if (in.session != nullptr) in = retakeCopiesLocked(in, monitorId, wallpaperSeq, drawnOn, breaks);
     std::vector<we::Setting> wanted;
     if (in.session != nullptr) {
@@ -981,6 +986,18 @@ WallpaperManager::SceneSession WallpaperManager::buildSceneLocked(SceneBuild& bu
     build.scripting.program = m_config.sceneScripts.empty() ? defaultSceneScriptsPath() : m_config.sceneScripts;
     build.scripting.language = we::userLanguage();
     build.scripting.media = mediaToTellLocked();
+    build.scripting.storage = {};
+    if (we::SceneScripts::mayStore(*build.scene)) {
+        breaks.await([&](std::stop_token) {
+            build.scripting.storage.global = m_storage.open(build.path, {});
+            // With nothing kept there is no reason to draw it for one screen only.
+            if (m_config.stateDir.empty()) return;
+            const std::string& output = drawnOn.output;
+            build.scripting.storage.storedFor = output;
+            // One without a name could not be told from another at the next start.
+            if (!output.empty()) build.scripting.storage.screen = m_storage.open(build.path, output);
+        });
+    }
     we::ChosenTextureReader chosen = [&build](const std::string& path, const we::ChosenShape& shape,
                                               std::stop_token stop) -> decltype(readChosenPicture(path, shape, stop)) {
         if (const auto it = build.files.find(path); it != build.files.end() && !it->second.answers) {
@@ -1240,7 +1257,7 @@ void WallpaperManager::rebuildSceneLocked(SceneOnScreen& scene, TextureResolutio
     {
         std::lock_guard<std::mutex> stateLock(m_stateMutex);
         const MonitorState& state = m_monitors.at(scene.build.monitorId);
-        drawnOn = {targetSizeLocked(scene.build.monitorId), placement(state.properties)};
+        drawnOn = {targetSizeLocked(scene.build.monitorId), placement(state.properties), screenNameLocked(scene.build.monitorId)};
     }
     scene.build.textures = textures;
     scene.build.replaces = scene.session.value_or(0);
@@ -1270,6 +1287,38 @@ std::optional<double> WallpaperManager::placeInSceneLocked(int monitorId, uint64
     if (it == m_monitors.end()) return std::nullopt;
     const auto& left = it->second.sceneLeftAt;
     return left && left->forSeq == wallpaperSeq ? left->seconds : std::nullopt;
+}
+
+void WallpaperManager::startSoundsOverLocked(const std::string& path, const std::vector<uint64_t>& restarting,
+                                             std::optional<int> monitorId) {
+    const bool heardOn = std::ranges::any_of(m_scenes->sessions, [&](const auto& entry) {
+        const auto& [id, session] = entry;
+        return session.path == path && session.heard && session.heard->monitorId != monitorId && !std::ranges::contains(restarting, id);
+    });
+    if (!heardOn) std::erase_if(m_scenes->sounds, [&](const SceneState::ItemSounds& item) { return item.path == path; });
+}
+
+void WallpaperManager::restartForgottenScenesLocked() {
+    std::vector<uint64_t> restarting;
+    for (const auto& [id, session] : m_scenes->sessions) {
+        if (session.forgotten()) restarting.push_back(id);
+    }
+    for (const uint64_t id : restarting) startSoundsOverLocked(m_scenes->sessions.at(id).path, restarting, std::nullopt);
+    for (const uint64_t id : restarting) releaseSceneSessionLocked(id, SceneGivenBack::Restarted);
+
+    // Those given back before for another reason as well, until each is drawn anew.
+    std::lock_guard<std::mutex> stateLock(m_stateMutex);
+    for (auto& [monitorId, state] : m_monitors) {
+        if (!state.showsForgotten()) continue;
+        const bool soundsStartedOver = std::exchange(state.sceneBuilt.soundsStartedOver, true);
+        if (sceneSessionOfLocked(monitorId).session != nullptr) continue;
+        if (!soundsStartedOver) {
+            std::erase_if(m_scenes->sounds, [&](const SceneState::ItemSounds& item) { return item.path == state.path && item.held.expired(); });
+        }
+        if (!state.sceneLeftAt) continue;
+        state.sceneLeftAt->seconds = state.sceneBuilt.storage.screenForgotten() ? std::optional(0.0) : std::nullopt;
+        state.sceneLeftAt->pointer.reset();
+    }
 }
 
 void WallpaperManager::restartAppliedSceneLocked(int monitorId, const std::string& path, const WallpaperProperties& properties,
@@ -1310,11 +1359,7 @@ void WallpaperManager::restartAppliedSceneLocked(int monitorId, const std::strin
     }
 
     // The item's sounds start over with it, unless another screen, whose own scene does not, is heard with them now.
-    const bool heardOn = std::ranges::any_of(m_scenes->sessions, [&](const auto& entry) {
-        const auto& [id, session] = entry;
-        return session.path == path && session.heard && session.heard->monitorId != monitorId && !std::ranges::contains(drawing, id);
-    });
-    if (!heardOn) std::erase_if(m_scenes->sounds, [&](const SceneState::ItemSounds& item) { return item.path == path; });
+    startSoundsOverLocked(path, drawing, monitorId);
     for (const uint64_t id : drawing) releaseSceneSessionLocked(id, SceneGivenBack::Restarted);
     std::lock_guard<std::mutex> stateLock(m_stateMutex);
     for (const SceneSession::Member& screen : restarting) {
@@ -1811,6 +1856,11 @@ void WallpaperManager::advanceScenesLocked(ClockRound& round) {
     enum class Trail { Past, PutOff, Taken };
     std::array<Trail, kMaxMonitors> trails{};
 
+    if (m_savingMoved.exchange(false)) {
+        std::lock_guard<std::mutex> stateLock(m_stateMutex);
+        m_pictureReportOwed = true;
+    }
+    restartForgottenScenesLocked();
     const std::optional<int> heardOn = settleHeardSceneLocked(round);
     for (auto next = scenes.sessions.begin(); next != scenes.sessions.end();) {
         const uint64_t sessionId = next->first;
@@ -2136,6 +2186,21 @@ void WallpaperManager::advanceScenesLocked(ClockRound& round) {
             }
         }
 
+        if (session.renderer->scripts() != nullptr && session.renderer->scripts()->storedFor()) {
+            // Its screen has another name now: a pass has it begin with what is kept for that.
+            std::lock_guard<std::mutex> stateLock(m_stateMutex);
+            for (const SceneSession::Member& member : session.members) {
+                const auto found = m_monitors.find(member.monitorId);
+                if (found == m_monitors.end() || found->second.wallpaperSeq != member.wallpaperSeq ||
+                    found->second.requestSeq != found->second.servicedSeq || session.storesFor(screenNameLocked(member.monitorId))) {
+                    continue;
+                }
+                ++found->second.requestSeq;
+                round.retry.push_back(member.monitorId);
+                owed = true;
+            }
+        }
+
         // One that follows the music may change with the next song, though nothing says when, as long as it is told of any; one
         // showing a draw that reads the sound with the next sound, which a scene kept through the silence draws with no build
         // first; and one that follows the pointer at its next move. Scripts that hear keep it by asking to run, so whether what
@@ -2207,6 +2272,12 @@ void WallpaperManager::advanceScenesLocked(ClockRound& round) {
                                     return sameItem(item, shownItem(state)) && item.goesOn();
                                 });
             owed = moves && (*moves || state.sceneBuilt.status.followsPointer || sounds) && playingSeqLocked(monitorId, state.wallpaperSeq);
+            if (state.showsForgotten() && state.hasFrame && state.requestSeq == state.servicedSeq) {
+                // Whether it plays or not. The screen whose own data it was first, for the others to be in step with it.
+                round.retry.insert(state.sceneBuilt.storage.screenForgotten() ? round.retry.begin() : round.retry.end(), monitorId);
+                ++state.requestSeq;
+                continue;
+            }
         } else {
             const SceneSession::Member& member = *session->member(monitorId);
             owed = member.kept && (member.kept->givenBack != m_givenBack || (session->members.size() == 1 && !member.kept->pictures)) &&

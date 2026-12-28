@@ -13,6 +13,7 @@
 #include "pointer.h"
 #include "script_members.h"
 #include "script_protocol.h"
+#include "script_store.h"
 #include "sound_levels.h"
 #include "daemon/we_compat/particle_copies.h"
 #include "daemon/we_compat/scene.h"
@@ -51,6 +52,9 @@ inline constexpr std::chrono::seconds kScriptUnlooked{1};
 // Processes one scene may lose before its scripts are given up. Each after the first starts without the
 // scripts stopped so far, the one the last process died in among them.
 inline constexpr int kMaxScriptProcesses = 3;
+// How long the answer to come is waited for at the end, for what it says to keep: one takes well under a millisecond. Of all
+// scenes together as the daemon ends.
+inline constexpr std::chrono::milliseconds kLastAnswerWait{100};
 // Of one script: errors told of that it goes on after, before only one more a minute is.
 inline constexpr int kMaxScriptFailures = 3;
 
@@ -152,6 +156,7 @@ public:
             std::string name;
         };
         std::vector<Puppet> puppets;
+        ScriptStorage storage;
     };
 
     // A script as the scene has it, with its "scriptproperties", JSON.
@@ -162,6 +167,9 @@ public:
     };
     // Every script there is, in the order they run; without one there is nothing to make this for.
     static std::vector<Written> scriptsOf(const Scene& scene);
+
+    // Whether some script of it may use localStorage, going by its text.
+    static bool mayStore(const Scene& scene);
 
     // Starts nothing yet. Keeps what it needs of `scene`.
     SceneScripts(const Scene& scene, std::span<const Setting> settings, Setup setup);
@@ -194,6 +202,9 @@ public:
     }
     // What point() was given last; nothing before the first.
     const ScriptPointer& pointed() const { return m_pointerNow; }
+    // Takes the answer still to come, waiting for it until `deadline`, where it may say what to keep. The last call: they are not
+    // updated after it, nor waited for again as they are destroyed, which does the same with kLastAnswerWait.
+    void finish(std::chrono::steady_clock::time_point deadline) noexcept;
     // As the last answer said: some script that still runs has a cursor event, or has read input's pointer. Before the first,
     // taken to, as what they do is not known yet; never again once they are given up.
     bool followsPointer() const { return !ready() || m_followsPointer; }
@@ -285,8 +296,11 @@ public:
     bool ended() const { return m_ended; }
     // Each member they asked for in vain, by the script of which layer and field.
     const UnmetList& unmet() const { return m_members; }
-    // Some script asked to keep something for the next start, which nothing does.
+    // Some script asked to keep something for the next start, which nothing does (ScriptStore::kept()).
     bool storageAsked() const { return m_storageAsked; }
+    // Setup's.
+    const ScriptStorage& storage() const { return m_setup.storage; }
+    const std::optional<std::string>& storedFor() const { return m_setup.storage.storedFor; }
     // "layer 3's text", by the layer's place in the scene.
     std::string nameOf(std::size_t target) const;
 
@@ -425,6 +439,8 @@ private:
     std::string withSounds(std::string message);
     // The same with the boxes lays() gave that they do not know.
     std::string withBoxes(std::string message);
+    // The same with what localStorage holds that they do not know.
+    std::string withStorage(std::string message);
     // The same with the particle layers that have come to their end by the scene's time `seconds`, by their place in m_systems.
     std::string withFinished(std::string message, double seconds);
     Reply receive(std::chrono::steady_clock::time_point deadline);
@@ -460,6 +476,9 @@ private:
     // The same of the sound layers.
     std::vector<Sound> m_sounds;
     std::unordered_map<std::int64_t, std::size_t> m_soundOf;
+    // By ScriptLocation, never null; and as of what the scripts know them.
+    std::array<std::shared_ptr<ScriptStore>, kScriptLocations> m_stores;
+    std::array<std::uint64_t, kScriptLocations> m_knownStores{};
     // lays()'s.
     struct Box {
         Vec2 corner{};
@@ -525,6 +544,7 @@ private:
     UnmetList m_members;
     MembersTold m_membersTold;
     bool m_storageAsked = false;
+    bool m_saidStorageFull = false;
     // For the notes with text; and whether it was said that it ran out.
     NoteRoom m_logRoom{.most = 256};
     bool m_saidFull = false;

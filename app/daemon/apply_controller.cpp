@@ -204,7 +204,15 @@ ApplyController::ApplyController(KScreenClient& kscreen, LibraryManager& library
     connect(&m_kscreen, &KScreenClient::monitorsChanged, this, &ApplyController::everyScreenChanged);
     connect(&m_daemon, &DaemonClient::statusChanged, this, &ApplyController::everyScreenChanged);
     connect(this, &ApplyController::applyChanged, this, &ApplyController::everyScreenChanged);
-    connect(&m_library, &LibraryManager::propertyValuesReset, this, [this] { remember(Refused::Forget); });
+    connect(&m_library, &LibraryManager::propertyValuesReset, this, [this] {
+        remember(Refused::Forget);
+        const Wallpaper open = m_library.selectedWallpaper();
+        if (open.type != u"scene" || !selectedPair()) {
+            return;
+        }
+        // As Wallpaper Engine's Reset does. Not told where it fails: the settings, which the button names, are reset all the same.
+        m_daemon.forgetSceneData(this, open.assetPath, m_kscreen.selectedOutput(), [](std::expected<void, QString>) {});
+    });
     connect(&m_daemon, &DaemonClient::serviceStarted, this, [this] {
         if (m_live) {
             // A new id, so a reply from the daemon that went away records nothing. What it holds is known once its

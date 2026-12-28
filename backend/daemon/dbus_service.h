@@ -150,8 +150,12 @@ private:
     // they are all of it (WallpaperManager::prepareScenes()). Not saved: the app sends them after each scan of its
     // library.
     static constexpr std::size_t kMaxPreparedScenes = 65536;
-    static constexpr std::size_t kMaxPreparedFolderBytes = 4096;
+    static constexpr std::size_t kMaxSceneFolderBytes = 4096;
     void prepareScenes(const std::vector<std::string>& folders, bool whole);
+    // Logs and throws the refusal of `method` for a folder that cannot be a scene item's.
+    static void requireSceneFolder(const char* method, const std::string& folder);
+    // Empties what the scripts of the scene item in `folder` keep (WallpaperManager::forgetSceneData()): the app's Reset to defaults.
+    void forgetSceneData(const std::string& folder, const std::string& outputName);
 
     // What the every-screen setters above share: `set` makes the change, filling the screens to post, and says
     // whether there was one. `method` and `argument` name the call and `value` in the log.

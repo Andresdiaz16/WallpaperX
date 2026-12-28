@@ -19,7 +19,8 @@
 //                         each a u32 place among them and its ParticleRun (particle_motion.h) as a u8 and two u64; u32 sound layers asked for something
 //                         else, each a u32 place among them and its SoundRun (scene_values.h) as a u8 and a u64; u32 notes, each a u8
 //                         ScriptNoteKind, a i32 script or -1 and text; u32 members asked for that are not there or do nothing, each a
-//                         i32 script, a u8 ScriptObject and the member's name as text
+//                         i32 script, a u8 ScriptObject and the member's name as text; u32 changes of what localStorage holds, each a
+//                         u8 ScriptLocation, the name as text and a u8, 1 with the value's JSON as text after it or 0 for one taken out
 //   standard output   a memory file of one u32, shared with the daemon: 1 + the script running now, 0 for none.
 //                     What it says when the process is gone is which script to leave out of the next one.
 //   environment       the language and the time zone; kScriptZonesVariable, whatever its value, when a script may name
@@ -51,7 +52,13 @@ inline constexpr std::chrono::seconds kScriptTurnLimit{5};
 
 inline constexpr std::size_t kMaxScriptRequestBytes = 32u << 20;
 inline constexpr std::uint32_t kScriptSoundLevels = 2 * SoundLevels::kBands;
-inline constexpr std::size_t kMaxScriptAnswerBytes = 4u << 20;
+// Of what localStorage holds, in each of its locations: the values' JSON text together, as the reference limits it; the
+// names together, which it says nothing of; and how many of them.
+inline constexpr std::size_t kMaxScriptStoredBytes = 100'000;
+inline constexpr std::size_t kMaxScriptStoredNames = 4096;
+// The most one answer tells of it: in both locations every name taken out and as many put there.
+inline constexpr std::size_t kMaxScriptStoredAnswerBytes = 2 * (3 * kMaxScriptStoredBytes + 2 * kMaxScriptStoredNames * 10);
+inline constexpr std::size_t kMaxScriptAnswerBytes = (4u << 20) + kMaxScriptStoredAnswerBytes;
 // One text value's: what scene.json may hold of one.
 inline constexpr std::size_t kMaxScriptTextBytes = 64u << 10;
 // One note's text.
@@ -69,15 +76,20 @@ inline constexpr const char* kScriptZonesVariable = "WALLPAPERX_SCRIPT_ZONES";
 enum class ScriptType : std::uint8_t { Bool = 0, Number = 1, Two = 2, Three = 3, Four = 4, Text = 5, None = 6 };
 
 // What an answer's u8 says the scripts read: the screen's size, ever; the pointer, by a script still running (a cursor event
-// it has, or input's pointer read), as of this answer.
+// it has, or input's pointer read), as of this answer; and that a localStorage.set() was refused for want of room, ever.
 inline constexpr std::uint8_t kScriptReadScreen = 1;
 inline constexpr std::uint8_t kScriptReadPointer = 2;
+inline constexpr std::uint8_t kScriptStorageFull = 4;
 // And what one says of something that plays: Playback::playing and Playback::once.
 inline constexpr std::uint8_t kScriptRunPlays = 1;
 inline constexpr std::uint8_t kScriptRunOnce = 2;
 
 // What a note tells (ScriptNote, scene_scripts.h). The last two are the daemon's own.
 enum class ScriptNoteKind : std::uint8_t { Stopped, Failed, Console, Broken, Process, Asked };
+
+// The two of localStorage: what scripts keep for the screen, and for the wallpaper on every screen.
+enum class ScriptLocation : std::uint8_t { Screen, Global };
+inline constexpr std::size_t kScriptLocations = 2;
 
 // What scripts are given, or give, that a member may be asked of. Layer: one of no kind with members of its own here, a group or a
 // 3D scene's. Event: what an event function is handed; Handler: such a function.

@@ -4524,8 +4524,8 @@ void checkPropertiesSavedOnStop(NameWatcher& names, const std::string& validatio
     //       after the stop, though its save waits out a coalescing delay the stop cuts short.
     // WHY-THIS-SHAPE: SIGTERM follows the reply at once, well inside the 250 ms delay, so the value
     //       is on disk only if the stop path writes what is still waiting.
-    // CONTROL: backend/daemon/main.cpp `manager.flushConfig();` and ~ConfigWriter()'s `waitForQueued();`
-    //       (backend/daemon/config_writer.cpp) both deleted, with kCoalesce made 10 s (control_batch) ->
+    // CONTROL: backend/daemon/main.cpp `manager.flushConfig(...);` and ~ConfigWriter()'s `waitForQueued();`
+    //       (backend/daemon/config_writer.cpp) both deleted, with kCoalesce made 10 s (control_batch, again 2026-12-27) ->
     //       red, "FAIL: a property change made just before SIGTERM is in the config file after the stop".
     //       At 250 ms the same deletions stay green -- the stop's teardown outlasts the delay, so the
     //       worker writes anyway -- and either flush alone also stays green: neither is graded alone.

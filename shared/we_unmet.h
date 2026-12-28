@@ -52,7 +52,7 @@ struct Unmet {
 };
 
 // Two notes of their own to the user, beside the sentence: under settingsLeftOut(), and once a scene's scripts asked to keep
-// something (SceneScripts::storageAsked()).
+// something that nothing keeps (SceneScripts::storageAsked()), or while what they keep cannot be written.
 inline constexpr std::string_view kSettingsLeftOut = "Some of its settings cannot be changed here.";
 inline constexpr std::string_view kChoicesForgotten = "What you move or choose inside this wallpaper is forgotten when WallpaperX restarts.";
 

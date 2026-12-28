@@ -619,6 +619,29 @@ void wallpaperEngineVideo() {
     if (const auto reset = sceneSend("reset")) {
         expect(sceneKeys(*reset).isEmpty(), QStringLiteral("P4.241: after Reset the scene sent [%1]").arg(sceneKeys(*reset)));
     }
+
+    // GOAL: P4.714 -- "Reset to defaults" on a scene asks the daemon to forget what its scripts keep, once, by the item's
+    //       folder and the screen chosen; on a video it asks nothing.
+    // WHY-THIS-SHAPE: all calls so far are read after each step, so one sent twice, for the wrong screen or for the video shows. The
+    //       video is the last, and everything sent has arrived before the calls are read.
+    // CONTROL: control_batch.sh 2026-12-27 (T85b), --phase '^wallpaperEngineVideo$', each restored green, app/daemon/apply_controller.cpp: the scene's
+    //       file for its folder (a_folder), or never sent (a_never) -> red, "P4.714: Reset on a scene, DP-1 chosen, had forgotten [...]"; always
+    //       for DP-1 (a_screen) -> "P4.714: Reset with HDMI-A-1 chosen ..."; for every type (a_video) -> "P4.714: Reset on a video ...".
+    const auto forgotten = [&] {
+        QStringList calls;
+        for (const FakeCall& c : rig.sent("ForgetSceneData")) calls.append(c.args.value(0).toString() + u" on " + c.args.value(1).toString());
+        return calls.join(u", ");
+    };
+    const QString onDp = rig.workshopScene + QStringLiteral(" on DP-1"), onBoth = onDp + QStringLiteral(", ") + rig.workshopScene + QStringLiteral(" on HDMI-A-1");
+    const bool firstDone = rig.settled();
+    expect(firstDone && forgotten() == onDp, QStringLiteral("P4.714: Reset on a scene, DP-1 chosen, had forgotten [%1]; expected [%2]").arg(forgotten(), onDp));
+    const bool onHdmi = rig.kscreen->select(QStringLiteral("HDMI-A-1")) && rig.settled();
+    rig.library->resetPropertyValues();
+    expect(onHdmi && rig.settled() && forgotten() == onBoth, QStringLiteral("P4.714: Reset with HDMI-A-1 chosen after it had forgotten [%1]; expected [%2]").arg(forgotten(), onBoth));
+    const qsizetype before = rig.sent("ForgetSceneData").size();
+    const bool video = rig.library->select(rig.workshopItem) && rig.settled();
+    rig.library->resetPropertyValues();
+    expect(video && rig.settled() && rig.sent("ForgetSceneData").size() == before, QStringLiteral("P4.714: Reset on a video had scene data forgotten: [%1]").arg(forgotten()));
 }
 
 // P4.241: what the daemon says of a scene on the detail page, read again on ConfigChanged.

@@ -732,6 +732,13 @@ void DaemonClient::prepareScenes(QObject* context, const QStringList& folders, b
     sendCall(context, message, std::move(done));
 }
 
+void DaemonClient::forgetSceneData(QObject* context, const QString& folder, const QString& connector, Done done)
+{
+    QDBusMessage message = method("ForgetSceneData");
+    message.setArguments({folder, connector});
+    sendCall(context, message, std::move(done));
+}
+
 void DaemonClient::setPreset(QObject* context, const Preset& preset, Done done)
 {
     QDBusMessage message = method("SetPreset");

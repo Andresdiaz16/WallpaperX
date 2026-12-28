@@ -14,6 +14,7 @@
 #include "pause_mode.h"
 #include "processor_check.h"
 #include "scene_quality_setting.h"
+#include "scene_storage.h"
 #include "scene_wallpaper.h"
 #include "screen_focus.h"
 #include "sound_setting.h"
@@ -179,7 +180,8 @@ struct SceneStatus {
     // session's, but for a screen kept in one without the pictures chosen for that screen, which has its own. Not a failure either.
     std::string picturesNotShown;
     // Some of the item's settings are not offered or change nothing, which is so from the start; and its scripts asked to keep
-    // something. A client is told we::kSettingsLeftOut and we::kChoicesForgotten.
+    // something which nothing keeps: there is no Config::stateDir, or it is for a screen without a name. snapshot() has the second
+    // also while what they keep cannot be written. A client is told we::kSettingsLeftOut and we::kChoicesForgotten.
     bool settingsLeftOut = false;
     bool choicesForgotten = false;
 
@@ -1025,6 +1027,13 @@ public:
     // render worker.
     bool setPreset(const std::string& name, std::vector<int>& redraw);
 
+    // Has what the scripts of the scene item in `folder` keep (localStorage) for the screen named `outputName`, and what they
+    // keep for all screens together, forgotten for good, as Wallpaper Engine's Reset does. Every scene whose scripts had either
+    // starts over at the clock's next round, on any screen, each with what that screen keeps for itself; one that keeps nothing
+    // plays on. Screens on which that item failed or stands still, which no round draws again, are tried once more: they are put
+    // in `redraw`, for the caller to post. Throws InvalidRequest for a name the shared validator rejects.
+    void forgetSceneData(const std::string& folder, const std::string& outputName, std::vector<int>& redraw);
+
     // Whether scenes' pictures are drawn from their compressed copies, by PictureCompression name. Throws
     // InvalidRequest for an unknown one. Persisted, saved and waited on as setSound() is. A scene on screen takes
     // the change at the clock's next round, built again beside what it shows; the caller wakes the render worker.
@@ -1121,9 +1130,11 @@ public:
     // for those. Render worker thread only; never throws.
     std::optional<std::chrono::steady_clock::time_point> planRestart(std::chrono::steady_clock::time_point now) noexcept;
 
-    // Writes a save still waiting for later changes to join it, bounded by the write deadline.
-    // Call as the stop starts, for endPlayingRecord()'s reason; destruction does it too.
-    void flushConfig() noexcept;
+    // Writes a save still waiting for later changes to join it, bounded by the write deadline, and at the same time what the
+    // scripts of scenes keep, within kStorageFlushLimit of `stopBegan`, when the daemon was asked to stop: a bus call under way
+    // then may have used some of that up. Call before the teardown, for endPlayingRecord()'s reason; destruction does it too,
+    // in what is then left of that time.
+    void flushConfig(std::chrono::steady_clock::time_point stopBegan = std::chrono::steady_clock::now()) noexcept;
 
     // Called on the config writer's thread whenever a write returns, which is when the persistence
     // health snapshot() reports can change without any call; empty stops it. See
@@ -1619,6 +1630,10 @@ private:
             SceneItemFiles opened;
             // Every setting the user chose a file for, and that file; empty where it is not shown.
             std::map<std::string, std::string> chosen;
+            // What its scripts keep, known also once they are gone: one forgotten since is of a picture to be drawn anew.
+            we::ScriptStorage storage;
+            // The item's sounds were started over for that: once, as another screen may have begun them again before this is drawn.
+            bool soundsStartedOver = false;
         };
         SceneBuilt sceneBuilt;
 
@@ -1627,7 +1642,8 @@ private:
         // for a monitor a pass has shown that scene on (sceneBuilt). `moves`: the picture was due to
         // change, so a session is built again as soon as this monitor plays, as one is for a scene that follows the
         // music while it is told of it; a scene with nothing due keeps its picture with none. `seconds` is nothing where an apply
-        // started the scene over: the screen takes the time of a session showing it then, or 0. `pointer`: what that session's
+        // started the scene over, or a reset of its data on another screen: the screen takes the time of a session showing it then,
+        // or 0. It is 0 where the data forgotten was this screen's. `pointer`: what that session's
         // renderer knew of the pointer over this monitor, for the next one's; nothing where the scene starts over, or was shared.
         struct SceneLeftAt {
             uint64_t forSeq = 0;
@@ -1636,6 +1652,9 @@ private:
             std::optional<we::PointerKept> pointer;
         };
         std::optional<SceneLeftAt> sceneLeftAt;
+
+        // Its picture is of a scene whose scripts' data was forgotten since: one to start over.
+        bool showsForgotten() const { return sceneBuilt.forSeq == wallpaperSeq && sceneBuilt.storage.forgotten(); }
     };
 
     // Creates the Device and target manager on first use, so a machine with no working Vulkan
@@ -2124,6 +2143,8 @@ private:
     // The name of the screen this monitor is, or null where none was given. Caller must hold m_stateMutex, for as
     // long as it reads the name.
     const std::string* outputNameLocked(int monitorId) const;
+    // The same, "" for none.
+    std::string screenNameLocked(int monitorId) const;
 
     // What this monitor is drawn at: the reported size, else the configured default. Caller
     // must hold m_stateMutex.
@@ -2543,6 +2564,13 @@ private:
     // Device for VideoSession's reason.
     struct SceneSession;
     struct SceneState;
+    // Whether what some script keeps began or ceased to be written since the clock's last round, and clients are to be told.
+    // Any thread.
+    std::atomic<bool> m_savingMoved{false};
+    // What their scripts keep. Before m_scenes, whose end may add to it.
+    SceneStorage m_storage;
+    // Until when the end of the daemon waits for the disk; nothing before flushConfig(). The owner's thread only.
+    std::optional<std::chrono::steady_clock::time_point> m_flushUntil;
     std::unique_ptr<SceneState> m_scenes;
 
     // Asked by the clock's round after a scene was built or something given back, and once scenes were got ready. Before the
@@ -2600,6 +2628,8 @@ private:
     struct SceneTarget {
         OutputSize size;
         Placement placement;
+        // screenNameLocked().
+        std::string output{};
     };
     SceneSession& findOrBuildSceneSessionLocked(int monitorId, const std::string& path, uint64_t wallpaperSeq,
                                                 const SceneTarget& drawnOn, SceneOwnBuild& own, PassBreaks& breaks);
@@ -2659,6 +2689,16 @@ private:
     // with it, the one chosen now being in `notShown`: files, each with why. Takes m_stateMutex.
     void keepShownLocked(const SceneBuild& build, const std::map<std::string, std::string>& notShown);
 
+    // Gives back every scene whose scripts' data was forgotten (forgetSceneData()), all at once so that none goes on from another,
+    // and has each screen that showed one forget its place: the one whose own data it was begins at 0, any other in step with one
+    // that has begun again, or at 0. Their sounds start over as an apply's do. advanceScenesLocked() has them drawn. Before
+    // anything is found or built, in a pass and in a round. Caller must hold m_gpuMutex and not m_stateMutex, and no pointer to
+    // a scene session.
+    void restartForgottenScenesLocked();
+    // The item's sounds start over with the sessions `restarting`, unless another is heard with them, on a screen other than
+    // `monitorId`. Before those are given back, or they would leave their place to another.
+    void startSoundsOverLocked(const std::string& path, const std::vector<uint64_t>& restarting, std::optional<int> monitorId);
+
     // setTextureResolution() with m_gpuMutex held. Every session held has the textures of the resolution in
     // force before and after it, but one that would lose a picture the user chose (SceneSession::textures), whose screens
     // are owed a pass that tells them; those it makes meanwhile are held apart, and not counted against kMaxSceneSessions, which those taking the place of given-back ones can pass until
@@ -2702,7 +2742,7 @@ private:
         Textures,        // "texture resolution": for one with the textures of another
         Copies,          // "compressed pictures": for one with its pictures compressed, or no longer
         Chosen,          // "another picture chosen for it": for one with that
-        Restarted,       // "restarted": by an apply of its scene (restartAppliedSceneLocked)
+        Restarted,       // "restarted": by an apply of its scene (restartAppliedSceneLocked), or as its data was forgotten
     };
     // The one line saying a session's renderer is given back: the screens whose scene it was, why,
     // how long after its last draw, and the item. Every path that frees a session writes it, once.

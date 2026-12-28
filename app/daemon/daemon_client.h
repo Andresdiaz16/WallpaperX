@@ -318,6 +318,9 @@ public:
     // The folders of Wallpaper Engine scenes of the library, for the daemon to get ready in the background; `whole`
     // when they are every one, so that it may remove what it kept for others. A daemon too old to take them refuses.
     void prepareScenes(QObject* context, const QStringList& folders, bool whole, Done done);
+    // Has the daemon forget what the scripts of the Wallpaper Engine scene in `folder` keep, on that screen and for every
+    // screen. A daemon too old to keep anything refuses.
+    void forgetSceneData(QObject* context, const QString& folder, const QString& connector, Done done);
     void setPreset(QObject* context, const Preset& preset, Done done);
     // `rate` 0 has the monitor follow the frame rate on every screen.
     void setScreenFrameRate(QObject* context, int monitorId, int rate, Done done);

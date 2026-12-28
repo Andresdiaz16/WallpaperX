@@ -433,16 +433,17 @@ void kinds(const Scenes& w) {
           "a sound that plays at random is silent for its least to its most time in between");
 }
 
-// GOAL (P4.696): a scene's sound goes on where it stood after a pause, as far on as the time that passed after a mute, and unmoved
-//       while its scene is built anew; set anew, it begins at its beginning.
+// GOAL (P4.696, P4.715): a scene's sound goes on where it stood after a pause, as far on as the time that passed after a mute, and unmoved
+//       while its scene is built anew; set anew, or after a Reset of one that saves something, it begins at its beginning.
 // WHY-THIS-SHAPE: places are read off the samples to either side of each silence, and the time between them off the recording. Within
 //       0.25 s: every wrong place there is lies a second or more away.
 // CONTROL: control_batch.sh 2026-12-26 (T82b), software driver, each alone, restored green, --phase goesOn:
 //       backend/daemon/we_render/scene_sounds.cpp sound() beginning at 0 (g_pause) -> "FAIL: a paused scene's sound goes on
 //       where it stood"; advance() holding what plays while nobody hears it (g_mute) -> "... is as far on as the time that
 //       passed" alone. backend/daemon/wallpaper_manager_scenes.cpp changeTexturesLocked() leaving the sounds behind (g_built)
-//       -> "... goes on where it is to be while its scene is built anew"; restartAppliedSceneLocked() keeping them (g_anew) ->
-//       "a scene set anew begins its sound at its beginning" alone.
+//       -> "... goes on where it is to be while its scene is built anew"; startSoundsOverLocked() keeping them (g_anew, again 2026-12-27,
+//       T85b, as g_pause, g_mute and g_built) -> "a scene set anew begins its sound at its beginning"; restartForgottenScenesLocked() there leaving the
+//       sounds (g_reset, T85b) -> "after a Reset a scene that saves something begins its sound at its beginning".
 void goesOn(const Scenes& w) {
     const char* kGoals = "P4.696 (where a scene's sound goes on)";
     constexpr double kSong = 15;
@@ -450,7 +451,8 @@ void goesOn(const Scenes& w) {
     constexpr double kNear = 0.25 * kRate;
     Stage s(kGoals);
     if (!s) return;
-    const std::string scene = w.write("710", soundLayer(10, "song", "loop"), {{"song", sound(kSong)}});
+    const std::string scene = w.write("710", soundLayer(10, "song", "loop"), {{"song", sound(kSong)}},
+                                      script("export function update(value) { localStorage.set('a', 1); return value; }"));
     s.set(scene);
     if (!drawn(*s.desk, {0}, kGoals)) return;
     const auto began = s.tape.sound(0);
@@ -492,15 +494,24 @@ void goesOn(const Scenes& w) {
     std::printf("  built anew: from %.3f s to %.3f s in %.3f s\n", then / kRate, now / kRate, secondsOf(*after - *steady));
     check(std::abs(apart(now, then + double(*after - *steady), kLength)) < kNear, "the sound goes on where it is to be while its scene is built anew");
 
-    // A place before the one of the frame heard before it: the new beginning.
-    const std::size_t mark = s.tape.now();
-    if (now + double(3 * kRate) > double(kLength)) return harnessFailure("the song is too near its end to tell a new beginning from it");
-    s.set(scene);
-    const auto anew = s.tape.first(mark, [&](const Heard& h, std::size_t i) { return h.sounds(i) && h.place(i, kLength) < now - kRate; }, 1, 10s);
-    if (!anew) return check(false, "a scene set anew begins its sound at its beginning");
-    const double at = s.tape.since(*anew).place(0, kLength);
-    std::printf("  set anew: at %.3f s\n", at / kRate);
-    check(at < 0.05 * kRate, "a scene set anew begins its sound at its beginning");
+    // Each finds a place before the one of the frame heard before it: the new beginning.
+    const auto beginsAnew = [&](double had, const std::function<void()>& how, const char* what) -> std::optional<std::size_t> {
+        const std::size_t mark = s.tape.now();
+        if (had + double(3 * kRate) > double(kLength)) return harnessFailure("the song is too near its end to tell a new beginning from it"), std::nullopt;
+        how();
+        const auto anew = s.tape.first(mark, [&](const Heard& h, std::size_t i) { return h.sounds(i) && h.place(i, kLength) < had - kRate; }, 1, 10s);
+        const double at = anew ? s.tape.since(*anew).place(0, kLength) : double(kLength);
+        std::printf("  %s: at %.3f s\n", what, at / kRate);
+        check(at < 0.05 * kRate, what);
+        return anew;
+    };
+    const auto anew = beginsAnew(now, [&] { s.set(scene); }, "a scene set anew begins its sound at its beginning");
+    if (!anew || !s.tape.runs(*anew + frames(2.5))) return;
+    beginsAnew(2.5 * kRate, [&] {
+        std::vector<int> redraw;
+        s.desk->manager.forgetSceneData(scene, kScreens[0], redraw);
+        for (const int id : redraw) s.desk->worker.post(id);
+    }, "after a Reset a scene that saves something begins its sound at its beginning");
 }
 
 // GOAL (P4.697): two screens show one item, each in a session of its own and at a volume of its own: moving the focus between them, the

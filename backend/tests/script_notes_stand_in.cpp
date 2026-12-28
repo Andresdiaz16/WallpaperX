@@ -71,6 +71,8 @@ int main()
             put(answer, std::uint8_t(ScriptObject::Engine));
             put(answer, std::string_view(std::format("made{}up{}", turn, i)));
         }
+        // Nothing kept.
+        put(answer, std::uint32_t(0));
         // Past its end.
         if (turn == wrong) answer += '!';
         std::string sent;

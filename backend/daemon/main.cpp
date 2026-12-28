@@ -37,7 +37,8 @@
 
 namespace {
 // Budgets the whole stop -- signal to process gone -- so work running when the signal lands
-// spends it too. Must exceed the config writer's 2 s deadline.
+// spends it too. Must exceed the config writer's 2 s deadline, within which the scenes' data is waited for as well
+// (kStorageFlushLimit), and the scripts' last answers after it (kLastAnswerWait, kLeastFlushWait).
 constexpr std::chrono::seconds kTeardownDeadline{3};
 
 // Why the daemon is stopping. The first to arrive stands, except that an outside stop turns a
@@ -390,6 +391,8 @@ int serve(int argc, char** argv) {
         struct LoopGate {
             std::mutex mutex;
             bool entered = false;  // g_stopReason is the other half
+            // When the signal thread took up the stop, from which kTeardownDeadline counts; nothing before.
+            std::optional<std::chrono::steady_clock::time_point> stopBegan;
         } loopGate;
 
         // Declared beside the objects whose destructors can block, so the watchdog is armed at
@@ -467,6 +470,7 @@ int serve(int argc, char** argv) {
                         }
                         reasonRecorded = g_stopReason.load() != StopReason::None;
                         inLoop = loopGate.entered;
+                        if (reasonRecorded) loopGate.stopBegan = std::chrono::steady_clock::now();
                     }
                     if (reasonRecorded) break;
                     std::fprintf(stderr, "wallpaperx-daemon: ignoring %s, which nothing in the daemon sent\n",
@@ -634,7 +638,12 @@ int serve(int argc, char** argv) {
         // Before any teardown the deadline could cut short: this stop is orderly whatever follows.
         // A lost device included -- the loss is the GPU's, not any video's.
         manager.endPlayingRecord();
-        manager.flushConfig();
+        std::optional<std::chrono::steady_clock::time_point> stopBegan;
+        {
+            std::lock_guard<std::mutex> lock(loopGate.mutex);
+            stopBegan = loopGate.stopBegan;
+        }
+        manager.flushConfig(stopBegan.value_or(std::chrono::steady_clock::now()));
 
         // Destroyed in reverse declaration order: HTTP, then the service (stopping the
         // render worker), then the manager (GPU teardown + leak report), the shutdown

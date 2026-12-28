@@ -156,6 +156,8 @@ struct SceneScripting {
     std::shared_ptr<SceneParticles> particles;
     // Its sounds, in the same way, as long as they are those of `scripts`.
     std::shared_ptr<SceneSounds> sounds;
+    // For new ones, SceneScripts::Setup's. With a storedFor the scene is drawn for that screen alone.
+    ScriptStorage storage;
 };
 
 // Thrown by the constructor when a copy SceneMemory::copies gave could not be read after all: the scene
@@ -534,8 +536,8 @@ public:
     // Some effect keeps a canvas from frame to frame, shown or not: fixed from construction.
     bool keepsCanvases() const;
     // What it carries on from frame to frame is one screen's: it keepsCanvases(), or has particles that take from a layer another side of the
-    // screen moves, or it alone. Fixed from construction.
-    bool carriesOneScreen() const { return keepsCanvases() || m_particlesAcross; }
+    // screen moves, or it alone, or scripts that keep things for the screen (SceneScripts::storedFor()). Fixed from construction.
+    bool carriesOneScreen() const { return keepsCanvases() || m_particlesAcross || (m_scripts && m_scripts->storedFor()); }
     // Drawn for one screen only: that, or it followsPointer() now.
     bool forOneScreen() const { return carriesOneScreen() || followsPointer(); }
     // The copy of the frame drawn so far that blend modes and the glow read, and the glow's pictures,

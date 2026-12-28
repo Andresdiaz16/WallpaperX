@@ -177,7 +177,7 @@ inline constexpr KnownMember kAll[] = {
     {of(Scene), "wind*", Unknown},
     // Only what is asked for as a script loads is filled.
     {of(Engine), "registerAudioBuffers()", Seen, Said::SoundReactive},
-    // A shortcut the user sets, and what a script keeps of what the user chose.
+    // A shortcut the user sets; and what a script keeps of what the user chose, asked for only where nothing keeps it.
     {of(Engine), "openUserShortcut()", Setting},
     {of(LocalStorage), "set()", Setting},
     {of(Event), "hitBox", Unknown},

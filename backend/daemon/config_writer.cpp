@@ -3,12 +3,11 @@
 #include "config_writer.h"
 
 #include "log_escape.h"
+#include "log_line.h"
 
 #include <chrono>
 #include <thread>
 #include <utility>
-
-#include <unistd.h>
 
 namespace wallpaperx {
 namespace {
@@ -75,15 +74,7 @@ void ConfigWriter::startLocked() {
 
                 // Said by the thread that learns it: the startup repair is queued, so any other
                 // report of it races the write and can read as a clean start.
-                //
-                // write(2), not stdio: this thread outlives main() when a write is stuck, and a
-                // FILE* torn down by exit is not something it can hold.
-                if (!saved.error.empty()) {
-                    const std::string line =
-                        "wallpaperx-daemon: config not saved: " + sanitizeForLog(saved.error) + "\n";
-                    const ssize_t ignored = ::write(STDERR_FILENO, line.data(), line.size());
-                    (void)ignored;
-                }
+                if (!saved.error.empty()) writeLogLine("config not saved: " + sanitizeForLog(saved.error));
 
                 {
                     std::lock_guard<std::mutex> lock(worker->mutex);

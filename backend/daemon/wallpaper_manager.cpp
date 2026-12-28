@@ -302,6 +302,11 @@ WallpaperManager::WallpaperManager(Config config)
           // A parked session's lifetime and the planned restart rest on the sound being there, which only a
           // round reads.
           [this] { wakeClock(); })),
+      m_storage(m_config.stateDir.empty() ? std::filesystem::path() : m_config.stateDir / "scene-storage",
+                [this] {
+                    m_savingMoved = true;
+                    wakeClock();
+                }),
       m_scenes(std::make_unique<SceneState>()),
       m_processorCheck([this](int monitorId, uint64_t wallpaperSeq, ProcessorCheck::Found found) {
           recordScan(monitorId, wallpaperSeq, std::move(found));
@@ -624,6 +629,14 @@ WallpaperManager::~WallpaperManager() {
     // Its thread works on no wallpaper shown, and wakes the clock.
     m_preparer.reset();
 
+    // Before the teardown below, which can hang. The scripts' processes answer side by side, so one wait does for all.
+    const SteadyTime lastAnswers = std::chrono::steady_clock::now() + we::kLastAnswerWait;
+    for (auto& [id, session] : m_scenes->sessions) {
+        if (we::SceneScripts* scripts = session.renderer->scripts()) scripts->finish(lastAnswers);
+    }
+    const SteadyTime now = std::chrono::steady_clock::now();
+    m_storage.flush(std::max(m_flushUntil.value_or(now + kStorageFlushLimit), now + kLeastFlushWait));
+
     // The Device was created on the render thread but destroyed on the owner's, which is
     // GPU work on the wrong thread. Legitimate only because the worker is joined first
     // (~DbusService stops it, and main declares the service after the manager). Adopting
@@ -795,6 +808,11 @@ void WallpaperManager::forgetImages(int monitorId) {
     // after this is a new episode rather than the one these reports covered.
     it->second.refusalsReported.clear();
     it->second.hasFrame = false;
+}
+
+std::string WallpaperManager::screenNameLocked(int monitorId) const {
+    const std::string* const name = outputNameLocked(monitorId);
+    return name != nullptr ? *name : std::string();
 }
 
 const std::string* WallpaperManager::outputNameLocked(int monitorId) const {
@@ -1524,6 +1542,24 @@ uint64_t WallpaperManager::requestWallpaper(const std::string& type, const std::
     // committed, and an error reply now would leave it saved and never drawn.
     awaitPersisted();
     return acceptedAt;
+}
+
+void WallpaperManager::forgetSceneData(const std::string& folder, const std::string& outputName, std::vector<int>& redraw) {
+    requireValidOutputName(outputName);
+    redraw.reserve(redraw.size() + kMaxMonitors);
+    m_storage.forget(folder, outputName);
+    {
+        // Asked here and not by the clock, whose rounds would try a scene that keeps failing without end.
+        std::lock_guard<std::mutex> stateLock(m_stateMutex);
+        for (auto& [monitorId, state] : m_monitors) {
+            if (drawableType(state.type) != Drawable::Scene || state.path != folder || state.quarantined) continue;
+            // One that stands still owes a pass nobody posted.
+            if (state.lastError.empty() && state.requestSeq == state.servicedSeq) continue;
+            ++state.requestSeq;
+            redraw.push_back(monitorId);
+        }
+    }
+    wakeClock();
 }
 
 bool WallpaperManager::setWallpaperProperties(int monitorId, const WallpaperProperties& properties,
@@ -2411,7 +2447,15 @@ void WallpaperManager::awaitPersisted() noexcept {
     (void)m_writer.awaitQueued();
 }
 
-void WallpaperManager::flushConfig() noexcept { awaitPersisted(); }
+void WallpaperManager::flushConfig(SteadyTime stopBegan) noexcept {
+    // Side by side, so that the two waits do not add up. The config has its whole time however late this is called: what the user
+    // set last is in it.
+    const SteadyTime now = std::chrono::steady_clock::now();
+    m_flushUntil = std::max(stopBegan + kStorageFlushLimit, now + kLeastFlushWait);
+    m_storage.flush(now);
+    awaitPersisted();
+    m_storage.flush(*m_flushUntil);
+}
 
 void WallpaperManager::applyPersistOutcomeLocked(DaemonHealth& health) const {
     using State = ConfigWriter::Outcome::State;
@@ -5061,6 +5105,7 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
     // A client's apply of a scene whose restart is owed, and its values.
     std::optional<MonitorState::RestartOwed> restart;
     WallpaperProperties restartWith;
+    std::string output;
     {
         std::lock_guard<std::mutex> stateLock(m_stateMutex);
         auto it = m_monitors.find(monitorId);
@@ -5096,11 +5141,13 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
             restart = owed;
             restartWith = it->second.properties;
         }
+        output = screenNameLocked(monitorId);
     }
 
     const std::optional<Drawable> kind = drawableType(type);
     dropStaleVideoSessionLocked(monitorId, kind, wallpaperSeq);
     dropStaleSceneSessionLocked(monitorId, kind, wallpaperSeq);
+    restartForgottenScenesLocked();
     dropStaleKeptStillLocked(monitorId, kind, wallpaperSeq);
     // Before the read, so a write landing during it -- cp truncates, then writes -- leaves the path
     // naming other bytes than a failure recorded.
@@ -5234,7 +5281,7 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
                 }
                 // Building one carries its own record and its own relief of a shortage, as a video's
                 // open does.
-                scene = &sceneSessionLocked(monitorId, path, wallpaperSeq, {size, laid}, sceneNotApplied, breaks);
+                scene = &sceneSessionLocked(monitorId, path, wallpaperSeq, {size, laid, output}, sceneNotApplied, breaks);
             } else {
                 bool playsOn = false;
                 {
@@ -5348,7 +5395,8 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
                         }
                         // Copied here, so recording it at the commit cannot throw.
                         sceneBuilt = MonitorState::SceneBuilt{wallpaperSeq, scene->status, scene->renderer->glowKind(),
-                                                              scene->renderer->texturesUnder(), scene->opened};
+                                                              scene->renderer->texturesUnder(), scene->opened, {}, {}};
+                        if (const we::SceneScripts* scripts = scene->renderer->scripts()) sceneBuilt.storage = scripts->storage();
                         sceneBuilt.status.settingsNotApplied = std::move(sceneNotApplied);
                         try {
                             std::string partly = scene->partlySupported();
@@ -5550,7 +5598,11 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
                     partly.swap(was.status.partlySupported);
                     pictures.swap(was.status.picturesNotCompressed);
                 }
-                if (was.forSeq != wallpaperSeq || !was.status.saysAs(sceneBuilt.status)) m_pictureReportOwed = true;
+                // With what its scripts keep in another store, whether that is saved may differ too, which no writer tells.
+                if (was.forSeq != wallpaperSeq || !was.status.saysAs(sceneBuilt.status) ||
+                    was.storage.unsaved() != sceneBuilt.storage.unsaved()) {
+                    m_pictureReportOwed = true;
+                }
                 was = std::move(sceneBuilt);
                 if (!sceneSaid) {
                     was.status.partlySupported.swap(partly);
@@ -5859,7 +5911,10 @@ WallpaperManager::Snapshot WallpaperManager::snapshot() const {
         }
         if (drawableType(state.type) == Drawable::Scene) {
             const bool built = state.sceneBuilt.forSeq == state.wallpaperSeq;
-            if (built) entry.scene = state.sceneBuilt.status;
+            if (built) {
+                entry.scene = state.sceneBuilt.status;
+                entry.scene->choicesForgotten = entry.scene->choicesForgotten || state.sceneBuilt.storage.unsaved();
+            }
             // And while it is being built, so the pointer is known when it is: what follows it then would otherwise start
             // where it is not, and the plugin would report it gone meanwhile.
             if (built ? entry.scene->followsPointer : state.requestSeq != state.servicedSeq) entry.pointerRate = targetRateLocked(monitorId);

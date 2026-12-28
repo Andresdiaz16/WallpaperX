@@ -23,6 +23,7 @@
 #include <sdbus-c++/sdbus-c++.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -52,6 +53,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
+#include <sys/inotify.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -205,8 +207,10 @@ void main() {
     bool ok = false;
 };
 
-std::unique_ptr<Desk> desk(const fs::path& pictures = {}, const fs::path& settings = {}, Millis idle = 0ms) {
+// `state`: the daemon's own folder, where what scripts save is kept.
+std::unique_ptr<Desk> desk(const fs::path& pictures = {}, const fs::path& settings = {}, Millis idle = 0ms, const fs::path& state = {}) {
     WallpaperManager::Config c = config();
+    c.stateDir = state;
     c.configFile = settings;
     // How long the scene of a hidden screen is kept.
     if (idle > 0ms) c.idleSessionRelease = idle;
@@ -2374,6 +2378,461 @@ void restsAtRebuild(const Scenes& w) {
                                       hand.seen.size(), colourOf(begun.at(17, 25)), colourOf(begun.at(38, 25)), colourOf(begun.at(50, 25))));
 }
 
+// ---- what scripts keep with localStorage ------------------------------------------------------------------------
+
+// A setting the script takes for an order; 0, its value as the wallpaper is set, is none.
+constexpr const char* kStepSetting = R"(, "step": {"type": "slider", "text": "Step", "value": 0, "min": 0, "max": 9, "order": 3})";
+fs::path keptIn(const fs::path& state) { return state / "scene-storage"; }
+
+// Until the screen shows a number that will do; the last one it showed, for the line that says so.
+std::optional<long> awaitNumber(Desk& d, int monitor, const std::function<bool(long)>& wanted, Millis limit = 10s) {
+    std::optional<long> shown;
+    waitFor(limit, [&] { return (shown = numberOn(d, monitor)) && wanted(*shown); });
+    return shown;
+}
+std::string shows(std::optional<long> number) { return " (it shows " + (number ? std::format("{:05}", *number) : std::string("no number")) + ")"; }
+// As the daemon does when it is told to stop.
+void stop(std::unique_ptr<Desk>& d) {
+    d->worker.stop();
+    d->manager.flushConfig();
+    d.reset();
+}
+
+// GOAL (P4.709, P4.710): what a script saves is there in init() after the daemon ended and began again: for its screen, and what is for all on every screen; deleted and cleared values stay gone. Each screen has its own, and reads at once what another saves for all.
+// WHY-THIS-SHAPE: the script shows five digits: a, b and g as init() read them, and a and g as they are now. Read in update() alone, a value told a moment late would pass. The other screen's own value is read once it has heard of the common one, with which a wrong own one would have come. b stays where a is deleted, so the
+//       file is written and not only removed; the third screen never showed the scene before.
+// CONTROL: control_batch.sh 2026-12-27 (T85a), each restored green, Lavapipe, --phase storageKept. backend/daemon/scene_storage.cpp: no file read (k_nodisk), and backend/daemon/we_scripts/scene_scripts.cpp withStorage() telling what is kept only after init() (k_late) -> "FAIL: after a restart each screen's script has in init() what was saved for it"; the file for all screens passed over (k_oneall) -> "FAIL: after a restart every
+//       screen's has in init() ..."; one store for every screen, by its file's name (k_shared) or as it is opened (k_others) -> "FAIL: each screen has what it saved for itself" and "FAIL: what one screen deletes the other keeps"; scene_scripts.cpp: news of others not told while the scripts run (k_untold) -> "FAIL: what one screen saves for all of them another ...", a value taken out not passed on (k_delete) ->
+//       "FAIL: a value a script deleted is still gone ..."; backend/daemon/we_scripts/script_library.js clear() telling nobody (k_clear) -> "FAIL: what a script cleared for all is still gone ...".
+void storageKept(const Scenes& w, const fs::path& state) {
+    const std::string scene = w.write("700", number(1, R"(
+let began = 0;
+const held = (name, where) => localStorage.get(name, where) ?? 0;
+export function init(value) {
+    began = 10000 * held('a') + 1000 * held('b') + 100 * held('g', localStorage.LOCATION_GLOBAL);
+    return value;
+}
+export function applyUserProperties({ step }) {
+    const all = localStorage.LOCATION_GLOBAL;
+    if (step === 1 || step === 2) { localStorage.set('a', step); localStorage.set('b', 5); }
+    if (step === 3) { localStorage.set('g', 3, all); localStorage.set('h', 4, all); }
+    if (step === 4) localStorage.delete('a');
+    if (step === 5) localStorage.clear(all);
+}
+export function update() { return bits(began + 10 * held('a') + held('g', localStorage.LOCATION_GLOBAL)); }
+)"), "", {}, kStepSetting);
+    const auto is = [](long wanted) { return [wanted](long shown) { return shown == wanted; }; };
+    const auto step = [](Desk& d, int monitor, double order) { give(d, monitor, {{"scene.step", order}}); };
+    auto d = desk({}, {}, 0ms, state);
+    for (const int monitor : {0, 1}) {
+        if (!begins(*d, monitor, scene, "P4.709, P4.710")) return;
+    }
+    step(*d, 1, 2);
+    if (const auto seen = awaitNumber(*d, 1, is(20)); seen != 20) return check(false, "a script reads back what it saved" + shows(seen));
+    step(*d, 0, 1);
+    awaitNumber(*d, 0, is(10));
+    step(*d, 0, 3);
+    const auto first = awaitNumber(*d, 0, is(13));
+    const auto other = awaitNumber(*d, 1, [](long shown) { return shown % 10 == 3; });
+    check(other && *other % 10 == 3, "what one screen saves for all of them another, running, reads too" + shows(other));
+    check(first == 13 && other && *other / 10 == 2, "each screen has what it saved for itself" + shows(first) + shows(other));
+    stop(d);
+
+    d = desk({}, {}, 0ms, state);
+    for (const int monitor : {0, 1, 2}) {
+        if (!begins(*d, monitor, scene, "P4.709")) return;
+    }
+    std::optional<long> seen[3];
+    for (const int monitor : {0, 1, 2}) seen[monitor] = awaitNumber(*d, monitor, is(monitor == 0 ? 15313 : monitor == 1 ? 25323 : 303), 5s);
+    const auto digits = [](std::optional<long> shown, long from, long count) { return shown ? *shown / from % count : -1; };
+    check(digits(seen[0], 1000, 100) == 15 && digits(seen[1], 1000, 100) == 25, "after a restart each screen's script has in init() what was saved for it" + shows(seen[0]) + shows(seen[1]));
+    check(digits(seen[0], 100, 10) == 3 && digits(seen[1], 100, 10) == 3 && digits(seen[2], 100, 1000) == 3,
+          "after a restart every screen's has in init() what was saved for all" + shows(seen[0]) + shows(seen[1]) + shows(seen[2]));
+
+    // One after the other: a setting changed twice before the script is told is told once.
+    step(*d, 0, 4);
+    if (const auto left = awaitNumber(*d, 0, [](long shown) { return shown / 10 % 10 == 0; }); !left || *left / 10 % 10 != 0) return check(false, "a script deletes what is kept" + shows(left));
+    step(*d, 0, 5);
+    if (const auto left = awaitNumber(*d, 0, [](long shown) { return shown % 100 == 0; }); !left || *left % 100 != 0) return check(false, "a script clears what is kept" + shows(left));
+    stop(d);
+    d = desk({}, {}, 0ms, state);
+    for (const int monitor : {0, 1}) {
+        if (!begins(*d, monitor, scene, "P4.709")) return;
+    }
+    seen[0] = awaitNumber(*d, 0, is(5000), 5s);
+    seen[1] = awaitNumber(*d, 1, is(25020), 5s);
+    check(digits(seen[0], 1000, 100) == 5, "a value a script deleted is still gone after a restart, the one beside it not" + shows(seen[0]));
+    check(digits(seen[0], 100, 10) == 0 && digits(seen[1], 100, 10) == 0, "what a script cleared for all is still gone after a restart" + shows(seen[0]) + shows(seen[1]));
+    check(digits(seen[1], 1000, 100) == 25, "what one screen deletes the other keeps" + shows(seen[1]));
+}
+
+// GOAL (P4.711): what a script saves in every frame is written now and then only, and the last of it is not lost at an ordinary stop.
+// WHY-THIS-SHAPE: the script counts its saves on screen. Writes are counted over the time that really passed, against twice as many as are meant to be, so a slow machine has no more of them. The folder is copied as soon as the daemon has ended: its writing thread, which ends with the real daemon, lives on in this process
+//       and would save late what the stop had lost. What was counted for some seconds is unwritten by then.
+// CONTROL: control_batch.sh 2026-12-27 (T85a), each restored green, Lavapipe, --phase storageOften. backend/daemon/scene_storage.cpp: flush() doing nothing (o_noflush) -> "FAIL: a value set right before an ordinary stop ..."; each change putting the write off (o_putoff) -> "FAIL: what a script saves in every frame is written while it goes on"; backend/daemon/scene_storage.h: written at each change (o_each) or each second (o_second) ->
+//       "FAIL: what a script saves in every frame is written only now and then".
+// COVERAGE-ASSERT: at least 60 saves, and 5 seconds, were watched.
+void storageOften(const Scenes& w, const fs::path& dir) {
+    const std::string scene = w.write("701", number(1, R"(
+let n = 0;
+export function init(value) { n = localStorage.get('n') ?? 0; return value; }
+export function update() { localStorage.set('n', ++n); return bits(n); }
+)"));
+    const fs::path state = dir / "state", after = dir / "after";
+    std::error_code ec;
+    fs::create_directories(keptIn(state), ec);
+    const int watch = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (ec || watch < 0 || ::inotify_add_watch(watch, keptIn(state).c_str(), IN_MOVED_TO) < 0) return harnessFailure("the folder of what is saved could not be watched");
+    int writes = 0;
+    const auto count = [&] {
+        alignas(inotify_event) char events[4096];
+        for (ssize_t got; (got = ::read(watch, events, sizeof(events))) > 0;) {
+            for (ssize_t at = 0; at < got; at += ssize_t(sizeof(inotify_event) + reinterpret_cast<const inotify_event*>(events + at)->len)) ++writes;
+        }
+        return writes;
+    };
+    auto d = desk({}, {}, 0ms, state);
+    const auto from = Clock::now();
+    if (!begins(*d, 0, scene, "P4.711")) return;
+    if (!waitFor(15s, [&] { return count() > 0; })) return check(false, "what a script saves in every frame is written while it goes on");
+    std::optional<long> last;
+    if (!waitFor(60s, [&] { return Clock::now() - from > 5s && (last = numberOn(*d, 0)) && *last >= 60; })) {
+        return notVerified("P4.711", "the script did not come to save 60 times" + shows(last));
+    }
+    const double watched = std::chrono::duration<double>(Clock::now() - from).count();
+    const int most = 1 + int(watched / 5);
+    count();
+    check(writes <= most, std::format("what a script saves in every frame is written only now and then ({} writes for {} saves in {:.1f} s)", writes, *last, watched));
+    stop(d);
+    ::close(watch);
+    fs::copy(state, after, fs::copy_options::recursive, ec);
+    if (ec) return harnessFailure("what was saved could not be copied: " + ec.message());
+    d = desk({}, {}, 0ms, after);
+    if (!begins(*d, 0, scene, "P4.711")) return;
+    const auto next = awaitNumber(*d, 0, [](long) { return true; });
+    check(next && *next > *last, std::format("a value set right before an ordinary stop is there after it (the last seen is {}){}", *last, shows(next)));
+}
+
+// GOAL (P4.712, P4.651): a scene is drawn, its script running and saving, with a damaged file, one whose values make no sense, and a folder that cannot be written; at 100,000 bytes set() throws, and what was saved stays, also over a restart. With no folder at all the status says that it is forgotten.
+// WHY-THIS-SHAPE: the file is one the daemon wrote, spoiled after. A file in the folder's place cannot be written into by root either. The full store is filled to its last byte first, so a limit too low is seen too, and one value more and one byte more are asked for: neither may take away what was there.
+// CONTROL: control_batch.sh 2026-12-27 (T85a), each restored green, Lavapipe, --phase storageSpoiled. backend/daemon/scene_storage.cpp: valuesIn() throwing at what is no JSON (s_cut) -> "FAIL: a scene is drawn with a file cut short"; open() throwing where the folder cannot be made (s_folder) -> "... with a folder that cannot be written"; nothing saved any more after a damaged file (s_after) -> "FAIL: what is saved after it takes the place of ...";
+//       files of over 64 KiB passed over (s_file) -> "FAIL: after a restart a full store has all ...". backend/daemon/we_scripts/script_library.js: a value that is no JSON throwing (s_senseless) -> "... with a file whose values make no sense"; twice as much let in (s_more) -> "FAIL: past 100,000 bytes set() throws"; the value there dropped before it throws (s_dropped) -> "FAIL: a set() that throws
+//       takes nothing away ...". backend/daemon/we_scripts/script_protocol.h: one byte less (s_less) -> "FAIL: a script saves 100,000 bytes for its screen".
+//       T85b: backend/daemon/wallpaper_manager_scenes.cpp statusOf() not asking the scripts (n_nowhere) -> "FAIL: with no folder at all, once a script saves the status says it is forgotten".
+void storageSpoiled(const Scenes& w, const fs::path& dir) {
+    // Shows what init() read, and after it what is there now.
+    const std::string scene = w.write("702", number(1, R"(
+let began = 0;
+export function init(value) { began = localStorage.get('a') ?? 0; return value; }
+export function applyUserProperties({ step }) { if (step > 0) localStorage.set('a', step); }
+export function update() { return bits(10 * began + (localStorage.get('a') ?? 0)); }
+)"), "", {}, kStepSetting);
+    const auto is = [](long wanted) { return [wanted](long shown) { return shown == wanted; }; };
+    const auto saves = [&](Desk& d, double value) {
+        give(d, 0, {{"scene.step", value}});
+        return awaitNumber(d, 0, [&](long shown) { return shown % 10 == long(value); });
+    };
+    enum class Spoiled { Cut, Senseless, Folder };
+    for (const auto& [how, name] : {std::pair(Spoiled::Cut, "a file cut short"), std::pair(Spoiled::Senseless, "a file whose values make no sense"), std::pair(Spoiled::Folder, "a folder that cannot be written")}) {
+        const fs::path state = dir / std::to_string(int(how));
+        std::error_code ec;
+        fs::create_directories(state, ec);
+        if (how == Spoiled::Folder) {
+            std::ofstream(keptIn(state)) << "in its place";
+        } else {
+            auto d = desk({}, {}, 0ms, state);
+            if (!begins(*d, 0, scene, "P4.712")) return;
+            if (const auto seen = saves(*d, 7); seen != 7) return check(false, "a script saves a value to be spoiled" + shows(seen));
+            stop(d);
+            int spoiled = 0;
+            for (const auto& file : fs::directory_iterator(keptIn(state), ec)) {
+                std::ifstream in(file.path());
+                std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                if (how == Spoiled::Cut) {
+                    text.resize(text.size() / 2);
+                } else {
+                    nlohmann::json held = nlohmann::json::parse(text, nullptr, false);
+                    if (!held.is_object() || !held.contains("values") || held["values"].empty()) return harnessFailure("the file of what is saved is not as expected: " + text);
+                    for (auto& value : held["values"]) value = "{{{";
+                    text = held.dump();
+                }
+                std::ofstream(file.path(), std::ios::trunc) << text;
+                ++spoiled;
+            }
+            if (spoiled != 1) return harnessFailure(std::format("{} files were saved, not one", spoiled));
+        }
+        auto d = desk({}, {}, 0ms, state);
+        set(*d, 0, scene);
+        const auto shown = awaitNumber(*d, 0, is(0), 30s);
+        check(shown == 0, std::string("a scene is drawn with ") + name + shows(shown) + " " + statusOf(*d, 0).lastError);
+        // That it goes on once a write has failed is notesTold's, in scene_wallpaper_test.
+        if (shown != 0 || how == Spoiled::Folder) continue;
+        const auto now = saves(*d, 4);
+        stop(d);
+        d = desk({}, {}, 0ms, state);
+        if (!begins(*d, 0, scene, "P4.712")) return;
+        const auto next = awaitNumber(*d, 0, is(44), 5s);
+        check(now == 4 && next == 44, std::string("what is saved after it takes the place of ") + name + shows(now) + shows(next));
+    }
+
+    {
+        const auto forgets = [](const Desk& d) {
+            const MonitorStatus status = statusOf(d, 0);
+            return status.scene && status.scene->choicesForgotten;
+        };
+        const auto d = desk();
+        if (!begins(*d, 0, scene, "P4.651")) return;
+        const bool before = forgets(*d);
+        const auto now = saves(*d, 4);
+        const bool after = waitFor(5s, [&] { return forgets(*d); });
+        check(!before && now == 4 && after, std::format("with no folder at all, once a script saves the status says it is forgotten (before {}, after {}){}", before, after, shows(now)));
+    }
+
+    // What init() read, each 1 where it is whole; then 1 where the last byte was taken; then how many of two were refused, and 4 more where nothing was lost by it.
+    const std::string full = w.write("703", number(1, R"(
+const kBig = 99997;
+let began = 0, fits = 0, refused = 0;
+const whole = () => localStorage.get('a') === 1 && localStorage.get('big')?.length === kBig;
+export function init(value) {
+    began = 10000 * (localStorage.get('a') ?? 0) + 1000 * (localStorage.get('big')?.length === kBig) + 100 * (localStorage.get('c') ?? 0);
+    return value;
+}
+const takes = (name, value) => { try { localStorage.set(name, value); return true; } catch { return false; } };
+export function applyUserProperties({ step }) {
+    if (step === 1) fits = takes('a', 1) && takes('big', 'x'.repeat(kBig)) ? 1 : 2;
+    if (step === 2) refused = !takes('c', 1) + !takes('big', 'x'.repeat(kBig + 1)) + 4 * whole();
+}
+export function update() { return bits(began + 10 * fits + refused); }
+)"), "", {}, kStepSetting);
+    auto d = desk({}, {}, 0ms, dir / "full");
+    if (!begins(*d, 0, full, "P4.712")) return;
+    give(*d, 0, {{"scene.step", 1.0}});
+    const auto filled = awaitNumber(*d, 0, [](long shown) { return shown >= 10; });
+    check(filled == 10, "a script saves 100,000 bytes for its screen" + shows(filled));
+    give(*d, 0, {{"scene.step", 2.0}});
+    const auto more = awaitNumber(*d, 0, [](long shown) { return shown % 10 != 0; });
+    check(more && *more % 10 % 4 == 2, "past 100,000 bytes set() throws" + shows(more));
+    check(more && *more % 10 >= 4, "a set() that throws takes nothing away of what was saved" + shows(more));
+    stop(d);
+    d = desk({}, {}, 0ms, dir / "full");
+    if (!begins(*d, 0, full, "P4.712")) return;
+    const auto again = awaitNumber(*d, 0, is(11000), 5s);
+    check(again == 11000, "after a restart a full store has all that was saved, and nothing of what was refused" + shows(again));
+}
+
+// As the daemon does it for a call of the app's "Reset to defaults".
+void forget(Desk& d, int monitor, const std::string& scene) {
+    std::vector<int> redraw;
+    d.manager.forgetSceneData(scene, kScreens[monitor], redraw);
+    for (const int id : redraw) d.worker.post(id);
+}
+
+// How often a number that only grows fell back on a screen, and what it came to.
+struct Falls {
+    int times = 0;
+    long last = -1;
+    bool early = false;  // it fell to more than was possible since
+    Clock::time_point at{};
+};
+// Looks at screens 0 and 1 until `enough`.
+using Reading = std::function<std::optional<long>(const Picture&)>;
+void watchFalls(Desk& d, const Reading& reading, std::array<Falls, 2>& seen, Clock::time_point since, Millis limit, const std::function<bool()>& enough) {
+    waitFor(limit, [&] {
+        for (const int monitor : {0, 1}) {
+            const auto shown = picture(d, monitor);
+            const auto now = shown ? reading(*shown) : std::nullopt;
+            if (!now) continue;
+            Falls& one = seen[std::size_t(monitor)];
+            if (*now < one.last) {
+                ++one.times;
+                one.at = Clock::now();
+                one.early = one.early || double(*now) / 10 > std::chrono::duration<double>(one.at - since).count();
+            }
+            one.last = *now;
+        }
+        return enough();
+    });
+}
+// A square whose red grows with the scene's clock, full at 10 s, in a corner; and that clock in tenths of a second, never too much.
+constexpr const char* kClockSquare = R"(,{"id": 2, "image": "models/clock.json", "origin": "95 45 0", "size": "8 8"})";
+we_item::Files clockFiles() {
+    we_item::Files files = {{"shaders/clock.vert", we_item::kVertex}, {"shaders/clock.frag", we_item::kClock}};
+    we_item::addLayerKind(files, "clock", R"("shader": "clock", "blending": "normal")");
+    return files;
+}
+std::optional<long> clockIn(const Picture& seen) { return long(std::max(0, seen.at(95, 45).r - 1) / 2.55); }
+
+// GOAL (P4.714, P4.715): after a Reset for one screen, that screen's own value and the one for all are gone, the other screen's own is kept, in the running scenes and after a restart; nothing comes back: not by a script that knew the value and goes on saving it, nor with an Apply or a stop at once after it. The scene starts over from its beginning on both screens, once;
+//       one that saves nothing goes on.
+// WHY-THIS-SHAPE: the scripts save what init() read in every frame, a little different each time, as the same again is no change, and take 30 ms over it, or no answer would be under way as the scene ends (r_late was green without that); a daemon that takes that after the Reset has it back at the next start, so each is looked at there too. The clock is read off the picture, as engine.runtime begins anew with the scripts wherever the picture is. It cannot show more than the time since the Reset if it began anew, which holds on a slow machine as well; the wait for
+//       1.5 s before makes going on show more. One built again and again falls back again, or never comes to a second. The scene that saves nothing counts its script's runs, as its clock would go on over a rebuild.
+// CONTROL: control_batch.sh 2026-12-27 (T85b), each restored green, Lavapipe, --phase storageReset. backend/daemon/scene_storage.cpp forget(): only the value for all (r_own) or only the screen's own (r_common) -> "FAIL: after a Reset that screen's own value and the one for all are gone"; SCR-1's too (r_other) -> "... the other screen has its own still"; the files left (r_files) ->
+//       "FAIL: after a Reset, and a restart, that screen's own ..."; the old file read again for a moment (r_apply) -> "FAIL: after a Reset and an Apply at once that screen's own ..."; the old store given out again (r_again) -> "FAIL: after a Reset it starts over once and then goes on"; a retired store taking values and saving them, there and in backend/daemon/we_scripts/script_store.cpp
+//       (r_late) -> "FAIL: after a Reset and a stop at once, and a restart, that screen's own ...". backend/daemon/we_scripts/script_store.h: the other screen's scene not asked about (r_there), and backend/daemon/wallpaper_manager_scenes.cpp: going on where it was (r_place) -> "FAIL: ... starts over from its beginning on every screen"; there, every scene counted as saving (r_nothing) ->
+//       "FAIL: after a Reset a scene that saves nothing goes on and is not built again".
+void storageReset(const Scenes& w, const fs::path& dir) {
+    const std::string scene = w.write("704", number(1, R"(
+let hadOwn = 0, hadAll = 0, runs = 0;
+const all = localStorage.LOCATION_GLOBAL;
+const own = () => (localStorage.get('a') ?? 0) % 4, common = () => (localStorage.get('g', all) ?? 0) % 4;
+export function init(value) { hadOwn = own(); hadAll = common(); return value; }
+export function applyUserProperties({ step }) {
+    if (step === 1 || step === 2) localStorage.set('a', step);
+    if (step === 3) localStorage.set('g', 3, all);
+}
+export function update() {
+    // So long that an answer is under way at nearly any moment, and waited for as the scene ends; not so long that it is stopped.
+    for (const until = Date.now() + 30; hadAll && Date.now() < until;);
+    const turn = 4 * (++runs % 2);
+    if (hadOwn) localStorage.set('a', hadOwn + turn);
+    if (hadAll) localStorage.set('g', hadAll + turn, all);
+    return bits(1000 * hadOwn + 100 * hadAll + 10 * own() + common());
+}
+)", 35) + kClockSquare, "", clockFiles(), kStepSetting);
+    const auto shown = [](Desk& d, int monitor, long wanted, Millis limit = 10s) {
+        std::optional<long> seen;
+        waitFor(limit, [&] {
+            const auto now = picture(d, monitor);
+            return (seen = now ? read(*now, 35) : std::nullopt) == wanted;
+        });
+        return seen;
+    };
+    const auto runs = [&](Desk& d) { return begins(d, 0, scene, "P4.714, P4.715") && begins(d, 1, scene, "P4.714, P4.715"); };
+    std::error_code ec;
+    auto d = desk({}, {}, 0ms, dir / "seed");
+    if (!runs(*d)) return;
+    give(*d, 0, {{"scene.step", 1.0}});
+    give(*d, 1, {{"scene.step", 2.0}});
+    if (shown(*d, 0, 10) != 10 || shown(*d, 1, 20) != 20) return check(false, "two screens save what a Reset is to forget");
+    give(*d, 0, {{"scene.step", 3.0}});
+    if (shown(*d, 0, 13) != 13 || shown(*d, 1, 23) != 23) return check(false, "a screen saves for all what a Reset is to forget");
+    stop(d);
+
+    enum class Then { Nothing, Apply, Stop };
+    for (const auto& [then, name] : {std::pair(Then::Nothing, "a Reset"), std::pair(Then::Apply, "a Reset and an Apply at once"), std::pair(Then::Stop, "a Reset and a stop at once")}) {
+        const std::string after = std::string("after ") + name;
+        const fs::path state = dir / std::to_string(int(then)), copy = state.string() + "-ended";
+        fs::copy(dir / "seed", state, fs::copy_options::recursive, ec);
+        if (ec) return harnessFailure("what was saved could not be copied: " + ec.message());
+        const auto look = [&](const std::string& when) {
+            const auto first = shown(*d, 0, 0), other = shown(*d, 1, 2020);
+            check(first == 0 && other && *other / 100 % 10 == 0 && *other % 10 == 0, when + " that screen's own value and the one for all are gone" + shows(first) + shows(other));
+            check(other && *other / 1000 == 2 && *other / 10 % 10 == 2, when + " the other screen has its own still" + shows(other));
+        };
+        d = desk({}, {}, 0ms, state);
+        if (!runs(*d)) return;
+        std::array<Falls, 2> clocks;
+        const auto had = shown(*d, 0, 1313), otherHad = shown(*d, 1, 2323);
+        if (had != 1313 || otherHad != 2323) return check(false, "what was saved is there before a Reset" + shows(had) + shows(otherHad));
+        // So long that going on from there is told from a new beginning.
+        watchFalls(*d, clockIn, clocks, Clock::now(), 20s, [&] { return clocks[0].last >= 15 && clocks[1].last >= 15; });
+        if (std::ranges::any_of(clocks, [](const Falls& one) { return one.last < 15; })) return harnessFailure("the scene's clock did not come to 1.5 s");
+        clocks[0].times = clocks[1].times = 0;
+
+        const auto asked = Clock::now();
+        forget(*d, 0, scene);
+        if (then == Then::Apply) set(*d, 0, scene);
+        if (then == Then::Nothing) {
+            watchFalls(*d, clockIn, clocks, asked, 15s, [&] { return std::ranges::all_of(clocks, [](const Falls& one) { return one.times > 0 && Clock::now() - one.at > 1500ms && one.last >= 10; }); });
+            const std::string how = std::format(" (its clock fell back {} and {} times, and is at {} and {} tenths)", clocks[0].times, clocks[1].times, clocks[0].last, clocks[1].last);
+            check(std::ranges::all_of(clocks, [](const Falls& one) { return one.times > 0 && !one.early; }), "after a Reset a scene that saves something starts over from its beginning on every screen" + how);
+            check(std::ranges::all_of(clocks, [](const Falls& one) { return one.times <= 1 && one.last >= 10; }), "after a Reset it starts over once and then goes on" + how);
+        }
+        if (then != Then::Stop) look(after);
+        stop(d);
+        // At once, as storageOften does.
+        fs::copy(state, copy, fs::copy_options::recursive, ec);
+        if (ec) return harnessFailure("what was left could not be copied: " + ec.message());
+        d = desk({}, {}, 0ms, copy);
+        if (!runs(*d)) return;
+        look(after + ", and a restart,");
+        stop(d);
+    }
+
+    const std::string plays = w.write("705", number(1, kCountScript, 35) + kClockSquare, "", clockFiles());
+    const Reading runsIn = [](const Picture& seen) { return read(seen, 35); };
+    d = desk({}, {}, 0ms, dir / "plays");
+    for (const int monitor : {0, 1}) {
+        if (!begins(*d, monitor, plays, "P4.715")) return;
+    }
+    std::array<Falls, 2> builds, clocks;
+    const auto began = Clock::now();
+    watchFalls(*d, clockIn, clocks, began, 20s, [&] { return clocks[0].last >= 15 && clocks[1].last >= 15; });
+    watchFalls(*d, runsIn, builds, began, 10s, [&] { return builds[0].last > 0 && builds[1].last > 0; });
+    if (clocks[0].last < 15 || clocks[1].last < 15 || builds[0].last <= 0 || builds[1].last <= 0) return harnessFailure("the scene that saves nothing did not run for 1.5 s");
+    builds[0].times = builds[1].times = 0;
+    const long from = builds[0].last;
+    forget(*d, 0, plays);
+    const auto asked = Clock::now();
+    watchFalls(*d, runsIn, builds, asked, 15s, [&] { return Clock::now() - asked > 1500ms && builds[0].last > from + 5; });
+    check(builds[0].times == 0 && builds[1].times == 0 && builds[0].last > from + 5,
+          std::format("after a Reset a scene that saves nothing goes on and is not built again (its scripts ran {} times before, {} now, and began anew {} and {} times)", from, builds[0].last, builds[0].times, builds[1].times));
+}
+
+// GOAL (P4.716): a scene whose file was missing is drawn on each of its screens once the file is back and it was Reset; one that goes on failing is tried once for each Reset.
+// WHY-THIS-SHAPE: a try is seen by the file being opened. A Reset may have it opened as often as setting the scene on both screens would, which is a little more than one try of each: a second one at once would pass, one after another would not. One screen had drawn the scene before its file was spoiled, the other never did: they are asked for in different places of the code. The file is damaged, not missing, while tries are counted: one that is not there cannot be seen opened.
+// CONTROL: control_batch.sh 2026-12-27 (T85b), each restored green, Lavapipe, --phase storageFailed. backend/daemon/wallpaper_manager.cpp forgetSceneData(): asking for no failed screen (f_never) -> "FAIL: a Reset has a scene that failed tried again", or for the named one alone (f_named) -> "FAIL: a scene whose file was missing and is back is drawn after a Reset, on each of its screens";
+//       backend/daemon/wallpaper_manager_scenes.cpp advanceScenesLocked() asking for one with no picture too (f_loop) -> "FAIL: one that goes on failing is tried once for each Reset".
+void storageFailed(const Scenes& w, const fs::path& state) {
+    const std::string scene = w.write("706", number(1, "export function update() { return bits(1 + (localStorage.get('a') ?? 0)); }"));
+    if (scene.empty()) return;
+    const fs::path file = fs::path(scene) / "scene.pkg", whole = fs::path(scene) / "whole";
+    std::error_code ec;
+    fs::copy_file(file, whole, ec);
+    const int watch = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (ec || watch < 0 || ::inotify_add_watch(watch, scene.c_str(), IN_OPEN) < 0) return harnessFailure("the scene's file could not be watched");
+    int opens = 0;
+    const auto opened = [&] {
+        alignas(inotify_event) char events[4096];
+        for (ssize_t got; (got = ::read(watch, events, sizeof(events))) > 0;) {
+            for (ssize_t at = 0; at < got;) {
+                const auto* one = reinterpret_cast<const inotify_event*>(events + at);
+                opens += one->len > 0 && std::string_view(one->name) == "scene.pkg" ? 1 : 0;
+                at += ssize_t(sizeof(inotify_event) + one->len);
+            }
+        }
+        return opens;
+    };
+    const auto d = desk({}, {}, 0ms, state);
+    if (!begins(*d, 0, scene, "P4.716")) return;
+    fs::resize_file(file, 64, ec);
+    if (ec) return harnessFailure("the scene's file could not be cut short");
+    opened();
+    const int first = opens;
+    set(*d, 1, scene);
+    const auto failed = [&](int monitor) {
+        const MonitorStatus status = statusOf(*d, monitor);
+        return !status.renderOutstanding && !status.hasFrame && !status.lastError.empty();
+    };
+    if (!waitFor(15s, [&] { return failed(1); })) return harnessFailure("the damaged scene did not fail");
+    const int most = 2 * (opened() - first);
+    // The first one takes the picture of the screen that still had one.
+    for (const int nth : {1, 2, 3}) {
+        d->settle();
+        const int before = opened();
+        forget(*d, 0, scene);
+        const bool tried = waitFor(15s, [&] { return opened() > before && failed(0) && failed(1); }) && d->settle();
+        const int then = opened();
+        std::this_thread::sleep_for(1s);
+        const int later = opened();
+        check(tried, std::format("a Reset has a scene that failed tried again (Reset {}; the file was opened {} times)", nth, then - before));
+        check(then - before <= most && later == then && failed(0) && failed(1),
+              std::format("one that goes on failing is tried once for each Reset (Reset {}; the file was opened {} times, no more than {} are allowed, and {} times in the second after)", nth, then - before, most, later - then));
+        if (!tried) break;
+    }
+    fs::remove(file, ec);
+    forget(*d, 0, scene);
+    if (!waitFor(15s, [&] { return failed(0) && failed(1); })) return harnessFailure("the scene with no file did not fail");
+    fs::rename(whole, file, ec);
+    if (ec) return harnessFailure("the scene's file could not be put back");
+    d->settle();
+    if (!failed(0) || !failed(1)) return notVerified("P4.716", "the scene was drawn before the Reset");
+    forget(*d, 0, scene);
+    const auto one = awaitNumber(*d, 0, [](long shown) { return shown == 1; }, 15s), other = awaitNumber(*d, 1, [](long shown) { return shown == 1; }, 15s);
+    check(one == 1 && other == 1, "a scene whose file was missing and is back is drawn after a Reset, on each of its screens" + shows(one) + shows(other));
+    ::close(watch);
+}
+
 }  // namespace
 
 int main() {
@@ -2424,6 +2883,11 @@ int main() {
         if (phaseSelected("clickWaits")) guardedPhase("clickWaits", [&] { clickWaits(w); });
         if (phaseSelected("restsAtRebuild")) guardedPhase("restsAtRebuild", [&] { restsAtRebuild(w); });
         if (phaseSelected("pointerTrail")) guardedPhase("pointerTrail", [&] { pointerTrail(w); });
+        if (phaseSelected("storageKept")) guardedPhase("storageKept", [&] { storageKept(w, scratch.path() / "storage-kept"); });
+        if (phaseSelected("storageOften")) guardedPhase("storageOften", [&] { storageOften(w, scratch.path() / "storage-often"); });
+        if (phaseSelected("storageSpoiled")) guardedPhase("storageSpoiled", [&] { storageSpoiled(w, scratch.path() / "storage-spoiled"); });
+        if (phaseSelected("storageReset")) guardedPhase("storageReset", [&] { storageReset(w, scratch.path() / "storage-reset"); });
+        if (phaseSelected("storageFailed")) guardedPhase("storageFailed", [&] { storageFailed(w, scratch.path() / "storage-failed"); });
         // Last, as it changes the language of this process.
         if (phaseSelected("language")) guardedPhase("language", [&] { language(w, scratch.path() / "locale"); });
     }

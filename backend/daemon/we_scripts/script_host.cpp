@@ -195,12 +195,15 @@ public:
         addFunction("zoneOffset", zoneOffset, 2);
         addFunction("numberOf", numberOf, 1);
         addFunction("levels", levels, 4);
+        addFunction("store", store, 3);
         set("failed", JS_NULL);
         set("ranAway", JS_FALSE);
         set("locale", localeObject(dates));
         set("objects", numbersObject(kObjectNames));
         set("notes", numbersObject(kNoteNames));
         set("consoleLines", JS_NewInt32(m_context, kMaxScriptConsoleLines));
+        set("storedBytes", JS_NewInt32(m_context, kMaxScriptStoredBytes));
+        set("storedNames", JS_NewInt32(m_context, kMaxScriptStoredNames));
 
         const JSValue library = JS_Eval(m_context, kScriptLibrary.data(), kScriptLibrary.size(), "library", JS_EVAL_TYPE_GLOBAL);
         m_library = JS_Call(m_context, library, JS_UNDEFINED, 1, &m_native);
@@ -223,7 +226,8 @@ public:
         m_sounds.clear();
         m_notes.clear();
         m_members.clear();
-        m_changeCount = m_runCount = m_systemCount = m_soundCount = m_noteCount = m_memberCount = 0;
+        m_stored.clear();
+        m_changeCount = m_runCount = m_systemCount = m_soundCount = m_noteCount = m_memberCount = m_storedCount = 0;
         m_costs.clear();
         m_read.reset();
         const auto began = processorTime();
@@ -258,7 +262,8 @@ public:
             JS_FreeValue(m_context, value);
             return set ? bit : std::uint8_t(0);
         };
-        const std::uint8_t read = flag("screenRead", kScriptReadScreen) | flag("pointerRead", kScriptReadPointer);
+        const std::uint8_t read = flag("screenRead", kScriptReadScreen) | flag("pointerRead", kScriptReadPointer) |
+                                  flag("storageFull", kScriptStorageFull);
         m_answer.clear();
         m_answer.number(std::uint32_t(0));
         m_answer.number(next);
@@ -275,6 +280,8 @@ public:
         m_answer.raw(m_notes.bytes());
         m_answer.number(m_memberCount);
         m_answer.raw(m_members.bytes());
+        m_answer.number(m_storedCount);
+        m_answer.raw(m_stored.bytes());
         m_answer.nameLength();
         return m_answer.bytes();
     }
@@ -552,6 +559,34 @@ private:
         }
         ++self.m_soundCount;
         return JS_TRUE;
+    }
+
+    // The library holds them to what kMaxScriptStoredAnswerBytes keeps free.
+    static JSValue store(JSContext* context, JSValueConst, int, JSValueConst* arguments)
+    {
+        Engine& self = of(context);
+        std::int32_t location = 0;
+        if (JS_ToInt32(context, &location, arguments[0]) != 0) return JS_EXCEPTION;
+        const std::size_t before = self.m_stored.size();
+        const auto text = [&](JSValueConst value) {
+            std::size_t length = 0;
+            const char* read = JS_ToCStringLen(context, &length, value);
+            if (read == nullptr) return false;
+            self.m_stored.text({read, length});
+            JS_FreeCString(context, read);
+            return true;
+        };
+        const bool holds = !JS_IsUndefined(arguments[2]);
+        self.m_stored.number(std::uint8_t(location));
+        bool whole = text(arguments[1]);
+        self.m_stored.number(std::uint8_t(holds));
+        whole = whole && (!holds || text(arguments[2]));
+        if (!whole) {
+            self.m_stored.shrink(before);
+            return JS_EXCEPTION;
+        }
+        ++self.m_storedCount;
+        return JS_UNDEFINED;
     }
 
     // playhead() (playback.h), by the one sum the drawing has too: [frame, place, since, ended, ends, nextEnd].
@@ -1013,7 +1048,7 @@ private:
     // Of an answer: the most notes may hold, and what goes around them and the changes, with room for one note more.
     static constexpr std::size_t kMostNotes = 1u << 20;
     static constexpr std::size_t kMostLastNotes = 3u << 20;
-    static constexpr std::size_t kAnswerRest = 4096 + MembersTold::kMost * (kMaxScriptMemberBytes + 16);
+    static constexpr std::size_t kAnswerRest = 4096 + MembersTold::kMost * (kMaxScriptMemberBytes + 16) + kMaxScriptStoredAnswerBytes;
     // Of names that are not known, for scripts that make up one after another.
     static constexpr std::size_t kMostUnknown = 1024;
     // Waiting for tellMembers() at once.
@@ -1066,6 +1101,8 @@ private:
     std::vector<AskedMember> m_asked;
     Writer m_members;
     std::uint32_t m_memberCount = 0;
+    Writer m_stored;
+    std::uint32_t m_storedCount = 0;
     MembersTold m_told;
     // This request's: SoundLevels' left, then its right.
     std::array<float, kScriptSoundLevels> m_sound{};

@@ -24,12 +24,16 @@
 //   native.numberOf(text)            the one finite number `text` is, as the daemon reads numbers, else undefined
 //   native.levels(count, left, right, average)
 //                                    this turn's sound in `count` bands, into the three Float32Arrays
+//   native.store(location, name, text)  what localStorage holds there now by that name, undefined for nothing any more, into the
+//                                    answer; the location as ScriptLocation numbers it
 //   native.objects, native.notes     the numbers of ScriptObject and of ScriptNoteKind (script_protocol.h), by name
 //   native.consoleLines              how many lines scripts may say to the console
+//   native.storedBytes, native.storedNames  how much localStorage holds in each location: bytes of the values' text, and as
+//                                    many of the names; and how many names
 //   native.locale                    how the user's language writes dates: `name` as "de_AT", its words, and its
 //                                    strftime formats of a date, a time and a 12-hour time
 //
-// and answering { turn, stop, modules, screenRead, pointerRead }. It shares its realm with the scripts, as they do with each other,
+// and answering { turn, stop, modules, screenRead, pointerRead, storageFull }. It shares its realm with the scripts, as they do with each other,
 // and they are not guarded from one another: they are one author's. What means harm is for the process to hold.
 
 (function (native) {
@@ -63,8 +67,6 @@
     // In a row, so that a script reading what another has not yet put into `shared` is not lost for it.
     const MAX_THROWS = 10;
     const RUNTIME_WRAP = 5 * 86400;
-    // Of the values' JSON text, as the reference counts them.
-    const STORAGE_BYTES = 100000;
     // kSceneEnd (we_compat/scene_values.h), in seconds.
     const SCENE_END = 1e9;
     // PlayMode and kMaxPlaybackRate (we_compat/playback.h).
@@ -418,7 +420,7 @@
     // What engine.animate() started.
     const tweens = new Set();
     const answer = {
-        turn, stop, modules, screenRead: false,
+        turn, stop, modules, screenRead: false, storageFull: false,
         // Some script that still runs has a cursor event, or has read input's pointer.
         get pointerRead() {
             return scripts.some((script) => !script.stopped &&
@@ -1272,11 +1274,32 @@
         get cursorLeftDown() { readPointer('input.cursorLeftDown'); return cursorDown; },
     });
 
-    // `bytes`: of every text held.
-    const stores = { global: { held: new Map(), bytes: 0 }, screen: { held: new Map(), bytes: 0 } };
-    const drop = (from, key) => {
-        from.bytes -= from.held.get(key)?.bytes ?? 0;
-        return from.held.delete(key);
+    // By name as { text, bytes, nameBytes }, and those bytes together. `kept`: it is there again after a restart. `changed`: by
+    // name, whether the daemon held one, of each that has changed since the last answer.
+    const newStore = () => ({ held: new Map(), bytes: 0, nameBytes: 0, kept: false, changed: new Map() });
+    // As ScriptLocation numbers them.
+    const stores = { __proto__: null, screen: newStore(), global: newStore() };
+    const drop = (from, name) => {
+        const was = from.held.get(name);
+        if (was === undefined) return false;
+        from.bytes -= was.bytes;
+        from.nameBytes -= was.nameBytes;
+        return from.held.delete(name);
+    };
+    const hold = (into, name, one) => {
+        drop(into, name);
+        into.held.set(name, one);
+        into.bytes += one.bytes;
+        into.nameBytes += one.nameBytes;
+    };
+    const wipe = (from) => { from.held.clear(); from.bytes = from.nameBytes = 0; };
+    // Before it changes. One the daemon never held and that is gone again is not told.
+    const changes = (from, name) => { if (!from.changed.has(name)) from.changed.set(name, from.held.has(name)); };
+    const remove = (from, name) => {
+        if (!from.held.has(name)) return false;
+        changes(from, name);
+        if (!from.changed.get(name)) from.changed.delete(name);
+        return drop(from, name);
     };
     const utf8Bytes = (text) => {
         let bytes = text.length;
@@ -1288,22 +1311,53 @@
         insideOnly('localStorage');
         return stores[location ?? 'screen'] ?? stores.screen;
     };
+    // A file's, which anyone may have written into.
+    const parsed = (text) => {
+        try { return JSON.parse(text); } catch { return undefined; }
+    };
+    // As the daemon can hold it: whole characters.
+    const nameOf = (key) => String(key).toWellFormed();
     const localStorage = watched(A.localStorage, {
         LOCATION_GLOBAL: 'global',
         LOCATION_SCREEN: 'screen',
-        get: (key, location) => { const one = store(location).held.get(String(key)); return one === undefined ? undefined : JSON.parse(one.text); },
+        get: (key, location) => { const one = store(location).held.get(nameOf(key)); return one === undefined ? undefined : parsed(one.text); },
         set: (key, value, location) => {
-            // Held until the scripts' process ends, and no longer.
-            lacks(A.localStorage, 'set()');
-            const into = store(location), name = String(key), text = JSON.stringify(value) ?? 'null', bytes = utf8Bytes(text);
-            if (into.bytes - (into.held.get(name)?.bytes ?? 0) + bytes > STORAGE_BYTES) throw new Error('localStorage is full');
-            drop(into, name);
-            into.held.set(name, { text, bytes });
-            into.bytes += bytes;
+            const into = store(location);
+            if (!into.kept) lacks(A.localStorage, 'set()');
+            const name = nameOf(key), text = JSON.stringify(value) ?? 'null', was = into.held.get(name);
+            if (was?.text === text) return;
+            const one = { text, bytes: utf8Bytes(text), nameBytes: was?.nameBytes ?? utf8Bytes(name) };
+            const fits = into.bytes - (was?.bytes ?? 0) + one.bytes <= native.storedBytes &&
+                (was !== undefined || (into.nameBytes + one.nameBytes <= native.storedBytes && into.held.size < native.storedNames));
+            if (!fits) {
+                answer.storageFull = true;
+                throw new Error('localStorage is full');
+            }
+            changes(into, name);
+            hold(into, name, one);
         },
-        delete: (key, location) => drop(store(location), String(key)),
-        clear: (location) => { const from = store(location); from.held.clear(); from.bytes = 0; return true; },
+        delete: (key, location) => remove(store(location), nameOf(key)),
+        clear: (location) => {
+            const from = store(location);
+            for (const name of [...from.held.keys()]) remove(from, name);
+            return true;
+        },
     });
+    // What the daemon holds, as far as it is not known here: at the start, and where another session of the wallpaper changed it.
+    const tellStorage = (told) => {
+        for (const [location, { kept, whole, values }] of Object.entries(told)) {
+            const into = stores[location];
+            into.kept = kept;
+            if (whole) wipe(into);
+            for (const [name, text] of values) hold(into, name, { text, bytes: utf8Bytes(text), nameBytes: utf8Bytes(name) });
+        }
+    };
+    const answerStorage = () => {
+        Object.values(stores).forEach(({ held, changed }, location) => {
+            for (const name of changed.keys()) native.store(location, name, held.get(name)?.text);
+            changed.clear();
+        });
+    };
 
     const say = (...args) => {
         if (consoleLines++ < native.consoleLines) native.note(NOTE.console, current ? current.index : -1, args.map(String).join(' '));
@@ -1853,6 +1907,7 @@
         seconds = now;
         if (message?.screen) screen = new Vec2(...message.screen);
         if (message?.settings) Object.assign(settings, message.settings);
+        if (message?.storage) tellStorage(message.storage);
         for (const buffers of audio) hear(buffers);
         if (first) build(message.scene);
         for (const [place, corner, size] of message?.boxes ?? []) Object.assign(layers[place].info, { corner, size });
@@ -1897,6 +1952,7 @@
         for (const tween of [...tweens]) if (tweens.has(tween)) call(tween.script, tween.step);
         for (const script of scripts) drive(script, 'update');
         for (const field of fields) if (field.run !== null) field.giveWay();
+        answerStorage();
 
         // What the answer has no room for waits for the next one, first in line.
         let sent = 0;

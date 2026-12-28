@@ -310,6 +310,13 @@ std::vector<SceneScripts::Written> SceneScripts::scriptsOf(const Scene& scene)
     return out;
 }
 
+bool SceneScripts::mayStore(const Scene& scene)
+{
+    bool out = false;
+    eachField(scene, [&](const ScriptTarget&, const auto& field) { out = out || scriptOf(field).first.contains("localStorage"); });
+    return out;
+}
+
 std::optional<SceneScripts::Places> SceneScripts::places(const Scene& scene) const
 {
     Places out;
@@ -431,8 +438,11 @@ std::vector<std::optional<std::size_t>> SceneScripts::findRuns(const Scene& scen
 }
 
 SceneScripts::SceneScripts(const Scene& scene, std::span<const Setting> settings, Setup setup)
-    : m_setup(std::move(setup)), m_settings(settings)
+    : m_setup(std::move(setup)), m_settings(settings), m_stores{m_setup.storage.screen, m_setup.storage.global}
 {
+    for (std::shared_ptr<ScriptStore>& store : m_stores) {
+        if (store == nullptr) store = std::make_shared<ScriptStore>();
+    }
     const std::vector<std::optional<std::size_t>> runs = findRuns(scene);
     for (const SceneObject& object : scene.objects) {
         if (const auto* sound = std::get_if<SoundObject>(&object.content)) {
@@ -488,7 +498,20 @@ void SceneScripts::followPointer(bool follows)
     if (follows && m_pointerNow) m_pointer.add(m_pointerNow);
 }
 
-SceneScripts::~SceneScripts() = default;
+SceneScripts::~SceneScripts() { finish(Clock::now() + kLastAnswerWait); }
+
+void SceneScripts::finish(Clock::time_point deadline) noexcept
+{
+    if (!pending()) return;
+    if (std::ranges::any_of(m_stores, [](const auto& store) { return store->kept() && !store->retired(); })) {
+        try {
+            receive(deadline);
+        } catch (const std::bad_alloc&) {
+            // Lost, as with a daemon that is killed.
+        }
+    }
+    m_asked.reset();
+}
 
 ScriptValue SceneScripts::baseOf(const Field& field, double seconds) const
 {
@@ -860,6 +883,24 @@ std::string SceneScripts::withBoxes(std::string message)
     return withMember("boxes", boxes, message);
 }
 
+std::string SceneScripts::withStorage(std::string message)
+{
+    static constexpr const char* kNames[kScriptLocations] = {"screen", "global"};
+    Json told = Json::object();
+    for (std::size_t i = 0; i < m_stores.size(); ++i) {
+        const ScriptStore& store = *m_stores[i];
+        // Another process knows nothing.
+        if (!m_started) m_knownStores[i] = 0;
+        const auto news = store.since(m_knownStores[i]);
+        if (!news || (!m_started && news->values.empty() && !store.kept())) continue;
+        Json values = Json::array();
+        for (const auto& [name, text] : news->values) values.push_back(Json::array({name, text}));
+        told[kNames[i]] = {{"kept", store.kept()}, {"whole", news->whole}, {"values", std::move(values)}};
+    }
+    if (told.empty()) return message;
+    return withMember("storage", told, message);
+}
+
 std::string SceneScripts::withFinished(std::string message, double seconds)
 {
     if (!m_particles || m_systems.empty()) return message;
@@ -970,7 +1011,7 @@ std::string SceneScripts::startMessage(double seconds)
     // The layers are JSON already.
     std::string out = dumped(message);
     out.resize(out.size() - 2);
-    return withBoxes(withSounds(withFinished(withPointer(withMedia(out + ",\"layers\":" + m_layers + "}}", seconds), seconds), seconds)));
+    return withStorage(withBoxes(withSounds(withFinished(withPointer(withMedia(out + ",\"layers\":" + m_layers + "}}", seconds), seconds), seconds))));
 }
 
 std::string SceneScripts::changeMessage(double seconds)
@@ -982,7 +1023,7 @@ std::string SceneScripts::changeMessage(double seconds)
     if (m_shownAnew) message["pictures"] = picturesTold();
     if (m_resized) message["screen"] = m_setup.screen;
     for (const std::size_t index : m_changedSettings) message["settings"][m_settings.at(index).name] = jsonOf(m_settings.at(index).value);
-    return withBoxes(withSounds(withFinished(withPointer(withMedia(message.is_null() ? std::string() : dumped(message), seconds), seconds), seconds)));
+    return withStorage(withBoxes(withSounds(withFinished(withPointer(withMedia(message.is_null() ? std::string() : dumped(message), seconds), seconds), seconds))));
 }
 
 void SceneScripts::ask(double seconds)
@@ -1179,7 +1220,29 @@ bool SceneScripts::take(std::string_view answer)
         if (script < 0 || script >= std::int64_t(m_fields.size()) || m_fields[std::size_t(script)].place.file.empty() || object >= std::uint8_t(ScriptObject::Count)) return false;
         noteAsked(std::size_t(script), ScriptObject(object), name);
     }
+    std::array<std::vector<ScriptStore::Change>, kScriptLocations> stored;
+    std::uint32_t changes = 0;
+    if (!read.number(changes)) return false;
+    for (; changes > 0; --changes) {
+        std::uint8_t location = 0;
+        std::uint8_t holds = 0;
+        std::string_view name;
+        std::string_view text;
+        if (!read.number(location) || !read.text(name, kMaxScriptStoredBytes) || !read.number(holds)) return false;
+        if (holds != 0 && !read.text(text, kMaxScriptStoredBytes)) return false;
+        if (location >= stored.size() || stored[location].size() >= 2 * kMaxScriptStoredNames || !isValidUtf8(name) || !isValidUtf8(text)) return false;
+        stored[location].push_back({std::string(name), holds != 0 ? std::optional<std::string>(text) : std::nullopt});
+    }
     if (!read.atEnd()) return false;
+    bool storageFull = (scriptsRead & kScriptStorageFull) != 0;
+    for (std::size_t i = 0; i < stored.size(); ++i) {
+        if (!stored[i].empty() && !m_stores[i]->take(std::move(stored[i]), m_knownStores[i])) storageFull = true;
+    }
+    if (storageFull && !std::exchange(m_saidStorageFull, true)) {
+        note(ScriptNote::Kind::Process, std::nullopt,
+             std::format("localStorage is full and a script's set() is refused: each of its two locations holds {} bytes of values, as many of names, and {} names",
+                         kMaxScriptStoredBytes, kMaxScriptStoredNames));
+    }
     double soonest = next >= 0 ? next : kSceneEnd;
     for (std::size_t i = 0; i < m_fields.size(); ++i) {
         Field& field = m_fields[i];

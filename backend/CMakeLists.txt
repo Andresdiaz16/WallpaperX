@@ -146,6 +146,7 @@ add_library(wallpaperx-daemon-lib STATIC
     daemon/resume_record.cpp
     daemon/scan_record.cpp
     daemon/scene_preparer.cpp
+    daemon/scene_storage.cpp
     daemon/scene_wallpaper.cpp
     daemon/sound_spectrum.cpp
     daemon/sound_watch.cpp
@@ -253,7 +254,7 @@ set_target_properties(wallpaperx-we-program wallpaperx-we-shader-translate wallp
 # Scene scripts are strangers' programs, so they run in a process of their own, wallpaperx-scene-scripts, one for
 # a scene (script_protocol.h); nothing else links the engine. we-scripts is the daemon's side of it.
 include(${CMAKE_CURRENT_SOURCE_DIR}/third_party/quickjs.cmake)
-add_library(wallpaperx-we-scripts STATIC daemon/we_scripts/scene_scripts.cpp)
+add_library(wallpaperx-we-scripts STATIC daemon/we_scripts/scene_scripts.cpp daemon/we_scripts/script_store.cpp)
 target_link_libraries(wallpaperx-we-scripts PUBLIC wallpaperx-we-compat PRIVATE nlohmann_json::nlohmann_json)
 set(_wx_script_library "${CMAKE_CURRENT_BINARY_DIR}/we_scripts/script_library.h")
 add_custom_command(OUTPUT "${_wx_script_library}"

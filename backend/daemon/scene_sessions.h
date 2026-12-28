@@ -269,6 +269,18 @@ struct WallpaperManager::SceneSession {
         return scripts == nullptr || !scripts->screenRead() || scripts->screen() == pixels(size);
     }
 
+    // Whether what its scripts keep for a screen is that one's: always the only one here, whose name another monitor may have taken.
+    // Also where it has no name (""), as between the two calls that swap the names of two: it goes on until it has another.
+    bool storesFor(const std::string& output) const {
+        const we::SceneScripts* scripts = renderer->scripts();
+        return scripts == nullptr || !scripts->storedFor() || output.empty() || *scripts->storedFor() == output;
+    }
+    // What its scripts knew was forgotten: it is to start over (restartForgottenScenesLocked()).
+    bool forgotten() const {
+        const we::SceneScripts* scripts = renderer->scripts();
+        return scripts != nullptr && scripts->storage().forgotten();
+    }
+
     // Tells the scripts the size of the only screen here. They may have been started for another's, gone since.
     void fit(OutputSize size) {
         if (we::SceneScripts* scripts = renderer->scripts()) scripts->resize(pixels(size));
