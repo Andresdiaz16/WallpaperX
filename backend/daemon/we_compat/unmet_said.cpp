@@ -51,8 +51,6 @@ NotDrawn::About aboutOf(NotDrawnKind kind)
     using enum NotDrawnKind;
     using enum NotDrawn::About;
     switch (kind) {
-    case Anchored:
-        return Place;
     case Puppet:
     case Swinging:
         return Bones;

@@ -74,13 +74,15 @@ struct ScriptTarget {
 };
 
 // The pointer over the screen as scripts are told of it: in the screen's pixels, y down, and in the scene's units, y up;
-// whether the left button is down; and how far the camera parallax then moves a layer of depth 1, in the scene's units.
+// whether the left button is down; how far the camera parallax then moves a layer of depth 1, in the scene's units; and how far the
+// screen one that keeps to a side of it.
 // Nothing: away.
 struct ScriptPointerOver {
     Vec2 screen{};
     Vec2 world{};
     bool leftDown = false;
     Vec2 shift{};
+    ScreenSides sides{};
 };
 using ScriptPointer = std::optional<ScriptPointerOver>;
 
@@ -109,8 +111,8 @@ public:
         Vec2 canvas{};
         // As sceneLanguage() gives one.
         std::string language = "en-us";
-        // By place in Scene::objects, a layer's size where only its picture or its laid-out text tells it. May be
-        // shorter than the scene; what it leaves out is the size the scene gives, or nothing.
+        // By place in Scene::objects, a layer's size where only its picture tells it. May be shorter than the scene; what it leaves
+        // out is the size the scene gives, or nothing. A text's comes with lays().
         std::vector<std::optional<Vec2>> sizes;
         // What the layers show that scripts may take hold of, each by its place in Scene::objects, which another file chosen by the
         // user changes (show()). Empty where no script asks for either kind.
@@ -264,6 +266,9 @@ public:
         return found == m_soundOf.end() ? nullptr : &m_sounds[found->second].said;
     }
     void stands(std::int64_t object, std::uint64_t starts, SoundStands how);
+    // The box of a text layer, by its place in Scene::objects: its left and bottom edge from the layer's origin, and its size, in the
+    // layer's units. It is the size scripts read, and where the pointer finds the layer. Told as they next run, for which it is no reason.
+    void lays(std::size_t object, const Vec2& corner, const Vec2& size);
     // The scene's particles as they run, so that scripts are told of those that come to their end by themselves.
     void watch(std::shared_ptr<const SceneParticles> particles) { m_particles = std::move(particles); }
     // The highest ScriptGiven::moved, ScriptRun::moved and ScriptParticles::moved there is: moves whenever one of those, or what spoke() says of a text, does.
@@ -418,6 +423,8 @@ private:
     std::string withPointer(std::string message, double seconds);
     // The same with the sound layers that stand otherwise than the scripts know, by their place in m_sounds.
     std::string withSounds(std::string message);
+    // The same with the boxes lays() gave that they do not know.
+    std::string withBoxes(std::string message);
     // The same with the particle layers that have come to their end by the scene's time `seconds`, by their place in m_systems.
     std::string withFinished(std::string message, double seconds);
     Reply receive(std::chrono::steady_clock::time_point deadline);
@@ -453,6 +460,13 @@ private:
     // The same of the sound layers.
     std::vector<Sound> m_sounds;
     std::unordered_map<std::int64_t, std::size_t> m_soundOf;
+    // lays()'s.
+    struct Box {
+        Vec2 corner{};
+        Vec2 size{};
+        bool told = false;
+    };
+    std::map<std::size_t, Box> m_boxes;
     // Null until watch().
     std::shared_ptr<const SceneParticles> m_particles;
 

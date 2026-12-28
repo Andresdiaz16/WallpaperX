@@ -105,7 +105,6 @@ inline constexpr KnownMember kAll[] = {
     {of(ImageLayer), "applyBonePhysicsImpulse()", Seen, Said::Swinging},
     {of(ImageLayer), "getBlendShape*", Seen, Said::Puppet},
     {of(ImageLayer), "setBlendShapeWeight()", Seen, Said::Puppet},
-    {of(TextLayer), "anchor", Seen, Said::Anchored},
     // Heard, not seen.
     {of(SoundLayer), "attenuation", Seen, Said::SoundPlace},
     {of(SoundLayer), "mindistance", Seen, Said::SoundPlace},

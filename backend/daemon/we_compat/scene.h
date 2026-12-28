@@ -343,6 +343,8 @@ struct TextObject {
     // horizontalEdge() and verticalEdge() read them. A setting's may be any text.
     Field<std::string> horizontal{"center"};
     Field<std::string> vertical{"center"};
+    // The side, corner or middle of the screen it keeps its distance to, as screenSide() reads it. May be any text, as none.
+    Field<std::string> anchor{"none"};
     // Canvas units kept clear around the words on every side, for effects to spread into; it does not
     // move them. From 0 up as written; an animation may give less, which reads as 0.
     Field<Vec2> padding;
@@ -367,6 +369,17 @@ struct TextObject {
     // Nothing for any other word.
     static std::optional<Edge> horizontalEdge(std::string_view word);
     static std::optional<Edge> verticalEdge(std::string_view word);
+    static std::optional<Alignment> screenSide(std::string_view word);
+};
+// How far what keeps to a side of the screen is moved from where the scene has it, on a screen that cuts parts of the scene off: as far as
+// that side of what is seen lies from the scene's own. In its units, y up: `across` by the left side, the middle and the right one, `up` by the
+// bottom, the middle and the top.
+struct ScreenSides {
+    std::array<double, 3> across{};
+    std::array<double, 3> up{};
+
+    Vec2 moves(Alignment side) const;
+    bool operator==(const ScreenSides&) const = default;
 };
 // A line that particles go along or start from (ParticleObject::connected); it draws nothing itself.
 struct PathObject {
@@ -409,6 +422,10 @@ struct UnknownObject {
 
 // As scene.json names it: "center", "topleft".
 std::string_view alignmentName(Alignment alignment);
+// Which it names of three places, across and up: 0 the left or the bottom, 1 the middle, 2 the right or the top.
+std::array<std::size_t, 2> placeNamed(Alignment alignment);
+// The left and bottom edge of what is `size` large and has the point it names on its origin.
+Vec2 cornerOf(Alignment alignment, const Vec2& size);
 
 struct SceneObject {
     std::int64_t id = 0;
@@ -560,7 +577,7 @@ struct NotDrawn {
     // or with something its file or its layer writes passed over.
     // Those after Font notDrawn() never lists: a renderer tells of them, from what its files, shaders and scripts ask for in
     // vain (unmet_said.h), of its sounds (scene_sounds.h) Sound for a file that cannot be played and SoundsMany for those past what
-    // plays at once, or Video for a video that cannot be played, or no further, and VideoStill for one too many to play, VideoMemory for one there is no graphics memory to play beside the others. Anchored: text set to keep to the screen's edge. Tilted: a layer to be seen with a depth.
+    // plays at once, or Video for a video that cannot be played, or no further, and VideoStill for one too many to play, VideoMemory for one there is no graphics memory to play beside the others. Tilted: a layer to be seen with a depth.
     // Rearranged, Moved: what scripts do to layers. EffectsReach: an effect that changes what lies behind its layer too.
     using Kind = NotDrawnKind;
     Kind kind = Kind::Particles;

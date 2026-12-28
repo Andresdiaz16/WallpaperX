@@ -234,6 +234,7 @@ template <class Visit> void SceneScripts::eachField(const Scene& scene, Visit&& 
         const auto* sound = std::get_if<SoundObject>(&object.content);
         const auto layer = [&](const char* name, const auto& field) { visit(ScriptTarget{.owner = Owner::Layer, .object = i, .name = name}, field); };
         if (look != nullptr) layer("alpha", look->alpha);
+        if (text != nullptr) layer("anchor", text->anchor);
         layer("angles", object.angles);
         if (look != nullptr) {
             for (std::size_t a = 0; a < look->animationLayers.size(); ++a) {
@@ -366,7 +367,10 @@ std::string SceneScripts::layersJson(const Scene& scene) const
         if (const auto model = scene.models.find(look->model); !size && model != scene.models.end()) {
             size = model->second.fullscreen || model->second.projectLayer ? std::optional(m_setup.canvas) : model->second.size;
         }
-        if (size) layer["size"] = *size;
+        if (size) {
+            layer["size"] = *size;
+            layer["corner"] = cornerOf(look->alignment, *size);
+        }
         if (const auto sheet = m_sheetRuns.find(i); sheet != m_sheetRuns.end()) layer["run"] = sheet->second;
         if (const auto video = m_videoRuns.find(i); video != m_videoRuns.end()) layer["video"] = video->second;
     }
@@ -806,7 +810,13 @@ std::string SceneScripts::withPointer(std::string message, double seconds)
 {
     if (!pointerDue(seconds)) return message;
     const ScriptPointer& state = m_pointer.states().front();
-    const Json told = state ? Json{{"screen", state->screen}, {"world", state->world}, {"down", state->leftDown}, {"shift", state->shift}} : Json(nullptr);
+    Json told;
+    if (state) {
+        told = {{"screen", state->screen}, {"world", state->world}, {"down", state->leftDown}, {"shift", state->shift}, {"sides", Json::object()}};
+        for (std::size_t i = 0; i <= std::size_t(Alignment::BottomRight) && state->sides != ScreenSides{}; ++i) {
+            told["sides"][alignmentName(Alignment(i))] = state->sides.moves(Alignment(i));
+        }
+    }
     m_pointer.dropFirst();
     m_toHear = true;
     return withMember("pointer", told, message);
@@ -831,6 +841,23 @@ std::string SceneScripts::withSounds(std::string message)
     }
     if (standing.empty()) return message;
     return withMember("sounding", standing, message);
+}
+
+void SceneScripts::lays(std::size_t object, const Vec2& corner, const Vec2& size)
+{
+    Box& box = m_boxes[object];
+    if (box.corner != corner || box.size != size) box = {corner, size, false};
+}
+
+std::string SceneScripts::withBoxes(std::string message)
+{
+    Json boxes = Json::array();
+    for (auto& [object, box] : m_boxes) {
+        // Another process is told them all.
+        if (!std::exchange(box.told, true) || !m_started) boxes.push_back(Json::array({object, box.corner, box.size}));
+    }
+    if (boxes.empty()) return message;
+    return withMember("boxes", boxes, message);
 }
 
 std::string SceneScripts::withFinished(std::string message, double seconds)
@@ -943,7 +970,7 @@ std::string SceneScripts::startMessage(double seconds)
     // The layers are JSON already.
     std::string out = dumped(message);
     out.resize(out.size() - 2);
-    return withSounds(withFinished(withPointer(withMedia(out + ",\"layers\":" + m_layers + "}}", seconds), seconds), seconds));
+    return withBoxes(withSounds(withFinished(withPointer(withMedia(out + ",\"layers\":" + m_layers + "}}", seconds), seconds), seconds)));
 }
 
 std::string SceneScripts::changeMessage(double seconds)
@@ -955,7 +982,7 @@ std::string SceneScripts::changeMessage(double seconds)
     if (m_shownAnew) message["pictures"] = picturesTold();
     if (m_resized) message["screen"] = m_setup.screen;
     for (const std::size_t index : m_changedSettings) message["settings"][m_settings.at(index).name] = jsonOf(m_settings.at(index).value);
-    return withSounds(withFinished(withPointer(withMedia(message.is_null() ? std::string() : dumped(message), seconds), seconds), seconds));
+    return withBoxes(withSounds(withFinished(withPointer(withMedia(message.is_null() ? std::string() : dumped(message), seconds), seconds), seconds)));
 }
 
 void SceneScripts::ask(double seconds)

@@ -153,7 +153,7 @@ struct DescriptorLimitReached : std::runtime_error {
 // it moves as its settings stand.
 struct SceneStatus {
     // we::partlySupported()'s sentence; empty when everything in the scene is drawn. A screen's
-    // own, as its shape has a part in it, and empty in a session's.
+    // own, and empty in a session's.
     std::string partlySupported;
     // Something moved by itself when last looked at: a keyframe animation, a timed sprite sheet or a shader that moves with
     // the time. Only moving() is kept up with.

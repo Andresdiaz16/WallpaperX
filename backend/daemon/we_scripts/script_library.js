@@ -1249,7 +1249,7 @@
         isObjectValid: (object) => [SceneItem, StillPlayback, Playing].some((kind) => object instanceof kind),
     });
 
-    // Where the pointer was last, which it is taken to stay at while away: { screen, world, shift } as the daemon tells them
+    // Where the pointer was last, which it is taken to stay at while away: { screen, world, shift, sides } as the daemon tells them
     // (aim()). Until it has been anywhere, the middle, where what follows it rests straight.
     let cursor = null;
     let cursorDown = false;
@@ -1740,29 +1740,34 @@
     let present = false;
     let heardAt = null;
 
+    // How far the screen moves a layer that keeps to a side of it, or is in one that does: `sides` has each side's by its name.
+    const keptToSide = (layer) => {
+        for (let at = layer; at !== null; at = at.getParent()) {
+            if (at instanceof TextLayer && Object.hasOwn(cursor.sides, at.anchor)) return cursor.sides[at.anchor];
+        }
+        return [0, 0];
+    };
     // `world` on the layer, from its top left corner in its own units, y down, and whether that is within it: an image or
     // text layer reacts anywhere within its bounds, transparent parts too, and hidden ones -- items hide the layers they
-    // catch the pointer with. Its origin is the point its alignment names. Where it is drawn: the camera parallax moves
+    // catch the pointer with. Where it is drawn: the camera parallax moves
     // a layer without a parent by the pointer's `shift` times its depth, and those within it with it.
     const placeOn = (layer, world) => {
-        const [w, h] = layer.info.size ?? [0, 0];
-        const alignment = String(layer.alignment ?? layer.info.alignment ?? 'center');
-        const x0 = /left$/.test(alignment) ? 0 : /right$/.test(alignment) ? -w : -w / 2;
-        const y0 = /^top/.test(alignment) ? -h : /^bottom/.test(alignment) ? 0 : -h / 2;
+        const { size: [w, h] = [0, 0], corner: [x0, y0] = [0, 0] } = layer.info;
         let root = layer;
         for (let parent = root.getParent(); parent !== null; parent = parent.getParent()) root = parent;
         const depth = root.parallaxDepth;
         const shift = cursor.shift;
-        const drawn = new Vec3(world.x - shift.x * depth.x, world.y - shift.y * depth.y, 0);
+        const [across, up] = keptToSide(layer);
+        const drawn = new Vec3(world.x - shift.x * depth.x - across, world.y - shift.y * depth.y - up, 0);
         const local = layer[WORLD]().inverse().transformPoint(drawn);
         const at = new Vec3(local.x - x0, y0 + h - local.y, 0);
         return { at, inside: at.x >= 0 && at.x <= w && at.y >= 0 && at.y <= h };
     };
     const under = (world) => cursorLayers.filter((layer) => layer.solid !== false && layer.info.size && placeOn(layer, world).inside);
-    // What `input` gives. `state`: null for away, else { screen, world, down, shift }, the positions as [x, y].
+    // What `input` gives. `state`: null for away, else { screen, world, down, shift, sides }, the positions as [x, y].
     const aim = (state) => {
         cursorDown = state !== null && state.down;
-        if (state !== null) cursor = { screen: new Vec2(...state.screen), world: new Vec2(...state.world), shift: new Vec2(...state.shift) };
+        if (state !== null) cursor = { screen: new Vec2(...state.screen), world: new Vec2(...state.world), shift: new Vec2(...state.shift), sides: state.sides };
     };
     // The state the last turn's update() was shown, which the layers hear of at the start of the next; undefined for none.
     // INFERRED: what a layer hears is matched where the frame that state was shown in drew it, after update() and what gives
@@ -1846,13 +1851,14 @@
         const first = message?.scene !== undefined;
         frametime = first ? 0 : Math.max(now - seconds, 0);
         seconds = now;
-        // Before anything moves the layers from where the last frame drew them.
-        const heard = toHear === undefined ? null : [toHear, eventsOf(toHear)];
-        toHear = undefined;
         if (message?.screen) screen = new Vec2(...message.screen);
         if (message?.settings) Object.assign(settings, message.settings);
         for (const buffers of audio) hear(buffers);
         if (first) build(message.scene);
+        for (const [place, corner, size] of message?.boxes ?? []) Object.assign(layers[place].info, { corner, size });
+        // With the boxes the last frame drew, before anything moves the layers from where it did.
+        const heard = toHear === undefined ? null : [toHear, eventsOf(toHear)];
+        toHear = undefined;
         // Before anything a script does moves it or adds to those who hear of it.
         const ended = runs.filter((run) => run.video && run.came()).flatMap(({ heard }) => [...heard]);
         if (message?.pictures) showPictures(message.pictures);

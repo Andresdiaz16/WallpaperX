@@ -530,7 +530,7 @@ WallpaperManager::SceneSession& WallpaperManager::findOrBuildSceneSessionLocked(
             for (auto& [id, session] : scenes.sessions) {
                 const we::SceneScripts* scripts = session.renderer->scripts();
                 if (showsSame(session, opened, wanted) && scripts != nullptr &&
-                    !scripts->ready() && !session.renderer->keepsCanvases() && session.suits(drawnOn.size) &&
+                    !scripts->ready() && !session.renderer->carriesOneScreen() && session.suits(drawnOn.size) &&
                     session.member(monitorId) == nullptr) {
                     return &session;
                 }
@@ -1091,7 +1091,7 @@ WallpaperManager::SceneSession WallpaperManager::buildSceneLocked(SceneBuild& bu
     std::string partly;
     std::vector<std::string> asks;
     try {
-        partly = built.partlySupportedOn(drawnOn.size);
+        partly = built.partlySupported();
         // The same scene built again for its compressed copies has nothing more to say.
         if (!build.copies) {
             we::UnmetList unmet = build.item->unmet;
@@ -1553,12 +1553,13 @@ bool WallpaperManager::releaseIdleSceneSessionLocked(SceneGivenBack why) {
 void WallpaperManager::settleSceneStatusLocked(SceneSession& session) noexcept {
     try {
         session.status = statusOf(*session.renderer, session.status.settingsLeftOut);
+        const std::string partly = session.partlySupported();
         for (const SceneSession::Member& member : session.members) {
             const auto it = m_monitors.find(member.monitorId);
             if (it == m_monitors.end() || it->second.sceneBuilt.forSeq != member.wallpaperSeq) continue;
             SceneStatus& told = it->second.sceneBuilt.status;
             SceneStatus now = session.status;
-            now.partlySupported = session.partlySupportedOn(targetSizeLocked(member.monitorId));
+            now.partlySupported = partly;
             now.settingsNotApplied = told.settingsNotApplied;
             now.picturesNotCompressed = session.copiesNote();
             if (const std::string_view note = member.keptPicturesNote(); !note.empty()) now.picturesNotShown = note;
@@ -1599,7 +1600,10 @@ void WallpaperManager::runSceneScriptsLocked(SceneSession& session, SteadyTime n
     const SceneSession::Working running(session);
     // What is late already is not waited for again; what is asked anew is, or every answer after a late one would be late.
     scripts->collect();
-    if (!scripts->pending()) scripts->update(session.time(now), kScriptsWait);
+    if (!scripts->pending()) {
+        session.renderer->tellTextBoxes();
+        scripts->update(session.time(now), kScriptsWait);
+    }
     // Whether they follow the pointer is known from their answers, which may change it either way.
     session.statusOwed = session.statusOwed || scripts->goesOn() != session.status.scripted ||
                          session.renderer->followsPointer() != session.status.followsPointer;
@@ -2114,7 +2118,7 @@ void WallpaperManager::advanceScenesLocked(ClockRound& round) {
         }
 
         // Asked after the scripts ran, as nothing need bring another round.
-        const bool parts = session.members.size() > 1 && (session.renderer->keepsCanvases() || follows);
+        const bool parts = session.members.size() > 1 && (session.renderer->carriesOneScreen() || follows);
         if (parts || (session.members.size() > 1 && session.renderer->scripts() != nullptr && session.renderer->scripts()->screenRead())) {
             // A script has read the size of the screen since they came together: each of another size is given its own,
             // once for each time that can have changed. Or it has come to follow the pointer, and each is given its own.

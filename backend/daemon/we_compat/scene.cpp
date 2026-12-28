@@ -136,7 +136,8 @@ constexpr UnusedKey kLayerKeys[] = {
     {"castshadow", std::nullopt, {}},
     // Only a scene with a depth has one to test.
     {"depthtest", std::nullopt, {}},
-    {"anchor", Seen, "none", Said::Anchored},
+    // Only a side that is not known.
+    {"anchor", Seen, {}, Said::Unknown},
     {"clampuvs", Seen, "true", Said::PictureLook},
     {"copybackground", Seen, "true", Said::EffectsReach},
     {"disablepropagation", Seen, {}, Said::Clicks},
@@ -630,11 +631,16 @@ constexpr std::string_view kAlignmentNames[] = {"center",   "left",       "right
                                                 "topright", "bottomleft", "bottomright"};
 static_assert(std::size(kAlignmentNames) == std::size_t(Alignment::BottomRight) + 1);
 
+std::optional<Alignment> alignmentNamed(std::string_view word)
+{
+    const auto name = std::ranges::find(kAlignmentNames, word);
+    return name == std::end(kAlignmentNames) ? std::nullopt : std::optional(Alignment(name - std::begin(kAlignmentNames)));
+}
+
 Read<Alignment> alignment(const Json& value)
 {
     if (value.is_string()) {
-        const auto name = std::ranges::find(kAlignmentNames, std::string_view(value.get_ref<const std::string&>()));
-        if (name != std::end(kAlignmentNames)) return Alignment(name - std::begin(kAlignmentNames));
+        if (const auto named = alignmentNamed(value.get_ref<const std::string&>())) return *named;
     }
     return fail("is not one of center, left, right, top, bottom, topleft, topright, bottomleft or bottomright");
 }
@@ -927,9 +933,9 @@ Read<TextObject> textFields(Object& object)
                                       "one of left, center or right");
     const auto vertical = textField([](std::string_view word) { return TextObject::verticalEdge(word).has_value(); },
                                     "one of top, center or bottom");
-    // Names an edge or a corner of the screen to keep to. INFERRED: "center" asks for nothing, as the middle of the scene stays in
-    // the middle of a screen of any shape.
-    if (const Json& anchor = object.written("anchor"); !isDriven(anchor) && (isOff(plainValue(anchor)) || plainValue(anchor) == "center")) object.used("anchor");
+    // Any word but a side's counts as none, as the reference has it; one written here is listed all the same.
+    (void)readMember(object, "anchor", out.anchor, textField([](std::string_view word) { return word.size() <= kMaxPackageNameBytes; }, "short text"));
+    if (const std::string& word = out.anchor.value; !word.empty() && word != "none" && !TextObject::screenSide(word)) object.notUsed("anchor");
     if (auto why = readMember(object, "text", out.words, words)) return fail(std::move(*why));
     if (auto why = readMember(object, "font", out.font, font)) return fail(std::move(*why));
     if (auto why = readMember(object, "horizontalalign", out.horizontal, horizontal)) return fail(std::move(*why));
@@ -1580,6 +1586,29 @@ bool TextObject::writtenByScript() const
     return hasScript(words);
 }
 
+std::optional<Alignment> TextObject::screenSide(std::string_view word) { return alignmentNamed(word); }
+
+std::array<std::size_t, 2> placeNamed(Alignment alignment)
+{
+    const auto at = [alignment](std::initializer_list<Alignment> first, std::initializer_list<Alignment> last) -> std::size_t {
+        return std::ranges::contains(first, alignment) ? 0 : std::ranges::contains(last, alignment) ? 2 : 1;
+    };
+    using enum Alignment;
+    return {at({Left, TopLeft, BottomLeft}, {Right, TopRight, BottomRight}), at({Bottom, BottomLeft, BottomRight}, {Top, TopLeft, TopRight})};
+}
+
+Vec2 cornerOf(Alignment alignment, const Vec2& size)
+{
+    const auto [x, y] = placeNamed(alignment);
+    return {-size[0] * double(x) / 2, -size[1] * double(y) / 2};
+}
+
+Vec2 ScreenSides::moves(Alignment side) const
+{
+    const auto [x, y] = placeNamed(side);
+    return {across[x], up[y]};
+}
+
 SoundMode soundMode(std::string_view word)
 {
     const auto found = std::ranges::find(kSoundModes, word);
@@ -1753,8 +1782,6 @@ std::string_view kindName(NotDrawn::Kind kind)
         return "media";
     case NotDrawn::Kind::SoundReactive:
         return "sound-reactive";
-    case NotDrawn::Kind::Anchored:
-        return "anchored";
     case NotDrawn::Kind::Spacing:
         return "spacing";
     case NotDrawn::Kind::Dates:
@@ -1823,7 +1850,7 @@ namespace {
 // The places of partlySupported()'s sentence, in its order: what is not drawn yet, then from Reach on
 // what stays otherwise than its author made it, each a clause of its own. Rearranged ends the first, as its words have a comma.
 enum class Part {
-    Effects, Scripts, SoundReactive, Clicks, Text, Anchored, Spacing, Dates, Tilted, Particles, SoundPlace, Puppet, Swinging, Mesh, Layer, Video,
+    Effects, Scripts, SoundReactive, Clicks, Text, Spacing, Dates, Tilted, Particles, SoundPlace, Puppet, Swinging, Mesh, Layer, Video,
     CameraShake, CameraView, Unknown, Rearranged,
     Reach, Sound, SoundsMany, VideoStill, LeftOut, Stopped, Fonts
 };
@@ -1870,8 +1897,6 @@ Part partOf(NotDrawn::Kind kind)
         return Part::Layer;
     case Unknown:
         return Part::Unknown;
-    case Anchored:
-        return Part::Anchored;
     case Spacing:
         return Part::Spacing;
     case Dates:
@@ -1946,7 +1971,6 @@ std::string partlySupported(const std::vector<NotDrawn>& items)
             if (!has(Kind::PictureLook)) return "some pictures";
             return has(Kind::Layer) ? "some pictures and how others look" : "how some pictures look";
         case Part::Unknown: return "parts of a kind WallpaperX does not know";
-        case Part::Anchored: return "text that keeps to a corner of the screen";
         case Part::Spacing: return "text spacing";
         case Part::Dates: return "how some dates are written";
         case Part::Clicks: return "how some parts take clicks";
@@ -2294,6 +2318,7 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
                 scripted(text->font, id, "font");
                 scripted(text->horizontal, id, "horizontalalign");
                 scripted(text->vertical, id, "verticalalign");
+                scripted(text->anchor, id, "anchor");
                 scripted(text->pointSize, id, "pointsize");
                 scripted(text->padding, id, "padding");
                 scripted(text->limitWidth, id, "limitwidth");

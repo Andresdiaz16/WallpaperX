@@ -190,7 +190,7 @@ struct WallpaperManager::SceneSession {
         return chosen;
     }
 
-    std::string partlySupportedOn(OutputSize size) const { return we::partlySupported(renderer->toTell(size.width, size.height)); }
+    std::string partlySupported() const { return we::partlySupported(renderer->toTell()); }
 
     // The scene's clock, the daemon's to run: `elapsed` seconds, and more since `runningSince`
     // while one of its screens moves.

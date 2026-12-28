@@ -944,40 +944,7 @@ struct Corners {
 };
 Corners corners(Alignment alignment, double w, double h)
 {
-    double x0 = -w / 2;
-    double y0 = -h / 2;
-    switch (alignment) {
-    case Alignment::Left:
-    case Alignment::TopLeft:
-    case Alignment::BottomLeft:
-        x0 = 0;
-        break;
-    case Alignment::Right:
-    case Alignment::TopRight:
-    case Alignment::BottomRight:
-        x0 = -w;
-        break;
-    case Alignment::Center:
-    case Alignment::Top:
-    case Alignment::Bottom:
-        break;
-    }
-    switch (alignment) {
-    case Alignment::Top:
-    case Alignment::TopLeft:
-    case Alignment::TopRight:
-        y0 = -h;
-        break;
-    case Alignment::Bottom:
-    case Alignment::BottomLeft:
-    case Alignment::BottomRight:
-        y0 = 0;
-        break;
-    case Alignment::Center:
-    case Alignment::Left:
-    case Alignment::Right:
-        break;
-    }
+    const auto [x0, y0] = cornerOf(alignment, {w, h});
     return {x0, y0, x0 + w, y0 + h};
 }
 
@@ -1216,12 +1183,16 @@ struct SceneRenderer::Node {
     Resolved<Vec2> depth;
     // An earlier node.
     std::optional<std::size_t> parent;
+    // TextObject::anchor; nothing for one that never keeps to a side of the screen.
+    std::optional<Resolved<std::string>> anchor;
     // Its skeleton, in m_puppets; and the point of its parent's it is pinned to, by its place in the parent puppet's attachments.
     std::optional<std::size_t> puppet;
     std::optional<std::size_t> pin;
-    // As pose() left it: its transform with its ancestors', and how far of it the camera parallax moved them all.
+    // As pose() left it: its transform with its ancestors'; how far of it the camera parallax and the sides of the screen moved them all, which is
+    // no place in the scene but how it is seen; and of that the latter, by its own anchor or else the nearest of theirs.
     Transform world;
     Vec2 shift{};
+    Vec2 kept{};
     // As showNodes() left it: whether it and its ancestors are all visible; how far from the scene's plane it lies (its
     // ancestors' turns and scales not counted); whether it is drawn, being visible and near enough itself; and whether it or
     // one that descends from it is, so that where it stands matters.
@@ -1695,6 +1666,15 @@ struct SceneRenderer::Lender {
 
     // One that gives off particles and is not to change stays as it is.
     bool stands() const { return !updates && !pictures.empty() && !pictures.front().empty(); }
+};
+
+// A text whose box the scripts go by: hidden ones, which nothing draws, too.
+struct SceneRenderer::BoxedText {
+    // In Scene::objects.
+    std::size_t place = 0;
+    // Laid out for its box alone.
+    TextLayer text;
+    bool told = false;
 };
 
 // What refreshTexts() is to do with one text layer.
@@ -2486,7 +2466,8 @@ private:
         r.m_scriptPictures = scriptPictures();
         std::optional<SceneScripts::Places> places;
         if (scripts) places = scripts->places(m_scene);
-        if (!places) {
+        const bool fresh = !places;
+        if (fresh) {
             SceneScripts::Setup setup{.program = m_scripting->program, .language = m_scripting->language, .sizes = scriptSizes(), .pictures = r.m_scriptPictures};
             for (std::size_t place = 0; place < m_scene.objects.size(); ++place) {
                 const auto* image = std::get_if<ImageObject>(&m_scene.objects[place].content);
@@ -2501,17 +2482,20 @@ private:
             scripts = std::make_shared<SceneScripts>(m_scene, m_givenSettings, std::move(setup));
             scripts->setMedia(m_scripting->media);
             places = scripts->places(m_scene);
-            m_giveWay.await([&](std::stop_token stop) {
-                using Clock = std::chrono::steady_clock;
-                for (const Clock::time_point until = Clock::now() + m_scripting->wait; !scripts->ready() && !stop.stop_requested();) {
-                    const auto left = std::chrono::ceil<std::chrono::milliseconds>(until - Clock::now());
-                    if (left.count() <= 0) return;
-                    scripts->update(m_scripting->seconds, std::min(left, std::chrono::milliseconds(50)));
-                }
-            });
         }
         r.m_scripts = scripts;
         if (places) m_places = std::move(*places);
+        boxTexts();
+        if (!fresh) return;
+        r.tellTextBoxes();
+        m_giveWay.await([&](std::stop_token stop) {
+            using Clock = std::chrono::steady_clock;
+            for (const Clock::time_point until = Clock::now() + m_scripting->wait; !scripts->ready() && !stop.stop_requested();) {
+                const auto left = std::chrono::ceil<std::chrono::milliseconds>(until - Clock::now());
+                if (left.count() <= 0) return;
+                scripts->update(m_scripting->seconds, std::min(left, std::chrono::milliseconds(50)));
+            }
+        });
     }
 
     // Once the scripts have said what is to begin with them.
@@ -2525,27 +2509,25 @@ private:
         r.m_sounds = sounds;
     }
 
-    // SceneScripts::Setup::sizes: of the layers only their picture or their words give a size, if a script reads one; and
-    // of a layer with a script of its own, which a cursor event may be, as the pointer is found over a layer by its size.
+    // Whether the scripts are to know the layer's size: if one of them reads any; or it has one of its own that may have a cursor event,
+    // as the pointer is found over a layer by its size.
+    bool sizeCounts(const SceneObject& object) const
+    {
+        return scriptsMention("size") || std::ranges::any_of(m_scripts, [place = placeOf(object)](const SceneScripts::Written& script) {
+                   return script.target.owner != ScriptTarget::Owner::Scene && script.target.object == place && script.script.contains("cursor");
+               });
+    }
+
+    // SceneScripts::Setup::sizes: of the layers only their picture gives one.
     std::vector<std::optional<Vec2>> scriptSizes()
     {
         std::vector<std::optional<Vec2>> out;
-        const bool all = scriptsMention("size");
-        if (!all && m_reached.own.empty()) return out;
         for (const SceneObject& object : m_scene.objects) {
             auto& size = out.emplace_back();
-            if (!all && !m_reached.own.contains(placeOf(object))) continue;
-            if (const auto* image = std::get_if<ImageObject>(&object.content)) {
-                const Model* model = modelOf(*image);
-                if (model != nullptr && !image->size && !model->size && !model->fullscreen && !model->projectLayer) size = layerSize(*image);
-            } else if (const auto* text = std::get_if<TextObject>(&object.content); text != nullptr && text->error.empty()) {
-                if (!r.m_fonts) r.m_fonts = std::make_unique<TextFonts>();
-                const TextLayer layer = fieldsOf(*text);
-                const auto font = r.m_fonts->font(m_files, std::string(layer.fontNameAt(start())));
-                if (!font) continue;
-                const TextBox box = r.m_fonts->lay(*font, layer.styleAt(start()), valueAt(layer.words, start())).box;
-                size = Vec2{box.x1 - box.x0, box.y1 - box.y0};
-            }
+            const auto* const image = std::get_if<ImageObject>(&object.content);
+            const Model* const model = image != nullptr ? modelOf(*image) : nullptr;
+            if (model == nullptr || image->size || model->size || model->fullscreen || model->projectLayer || !sizeCounts(object)) continue;
+            size = layerSize(*image);
         }
         return out;
     }
@@ -2615,6 +2597,16 @@ private:
         return out;
     }
 
+    // Into r.m_boxedTexts.
+    void boxTexts()
+    {
+        for (const SceneObject& object : m_scene.objects) {
+            const auto* const text = std::get_if<TextObject>(&object.content);
+            if (text == nullptr || !text->error.empty() || !sizeCounts(object)) continue;
+            if (auto read = textWithFont(*text)) r.m_boxedTexts.push_back({placeOf(object), std::move(*read)});
+        }
+    }
+
     TextLayer fieldsOf(const TextObject& text) const
     {
         TextLayer out;
@@ -2659,6 +2651,14 @@ private:
         if (object.parent) parent = node(*m_byId.at(*object.parent));
         Node made{live(object.origin), live(object.scale), live(object.angles), switchOf(object), live(object.parallaxDepth), parent};
         if (const auto* image = std::get_if<ImageObject>(&object.content)) made.puppet = puppetLayer(object, *image);
+        if (const auto* text = std::get_if<TextObject>(&object.content);
+            text != nullptr && (!fixed(text->anchor) || TextObject::screenSide(text->anchor.value) || scriptMayMove(object, "anchor"))) {
+            made.anchor = live(text->anchor);
+            r.m_keepsToSides = true;
+            if (fixed(text->anchor) && made.anchor->given() == nullptr && !scriptMayMove(object, "anchor")) {
+                m_alwaysAt.emplace(r.m_nodes.size(), *TextObject::screenSide(text->anchor.value));
+            }
+        }
         if (const std::optional<std::size_t> on = parent ? r.m_nodes[*parent].puppet : std::nullopt; on && !object.attachment.empty()) {
             const auto& attachments = r.m_puppets[*on].puppet->attachments;
             const auto found = std::ranges::find(attachments, object.attachment, &PuppetAttachment::name);
@@ -3432,6 +3432,7 @@ private:
                 auto from = lender(layer, ParticleLoan(loan), loan == std::size_t(ParticleLoan::Picture) && updates);
                 if (from) {
                     layered.lent[loan] = *from;
+                    if (*from && !movedAlike(r.m_lenders[**from].node, layered.node)) r.m_particlesAcross = true;
                     continue;
                 }
                 auto what = std::format("{}: {}", kLoanNames[loan], from.error());
@@ -3452,6 +3453,23 @@ private:
             const Node& under = r.m_nodes[*at];
             if (under.pin) r.m_puppets[*r.m_nodes[*under.parent].puppet].carriesParticles = true;
         }
+    }
+
+    // Which node says what side of the screen that one keeps to: it, or the nearest it is in; nothing for none.
+    std::optional<std::size_t> anchoredAt(std::size_t node) const
+    {
+        std::optional<std::size_t> at = node;
+        while (at && !r.m_nodes[*at].anchor) at = r.m_nodes[*at].parent;
+        return at;
+    }
+
+    // Whether a screen's sides always move the two nodes by the same.
+    bool movedAlike(std::size_t one, std::size_t other) const
+    {
+        const auto a = anchoredAt(one), b = anchoredAt(other);
+        if (a == b) return true;
+        const auto side = [this](const std::optional<std::size_t>& at) { return at ? m_alwaysAt.find(*at) : m_alwaysAt.end(); };
+        return side(a) != m_alwaysAt.end() && side(b) != m_alwaysAt.end() && side(a)->second == side(b)->second;
     }
 
     // Into r.m_lenders, the layer that a layer is connected to for that; nothing where there is none or it cannot be taken from, which notDrawn(scene)
@@ -5571,6 +5589,8 @@ private:
     ObjectsById m_byId;
     // Each object's place in the renderer's nodes.
     std::unordered_map<std::int64_t, std::size_t> m_node;
+    // By such a place, the side of the screen its own anchor names, where nothing can change it.
+    std::unordered_map<std::size_t, Alignment> m_alwaysAt;
     std::size_t m_movingSizes = 0;
     // How often a frame is copied for the particle systems taken in so far, at most: kMaxSceneFrameCopies.
     std::size_t m_particleCopies = 0;
@@ -6252,7 +6272,7 @@ std::optional<double> SceneRenderer::nextHidden() const
     return soonest;
 }
 
-std::vector<NotDrawn> SceneRenderer::toTell(std::uint32_t width, std::uint32_t height) const
+std::vector<NotDrawn> SceneRenderer::toTell() const
 {
     using About = NotDrawn::About;
     std::vector<NotDrawn> out = notDrawn();
@@ -6317,13 +6337,8 @@ std::vector<NotDrawn> SceneRenderer::toTell(std::uint32_t width, std::uint32_t h
             if (entry.said && (*entry.said != NotDrawn::Kind::Tilted || m_tilts)) say(*entry.said);
         }
     }
-    // Of nothing there is nothing to take back. Before the screen's shape counts, as it is one moment for every screen.
+    // Of nothing there is nothing to take back.
     m_tellAgain = out.empty() ? std::nullopt : nextHidden();
-    // Of the scene's shape to within a pixel, its corners are the screen's.
-    const auto across = std::int64_t(width) * m_canvasHeight, along = std::int64_t(height) * m_canvasWidth;
-    if (std::abs(across - along) < std::max(m_canvasWidth, m_canvasHeight)) {
-        std::erase_if(out, [](const NotDrawn& item) { return item.kind == NotDrawn::Kind::Anchored; });
-    }
     makePrintable(out);
     return out;
 }
@@ -6444,6 +6459,28 @@ void SceneRenderer::refreshTexts(std::optional<Scale> scale, bool shrink)
         m_posed = false;
     }
     resized.layers.clear();
+}
+
+void SceneRenderer::tellTextBoxes()
+{
+    if (!m_scripts || m_scripts->ended()) return;
+    for (BoxedText& boxed : m_boxedTexts) {
+        // Without the memory for it the box before stands, and it is tried again.
+        fits(CanvasShortfall::DrawSmaller, [&] {
+            TextLayer& text = boxed.text;
+            const std::size_t font = fontOf(text);
+            // Those a script has yet to give too, as init() may ask how large they are.
+            const std::string_view words = valueAt(text.words, now());
+            const TextStyle style = text.styleAt(now());
+            if (boxed.told && font == text.font && words == text.laidWords && style == text.laidStyle) return;
+            const TextBox box = m_fonts->lay(font, style, words).box;
+            text.laidWords = words;
+            text.laidStyle = style;
+            text.font = font;
+            m_scripts->lays(boxed.place, {box.x0, box.y0}, {box.x1 - box.x0, box.y1 - box.y0});
+            boxed.told = true;
+        }, [](const char*) {});
+    }
 }
 
 std::string_view SceneRenderer::wordsOf(const TextLayer& text) const
@@ -7244,6 +7281,7 @@ void SceneRenderer::prepare(std::uint32_t width, std::uint32_t height, CanvasSho
     const View view = viewFor(width, height, m_placement);
     if (m_pointerScreen != std::array{width, height}) ++m_given;
     m_pointerScreen = {width, height};
+    seeSides(width, height);
     tellScriptsAnew(m_seconds);
     if (view.canvasScale && !m_canvases.empty()) growCanvases(*view.canvasScale, shortfall);
     if (!m_textShortAt || shortfall == CanvasShortfall::Throw || std::abs(m_seconds - *m_textShortAt) >= 1) {
@@ -7635,6 +7673,50 @@ std::array<double, 2> SceneRenderer::parallaxShift(double seconds) const
     return {-camera[0] * amount * m_canvasWidth / 2, -camera[1] * amount * m_canvasHeight / 2};
 }
 
+std::optional<ScreenSides> SceneRenderer::sidesOf(std::uint32_t width, std::uint32_t height) const
+{
+    if (!m_keepsToSides || width == 0 || height == 0) return std::nullopt;
+    const std::optional<Region> region = placedRegion(m_placement, m_canvasWidth, m_canvasHeight, width, height);
+    if (!region) return std::nullopt;
+    // Finer than anything seen, and what rounding leaves of screens of one shape is none.
+    const auto rounded = [](double units) { return std::round(units * 1024) / 1024 + 0.0; };
+    const auto sides = [&](double first, double last) { return std::array{rounded(first), rounded((first + last) / 2), rounded(last)}; };
+    const Area& seen = region->exact;
+    return ScreenSides{sides(seen.x0, seen.x1 - m_canvasWidth), sides(m_canvasHeight - seen.y1, -seen.y0)};
+}
+
+Vec2 SceneRenderer::keptOf(const Node& node, const Moment& at) const
+{
+    const auto side = node.anchor ? TextObject::screenSide(valueAt(*node.anchor, at)) : std::nullopt;
+    return side ? m_sides.moves(*side) : node.parent ? m_nodes[*node.parent].kept : Vec2{};
+}
+
+void SceneRenderer::seeSides(std::uint32_t width, std::uint32_t height)
+{
+    const std::optional<ScreenSides> sides = sidesOf(width, height);
+    if (!sides || std::exchange(m_sides, *sides) == *sides) return;
+    // Particles that take from a layer another side moves go otherwise by it.
+    if (m_particlesAcross) m_posed = false;
+    if (!m_posed || m_posedRevision != allScriptsRevision()) return;
+    // Else it only moves what pose() left, over the scene: the bones and the particles stand as they do on every screen.
+    const auto shiftParticles = [this](double by) {
+        for (ParticleLayer& layer : m_particleLayers) {
+            const Vec2& shift = m_nodes[layer.node].shift;
+            layer.seen = translation(by * shift[0], by * shift[1], 0) * layer.seen;
+        }
+    };
+    const Moment at = now();
+    shiftParticles(-1);
+    for (Node& node : m_nodes) {
+        const Vec2 was = std::exchange(node.kept, keptOf(node, at));
+        const double across = node.kept[0] - was[0], up = node.kept[1] - was[1];
+        if (across == 0 && up == 0) continue;
+        node.shift = {node.shift[0] + across, node.shift[1] + up};
+        node.world = translation(across, up, 0) * node.world;
+    }
+    shiftParticles(1);
+}
+
 bool SceneRenderer::hiddenForGood(const Draw& draw, const std::vector<bool>& read) const
 {
     if (draw.part == Draw::Part::Glow) return false;
@@ -7828,6 +7910,8 @@ Vec2 SceneRenderer::pointerInScene(const PointerOver& state) const
     return {(on[0] - laid.left) / laid.scaleX, m_canvasHeight - (on[1] - laid.top) / laid.scaleY};
 }
 
+ScreenSides SceneRenderer::pointerSides() const { return sidesOf(m_pointerScreen[0], m_pointerScreen[1]).value_or(ScreenSides{}); }
+
 void SceneRenderer::tellScripts(const Pointer& state, double seconds)
 {
     if (!state) {
@@ -7835,14 +7919,17 @@ void SceneRenderer::tellScripts(const Pointer& state, double seconds)
         return;
     }
     const std::array<double, 2> shift = parallaxShift(seconds);
-    m_scripts->point(ScriptPointerOver{pointerOnScreen(*state), pointerInScene(*state), state->leftDown, {shift[0], shift[1]}});
+    m_scripts->point(ScriptPointerOver{pointerOnScreen(*state), pointerInScene(*state), state->leftDown, {shift[0], shift[1]},
+                                       pointerSides()});
 }
 
 void SceneRenderer::tellScriptsAnew(double seconds)
 {
     if (!m_pointerTold || !m_scripts || !m_scripts->followsPointer() || m_pointerScreen[0] == 0 || m_pointerScreen[1] == 0) return;
     const ScriptPointer& heard = m_scripts->pointed();
-    const bool stands = heard ? heard->screen == pointerOnScreen(*m_pointerTold) && heard->world == pointerInScene(*m_pointerTold) : m_pointerStood;
+    const bool stands = heard ? heard->screen == pointerOnScreen(*m_pointerTold) && heard->world == pointerInScene(*m_pointerTold) &&
+                                    heard->sides == pointerSides()
+                              : m_pointerStood;
     if (!stands) tellScripts(m_pointerTold, seconds);
 }
 
@@ -8003,6 +8090,7 @@ void SceneRenderer::eachSource(OnField&& field, OnSheet&& sheet, OnTime&& time, 
         if (!node.carries) continue;
         field(node.scale);
         field(node.angles);
+        if (node.anchor) field(*node.anchor);
     }
     for (const EffectLayer& layer : m_effectLayers) {
         if (!m_nodes[layer.node].shown && !layer.made) continue;
@@ -8168,11 +8256,19 @@ void SceneRenderer::pose()
     for (Node& node : m_nodes) {
         Vec3 origin = valueAt(node.origin, at);
         node.shift = node.parent ? m_nodes[*node.parent].shift : Vec2{};
+        node.kept = keptOf(node, at);
+        Vec2 moved{};
         if (!node.parent && (parallax[0] != 0 || parallax[1] != 0)) {
             const Vec2 depth = valueAt(node.depth, at);
-            node.shift = {parallax[0] * depth[0], parallax[1] * depth[1]};
-            origin[0] += node.shift[0];
-            origin[1] += node.shift[1];
+            moved = {parallax[0] * depth[0], parallax[1] * depth[1]};
+        }
+        // INFERRED: one within another goes by its own side, not by both.
+        const Vec2 before = node.parent ? m_nodes[*node.parent].kept : Vec2{};
+        for (std::size_t axis = 0; axis < 2; ++axis) moved[axis] += node.kept[axis] - before[axis];
+        const bool moves = moved[0] != 0 || moved[1] != 0;
+        for (std::size_t axis = 0; moves && axis < 2; ++axis) {
+            node.shift[axis] += moved[axis];
+            if (!node.parent) origin[axis] += moved[axis];
         }
         const Vec3 scale = valueAt(node.scale, at);
         const Vec3 angles = valueAt(node.angles, at);
@@ -8185,6 +8281,7 @@ void SceneRenderer::pose()
             node.world = translation(on.middle[0], on.middle[1], 0) * affine(on.world[point.bone] * point.place) * node.world;
         }
         if (node.parent) node.world = m_nodes[*node.parent].world * node.world;
+        if (node.parent && moves) node.world = translation(moved[0], moved[1], 0) * node.world;
     }
     for (Draw& draw : m_draws) draw.frame = draw.sheet ? draw.sheet->showing(m_seconds, draw.sheetRun).frame : 0;
     if (!m_lenders.empty()) look(at);
@@ -8426,8 +8523,9 @@ void SceneRenderer::stepParticles(const Moment& at)
         }
         ParticleMotion& motion = layer.running->motion;
         layer.seen = node.world * layer.place;
-        // Particles that stay in the scene as their layer moves move with the camera all the same.
-        const bool stays = layer.leaves && (node.shift[0] != 0 || node.shift[1] != 0);
+        // Particles that stay in the scene as their layer moves move with the camera all the same. Those of a layer that keeps to a side of the
+        // screen run as if it did not, being the same ones on screens of other shapes.
+        const bool stays = (layer.leaves && (node.shift[0] != 0 || node.shift[1] != 0)) || node.kept[0] != 0 || node.kept[1] != 0;
         const Transform space = stays ? translation(-node.shift[0], -node.shift[1], 0) * layer.seen : layer.seen;
         layer.space = {.toScene = space.matrix, .toLayer = space.inverse, .sound = &sound, .scene = scene};
         const Transform own = layer.seen;
@@ -9257,6 +9355,7 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
     // Where the canvas lies is this frame's own; what the framing holds does not depend on it.
     const std::optional<Region> region = placedRegion(m_placement, m_canvasWidth, m_canvasHeight, target.width, target.height);
     Framing& framing = framingFor(viewFor(target.width, target.height, m_placement));
+    seeSides(target.width, target.height);
     pose();
     growParticles(framing, CanvasShortfall::DrawSmaller);
     // Its place written longest ago is written next. The GPU has all but always finished with it; one

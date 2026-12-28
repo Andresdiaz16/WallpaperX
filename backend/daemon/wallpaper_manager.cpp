@@ -5351,7 +5351,7 @@ WallpaperManager::RenderPass WallpaperManager::renderPassLocked(int monitorId, b
                                                               scene->renderer->texturesUnder(), scene->opened};
                         sceneBuilt.status.settingsNotApplied = std::move(sceneNotApplied);
                         try {
-                            std::string partly = scene->partlySupportedOn(drawnAt);
+                            std::string partly = scene->partlySupported();
                             sceneBuilt.status.picturesNotCompressed = scene->copiesNote();
                             const SceneSession::Member& self = *scene->member(monitorId);
                             if (const std::string_view note = self.keptPicturesNote(); !note.empty()) sceneBuilt.status.picturesNotShown = note;

@@ -279,6 +279,8 @@ public:
     // them. Whoever keeps the scene's clock runs them, for the time given to setTime(): a frame is due when
     // scriptRevision() is no longer the one the last was drawn with, whatever nextChange() says.
     SceneScripts* scripts() const { return m_scripts.get(); }
+    // Tells them the box of each text whose size they go by, as its values stand at time(): called before each SceneScripts::update().
+    void tellTextBoxes();
     // To hand on to another renderer of the scene (SceneScripting::scripts).
     const std::shared_ptr<SceneScripts>& sharedScripts() const { return m_scripts; }
     // One built with another's scripts and particles takes that one's place from here on: they go by the pictures this one shows, where
@@ -509,9 +511,9 @@ public:
         bool operator==(const ChosenAmiss&) const = default;
     };
     const std::vector<ChosenAmiss>& chosenAmiss() const { return m_chosenAmiss; }
-    // For partlySupported() to say of the scene on a screen of this size: of notDrawn() and of what is seen of unmet() and the
-    // scripts' own, what the user can miss there. Nothing of a layer that is hidden as the settings stand and that nothing else shows.
-    std::vector<NotDrawn> toTell(std::uint32_t width, std::uint32_t height) const;
+    // For partlySupported() to say of the scene: of notDrawn() and of what is seen of unmet() and the scripts' own, what the user can
+    // miss. Nothing of a layer that is hidden as the settings stand and that nothing else shows.
+    std::vector<NotDrawn> toTell() const;
     // Whether a text that particles are given off by came to have, or no longer has, fewer places than its size asks for, or other
     // videos stand still, since this was last asked: notDrawn() lists that.
     bool thinnedAnew() { return std::exchange(m_thinnedAnew, false); }
@@ -531,8 +533,11 @@ public:
     std::uint64_t keptCanvasBytes() const;
     // Some effect keeps a canvas from frame to frame, shown or not: fixed from construction.
     bool keepsCanvases() const;
-    // Drawn for one screen only: it keepsCanvases(), fixed from construction, or followsPointer() now.
-    bool forOneScreen() const { return keepsCanvases() || followsPointer(); }
+    // What it carries on from frame to frame is one screen's: it keepsCanvases(), or has particles that take from a layer another side of the
+    // screen moves, or it alone. Fixed from construction.
+    bool carriesOneScreen() const { return keepsCanvases() || m_particlesAcross; }
+    // Drawn for one screen only: that, or it followsPointer() now.
+    bool forOneScreen() const { return carriesOneScreen() || followsPointer(); }
     // The copy of the frame drawn so far that blend modes and the glow read, and the glow's pictures,
     // for a target of this size with the placement as place() left it: 0 when nothing reads one.
     // Besides the target itself.
@@ -556,6 +561,7 @@ private:
     struct TextImage;
     struct AlbumImage;
     struct TextLayer;
+    struct BoxedText;
     struct TextPlan;
     struct PuppetLayer;
     struct ParticleLayer;
@@ -721,6 +727,12 @@ private:
     std::array<double, 2> parallaxAt(double seconds) const;
     // How far it then moves a layer without a parent of depth 1, in the scene's units; nothing while it is off.
     std::array<double, 2> parallaxShift(double seconds) const;
+    // Where the sides of a screen of that size are, as the canvas is laid there now; nothing where no layer keeps to one or none of the canvas is seen.
+    std::optional<ScreenSides> sidesOf(std::uint32_t width, std::uint32_t height) const;
+    // That screen is the one prepared or drawn for: what keeps to its sides is where it has them, once posed.
+    void seeSides(std::uint32_t width, std::uint32_t height);
+    // Node::kept, its parent's being there.
+    Vec2 keptOf(const Node& node, const Moment& at) const;
     // The draw is hidden by its layer, a layer it is in, or its effect, and only another setting could show it, nor does its layer's picture show
     // in another's (`read`, as readStill() gives it).
     bool hiddenForGood(const Draw& draw, const std::vector<bool>& read) const;
@@ -767,6 +779,8 @@ private:
     Vec2 pointerInScene(const PointerOver& state) const;
     // And in its pixels.
     Vec2 pointerOnScreen(const PointerOver& state) const;
+    // The sides of its screen, which need not be the one last drawn for; none moves anything while none of the canvas is seen there.
+    ScreenSides pointerSides() const;
     void tellScripts(const Pointer& state, double seconds);
     // Tells them where it is once more if they heard of another place, the screen or the canvas on it having changed; or if they
     // never heard, unless it stood, when that is not known.
@@ -845,7 +859,7 @@ private:
     std::vector<Showing> m_showing;
     std::unordered_map<std::int64_t, std::size_t> m_showingOf;
     std::vector<Gap> m_gaps;
-    // nextHidden(), as toTell() was last asked, of a screen of any shape; nothing where there was nothing to say of any.
+    // nextHidden(), as toTell() was last asked; nothing where there was nothing to say.
     mutable std::optional<double> m_tellAgain;
     // Some layer is tilted, or may come to be.
     bool m_tilts = false;
@@ -863,8 +877,8 @@ private:
     std::time_t m_zoneAsked = -1;
     long m_aheadOfUtc = 0;
     // pose() has run for all it depends on as it stands: the nodes and draws, m_settings, m_seconds,
-    // which texts are empty, and the scripts' values. Whatever changes one of them clears this, but for the last:
-    // they stood at m_posedRevision.
+    // which texts are empty, m_sides, and the scripts' values. Whatever changes one of them clears this, but for the last, which
+    // stood at m_posedRevision, and for the sides, which seeSides() makes up for.
     bool m_posed = false;
     std::uint64_t m_posedRevision = 0;
     // scriptRevision(), its album and sound the last while an album picture, or a draw reading the sound, was shown; and the
@@ -889,6 +903,11 @@ private:
     std::vector<std::unique_ptr<Compiled>> m_programs;
     // The objects the draws hang from, each after its parent.
     std::vector<Node> m_nodes;
+    // Some of them keeps to a side of the screen, or may come to; and seeSides()'s.
+    bool m_keepsToSides = false;
+    ScreenSides m_sides;
+    // carriesOneScreen()'s.
+    bool m_particlesAcross = false;
     // Of every node with a skeleton, by Node::puppet.
     std::vector<PuppetLayer> m_puppets;
     // The systems drawn, by Draw::particles, and where they stand, by ParticleLayer::running.
@@ -921,6 +940,8 @@ private:
     // Where a font a setting names is found; nothing when no text layer's font follows one.
     std::optional<SceneFiles> m_files;
     std::vector<TextLayer> m_texts;
+    // tellTextBoxes()'s.
+    std::vector<BoxedText> m_boxedTexts;
     // By text, layerScales() at `scale` for those that read it, 0 without any; until a layer's nominal size changes (resizeFor()).
     struct TextsRead {
         Scale scale{};

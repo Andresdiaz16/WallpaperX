@@ -608,9 +608,9 @@ void slots()
 // WHY-THIS-SHAPE: the edge pixels on both sides of all four edges, from a table of offsets written
 //       here; a pixel in the middle of each layer would pass with the layer a few pixels off or the
 //       wrong size, and offsets taken from production's corners() would agree with any mistake in it.
-// CONTROL: backend/daemon/we_render/scene_renderer.cpp, corners(): Alignment::TopRight moved from the
-//       x0 = -w group to the centred one -> "FAIL: a topright layer lands on its exact pixels under
-//       cover 200x100"; fillUniforms()'s `left = exact.x0` (the region record() now hands it) shifted by
+// CONTROL: backend/daemon/we_compat/scene.cpp, placeNamed(): Alignment::TopRight not among those on the
+//       right (2026-12-27, T84) -> "FAIL: a topright layer lands on its exact pixels under cover 200x100";
+//       backend/daemon/we_render/scene_renderer.cpp, fillUniforms()'s `left = exact.x0` (the region record() now hands it) shifted by
 //       one canvas unit, re-run 2026-12-09 (T32g), --phase '^(placement|alignments)$' -> red under every
 //       mode: cover, fit, centre, stretch and both free cases, 49 lines.
 // COVERAGE-ASSERT: pixels compared are counted per mode: 72 where the whole canvas shows, at least 24
@@ -2382,7 +2382,7 @@ const Rgba kHalfWhite{140, 153, 166, 255};
 //       of nextChange() and motion() is its own check, printing what came back.
 // CONTROL (control_batch.sh, we_render --phase keyframes; backend/daemon/we_render/scene_renderer.cpp):
 //       pose() reading the origin half a second late -> the two "at the start" lines; pose() reading
-//       it at second 0 -> "half way the layer is half way", "...has left its first place", "at its
+//       it at second 0 (again 2026-12-27, T84) -> "half way the layer is half way", "...has left its first place", "at its
 //       length...", "long after...", "a single animation does not start over"; fillUniforms() reading
 //       the alpha at second 0 -> "between its two keyframes...", "at its last keyframe...", "past its
 //       last keyframe...", "a loop starts over..."; a quarter second late -> "a looping alpha starts
@@ -2855,7 +2855,7 @@ std::string puppetScene(const std::string& animationLayers, const std::string& m
 //       rest is drawn as its picture"; posePuppet() reading its playhead stepped (p_stepped) -> "FAIL: a puppet between
 //       two keyframes is posed between them"; backend/daemon/we_compat/playback.h playhead() Continuous for every timing
 //       (p_ordinary) -> "FAIL: an ordinary keyframed layer beside a puppet holds its frame"; pose() pinning to the
-//       attachment's place without its bone (p_pin) -> "FAIL: a layer pinned to a puppet's attachment follows the bone";
+//       attachment's place without its bone (p_pin, again 2026-12-27, T84) -> "FAIL: a layer pinned to a puppet's attachment follows the bone";
 //       posePuppet() giving bone 0 bone 1's skin (p_moveA) -> "FAIL: a turned bone leaves the part on its parent where it
 //       was".
 void puppetBending()
@@ -4391,7 +4391,7 @@ void main() {
 //       GOAL (P4.170): the same timed sheet on a program that cannot place a frame (no
 //       g_Texture0Rotation) is drawn as its whole first image, still, and is not counted as moving.
 // CONTROL (control_batch.sh, we_render --phase spriteFrames; backend/daemon/we_render/scene_renderer.cpp; the frame after and a second on again 2026-12-24, T75b):
-//       pose() leaving every sheet on frame 0 -> the "second", "quarter turn" and "inside its picture"
+//       pose() leaving every sheet on frame 0 (again 2026-12-27, T84) -> the "second", "quarter turn" and "inside its picture"
 //       lines; sheetShowing() answering the frame after -> "at the start the first frame is
 //       shown" and "after the last frame..."; pose() giving every sheet the first sheet's frame ->
 //       the three "a sheet with no frame times is still on its first frame while..." lines;
@@ -8907,7 +8907,7 @@ std::optional<std::string> toldOf(const Asks& asks, std::uint32_t width = 400, s
         return std::nullopt;
     }
     renderer.prepare(width, height, wallpaperx::we::CanvasShortfall::DrawSmaller);
-    return partlySupported(renderer.toTell(width, height));
+    return partlySupported(renderer.toTell());
 }
 void checkTold(const Asks& asks, const std::string& want)
 {
@@ -8917,7 +8917,7 @@ void checkTold(const Asks& asks, const std::string& want)
     if (*got != want) std::fprintf(stderr, "  got \"%s\"\n", got->c_str());
 }
 
-const std::string kNotYet = "partly supported, not drawn yet: ", kTiltedPicture = R"(, "perspective": true, "angles": "0.5 0 0")", kAtCorner = R"(, "anchor": "topright")";
+const std::string kNotYet = "partly supported, not drawn yet: ", kTiltedPicture = R"(, "perspective": true, "angles": "0.5 0 0")", kAtUnknown = R"(, "anchor": "sideways")", kSpread = R"(, "spacing": "4 0")";
 const std::string kShakes = R"(, "camerashake": true)";
 Setting shown(bool on) { return setting("shown", Setting::Type::Bool, on); }
 // The figure, one bone of which has settings.
@@ -8929,19 +8929,21 @@ std::string swinging(const std::string& settings)
 }
 std::string onInit(std::string_view body) { return std::format("export function init(value) {{ {} return value; }}", body); }
 
-// GOAL (P4.632, P4.633): each thing a scene asks for in vain is told in the words decided for it, end to end: from the file, the renderer and the scripts' own process to the sentence; a scene that asks for most of them, several twice, gives one
+// GOAL (P4.632, P4.633, P4.708): each thing a scene asks for in vain is told in the words decided for it, end to end: from the file, the renderer and the scripts' own process to the sentence; a scene that asks for most of them, several twice, gives one
 //       sentence in its fixed order, each thing once.
 // WHY-THIS-SHAPE: whole sentences, each from a scene that asks for that thing alone: a list given to partlySupported() by hand would pass with nothing noticed in the file, and a word looked for in the sentence would pass with others beside it, a code name among them.
-// CONTROL: control_batch.sh 2026-12-24 (T76a), each restored green, Lavapipe, --phase gapsSaid: a row for each, "FAIL: told: <the row>". backend/daemon/we_compat/scene.cpp: the key taken from its table (a_corner, a_spacing, a_tilt, a_shake, a_zoom, a_clamp, a_clicks, a_reach), a target's format not looked at (a_fine), two kinds not made one phrase (a_both, a_looks), the
+// CONTROL: control_batch.sh 2026-12-24 (T76a), each restored green, Lavapipe, --phase gapsSaid: a row for each, "FAIL: told: <the row>". backend/daemon/we_compat/scene.cpp: the key taken from its table (a_spacing, a_tilt, a_shake, a_zoom, a_clamp, a_clicks, a_reach), a target's format not looked at (a_fine), two kinds not made one phrase (a_both, a_looks), the
 //       last part joined by a comma (a_join); backend/daemon/we_scripts/script_members.h: the row's said taken away (a_create, a_align, a_dates, a_bones, a_burst, a_event); backend/daemon/we_render/scene_renderer.cpp: a shown layer taken for hidden (a_setting), a script not taken to change it (a_script), the parents not
 //       asked for their tilt (a_parent), a shader's input not said (a_input), what a setting switches on left out (a_shakeset); backend/daemon/we_compat/puppet.cpp: bones that swing not noted (a_swing).
+//       2026-12-27 (T84): backend/daemon/we_compat/scene.cpp: an unknown anchor passed over (u_word) -> "told: text kept to a side nobody knows", "anchor" taken from the table (u_table) -> "told: text kept to a side that is no word", other words for the spacing (u_once) -> "told: everything at once, much of it twice"; a_setting and a_script again -> "told: spread text a setting shows", "... a script may show".
 void gapsSaid()
 {
     const Files bones = puppetFiles(swinging(R"({"stiffness": 0.5})"));
     const std::pair<Asks, std::string> rows[] = {
-        {{"text at a corner", worded(1, kAtCorner)}, "text that keeps to a corner of the screen"},
-        {{"text at a corner a setting shows", worded(1, kAtCorner + R"(, "visible": {"user": "shown", "value": false})"), "", {}, {shown(true)}}, "text that keeps to a corner of the screen"},
-        {{"text at a corner a script may show", listOf({worded(1, kAtCorner + R"(, "visible": false)"), pictured(2, byScript("export function update(v) { if (v > 5) thisScene.getLayer('words').visible = true; return v; }"))})}, "text that keeps to a corner of the screen"},
+        {{"text kept to a side nobody knows", worded(1, kAtUnknown)}, "parts of a kind WallpaperX does not know"},
+        {{"text kept to a side that is no word", worded(1, R"(, "anchor": 5)")}, "parts of a kind WallpaperX does not know"},
+        {{"spread text a setting shows", worded(1, kSpread + R"(, "visible": {"user": "shown", "value": false})"), "", {}, {shown(true)}}, "text spacing"},
+        {{"spread text a script may show", listOf({worded(1, kSpread + R"(, "visible": false)"), pictured(2, byScript("export function update(v) { if (v > 5) thisScene.getLayer('words').visible = true; return v; }"))})}, "text spacing"},
         {{"text spacing", worded(1, R"(, "spacing": "10 0")")}, "text spacing"},
         {{"a tilted layer", pictured(1, kTiltedPicture)}, "tilted layers"},
         {{"a layer its parent tilts", listOf({R"({"id": 7, "angles": "0 0.5 0"})", pictured(1, R"(, "perspective": true, "parent": 7)")})}, "tilted layers"},
@@ -8968,28 +8970,31 @@ void gapsSaid()
     const std::string many = onInit("thisScene.createLayer({ text: 'x' }); thisScene.createLayer({}); thisLayer.alignment = 'left'; thisLayer.getBoneCount(); thisLayer.getBoneIndex('x'); "
                                     "new Date().toLocaleDateString('en-US', { era: 'long' }); thisScene.camerashake = true;") + "\nexport function cursorClick(event) {}";
     const std::string looks = kTiltedPicture + R"(, "clampuvs": false, "copybackground": false, "disablepropagation": true)" + withEffects(listOf({effected("daytime"), effected("fine")}));
-    checkTold({"everything at once, much of it twice", listOf({pictured(1, looks + byScript(many)), pictured(4, looks), worded(2, kAtCorner + R"(, "spacing": "4 0")"), worded(5, R"(, "anchor": "bottom", "spacing": "4 0")"), pictured(3, "", "puppet")}), kShakes + R"(, "zoom": 2)", joined({askingEffects(), bones})},
-              kNotYet + "some effects, how some parts take clicks, text that keeps to a corner of the screen, text spacing, how some dates are written, tilted layers, puppet animation, swinging hair and clothes, how some pictures look, "
-                        "camera shake, its own camera view, parts its scripts add, remove, reorder or move; some effects reach further than they should");
+    checkTold({"everything at once, much of it twice", listOf({pictured(1, looks + byScript(many)), pictured(4, looks), worded(2, kAtUnknown + kSpread), worded(5, kAtUnknown + kSpread), pictured(3, "", "puppet")}), kShakes + R"(, "zoom": 2)", joined({askingEffects(), bones})},
+              kNotYet + "some effects, how some parts take clicks, text spacing, how some dates are written, tilted layers, puppet animation, swinging hair and clothes, how some pictures look, "
+                        "camera shake, its own camera view, parts of a kind WallpaperX does not know, parts its scripts add, remove, reorder or move; some effects reach further than they should");
 }
 
-// GOAL (P4.634, P4.635): nothing is said of a scene that is fully done, of what only something off for good asks for, or of a setting that means nothing where it stands.
-// WHY-THIS-SHAPE: each row is one that gapsSaid() has told of but for the one thing that makes it silent, on a screen of another shape than the scene, where a text at a corner is told of: an empty sentence alone would also come of a scene that was not looked at.
+// GOAL (P4.634, P4.635): nothing is said of a scene that is fully done, of what only something off for good asks for, or of a setting that means nothing where it stands. (P4.708) Nor of an anchor that is known, or none.
+// WHY-THIS-SHAPE: each row is one that gapsSaid() has told of but for the one thing that makes it silent, so what it asks for is known to be told of: an empty sentence alone would also come of a scene that was not looked at.
 // CONTROL: control_batch.sh 2026-12-24 (T76a), each restored green, Lavapipe, --phase gapsSilent: "FAIL: told: <the row>" for each. backend/daemon/we_render/scene_renderer.cpp: every input a shader reads taken for unfilled (s_done), nothing taken for hidden (s_hidden, s_all), its parents not asked (s_group), a setting not (s_setting), an effect's own switch not (s_effect,
-//       s_effectset, s_reachoff), any layer tilting (s_flat), what a setting switches off told all the same (s_shakeset), clicks without a script (s_clicks); backend/daemon/we_compat/scene.cpp: "center" and "none" taken for a corner (s_center, s_none), how it would shake for shaking, whether it does not asked (s_shake), the keys of a picture and of words
+//       s_effectset, s_reachoff), any layer tilting (s_flat), what a setting switches off told all the same (s_shakeset), clicks without a script (s_clicks); backend/daemon/we_compat/scene.cpp: how it would shake for shaking, whether it does not asked (s_shake), the keys of a picture and of words
 //       asked of what has neither (s_words, s_path, s_dots); backend/daemon/we_compat/unmet_said.cpp: a layer without effects told of (s_noreach), a turn in its plane taken for a tilt (s_plane).
 //       2026-12-26 (T78a): backend/daemon/we_scripts/script_library.js, getVideoTexture() always told as missing -> "told: a picture whose script asks for its video".
+//       2026-12-27 (T84): backend/daemon/we_compat/scene.cpp: an anchor that is known told all the same (u_all) -> "told: text kept to each side", "none" too (u_none) -> "told: text kept to nothing"; s_hidden, s_group and s_setting again.
 void gapsSilent()
 {
     const std::string off = R"(, "visible": false)", ofSetting = R"(, "visible": {"user": "shown", "value": true})";
     const Asks rows[] = {
         {"a scene that is fully done", listOf({pictured(1, withEffects(effected("invert")) + byScript("export function update(value) { return value; }")), worded(2)}), "", askingEffects()},
-        {"text anchored to the middle", worded(1, R"(, "anchor": "center")")},
-        {"text anchored to nothing", worded(1, R"(, "anchor": "none")")},
-        {"a picture with an anchor and a spacing", pictured(1, kAtCorner + R"(, "spacing": "3 0")")},
-        {"a hidden text", worded(1, kAtCorner + off)},
-        {"a text in a hidden group", listOf({R"({"id": 7, "visible": false})", worded(1, kAtCorner + R"(, "parent": 7)")})},
-        {"a text a setting hides", worded(1, kAtCorner + ofSetting), "", {}, {shown(false)}},
+        {"text kept to nothing", worded(1, R"(, "anchor": "none")")},
+        {"text kept to each side", worded(1, R"(, "anchor": "topleft")") + ", " + worded(2, R"(, "anchor": "top")") + ", " + worded(3, R"(, "anchor": "topright")") + ", " + worded(4, R"(, "anchor": "left")") + ", " +
+                                       worded(5, R"(, "anchor": "center")") + ", " + worded(6, R"(, "anchor": "right")") + ", " + worded(8, R"(, "anchor": "bottomleft")") + ", " + worded(9, R"(, "anchor": "bottom")") + ", " +
+                                       worded(10, R"(, "anchor": "bottomright")")},
+        {"a picture with an anchor and a spacing", pictured(1, kAtUnknown + kSpread)},
+        {"a hidden text", worded(1, kSpread + off)},
+        {"a text in a hidden group", listOf({R"({"id": 7, "visible": false})", worded(1, kSpread + R"(, "parent": 7)")})},
+        {"a text a setting hides", worded(1, kSpread + ofSetting), "", {}, {shown(false)}},
         {"a hidden layer with everything", pictured(1, kTiltedPicture + R"(, "clampuvs": false, "copybackground": false)" + off + withEffects(effected("daytime"))), "", askingEffects()},
         {"an effect that is off", pictured(1, withEffects(effected("daytime", off))), "", askingEffects()},
         {"an effect a setting has off", pictured(1, withEffects(effected("daytime", ofSetting))), "", askingEffects(), {shown(false)}},
@@ -9001,7 +9006,7 @@ void gapsSilent()
         {"camera shake a setting has off", pictured(1), R"(, "camerashake": {"user": "shown", "value": true})", {}, {shown(false)}},
         {"a picture whose script asks for its video", pictured(1, byScript(onInit("thisLayer.getVideoTexture();")))},
         {"clicks where no script is told of them", pictured(1, R"(, "disablepropagation": true)")},
-        {"a path with a picture's and a text's settings", listOf({R"({"id": 5, "path": {"points": [{"position": "0 0 0"}, {"position": "9 0 0"}]}, "clampuvs": false, "copybackground": false, "anchor": "topright", "spacing": "3 0"})", wayLayer(1, "parent", "50 25", R"(, "dependencies": [{"id": 5, "type": "path"}])")}), "", systems({{"parent", Sys{.operators = R"({"name": "movementpath"})"}}})},
+        {"a path with a picture's and a text's settings", listOf({R"({"id": 5, "path": {"points": [{"position": "0 0 0"}, {"position": "9 0 0"}]}, "clampuvs": false, "copybackground": false, "anchor": "sideways", "spacing": "3 0"})", wayLayer(1, "parent", "50 25", R"(, "dependencies": [{"id": 5, "type": "path"}])")}), "", systems({{"parent", Sys{.operators = R"({"name": "movementpath"})"}}})},
         {"particles with a picture's", wayLayer(1, "parent", "50 25", R"(, "clampuvs": false, "copybackground": false)"), "", systems({{"parent", Sys{}}})},
     };
     for (const Asks& asks : rows) checkTold(asks, "");
@@ -9040,7 +9045,7 @@ void gapsShared()
 }
 
 // GOAL (P4.639): what the user is told is not pushed out by 2,400 keys only the log uses, nor by 100 of another thing that is told; and of 71 that are told alike, one seen is told though 70 hidden come first.
-// CONTROL: control_batch.sh 2026-12-24 (T76a), each restored green, Lavapipe, --phase gapsCrowded; shared/we_unmet.cpp UnmetList::add(): one room for all (d_pool) -> "FAIL: told: a text at a corner after 2,400 unknown keys in 240 files"; one for all that is seen (d_said) -> "... after 100 pictures that look otherwise"; backend/daemon/we_compat/unmet_said.cpp askersOf()
+// CONTROL: control_batch.sh 2026-12-24 (T76a), each restored green, Lavapipe, --phase gapsCrowded; shared/we_unmet.cpp UnmetList::add(): one room for all (d_pool, again 2026-12-27, T84) -> "FAIL: told: a spread text after 2,400 unknown keys in 240 files"; one for all that is seen (d_said, again T84) -> "... after 100 pictures that look otherwise"; backend/daemon/we_compat/unmet_said.cpp askersOf()
 //       finding nobody who asks for those past the limit (d_more) -> "... after 70 hidden ones".
 void gapsCrowded()
 {
@@ -9054,14 +9059,14 @@ void gapsCrowded()
         files.emplace_back("materials/" + name + ".json", R"({"passes": [{"shader": "plain", "blending": "translucent", "textures": ["white"])" + keys + "}]" + keys + "}");
         objects += pictured(100 + i, keys, name.c_str()) + ", ";
     }
-    checkTold({"a text at a corner after 2,400 unknown keys in 240 files", objects + worded(1, kAtCorner), "", files}, kNotYet + "text that keeps to a corner of the screen");
+    checkTold({"a spread text after 2,400 unknown keys in 240 files", objects + worded(1, kSpread), "", files}, kNotYet + "text spacing");
     // Blend modes nobody knows, each an entry that is told.
     const auto blends = [](int from, int until, const std::string& more) {
         std::string out;
         for (int i = from; i < until; ++i) out += pictured(100 + i, std::format(R"(, "colorBlendMode": {})", 40 + i) + more) + ", ";
         return out;
     };
-    checkTold({"a text at a corner after 100 pictures that look otherwise", blends(0, 100, "") + worded(1, kAtCorner)}, kNotYet + "text that keeps to a corner of the screen, how some pictures look");
+    checkTold({"a spread text after 100 pictures that look otherwise", blends(0, 100, "") + worded(1, kSpread)}, kNotYet + "text spacing, how some pictures look");
     checkTold({"a picture that looks otherwise after 70 hidden ones", blends(0, 70, R"(, "visible": false)") + blends(70, 71, "") + worded(1)}, kNotYet + "how some pictures look");
 }
 
@@ -9090,7 +9095,7 @@ struct Teller {
     std::string told(std::uint32_t width = 400, std::uint32_t height = 100)
     {
         renderer->prepare(width, height, wallpaperx::we::CanvasShortfall::DrawSmaller);
-        return partlySupported(renderer->toTell(width, height));
+        return partlySupported(renderer->toTell());
     }
     void check(const std::string& want, const std::string& when)
     {
@@ -9120,37 +9125,179 @@ std::string playsOnce(int first, int last, const std::string& more = "")
 {
     return std::format(R"("visible": {{"animation": {}, "value": {}}})", animationJson(R"("fps": 10, "length": 20, "mode": "single")" + more, {{0, first}, {20, last}}), first ? "true" : "false");
 }
-const std::string kCorner = kNotYet + "text that keeps to a corner of the screen", kSomePictures = kNotYet + "some pictures";
+const std::string kApart = kNotYet + "text spacing", kSomePictures = kNotYet + "some pictures";
 
-// GOAL (P4.647): of a text that keeps to a corner the user is told on a screen of another shape than the scene, and not on one of its own shape, to within a pixel; two screens of one scene each get their own answer, and in either order it is asked again when an animation switches the text off for good, and no longer told of.
-// WHY-THIS-SHAPE: one renderer asked for every size in turn, as the daemon asks one for all its screens, so an answer kept from the screen before shows. That it is asked again is graded in both orders: P4-47F's bug was there only with the scene's own shape asked last.
-// CONTROL: control_batch.sh 2026-12-24 (T76b), each restored green, Lavapipe, --phase gapsByScreen, backend/daemon/we_render/scene_renderer.cpp toTell(): the shape not looked at (b_always) -> "FAIL: a text at a corner: a screen of 200x100"; not to within a pixel (b_pixel) -> "... 101x50"; never told (b_never) -> "... 400x100"; when to ask again
-//       worked out after the shape (b_order) -> "FAIL: its own shape last: asked again as the text goes".
-void gapsByScreen()
-{
-    const auto still = teller({"a text at a corner", worded(1, kAtCorner)});
-    if (!still || !still->to(0.1)) return;
-    struct Row {
-        std::uint32_t width, height;
-        bool told;
-    };
-    for (const auto& [width, height, told] : {Row{200, 100, false}, {400, 100, true}, {100, 50, false}, {100, 100, true}, {101, 50, false}, {103, 50, true}, {1920, 960, false}, {100, 400, true}}) {
-        check(still->told(width, height) == (told ? kCorner : ""), std::format("a text at a corner: a screen of {}x{}", width, height).c_str());
+// A screen of its own size that renderers draw on. Declared before them, as it goes after they do.
+struct Drawing {
+    int slot;
+    const OffscreenTarget& target;
+
+    Drawing(int at, std::uint32_t width, std::uint32_t height) : slot(at), target(gpu()->targets.create(at, width, height)) {}
+    Drawing(const Drawing&) = delete;
+    ~Drawing() { gpu()->targets.destroy(slot); }
+    void prepare(SceneRenderer& renderer) const { renderer.prepare(target.width, target.height, wallpaperx::we::CanvasShortfall::DrawSmaller); }
+    Frame drawn(SceneRenderer& renderer) const
+    {
+        gpu()->targets.render(renderer, target);
+        return {target.width, target.height, wallpaperx::testing::reclaimAndReadback(gpu()->device, gpu()->targets, target)};
     }
-    for (const bool ownLast : {true, false}) {
-        const std::string name = ownLast ? "its own shape last" : "its own shape first";
-        const auto asked = teller({name, worded(1, kAtCorner + ", " + playsOnce(1, 0))});
-        if (!asked || !asked->to(0.1)) return;
-        const auto both = [&](const std::string& wide) {
-            const std::string first = ownLast ? asked->told(400, 100) : asked->told(200, 100), second = ownLast ? asked->told(200, 100) : asked->told(400, 100);
-            return (ownLast ? first : second) == wide && (ownLast ? second : first).empty();
-        };
-        check(both(kCorner), (name + ": each screen has its own answer").c_str());
-        if (!asked->to(1.9)) return;
-        const bool early = asked->renderer->tellsAnew();
-        if (!asked->to(2)) return;
-        check(!early && asked->renderer->tellsAnew(), (name + ": asked again as the text goes").c_str());
-        check(both(""), (name + ": the text gone, neither is told of it").c_str());
+    Frame of(SceneRenderer& renderer) const
+    {
+        prepare(renderer);
+        return drawn(renderer);
+    }
+};
+// That a square of that colour, `side` pixels wide, is drawn around the pixel, and nothing of the colour elsewhere, to within a pixel.
+void checkSquare(const Frame& frame, Rgba colour, double x, double y, double side, const std::string& what)
+{
+    double x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+    for (std::uint32_t py = 0; py < frame.height; ++py) {
+        for (std::uint32_t px = 0; px < frame.width; ++px) {
+            if (!near(frame.at(px, py), colour)) continue;
+            x0 = std::min(x0, double(px)), y0 = std::min(y0, double(py)), x1 = std::max(x1, px + 1.0), y1 = std::max(y1, py + 1.0);
+        }
+    }
+    const auto at = [](double got, double want) { return std::abs(got - want) <= 1; };
+    const bool ok = at(x0, x - side / 2) && at(x1, x + side / 2) && at(y0, y - side / 2) && at(y1, y + side / 2);
+    check(ok, what.c_str());
+    if (!ok) std::fprintf(stderr, "  it is from (%g, %g) to (%g, %g), wanted a middle of (%g, %g) and %g across\n", x0, y0, x1, y1, x, y, side);
+}
+// A square of 4 units with its middle at that place, as a text.
+std::string square(int id, const std::string& origin, const std::string& color, const std::string& more)
+{
+    return std::format(R"({{"id": {}, "text": "A", "font": "fonts/block.ttf", "pointsize": 0.96, "origin": "{} 0", "color": "{}"{}}})", id, origin, color, more);
+}
+std::string anchored(const std::string& side) { return std::format(R"(, "anchor": "{}")", side); }
+
+// GOAL (P4.704): a text anchored to one of the nine sides, corners or the middle keeps its distance, in the scene's units, to that side of what a screen shows of the scene: on a wider and an upright screen, and as the user zooms and moves the
+//       wallpaper; on a screen of the scene's own shape it stands where the scene has it. The anchor may come from the file, a setting or a script.
+// WHY-THIS-SHAPE: all nine in one scene, each in its own colour, and the whole of each square measured: one pixel in its middle would pass with a text half its width off. Those by a middle stand 2 units beside it, so one put onto the middle shows. The setting and the script
+//       change it while the scene runs, from "none", where neither text is on the upright screen.
+// CONTROL: control_batch.sh 2026-12-27 (T84), each restored green, Lavapipe, --phase anchorSides. backend/daemon/we_render/scene_renderer.cpp: keptOf() never moving a node (a_never) -> "FAIL: a wider screen: the text by its topleft", and by each other edge that moves there; sidesOf() with no middle (a_mid) -> "... zoomed and moved: the text by its center", as if under cover
+//       (a_place) -> "... zoomed and moved: the text by its topleft"; node() not looking at a setting's anchor (a_noset) -> "FAIL: a text a setting anchors ...", nor at a script's (a_noscript) -> "FAIL: a text a script anchors ...". backend/daemon/we_compat/scene.cpp: ScreenSides::moves() with the bottom moved as the top (a_up) -> "... the text by its bottom",
+//       none across (a_across) -> "an upright screen: the text by its left", a unit too many (a_own) -> "a screen of the scene's own shape: ..."; screenSide() taking any word for the top right (a_none1) or the bottom left (a_none2) -> "FAIL: a text no setting anchors ...", "... no script anchors ...".
+void anchorSides()
+{
+    if (gpu() == nullptr) return;
+    // Three places across from the left, and three down from the top.
+    constexpr std::array<double, 3> kAcross{5, 52, 95}, kDown{5, 27, 45};
+    constexpr const char* kNames[3][3] = {{"topleft", "top", "topright"}, {"left", "center", "right"}, {"bottomleft", "bottom", "bottomright"}};
+    constexpr const char* kParts[] = {"0", "0.5", "1"};
+    constexpr int kLight[] = {0, 128, 255};
+    std::string texts;
+    for (int row = 0; row < 3; ++row) {
+        for (int column = 0; column < 3; ++column) {
+            texts += (texts.empty() ? "" : ", ") + square(row * 3 + column + 1, std::format("{} {}", kAcross[column], 50 - kDown[row]), std::format("1 {} {}", kParts[row], kParts[column]), anchored(kNames[row][column]));
+        }
+    }
+    struct Seen {
+        const char* name;
+        std::uint32_t width, height;
+        Placement placement;
+        // Pixels to a unit.
+        double scale;
+    };
+    // Zoomed to 25 of its 50 units, and those not its middle.
+    const Seen screens[] = {{"a screen of the scene's own shape", 200, 100, {}, 2},
+                            {"a wider screen", 400, 100, {}, 4},
+                            {"an upright screen", 100, 200, {}, 4},
+                            {"a wallpaper zoomed and moved", 200, 100, {wallpaperx::PositionMode::Free, 2, 0.1, 0.2}, 4}};
+    for (const Seen& seen : screens) {
+        const Drawing screen(0, seen.width, seen.height);
+        const auto scene = teller({seen.name, texts, "", kTextAssets});
+        if (!scene) return;
+        scene->renderer->place(seen.placement);
+        const Frame frame = screen.of(*scene->renderer);
+        const auto at = [&](int place, double unit, double whole, double pixels) { return place == 0 ? unit * seen.scale : place == 1 ? pixels / 2 + (unit - whole / 2) * seen.scale : pixels - (whole - unit) * seen.scale; };
+        for (int row = 0; row < 3; ++row) {
+            for (int column = 0; column < 3; ++column) {
+                checkSquare(frame, {255, kLight[row], kLight[column], 255}, at(column, kAcross[column], 100, seen.width), at(row, kDown[row], 50, seen.height), 4 * seen.scale,
+                            std::format("{}: the text by its {}", seen.name, kNames[row][column]));
+            }
+        }
+    }
+
+    const Drawing upright(0, 100, 200);
+    const auto side = [](const char* name) { return setting("side", Setting::Type::TextInput, std::string(name)); };
+    const auto scene = teller({"anchors that change", square(1, "95 45", "1 0 0", R"(, "anchor": {"user": "side", "value": "none"})") + ", " + square(2, "5 5", "0 1 0", byScript("export function update() { return engine.runtime < 0.5 ? 'none' : 'bottomleft'; }", "anchor", "\"none\"")),
+                               "", kTextAssets, {side("none")}});
+    if (!scene || !scene->to(0.1)) return;
+    const Frame before = upright.of(*scene->renderer);
+    checkPixel(before, 80, 20, kClear, "a text no setting anchors stands where the scene has it");
+    checkPixel(before, 20, 180, kClear, "a text no script anchors stands where the scene has it");
+    scene->renderer->apply(std::array{side("topright")});
+    if (!scene->to(1)) return;
+    const Frame after = upright.of(*scene->renderer);
+    checkSquare(after, kRed, 80, 20, 16, "a text a setting anchors keeps to its side");
+    checkSquare(after, kGreen, 20, 180, 16, "a text a script anchors keeps to its side");
+}
+
+// GOAL (P4.705): what hangs from an anchored text moves with it; a child with an anchor of its own goes by that one alone.
+// WHY-THIS-SHAPE: the two anchors are opposite corners, so a child that went by both would stand in neither.
+// CONTROL: control_batch.sh 2026-12-27 (T84), each restored green, Lavapipe, --phase anchorChildren, backend/daemon/we_render/scene_renderer.cpp: keptOf() never moving a node (c_never) -> "FAIL: the text others hang from ...", not asking the parent (c_child) -> "FAIL: a picture that hangs ..."; pose() adding a child's own side to its parent's (c_both) -> "FAIL: a text that hangs from it and has an anchor of its own ...";
+//       stepParticles() taking the move off again (c_dots) -> "FAIL: particles that hang from an anchored text ...".
+void anchorChildren()
+{
+    if (gpu() == nullptr) return;
+    const Drawing upright(0, 100, 200);
+    const auto scene = teller({"what hangs from an anchored text",
+                               listOf({square(1, "90 40", "1 0 0", anchored("topright")), R"({"id": 3, "parent": 1, "image": "models/yellow.json", "origin": "-5 -5 0", "size": "4 4"})", square(4, "-80 -30", "0 1 0", R"(, "parent": 1)" + anchored("bottomleft"))}) +
+                                   wayLayer(5, "still", "5 -15", R"(, "parent": 1)"),
+                               "", joined({kTextAssets, systems({{"still", Sys{.color = "0 0 255"}}})})});
+    if (!scene) return;
+    scene->renderer->setTime(0.1);
+    const Frame frame = upright.of(*scene->renderer);
+    checkSquare(frame, kRed, 60, 40, 16, "the text others hang from keeps to its corner");
+    checkSquare(frame, kYellow, 40, 60, 16, "a picture that hangs from an anchored text moves with it");
+    checkSquare(frame, kGreen, 40, 160, 16, "a text that hangs from it and has an anchor of its own goes by its own alone");
+    checkPixel(frame, 80, 100, {0, 0, 255, 255}, "particles that hang from an anchored text move with it");
+}
+
+// GOAL (P4.706): two screens of different shape showing one scene each have the text at their own side, in any order of drawing, and all else as each would have it alone.
+// WHY-THIS-SHAPE: every picture is compared byte for byte with that of a renderer that draws the one screen alone, over two seconds: a picture, one that hangs from the text and particles on it move, and a move left over from the other screen, added twice, or a step taken twice shows there. Both screens
+//       have 4 pixels to a unit, as the text's picture is made for the larger and would else differ. Three orders, as the sides are looked at both when a screen is prepared and when it is drawn.
+// CONTROL: control_batch.sh 2026-12-27 (T84), each restored green, Lavapipe, --phase anchorScreens, backend/daemon/we_render/scene_renderer.cpp: keptOf() never moving a node (p_never) -> "FAIL: the wide screen alone ..." and "FAIL: the upright screen alone ..."; setTime() keeping the time (p_still) -> "FAIL: a screen alone shows another picture at each step"; record() not looking at the sides (p_record) -> "FAIL: both prepared, then drawn: the wide
+//       screen ..."; seeSides() moving what stands twice as far (p_last) -> "FAIL: the wide one first: the upright screen ...", not moving the particles back (p_dots) -> "FAIL: the upright one first: the wide screen ...", keeping the sides it had while the scene is not posed, and record() not looking at them (p_first) -> "FAIL: the upright one first: the upright screen ..." and "FAIL: the wide one first: the wide screen ...".
+// COVERAGE-ASSERT: the pictures of each screen alone are counted, no two of them alike, and the text is looked for on each.
+void anchorScreens()
+{
+    if (gpu() == nullptr) return;
+    constexpr int kSteps = 20;
+    const std::string moves = R"("origin": {"animation": {"c0": [{"frame": 0, "value": 40}, {"frame": 30, "value": 60}], "options": {"fps": 10, "length": 30, "mode": "single"}}, "value": "50 25 0"})",
+                      swings = R"("origin": {"animation": {"c0": [{"frame": 0, "value": -25}, {"frame": 30, "value": -5}], "options": {"fps": 10, "length": 30, "mode": "single"}}, "value": "-20 -5 0"})";
+    const Asks asks{"two screens of one scene",
+                    listOf({R"({"id": 2, "image": "models/yellow.json", "size": "6 6", )" + moves + "}", square(1, "95 45", "1 0 0", anchored("topright")), R"({"id": 3, "parent": 1, "image": "models/white.json", "size": "3 3", )" + swings + "}"}) +
+                        wayLayer(4, "falls", "-3 -4", R"(, "parent": 1)"),
+                    "", joined({kTextAssets, systems({{"falls", Sys{.color = "0 0 255", .life = 1, .size = 2, .gives = R"("rate": 10)", .more = goes("0 -12 0"), .operators = R"({"name": "movement"})"}}})})};
+    const Drawing wide(0, 400, 100), upright(1, 100, 200);
+    const Drawing* const screens[] = {&wide, &upright};
+    std::vector<Frame> alone[2];
+    for (int i = 0; i < 2; ++i) {
+        const auto one = teller(asks);
+        if (!one) return;
+        std::set<std::vector<unsigned char>> others;
+        for (int step = 0; step < kSteps; ++step) {
+            one->renderer->setTime(step / 10.0);
+            alone[i].push_back(screens[i]->of(*one->renderer));
+            others.insert(alone[i].back().bgra);
+        }
+        checkCount(others.size(), kSteps, "a screen alone shows another picture at each step");
+        checkSquare(alone[i].back(), kRed, i == 0 ? 380 : 80, 20, 16, i == 0 ? "the wide screen alone has the text at its side" : "the upright screen alone has the text at its side");
+    }
+    for (const auto& [name, first, together] : {std::tuple("the wide one first", 0, false), {"the upright one first", 1, false}, {"both prepared, then drawn", 0, true}}) {
+        const auto shared = teller(asks);
+        if (!shared) return;
+        int unlike[2] = {};
+        for (int step = 0; step < kSteps; ++step) {
+            shared->renderer->setTime(step / 10.0);
+            if (together) wide.prepare(*shared->renderer), upright.prepare(*shared->renderer);
+            for (const int i : {first, 1 - first}) {
+                const Frame frame = together ? screens[i]->drawn(*shared->renderer) : screens[i]->of(*shared->renderer);
+                unlike[i] += frame.bgra != alone[i][std::size_t(step)].bgra;
+            }
+        }
+        checkCount(unlike[0], 0, std::format("{}: the wide screen has every picture it has alone", name));
+        checkCount(unlike[1], 0, std::format("{}: the upright screen has every picture it has alone", name));
     }
 }
 
@@ -9159,8 +9306,8 @@ void gapsByScreen()
 // WHY-THIS-SHAPE: the layer is of a model that is not drawn, so nothing but the answer itself asks for a frame when it goes; of a drawn one its own animation would. "Off for good" is not graded by an empty sentence alone: every row is told of first.
 // CONTROL: control_batch.sh 2026-12-24 (T76b), each restored green, Lavapipe, --phase gapsOverTime, backend/daemon/we_render/scene_renderer.cpp: orSooner() not asking for the frame (t_frame) -> "FAIL: a layer not drawn: a frame is asked for at its end"; nextHidden() not looking at layers (t_layer) -> "FAIL: a layer in a group: asked again at its end", nor at effects
 //       (t_effect) -> "FAIL: an effect: asked again at its end"; what an animation has switched off taken for on (t_taken) -> "FAIL: a layer not drawn: after its end"; a frame asked for though the moment is past (t_past) -> "FAIL: a moment already past asks for no more frames"; an end that leaves it on taken for one that leaves it off (t_on) -> "FAIL: an end that leaves a layer on
-//       asks for no frame"; asked for with nothing told (t_nothing) -> "FAIL: with nothing told no frame is asked for"; asked for in any scene (t_rest) -> "FAIL: a scene at rest stays at rest"; the first answer on what is hidden kept (t_setting) -> "FAIL: a layer a setting switches: off"; an effect's scripts not asked (t_script) -> "FAIL: an effect that is off
-//       and a script switches: told"; an animation's not (t_starts) -> "FAIL: a layer whose animation a script starts: told"; every animation that waits taken for one that will play (t_waits) -> "FAIL: a layer whose animation nothing starts: not told".
+//       asks for no frame"; asked for with nothing told (t_nothing) -> "FAIL: with nothing told no frame is asked for"; asked for in any scene (t_rest) -> "FAIL: a scene at rest stays at rest"; the first answer on what is hidden kept (t_setting, again 2026-12-27, T84) -> "FAIL: a layer a setting switches: off"; an effect's scripts not asked (t_script) -> "FAIL: an effect that is off
+//       and a script switches: told"; an animation's not (t_starts, again T84) -> "FAIL: a layer whose animation a script starts: told"; every animation that waits taken for one that will play (t_waits, again T84) -> "FAIL: a layer whose animation nothing starts: not told".
 void gapsOverTime()
 {
     const std::string once = playsOnce(1, 0);
@@ -9207,7 +9354,7 @@ void gapsOverTime()
     }
 
     const std::string ofSetting = R"(, "visible": {"user": "shown", "value": true})";
-    const std::pair<Asks, std::string> switched[] = {{{"a layer a setting switches", worded(1, kAtCorner + ofSetting), "", {}, {shown(true)}}, kCorner},
+    const std::pair<Asks, std::string> switched[] = {{{"a layer a setting switches", worded(1, kSpread + ofSetting), "", {}, {shown(true)}}, kApart},
                                                      {{"an effect a setting switches", pictured(1, withEffects(effected("daytime", ofSetting))), "", askingEffects(), {shown(true)}}, kNotYet + "some effects"},
                                                      {{"camera shake a setting switches", pictured(1), R"(, "camerashake": {"user": "shown", "value": true})", {}, {shown(true)}}, kNotYet + "camera shake"}};
     for (const auto& [asks, want] : switched) {
@@ -9220,11 +9367,11 @@ void gapsOverTime()
         asked->check(want, "on again");
     }
 
-    const std::string off = R"(, "visible": false)", waits = worded(1, kAtCorner + ", " + playsOnce(0, 1, R"(, "startpaused": true, "name": "a")"));
+    const std::string off = R"(, "visible": false)", waits = worded(1, kSpread + ", " + playsOnce(0, 1, R"(, "startpaused": true, "name": "a")"));
     const auto later = [](std::string_view body) { return byScript(std::format("let n = 0;\nexport function update(v) {{ if (n++ == 3) {{ {} }} return v; }}", body)); };
     const std::pair<Asks, std::string> scripted[] = {
         {{"an effect that is off and a script switches", pictured(1, withEffects(effected("daytime", R"(, "name": "light")" + off)) + later("thisLayer.getEffect('light').visible = true;")), "", askingEffects()}, kNotYet + "some effects"},
-        {{"a layer whose animation a script starts", listOf({waits, pictured(2, later("thisScene.getLayer('words').getAnimation('a').play();"))})}, kCorner},
+        {{"a layer whose animation a script starts", listOf({waits, pictured(2, later("thisScene.getLayer('words').getAnimation('a').play();"))})}, kApart},
         {{"a layer whose animation nothing starts", listOf({waits, pictured(2, later("value = 1;"))})}, ""}};
     for (const auto& [asks, want] : scripted) {
         const auto asked = teller(asks);
@@ -10166,7 +10313,7 @@ struct Film {
         check(got == want, what.c_str());
         if (got != want) std::fprintf(stderr, "  got \"%s\", wanted \"%s\"\n", got.c_str(), want.c_str());
     }
-    std::string told() { return partlySupported(renderer->toTell(200, 100)); }
+    std::string told() { return partlySupported(renderer->toTell()); }
 };
 std::unique_ptr<Film> film(const std::string& objects, const Files& files, std::span<const Setting> settings = {}, std::uint64_t limit = 4096ull << 20)
 {
@@ -12193,7 +12340,7 @@ int main(int argc, char** argv)
         {"childDrawing", childDrawing}, {"childOneDraw", childOneDraw}, {"childSizes", childSizes}, {"childRest", childRest}, {"childFollows", childFollows},
         {"lentPlaces", lentPlaces}, {"lentOrders", lentOrders}, {"lentWords", lentWords}, {"lentBudget", lentBudget}, {"trailSpan", trailSpan},
         {"gapsSaid", gapsSaid}, {"gapsSilent", gapsSilent}, {"gapsShared", gapsShared}, {"gapsCrowded", gapsCrowded},
-        {"gapsByScreen", gapsByScreen}, {"gapsOverTime", gapsOverTime}, {"gapsLent", gapsLent},
+        {"anchorSides", anchorSides}, {"anchorChildren", anchorChildren}, {"anchorScreens", anchorScreens}, {"gapsOverTime", gapsOverTime}, {"gapsLent", gapsLent},
         {"childUnseen", childUnseen}, {"childScripts", childScripts}, {"childHidden", childHidden},
         {"puppetBending", puppetBending}, {"puppetPosed", puppetPosed}, {"puppetTiming", puppetTiming},
         {"spriteFrames", spriteFrames}, {"paddedPictures", paddedPictures}, {"shaderTime", shaderTime}, {"soundShader", soundShader},

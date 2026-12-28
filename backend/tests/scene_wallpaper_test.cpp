@@ -2378,12 +2378,13 @@ void realGlow(NameWatcher& names) {
     rig.stop();
 }
 
-// GOAL (P4.651, P4.652): the service says of a scene what a screen of that shape misses, that settings are left out and, once a script has asked to keep something, that it is forgotten, each in the app's words and only while it is so; each change off a request brings one ConfigChanged, and while nothing changes there is none; of a scene
+// GOAL (P4.651, P4.652): the service says of a scene what the user misses of it, on each screen that shows it, that settings are left out and, once a script has asked to keep something, that it is forgotten, each in the app's words and only while it is so; each change off a request brings one ConfigChanged, and while nothing changes there is none; of a scene
 //       that is fully done there is no note.
 // WHY-THIS-SHAPE: the spawned daemon, listened to as the app does: each status is read after its notice, so one sent too early shows the old. The scene goes on moving through the quiet at the end, so a notice for each frame is seen. Two screens of one scene change at one moment, which is one notice, not two.
-// CONTROL: control_batch.sh 2026-12-24 (T76b), each restored green, --phase notesTold. backend/daemon/scene_sessions.h every screen told as one of 200x100 (n_shape) -> "FAIL: each screen is told what is missing there, and of the settings left out"; backend/daemon/wallpaper_manager_scenes.cpp: that note not sent (n_left) -> the same; the end of an animation not asked about (n_end) ->
+// CONTROL: control_batch.sh 2026-12-24 (T76b), each restored green, --phase notesTold. backend/daemon/wallpaper_manager_scenes.cpp: that settings are left out not sent (n_left) -> "FAIL: each screen is told what is missing there, and of the settings left out"; the end of an animation not asked about (n_end) ->
 //       "FAIL: as an animation switches a layer off, one notice comes and the sentence is taken back"; every note owed at each frame (n_every) -> "FAIL: no notice while nothing changes"; the settings note always sent (n_empty) -> "FAIL: a scene that is fully done has an empty sentence and no note"; backend/daemon/wallpaper_manager.h saysAs() not comparing what is forgotten
 //       (n_forgotten) -> "FAIL: as a script asks to keep something, one notice comes and it is told".
+//       2026-12-27 (T84), Lavapipe: n_left, n_end and n_forgotten again; backend/daemon/we_render/scene_renderer.cpp toTell() answering the first time alone (n_one) -> "FAIL: each screen is told what is missing there, ...".
 // COVERAGE-ASSERT: a run too slow to see the scene before its first change is the harness's failure.
 void notesTold(NameWatcher& names, const we_item::Library& library) {
     we_item::Files files = {{"shaders/plain.vert", we_item::kVertex},
@@ -2395,7 +2396,7 @@ void notesTold(NameWatcher& names, const we_item::Library& library) {
     // Off for good at 5 s; asked for at 7 s.
     if (!library.addItem(kNotesItem, R"({"type": "scene", "file": "scene.json", "title": "Notes", "general": {"properties": {
                              "extra": {"type": "bool", "text": "Extra", "value": false}, "dial": {"type": "dial", "text": "Dial", "value": 1}}}})", files,
-                         we_item::sceneJson(R"({"id": 1, "text": "A", "font": "fonts/block.ttf", "pointsize": 2.4, "origin": "50 25 0", "anchor": "topright"},
+                         we_item::sceneJson(R"({"id": 1, "text": "A", "font": "fonts/block.ttf", "pointsize": 2.4, "origin": "50 25 0", "spacing": "4 0"},
                              {"id": 2, "image": "models/white.json", "origin": "20 25 0", "size": "10 10", "perspective": true, "angles": "0.5 0 0",
                               "visible": {"animation": {"c0": [{"frame": 0, "value": 1}, {"frame": 50, "value": 0}], "options": {"fps": 10, "length": 50, "mode": "single"}}, "value": true}},
                              {"id": 3, "image": "models/white.json", "origin": "80 25 0", "size": "10 10", "alpha": {"value": 1,
@@ -2422,13 +2423,13 @@ void notesTold(NameWatcher& names, const we_item::Library& library) {
         const nlohmann::json& scene = entry["scene"];
         return scene.value("partly_supported", std::string("(absent)")) + "|" + scene.value("settings_left_out", std::string("-")) + "|" + scene.value("choices_forgotten", std::string("-"));
     };
-    const std::string corner = "partly supported, not drawn yet: text that keeps to a corner of the screen", tilted = "tilted layers", left = "|Some of its settings cannot be changed here.",
+    const std::string apart = "partly supported, not drawn yet: text spacing", tilted = "tilted layers", left = "|Some of its settings cannot be changed here.",
                       forgotten = "|What you move or choose inside this wallpaper is forgotten when WallpaperX restarts.";
-    const auto both = [&](const std::string& own, const std::string& wide, const std::string& what, bool also = true) {
+    const auto both = [&](const std::string& want, const std::string& what, bool also = true) {
         const std::string first = told(0), second = told(1);
-        const bool ok = also && first == own && second == wide;
+        const bool ok = also && first == want && second == want;
         check(ok, what.c_str());
-        if (!ok) std::fprintf(stderr, "  %d notices; the scene's shape: \"%s\"\n  wide: \"%s\"\n", notices.load(), first.c_str(), second.c_str());
+        if (!ok) std::fprintf(stderr, "  %d notices; the one screen: \"%s\"\n  the other: \"%s\"\n", notices.load(), first.c_str(), second.c_str());
     };
 
     screen(rig, 0, "SCN-N0", 200, 100);
@@ -2440,13 +2441,13 @@ void notesTold(NameWatcher& names, const we_item::Library& library) {
     const auto drawn = Clock::now();
     heard(1 << 20, 400ms);
     const int before = notices.load();
-    both("partly supported, not drawn yet: " + tilted + left + "|-", corner + ", " + tilted + left + "|-", "each screen is told what is missing there, and of the settings left out");
+    both(apart + ", " + tilted + left + "|-", "each screen is told what is missing there, and of the settings left out");
     if (Clock::now() - drawn > 3s) return harnessFailure("too slow a run to see the scene before its first change");
 
     heard(before + 1, 15s);
-    both(left + "|-", corner + left + "|-", "as an animation switches a layer off, one notice comes and the sentence is taken back", notices.load() == before + 1);
+    both(apart + left + "|-", "as an animation switches a layer off, one notice comes and the sentence is taken back", notices.load() == before + 1);
     heard(before + 2, 15s);
-    both(left + forgotten, corner + left + forgotten, "as a script asks to keep something, one notice comes and it is told", notices.load() == before + 2);
+    both(apart + left + forgotten, "as a script asks to keep something, one notice comes and it is told", notices.load() == before + 2);
     const uint64_t frames = rig.generation(0);
     heard(1 << 20, 1500ms);
     check(notices.load() == before + 2 && rig.generation(0) > frames, "no notice while nothing changes");
