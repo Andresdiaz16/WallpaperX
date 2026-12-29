@@ -408,8 +408,8 @@ target_link_libraries(wallpaperx-we-text
 # Drawing a scene: the one part of the Wallpaper Engine support that needs a device.
 add_library(wallpaperx-we-render STATIC daemon/we_render/scene_renderer.cpp daemon/we_render/scene_sounds.cpp daemon/we_render/scene_video.cpp)
 target_link_libraries(wallpaperx-we-render PUBLIC wallpaperx-we-compat wallpaperx-we-scripts wallpaperx-we-text wallpaperx-renderer)
-# Its two own shaders, held in the program: GLSLC_EXECUTABLE is renderer/CMakeLists.txt's.
-foreach(_wx_shader still.vert still.frag)
+# Its own shaders, held in the program: GLSLC_EXECUTABLE is renderer/CMakeLists.txt's.
+foreach(_wx_shader still.vert still.frag gathered.vert gathered.frag)
     add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/we_render/${_wx_shader}.inc"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/we_render"
         COMMAND ${GLSLC_EXECUTABLE} --target-env=vulkan1.3 -mfmt=num -o "${CMAKE_CURRENT_BINARY_DIR}/we_render/${_wx_shader}.inc"

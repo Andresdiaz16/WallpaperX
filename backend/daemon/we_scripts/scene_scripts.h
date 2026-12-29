@@ -118,6 +118,8 @@ public:
         // By place in Scene::objects, a layer's size where only its picture tells it. May be shorter than the scene; what it leaves
         // out is the size the scene gives, or nothing. A text's comes with lays().
         std::vector<std::optional<Vec2>> sizes;
+        // By the same place, the composition layer whose rectangle ends what is seen of the layer, by its own; nothing for most. May be shorter too.
+        std::vector<std::optional<std::size_t>> cutBy;
         // What the layers show that scripts may take hold of, each by its place in Scene::objects, which another file chosen by the
         // user changes (show()). Empty where no script asks for either kind.
         struct Pictures {

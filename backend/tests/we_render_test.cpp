@@ -715,7 +715,7 @@ void checkQuarters(const Drawn& drawn, int x0, int y0, int x1, int y1, const std
 //       quarter, so a second layer reading a stale copy (a half) shows.
 // CONTROL: control_batch.sh (T81b, 2026-12-26, Lavapipe, each restored green), --phase frameReads, backend/daemon/we_render/scene_renderer.cpp, record():
 //       copyFrame() with copy.srcOffset = {0, 0, 0} -> "FAIL: two readers in a row, fit 100x100: ..."; onTarget() not taking the copy for out of date
-//       once something is drawn, so that only the first reading layer has one -> "FAIL: two readers in a row, cover 200x100: ...".
+//       once something is drawn, so that only the first reading layer has one (again 2026-12-28, T87, Lavapipe) -> "FAIL: two readers in a row, cover 200x100: ...".
 void frameReads()
 {
     const std::string scene = sceneJson(R"(
@@ -2617,7 +2617,7 @@ void particleDrawing()
         if (!drawn) return;
         const Frame f = drawn->at(0.5);
         checkPixel(f, 180, 50, kParticleBlue, "a shown particle layer beside hidden ones is drawn");
-        // CONTROL: control_batch.sh 2026-12-22 (T70e), NVIDIA and Lavapipe, restored green, --phase particleDrawing: canShow() ignoring `visible` together with showNodes() doing so (h_both)
+        // CONTROL: control_batch.sh 2026-12-22 (T70e), NVIDIA and Lavapipe, restored green, --phase particleDrawing: canShow() ignoring `visible` together with showNodes() doing so (h_both, again 2026-12-28, T87)
         //       -> this line. Each keeps a layer hidden for good hidden by itself: canShow() alone, NOT RED (T70b).
         //       The alpha-0 line went red under pd_alpha.
         checkPixel(f, 30, 50, kClear, "a hidden particle layer draws nothing");
@@ -3117,7 +3117,7 @@ void particleTrail()
 //       upper system reads a place only the lower one darkened: a copy of the frame taken once for both would give bright yellow.
 // CONTROL: control_batch.sh 2026-12-22 (T71b), Lavapipe with the validation layer off (it then warned there of particle draws), restored green, --phase particleRefract; both in
 //       backend/daemon/we_render/scene_renderer.cpp: particlePass() leaving REFRACT out (r_plain) -> "... shows the picture behind it bent"; the last copy of the frame left out
-//       (r_once) -> "... shows what one below it drew".
+//       (r_once, again 2026-12-28, T87, Lavapipe) -> "... shows what one below it drew".
 void particleRefract()
 {
     const Files files = wayFiles({{"particles/clear.json", wayFile({.material = "bends", .size = 20, .color = "255 255 255"})},
@@ -3184,7 +3184,7 @@ void particleCopies()
 // CONTROL: control_batch.sh 2026-12-22 (T71b), Lavapipe with the validation layer off (it then warned there of particle draws), restored green, --phase particleHidden; all in
 //       backend/daemon/we_render/scene_renderer.cpp: stepParticles() passing over hidden layers before advance() (h_rests, h_unposed, again T73b) -> "a hidden layer that rests, jumps ... looks as one never
 //       hidden"; posePuppet() without carriesParticles (h_unposed) -> "a layer pinned to a puppet hidden with it looks as ..."; showNodes() ignoring
-//       `visible` (h_shown) -> "... the hidden one is not drawn meanwhile".
+//       `visible` (h_shown, again 2026-12-28, T87, Lavapipe) -> "... the hidden one is not drawn meanwhile".
 // COVERAGE-ASSERT: the trail is looked for at both ends of the jump, or round the turn; the hidden one is seen to be hidden.
 void particleHidden()
 {
@@ -3633,7 +3633,7 @@ void ropeLimits()
 // GOAL (P4.569): a mirrored layer and one turned round still show their rope, where the material draws one side only.
 // WHY-THIS-SHAPE: a layer turned as it is made is beside them, so that a rope never drawn is told from one left out for its side.
 // CONTROL: particleLayer() leaving a rope out by its material's cullmode (m_side) -> "FAIL: a layer turned round shows its rope"; with record() not
-//       turning its front over besides (m_mirror) -> "FAIL: a mirrored layer shows its rope".
+//       turning its front over besides (m_mirror, again 2026-12-28, T87, Lavapipe) -> "FAIL: a mirrored layer shows its rope".
 void ropeFacing()
 {
     const Files files = ropeFiles({{"particles/line.json", ropeFile({.at = {{-10, 0}, {10, 0}}, .sizes = R"("min": 8, "max": 8)", .material = "ropeside"})}});
@@ -3713,7 +3713,7 @@ Frame framesTo(Live& scene, double from, double until, double rate = 30)
 //       is not there. The child at the birth is scaled twice, and seen 2.5 units off its middle, past its own 1.5.
 // CONTROL: eachMotion() giving every copy no origin of its own (d_origin) -> "FAIL: plain layer, parent drawn: what is set off at a birth is where that was";
 //       stepParticles() drawing copies without the layer (d_space) -> the same of the turned layer, taking one that stays in the scene for one that does not
-//       (d_stays) -> the same of the turned layer, staying in the scene; issue() never taking a layer for mirrored (d_facing) -> the same of the mirrored
+//       (d_stays) -> the same of the turned layer, staying in the scene; issue() never taking a layer for mirrored (d_facing, again 2026-12-28, T87, Lavapipe) -> the same of the mirrored
 //       layer; copies drawn without what their file scales them by (d_linear) -> "... a child is drawn as large as its file says"; the layer put without its
 //       system's place (d_beside) -> "... what runs beside its parent is at that one's place"; backend/daemon/we_compat/particle_copies.cpp bringUp() leaving
 //       a follower where it began (d_goes) -> "... what goes along with a particle is at it", setOff() not told where a particle died (d_dies) -> "... what
@@ -8981,7 +8981,7 @@ void gapsSaid()
 //       s_effectset, s_reachoff), any layer tilting (s_flat), what a setting switches off told all the same (s_shakeset), clicks without a script (s_clicks); backend/daemon/we_compat/scene.cpp: how it would shake for shaking, whether it does not asked (s_shake), the keys of a picture and of words
 //       asked of what has neither (s_words, s_path, s_dots); backend/daemon/we_compat/unmet_said.cpp: a layer without effects told of (s_noreach), a turn in its plane taken for a tilt (s_plane).
 //       2026-12-26 (T78a): backend/daemon/we_scripts/script_library.js, getVideoTexture() always told as missing -> "told: a picture whose script asks for its video".
-//       2026-12-27 (T84): backend/daemon/we_compat/scene.cpp: an anchor that is known told all the same (u_all) -> "told: text kept to each side", "none" too (u_none) -> "told: text kept to nothing"; s_hidden, s_group and s_setting again.
+//       2026-12-27 (T84): backend/daemon/we_compat/scene.cpp: an anchor that is known told all the same (u_all) -> "told: text kept to each side", "none" too (u_none) -> "told: text kept to nothing"; s_hidden, s_group and s_setting again. 2026-12-28 (T87): s_group again.
 void gapsSilent()
 {
     const std::string off = R"(, "visible": false)", ofSetting = R"(, "visible": {"user": "shown", "value": true})";
@@ -10680,7 +10680,7 @@ void checkMiddles(const Frame& frame, int x, int y, int scale, const std::array<
 // WHY-THIS-SHAPE: four colours, each other than what the picture is without its effect, its colour or its opacity, so one kept or lost shows. A layer with an effect of its own stands between in each row: canvases share memory, and without one a picture that is not kept until it is read would still be there by luck.
 // COVERAGE-ASSERT: the layers are of 200 units at a tenth, so that the larger screen has their canvases made anew between two turns, which is checked.
 // CONTROL: control_batch.sh 2026-12-26 (T81a), each restored green, Lavapipe, --phase otherPicture; all in backend/daemon/we_render/scene_renderer.cpp:
-//       flatten() not holding a picture until its last reader (p_held) -> "FAIL: a source before, 200 wide, turn 1: ..."; showNodes() making one only where its layer is shown (p_hidden) -> "a hidden source after ...", or going through the layers from the first (p_chain) -> "a chain of hidden ones after ...";
+//       flatten() not holding a picture until its last reader (p_held) -> "FAIL: a source before, 200 wide, turn 1: ..."; showNodes() making one only where its layer is shown (p_hidden) -> "a hidden source after ...", or going through the layers from the first (p_chain) -> "a chain of hidden ones after ..."; p_held and p_hidden again 2026-12-28 (T87);
 //       the picture as it was before its effect read (p_finished), or its opacity taken twice (p_opacity) -> "a source after ..."; record() making it for the first screen only (p_second) -> "a source after, 400 wide, turn 1: ...".
 void otherPicture()
 {
@@ -10738,7 +10738,7 @@ void otherPicture()
 // WHY-THIS-SHAPE: the white layer is listed between the two and lies under half of the later one: a picture or a copy of the frame made for the earlier layer and used again has no white in it. Switched in one renderer, as a scene built with it hidden never plans the picture for it.
 // CONTROL: control_batch.sh 2026-12-26 (T81a), each restored green, Lavapipe, --phase otherOverFrame; all in backend/daemon/we_render/scene_renderer.cpp:
 //       record() copying the frame when the picture is made and not again where it is laid in (o_copy) -> "FAIL: a layer that multiplies, the earlier one shown: over the layer between"; schedule() making every picture once (o_once) -> "a layer that passes on what is behind, the earlier one shown: over the layer between";
-//       showNodes() not making the one for its own place where the earlier reader is hidden (o_switched) -> "... the earlier one hidden: over the layer between".
+//       showNodes() not making the one for its own place where the earlier reader is hidden (o_switched) -> "... the earlier one hidden: over the layer between". o_copy and o_switched again 2026-12-28 (T87).
 void otherOverFrame()
 {
     const std::string reader = placed(1, "white", "15 25", "20 20", showing(3), R"(, "visible": {"user": "shown", "value": true})");
@@ -10770,7 +10770,7 @@ void otherOverFrame()
 // GOAL (P4.689): a shown layer keeps its own picture though a hidden one that nothing shows any more names it: the effect that showed the hidden one failed, or was left out for want of memory.
 // WHY-THIS-SHAPE: the hidden layer stands first, so a picture made for it is made before the layer between, whose own takes the same memory; the two that are seen have different colours in every quarter looked at.
 // CONTROL: control_batch.sh 2026-12-26 (T81a), each restored green, Lavapipe, --phase otherUnread; all in backend/daemon/we_render/scene_renderer.cpp:
-//       seen() counting the hidden layer nothing reads, which flatten() then leaves out after all (u_failed2, u_memory2) -> "FAIL: its reader failed: the layer the hidden one names has its own picture", and "no memory for its reader: ...".
+//       seen() counting the hidden layer nothing reads, which flatten() then leaves out after all (u_failed2, u_memory2) -> "FAIL: its reader failed: the layer the hidden one names has its own picture", and "no memory for its reader: ..."; both again 2026-12-28 (T87).
 void otherUnread()
 {
     const std::array<Rgba, 4> inverted{Rgba{0, 255, 255, 255}, Rgba{255, 0, 255, 255}, Rgba{255, 255, 0, 255}, kBlack}, noBlue{kRed, kGreen, kBlack, kYellow};
@@ -10965,6 +10965,317 @@ std::string filmSaying(double times)
     }
     if (written != 3) harnessFailure("the film's lengths are not where they were looked for");
     return bytes;
+}
+
+// The composition layer the phases below attach layers to ("behind", of otherFiles()), and what they attach. The effects "solid", which makes
+// every pixel solid, and "shrink", which brings the picture down by four, taking 4 by 4 units in four looks between the pixels, and up again.
+constexpr const char* kSolid = R"(
+uniform sampler2D g_Texture0;
+varying vec2 v_TexCoord;
+void main() { gl_FragColor = vec4(texSample2D(g_Texture0, v_TexCoord).rgb, 1.0); }
+)";
+constexpr const char* kShrink = R"(
+uniform sampler2D g_Texture0;
+uniform vec4 g_Texture0Resolution;
+varying vec2 v_TexCoord;
+void main() {
+    vec2 d = 1.0 / g_Texture0Resolution.xy;
+    gl_FragColor = 0.25 * (texSample2D(g_Texture0, v_TexCoord + d) + texSample2D(g_Texture0, v_TexCoord - d) +
+                           texSample2D(g_Texture0, v_TexCoord + vec2(d.x, -d.y)) + texSample2D(g_Texture0, v_TexCoord + vec2(-d.x, d.y)));
+}
+)";
+// Multiplies what is behind it by its picture as far as that covers, and says of itself only how far that is, 0 where it changes nothing.
+constexpr const char* kMixes = R"(
+uniform sampler2D g_Texture0;
+uniform sampler2D g_Texture4; // {"hidden":true,"default":"_rt_FullFrameBuffer"}
+varying vec2 v_TexCoord;
+varying vec3 v_ScreenCoord;
+void main() {
+    vec4 color = texSample2D(g_Texture0, v_TexCoord);
+    vec3 screen = texSample2D(g_Texture4, v_ScreenCoord.xy / v_ScreenCoord.z * 0.5 + 0.5).rgb;
+    gl_FragColor = vec4(mix(screen, screen * color.rgb, color.a), color.a);
+}
+)";
+// Words in their colour, and a layer with a blend mode laid in multiplied by the frame as far as it is solid, which it mixes itself.
+constexpr const char* kGroupedShader = R"(
+uniform sampler2D g_Texture0;
+uniform vec4 g_Color4;
+#if BLENDMODE
+uniform sampler2D g_Texture4; // {"hidden":true,"default":"_rt_FullFrameBuffer"}
+#endif
+varying vec2 v_TexCoord;
+varying vec3 v_ScreenCoord;
+void main() {
+    vec4 c = texSample2D(g_Texture0, v_TexCoord);
+#ifdef VERSION
+    c *= g_Color4;
+#endif
+#if BLENDMODE
+    vec3 screen = texSample2D(g_Texture4, v_ScreenCoord.xy / v_ScreenCoord.z * 0.5 + 0.5).rgb;
+    c.rgb = mix(screen, screen * c.rgb, c.a);
+#endif
+    gl_FragColor = c;
+}
+)";
+const Files kGroupAssets = {{"shaders/genericimage2.vert", kVertex}, {"shaders/genericimage2.frag", kGroupedShader}};
+const std::string kIn10 = R"(, "parent": 10)", kNoCopy = R"(, "copybackground": false)";
+std::string coloured(const char* color, double alpha = 1) { return std::format(R"(, "color": "{}", "alpha": {})", color, alpha); }
+Files groupFiles()
+{
+    Files files = joined({otherFiles(), effectFiles("solid", R"({"material": "materials/effects/solid.json"})", "", {{"solid", kSolid}}),
+                          effectFiles("shrink", R"({"material": "materials/effects/shrink.json", "target": "small"}, {"material": "materials/effects/plain.json", "bind": [{"name": "small", "index": 0}]})",
+                                      R"({"name": "small", "scale": 4})", {{"shrink", kShrink}, {"plain", kPlain}}),
+                          systems({{"spot", Sys{.color = "0 0 255", .size = 10}}}),
+                          Files{{"fonts/block.ttf", blockFont()}, {"shaders/mixes.vert", kVertex}, {"shaders/mixes.frag", kMixes},
+                                {"materials/spark.tex", texture(2, 1, {kBlack, Rgba{100, 100, 100, 255}})}, {"materials/part.tex", texture(2, 1, {kGrey, Rgba{128, 128, 128, 0}})}}});
+    addLayerKind(files, "spark", R"("shader": "plain", "blending": "additive", "textures": ["spark"])");
+    addLayerKind(files, "mixes", R"("shader": "mixes", "blending": "translucent", "textures": ["part"])");
+    std::vector<Rgba> steps;
+    for (int i = 1; i <= 12; ++i) steps.push_back({255, 255, 255, std::uint8_t(i)});
+    files.emplace_back("materials/steps.tex", texture(12, 1, steps));
+    addLayerKind(files, "steps", R"("shader": "painted", "blending": "translucent", "textures": ["steps"])");
+    return files;
+}
+// Its canvases as the daemon has them for a screen of that size.
+Frame asOnScreen(Live& scene)
+{
+    const std::uint32_t width = scene.target->width, height = scene.target->height;
+    scene.renderer->place(Placement{});
+    scene.renderer->prepare(width, height, CanvasShortfall::Throw);
+    const SceneRenderer::View view = scene.renderer->viewFor(width, height, Placement{});
+    scene.renderer->keep(std::span(&view, 1));
+    return scene.at(0);
+}
+
+// GOAL (P4.719, P4.720): what is attached to a composition layer, a picture, a text and particles, gets its effect with it: cut at its rectangle, drawn at its place in the order, whatever is listed between, before it or after. With "Copy background" on or left out what is behind it gets the effect too; off, that stays as it was.
+// WHY-THIS-SHAPE: each attached layer has a colour of its own and the effect turns colours over, so one missing, not affected or affected twice shows; "drawn" alone would not tell. Two unrelated layers lie over an attached one's place, one listed before the composition layer and one after it, as with only one either wrong order could pass.
+// CONTROL: control_batch.sh 2026-12-28 (T87), each restored green, Lavapipe, --phase groupLayers; backend/daemon/we_render/scene_renderer.cpp: wouldGather() never (l_none) -> "FAIL: copy background off: an attached picture has the effect", with "of one that sticks out, the part inside has the effect" and "... the part outside is cut off"; findGathering() leaving texts out (l_text) -> "... an attached text has the effect", particles (l_particles) -> "... attached particles have the effect";
+//       composition layers ranked after all else (l_last) -> "... listed after the composition layer lies over what is attached ...", before all else (l_first) -> "... listed before the composition layer lies under what is attached"; layer() always copying (l_always) -> "copy background off: a layer behind it stays as it was", never (l_never) -> "copy background on: the ground behind it has the effect";
+//       backend/daemon/we_compat/scene.h copyBackground false by default (l_left) -> "copy background left out: the ground behind it has the effect" and nothing of the other two.
+void groupLayers()
+{
+    const std::string objects[] = {placed(1, "white", "50 10", "20 6"),
+                                   R"({"id": 2, "text": "A", "font": "fonts/block.ttf", "pointsize": 2.4, "origin": "0 0 0", "color": "0 1 0")" + kIn10 + "}",
+                                   placed(3, "painted", "50 21", "6 6", "", coloured("0 0.5 1"))};
+    const std::string later = listOf({placed(4, "painted", "35 25", "6 10", "", coloured("1 0.5 0")), placed(5, "painted", "-20 0", "10 10", "", coloured("1 0 0") + kIn10),
+                                      R"({"id": 6, "particle": "particles/spot.json", "origin": "20 0 0")" + kIn10 + "}", placed(7, "yellow", "-30 15", "10 10", "", kIn10)});
+    const struct {
+        const char* name;
+        std::string copy;
+        bool copies;
+    } rows[] = {{"copy background on", R"(, "copybackground": true)", true}, {"copy background off", kNoCopy, false}, {"copy background left out", "", true}};
+    for (const auto& row : rows) {
+        auto scene = live(sceneJson(listOf({objects[0], objects[1], objects[2], placed(10, "behind", "50 25", "60 40", effected("invert"), row.copy), later})), groupFiles(), {}, kGroupAssets);
+        if (!scene) return;
+        const std::string name = std::string(row.name) + ": ";
+        check(scene->renderer->notDrawn().empty(), (name + "all of it is drawn").c_str());
+        const Frame frame = scene->at(0);
+        checkPixel(frame, 56, 50, {0, 255, 255, 255}, name + "an attached picture has the effect");
+        checkPixel(frame, 100, 44, {255, 0, 255, 255}, name + "an attached text has the effect");
+        checkPixel(frame, 140, 50, kYellow, name + "attached particles have the effect");
+        checkPixel(frame, 46, 20, kBlue, name + "of one that sticks out, the part inside has the effect");
+        checkPixel(frame, 34, 20, kClear, name + "of one that sticks out, the part outside is cut off");
+        checkPixel(frame, 68, 50, {255, 128, 0, 255}, name + "an unrelated layer listed after the composition layer lies over what is attached, unaffected");
+        checkPixel(frame, 100, 56, {255, 0, 255, 255}, name + "an unrelated layer listed before the composition layer lies under what is attached");
+        checkPixel(frame, 100, 62, row.copies ? Rgba{255, 127, 0, 255} : Rgba{0, 128, 255, 255}, name + (row.copies ? "a layer behind it has the effect" : "a layer behind it stays as it was"));
+        checkPixel(frame, 100, 80, row.copies ? kBlack : kWhite, name + (row.copies ? "a white layer behind it has the effect" : "a white layer behind it stays as it was"));
+        checkPixel(frame, 150, 20, row.copies ? Rgba{229, 204, 178, 255} : kClear, name + (row.copies ? "the ground behind it has the effect" : "the ground behind it stays as it was"));
+        checkPixel(frame, 180, 20, kClear, name + "beside it nothing changes");
+    }
+}
+
+// GOAL (P4.721): a composition layer's opacity, colour and blend mode act once on all that is attached to it, as on one picture, and a layer that shows its picture gets it with its opacity and colour.
+// WHY-THIS-SHAPE: seen where two solid layers overlap: were the look given to each, the lower one would show through the upper. The same upper layer beside the overlap has to look alike.
+// CONTROL: control_batch.sh 2026-12-28 (T87), each restored green, Lavapipe, --phase groupLook; backend/daemon/we_render/scene_renderer.cpp: fillUniforms() giving the opacity to each attached layer and not to the whole (k_each) -> "FAIL: half clear and tinted: where the two overlap, the upper one alone", and the same of the layer that shows its picture; the whole given neither opacity nor colour (k_plain) -> "a layer that shows its picture: the upper attached layer";
+//       the result laid in without its blend mode (k_blend) -> "with a blend mode: where the two overlap ...".
+void groupLook()
+{
+    {
+        auto scene = live(sceneJson(listOf({placed(10, "behind", "30 25", "40 30", "", coloured("1 1 0.5", 0.5) + kNoCopy), placed(11, "painted", "-5 0", "20 10", "", coloured("1 0 0") + kIn10),
+                                            placed(12, "white", "5 0", "20 10", "", kIn10), placed(3, "white", "75 25", "40 30", showing(10))})),
+                          groupFiles(), {}, kGroupAssets);
+        if (!scene) return;
+        check(scene->renderer->notDrawn().empty(), "half clear and tinted: all of it is drawn");
+        const Frame frame = scene->at(0);
+        const std::string names[] = {"half clear and tinted: ", "a layer that shows its picture: "};
+        for (const std::uint32_t part : {0u, 1u}) {
+            checkPixel(frame, 40 + 90 * part, 50, {140, 26, 38, 255}, names[part] + "the lower attached layer");
+            checkPixel(frame, 80 + 90 * part, 50, {140, 153, 102, 255}, names[part] + "the upper attached layer");
+            checkPixel(frame, 60 + 90 * part, 50, {140, 153, 102, 255}, names[part] + "where the two overlap, the upper one alone");
+            checkPixel(frame, 60 + 90 * part, 30, kClear, names[part] + "beside them nothing");
+        }
+    }
+    auto scene = live(sceneJson(listOf({placed(1, "painted", "50 25", "100 50", "", coloured("0.5 1 0.5")), placed(10, "behind", "30 25", "40 30", "", R"(, "colorBlendMode": 2)" + kNoCopy), placed(11, "painted", "-5 0", "20 10", "", coloured("1 1 0") + kIn10),
+                                        placed(12, "painted", "5 0", "20 10", "", coloured("0.5 0.5 0.5") + kIn10)})),
+                      groupFiles(), {}, kGroupAssets);
+    if (!scene) return;
+    check(scene->renderer->notDrawn().empty(), "with a blend mode: all of it is drawn");
+    const Frame frame = scene->at(0);
+    checkPixel(frame, 40, 50, {128, 255, 0, 255}, "with a blend mode: the lower attached layer times what is behind");
+    checkPixel(frame, 60, 50, {64, 128, 64, 255}, "with a blend mode: where the two overlap, the upper one alone times what is behind");
+    checkPixel(frame, 60, 30, {128, 255, 128, 255}, "with a blend mode: beside them what is behind");
+}
+
+// GOAL (P4.722): with "Copy background" off, a glow on black leaves no square, a layer that blends with what is behind it no hole in an attached layer under it, and a soft edge no pixels of a foreign colour once an effect makes clear ones solid.
+// WHY-THIS-SHAPE: under an effect that turns colours over, as one that keeps them hides a square that is solid in the ground's own colour. The hole is looked for in a grey layer near the ground's colour: a bright one is told by its change of colour alone. A pixel of a soft edge may lie anywhere between the ground and
+//       the layer's colour, a tenth beyond at most, as eight bits hold no more of so faint a cover; the strongest has to be past half way, or an edge lost altogether would pass.
+// CONTROL: control_batch.sh 2026-12-28 (T87), each restored green, Lavapipe, --phase groupEdges; backend/daemon/we_render/scene_renderer.cpp flatten(): an added layer taken to cover the group (e_black) -> "FAIL: the black around a glow leaves no square", one that mixes by its own shader (e_hole) -> "where it is clear, there is no hole in the one under it";
+//       backend/daemon/we_render/shaders/gathered.frag: the change of colour not asked (e_glow) -> "a glow is added to the ground"; nothing left out for rounding (e_specks) -> "grey: a soft edge made solid has no foreign colour", too much of it (e_lost) -> "...: the strongest part of the edge has the layer's colour".
+// COVERAGE-ASSERT: the pixels of the soft edges are counted.
+void groupEdges()
+{
+    {
+        auto scene = live(sceneJson(listOf({placed(10, "behind", "25 25", "40 40", effected("invert"), kNoCopy), placed(11, "spark", "0 10", "20 10", "", kIn10), placed(12, "painted", "0 -8", "20 10", "", coloured("0.5 0.5 0.5") + kIn10),
+                                            placed(13, "mixes", "0 -8", "20 10", "", kIn10), placed(20, "behind", "75 25", "40 40", tinting("1 1 1"), kNoCopy), placed(21, "spark", "0 10", "20 10", "", R"(, "parent": 20)"),
+                                            placed(22, "mixes", "0 -8", "20 10", "", R"(, "parent": 20)")})),
+                          groupFiles(), {}, kGroupAssets);
+        if (!scene) return;
+        check(scene->renderer->notDrawn().empty(), "glow and blending: all of it is drawn");
+        const Frame frame = scene->at(0);
+        checkPixel(frame, 40, 30, kClear, "the black around a glow leaves no square");
+        checkPixel(frame, 160, 30, {126, 151, 177, 255}, "a glow is added to the ground");
+        checkPixel(frame, 40, 66, {191, 191, 191, 255}, "a layer that blends with an attached one under it is seen on that");
+        checkPixel(frame, 60, 66, {127, 127, 127, 255}, "where it is clear, there is no hole in the one under it");
+        checkPixel(frame, 140, 66, {13, 26, 38, 255}, "one that blends with the ground is seen on that");
+        checkPixel(frame, 160, 66, kClear, "where that is clear, the ground stays");
+    }
+    int compared = 0;
+    for (const auto& [name, color, full] : {std::tuple{"grey", "0.5 0.5 0.5", Rgba{128, 128, 128, 255}}, {"white", "1 1 1", kWhite}, {"purple", "1 0 1", Rgba{255, 0, 255, 255}}}) {
+        auto scene = live(sceneJson(listOf({placed(10, "behind", "50 25", "80 40", effected("solid"), kNoCopy), placed(11, "steps", "0 0", "48 10", "", coloured(color) + kIn10)})), groupFiles(), {}, kGroupAssets);
+        if (!scene) return;
+        const Frame frame = scene->at(0);
+        checkPixel(frame, 40, 20, kClear, std::string(name) + ": where nothing is attached the ground stays");
+        const auto between = [](int got, int ground, int layer) { return got >= std::min(ground, layer) - 26 && got <= std::max(ground, layer) + 26; };
+        std::string foreign;
+        for (int i = 0; i < 12; ++i, ++compared) {
+            const Rgba got = frame.at(std::uint32_t(56 + 8 * i), 50);
+            if (!between(got.r, kClear.r, full.r) || !between(got.g, kClear.g, full.g) || !between(got.b, kClear.b, full.b)) foreign += std::format(" {} of 255 solid: {} {} {};", i + 1, got.r, got.g, got.b);
+        }
+        check(foreign.empty(), (std::string(name) + ": a soft edge made solid has no foreign colour").c_str());
+        if (!foreign.empty()) std::fprintf(stderr, " %s\n", foreign.c_str());
+        const Rgba last = frame.at(144, 50);
+        check(last.r > (kClear.r + full.r) / 2, (std::string(name) + ": the strongest part of the edge has the layer's colour").c_str());
+    }
+    checkCount(compared, 36, "every part of the three soft edges was looked at");
+}
+
+// GOAL (P4.723): a layer attached to a composition layer that a layer drawn earlier shows the picture of is seen in its group all the same, with the group's effect; and so is one in a group that shows a picture drawn later.
+// WHY-THIS-SHAPE: the attached layer has an effect of its own, without which its picture is not made ahead of its place; the reader shows red and the group turns that over, so neither can stand for the other.
+// CONTROL: control_batch.sh 2026-12-28 (T87), each restored green, Lavapipe, --phase groupReadEarly; backend/daemon/we_render/scene_renderer.cpp: flatten() laying a layer in where its picture was made (r_turn) -> "FAIL: copy background on: the attached layer is seen in its group, with the group's effect"; layerPicture() refusing every layer in a group (r_refused) -> "... so is an attached layer that shows a picture drawn later".
+void groupReadEarly()
+{
+    for (const auto& [name, copy] : {std::pair{"copy background on", std::string()}, {"copy background off", kNoCopy}}) {
+        auto scene = live(sceneJson(listOf({placed(1, "white", "15 25", "20 20", showing(11)), placed(10, "behind", "65 25", "50 30", effected("invert"), copy), placed(11, "white", "-10 0", "20 20", tinting("1 0 0"), kIn10),
+                                            placed(12, "painted", "12 0", "10 10", "", coloured("0 1 0") + kIn10), placed(13, "white", "12 -11", "10 6", showing(2), kIn10), placed(2, "white", "95 25", "8 8", tinting("0 0 1"))})),
+                          groupFiles(), {}, kGroupAssets);
+        if (!scene) return;
+        const std::string when = std::string(name) + ": ";
+        check(scene->renderer->notDrawn().empty(), (when + "all of it is drawn").c_str());
+        const Frame frame = scene->at(0);
+        checkPixel(frame, 30, 50, kRed, when + "the earlier layer shows the attached one's picture");
+        checkPixel(frame, 110, 50, {0, 255, 255, 255}, when + "the attached layer is seen in its group, with the group's effect");
+        checkPixel(frame, 154, 50, {255, 0, 255, 255}, when + "so is the one beside it");
+        checkPixel(frame, 154, 72, kYellow, when + "so is an attached layer that shows a picture drawn later");
+        checkPixel(frame, 190, 50, kBlue, when + "the layer drawn later is at its place");
+    }
+}
+
+// GOAL (P4.724): while a setting has the effects of a composition layer, and of one in it, switched off, what is attached is drawn as it is, once, cut at the same rectangles; switched on again the picture is the one before, to the byte.
+// WHY-THIS-SHAPE: half clear layers, as a solid one drawn twice looks like one; both stick out, one of the inner rectangle and one of the outer. The two effects change different colours, so one of them left on, or off, shows.
+// CONTROL: control_batch.sh 2026-12-28 (T87), each restored green, Lavapipe, --phase groupSwitched; backend/daemon/we_render/scene_renderer.cpp: record() not cutting (s_uncut) -> "FAIL: copy background off, effects off: it is cut at the inner rectangle" and "... at the outer rectangle"; showGroup() showing the layers only where the canvas is made (s_gone) -> "... effects off: the layer in the inner one"; showNodes() keeping an effect off once it was (s_stays) -> "..., effects on again: the same picture as before".
+void groupSwitched()
+{
+    const std::string by = R"(, "visible": {"user": "shown", "value": true})";
+    const std::string outer = effected("tint", R"(, "passes": [{"constantshadervalues": {"tint": "1 1 0"}}])" + by), inner = effected("invert", by);
+    for (const bool copies : {false, true}) {
+        const std::string copy = copies ? "" : kNoCopy, name = copies ? "copy background on" : "copy background off";
+        auto scene = live(sceneJson(listOf({placed(10, "behind", "50 25", "60 40", outer, copy), placed(20, "behind", "-5 0", "30 20", inner, copy + kIn10), placed(21, "painted", "-15 0", "20 10", "", coloured("1 0 0", 0.5) + R"(, "parent": 20)"),
+                                            placed(11, "painted", "30 0", "20 10", "", coloured("1 1 1", 0.5) + kIn10)})),
+                          groupFiles(), std::array{shown(true)}, kGroupAssets);
+        if (!scene) return;
+        check(scene->renderer->notDrawn().empty(), (name + ": all of it is drawn").c_str());
+        std::vector<unsigned char> before;
+        for (const int turn : {0, 1, 2}) {
+            const bool on = turn != 1;
+            scene->renderer->apply(std::array{shown(on)});
+            const Frame frame = scene->at(0);
+            const std::string when = name + (turn == 0 ? ", effects on: " : turn == 1 ? ", effects off: " : ", effects on again: ");
+            checkPixel(frame, 70, 50, !on ? Rgba{140, 26, 38, 255} : copies ? Rgba{115, 229, 0, 255} : Rgba{13, 153, 38, 255}, when + "the layer in the inner one");
+            checkPixel(frame, 50, 50, on && copies ? Rgba{26, 51, 0, 255} : kClear, when + "it is cut at the inner rectangle");
+            checkPixel(frame, 150, 50, !on ? kHalfWhite : copies ? Rgba{140, 153, 0, 255} : Rgba{140, 153, 38, 255}, when + "the layer in the outer one");
+            checkPixel(frame, 170, 50, kClear, when + "it is cut at the outer rectangle");
+            if (turn == 0) before = frame.bgra;
+            if (turn == 2) check(frame.bgra == before, (when + "the same picture as before").c_str());
+        }
+    }
+}
+
+// GOAL (P4.726): words and thin lines in a composition layer with only an opacity or a colour are as sharp on a screen of two pixels a unit as without it; under an effect that shrinks the picture, in a group enlarged three times, equal thin lines give an even glow wherever they stand.
+// WHY-THIS-SHAPE: every pixel against the same scene with the look given to the words themselves: a canvas of one pixel a unit softens each edge, and a single pixel looked at may lie where it does not. Of the glow all the light around each line is added up, which spreads otherwise by where the line stands; the lines are
+//       two thirds of a unit wide, on each of the four places the shrinking takes together, and lie far enough apart to be told from each other.
+// CONTROL: control_batch.sh 2026-12-28 (T87), each restored green, Lavapipe, --phase groupSharp; backend/daemon/we_render/scene_renderer.cpp layerScales(): every group at its layer's own size (h_coarse) -> "FAIL: half clear: words and a thin line are as sharp in the group as without it" and the same tinted; every one as fine as the screen (h_fine) -> "thin lines under a shrinking blur: they glow alike wherever they stand".
+// COVERAGE-ASSERT: the pixels that show words are counted.
+void groupSharp()
+{
+    const auto on = [](const std::string& objects) { return live(sceneJson(objects), groupFiles(), {}, kGroupAssets, SceneRenderer::FirstTarget{200, 100, {}, {{200, 100}}}); };
+    for (const auto& [name, look] : {std::pair{"half clear", coloured("1 1 1", 0.5)}, {"tinted", coloured("1 0.4 0.4")}}) {
+        const auto drawnWith = [&](const std::string& group, const std::string& each, const std::string& middle, const std::string& line) {
+            const auto words = R"({"id": 2, "text": "1AB1 2A1B", "font": "fonts/block.ttf", "pointsize": 0.84, "origin": ")" + middle + R"( 0")" + each + "}";
+            auto scene = on((group.empty() ? "" : group + ", ") + listOf({words, placed(3, "painted", line, "0.5 20", "", each)}));
+            return scene ? std::optional(asOnScreen(*scene)) : std::nullopt;
+        };
+        const auto apart = drawnWith("", look, "50 25", "20.25 25"), grouped = drawnWith(placed(10, "behind", "50 25", "80 40", "", look + kNoCopy), kIn10, "0 0", "-29.75 0");
+        if (!apart || !grouped) return;
+        int words = 0, off = 0, most = 0;
+        for (std::uint32_t y = 0; y < 100; ++y) {
+            for (std::uint32_t x = 0; x < 200; ++x) {
+                const Rgba a = apart->at(x, y), b = grouped->at(x, y);
+                words += !near(a, kClear, 20);
+                off += !near(a, b, 8);
+                most = std::max({most, std::abs(a.r - b.r), std::abs(a.g - b.g), std::abs(a.b - b.b)});
+            }
+        }
+        std::printf("we_render_test: groupSharp: %s: %d pixels show words or the line, %d differ, by %d at most\n", name, words, off, most);
+        check(words > 300, (std::string(name) + ": the words and the line are drawn").c_str());
+        check(off == 0, (std::string(name) + ": words and a thin line are as sharp in the group as without it").c_str());
+    }
+
+    // At 4 and 21 units from the left in the upper row, 6 and 23 in the lower: the first to the fourth place of the four.
+    std::string lines;
+    const int places[] = {4, 21, 6, 23};
+    for (int i = 0; i < 4; ++i) lines += ", " + placed(11 + i, "white", std::format("{} {}", places[i] + 1.0 / 3 - 16, i < 2 ? 6 : -6), "0.66667 4", "", kIn10);
+    auto scene = on(placed(10, "behind", "50 25", "32 16", effected("shrink"), R"(, "scale": "3 3 1")") + lines);
+    if (!scene) return;
+    check(scene->renderer->notDrawn().empty(), "thin lines under a shrinking blur: all of it is drawn");
+    const Frame frame = asOnScreen(*scene);
+    std::array<double, 4> light{};
+    for (std::uint32_t y = 4; y < 96; ++y) {
+        for (std::uint32_t x = 6; x < 194; ++x) light[(y < 50 ? 0 : 2) + (x < 100 ? 0 : 1)] += std::max(0, int(frame.at(x, y).r) - kClear.r);
+    }
+    std::printf("we_render_test: groupSharp: the light of the four lines: %.0f %.0f %.0f %.0f\n", light[0], light[1], light[2], light[3]);
+    const auto [least, most] = std::ranges::minmax(light);
+    check(least > 10000, "thin lines under a shrinking blur: each glows");
+    check(most < 1.25 * least, "thin lines under a shrinking blur: they glow alike wherever they stand");
+}
+
+// GOAL (P4.727): a composition layer with nothing attached shows its colour and its blend mode on what is behind it, inside its rectangle.
+// WHY-THIS-SHAPE: over the ground and over a white layer, as white alone looks the same multiplied by itself. Outside, and in the scene without them, the ground's own colours.
+// CONTROL: control_batch.sh 2026-12-28 (T87), each restored green, Lavapipe, --phase groupAlone; backend/daemon/we_render/scene_renderer.cpp layer(): showsAlone for a blend mode only (a_colour) -> "FAIL: a colour alone, over white", for a colour only (a_blend) -> "a blend mode alone, over the ground".
+void groupAlone()
+{
+    const std::string band = placed(1, "white", "50 35", "100 20");
+    const std::string both = listOf({placed(10, "behind", "20 25", "30 40", "", coloured("1 0.5 0")), placed(20, "behind", "60 25", "30 40", "", R"(, "colorBlendMode": 2)")});
+    for (const bool there : {true, false}) {
+        auto scene = live(sceneJson(there ? listOf({band, both}) : band), groupFiles(), {}, kGroupAssets);
+        if (!scene) return;
+        const Frame frame = scene->at(0);
+        const std::string when = there ? "" : "without the layers: ";
+        checkPixel(frame, 40, 30, there ? Rgba{255, 128, 0, 255} : kWhite, when + "a colour alone, over white");
+        checkPixel(frame, 40, 80, there ? Rgba{26, 26, 0, 255} : kClear, when + "a colour alone, over the ground");
+        checkPixel(frame, 120, 80, there ? Rgba{3, 10, 23, 255} : kClear, when + "a blend mode alone, over the ground");
+        checkPixel(frame, 80, 80, kClear, when + "between the two the ground stays");
+        checkPixel(frame, 180, 80, kClear, when + "beside them the ground stays");
+    }
 }
 
 // GOAL (P4.670): a video whose file says it is forty times as long as it is, or less than a third, still moves twelve seconds on, and no frame takes long.
@@ -12353,6 +12664,7 @@ int main(int argc, char** argv)
         {"textLayer", textLayer}, {"textEffects", textEffects}, {"textSubstitutes", textSubstitutes}, {"textBackground", textBackground},
         {"textKeptCanvas", textKeptCanvas}, {"textRoom", textRoom}, {"textGivesBack", textGivesBack}, {"textFollowsSettings", textFollowsSettings}, {"textOffScreen", textOffScreen}, {"hdrGlow", hdrGlow},
         {"otherPicture", otherPicture}, {"otherOverFrame", otherOverFrame}, {"otherUnread", otherUnread}, {"otherAtRest", otherAtRest}, {"otherShort", otherShort}, {"otherMissing", otherMissing}, {"otherText", otherText}, {"otherUnlaid", otherUnlaid},
+        {"groupLayers", groupLayers}, {"groupLook", groupLook}, {"groupEdges", groupEdges}, {"groupReadEarly", groupReadEarly}, {"groupSwitched", groupSwitched}, {"groupSharp", groupSharp}, {"groupAlone", groupAlone},
         {"cardLimit", cardLimit}, {"fitted", fitted}, {"sameVerdict", sameVerdict}, {"runningPastLimit", runningPastLimit}};
     const std::vector<Phase> cpuPhases = {{"memoryLimit", memoryLimit}, {"budget", budget},           {"blocks", blocks},           {"values", values},
                                           {"planner", planner},         {"halving", halving},         {"blockDecode", blockDecode},

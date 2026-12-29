@@ -1817,7 +1817,12 @@
         const at = new Vec3(local.x - x0, y0 + h - local.y, 0);
         return { at, inside: at.x >= 0 && at.x <= w && at.y >= 0 && at.y <= h };
     };
-    const under = (world) => cursorLayers.filter((layer) => layer.solid !== false && layer.info.size && placeOn(layer, world).inside);
+    // Nor where a composition layer it is attached to cuts it off.
+    const seenAt = (layer, world) => {
+        for (let at = layer; at !== undefined; at = layers[at.info.cutBy]) if (!placeOn(at, world).inside) return false;
+        return true;
+    };
+    const under = (world) => cursorLayers.filter((layer) => layer.solid !== false && layer.info.size && seenAt(layer, world));
     // What `input` gives. `state`: null for away, else { screen, world, down, shift, sides }, the positions as [x, y].
     const aim = (state) => {
         cursorDown = state !== null && state.down;

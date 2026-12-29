@@ -57,6 +57,13 @@ constexpr std::uint32_t kStillVertex[] = {
 constexpr std::uint32_t kStillFragment[] = {
 #include "still.frag.inc"
 };
+// Of shaders/gathered.vert and shaders/gathered.frag, which Builder::gathered() draws with.
+constexpr std::uint32_t kGatheredVertex[] = {
+#include "gathered.vert.inc"
+};
+constexpr std::uint32_t kGatheredFragment[] = {
+#include "gathered.frag.inc"
+};
 
 constexpr std::uint32_t kSlots = shader_layout::kTextureSlots;
 
@@ -879,21 +886,27 @@ const char* placementRefusal(const Placement& placement)
 // Where one unit along a layer's x axis (0, 1) and y axis (2, 3) lands on the scene canvas.
 using Axes = std::array<double, 4>;
 
+// It leaves a picture as it is.
+bool plainLook(const Vec3& color, double brightness, double alpha)
+{
+    return alpha == 1 && std::ranges::all_of(color, [&](double channel) { return channel * brightness == 1; });
+}
+
 // Canvas pixels per layer unit for a w x h layer whose units land as `axes` say (nothing: they may
 // move, so at its own size), on targets with `x` and `y` pixels per scene unit across and down. One
-// figure for both sides, so a canvas pixel stays square; never above 1.
-double layerScale(const std::optional<Axes>& axes, double x, double y, std::uint32_t w, std::uint32_t h)
+// figure for both sides, so a canvas pixel stays square; never above `most`, which is at least 1.
+double layerScale(const std::optional<Axes>& axes, double x, double y, std::uint32_t w, std::uint32_t h, double most = 1)
 {
-    if (!axes) return 1;
+    if (!axes) return std::min(std::max({x, y, 1.0}), most);
     const Axes& a = *axes;
     const double along = std::max(std::hypot(x * a[0], y * a[1]), std::hypot(x * a[2], y * a[3]));
     const double least = std::min(1.0, kLeastCanvasSide / std::min(w, h));
-    return along >= least ? std::min(along, 1.0) : least;
+    return along >= least ? std::min(along, most) : least;
 }
 
 std::uint32_t scaledSide(std::uint32_t side, double scale)
 {
-    return std::uint32_t(std::clamp(std::lround(side * scale), 1l, long(side)));
+    return std::uint32_t(std::max(std::lround(side * scale), 1l));
 }
 
 // What the user's setting or the system is to fill `slot` with, null for neither.
@@ -1188,14 +1201,17 @@ struct SceneRenderer::Node {
     // Its skeleton, in m_puppets; and the point of its parent's it is pinned to, by its place in the parent puppet's attachments.
     std::optional<std::size_t> puppet;
     std::optional<std::size_t> pin;
+    // The nearest layer above it that what descends from it is drawn into, in m_effectLayers.
+    std::optional<std::size_t> group;
     // As pose() left it: its transform with its ancestors'; how far of it the camera parallax and the sides of the screen moved them all, which is
     // no place in the scene but how it is seen; and of that the latter, by its own anchor or else the nearest of theirs.
     Transform world;
     Vec2 shift{};
     Vec2 kept{};
-    // As showNodes() left it: whether it and its ancestors are all visible; how far from the scene's plane it lies (its
+    // As showNodes() left it: whether its ancestors are all visible, or the layer it is drawn into is made; whether it is too; how far from the scene's plane it lies (its
     // ancestors' turns and scales not counted); whether it is drawn, being visible and near enough itself; and whether it or
     // one that descends from it is, so that where it stands matters.
+    mutable bool above = true;
     mutable bool visibleHere = true;
     mutable double z = 0;
     mutable bool shown = true;
@@ -1725,6 +1741,12 @@ struct SceneRenderer::Draw {
     // m_effectLayers' entry for every draw of a layer with effects, and the effect of an Effect draw.
     std::optional<std::size_t> layer;
     std::size_t effect = 0;
+    // The one of m_effectLayers whose canvas stands for the target here, while that is made (landing()); nothing for the target.
+    std::optional<std::size_t> surface;
+    // How many it may land on, which each have their own copy of what is behind it: 1 where it reads none.
+    std::uint32_t landings = 1;
+    // `pipeline`, but on a canvas that is not as solid as the target it also says how far it covers that.
+    Pipeline covering;
     // The layer's rectangle in its own units, before its transform. A full-screen layer's is the canvas;
     // a text layer's follows its words (effectRect()) and is not held here.
     Corners rect{0, 0, 1, 1};
@@ -1962,8 +1984,32 @@ struct SceneRenderer::EffectLayer {
         std::size_t draw = 0;
         std::optional<std::size_t> into;
     };
+    // Of a composition layer that the layers attached to it are drawn into.
+    struct Group {
+        // The layer's rectangle, in its units, which its canvas shows.
+        Corners rect{0, 0, 1, 1};
+        // Its canvas is not as solid as the target, so that the layers are told from what is behind them before anything is done to them.
+        bool clear = false;
+        // Which of `pictures` they are drawn on: the one from which it ends on the first where it is read, with the effects as they were at
+        // the start. Fixed, as layOut() holds that one's memory from the opening on.
+        std::uint32_t begins = 0;
+        // The copy of what it holds so far, in m_canvases, where one of them reads what is behind it.
+        std::optional<std::size_t> backdrop;
+        // The first of m_effectLayers to be run once it is open; its own place where there is none before it.
+        std::size_t opened = 0;
+        // record()'s: `backdrop` is as the canvas is.
+        bool copied = false;
+    };
     std::size_t node = 0;
     std::int64_t object = 0;
+    // As Draw's, while its picture is made.
+    std::optional<std::size_t> surface;
+    std::optional<Group> group;
+    // Of one that passes on what is behind it: the draw, in m_draws, that gives its picture the layer's opacity and colour before the first
+    // effect, from one of `pictures` to the other; in a clear group's it first tells the layers from what is behind them.
+    std::optional<std::size_t> settle;
+    // It is laid in by a blend mode, which shows whatever its effects.
+    bool mixes = false;
     // Of a text layer: m_texts' entry.
     std::optional<std::size_t> text;
     // Where its units land on the scene canvas; nothing when a scale may change that.
@@ -1985,23 +2031,25 @@ struct SceneRenderer::EffectLayer {
     std::vector<Reader> readers;
     // The last of m_effectLayers to be run while its finished picture is still to be sampled or laid in.
     std::size_t until = 0;
-    // As showNodes() left it: some effect is shown; and its picture is drawn, for itself or for a reader that is.
+    // As showNodes() left it: something shows by its picture, an effect or its own look; its picture is drawn, for itself or for a reader that
+    // is; and `settle` is. The layers of a group that is shown but not made are drawn where it is, cut to its rectangle.
     mutable bool active = false;
     mutable bool made = false;
+    mutable bool settled = false;
 
-    // Which of `pictures` it begins on. One that is read ends on the first whichever effects are shown, as that is the one it holds for its readers.
-    std::uint32_t beginsOn() const
+    // Where a group's layers are drawn.
+    std::size_t groupCanvas() const { return pictures[group->begins]; }
+    // How often it goes from one of `pictures` to the other, odd or even.
+    std::uint32_t flips() const
     {
-        std::uint32_t parity = 0;
-        for (const Applied& effect : effects) parity ^= std::uint32_t(read && effect.shown && effect.flips);
-        return parity;
-    }
-    std::uint32_t endsOn() const
-    {
-        std::uint32_t parity = beginsOn();
+        std::uint32_t parity = settled;
         for (const Applied& effect : effects) parity ^= std::uint32_t(effect.shown && effect.flips);
         return parity;
     }
+    // Which of `pictures` it begins on. One that is read ends on the first whichever effects are shown, as that is the one it holds for its
+    // readers; a group by a copy where they are not those of the start.
+    std::uint32_t beginsOn() const { return group ? group->begins : read ? flips() : 0; }
+    std::uint32_t endsOn() const { return read ? 0 : beginsOn() ^ flips(); }
 };
 
 struct SceneRenderer::Framing {
@@ -2117,13 +2165,12 @@ public:
         firstScale();
         startScripts();
         openSounds();
-        m_read = layersNamed();
         for (const SceneObject& object : m_scene.objects) {
             planLayer(object, false);
             m_giveWay.step();
         }
         // One read by a layer before it was planned with that one.
-        std::ranges::sort(m_plans, {}, [this](const LayerPlan& plan) { return placeOf(*plan.object); });
+        std::ranges::sort(m_plans, {}, [this](const LayerPlan& plan) { return m_rank[placeOf(*plan.object)]; });
         // compileAhead() plans no texts, though layers may read them.
         if (r.m_device != nullptr) dropUnread();
         glow();
@@ -2203,8 +2250,14 @@ private:
         std::optional<std::size_t> rope;
         std::uint32_t sharedCopy = 0;
         bool cullsBack = false;
+        // The layer's opacity and colour are given to what comes of it by EffectLayer::settle.
+        bool looksLater = false;
         // Set by flatten() for every pass of a layer with effects.
         std::optional<std::size_t> layer;
+        // Set by flatten(), as Draw's; and that it has a Draw::covering of its own.
+        std::optional<std::size_t> surface;
+        std::uint32_t landings = 1;
+        bool covers = false;
 
         bool readsFrame() const
         {
@@ -2242,6 +2295,10 @@ private:
         const Puppet* mesh = nullptr;
         // Its material's, in order; pass(i, blendMode) is the i-th ready to draw, as layerPass() gives one.
         std::vector<const MaterialPass*> passes;
+        // Layers are attached to it to be drawn into its canvas.
+        bool gathers = false;
+        // Its blend mode or its colour shows with no effect too.
+        bool showsAlone = false;
         std::function<std::expected<std::vector<Pending>, std::string>(std::size_t, std::int64_t)> pass;
     };
     struct AppliedPlan {
@@ -2261,8 +2318,17 @@ private:
         std::vector<Pending> plain;
         // With effects, which are those that build, or for another layer to read.
         std::vector<Pending> picture;
-        // With effects only.
+        // With effects, or where it gathers or shows without any.
         std::optional<Pending> compose;
+        // The layers attached to it are drawn into its canvas, over a copy of what is behind it or, without `copies`, over nothing.
+        bool gathers = false;
+        bool copies = true;
+        // As Subject's.
+        bool showsAlone = false;
+        // Its opacity or colour is, or may come to be, another than its picture has: EffectLayer::settle gives it.
+        bool looks = false;
+        // It has a canvas whether or not it has effects.
+        bool acts() const { return gathers || showsAlone; }
         std::vector<AppliedPlan> effects;
         // The layer's two pictures first.
         std::vector<CanvasPlan> canvases;
@@ -2335,6 +2401,7 @@ private:
     {
         for (const AppliedPlan& applied : plan.effects) dropEffect(*plan.object, *applied.instance, reason);
         plan.effects.clear();
+        plan.gathers = plan.showsAlone = false;
         std::erase_if(plan.canvases, [](const CanvasPlan& canvas) { return canvas.effect.has_value(); });
     }
     // The same of one that has no picture.
@@ -2359,7 +2426,69 @@ private:
     void resolveObjects()
     {
         m_byId = objectsById(m_scene);
+        m_read = layersNamed();
+        findGathering();
     }
+
+    // The nearest layer it is attached to, through any others, for which `with` holds.
+    template <class With> const SceneObject* above(const SceneObject& object, With&& with) const
+    {
+        for (std::optional<std::int64_t> id = object.parent; id;) {
+            const SceneObject* const at = m_byId.at(*id);
+            if (with(*at)) return at;
+            id = at->parent;
+        }
+        return nullptr;
+    }
+
+    // Into m_gathering, m_gathers and m_rank.
+    void findGathering()
+    {
+        const std::size_t count = m_scene.objects.size();
+        std::vector<bool> would(count);
+        for (std::size_t place = 0; place < count; ++place) would[place] = wouldGather(m_scene.objects[place]);
+        m_gathering.assign(count, std::nullopt);
+        m_gathers.assign(count, false);
+        std::vector<std::vector<std::size_t>> within(count);
+        std::vector<std::size_t> outside;
+        for (const SceneObject& object : m_scene.objects) {
+            const SceneObject* const in = above(object, [&](const SceneObject& at) { return would[placeOf(at)]; });
+            if (in != nullptr) m_gathering[placeOf(object)] = placeOf(*in);
+            (in != nullptr ? within[placeOf(*in)] : outside).push_back(placeOf(object));
+            const bool drawn = std::holds_alternative<ImageObject>(object.content) || std::holds_alternative<TextObject>(object.content) ||
+                               std::holds_alternative<ParticleObject>(object.content);
+            if (in != nullptr && drawn) m_gathers[placeOf(*in)] = true;
+        }
+        m_rank.assign(count, 0);
+        std::size_t next = 0;
+        const auto rank = [&](this const auto& self, std::size_t place) -> void {
+            std::ranges::for_each(within[place], self);
+            m_rank[place] = next++;
+        };
+        std::ranges::for_each(outside, rank);
+    }
+    // It is a composition layer that does something to what is attached to it together. INFERRED: the post-processing layer, which Wallpaper
+    // Engine does not name for this, holds no others.
+    bool wouldGather(const SceneObject& object) const
+    {
+        const auto* const image = std::get_if<ImageObject>(&object.content);
+        const Model* const model = image != nullptr ? modelOf(*image) : nullptr;
+        if (model == nullptr || !model->composition()) return false;
+        return image->blendMode != 0 || looksOwn(object, *image) || m_read.contains(object.id) || std::ranges::any_of(image->effects, [&](const EffectInstance& effect) {
+            return !fixed(effect.visible) || effect.visible.value || switchOf(object, effect).byScripts;
+        });
+    }
+    // The field is, or may come to be, another than `plain`.
+    template <class T> bool differs(const SceneObject& object, const Field<T>& field, const T& plain, const char* name) const
+    {
+        return !fixed(field) || field.value != plain || scriptMayMove(object, name);
+    }
+    bool tinted(const SceneObject& object, const ImageObject& image) const
+    {
+        return differs(object, image.brightness, 1.0, "brightness") || differs(object, image.color, Vec3{1, 1, 1}, "color");
+    }
+    // It has, or may come to have, another opacity or colour than its picture's.
+    bool looksOwn(const SceneObject& object, const ImageObject& image) const { return tinted(object, image) || differs(object, image.alpha, 1.0, "alpha"); }
 
     // The settings as constructed, at the scene's start: for what is decided once.
     Moment start() const { return {r.m_settings, 0}; }
@@ -2468,7 +2597,7 @@ private:
         if (scripts) places = scripts->places(m_scene);
         const bool fresh = !places;
         if (fresh) {
-            SceneScripts::Setup setup{.program = m_scripting->program, .language = m_scripting->language, .sizes = scriptSizes(), .pictures = r.m_scriptPictures, .puppets = {}, .storage = m_scripting->storage};
+            SceneScripts::Setup setup{.program = m_scripting->program, .language = m_scripting->language, .sizes = scriptSizes(), .cutBy = m_gathering, .pictures = r.m_scriptPictures, .puppets = {}, .storage = m_scripting->storage};
             for (std::size_t place = 0; place < m_scene.objects.size(); ++place) {
                 const auto* image = std::get_if<ImageObject>(&m_scene.objects[place].content);
                 const Puppet* mesh = image != nullptr ? meshOf(*image) : nullptr;
@@ -2526,8 +2655,13 @@ private:
             auto& size = out.emplace_back();
             const auto* const image = std::get_if<ImageObject>(&object.content);
             const Model* const model = image != nullptr ? modelOf(*image) : nullptr;
-            if (model == nullptr || image->size || model->size || model->fullscreen || model->projectLayer || !sizeCounts(object)) continue;
-            size = layerSize(*image);
+            if (model == nullptr || image->size || model->size || model->fullscreen || model->projectLayer) continue;
+            if (m_gathers[placeOf(object)]) {
+                // As rectOf() has it, for the pointer over what it cuts off.
+                size = layerSize(*image).value_or(Vec2{double(r.m_canvasWidth), double(r.m_canvasHeight)});
+            } else if (sizeCounts(object)) {
+                size = layerSize(*image);
+            }
         }
         return out;
     }
@@ -2732,10 +2866,15 @@ private:
         if (why && r.m_device != nullptr) std::fprintf(stderr, "SceneRenderer: object %lld is not drawn: %s\n", static_cast<long long>(object.id), why->c_str());
         return !why && reachable(object);
     }
-    // The same, whatever puppet hides it.
+    // The same, whatever puppet hides it. One drawn into a layer whose picture is read shows by that.
     bool reachable(const SceneObject& object)
     {
+        std::optional<std::size_t> in = m_gathering[placeOf(object)];
         for (const SceneObject* at = &object; at != nullptr; at = at->parent ? m_byId.at(*at->parent) : nullptr) {
+            if (in == placeOf(*at)) {
+                if (m_read.contains(at->id)) return true;
+                in = m_gathering[*in];
+            }
             if (fixed(at->visible) && !at->visible.value && !scriptsReach(*at)) return false;
         }
         return true;
@@ -3100,6 +3239,7 @@ private:
     void planLayer(const SceneObject& object, bool asked)
     {
         if (!m_pictures.try_emplace(object.id).second) return;
+        const SceneObject* const asker = std::exchange(m_asker, &object);
         if (const auto* text = std::get_if<TextObject>(&object.content)) {
             textLayer(object, *text, asked);
         } else if (const auto* particles = std::get_if<ParticleObject>(&object.content)) {
@@ -3107,7 +3247,18 @@ private:
         } else {
             layer(object, asked);
         }
+        m_asker = asker;
         const bool planned = !m_plans.empty() && m_plans.back().object == &object;
+        if (planned) {
+            std::size_t from = m_plans.back().gathers ? m_rank[placeOf(object)] : 0;
+            // Of what it still reads: an effect that was dropped may have asked for more.
+            m_plans.back().eachPending([&](const Pending& pending) {
+                eachRead(pending, [&](std::size_t place) {
+                    if (const auto read = m_pictures.find(m_scene.objects[place].id); read != m_pictures.end()) from = std::max(from, read->second.notBefore);
+                });
+            });
+            m_pictures[object.id].notBefore = from;
+        }
         if (planned && !m_plans.back().canvases.empty()) m_pictures[object.id].state = Pictured::State::Made;
         else if (planned || asked || reachable(object)) m_pictures[object.id].state = Pictured::State::None;
         // It may yet be asked for.
@@ -3142,6 +3293,9 @@ private:
         case Pictured::State::Planning:
             return refused("which itself is made from this one's");
         case Pictured::State::Made:
+            if (m_asker != nullptr && picture.notBefore > m_rank[placeOf(*m_asker)]) {
+                return refused("which has to wait for layers attached to a composition layer, drawn only after this one");
+            }
             if (m_pictureReads == kMostPictureReads) return refused(std::format("past the {} times a scene's layers may read another's", kMostPictureReads));
             ++m_pictureReads;
             return source;
@@ -3176,9 +3330,13 @@ private:
                 }
             }
         }
-        if (!image->effects.empty() || m_read.contains(object.id)) {
+        plan.copies = image->copyBackground || !model->composition();
+        const bool gathers = m_gathers[placeOf(object)];
+        // Of a copy of what is behind it laid over that, its opacity shows nothing.
+        const bool showsAlone = model->passthrough && plan.copies && (image->blendMode != 0 || tinted(object, *image));
+        if (!image->effects.empty() || m_read.contains(object.id) || gathers || showsAlone) {
             Subject subject{.image = *image, .fullScreen = model->fullscreen, .passthrough = model->passthrough,
-                            .rect = rectOf(*image, model->fullscreen), .mesh = meshOf(*image)};
+                            .rect = rectOf(*image, model->fullscreen), .mesh = meshOf(*image), .gathers = gathers, .showsAlone = showsAlone};
             for (const MaterialPass& pass : material->second.passes) subject.passes.push_back(&pass);
             subject.pass = [&](std::size_t i, std::int64_t blendMode) {
                 return layerPass(object, *image, material->second.passes[i], blendMode, false);
@@ -3837,7 +3995,10 @@ private:
             for (Pending& pending : applied->draws) pending.text = subject.text;
             plan.effects.push_back(std::move(*applied));
         }
-        if (plan.effects.empty() && !m_read.contains(object.id)) {
+        plan.looks = subject.passthrough && looksOwn(object, image);
+        plan.showsAlone = subject.showsAlone;
+        const bool gathers = subject.gathers && (!plan.effects.empty() || m_read.contains(object.id) || plan.looks || image.blendMode != 0);
+        if (plan.effects.empty() && !m_read.contains(object.id) && !gathers && !plan.showsAlone) {
             plan.canvases.clear();
             return;
         }
@@ -3853,8 +4014,13 @@ private:
                     return dropPicture(plan, "a later pass of the layer's own picture reads the frame drawn so far, which its canvas "
                                              "does not hold");
                 }
+                if (gathers && readsLayer(pending)) {
+                    return dropPicture(plan, "layers are attached to it, and its own picture reads another layer's, which is not drawn yet");
+                }
                 pending.part = Draw::Part::Picture;
-                pending.attachment = Attachment::Canvas;
+                // Without a copy of what is behind it, only its colour is there, wholly clear: what an effect mixes with it then has no dark rim.
+                pending.attachment = plan.copies ? Attachment::Canvas : Attachment::Target;
+                pending.looksLater = plan.looks;
                 // A helper reads the frame at its place on the target, which its shader works out itself.
                 pending.space = fullScreen ? Draw::Space::Clip : subject.passthrough ? Draw::Space::Scene : Draw::Space::Layer;
                 pending.fullScreen = fullScreen;
@@ -3863,8 +4029,9 @@ private:
                 plan.picture.push_back(std::move(pending));
             }
         }
+        plan.gathers = gathers;
         // A hidden one is never laid in.
-        if (plan.effects.empty() || plan.forOthers) return;
+        if ((plan.effects.empty() && !plan.acts()) || plan.forOthers) return;
 
         static const MaterialPass kCompose{.shader = std::string(kComposeShader)};
         SlotNames composeSlots;
@@ -3886,6 +4053,48 @@ private:
         compose->text = subject.text;
         compose->blend = blendFor(*compose, subject.passes.front()->blending);
         plan.compose = std::move(*compose);
+    }
+
+    // EffectLayer::settle of the plan; `clear`: its canvas is EffectLayer::Group::clear.
+    Pending settling(const LayerPlan& plan, bool clear)
+    {
+        static const MaterialPass kSettling{.shader = "gathered"};
+        const bool fullScreen = plan.picture.front().fullScreen;
+        Pending out;
+        out.object = plan.object;
+        out.image = plan.picture.front().image;
+        out.pass = &kSettling;
+        out.compiled = gathered(clear);
+        out.attachment = Attachment::Canvas;
+        out.part = Draw::Part::Picture;
+        out.space = fullScreen ? Draw::Space::Clip : Draw::Space::Scene;
+        out.fullScreen = fullScreen;
+        out.slots[0] = {Source::Kind::Canvas, std::nullopt, {0, 1}};
+        if (clear) out.slots[1].kind = Source::Kind::Frame;
+        out.target = {1, 0};
+        out.parities = true;
+        return out;
+    }
+    // Of shaders/gathered.vert and .frag, whose block is laid out here as it is there.
+    Compiled* gathered(bool clear)
+    {
+        Compiled*& held = m_gathered[clear];
+        if (held != nullptr) return held;
+        auto made = std::make_unique<Compiled>();
+        we::Program& program = made->program;
+        program.vertex.assign(std::begin(kGatheredVertex), std::end(kGatheredVertex));
+        program.fragment.assign(std::begin(kGatheredFragment), std::end(kGatheredFragment));
+        program.uniformBytes = 96;
+        program.parameters = {{.name = "g_ModelViewProjectionMatrix", .type = {GlslType::Base::Float, 4, 4}},
+                              {.name = "g_Color4", .type = {GlslType::Base::Float, 1, 4}, .offset = 64},
+                              {.name = "apart", .type = {GlslType::Base::Float, 1, 1}, .offset = 80, .defaultValue = {clear ? 1.0 : 0.0}}};
+        for (std::uint32_t slot = 0; slot < 2; ++slot) program.samplers.push_back({slot, Sampler::Kind::Texture2D, {}});
+        program.attributes = {{"a_Position", {GlslType::Base::Float, 1, 3}, 0}, {"a_TexCoord", {GlslType::Base::Float, 1, 2}, 1}};
+        program.varyingLocations = 1;
+        made->roles = {Role::Mvp, Role::Color4, Role::Material};
+        made->reads = readsOf(program);
+        r.m_programs.push_back(std::move(made));
+        return held = r.m_programs.back().get();
     }
 
     // The effect's passes over the layer plan's pictures, its targets added to the plan's canvases.
@@ -4581,8 +4790,30 @@ private:
                                         mebibytes(taken + plan.bytes), mebibytes(m_memoryLimit)));
     }
 
-    // The same as flatten() left the plans: nothing in m_texturesUnder for a resolution they do not fit with.
+    // The same as flatten() left the plans: nothing in m_texturesUnder for a resolution they do not fit with. The canvases others are drawn
+    // into are as sharp as the screen where, with the textures as m_resolution holds them, all of it stays within the limit and nothing
+    // else loses its place; else at their layers' own size.
     BudgetPlan fitted()
+    {
+        r.m_sharpGroups = false;
+        BudgetPlan plan = counted();
+        if (r.m_budgetScale[0] == kMostPerUnit || std::ranges::none_of(r.m_effectLayers, [](const EffectLayer& layer) { return layer.group.has_value(); })) return plan;
+        const auto under = r.m_texturesUnder;
+        const std::size_t decoding = r.m_mostDecoding;
+        r.m_sharpGroups = true;
+        plan = counted();
+        const std::size_t chosen = std::size_t(m_resolution);
+        const bool unchanged = under[chosen] && r.m_texturesUnder[chosen] == under[chosen] && r.m_mostDecoding == decoding;
+        // HighQuality goes past the limit by itself.
+        if (unchanged && plan.bytes <= m_textureRoom) {
+            // Each of the others would settle the canvases for itself, and never at the cost of a texture.
+            r.m_texturesUnder = under;
+            return plan;
+        }
+        r.m_sharpGroups = false;
+        return counted();
+    }
+    BudgetPlan counted()
     {
         r.m_texturesUnder = {};
         // Every texture sampled, once each, in the order first sampled.
@@ -4763,7 +4994,7 @@ private:
                 }
             }
         }
-        if (plan.effects.empty()) plan.compose.reset();
+        if (plan.effects.empty() && !plan.acts()) plan.compose.reset();
     }
 
     // What the decoders of so many of the scene's videos take at most, from none to as many as may be kept at a time.
@@ -4790,10 +5021,16 @@ private:
         std::vector<bool> atOwnPlace;
         // The plans that are there for others alone, each after one that reads it.
         std::vector<std::size_t> hidden;
+        // By plan: the one whose canvas it is drawn on, a later one; nothing for the target.
+        std::vector<std::optional<std::size_t>> surface;
+        // By plan: it is shown at its own place, on that.
+        std::vector<bool> laidIn;
     };
     Seen seen() const
     {
-        Seen out{std::vector<std::vector<std::size_t>>(m_plans.size()), std::vector<bool>(m_plans.size()), {}};
+        Seen out{std::vector<std::vector<std::size_t>>(m_plans.size()), std::vector<bool>(m_plans.size()), {}, {}, {}};
+        out.surface.resize(m_plans.size());
+        out.laidIn.resize(m_plans.size());
         const auto planOf = plansByPlace();
         for (std::size_t p = 0; p < m_plans.size(); ++p) {
             m_plans[p].eachPending([&](const Pending& pending) {
@@ -4806,7 +5043,15 @@ private:
         // leads to between the two places has had its own turn since.
         std::vector<bool> looked(m_plans.size());
         for (std::size_t p = m_plans.size(); p-- > 0;) {
-            if (m_plans[p].forOthers && !out.atOwnPlace[p]) continue;
+            out.laidIn[p] = !m_plans[p].forOthers;
+            for (auto in = m_gathering[placeOf(*m_plans[p].object)]; in && !out.surface[p]; in = m_gathering[*in]) {
+                const auto by = planOf.find(*in);
+                if (by == planOf.end() || !m_plans[by->second].gathers) continue;
+                if (out.atOwnPlace[by->second]) out.surface[p] = by->second;
+                // A hidden one that nothing reads after all, and all in it.
+                else out.laidIn[p] = false;
+            }
+            if (!out.laidIn[p] && !out.atOwnPlace[p]) continue;
             out.atOwnPlace[p] = true;
             const auto look = [&](this const auto& self, std::size_t at) -> void {
                 if (looked[at]) return;
@@ -4837,16 +5082,18 @@ private:
     };
     struct Schedule {
         std::vector<Making> makings;
-        // By plan that is shown, the one that stands at its own place.
+        // By plan that is shown, or that others are drawn into, the one that stands at its own place.
         std::vector<std::size_t> own;
+        Seen seen;
     };
     // When each layer's picture is made, how often, and which of them each reader reads. One is enough for all, made at the layer's place or
     // before its first reader if that comes sooner; but where it takes in the frame behind it, itself or by what it reads, a reader
     // before its place needs one of what is behind that reader, and its own place another. Nothing where that is too often.
     std::optional<Schedule> schedule() const
     {
-        const Seen seen = this->seen();
         Schedule out;
+        out.seen = this->seen();
+        const Seen& seen = out.seen;
         out.own.resize(m_plans.size());
         std::vector<std::optional<std::size_t>> last(m_plans.size());
         // The turn from which on its picture is no longer another one: its own place where it reads the frame, or as soon as all it reads is.
@@ -4870,7 +5117,7 @@ private:
         for (std::size_t p = 0; p < m_plans.size(); ++p) {
             if (!seen.atOwnPlace[p]) continue;
             out.own[p] = make(p, p);
-            if (!m_plans[p].forOthers) out.makings[out.own[p]].laidIn = true;
+            if (seen.laidIn[p]) out.makings[out.own[p]].laidIn = true;
             if (again > kMaxSceneFrameCopies) return std::nullopt;
         }
         return out;
@@ -4890,6 +5137,19 @@ private:
         if (!scheduled) return false;
         Schedule& order = *scheduled;
         const auto planOf = plansByPlace();
+        // By plan that others are drawn into: how many layers were run before it was opened; and whether one of them reads what is behind it.
+        std::vector<std::optional<std::size_t>> opened(m_plans.size());
+        std::vector<bool> backdrop(m_plans.size());
+        const auto open = [&](this const auto& self, std::size_t p) -> void {
+            if (opened[p]) return;
+            if (order.seen.surface[p]) self(*order.seen.surface[p]);
+            opened[p] = r.m_effectLayers.size();
+            r.m_items.push_back({Item::Kind::Open, p});
+        };
+        // The canvas of a plan that others are drawn into is as solid as the target: a copy of that, or of one that is.
+        const auto solid = [&](this const auto& self, std::size_t p) -> bool {
+            return m_plans[p].copies && (!order.seen.surface[p] || self(*order.seen.surface[p]));
+        };
         const auto layerRead = [&](const Making& by, std::size_t place) -> EffectLayer& {
             const auto source = std::ranges::find_if(by.sources, [&, from = planOf.at(place)](std::size_t at) { return order.makings[at].plan == from; });
             return r.m_effectLayers[order.makings[*source].layer.value()];
@@ -4905,12 +5165,22 @@ private:
             }
             pending.target = {pending.target[0] + canvasBase, pending.target[1] + canvasBase};
             pending.layer = by.layer;
+            // A picture is made at its first reader's turn, but laid in at the layer's own place.
+            pending.surface = order.seen.surface[onCanvas ? by.turn : by.plan];
+            for (auto in = pending.surface; in && pending.readsFrame(); in = order.seen.surface[*in]) {
+                backdrop[*in] = true;
+                ++pending.landings;
+            }
             m_flat.push_back(std::move(pending));
             return m_flat.size() - 1;
         };
-        // Whatever the pass reads is held until the last layer run so far.
+        // What is sampled now is held until the last layer run so far; or the next, before which layOut() places a canvas opened since.
+        const auto sampledNow = [&] {
+            const std::size_t next = r.m_effectLayers.size();
+            return std::ranges::contains(opened, std::optional(next)) ? next : next - 1;
+        };
         const auto held = [&](const Pending& pending, const Making& by) {
-            eachRead(pending, [&](std::size_t place) { layerRead(by, place).until = r.m_effectLayers.size() - 1; });
+            eachRead(pending, [&](std::size_t place) { layerRead(by, place).until = sampledNow(); });
         };
         std::vector<bool> entered(m_plans.size());
         const auto enter = [&](Making& making) {
@@ -4925,10 +5195,11 @@ private:
             out.again = entered[making.plan];
             out.read = making.read;
             entered[making.plan] = true;
-            out.readsFrame = plan.pictureReadsFrame();
+            const bool clear = plan.gathers && !solid(making.plan);
+            out.readsFrame = plan.pictureReadsFrame() || clear;
+            out.surface = order.seen.surface[making.turn];
             out.pictures = {base, base + 1};
             out.canvasBegin = base;
-            out.canvasEnd = base + plan.canvases.size();
             out.until = layer;
             for (const CanvasPlan& canvas : plan.canvases) {
                 Canvas& made = r.m_canvases.emplace_back();
@@ -4941,6 +5212,19 @@ private:
                 made.width = canvas.width;
                 made.height = canvas.height;
             }
+            if (plan.gathers) {
+                EffectLayer::Group& group = out.group.emplace();
+                group.rect = rectOf(std::get<ImageObject>(plan.object->content), false);
+                group.clear = clear;
+                group.opened = opened[making.plan].value();
+                if (backdrop[making.plan]) {
+                    group.backdrop = r.m_canvases.size();
+                    Canvas& made = r.m_canvases.emplace_back();
+                    made.nominalWidth = plan.canvases.front().width;
+                    made.nominalHeight = plan.canvases.front().height;
+                }
+            }
+            out.canvasEnd = r.m_canvases.size();
             out.text = plan.text;
             const auto tagged = [&](const Pending& pending) { return add(pending, making, base); };
             out.plainBegin = m_flat.size();
@@ -4948,6 +5232,7 @@ private:
             out.plainEnd = out.pictureBegin = m_flat.size();
             for (const Pending& pending : plan.picture) tagged(pending);
             out.pictureEnd = m_flat.size();
+            if (clear || plan.looks) out.settle = tagged(settling(plan, clear));
             for (const AppliedPlan& applied : plan.effects) {
                 EffectLayer::Applied run{switchOf(*plan.object, *applied.instance), {}, applied.flips, applied.readsFrame, applied.feedback};
                 run.keeps = std::ranges::any_of(plan.canvases, [&](const CanvasPlan& c) { return c.kept && c.effect == out.effects.size(); });
@@ -4970,6 +5255,12 @@ private:
             }
             out.effectsEnd = m_flat.size();
             if (plan.compose && making.laidIn) out.compose = tagged(*plan.compose);
+            out.mixes = plan.acts() && out.compose && plan.compose->image->blendMode != 0;
+            if (out.group && out.read) {
+                bool odd = out.settle.has_value();
+                for (const EffectLayer::Applied& effect : out.effects) odd = odd != (effect.flips && valueAt(effect.visible.on, start()));
+                out.group->begins = odd;
+            }
             r.m_effectLayers.push_back(std::move(out));
             plan.eachPending([&](const Pending& pending) { held(pending, making); });
             r.m_items.push_back({Item::Kind::Picture, layer});
@@ -4978,19 +5269,23 @@ private:
         std::uint64_t text = 0;
         auto next = order.makings.begin();
         for (std::size_t p = 0; p < m_plans.size(); ++p) {
+            if (order.seen.atOwnPlace[p]) {
+                if (order.seen.surface[p]) open(*order.seen.surface[p]);
+                if (m_plans[p].gathers) open(p);
+            }
             for (; next != order.makings.end() && next->turn == p; ++next) {
                 const LayerPlan& plan = m_plans[next->plan];
                 if (!counted[next->plan]) text += plan.textReserve;
                 counted[next->plan] = true;
-                if (next->read || !plan.effects.empty()) enter(*next);
+                if (next->read || !plan.effects.empty() || plan.acts()) enter(*next);
             }
             const LayerPlan& plan = m_plans[p];
-            if (plan.forOthers) continue;
+            if (!order.seen.laidIn[p]) continue;
             const Making& own = order.makings[order.own[p]];
             if (own.layer) {
                 // Laid in, or drawn without its effects, only here.
                 r.m_items.push_back({Item::Kind::EffectLayer, *own.layer});
-                r.m_effectLayers[*own.layer].until = r.m_effectLayers.size() - 1;
+                r.m_effectLayers[*own.layer].until = sampledNow();
             }
             for (const Pending& pending : plan.plain) {
                 held(pending, own);
@@ -4998,6 +5293,23 @@ private:
             }
         }
         r.m_textReserve = std::min(text, kSceneTextBudgetBytes);
+
+        // What is drawn into another layer came before that layer, which has its place only now.
+        const auto layerOf = [&](std::size_t p) { return *order.makings[order.own[p]].layer; };
+        for (Pending& pending : m_flat) {
+            if (!pending.surface) continue;
+            const std::size_t p = *pending.surface;
+            pending.surface = layerOf(p);
+            // One added to what is there, or mixed with it by its own shader, covers none of it: how far it does is told by the change alone.
+            const bool adds = pending.blend == Blend::Add || (pending.blend == Blend::Replace && pending.readsFrame());
+            pending.covers = (pending.part == Draw::Part::Plain || pending.part == Draw::Part::Compose) && !adds && !solid(p);
+        }
+        for (EffectLayer& layer : r.m_effectLayers) {
+            if (layer.surface) layer.surface = layerOf(*layer.surface);
+        }
+        for (Item& item : r.m_items) {
+            if (item.kind == Item::Kind::Open) item.index = layerOf(item.index);
+        }
         return true;
     }
 
@@ -5101,6 +5413,8 @@ private:
             draw.space = pending.space;
             draw.layer = pending.layer;
             draw.effect = pending.effect;
+            draw.surface = pending.surface;
+            draw.landings = pending.landings;
             draw.fullScreen = pending.fullScreen;
             draw.target = pending.target;
             draw.parities = pending.parities;
@@ -5156,6 +5470,8 @@ private:
                                             : pending.particles ? Vertices::Particles
                                                                 : Vertices::Quads,
                                             pending.cullsBack);
+            draw.covering = draw.pipeline;
+            if (pending.covers) draw.covering = r.pipelineFor(*pending.compiled, pending.blend, Attachment::Canvas, draw.pipeline.vertices, pending.cullsBack);
             r.m_layersReadFrame = r.m_layersReadFrame || (draw.readsFrame && draw.part != Draw::Part::Glow);
             r.m_draws.push_back(draw);
             m_giveWay.step();
@@ -5315,13 +5631,16 @@ private:
         std::vector<std::uint16_t> indices(kQuadIndices.begin(), kQuadIndices.end());
         // Each mesh as laid down: its puppet, texture coordinate scales and middle; its first vertex and first index.
         std::map<std::tuple<const Puppet*, double, double, double, double>, std::array<std::uint32_t, 2>> meshes;
+        // By node, the layers that others are drawn into.
+        std::unordered_map<std::size_t, std::size_t> groups;
         for (std::size_t i = 0; i < m_flat.size(); ++i) {
             const Pending& pending = m_flat[i];
             Draw& draw = r.m_draws[i];
-            const bool ownValues = pending.part == Draw::Part::Plain || pending.part == Draw::Part::Picture;
+            const bool ownPicture = pending.part == Draw::Part::Plain || pending.part == Draw::Part::Picture;
+            const bool ownValues = ownPicture && !pending.looksLater;
             const bool hasPicture = draw.slots[0].kind == Draw::Slot::Kind::Texture && draw.slots[0].index[0] != 0;
             const Uploaded* picture = hasPicture ? r.m_textures[draw.slots[0].index[0]].get() : nullptr;
-            if (ownValues && !repeats(draw) && pending.image->size && !fixed(*pending.image->size)) ++m_movingSizes;
+            if (ownPicture && !repeats(draw) && pending.image->size && !fixed(*pending.image->size)) ++m_movingSizes;
             // A glow pass is of no layer: it covers what it draws into, through no node.
             const bool ofLayer = pending.part != Draw::Part::Glow;
             if (ofLayer && !pending.text) draw.rect = rectOf(*pending.image, pending.fullScreen);
@@ -5432,7 +5751,16 @@ private:
             draw.uniformOffset = r.m_frameUniformBytes;
             r.m_frameUniformBytes += (draw.uniformBytes() + r.m_uniformAlignment - 1) / r.m_uniformAlignment * r.m_uniformAlignment;
             draw.firstSet = r.m_descriptorSets;
-            r.m_descriptorSets += draw.sets();
+            r.m_descriptorSets += draw.sets() * draw.landings;
+        }
+        for (std::size_t l = 0; l < r.m_effectLayers.size(); ++l) {
+            if (r.m_effectLayers[l].group) groups.emplace(r.m_effectLayers[l].node, l);
+        }
+        // Each after its parent.
+        for (Node& each : r.m_nodes) {
+            if (!each.parent || groups.empty()) continue;
+            const auto in = groups.find(*each.parent);
+            each.group = in != groups.end() ? std::optional(in->second) : r.m_nodes[*each.parent].group;
         }
         particleIndices();
         if (vertices.empty()) return;
@@ -5589,6 +5917,14 @@ private:
     ObjectsById m_byId;
     // Each object's place in the renderer's nodes.
     std::unordered_map<std::int64_t, std::size_t> m_node;
+    // By an object's place in the scene: that of the nearest composition layer it is attached to that would have its layers drawn into it
+    // (wouldGather()); and when it is drawn among all, such layers just before that one, all others in the scene's order.
+    std::vector<std::optional<std::size_t>> m_gathering;
+    std::vector<std::size_t> m_rank;
+    // By place too: something that is drawn is attached to it so.
+    std::vector<bool> m_gathers;
+    // gathered()'s, by `clear`.
+    std::array<Compiled*, 2> m_gathered{};
     // By such a place, the side of the screen its own anchor names, where nothing can change it.
     std::unordered_map<std::size_t, Alignment> m_alwaysAt;
     std::size_t m_movingSizes = 0;
@@ -5615,8 +5951,12 @@ private:
         State state = State::Planning;
         // Of None: why one that may be drawn all the same has no picture of its own.
         std::string why;
+        // Its picture needs that of a layer others are drawn into, which is there only from this m_rank on.
+        std::size_t notBefore = 0;
     };
     std::unordered_map<std::int64_t, Pictured> m_pictures;
+    // The layer planLayer() is at.
+    const SceneObject* m_asker = nullptr;
     std::size_t m_pictureDepth = 0;
     std::size_t m_pictureReads = 0;
     // The glow's passes, in order; none without one.
@@ -5927,17 +6267,31 @@ std::vector<double> SceneRenderer::layerScales(Scale scale) const
         const EffectLayer& layer = m_effectLayers[l];
         const Canvas& own = m_canvases[layer.pictures[0]];
         double most = layerScale(layer.axes, scale[0], scale[1], own.nominalWidth, own.nominalHeight);
+        // Drawn by an effect onto a canvas of its own, or read for another layer's: those shaders step in the layer's units, and would skip
+        // pixels finer than one.
+        const auto canvases = std::span(m_canvases).subspan(layer.canvasBegin, layer.canvasEnd - layer.canvasBegin);
+        const bool stepped = std::ranges::any_of(canvases, [](const Canvas& canvas) { return canvas.effect.has_value(); }) ||
+                             std::ranges::any_of(layer.readers, [](const EffectLayer::Reader& reader) { return reader.into.has_value(); });
+        double atMost = 1;
+        if (layer.group && m_sharpGroups && !stepped) {
+            // To the layers drawn on it, it is the target, whose pixels may be finer than its own units. No finer than where it covers the
+            // largest screen, however far one zooms in; nor larger than all of the scene there, most of it then lying off the screen.
+            const Scale on{std::min(scale[0], m_budgetScale[0]), std::min(scale[1], m_budgetScale[1])};
+            const double side = std::min(std::max(m_canvasWidth * on[0], m_canvasHeight * on[1]), double(m_maxImageSide));
+            atMost = std::max(side / std::max(own.nominalWidth, own.nominalHeight), 1.0);
+            most = std::max(most, layerScale(layer.axes, on[0], on[1], own.nominalWidth, own.nominalHeight, atMost));
+        }
         for (const EffectLayer::Reader& reader : layer.readers) {
             // Taken to show all of it once over, at whatever size it is shown on the target itself.
             if (!reader.into) {
-                most = 1;
+                most = std::max(most, 1.0);
                 break;
             }
             const Canvas& on = m_canvases[m_effectLayers[*reader.into].pictures[0]];
             const double across = double(on.nominalWidth) / own.nominalWidth, along = double(on.nominalHeight) / own.nominalHeight;
             most = std::max(most, out[*reader.into] * std::max(across, along));
         }
-        out[l] = std::min(most, 1.0);
+        out[l] = std::min(most, atMost);
     }
     return out;
 }
@@ -5966,7 +6320,8 @@ std::uint64_t SceneRenderer::countedBytes(const CanvasSizes& sizes) const
 
 // Every layer's lie where the one's before it did, so that the block is as large as the layer that needs most: its two pictures,
 // and beside them each of its effects' own canvases, at the same place as its other effects', which have run by then. Only a finished picture
-// others are still to read lies clear of whatever is drawn until the last of them, which goes into the gaps around it.
+// others are still to read lies clear of whatever is drawn until the last of them, which goes into the gaps around it; and so does the canvas
+// others are drawn into, with the copy of it that they read, from when it is opened.
 VkDeviceSize SceneRenderer::layOut(std::vector<Lying>& canvases) const
 {
     const auto align = [](VkDeviceSize at, VkDeviceSize alignment) { return (at + alignment - 1) / alignment * alignment; };
@@ -5979,6 +6334,11 @@ VkDeviceSize SceneRenderer::layOut(std::vector<Lying>& canvases) const
     std::vector<Held> held;
     // By where they lie: what the layer's canvases must not cover, and an effect's.
     std::vector<std::size_t> taken, beside;
+    // The outer ones first, as they are opened.
+    std::vector<std::size_t> groups;
+    for (std::size_t l = m_effectLayers.size(); l-- > 0;) {
+        if (m_effectLayers[l].group) groups.push_back(l);
+    }
     // In the first gap that takes it; after all of them where nothing is held.
     const auto place = [&](std::size_t index, std::vector<std::size_t>& among) {
         Lying& canvas = canvases[index];
@@ -5997,11 +6357,20 @@ VkDeviceSize SceneRenderer::layOut(std::vector<Lying>& canvases) const
         taken.clear();
         for (const Held& other : held) taken.push_back(other.canvas);
         std::ranges::sort(taken, {}, [&](std::size_t i) { return canvases[i].offset; });
+        for (const std::size_t g : groups) {
+            const EffectLayer& of = m_effectLayers[g];
+            if (of.group->opened != l) continue;
+            place(of.groupCanvas(), taken);
+            held.push_back({of.groupCanvas(), g});
+            if (!of.group->backdrop) continue;
+            place(*of.group->backdrop, taken);
+            held.push_back({*of.group->backdrop, std::max<std::size_t>(g, 1) - 1});
+        }
         // The layer's two pictures come before its effects' canvases, and those one effect after another.
         std::optional<std::size_t> effect;
         for (std::size_t i = layer.canvasBegin; i < layer.canvasEnd; ++i) {
             const Canvas& canvas = m_canvases[i];
-            if (canvas.kept) continue;
+            if (canvas.kept || (layer.group && (i == layer.groupCanvas() || i == layer.group->backdrop))) continue;
             if (!canvas.effect) {
                 place(i, taken);
                 continue;
@@ -6233,8 +6602,12 @@ bool SceneRenderer::offForGood(const Switch& what, const Moment& at) const
     return !valueAt(what.on, at) && !we::nextChange(what.on, at);
 }
 
-std::vector<bool> SceneRenderer::hiddenForGood() const
+std::vector<bool> SceneRenderer::hiddenForGood(const std::vector<bool>& read) const
 {
+    std::set<std::int64_t> shown;
+    for (std::size_t l = 0; l < m_effectLayers.size(); ++l) {
+        if (m_effectLayers[l].group && read[l]) shown.insert(m_effectLayers[l].object);
+    }
     std::vector<bool> hidden(m_showing.size()), known(m_showing.size());
     std::vector<std::size_t> below;
     for (std::size_t each = 0; each < m_showing.size(); ++each) {
@@ -6247,7 +6620,7 @@ std::vector<bool> SceneRenderer::hiddenForGood() const
         for (; !below.empty(); below.pop_back()) {
             const std::size_t at = below.back();
             const Showing& showing = m_showing[at];
-            hidden[at] = (showing.parent && hidden[m_showingOf.at(*showing.parent)]) || offForGood(showing.visible, now());
+            hidden[at] = (showing.parent && hidden[m_showingOf.at(*showing.parent)] && !shown.contains(*showing.parent)) || offForGood(showing.visible, now());
             known[at] = true;
         }
     }
@@ -6276,7 +6649,8 @@ std::vector<NotDrawn> SceneRenderer::toTell() const
 {
     using About = NotDrawn::About;
     std::vector<NotDrawn> out = notDrawn();
-    const std::vector<bool> hidden = hiddenForGood();
+    const std::vector<bool> readStill = this->readStill();
+    const std::vector<bool> hidden = hiddenForGood(readStill);
     const auto isHidden = [&](std::int64_t object) { return hidden[m_showingOf.at(object)]; };
     // By NotDrawn::About, the layers of which that shows by particles, hidden or not. A lender stands where its parents have it, and one
     // that is pinned where its parent's bones do.
@@ -6298,7 +6672,6 @@ std::vector<NotDrawn> SceneRenderer::toTell() const
     }
     const auto unseen = [&](std::int64_t object, About about) { return isHidden(object) && !of(about).contains(object); };
     // Of a layer whose picture another one's effect reads, the picture with its effects; and where it stands, if that is told of it.
-    const std::vector<bool> readStill = this->readStill();
     std::set<std::int64_t> read;
     for (std::size_t l = 0; l < m_effectLayers.size(); ++l) {
         const EffectLayer& layer = m_effectLayers[l];
@@ -7491,8 +7864,12 @@ void SceneRenderer::writeSets(Framing& framing)
 {
     const VkDevice vk = m_device->device();
     for (const Draw& draw : m_draws) {
-        for (std::uint32_t image = 0; image < draw.sets(); ++image) {
-            const VkDescriptorSet set = framing.sets[draw.firstSet + image];
+        for (std::uint32_t index = 0; index < draw.sets() * draw.landings; ++index) {
+            const VkDescriptorSet set = framing.sets[draw.firstSet + index];
+            const std::uint32_t image = index % draw.sets();
+            // As Landing::past counts them.
+            std::optional<std::size_t> on = draw.landings > 1 ? draw.surface : std::nullopt;
+            for (std::uint32_t past = index / draw.sets(); past > 0; --past) on = m_effectLayers[*on].surface;
             // As Draw::effectSet numbers them.
             const std::uint32_t parity = image % 2;
             const auto drawnInto = std::uint8_t(image / 2);
@@ -7504,7 +7881,9 @@ void SceneRenderer::writeSets(Framing& framing)
             for (std::uint32_t slot = 0; slot < kSlots; ++slot) {
                 const Draw::Slot& source = draw.slots[slot];
                 const Uploaded& placeholder = *m_textures[0];
-                if (source.kind == Draw::Slot::Kind::Frame && framing.frameCopyView) {
+                if (source.kind == Draw::Slot::Kind::Frame && on) {
+                    images[slot] = {m_samplers[1], m_canvases[*m_effectLayers[*on].group->backdrop].shared.view, kSampled};
+                } else if (source.kind == Draw::Slot::Kind::Frame && framing.frameCopyView) {
                     images[slot] = {m_samplers[1], framing.frameCopyView, kSampled};
                 } else if (source.kind == Draw::Slot::Kind::Glow && framing.glow[source.index[0]].image.view) {
                     images[slot] = {m_samplers[1], framing.glow[source.index[0]].image.view, kSampled};
@@ -7722,8 +8101,11 @@ bool SceneRenderer::hiddenForGood(const Draw& draw, const std::vector<bool>& rea
     if (draw.part == Draw::Part::Glow) return false;
     if (draw.part == Draw::Part::Effect && offForGood(m_effectLayers[*draw.layer].effects[draw.effect].visible, now())) return true;
     if ((draw.part == Draw::Part::Effect || draw.part == Draw::Part::Picture) && read[*draw.layer]) return false;
-    for (std::optional<std::size_t> node = draw.node; node; node = m_nodes[*node].parent) {
-        if (offForGood(m_nodes[*node].visible, now())) return true;
+    for (std::optional<std::size_t> at = draw.node; at; at = m_nodes[*at].parent) {
+        const Node& node = m_nodes[*at];
+        if (offForGood(node.visible, now())) return true;
+        // Drawn into a layer that is read, it shows by that.
+        if (node.group && node.parent == m_effectLayers[*node.group].node && read[*node.group]) return false;
     }
     return false;
 }
@@ -7940,6 +8322,15 @@ bool SceneRenderer::particlesFollowPointer() const
     return std::ranges::any_of(m_particleLayers, [this](const ParticleLayer& layer) { return layer.followsPointer && m_nodes[layer.node].shown; });
 }
 
+// A node's part of showNodes(): `above`, what it is in is shown, `z` from the scene's plane.
+static void showNode(const auto& node, bool above, double z, const Moment& at)
+{
+    node.above = above;
+    node.visibleHere = valueAt(node.visible.on, at) && above;
+    node.z = valueAt(node.origin, at)[2] + z;
+    node.carries = node.shown = node.visibleHere && std::abs(node.z) <= kFarthest;
+}
+
 // Every node's `shown`, and every effect's and layer with effects' own, at the time and settings held:
 // the one place those rules are, each node coming after its parent.
 void SceneRenderer::showNodes() const
@@ -7947,21 +8338,33 @@ void SceneRenderer::showNodes() const
     const Moment at = now();
     for (const Node& node : m_nodes) {
         const Node* parent = node.parent ? &m_nodes[*node.parent] : nullptr;
-        node.visibleHere = valueAt(node.visible.on, at) && (parent == nullptr || parent->visibleHere);
-        node.z = valueAt(node.origin, at)[2] + (parent != nullptr ? parent->z : 0);
-        node.carries = node.shown = node.visibleHere && std::abs(node.z) <= kFarthest;
+        showNode(node, parent == nullptr || parent->visibleHere, parent != nullptr ? parent->z : 0, at);
     }
     for (const TextLayer& text : m_texts) text.seen = m_nodes[text.node].shown;
     // Each after those that read it.
     for (const EffectLayer& layer : m_effectLayers | std::views::reverse) {
-        layer.active = false;
+        layer.active = layer.mixes;
         for (const EffectLayer::Applied& effect : layer.effects) {
             effect.shown = valueAt(effect.visible.on, at);
             layer.active = layer.active || effect.shown;
         }
+        layer.settled = false;
+        if (layer.settle) {
+            const Draw& look = m_draws[*layer.settle];
+            const Vec3 color = valueAt(look.color, at);
+            const double brightness = valueAt(look.brightness, at), alpha = valueAt(look.alpha, at);
+            // A read group's always, so that no change of its look changes which of `pictures` it ends on.
+            layer.settled = (layer.group && (layer.group->clear || layer.read)) || !plainLook(color, brightness, alpha);
+            // Its opacity alone shows by the layers in it.
+            layer.active = layer.active || (layer.compose && !plainLook(color, brightness, layer.group ? alpha : 1));
+        }
         if (layer.text && m_texts[*layer.text].layout.empty() && !m_texts[*layer.text].boxShown(at)) layer.active = false;
-        layer.made = (layer.compose && m_nodes[layer.node].shown && layer.active) ||
-                     std::ranges::any_of(layer.readers, [this](const EffectLayer::Reader& reader) { return visible(m_draws[reader.draw]); });
+        const bool read = std::ranges::any_of(layer.readers, [this](const EffectLayer::Reader& reader) { return visible(m_draws[reader.draw]); });
+        // While nothing is done to them together, the layers in it need no canvas, but for one to end at its rectangle.
+        if (layer.group && layer.compose) layer.active = layer.active || read || !cutsStraight(layer, at);
+        layer.made = (layer.compose && m_nodes[layer.node].shown && layer.active) || read;
+        // Before those in it, which are run before it.
+        if (layer.group) showGroup(std::size_t(&layer - m_effectLayers.data()), at);
         if (!layer.made) continue;
         // A hidden one's place counts where its shaders are told of it.
         const auto draws = std::span(m_draws).subspan(layer.pictureBegin, layer.effectsEnd - layer.pictureBegin);
@@ -7985,6 +8388,37 @@ void SceneRenderer::showNodes() const
         if (const auto& lent = layer.lent[std::size_t(ParticleLoan::Picture)]; lent && m_nodes[layer.node].shown) m_lenders[*lent].seen = true;
     }
     if (m_glow) m_glow->shown = glowDrawn() && valueAt(m_glow->on, at);
+}
+
+// They show while it is shown or, however hidden or far off it is itself, made for one that reads it.
+void SceneRenderer::showGroup(std::size_t layer, const Moment& at) const
+{
+    const EffectLayer& in = m_effectLayers[layer];
+    for (const Node& node : m_nodes) {
+        if (node.group != layer) continue;
+        const Node& parent = m_nodes[*node.parent];
+        const bool inIt = *node.parent == in.node;
+        showNode(node, inIt ? in.made || parent.shown : parent.visibleHere, inIt ? 0 : parent.z, at);
+    }
+    for (const TextLayer& text : m_texts) {
+        if (m_nodes[text.node].group == layer) text.seen = m_nodes[text.node].shown;
+    }
+}
+
+SceneRenderer::Landing SceneRenderer::landing(std::optional<std::size_t> surface) const
+{
+    Landing out{surface, 0};
+    for (; out.surface && !m_effectLayers[*out.surface].made; ++out.past) out.surface = m_effectLayers[*out.surface].surface;
+    return out;
+}
+
+bool SceneRenderer::cutsStraight(const EffectLayer& layer, const Moment& at) const
+{
+    const std::optional<std::size_t> on = landing(layer.surface).surface;
+    for (std::optional<std::size_t> up = layer.node; up && (!on || *up != m_effectLayers[*on].node); up = m_nodes[*up].parent) {
+        if (m_nodes[*up].pin || valueAt(m_nodes[*up].angles, at) != Vec3{}) return false;
+    }
+    return true;
 }
 
 // Whether a record() with the nodes and effects as showNodes() left them draws it, or would with the album pictures it is for.
@@ -8083,7 +8517,7 @@ void SceneRenderer::eachSource(OnField&& field, OnSheet&& sheet, OnTime&& time, 
         if (text.seen) eachTextField(text, at, field);
     }
     for (const Node& node : m_nodes) {
-        if (node.parent && !m_nodes[*node.parent].visibleHere && !node.carries) continue;
+        if (!node.above && !node.carries) continue;
         field(node.visible.on);
         // Which may bring it near enough.
         if (node.visibleHere || node.carries) field(node.origin);
@@ -8095,6 +8529,12 @@ void SceneRenderer::eachSource(OnField&& field, OnSheet&& sheet, OnTime&& time, 
     for (const EffectLayer& layer : m_effectLayers) {
         if (!m_nodes[layer.node].shown && !layer.made) continue;
         for (const EffectLayer::Applied& effect : layer.effects) field(effect.visible.on);
+        if (layer.settle) {
+            const Draw& look = m_draws[*layer.settle];
+            field(look.alpha);
+            field(look.brightness);
+            field(look.color);
+        }
         if (std::ranges::any_of(layer.effects, [](const EffectLayer::Applied& e) { return e.shown && e.feedback; })) carried();
     }
     for (const Draw& draw : m_draws) {
@@ -8875,24 +9315,60 @@ void SceneRenderer::fillRope(const ParticleLayer& layer, const ParticleRope& rop
     }
 }
 
+// The scene onto what stands for the target: the viewport, so x -1..1 is its left to right and y -1..1 its top to bottom. `deep`: the same, but
+// with an inverse.
+struct SceneRenderer::Onto {
+    Transform projection;
+    Transform deep;
+};
+
+// The canvas, y up from its bottom, onto the region's pixels.
+SceneRenderer::Onto SceneRenderer::ontoFrame(const Region* region) const
+{
+    if (region == nullptr) return {};
+    const Area& exact = region->exact;
+    return {orthographic(exact.x0, exact.x1, m_canvasHeight - exact.y1, m_canvasHeight - exact.y0),
+            orthographic(exact.x0, exact.x1, m_canvasHeight - exact.y1, m_canvasHeight - exact.y0, false)};
+}
+
+// The scene as that layer's rectangle holds it, onto the canvas others are drawn into. A layer without a width or height shows nothing of it.
+SceneRenderer::Onto SceneRenderer::ontoGroup(std::size_t surface) const
+{
+    const EffectLayer& in = m_effectLayers[surface];
+    const Corners& to = in.group->rect;
+    Transform world = m_nodes[in.node].world;
+    if (!world.inverse) {
+        // It is flat, so that a depth of no size takes nothing from it.
+        const Mat4& m = world.matrix;
+        const ParticleVec out = cross(ParticleVec{m[0], m[1], m[2]}, ParticleVec{m[4], m[5], m[6]});
+        if (length(out) > 0) {
+            const ParticleVec unit = normalized(out);
+            Mat4 deep = m;
+            std::ranges::copy(unit, deep.begin() + 8);
+            world = affine(deep);
+        }
+    }
+    const Transform back{world.inverse.value_or(Mat4{}), world.matrix};
+    return {ontoCanvas(to) * back, orthographic(to.x0, to.x1, to.y0, to.y1, false) * back};
+}
+
 // One frame's uniforms into `blocks`, for the draws pose() left shown.
 void SceneRenderer::fillUniforms(const Region* region, const OffscreenTarget& target, std::uint8_t* blocks) const
 {
     const Moment at = now();
-    // The canvas, y up from its bottom, onto the region's pixels: the viewport, so x -1..1 is the
-    // region's left to right and y -1..1 its top to bottom.
-    Transform projection;
-    if (region != nullptr) {
-        const Area& exact = region->exact;
-        projection = orthographic(exact.x0, exact.x1, m_canvasHeight - exact.y1, m_canvasHeight - exact.y0);
-    }
+    const Onto frame = ontoFrame(region);
+    // Of the last canvas asked for.
+    std::optional<std::size_t> last;
+    Onto held;
+    const auto ontoSurface = [&](std::size_t surface) -> const Onto& {
+        if (last == surface) return held;
+        last = surface;
+        return held = ontoGroup(surface);
+    };
     const double screenWidth = region != nullptr ? region->target.x1 - region->target.x0 : target.width;
     const double screenHeight = region != nullptr ? region->target.y1 - region->target.y0 : target.height;
 
     const double shaderTime = std::fmod(m_seconds, kShaderTimeWrap);
-    // As `projection`, but with an inverse.
-    Transform deep;
-    if (region != nullptr) deep = orthographic(region->exact.x0, region->exact.x1, m_canvasHeight - region->exact.y1, m_canvasHeight - region->exact.y0, false);
     const Transform flipped = scaling(1, -1, 1);
     // An effect's own colour parameter, as far as its pass or default sets it, over the white its pass
     // is given (the layer's colour was the picture's).
@@ -8907,6 +9383,8 @@ void SceneRenderer::fillUniforms(const Region* region, const OffscreenTarget& ta
         if (!recorded(draw)) continue;
         const Node& node = draw.part == Draw::Part::Glow ? kNoNode : m_nodes[draw.node];
         std::uint8_t* block = blocks + draw.uniformOffset;
+        const std::optional<std::size_t> surface = landing(draw.surface).surface;
+        const auto& [projection, deep] = surface ? ontoSurface(*surface) : frame;
         // Where the layer lies on the target, and a Clip draw's quad onto it.
         const ParticleLayer* particles = draw.particles ? &m_particleLayers[*draw.particles] : nullptr;
         Transform onTarget = draw.fullScreen ? Transform{} : projection * node.world;
@@ -8946,13 +9424,14 @@ void SceneRenderer::fillUniforms(const Region* region, const OffscreenTarget& ta
         const auto resolution = [&](std::uint32_t slot) -> Values {
             const Draw::Slot& source = draw.slots[slot];
             // INFERRED: a glow picture reads as the frame's size, not its own smaller one.
-            if (source.kind == Draw::Slot::Kind::Frame || source.kind == Draw::Slot::Kind::Glow) {
+            const bool backdrop = source.kind == Draw::Slot::Kind::Frame && surface;
+            if ((source.kind == Draw::Slot::Kind::Frame && !surface) || source.kind == Draw::Slot::Kind::Glow) {
                 return {screenWidth, screenHeight, screenWidth, screenHeight};
             }
-            if (source.kind == Draw::Slot::Kind::Canvas) {
+            if (backdrop || source.kind == Draw::Slot::Kind::Canvas) {
                 // Both parities' canvases are of one size. In layer units however large it is made, so
                 // an offset of a texel or a resolution's ratio to a texture's is a distance on the layer.
-                const Canvas& canvas = m_canvases[source.index[0]];
+                const Canvas& canvas = m_canvases[backdrop ? *m_effectLayers[*surface].group->backdrop : source.index[0]];
                 const double w = canvas.nominalWidth;
                 const double h = canvas.nominalHeight;
                 return {w, h, w, h};
@@ -9064,8 +9543,15 @@ void SceneRenderer::fillUniforms(const Region* region, const OffscreenTarget& ta
             case Role::PointerLast: {
                 // In fractions of the region, which is what the viewport and so the projection cover.
                 const Vec2& on = draw.compiled->roles[i] == Role::Pointer ? m_pointer : isTimed(draw) ? m_timedStep.pointer : m_pointerDrawn;
-                values = {(on[0] * target.width - (region != nullptr ? region->target.x0 : 0)) / screenWidth,
-                          (on[1] * target.height - (region != nullptr ? region->target.y0 : 0)) / screenHeight};
+                double x = (on[0] * target.width - (region != nullptr ? region->target.x0 : 0)) / screenWidth;
+                double y = (on[1] * target.height - (region != nullptr ? region->target.y0 : 0)) / screenHeight;
+                if (surface && frame.deep.inverse) {
+                    const Mat4 there = deep.matrix * *frame.deep.inverse;
+                    const double cx = 2 * x - 1, cy = 2 * y - 1;
+                    x = (there[0] * cx + there[4] * cy + there[12] + 1) / 2;
+                    y = (there[1] * cx + there[5] * cy + there[13] + 1) / 2;
+                }
+                values = {x, y};
                 break;
             }
             case Role::PointerState: {
@@ -9385,43 +9871,59 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
     // What the frame is made of, in order. The first pass on the target clears it; it ends for whatever is done aside, and the next begins
     // only once there is something to draw on it, or as the last, which leaves the target as it is handed on.
     struct Step {
-        // Copy: the frame drawn so far, for what reads it. Picture: of m_effectLayers[index]. Draw: m_draws[index], with its set.
-        enum class Kind { Begin, Copy, Picture, Glow, Draw };
+        // Copy: the frame drawn so far, for what reads it. Open: the canvas of m_effectLayers[index], for others to be drawn into. Picture: of
+        // m_effectLayers[index]. Draw: m_draws[index], with its set.
+        enum class Kind { Begin, Copy, Open, Picture, Glow, Draw };
         Kind kind = Kind::Begin;
         std::size_t index = 0;
         std::uint32_t set = 0;
+        // Of Begin and Copy, as Draw's: the canvas that stands for the target.
+        std::optional<std::size_t> surface;
     };
     std::vector<Step> steps;
     if (region) {
+        // A pass has begun, on this.
         bool begun = true;
+        std::optional<std::size_t> on;
         // Nothing was drawn since the last copy.
         bool copied = false;
         FrameCopies copies;
+        const auto copiedOf = [&](std::optional<std::size_t> surface) -> bool& { return surface ? m_effectLayers[*surface].group->copied : copied; };
         const auto aside = [&](Step step) {
             begun = false;
             steps.push_back(step);
         };
-        const auto copy = [&] {
-            if (!std::exchange(copied, true)) aside({Step::Kind::Copy});
+        const auto copy = [&](std::optional<std::size_t> surface) {
+            if (surface && !m_effectLayers[*surface].group->backdrop) return;
+            if (!std::exchange(copiedOf(surface), true)) aside({.kind = Step::Kind::Copy, .surface = surface});
         };
         const auto onTarget = [&](std::size_t index, std::uint32_t set) {
             const Draw& draw = m_draws[index];
             if (!recorded(draw)) return;
-            if (copies.before(draw.readsFrame, draw.sharedCopy)) copy();
-            if (!std::exchange(begun, true)) steps.push_back({Step::Kind::Begin});
-            steps.push_back({Step::Kind::Draw, index, set});
-            copied = false;
+            const std::optional<std::size_t> surface = landing(draw.surface).surface;
+            if (copies.before(draw.readsFrame, draw.sharedCopy)) copy(surface);
+            if (!std::exchange(begun, true) || on != surface) steps.push_back({.kind = Step::Kind::Begin, .surface = surface});
+            on = surface;
+            steps.push_back({.kind = Step::Kind::Draw, .index = index, .set = set});
+            copiedOf(surface) = false;
         };
         for (const Item& item : m_items) {
             if (item.kind == Item::Kind::Draw) {
                 onTarget(item.index, m_draws[item.index].image());
                 continue;
             }
-            const EffectLayer& layer = m_effectLayers[item.index];
+            EffectLayer& layer = m_effectLayers[item.index];
+            if (item.kind == Item::Kind::Open) {
+                if (!layer.made) continue;
+                if (layer.readsFrame) copy(landing(layer.surface).surface);
+                aside({.kind = Step::Kind::Open, .index = item.index});
+                layer.group->copied = false;
+                continue;
+            }
             if (item.kind == Item::Kind::Picture) {
                 if (!layer.made) continue;
-                if (layer.readsFrame || std::ranges::any_of(layer.effects, [](const EffectLayer::Applied& e) { return e.shown && e.readsFrame; })) copy();
-                aside({Step::Kind::Picture, item.index});
+                if (layer.readsFrame || std::ranges::any_of(layer.effects, [](const EffectLayer::Applied& e) { return e.shown && e.readsFrame; })) copy(landing(layer.surface).surface);
+                aside({.kind = Step::Kind::Picture, .index = item.index});
                 continue;
             }
             if (!m_nodes[layer.node].shown) continue;
@@ -9434,14 +9936,44 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
         // Over the finished frame: its copy brought down through the glow's pictures, then laid back
         // with the glow added.
         if (m_glow && m_glow->shown) {
-            copy();
-            aside({Step::Kind::Glow});
+            copy(std::nullopt);
+            aside({.kind = Step::Kind::Glow});
             onTarget(m_glow->firstDraw + kGlowPictures, 0);
         }
-        if (!begun) steps.push_back({Step::Kind::Begin});
+        if (!begun || on) steps.push_back({.kind = Step::Kind::Begin});
     }
-    std::size_t passesLeft = std::size_t(std::ranges::count(steps, Step::Kind::Begin, &Step::kind));
+    std::size_t passesLeft = std::size_t(std::ranges::count_if(steps, [](const Step& step) { return step.kind == Step::Kind::Begin && !step.surface; }));
     const VkClearValue black{{{0.0f, 0.0f, 0.0f, 1.0f}}};
+    // All that is drawn on of the target, or of that canvas.
+    const auto areaOf = [&](std::optional<std::size_t> surface) -> VkRect2D {
+        if (surface) {
+            const Canvas& canvas = m_canvases[m_effectLayers[*surface].groupCanvas()];
+            return {{0, 0}, {canvas.width, canvas.height}};
+        }
+        const Crop& to = region->target;
+        return {{to.x0, to.y0}, {std::uint32_t(to.x1 - to.x0), std::uint32_t(to.y1 - to.y0)}};
+    };
+    // Of that what lies in the layers the draw is attached to that have no canvas now: the pixels whose middle does, as on one.
+    const auto cutTo = [&](const Draw& draw) {
+        const std::optional<std::size_t> on = landing(draw.surface).surface;
+        const VkRect2D area = areaOf(on);
+        std::array<double, 4> kept{0, 0, double(area.extent.width), double(area.extent.height)};
+        const Transform projection = (on ? ontoGroup(*on) : ontoFrame(&*region)).projection;
+        for (auto past = draw.surface; past != on; past = m_effectLayers[*past].surface) {
+            const EffectLayer& in = m_effectLayers[*past];
+            const Corners& rect = in.group->rect;
+            const Mat4 m = (projection * m_nodes[in.node].world).matrix;
+            for (std::size_t axis = 0; axis < 2; ++axis) {
+                const double size = axis == 0 ? area.extent.width : area.extent.height;
+                const auto pixel = [&](double at) { return std::ceil((m[axis * 5] * at + m[12 + axis] + 1) / 2 * size - 0.5); };
+                const auto [first, last] = std::minmax({pixel(axis == 0 ? rect.x0 : rect.y0), pixel(axis == 0 ? rect.x1 : rect.y1)});
+                kept[axis] = std::max(kept[axis], first);
+                kept[axis + 2] = std::min(kept[axis + 2], last);
+            }
+        }
+        if (!(kept[0] < kept[2] && kept[1] < kept[3])) return VkRect2D{area.offset, {0, 0}};
+        return VkRect2D{{area.offset.x + std::int32_t(kept[0]), area.offset.y + std::int32_t(kept[1])}, {std::uint32_t(kept[2] - kept[0]), std::uint32_t(kept[3] - kept[1])}};
+    };
     const auto begin = [&](bool first, bool last) {
         VkRenderPassBeginInfo info{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
         info.renderPass = renderPass(first, last);
@@ -9451,9 +9983,8 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
         info.pClearValues = &black;
         vkCmdBeginRenderPass(cmd, &info, VK_SUBPASS_CONTENTS_INLINE);
         if (!region) return;
-        const Crop& to = region->target;
-        const VkViewport viewport{float(to.x0), float(to.y0), float(to.x1 - to.x0), float(to.y1 - to.y0), 0.0f, 1.0f};
-        const VkRect2D scissor{{to.x0, to.y0}, {std::uint32_t(to.x1 - to.x0), std::uint32_t(to.y1 - to.y0)}};
+        const VkRect2D scissor = areaOf(std::nullopt);
+        const VkViewport viewport{float(scissor.offset.x), float(scissor.offset.y), float(scissor.extent.width), float(scissor.extent.height), 0.0f, 1.0f};
         vkCmdSetViewport(cmd, 0, 1, &viewport);
         vkCmdSetScissor(cmd, 0, 1, &scissor);
     };
@@ -9504,9 +10035,17 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
         VkDeviceSize zero = 0;
         const auto issue = [&](const Draw& draw, std::uint32_t set) {
             const auto uniforms = std::uint32_t(frameOffset + draw.uniformOffset);
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw.pipeline.handle);
-            if (draw.pipeline.cullsBack) {
-                const bool over = draw.particles && turnedOver(m_particleLayers[*draw.particles].seen.matrix, draw.facing);
+            const Landing on = landing(draw.surface);
+            if (draw.landings > 1) set += on.past * draw.sets();
+            const Pipeline& pipeline = on.surface && m_effectLayers[*on.surface].group->clear ? draw.covering : draw.pipeline;
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.handle);
+            if (pipeline.cullsBack) {
+                bool over = draw.particles && turnedOver(m_particleLayers[*draw.particles].seen.matrix, draw.facing);
+                if (on.surface) {
+                    // The canvas holds the scene as its layer does, so that a mirroring of that layer is undone there.
+                    const Mat4& in = m_nodes[m_effectLayers[*on.surface].node].world.matrix;
+                    over = over != (in[0] * in[5] - in[1] * in[4] < 0);
+                }
                 vkCmdSetFrontFace(cmd, over ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE);
             }
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipelineLayout, 0, 1, &framing.sets[draw.firstSet + set], 1,
@@ -9524,7 +10063,7 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
             const std::uint32_t first = draw.firstVertex + (draw.quadPerFrame ? std::uint32_t(draw.frame) * kQuadVertices : 0);
             vkCmdDrawIndexed(cmd, draw.indexCount, 1, draw.firstIndex, std::int32_t(first), 0);
         };
-        const auto ownPass = [&](VkFramebuffer framebuffer, std::uint32_t width, std::uint32_t height, bool clear, const auto& drawOn) {
+        const auto beginOwn = [&](VkFramebuffer framebuffer, std::uint32_t width, std::uint32_t height, bool clear) {
             const VkClearValue transparent{};
             VkRenderPassBeginInfo info{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
             info.renderPass = canvasPass(clear);
@@ -9537,6 +10076,9 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
             const VkRect2D scissor{{0, 0}, {width, height}};
             vkCmdSetViewport(cmd, 0, 1, &viewport);
             vkCmdSetScissor(cmd, 0, 1, &scissor);
+        };
+        const auto ownPass = [&](VkFramebuffer framebuffer, std::uint32_t width, std::uint32_t height, bool clear, const auto& drawOn) {
+            beginOwn(framebuffer, width, height, clear);
             drawOn();
             vkCmdEndRenderPass(cmd);
         };
@@ -9585,8 +10127,9 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
                                VK_FILTER_LINEAR);
             }
             const std::array<VkImageMemoryBarrier, 2> after{
+                // It may be drawn on further.
                 imageLayoutBarrier(source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, kSampled, VK_ACCESS_TRANSFER_READ_BIT,
-                                   VK_ACCESS_SHADER_READ_BIT),
+                                   VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT),
                 imageLayoutBarrier(target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kSampled, VK_ACCESS_TRANSFER_WRITE_BIT,
                                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT)};
             vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr,
@@ -9596,14 +10139,26 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
         // The layer into the picture it begins on, and each effect shown over it in turn.
         // An effect's steps run whole on every frame, so a kept canvas a setting changes shows the
         // change at once; one that reads its own picture reads it as it was before this time's step.
-        const auto makePicture = [&](std::size_t index) {
-            const EffectLayer& layer = m_effectLayers[index];
-            std::uint32_t parity = layer.beginsOn();
-            onCanvas(layer.pictures[parity], 0, [&] {
+        const auto ownPicture = [&](const EffectLayer& layer, std::size_t canvas) {
+            for (const Draw& draw : std::span(m_draws).subspan(layer.pictureBegin, layer.pictureEnd - layer.pictureBegin)) {
+                for (const Draw::Slot& slot : draw.slots) {
+                    if (slot.kind == Draw::Slot::Kind::Canvas) readable(slot.index[0]);
+                }
+            }
+            onCanvas(canvas, 0, [&] {
                 for (std::size_t d = layer.pictureBegin; d < layer.pictureEnd; ++d) {
                     if (drawn(m_draws[d])) issue(m_draws[d], m_draws[d].image());
                 }
             });
+        };
+        const auto makePicture = [&](std::size_t index) {
+            const EffectLayer& layer = m_effectLayers[index];
+            std::uint32_t parity = layer.beginsOn();
+            if (!layer.group) ownPicture(layer, layer.pictures[parity]);
+            if (layer.settled) {
+                onCanvas(layer.pictures[1 - parity], 0, [&] { issue(m_draws[*layer.settle], parity); });
+                parity ^= 1;
+            }
             for (std::size_t e = 0; e < layer.effects.size(); ++e) {
                 const EffectLayer::Applied& effect = layer.effects[e];
                 if (!effect.shown) continue;
@@ -9623,19 +10178,32 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
                 }
                 if (effect.flips) parity ^= 1;
             }
+            if (parity != layer.endsOn()) copyCanvas(layer.pictures[parity], layer.pictures[layer.endsOn()], 0, false);
         };
 
         bool begun = true;
+        // The scissor is a draw's own.
+        bool cut = false;
         for (const Step& step : steps) {
             const bool onTarget = step.kind == Step::Kind::Begin || step.kind == Step::Kind::Draw;
             if (!onTarget && std::exchange(begun, false)) vkCmdEndRenderPass(cmd);
             switch (step.kind) {
             case Step::Kind::Begin:
-                begin(false, --passesLeft == 0);
-                begun = true;
+                if (std::exchange(begun, true)) vkCmdEndRenderPass(cmd);
+                cut = false;
+                if (step.surface) {
+                    const std::size_t on = m_effectLayers[*step.surface].groupCanvas();
+                    beginOwn(canvasImage(on, 0, true).framebuffer, m_canvases[on].width, m_canvases[on].height, false);
+                } else {
+                    begin(false, --passesLeft == 0);
+                }
                 break;
             case Step::Kind::Copy:
-                copyFrame();
+                if (step.surface) copyCanvas(m_effectLayers[*step.surface].groupCanvas(), *m_effectLayers[*step.surface].group->backdrop, 0, false);
+                else copyFrame();
+                break;
+            case Step::Kind::Open:
+                ownPicture(m_effectLayers[step.index], m_effectLayers[step.index].groupCanvas());
                 break;
             case Step::Kind::Picture:
                 makePicture(step.index);
@@ -9647,9 +10215,17 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
                     ownPass(picture.image.framebuffer, picture.width, picture.height, true, [&] { issue(draw, 0); });
                 }
                 break;
-            case Step::Kind::Draw:
-                issue(m_draws[step.index], step.set);
+            case Step::Kind::Draw: {
+                const Draw& draw = m_draws[step.index];
+                const bool cuts = landing(draw.surface).past > 0;
+                if (cuts || cut) {
+                    const VkRect2D scissor = cutTo(draw);
+                    vkCmdSetScissor(cmd, 0, 1, &scissor);
+                }
+                cut = cuts;
+                issue(draw, step.set);
                 break;
+            }
             }
         }
     }

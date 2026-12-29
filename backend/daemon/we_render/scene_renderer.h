@@ -36,6 +36,11 @@
 // keepsCanvases() is drawn for one screen: screens drawn at their own moments would step it at their
 // combined rate, and one reading the frame behind it would carry its picture into another's.
 //
+// The layers attached to a composition layer that does something to them together -- effects, an opacity, a colour, a blend mode, or
+// being read by another layer -- are drawn into its canvas, over a copy of what is behind it or, without one, apart from that, so that all
+// of it is done to them as to one picture. They end at that layer's rectangle and come at its place in the order; while nothing is done to
+// them, as with its effects switched off, they are drawn so without the canvas.
+//
 // An effect may read the finished picture of another layer. That layer is then drawn into its canvas while someone who is drawn reads it,
 // hidden or not, at its own place in the order, or before the first reader if that comes sooner; its picture keeps its memory to itself until
 // the last reader is drawn (layOut()), and has at least the pixels its readers show of it (layerScales()).
@@ -584,9 +589,9 @@ private:
     // What a program's vertex inputs are read from: m_vertices, or a framing's particles.
     enum class Vertices { Quads, Particles, Ropes };
     // In record()'s order: one draw; the picture of a layer with effects, or that others read; or that layer at its own place, which lays the
-    // picture in, or draws its own when no effect is shown.
+    // picture in, or draws its own when no effect is shown. Open: the canvas of a layer that others are drawn into, before the first of them.
     struct Item {
-        enum class Kind { Draw, EffectLayer, Picture };
+        enum class Kind { Draw, EffectLayer, Picture, Open };
         Kind kind = Kind::Draw;
         std::size_t index = 0;
     };
@@ -715,6 +720,16 @@ private:
     void writeSets(Framing& framing);
     Moment now() const { return {m_settings, m_seconds}; }
     void showNodes() const;
+    // Its part for what is drawn into the canvas of that layer, known to be made or not by then.
+    void showGroup(std::size_t layer, const Moment& at) const;
+    // Where what goes by `surface` (Draw::surface) is drawn now: the nearest of the layers it is in that is made, `past` how many that are not.
+    struct Landing {
+        std::optional<std::size_t> surface;
+        std::uint32_t past = 0;
+    };
+    Landing landing(std::optional<std::size_t> surface) const;
+    // It is not turned against what it is drawn on, so that a scissor can cut what is in it to its rectangle.
+    bool cutsStraight(const EffectLayer& layer, const Moment& at) const;
     bool visible(const Draw& draw) const;
     bool drawn(const Draw& draw) const;
     // The same, and as fillParticles() left its system there is something to draw.
@@ -834,6 +849,9 @@ private:
     bool isTimed(const Draw& draw) const;
     // The pointer did not cross the screen to here.
     void enterAt(const Vec2& at);
+    struct Onto;
+    Onto ontoFrame(const Region* region) const;
+    Onto ontoGroup(std::size_t surface) const;
     void fillUniforms(const Region* region, const OffscreenTarget& target, std::uint8_t* blocks) const;
     void releaseFraming(Framing& framing) noexcept;
     void releaseCanvases(std::vector<Canvas>& canvases, AllocatedMemory& memory) noexcept;
@@ -845,8 +863,9 @@ private:
     struct Gap;
     // From then on only another setting could turn it on: the one rule for what is hidden.
     bool offForGood(const Switch& what, const Moment& at) const;
-    // By their place in m_showing: the layer is so now, or one it is in.
-    std::vector<bool> hiddenForGood() const;
+    // By their place in m_showing: the layer is so now, or one it is in, but for one it is drawn into that is read all the same (`read`, as
+    // readStill() gives it).
+    std::vector<bool> hiddenForGood(const std::vector<bool>& read) const;
     // When the next is so that plays once.
     std::optional<double> nextHidden() const;
     // Into m_unmet, those that m_notDrawn lists.
@@ -984,6 +1003,8 @@ private:
     Scale m_canvasScale{};
     // As View::canvasScale: what the budget counted the canvases at, covering the largest screen rounded up to a step.
     Scale m_budgetScale{};
+    // The canvases others are drawn into are as fine as the screen there (layerScales()), as the budget left room for.
+    bool m_sharpGroups = false;
     // What the textures leave of SceneMemory::limit, or what the budget counted for the rest where HighQuality
     // lets them take more than that leaves. All that is held against it -- canvases, text
     // pictures, m_retired -- is counted as the budget counts canvases, not at what the driver pads it to.

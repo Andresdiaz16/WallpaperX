@@ -1629,6 +1629,39 @@ export function update() { return new Vec3(down, up, click); }
     check(shown(kWhite), "the release and the click over it reach its script too (" + colourOf(on) + ")");
 }
 
+// Under all else, a layer that hears each click and counts it in its blue.
+std::string clickCounter() { return layer(1, R"("50 25 0")", "100 50", R"(, "color": )" + scripted(R"(
+let n = 0;
+export function cursorClick() { ++n; }
+export function update() { return new Vec3(0, 0, n / 8); }
+)", R"("0 0 0")")); }
+// Clicks each place in turn: a layer that is white there turns red if it hears the click. The counting layer is looked at in column `clear`.
+struct Click {
+    std::string what;
+    bool hears;
+    double x, y;    // where, in the screen's pixels
+    uint32_t shows; // a pixel of the text, at that height
+};
+void clickEach(Desk& d, Size size, uint32_t clear, const std::vector<Click>& all) {
+    std::optional<Pixel> seen;
+    const auto at = [&](uint32_t x, uint32_t y, Pixel want) {
+        return waitFor(5s, [&] {
+            const auto shown = picture(d, 0);
+            return scene_rig::near(seen = shown ? std::optional(shown->pixel(x, y)) : std::nullopt, want, 8);
+        });
+    };
+    int told = 0;
+    for (const Click& click : all) {
+        const auto y = uint32_t(click.y);
+        if (!at(click.shows, y, kWhite)) return harnessFailure(click.what + ": the text is not drawn there, or was clicked before: " + colourOf(seen));
+        for (const bool down : {false, true, false}) pointAt(d, 0, click.x / size.width, click.y / size.height, down);
+        ++told;
+        if (!at(clear, y, {0, 0, uint8_t(255 * told / 8)})) return check(false, (click.what + ": the layer under it hears the click (" + colourOf(seen) + ")").c_str());
+        const bool right = at(click.shows, y, click.hears ? kRed : kWhite);
+        check(right, (click.what + " (" + colourOf(seen) + ")").c_str());
+    }
+}
+
 // GOAL (P4.707): a click lands on a text where it is seen: moved by its anchor on a screen of another shape, on the side of a right-aligned text that only its words reach, with padding too, and on words that came later; not beside it.
 // WHY-THIS-SHAPE: under every text lies a layer that hears each click and counts it in its blue, so a click beside a text is known to have been told before the text is found not to have heard it. The padding is on the side the words end at: an area of the right size put to the left of the origin
 //       would hear the click beside.
@@ -1636,11 +1669,6 @@ export function update() { return new Vec3(down, up, click); }
 //       (k_centred) -> "FAIL: a click beside a right-aligned text ...", its first half left out (k_half) -> "FAIL: a click on the side of a right-aligned text ...", all of it put left of the origin (k_padleft) -> "FAIL: a click beside a padded text ...", put too far right (k_padmiss) -> "FAIL: a click on the words of a padded text ...", too wide (k_wide) ->
 //       "FAIL: a click beside words that came later ...", told once (k_once) -> "FAIL: a click on words that came later ..."; backend/daemon/wallpaper_manager_scenes.cpp runSceneScriptsLocked() not calling it (k_daemon) -> the same. backend/daemon/we_scripts/scene_scripts.cpp layersJson() giving no layer a size (k_under) -> "... the layer under it hears the click".
 void textClicks(const Scenes& w) {
-    const std::string counts = layer(1, R"("50 25 0")", "100 50", R"(, "color": )" + scripted(R"(
-let n = 0;
-export function cursorClick() { ++n; }
-export function update() { return new Vec3(0, 0, n / 8); }
-)", R"("0 0 0")"));
     // White, and red once clicked.
     const auto text = [](int id, const std::string& words, const std::string& origin, const std::string& more) {
         return std::format(R"(,{{"id": {}, "text": {}, "font": "fonts/block.ttf", "pointsize": 2.4, "origin": "{} 0", "color": {}{}}})", id, words, origin, scripted(R"(
@@ -1649,49 +1677,66 @@ export function cursorClick() { ++n; }
 export function update() { return n > 0 ? new Vec3(1, 0, 0) : new Vec3(1, 1, 1); }
 )", R"("1 1 1")"), more);
     };
-    struct Click {
-        std::string what;
-        bool hears;
-        double x, y;    // where, in the screen's pixels
-        uint32_t shows; // a pixel of the text, at that height
-    };
-    const auto clicks = [](Desk& d, Size size, uint32_t clear, const std::vector<Click>& all) {
-        std::optional<Pixel> seen;
-        const auto at = [&](uint32_t x, uint32_t y, Pixel want) {
-            return waitFor(5s, [&] {
-                const auto shown = picture(d, 0);
-                return scene_rig::near(seen = shown ? std::optional(shown->pixel(x, y)) : std::nullopt, want, 8);
-            });
-        };
-        int told = 0;
-        for (const Click& click : all) {
-            const auto y = uint32_t(click.y);
-            if (!at(click.shows, y, kWhite)) return harnessFailure(click.what + ": the text is not drawn there, or was clicked before: " + colourOf(seen));
-            for (const bool down : {false, true, false}) pointAt(d, 0, click.x / size.width, click.y / size.height, down);
-            ++told;
-            if (!at(clear, y, {0, 0, uint8_t(255 * told / 8)})) return check(false, (click.what + ": the layer under it hears the click (" + colourOf(seen) + ")").c_str());
-            const bool right = at(click.shows, y, click.hears ? kRed : kWhite);
-            check(right, (click.what + " (" + colourOf(seen) + ")").c_str());
-        }
-    };
     {
         const auto d = desk();
         d->screen(0, kScreens[0], kUpright);
         // Seen from 60 to 100 across and 0 to 40 down.
-        if (!begins(*d, 0, w.write("625", counts + text(2, "\"A\"", "95 45", R"(, "anchor": "topright")")), "P4.707")) return;
-        clicks(*d, kUpright, 5, {{"a click beside an anchored text is not heard", false, 50, 20, 80}, {"a click on an anchored text of an upright screen is heard where it is seen", true, 90, 20, 80}});
+        if (!begins(*d, 0, w.write("625", clickCounter() + text(2, "\"A\"", "95 45", R"(, "anchor": "topright")")), "P4.707")) return;
+        clickEach(*d, kUpright, 5, {{"a click beside an anchored text is not heard", false, 50, 20, 80}, {"a click on an anchored text of an upright screen is heard where it is seen", true, 90, 20, 80}});
     }
     const auto d = desk();
     // Two pixels to a unit: the first two from 40 to 120, the third from 40 on, to 60 at first and then to 160.
-    if (!begins(*d, 0, w.write("626", counts + text(2, "\"AAAA\"", "60 42", R"(, "horizontalalign": "right")") + text(3, "\"AAAA\"", "60 25", R"(, "horizontalalign": "right", "padding": "10 0")") +
+    if (!begins(*d, 0, w.write("626", clickCounter() + text(2, "\"AAAA\"", "60 42", R"(, "horizontalalign": "right")") + text(3, "\"AAAA\"", "60 25", R"(, "horizontalalign": "right", "padding": "10 0")") +
                                           text(4, scripted("export function update() { return engine.runtime < 1 ? 'A' : 'AAAAAA'; }", "\"A\""), "20 8", R"(, "horizontalalign": "left")")),
                 "P4.707")) return;
-    clicks(*d, kWide, 190, {{"a click beside a right-aligned text is not heard", false, 150, 16, 60},
+    clickEach(*d, kWide, 190, {{"a click beside a right-aligned text is not heard", false, 150, 16, 60},
                             {"a click on the side of a right-aligned text that only its words reach is heard", true, 45, 16, 60},
                             {"a click beside a padded text is not heard", false, 10, 50, 60},
                             {"a click on the words of a padded text is heard", true, 45, 50, 60},
                             {"a click beside words that came later is not heard", false, 175, 84, 150},
                             {"a click on words that came later is heard", true, 150, 84, 150}});
+}
+
+// GOAL (P4.725): of a layer attached to a composition layer a click counts on the part that is seen and not on the part that is cut off, also where the rectangle that cuts it is that of a composition layer further out.
+// WHY-THIS-SHAPE: both kinds in one scene, and the click on the cut-off part first: the layer under it hears it, so it is known to have been told before the attached one is found not to have heard it.
+// CONTROL: control_run.sh 2026-12-28 (T87), each restored green, Lavapipe, --phase cutClicks; backend/daemon/we_scripts/script_library.js seenAt(): only the layer's own rectangle asked (p_whole) -> "FAIL: a click on the cut-off part of an attached layer is not heard", the nearest composition layer's too (p_near) ->
+//       "a click on a part cut off by the composition layer further out is not heard", no attached layer ever hearing (p_none) -> "a click on the part that is seen is heard" and "... seen in both is heard".
+void cutClicks(const Scenes& w) {
+    // White, and red once clicked.
+    const auto hears = [](int id, const std::string& origin, int parent) {
+        return "," + layer(id, "\"" + origin + " 0\"", "40 20", std::format(R"(, "parent": {}, "color": {})", parent, scripted(R"(
+let n = 0;
+export function cursorClick() { ++n; }
+export function update() { return n > 0 ? new Vec3(1, 0, 0) : new Vec3(1, 1, 1); }
+)", R"("1 1 1")")));
+    };
+    const auto holds = [](int id, const std::string& more) { return std::format(R"(,{{"id": {}, "image": "models/holds.json", "alpha": 0.99, "copybackground": false{}}})", id, more); };
+    // As the install's: its own picture is what is behind it, over the whole of its canvas.
+    const we_item::Files files = {{"models/holds.json", R"({"material": "materials/holds.json", "passthrough": true})"},
+                                  {"materials/holds.json", R"({"passes": [{"shader": "behind", "blending": "translucent"}]})"},
+                                  {"shaders/behind.vert", R"(
+uniform mat4 g_ModelViewProjectionMatrix;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec3 v_ScreenCoord;
+void main() {
+    gl_Position = vec4(a_TexCoord * 2.0 - 1.0, 0.0, 1.0);
+    v_ScreenCoord = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix).xyw;
+}
+)"},
+                                  {"shaders/behind.frag", R"(
+uniform sampler2D g_Texture0; // {"hidden":true,"default":"_rt_FullFrameBuffer"}
+varying vec3 v_ScreenCoord;
+void main() { gl_FragColor = vec4(texSample2D(g_Texture0, v_ScreenCoord.xy / v_ScreenCoord.z * 0.5 + 0.5).rgb, 1.0); }
+)"}};
+    const auto d = desk();
+    // Seen from 20 to 60 across; the upper layer from 40 to 80, and so the lower one, in a composition layer as wide as the screen in that one.
+    if (!begins(*d, 0, w.write("627", clickCounter() + holds(10, R"(, "origin": "40 25 0", "size": "40 50")") + hears(2, "20 15", 10) + holds(20, R"(, "origin": "20 0 0", "size": "80 50", "parent": 10)") + hears(3, "0 -15", 20), "", files), "P4.725")) return;
+    if (!scene_rig::near(pixelAt(*d, 0, 90), {0, 0, 0}, 8)) return harnessFailure("the ground is not black beside the composition layer");
+    clickEach(*d, kWide, 190, {{"a click on the cut-off part of an attached layer is not heard", false, 140, 20, 100},
+                               {"a click on the part that is seen is heard", true, 100, 20, 100},
+                               {"a click on a part cut off by the composition layer further out is not heard", false, 140, 80, 100},
+                               {"a click on the part seen in both is heard", true, 100, 80, 100}});
 }
 
 // GOAL (P4.495): a following scene paused while the pointer rests over it is not told the pointer left.
@@ -2873,6 +2918,7 @@ int main() {
         if (phaseSelected("pointerRests")) guardedPhase("pointerRests", [&] { pointerRests(w); });
         if (phaseSelected("pointerClicks")) guardedPhase("pointerClicks", [&] { pointerClicks(w); });
         if (phaseSelected("textClicks")) guardedPhase("textClicks", [&] { textClicks(w); });
+        if (phaseSelected("cutClicks")) guardedPhase("cutClicks", [&] { cutClicks(w); });
         if (phaseSelected("pointerPaused")) guardedPhase("pointerPaused", [&] { pointerPaused(w); });
         if (phaseSelected("clickOnly")) guardedPhase("clickOnly", [&] { clickOnly(w); });
         if (phaseSelected("pointerRule")) guardedPhase("pointerRule", [&] { pointerRule(w); });

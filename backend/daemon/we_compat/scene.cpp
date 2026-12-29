@@ -1346,6 +1346,8 @@ private:
                 auto image = imageFields(object);
                 if (!image) return refuse(image.error());
                 if (auto missing = model(file, scene)) return std::unexpected(std::move(*missing));
+                // What the full-screen one does to all behind it needs that there.
+                if (scene.models.at(file).composition()) object.used("copybackground");
                 image->model = std::move(file);
                 out->content = std::move(*image);
             }

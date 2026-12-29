@@ -350,6 +350,7 @@ std::string SceneScripts::layersJson(const Scene& scene) const
         layer["parent"] = object.parent ? placeOf.at(*object.parent) : -1;
         layer["kind"] = kindName(object);
         if (!object.solid) layer["solid"] = false;
+        if (i < m_setup.cutBy.size() && m_setup.cutBy[i]) layer["cutBy"] = *m_setup.cutBy[i];
         if (const auto sound = m_soundOf.find(object.id); sound != m_soundOf.end()) layer["sound"] = sound->second;
 
         if (const auto system = m_systemOf.find(object.id); system != m_systemOf.end()) layer["system"] = system->second;

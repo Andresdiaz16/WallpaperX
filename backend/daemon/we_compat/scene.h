@@ -190,6 +190,8 @@ struct Model {
     bool fullscreen = false;
     bool projectLayer = false;
     bool solidLayer = false;
+    // A composition layer: it passes on what is behind it within its own rectangle.
+    bool composition() const { return passthrough && !fullscreen; }
     std::optional<Vec2> cropOffset;
     // Width and height, where the file gives them.
     std::optional<Vec2> size;
@@ -300,7 +302,8 @@ struct ImageObject {
     Field<double> brightness{1.0};
     // colorBlendMode: the shaders' BLENDMODE.
     std::int64_t blendMode = 0;
-    bool copyBackground = false;
+    // Of a composition layer: it starts with a copy of what is behind it, or clear, so that it shows only the layers attached to it.
+    bool copyBackground = true;
     Alignment alignment = Alignment::Center;
     bool perspective = false;
     std::optional<Instance> instance;
