@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -70,16 +71,16 @@ PicturePlan planPicture(const TextureFile* file, const std::array<double, 2>& si
 std::expected<std::vector<CellColors>, std::string> cellColors(const TextureFile& file, const PicturePlan& plan);
 // Which of those a frame of the sheet is seen by.
 constexpr std::size_t cellsOfFrame(std::size_t frame, std::size_t frames, std::size_t pictures) { return ((frame + 1) * pictures - 1) / frames; }
-// What words are on: each one's colour, and where the box lies, in shares of the picture's width and height from its top left.
+// What words are on: its colour, and where it lies, in shares of the picture's width and height from its top left.
 struct PaintedBox {
-    ParticleVec ink{};
     ParticleVec fill{};
     std::array<double, 2> across{};
     std::array<double, 2> down{};
 };
-// Of one byte a pixel, how much is there: white, or with a box each in its colour, where the box lies the whole of it seen.
-CellColors cellColors(std::uint32_t width, std::uint32_t height, std::span<const std::uint8_t> coverage, const std::array<std::uint32_t, 2>& cells,
-                      const std::optional<PaintedBox>& box);
+// Of words, from the colour and opacity `words` gives of a pixel, its column and row from the top left; where the box lies the
+// whole of it is seen.
+CellColors cellColors(std::uint32_t width, std::uint32_t height, const std::function<std::array<double, 4>(std::size_t, std::size_t)>& words,
+                      const std::array<std::uint32_t, 2>& cells, const std::optional<PaintedBox>& box);
 // White throughout.
 CellColors plainCells(const std::array<std::uint32_t, 2>& cells);
 

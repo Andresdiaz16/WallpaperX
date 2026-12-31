@@ -292,6 +292,9 @@ template <class Visit> void SceneScripts::eachField(const Scene& scene, Visit&& 
         if (text != nullptr) layer("pointsize", text->pointSize);
         layer("scale", object.scale);
         if (text != nullptr) {
+            layer("spacing", text->spacing);
+            // Not among the others by their names, which are guesses.
+            TextObject::eachStyling(*text, layer);
             layer("text", text->words);
             layer("verticalalign", text->vertical);
         }

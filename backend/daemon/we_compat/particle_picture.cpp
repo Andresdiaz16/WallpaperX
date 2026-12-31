@@ -225,18 +225,16 @@ std::expected<std::vector<CellColors>, std::string> cellColors(const TextureFile
     return out;
 }
 
-CellColors cellColors(std::uint32_t width, std::uint32_t height, std::span<const std::uint8_t> coverage, const std::array<std::uint32_t, 2>& cells,
-                      const std::optional<PaintedBox>& box)
+CellColors cellColors(std::uint32_t width, std::uint32_t height, const std::function<std::array<double, 4>(std::size_t, std::size_t)>& words,
+                      const std::array<std::uint32_t, 2>& cells, const std::optional<PaintedBox>& box)
 {
     return cellsFrom(cells, [&](double u, double v) -> Color {
-        const std::size_t at = std::size_t(std::min(v * height, height - 1.0)) * width + std::size_t(std::min(u * width, width - 1.0));
-        const std::uint8_t there = at < coverage.size() ? coverage[at] : std::uint8_t(0);
-        if (!box) return {255, 255, 255, there};
+        const auto [r, g, b, there] = words(std::size_t(std::min(u * width, width - 1.0)), std::size_t(std::min(v * height, height - 1.0)));
         // The words may reach past the box.
-        const bool on = u >= box->across[0] && u <= box->across[1] && v >= box->down[0] && v <= box->down[1];
-        const ParticleVec color = on ? mix(box->fill, box->ink, there / 255.0) : box->ink;
-        const auto byte = [](double c) { return std::uint8_t(std::lround(std::clamp(c, 0.0, 1.0) * 255)); };
-        return {byte(color[0]), byte(color[1]), byte(color[2]), on ? std::uint8_t(255) : there};
+        const bool on = box && u >= box->across[0] && u <= box->across[1] && v >= box->down[0] && v <= box->down[1];
+        const ParticleVec color = on ? mix(box->fill, {r, g, b}, there) : ParticleVec{r, g, b};
+        const auto byte = [](double c) { return std::uint8_t(std::clamp(c, 0.0, 1.0) * 255 + 0.5); };
+        return {byte(color[0]), byte(color[1]), byte(color[2]), on ? std::uint8_t(255) : byte(there)};
     });
 }
 

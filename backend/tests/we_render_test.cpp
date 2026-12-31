@@ -7075,7 +7075,9 @@ const Files kTextAssets = {{"shaders/genericimage2.vert", kVertex}, {"shaders/ge
 //       -> "... makes no new picture of the words"; not comparing the words -> "new words make a picture ...",
 //       "a setting's new words ...", "an emptied text ..."; `need` left at what it had -> "words built without
 //       a target ...", "a view zoomed in ..."; keep() not asking it to shrink -> "the picture is made small
-//       again ...". Not seen red: the two lines counting shader modules and pipelines.
+//       again ...". The text's alpha, laying out every time and not comparing the words: again T88b, 2026-12-29;
+//       `need` left at what it had and not asking it to shrink: again T88c, 2026-12-30.
+//       Not seen red: the two lines counting shader modules and pipelines.
 void textLayer()
 {
     const Files extra = {{"fonts/block.ttf", blockFont()}};
@@ -7180,6 +7182,297 @@ void textLayer()
     const std::string list = listText(missing->renderer->notDrawn());
     check(list == "text 1 NoSuchFontAnywhere is not found, and the system has no font to stand in for it\n",
           ("a text no font can draw is listed with why: " + list).c_str());
+}
+
+// ---- how a text looks: outline, blur and shadow (T88a) ---------------------------------------------------
+// The names of the settings are guesses: every one is taken from text_keys, so that a rename is made there alone.
+namespace look = wallpaperx::we::text_keys;
+
+std::string byScript(std::string_view script, const char* field = "alpha", const char* value = "1");
+std::string member(const char* key, const std::string& value) { return std::format(R"(, "{}": {})", key, value); }
+// The setting's name is the member's own.
+std::string bySetting(const char* key, const std::string& value) { return member(key, std::format(R"({{"user": "{}", "value": {}}})", key, value)); }
+// "A", a full square: from 20 to 30 across and 20 to 30 up, which is 40 to 60 of the target's pixels both ways.
+std::string square(const std::string& more, const char* color = "1 0 0", const char* words = "A")
+{
+    return std::format(R"({{"id": 1, "name": "words", "text": "{}", "font": "fonts/block.ttf", "pointsize": 2.4, "origin": "20 25 0", "horizontalalign": "left", "verticalalign": "center", "color": "{}"{}}})", words, color, more);
+}
+const Files kBlock = {{"fonts/block.ttf", blockFont()}};
+Rgba mixed(Rgba under, Rgba over, double share)
+{
+    const auto part = [&](int a, int b) { return std::uint8_t(std::lround(a + (b - a) * share)); };
+    return {part(under.r, over.r), part(under.g, over.g), part(under.b, over.b), 255};
+}
+// At a time, its words' pictures made for the target's size first, as before every frame.
+Frame sizedAt(Live& scene, double seconds)
+{
+    scene.renderer->setTime(seconds);
+    scene.renderer->prepare(200, 100, CanvasShortfall::Throw);
+    return scene.again();
+}
+// How much of `over` a pixel shows on the ground, by the channel where they are farthest apart.
+double shareOf(Rgba got, Rgba over, Rgba ground = kClear)
+{
+    const std::array<std::array<int, 3>, 3> all{{{got.r, over.r, ground.r}, {got.g, over.g, ground.g}, {got.b, over.b, ground.b}}};
+    const auto& most = *std::ranges::max_element(all, {}, [](const auto& each) { return std::abs(each[1] - each[2]); });
+    return double(most[0] - most[2]) / double(most[1] - most[2]);
+}
+void checkBetween(double got, double least, double most, const std::string& what)
+{
+    check(got >= least && got <= most, what.c_str());
+    if (got < least || got > most) std::fprintf(stderr, "  got %.3f, wanted %.3f to %.3f\n", got, least, most);
+}
+
+// GOAL (P4.728, P4.730, P4.731, P4.732): letters are drawn as far apart as the scene says; an outline of the scene's width and colour goes around them, their own colour inside it, a wider one farther; a blur softens their
+//       edges, a larger one over a wider stretch; a shadow lies under them, right and down by the scene's offset, in its colour and opacity, softened by its radius.
+// WHY-THIS-SHAPE: a full square with its edges on whole pixels, two to a unit, so each place follows from the scene's numbers. How a soft edge falls is not said anywhere, so what is asked of it is what any fall has: half at the edge, all and nothing past its reach, in between between.
+// CONTROL: control_batch.sh 2026-12-29 (T88a), each restored green, Lavapipe, --phase textStyled. backend/daemon/we_render/scene_renderer.cpp: styleAt() without the spacing (sp_drawn) -> "FAIL: letters are drawn as far apart ..."; lookAt() without an outline (o_none), a blur (b_none) or a shadow (s_none), the outline 3 wide at most (o_width), the blur 1 (b_width), the shadow above (s_up) or sharp (s_sharp); colorsOf() giving the outline
+//       the letters' colour (o_colour) and the shadow no opacity (s_solid) -> the lines on reach, fading, place and colour of each. backend/daemon/we_render/styled_text_shader.h: the outline's colour over the letters (o_over) -> "... the letters keep their colour"; the shadow over them (s_over) -> "... the letters lie over it".
+void textStyled()
+{
+    if (auto drawn = live(sceneJson(square(R"(, "spacing": "5 0")", "1 0 0", "AA")), kBlock, {}, kTextAssets); drawn) {
+        const Frame f = sizedAt(*drawn, 0);
+        check(near(f.at(58, 50), kRed) && near(f.at(61, 50), kClear) && near(f.at(68, 50), kClear) && near(f.at(71, 50), kRed) && near(f.at(88, 50), kRed) && near(f.at(91, 50), kClear), "letters are drawn as far apart as the scene says");
+    }
+    for (const int width : {3, 8}) {
+        auto drawn = live(sceneJson(square(member(look::kOutline, "true") + member(look::kOutlineWidth, std::to_string(width)) + member(look::kOutlineColor, R"("0 1 0")"))), kBlock, {}, kTextAssets);
+        if (!drawn) return;
+        const Frame f = sizedAt(*drawn, 0);
+        const std::string name = std::format("an outline of {} units: ", width);
+        const std::uint32_t reach = std::uint32_t(2 * width);
+        checkPixel(f, 50, 50, kRed, name + "the letters keep their colour");
+        check(near(f.at(41, 41), kRed) && near(f.at(58, 58), kRed), (name + "it covers nothing of the letters").c_str());
+        for (const auto& [side, x, y, past] : {std::tuple{"left", 40 - reach + 1, 50u, 40 - reach - 2}, std::tuple{"right", 60 + reach - 2, 50u, 60 + reach + 1}}) {
+            checkPixel(f, x, y, kGreen, name + "it reaches its width to the " + side);
+            checkPixel(f, past, y, kClear, name + "it ends there to the " + side);
+        }
+        check(near(f.at(50, 38), kGreen) && near(f.at(50, 40 - reach + 1), kGreen) && near(f.at(50, 40 - reach - 2), kClear), (name + "above").c_str());
+        check(near(f.at(50, 61), kGreen) && near(f.at(50, 60 + reach - 2), kGreen) && near(f.at(50, 60 + reach + 1), kClear), (name + "below").c_str());
+        check(near(f.at(38, 38), kGreen) && near(f.at(61, 61), kGreen), (name + "around the corners").c_str());
+    }
+    for (const int radius : {2, 4}) {
+        auto drawn = live(sceneJson(square(member(look::kBlur, "true") + member(look::kBlurRadius, std::to_string(radius)), "1 1 1")), kBlock, {}, kTextAssets);
+        if (!drawn) return;
+        const Frame f = sizedAt(*drawn, 0);
+        const std::string name = std::format("a blur of {} units: ", radius);
+        const auto at = [&](int x) { return shareOf(f.at(std::uint32_t(x), 50), kWhite); };
+        const int reach = 2 * radius;
+        checkBetween((at(39) + at(40)) / 2, 0.45, 0.55, name + "the letters' edge is half clear");
+        checkBetween(at(40 - reach / 2 - 1), 0.05, 0.4, name + "they fade out past their edge");
+        checkBetween(at(40 + reach / 2), 0.6, 0.95, name + "they fade in within it");
+        checkBetween(at(40 - reach - 2), -0.02, 0.02, name + "nothing is left past its reach");
+        checkBetween(at(40 + reach + 1), 0.98, 1.02, name + "they are whole within it");
+    }
+    for (const int radius : {0, 3}) {
+        auto drawn = live(sceneJson(square(member(look::kShadow, "true") + member(look::kShadowRadius, std::to_string(radius)) + member(look::kShadowColor, R"("0 0 1")") + member(look::kShadowOffset, R"("8 6")") + member(look::kShadowOpacity, "0.5"))), kBlock, {}, kTextAssets);
+        if (!drawn) return;
+        // 16 to the right and 12 down: from 56 to 76 and from 52 to 72.
+        const Frame f = sizedAt(*drawn, 0);
+        const std::string name = std::format("a shadow of radius {}: ", radius);
+        checkPixel(f, 58, 58, kRed, name + "the letters lie over it");
+        checkPixel(f, 67, 63, mixed(kClear, kBlue, 0.5), name + "it lies right and down by the offset, in its colour and opacity");
+        check(near(f.at(70, 44), kClear) && near(f.at(37, 63), kClear) && near(f.at(50, 37), kClear), (name + "it lies nowhere else").c_str());
+        const auto at = [&](std::uint32_t x) { return 2 * shareOf(f.at(x, 63), kBlue); };
+        if (radius == 0) check(at(74) > 0.95 && at(77) < 0.05, (name + "it ends sharply").c_str());
+        else {
+            checkBetween((at(75) + at(76)) / 2, 0.4, 0.6, name + "its edge is half clear");
+            checkBetween(at(79), 0.05, 0.4, name + "it fades out");
+            checkBetween(at(84), -0.03, 0.03, name + "nothing is left past its radius");
+        }
+    }
+}
+
+// GOAL (P4.733): each switch and value of the outline, the blur and the shadow follows its setting from the next prepare() on, and is as before when set back; all turned off, the words are as if they never had one. So with values keyframes move,
+//       and switches and values that scripts give, the field's own and another layer's.
+// WHY-THIS-SHAPE: a row for each member, with a pixel worked out by hand that only that member changes, so that one bound to nothing is named. Turned off, the whole picture is held against a square worked out by hand: a text that never had a look could itself be drawn wrongly.
+// CONTROL: control_batch.sh 2026-12-29 (T88a), each restored green, Lavapipe, --phase textLooksFollow. backend/daemon/we_render/scene_renderer.cpp: a member's first value kept (f_colour, f_offset) -> "FAIL: a setting of <that member> is followed"; refreshTexts() not asking for the look (f_first), or keeping a picture that reaches less far (f_room) -> "a setting of outlinewidth ..."; the shadow's first switch kept (f_off) -> "turned off, the words are as if ...";
+//       the width read at 0 s (f_keys) -> "keyframes: the outline ..."; eachTextField() without width and offset (f_due) -> "keyframes: a look that moves ..."; mayBeOn() not asking for the field's own script (f_own) -> "scripts: an outline its own switch's script ...". backend/daemon/we_scripts/scene_scripts.cpp eachField() without the shadow's switch (f_other) -> "scripts: a shadow another layer's script ...".
+void textLooksFollow()
+{
+    const auto on = [](const char* key, bool value) { return setting(key, Setting::Type::Bool, value); };
+    const auto number = [](const char* key, double value) { return setting(key, Setting::Type::Slider, value); };
+    const auto color = [](const char* key, Setting::Rgb value) { return setting(key, Setting::Type::Color, value); };
+    const auto pair = [](const char* key, const char* value) { return setting(key, Setting::Type::TextInput, std::string(value)); };
+    // The outline from 34 to 66; the shadow, of both, from 74 to 106 across.
+    const std::vector<Setting> base = {on(look::kOutline, true), number(look::kOutlineWidth, 3), color(look::kOutlineColor, {0, 1, 0}), on(look::kBlur, false), number(look::kBlurRadius, 2),
+                                       on(look::kShadow, true), number(look::kShadowRadius, 0), color(look::kShadowColor, {0, 0, 1}), pair(look::kShadowOffset, "20 0"), number(look::kShadowOpacity, 1)};
+    std::string bound;
+    // The values written show nothing of that, so one read from the file is seen.
+    for (const Setting& each : base) bound += bySetting(each.name.c_str(), each.type == Setting::Type::Bool ? "false" : each.type == Setting::Type::Slider ? "0" : each.type == Setting::Type::Color ? R"("1 1 1")" : R"("0 0")");
+    auto drawn = live(sceneJson(square(bound)), kBlock, base, kTextAssets);
+    if (!drawn) return;
+    const auto with = [&](const std::vector<Setting>& changed) {
+        drawn->renderer->apply(changed);
+        drawn->renderer->prepare(200, 100, CanvasShortfall::Throw);
+        return drawn->again();
+    };
+    struct Row {
+        Setting change;
+        std::uint32_t x, y;
+        // Of `colour` on what is clear there, before and after it.
+        Rgba colour;
+        std::array<double, 2> before, after;
+        std::vector<Setting> first = {};
+    };
+    constexpr std::array<double, 2> kNone{-0.03, 0.03}, kAll{0.97, 1.03}, kPart{0.05, 0.45};
+    const Row rows[] = {
+        {on(look::kOutline, false), 37, 50, kGreen, kAll, kNone},
+        {number(look::kOutlineWidth, 6), 30, 50, kGreen, kNone, kAll},
+        // Farther than the words' picture was made for.
+        {number(look::kOutlineWidth, 14), 14, 50, kGreen, kNone, kAll},
+        // And round about the letter's corner, not filled out to one of its own.
+        {number(look::kOutlineWidth, 14), 15, 15, kGreen, kNone, kNone},
+        {color(look::kOutlineColor, {1, 0, 0}), 37, 50, kRed, {-0.2, -0.05}, kAll},
+        {on(look::kBlur, true), 32, 50, kGreen, kNone, kPart},
+        {number(look::kBlurRadius, 4), 29, 50, kGreen, kNone, kPart, {on(look::kBlur, true)}},
+        {on(look::kShadow, false), 90, 50, kBlue, kAll, kNone},
+        {number(look::kShadowRadius, 2), 107, 50, kBlue, kNone, kPart},
+        {color(look::kShadowColor, {1, 0, 0}), 90, 50, kRed, {-0.2, -0.05}, kAll},
+        {pair(look::kShadowOffset, "20 15"), 90, 82, kBlue, kNone, kAll},
+        {number(look::kShadowOpacity, 0.5), 90, 50, kBlue, kAll, {0.47, 0.53}},
+    };
+    const Frame start = sizedAt(*drawn, 0);
+    for (const Row& row : rows) {
+        const std::string name = "a setting of " + row.change.name;
+        const auto at = [&](const Frame& f) { return shareOf(f.at(row.x, row.y), row.colour); };
+        checkBetween(at(with(row.first)), row.before[0], row.before[1], name + ": before it");
+        checkBetween(at(with({row.change})), row.after[0], row.after[1], name + " is followed");
+        check(with(base).bgra == start.bgra, (name + ": set back, the text is as it was").c_str());
+    }
+    // Every pixel by hand: the square's, and none else; one next to its edges may be soft by the picture's own size.
+    const auto plain = [&](const Frame& f, const std::string& what) {
+        int wrong = 0;
+        for (std::uint32_t y = 0; y < f.height; ++y) for (std::uint32_t x = 0; x < f.width; ++x) {
+            const bool inside = x >= 40 && x < 60 && y >= 40 && y < 60, middle = x >= 41 && x < 59 && y >= 41 && y < 59, near1 = x >= 39 && x < 61 && y >= 39 && y < 61;
+            const double share = shareOf(f.at(x, y), kRed);
+            wrong += middle || !near1 ? !near(f.at(x, y), inside ? kRed : kClear) : std::abs(share - (inside ? 1 : 0)) > 0.3;
+        }
+        checkCount(wrong, 0, what);
+    };
+    with({on(look::kBlur, true)});
+    plain(with({on(look::kOutline, false), on(look::kBlur, false), on(look::kShadow, false)}), "turned off, the words are as if they never had a look");
+    const Frame off = drawn->again();
+    check(with(base).bgra == start.bgra, "turned on again, their look is as it was");
+    drawn.reset();
+    {
+        auto never = live(sceneJson(square("")), kBlock, {}, kTextAssets);
+        if (!never) return;
+        const Frame f = sizedAt(*never, 0);
+        int most = 0;
+        for (std::size_t i = 0; i < f.bgra.size(); ++i) most = std::max(most, std::abs(int(f.bgra[i]) - int(off.bgra[i])));
+        std::printf("we_render_test: textLooksFollow: turned off, at most %d of 255 from words that never had a look\n", most);
+        check(most <= 8, "turned off, the words are drawn as words that never had a look are");
+    }
+
+    {
+        // In two seconds the outline grows from nothing to 8 units, and the shadow goes from 20 to 40 to the right.
+        const std::string way = R"("options": {"fps": 10, "length": 20, "mode": "single"})";
+        auto moves = live(sceneJson(square(member(look::kOutline, "true") + member(look::kOutlineColor, R"("0 1 0")") + member(look::kOutlineWidth, std::format(R"({{"animation": {{"c0": [{}], {}}}, "value": 0}})", keys({{0, 0}, {20, 8}}), way)))
+                                    + ", " + std::format(R"({{"id": 2, "text": "A", "font": "fonts/block.ttf", "pointsize": 2.4, "origin": "20 8 0", "horizontalalign": "left", "verticalalign": "center", "color": "1 0 0"{}}})",
+                                                         member(look::kShadow, "true") + member(look::kShadowColor, R"("0 0 1")") + member(look::kShadowRadius, "0") +
+                                                             member(look::kShadowOffset, std::format(R"({{"animation": {{"c0": [{}], "c1": [{}], {}}}, "value": "0 0"}})", keys({{0, 20}, {20, 40}}), keys({{0, 0}, {20, 0}}), way)))),
+                          kBlock, {}, kTextAssets);
+        if (!moves) return;
+        const auto at = [&](double seconds) { return sizedAt(*moves, seconds); };
+        const Frame first = at(0);
+        check(near(first.at(38, 50), kClear) && near(first.at(90, 84), kBlue), "keyframes: the looks start where they say");
+        check(moves->renderer->nextChange().has_value(), "keyframes: a look that moves asks for frames");
+        for (int tenth = 1; tenth < 10; ++tenth) at(tenth / 10.0);
+        const Frame middle = at(1), last = (at(1.5), at(2));
+        check(near(middle.at(34, 50), kGreen) && near(middle.at(29, 50), kClear) && near(last.at(26, 50), kGreen) && near(last.at(21, 50), kClear), "keyframes: the outline is as wide as they say");
+        check(near(middle.at(110, 84), kBlue) && near(middle.at(97, 84), kClear) && near(last.at(130, 84), kBlue) && near(last.at(117, 84), kClear), "keyframes: the shadow lies where they say");
+    }
+    // Nothing but scripts gives it a look: an outline its own fields', a shadow another layer's. Apart, as either would have the text ready for the other.
+    for (const bool own : {true, false}) {
+        const std::string others = std::format("export function update(v) {{ if (engine.runtime >= 1) {{ const l = thisScene.getLayer('words'); l.{} = true; l.{} = 0; l.{} = new Vec3(0, 0, 1); l.{} = new Vec2(20, 0); }} return v; }}",
+                                               look::kShadow, look::kShadowRadius, look::kShadowColor, look::kShadowOffset);
+        const std::string scene = sceneJson(own ? square(byScript("export function update() { return engine.runtime >= 1; }", look::kOutline, "false") + byScript("export function update() { return engine.runtime >= 2 ? 8 : 3; }", look::kOutlineWidth, "1") + member(look::kOutlineColor, R"("0 1 0")"))
+                                                : square("") + R"(, {"id": 2, "image": "models/white.json", "origin": "95 5 0", "size": "4 4")" + byScript(others) + "}");
+        auto run = live(scene, kBlock, {}, kTextAssets);
+        std::optional<SceneFiles> held;
+        const auto read = run ? fixtureScene(held, scene, kBlock, kTextAssets) : std::nullopt;
+        if (!read) return;
+        Gpu* g = gpu();
+        SceneScripting scripting;
+        scripting.program = WALLPAPERX_SCENE_SCRIPTS_PATH;
+        scripting.wait = std::chrono::seconds(10);
+        run->renderer.reset();
+        run->renderer.emplace(g->device, *read, *held, *g->compiler, std::span<const Setting>{}, std::nullopt, wallpaperx::GiveWay::inPlace(), wallpaperx::we::SceneMemory{kLiveLimit, wallpaperx::TextureResolution::Automatic}, &scripting);
+        if (!scripting.scripts) return harnessFailure("the text's scripts were not started");
+        const auto until = [&](int from, int to) {
+            Frame last;
+            for (int tenth = from; tenth <= to; ++tenth) {
+                run->renderer->setTime(tenth / 10.0);
+                scripting.scripts->update(tenth / 10.0, std::chrono::seconds(10));
+                last = sizedAt(*run, tenth / 10.0);
+            }
+            return last;
+        };
+        const Frame early = until(0, 8), then = until(9, 17), late = until(18, 25);
+        if (scripting.scripts->ended() || scripting.scripts->pending()) return harnessFailure("the text's scripts did not answer");
+        check(near(early.at(50, 50), kRed) && near(early.at(37, 50), kClear) && near(early.at(90, 50), kClear), "scripts: without a look until they turn one on");
+        if (own) {
+            check(near(then.at(37, 50), kGreen) && near(then.at(31, 50), kClear), "scripts: an outline its own switch's script turns on shows");
+            check(near(late.at(26, 50), kGreen), "scripts: an outline is as wide as its own script says");
+        } else check(near(then.at(90, 50), kBlue) && near(then.at(70, 50), kClear), "scripts: a shadow another layer's script turns on shows where that says");
+    }
+}
+
+// GOAL (P4.734): a stroke thinner than a pixel stays whole in a small text with a look: its outline runs along all of it, its own colour within is as much as it covers, and under a blur it is as strong everywhere.
+// WHY-THIS-SHAPE: a stroke of 0.4 pixels covers half of none, so a search as coarse as the picture finds no edge to put an outline around; one of 0.7 covers half of some, and would come and go under a blur. It rises by 6 over the letter's 20, as a level one covers every pixel along it alike. Column by column, against the line it lies on.
+//       The ground is measured, not kClear: its 25.5 of 255 comes out as 25 on the graphics card and 26 on Lavapipe, and one step in each of 30 rows adds up to 0.13 of a pixel.
+// COVERAGE-ASSERT: the columns looked at are counted.
+// CONTROL: control_batch.sh 2026-12-29 (T88a), each restored green, Lavapipe, --phase textThinStrokes, backend/daemon/we_render/text_picture.cpp draw(): edges looked for in a picture no finer than the text's (t_coarse, t_coarseblur) -> "FAIL: with an outline: it goes along all of a thin stroke", "under a blur: a thin stroke is as strong everywhere"; both again 2026-12-30 (T88d), with the ground measured.
+void textThinStrokes()
+{
+    constexpr double kRise = 0.3;
+    const double slant = 1 / std::hypot(1, kRise);
+    for (const bool blurred : {false, true}) {
+        const std::string name = blurred ? "under a blur: " : "with an outline: ";
+        // In pixels; a letter is 20 across.
+        const double kThick = blurred ? 0.7 : 0.4;
+        const Files thin = {{"fonts/block.ttf", blockFont({.stroke = {int(std::lround(kThick * 50)), 300}})}};
+        auto drawn = live(sceneJson(square(blurred ? member(look::kBlur, "true") + member(look::kBlurRadius, "1.5") : member(look::kOutline, "true") + member(look::kOutlineWidth, "1.5") + member(look::kOutlineColor, R"("0 1 0")"), "1 0 0", "----")), thin, {}, kTextAssets);
+        if (!drawn) return;
+        const Frame f = sizedAt(*drawn, 0);
+        int columns = 0, holes = 0, far = 0;
+        double least = 100, most = 0, wanted = 0;
+        for (int letter = 0; letter < 4; ++letter) for (int across = 4; across < 16; ++across, ++columns) {
+            const auto x = std::uint32_t(40 + 20 * letter + across);
+            // The stroke's middle there: its lower left corner lies on the row's baseline, at 60.
+            const double middle = 60 - kRise * (across + 0.5) - kThick / 2;
+            // The column's ground as the driver drew it, 20 above the letters.
+            const Rgba ground = f.at(x, 20);
+            far += !near(ground, kClear);
+            double strength = 0;
+            wanted = 0;
+            for (std::uint32_t y = 40; y < 70; ++y) {
+                const double off = std::abs(y + 0.5 - middle);
+                const Rgba got = f.at(x, y);
+                if (blurred) strength += shareOf(got, kRed, ground);
+                else {
+                    strength += off < 2.3 ? got.r / 255.0 : 0;
+                    // The outline or the letter over all of it: nothing left of the ground's blue.
+                    holes += off < 2.3 && got.b > 15;
+                }
+                far += off > 5 && !near(got, kClear);
+                const double fall = std::clamp((slant * (kThick / 2 - off) / 3 + 1) / 2, 0.0, 1.0);
+                wanted += fall * fall * (3 - 2 * fall);
+            }
+            least = std::min(least, strength);
+            most = std::max(most, strength);
+        }
+        std::printf("we_render_test: textThinStrokes: %sfrom %.3f to %.3f of a pixel a column\n", name.c_str(), least, most);
+        if (blurred) {
+            check(least > 0.93 * wanted && most < 1.07 * wanted, (name + "a thin stroke is as strong everywhere").c_str());
+            if (least <= 0.93 * wanted || most >= 1.07 * wanted) std::fprintf(stderr, "  wanted about %.3f\n", wanted);
+        } else {
+            checkCount(holes, 0, name + "it goes along all of a thin stroke");
+            check(least > kThick - 0.1 && most < kThick + 0.1, (name + "a thin stroke keeps its own colour all along").c_str());
+        }
+        checkCount(far, 0, name + "nothing is drawn away from the stroke");
+        checkCount(columns, 48, name + "every letter's columns were looked at");
+    }
 }
 
 // GOAL (P4.323): a text layer's font and alignment follow the settings they are bound to from the next prepare() on;
@@ -7317,10 +7610,11 @@ void textSubstitutes()
 //       are drawn over their background"; showNodes() turning effects off without words (again T81b) -> "a background with
 //       no words keeps its effects"; boxShown() not reading the setting -> "a background turned off is gone",
 //       "blank words with their background turned off ..."; boxShown() false -> "a background turned on again
-//       shows"; drawn() wanting the box for the words too -> "words without their background ..."; the box's
-//       alpha not 0 when off -> "an effect's canvas is clear ..."; refreshTexts() drawing every time (again T81b) ->
+//       shows"; drawn() wanting the box for the words too -> "words without their background ..."; refreshTexts() drawing every time (again T81b) ->
 //       "turning a background on draws no words again"; makeText() drawing an empty layout -> "backgrounds
-//       with no words take no picture"; the effect's draw left out of record()'s makePicture() (again T81b) -> its three lines on words and background.
+//       with no words take no picture"; the effect's draw left out of record()'s makePicture() (again T81b) -> its three lines on words and background;
+//       fillUniforms() leaving TextBoxColor unwritten where no box shows (b_stale) -> "an effect's canvas is clear where ...". That one, the box second, the setting not read, the box wanted for the words
+//       and drawing every time: T88b, 2026-12-29.
 void textBackground()
 {
     const Files effect = effectFiles("invert", R"({"material": "materials/effects/invert.json"})", "", {{"invert", kInvert}});
@@ -7338,6 +7632,8 @@ void textBackground()
     SceneRenderer& renderer = *scene->renderer;
     const Rgba magenta{255, 0, 255, 255};
     const Frame with = scene->at(0);
+    // Every place a frame's values are kept in has held the box's, so one left unwritten below shows it.
+    for (int i = 0; i < 8; ++i) scene->again();
     checkPixel(with, 40, 50, kGreen, "blank words leave the background behind them");
     checkPixel(with, 100, 50, kRed, "words are drawn over their background");
     checkPixel(with, 86, 50, kGreen, "a background reaches past its words");
@@ -7374,7 +7670,8 @@ void textBackground()
 //       each restored green; sizeShared() and textCanvasSizes() T81b): sizeShared() sizing kept canvases as the others -> "FAIL: a text's kept canvas is its words'
 //       size ..."; remake() making every kept canvas again -> "FAIL: a text's kept canvas carries on ...";
 //       textCanvasSizes() leaving kept canvases as they are -> "FAIL: a text's kept canvas follows ..." and "...
-//       starts again ..."; the draws given the rectangle "A" had -> "FAIL: a text's kept canvas covers ...".
+//       starts again ..."; the draws given the rectangle "A" had -> "FAIL: a text's kept canvas covers ...". The
+//       last two again T88b, 2026-12-29.
 void textKeptCanvas()
 {
     const Setting settings[] = {setting("words", Setting::Type::TextInput, std::string("A"))};
@@ -7435,7 +7732,7 @@ void drawUnwaited(Live& scene)
 //       drawn larger once there is room"; textLayer() setting aside the size the words are
 //       drawn at, not planned for (T46a) -> "text is budgeted at the size the largest screen asks"; refreshTexts() sizing every layer's canvases for the room, by canvasSizes() in place of textCanvasSizes()
 //       -> "words that outgrow the room leave other layers' ..."; the effect's draw left out -> "words on
-//       canvases made small ...".
+//       canvases made small ...". The first and third again T88b, 2026-12-29, the fourth T88c, 2026-12-30.
 void textRoom()
 {
     const Files files = joined({effectFiles("invert", R"({"material": "materials/effects/invert.json"})", "", {{"invert", kInvert}}),
@@ -7793,7 +8090,9 @@ void runningPastLimit()
 //       refreshTexts() calling remake() while canvases are short, and that making them though their sizes stand (either alone changes nothing) -> "canvases short of room ..."; `refit` without m_textCanvasShort,
 //       then room not asked back for canvases -> "... canvases grow to their size ..."; the effect's draw left
 //       out -> "the words are drawn on their canvases grown"; a kept canvas always given its new size -> "a kept
-//       canvas stays ...".
+//       canvas stays ...". The texts' bound, room always asked back, pictures left as
+//       they are, no gain and drawing again each time: again T88b, 2026-12-29; the three on canvases short of room
+//       and on their growing: again T88c, 2026-12-30.
 void textGivesBack()
 {
     const auto size = [](const char* name, double value) { return setting(name, Setting::Type::Slider, value); };
@@ -7827,7 +8126,7 @@ void textGivesBack()
         check(still == full, "pictures larger than they need stay while their room is not wanted");
         check(moved > (8u << 20) && moved < (14u << 20), "pictures larger than they need give their room to one that needs it");
 
-        // GOAL: which text asked first makes no difference: each gets as much less than it needs as every other.
+        // GOAL: which text asked first makes no difference: none takes more than any other may, so alike ones get alike.
         // WHY-THIS-SHAPE: the fifth grows last. Emptying the rest off every target, where nothing asks for a
         //       larger picture, leaves its bytes alone to read.
         renderer.apply(std::array{size("many", 8)});
@@ -7908,7 +8207,7 @@ void textGivesBack()
 // GOAL (P4.326): a scene first built off its target has its words drawn for the size they have in view.
 // CONTROL: control_batch.sh, we_render --phase textOffScreen, backend/daemon/we_render/scene_renderer.cpp (T46a,
 //       restored green): textLayer() choosing the words' first size without asking whether the scene is off its
-//       target, so at its canvases' least scale -> "FAIL: words built off the target ...".
+//       target, so at its canvases' least scale -> "FAIL: words built off the target ..." (again T88b, 2026-12-29).
 void textOffScreen()
 {
     const Files extra = {{"fonts/block.ttf", blockFont()}};
@@ -7931,9 +8230,9 @@ void textOffScreen()
 // CONTROL: control_batch.sh, we_render --phase textEffects, backend/daemon/we_render/scene_renderer.cpp (T40a,
 //       each restored green): textLayer() building no effects -> "FAIL: an effect on a text layer builds"; the
 //       effect's draw left out -> "FAIL: an effect runs over a text layer's picture"; the draws given the
-//       rectangle they were built with, not effectRect() of the words -> "FAIL: an effect's canvases grow with
+//       rectangle they were built with, not TextLayer::area as the words have it -> "FAIL: an effect's canvases grow with
 //       the words", "... longer words start ..."; the canvas laid in 10 units too wide -> "FAIL: an effect's
-//       canvases end with the words".
+//       canvases end with the words". All but the effect's draw again T88b, 2026-12-29, the last T88c, 2026-12-30.
 void textEffects()
 {
     const Files effect = effectFiles("swap", R"({"material": "materials/effects/swap.json"})", "",
@@ -7956,6 +8255,316 @@ void main() { vec4 c = texSample2D(g_Texture0, v_TexCoord); gl_FragColor = vec4(
     checkPixel(longer, 42, 50, kBlue, "longer words start where the shorter did");
     checkPixel(longer, 97, 50, kBlue, "an effect's canvases grow with the words");
     checkPixel(longer, 103, 50, kClear, "an effect's canvases end with the words");
+}
+
+// Each pixel the mean of 25 around it, colour and opacity each by itself, as the stock blur mixes them. A canvas has a pixel a unit, so it reaches 5 of the target's.
+constexpr const char* kSpreadEffect = R"(
+uniform sampler2D g_Texture0;
+uniform vec4 g_Texture0Resolution;
+varying vec2 v_TexCoord;
+void main() {
+    vec4 sum = vec4(0.0, 0.0, 0.0, 0.0);
+    for (int i = -2; i <= 2; ++i) for (int j = -2; j <= 2; ++j) sum += texSample2D(g_Texture0, v_TexCoord + vec2(float(i), float(j)) / g_Texture0Resolution.xy);
+    gl_FragColor = sum / 25.0;
+}
+)";
+// The same 25 five pixels apart: it reaches 10 units.
+const std::string kWideEffect = [] {
+    std::string out = kSpreadEffect;
+    const std::string_view step = "vec2(float(i), float(j))";
+    return out.replace(out.find(step), step.size(), "5.0 * vec2(float(i), float(j))");
+}();
+constexpr const char* kSpreads = R"(, "effects": [{"file": "effects/spread/effect.json"}])";
+// Two colours and a part of the frame, whose every pixel is a mix of the two: how many are not, and how many are truly mixed.
+struct Mixes {
+    int foreign = 0, soft = 0;
+};
+Mixes mixesOf(const Frame& f, Rgba one, Rgba other, const std::function<bool(int, int)>& there)
+{
+    const std::array<double, 3> from{double(one.r), double(one.g), double(one.b)}, way{double(other.r) - one.r, double(other.g) - one.g, double(other.b) - one.b};
+    Mixes out;
+    for (std::uint32_t y = 0; y < f.height; ++y) for (std::uint32_t x = 0; x < f.width; ++x) {
+        if (!there(int(x), int(y))) continue;
+        const Rgba p = f.at(x, y);
+        const std::array<double, 3> got{p.r - from[0], p.g - from[1], p.b - from[2]};
+        const double share = std::clamp((got[0] * way[0] + got[1] * way[1] + got[2] * way[2]) / (way[0] * way[0] + way[1] * way[1] + way[2] * way[2]), 0.0, 1.0);
+        double off = 0;
+        for (std::size_t i = 0; i < 3; ++i) off = std::max(off, std::abs(got[i] - share * way[i]));
+        out.foreign += off > 5;
+        out.soft += share > 0.1 && share < 0.9;
+    }
+    return out;
+}
+
+// GOAL (P4.737): under an effect that mixes pixels, every pixel by the edge of a text's box, of its letters within and past the box, of a box without words and of words without one, plain, outlined or with a shadow, is a mix of what lies there and nothing else; also as words and box come and go. With a shadow, the letter's edges away from it stay the letter's, or its outline's, the shadow's stay the shadow's, also under an effect that reaches 10 units, and one of opacity 0 leaves no rim.
+// WHY-THIS-SHAPE: what the mix is depends on the effect, so a pixel is not held to one value but to the line between the two colours that meet there: a rim of a third colour leaves it, as the words' red around the green box or black around either. The parts asked about lie farther from any third colour than the effect reaches, and from where the colours of letter and shadow meet, over four pixels.
+// COVERAGE-ASSERT: pixels truly between the two are counted in each part, as one with sharp edges alone would have no rim to find.
+// CONTROL: control_batch.sh 2026-12-30 (T88c), each restored green, Lavapipe, --phase textEdges, the line of the part named. backend/daemon/we_render/styled_text_shader.h: clear pixels around the box left in the words' colour (e_rim) -> "words on a box, around the box"; the words' colour not mixed with the box's (e_in) -> "... around the letter: its edge is mixed at all" (the colour line stays green, as all of it is red then); that mix not divided by what both cover (e_half) -> "half clear words ..."; nothing past the box counted nearer than it (e_pastlook) -> "an outlined letter past its box"; the shadow not counted there (e_boxed) -> "a box with a shadow past it, the shadow itself".
+//       The same file, clear pixels: the shadow's colour for all (e_away, e_soft) -> "a letter with a shadow, away from it", "a letter with a soft shadow, ..."; the letter's for all (e_shadow) -> "a shadow without a box"; the shadow's where there is none to see (e_none, e_black) -> "a letter with a shadow of opacity 0", "words whose box is off"; the letter's colour under an outline (e_awayline) -> "an outlined letter with a shadow, away from it"; what is too thin to be seen counted as something (e_thin) -> "a letter under the last of a soft shadow".
+//       backend/daemon/we_render/scene_renderer.cpp: clearColor() black for a box (e_empty) -> "a box without words", or for words (e_words) or the letters' colour under an outline (e_under) -> "an outline that moves ..."; the words' draw kept to what is painted under a shadow (e_draw) -> "a letter with a shadow, the shadow itself"; makeText() not calling markOutside() (e_past) -> "a letter past its box". backend/daemon/we_render/text_picture.cpp: draw() telling distances only as far as the picture's reach (e_far) -> "a shadow under a wider effect".
+void textEdges()
+{
+    const Files spread = effectFiles("spread", R"({"material": "materials/effects/spread.json"})", "", {{"spread", kSpreadEffect}}), files = joined({kBlock, spread});
+    const Files wide = joined({kBlock, effectFiles("spread", R"({"material": "materials/effects/spread.json"})", "", {{"spread", kWideEffect.c_str()}})});
+    const auto everywhere = [](int, int) { return true; };
+    const auto held = [](const Frame& f, Rgba one, Rgba other, const std::function<bool(int, int)>& there, const std::string& what, int least = 10) {
+        const Mixes got = mixesOf(f, one, other, there);
+        checkCount(got.foreign, 0, what + ": no colour that is not theirs");
+        check(got.soft >= least, std::format("{}: its edge is mixed at all: {}", what, got.soft).c_str());
+    };
+    const auto words = [](const char* value) { return setting("words", Setting::Type::TextInput, std::string(value)); };
+    const auto box = [](bool on) { return setting("box", Setting::Type::Bool, on); };
+    const std::string onBox = R"(, "opaquebackground": {"user": "box", "value": true}, "backgroundcolor": "0 1 0")";
+    const auto text = [](const std::string& written, const std::string& more, const char* origin = "20 25 0") {
+        return std::format(R"({{"id": {}, "text": {}, "font": "fonts/block.ttf", "pointsize": 2.4, "origin": "{}", "horizontalalign": "left", "verticalalign": "center", "color": "1 0 0"{}{}}})", origin[3] == '2' ? 1 : 2, written, origin, more, kSpreads);
+    };
+    {
+        // The letter from 40 to 60 both ways, its box from 30 to 70.
+        const Setting start[] = {words("A"), box(true)};
+        auto drawn = live(sceneJson(text(R"({"user": "words", "value": ""})", onBox + R"(, "padding": 5)")), files, start, kTextAssets);
+        if (!drawn) return;
+        for (int round = 0; round < 2; ++round) for (const auto& [letters, boxed] : {std::pair{"A", true}, {"", true}, {"A", true}, {"A", false}, {"", false}, {"", true}, {"A", false}}) {
+            drawn->renderer->apply(std::array{words(letters), box(boxed)});
+            const Frame f = sizedAt(*drawn, 0);
+            const bool any = *letters != 0;
+            const std::string name = any ? boxed ? "words on a box" : "words whose box is off" : boxed ? "a box without words" : "neither";
+            if (any && boxed) {
+                held(f, kClear, kGreen, [](int x, int y) { return x < 34 || x >= 66 || y < 34 || y >= 66; }, name + ", around the box");
+                held(f, kGreen, kRed, [](int x, int y) { return x >= 36 && x < 64 && y >= 36 && y < 64; }, name + ", around the letter");
+            } else if (any || boxed) held(f, kClear, any ? kRed : kGreen, everywhere, name);
+            else checkCount(mixesOf(f, kClear, kRed, everywhere).soft + mixesOf(f, kClear, kGreen, everywhere).foreign, 0, name + ": nothing is drawn");
+        }
+    }
+    if (auto drawn = live(sceneJson(text(R"("A")", R"(, "alpha": 0.5, "opaquebackground": true, "backgroundcolor": "0 1 0", "padding": 5)")), files, {}, kTextAssets); drawn) {
+        const Rgba onIt = mixed(mixed(kClear, kGreen, 0.5), kRed, 0.5), got = sizedAt(*drawn, 0).at(50, 50);
+        check(std::abs(got.r - onIt.r) <= 3 && std::abs(got.g - onIt.g) <= 3 && std::abs(got.b - onIt.b) <= 3, std::format("half clear words on a half clear box take no more of its colour than it shows: {} {} {}, not {} {} {}", got.r, got.g, got.b, onIt.r, onIt.g, onIt.b).c_str());
+    }
+    for (const bool outlined : {false, true}) {
+        // A font whose letters are twice as high as it says: the letter from 35 down to 55, its box from 45 and from 20 to 80 across; an outline 8 farther each way.
+        const std::string blue = member(look::kOutline, "true") + member(look::kOutlineWidth, "4") + member(look::kOutlineColor, R"("0 0 1")");
+        auto drawn = live(sceneJson(text(R"("A")", R"(, "opaquebackground": true, "backgroundcolor": "0 1 0", "padding": "10 0")" + (outlined ? blue : ""))), joined({{{"fonts/block.ttf", blockFont({.ascent = 500})}}, spread}), {}, kTextAssets);
+        if (!drawn) return;
+        const Frame f = sizedAt(*drawn, 0);
+        const std::string name = outlined ? "an outlined letter past its box" : "a letter past its box";
+        held(f, kClear, outlined ? kBlue : kRed, [&](int x, int y) { return y < (outlined ? 29 : 40) && x >= 46 && x < 54; }, name, 5);
+        held(f, kClear, kGreen, [&](int x, int y) { return (x < 27 || x >= 73) && y >= 49 && y < 52; }, name + ", the box to its sides", 5);
+    }
+    {
+        // An outline of 3 units that grows, on a canvas with room for it; under it a shadow alone, from 70 to 90 across.
+        const std::string grows = member(look::kOutline, "true") + member(look::kOutlineColor, R"("0 1 0")") + member(look::kOutlineWidth, std::format(R"({{"animation": {{"c0": [{}], "options": {{"fps": 10, "length": 20, "mode": "single"}}}}, "value": 3}})", keys({{0, 3}, {20, 5}})));
+        const std::string shadow = member(look::kShadow, "true") + member(look::kShadowRadius, "0") + member(look::kShadowColor, R"("0 0 1")") + member(look::kShadowOffset, R"("15 0")");
+        auto drawn = live(sceneJson(text(R"("A")", grows) + "," + text(R"("A")", shadow, "20 8 0")), files, {}, kTextAssets);
+        if (!drawn) return;
+        const Frame f = sizedAt(*drawn, 0);
+        held(f, kClear, kGreen, [](int x, int y) { return y < 70 && (x < 34 || x >= 66); }, "an outline that moves, without a box");
+        held(f, kClear, kBlue, [](int x, int y) { return x >= 75 && y >= 71; }, "a shadow without a box");
+    }
+    const auto shadowed = [](double off, double radius, double opacity = 1) {
+        return member(look::kShadow, "true") + member(look::kShadowColor, R"("0 0 1")") + member(look::kShadowRadius, std::format("{}", radius)) + member(look::kShadowOpacity, std::format("{}", opacity)) + member(look::kShadowOffset, std::format(R"("{} 0")", off));
+    };
+    // The letter from 40 to 60, its shadow 60 to the right, so that the two colours meet by 80, or nearer to the letter where the shadow is soft.
+    const auto beside = [](int x, int) { return x < 66; };
+    const auto past = [](int x, int) { return x >= 90; };
+    for (const auto& [name, radius] : {std::pair{"a letter with a shadow", 0.0}, {"a letter with a soft shadow", 3.0}}) {
+        auto drawn = live(sceneJson(text(R"("A")", shadowed(30, radius))), files, {}, kTextAssets);
+        if (!drawn) return;
+        const Frame f = sizedAt(*drawn, 0);
+        held(f, kClear, kRed, beside, std::string(name) + ", away from it", 100);
+        held(f, kClear, kBlue, past, std::string(name) + ", the shadow itself", 100);
+    }
+    {
+        // An outline of 5 units: from 30 to 70, its shadow from 90 to 130.
+        const std::string green = member(look::kOutline, "true") + member(look::kOutlineWidth, "5") + member(look::kOutlineColor, R"("0 1 0")");
+        auto drawn = live(sceneJson(text(R"("A")", green + shadowed(30, 0))), files, {}, kTextAssets);
+        if (!drawn) return;
+        const Frame f = sizedAt(*drawn, 0);
+        held(f, kClear, kGreen, [](int x, int y) { return x < 70 && (x < 35 || y < 35 || y >= 65); }, "an outlined letter with a shadow, away from it", 100);
+        held(f, kClear, kBlue, past, "an outlined letter with a shadow, the shadow itself", 100);
+    }
+    {
+        // A box from 30 to 70, which the shadow lies past.
+        auto drawn = live(sceneJson(text(R"("A")", R"(, "opaquebackground": true, "backgroundcolor": "0 1 0", "padding": 5)" + shadowed(30, 0))), files, {}, kTextAssets);
+        if (!drawn) return;
+        const Frame f = sizedAt(*drawn, 0);
+        held(f, kClear, kGreen, [](int x, int y) { return x < 74 && (x < 34 || x >= 66 || y < 34 || y >= 66); }, "a box with a shadow past it, around the box", 100);
+        held(f, kClear, kBlue, [](int x, int) { return x >= 95; }, "a box with a shadow past it, the shadow itself", 100);
+    }
+    for (const double off : {30.0, 2.0}) {
+        auto drawn = live(sceneJson(text(R"("A")", shadowed(off, 0, 0))), files, {}, kTextAssets);
+        if (!drawn) return;
+        held(sizedAt(*drawn, 0), kClear, kRed, everywhere, std::format("a letter with a shadow of opacity 0, {} off", off), 100);
+    }
+    {
+        // The shadow, from 70 to 90, softens by 33 to each side: its last bit, too thin to be seen, ends just past the letter's left edge.
+        auto drawn = live(sceneJson(text(R"("A")", shadowed(15, 16.5))), files, {}, kTextAssets);
+        if (!drawn) return;
+        held(sizedAt(*drawn, 0), kClear, kRed, [](int x, int y) { return x < 40 && y >= 46 && y < 54; }, "a letter under the last of a soft shadow", 20);
+    }
+    {
+        // Letters from 10 to 30 and from 150, the first one's shadow from 42 to 62, and an effect that reaches 20.
+        auto drawn = live(sceneJson(text(R"("A      A")", shadowed(16, 0), "5 25 0")), wide, {}, kTextAssets);
+        if (!drawn) return;
+        held(sizedAt(*drawn, 0), kClear, kBlue, [](int x, int) { return x >= 62 && x < 82; }, "a shadow under a wider effect", 100);
+    }
+}
+
+// GOAL (P4.738): a box turned off under an effect is gone in every later frame, not in the first alone, and is back in each once turned on again.
+// WHY-THIS-SHAPE: a value left unwritten shows what an earlier frame left in its place, which takes turns between frames; so nine frames with the box come first and nine without after, each held whole against a scene that never showed one.
+// CONTROL: control_batch.sh 2026-12-29 (T88b), each restored green, Lavapipe, --phase textBoxOff, backend/daemon/we_render/scene_renderer.cpp: fillUniforms() leaving TextBoxColor unwritten where no box shows (b_stale) -> "FAIL: frames after the box was turned off that are not as if it never was on"; boxShown() false for good once it was turned off (b_gone) -> "frames after it was turned on again without it".
+void textBoxOff()
+{
+    const Files files = joined({kBlock, effectFiles("spread", R"({"material": "materials/effects/spread.json"})", "", {{"spread", kSpreadEffect}})});
+    const std::string scene = sceneJson(square(std::string(R"(, "opaquebackground": {"user": "box", "value": false}, "backgroundcolor": "0 1 0", "padding": 5)") + kSpreads));
+    const auto box = [](bool on) { return setting("box", Setting::Type::Bool, on); };
+    std::optional<Frame> never;
+    for (const bool ever : {false, true}) {
+        const Setting start[] = {box(ever)};
+        auto drawn = live(scene, files, start, kTextAssets);
+        if (!drawn) return;
+        if (!ever) {
+            never = sizedAt(*drawn, 0);
+            checkPixel(*never, 50, 50, kRed, "the words are drawn without a box");
+            checkPixel(*never, 34, 34, kClear, "nothing lies around them");
+            continue;
+        }
+        const Frame with = sizedAt(*drawn, 0);
+        check(with.at(35, 50).g > 220 && with.at(35, 50).b < 20, "the box shows");
+        const auto differ = [&](const Frame& from) {
+            int frames = 0;
+            for (int i = 0; i < 9; ++i) frames += sizedAt(*drawn, 0).bgra != from.bgra;
+            return frames;
+        };
+        checkCount(differ(with), 0, "frames in which the box is not as in the first");
+        drawn->renderer->apply(std::array{box(false)});
+        checkCount(differ(*never), 0, "frames after the box was turned off that are not as if it never was on");
+        drawn->renderer->apply(std::array{box(true)});
+        checkCount(differ(with), 0, "frames after it was turned on again without it");
+    }
+}
+
+// GOAL (P4.739): a trail on a text carries on while the text's outline pulses or its shadow moves, and one whose outline first grows wide carries on from its second pulse.
+// WHY-THIS-SHAPE: the trail shows a fifth more at each new time, all over the layer's canvas: 51, 102, 153, 204, 255. One that starts again falls back to 51. The wide pulse may start it again as it first grows, so only its later pulses are held to never falling.
+// COVERAGE-ASSERT: the times at which it was read are counted.
+// CONTROL: control_batch.sh 2026-12-29 (T88b), each restored green, Lavapipe, --phase textTrail, backend/daemon/we_render/scene_renderer.cpp: areaFor() always giving what is drawn now (tr_area) -> "FAIL: a trail carries on while its text's outline pulses"; a moving offset not counted in lookMoves (tr_shadow) -> "... while its text's shadow moves"; areaFor() giving a new room each time instead of keeping the larger one (tr_back) -> "... through every pulse after the first wide one" (again T88c, 2026-12-30).
+void textTrail()
+{
+    const Files files = joined({kBlock, trailFiles()});
+    const auto pulse = [](const char* value, double least, double most) {
+        return std::format(R"({{"animation": {{"c0": [{}], "c1": [{}], "options": {{"fps": 10, "length": 6, "mode": "loop"}}}}, "value": {}}})", keys({{0, least}, {3, most}, {6, least}}), keys({{0, 0}, {6, 0}}), value);
+    };
+    const auto text = [](int id, const char* origin, const std::string& more) {
+        return std::format(R"({{"id": {}, "text": "A", "font": "fonts/block.ttf", "pointsize": 2.4, "origin": "{}", "effects": [{{"file": "effects/trail/effect.json"}}]{}}})", id, origin, more);
+    };
+    const auto outline = [&](double most) { return member(look::kOutline, "true") + member(look::kOutlineWidth, pulse("2", 2, most)); };
+    {
+        auto drawn = live(sceneJson(text(1, "25 25 0", outline(7)) + "," + text(2, "75 25 0", member(look::kShadow, "true") + member(look::kShadowRadius, "0") + member(look::kShadowOffset, pulse(R"("2 0")", 2, 7)))), files, {}, kTextAssets);
+        if (!drawn) return;
+        std::array<std::string, 2> wrong;
+        int read = 0;
+        for (int tenth = 0; tenth < 14; ++tenth) {
+            const Frame f = sizedAt(*drawn, tenth / 10.0);
+            for (std::size_t i = 0; i < 2; ++i, ++read) {
+                const int got = f.at(i == 0 ? 50 : 150, 50).r;
+                if (std::abs(got - std::min(51 * (tenth + 1), 255)) > 3) wrong[i] += std::format(" {} at {:.1f} s", got, tenth / 10.0);
+            }
+        }
+        check(wrong[0].empty(), ("a trail carries on while its text's outline pulses:" + wrong[0]).c_str());
+        check(wrong[1].empty(), ("a trail carries on while its text's shadow moves:" + wrong[1]).c_str());
+        checkCount(read, 28, "both trails were read at every time");
+    }
+    auto drawn = live(sceneJson(text(1, "50 25 0", outline(40))), files, {}, kTextAssets);
+    if (!drawn) return;
+    std::string fell;
+    int read = 0;
+    for (int tenth = 0; tenth < 30; ++tenth) {
+        const int got = sizedAt(*drawn, tenth / 10.0).at(100, 50).r;
+        if (tenth < 10) continue;
+        ++read;
+        if (std::abs(got - 255) > 3) fell += std::format(" {} at {:.1f} s", got, tenth / 10.0);
+    }
+    check(fell.empty(), ("a trail carries on through every pulse after the first wide one:" + fell).c_str());
+    checkCount(read, 20, "the later pulses were read");
+}
+
+// GOAL (P4.740): short of text memory, a small text beside large ones stays sharp; a look turned off gives its room to a text that grows; all texts together stay within their share while a look moves and another text grows; and pictures are not made again at every frame of a pulse, nor at all at rest.
+// WHY-THIS-SHAPE: the large texts are of the ground's colour, so all that shows is the small one, a square of 20 pixels: two from its edges it is whole, and gone two past them. The rest is read as textGivesBack reads it, by the texts' bytes and the images made. What a picture takes is worked out: four bytes a pixel with a look, one without, and 8 Mi pixels at most.
+// COVERAGE-ASSERT: the frames in which the texts were truly short are counted.
+// CONTROL: control_batch.sh 2026-12-29 (T88b), each restored green, Lavapipe, --phase textShare, backend/daemon/we_render/scene_renderer.cpp. fitTexts(): every text drawn as many steps smaller (sh_equal) -> "FAIL: a small text beside large ones ..."; pictures of a look turned off never trimmed (sh_trim) -> "a look turned off gives its room ..."; a kept picture counted at the size its look needs now (sh_share) -> "the texts stay within their share ...". refreshTexts() drawing one that fell short again each time (sh_rest) -> "an outline that pulses ..." and "at rest no picture is made again".
+void textShare()
+{
+    constexpr std::uint64_t kShare = wallpaperx::we::kSceneTextBudgetBytes;
+    const auto size = [](const char* name, double value) { return setting(name, Setting::Type::Slider, value); };
+    const auto mib = [](std::uint64_t bytes) { return double(bytes) / (1 << 20); };
+    const auto large = [](int id, const std::string& more) { return std::format(R"({{"id": {}, "text": "AA", "font": "fonts/block.ttf", "pointsize": 60, "origin": "50 25 0", "color": "0.1 0.2 0.3"{}}})", id, more); };
+    const auto prepared = [](Live& scene) {
+        scene.renderer->prepare(200, 100, CanvasShortfall::DrawSmaller);
+        return scene.renderer->textBytes();
+    };
+    const std::string plainOutline = member(look::kOutline, "true") + member(look::kOutlineWidth, "4") + member(look::kOutlineColor, R"("0.1 0.2 0.3")");
+    {
+        std::string objects;
+        for (int id = 2; id <= 5; ++id) objects += large(id, plainOutline + R"(, "scale": "8 8 1")") + ",";
+        auto drawn = live(sceneJson(objects + square("", "1 1 1")), kBlock, {}, kTextAssets);
+        if (!drawn) return;
+        const std::uint64_t bytes = prepared(*drawn);
+        const Frame f = drawn->again();
+        int soft = 0;
+        for (std::uint32_t y = 0; y < f.height; ++y) for (std::uint32_t x = 0; x < f.width; ++x) {
+            const bool inside = x >= 42 && x < 58 && y >= 42 && y < 58, near2 = x >= 38 && x < 62 && y >= 38 && y < 62;
+            if (inside || !near2) soft += !near(f.at(x, y), inside ? kWhite : kClear);
+        }
+        std::printf("we_render_test: textShare: the texts take %.1f MiB, the small one soft in %d pixels\n", mib(bytes), soft);
+        check(bytes > kShare * 7 / 8 && bytes <= kShare, "large texts fill the room there is");
+        checkCount(soft, 0, "a small text beside large ones that are short of room is sharp");
+    }
+    {
+        // Two with a soft shadow 256 wide around 500 by 250 units, at two pixels a unit: 12.5 MiB each, and half of one without. Three more are to have 8 each.
+        std::string objects;
+        for (int id = 1; id <= 5; ++id) {
+            objects += (id > 1 ? "," : "") + large(id, id > 2 ? std::string(R"(, "scale": {"user": "size", "value": "1 1 1"})")
+                                                              : member(look::kShadow, R"({"user": "shadow", "value": true})") + member(look::kShadowRadius, "256") + member(look::kShadowColor, R"("0.1 0.2 0.3")"));
+        }
+        const auto shadow = [](bool on) { return setting("shadow", Setting::Type::Bool, on); };
+        const Setting start[] = {size("size", 1), shadow(true)};
+        auto drawn = live(sceneJson(objects), kBlock, start, kTextAssets);
+        if (!drawn) return;
+        const std::uint64_t with = prepared(*drawn);
+        drawn->renderer->apply(std::array{shadow(false)});
+        const std::uint64_t off = prepared(*drawn);
+        drawn->renderer->apply(std::array{size("size", 8)});
+        const std::uint64_t grown = prepared(*drawn);
+        std::printf("we_render_test: textShare: %.1f MiB with two shadows, %.1f with them off, %.1f once three others grew\n", mib(with), mib(off), mib(grown));
+        check(with > (24u << 20) && off == with, "the shadows take most of the room, and keep it while nobody wants it");
+        check(grown > (24u << 20) && grown < (27u << 20), "a look turned off gives its room to texts that grow, which are as sharp as without it");
+    }
+    {
+        // The outline goes from 200 to 30 and back five times, until frame 150; the third text grows from frame 20 to 40.
+        const std::string way = R"("options": {"fps": 30, "length": 300, "mode": "single"})";
+        const std::string pulses = member(look::kOutline, "true") + member(look::kOutlineColor, R"("0.1 0.2 0.3")") + member(look::kOutlineWidth, std::format(R"({{"animation": {{"c0": [{}], {}}}, "value": 200}})", keys({{0, 200}, {15, 30}, {30, 200}, {45, 30}, {60, 200}, {75, 30}, {90, 200}, {105, 30}, {120, 200}, {135, 30}, {150, 200}}), way));
+        const std::string grows = std::format(R"({{"animation": {{"c0": [{}], {}}}, "value": 20}})", keys({{0, 20}, {20, 20}, {40, 150}, {300, 150}}), way);
+        const auto rows = [](int id, const std::string& points, const std::string& more) { return std::format(R"({{"id": {}, "text": "AAAA", "font": "fonts/block.ttf", "pointsize": {}, "origin": "50 25 0", "color": "0.1 0.2 0.3"{}}})", id, points, more); };
+        auto drawn = live(sceneJson(rows(1, "100", pulses) + "," + rows(2, "100", member(look::kOutline, "true") + member(look::kOutlineWidth, "60")) + "," + rows(3, grows, member(look::kOutline, "true") + member(look::kOutlineWidth, "6"))), kBlock, {}, kTextAssets);
+        if (!drawn) return;
+        std::uint64_t most = 0;
+        // Frames in which the texts took nearly all there is, and those that made a picture: while the outline alone moves, and at rest.
+        int shortOfRoom = 0, moving = 0, resting = 0;
+        for (int frame = 0; frame < 200; ++frame) {
+            const int images = g_imagesCreated;
+            drawn->renderer->setTime(frame / 30.0);
+            const std::uint64_t bytes = prepared(*drawn);
+            drawUnwaited(*drawn);
+            most = std::max(most, bytes);
+            shortOfRoom += bytes > kShare * 7 / 8;
+            if (g_imagesCreated == images) continue;
+            moving += frame >= 60 && frame < 150;
+            resting += frame >= 155;
+        }
+        std::printf("we_render_test: textShare: at most %.2f MiB, short in %d of 200 frames; pictures made in %d of 90 while the outline pulsed, in %d of 45 at rest\n", mib(most), shortOfRoom, moving, resting);
+        check(most <= kShare, std::format("the texts stay within their share while a look moves and another text grows: {:.2f} MiB", mib(most)).c_str());
+        check(shortOfRoom > 150, "they were short of room");
+        check(moving <= 30, "an outline that pulses has its picture made again now and then, not at every frame");
+        checkCount(resting, 0, "at rest no picture is made again");
+    }
 }
 
 // GOAL (P4.329, P4.330): an HDR scene's glow starts from its HDR threshold, lowered to take from a pixel of full brightness
@@ -8024,7 +8633,7 @@ void hdrGlow()
 //       set -> "words without a limit stay on one row"; maxRows not read -> "rows past the limit are left
 //       out"; the ellipsis always, then never, added -> "... only when asked: 224, 224", "222, 222"; every
 //       row placed by the widest -> "centred text ..."; the vertical edge turned over -> "text aligned left
-//       and top ..."; the box without its side padding -> "padding widens the box and moves no row".
+//       and top ..."; the box without its side padding -> "padding widens the box and moves no row". wrap()'s and no limit set: again T88b, 2026-12-29.
 void textRows()
 {
     const auto text = fontFixture({{"fonts/block.ttf", blockFont()}}, "fonts/block.ttf");
@@ -8115,9 +8724,9 @@ void textRows()
     check(wide.width <= wallpaperx::we::kMaxTextPictureSide && wide.width > wallpaperx::we::kMaxTextPictureSide * 9 / 10,
           ("a picture's side is kept within its bound: " + std::to_string(wide.width)).c_str());
     const auto large = measured(square);
-    const std::size_t bytes = std::size_t(large.width) * large.height;
-    check(bytes <= wallpaperx::we::kMaxTextPictureBytes && bytes > wallpaperx::we::kMaxTextPictureBytes * 9 / 10,
-          ("a picture's area is kept within its bound: " + std::to_string(bytes)).c_str());
+    const std::size_t pixels = std::size_t(large.width) * large.height;
+    check(pixels <= wallpaperx::we::kMaxTextPicturePixels && pixels > wallpaperx::we::kMaxTextPicturePixels * 9 / 10,
+          ("a picture's area is kept within its bound: " + std::to_string(pixels)).c_str());
 }
 
 // GOAL: a number in a right-to-left row reads left to right and stands on the side its place in the row
@@ -8146,7 +8755,7 @@ void textRows()
 //       shown -> "blank rows ..."; `cut` false at a blank row -> "words left out past a blank row ..."; no
 //       search -> "a marked row keeps ..."; no lone mark -> "a mark alone ...". widthOf() by advances -> "a
 //       row whose ink runs far ..."; holds() by FT_Get_Char_Index -> both symbol lines; wrap()'s while made
-//       if -> "a word still wider than a row ...".
+//       if -> "a word still wider than a row ...". This, no search and no lone mark: again T88b, 2026-12-29.
 void textCharacters()
 {
     // The one system font: characters the scene's lacks (gimel, Z, and some that show nothing), and some it
@@ -8234,6 +8843,120 @@ void textCharacters()
     if (uneven) check(uneven->lay("A AA2", 42) == uneven->lay("A\nAA\n2"), "a word still wider than a row after it was moved to its own is broken again");
 }
 
+// Words laid out with letters and rows set apart, an em of 10 as FontFixture::lay().
+wallpaperx::we::TextLayout spread(FontFixture& text, std::string_view words, wallpaperx::we::Vec2 spacing, std::optional<double> width = {}, bool ellipsis = false,
+                                  wallpaperx::we::TextObject::Edge edge = wallpaperx::we::TextObject::Edge::Start)
+{
+    return text.fonts.lay(text.font, {.pointSize = 2.4, .horizontal = edge, .vertical = edge, .maxWidth = width, .maxRows = ellipsis ? std::optional(1.0) : std::nullopt, .ellipsis = ellipsis, .spacing = spacing}, words);
+}
+
+// GOAL (P4.728): letters and rows lie as far apart as the scene says, none after a row's last letter; the box, a row's break, the ellipsis and the alignment go by
+//       the spaced width.
+// WHY-THIS-SHAPE: every character is 10 wide and high, so each place is a sum of tens and spaces. A break is asked for at the width three letters take and one below:
+//       a space counted after the last letter breaks the first, one not counted at all leaves the second whole.
+// CONTROL: control_batch.sh 2026-12-29 (T88a), each restored green, we_render_cpu --phase textSpacing, backend/daemon/we_render/text_picture.cpp: lay() counting a space after the last letter in a row's width (sp_box) -> "FAIL: letters lie the scene's spacing apart, none after the last"; shape() keeping one there (sp_last) -> "letters that just fit ..."; wrap() counting it at the limit (sp_fit) or lay() without its allowance for rounding (sp_exact, T88b) -> "as many letters stay ...", laying a line out
+//       without spacing (sp_wide) -> "a row breaks where ..."; lay() without the space between rows (sp_rows) -> "rows lie the scene's spacing apart ..."; the ellipsis's row without spacing (sp_dots) -> "an ellipsis after spread letters ...".
+void textSpacing()
+{
+    using Edge = wallpaperx::we::TextObject::Edge;
+    const auto text = fontFixture({{"fonts/block.ttf", blockFont()}}, "fonts/block.ttf");
+    if (!text) return;
+    // The box's left, right, top and bottom, then each letter's place.
+    const auto placed = [&](std::string_view words, wallpaperx::we::Vec2 spacing, const std::vector<long>& want, const std::string& what, Edge edge = Edge::Start, std::optional<double> width = {}, bool ellipsis = false) {
+        const auto laid = spread(*text, words, spacing, width, ellipsis, edge);
+        std::vector<long> got = {std::lround(laid.box.x0), std::lround(laid.box.x1), std::lround(laid.box.y1), std::lround(laid.box.y0)};
+        for (const auto& glyph : laid.glyphs) got.insert(got.end(), {std::lround(glyph.x), std::lround(glyph.y)});
+        check(got == want, what.c_str());
+        if (got == want) return;
+        std::fprintf(stderr, "  got");
+        for (const long number : got) std::fprintf(stderr, " %ld", number);
+        std::fprintf(stderr, "\n");
+    };
+    placed("AAA", {5, 0}, {0, 40, 0, -10, 0, -10, 15, -10, 30, -10}, "letters lie the scene's spacing apart, none after the last");
+    placed("AAA", {-4, 0}, {0, 22, 0, -10, 0, -10, 6, -10, 12, -10}, "a spacing below nothing brings letters closer");
+    placed("A\nA\nA", {0, 4}, {0, 10, 0, -38, 0, -10, 0, -24, 0, -38}, "rows lie the scene's spacing apart, none under the last");
+    placed("AAA\nA", {4, 0}, {-19, 19, 10, -10, -19, 0, -5, 0, 9, 0, -5, -10}, "centred rows that are spread have their middle on the origin", Edge::Center);
+    placed("AAA\nA", {5, 4}, {-40, 0, 24, 0, -40, 14, -25, 14, -10, 14, -10, 0}, "spread rows aligned right end at their last letter", Edge::End);
+    placed("AAA", {3, 0}, {0, 36, 0, -10, 0, -10, 13, -10, 26, -10}, "letters that just fit with their spacing stay on one row", Edge::Start, 36);
+    placed("AAAA", {3, 0}, {0, 36, 0, -20, 0, -10, 13, -10, 26, -10, 0, -20}, "as many letters stay on a row that breaks as fit with their spacing", Edge::Start, 36);
+    placed("AAA", {3, 0}, {0, 23, 0, -20, 0, -10, 13, -10, 0, -20}, "a row breaks where its letters no longer fit with their spacing", Edge::Start, 35);
+    placed("AAAAAAA", {5, 0}, {0, 40, 0, -10, 0, -10, 15, -10, 30, -10}, "an ellipsis after spread letters fits the limit with their spacing", Edge::Start, 50, true);
+}
+
+// GOAL (P4.729): spacing sets no joined letters apart: Arabic words lie as without it, also after a bracket or a minus sign and with marks the scene's font lacks; a mark stays with its letter,
+//       in the row as where a row breaks.
+// WHY-THIS-SHAPE: the font made here has beh in its joined forms, a glyph for each, which HarfBuzz joins by where a font has no tables of its own; so the glyphs show the joining and the places that nothing is torn. The mark's and bracket's
+//       font is the system's in one case. Latin letters in the same line show that spacing is on. A break is tried at every width, as which widths once dropped a mark follows from the fault.
+// COVERAGE-ASSERT: the rows broken with a mark in them are counted.
+// CONTROL: control_batch.sh 2026-12-29 (T88a), each restored green, we_render_cpu --phase textJoined, backend/daemon/we_render/text_picture.cpp: joined() knowing no script (j_script) -> "FAIL: marks of its own: an Arabic word stays joined ..."; a mark alone given no script and space let in before one (j_lone; either by itself stays green, the other holding) -> "marks from another font: one after a bracket, with marks ..."; a run with letters given that of what its mark stands on
+//       (j_base) -> "an Arabic word from another font after a mark on a bracket ..."; space before a mark in the next run (j_mark) -> "marks from another font: a mark stays at its letter"; wrap() breaking between a letter and its mark (j_break) -> "a mark goes to the next row ..."; letterStart() not passing over joiners (j_joiner) -> "a mark after a joiner ...".
+void textJoined()
+{
+    const std::string beh = "\xD8\xA8", shadda = "\xD9\x91", acute = "\xCC\x81", joiner = "\xE2\x80\x8D";
+    // Isolated 2, final 3, initial 4, medial 5.
+    const std::vector<std::pair<int, int>> letters = {{0x20, 1}, {0x28, 2}, {0x2D, 4}, {0x41, 2}, {0x628, 2}, {0xFE8F, 2}, {0xFE90, 3}, {0xFE91, 4}, {0xFE92, 5}};
+    std::vector<std::pair<int, int>> marked = letters;
+    marked.insert(std::ranges::find(marked, 0x628, &std::pair<int, int>::first), {0x301, 4});
+    marked.insert(std::ranges::find(marked, 0xFE8F, &std::pair<int, int>::first), {0x651, 3});
+    {
+        // The bracket is the scene's, the mark on it and the letters after come together from another font.
+        const OnlyFonts all({blockFont({.characters = marked})});
+        const auto text = fontFixture({{"fonts/block.ttf", blockFont({.characters = {{0x28, 2}, {0x41, 2}}})}}, "fonts/block.ttf");
+        if (!all.ready || !text) return;
+        const std::string words = "(" + shadda + beh + beh + beh;
+        const auto apart = spread(*text, words, {6, 0}), without = spread(*text, words, {});
+        check(apart == without && apart.glyphs.size() == 5, "an Arabic word from another font after a mark on a bracket stays joined");
+        if (apart != without) std::fprintf(stderr, "  %.1f wide, without %.1f\n", apart.box.x1, without.box.x1);
+    }
+    const OnlyFonts system({blockFont({.characters = {{0x301, 4}, {0x651, 3}}})});
+    if (!system.ready) return;
+    for (const bool lacks : {false, true}) {
+        const std::string name = lacks ? "marks from another font: " : "marks of its own: ";
+        const auto text = fontFixture({{"fonts/joined.ttf", blockFont({.characters = lacks ? letters : marked})}}, "fonts/joined.ttf");
+        if (!text) return;
+        const std::string word = beh + beh + beh;
+        const auto plain = spread(*text, word, {});
+        const std::string joined = text->glyphs(plain);
+        if (joined != "354") harnessFailure("the test's font shows no joined letters: " + joined);
+        for (const auto& [what, words] : std::initializer_list<std::pair<const char*, std::string>>{
+                 {"an Arabic word", word}, {"two Arabic words", word + " " + word}, {"one after a bracket, with marks", "(" + beh + shadda + beh + shadda + beh},
+                 {"one after a minus sign, with marks", "-" + beh + shadda + beh + beh}, {"one that ends with a mark", beh + beh + shadda}}) {
+            for (const double by : {6.0, -3.0}) {
+                const auto apart = spread(*text, words, {by, 0}), without = spread(*text, words, {});
+                check(apart == without && !without.empty(), (name + what + " stays joined at a spacing of " + std::to_string(int(by))).c_str());
+                if (apart != without) std::fprintf(stderr, "  %s, %.1f wide, without %s, %.1f\n", text->glyphs(apart).c_str(), apart.box.x1, text->glyphs(without).c_str(), without.box.x1);
+            }
+        }
+        const auto mixed = spread(*text, "AA " + word, {6, 0});
+        // A and A 16 apart, the word's letters 10.
+        const bool placed = mixed.glyphs.size() == 5 && std::lround(mixed.glyphs[1].x - mixed.glyphs[0].x) == 16 && std::lround(mixed.glyphs[3].x - mixed.glyphs[2].x) == 10 && std::lround(mixed.glyphs[4].x - mixed.glyphs[3].x) == 10;
+        check(placed, (name + "beside Latin letters that are set apart an Arabic word stays joined").c_str());
+
+        const std::string accented = "A" + acute;
+        const auto one = spread(*text, accented + "A", {}), wide = spread(*text, accented + "A", {6, 0});
+        const bool both = one.glyphs.size() == 3 && wide.glyphs.size() == 3;
+        check(both && std::abs((wide.glyphs[1].x - wide.glyphs[0].x) - (one.glyphs[1].x - one.glyphs[0].x)) < 0.01, (name + "a mark stays at its letter").c_str());
+        check(both && std::abs((wide.glyphs[2].x - wide.glyphs[0].x) - (one.glyphs[2].x - one.glyphs[0].x) - 6) < 0.01, (name + "the next letter is set apart from one with a mark").c_str());
+        int broken = 0;
+        // How much higher than its letter the mark is put.
+        const double above = both ? one.glyphs[1].y - one.glyphs[0].y : 0;
+        for (const auto& [what, letter] : {std::pair{"", accented}, std::pair{" after a joiner", "A" + joiner + acute}}) {
+            std::string alone;
+            for (int width = 5; width <= 80; ++width) {
+                const auto laid = spread(*text, letter + letter + letter + letter, {6, 0}, width);
+                if (laid.glyphs.size() != 8) alone += std::format(" {}:{}", width, laid.glyphs.size());
+                else broken += laid.glyphs[6].y < laid.glyphs[0].y - 1;
+                for (std::size_t i = 1; i < laid.glyphs.size(); i += 2) {
+                    if (!both || std::abs(laid.glyphs[i].y - laid.glyphs[i - 1].y - above) > 0.01) alone += std::format(" {}", width);
+                }
+            }
+            check(alone.empty(), (name + "a mark" + what + " goes to the next row with its letter").c_str());
+            if (!alone.empty()) std::fprintf(stderr, "  not at widths%s\n", alone.c_str());
+        }
+        check(broken > 60, (name + "rows with marks were broken: " + std::to_string(broken)).c_str());
+    }
+}
+
 // GOAL: a direction mark after a space past the width limit makes no row, takes no row's place, and leaves
 //       nothing to mark with an ellipsis: the text is laid out as without the mark.
 // WHY-THIS-SHAPE: whole layouts compared, as a blank row draws nothing and shows only in the box and in
@@ -8244,6 +8967,7 @@ void textCharacters()
 //       four lines FAIL; a row's trailing marks not dropped -> "FAIL: nor does the mark that ends a
 //       right-to-left part". "a mark left over is no text left out" is held by two rules, and stays green
 //       under either of them broken alone: the first break, with shows() taking a mark as shown too -> red.
+//       All three again T88b, 2026-12-29.
 void textMarksAtLimit()
 {
     const auto text = fontFixture({{"fonts/block.ttf", blockFont()}}, "fonts/block.ttf");
@@ -8664,7 +9388,7 @@ int g_textsRendered = 0;
 // WHY-THIS-SHAPE: "A" is one full square of the test's font and "AA" two, so the second square is lit or not; the particles live a tenth of a second, so what is seen is where they start now. That it is not drawn again is counted where FreeType fills an outline, and that counter is seen to
 //       move as the words do. Nothing runs but the frames nextChange() asks for in the case with no words, as there nothing else would ask.
 // CONTROL: lookAtText() never finding other words (w_deaf) -> "FAIL: a setting's new words ..."; always finding them (w_again) -> "FAIL: a text that stays the same is drawn once"; lookDue() owing nothing for new words (w_due) -> "FAIL: words where there were none ask for a frame"; stands() never (w_stands) -> "FAIL: ... told to
-//       follow nothing"; look() showing a sheet's first frame alone (w_sheet) -> "FAIL: a sheet's frame ..."; lookDue() always owing one (w_rest) -> "FAIL: a scene at rest ..."; lender() following a sheet whatever its file says (w_always) -> "FAIL: a sheet's first frame stays ..."; words that a script changed passed over (w_script) -> "FAIL: the words a script gives ...".
+//       follow nothing"; look() showing a sheet's first frame alone (w_sheet) -> "FAIL: a sheet's frame ..."; lookDue() always owing one (w_rest) -> "FAIL: a scene at rest ..."; lender() following a sheet whatever its file says (w_always) -> "FAIL: a sheet's first frame stays ..."; words that a script changed passed over (w_script) -> "FAIL: the words a script gives ...". The first two and the last again T88b, 2026-12-29, backend/daemon/we_render/scene_renderer.cpp.
 void lentWords()
 {
     const auto words = [](const char* value) { return setting("words", Setting::Type::TextInput, std::string(value)); };
@@ -8754,10 +9478,30 @@ void lentWords()
     }
 }
 
+// GOAL (P4.735): particles that take their shape from a text are given off by its outline and its shadow too, each in its colour, and by nothing between them.
+// WHY-THIS-SHAPE: the text is hidden, so all that shows is particles. Outline and shadow lie clear of each other by more than a particle's size, each graded in its middle, as the shape is taken in coarse cells.
+// CONTROL: control_batch.sh 2026-12-29 (T88a), each restored green, Lavapipe, --phase lentStyled. backend/daemon/we_render/scene_renderer.cpp wantedOf(): the text's look left out (l_plain), its colours given only with a box (l_colour) -> "FAIL: ... in its outline"; backend/daemon/we_render/text_picture.cpp, TextPainter without the shadow (l_shadow) -> "... in its shadow".
+void lentStyled()
+{
+    // White particles, so the colours are the text's: the letter from 40 to 60, its outline from 26 to 74, both again 80 to the right.
+    const Files files = fromLayers({{"on", FromLayer{.emitter = offPicture(R"("rate": 8000)"), .life = 0.2}}});
+    const std::string hidden = R"(, "visible": false)", outlined = member(look::kOutline, "true") + member(look::kOutlineWidth, "7") + member(look::kOutlineColor, R"("0 1 0")");
+    const std::string shadowed = member(look::kShadow, "true") + member(look::kShadowRadius, "0") + member(look::kShadowColor, R"("0 0 1")") + member(look::kShadowOffset, R"("40 0")");
+    for (const bool looks : {false, true}) {
+        auto drawn = live(sceneJson(square(hidden + (looks ? outlined + shadowed : ""), "0 0 0") + wayLayer(2, "on", "90 40", takes("emitterimage", 1))), files);
+        if (!drawn) return;
+        const Frame f = framesTo(*drawn, 0, 1);
+        const std::string name = looks ? "a text with an outline and a shadow gives off particles: " : "one without gives off none of them: ";
+        check(near(f.at(33, 50), looks ? kGreen : kClear) && near(f.at(50, 33), looks ? kGreen : kClear) && near(f.at(50, 67), looks ? kGreen : kClear), (name + "in its outline").c_str());
+        check(near(f.at(130, 50), looks ? kBlue : kClear) && near(f.at(113, 50), looks ? kBlue : kClear), (name + "in its shadow").c_str());
+        check(near(f.at(90, 50), kClear) && near(f.at(170, 50), kClear) && near(f.at(50, 8), kClear), (name + "nothing beside them").c_str());
+    }
+}
+
 // GOAL (P4.630): a picture on a dense mesh takes no place from six plain ones, before them in the scene or after them, and is listed as given fewer places, once a layer; of texts after pictures that take most of what there is, a long one is listed, a short one is not, and that is told anew as the words change.
 // WHY-THIS-SHAPE: every system gives off ten at once, so one whose picture was refused has none alive. 18 pictures of 2,048 by 2,048 come first, each given half of what is left at the most: what is left then holds the short text's few cells and not the long one's.
 // CONTROL: backend/daemon/we_compat/particle_picture.cpp planPicture() counting a mesh for all that is left (d_all) -> "FAIL: a dense mesh before six pictures: all seven give particles off"; not thinning one (d_refuse) -> the same; lenderFrom() not telling (d_untold) -> "FAIL: a dense mesh ... is listed once"; lookAtText()
-//       comparing with what the room is (d_room) -> "FAIL: a short text ... is not listed"; not telling anew (d_anew) -> "FAIL: a text that came to have fewer places is told once", or only as it gets fewer (d_back) -> "FAIL: a text that is short again ..."; never thinned (d_long) -> "FAIL: a long text ... is listed once".
+//       comparing with what the room is (d_room) -> "FAIL: a short text ... is not listed"; not telling anew (d_anew) -> "FAIL: a text that came to have fewer places is told once", or only as it gets fewer (d_back) -> "FAIL: a text that is short again ..."; never thinned (d_long) -> "FAIL: a long text ... is listed once". (d_room) and (d_long) again T88b, 2026-12-29, backend/daemon/we_render/scene_renderer.cpp.
 void lentBudget()
 {
     std::vector<MdlSquare> heap;
@@ -8848,7 +9592,7 @@ std::string jsonText(std::string_view text)
     }
     return out + '"';
 }
-std::string byScript(std::string_view script, const char* field = "alpha", const char* value = "1")
+std::string byScript(std::string_view script, const char* field, const char* value)
 {
     return std::format(R"(, "{}": {{"value": {}, "script": {}}})", field, value, jsonText(script));
 }
@@ -8917,7 +9661,7 @@ void checkTold(const Asks& asks, const std::string& want)
     if (*got != want) std::fprintf(stderr, "  got \"%s\"\n", got->c_str());
 }
 
-const std::string kNotYet = "partly supported, not drawn yet: ", kTiltedPicture = R"(, "perspective": true, "angles": "0.5 0 0")", kAtUnknown = R"(, "anchor": "sideways")", kSpread = R"(, "spacing": "4 0")";
+const std::string kNotYet = "partly supported, not drawn yet: ", kTiltedPicture = R"(, "perspective": true, "angles": "0.5 0 0")", kAtUnknown = R"(, "anchor": "sideways")", kSpread = R"(, "spacing": "wide")";
 const std::string kShakes = R"(, "camerashake": true)";
 Setting shown(bool on) { return setting("shown", Setting::Type::Bool, on); }
 // The figure, one bone of which has settings.
@@ -8936,15 +9680,24 @@ std::string onInit(std::string_view body) { return std::format("export function 
 //       last part joined by a comma (a_join); backend/daemon/we_scripts/script_members.h: the row's said taken away (a_create, a_align, a_dates, a_bones, a_burst, a_event); backend/daemon/we_render/scene_renderer.cpp: a shown layer taken for hidden (a_setting), a script not taken to change it (a_script), the parents not
 //       asked for their tilt (a_parent), a shader's input not said (a_input), what a setting switches on left out (a_shakeset); backend/daemon/we_compat/puppet.cpp: bones that swing not noted (a_swing).
 //       2026-12-27 (T84): backend/daemon/we_compat/scene.cpp: an unknown anchor passed over (u_word) -> "told: text kept to a side nobody knows", "anchor" taken from the table (u_table) -> "told: text kept to a side that is no word", other words for the spacing (u_once) -> "told: everything at once, much of it twice"; a_setting and a_script again -> "told: spread text a setting shows", "... a script may show".
+//       2026-12-29 (T88a), backend/daemon/we_compat/scene.cpp: a text's unknown member noted for the log alone (g_unsaid) -> "told: a blur by a name nobody knows", what stands without its switch passed over in silence (g_loose) -> "told: an outline's width without its switch", other words for the looks (g_words) -> "told: an outline that is neither on nor off".
 void gapsSaid()
 {
+    const std::string kTextLooks = "how some text looks";
     const Files bones = puppetFiles(swinging(R"({"stiffness": 0.5})"));
     const std::pair<Asks, std::string> rows[] = {
         {{"text kept to a side nobody knows", worded(1, kAtUnknown)}, "parts of a kind WallpaperX does not know"},
         {{"text kept to a side that is no word", worded(1, R"(, "anchor": 5)")}, "parts of a kind WallpaperX does not know"},
         {{"spread text a setting shows", worded(1, kSpread + R"(, "visible": {"user": "shown", "value": false})"), "", {}, {shown(true)}}, "text spacing"},
         {{"spread text a script may show", listOf({worded(1, kSpread + R"(, "visible": false)"), pictured(2, byScript("export function update(v) { if (v > 5) thisScene.getLayer('words').visible = true; return v; }"))})}, "text spacing"},
-        {{"text spacing", worded(1, R"(, "spacing": "10 0")")}, "text spacing"},
+        {{"a text spacing that is no pair", worded(1, R"(, "spacing": "10")")}, "text spacing"},
+        // P4.736
+        {{"an outline that is neither on nor off", worded(1, member(look::kOutline, "3"))}, kTextLooks},
+        {{"an outline's width that is no number", worded(1, member(look::kOutline, "true") + member(look::kOutlineWidth, R"("wide")"))}, kTextLooks},
+        {{"a shadow's colour that is none", worded(1, member(look::kShadow, "true") + member(look::kShadowColor, R"("blue")"))}, kTextLooks},
+        {{"a shadow's offset that is no pair", worded(1, member(look::kShadow, "true") + member(look::kShadowOffset, R"("4")"))}, kTextLooks},
+        {{"a blur by a name nobody knows", worded(1, member("softblur", "2"))}, kTextLooks},
+        {{"an outline's width without its switch", worded(1, member(look::kOutlineWidth, "2"))}, kTextLooks},
         {{"a tilted layer", pictured(1, kTiltedPicture)}, "tilted layers"},
         {{"a layer its parent tilts", listOf({R"({"id": 7, "angles": "0 0.5 0"})", pictured(1, R"(, "perspective": true, "parent": 7)")})}, "tilted layers"},
         {{"bones that swing", pictured(1, "", "puppet"), "", bones}, "swinging hair and clothes"},
@@ -8982,6 +9735,7 @@ void gapsSaid()
 //       asked of what has neither (s_words, s_path, s_dots); backend/daemon/we_compat/unmet_said.cpp: a layer without effects told of (s_noreach), a turn in its plane taken for a tilt (s_plane).
 //       2026-12-26 (T78a): backend/daemon/we_scripts/script_library.js, getVideoTexture() always told as missing -> "told: a picture whose script asks for its video".
 //       2026-12-27 (T84): backend/daemon/we_compat/scene.cpp: an anchor that is known told all the same (u_all) -> "told: text kept to each side", "none" too (u_none) -> "told: text kept to nothing"; s_hidden, s_group and s_setting again. 2026-12-28 (T87): s_group again.
+//       2026-12-29 (T88a), backend/daemon/we_compat/scene.cpp noteStyling() telling of members that were read (g_false) -> "told: a text with spacing, an outline, a blur and a shadow".
 void gapsSilent()
 {
     const std::string off = R"(, "visible": false)", ofSetting = R"(, "visible": {"user": "shown", "value": true})";
@@ -8992,6 +9746,10 @@ void gapsSilent()
                                        worded(5, R"(, "anchor": "center")") + ", " + worded(6, R"(, "anchor": "right")") + ", " + worded(8, R"(, "anchor": "bottomleft")") + ", " + worded(9, R"(, "anchor": "bottom")") + ", " +
                                        worded(10, R"(, "anchor": "bottomright")")},
         {"a picture with an anchor and a spacing", pictured(1, kAtUnknown + kSpread)},
+        {"a text with spacing, an outline, a blur and a shadow", worded(1, R"(, "spacing": "4 2")" + member(look::kOutline, "true") + member(look::kOutlineWidth, "2") + member(look::kOutlineColor, R"("0 1 0")") + member(look::kBlur, "true") + member(look::kBlurRadius, "1") +
+                                                                      member(look::kShadow, "true") + member(look::kShadowRadius, "2") + member(look::kShadowColor, R"("0 0 1")") + member(look::kShadowOffset, R"("4 4")") + member(look::kShadowOpacity, "0.5"))},
+        {"a text whose looks are written off", worded(1, member(look::kOutline, "false") + member(look::kBlur, "false") + member(look::kShadow, "false"))},
+        {"a hidden text with a look nobody can read", worded(1, member(look::kOutline, "3") + off)},
         {"a hidden text", worded(1, kSpread + off)},
         {"a text in a hidden group", listOf({R"({"id": 7, "visible": false})", worded(1, kSpread + R"(, "parent": 7)")})},
         {"a text a setting hides", worded(1, kSpread + ofSetting), "", {}, {shown(false)}},
@@ -12649,7 +13407,7 @@ int main(int argc, char** argv)
         {"particleHidden", particleHidden}, {"particleFacing", particleFacing}, {"particleLinked", particleLinked},
         {"ropeDrawing", ropeDrawing}, {"ropeCurve", ropeCurve}, {"ropeRefract", ropeRefract}, {"ropeLimits", ropeLimits}, {"ropeFacing", ropeFacing},
         {"childDrawing", childDrawing}, {"childOneDraw", childOneDraw}, {"childSizes", childSizes}, {"childRest", childRest}, {"childFollows", childFollows},
-        {"lentPlaces", lentPlaces}, {"lentOrders", lentOrders}, {"lentWords", lentWords}, {"lentBudget", lentBudget}, {"trailSpan", trailSpan},
+        {"lentPlaces", lentPlaces}, {"lentOrders", lentOrders}, {"lentWords", lentWords}, {"lentStyled", lentStyled}, {"lentBudget", lentBudget}, {"trailSpan", trailSpan},
         {"gapsSaid", gapsSaid}, {"gapsSilent", gapsSilent}, {"gapsShared", gapsShared}, {"gapsCrowded", gapsCrowded},
         {"anchorSides", anchorSides}, {"anchorChildren", anchorChildren}, {"anchorScreens", anchorScreens}, {"gapsOverTime", gapsOverTime}, {"gapsLent", gapsLent},
         {"childUnseen", childUnseen}, {"childScripts", childScripts}, {"childHidden", childHidden},
@@ -12661,7 +13419,7 @@ int main(int argc, char** argv)
         {"canvasFootprint", canvasFootprint}, {"screenTexel", screenTexel}, {"keptCanvasResize", keptCanvasResize}, {"deferredFree", deferredFree}, {"offScreenFirst", offScreenFirst},
         {"effectConditions", effectConditions}, {"zoomDrag", zoomDrag}, {"exactFit", exactFit}, {"fitShortOfRoom", fitShortOfRoom},
         {"fitOutOfMemory", fitOutOfMemory}, {"sceneGlow", sceneGlow},
-        {"textLayer", textLayer}, {"textEffects", textEffects}, {"textSubstitutes", textSubstitutes}, {"textBackground", textBackground},
+        {"textLayer", textLayer}, {"textStyled", textStyled}, {"textLooksFollow", textLooksFollow}, {"textThinStrokes", textThinStrokes}, {"textEdges", textEdges}, {"textBoxOff", textBoxOff}, {"textTrail", textTrail}, {"textShare", textShare}, {"textEffects", textEffects}, {"textSubstitutes", textSubstitutes}, {"textBackground", textBackground},
         {"textKeptCanvas", textKeptCanvas}, {"textRoom", textRoom}, {"textGivesBack", textGivesBack}, {"textFollowsSettings", textFollowsSettings}, {"textOffScreen", textOffScreen}, {"hdrGlow", hdrGlow},
         {"otherPicture", otherPicture}, {"otherOverFrame", otherOverFrame}, {"otherUnread", otherUnread}, {"otherAtRest", otherAtRest}, {"otherShort", otherShort}, {"otherMissing", otherMissing}, {"otherText", otherText}, {"otherUnlaid", otherUnlaid},
         {"groupLayers", groupLayers}, {"groupLook", groupLook}, {"groupEdges", groupEdges}, {"groupReadEarly", groupReadEarly}, {"groupSwitched", groupSwitched}, {"groupSharp", groupSharp}, {"groupAlone", groupAlone},
@@ -12669,7 +13427,7 @@ int main(int argc, char** argv)
     const std::vector<Phase> cpuPhases = {{"memoryLimit", memoryLimit}, {"budget", budget},           {"blocks", blocks},           {"values", values},
                                           {"planner", planner},         {"halving", halving},         {"blockDecode", blockDecode},
                                           {"stillValues", stillValues}, {"notDrawnText", notDrawnText}, {"textRows", textRows},
-                                          {"textCharacters", textCharacters}, {"textMarksAtLimit", textMarksAtLimit},
+                                          {"textCharacters", textCharacters}, {"textMarksAtLimit", textMarksAtLimit}, {"textSpacing", textSpacing}, {"textJoined", textJoined},
                                           {"textSharedCharacters", textSharedCharacters}, {"textFonts", textFonts},
                                           {"textFontNames", textFontNames}, {"textFontFiles", textFontFiles},
                                           {"musicAndSound", musicAndSound},

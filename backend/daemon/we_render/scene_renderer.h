@@ -180,6 +180,7 @@ inline constexpr std::uint64_t kSceneTextBudgetBytes = 32ull << 20;
 
 class TextFonts;
 struct TextLayout;
+struct TextLook;
 
 class SceneRenderer final : public IRenderer {
 public:
@@ -671,19 +672,19 @@ private:
     // The text layer's picture step (sixteenths of a doubling, rounded up) for views needing `scale`, where
     // pose() left it, and for those that read it needing `read` pixels a unit of its own.
     std::int16_t textStep(const TextLayer& text, Scale scale, double read = 0) const;
-    // `step`, or the nearest below it, but not below `least`, whose picture of `layout` takes no more than
+    // `step`, or the nearest below it, but not below `least`, whose picture of `layout` for `look` takes no more than
     // `room` bytes.
-    std::int16_t fittingStep(const TextLayout& layout, std::int16_t step, std::uint64_t room, std::int16_t least) const;
-    // `layout` drawn at `step`, and ready to be sent.
-    TextImage makeText(const TextLayout& layout, std::int16_t step);
+    std::int16_t fittingStep(const TextLayout& layout, const TextLook& look, std::int16_t step, std::uint64_t room, std::int16_t least) const;
+    // `layout` drawn at `step` for `look`, and ready to be sent; `ownShader`: for the shader of styled text.
+    TextImage makeText(bool ownShader, const TextLayout& layout, const TextLook& look, std::int16_t step);
     void releaseText(TextImage& image) noexcept;
-    // Every text picture whose layer's values ask other words or, for views needing `scale`, more pixels
+    // Every text picture whose layer's values ask other words, a look it does not serve or, for views needing `scale`, more pixels
     // there is room for, drawn again, and the canvases of text layers made short of room made larger where
     // there is more; with `shrink` also the pictures holding more than twice the pixels a side asked,
     // which otherwise go only where their room is wanted.
     void refreshTexts(std::optional<Scale> scale, bool shrink);
-    // Sets each plan's step, so that the pictures take no more than `share` bytes together: what each
-    // needs where there is room, whatever the others took before. What they all take then.
+    // Sets each plan's step, so that the pictures take no more than `share` bytes together: what each needs where there is room,
+    // whatever the others took before, and else at most so many bytes, as many for every one. What they all take then.
     std::uint64_t fitTexts(std::vector<TextPlan>& plans, std::uint64_t share, bool reclaim) const;
     // The layer's words as they stand; none while they are a script's placeholder.
     std::string_view wordsOf(const TextLayer& text) const;
@@ -699,8 +700,8 @@ private:
     void sendAlbums(VkCommandBuffer cmd);
     // Kept canvases made since the last frame, made transparent before anything reads them.
     void clearKept(VkCommandBuffer cmd);
-    // Gives the layer's canvases their size in its units, for its text laid out so.
-    void resizeFor(const EffectLayer& layer, const TextLayout& layout);
+    // Gives a text layer's canvases their size in its units, `size` being that of what its effects work over.
+    void resizeFor(const EffectLayer& layer, const std::array<std::uint32_t, 2>& size);
     // A pool and m_descriptorSets sets from it, not written.
     void allocateSets(VkDescriptorPool& pool, std::vector<VkDescriptorSet>& sets);
     struct VideoLayer;

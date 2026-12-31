@@ -2399,7 +2399,7 @@ void notesTold(NameWatcher& names, const we_item::Library& library) {
     // Off for good at 5 s.
     if (!library.addItem(kNotesItem, R"({"type": "scene", "file": "scene.json", "title": "Notes", "general": {"properties": {
                              "extra": {"type": "bool", "text": "Extra", "value": false}, "dial": {"type": "dial", "text": "Dial", "value": 1}}}})", files,
-                         we_item::sceneJson(R"({"id": 1, "text": "A", "font": "fonts/block.ttf", "pointsize": 2.4, "origin": "50 25 0", "spacing": "4 0"},
+                         we_item::sceneJson(R"({"id": 1, "text": "A", "font": "fonts/block.ttf", "pointsize": 2.4, "origin": "50 25 0", "spacing": "wide"},
                              {"id": 2, "image": "models/white.json", "origin": "20 25 0", "size": "10 10", "perspective": true, "angles": "0.5 0 0",
                               "visible": {"animation": {"c0": [{"frame": 0, "value": 1}, {"frame": 50, "value": 0}], "options": {"fps": 10, "length": 50, "mode": "single"}}, "value": true}},
                              {"id": 3, "image": "models/white.json", "origin": "80 25 0", "size": "10 10", "alpha": {"value": 1,

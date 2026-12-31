@@ -2,6 +2,7 @@
 
 #include "scene_renderer.h"
 
+#include "styled_text_shader.h"
 #include "text_picture.h"
 
 #include "daemon/log_escape.h"
@@ -374,6 +375,14 @@ enum class Role : std::uint8_t {
     Eye,
     ViewRight,
     ViewUp,
+    // Of a text with an outline, a blur or a shadow (styled_text_shader.h).
+    TextOutline,
+    TextShadow,
+    TextReaches,
+    TextPlace,
+    TextShadowPlace,
+    TextBoxPlace,
+    TextBoxColor,
 };
 
 // Whether the player gives the role's parameters only to a pass over particles. No default: a new role fails -Werror=switch until
@@ -419,6 +428,13 @@ constexpr bool onlyForParticles(Role role)
     case Role::Color:
     case Role::Alpha:
     case Role::Brightness:
+    case Role::TextOutline:
+    case Role::TextShadow:
+    case Role::TextReaches:
+    case Role::TextPlace:
+    case Role::TextShadowPlace:
+    case Role::TextBoxPlace:
+    case Role::TextBoxColor:
     case Role::Bones:
         return false;
     }
@@ -695,6 +711,13 @@ Role roleOf(std::string_view name)
     if (name == "g_EyePosition") return Role::Eye;
     if (name == "g_ViewRight") return Role::ViewRight;
     if (name == "g_ViewUp") return Role::ViewUp;
+    if (name == "g_TextOutlineColor") return Role::TextOutline;
+    if (name == "g_TextShadowColor") return Role::TextShadow;
+    if (name == "g_TextLook") return Role::TextReaches;
+    if (name == "g_TextPlace") return Role::TextPlace;
+    if (name == "g_TextShadowPlace") return Role::TextShadowPlace;
+    if (name == "g_TextBoxPlace") return Role::TextBoxPlace;
+    if (name == "g_TextBoxColor") return Role::TextBoxColor;
     if (soundBands(name)) return Role::Sound;
     switch (layersOwn(name)) {
     case LayersOwn::None: break;
@@ -954,6 +977,7 @@ std::string mebibytes(std::uint64_t bytes) { return std::format("{:.1f} MiB", do
 // A layer's corners in its own units, before scale and rotation: which point of it sits on its origin.
 struct Corners {
     double x0, y0, x1, y1;
+    bool operator==(const Corners&) const = default;
 };
 Corners corners(Alignment alignment, double w, double h)
 {
@@ -965,10 +989,27 @@ Corners corners(const TextBox& box) { return {box.x0, box.y0, box.x1, box.y1}; }
 
 // What a text layer's effects work over: all it draws, to whole units, with a clear one around. Not its
 // picture's rectangle, whose edges move with the size the picture is drawn at.
-Corners effectRect(const TextLayout& layout)
+Corners effectRect(const TextLayout& layout, const TextLook& look)
 {
-    const TextBox all = layout.covered();
+    const TextBox all = layout.covered(look);
     return {std::floor(all.x0) - 1, std::floor(all.y0) - 1, std::ceil(all.x1) + 1, std::ceil(all.y1) + 1};
+}
+
+Corners around(const Corners& a, const Corners& b) { return {std::min(a.x0, b.x0), std::min(a.y0, b.y0), std::max(a.x1, b.x1), std::max(a.y1, b.y1)}; }
+
+// That with room for a look that moves, its shadow going any way.
+Corners roomyRect(const TextLayout& layout, TextLook look)
+{
+    if (!look.moves) return effectRect(layout, look);
+    look.outline = roomFor(look.reach());
+    look.blur = 0;
+    if (!look.shadow) return effectRect(layout, look);
+    const Vec2& off = look.shadow->offset;
+    const double x = roomFor(std::abs(off[0])), y = roomFor(std::abs(off[1]));
+    look.shadow = {0, {x, y}};
+    const Corners there = effectRect(layout, look);
+    look.shadow->offset = {-x, -y};
+    return around(there, effectRect(layout, look));
 }
 
 // The canvas a layer's picture is drawn into for its effects: its own size, each side within what the
@@ -1037,6 +1078,10 @@ constexpr std::string_view kComposeShader = "genericimage2";
 // colour, brightness and opacity as g_Color4. The picture reads as white of the words' coverage, so
 // every blend mode an image layer has works on text.
 const MaterialPass kTextPass{.shader = std::string(kComposeShader), .blending = Blending::Translucent, .combos = {{"VERSION", 2}}};
+// The words of one that has, or may come to have, an outline, a blur or a shadow; and on the layer's own canvas, without and with the box.
+const MaterialPass kStyledTextPass{.shader = kStyledTextShader, .blending = Blending::Translucent};
+const MaterialPass kStyledTextOnCanvas{.shader = kStyledTextShader, .blending = Blending::Translucent, .combos = {{"ONCANVAS", 1}}};
+const MaterialPass kStyledTextOnBox{.shader = kStyledTextShader, .blending = Blending::Normal, .combos = {{"ONCANVAS", 1}}};
 // An effect's bind naming what the layer looked like when the effect began.
 constexpr std::string_view kPrevious = "previous";
 constexpr std::string_view kTargetPrefix = "_rt_";
@@ -1547,20 +1592,14 @@ struct SceneRenderer::ParticleOwner {
 };
 
 // A text layer's picture.
-struct SceneRenderer::TextImage {
+struct SceneRenderer::TextImage : TextPictureShape {
     AllocatedImage image;
     VkImageView view = VK_NULL_HANDLE;
-    std::uint32_t width = 0;
-    std::uint32_t height = 0;
     // What it was drawn at, View::canvasScale's units: what its view needs, or less where there was no
     // room. Kept with no image too, for the next words to start from.
     std::int16_t step = 0;
-    // Where it lies, in the layer's units.
-    TextBox rect;
     // Its pixels until a frame sends them to the image; none once one has.
     AllocatedBuffer staging;
-
-    std::uint64_t bytes() const { return std::uint64_t(width) * height; }
 };
 
 // An album picture as held on the GPU; `of` null for none.
@@ -1590,6 +1629,26 @@ struct SceneRenderer::TextLayer {
     Resolved<bool> filled;
     Resolved<Vec3> backgroundColor;
     Resolved<double> backgroundBrightness;
+    Resolved<Vec2> spacing;
+    Resolved<bool> outline;
+    Resolved<double> outlineWidth;
+    Resolved<Vec3> outlineColor;
+    Resolved<bool> blur;
+    Resolved<double> blurRadius;
+    Resolved<bool> shadow;
+    Resolved<double> shadowRadius;
+    Resolved<Vec3> shadowColor;
+    Resolved<Vec2> shadowOffset;
+    Resolved<double> shadowOpacity;
+    // It has an outline, a blur or a shadow, or may come to have one: else it is drawn without, whatever its values.
+    bool styled = false;
+    // Drawn by the shader for those: one that is styled, and one on a canvas with its box, which only that shader lays under
+    // words that are partly clear.
+    bool ownShader = false;
+    // TextLook::moves, of any it has: keyframes or a script change how far it reaches, or where its shadow lies.
+    bool lookMoves = false;
+    // `area` stands still while that does. Not of one another layer reads, which shows all of it as large as itself.
+    bool areaStands = false;
     // A script writes its words: which of the scripts' fields they are, where the scripts are run; and whether it
     // takes them from the music playing.
     bool scripted = false;
@@ -1603,6 +1662,10 @@ struct SceneRenderer::TextLayer {
     TextLayout layout;
     // Of `layout`; no image while that is empty.
     TextImage picture;
+    // As lookAt() gives it, and what `picture` and `area` have room for: how the words are painted.
+    TextLook look;
+    // What the layer's effects work over, as areaFor() gave it: its canvases are of this size, and drawn into by it.
+    Corners area{};
     // As showNodes() left it: its picture is drawn, on the layer itself or into what another reads.
     mutable bool seen = false;
 
@@ -1626,7 +1689,49 @@ struct SceneRenderer::TextLayer {
         if (valueAt(limitWidth, at)) style.maxWidth = valueAt(maxWidth, at);
         if (valueAt(limitRows, at)) style.maxRows = valueAt(maxRows, at);
         style.ellipsis = valueAt(ellipsis, at);
+        style.spacing = valueAt(spacing, at);
         return style;
+    }
+    TextLook lookAt(const Moment& at) const
+    {
+        TextLook out;
+        if (!styled) return out;
+        const bool outlined = valueAt(outline, at), blurred = valueAt(blur, at), shadowed = valueAt(shadow, at);
+        if (outlined) out.outline = valueAt(outlineWidth, at);
+        if (blurred) out.blur = valueAt(blurRadius, at);
+        if (shadowed) out.shadow = {valueAt(shadowRadius, at), valueAt(shadowOffset, at)};
+        out.moves = lookMoves && (outlined || blurred || shadowed);
+        return out.bounded();
+    }
+    // For `laid` and `worn`: with room while it moves, and no smaller than the one before while the words stand.
+    Corners areaFor(const TextLayout& laid, const TextLook& worn, bool anew) const
+    {
+        const Corners now = effectRect(laid, worn);
+        if (!areaStands) return now;
+        if (anew) return roomyRect(laid, worn);
+        return around(area, now) == area ? area : around(area, roomyRect(laid, worn));
+    }
+    // What `worn` is painted with over letters of `own` colour, which without an outline is the outline's too.
+    TextColors colorsOf(const TextLook& worn, const Vec3& own, const Moment& at) const
+    {
+        TextColors out{own, worn.outline > 0 ? valueAt(outlineColor, at) : own, {}};
+        if (!worn.shadow) return out;
+        const Vec3 cast = valueAt(shadowColor, at);
+        out.shadow = {cast[0], cast[1], cast[2], std::max(valueAt(shadowOpacity, at), 0.0)};
+        return out;
+    }
+    Vec3 boxColor(const Moment& at) const { return valueAt(backgroundColor, at) * valueAt(backgroundBrightness, at); }
+    // What its canvas holds where nothing of it lies, its letters being of `own` colour: that of what is outermost, wholly clear,
+    // so that an effect mixing across the edge leaves no dark rim. With a shadow the words' draw covers it all, and tells which is.
+    std::array<double, 4> clearColor(const Vec3& own, const Moment& at) const
+    {
+        if (boxShown(at)) {
+            const Vec3 box = boxColor(at);
+            return {box[0], box[1], box[2], 0};
+        }
+        if (layout.empty()) return {};
+        const Vec3 outermost = colorsOf(look, own, at).outline;
+        return {outermost[0], outermost[1], outermost[2], 0};
     }
     // The box behind the words shows, with or without any.
     bool boxShown(const Moment& at) const
@@ -1640,8 +1745,14 @@ struct SceneRenderer::LentText {
     std::string_view fontName;
     std::string_view words;
     TextStyle style;
-    // The ink's and the box's, of words on a box: the picture has them already.
-    std::optional<std::array<ParticleVec, 2>> painted;
+    TextLook look;
+    // Of words on a box, or with an outline or a shadow: the picture has their colours already.
+    struct Paint {
+        TextColors words;
+        std::optional<ParticleVec> box;
+        bool operator==(const Paint&) const = default;
+    };
+    std::optional<Paint> painted;
 
     bool operator==(const LentText&) const = default;
 };
@@ -1668,11 +1779,14 @@ struct SceneRenderer::Lender {
         std::string fontName;
         std::string words;
         TextStyle style;
-        std::optional<std::array<ParticleVec, 2>> painted;
+        TextLook look;
+        std::optional<LentText::Paint> painted;
 
-        bool operator==(const LentText& other) const { return LentText{fontName, words, style, painted} == other; }
+        bool operator==(const LentText& other) const { return LentText{fontName, words, style, look, painted} == other; }
     };
     std::optional<Made> made;
+    // Of the text's `layout`, kept while its colours or its look may change without its words.
+    std::optional<TextPicture> drawn;
     std::optional<double> looked;
     // As PicturePlan's; of a text as it was last made.
     bool thinned = false;
@@ -1704,6 +1818,14 @@ struct SceneRenderer::TextPlan {
     };
     std::optional<Anew> anew;
     const TextLayout* layout = nullptr;
+    TextLook look;
+    Corners area{};
+    // Its picture is of another layout, or made for a look that reaches less far.
+    bool outdated = false;
+    // It is of one that reached farther, and stood still since: made again it takes less. And whether it is to be made again for
+    // its room alone, at the step it has.
+    bool wide = false;
+    bool trimmed = false;
     bool shown = false;
     // Its picture's memory and step as they are, the step its view needs, and the one to have.
     std::uint64_t held = 0;
@@ -1711,7 +1833,7 @@ struct SceneRenderer::TextPlan {
     std::int16_t need = 0;
     std::int16_t step = 0;
 
-    bool redrawn() const { return anew || step != had; }
+    bool redrawn() const { return outdated || trimmed || step != had; }
 };
 
 struct SceneRenderer::Draw {
@@ -1748,7 +1870,7 @@ struct SceneRenderer::Draw {
     // `pipeline`, but on a canvas that is not as solid as the target it also says how far it covers that.
     Pipeline covering;
     // The layer's rectangle in its own units, before its transform. A full-screen layer's is the canvas;
-    // a text layer's follows its words (effectRect()) and is not held here.
+    // a text layer's follows its words (TextLayer::area) and is not held here.
     Corners rect{0, 0, 1, 1};
     // Of a text layer: m_texts' entry, whose draws have the Clip quad whatever their space; `behind`
     // is the one filling the box behind the words.
@@ -1849,6 +1971,13 @@ struct SceneRenderer::Draw {
             case Role::Eye:
             case Role::ViewRight:
             case Role::ViewUp:
+            case Role::TextOutline:
+            case Role::TextShadow:
+            case Role::TextReaches:
+            case Role::TextPlace:
+            case Role::TextShadowPlace:
+            case Role::TextBoxPlace:
+            case Role::TextBoxColor:
             case Role::Material:
             case Role::ViewProjection:
             case Role::ViewProjectionInverse:
@@ -2741,6 +2870,12 @@ private:
         }
     }
 
+    // Of a text's switches: a setting, keyframes, its own script or any other's may turn it on.
+    bool mayBeOn(const Field<bool>& field, const char* name) const
+    {
+        return !fixed(field) || field.value || hasScript(field) || scriptsMention(name);
+    }
+
     TextLayer fieldsOf(const TextObject& text) const
     {
         TextLayer out;
@@ -2758,6 +2893,21 @@ private:
         out.filled = live(text.opaqueBackground);
         out.backgroundColor = live(text.backgroundColor);
         out.backgroundBrightness = live(text.backgroundBrightness);
+        out.spacing = live(text.spacing);
+        out.outline = live(text.outline);
+        out.outlineWidth = live(text.outlineWidth);
+        out.outlineColor = live(text.outlineColor);
+        out.blur = live(text.blur);
+        out.blurRadius = live(text.blurRadius);
+        out.shadow = live(text.shadow);
+        out.shadowRadius = live(text.shadowRadius);
+        out.shadowColor = live(text.shadowColor);
+        out.shadowOffset = live(text.shadowOffset);
+        out.shadowOpacity = live(text.shadowOpacity);
+        out.styled = mayBeOn(text.outline, text_keys::kOutline) || mayBeOn(text.blur, text_keys::kBlur) || mayBeOn(text.shadow, text_keys::kShadow);
+        const auto moves = [this](const auto& field, const char* name) { return animationOf(field) != nullptr || hasScript(field) || scriptsMention(name); };
+        out.lookMoves = moves(text.outlineWidth, text_keys::kOutlineWidth) || moves(text.blurRadius, text_keys::kBlurRadius) ||
+                        moves(text.shadowRadius, text_keys::kShadowRadius) || moves(text.shadowOffset, text_keys::kShadowOffset);
         out.scripted = text.writtenByScript();
         if (const auto place = m_places.find(&text.words); place != m_places.end()) out.writer = place->second;
         out.fromMedia = text.writtenFromMedia();
@@ -2769,7 +2919,7 @@ private:
     {
         if (!r.m_fonts) r.m_fonts = std::make_unique<TextFonts>();
         // A setting or a script may name another font while the scene runs.
-        if ((!fixed(text.font) || scriptsMention("font")) && !r.m_files) r.m_files = m_files.duplicate();
+        if ((!fixed(text.font) || hasScript(text.font) || scriptsMention("font")) && !r.m_files) r.m_files = m_files.duplicate();
         TextLayer out = fieldsOf(text);
         const auto font = r.m_fonts->font(m_files, std::string(out.fontNameAt(start())));
         if (!font) return std::unexpected(font.error());
@@ -3359,42 +3509,55 @@ private:
         if (!read) return list(NotDrawn::Kind::Text, std::move(read.error()));
         const std::size_t index = r.m_texts.size();
         TextLayer& made = r.m_texts.emplace_back(std::move(*read));
+        const bool canFill = mayBeOn(text.opaqueBackground, "opaquebackground");
+        const bool shownElsewhere = m_read.contains(object.id), onCanvas = !text.look.effects.empty() || shownElsewhere;
+        made.ownShader = made.styled || (canFill && onCanvas);
+        made.areaStands = made.styled && made.lookMoves && !shownElsewhere;
         made.node = node(object);
         made.object = object.id;
         made.laidWords = r.wordsOf(made);
         made.laidStyle = made.styleAt(start());
+        made.look = made.lookAt(start());
         made.layout = r.m_fonts->lay(made.font, made.laidStyle, made.laidWords);
+        made.area = made.areaFor(made.layout, made.look, true);
         r.pose();
         // Without a target to size it by, a pixel a scene unit. Off every target, as once moved into view.
         const std::int16_t planned = r.textStep(made, r.m_budgetScale[0] == kMostPerUnit ? Scale{1, 1} : r.m_budgetScale);
         const bool offTarget = r.m_canvasScale[0] == kLeastPerUnit;
         const std::int16_t step = offTarget ? planned : std::min(planned, r.textStep(made, r.m_canvasScale));
-        made.picture = r.makeText(made.layout, r.fittingStep(made.layout, step,
-                                                             kSceneTextBudgetBytes - std::min(r.m_textBytes, kSceneTextBudgetBytes),
-                                                             kLeastScale));
+        const std::uint64_t left = kSceneTextBudgetBytes - std::min(r.m_textBytes, kSceneTextBudgetBytes);
+        made.picture = r.makeText(made.ownShader, made.layout, made.look, r.fittingStep(made.layout, made.look, step, left, kLeastScale));
         r.m_textBytes += made.picture.bytes();
-        const TextPicture largest = TextFonts::measure(made.layout, pixelsPerUnit(planned), r.m_maxImageSide);
-        const std::uint64_t reserve = made.layout.empty() ? 0 : std::uint64_t(largest.width) * largest.height;
+        const TextPictureShape largest = TextFonts::measure(made.layout, pixelsPerUnit(planned), r.m_maxImageSide, made.look);
+        const std::uint64_t reserve = made.layout.empty() ? 0 : largest.bytes();
+        const bool ownShader = made.ownShader;
 
-        Subject subject{.image = text.look, .rect = effectRect(made.layout), .text = index};
-        const bool canFill = !fixed(text.opaqueBackground) || text.opaqueBackground.value || scriptsMention("opaquebackground");
-        if (canFill) subject.passes.push_back(&kTextPass);
-        subject.passes.push_back(&kTextPass);
-        subject.pass = [&, index](std::size_t i, std::int64_t blendMode) -> std::expected<std::vector<Pending>, std::string> {
-            const bool behind = canFill && i == 0;
+        // The words with `pass`, or behind them their box.
+        const auto drawnBy = [&, index](const MaterialPass& pass, bool behind, std::int64_t blendMode) -> std::expected<Pending, std::string> {
             SlotNames slots;
             if (!behind) slots.given[0] = Source{Source::Kind::Text, std::nullopt, {index, index}};
             ProgramRequest request;
-            request.shader = kTextPass.shader;
-            addCombos(request.combos, kTextPass.combos, &request.spellings);
+            request.shader = pass.shader;
+            addCombos(request.combos, pass.combos, &request.spellings);
             request.symbols.blendMode = blendMode;
             auto out = preparePass(std::move(request), slots);
             if (!out) return std::unexpected(std::move(out.error()));
             out->object = &object;
             out->image = &text.look;
-            out->pass = &kTextPass;
+            out->pass = &pass;
             out->text = index;
             out->behind = behind;
+            return out;
+        };
+        const MaterialPass& wordsPass = ownShader ? kStyledTextPass : kTextPass;
+        // On a canvas of its own the box is drawn for itself only where there are no words: laid there under words that are partly
+        // clear, it would show for more than it is.
+        Subject subject{.image = text.look, .rect = made.area, .text = index};
+        if (canFill) subject.passes.push_back(&kTextPass);
+        subject.passes.push_back(canFill ? &kStyledTextOnBox : ownShader ? &kStyledTextOnCanvas : &kTextPass);
+        subject.pass = [&](std::size_t i, std::int64_t blendMode) -> std::expected<std::vector<Pending>, std::string> {
+            auto out = drawnBy(*subject.passes[i], canFill && i == 0, blendMode);
+            if (!out) return std::unexpected(std::move(out.error()));
             std::vector<Pending> one;
             one.push_back(std::move(*out));
             return one;
@@ -3402,8 +3565,9 @@ private:
         LayerPlan plan{&object, !reachable(object)};
         plan.text = index;
         plan.textReserve = reserve;
-        for (std::size_t i = 0; i < subject.passes.size(); ++i) {
-            auto pending = subject.pass(i, text.look.blendMode);
+        for (const bool behind : {true, false}) {
+            if (behind && !canFill) continue;
+            auto pending = drawnBy(behind ? kTextPass : wordsPass, behind, text.look.blendMode);
             if (!pending) {
                 refuse(object, std::move(pending.error()));
                 r.m_textBytes -= r.m_texts.back().picture.bytes();
@@ -3411,10 +3575,10 @@ private:
                 r.m_texts.pop_back();
                 return;
             }
-            pending->front().blend = blendFor(pending->front(), kTextPass.blending);
-            plan.plain.push_back(std::move(pending->front()));
+            pending->blend = blendFor(*pending, kTextPass.blending);
+            plan.plain.push_back(std::move(*pending));
         }
-        if (!text.look.effects.empty() || m_read.contains(object.id)) effects(plan, subject);
+        if (onCanvas) effects(plan, subject);
         m_plans.push_back(std::move(plan));
     }
 
@@ -5323,6 +5487,7 @@ private:
             r.m_textBytes -= text.picture.bytes();
             r.releaseText(text.picture);
             text.layout = {};
+            text.look = {};
         }
         m_plans.clear();
         if (m_scene.clearEnabled) r.m_clearColor = live(m_scene.clearColor);
@@ -5897,6 +6062,10 @@ private:
         if (known != m_shaderFiles.end()) return known->second;
         ProgramRequest request;
         request.shader = shader;
+        if (shader == kStyledTextShader) {
+            ProgramInput input{request, {shader + ".vert", kStyledTextVertex}, {shader + ".frag", kStyledTextFragment}, {}, {}};
+            return m_shaderFiles.emplace(shader, we::gatherIncludes(m_files, std::move(input))).first->second;
+        }
         return m_shaderFiles.emplace(shader, we::gatherProgramInput(m_files, request)).first->second;
     }
 
@@ -6515,21 +6684,25 @@ void SceneRenderer::releaseText(TextImage& image) noexcept
     image = {};
 }
 
-std::int16_t SceneRenderer::fittingStep(const TextLayout& layout, std::int16_t step, std::uint64_t room, std::int16_t least) const
+std::int16_t SceneRenderer::fittingStep(const TextLayout& layout, const TextLook& look, std::int16_t step, std::uint64_t room, std::int16_t least) const
 {
     for (; step > least; --step) {
-        const TextPicture size = TextFonts::measure(layout, pixelsPerUnit(step), m_maxImageSide);
-        if (std::uint64_t(size.width) * size.height <= room) break;
+        const TextPictureShape size = TextFonts::measure(layout, pixelsPerUnit(step), m_maxImageSide, look);
+        if (size.bytes() <= room) break;
+        // Its bytes go with the square of its scale at most, so none in between would do.
+        const double fits = size.pixelsPerUnit() * std::sqrt(double(room) / double(size.bytes()));
+        step = std::max(std::min(step, std::int16_t(fits > 0 ? scaleStep(fits) + 2 : least + 1)), std::int16_t(least + 1));
     }
     return step;
 }
 
-SceneRenderer::TextImage SceneRenderer::makeText(const TextLayout& layout, std::int16_t step)
+SceneRenderer::TextImage SceneRenderer::makeText(bool ownShader, const TextLayout& layout, const TextLook& look, std::int16_t step)
 {
     TextImage made;
     made.step = step;
     if (layout.empty()) return made;
-    const TextPicture drawn = m_fonts->draw(layout, pixelsPerUnit(step), m_maxImageSide);
+    TextPicture drawn = m_fonts->draw(layout, pixelsPerUnit(step), m_maxImageSide, look);
+    if (ownShader && !drawn.reach) markOutside(drawn, layout);
     struct Partial {
         SceneRenderer& r;
         TextImage& made;
@@ -6539,18 +6712,26 @@ SceneRenderer::TextImage SceneRenderer::makeText(const TextLayout& layout, std::
             if (!done) r.releaseText(made);
         }
     } partial{*this, made};
-    made.staging = m_device->memory().createBuffer(drawn.coverage.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, HostAccess::Write,
-                                                  "scene-text-staging");
-    std::memcpy(made.staging.mapped, drawn.coverage.data(), drawn.coverage.size());
+    static_cast<TextPictureShape&>(made) = drawn;
+    made.staging = m_device->memory().createBuffer(made.bytes(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, HostAccess::Write, "scene-text-staging");
+    if (drawn.reach) {
+        std::array<std::uint16_t, 256> share;
+        for (std::size_t i = 0; i < share.size(); ++i) share[i] = halfFloat(float(i) / 255);
+        auto* to = static_cast<std::uint16_t*>(made.staging.mapped);
+        for (std::size_t i = 0; i < drawn.coverage.size(); ++i) {
+            *to++ = share[drawn.coverage[i]];
+            *to++ = drawn.inside[i];
+        }
+    } else {
+        std::memcpy(made.staging.mapped, drawn.coverage.data(), drawn.coverage.size());
+    }
     m_device->memory().flushForHostWrite(made.staging);
-    const VkImageCreateInfo info = sampledImageInfo(VK_FORMAT_R8_UNORM, drawn.width, drawn.height, 1);
+    const VkImageCreateInfo info = sampledImageInfo(drawn.reach ? VK_FORMAT_R16G16_SFLOAT : VK_FORMAT_R8_UNORM, drawn.width, drawn.height, 1);
     made.image = m_device->memory().createImage(info, "scene-text");
-    // White of the words' coverage, as an image layer's picture would hold them.
+    // White of the words' coverage, as an image layer's picture would hold them; the shader for styled text takes it as it is.
+    const VkComponentMapping white{VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_R};
     made.view = createImageView(m_device->device(), made.image.image, info.format, 1, "SceneRenderer: vkCreateImageView (text)",
-                                {VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_R});
-    made.width = drawn.width;
-    made.height = drawn.height;
-    made.rect = drawn.rect;
+                                ownShader ? VkComponentMapping{} : white);
     partial.done = true;
     return made;
 }
@@ -6716,9 +6897,8 @@ std::vector<NotDrawn> SceneRenderer::toTell() const
     return out;
 }
 
-void SceneRenderer::resizeFor(const EffectLayer& layer, const TextLayout& layout)
+void SceneRenderer::resizeFor(const EffectLayer& layer, const std::array<std::uint32_t, 2>& size)
 {
-    const auto size = canvasSize(effectRect(layout), m_maxImageSide);
     for (std::size_t i = layer.canvasBegin; i < layer.canvasEnd; ++i) {
         const auto [width, height] = m_canvases[i].sizing.over(size);
         m_canvases[i].nominalWidth = width;
@@ -6740,21 +6920,32 @@ void SceneRenderer::refreshTexts(std::optional<Scale> scale, bool shrink)
         plan.held = text.picture.bytes();
         plan.had = plan.step = text.picture.step;
         plan.shown = text.seen;
+        plan.look = text.look;
+        plan.area = text.area;
         // One hidden keeps its old words until it shows, which a prepare() comes before.
         if (!plan.shown) continue;
+        plan.look = text.lookAt(at);
         const std::size_t font = fontOf(text);
         const std::string_view words = wordsOf(text);
         const TextStyle style = text.styleAt(at);
-        if (font == text.font && words == text.laidWords && style == text.laidStyle) continue;
-        TextLayout laid = m_fonts->lay(font, style, words);
-        if (laid != text.layout) {
-            plan.anew = TextPlan::Anew{font, std::string(words), style, std::move(laid)};
-            plan.layout = &plan.anew->layout;
-            continue;
+        if (font != text.font || words != text.laidWords || style != text.laidStyle) {
+            TextLayout laid = m_fonts->lay(font, style, words);
+            if (laid != text.layout) {
+                plan.anew = TextPlan::Anew{font, std::string(words), style, std::move(laid)};
+                plan.layout = &plan.anew->layout;
+            } else {
+                text.laidWords = words;
+                text.laidStyle = style;
+                text.font = font;
+            }
         }
-        text.laidWords = words;
-        text.laidStyle = style;
-        text.font = font;
+        plan.area = text.areaFor(*plan.layout, plan.look, plan.anew.has_value());
+        plan.outdated = plan.anew || (!text.layout.empty() && !plan.look.drawnFrom(text.picture.reach));
+        // One that moves would be made larger again.
+        if (!plan.outdated && !plan.look.moves && text.picture.reach) {
+            const std::optional<double> now = TextFonts::measure(text.layout, pixelsPerUnit(plan.had), m_maxImageSide, plan.look).reach;
+            plan.wide = !now || *text.picture.reach > *now;
+        }
     }
     // An effect layer's canvases follow its words; back as they were if the making throws.
     struct Resized {
@@ -6762,13 +6953,17 @@ void SceneRenderer::refreshTexts(std::optional<Scale> scale, bool shrink)
         std::vector<const EffectLayer*> layers;
         ~Resized()
         {
-            for (const EffectLayer* layer : layers) r.resizeFor(*layer, r.m_texts[*layer->text].layout);
+            for (const EffectLayer* layer : layers) {
+                r.resizeFor(*layer, canvasSize(r.m_texts[*layer->text].area, r.m_maxImageSide));
+            }
         }
     } resized{*this, {}};
     for (const EffectLayer& layer : m_effectLayers) {
-        if (!layer.text || !plans[*layer.text].anew) continue;
+        if (!layer.text) continue;
+        const TextPlan& plan = plans[*layer.text];
+        if (!plan.anew && plan.area == m_texts[*layer.text].area) continue;
         resized.layers.push_back(&layer);
-        resizeFor(layer, *plans[*layer.text].layout);
+        resizeFor(layer, canvasSize(plan.area, m_maxImageSide));
     }
     // By the new sizes, as what reads a text may be one that changed.
     if (scale && (!m_textsRead || m_textsRead->scale != *scale)) {
@@ -6808,7 +7003,7 @@ void SceneRenderer::refreshTexts(std::optional<Scale> scale, bool shrink)
         if (!plan.redrawn()) continue;
         // Before the picture is made, which nothing would free if growing the list threw.
         if (fresh.images.empty()) fresh.images.reserve(plans.size());
-        held += fresh.images.emplace_back(i, makeText(*plan.layout, plan.step)).second.bytes() - plan.held;
+        held += fresh.images.emplace_back(i, makeText(m_texts[i].ownShader, *plan.layout, plan.look, plan.step)).second.bytes() - plan.held;
     }
 
     // Not less what m_retired holds, which is gone in a few frames.
@@ -6817,13 +7012,16 @@ void SceneRenderer::refreshTexts(std::optional<Scale> scale, bool shrink)
     bool fellShort = false;
     const CanvasSizes sizes = refit ? textCanvasSizes(room, fellShort) : madeSizes();
     if (!fresh.images.empty() || sizes != madeSizes()) remake(sizes, fresh.images);
+    else if (!std::ranges::equal(plans, m_texts, {}, &TextPlan::look, &TextLayer::look)) ++m_given;
 
     // Nothing below throws.
     if (refit) m_textCanvasShort = fellShort ? std::optional(room) : std::nullopt;
     for (std::size_t i = 0; i < plans.size(); ++i) {
+        TextLayer& text = m_texts[i];
+        text.look = plans[i].look;
+        text.area = plans[i].area;
         if (!plans[i].anew) continue;
         TextPlan::Anew& anew = *plans[i].anew;
-        TextLayer& text = m_texts[i];
         text.font = anew.font;
         text.laidWords = std::move(anew.words);
         text.laidStyle = anew.style;
@@ -6874,19 +7072,20 @@ std::size_t SceneRenderer::fontOf(const TextLayer& text)
 
 std::uint64_t SceneRenderer::fitTexts(std::vector<TextPlan>& plans, std::uint64_t share, bool reclaim) const
 {
+    const auto trim = [&](bool wanted) {
+        for (TextPlan& plan : plans) plan.trimmed = wanted && plan.wide;
+    };
     // Gives each picture the step `stepOf` says; what they all take then.
     std::uint64_t bytes = 0;
+    const auto sized = [&](const TextPlan& plan, int step) {
+        return TextFonts::measure(*plan.layout, pixelsPerUnit(std::int16_t(step)), m_maxImageSide, plan.look).bytes();
+    };
     const auto total = [&](const auto& stepOf) {
         bytes = 0;
         for (TextPlan& plan : plans) {
             if (plan.layout->empty()) continue;
             plan.step = std::int16_t(std::clamp<int>(stepOf(plan), kLeastScale, kMostScale));
-            if (!plan.redrawn()) {
-                bytes += plan.held;
-                continue;
-            }
-            const TextPicture size = TextFonts::measure(*plan.layout, pixelsPerUnit(plan.step), m_maxImageSide);
-            bytes += std::uint64_t(size.width) * size.height;
+            bytes += plan.redrawn() ? sized(plan, plan.step) : plan.held;
         }
         return bytes;
     };
@@ -6894,6 +7093,7 @@ std::uint64_t SceneRenderer::fitTexts(std::vector<TextPlan>& plans, std::uint64_
     const auto spare = [](const TextPlan& plan) { return plan.had - plan.need > kScaleSteps; };
 
     // With room to spare: those that need more, with headroom, and no other.
+    trim(reclaim);
     if (total([&](const TextPlan& plan) {
             return larger(plan) ? plan.need + kGrowHeadroom : reclaim && spare(plan) ? plan.need : plan.had;
         }) <= share ||
@@ -6901,42 +7101,59 @@ std::uint64_t SceneRenderer::fitTexts(std::vector<TextPlan>& plans, std::uint64_
         return bytes;
     }
     // With what the far too large ones hold.
+    trim(true);
     if (total([&](const TextPlan& plan) { return larger(plan) || spare(plan) ? plan.need : plan.had; }) <= share) return bytes;
 
-    // Each then goes as many steps below its need as every other; a hidden one as if it showed, so that its
-    // showing costs no other picture.
-    const auto lowered = [&](int down) {
-        return total([&](const TextPlan& plan) { return plan.shown ? plan.need - down : std::min<int>(plan.had, plan.need - down); });
+    // None then takes more than any other may, so that the shortage is borne by those that fill the room and not by a small one
+    // beside them; a hidden one as if it showed, so that its showing costs no other picture. What each may is a scale step less
+    // of all the room at a time, a step being an eighth of a halving of a picture's bytes.
+    constexpr int kMostLowered = 8 * std::numeric_limits<std::uint64_t>::digits;
+    const auto allowed = [&](int lowered) { return std::uint64_t(double(share) * std::exp2(-double(lowered) / 8)); };
+    const auto within = [&](const TextPlan& plan, int lowered) -> int {
+        const int step = fittingStep(*plan.layout, plan.look, plan.need, allowed(lowered), kLeastScale);
+        return plan.shown ? step : std::min<int>(plan.had, step);
     };
     // The same words drawn larger are worth it for a whole headroom, or for all they need.
     const auto worth = [](const TextPlan& plan) { return std::min(kGrowHeadroom, plan.need - plan.had); };
-    if (std::ranges::none_of(plans, [](const TextPlan& plan) { return plan.anew.has_value(); })) {
+    // Each picture as it is to be with that much for each, which is what is counted. One of a look that moves may hold more than
+    // that needs now: it is made again for it only where it takes more than it may.
+    const auto lowered = [&](int by) {
+        return total([&](TextPlan& plan) -> int {
+            const int step = within(plan, by);
+            if (plan.outdated || step < plan.had || (larger(plan) && step - plan.had >= worth(plan))) return step;
+            plan.trimmed = plan.wide || (plan.held > allowed(by) && sized(plan, plan.had) < plan.held);
+            return plan.had;
+        });
+    };
+    // Lowered by so much, they fit.
+    int enough = kMostLowered;
+    if (std::ranges::none_of(plans, &TextPlan::outdated)) {
         // Then that is all there is to gain, and one look tells whether any would be: a scene short of
         // room asks on every frame.
-        int most = -1;
+        std::optional<std::uint64_t> least;
         for (const TextPlan& plan : plans) {
-            if (larger(plan) && !plan.layout->empty()) most = std::max(most, plan.need - plan.had - worth(plan));
+            if (!larger(plan) || plan.layout->empty()) continue;
+            const std::uint64_t asks = sized(plan, plan.had + worth(plan));
+            least = std::min(least.value_or(asks), asks);
         }
-        if (most < 0 || lowered(most) > share) {
+        const bool may = least && *least <= share;
+        if (may) enough = int(std::floor(8 * std::log2(double(share) / double(*least))));
+        if (!may || lowered(enough) > share) {
+            trim(true);
             total([&](const TextPlan& plan) { return reclaim && spare(plan) ? plan.need : plan.had; });
             return bytes;
         }
     }
-    int down = 0;
-    for (int most = kMostScale - kLeastScale; down < most;) {
-        const int middle = (down + most) / 2;
+    int by = 0;
+    while (by < enough) {
+        const int middle = (by + enough) / 2;
         if (lowered(middle) <= share) {
-            most = middle;
+            enough = middle;
         } else {
-            down = middle + 1;
+            by = middle + 1;
         }
     }
-    total([&](const TextPlan& plan) {
-        const int step = plan.need - down;
-        const bool gains = larger(plan) && step - plan.had >= worth(plan);
-        return plan.anew || plan.had > step || gains ? step : plan.had;
-    });
-    return bytes;
+    return lowered(by);
 }
 
 // Each picture not yet on the GPU copied there, before anything of the frame samples it.
@@ -8431,7 +8648,7 @@ bool SceneRenderer::visible(const Draw& draw) const
         const TextLayer& text = m_texts[*draw.text];
         const bool box = text.boxShown(now());
         if (text.layout.empty() && !(draw.behind && box)) return false;
-        if (draw.behind && draw.part == Draw::Part::Plain && !box) return false;
+        if (draw.behind && !box) return false;
     }
     if (!draw.layer) return true;
     const EffectLayer& layer = m_effectLayers[*draw.layer];
@@ -8479,6 +8696,21 @@ template <class OnField> static void eachTextField(const auto& text, const Momen
     field(text.limitRows);
     if (valueAt(text.limitRows, at)) field(text.maxRows);
     field(text.ellipsis);
+    field(text.spacing);
+    field(text.outline);
+    if (valueAt(text.outline, at)) {
+        field(text.outlineWidth);
+        field(text.outlineColor);
+    }
+    field(text.blur);
+    if (valueAt(text.blur, at)) field(text.blurRadius);
+    field(text.shadow);
+    if (valueAt(text.shadow, at)) {
+        field(text.shadowRadius);
+        field(text.shadowColor);
+        field(text.shadowOffset);
+        field(text.shadowOpacity);
+    }
     field(text.filled);
     if (!valueAt(text.filled, at)) return;
     field(text.backgroundColor);
@@ -8806,9 +9038,11 @@ void SceneRenderer::look(const Moment& at)
 SceneRenderer::LentText SceneRenderer::wantedOf(const Lender& lender, const Moment& at) const
 {
     const TextLayer& text = *lender.text;
-    LentText out{text.fontNameAt(at), wordsOf(text), text.styleAt(at), std::nullopt};
-    if (text.boxShown(at)) {
-        out.painted = {valueAt(lender.color, at) * valueAt(lender.brightness, at), valueAt(text.backgroundColor, at) * valueAt(text.backgroundBrightness, at)};
+    LentText out{text.fontNameAt(at), wordsOf(text), text.styleAt(at), text.lookAt(at), std::nullopt};
+    const bool box = text.boxShown(at);
+    if (box || out.look.outline > 0 || out.look.shadow) {
+        out.painted = {text.colorsOf(out.look, valueAt(lender.color, at) * valueAt(lender.brightness, at), at), std::nullopt};
+        if (box) out.painted->box = text.boxColor(at);
     }
     return out;
 }
@@ -8822,22 +9056,43 @@ bool SceneRenderer::lookAtText(Lender& lender, const Moment& at)
         // Of a box as it is laid already, which is right where nothing else differs.
         LentText wanted = wantedOf(lender, at);
         if (lender.made && *lender.made == wanted) return false;
-        text.font = fontOf(text);
-        text.layout = m_fonts->lay(text.font, wanted.style, wanted.words);
+        if (const std::size_t font = fontOf(text); font != text.font || wanted.words != text.laidWords || wanted.style != text.laidStyle) {
+            TextLayout laid = m_fonts->lay(font, wanted.style, wanted.words);
+            std::string words(wanted.words);
+            // Nothing here throws, so that they always go together.
+            lender.drawn.reset();
+            text.layout = std::move(laid);
+            text.laidWords = std::move(words);
+            text.laidStyle = wanted.style;
+            text.font = font;
+        }
         wanted = wantedOf(lender, at);
-        const TextPicture drawn = m_fonts->draw(text.layout, 1, std::min(kMostSide, m_maxImageSide));
-        const TextBox &rect = drawn.rect, &box = text.layout.box;
+        const TextLook& look = wanted.look;
+        if (!lender.drawn || !look.drawnFrom(lender.drawn->reach)) {
+            lender.drawn.reset();
+            const std::uint32_t side = std::min(kMostSide, m_maxImageSide);
+            // The box, which a styled text's picture leaves out, is looked over with it below.
+            const double scale = look.plain() && !look.moves ? 1 : TextFonts::measure(text.layout, 1, side).pixelsPerUnit();
+            lender.drawn = m_fonts->draw(text.layout, scale, side, look);
+        }
+        const TextPicture& drawn = *lender.drawn;
+        const TextPictureShape::Painted seen = drawn.painted(text.layout, look);
+        const TextBox &rect = seen.rect, &box = text.layout.box;
         const double wide = rect.x1 - rect.x0, high = rect.y1 - rect.y0;
         std::optional<PaintedBox> behind;
-        if (wanted.painted && wide > 0 && high > 0) {
-            behind = {(*wanted.painted)[0], (*wanted.painted)[1], {(box.x0 - rect.x0) / wide, (box.x1 - rect.x0) / wide},
+        if (wanted.painted && wanted.painted->box && wide > 0 && high > 0) {
+            behind = {*wanted.painted->box, {(box.x0 - rect.x0) / wide, (box.x1 - rect.x0) / wide},
                       {(rect.y1 - box.y1) / high, (rect.y1 - box.y0) / high}};
         }
+        // White where the layer's colour is not in it.
+        const TextPainter painter(drawn, look, wanted.painted ? wanted.painted->words : TextColors{});
+        const auto words = [&](std::size_t x, std::size_t y) { return painter.at(std::ptrdiff_t(seen.left) + std::ptrdiff_t(x), std::ptrdiff_t(seen.top) + std::ptrdiff_t(y)); };
         std::vector<ParticlePicture> pictures;
         const auto cells = cellsOf({wide, high}, lender.mostCells);
         const bool thinned = cells != cellsOf({wide, high}, kMostCells);
-        pictures.emplace_back(cellColors(drawn.width, drawn.height, drawn.coverage, cells, behind), std::array{rect.x0, rect.x1, rect.y0, rect.y1}, nullptr);
-        Lender::Made made{std::string(wanted.fontName), std::string(wanted.words), wanted.style, wanted.painted};
+        pictures.emplace_back(cellColors(std::uint32_t(seen.width), std::uint32_t(seen.height), words, cells, behind), std::array{rect.x0, rect.x1, rect.y0, rect.y1}, nullptr);
+        Lender::Made made{std::string(wanted.fontName), std::string(wanted.words), wanted.style, wanted.look, wanted.painted};
+        if (!lender.updates || (!wanted.painted && !text.styled)) lender.drawn.reset();
         // Nothing below throws: until then the one before serves, and it is tried again.
         lender.pictures = std::move(pictures);
         lender.made = std::move(made);
@@ -9394,8 +9649,7 @@ void SceneRenderer::fillUniforms(const Region* region, const OffscreenTarget& ta
             onTarget = projection * onTarget;
         }
         const TextLayer* text = draw.text ? &m_texts[*draw.text] : nullptr;
-        const Corners rect = text != nullptr ? effectRect(text->layout) : draw.rect;
-        const bool box = draw.behind && text->boxShown(at);
+        const Corners rect = text != nullptr ? text->area : draw.rect;
         // A particle system's place in its layer is its own.
         const Transform& world = particles != nullptr ? particles->seen : node.world;
         const Transform effectMvp = draw.fullScreen ? Transform{} : onTarget * fromCanvas(rect);
@@ -9410,16 +9664,24 @@ void SceneRenderer::fillUniforms(const Region* region, const OffscreenTarget& ta
         case Draw::Space::Clip:
             break;
         }
-        // From the Clip quad a text layer's draws have instead of one at what they cover, which moves: its
-        // picture's rectangle, the box behind the words, or for the laying-in what its effects covered.
+        // From the Clip quad a text layer's draws have instead of one at what they cover, which moves: what is painted of its
+        // picture, the box behind the words, or for the laying-in what its effects covered.
+        // Of the words on their layer's canvas, which are laid over the box there.
+        const bool boxed = text != nullptr && draw.part == Draw::Part::Picture && !draw.behind && text->boxShown(at);
+        Corners place = rect;
         if (text != nullptr && draw.space != Draw::Space::Clip) {
-            mvp = mvp * fromCanvas(draw.part == Draw::Part::Compose ? rect : corners(box ? text->layout.box : text->picture.rect));
+            // With a box or a shadow in it the words' draw covers their whole canvas, whose clear part takes the colour of what is
+            // nearest: an effect that mixes across an edge then leaves no rim.
+            const bool shadowed = draw.part == Draw::Part::Picture && !draw.behind && text->look.shadow;
+            const bool whole = draw.part == Draw::Part::Compose || boxed || shadowed;
+            if (draw.behind) place = corners(text->layout.box);
+            else if (!whole && !text->layout.empty()) place = corners(text->picture.painted(text->layout, text->look).rect);
+            mvp = mvp * fromCanvas(place);
         }
-        // A box that is not filled is drawn behind the words on a canvas all the same, clear: of their
-        // colour, so that blending over it leaves that colour whole at their edges.
-        const double alpha = draw.behind && !box ? 0 : valueAt(draw.alpha, at);
-        const double brightness = valueAt(box ? text->backgroundBrightness : draw.brightness, at);
-        const Vec3 color = valueAt(box ? text->backgroundColor : draw.color, at);
+        const double alpha = valueAt(draw.alpha, at);
+        const double brightness = valueAt(draw.behind ? text->backgroundBrightness : draw.brightness, at);
+        const Vec3 color = valueAt(draw.behind ? text->backgroundColor : draw.color, at);
+        const TextColors painted = text != nullptr && !draw.behind ? text->colorsOf(text->look, color * brightness, at) : TextColors{};
         const std::uint32_t image = draw.image();
         const auto resolution = [&](std::uint32_t slot) -> Values {
             const Draw::Slot& source = draw.slots[slot];
@@ -9616,6 +9878,46 @@ void SceneRenderer::fillUniforms(const Region* region, const OffscreenTarget& ta
             case Role::ViewUp:
                 values = {0, 1, 0};
                 break;
+            case Role::TextOutline:
+                values = {painted.outline[0], painted.outline[1], painted.outline[2], 1};
+                break;
+            case Role::TextShadow:
+                values = {painted.shadow[0], painted.shadow[1], painted.shadow[2], painted.shadow[3]};
+                break;
+            case Role::TextReaches: {
+                const double scale = text->picture.pixelsPerUnit();
+                const TextLook& look = text->look;
+                values = {look.outline * scale, look.blur * scale, look.shadow ? look.shadow->blur * scale : 0, text->picture.reach.value_or(0) * scale};
+                break;
+            }
+            case Role::TextPlace: {
+                const TextBox& over = text->picture.rect;
+                const double wide = over.x1 - over.x0, high = over.y1 - over.y0;
+                values = {(place.x1 - place.x0) / wide, (place.y1 - place.y0) / high, (place.x0 - over.x0) / wide, (over.y1 - place.y1) / high};
+                break;
+            }
+            case Role::TextShadowPlace: {
+                const TextBox& over = text->picture.rect;
+                const Vec2 offset = text->look.shadow ? text->look.shadow->offset : Vec2{};
+                values = {offset[0] / (over.x1 - over.x0), offset[1] / (over.y1 - over.y0), double(text->picture.width), double(text->picture.height)};
+                break;
+            }
+            case Role::TextBoxPlace: {
+                const TextBox &over = text->picture.rect, &lies = text->layout.box;
+                const double wide = over.x1 - over.x0, high = over.y1 - over.y0;
+                values = {(lies.x0 - over.x0) / wide, (over.y1 - lies.y1) / high, (lies.x1 - over.x0) / wide, (over.y1 - lies.y0) / high};
+                break;
+            }
+            case Role::TextBoxColor: {
+                // Beneath it on the target already. Written all the same: the block still holds an earlier frame's.
+                if (!boxed) {
+                    values = {0, 0, 0, 0};
+                    break;
+                }
+                const Vec3 fill = text->boxColor(at);
+                values = {fill[0], fill[1], fill[2], alpha};
+                break;
+            }
             case Role::Color4:
                 values = {color[0] * brightness, color[1] * brightness, color[2] * brightness, alpha};
                 overlayEffectColor(draw, i, values);
@@ -10063,30 +10365,29 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
             const std::uint32_t first = draw.firstVertex + (draw.quadPerFrame ? std::uint32_t(draw.frame) * kQuadVertices : 0);
             vkCmdDrawIndexed(cmd, draw.indexCount, 1, draw.firstIndex, std::int32_t(first), 0);
         };
-        const auto beginOwn = [&](VkFramebuffer framebuffer, std::uint32_t width, std::uint32_t height, bool clear) {
-            const VkClearValue transparent{};
+        const auto beginOwn = [&](VkFramebuffer framebuffer, std::uint32_t width, std::uint32_t height, bool clear, const VkClearValue& to = {}) {
             VkRenderPassBeginInfo info{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
             info.renderPass = canvasPass(clear);
             info.framebuffer = framebuffer;
             info.renderArea = {{0, 0}, {width, height}};
             info.clearValueCount = clear ? 1 : 0;
-            info.pClearValues = &transparent;
+            info.pClearValues = &to;
             vkCmdBeginRenderPass(cmd, &info, VK_SUBPASS_CONTENTS_INLINE);
             const VkViewport viewport{0.0f, 0.0f, float(width), float(height), 0.0f, 1.0f};
             const VkRect2D scissor{{0, 0}, {width, height}};
             vkCmdSetViewport(cmd, 0, 1, &viewport);
             vkCmdSetScissor(cmd, 0, 1, &scissor);
         };
-        const auto ownPass = [&](VkFramebuffer framebuffer, std::uint32_t width, std::uint32_t height, bool clear, const auto& drawOn) {
-            beginOwn(framebuffer, width, height, clear);
+        const auto ownPass = [&](VkFramebuffer framebuffer, std::uint32_t width, std::uint32_t height, bool clear, const auto& drawOn, const VkClearValue& to = {}) {
+            beginOwn(framebuffer, width, height, clear, to);
             drawOn();
             vkCmdEndRenderPass(cmd);
         };
         // A render pass of its own on one canvas, which then holds this frame's picture: a kept one's
         // the picture its effect's steps draw into this frame, `drawnInto`.
-        const auto onCanvas = [&](std::size_t index, std::uint8_t drawnInto, const auto& drawOn) {
+        const auto onCanvas = [&](std::size_t index, std::uint8_t drawnInto, const auto& drawOn, const VkClearValue& to = {}) {
             const Canvas& canvas = m_canvases[index];
-            ownPass(canvasImage(index, drawnInto, true).framebuffer, canvas.width, canvas.height, !m_canvasWritten[index], drawOn);
+            ownPass(canvasImage(index, drawnInto, true).framebuffer, canvas.width, canvas.height, !m_canvasWritten[index], drawOn, to);
             m_canvasWritten[index] = 1;
         };
         // Clear, as a canvas no pass of this frame has drawn yet holds what another layer left. A kept
@@ -10145,11 +10446,19 @@ VkImageLayout SceneRenderer::record(VkCommandBuffer cmd, const OffscreenTarget& 
                     if (slot.kind == Draw::Slot::Kind::Canvas) readable(slot.index[0]);
                 }
             }
+            VkClearValue clear{};
+            if (layer.text) {
+                const Moment at = now();
+                // The words' draw, which comes after the box's.
+                const Draw& words = m_draws[layer.pictureEnd - 1];
+                const auto color = m_texts[*layer.text].clearColor(valueAt(words.color, at) * valueAt(words.brightness, at), at);
+                std::ranges::transform(color, clear.color.float32, [](double part) { return float(part); });
+            }
             onCanvas(canvas, 0, [&] {
                 for (std::size_t d = layer.pictureBegin; d < layer.pictureEnd; ++d) {
                     if (drawn(m_draws[d])) issue(m_draws[d], m_draws[d].image());
                 }
-            });
+            }, clear);
         };
         const auto makePicture = [&](std::size_t index) {
             const EffectLayer& layer = m_effectLayers[index];

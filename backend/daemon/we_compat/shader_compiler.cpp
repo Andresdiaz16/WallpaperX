@@ -70,14 +70,20 @@ std::expected<ProgramInput, CompileFailure> gatherProgramInput(const SceneFiles&
     }
     ProgramInput input;
     input.request = request;
-    std::size_t total = 0;
     for (auto [stage, file] : {std::pair{ShaderStage::Vertex, &input.vertex}, std::pair{ShaderStage::Fragment, &input.fragment}}) {
         file->name = shaderFile(request.shader, stage);
         auto read = files.read(file->name, kMaxShaderFileBytes);
         if (!read) return failure(Kind::Source, std::move(read.error().reason));
         file->bytes = std::move(read->bytes);
-        total += file->bytes.size();
     }
+    return gatherIncludes(files, std::move(input));
+}
+
+std::expected<ProgramInput, CompileFailure> gatherIncludes(const SceneFiles& files, ProgramInput input)
+{
+    using Kind = CompileFailure::Kind;
+    const std::string& shader = input.request.shader;
+    std::size_t total = input.vertex.bytes.size() + input.fragment.bytes.size();
     std::deque<std::pair<std::string, std::size_t>> queue;
     std::set<std::string> seen;
     for (const ProgramInput::File* file : {&input.vertex, &input.fragment}) {
@@ -89,11 +95,11 @@ std::expected<ProgramInput, CompileFailure> gatherProgramInput(const SceneFiles&
         if (!seen.insert(name).second) continue;
         if (seen.size() > kMaxIncludeFiles) {
             return failure(Kind::Source, std::format("The shader {} names more than {} include files.",
-                                                     sanitizeForLog(request.shader, 256), kMaxIncludeFiles));
+                                                     sanitizeForLog(shader, 256), kMaxIncludeFiles));
         }
         if (name.size() > kMaxPackageNameBytes) {
             return failure(Kind::Source, std::format("The shader {} includes a file whose name is too long to be one.",
-                                                     sanitizeForLog(request.shader, 256)));
+                                                     sanitizeForLog(shader, 256)));
         }
         if (depth > kMaxIncludeDepth) {
             input.unavailable[name] = std::format("includes nest deeper than {}", kMaxIncludeDepth);
@@ -107,7 +113,7 @@ std::expected<ProgramInput, CompileFailure> gatherProgramInput(const SceneFiles&
         total += read->bytes.size();
         if (total > kMaxProgramSourceBytes) {
             return failure(Kind::Source, std::format("The shader {} and its include files hold more than {} bytes.",
-                                                     sanitizeForLog(request.shader, 256), kMaxProgramSourceBytes));
+                                                     sanitizeForLog(shader, 256), kMaxProgramSourceBytes));
         }
         for (auto& inner : includeNames(read->bytes)) queue.emplace_back(std::move(inner), depth + 1);
         input.includes.push_back({std::move(name), std::move(read->bytes)});

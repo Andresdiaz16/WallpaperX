@@ -15,11 +15,18 @@ namespace wallpaperx::testing {
 struct BlockFont {
     // Of every character, in the em's 1000 units; its box is 1000 wide whatever this is.
     int advance = 1000;
+    // As it says; its letters go up to 1000 whatever this is.
+    int ascent = 1000;
     // Below the baseline, and between one row's descent and the next one's ascent, which is 1000.
     int descent = 0;
     int lineGap = 0;
     // Of glyph 5 alone ('2' and Arabic-Indic 5), where not 0.
     int wide = 0;
+    // Where its height is not 0, glyph 4 is a stroke so high instead, whose right end lies `rise` higher.
+    struct Stroke {
+        int height = 0;
+        int rise = 0;
+    } stroke = {};
     // Its character table is the old symbol fonts' (3, 0), with every code moved to U+F000 and up.
     bool symbol = false;
     // Where not empty, the characters it has instead of those below, in rising order, and the glyph of each.
@@ -45,7 +52,9 @@ inline std::string blockFont(const BlockFont& font = {}) {
     std::vector<int> loca = {0, 0, 0};
     for (const int height : {1000, 500, 250, 750}) {
         // One contour of four on-curve points, their steps as 16-bit numbers.
-        glyphs += all({1, 0, 0, 1000, height, 3, 0, 0x0101, 0x0101, 0, 0, 1000, 0, 0, height, 0, -height});
+        const bool drawn = height == 250 && font.stroke.height != 0;
+        const int high = drawn ? font.stroke.height : height, rise = drawn ? font.stroke.rise : 0;
+        glyphs += all({1, 0, 0, 1000, high + rise, 3, 0, 0x0101, 0x0101, 0, 0, 1000, 0, 0, high, rise, -high});
         loca.push_back(int(glyphs.size() / 2));
     }
 
@@ -75,7 +84,7 @@ inline std::string blockFont(const BlockFont& font = {}) {
         {"cmap", all(cmap)},
         {"glyf", glyphs},
         {"head", all({1, 0, 1, 0, 0, 0, 0x5f0f, 0x3cf5, 3, 1000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1000, 1000, 0, 8, 2, 0, 0})},
-        {"hhea", all({1, 0, 1000, -font.descent, font.lineGap, font.advance, 0, 0, 1000, 1, 0, 0, 0, 0, 0, 0, 0, kGlyphs})},
+        {"hhea", all({1, 0, font.ascent, -font.descent, font.lineGap, font.advance, 0, 0, 1000, 1, 0, 0, 0, 0, 0, 0, 0, kGlyphs})},
         {"hmtx", all(hmtx)},
         {"loca", all(loca)},
         {"maxp", all({1, 0, kGlyphs, 4, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0})},

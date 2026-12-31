@@ -15,7 +15,7 @@ namespace {
 
 // Far above anything a real program declares; they bound what a decode allocates.
 constexpr std::uint32_t kMaxListed = 4096;
-// Why an include is unavailable: gatherProgramInput() writes a sentence around a name cut to 256.
+// Why an include is unavailable: gatherIncludes() writes a sentence around a name cut to 256.
 constexpr std::size_t kMaxReasonBytes = 4096;
 // Named anew with every change to the request's layout, so a compiler from another build refuses it.
 constexpr std::string_view kInputMagic = "WPXSHIN3";

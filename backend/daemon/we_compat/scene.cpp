@@ -951,7 +951,34 @@ Read<TextObject> textFields(Object& object)
     }
     if (auto why = readMember(object, "backgroundcolor", out.backgroundColor, vec3Field)) return fail(std::move(*why));
     if (auto why = readLook(object, out.look)) return fail(std::move(*why));
+    // The words are drawn without what does not read of the rest, and that is listed.
+    (void)readMember(object, "spacing", out.spacing, vec2Field);
+    // What belongs to a switch that is not there is listed too: that one's name may be another.
+    bool switched = false;
+    TextObject::eachStyling(out, [&]<class T>(const char* key, Field<T>& into) {
+        if constexpr (std::is_same_v<T, bool>) switched = !object.written(key).is_null() && !readMember(object, key, into, boolField);
+        else if (!switched) return;
+        else if constexpr (std::is_same_v<T, double>) (void)readMember(object, key, into, numberField);
+        else if constexpr (std::is_same_v<T, Vec2>) (void)readMember(object, key, into, vec2Field);
+        else (void)readMember(object, key, into, vec3Field);
+    });
     return out;
+}
+
+// Of a text layer: what is told of the members that speak of an outline, a blur or a shadow and that nothing goes by, as the
+// keys read for them are guesses.
+void noteStyling(Object& object)
+{
+    std::vector<std::string_view> speaking;
+    object.eachMember([&](const std::string& key, const Json& written, bool used) {
+        if (used || !text_keys::speaksOfStyling(key) || std::ranges::contains(kLayerKeys, std::string_view(key), &UnusedKey::key)) return true;
+        speaking.push_back(key);
+        if (asksForSomething(key, written, {})) {
+            object.notes.list.add(Unmet::Kind::Key, Unknown, std::format("layer {}", utf8::cut(key, 128)), object.notes.at, Said::TextLook);
+        }
+        return true;
+    });
+    for (const std::string_view key : speaking) object.used(key);
 }
 
 // The keys that decide an object's kind: at most one is there and not null. With none it is a path where it has an object under "path", else a
@@ -1364,6 +1391,7 @@ private:
             if (std::holds_alternative<ParticleObject>(out->content)) {
                 for (const char* key : {"clampuvs", "copybackground"}) object.used(key);
             }
+            if (text != nullptr) noteStyling(object);
             object.noteRest("layer", kLayerKeys);
         }
         return std::move(*out);
@@ -1617,6 +1645,13 @@ SoundMode soundMode(std::string_view word)
     return found == kSoundModes.end() ? SoundMode::Loop : SoundMode(found - kSoundModes.begin());
 }
 
+bool text_keys::speaksOfStyling(std::string_view key)
+{
+    std::string lower(key);
+    for (char& c : lower) c = c >= 'A' && c <= 'Z' ? char(c - 'A' + 'a') : c;
+    return std::ranges::any_of(std::array<std::string_view, 3>{kOutline, kBlur, "shadow"}, [&](std::string_view word) { return lower.contains(word); });
+}
+
 std::optional<TextObject::Edge> TextObject::horizontalEdge(std::string_view word)
 {
     if (word == "left") return Edge::Start;
@@ -1786,6 +1821,8 @@ std::string_view kindName(NotDrawn::Kind kind)
         return "sound-reactive";
     case NotDrawn::Kind::Spacing:
         return "spacing";
+    case NotDrawn::Kind::TextLook:
+        return "text-look";
     case NotDrawn::Kind::Dates:
         return "dates";
     case NotDrawn::Kind::Clicks:
@@ -1852,7 +1889,7 @@ namespace {
 // The places of partlySupported()'s sentence, in its order: what is not drawn yet, then from Reach on
 // what stays otherwise than its author made it, each a clause of its own. Rearranged ends the first, as its words have a comma.
 enum class Part {
-    Effects, Scripts, SoundReactive, Clicks, Text, Spacing, Dates, Tilted, Particles, SoundPlace, Puppet, Swinging, Mesh, Layer, Video,
+    Effects, Scripts, SoundReactive, Clicks, Text, Spacing, TextLook, Dates, Tilted, Particles, SoundPlace, Puppet, Swinging, Mesh, Layer, Video,
     CameraShake, CameraView, Unknown, Rearranged,
     Reach, Sound, SoundsMany, VideoStill, LeftOut, Stopped, Fonts
 };
@@ -1901,6 +1938,8 @@ Part partOf(NotDrawn::Kind kind)
         return Part::Unknown;
     case Spacing:
         return Part::Spacing;
+    case TextLook:
+        return Part::TextLook;
     case Dates:
         return Part::Dates;
     case Clicks:
@@ -1974,6 +2013,7 @@ std::string partlySupported(const std::vector<NotDrawn>& items)
             return has(Kind::Layer) ? "some pictures and how others look" : "how some pictures look";
         case Part::Unknown: return "parts of a kind WallpaperX does not know";
         case Part::Spacing: return "text spacing";
+        case Part::TextLook: return "how some text looks";
         case Part::Dates: return "how some dates are written";
         case Part::Clicks: return "how some parts take clicks";
         case Part::Tilted: return "tilted layers";
@@ -2331,6 +2371,8 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
                 scripted(text->opaqueBackground, id, "opaquebackground");
                 scripted(text->backgroundColor, id, "backgroundcolor");
                 scripted(text->backgroundBrightness, id, "backgroundbrightness");
+                scripted(text->spacing, id, "spacing");
+                TextObject::eachStyling(*text, [&](const char* key, const auto& field) { scripted(field, id, key); });
             }
             const std::string* media = nullptr;
             const auto tellMusic = [&](bool audio) {

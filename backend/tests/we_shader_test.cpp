@@ -2102,11 +2102,11 @@ std::optional<SceneFiles> sceneFiles(const std::vector<std::pair<std::string, st
 //       transitively; an include that is missing is listed as unavailable, a missing stage is refused.
 // WHY-THIS-SHAPE: the assets hold a different common_t.h, so the bytes show which copy won; deeper_t.h
 //       is named only inside an include, so it is there only if includes are followed.
-// CONTROL: backend/daemon/we_compat/shader_compiler.cpp gatherProgramInput(), each alone: the inner
+// CONTROL: backend/daemon/we_compat/shader_compiler.cpp, each alone: in gatherIncludes() the inner
 //       includes not queued (gather_inner) -> "FAIL: the package's include wins, and an include's own
-//       includes are gathered"; the unavailable entry not recorded (gather_unavailable) -> "FAIL: a missing
-//       include is listed with why"; a missing stage given Kind::Shader (gather_stage) -> "FAIL: a shader
-//       with no stage files is refused". Each restored. Package-over-assets order (scene_files.cpp) has no
+//       includes are gathered", and the unavailable entry not recorded (gather_unavailable) -> "FAIL: a
+//       missing include is listed with why"; in gatherProgramInput() a missing stage given Kind::Shader
+//       (gather_stage) -> "FAIL: a shader with no stage files is refused". Each restored. The first two again T88b, 2026-12-29. Package-over-assets order (scene_files.cpp) has no
 //       control this round.
 void gathers()
 {

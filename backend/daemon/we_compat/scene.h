@@ -328,6 +328,24 @@ struct ParticleObject {
     // What of its "dependencies" is not understood, a phrase each: of that kind, or where it is connected to none, what may be of any.
     std::array<std::vector<std::string>, kParticleLoans> connectedUnread;
 };
+// The keys of a text's outline, blur and drop shadow, in scene.json and to scripts. INFERRED, every one: no file seen has any,
+// and no documentation names them. They follow those that are known (limitwidth and maxwidth, opaquebackground and
+// backgroundcolor). To be put right here and nowhere else.
+namespace text_keys {
+inline constexpr const char* kOutline = "outline";
+inline constexpr const char* kOutlineWidth = "outlinewidth";
+inline constexpr const char* kOutlineColor = "outlinecolor";
+inline constexpr const char* kBlur = "blur";
+inline constexpr const char* kBlurRadius = "blurradius";
+inline constexpr const char* kShadow = "dropshadow";
+inline constexpr const char* kShadowRadius = "dropshadowradius";
+inline constexpr const char* kShadowColor = "dropshadowcolor";
+inline constexpr const char* kShadowOffset = "dropshadowoffset";
+inline constexpr const char* kShadowOpacity = "dropshadowopacity";
+// Whether a member of a text layer is about one of the three, by whatever name.
+bool speaksOfStyling(std::string_view key);
+}
+
 // A text layer. Its stored box (`size`) is the editor's own measure of the words, so it is not kept.
 struct TextObject {
     enum class Edge { Start, Center, End };
@@ -362,6 +380,20 @@ struct TextObject {
     Field<bool> opaqueBackground;
     Field<Vec3> backgroundColor;
     Field<double> backgroundBrightness{1.0};
+    // Canvas units between letters and between rows, on top of what the font has.
+    Field<Vec2> spacing;
+    // An outline around the letters, their edges softened, and a shadow under both; lengths in canvas units. INFERRED: each
+    // is off unless switched on, and what the values are where the layer gives none.
+    Field<bool> outline;
+    Field<double> outlineWidth{1.0};
+    Field<Vec3> outlineColor;
+    Field<bool> blur;
+    Field<double> blurRadius{1.0};
+    Field<bool> shadow;
+    Field<double> shadowRadius{1.0};
+    Field<Vec3> shadowColor;
+    Field<Vec2> shadowOffset{{1.0, 1.0}};
+    Field<double> shadowOpacity{1.0};
     // What it shares with an image layer: opacity, brightness, colour, blend mode and effects; the rest
     // is not read.
     ImageObject look;
@@ -373,6 +405,21 @@ struct TextObject {
     static std::optional<Edge> horizontalEdge(std::string_view word);
     static std::optional<Edge> verticalEdge(std::string_view word);
     static std::optional<Alignment> screenSide(std::string_view word);
+
+    // Calls each(key, field) for every field text_keys names, the switch of each group before what it switches.
+    template <class Text, class Each> static void eachStyling(Text& text, Each&& each)
+    {
+        each(text_keys::kOutline, text.outline);
+        each(text_keys::kOutlineWidth, text.outlineWidth);
+        each(text_keys::kOutlineColor, text.outlineColor);
+        each(text_keys::kBlur, text.blur);
+        each(text_keys::kBlurRadius, text.blurRadius);
+        each(text_keys::kShadow, text.shadow);
+        each(text_keys::kShadowRadius, text.shadowRadius);
+        each(text_keys::kShadowColor, text.shadowColor);
+        each(text_keys::kShadowOffset, text.shadowOffset);
+        each(text_keys::kShadowOpacity, text.shadowOpacity);
+    }
 };
 // How far what keeps to a side of the screen is moved from where the scene has it, on a screen that cuts parts of the scene off: as far as
 // that side of what is seen lies from the scene's own. In its units, y up: `across` by the left side, the middle and the right one, `up` by the

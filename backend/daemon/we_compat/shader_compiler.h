@@ -40,6 +40,8 @@ struct CompileFailure {
 // transitively. An include that cannot be read is listed as unavailable rather than refused, as the
 // line naming it may be in a part the preprocessor skips.
 std::expected<ProgramInput, CompileFailure> gatherProgramInput(const SceneFiles& files, const ProgramRequest& request);
+// The same of stages that are in no file: `input` has them and the request.
+std::expected<ProgramInput, CompileFailure> gatherIncludes(const SceneFiles& files, ProgramInput input);
 
 class ShaderCompiler {
 public:

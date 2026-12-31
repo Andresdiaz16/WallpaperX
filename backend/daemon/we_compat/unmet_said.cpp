@@ -57,6 +57,7 @@ NotDrawn::About aboutOf(NotDrawnKind kind)
     // INFERRED: of a tilted layer only itself is seen with a depth, not what hangs from it.
     case Tilted:
     case Spacing:
+    case TextLook:
     case Font:
     case Text:
     case Video:
