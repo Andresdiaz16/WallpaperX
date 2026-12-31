@@ -46,6 +46,15 @@ struct MdlAnimation {
     std::uint32_t frames;
     // Of frame, bone.
     std::function<MdlKey(std::uint32_t, std::size_t)> key;
+    // The bones it leaves to the animations beside it.
+    std::vector<std::size_t> leaves = {};
+    // What follows it: no events.
+    std::string after = std::string(4, '\0');
+};
+// The versions of the file and its animations; `always`: with a section of animations though there are none.
+struct MdlForm {
+    std::string mesh = "MDLV0013", animations = "MDLA0001";
+    bool always = false;
 };
 struct MdlAttachment {
     std::string name;
@@ -61,16 +70,16 @@ inline void putMove(std::string& out, std::array<float, 2> move)
 }
 
 inline std::string puppetFile(const std::vector<MdlBone>& bones, const std::vector<MdlSquare>& squares,
-                       const std::vector<MdlAnimation>& animations, const std::vector<MdlAttachment>& attachments)
+                       const std::vector<MdlAnimation>& animations, const std::vector<MdlAttachment>& attachments, const MdlForm& form = {})
 {
     const auto u16 = [](std::string& out, std::uint16_t v) { out += {char(v & 0xff), char(v >> 8)}; };
-    const auto section = [](std::string& out, const char* tag, const std::string& body) {
+    const auto section = [](std::string& out, const std::string& tag, const std::string& body) {
         out += tag;
         out += '\0';
         u32(out, std::uint32_t(out.size() + 4 + body.size()));
         out += body;
     };
-    std::string out = std::string("MDLV0013") + '\0';
+    std::string out = form.mesh + '\0';
     for (const std::uint32_t head : {0x01800009u, 1u, 1u}) u32(out, head);
     out += std::string("m") + '\0';
     u32(out, 0);
@@ -119,26 +128,27 @@ inline std::string puppetFile(const std::vector<MdlBone>& bones, const std::vect
         }
         section(out, "MDAT0001", body);
     }
-    if (!animations.empty()) {
+    if (!animations.empty() || form.always) {
         std::string body;
         u32(body, std::uint32_t(animations.size()));
         for (const MdlAnimation& a : animations) {
             u32(body, a.id);
             u32(body, 0);
             body += std::string("a\0loop\0", 7);
-            putFloat(body, a.fps);
+            if (form.mesh < "MDLV0013") u32(body, std::uint32_t(a.fps));
+            else putFloat(body, a.fps);
             for (const std::uint32_t n : {a.frames, 0u, std::uint32_t(bones.size())}) u32(body, n);
             for (std::size_t bone = 0; bone < bones.size(); ++bone) {
-                u32(body, 0);
+                u32(body, std::ranges::contains(a.leaves, bone) ? 1 : 0);
                 u32(body, (a.frames + 1) * 36);
                 for (std::uint32_t frame = 0; frame <= a.frames; ++frame) {
                     const MdlKey k = a.key(frame, bone);
                     for (const float n : {k.x, k.y, 0.f, 0.f, 0.f, k.angle, 1.f, 1.f, 1.f}) putFloat(body, n);
                 }
             }
-            u32(body, 0);
+            body += a.after;
         }
-        section(out, "MDLA0001", body);
+        section(out, form.animations, body);
     }
     return out + '\0';
 }

@@ -217,12 +217,10 @@ struct WallpaperManager::SceneSession {
     };
     std::optional<Heard> heard;
 
-    // Puts the clock of a session not running yet at `seconds`, but never before what its scripts and its particles were run
+    // Puts the clock of a session not running yet at `seconds`, but never before what its scripts, its particles and its bones were run
     // for, which would stand still until it got there: the session that time was taken from may be gone.
     void startAt(double seconds) {
-        const we::SceneScripts* scripts = renderer->scripts();
-        const we::SceneParticles* particles = renderer->sharedParticles().get();
-        elapsed = std::max({seconds, scripts != nullptr ? scripts->time() : 0.0, particles != nullptr ? particles->time() : 0.0});
+        elapsed = std::max(seconds, renderer->ranTo());
     }
     double time(Clock::time_point now) const {
         return elapsed + (runningSince ? std::chrono::duration<double>(now - *runningSince).count() : 0.0);

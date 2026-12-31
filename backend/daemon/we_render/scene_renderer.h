@@ -65,6 +65,7 @@
 #include "daemon/we_compat/shader_compiler.h"
 #include "daemon/we_compat/shader_program.h"
 #include "daemon/we_compat/picture_copy.h"
+#include "daemon/we_compat/puppet_swing.h"
 #include "daemon/we_compat/texture_plan.h"
 #include "daemon/we_scripts/scene_scripts.h"
 #include "scene_sounds.h"
@@ -159,6 +160,8 @@ struct SceneScripting {
     std::shared_ptr<SceneScripts> scripts;
     // Its particles to go on with, in the same way: a renderer built again as the scene plays draws every particle where it was.
     std::shared_ptr<SceneParticles> particles;
+    // Its puppets' swinging bones, in the same way.
+    std::shared_ptr<SceneSwings> swings;
     // Its sounds, in the same way, as long as they are those of `scripts`.
     std::shared_ptr<SceneSounds> sounds;
     // For new ones, SceneScripts::Setup's. With a storedFor the scene is drawn for that screen alone.
@@ -210,7 +213,7 @@ public:
         // any of them averages.
         std::size_t spriteSheets = 0;
         double spriteFps = 0;
-        // Draws whose shader moves with g_Time, particle systems running, and layers whose effects carry their picture over
+        // Draws whose shader moves with g_Time, particle systems running, puppets whose bones still swing, and layers whose effects carry their picture over
         // from frame to frame: continuously, so at whatever rate frames are drawn.
         std::size_t timeShaders = 0;
         // Videos playing, each at its own pace.
@@ -289,14 +292,14 @@ public:
     SceneScripts* scripts() const { return m_scripts.get(); }
     // Tells them the box of each text whose size they go by, as its values stand at time(): called before each SceneScripts::update().
     void tellTextBoxes();
-    // To hand on to another renderer of the scene (SceneScripting::scripts).
-    const std::shared_ptr<SceneScripts>& sharedScripts() const { return m_scripts; }
+    // What runs in it, for another renderer of the scene to go on with.
+    void handOn(SceneScripting& to) const;
+    // The scene time that has been run for, on which none of that has anything left to do.
+    double ranTo() const;
     // One built with another's scripts and particles takes that one's place from here on: they go by the pictures this one shows, where
     // the user chose others.
     void putToUse();
-    // The same of its particles (SceneScripting::particles); null for a scene that draws none.
-    const std::shared_ptr<SceneParticles>& sharedParticles() const { return m_particles; }
-    // The same of its sounds (SceneScripting::sounds), which whoever keeps the scene's clock brings on; null for a scene without any, or
+    // Its sounds, as handOn() gives them, which whoever keeps the scene's clock brings on; null for a scene without any, or
     // not given the means to run it.
     const std::shared_ptr<SceneSounds>& sharedSounds() const { return m_sounds; }
     SceneSounds* sounds() const { return m_sounds.get(); }
@@ -385,7 +388,7 @@ public:
     // stand; ask again after apply(). Nothing: never, so no frame is due until a setting, the placement or the
     // target changes. A time after time(): a keyframe animation's next whole frame on its own fps,
     // until which its values hold, or a sprite sheet's next frame. time() itself: a shader moves with
-    // g_Time, an effect shown carries its picture over from frame to frame and is not resting(), particles live, a puppet's animation plays (or
+    // g_Time, an effect shown carries its picture over from frame to frame and is not resting(), particles live, a puppet's animation plays or its bones still swing (or
     // kKeyframeTiming is Continuous and an animation plays), so every frame the caller's frame-rate cap allows
     // differs. A second on where the last prepare() had no memory for a text, an album picture or particles, which the next
     // one then tries again.
@@ -767,6 +770,9 @@ private:
     // Every node's transform and visibility, every sprite sheet's frame and every puppet's bones, unless m_posed.
     void pose();
     void posePuppet(PuppetLayer& puppet, const Moment& at);
+    // The same of one whose bones swing, by where pose() put its layer.
+    void swingPuppet(PuppetLayer& puppet, const Node& node, const PuppetSwing::Air& air);
+    void placeBones(PuppetLayer& puppet, std::span<const PuppetMatrix> local);
     // Every particle system brought to time(), those of hidden layers too, so that they are found where they would be once shown.
     void stepParticles(const Moment& at);
     // The pictures given off by particles as they are now, those that are to change looked at about once a second.
@@ -932,6 +938,15 @@ private:
     bool m_particlesAcross = false;
     // Of every node with a skeleton, by Node::puppet.
     std::vector<PuppetLayer> m_puppets;
+    // Scene::physics, where some puppet has a rope to hang in it.
+    struct Air {
+        Resolved<Vec3> gravityDirection;
+        Resolved<double> gravityStrength;
+        Resolved<bool> windOn;
+        Resolved<Vec3> windDirection;
+        Resolved<double> windStrength;
+    };
+    std::optional<Air> m_air;
     // The systems drawn, by Draw::particles, and where they stand, by ParticleLayer::running.
     std::vector<ParticleLayer> m_particleLayers;
     std::vector<ParticleOwner> m_particleOwners;
@@ -939,6 +954,7 @@ private:
     std::vector<Lender> m_lenders;
     bool m_thinnedAnew = false;
     std::shared_ptr<SceneParticles> m_particles;
+    std::shared_ptr<SceneSwings> m_swings;
     std::shared_ptr<SceneSounds> m_sounds;
     // What stepParticles() left to draw, over every system shown: one a sprite, and one a piece of a rope.
     std::uint32_t m_particleQuads = 0;

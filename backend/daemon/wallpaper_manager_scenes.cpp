@@ -653,9 +653,7 @@ WallpaperManager::SceneSession& WallpaperManager::findOrBuildSceneSessionLocked(
     std::optional<SteadyTime> leftZero;
     SteadyTime scriptsRan{};
     if (const SceneSession* old = takenPlaceOf()) {
-        build.scripting.scripts = old->renderer->sharedScripts();
-        build.scripting.particles = old->renderer->sharedParticles();
-        build.scripting.sounds = old->renderer->sharedSounds();
+        old->renderer->handOn(build.scripting);
         build.replaces = replaced;
         leftZero = old->leftZero;
         scriptsRan = old->scriptsRan;
@@ -828,9 +826,7 @@ WallpaperManager::SceneSessionRef WallpaperManager::retakeCopiesLocked(SceneSess
     build.monitorId = monitorId;
     build.path = in.session->path;
     build.copies = wanted;
-    build.scripting.scripts = in.session->renderer->sharedScripts();
-    build.scripting.particles = in.session->renderer->sharedParticles();
-    build.scripting.sounds = in.session->renderer->sharedSounds();
+    in.session->renderer->handOn(build.scripting);
     {
         std::lock_guard<std::mutex> stateLock(m_stateMutex);
         build.textures = textureResolutionLocked();
@@ -1474,9 +1470,7 @@ WallpaperManager::SettingCommit WallpaperManager::changeTexturesLocked(TextureRe
                         if (!scene.session) return;
                         const auto it = m_scenes->sessions.find(*scene.session);
                         if (it != m_scenes->sessions.end() && it->second.opened == scene.build.item->opened) {
-                            scene.build.scripting.scripts = it->second.renderer->sharedScripts();
-                            scene.build.scripting.particles = it->second.renderer->sharedParticles();
-                            scene.build.scripting.sounds = it->second.renderer->sharedSounds();
+                            it->second.renderer->handOn(scene.build.scripting);
                         }
                     }); });
                 }

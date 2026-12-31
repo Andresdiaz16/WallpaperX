@@ -6,6 +6,7 @@
 // that bends them, the skeleton's animations and the points other layers are pinned to. The bytes are untrusted: every count
 // is bounded, and a file that does not read is refused with a reason.
 
+#include "bone_swing.h"
 #include "playback.h"
 #include "we_unmet.h"
 
@@ -58,6 +59,9 @@ struct PuppetBone {
     PuppetMatrix posed{};
     // The inverse of its place at rest in the mesh's space, its parents' with its own, which bending the mesh takes.
     PuppetMatrix unbound{};
+    // Nothing for one that only its animations move.
+    std::optional<BoneSwing> swing;
+    bool operator==(const PuppetBone&) const = default;
 };
 
 struct PuppetAnimation {
@@ -71,6 +75,8 @@ struct PuppetAnimation {
     // The last frame: there are frames + 1, each with a pose for every bone, keys[frame * bones + bone].
     std::uint32_t frames = 0;
     std::vector<BonePose> keys;
+    // The bones it moves, in order; the others it leaves to the animations beside it, whatever its keys say of them ("Select Animation Bones").
+    std::vector<std::size_t> moves;
 };
 
 // A place other layers may be pinned to, in its bone's space.

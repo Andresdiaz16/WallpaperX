@@ -689,7 +689,7 @@ void rest(const Scenes& w) {
 // WHY-THIS-SHAPE: the count is over 100 before, which a script begun again needs seconds for, and is read as soon as the new
 //       pictures are in. That the scene was built again is seen from its one picture: its format, then its size.
 // CONTROL: control_batch.sh 2026-12-26 (T82c), Lavapipe, each alone, restored green, --phase kept,
-//       backend/daemon/wallpaper_manager_scenes.cpp: retakeCopiesLocked() (k_copies) and changeTexturesLocked() (k_size) not
+//       again 2026-12-30 (T89b), backend/daemon/wallpaper_manager_scenes.cpp: retakeCopiesLocked() (k_copies) and changeTexturesLocked() (k_size) not
 //       handing the scripts on -> "FAIL: a script goes on with its count when compressed pictures come in", "... when the
 //       texture resolution changes".
 void kept(const Scenes& w, const fs::path& dir) {
@@ -1338,7 +1338,7 @@ export function update() { return bits(Math.round(fade.getFrame())); }
 //       "FAIL: setFrame(30) draws the puppet at frame 30"; play() doing nothing (p_play) -> "FAIL: play() lets the puppet go on";
 //       pause() doing nothing once it plays (p_pause) -> "FAIL: pause() and setFrame(12) stand a playing puppet at frame 12";
 //       getFrame() four frames ahead while it plays (p_get) -> "FAIL: getFrame() is the frame drawn while it plays"; detached()
-//       giving a copy the source's animation layers (p_copy) -> "FAIL: a copy a script made of the layer ..." (drawn at 3, not 12).
+//       giving a copy the source's animation layers (p_copy, again 2026-12-30, T89b, Lavapipe) -> "FAIL: a copy a script made of the layer ..." (drawn at 3, not 12).
 //       Not controlled by a break of its own: setFrame(5)
 // COVERAGE-ASSERT: at least five different frames are seen while it plays.
 void puppetScripts(const Scenes& w) {

@@ -3,9 +3,8 @@
 #include "puppet.h"
 
 #include "byte_cursor.h"
-#include "json_document.h"
+#include "puppet_swing.h"
 #include "scene.h"
-#include "we_read_object.h"
 
 #include <algorithm>
 #include <cctype>
@@ -76,24 +75,6 @@ std::optional<PuppetMatrix> place(ByteCursor& read)
     return out;
 }
 
-// Whether a bone's settings, some twenty numbers, have it swing, held back and pulled, which no bone does here. Settings that
-// cannot be read, or are far longer than any, are taken to.
-bool swings(std::string_view settings)
-{
-    if (settings.empty()) return false;
-    if (settings.size() > kMaxScenePartBytes) return true;
-    // On every bone that has settings, those that do not swing among them. INFERRED: where it ends, and its mass.
-    static constexpr UnusedKey kKeys[] = {{"tp", std::nullopt, {}}, {"tm", std::nullopt, {}}};
-    const auto read = parseJsonDocument(settings, "a bone's settings");
-    if (!read) return true;
-    bool asks = false;
-    ReadObject(*read).eachMember([&](const std::string& key, const auto& written, bool) {
-        asks = asksForSomething(key, written, kKeys);
-        return !asks;
-    });
-    return asks;
-}
-
 // `version` is the section's: from 2 on, the bones may be followed by the pose they stand in (spec_models.md, "Skeleton
 // section").
 std::expected<std::vector<PuppetBone>, std::string> skeleton(std::string_view body, unsigned version, UnmetList& unmet)
@@ -104,7 +85,7 @@ std::expected<std::vector<PuppetBone>, std::string> skeleton(std::string_view bo
     std::vector<PuppetBone> out;
     // Each bone's place at rest in the mesh's space.
     std::vector<PuppetMatrix> world;
-    bool swinging = false;
+    bool leftOut = false;
     for (std::uint32_t i = 0; i < *count; ++i) {
         if (!read.text()) return Fail(std::format("bone {} has no name", i));
         read.u32();
@@ -116,14 +97,15 @@ std::expected<std::vector<PuppetBone>, std::string> skeleton(std::string_view bo
         if (!bind) return Fail(std::format("bone {}'s matrix is not a place: 16 numbers, the last row 0, 0, 0, 1", i));
         const auto settings = read.text();
         if (!settings) return Fail(std::format("bone {}'s settings do not end", i));
-        swinging = swinging || swings(*settings);
+        BoneSettings swings = readBoneSettings(*settings);
+        leftOut = leftOut || swings.leftOut;
         const std::optional<std::size_t> above = *parent < 0 ? std::nullopt : std::optional(std::size_t(*parent));
         world.push_back(above ? product(world[*above], *bind) : *bind);
         const auto unbound = affineInverse(world.back());
         if (!unbound) return Fail(std::format("bone {}'s place at rest cannot be undone, which bending its mesh takes", i));
-        out.push_back({above, *bind, *bind, *unbound});
+        out.push_back({above, *bind, *bind, *unbound, std::move(swings.swing)});
     }
-    if (swinging) unmet.add(Unmet::Kind::Key, Unmet::Shows::Seen, "bone physics", {}, NotDrawnKind::Swinging);
+    if (leftOut || swingPlan(out).leftOut) unmet.add(Unmet::Kind::Key, Unmet::Shows::Seen, "bone physics", {}, NotDrawnKind::Swinging);
     if (version >= 2 && read.take(2) && u8(read).value_or(0) != 0) {
         for (std::size_t i = 0; i < out.size(); ++i) {
             const auto posed = place(read);
@@ -158,8 +140,8 @@ bool editorPose(std::string_view body, std::size_t bones)
     return bones > 0 && read.u32() == bones * 64 && body.size() == 4 + bones * 64;
 }
 
-// `version` is the section's: each ends its animations with other bytes.
-std::expected<std::vector<PuppetAnimation>, std::string> animations(std::string_view body, unsigned version, std::size_t bones, bool& morphs, UnmetList& unmet)
+// `version` is the section's: the later, the more follows each animation. `wholeFps`: their frames a second are whole numbers, as version 12 has them.
+std::expected<std::vector<PuppetAnimation>, std::string> animations(std::string_view body, unsigned version, bool wholeFps, std::size_t bones, bool& morphs, UnmetList& unmet)
 {
     if (bones == 0) return Fail("it has animations but no skeleton");
     ByteCursor read(body);
@@ -167,13 +149,14 @@ std::expected<std::vector<PuppetAnimation>, std::string> animations(std::string_
     if (!count || *count > kMaxPuppetAnimations) return Fail(std::format("it has more than {} animations", kMaxPuppetAnimations));
     std::vector<PuppetAnimation> out;
     for (std::uint32_t a = 0; a < *count; ++a) {
+        if (version != 1 && (version < 3 || version > 6)) return Fail(std::format("its animations are of version {}, which WallpaperX does not read", version));
         const auto refuse = [a](std::string_view what) { return Fail(std::format("animation {} {}", a, what)); };
         PuppetAnimation& made = out.emplace_back();
         const auto id = read.u32();
         read.u32();
         const auto name = read.text();
         const auto mode = read.text();
-        const auto fps = read.f32();
+        const auto fps = wholeFps ? read.u32().transform([](std::uint32_t n) { return float(n); }) : read.f32();
         const auto frames = read.u32();
         read.u32();
         const auto tracks = read.u32();
@@ -191,7 +174,7 @@ std::expected<std::vector<PuppetAnimation>, std::string> animations(std::string_
         if (8 + keys * 36 > read.remaining() / bones) return refuse("has more frames than its bytes hold");
         made.keys.resize(keys * bones);
         for (std::size_t bone = 0; bone < bones; ++bone) {
-            read.u32();
+            if (read.u32() == 0u) made.moves.push_back(bone);
             if (read.u32() != std::uint32_t(keys * 36)) return refuse(std::format("track {} is not of its {} frames", bone, keys));
             for (std::size_t frame = 0; frame < keys; ++frame) {
                 BonePose& pose = made.keys[frame * bones + bone];
@@ -205,28 +188,26 @@ std::expected<std::vector<PuppetAnimation>, std::string> animations(std::string_
             }
         }
         // What follows each animation (spec_models.md, "Animation section").
-        switch (version) {
-        case 1: read.take(4); break;
-        case 3: read.take(9); break;
-        case 4: read.take(10); break;
-        case 5: read.take(34); break;
-        case 6: {
-            read.take(5);
-            const auto hasMorphs = u8(read);
-            if (hasMorphs.value_or(0) != 0) {
-                morphs = true;
-                const auto groups = read.u32();
-                if (!groups || *groups > body.size()) return refuse("has morph tracks that do not read");
-                for (std::uint32_t g = 0; g < *groups; ++g) {
-                    read.take(8);
-                    const auto bytes = read.u32();
-                    if (!bytes || !read.take(*bytes)) return refuse("has morph tracks that do not read");
-                }
+        if (version >= 3) read.take(5);
+        if (version == 4 || version == 5) read.take(1);
+        if (version == 6 && u8(read).value_or(0) != 0) {
+            morphs = true;
+            const auto groups = read.u32();
+            if (!groups || *groups > body.size()) return refuse("has morph tracks that do not read");
+            for (std::uint32_t g = 0; g < *groups; ++g) {
+                read.take(8);
+                const auto bytes = read.u32();
+                if (!bytes || !read.take(*bytes)) return refuse("has morph tracks that do not read");
             }
-            if (!read.take(29)) return refuse("does not end");
-            break;
         }
-        default: return Fail(std::format("its animations are of version {}, which WallpaperX does not read", version));
+        // The rest of it only leads to the next.
+        if (a + 1 == *count) break;
+        if (version >= 5 && !read.take(version == 5 ? 24 : 25)) return refuse("does not end");
+        const auto events = read.u32();
+        if (!events) return refuse("does not end");
+        // Each a time and its JSON, for scripts, which are not told of them.
+        for (std::uint32_t e = 0; e < *events; ++e) {
+            if (!read.u32() || !read.text()) return refuse("has events that do not read");
         }
     }
     return out;
@@ -252,7 +233,7 @@ std::expected<Puppet, std::string> readPuppet(std::string_view mdl)
     const std::optional<unsigned> magic = versionTag(read, "MDLV");
     if (!magic) return Fail("it is not a puppet mesh");
     const unsigned version = *magic;
-    if (version < 13 || version > 23) return Fail(std::format("it is of version {}, which WallpaperX does not read", version));
+    if (version < 12 || version > 23) return Fail(std::format("it is of version {}, which WallpaperX does not read", version));
     std::optional<std::uint32_t> format = read.u32();
     read.take(8);
     if (!read.text() || !read.take(version >= 17 ? 28 : 4)) return Fail("its header does not read");
@@ -369,7 +350,7 @@ std::expected<Puppet, std::string> readPuppet(std::string_view mdl)
         out.attachments = std::move(*places);
     }
     if (animationsSection) {
-        auto played = animations(animationsSection->body, animationsSection->version, out.bones.size(), morphs, out.unmet);
+        auto played = animations(animationsSection->body, animationsSection->version, version < 13, out.bones.size(), morphs, out.unmet);
         if (!played) return Fail(std::move(played.error()));
         out.animations = std::move(*played);
     }

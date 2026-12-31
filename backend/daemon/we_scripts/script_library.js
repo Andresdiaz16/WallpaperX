@@ -1085,6 +1085,8 @@
 
     // A layer a script makes: it answers as one, and is not drawn.
     const SOURCE = Symbol('source');
+    // Whether it is written as an object with its value in it. By its own property: asking a vector for one it lacks counts as the wallpaper's doing.
+    const wraps = (written) => typeof written === 'object' && written !== null && Object.hasOwn(written, 'value');
     const detached = (configuration) => {
         const given = configuration !== null && typeof configuration === 'object' ? configuration : {};
         const kind = Object.keys(KINDS).find((key) => given[key] !== undefined) ?? 'image';
@@ -1102,7 +1104,14 @@
             const list = typeof value === 'object' ? PLACES.map((a, i) => value[a] ?? value[i]).filter((n) => n !== undefined) : null;
             const type = list ? list.length : typeof value === 'boolean' ? 0 : typeof value === 'number' ? 1 : 5;
             const field = new Field(-1, name, type, list ?? value);
-            field.write(given[name]);
+            field.write(wraps(given[name]) ? given[name].value : given[name]);
+            // Its keyframes too, played by themselves.
+            const from = given[SOURCE]?.[FIELDS].get(name);
+            if (from?.run) {
+                const [playing, start, at, rate] = from.run.made;
+                field.run = new Run(-1, { ...from.run, made: [playing, start, at, rate], playing, from: start, at, rate, once: false });
+                field.animation = from.animation;
+            }
             layer[HOLD](field);
         }
         return layer;
@@ -1135,7 +1144,7 @@
             const layer = find(which);
             if (!layer) return null;
             const out = { name: layer.name, [SOURCE]: layer };
-            for (const [name, written] of layer.info.initial) out[name] = Array.isArray(written) ? written.join(' ') : written;
+            for (const [name, written] of layer.info.initial) out[name] = wraps(written) ? { ...written } : written;
             return out;
         },
         destroyLayer: () => standIn(A.scene, 'destroyLayer()', false),
@@ -1733,7 +1742,12 @@
             fields.push(field);
             const object = owners[from.owner](from);
             object[HOLD](field);
-            if (from.owner === 1) layers[from.layer].info.initial.push([field.name, field.value]);
+            if (from.owner === 1) {
+                // As scene.json has it: one that something drives is an object with its value in it.
+                const driven = from.script !== undefined || from.follows === true;
+                const plain = Array.isArray(field.value) ? field.value.join(' ') : field.value;
+                layers[from.layer].info.initial.push([field.name, driven ? { value: plain } : plain]);
+            }
             if (from.script !== undefined) {
                 scripts.push({
                     index: id, field, object, layer: layers[from.layer] ?? null, source: from.script, given: from.properties ?? {},

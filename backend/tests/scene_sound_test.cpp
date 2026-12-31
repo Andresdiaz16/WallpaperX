@@ -440,7 +440,7 @@ void kinds(const Scenes& w) {
 // CONTROL: control_batch.sh 2026-12-26 (T82b), software driver, each alone, restored green, --phase goesOn:
 //       backend/daemon/we_render/scene_sounds.cpp sound() beginning at 0 (g_pause) -> "FAIL: a paused scene's sound goes on
 //       where it stood"; advance() holding what plays while nobody hears it (g_mute) -> "... is as far on as the time that
-//       passed" alone. backend/daemon/wallpaper_manager_scenes.cpp changeTexturesLocked() leaving the sounds behind (g_built)
+//       passed" alone. backend/daemon/wallpaper_manager_scenes.cpp changeTexturesLocked() leaving the sounds behind (g_built, again 2026-12-30, T89b)
 //       -> "... goes on where it is to be while its scene is built anew"; startSoundsOverLocked() keeping them (g_anew, again 2026-12-27,
 //       T85b, as g_pause, g_mute and g_built) -> "a scene set anew begins its sound at its beginning"; restartForgottenScenesLocked() there leaving the
 //       sounds (g_reset, T85b) -> "after a Reset a scene that saves something begins its sound at its beginning".

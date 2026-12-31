@@ -2681,7 +2681,7 @@ void particleDrawing()
 //       layer does not finish, which is seen first. The next build finds the child drawn by a renderer not known, so not at all, as an item changed
 //       on disk or a program that no longer builds leaves it. The script plays the layer again once isPlaying() says it is over:
 //       the particle there again is the layer having reported it.
-// CONTROL: control_batch.sh 2026-12-22 (T70e, f_kept and f_any again 2026-12-23, T73b), restored green, --phase particleFinished: backend/daemon/we_render/scene_renderer.cpp build() keeping the systems the
+// CONTROL: control_batch.sh 2026-12-22 (T70e, f_kept and f_any again 2026-12-23, T73b, f_kept again 2026-12-30, T89b), restored green, --phase particleFinished: backend/daemon/we_render/scene_renderer.cpp build() keeping the systems the
 //       renderer before ran beside its own in SceneParticles (f_kept) -> "FAIL: a layer built again ...".
 void particleFinished()
 {
@@ -2732,13 +2732,21 @@ void particleFinished()
     check(again, "a layer built again without the system that still ran reports finished, and its script plays it again");
 }
 
+// Those it runs, null for a scene that draws none.
+std::shared_ptr<SceneParticles> particlesOf(const SceneRenderer& renderer)
+{
+    SceneScripting to;
+    renderer.handOn(to);
+    return to.particles;
+}
+
 // GOAL (P4.535): the renderer itself shares the scene's particles: past the limit a small system keeps all of its own and the
 //       others hold even shares, none empty, the scene within the limit; a scene that fits is untouched.
-// WHY-THIS-SHAPE: read from the systems the renderer ran (sharedParticles()), after drawing, so it is its own stepParticles() that
+// WHY-THIS-SHAPE: read from the systems the renderer ran (particlesOf()), after drawing, so it is its own stepParticles() that
 //       is graded, not a copy; five bursts of 16,384 and one of 10 are past 65,536 by 16,394, which an uncut scene or one cut
 //       evenly with the small one would fail. The target is 8 x 8 to keep the card's memory small.
 // CONTROL: control_batch.sh 2026-12-21 (T70b), again 2026-12-23 (T73b, NVIDIA), --phase particleSharing, backend/daemon/we_render/scene_renderer.cpp stepParticles() and running(), named
-//       below.
+//       below. 2026-12-30 (T89b), Lavapipe: ps_fresh again, and handOn() leaving the particles behind (h_particles) -> "FAIL: a renderer built again goes on with the systems ..." and "FAIL: the renderer runs every system of the scene".
 // GOAL (P4.536): a renderer built again as the scene plays (as for a new texture resolution) goes on with the same running
 //       systems, and draws the particles where they were.
 // WHY-THIS-SHAPE: the systems' own objects are compared, not only pixels: a system started afresh shows the same particles, as
@@ -2753,8 +2761,8 @@ void particleSharing()
     };
     const auto aliveOf = [](const SceneRenderer& renderer) {
         std::vector<std::size_t> out;
-        if (renderer.sharedParticles()) {
-            for (const auto& each : renderer.sharedParticles()->systems) out.push_back(each->motion.alive());
+        if (const auto shared = particlesOf(renderer)) {
+            for (const auto& each : shared->systems) out.push_back(each->motion.alive());
         }
         return out;
     };
@@ -2812,9 +2820,10 @@ void particleSharing()
     drawn->renderer.emplace(g->device, *read, *files, *g->compiler, std::span<const Setting>{}, std::nullopt, wallpaperx::GiveWay::inPlace(),
                             wallpaperx::we::SceneMemory{kLiveLimit, wallpaperx::TextureResolution::HighPerformance}, &scripting);
     const Frame after = drawn->again();
+    const auto shared = particlesOf(*drawn->renderer);
     // CONTROL: the builder's running() starting a system afresh whatever the renderer before ran (ps_fresh) -> this line and
     //       "a renderer built again draws the particle where it was".
-    check(running.size() == 1 && drawn->renderer->sharedParticles() && drawn->renderer->sharedParticles()->systems == running,
+    check(running.size() == 1 && shared && shared->systems == running,
           "a renderer built again goes on with the systems the one before ran");
     checkPixel(before, 140, 50, kParticleBlue, "a moving particle is drawn where its speed has taken it");
     checkPixel(after, 140, 50, kParticleBlue, "a renderer built again draws the particle where it was");
@@ -2849,7 +2858,7 @@ std::string puppetScene(const std::string& animationLayers, const std::string& m
 //       B's centre lies outside where both neighbouring keyframes (0° and 90°) put it. Two frames within one keyframe
 //       interval must differ as a whole; a stepped puppet draws them alike. Bind places are not the identity, so a skin
 //       matrix missing the inverse of the place at rest moves part A at rest.
-// CONTROL: control_batch.sh 2026-12-20 (T66b), again but for p_ordinary 2026-12-22 (T71b), --phase puppetBending, each held and restored green; all in
+// CONTROL: control_batch.sh 2026-12-20 (T66b), again but for p_ordinary 2026-12-22 (T71b) and 2026-12-30 (T89b, Lavapipe), --phase puppetBending, each held and restored green; all in
 //       backend/daemon/we_render/scene_renderer.cpp unless named: posePuppet() skipping every animation layer (p_noanim) ->
 //       "FAIL: a turned bone moves the part it carries"; skin without PuppetBone::unbound (p_unbound) -> "FAIL: a puppet at
 //       rest is drawn as its picture"; posePuppet() reading its playhead stepped (p_stepped) -> "FAIL: a puppet between
@@ -2910,7 +2919,7 @@ void puppetBending()
 
 // GOAL (P4.509): the skeleton's second matrix set places the figure before any animation: a mesh laid down with part B
 //       apart from A (x 30..40) draws assembled (x 10..20), and nothing where it was laid.
-// CONTROL: control_batch.sh 2026-12-20 (T66b), --phase puppetPosed, held and restored green:
+// CONTROL: control_batch.sh 2026-12-20 (T66b), again 2026-12-30 (T89b, Lavapipe), --phase puppetPosed, held and restored green:
 //       backend/daemon/we_render/scene_renderer.cpp puppetLayer() starting each bone from PuppetBone::bind, not posed
 //       (p_posed) -> "FAIL: a puppet whose start pose puts it together is drawn assembled".
 void puppetPosed()
@@ -2929,13 +2938,45 @@ void puppetPosed()
     }
 }
 
+// GOAL (P4.751, P4.752): of two animations on one figure, the one that leaves a bone alone does not wipe what the other does with it, whichever comes first, though its own keys hold that bone still;
+//       and a model of version 12, whose frames a second are whole numbers, plays at its pace.
+// WHY-THIS-SHAPE: one animation holds bone 1 a quarter turn round, the other lowers bone 0 by 10 units and leaves bone 1 alone: only both together put part B below the middle. The second row has the turning
+//       one last and additive: nothing before it moves bone 1, so it has to place it; one that counted the figure as placed would add only its movement, which is none.
+// CONTROL: control_batch.sh 2026-12-30 (T89b), each restored green, Lavapipe, --phase puppetLayered; backend/daemon/we_render/scene_renderer.cpp posePuppet() moving every bone (l_all) -> "FAIL: a second animation that leaves a bone alone ...", one mark for the whole figure (l_placed) ->
+//       "FAIL: an additive animation places a bone ..."; backend/daemon/we_compat/puppet.cpp refusing version 12 (l_old), or reading its frames a second as version 13 has them (l_fps) -> "FAIL: a model of version 12 is drawn ...".
+void puppetLayered()
+{
+    const float quarter = float(std::numbers::pi / 2);
+    const MdlAnimation lowers{6, 2, 2, [](std::uint32_t, std::size_t bone) { return bone == 0 ? MdlKey{-15, -10, 0} : MdlKey{15, 0, 0}; }, {1}};
+    const std::string both = puppetFile(kFigureBones, figureSquares(), {turning(5, 2, 2, [&](std::uint32_t) { return quarter; }), lowers}, {});
+    const std::string turns = R"({"animation": 5, "visible": true, "blend": 1, "rate": 1)", lowered = R"({"animation": 6, "visible": true, "blend": 1, "rate": 1})";
+    for (const auto& [layers, what] : {std::pair{turns + "}, " + lowered, "a second animation that leaves a bone alone leaves it as the first turned it"},
+                                       std::pair{lowered + ", " + turns + R"(, "additive": true})", "an additive animation places a bone that the one before leaves alone"}}) {
+        auto scene = live(puppetScene(layers), puppetFiles(both));
+        if (!scene) continue;
+        const Frame f = scene->at(0.25);
+        const bool ok = near(f.at(70, 70), kRed) && near(f.at(100, 40), kGreen) && near(f.at(130, 70), kClear);
+        check(ok, what);
+        if (!ok) {
+            const Rgba a = f.at(70, 70), b = f.at(100, 40), still = f.at(130, 70);
+            std::fprintf(stderr, "  A lowered %d %d %d, B turned %d %d %d, B not turned %d %d %d\n", a.r, a.g, a.b, b.r, b.g, b.b, still.r, still.g, still.b);
+        }
+    }
+    const std::string old = puppetFile(kFigureBones, figureSquares(), {turning(5, 2, 2, [&](std::uint32_t f) { return f * quarter; })}, {}, {.mesh = "MDLV0012"});
+    if (auto scene = live(puppetScene(turns + "}"), puppetFiles(old))) {
+        const Frame rest = scene->at(0), turned = scene->at(0.5);
+        check(near(rest.at(kPartA[0], kPartA[1]), kRed) && near(rest.at(kPartB[0], kPartB[1]), kGreen) && near(turned.at(kTurnedB[0], kTurnedB[1]), kGreen) && near(turned.at(kPartB[0], kPartB[1]), kClear),
+              "a model of version 12 is drawn and plays at its pace");
+    }
+}
+
 // GOAL (P4.510): a keyframed blend takes effect at its keys and is not clamped at 1 (blend 2 turns the bone twice as far as
 //       the animation does); a keyframed rate is summed over the scene's time, so a renderer built and first drawn at 1.5 s
 //       poses exactly as one drawn from 0 and as the sum says (0.9 s of play by 1 s, then rate 2: 1.9 s, frame 19).
 // WHY-THIS-SHAPE: the rate is checked against an absolute pose (frame 19 is the one quarter turn) and against the run from
 //       0 as whole frames; equality alone would pass if both ignored the rate. A rate read once and multiplied by the time
 //       (the P4-39F bug) gives frame 30, and ignoring it frame 15, each turned well away from the quarter.
-// CONTROL: control_batch.sh 2026-12-20 (T66b), p_clamp and p_blend0 again 2026-12-22 (T71b), --phase puppetTiming, each held and restored green;
+// CONTROL: control_batch.sh 2026-12-20 (T66b), p_clamp and p_blend0 again 2026-12-22 (T71b) and 2026-12-30 (T89b, Lavapipe), --phase puppetTiming, each held and restored green;
 //       backend/daemon/we_render/scene_renderer.cpp: blend clamped to 1 in posePuppet() (p_clamp) -> "FAIL: a keyframed
 //       blend of 2 turns the bone twice as far"; blend taken as 0 (p_blend0) -> "FAIL: a keyframed blend of 1 poses the
 //       bone as its animation"; followsOf() always Taken (p_taken) -> "FAIL: a renderer built at 1.5 s
@@ -2976,6 +3017,87 @@ void puppetTiming()
     check(summed, "a keyframed rate is summed over the scene's time");
     check(near(built->at(kTurnedB[0], kTurnedB[1]), kGreen) && built->bgra == fromStart->bgra,
           "a renderer built at 1.5 s poses as one run from 0");
+}
+
+// GOAL (P4.741, P4.745, P4.746, P4.748): the picture shows a bone that swings where it swings; the scene is due no frame once it hangs at rest, and one at once while it swings;
+//       hidden for a minute while the figure turns, it shows hanging at rest; and a scene built again in mid-swing, with a text and particles on the figure, goes on as if never built again.
+// WHY-THIS-SHAPE: part B hangs from the figure's middle and has no spring, so it hangs below it whichever way the figure is turned, where its animation never has it. A key at 3 s
+//       turns the figure and asks for its own frames until then, but none at once. Built again past the first second: a build that poses the figure at the scene's start begins the
+//       swing anew only from further on than that. One built there without the swing is compared too, as pictures of a figure at rest would be alike anyway.
+//       The particles hang from a point of the figure and come before the text: only such a figure is posed as the text is made.
+// CONTROL: control_batch.sh 2026-12-30 (T89a), Lavapipe, restored green, --phase puppetSwinging; backend/daemon/we_render/scene_renderer.cpp: swingPuppet() placing the bones as posed (d_posed) -> "FAIL: a part whose bone hangs is drawn hanging",
+//       "... swings is drawn on its way" and "FAIL: a scene built anew in mid-swing is told from one that goes on"; eachSource() asking for frames whenever a puppet swings (d_always) -> "FAIL: a figure
+//       whose bones hang at rest is due no frame for them" and "FAIL: a figure that has swung comes to rest and is due nothing", never (d_never) ->
+//       "FAIL: a figure whose bones swing is due its next frame at once"; swingPuppet() not telling hidden bones (d_unseen) -> 
+//       "FAIL: a figure hidden for long and turned meanwhile is shown hanging at rest"; puppetLayer() giving the motion to its layer as it is made (d_early) -> 
+//       "FAIL: a scene built again in mid-swing goes on swinging as if never built again".
+Frame framesTo(Live& scene, double from, double until, double rate = 30);
+void puppetSwinging()
+{
+    std::vector<MdlBone> bones = kFigureBones;
+    bones[1].settings = R"({"se": true, "r": true, "rf": 4, "ge": true, "m": 5})";
+    const std::string mdl = puppetFile(bones, figureSquares(), {}, {});
+    // A quarter turn clockwise in a tenth of a second: part A goes from the left of the middle to above it.
+    const std::string figure = std::format(R"({{"id": 1, "image": "models/puppet.json", "origin": "50 25 0", "size": "40 40", "visible": {{"user": "show", "value": true}},
+        "angles": {{"animation": {{"c0": [{}], "c1": [{}], "c2": [{}], "options": {{"fps": 30, "length": 93, "mode": "single"}}}}, "value": "0 0 0"}}}})", keys({{0, 0}}), keys({{0, 0}}), keys({{0, 0}, {90, 0}, {93, -std::numbers::pi / 2}, {94, -std::numbers::pi / 2}}));
+    const auto hangs = [](const Frame& f) { return near(f.at(100, 80), kGreen) && near(f.at(kPartB[0], kPartB[1]), kClear); };
+    if (auto drawn = live(sceneJson(figure), puppetFiles(mdl))) {
+        const Frame first = drawn->at(0);
+        check(hangs(first) && near(first.at(kPartA[0], kPartA[1]), kRed), "a part whose bone hangs is drawn hanging");
+        const auto atOnce = [&](bool wanted, const char* what) {
+            const auto next = drawn->renderer->nextChange();
+            const std::size_t moving = drawn->renderer->motion().timeShaders;
+            const bool ok = (next && *next <= drawn->renderer->time()) == wanted && moving == (wanted ? 1u : 0u);
+            check(ok, what);
+            if (!ok) std::fprintf(stderr, "  due at %s, drawn at %.3f, %zu said to move\n", next ? std::format("{:.3f}", *next).c_str() : "no time", drawn->renderer->time(), moving);
+        };
+        framesTo(*drawn, 0, 2);
+        atOnce(false, "a figure whose bones hang at rest is due no frame for them");
+        // Turned by 3.1 s, and part B to the left of the middle with it: a tenth of a second is too short to fall from there.
+        const Frame swings = framesTo(*drawn, 2, 3.2);
+        check(near(swings.at(100, 80), kClear) && near(swings.at(100, 20), kRed), "a part whose bone swings is drawn on its way");
+        atOnce(true, "a figure whose bones swing is due its next frame at once");
+        const Frame rests = framesTo(*drawn, 3.2, 15);
+        check(hangs(rests) && !drawn->renderer->nextChange(), "a figure that has swung comes to rest and is due nothing");
+    }
+    if (auto drawn = live(sceneJson(figure), puppetFiles(mdl))) {
+        framesTo(*drawn, 0, 2);
+        const Setting on[] = {setting("show", Setting::Type::Bool, true)}, off[] = {setting("show", Setting::Type::Bool, false)};
+        drawn->renderer->apply(off);
+        const Frame away = drawn->at(2.1);
+        drawn->at(3.5);
+        drawn->renderer->apply(on);
+        const Frame shown = drawn->at(62);
+        check(near(away.at(kPartA[0], kPartA[1]), kClear) && near(away.at(100, 80), kClear), "a figure hidden by a setting is not drawn");
+        check(hangs(shown) && near(shown.at(100, 20), kRed), "a figure hidden for long and turned meanwhile is shown hanging at rest");
+    }
+    const std::string with = sceneJson(figure + R"(, {"id": 2, "particle": "particles/dot.json", "parent": 1, "attachment": "A", "origin": "0 0 0"},
+        {"id": 3, "text": "A", "font": "fonts/block.ttf", "pointsize": 2.4, "parent": 1, "origin": "30 0 0"})");
+    Files files = puppetFiles(puppetFile(bones, figureSquares(), {}, {{"A", 0, {0, 0}}}));
+    for (auto& each : particleFiles({{"particles/dot.json", dotFile()}})) files.push_back(each);
+    files.emplace_back("fonts/block.ttf", blockFont());
+    // 0: never built again; 1: built again in mid-swing; 2: the same without what the one before ran.
+    std::array<std::optional<Frame>, 3> last;
+    for (std::size_t how = 0; how < last.size(); ++how) {
+        auto drawn = live(with, files);
+        if (!drawn) return;
+        std::optional<SceneFiles> held;
+        const auto read = fixtureScene(held, with, files);
+        if (!read) return;
+        SceneScripting scripting, fresh;
+        const auto build = [&](SceneScripting& given) {
+            Gpu* g = gpu();
+            drawn->renderer.reset();
+            drawn->renderer.emplace(g->device, *read, *held, *g->compiler, std::span<const Setting>{}, std::nullopt, wallpaperx::GiveWay::inPlace(),
+                                    wallpaperx::we::SceneMemory{kLiveLimit, wallpaperx::TextureResolution::Automatic}, &given);
+        };
+        build(scripting);
+        framesTo(*drawn, 0, 3.3);
+        if (how > 0) build(how == 1 ? scripting : fresh);
+        last[how] = framesTo(*drawn, 3.3, 3.5);
+    }
+    check(last[0]->bgra != last[2]->bgra, "a scene built anew in mid-swing is told from one that goes on");
+    check(last[0]->bgra == last[1]->bgra, "a scene built again in mid-swing goes on swinging as if never built again");
 }
 
 // A made-up program for particles drawn along the way they move, turned by themselves, or bending what is behind them: along the way
@@ -3183,7 +3305,7 @@ void particleCopies()
 //       along the jump. A frame is drawn every 30th of a second in both: where none is drawn the jump is spread by design (P4-42F).
 // CONTROL: control_batch.sh 2026-12-22 (T71b), Lavapipe with the validation layer off (it then warned there of particle draws), restored green, --phase particleHidden; all in
 //       backend/daemon/we_render/scene_renderer.cpp: stepParticles() passing over hidden layers before advance() (h_rests, h_unposed, again T73b) -> "a hidden layer that rests, jumps ... looks as one never
-//       hidden"; posePuppet() without carriesParticles (h_unposed) -> "a layer pinned to a puppet hidden with it looks as ..."; showNodes() ignoring
+//       hidden"; posePuppet() without carriesParticles (h_unposed, again 2026-12-30, T89b) -> "a layer pinned to a puppet hidden with it looks as ..."; showNodes() ignoring
 //       `visible` (h_shown, again 2026-12-28, T87, Lavapipe) -> "... the hidden one is not drawn meanwhile".
 // COVERAGE-ASSERT: the trail is looked for at both ends of the jump, or round the turn; the hidden one is seen to be hidden.
 void particleHidden()
@@ -3400,7 +3522,7 @@ bool allClear(const Frame& f)
 }
 const ParticleMotion* onlyMotion(const Live& drawn)
 {
-    const auto shared = drawn.renderer->sharedParticles();
+    const auto shared = particlesOf(*drawn.renderer);
     return shared && shared->systems.size() == 1 ? &shared->systems.front()->motion : nullptr;
 }
 
@@ -3698,7 +3820,7 @@ Files systems(const std::vector<std::pair<std::string, std::string>>& named)
     for (const auto& [name, text] : named) files.emplace_back("particles/" + name + ".json", text);
     return ropeFiles(files);
 }
-Frame framesTo(Live& scene, double from, double until, double rate = 30)
+Frame framesTo(Live& scene, double from, double until, double rate)
 {
     for (double frame = std::ceil(from * rate); frame / rate < until - 1e-9; ++frame) scene.at(frame / rate);
     return scene.at(until);
@@ -4178,7 +4300,7 @@ void childUnseen()
         if (!drawn) return std::nullopt;
         Seen out;
         out.late = drawn->at(5);
-        const auto shared = drawn->renderer->sharedParticles();
+        const auto shared = particlesOf(*drawn->renderer);
         if (!shared) return std::nullopt;
         for (const auto& each : shared->systems) out.drawn += each->key.object >= 6 ? each->motion.alive() : 0;
         out.after = framesTo(*drawn, 5.01, 6);
@@ -5825,7 +5947,7 @@ void effectPasses()
 //       "FAIL: an effect turned off by its setting leaves the layer as it is"; compile() setting
 //       readsTime false -> "FAIL: an effect that uses the clock is due a frame at every moment".
 //       apply() returning false -> "FAIL: apply() reports the effect's setting changed" and "... the
-//       switch changed". eachSource() not visiting draw constants was NOT red: apply() reports a
+//       switch changed". eachSource() not visiting draw constants was NOT red (again 2026-12-30, T89b): apply() reports a
 //       change from the settings alone. Not controlled: "a changed setting changes the effect's value in the next
 //       frame" (no break found that freezes a bound effect value and leaves its first value right).
 void effectSettings()
@@ -6015,7 +6137,7 @@ void keptCanvas()
     check(t1again.bgra == t1.bgra, "a redraw at the same scene time is identical");
 
     // GOAL: a setting change on a paused scene shows at once, without a step.
-    // CONTROL: the "shows" line has none of its own (eachSource() not visiting constants was NOT red);
+    // CONTROL: the "shows" line has none of its own (eachSource() not visiting constants was NOT red, again 2026-12-30, T89b);
     //       the "changed back" line is controlled by the drawnInto() break above.
     check(scene->renderer->apply(std::array{setting("trailtint", Setting::Type::Color, Setting::Rgb{0, 0, 0})}),
           "apply() reports the trail's tint changed");
@@ -9276,7 +9398,7 @@ Files fromLayers(const std::vector<std::pair<std::string, std::string>>& named, 
 std::size_t aliveIn(const Live& drawn)
 {
     std::size_t out = 0;
-    if (const auto shared = drawn.renderer->sharedParticles()) for (const auto& each : shared->systems) out += each->motion.alive();
+    if (const auto shared = particlesOf(*drawn.renderer)) for (const auto& each : shared->systems) out += each->motion.alive();
     return out;
 }
 
@@ -9678,7 +9800,8 @@ std::string onInit(std::string_view body) { return std::format("export function 
 // WHY-THIS-SHAPE: whole sentences, each from a scene that asks for that thing alone: a list given to partlySupported() by hand would pass with nothing noticed in the file, and a word looked for in the sentence would pass with others beside it, a code name among them.
 // CONTROL: control_batch.sh 2026-12-24 (T76a), each restored green, Lavapipe, --phase gapsSaid: a row for each, "FAIL: told: <the row>". backend/daemon/we_compat/scene.cpp: the key taken from its table (a_spacing, a_tilt, a_shake, a_zoom, a_clamp, a_clicks, a_reach), a target's format not looked at (a_fine), two kinds not made one phrase (a_both, a_looks), the
 //       last part joined by a comma (a_join); backend/daemon/we_scripts/script_members.h: the row's said taken away (a_create, a_align, a_dates, a_bones, a_burst, a_event); backend/daemon/we_render/scene_renderer.cpp: a shown layer taken for hidden (a_setting), a script not taken to change it (a_script), the parents not
-//       asked for their tilt (a_parent), a shader's input not said (a_input), what a setting switches on left out (a_shakeset); backend/daemon/we_compat/puppet.cpp: bones that swing not noted (a_swing).
+//       asked for their tilt (a_parent), a shader's input not said (a_input), what a setting switches on left out (a_shakeset); backend/daemon/we_compat/puppet.cpp: what of a bone's swinging is not done not noted (a_swing).
+//       2026-12-30 (T89b): a_swing and a_shake again.
 //       2026-12-27 (T84): backend/daemon/we_compat/scene.cpp: an unknown anchor passed over (u_word) -> "told: text kept to a side nobody knows", "anchor" taken from the table (u_table) -> "told: text kept to a side that is no word", other words for the spacing (u_once) -> "told: everything at once, much of it twice"; a_setting and a_script again -> "told: spread text a setting shows", "... a script may show".
 //       2026-12-29 (T88a), backend/daemon/we_compat/scene.cpp: a text's unknown member noted for the log alone (g_unsaid) -> "told: a blur by a name nobody knows", what stands without its switch passed over in silence (g_loose) -> "told: an outline's width without its switch", other words for the looks (g_words) -> "told: an outline that is neither on nor off".
 void gapsSaid()
@@ -9734,7 +9857,7 @@ void gapsSaid()
 //       s_effectset, s_reachoff), any layer tilting (s_flat), what a setting switches off told all the same (s_shakeset), clicks without a script (s_clicks); backend/daemon/we_compat/scene.cpp: how it would shake for shaking, whether it does not asked (s_shake), the keys of a picture and of words
 //       asked of what has neither (s_words, s_path, s_dots); backend/daemon/we_compat/unmet_said.cpp: a layer without effects told of (s_noreach), a turn in its plane taken for a tilt (s_plane).
 //       2026-12-26 (T78a): backend/daemon/we_scripts/script_library.js, getVideoTexture() always told as missing -> "told: a picture whose script asks for its video".
-//       2026-12-27 (T84): backend/daemon/we_compat/scene.cpp: an anchor that is known told all the same (u_all) -> "told: text kept to each side", "none" too (u_none) -> "told: text kept to nothing"; s_hidden, s_group and s_setting again. 2026-12-28 (T87): s_group again.
+//       2026-12-27 (T84): backend/daemon/we_compat/scene.cpp: an anchor that is known told all the same (u_all) -> "told: text kept to each side", "none" too (u_none) -> "told: text kept to nothing"; s_hidden, s_group and s_setting again. 2026-12-28 (T87): s_group again. 2026-12-30 (T89b): s_shake again.
 //       2026-12-29 (T88a), backend/daemon/we_compat/scene.cpp noteStyling() telling of members that were read (g_false) -> "told: a text with spacing, an outline, a blur and a shadow".
 void gapsSilent()
 {
@@ -9768,6 +9891,37 @@ void gapsSilent()
         {"particles with a picture's", wayLayer(1, "parent", "50 25", R"(, "clampuvs": false, "copybackground": false)"), "", systems({{"parent", Sys{}}})},
     };
     for (const Asks& asks : rows) checkTold(asks, "");
+}
+
+// GOAL (P4.753): the user is told of a rope that is not made or is not done as its settings ask, and not of one that is.
+// WHY-THIS-SHAPE: each row is the same rope of three parts but for one thing, so the plain one's silence and the others' notes are each about that thing. Told by the sentence the user reads.
+// CONTROL: control_batch.sh 2026-12-30 (T89b), each restored green, Lavapipe, --phase gapsSwinging, backend/daemon/we_compat/puppet_swing.cpp, "FAIL: told: <the row>" for each: swingPlan() silent on a rope of one bone (g_none), telling of every rope that hangs from another (g_strands); readBoneSettings() not
+//       asking for the spring (g_spring), the move (g_move), the limits (g_limits) or the torque (g_torque), telling of a chain of the usual kind (g_plain), of any limits (g_left) and of the torque's switch alone (g_nolimit).
+void gapsSwinging()
+{
+    const std::string rope = R"("ik": true, "ikcp": true, "ikd": 3, "m": 20, "rf": 10)";
+    // A line of four bones, the last or `end` with those settings; or two lines from the second bone.
+    const auto line = [&](const std::string& more, std::size_t end = 3) {
+        std::vector<MdlBone> bones = {{-1, {-15, 0}, {}}, {0, {15, 0}, {}}, {1, {5, 0}, {}}, {2, {5, 0}, {}}};
+        bones[end].settings = "{" + rope + more + "}";
+        return bones;
+    };
+    std::vector<MdlBone> strands = line("");
+    strands.push_back({1, {0, 5}, {}});
+    strands.push_back({4, {0, 5}, {}, strands[3].settings});
+    struct Row {
+        const char* name;
+        std::vector<MdlBone> bones;
+        bool told;
+    };
+    for (const Row& row : {Row{"a rope whose end has no bone above it", line("", 0), true}, Row{"a rope with a spring", line(R"(, "se": true, "r": true, "rs": 50)"), true},
+                           Row{"a rope that also moves", line(R"(, "t": true)"), true},
+                           Row{"a rope that may turn by 0.5 only", line(R"(, "r": true, "la": true, "lamin": "-3.14159 -3.14159 -0.5", "lamax": "3.14159 3.14159 0.5")"), true},
+                           Row{"a rope whose torque is limited", line(R"(, "lt": true, "ltmax": 5)"), true}, Row{"a plain rope", line(""), false},
+                           Row{"a rope with the switches the editor leaves on", line(R"(, "re": true, "r": true, "la": true, "lamin": "-3.14159 -3.14159 -3.14159", "lamax": "3.14159 3.14159 3.14159")"), false},
+                           Row{"two ropes from one bone", strands, false}, Row{"a rope whose torque is to be limited, by nothing", line(R"(, "lt": true)"), false}}) {
+        checkTold({row.name, pictured(1, "", "puppet"), "", puppetFiles(puppetFile(row.bones, figureSquares(), {}, {}))}, row.told ? kNotYet + "swinging hair and clothes" : "");
+    }
 }
 
 // GOAL (P4.636): what a shared model, material or effect lacks is told if any layer that uses it is seen, whichever is first in the file, and not if none is.
@@ -10393,6 +10547,44 @@ void scriptGaps()
     check(rig->asked().contains("image layer lateone") && rig->asked().contains("image layer absent19"), "scripts: 200 copies of one: a new name is noted later, and theirs are");
 }
 
+// GOAL (P4.755): getInitialLayerConfig() gives a layer's settings as the scene has them, one a script drives as an object with its value in it, whatever the scripts have made of them since; a layer made from it stands
+//       by them; and a vector a script puts into it counts as that, and is not told of as asked for a member it lacks.
+// WHY-THIS-SHAPE: the layer asked about has been moved by its own script before, so its place now and its written one differ. What the script saw comes back as a text; the exact list of what it asked in vain holds createLayer() alone,
+//       which is not done and is told of by design.
+// CONTROL: control_batch.sh 2026-12-30 (T89b), each restored green, we_render_cpu --phase layerConfig, backend/daemon/we_scripts/script_library.js: a driven setting given plain (c_plain) -> "FAIL: getInitialLayerConfig() gives a layer's settings ..."; detached() not taking the value out of one (c_unwrap) ->
+//       "FAIL: a layer made from them stands ...", or passing over a vector (c_vector) -> "FAIL: a layer made with a vector ..."; wraps() asking the vector itself (c_asks) -> "FAIL: a vector put into a layer's settings is not told of ...".
+void layerConfig()
+{
+    const std::string script = R"js(let asked = false, seen = '';
+export function update(value) {
+    if (asked || thisScene.getLayer('picture').origin.x !== 60) return seen;
+    asked = true;
+    const config = thisScene.getInitialLayerConfig('picture');
+    const made = thisScene.createLayer(config);
+    seen = `${config.name}, ${config.origin.value}, ${config.alpha}; ${made.origin.x} ${made.origin.y}, ${made.alpha}`;
+    config.origin = new Vec3(7, 8, 9);
+    const moved = thisScene.createLayer(config);
+    return seen += `; ${moved.origin.x} ${moved.origin.y} ${moved.origin.z}`;
+})js";
+    const std::string picture = R"({"id": 1, "name": "picture", "image": "models/white.json", "size": "20 20", "alpha": 0.5)" + byScript("export function update(value) { return new Vec3(60, 5, 0); }", "origin", R"("30 25 0")") + "}";
+    const std::string words = R"({"id": 2, "name": "words", "font": "fonts/block.ttf", "pointsize": 2.4, "origin": "50 25 0")" + byScript(script, "text", R"("A")") + "}";
+    auto rig = scriptRig(listOf({picture, words}));
+    if (!rig || !rig->run(0, 0.5)) return;
+    const std::string seen = rig->text() ? *rig->text() : "nothing", asked = rig->asked();
+    const auto part = [&seen](std::size_t which) {
+        std::size_t from = 0;
+        for (; which > 0 && from != std::string::npos; --which) from = seen.find("; ", from == 0 ? 0 : from + 2);
+        if (from == std::string::npos) return std::string();
+        from += from == 0 ? 0 : 2;
+        return seen.substr(from, seen.find("; ", from) - from);
+    };
+    check(part(0) == "picture, 30 25 0, 0.5", "getInitialLayerConfig() gives a layer's settings as the scene has them");
+    check(part(1) == "30 25, 0.5", "a layer made from them stands where the scene has it");
+    check(part(2) == "7 8 9", "a layer made with a vector put into them stands there");
+    check(asked == "scene createLayer()", "a vector put into a layer's settings is not told of as lacking a member");
+    if (seen != "picture, 30 25 0, 0.5; 30 25, 0.5; 7 8 9" || asked != "scene createLayer()") std::fprintf(stderr, "  saw \"%s\"\n  asked for \"%s\"\n", seen.c_str(), asked.c_str());
+}
+
 // What scripts see of members that are not there.
 constexpr const char* kSees = R"js(
 const thrown = (f) => { try { f(); return 'nothing'; } catch (e) { return `${e.name}: ${e.message}`; } };
@@ -10554,8 +10746,8 @@ void scriptFloods()
 
 // GOAL (P4.644): a scene of 300 layers, 8 effects each, all of one material with 1,000 bad constants, is told of by a few entries a layer and effect, and every effect is; a bone's settings are read up to their limit and not past it.
 // WHY-THIS-SHAPE: entries are counted, not timed: 2,400,000 of them was the bug.
-// CONTROL: control_batch.sh 2026-12-24 (T76a), each restored green, we_render_cpu --phase gapsHostile; backend/daemon/we_compat/scene.cpp notDrawn(): all of a material's misses for each effect (v_each) -> "FAIL: a hostile scene is told of by few entries", an effect's place not given (v_effect) -> "FAIL: each effect of a hostile scene is told of"; backend/daemon/we_compat/puppet.cpp
-//       swings(): the limit itself refused (v_exact) -> "FAIL: a bone's settings up to the limit are read", twice the limit taken (v_past) -> "FAIL: a bone's settings past the limit are not read".
+// CONTROL: control_batch.sh 2026-12-24 (T76a), each restored green, we_render_cpu --phase gapsHostile; backend/daemon/we_compat/scene.cpp notDrawn(): all of a material's misses for each effect (v_each) -> "FAIL: a hostile scene is told of by few entries", an effect's place not given (v_effect) -> "FAIL: each effect of a hostile scene is told of"; again 2026-12-30 (T89b), backend/daemon/we_compat/puppet_swing.cpp
+//       readBoneSettings(): the limit itself refused (v_exact) -> "FAIL: a bone's settings up to the limit are read", twice the limit taken (v_past) -> "FAIL: a bone's settings past the limit are not read".
 void gapsHostile()
 {
     const std::string stuck = R"({"animation": )" + animationJson(R"("fps": 99999, "length": 5, "mode": "loop")") + R"(, "value": 1})";
@@ -13408,10 +13600,10 @@ int main(int argc, char** argv)
         {"ropeDrawing", ropeDrawing}, {"ropeCurve", ropeCurve}, {"ropeRefract", ropeRefract}, {"ropeLimits", ropeLimits}, {"ropeFacing", ropeFacing},
         {"childDrawing", childDrawing}, {"childOneDraw", childOneDraw}, {"childSizes", childSizes}, {"childRest", childRest}, {"childFollows", childFollows},
         {"lentPlaces", lentPlaces}, {"lentOrders", lentOrders}, {"lentWords", lentWords}, {"lentStyled", lentStyled}, {"lentBudget", lentBudget}, {"trailSpan", trailSpan},
-        {"gapsSaid", gapsSaid}, {"gapsSilent", gapsSilent}, {"gapsShared", gapsShared}, {"gapsCrowded", gapsCrowded},
+        {"gapsSaid", gapsSaid}, {"gapsSilent", gapsSilent}, {"gapsSwinging", gapsSwinging}, {"gapsShared", gapsShared}, {"gapsCrowded", gapsCrowded},
         {"anchorSides", anchorSides}, {"anchorChildren", anchorChildren}, {"anchorScreens", anchorScreens}, {"gapsOverTime", gapsOverTime}, {"gapsLent", gapsLent},
         {"childUnseen", childUnseen}, {"childScripts", childScripts}, {"childHidden", childHidden},
-        {"puppetBending", puppetBending}, {"puppetPosed", puppetPosed}, {"puppetTiming", puppetTiming},
+        {"puppetBending", puppetBending}, {"puppetPosed", puppetPosed}, {"puppetTiming", puppetTiming}, {"puppetLayered", puppetLayered}, {"puppetSwinging", puppetSwinging},
         {"spriteFrames", spriteFrames}, {"paddedPictures", paddedPictures}, {"shaderTime", shaderTime}, {"soundShader", soundShader},
         {"stageValues", stageValues}, {"liveSettings", liveSettings}, {"recordOnce", recordOnce},     {"ignoredLog", ignoredLog},
         {"scrollShader", scrollShader}, {"effectPasses", effectPasses}, {"effectSettings", effectSettings},
@@ -13432,7 +13624,7 @@ int main(int argc, char** argv)
                                           {"textFontNames", textFontNames}, {"textFontFiles", textFontFiles},
                                           {"musicAndSound", musicAndSound},
                                           {"keyframeValues", keyframeValues}, {"ignoredAnimations", ignoredAnimations}, {"gapsListed", gapsListed}, {"settingsNote", settingsNote},
-                                          {"scriptGaps", scriptGaps}, {"scriptsSame", scriptsSame}, {"scriptNoVideo", scriptNoVideo}, {"scriptFloods", scriptFloods}, {"gapsHostile", gapsHostile}};
+                                          {"scriptGaps", scriptGaps}, {"layerConfig", layerConfig}, {"scriptsSame", scriptsSame}, {"scriptNoVideo", scriptNoVideo}, {"scriptFloods", scriptFloods}, {"gapsHostile", gapsHostile}};
     const std::vector<Phase> videoPhases = {{"videoPlays", videoPlays}, {"videoDue", videoDue}, {"videosShort", videosShort}, {"videoScripts", videoScripts},
                                             {"videoEnds", videoEnds}, {"videoSent", videoSent}, {"videoShared", videoShared}, {"videoLengths", videoLengths}};
     const std::vector<Phase> ripple = {{"cursorRipple", cursorRipple}, {"blurredLine", blurredLine}};

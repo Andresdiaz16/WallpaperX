@@ -536,6 +536,16 @@ struct Scene {
     // Nothing for a scene sized by its picture (orthogonalprojection {auto: true}).
     std::optional<Canvas> canvas;
     Camera camera;
+    // general.gravitydirection and gravitystrength, windenabled, winddirection and windstrength: what a puppet's ropes hang in. One
+    // unreadable keeps the value it has here, as do all of a scene without a rope.
+    struct Physics {
+        Field<Vec3> gravityDirection{Vec3{0, -1, 0}, {}};
+        Field<double> gravityStrength{1};
+        Field<bool> windOn;
+        Field<Vec3> windDirection{Vec3{0.707, 0.707, 0}, {}};
+        Field<double> windStrength{1};
+    };
+    Physics physics;
     // general.perspectiveoverridefov: how much the camera takes in from top to bottom, in degrees, for what a flat scene
     // shows with a depth; its written value is 1 to 170. INFERRED: such a camera stands where the scene's own plane fills its canvas.
     Field<double> perspectiveFov{95.0};

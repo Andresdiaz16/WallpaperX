@@ -5,6 +5,7 @@
 #include "display_text.h"
 #include "json_document.h"
 #include "particle_reader.h"
+#include "puppet_swing.h"
 #include "we_read_object.h"
 #include "shader_program.h"
 #include "texture.h"
@@ -115,9 +116,6 @@ constexpr UnusedKey kGeneralKeys[] = {
     {"fov", std::nullopt, {}}, {"nearz", std::nullopt, {}}, {"farz", std::nullopt, {}}, {"transparentsorting", std::nullopt, {}},
     // Only HDR's glow, and notDrawn() lists HDR.
     {"bloomhdrstrength", std::nullopt, {}}, {"bloomhdrscatter", std::nullopt, {}}, {"bloomhdriterations", std::nullopt, {}},
-    // Move only bones that swing, which their puppet's settings ask for.
-    {"gravitydirection", std::nullopt, {}}, {"gravitystrength", std::nullopt, {}}, {"winddirection", std::nullopt, {}},
-    {"windenabled", std::nullopt, {}}, {"windstrength", std::nullopt, {}},
     // How it shakes, not that it does.
     {"camerashake", Seen, {}, Said::CameraShake}, {"camerashakeamplitude", std::nullopt, {}}, {"camerashakeroughness", std::nullopt, {}},
     {"camerashakespeed", std::nullopt, {}},
@@ -256,6 +254,13 @@ template <class T, class Reader> std::optional<std::string> readMember(Object& o
     }
     into = std::move(*read);
     return std::nullopt;
+}
+
+// The same where the scene makes something of it; elsewhere what it holds is nothing to tell of.
+template <class T, class Reader> void readWhere(bool used, Object& object, const char* key, T& into, Reader reader)
+{
+    if (used) (void)readMember(object, key, into, reader);
+    else object.used(key);
 }
 
 // The same for what is kept and nothing goes by yet.
@@ -1023,6 +1028,12 @@ template <class T> bool varies(const Field<T>& field)
 
 bool plainlyOff(const Field<bool>& field) { return !field.value && !varies(field); }
 
+// Whether some puppet has a rope, which hangs in Scene::physics as nothing else does.
+bool hasRopes(const Scene& scene)
+{
+    return std::ranges::any_of(scene.puppets, [](const auto& each) { return each.second && !swingPlan((*each.second)->bones).ropes.empty(); });
+}
+
 // Its number is there for the editor.
 constexpr UnusedKey kPointKeys[] = {{"id", std::nullopt, {}}};
 
@@ -1181,22 +1192,20 @@ public:
         }
         for (const auto& [key, into] : {std::pair{"bloomhdrthreshold", &scene.bloomHdrThreshold},
                                         std::pair{"bloomhdrfeather", &scene.bloomHdrFeather}}) {
-            if (unreadableHdr) general.used(key);
-            else (void)readMember(general, key, *into, numberField);
+            readWhere(!unreadableHdr, general, key, *into, numberField);
         }
         (void)readMember(general, "cameraparallax", scene.parallax.on, boolField);
         (void)keepMember(general, "camerashake", scene.cameraShake, boolField);
         for (const auto& [key, into] : {std::pair{"cameraparallaxamount", &scene.parallax.amount},
                                         std::pair{"cameraparallaxdelay", &scene.parallax.delay},
                                         std::pair{"cameraparallaxmouseinfluence", &scene.parallax.mouseInfluence}}) {
-            (void)readMember(general, key, *into, numberField);
+            readWhere(!plainlyOff(scene.parallax.on), general, key, *into, numberField);
         }
         if (Field<double> fov = scene.perspectiveFov; !readMember(general, "perspectiveoverridefov", fov, numberField)) {
             // 0 or less is no angle, and overrides nothing.
             fov.value = fov.value > 0 ? std::clamp(fov.value, 1.0, 170.0) : scene.perspectiveFov.value;
             scene.perspectiveFov = std::move(fov);
         }
-        general.noteRest("scene", kGeneralKeys);
         if (const Json& written = member(root, "camera"); !written.is_null()) {
             if (!written.is_object()) return refuse("its camera is not an object");
             Object camera(written, notes);
@@ -1264,6 +1273,14 @@ public:
                 scene.puppets.emplace(model.puppet, std::make_shared<const Puppet>(std::move(*puppet)));
             }
         }
+        // Only now is it known whether something hangs in them.
+        const bool ropes = hasRopes(scene);
+        readWhere(ropes, general, "gravitydirection", scene.physics.gravityDirection, vec3Field);
+        readWhere(ropes, general, "gravitystrength", scene.physics.gravityStrength, numberField);
+        readWhere(ropes, general, "windenabled", scene.physics.windOn, boolField);
+        readWhere(ropes, general, "winddirection", scene.physics.windDirection, vec3Field);
+        readWhere(ropes, general, "windstrength", scene.physics.windStrength, numberField);
+        general.noteRest("scene", kGeneralKeys);
         // Last, so particles take nothing another part of the scene needed.
         for (const SceneObject& object : scene.objects) {
             if (const auto* layer = std::get_if<ParticleObject>(&object.content)) {
@@ -2184,11 +2201,15 @@ std::vector<NotDrawn> notDrawn(const Scene& scene)
         if (scene.bloomHdrFeather) unrun(*scene.bloomHdrFeather, std::nullopt, "bloomhdrfeather");
     }
     unrun(scene.parallax.on, std::nullopt, "cameraparallax");
-    if (!plainlyOff(scene.parallax.on)) {
-        unrun(scene.parallax.amount, std::nullopt, "cameraparallaxamount");
-        unrun(scene.parallax.delay, std::nullopt, "cameraparallaxdelay");
-        unrun(scene.parallax.mouseInfluence, std::nullopt, "cameraparallaxmouseinfluence");
-    }
+    // These are read only where they count, and so ask for nothing elsewhere.
+    unrun(scene.parallax.amount, std::nullopt, "cameraparallaxamount");
+    unrun(scene.parallax.delay, std::nullopt, "cameraparallaxdelay");
+    unrun(scene.parallax.mouseInfluence, std::nullopt, "cameraparallaxmouseinfluence");
+    unrun(scene.physics.gravityDirection, std::nullopt, "gravitydirection");
+    unrun(scene.physics.gravityStrength, std::nullopt, "gravitystrength");
+    unrun(scene.physics.windOn, std::nullopt, "windenabled");
+    unrun(scene.physics.windDirection, std::nullopt, "winddirection");
+    unrun(scene.physics.windStrength, std::nullopt, "windstrength");
     bool depth = false;
     const ObjectsById byId = objectsById(scene);
     // Those whose path, picture or puppet particles go by.

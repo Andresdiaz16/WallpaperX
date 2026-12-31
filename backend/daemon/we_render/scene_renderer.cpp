@@ -1413,6 +1413,10 @@ struct SceneRenderer::PuppetLayer {
     std::vector<BonePose> pose;
     std::vector<Mat4> world;
     std::vector<Mat4> skin;
+    // Null where none of its bones swings. Else its places as posed, which `world` is that much off; and whether an animation layer has it.
+    std::shared_ptr<PuppetSwing> swing;
+    std::vector<Mat4> local;
+    bool animated = false;
     // Some draw bends its mesh by it.
     bool drawn = false;
     // As showNodes() left it: one of those draws, or a layer pinned to it, is shown.
@@ -2321,6 +2325,12 @@ public:
         r.m_posed = false;
         // What the renderer before ran and this does not is dropped with that renderer, and no longer counts for the scripts.
         if (r.m_particles) r.m_particles->systems = std::move(m_running);
+        if (r.m_swings) {
+            std::map<std::int64_t, std::shared_ptr<PuppetSwing>> puppets;
+            for (const Swinging& each : m_swinging) puppets.emplace(each.object, each.motion);
+            for (Swinging& each : m_swinging) r.m_puppets[each.puppet].swing = std::move(each.motion);
+            r.m_swings->puppets = std::move(puppets);
+        }
     }
 
 private:
@@ -3004,8 +3014,28 @@ private:
                                    .made = playbackOf(layer),
                                    .run = r.m_scripts ? r.m_scripts->puppetRun(placeOf(object), i) : nullptr, .follows = std::move(follows)});
         }
+        if (swingPlan(puppet->bones).swings()) {
+            m_swinging.push_back({object.id, r.m_puppets.size(), swingOf(object.id, puppet->bones)});
+            made.local.resize(puppet->bones.size());
+            if (const Scene::Physics& p = m_scene.physics; m_swinging.back().motion->hangs() && !r.m_air) {
+                r.m_air = Air{live(p.gravityDirection), live(p.gravityStrength), live(p.windOn), live(p.windDirection), live(p.windStrength)};
+            }
+        }
         r.m_puppets.push_back(std::move(made));
         return r.m_puppets.size() - 1;
+    }
+
+    // Its bones as they swing: as the renderer before this one handed them on, or from their start.
+    std::shared_ptr<PuppetSwing> swingOf(std::int64_t object, const std::vector<PuppetBone>& bones)
+    {
+        if (!r.m_swings) {
+            r.m_swings = m_scripting != nullptr && m_scripting->swings ? m_scripting->swings : std::make_shared<SceneSwings>();
+            if (m_scripting != nullptr) m_scripting->swings = r.m_swings;
+        }
+        const auto before = r.m_swings->puppets.find(object);
+        // A scene read again has made another of the same.
+        const bool same = before != r.m_swings->puppets.end() && before->second->bones() == bones;
+        return same ? before->second : std::make_shared<PuppetSwing>(bones);
     }
 
     // Whether any setting, moment or script shows the object: it and its ancestors are not plainly hidden, nor it by a
@@ -6153,6 +6183,14 @@ private:
     SceneScripts::Places m_places;
     // The particle systems this renderer runs, each once.
     std::vector<std::shared_ptr<SceneParticles::Running>> m_running;
+    // The puppets that swing, by their place in r.m_puppets. Only the end of build() gives them their motion: the renderer before may draw
+    // with it until then, and this one poses at the scene's start as it is built, with the bones as their animations have them.
+    struct Swinging {
+        std::int64_t object = 0;
+        std::size_t puppet = 0;
+        std::shared_ptr<PuppetSwing> motion;
+    };
+    std::vector<Swinging> m_swinging;
 
 public:
     CompiledAhead m_compiledAhead;
@@ -7757,6 +7795,19 @@ void SceneRenderer::place(const Placement& placement)
     if (std::exchange(m_placement, placement) != placement) ++m_given;
 }
 
+void SceneRenderer::handOn(SceneScripting& to) const
+{
+    to.scripts = m_scripts;
+    to.particles = m_particles;
+    to.swings = m_swings;
+    to.sounds = m_sounds;
+}
+
+double SceneRenderer::ranTo() const
+{
+    return std::max({m_scripts ? m_scripts->time() : 0.0, m_particles ? m_particles->time() : 0.0, m_swings ? m_swings->time() : 0.0});
+}
+
 void SceneRenderer::putToUse()
 {
     if (m_scripts) m_scripts->show(m_scriptPictures);
@@ -8727,7 +8778,7 @@ template <class OnField> static void eachLentField(const auto& lender, const Mom
 }
 
 // Calls `field` for every value the picture is made from as the scene stands, `sheet` for every
-// draw of a sprite sheet shown, `time` for every draw shown whose shader moves with g_Time, `carried` for every layer
+// draw of a sprite sheet shown, `time` for every draw shown whose shader moves with g_Time and every puppet seen whose bones still swing, `carried` for every layer
 // shown with an effect shown that carries its picture over, and `puppet` for every animation layer shown of a puppet
 // seen. A hidden layer's own values are left out; what could show it is not.
 template <class OnField, class OnSheet, class OnTime, class OnCarried, class OnPuppet>
@@ -8785,6 +8836,7 @@ void SceneRenderer::eachSource(OnField&& field, OnSheet&& sheet, OnTime&& time, 
         if (draw.sheet) sheet(draw);
         if (draw.movesWithTime(at)) time();
     }
+    bool hangs = false;
     for (const PuppetLayer& seen : m_puppets) {
         if (!seen.seen) continue;
         for (const PuppetLayer::Played& layer : seen.played) {
@@ -8794,6 +8846,16 @@ void SceneRenderer::eachSource(OnField&& field, OnSheet&& sheet, OnTime&& time, 
             field(layer.blend);
             if (valueAt(layer.blend, at) != 0) puppet(layer);
         }
+        if (!seen.swing) continue;
+        if (!seen.swing->resting()) time();
+        hangs = hangs || seen.swing->hangs();
+    }
+    if (hangs && m_air) {
+        field(m_air->gravityDirection);
+        field(m_air->gravityStrength);
+        field(m_air->windOn);
+        field(m_air->windDirection);
+        field(m_air->windStrength);
     }
 }
 
@@ -8925,6 +8987,11 @@ void SceneRenderer::pose()
     for (PuppetLayer& puppet : m_puppets) posePuppet(puppet, at);
     // A layer without a parent is shifted by the camera parallax times its depth.
     const std::array<double, 2> parallax = parallaxShift(m_seconds);
+    PuppetSwing::Air air;
+    if (m_air) {
+        air = PuppetSwing::airOf(valueAt(m_air->gravityDirection, at), valueAt(m_air->gravityStrength, at), valueAt(m_air->windOn, at),
+                                 valueAt(m_air->windDirection, at), valueAt(m_air->windStrength, at));
+    }
     for (Node& node : m_nodes) {
         Vec3 origin = valueAt(node.origin, at);
         node.shift = node.parent ? m_nodes[*node.parent].shift : Vec2{};
@@ -8954,6 +9021,8 @@ void SceneRenderer::pose()
         }
         if (node.parent) node.world = m_nodes[*node.parent].world * node.world;
         if (node.parent && moves) node.world = translation(moved[0], moved[1], 0) * node.world;
+        // Before those pinned to it, which come after it.
+        if (node.puppet && m_puppets[*node.puppet].swing) swingPuppet(m_puppets[*node.puppet], node, air);
     }
     for (Draw& draw : m_draws) draw.frame = draw.sheet ? draw.sheet->showing(m_seconds, draw.sheetRun).frame : 0;
     if (!m_lenders.empty()) look(at);
@@ -8963,7 +9032,7 @@ void SceneRenderer::pose()
 }
 
 // An animation's keys place each bone in its parent's space outright: in pictures that hold a figure's parts apart, its first
-// frame is what puts them together. So the first layer shown places the bones, additive or not, and an additive one after it
+// frame is what puts them together. So the first layer shown that moves a bone places it, additive or not, and an additive one after it
 // adds only its movement since its first frame. The bones start from their posed place, not their bind: where a file gives
 // one it is that first frame, so a figure whose leading layer blends out stays put together. INFERRED: Wallpaper Engine
 // documents neither. A blend past 1, which authors key on purpose, goes past the pose; one below 0 is as 0. A puppet not
@@ -8974,19 +9043,21 @@ void SceneRenderer::posePuppet(PuppetLayer& puppet, const Moment& at)
     const std::size_t bones = mesh.bones.size();
     const bool posed = puppet.seen || puppet.carriesParticles;
     if (posed) std::ranges::copy(puppet.rest, puppet.pose.begin());
-    bool placed = false;
+    std::bitset<kMaxPuppetBones> placed;
+    bool played = false;
     for (PuppetLayer::Played& layer : puppet.played) {
         const PuppetLayer::Played::Course course = layer.take(at);
         if (!posed || !valueAt(layer.visible, at)) continue;
-        const bool adds = layer.additive && placed;
-        placed = true;
+        played = true;
         const double blend = std::max(valueAt(layer.blend, at), 0.0);
         const PuppetAnimation& animation = *layer.animation;
         const double frame = std::clamp(playhead(layer.track, course.playback, course.seconds, kPuppetTiming).frame, 0.0, double(animation.frames));
         const std::size_t before = std::size_t(frame);
         const std::size_t after = std::min<std::size_t>(before + 1, animation.frames);
         const double between = frame - double(before);
-        for (std::size_t bone = 0; bone < bones; ++bone) {
+        for (const std::size_t bone : animation.moves) {
+            const bool adds = layer.additive && placed[bone];
+            placed[bone] = true;
             const BonePose& first = animation.keys[bone];
             const BonePose& a = animation.keys[before * bones + bone];
             const BonePose& b = animation.keys[after * bones + bone];
@@ -9008,10 +9079,35 @@ void SceneRenderer::posePuppet(PuppetLayer& puppet, const Moment& at)
         }
     }
     if (!posed) return;
+    if (puppet.swing) {
+        puppet.animated = played;
+        std::ranges::transform(puppet.pose, puppet.local.begin(), poseMatrix);
+    } else {
+        placeBones(puppet, {});
+    }
+}
+
+void SceneRenderer::swingPuppet(PuppetLayer& puppet, const Node& node, const PuppetSwing::Air& air)
+{
+    if (!puppet.seen && !puppet.carriesParticles) {
+        puppet.swing->unseen();
+        return;
+    }
+    PuppetSwing::Drive drive{.seconds = m_seconds, .layer = {}, .local = puppet.local, .animated = puppet.animated, .air = air};
+    // INFERRED: the camera parallax does not swing them; and screens that share the scene see it shifted otherwise.
+    drive.layer = translationMatrix(-node.shift[0], -node.shift[1], 0) * node.world.matrix * translationMatrix(puppet.middle[0], puppet.middle[1], 0);
+    puppet.swing->advance(drive);
+    placeBones(puppet, puppet.swing->swung());
+}
+
+// Each bone's world and skin from its place in its parent's space: `given`, or where that is empty its pose's.
+void SceneRenderer::placeBones(PuppetLayer& puppet, std::span<const PuppetMatrix> given)
+{
+    const Puppet& mesh = *puppet.puppet;
     const Mat4 middle = translationMatrix(puppet.middle[0], puppet.middle[1], 0);
-    for (std::size_t bone = 0; bone < bones; ++bone) {
+    for (std::size_t bone = 0; bone < mesh.bones.size(); ++bone) {
         const auto parent = mesh.bones[bone].parent;
-        const Mat4 local = poseMatrix(puppet.pose[bone]);
+        const Mat4 local = given.empty() ? poseMatrix(puppet.pose[bone]) : given[bone];
         puppet.world[bone] = parent ? puppet.world[*parent] * local : local;
         puppet.skin[bone] = middle * puppet.world[bone] * mesh.bones[bone].unbound;
     }

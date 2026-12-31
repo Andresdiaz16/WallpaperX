@@ -207,6 +207,7 @@ add_library(wallpaperx-we-compat STATIC
     daemon/we_compat/particle_reader.cpp
     daemon/we_compat/particle_steps.cpp
     daemon/we_compat/puppet.cpp
+    daemon/we_compat/puppet_swing.cpp
     daemon/we_compat/unmet_said.cpp
     daemon/we_compat/picture_copy.cpp
     daemon/we_compat/scene.cpp
@@ -2029,6 +2030,13 @@ target_include_directories(wallpaperx-we-particles-test PRIVATE ${CMAKE_CURRENT_
 set_target_properties(wallpaperx-we-particles-test PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 wallpaperx_add_test(NAME we_particles COMMAND $<TARGET_FILE:wallpaperx-we-particles-test>)
 set_tests_properties(we_particles PROPERTIES LABELS "novulkan" TIMEOUT 300)
+# The bones of puppets that swing, on the processor.
+add_executable(wallpaperx-we-swing-test tests/we_swing_test.cpp)
+target_link_libraries(wallpaperx-we-swing-test PRIVATE wallpaperx-we-compat)
+target_include_directories(wallpaperx-we-swing-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+set_target_properties(wallpaperx-we-swing-test PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+wallpaperx_add_test(NAME we_swing COMMAND $<TARGET_FILE:wallpaperx-we-swing-test>)
+set_tests_properties(we_swing PROPERTIES LABELS "novulkan")
 # Shader translation in process on shaders written for the test, then through the compiler process
 # and its cache; and every real image-layer pass, in an entry that skips without the items. No device.
 add_executable(wallpaperx-we-shader-test tests/we_shader_test.cpp)

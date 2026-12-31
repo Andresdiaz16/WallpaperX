@@ -6,6 +6,7 @@
 
 #include "daemon/we_compat/scene.h"
 #include "tests/known_real_items.h"
+#include "tests/puppet_file.h"
 #include "tests/test_phase.h"
 #include "tests/test_report.h"
 #include "json_document.h"
@@ -26,6 +27,8 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <set>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -1285,7 +1288,7 @@ std::vector<std::string> puppetEntries(const Scene& scene, std::int64_t id)
 // WHY-THIS-SHAPE: each case is asserted through notDrawn() and hiddenByPuppet() both, the second being what the renderer's
 //       canShow() asks before drawing, so the listing and the drawing cannot disagree unseen. Exact entry lists, not
 //       "contains": the contract is one entry an object, and a second, contradicting entry is the defect to catch.
-// CONTROL: control_batch.sh 2026-12-19 (T66a), each held, restored green, --phase puppets.
+// CONTROL: control_batch.sh 2026-12-19 (T66a), each held, restored green, --phase puppets; the four r_ again 2026-12-30 (T89b).
 //       backend/daemon/we_compat/scene.cpp hiddenByPuppet(): own puppet not asked (h_own) -> "FAIL: a layer whose puppet has
 //       a missing file is hidden ..."; attachment pin not followed (h_pinned) -> "FAIL: a layer pinned to a puppet with a
 //       missing file ...". backend/daemon/we_compat/puppet.cpp: MDLA read before MDLS refused (r_order) -> "FAIL: a puppet
@@ -1367,6 +1370,119 @@ void puppets()
         check(pinnedRight, std::format("a layer pinned to a puppet with {}, and one hanging from it, are hidden and listed once each",
                                        c.what).c_str());
         if (!ownRight || !pinnedRight) std::fprintf(stderr, "  listed: %s\n", listed(*read).c_str());
+    }
+}
+
+// The scene of one puppet (layer 20), with `general` as members of its general settings.
+std::expected<Scene, std::string> readPuppetScene(const std::string& mdl, const Json& general = Json::object())
+{
+    Json out = baseScene();
+    for (const auto& [key, value] : general.items()) out["general"][key] = value;
+    out["objects"].push_back(fixture(R"({"id": 20, "image": "models/puppet.json", "origin": "960 540 0", "size": "1000 1000"})"));
+    return readFrom(out, {{"models/puppet.json", R"({"material": "materials/bg.json", "puppet": "models/p.mdl"})"}, {"models/p.mdl", mdl}});
+}
+
+// GOAL (P4.752): what follows a puppet's last animation costs nothing, damaged or missing; events between two animations are passed over; those that do not read hide the puppet and
+//       name the animation they follow; animations of a version not read hide it too, but not where there are none.
+// WHY-THIS-SHAPE: the damage follows the second of three, so a reader that goes on by guessing names the third, or none. The animation after the events has a rate of its own, by which it is
+//       seen to be read from its right place.
+// CONTROL: control_batch.sh 2026-12-30 (T89b), each restored green, --phase puppetAnimations, backend/daemon/we_compat/puppet.cpp animations(): what follows the last read too (m_last) -> "FAIL: a puppet with damage after its last animation is read whole" and "... nothing
+//       after ..."; events not passed over (m_events) -> "... events between two animations is read whole"; going on from those that do not read (m_guess) -> "... events that do not read between two animations is hidden and listed with the one at fault"; the version
+//       asked before there is an animation (m_empty) -> "... a list without animations, of a version not read is read whole", not at all (m_version) -> "... an animation of a version not read is hidden ...".
+void puppetAnimations()
+{
+    using namespace wallpaperx::testing::puppet_file;
+    const auto still = [](std::uint32_t id, float fps, std::string after = std::string(4, '\0')) {
+        MdlAnimation out = turning(id, fps, 1, [](std::uint32_t) { return 0.f; });
+        out.after = std::move(after);
+        return out;
+    };
+    std::string events;
+    for (const std::uint32_t n : {2u, 0u}) wallpaperx::testing::we_item::u32(events, n);
+    events += std::string("{\"name\": \"a\"}\0", 14) + std::string("\0\0\x80\x3f{}\0", 7);
+    const std::string damage = "\xff\xff\xff\x7f";
+    const MdlForm unread{.animations = "MDLA0009", .always = true};
+    struct Row {
+        const char* what;
+        std::vector<MdlAnimation> animations;
+        MdlForm form;
+        // Of the last animation, where it is read whole.
+        float fps;
+        // Why it is not, else.
+        const char* reason;
+    };
+    for (const Row& c : {Row{"damage after its last animation", {still(5, 30), still(6, 4, damage)}, {}, 4, nullptr},
+                         Row{"nothing after its last animation", {still(5, 30), still(6, 4, "")}, {}, 4, nullptr},
+                         Row{"events between two animations", {still(5, 30, events), still(6, 4)}, {}, 4, nullptr},
+                         Row{"events that do not read between two animations", {still(5, 30), still(6, 30, damage), still(7, 30)}, {}, 0, "animation 1 has events that do not read"},
+                         Row{"a list without animations, of a version not read", {}, unread, 0, nullptr},
+                         Row{"an animation of a version not read", {still(5, 30)}, unread, 0, "its animations are of version 9"}}) {
+        const auto read = readPuppetScene(puppetFile(kFigureBones, figureSquares(), c.animations, {}, c.form));
+        if (!read) {
+            check(false, std::format("a scene whose puppet has {} is read", c.what).c_str());
+            continue;
+        }
+        const auto entries = puppetEntries(*read, 20);
+        bool ok = false;
+        if (c.reason != nullptr) {
+            ok = entries.size() == 1 && contains(entries[0], c.reason);
+        } else {
+            const auto& puppet = read->puppets.at("models/p.mdl");
+            ok = entries.empty() && puppet && (*puppet)->animations.size() == c.animations.size() &&
+                 (c.animations.empty() || ((*puppet)->animation(6) && (*puppet)->animation(6)->fps == c.fps));
+        }
+        check(ok, std::format("a puppet with {} is {}", c.what, c.reason ? "hidden and listed with the one at fault" : "read whole").c_str());
+        if (!ok) std::fprintf(stderr, "  listed: %s\n", listed(*read).c_str());
+    }
+}
+
+// GOAL (P4.754): gravity and wind that do not read are told of where a rope hangs in them and nowhere else; the numbers of the camera parallax likewise, wherever it may be on.
+// WHY-THIS-SHAPE: the exact members told of. The same unreadable ones stand beside a puppet whose hair swings but has no rope, so that nothing else is what makes them silent, and readable ones beside the
+//       rope, so that a member is not told of for being there.
+// CONTROL: control_batch.sh 2026-12-30 (T89b), each restored green, --phase sceneAir, backend/daemon/we_compat/scene.cpp: readWhere() telling wherever it is (a_always) -> "FAIL: gravity and wind that do not read, with hair but no rope: nothing is told of" and "... parallax ..., with it off: ...", telling of what it read
+//       (a_there) -> "... that read, with a rope: nothing is told of"; ropes taken for none (a_rope) -> "... that do not read, with a rope: each is told of"; the parallax numbers never read (a_shift) -> "... with it on: each is told of",
+//       or by its written switch alone (a_setting) -> "... with a setting that may turn it on: ...".
+void sceneAir()
+{
+    using namespace wallpaperx::testing::puppet_file;
+    const auto figure = [](const std::string& settings) {
+        std::vector<MdlBone> bones = kFigureBones;
+        bones.push_back({1, {5, 0}, {}, settings});
+        return puppetFile(bones, figureSquares(), {}, {});
+    };
+    const std::string rope = figure(R"({"ik": true, "ikcp": true, "ikd": 2, "m": 20, "rf": 10})"), hair = figure(R"({"se": true, "r": true, "rs": 40, "rf": 4})");
+    const Json broken = fixture(R"({"gravitydirection": "down", "gravitystrength": "strong", "windenabled": "maybe", "winddirection": 5, "windstrength": "strong"})");
+    const Json sound = fixture(R"({"gravitydirection": "0 -1 0", "gravitystrength": 1, "windenabled": true, "winddirection": "1 0 0", "windstrength": 2})");
+    const auto shifting = [](const char* on) {
+        Json out = fixture(R"({"cameraparallaxamount": "much", "cameraparallaxdelay": "long", "cameraparallaxmouseinfluence": "some"})");
+        out["cameraparallax"] = fixture(on);
+        return out;
+    };
+    const std::string air = "gravitydirection gravitystrength windenabled winddirection windstrength", shift = "cameraparallaxamount cameraparallaxdelay cameraparallaxmouseinfluence";
+    struct Row {
+        const char* what;
+        const std::string& mdl;
+        Json general;
+        std::string told;
+    };
+    for (const Row& c : {Row{"gravity and wind that do not read, with a rope", rope, broken, air}, Row{"gravity and wind that do not read, with hair but no rope", hair, broken, ""},
+                         Row{"gravity and wind that read, with a rope", rope, sound, ""}, Row{"parallax numbers that do not read, with it on", hair, shifting("true"), shift},
+                         Row{"parallax numbers that do not read, with it off", hair, shifting("false"), ""},
+                         Row{"parallax numbers that do not read, with a setting that may turn it on", hair, shifting(R"({"user": "moves", "value": false})"), shift}}) {
+        const auto read = readPuppetScene(c.mdl, c.general);
+        if (!read) {
+            check(false, std::format("a scene with {} is read", c.what).c_str());
+            std::fprintf(stderr, "  refused: %s\n", read.error().c_str());
+            continue;
+        }
+        std::set<std::string> told, want;
+        for (const Unmet& entry : read->unmet.entries()) {
+            if (entry.what.starts_with("scene ")) told.insert(entry.what.substr(6));
+        }
+        std::istringstream words(c.told);
+        for (std::string word; words >> word;) want.insert(word);
+        check(told == want, std::format("{}: {}", c.what, c.told.empty() ? "nothing is told of" : "each is told of").c_str());
+        if (told != want) for (const std::string& each : told) std::fprintf(stderr, "  told of: %s\n", each.c_str());
     }
 }
 
@@ -1797,7 +1913,7 @@ int main(int argc, char** argv)
         {"lookup", lookup},         {"naming", naming},     {"describes", describes}, {"builtIns", builtIns},
         {"fieldForms", fieldForms}, {"refusals", refusals}, {"numberLists", numberLists},
         {"bounds", bounds},         {"openers", openers},   {"textFields", textFields},
-        {"puppets", puppets},       {"particles", particles}, {"particleBudget", particleBudget},
+        {"puppets", puppets},       {"puppetAnimations", puppetAnimations}, {"sceneAir", sceneAir}, {"particles", particles}, {"particleBudget", particleBudget},
         {"childLists", childLists}, {"linkedLists", linkedLists}, {"listedNames", listedNames},
         {"pathLayers", pathLayers}, {"pathLists", pathLists}, {"pathBounds", pathBounds},
     };
